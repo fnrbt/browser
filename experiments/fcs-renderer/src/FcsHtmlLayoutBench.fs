@@ -623,21 +623,27 @@ let rec private scoreSelector selector =
     | CssParser.Universal ->
         109L
     | CssParser.Attribute (name, _, value) ->
-        113L + scoreString name * 11L + scoreStringOption value * 13L
+        113L + scoreString name * 11L + scoreAttributeValueOption value * 13L
     | CssParser.WithPseudoClass (baseSelector, _) ->
         127L + scoreSelector baseSelector * 17L
     | CssParser.WithPseudoElement (baseSelector, _) ->
         131L + scoreSelector baseSelector * 19L
     | CssParser.WithAttribute (baseSelector, name, _, value) ->
-        137L + scoreSelector baseSelector * 23L + scoreString name * 29L + scoreStringOption value * 31L
+        137L + scoreSelector baseSelector * 23L + scoreString name * 29L + scoreAttributeValueOption value * 31L
     | CssParser.Compound (left, right) ->
         139L + scoreSelector left * 37L + scoreSelector right * 41L
     | CssParser.Combined (left, _, right) ->
         149L + scoreSelector left * 43L + scoreSelector right * 47L
 
-and private scoreStringOption value =
+and private scoreAttributeValueOption value =
     match value with
-    | Some text -> 151L + scoreString text
+    | Some (text, caseInsensitive) ->
+        151L + scoreString text + if caseInsensitive then 157L else 0L
+    | None -> 0L
+
+and private scoreStringOption (value: string option) =
+    match value with
+    | Some text -> 163L + scoreString text
     | None -> 0L
 
 let rec private scoreSelectorList index selectors =
@@ -645,6 +651,12 @@ let rec private scoreSelectorList index selectors =
     | [] -> 0L
     | selector :: rest ->
         int64 index * 157L + scoreSelector selector + scoreSelectorList (index + 1) rest
+
+let rec private scoreStringList index values =
+    match values with
+    | [] -> 0L
+    | value :: rest ->
+        int64 index * 167L + scoreString value + scoreStringList (index + 1) rest
 
 let private scoreDeclaration (decl: CssParser.Declaration) =
     scoreString decl.Property * 163L
@@ -674,6 +686,7 @@ let rec private scoreStylesheetDetailsList index items =
             | CssParser.ContainerRule rule -> 227L + int64 rule.Items.Length
             | CssParser.SupportsRule rule -> 229L + int64 rule.Items.Length
             | CssParser.LayerRule rule -> 233L + int64 rule.Items.Length
+            | CssParser.LayerStatement names -> 237L + scoreStringList 1 names
             | CssParser.KeyframesRule rule -> 239L + scoreString rule.Name
             | CssParser.FontFaceRule rule -> 241L + int64 rule.Declarations.Length
             | CssParser.ImportRule rule -> 251L + scoreString rule.Url

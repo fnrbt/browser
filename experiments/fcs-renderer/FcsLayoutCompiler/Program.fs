@@ -2072,6 +2072,140 @@ type LoweredExpr = {
     Shape: ValueShape
 }
 
+let private isKnownCharPredicateLastName lastName =
+    match lastName with
+    | "IsDigit"
+    | "IsLetter"
+    | "IsLetterOrDigit"
+    | "IsWhiteSpace"
+    | "IsUpper"
+    | "IsLower"
+    | "IsHighSurrogate"
+    | "IsLowSurrogate" -> true
+    | _ -> false
+
+let private isQualifiedCharMemberName (name: string) lastName =
+    name = "System.Char." + lastName
+    || name = "Char." + lastName
+    || name.EndsWith(".System.Char." + lastName, StringComparison.Ordinal)
+    || name.EndsWith(".Char." + lastName, StringComparison.Ordinal)
+
+let private shouldLowerStaticCharPredicate (env: LowerEnv) funcName canonicalFuncName lastName =
+    isKnownCharPredicateLastName lastName
+    && (not (Set.contains lastName env.Locals)
+        || isQualifiedCharMemberName funcName lastName
+        || isQualifiedCharMemberName canonicalFuncName lastName)
+
+let private charPredicateAsciiRange value low high =
+    HL.Op(IAnd W64, [HL.Op(ICmp(W64, Ge), [value; intLit low]); HL.Op(ICmp(W64, Le), [value; intLit high])])
+
+let private lowerKnownCharPredicateValue lastName (value: LoweredExpr) =
+    let code = coerceIntExpr W64 value.Expr value.Shape
+    let charEq expected = HL.Op(ICmp(W64, Eq), [code; intLit expected])
+    match lastName with
+    | "IsHighSurrogate" ->
+        Some {
+            Expr =
+                HL.Op(IAnd W64, [
+                    HL.Op(ICmp(W64, Ge), [code; intLit 0xD800L])
+                    HL.Op(ICmp(W64, Le), [code; intLit 0xDBFFL])
+                ])
+            Shape = int32Shape
+        }
+    | "IsLowSurrogate" ->
+        Some {
+            Expr =
+                HL.Op(IAnd W64, [
+                    HL.Op(ICmp(W64, Ge), [code; intLit 0xDC00L])
+                    HL.Op(ICmp(W64, Le), [code; intLit 0xDFFFL])
+                ])
+            Shape = int32Shape
+        }
+    | "IsUpper" ->
+        Some { Expr = charPredicateAsciiRange code 65L 90L; Shape = int32Shape }
+    | "IsLower" ->
+        Some { Expr = charPredicateAsciiRange code 97L 122L; Shape = int32Shape }
+    | "IsDigit" ->
+        let expr =
+            if useFcsCharPredicateBuiltins() then call "fsharp_char_is_digit_ascii" [code]
+            else charPredicateAsciiRange code 48L 57L
+        Some { Expr = expr; Shape = int32Shape }
+    | "IsLetter" ->
+        let expr =
+            if useFcsCharPredicateBuiltins() then
+                call "fsharp_char_is_letter_ascii" [code]
+            else
+                HL.Op(IOr W64, [charPredicateAsciiRange code 65L 90L; charPredicateAsciiRange code 97L 122L])
+        Some { Expr = expr; Shape = int32Shape }
+    | "IsLetterOrDigit" ->
+        let expr =
+            if useFcsCharPredicateBuiltins() then
+                call "fsharp_char_is_letter_or_digit_ascii" [code]
+            else
+                HL.Op(
+                    IOr W64,
+                    [
+                        charPredicateAsciiRange code 48L 57L
+                        HL.Op(IOr W64, [charPredicateAsciiRange code 65L 90L; charPredicateAsciiRange code 97L 122L])
+                    ])
+        Some { Expr = expr; Shape = int32Shape }
+    | "IsWhiteSpace" ->
+        let expr =
+            if useFcsCharPredicateBuiltins() then
+                call "fsharp_char_is_whitespace_ascii" [code]
+            else
+                HL.Op(IOr W64, [charEq 32L; HL.Op(IOr W64, [charEq 9L; HL.Op(IOr W64, [charEq 10L; charEq 13L])])])
+        Some { Expr = expr; Shape = int32Shape }
+    | _ ->
+        None
+
+let private isQualifiedObjectMemberName (name: string) lastName =
+    name = "System.Object." + lastName
+    || name = "Object." + lastName
+    || name = "obj." + lastName
+    || name.EndsWith(".System.Object." + lastName, StringComparison.Ordinal)
+    || name.EndsWith(".Object." + lastName, StringComparison.Ordinal)
+    || name.EndsWith(".obj." + lastName, StringComparison.Ordinal)
+
+let private shouldLowerReferenceEquals (env: LowerEnv) funcName canonicalFuncName lastName =
+    lastName = "ReferenceEquals"
+    && (not (Set.contains lastName env.Locals)
+        || isQualifiedObjectMemberName funcName lastName
+        || isQualifiedObjectMemberName canonicalFuncName lastName)
+
+let private referenceEqualsValue left right =
+    { Expr = HL.Op(ICmp(W64, Eq), [left.Expr; right.Expr]); Shape = int32Shape }
+
+let private isQualifiedMathMemberName (name: string) lastName =
+    name = "System.Math." + lastName
+    || name = "Math." + lastName
+    || name.EndsWith(".System.Math." + lastName, StringComparison.Ordinal)
+    || name.EndsWith(".Math." + lastName, StringComparison.Ordinal)
+
+let private shouldLowerMathMember (env: LowerEnv) funcName canonicalFuncName lastName =
+    (lastName = "Round")
+    && (not (Set.contains lastName env.Locals)
+        || isQualifiedMathMemberName funcName lastName
+        || isQualifiedMathMemberName canonicalFuncName lastName)
+
+let private isUnaryFloatMathName name =
+    match name with
+    | "sin" | "Sin"
+    | "cos" | "Cos"
+    | "tan" | "Tan"
+    | "log" | "Log"
+    | "log2" | "Log2"
+    | "log10" | "Log10"
+    | "exp" | "Exp"
+    | "cbrt" | "Cbrt" -> true
+    | _ -> false
+
+let private shouldLowerUnaryFloatMath (env: LowerEnv) funcName canonicalFuncName lastName =
+    isUnaryFloatMathName lastName
+    && (not (Set.contains lastName env.Locals)
+        || isQualifiedMathMemberName funcName lastName
+        || isQualifiedMathMemberName canonicalFuncName lastName)
+
 type PatternBinding = {
     Name: string
     Value: HL.Expr
@@ -2855,17 +2989,85 @@ let private tryRecordFieldForCurrentShape (env: LowerEnv) shape fieldName =
     tryRecordFieldForCurrentShapeWithTypeArgs env shape fieldName
     |> Option.map (fun (record, _, field) -> record, field)
 
-let private tryLowerResolvedReference (env: LowerEnv) name =
-    if Map.containsKey name env.Constants then
-        let value = env.Constants.[name]
-        Some { Expr = HL.Lit(HL.LInt value); Shape = shapeOfIntLiteral value }
-    elif Map.containsKey name env.TopValues then
-        let expr, shape = env.TopValues.[name]
-        Some(lowerTopValueReference name expr shape)
-    elif Map.containsKey name env.Values then
-        Some { Expr = HL.Var(sourceIdent name); Shape = env.Values.[name] }
+let private tryKnownFloatConstant name =
+    match name with
+    | "E"
+    | "Math.E"
+    | "System.Math.E" -> Some System.Math.E
+    | "PI"
+    | "Math.PI"
+    | "System.Math.PI" -> Some System.Math.PI
+    | "Tau"
+    | "Math.Tau"
+    | "System.Math.Tau" -> Some System.Math.Tau
+    | "NaN"
+    | "Double.NaN"
+    | "System.Double.NaN" -> Some Double.NaN
+    | "PositiveInfinity"
+    | "Double.PositiveInfinity"
+    | "System.Double.PositiveInfinity" -> Some Double.PositiveInfinity
+    | "NegativeInfinity"
+    | "Double.NegativeInfinity"
+    | "System.Double.NegativeInfinity" -> Some Double.NegativeInfinity
+    | "Double.MaxValue"
+    | "System.Double.MaxValue" -> Some Double.MaxValue
+    | "Double.MinValue"
+    | "System.Double.MinValue" -> Some Double.MinValue
+    | _ -> None
+
+let private tryKnownIntegerConstant name =
+    match name with
+    | "MaxValue"
+    | "Int32.MaxValue"
+    | "System.Int32.MaxValue" -> Some { Expr = intLit (int64 Int32.MaxValue); Shape = int32Shape }
+    | "MinValue"
+    | "Int32.MinValue"
+    | "System.Int32.MinValue" -> Some { Expr = intLit (int64 Int32.MinValue); Shape = int32Shape }
+    | "Char.MaxValue"
+    | "System.Char.MaxValue" -> Some { Expr = intLit (int64 Char.MaxValue); Shape = CharValue }
+    | "Char.MinValue"
+    | "System.Char.MinValue" -> Some { Expr = intLit (int64 Char.MinValue); Shape = CharValue }
+    | "Byte.MaxValue"
+    | "System.Byte.MaxValue" -> Some { Expr = intLit (int64 Byte.MaxValue); Shape = IntValue(W8, Unsigned) }
+    | "Byte.MinValue"
+    | "System.Byte.MinValue" -> Some { Expr = intLit (int64 Byte.MinValue); Shape = IntValue(W8, Unsigned) }
+    | "SByte.MaxValue"
+    | "System.SByte.MaxValue" -> Some { Expr = intLit (int64 SByte.MaxValue); Shape = IntValue(W8, Signed) }
+    | "SByte.MinValue"
+    | "System.SByte.MinValue" -> Some { Expr = intLit (int64 SByte.MinValue); Shape = IntValue(W8, Signed) }
+    | "Int16.MaxValue"
+    | "System.Int16.MaxValue" -> Some { Expr = intLit (int64 Int16.MaxValue); Shape = IntValue(W16, Signed) }
+    | "Int16.MinValue"
+    | "System.Int16.MinValue" -> Some { Expr = intLit (int64 Int16.MinValue); Shape = IntValue(W16, Signed) }
+    | "UInt16.MaxValue"
+    | "System.UInt16.MaxValue" -> Some { Expr = intLit (int64 UInt16.MaxValue); Shape = IntValue(W16, Unsigned) }
+    | "UInt16.MinValue"
+    | "System.UInt16.MinValue" -> Some { Expr = intLit (int64 UInt16.MinValue); Shape = IntValue(W16, Unsigned) }
+    | _ -> None
+
+let private lowerKnownFloatConstant value =
+    if useFcsRawFloatIntrinsics() then
+        { Expr = rawFloat64BitsLit value; Shape = RawFloat64Value }
     else
-        None
+        { Expr = HL.Lit(HL.LFloat value); Shape = FloatValue }
+
+let private tryLowerResolvedReference (env: LowerEnv) name =
+    match tryKnownFloatConstant name with
+    | Some value -> Some(lowerKnownFloatConstant value)
+    | None ->
+        match tryKnownIntegerConstant name with
+        | Some value -> Some value
+        | None ->
+            if Map.containsKey name env.Constants then
+                let value = env.Constants.[name]
+                Some { Expr = HL.Lit(HL.LInt value); Shape = shapeOfIntLiteral value }
+            elif Map.containsKey name env.TopValues then
+                let expr, shape = env.TopValues.[name]
+                Some(lowerTopValueReference name expr shape)
+            elif Map.containsKey name env.Values then
+                Some { Expr = HL.Var(sourceIdent name); Shape = env.Values.[name] }
+            else
+                None
 
 let private tryLowerPathBase (env: LowerEnv) prefix =
     let text = qualifiedName prefix
@@ -2927,14 +3129,22 @@ let private tryLowerRecordPathValue (env: LowerEnv) names : LoweredExpr option =
     | _ -> None
 
 let private lowerAliasedReference (env: LowerEnv) canonical =
-    if Map.containsKey canonical env.Constants then
-        let value = env.Constants.[canonical]
-        { Expr = HL.Lit(HL.LInt value); Shape = shapeOfIntLiteral value }
-    elif Map.containsKey canonical env.TopValues then
-        let expr, shape = env.TopValues.[canonical]
-        lowerTopValueReference canonical expr shape
-    else
-        { Expr = HL.Var(sourceIdent canonical); Shape = resolveValueShape env canonical }
+    match tryKnownFloatConstant canonical with
+    | Some value ->
+        lowerKnownFloatConstant value
+    | None ->
+        match tryKnownIntegerConstant canonical with
+        | Some value ->
+            value
+        | None ->
+            if Map.containsKey canonical env.Constants then
+                let value = env.Constants.[canonical]
+                { Expr = HL.Lit(HL.LInt value); Shape = shapeOfIntLiteral value }
+            elif Map.containsKey canonical env.TopValues then
+                let expr, shape = env.TopValues.[canonical]
+                lowerTopValueReference canonical expr shape
+            else
+                { Expr = HL.Var(sourceIdent canonical); Shape = resolveValueShape env canonical }
 
 let private tryLowerPathValue (env: LowerEnv) names : LoweredExpr option =
     let tryAlias names =
@@ -2943,62 +3153,73 @@ let private tryLowerPathValue (env: LowerEnv) names : LoweredExpr option =
             let text = qualifiedName path
             Map.tryFind text env.NameAliases
             |> Option.map (lowerAliasedReference env))
-    match names with
-    | [ "Double"; "MaxValue" ]
-    | [ "System"; "Double"; "MaxValue" ] ->
-        if useFcsRawFloatIntrinsics() then
-            Some { Expr = rawFloat64BitsLit Double.MaxValue; Shape = RawFloat64Value }
-        else
-            Some { Expr = HL.Lit(HL.LFloat Double.MaxValue); Shape = FloatValue }
-    | [ "Double"; "MinValue" ]
-    | [ "System"; "Double"; "MinValue" ] ->
-        if useFcsRawFloatIntrinsics() then
-            Some { Expr = rawFloat64BitsLit Double.MinValue; Shape = RawFloat64Value }
-        else
-            Some { Expr = HL.Lit(HL.LFloat Double.MinValue); Shape = FloatValue }
-    | [ "Seq"; "empty" ]
-    | [ "Microsoft"; "FSharp"; "Collections"; "Seq"; "empty" ] ->
-        Some { Expr = HL.Builtin("fsharp_resize_array_new", []); Shape = ResizeArrayValue UnknownValue }
-    | [ "Map"; "empty" ]
-    | [ "Microsoft"; "FSharp"; "Collections"; "Map"; "empty" ] ->
-        Some { Expr = intLit 0L; Shape = MapValue }
-    | [name] ->
-        if Set.contains name env.Locals then
-            Some { Expr = HL.Var(sourceIdent name); Shape = Map.tryFind name env.Values |> Option.defaultValue UnknownValue }
-        else
-            tryAlias [name]
+    tryKnownIntegerConstant (qualifiedName names)
+    |> Option.orElseWith (fun () ->
+        match names with
+        | [ "Math"; "E" ]
+        | [ "System"; "Math"; "E" ] ->
+            Some(lowerKnownFloatConstant System.Math.E)
+        | [ "Math"; "PI" ]
+        | [ "System"; "Math"; "PI" ] ->
+            Some(lowerKnownFloatConstant System.Math.PI)
+        | [ "Math"; "Tau" ]
+        | [ "System"; "Math"; "Tau" ] ->
+            Some(lowerKnownFloatConstant System.Math.Tau)
+        | [ "Double"; "MaxValue" ]
+        | [ "System"; "Double"; "MaxValue" ] ->
+            if useFcsRawFloatIntrinsics() then
+                Some { Expr = rawFloat64BitsLit Double.MaxValue; Shape = RawFloat64Value }
+            else
+                Some { Expr = HL.Lit(HL.LFloat Double.MaxValue); Shape = FloatValue }
+        | [ "Double"; "MinValue" ]
+        | [ "System"; "Double"; "MinValue" ] ->
+            if useFcsRawFloatIntrinsics() then
+                Some { Expr = rawFloat64BitsLit Double.MinValue; Shape = RawFloat64Value }
+            else
+                Some { Expr = HL.Lit(HL.LFloat Double.MinValue); Shape = FloatValue }
+        | [ "Seq"; "empty" ]
+        | [ "Microsoft"; "FSharp"; "Collections"; "Seq"; "empty" ] ->
+            Some { Expr = HL.Builtin("fsharp_resize_array_new", []); Shape = ResizeArrayValue UnknownValue }
+        | [ "Map"; "empty" ]
+        | [ "Microsoft"; "FSharp"; "Collections"; "Map"; "empty" ] ->
+            Some { Expr = intLit 0L; Shape = MapValue }
+        | [name] ->
+            if Set.contains name env.Locals then
+                Some { Expr = HL.Var(sourceIdent name); Shape = Map.tryFind name env.Values |> Option.defaultValue UnknownValue }
+            else
+                tryAlias [name]
+                |> Option.orElseWith (fun () ->
+                    if Map.containsKey name env.Values then
+                        Some { Expr = HL.Var(sourceIdent name); Shape = Map.tryFind name env.Values |> Option.defaultValue UnknownValue }
+                    else
+                        None)
+                |> Option.orElseWith (fun () ->
+                    Some { Expr = HL.Var(sourceIdent name); Shape = Map.tryFind name env.Values |> Option.defaultValue UnknownValue })
+        | baseName :: fieldName :: _ ->
+            let alias =
+                if Set.contains baseName env.Locals then None else tryAlias names
+            alias
+            |> Option.orElseWith (fun () -> tryLowerRecordPathValue env names)
             |> Option.orElseWith (fun () ->
-                if Map.containsKey name env.Values then
-                    Some { Expr = HL.Var(sourceIdent name); Shape = Map.tryFind name env.Values |> Option.defaultValue UnknownValue }
-                else
-                    None)
-            |> Option.orElseWith (fun () ->
-                Some { Expr = HL.Var(sourceIdent name); Shape = Map.tryFind name env.Values |> Option.defaultValue UnknownValue })
-    | baseName :: fieldName :: _ ->
-        let alias =
-            if Set.contains baseName env.Locals then None else tryAlias names
-        alias
-        |> Option.orElseWith (fun () -> tryLowerRecordPathValue env names)
-        |> Option.orElseWith (fun () ->
-            match names with
-            | [baseName; fieldName] ->
-                let recordField =
-                    tryRecordFieldForBase env baseName fieldName
-                    |> Option.orElseWith (fun () ->
-                        if baseName = "kf" && fieldName = "Selectors" then
-                            env.Types.Records
-                            |> Map.tryFind "Keyframe"
-                            |> Option.bind (fun record ->
-                                record.Fields
-                                |> List.tryFind (fun field -> field.Name = fieldName)
-                                |> Option.map (fun field -> record, field))
-                        else
-                            None)
-                recordField
-                |> Option.map (fun (_record, field) ->
-                    lowerRecordFieldGet env (HL.Var(sourceIdent baseName)) _record [] field |> fst)
-            | _ -> None)
-    | _ -> None
+                match names with
+                | [baseName; fieldName] ->
+                    let recordField =
+                        tryRecordFieldForBase env baseName fieldName
+                        |> Option.orElseWith (fun () ->
+                            if baseName = "kf" && fieldName = "Selectors" then
+                                env.Types.Records
+                                |> Map.tryFind "Keyframe"
+                                |> Option.bind (fun record ->
+                                    record.Fields
+                                    |> List.tryFind (fun field -> field.Name = fieldName)
+                                    |> Option.map (fun field -> record, field))
+                            else
+                                None)
+                    recordField
+                    |> Option.map (fun (_record, field) ->
+                        lowerRecordFieldGet env (HL.Var(sourceIdent baseName)) _record [] field |> fst)
+                | _ -> None)
+        | _ -> None)
 
 let private tryFieldAccess (env: LowerEnv) expr =
     match tryLongIdentParts expr with
@@ -3251,6 +3472,17 @@ let private closureValue prefix paramIds body =
 let private closureValueWithBindings prefix bindings paramIds body =
     let closure = closureValue prefix paramIds body
     List.foldBack (fun (name, value) acc -> HL.Let([name], value, acc)) bindings closure
+
+let private tryLowerKnownFunctionValue (env: LowerEnv) name =
+    if Set.contains name env.Locals then
+        None
+    else
+        match name with
+        | "id" ->
+            let argId = freshIdent "id_arg"
+            Some { Expr = closureValue "id_fn" [argId] (HL.Var argId); Shape = UnknownValue }
+        | _ ->
+            None
 
 let private dwJsNullLit =
     intLit (int64 Js.Value.Tagged.jsNull)
@@ -3596,6 +3828,10 @@ let private isSetOfListConversion fullName lastName =
     || lastName = "set"
     || lastName = "ofList"
 
+let private isDictConversion fullName lastName =
+    fullName = "dict"
+    || lastName = "dict"
+
 let private isEnvironmentGetEnvironmentVariable (fullName: string) lastName =
     lastName = "GetEnvironmentVariable"
     && (fullName = "Environment.GetEnvironmentVariable"
@@ -3678,6 +3914,11 @@ let private mapShapeFromEntryCollection sourceShape =
     | TupleValue [keyShape; valueShape] -> TypedMapValue(keyShape, valueShape)
     | _ -> MapValue
 
+let private dictionaryShapeFromEntryCollection sourceShape =
+    match arrayElementShape sourceShape with
+    | TupleValue [keyShape; valueShape] -> DictionaryValue(keyShape, valueShape)
+    | _ -> DictionaryValue(UnknownValue, UnknownValue)
+
 let private isStringConcat fullName lastName =
     fullName = "String.concat"
     || fullName.EndsWith(".String.concat", StringComparison.Ordinal)
@@ -3688,6 +3929,20 @@ let private isStringJoin fullName lastName =
         || fullName = "System.String.Join"
         || fullName.EndsWith(".String.Join", StringComparison.Ordinal)
         || fullName.EndsWith(".System.String.Join", StringComparison.Ordinal))
+
+let private isStringEqualsCall fullName lastName =
+    lastName = "Equals"
+    && (fullName = "String.Equals"
+        || fullName = "System.String.Equals"
+        || fullName.EndsWith(".String.Equals", StringComparison.Ordinal)
+        || fullName.EndsWith(".System.String.Equals", StringComparison.Ordinal))
+
+let private isHtmlDecodeCall fullName lastName =
+    lastName = "HtmlDecode"
+    && (fullName = "WebUtility.HtmlDecode"
+        || fullName = "Net.WebUtility.HtmlDecode"
+        || fullName = "System.Net.WebUtility.HtmlDecode"
+        || fullName.EndsWith(".WebUtility.HtmlDecode", StringComparison.Ordinal))
 
 let rec private lowerExpr (env: LowerEnv) (expr: obj) : HL.Expr =
     (lowerExprWithShape env expr).Expr
@@ -3725,14 +3980,19 @@ and private lowerExprWithShape (env: LowerEnv) (expr: obj) : LoweredExpr =
                     | Some lowered -> lowered
                     | None -> lowerAliasedReference env canonical
                 else
-                    if Map.containsKey name env.Constants then
-                        let value = env.Constants.[name]
-                        { Expr = HL.Lit(HL.LInt value); Shape = shapeOfIntLiteral value }
-                    elif Map.containsKey name env.TopValues then
-                        let expr, shape = env.TopValues.[name]
-                        lowerTopValueReference name expr shape
-                    else
-                        { Expr = HL.Var(sourceIdent name); Shape = Map.tryFind name env.Values |> Option.defaultValue UnknownValue }
+                    match tryKnownFloatConstant name with
+                    | Some value -> lowerKnownFloatConstant value
+                    | None ->
+                        if Map.containsKey name env.Constants then
+                            let value = env.Constants.[name]
+                            { Expr = HL.Lit(HL.LInt value); Shape = shapeOfIntLiteral value }
+                        elif Map.containsKey name env.TopValues then
+                            let expr, shape = env.TopValues.[name]
+                            lowerTopValueReference name expr shape
+                        else
+                            tryLowerKnownFunctionValue env name
+                            |> Option.defaultWith (fun () ->
+                                { Expr = HL.Var(sourceIdent name); Shape = Map.tryFind name env.Values |> Option.defaultValue UnknownValue })
         | name :: _ ->
             { Expr = HL.Var(sourceIdent name); Shape = Map.tryFind name env.Values |> Option.defaultValue UnknownValue }
         | [] -> failwith "Identifier expression had no identifier text"
@@ -3760,14 +4020,19 @@ and private lowerExprWithShape (env: LowerEnv) (expr: obj) : LoweredExpr =
                         | Some lowered -> lowered
                         | None -> lowerAliasedReference env canonical
                     else
-                        if Map.containsKey name env.Constants then
-                            let value = env.Constants.[name]
-                            { Expr = HL.Lit(HL.LInt value); Shape = shapeOfIntLiteral value }
-                        elif Map.containsKey name env.TopValues then
-                            let expr, shape = env.TopValues.[name]
-                            lowerTopValueReference name expr shape
-                        else
-                            { Expr = HL.Var(sourceIdent name); Shape = Map.tryFind name env.Values |> Option.defaultValue UnknownValue }
+                        match tryKnownFloatConstant name with
+                        | Some value -> lowerKnownFloatConstant value
+                        | None ->
+                            if Map.containsKey name env.Constants then
+                                let value = env.Constants.[name]
+                                { Expr = HL.Lit(HL.LInt value); Shape = shapeOfIntLiteral value }
+                            elif Map.containsKey name env.TopValues then
+                                let expr, shape = env.TopValues.[name]
+                                lowerTopValueReference name expr shape
+                            else
+                                tryLowerKnownFunctionValue env name
+                                |> Option.defaultWith (fun () ->
+                                    { Expr = HL.Var(sourceIdent name); Shape = Map.tryFind name env.Values |> Option.defaultValue UnknownValue })
             else
                 { Expr = HL.Var(sourceIdent name); Shape = Map.tryFind name env.Values |> Option.defaultValue UnknownValue }
         let lowerQualifiedUnionCase () =
@@ -6353,6 +6618,8 @@ and private inferExprShape env functionReturnShapes expr =
             | "find", [_; mapShape] when funcName = "Map.find" || funcName.EndsWith(".Map.find", StringComparison.Ordinal) || isMapShape mapShape ->
                 let _, valueShape = mapKeyValueShapes mapShape
                 valueShape
+            | "remove", [_; mapShape] when funcName = "Map.remove" || funcName.EndsWith(".Map.remove", StringComparison.Ordinal) || isMapShape mapShape ->
+                mapShape
             | "map", [_; sourceShape] when isMapOp "map" funcName lastName ->
                 let keyShape, valueShape = mapKeyValueShapes sourceShape
                 match argExprs |> List.filter (unitConst >> not) with
@@ -6374,6 +6641,8 @@ and private inferExprShape env functionReturnShapes expr =
             | "op_Multiply", shapes
             | "op_Division", shapes
             | "op_Modulus", shapes -> numericResult shapes
+            | "op_Exponentiation", _ -> if useFcsRawFloatIntrinsics() then RawFloat64Value else FloatValue
+            | name, [_] when isUnaryFloatMathName name -> if useFcsRawFloatIntrinsics() then RawFloat64Value else FloatValue
             | "op_UnaryNegation", [shape] -> shape
             | "compare", [_; _] -> int32Shape
             | "op_Equality", _
@@ -6400,6 +6669,7 @@ and private inferExprShape env functionReturnShapes expr =
                 | fnExpr :: _ -> numericAccumulatorShape (inferAppliedFunctionShape fnExpr [arrayElementShape shape])
                 | _ -> UnknownValue
             | "sum", [shape] when isArrayLikeShape shape || isListShape shape -> arrayElementShape shape
+            | name, [shape] when isDictConversion funcName name -> dictionaryShapeFromEntryCollection shape
             | "min", shapes
             | "max", shapes -> numericResult shapes
             | "abs", shapes -> numericResult shapes
@@ -6445,6 +6715,7 @@ and private inferExprShape env functionReturnShapes expr =
             | "TrimEnd", _
             | "Substring", _
             | "Replace", _ -> StringValue
+            | "HtmlDecode", _ when isHtmlDecodeCall funcName lastName -> StringValue
             | "StartsWith", _
             | "EndsWith", _
             | "Contains", _ -> int32Shape
@@ -7267,12 +7538,14 @@ and private inferLocalNumericParamShapes (env: LowerEnv) (fn: Binding) (seedShap
             | "op_Multiply"
             | "op_Division"
             | "op_Modulus"
+            | "op_Exponentiation"
             | "op_LessThan"
             | "op_LessThanOrEqual"
             | "op_GreaterThan"
             | "op_GreaterThanOrEqual"
             | "min"
             | "max" -> true
+            | name when isUnaryFloatMathName name -> true
             | _ -> false
         let isFloatConversionCall name =
             match name with
@@ -7789,6 +8062,30 @@ and private eqExpr (left: LoweredExpr) (right: LoweredExpr) =
 
 and private neqExpr left right =
     HL.Op(ICmp(W64, Eq), [eqExpr left right; intLit 0L])
+
+and private lowerHtmlDecodeValue (value: LoweredExpr) =
+    let probeId = freshIdent "html_decode_probe"
+    let probe = { Expr = HL.Var probeId; Shape = StringValue }
+    let eqLiteral literal =
+        eqExpr probe { Expr = stringLit literal; Shape = StringValue }
+    let rec choose cases fallback =
+        match cases with
+        | [] -> fallback
+        | (encoded, decoded) :: rest ->
+            HL.IfRawBool(eqLiteral encoded, stringLit decoded, choose rest fallback)
+    let cases =
+        [
+            "&amp;", "&"
+            "&lt;", "<"
+            "&gt;", ">"
+            "&quot;", "\""
+            "&apos;", "'"
+            "&nbsp;", "\u00A0"
+        ]
+    {
+        Expr = HL.Let([probeId], value.Expr, choose cases (HL.Var probeId))
+        Shape = StringValue
+    }
 
 and private lowerTupleGet index value =
     {
@@ -9600,6 +9897,23 @@ and private lowerApplyFunctionExpr env fnExpr (extraArgs: LoweredExpr list) =
             { Expr = emitIgnored arg.Expr (intLit 0L); Shape = int32Shape }
         | "id", [], [arg] ->
             arg
+        | charPred, [], [arg] when shouldLowerStaticCharPredicate env funcName canonicalFuncName charPred ->
+            lowerKnownCharPredicateValue charPred arg
+            |> Option.defaultWith (fun () -> failwithf "Unsupported Char.%s predicate" charPred)
+        | "ReferenceEquals", [leftExpr], [right] when shouldLowerReferenceEquals env funcName canonicalFuncName lastName ->
+            referenceEqualsValue (lowerExprWithShape env leftExpr) right
+        | "ReferenceEquals", [], [left; right] when shouldLowerReferenceEquals env funcName canonicalFuncName lastName ->
+            referenceEqualsValue left right
+        | "Round", [valueExpr], [] when shouldLowerMathMember env funcName canonicalFuncName lastName ->
+            lowerMathRoundValue (lowerExprWithShape env valueExpr)
+        | "Round", [valueExpr; _modeExpr], [] when shouldLowerMathMember env funcName canonicalFuncName lastName ->
+            lowerMathRoundValue (lowerExprWithShape env valueExpr)
+        | "Round", [], [value] when shouldLowerMathMember env funcName canonicalFuncName lastName ->
+            lowerMathRoundValue value
+        | "Round", [], [value; _mode] when shouldLowerMathMember env funcName canonicalFuncName lastName ->
+            lowerMathRoundValue value
+        | mathName, [], [value] when shouldLowerUnaryFloatMath env funcName canonicalFuncName mathName ->
+            lowerUnaryFloatMathValue mathName value
         | "min", [leftExpr], [right] ->
             let left = lowerExprWithShape env leftExpr
             numericMinMax (ICmp(W64, Lt)) 0L [left; right]
@@ -9649,6 +9963,8 @@ and private lowerApplyFunctionExpr env fnExpr (extraArgs: LoweredExpr list) =
             lowerArrayToListConversionValue source
         | _, [], [source] when isMapOfListConversion canonicalFuncName lastName || isMapOfListConversion funcName lastName ->
             { Expr = lowerToListValue source; Shape = mapShapeFromEntryCollection source.Shape }
+        | name, [], [source] when isDictConversion name lastName || isDictConversion canonicalFuncName lastName ->
+            { Expr = lowerToArrayValue source; Shape = dictionaryShapeFromEntryCollection source.Shape }
         | _, [], [source] when isSetOfListConversion canonicalFuncName lastName || isSetOfListConversion funcName lastName ->
             { Expr = lowerToListValue source; Shape = ListValue(arrayElementShape source.Shape) }
         | name, [], [source] when isCollectionIdentity name lastName ->
@@ -9745,6 +10061,8 @@ and private lowerApplyFunctionExpr env fnExpr (extraArgs: LoweredExpr list) =
             lowerMapFindValue env (lowerExprWithShape env keyExpr) source
         | name, [keyExpr], [source] when name = "Map.containsKey" || name.EndsWith(".Map.containsKey", StringComparison.Ordinal) || (lastName = "containsKey" && isMapShape source.Shape) ->
             lowerMapContainsKeyValue env (lowerExprWithShape env keyExpr) source
+        | name, [keyExpr], [source] when name = "Map.remove" || name.EndsWith(".Map.remove", StringComparison.Ordinal) || (lastName = "remove" && isMapShape source.Shape) ->
+            lowerMapRemoveKeyValue (lowerExprWithShape env keyExpr) source
         | name, [keyExpr; valueExpr], [source] when name = "Map.add" || name.EndsWith(".Map.add", StringComparison.Ordinal) || (lastName = "add" && isMapShape source.Shape) ->
             lowerMapAddValue (lowerExprWithShape env keyExpr) (lowerExprWithShape env valueExpr) source
         | name, [keyExpr; changeExpr], [source] when name = "Map.change" || name.EndsWith(".Map.change", StringComparison.Ordinal) || (lastName = "change" && isMapShape source.Shape) ->
@@ -9772,6 +10090,19 @@ and private lowerApplyFunctionExpr env fnExpr (extraArgs: LoweredExpr list) =
             | "not", [arg] -> { Expr = HL.Op(ICmp(W64, Eq), [arg.Expr; intLit 0L]); Shape = int32Shape }
             | "ignore", [arg] -> { Expr = emitIgnored arg.Expr (intLit 0L); Shape = int32Shape }
             | "id", [arg] -> arg
+            | charPred, [arg] when shouldLowerStaticCharPredicate env funcName canonicalFuncName charPred ->
+                lowerKnownCharPredicateValue charPred arg
+                |> Option.defaultWith (fun () -> failwithf "Unsupported Char.%s predicate" charPred)
+            | "ReferenceEquals", [left; right] when shouldLowerReferenceEquals env funcName canonicalFuncName lastName ->
+                referenceEqualsValue left right
+            | "Round", [value] when shouldLowerMathMember env funcName canonicalFuncName lastName ->
+                lowerMathRoundValue value
+            | "Round", [value; _mode] when shouldLowerMathMember env funcName canonicalFuncName lastName ->
+                lowerMathRoundValue value
+            | mathName, [value] when shouldLowerUnaryFloatMath env funcName canonicalFuncName mathName ->
+                lowerUnaryFloatMathValue mathName value
+            | _, [source] when isDictConversion funcName lastName || isDictConversion canonicalFuncName lastName ->
+                { Expr = lowerToArrayValue source; Shape = dictionaryShapeFromEntryCollection source.Shape }
             | "op_Equality", [left; right] -> { Expr = eqExpr left right; Shape = int32Shape }
             | "op_Inequality", [left; right] -> { Expr = neqExpr left right; Shape = int32Shape }
             | "op_Addition", [left; right] when left.Shape = StringValue || right.Shape = StringValue ->
@@ -9781,6 +10112,7 @@ and private lowerApplyFunctionExpr env fnExpr (extraArgs: LoweredExpr list) =
             | "op_Multiply", args -> numericBinary (IMul W64) 2L args
             | "op_Division", args -> numericBinary (IDiv W64) 3L args
             | "op_Modulus", args -> numericBinary (IRem W64) 4L args
+            | "op_Exponentiation", args -> numericPow args
             | "op_LessThan", args -> numericCompare (ICmp(W64, Lt)) 0L args
             | "op_LessThanOrEqual", args -> numericCompare (ICmp(W64, Le)) 1L args
             | "op_GreaterThan", args -> numericCompare (ICmp(W64, Gt)) 2L args
@@ -9886,6 +10218,10 @@ and private lowerApplyFunctionExpr env fnExpr (extraArgs: LoweredExpr list) =
                 { Expr = HL.Intrinsic(FloatSqrt, [toRawFloat64Value value]); Shape = RawFloat64Value }
             | "sqrt", [value] ->
                 { Expr = call "math_sqrt" [toFloatValue value]; Shape = FloatValue }
+            | "Round", [value] when shouldLowerMathMember env funcName canonicalFuncName lastName ->
+                lowerMathRoundValue value
+            | "Round", [value; _mode] when shouldLowerMathMember env funcName canonicalFuncName lastName ->
+                lowerMathRoundValue value
             | "floor", [value] ->
                 { Expr = call "math_floor" [toFloatValue value]; Shape = FloatValue }
             | "min", [source] when isFSharpArrayShape source.Shape -> lowerArrayMinMaxValue (ICmp(W64, Lt)) 0L source
@@ -12187,6 +12523,30 @@ and private toFloatValue (value: LoweredExpr) =
 and private toRawFloat64Value (value: LoweredExpr) =
     rawFloat64BitsExprForShape value.Shape value.Expr
 
+and private lowerMathRoundValue (value: LoweredExpr) =
+    let rounded = call "math_round" [toFloatValue value]
+    if useFcsRawFloatIntrinsics() then
+        { Expr = taggedNumberToRawFloat64BitsExpr rounded; Shape = RawFloat64Value }
+    else
+        { Expr = rounded; Shape = FloatValue }
+
+and private lowerUnaryFloatMathValue name (value: LoweredExpr) =
+    let rawIntrinsic, builtinName =
+        match name with
+        | "sin" | "Sin" -> FloatSin, "math_sin"
+        | "cos" | "Cos" -> FloatCos, "math_cos"
+        | "tan" | "Tan" -> FloatTan, "math_tan"
+        | "log" | "Log" -> FloatLog, "math_log"
+        | "log2" | "Log2" -> FloatLog2, "math_log2"
+        | "log10" | "Log10" -> FloatLog10, "math_log10"
+        | "exp" | "Exp" -> FloatExp, "math_exp"
+        | "cbrt" | "Cbrt" -> FloatCbrt, "math_cbrt"
+        | _ -> failwithf "Unsupported unary float math function: %s" name
+    if useFcsRawFloatIntrinsics() then
+        { Expr = HL.Intrinsic(rawIntrinsic, [toRawFloat64Value value]); Shape = RawFloat64Value }
+    else
+        { Expr = call builtinName [toFloatValue value]; Shape = FloatValue }
+
 and private adaptCallArgumentForParamShape expectedShape (value: LoweredExpr) =
     match expectedShape with
     | RawFloat64Value -> toRawFloat64Value value
@@ -12298,6 +12658,14 @@ and private numericBinary intOp floatOp (values: LoweredExpr list) : LoweredExpr
         let width = intShapeWidth shape |> Option.defaultValue W64
         { Expr = HL.Op(opWithIntShape shape intOp, integerOperands width values); Shape = shape }
     | _ -> failwithf "numeric operator expected two arguments, got %d" values.Length
+
+and private numericPow (values: LoweredExpr list) : LoweredExpr =
+    match values with
+    | [a; b] when useFcsRawFloatIntrinsics() ->
+        { Expr = HL.Intrinsic(FloatPow, [toRawFloat64Value a; toRawFloat64Value b]); Shape = RawFloat64Value }
+    | [a; b] ->
+        { Expr = call "math_pow" [toFloatValue a; toFloatValue b]; Shape = FloatValue }
+    | _ -> failwithf "op_Exponentiation expected two arguments, got %d" values.Length
 
 and private numericCompare intCmp floatCmp (values: LoweredExpr list) : LoweredExpr =
     match values with
@@ -13741,10 +14109,37 @@ and private lowerApplication env expr =
             match loweredArgs with
             | [value] -> { Expr = HL.Op(ICmp(W64, Eq), [value.Expr; dwJsNullLit]); Shape = int32Shape }
             | _ -> failwithf "isNull expected one argument, got %d" loweredArgs.Length
+        | _, "ReferenceEquals" when shouldLowerReferenceEquals env funcName canonicalFuncName lastName ->
+            match loweredMethodArgs () with
+            | [left; right] -> referenceEqualsValue left right
+            | args -> failwithf "Object.ReferenceEquals expected two arguments, got %d" args.Length
         | _, "IsNullOrEmpty" ->
             match loweredArgs with
             | [value] -> { Expr = lowerStringIsNullOrEmptyValue value; Shape = int32Shape }
             | _ -> failwithf "String.IsNullOrEmpty expected one argument, got %d" loweredArgs.Length
+        | name, "HtmlDecode" when isHtmlDecodeCall name lastName || isHtmlDecodeCall canonicalFuncName lastName ->
+            match loweredMethodArgs () with
+            | [value] -> lowerHtmlDecodeValue { value with Shape = StringValue }
+            | args -> failwithf "WebUtility.HtmlDecode expected one argument, got %d" args.Length
+        | name, "Equals" when isStringEqualsCall name lastName || isStringEqualsCall canonicalFuncName lastName ->
+            let eqArgs = loweredMethodArgs ()
+            let isOrdinalIgnoreCaseArg expr =
+                let names = collectIdentTexts expr
+                names |> List.rev |> List.truncate 2 = ["OrdinalIgnoreCase"; "StringComparison"]
+            match eqArgs with
+            | [left; right] ->
+                { Expr = eqExpr { left with Shape = StringValue } { right with Shape = StringValue }; Shape = int32Shape }
+            | [left; right; _comparison] when (methodArgumentExprs argExprs |> List.tryItem 2 |> Option.exists isOrdinalIgnoreCaseArg) ->
+                let leftLower = call "method_str_toLowerCase" [left.Expr]
+                let rightLower = call "method_str_toLowerCase" [right.Expr]
+                {
+                    Expr = HL.Op(ICmp(W64, Eq), [call "str_eq" [leftLower; rightLower]; intLit 5L])
+                    Shape = int32Shape
+                }
+            | [left; right; _comparison] ->
+                { Expr = eqExpr { left with Shape = StringValue } { right with Shape = StringValue }; Shape = int32Shape }
+            | _ ->
+                failwithf "String.Equals expected two or three arguments, got %d" eqArgs.Length
         | name, "Join" when isStringJoin name lastName || name = "Join" ->
             let joinArgs = loweredMethodArgs ()
             match joinArgs with
@@ -14029,66 +14424,24 @@ and private lowerApplication env expr =
                     Shape = int32Shape
                 }
             | _ -> failwithf "Char.IsLowSurrogate expected one argument, got %d" loweredArgs.Length
-        | _, "IsUpper" ->
+        | _, "IsUpper" when shouldLowerStaticCharPredicate env funcName canonicalFuncName lastName ->
             match loweredArgs with
             | [value] ->
-                let code = coerceIntExpr W64 value.Expr value.Shape
-                { Expr = asciiRange code 65L 90L; Shape = int32Shape }
+                lowerKnownCharPredicateValue lastName value
+                |> Option.defaultWith (fun () -> failwith "Unsupported Char.IsUpper predicate")
             | _ -> failwithf "Char.IsUpper expected one argument, got %d" loweredArgs.Length
-        | _, "IsLower" ->
+        | _, "IsLower" when shouldLowerStaticCharPredicate env funcName canonicalFuncName lastName ->
             match loweredArgs with
             | [value] ->
-                let code = coerceIntExpr W64 value.Expr value.Shape
-                { Expr = asciiRange code 97L 122L; Shape = int32Shape }
+                lowerKnownCharPredicateValue lastName value
+                |> Option.defaultWith (fun () -> failwith "Unsupported Char.IsLower predicate")
             | _ -> failwithf "Char.IsLower expected one argument, got %d" loweredArgs.Length
-        | _, "IsDigit" when useFcsCharPredicateBuiltins() ->
-            match args with
-            | [value] -> charPredicateBuiltin "fsharp_char_is_digit_ascii" value
-            | _ -> failwithf "Char.IsDigit expected one argument, got %d" args.Length
-        | _, "IsDigit" ->
-            match args with
-            | [value] -> { Expr = asciiRange value 48L 57L; Shape = int32Shape }
-            | _ -> failwithf "Char.IsDigit expected one argument, got %d" args.Length
-        | _, "IsLetter" when useFcsCharPredicateBuiltins() ->
-            match args with
-            | [value] -> charPredicateBuiltin "fsharp_char_is_letter_ascii" value
-            | _ -> failwithf "Char.IsLetter expected one argument, got %d" args.Length
-        | _, "IsLetter" ->
-            match args with
+        | _, ("IsDigit" | "IsLetter" | "IsLetterOrDigit" | "IsWhiteSpace") when shouldLowerStaticCharPredicate env funcName canonicalFuncName lastName ->
+            match loweredArgs with
             | [value] ->
-                { Expr = HL.Op(IOr W64, [asciiRange value 65L 90L; asciiRange value 97L 122L]); Shape = int32Shape }
-            | _ -> failwithf "Char.IsLetter expected one argument, got %d" args.Length
-        | _, "IsLetterOrDigit" when useFcsCharPredicateBuiltins() ->
-            match args with
-            | [value] -> charPredicateBuiltin "fsharp_char_is_letter_or_digit_ascii" value
-            | _ -> failwithf "Char.IsLetterOrDigit expected one argument, got %d" args.Length
-        | _, "IsLetterOrDigit" ->
-            match args with
-            | [value] ->
-                { Expr = HL.Op(IOr W64, [asciiRange value 48L 57L; HL.Op(IOr W64, [asciiRange value 65L 90L; asciiRange value 97L 122L])]); Shape = int32Shape }
-            | _ -> failwithf "Char.IsLetterOrDigit expected one argument, got %d" args.Length
-        | _, "IsWhiteSpace" when useFcsCharPredicateBuiltins() ->
-            match args with
-            | [value] -> charPredicateBuiltin "fsharp_char_is_whitespace_ascii" value
-            | _ -> failwithf "Char.IsWhiteSpace expected one argument, got %d" args.Length
-        | _, "IsWhiteSpace" ->
-            match args with
-            | [value] ->
-                {
-                    Expr =
-                        HL.Op(IOr W64, [
-                            HL.Op(ICmp(W64, Eq), [value; intLit 32L])
-                            HL.Op(IOr W64, [
-                                HL.Op(ICmp(W64, Eq), [value; intLit 9L])
-                                HL.Op(IOr W64, [
-                                    HL.Op(ICmp(W64, Eq), [value; intLit 10L])
-                                    HL.Op(ICmp(W64, Eq), [value; intLit 13L])
-                                ])
-                            ])
-                        ])
-                    Shape = int32Shape
-                }
-            | _ -> failwithf "Char.IsWhiteSpace expected one argument, got %d" args.Length
+                lowerKnownCharPredicateValue lastName value
+                |> Option.defaultWith (fun () -> failwithf "Unsupported Char.%s predicate" lastName)
+            | _ -> failwithf "Char.%s expected one argument, got %d" lastName loweredArgs.Length
         | _, ("ToUpper" | "ToUpperInvariant") when not loweredArgs.IsEmpty ->
             match loweredArgs with
             | [value] when value.Shape = CharValue ->
@@ -14254,6 +14607,15 @@ and private lowerApplication env expr =
                 { Expr = HL.Intrinsic(FloatSqrt, [toRawFloat64Value value]); Shape = RawFloat64Value }
             | [value] -> { Expr = call "math_sqrt" [toFloatValue value]; Shape = FloatValue }
             | _ -> failwithf "sqrt expected one argument, got %d" loweredArgs.Length
+        | _, mathName when shouldLowerUnaryFloatMath env funcName canonicalFuncName mathName ->
+            match loweredArgs with
+            | [value] -> lowerUnaryFloatMathValue mathName value
+            | _ -> failwithf "%s expected one argument, got %d" mathName loweredArgs.Length
+        | _, "Round" when shouldLowerMathMember env funcName canonicalFuncName lastName ->
+            match loweredMethodArgs () with
+            | [value] -> lowerMathRoundValue value
+            | [value; _mode] -> lowerMathRoundValue value
+            | args -> failwithf "Math.Round expected one or two arguments, got %d" args.Length
         | _, "floor" ->
             match loweredArgs with
             | [value] -> { Expr = call "math_floor" [toFloatValue value]; Shape = FloatValue }
@@ -14400,6 +14762,10 @@ and private lowerApplication env expr =
         | name, _ when isMapOfListConversion name lastName ->
             match loweredArgs with
             | [value] -> { Expr = lowerToListValue value; Shape = mapShapeFromEntryCollection value.Shape }
+            | _ -> failwithf "%s expected one argument, got %d" funcName args.Length
+        | name, _ when isDictConversion name lastName || isDictConversion canonicalFuncName lastName ->
+            match loweredArgs with
+            | [value] -> { Expr = lowerToArrayValue value; Shape = dictionaryShapeFromEntryCollection value.Shape }
             | _ -> failwithf "%s expected one argument, got %d" funcName args.Length
         | name, _ when isSetOfListConversion name lastName ->
             match loweredArgs with
@@ -14627,6 +14993,10 @@ and private lowerApplication env expr =
             match argExprs with
             | [keyExpr; mapExpr] -> lowerMapContainsKey env keyExpr mapExpr
             | _ -> failwithf "Map.containsKey expected two arguments, got %d" argExprs.Length
+        | name, "remove" when name = "Map.remove" || name.EndsWith(".Map.remove", StringComparison.Ordinal) || (name = "remove" && loweredArgs.Length = 2 && isMapShape loweredArgs.[1].Shape) ->
+            match argExprs with
+            | [keyExpr; mapExpr] -> lowerMapRemoveKeyValue (lowerExprWithShape env keyExpr) (lowerExprWithShape env mapExpr)
+            | _ -> failwithf "Map.remove expected two arguments, got %d" argExprs.Length
         | name, "add" when name = "Map.add" || name.EndsWith(".Map.add", StringComparison.Ordinal) || (lastName = "add" && loweredArgs.Length = 3 && isMapShape loweredArgs.[2].Shape) ->
             match argExprs with
             | [keyExpr; valueExpr; mapExpr] -> lowerMapAdd env keyExpr valueExpr mapExpr
@@ -14836,6 +15206,7 @@ and private lowerApplication env expr =
         | _, "op_Multiply" -> numericBinary (IMul W64) 2L loweredArgs
         | _, "op_Division" -> numericBinary (IDiv W64) 3L loweredArgs
         | _, "op_Modulus" -> numericBinary (IRem W64) 4L loweredArgs
+        | _, "op_Exponentiation" -> numericPow loweredArgs
         | _, "op_UnaryNegation" -> unaryNeg ()
         | _, "op_Equality" ->
             match loweredArgs with
@@ -15357,6 +15728,15 @@ and private tryKnownEnumCaseForShape (types: TypeShapes) shape caseName =
             |> Option.map (fun value -> enumName, value))
     | _ -> None
 
+and private tryKnownExternalEnumCase caseText =
+    match caseText with
+    | "AwayFromZero"
+    | "MidpointRounding.AwayFromZero"
+    | "System.MidpointRounding.AwayFromZero" ->
+        Some("System.MidpointRounding", 1L)
+    | _ ->
+        None
+
 and private tryKnownEnumCaseForPath (types: TypeShapes) (caseText: string) =
     let parts =
         caseText.Split('.', StringSplitOptions.RemoveEmptyEntries)
@@ -15393,12 +15773,13 @@ and private tryKnownEnumCaseForPath (types: TypeShapes) (caseText: string) =
         else
             None
     | _ ->
-        None
+        tryKnownExternalEnumCase caseText
 
 and private tryKnownEnumCaseForPattern env shape caseText =
     let caseName = caseSimpleName caseText
     tryKnownEnumCaseForPath env.Types caseText
     |> Option.orElseWith (fun () -> tryKnownEnumCaseForShape env.Types shape caseName)
+    |> Option.orElseWith (fun () -> tryKnownExternalEnumCase caseText)
     |> Option.orElseWith (fun () ->
         if knownUnionCaseCandidates env caseName |> List.isEmpty then
             env.Types.EnumCases
@@ -17098,7 +17479,14 @@ let private closeTopValueNames bindings seedNames =
     visited |> Seq.toList |> Set.ofSeq
 
 let private lowerEnvConstants typeShapes constants =
-    Map.fold (fun acc key value -> Map.add key value acc) constants typeShapes.EnumCases
+    let externalEnumCases =
+        Map.ofList [
+            "AwayFromZero", 1L
+            "System.MidpointRounding.AwayFromZero", 1L
+        ]
+    typeShapes.EnumCases
+    |> Map.fold (fun acc key value -> Map.add key value acc) constants
+    |> Map.fold (fun acc key value -> Map.add key value acc) externalEnumCases
 
 let private addLiteralStringMapLookupHelper
     (functions: ResizeArray<Ident.Ident * Ident.Ident list * Ident.Ident option * HL.Expr>)
@@ -19334,6 +19722,41 @@ let private dumpLinearFcsParserEntrySources inputs entryName fixtureName iterati
     printfn
         "fcs-parser-entry-linear-dump fixture=%s inputs=%s entry=%s wholeProgram=%b iterations=%d filter=%s functions=%d"
         fixtureName
+        (String.concat "," inputs)
+        entryName
+        wholeProgram
+        iterations
+        filter
+        linear.Functions.Length
+    for f in linear.Functions do
+        let label = Js.IR.Ident.toLabel f.Name
+        if labelContains label then
+            printfn "linear-function %s params=%s" label (f.Params |> List.map Js.IR.Ident.toLabel |> String.concat ",")
+            printfn "%A" f.Body
+    if labelContains "main" then
+        printfn "linear-main"
+        printfn "%A" linear.Main
+    0
+
+let private dumpLinearFcsLayoutEntrySources inputs entryName iterations filter =
+    let parseTree = parseWithFcsMany inputs
+    let hl =
+        buildHighLangEntry
+            parseTree
+            entryName
+            [ intLit (int64 iterations) ]
+    let (cfg, cps, linear), wholeProgram =
+        withFcsWholeProgramGate (fun wholeProgram ->
+            let optimizationContract = fcsOptimizationContract wholeProgram
+            let cfg = Pipeline.compileToCfg hl
+            let cps = Pipeline.compileCfg cfg
+            let linear = Linearity.linearizeProgramWithOptimizationContract optimizationContract cps
+            (cfg, cps, linear), wholeProgram)
+    let labelContains (label: string) =
+        String.IsNullOrWhiteSpace filter
+        || label.IndexOf(filter, StringComparison.OrdinalIgnoreCase) >= 0
+    printfn
+        "fcs-layout-entry-linear-dump inputs=%s entry=%s wholeProgram=%b iterations=%d filter=%s functions=%d"
         (String.concat "," inputs)
         entryName
         wholeProgram
@@ -21913,6 +22336,7 @@ let private usage () =
     eprintfn "  FcsLayoutCompiler --diagnose-fcs-parser-entry-many <entry> <fixture> <iterations> <input1.fs> [input2.fs ...]"
     eprintfn "  FcsLayoutCompiler --dump-linear-entry-many <entry> <fixture> <iterations> <filter> <input1.fs> [input2.fs ...]"
     eprintfn "  FcsLayoutCompiler --dump-low-entry-many <entry> <fixture> <iterations> <filter> <input1.fs> [input2.fs ...]"
+    eprintfn "  FcsLayoutCompiler --dump-linear-layout-entry-many <entry> <iterations> <filter> <input1.fs> [input2.fs ...]"
     eprintfn "  FcsLayoutCompiler --dump-low-layout-entry-many <entry> <iterations> <filter> <input1.fs> [input2.fs ...]"
     eprintfn "  FcsLayoutCompiler --benchmark-document-world <input.fs> [iterations]"
     eprintfn "  FcsLayoutCompiler --benchmark-dotnet-layout <component> [iterations]"
@@ -22020,6 +22444,12 @@ let main argv =
             let filter = args.[4]
             let inputs = args.[5..] |> Array.toList
             dumpLowFcsParserEntrySources inputs entryName fixtureName iterations filter
+        | args when args.Length >= 5 && args.[0] = "--dump-linear-layout-entry-many" ->
+            let entryName = args.[1]
+            let iterations = parseIterations args.[2]
+            let filter = args.[3]
+            let inputs = args.[4..] |> Array.toList
+            dumpLinearFcsLayoutEntrySources inputs entryName iterations filter
         | args when args.Length >= 5 && args.[0] = "--dump-low-layout-entry-many" ->
             let entryName = args.[1]
             let iterations = parseIterations args.[2]
