@@ -3816,7 +3816,16 @@ let valueToStyle (ctx: Units.Context) (computed: Map<string, Value>) : Style.Sty
             | Some (Keyword "middle") -> Some Style.Middle
             | Some (Keyword "bottom") -> Some Style.Bottom
             | Some (Keyword "baseline") -> Some Style.Baseline
+            | Some (Keyword ("sub")) -> Some Style.Sub
+            | Some (Keyword ("super" | "sup")) -> Some Style.Super
             | Some (Length (v, u)) -> Some (Style.VLength (v, u))
+            | Some (Keyword s) ->
+                // Percentage of line-height (rare); resolve against font-size as a fallback.
+                if s.EndsWith("%") then
+                    match System.Double.TryParse(s.Substring(0, s.Length - 1), System.Globalization.CultureInfo.InvariantCulture) with
+                    | (true, p) -> Some (Style.VLength (p, "%"))
+                    | _ -> None
+                else None
             | _ -> None
 
         EmptyCells =

@@ -551,6 +551,12 @@ let buildLineBoxesWithFloats
                 // Explicit baseline offset: raise (positive) shifts both edges up.
                 let off = verticalAlignOffsetPx child.style v u
                 (max 0.0 (baseAbove + off), max 0.0 (baseBelow - off))
+            | Some Browser.Style.Super ->
+                let off = 0.33 * child.style.FontSize
+                (max 0.0 (baseAbove + off), max 0.0 (baseBelow - off))
+            | Some Browser.Style.Sub ->
+                let off = -0.2 * child.style.FontSize
+                (max 0.0 (baseAbove + off), max 0.0 (baseBelow - off))
             | _ -> (baseAbove, baseBelow)
 
         // Inline elements have horizontal margins
@@ -749,6 +755,10 @@ let layoutInlineFormattingContextWithFloats
                     | Some (Browser.Style.VLength (v, u)) ->
                         // Baseline-aligned, then raised (positive) / lowered (negative).
                         (line.Baseline - baseline) - verticalAlignOffsetPx child.style v u
+                    | Some va when va = Browser.Style.Super ->
+                        (line.Baseline - baseline) - 0.33 * child.style.FontSize
+                    | Some va when va = Browser.Style.Sub ->
+                        (line.Baseline - baseline) + 0.2 * child.style.FontSize
                     | _ -> line.Baseline - baseline  // Baseline: top = baseline - box baseline
                 // Apply position: relative offsets
                 let (relX, relY) =

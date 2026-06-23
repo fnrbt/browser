@@ -57,7 +57,7 @@ type BorderSpacing = {
 type TableLayout = TableAuto | TableFixed
 /// Vertical alignment of an inline-level box. VLength is an explicit baseline
 /// offset (value, unit) — positive raises, negative lowers; e.g. "-0.16em".
-type VerticalAlign = Top | Middle | Bottom | Baseline | VLength of float * string
+type VerticalAlign = Top | Middle | Bottom | Baseline | Sub | Super | VLength of float * string
 type EmptyCells = Show | Hide
 type CaptionSide = CaptionTop | CaptionBottom
 

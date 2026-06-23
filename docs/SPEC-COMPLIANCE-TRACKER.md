@@ -286,7 +286,9 @@ left open pending a buildable app for visual verification.
   `scrollbar-gutter`/`overflow-clip-margin` absent; clips border box not padding box.
 - [ ] Intrinsic-size keywords `min-content/max-content/fit-content` unimplemented; shrink-to-fit
   faked via 100000px sentinel.
-- [ ] `vertical-align: sub/super/text-top/text-bottom` missing; `middle` uses 0.5em x-height
+- [~] `vertical-align`: **`sub`/`super` implemented (subscripts lower ~0.2em, superscripts
+  raise ~0.33em; `%` offsets parsed) — verified in-browser (H₂O, mc², footnotes, explicit
+  super/sub spans).** `text-top`/`text-bottom` still missing; `middle` uses 0.5em x-height
   (`:536-547`); inline-block baseline = bottom edge (`:530`); `line-height:normal`=1.15 fixed.
 - [ ] Floats don't shorten adjacent block BFCs (`:3039-3078`); `clear` only sees same-loop
   floats; float width via sentinel; `aspect-ratio` only height-from-width, before clamp.
