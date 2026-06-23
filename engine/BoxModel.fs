@@ -108,18 +108,19 @@ module BoxModel =
         | BorderBox ->
             max 0.0 (outerWidth - paddingWidth box - borderWidth box)
 
-    /// Apply width constraints
+    /// Apply width constraints. Per CSS 2.1 §10.4, the used value is
+    /// max(min-width, min(max-width, width)) — so min-width wins when min > max.
     let constrainWidth (box: BoxModel) (width: float) =
         let w = width
-        let w = match box.MinWidth with Some min -> max w min | None -> w
         let w = match box.MaxWidth with Some max -> min w max | None -> w
+        let w = match box.MinWidth with Some min -> max w min | None -> w
         w
 
-    /// Apply height constraints
+    /// Apply height constraints (max(min-height, min(max-height, height))).
     let constrainHeight (box: BoxModel) (height: float) =
         let h = height
-        let h = match box.MinHeight with Some min -> max h min | None -> h
         let h = match box.MaxHeight with Some max -> min h max | None -> h
+        let h = match box.MinHeight with Some min -> max h min | None -> h
         h
 
 /// Parse shorthand property (e.g., "10px 20px 30px 40px" -> top, right, bottom, left)

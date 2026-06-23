@@ -3255,7 +3255,8 @@ let rec layoutIncremental
                         | ContentBox -> w + padding.Left + padding.Right + borderH
                         | BorderBox -> w
                     | None -> System.Double.MaxValue
-                rawWidth |> max minW |> min maxW
+                // max(minW, min(maxW, w)) — min-width wins when min > max (CSS 2.1 §10.4)
+                rawWidth |> min maxW |> max minW
 
             // Calculate final height based on box-sizing and aspect-ratio
             // SVG, iframe, and input elements get intrinsic size from width/height attributes
@@ -3420,7 +3421,8 @@ let rec layoutIncremental
             let height =
                 let minH = style.BoxModel.MinHeight |> Option.defaultValue 0.0
                 let maxH = style.BoxModel.MaxHeight |> Option.defaultValue System.Double.MaxValue
-                rawHeight |> max minH |> min maxH
+                // max(minH, min(maxH, h)) — min-height wins when min > max (CSS 2.1 §10.4)
+                rawHeight |> min maxH |> max minH
 
             // Restore container stack after laying out children
             if isContainer then

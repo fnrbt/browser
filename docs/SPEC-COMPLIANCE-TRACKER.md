@@ -231,7 +231,9 @@ Status key: `[ ]` open · `[~]` partial · `[x]` done.
 - [ ] Percentage height leaks viewport height through auto-height ancestors (`:1152,3452`).
 
 ### Med
-- [ ] min/max clamp order inverted — `min` loses when `min>max` (`:3256,3421`).
+- [x] min/max clamp order inverted — `min` loses when `min>max`. **Reordered to
+  `max(minW, min(maxW, w))` in `BoxModel.constrainWidth`/`constrainHeight` and the two
+  IncrementalLayout clamp sites; min now wins. Verified via fsi.**
 - [ ] Parent/child margin collapse discards parent's own margin, doesn't transfer out
   (`:302-314,3092`); empty-block self/through-collapse absent.
 - [ ] `overflow-x`/`overflow-y` not independent (`Paint.fs:2240-2252`); `overflow:clip`/
