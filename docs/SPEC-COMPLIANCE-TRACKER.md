@@ -165,8 +165,10 @@ Status key: `[ ]` open · `[~]` partial · `[x]` done.
 
 ### High
 - [ ] `:has()` is a no-op — always false (`Cascade.fs:549-552`).
-- [ ] Unknown pseudo-elements `failwith` during parse (`CssParser.fs:2096`) — `::first-line/
-  -letter/marker/placeholder/selection` unsupported and can drop the rule.
+- [x] Unknown pseudo-elements `failwith` during parse — could drop the rule/stylesheet.
+  **Added `UnknownPseudo`/`UnknownPseudoElement`; parsers return them instead of throwing, so
+  `::first-line`/`:somefuture` keep the rest of the rules intact (they never match).**
+  (Rendering of those pseudo-elements still TODO.)
 - [ ] Structural pseudos fail on left of combinators — `tr:nth-child(even) td`,
   `div:first-child > p` don't match (`:702,709,719,726`).
 - [ ] `:not/:is/:where/:has` accept only single *simple* selector (`CssParser.fs:2026-2055`);

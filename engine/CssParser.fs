@@ -55,6 +55,7 @@ type AttributeOp =
 type PseudoElement =
     | Before
     | After
+    | UnknownPseudoElement of string   // unrecognized pseudo-element; generates no box (never matches)
 
 type Combinator =
     | Descendant       // space - matches descendants
@@ -101,6 +102,7 @@ type PseudoClass =
     | Target                           // :target - matches element with ID matching URL fragment
     | FocusVisible                     // :focus-visible - matches focused elements via keyboard navigation
     | Host                             // :host - matches shadow host element from within shadow DOM
+    | UnknownPseudo of string          // any unrecognized pseudo-class; never matches (keeps the rule valid)
 
 and SimpleSelector =
     | SElement of string
@@ -2044,7 +2046,7 @@ and private parsePseudoClass name =
     | "target" -> Target
     | "focus-visible" -> FocusVisible
     | "host" -> Host
-    | _ -> failwith (sprintf "Unknown pseudo-class: %s" name)
+    | other -> UnknownPseudo other  // tolerate unknown pseudo-classes (don't drop the rule)
 
 /// Parse a simple selector for :not() argument
 and private parseSimpleSelectorArg (arg: string) : SimpleSelector =
@@ -2118,7 +2120,7 @@ and private parsePseudoElement name =
     match name with
     | "before" -> Before
     | "after" -> After
-    | _ -> failwith (sprintf "Unknown pseudo-element: %s" name)
+    | other -> UnknownPseudoElement other  // tolerate ::first-line/::marker/etc. (don't drop the rule)
 
 and private parseNthPseudoClass state name =
     match cssPeekToken state with

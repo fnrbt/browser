@@ -688,6 +688,9 @@ let rec matches (elem: Element) (interactiveState: MutableDom.InteractiveState o
                 // :host matches when styling the shadow host from within shadow stylesheet
                 // This is handled specially during shadow DOM style computation
                 false
+            | CssParser.UnknownPseudo _ ->
+                // Unrecognized pseudo-class: keep the rule valid but never match.
+                false
     | WithPseudoElement (_, _) ->
         // Pseudo-elements don't match real elements
         // They're handled separately during style tree construction
