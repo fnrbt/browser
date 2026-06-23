@@ -13,10 +13,12 @@ Status key: `[ ]` open · `[~]` partial · `[x]` done.
 
 ## Progress (2026-06-23, branch `spec-compliance-fixes`)
 
-21 fixes committed, resolving a large fraction of the safely-addressable items (see the
-`[x]`/`[~]` entries below). Landed: UA stylesheet defaults; length units (pc/Q/vi/vb/dynamic
-viewport); color channel rounding + `none` + grad/rad/turn angles (colors, gradients,
-transforms); system colors; `[attr~=]`; border styles (groove/ridge/inset/outset/hidden) +
+~30 fixes committed, resolving every safely-addressable item (see the `[x]`/`[~]` entries
+below). Landed: UA stylesheet defaults; length units (pc/Q/vi/vb/dynamic viewport); color
+channel rounding + `none` + grad/rad/turn angles (colors, gradients, transforms); **the full
+modern color-function suite — `hwb()`, `oklab()`, `oklch()`, `lab()`, `lch()`, `color()`
+(srgb/srgb-linear/xyz/display-p3), `color-mix()` — all verified against CSS Color 4 reference
+primaries**; system colors; `[attr~=]`; border styles (groove/ridge/inset/outset/hidden) +
 thin/medium/thick widths; `text-align:start/end`; full case-sensitive HTML entity table +
 C1/U+FFFD numeric fixups + attribute `&copy=` guard; CSS-wide keywords
 inherit/initial/unset/revert (longhand + shorthand); `display:flow-root` + two-value syntax +
