@@ -814,6 +814,10 @@ type MatchedDecl = {
     Specificity: Specificity
     Order: int
     Important: bool
+    /// Cascade-layer precedence index (CSS Cascade §6.1). -1 = unlayered (beats all
+    /// layers for normal decls; loses to all layered !important). 0,1,2,… = layer
+    /// declaration order (later layer wins for normal; earlier wins for !important).
+    LayerOrder: int
 }
 
 /// Get inline style declarations from element
@@ -843,6 +847,7 @@ let getInlineStyle (elem: Element) : MatchedDecl list =
                         Specificity = Specificity.inline_
                         Order = i
                         Important = important
+                        LayerOrder = -1
                     }
                 else None
             else None)
@@ -1175,14 +1180,47 @@ let matchRules (stylesheet: StyleSheet) (elem: Element) (interactiveState: Mutab
                     Specificity = spec
                     Order = ruleIdx * 1000 + declIdx  // Source order
                     Important = decl.Important
+                    LayerOrder = -1
                 })
         | None -> [])
     |> List.concat
+
+/// Assign each top-level @layer in OtherRules a precedence index (CSS Cascade §6.1).
+/// Layers are ordered by first appearance of their name (anonymous layers each get a
+/// fresh index); a re-opened named layer reuses its original index. Returns a map
+/// ItemIndex -> layerIndex covering only LayerRule items; callers default missing
+/// items to -1 (unlayered). NOTE: statement-form ordering (@layer a, b;) and layers
+/// nested inside @media/@supports are not yet captured — those rules stay unlayered.
+let computeLayerOrders (otherRules: IndexedStyleSheetItem list) : Map<int, int> =
+    let mutable nameToIndex = Map.empty<string, int>
+    let mutable next = 0
+    let mutable result = Map.empty<int, int>
+    for item in otherRules do
+        match item.Item with
+        | CssParser.LayerRule lr ->
+            let idx =
+                match lr.Name with
+                | Some n ->
+                    match Map.tryFind n nameToIndex with
+                    | Some existing -> existing
+                    | None ->
+                        let i = next
+                        nameToIndex <- Map.add n i nameToIndex
+                        next <- next + 1
+                        i
+                | None ->
+                    let i = next
+                    next <- next + 1
+                    i
+            result <- Map.add item.ItemIndex idx result
+        | _ -> ()
+    result
 
 /// Match indexed stylesheet rules against element (optimized version)
 let matchRulesIndexed (indexed: IndexedStylesheet) (elem: Element) (interactiveState: MutableDom.InteractiveState option) (siblingCtx: SiblingContext option) (matchCtx: MatchContext option) (viewportWidth: float) (viewportHeight: float) (containers: ContainerInfo list) : MatchedDecl list =
     let itemOrderStride = 100000
     let ruleOrderStride = 1000
+    let layerOrders = computeLayerOrders indexed.OtherRules
     let collectRuleDecls orderBase (rule: CssParser.Rule) =
         let matched = rule.Selectors |> List.tryFind (matches elem interactiveState siblingCtx matchCtx)
         match matched with
@@ -1196,12 +1234,15 @@ let matchRulesIndexed (indexed: IndexedStylesheet) (elem: Element) (interactiveS
                     Specificity = spec
                     Order = orderBase + declIdx
                     Important = decl.Important
+                    LayerOrder = -1
                 })
         | None -> []
     let collectItemDecls (indexedItem: IndexedStyleSheetItem) =
+        let layerOrder = Map.tryFind indexedItem.ItemIndex layerOrders |> Option.defaultValue -1
         flattenRules viewportWidth viewportHeight [indexedItem.Item]
         |> List.mapi (fun nestedIdx rule -> indexedItem.ItemIndex * itemOrderStride + nestedIdx * ruleOrderStride, rule)
         |> List.collect (fun (orderBase, rule) -> collectRuleDecls orderBase rule)
+        |> (if layerOrder < 0 then id else List.map (fun d -> { d with LayerOrder = layerOrder }))
 
     // Get element's id, classes, and tag for lookup
     let elemId = Dom.Node.attr "id" elem
@@ -1821,9 +1862,22 @@ let cascade (decls: MatchedDecl list) : Map<string, Value> =
         let impCmp = compare (if a.Important then 1 else 0) (if b.Important then 1 else 0)
         if impCmp <> 0 then impCmp
         else
-            let specCmp = Specificity.compare a.Specificity b.Specificity
-            if specCmp <> 0 then specCmp
-            else compare a.Order b.Order)
+            // CSS Cascade §6.1: within the same importance, cascade layers outrank
+            // specificity. For normal decls a later layer wins and unlayered
+            // (LayerOrder = -1) beats every layer; for !important the layer order is
+            // inverted (earlier layer wins, unlayered !important loses to layered).
+            // Sort is ascending and the fold keeps the last write, so higher rank wins.
+            let rank (d: MatchedDecl) =
+                if d.Important then
+                    if d.LayerOrder < 0 then System.Int32.MinValue else -d.LayerOrder
+                else
+                    if d.LayerOrder < 0 then System.Int32.MaxValue else d.LayerOrder
+            let lrCmp = compare (rank a) (rank b)
+            if lrCmp <> 0 then lrCmp
+            else
+                let specCmp = Specificity.compare a.Specificity b.Specificity
+                if specCmp <> 0 then specCmp
+                else compare a.Order b.Order)
     |> List.fold (fun map decl ->
         Map.add decl.Property decl.Value map) Map.empty
 
@@ -4380,6 +4434,7 @@ let computePseudoElementStyle (ctx: Units.Context) (stylesheet: StyleSheet) (ele
                             Specificity = spec
                             Order = ruleIdx * 1000 + declIdx
                             Important = decl.Important
+                            LayerOrder = -1
                         }))
                 | _ -> None)
             |> Option.defaultValue [])
@@ -4417,12 +4472,16 @@ let computePseudoElementStyleIndexed (ctx: Units.Context) (indexed: IndexedStyle
                     Specificity = spec
                     Order = orderBase + declIdx
                     Important = decl.Important
+                    LayerOrder = -1
                 })
         | None -> []
+    let layerOrders = computeLayerOrders indexed.OtherRules
     let collectItemDecls (indexedItem: IndexedStyleSheetItem) =
+        let layerOrder = Map.tryFind indexedItem.ItemIndex layerOrders |> Option.defaultValue -1
         flattenRules ctx.ViewportWidth ctx.ViewportHeight [indexedItem.Item]
         |> List.mapi (fun nestedIdx rule -> indexedItem.ItemIndex * itemOrderStride + nestedIdx * ruleOrderStride, rule)
         |> List.collect (fun (orderBase, rule) -> collectRuleDecls orderBase rule)
+        |> (if layerOrder < 0 then id else List.map (fun d -> { d with LayerOrder = layerOrder }))
 
     let elemId = Dom.Node.attr "id" elem
     let elemClasses =

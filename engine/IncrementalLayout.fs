@@ -1003,7 +1003,7 @@ let rec layoutIncremental
                         hostDecls |> List.mapi (fun i d ->
                             { Cascade.Property = d.Property; Cascade.Value = d.Value
                               Cascade.Specificity = (0, 0, 1, 0); Cascade.Order = i
-                              Cascade.Important = d.Important })
+                              Cascade.Important = d.Important; Cascade.LayerOrder = -1 })
                     let hostCascaded = Cascade.cascade hostMatched
                     // Merge :host cascaded values into the computed map (host overrides document defaults)
                     let mergedCascaded = Map.fold (fun acc k v -> Map.add k v acc) computedMap hostCascaded

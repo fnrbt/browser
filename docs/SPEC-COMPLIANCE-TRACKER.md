@@ -104,9 +104,11 @@ HTML tree construction — adoption agency / foster parenting / implied html-hea
   (`CssParser.fs:1084+`). Breaks custom-property preservation, real `<dimension>`/
   `<percentage>`/`<function>` tokens, two-value `display`, units/angles outside a small
   whitelist, and `@media`/`@supports` preludes.
-- [ ] **R3 — Cascade has no origin / layer / explicit-defaulting model** (`MatchedDecl` =
-  property/value/specificity/order/important only). No `inherit/initial/unset/revert`,
-  `@layer` ordering ignored, shorthands don't reset omitted longhands.
+- [~] **R3 — Cascade has no origin / layer / explicit-defaulting model** (`MatchedDecl` =
+  property/value/specificity/order/important). **`inherit/initial/unset/revert` now resolved;
+  `MatchedDecl.LayerOrder` + §6.1 layer precedence landed (experimental) — see `@layer` item.**
+  Still missing: origin tiers (UA/user/author) in the sort; shorthands don't reset omitted
+  longhands.
 - [ ] **R4 — HTML parser is two-phase recursive descent, not the WHATWG state machine**
   (`HtmlParser.fs`). No insertion modes, stack of open elements, adoption agency, foster
   parenting, implied `html/head/body`; DOCTYPE/comments dropped.
@@ -293,8 +295,17 @@ HTML tree construction — adoption agency / foster parenting / implied html-hea
   (font/margin/border/flex/background/…).** Still TODO: the `all` shorthand property.
 - [ ] Shorthands don't reset omitted longhands — `background:red` keeps prior image;
   `border:1px solid` doesn't reset color; `font:` doesn't reset weight/style (`:1255-1719`).
-- [ ] `@layer` ordering ignored — flattened, statement-form dropped, `OtherRules` appended
-  last corrupting source order (`:1128`,`:1252`).
+- [~] `@layer` cascade ordering. **(experimental branch)** **Block-form `@layer` now carries
+  precedence: `MatchedDecl.LayerOrder` (-1 = unlayered) is assigned by `computeLayerOrders`
+  (first-appearance order of layer name; re-opened named layers reuse their index) and the
+  `cascade` sort applies CSS Cascade §6.1 — layers outrank specificity; for normal decls a
+  later layer wins and unlayered beats every layer; for `!important` the order inverts (earlier
+  layer wins, unlayered important loses to layered). All-`-1` (non-layered) sort is byte-identical
+  to before, so non-layered pages are unaffected. Verified: 9-case fsi probe (later-layer-wins,
+  unlayered-beats-later-layer incl. the prior source-order bug, important-inversion,
+  layered-important-beats-unlayered, reopened-layer, + specificity/source-order/important
+  regressions) all pass.** Limitations: statement-form `@layer a, b, c;` ordering still dropped
+  at parse; layers nested inside `@media`/`@supports` stay unlayered (`:1190`,`:1240`,`:1819`).
 
 ### Med
 - [ ] `@supports` whitelists known properties, never tests value/parse support; `selector()`
