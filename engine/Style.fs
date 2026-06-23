@@ -273,7 +273,8 @@ type Style = {
     // Background gradient layers, in CSS source order (first layer paints on top).
     BackgroundGradients: Gradient list
     BackgroundSize: BackgroundSize option
-    BackgroundPosition: (float * float) option  // (x%, y%)
+    BackgroundPosition: (float * float) option  // (x%, y%) — first layer, back-compat
+    BackgroundPositions: (float * float) list    // per-layer positions, source order
     BackgroundRepeat: BackgroundRepeat option
     BackgroundClip: BackgroundClip option
     BackgroundAttachment: BackgroundAttachment option
@@ -468,6 +469,7 @@ module Style =
         BackgroundGradients = []
         BackgroundSize = None
         BackgroundPosition = None
+        BackgroundPositions = []
         BackgroundRepeat = None
         BackgroundClip = None
         BackgroundAttachment = None

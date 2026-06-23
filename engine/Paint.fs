@@ -929,7 +929,13 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
             match style.BackgroundImages with
             | [] -> (match style.BackgroundImage with Some u -> [u] | None -> [])
             | xs -> xs
-        for url in List.rev bgImageLayers do
+        // Per-layer background-position (cycles if fewer position values than layers).
+        let layerPositionFor i =
+            match style.BackgroundPositions with
+            | [] -> style.BackgroundPosition
+            | ps -> List.tryItem (i % List.length ps) ps
+        for (layerIdx, url) in List.rev (List.mapi (fun i u -> (i, u)) bgImageLayers) do
+            let layerPosition = layerPositionFor layerIdx
             match Some url with
             | Some url when Browser.ImageLoader.isSvgUrl url ->
                 // SVG background image: render through our SVG pipeline
@@ -944,7 +950,7 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
                     let imgW = float bitmap.W
                     let imgH = float bitmap.H
                     let (finalW, finalH) = calculateBackgroundSize style.BackgroundSize box.width bgH imgW imgH
-                    let (posX, posY) = calculateBackgroundPosition style.BackgroundPosition x bgY box.width bgH finalW finalH
+                    let (posX, posY) = calculateBackgroundPosition layerPosition x bgY box.width bgH finalW finalH
                     match style.BackgroundRepeat with
                     | Some Style.RepeatX ->
                         let mutable tileX = posX

@@ -2565,6 +2565,45 @@ let private extractAllUrls (s: string) : string list =
         idx <- s.IndexOf("url(", max urlEnd (idx + 4))
     List.ofSeq urls
 
+/// Parse a (possibly multi-layer, comma-separated) background-position into per-layer
+/// (x%, y%) pairs. Keyword/percentage forms only (lengths need a non-% model).
+let private parseBackgroundPositions (posStr: string) : (float * float) list =
+    let parsePct (s: string) =
+        let s = s.Trim()
+        if s.EndsWith("%") then
+            match System.Double.TryParse(s.Substring(0, s.Length - 1), System.Globalization.CultureInfo.InvariantCulture) with
+            | (true, v) -> Some v | _ -> None
+        else None
+    let xVal t = match t with "left" -> Some 0.0 | "right" -> Some 100.0 | "center" -> Some 50.0 | _ -> parsePct t
+    let yVal t = match t with "top" -> Some 0.0 | "bottom" -> Some 100.0 | "center" -> Some 50.0 | _ -> parsePct t
+    let parseOne (s: string) : (float * float) option =
+        let toks = s.Trim().ToLower().Split([|' '|], System.StringSplitOptions.RemoveEmptyEntries)
+        match toks.Length with
+        | 1 ->
+            match toks.[0] with
+            | "left" -> Some (0.0, 50.0) | "right" -> Some (100.0, 50.0)
+            | "top" -> Some (50.0, 0.0) | "bottom" -> Some (50.0, 100.0)
+            | "center" -> Some (50.0, 50.0)
+            | t -> parsePct t |> Option.map (fun v -> (v, 50.0))
+        | 2 ->
+            let isY t = t = "top" || t = "bottom"
+            let isX t = t = "left" || t = "right"
+            let (xs, ys) = if isY toks.[0] || isX toks.[1] then (toks.[1], toks.[0]) else (toks.[0], toks.[1])
+            match xVal xs, yVal ys with Some x, Some y -> Some (x, y) | _ -> None
+        | _ -> None
+    // Split on top-level commas (per layer), respecting parens.
+    let parts = ResizeArray<string>()
+    let sb = System.Text.StringBuilder()
+    let mutable depth = 0
+    for ch in posStr do
+        match ch with
+        | '(' -> depth <- depth + 1; sb.Append(ch) |> ignore
+        | ')' -> depth <- depth - 1; sb.Append(ch) |> ignore
+        | ',' when depth = 0 -> parts.Add(sb.ToString()); sb.Clear() |> ignore
+        | _ -> sb.Append(ch) |> ignore
+    if sb.Length > 0 then parts.Add(sb.ToString())
+    parts |> Seq.choose parseOne |> List.ofSeq
+
 /// Convert CSS Value to Style properties with unit resolution
 let valueToStyle (ctx: Units.Context) (computed: Map<string, Value>) : Style.Style =
     let get (key: string) : Value option =
@@ -2871,37 +2910,14 @@ let valueToStyle (ctx: Units.Context) (computed: Map<string, Value>) : Style.Sty
                 | Some _ -> Some (Style.ExplicitSize(w, None))
                 | None -> None
             | _ -> None
-        BackgroundPosition =
-            // Percentage/keyword positions (1 or 2 values, keywords in either order). Lengths
-            // are not representable in this percentage-only model and fall through to None.
+        BackgroundPositions =
             match get "background-position" with
-            | Some (Keyword posStr) ->
-                let parsePct (s: string) =
-                    let s = s.Trim()
-                    if s.EndsWith("%") then
-                        match System.Double.TryParse(s.Substring(0, s.Length - 1), System.Globalization.CultureInfo.InvariantCulture) with
-                        | (true, v) -> Some v | _ -> None
-                    else None
-                let xVal t = match t with "left" -> Some 0.0 | "right" -> Some 100.0 | "center" -> Some 50.0 | _ -> parsePct t
-                let yVal t = match t with "top" -> Some 0.0 | "bottom" -> Some 100.0 | "center" -> Some 50.0 | _ -> parsePct t
-                let toks = posStr.Trim().ToLower().Split([|' '|], System.StringSplitOptions.RemoveEmptyEntries)
-                match toks.Length with
-                | 1 ->
-                    match toks.[0] with
-                    | "left" -> Some (0.0, 50.0) | "right" -> Some (100.0, 50.0)
-                    | "top" -> Some (50.0, 0.0) | "bottom" -> Some (50.0, 100.0)
-                    | "center" -> Some (50.0, 50.0)
-                    | t -> parsePct t |> Option.map (fun v -> (v, 50.0))
-                | 2 ->
-                    // If the first token names the vertical axis or the second names the
-                    // horizontal axis, the values are written in [y, x] order (e.g. "top right").
-                    let isY t = t = "top" || t = "bottom"
-                    let isX t = t = "left" || t = "right"
-                    let (xs, ys) = if isY toks.[0] || isX toks.[1] then (toks.[1], toks.[0]) else (toks.[0], toks.[1])
-                    match xVal xs, yVal ys with
-                    | Some x, Some y -> Some (x, y)
-                    | _ -> None
-                | _ -> None
+            | Some (Keyword posStr) -> parseBackgroundPositions posStr
+            | _ -> []
+        BackgroundPosition =
+            // First layer's position (back-compat). Percentage/keyword only; lengths -> None.
+            match get "background-position" with
+            | Some (Keyword posStr) -> parseBackgroundPositions posStr |> List.tryHead
             | _ -> None
         BackgroundRepeat =
             match get "background-repeat" with
