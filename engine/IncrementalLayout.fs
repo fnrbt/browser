@@ -1615,6 +1615,18 @@ let rec layoutIncremental
                         let lineFreeSpace = if shrinkToFitMode then 0.0 else containerMainSize - lineMainSize
 
                         let basePadding = if isRow then inset.Left else inset.Top
+                        // CSS Flexbox §8.1: positive free space is first absorbed by main-axis
+                        // auto margins (distributed equally); if any auto margin takes space,
+                        // justify-content is ignored. Only the row main axis tracks auto-ness
+                        // (MarginLeft/RightAuto); column main-axis autos are not yet modeled.
+                        let autoMarginCount =
+                            if isRow then
+                                lineItemsWithSize |> List.sumBy (fun (c, _) ->
+                                    (if c.style.BoxModel.MarginLeftAuto then 1 else 0)
+                                    + (if c.style.BoxModel.MarginRightAuto then 1 else 0))
+                            else 0
+                        let hasAutoMargins = autoMarginCount > 0 && lineFreeSpace > 0.0
+                        let autoMarginExtra = if hasAutoMargins then lineFreeSpace / float autoMarginCount else 0.0
                         // For row-reverse/column-reverse the main-start and main-end are
                         // swapped: lay items out in reverse order and flip flex-start <-> flex-end
                         // (space-* are symmetric under reversal). This yields correct packing in
@@ -1627,6 +1639,8 @@ let rec layoutIncremental
                                 | other -> other
                             else justifyContent
                         let (mainStartOffset, mainItemSpacing) =
+                            if hasAutoMargins then (basePadding, gap)
+                            else
                             match effectiveJustify with
                             | JustifyFlexStart -> (basePadding, gap)
                             | JustifyFlexEnd -> (basePadding + lineFreeSpace, gap)
@@ -1673,9 +1687,12 @@ let rec layoutIncremental
                                     (left, top)
                                 | _ -> (0.0, 0.0)
 
-                            // Add leading margin before item
-                            let mainMarginStart = if isRow then childMargin.Left else childMargin.Top
-                            let mainMarginEnd = if isRow then childMargin.Right else childMargin.Bottom
+                            // Add leading margin before item. A main-axis auto margin
+                            // (row left/right) additionally absorbs its share of free space.
+                            let leadingAuto = isRow && childBox.style.BoxModel.MarginLeftAuto
+                            let trailingAuto = isRow && childBox.style.BoxModel.MarginRightAuto
+                            let mainMarginStart = (if isRow then childMargin.Left else childMargin.Top) + (if leadingAuto then autoMarginExtra else 0.0)
+                            let mainMarginEnd = (if isRow then childMargin.Right else childMargin.Bottom) + (if trailingAuto then autoMarginExtra else 0.0)
                             let crossMarginStart = if isRow then childMargin.Top else childMargin.Left
                             mainPos <- mainPos + mainMarginStart
 

@@ -385,7 +385,12 @@ HTML tree construction — adoption agency / foster parenting / implied html-hea
   (max-width-clamped item's space redistributes, filling the container).**
 - [ ] `flex-basis` only px — `%`/`content`/`auto`→`None`; `flex:1` keeps content size not
   basis 0 (`Cascade.fs:1416`).
-- [ ] Auto margins don't absorb free space — `margin-left:auto` push idiom inert.
+- [x] Auto margins absorb free space (flex main axis). **(experimental branch)** **CSS Flexbox
+  §8.1: positive line free space is now distributed equally to row main-axis auto margins
+  (`MarginLeftAuto`/`MarginRightAuto`) before justify-content, and justify-content is ignored when
+  any auto margin takes space. Verified visually (`margin-left:auto` → A B left + C flush right;
+  single `margin:0 auto` → centered; auto both sides on the middle item → A left/B center/C right)
+  and sim 137/137 (`:1617-1695`). Limitation: column main-axis auto (top/bottom) not tracked yet.**
 - [ ] Automatic minimum size (`min-*:auto`=min-content) unimplemented — items shrink to 0
   and clip (`:1450`).
 
