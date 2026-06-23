@@ -3049,6 +3049,7 @@ let valueToStyle (ctx: Units.Context) (computed: Map<string, Value>) : Style.Sty
             | Some (Keyword "center") -> Some Style.AlignContentCenter
             | Some (Keyword "space-between") -> Some Style.AlignContentSpaceBetween
             | Some (Keyword "space-around") -> Some Style.AlignContentSpaceAround
+            | Some (Keyword "space-evenly") -> Some Style.AlignContentSpaceEvenly
             | Some (Keyword "stretch") -> Some Style.AlignContentStretch
             | _ -> None
         // gap shorthand expands to row-gap and column-gap, so read from those

@@ -1539,6 +1539,9 @@ let rec layoutIncremental
                         | AlignContentSpaceAround ->
                             let space = crossFreeSpace / float lines.Length
                             (space / 2.0, crossGap + space)
+                        | AlignContentSpaceEvenly ->
+                            let space = crossFreeSpace / float (lines.Length + 1)
+                            (space, crossGap + space)
                         | AlignContentStretch -> (0.0, crossGap)
 
                     // Position items in each line

@@ -13,7 +13,7 @@ type FlexDirection = Row | Column | RowReverse | ColumnReverse
 type FlexWrap = NoWrap | Wrap | WrapReverse
 type JustifyContent = JustifyFlexStart | JustifyFlexEnd | JustifyCenter | SpaceBetween | SpaceAround | SpaceEvenly
 type AlignItems = AlignFlexStart | AlignFlexEnd | AlignCenter | AlignStretch | AlignBaseline
-type AlignContent = AlignContentFlexStart | AlignContentFlexEnd | AlignContentCenter | AlignContentSpaceBetween | AlignContentSpaceAround | AlignContentStretch
+type AlignContent = AlignContentFlexStart | AlignContentFlexEnd | AlignContentCenter | AlignContentSpaceBetween | AlignContentSpaceAround | AlignContentSpaceEvenly | AlignContentStretch
 
 // Grid Layout
 type GridTrackSize =

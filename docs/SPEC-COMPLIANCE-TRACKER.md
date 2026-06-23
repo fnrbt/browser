@@ -275,9 +275,9 @@ Status key: `[ ]` open · `[~]` partial · `[x]` done.
 
 ### Med
 - [~] `align-items:baseline` stubbed to 0 (`:1603`); justify-content disabled in shrink-to-fit
-  (`:1566`); `align-content:space-evenly` unsupported; wrap uses raw basis. **Fixed: `flex: 1
-  200px` now puts the length in flex-basis (not shrink); `flex-flow: <dir> || <wrap>` is
-  expanded (order-independent).**
+  (`:1566`); wrap uses raw basis. **Fixed: `flex: 1 200px` now puts the length in flex-basis
+  (not shrink); `flex-flow: <dir> || <wrap>` is expanded (order-independent);
+  `align-content: space-evenly` added (type + parse + cross-axis distribution).**
 - [x] **Correct**: row/column axis swap, wrap line-breaking, justify-content values, align
   stretch/start/end/center, `order`.
 
