@@ -550,15 +550,22 @@ let private readNumber (state: LexerState) =
     let length = input.Length
     let start = state.Pos
     let mutable pos = start
-    // Handle optional leading minus sign
-    if pos < length && input.[pos] = '-' then
+    // Handle optional leading sign
+    if pos < length && (input.[pos] = '-' || input.[pos] = '+') then
         pos <- pos + 1
     // Read digits and decimal point
     while pos < length && (isDigit input.[pos] || input.[pos] = '.') do
         pos <- pos + 1
+    // Scientific notation: e/E, optional sign, one or more digits (CSS Syntax §4.3.12)
+    if pos < length && (input.[pos] = 'e' || input.[pos] = 'E') then
+        let mutable ep = pos + 1
+        if ep < length && (input.[ep] = '+' || input.[ep] = '-') then ep <- ep + 1
+        if ep < length && isDigit input.[ep] then
+            pos <- ep
+            while pos < length && isDigit input.[pos] do pos <- pos + 1
     state.Pos <- pos
     let numStr = input.Substring(start, pos - start)
-    match System.Double.TryParse(numStr) with
+    match System.Double.TryParse(numStr, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture) with
     | true, n -> n
     | false, _ -> 0.0
 
@@ -690,7 +697,14 @@ let rec private nextToken (state: LexerState) =
                 advance state |> ignore
                 TIdent "<="
             else TIdent "<"
-        | '+' -> advance state |> ignore; TPlus
+        | '+' ->
+            // +5, +.5, +5px start a number; a lone '+' is the adjacent-sibling combinator.
+            if pos + 1 < length &&
+               (isDigit input.[pos + 1] ||
+                (input.[pos + 1] = '.' && pos + 2 < length && isDigit input.[pos + 2])) then
+                TNumber (readNumber state)
+            else
+                advance state |> ignore; TPlus
         | '~' ->
             if pos + 1 < length && input.[pos + 1] = '=' then
                 state.Pos <- pos + 2

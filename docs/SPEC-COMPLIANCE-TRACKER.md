@@ -117,7 +117,10 @@ Status key: `[ ]` open · `[~]` partial · `[x]` done.
   via `parseValue` (`:2375`), breaking `var()` and case-sensitive `--Name`.
 
 ### Med
-- [ ] No scientific notation (`1e3`) and no leading `+` on numbers (`:544-559`,`:689`).
+- [x] No scientific notation (`1e3`) and no leading `+` on numbers. **`readNumber` consumes an
+  `e[+-]?digits` exponent and a leading `+`/`-`; the `+` tokenizer case starts a number when
+  followed by a digit/dot; parse uses invariant culture. Verified `1e3px`→1000px, `+5px`→5px,
+  `2e-1`→0.2 end-to-end.**
 - [ ] No `<dimension>`/`<percentage>`/`<function>` tokens — value reconstruction heuristic
   (unit re-attach by `len≤4`, `:1093`).
 - [ ] `url()` no bad-url detection, no unquoted-escape, no unterminated recovery (`:761-787`).
