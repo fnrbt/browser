@@ -16,8 +16,14 @@ body {
 
 /* Block elements */
 div, p, main, section, article, aside, nav, header, footer, figure, figcaption,
-blockquote, pre, hr, address, details, summary, center { display: block; }
+blockquote, pre, hr, address, details, summary, center,
+fieldset, legend, form, menu, dir, listing, xmp, plaintext, search, dialog { display: block; }
 center { text-align: center; }
+address { font-style: italic; }
+
+/* Fieldset / legend */
+fieldset { margin-left: 2px; margin-right: 2px; padding-top: 0.35em; padding-bottom: 0.625em; padding-left: 0.75em; padding-right: 0.75em; border: 2px groove #c0c0c0; }
+legend { padding-left: 2px; padding-right: 2px; }
 
 /* Headings */
 h1 { display: block; font-size: 32px; font-weight: bold; margin-top: 21px; margin-bottom: 21px; }
@@ -35,6 +41,10 @@ ul, ol { display: block; margin-top: 16px; margin-bottom: 16px; padding-left: 40
 li { display: list-item; }
 ul { list-style-type: disc; }
 ol { list-style-type: decimal; }
+/* Nested lists: no extra block margins, and disc -> circle -> square progression */
+ul ul, ul ol, ol ul, ol ol { margin-top: 0; margin-bottom: 0; }
+ul ul { list-style-type: circle; }
+ul ul ul { list-style-type: square; }
 
 /* Definition lists */
 dl { display: block; margin-top: 16px; margin-bottom: 16px; }
@@ -72,17 +82,24 @@ th { font-weight: bold; text-align: center; }
 thead { display: table-header-group; }
 tbody { display: table-row-group; }
 tfoot { display: table-footer-group; }
+caption { display: table-caption; text-align: center; }
+col { display: table-column; }
+colgroup { display: table-column-group; }
 
 /* Form elements */
 input, textarea, select, button { font-family: inherit; font-size: inherit; }
 input, textarea, select, button { display: inline-block; }
 
 /* Hidden elements */
-head, title, meta, link, style, script, source, track, param { display: none; }
+head, title, meta, link, style, script, source, track, param,
+template, base, datalist, noframes, rp { display: none; }
+/* The global hidden="" attribute removes the element from rendering. */
+[hidden] { display: none; }
 /* <option> content is painted by the <select> chrome itself (just the selected one).
    Hide options so they don't also render below the select as a list. */
 option, optgroup { display: none; }
-noscript { display: inline; }
+/* Scripting is always enabled, so noscript fallback content must not render. */
+noscript { display: none; }
 
 /* Misc */
 img { display: inline-block; }

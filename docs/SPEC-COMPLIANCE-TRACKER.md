@@ -82,17 +82,20 @@ Status key: `[ ]` open · `[~]` partial · `[x]` done.
 ## 2. UA default stylesheet (`UserAgentCss.fs`) vs HTML Rendering
 
 ### High
-- [ ] `[hidden]` attribute → `display:none` entirely absent.
-- [ ] `<template>` (and closed `<dialog>`, `[popover]`) not hidden (`:81`) → raw template
-  markup can render.
+- [x] `[hidden]` attribute → `display:none` entirely absent. **Added `[hidden] { display:none }`.**
+- [x] `<template>` not hidden (`:81`). **Added `template, base, datalist, noframes, rp` to
+  the hidden list.** (`[popover]`/closed `<dialog>` still need pseudo-class support.)
 
 ### Med
-- [ ] `<noscript>` set to `display:inline` (`:85`) despite scripting on → fallback leaks.
-- [ ] Headings/`p`/lists fixed px, don't scale; nested-list `margin-block:0` missing (`:23-34`).
-- [ ] Nested-list marker progression disc→circle→square absent; `ol[type]`/`start`/`reversed`/
-  `li[value]` ignored (`:36-37`).
-- [ ] `fieldset`/`legend` rendering absent; table `border-spacing:2px` default missing;
-  `caption` absent from sheet (see §9).
+- [x] `<noscript>` set to `display:inline` (`:85`) despite scripting on → fallback leaks.
+  **Changed to `display:none`.**
+- [ ] Headings/`p`/lists fixed px, don't scale (`:23-34`). (nested-list `margin-block:0` done.)
+- [x] Nested-list `margin-block:0` + marker progression disc→circle→square. **Added
+  `ul ul,…{margin:0}` and `ul ul{circle}`/`ul ul ul{square}`.** (`ol[type]`/`start`/`reversed`/
+  `li[value]` presentational hints still TODO.)
+- [~] `fieldset`/`legend`: **added block display + spec padding/margins + groove border**
+  (border renders once groove border-style is implemented, see §12). `caption` added to sheet
+  (renders once table-caption display works, see §9); table `border-spacing:2px` see §9.
 - [ ] `:visited` color, link `cursor:pointer`, `:active` red absent (`:59`); `a` styles
   hrefless anchors.
 - [ ] Form controls lack `box-sizing:border-box`, button `text-align:center`,
