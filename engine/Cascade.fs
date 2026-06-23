@@ -568,19 +568,26 @@ let rec matches (elem: Element) (interactiveState: MutableDom.InteractiveState o
             | CssParser.Where selectors ->
                 // :where() is like :is() but doesn't contribute to specificity (handled elsewhere)
                 selectors |> List.exists (fun s -> matchesSimpleSelector elem interactiveState s)
-            | CssParser.Has selectors ->
-                // :has(s1, s2, …) matches if any argument selector matches a DESCENDANT of
-                // this element. Relative combinators (:has(> x), :has(+ y)) are not modeled;
-                // the common descendant form is. Traversal is O(subtree) per :has rule.
-                let rec anyDescendantMatches (node: Node) =
-                    Dom.Node.children node
-                    |> List.exists (fun child ->
-                        match child with
-                        | Dom.Element _ ->
-                            (selectors |> List.exists (matchesSimpleSelector child interactiveState))
-                            || anyDescendantMatches child
-                        | _ -> false)
-                anyDescendantMatches elem
+            | CssParser.Has args ->
+                // :has(arg, …) matches if any arg is satisfied relative to this element.
+                // Descendant (no combinator) scans the whole subtree; `> sel` checks direct
+                // children. Sibling-relative forms (`+ sel`, `~ sel`) need following-sibling
+                // context, which is not available here, so they never match.
+                let directChildren =
+                    Dom.Node.children elem |> List.filter (function Dom.Element _ -> true | _ -> false)
+                args |> List.exists (fun (comb, sel) ->
+                    match comb with
+                    | None ->
+                        let rec scan (node: Node) =
+                            Dom.Node.children node
+                            |> List.exists (fun child ->
+                                match child with
+                                | Dom.Element _ -> matchesSimpleSelector child interactiveState sel || scan child
+                                | _ -> false)
+                        scan elem
+                    | Some CssParser.Child ->
+                        directChildren |> List.exists (fun c -> matchesSimpleSelector c interactiveState sel)
+                    | Some _ -> false)
             | CssParser.Lang langCode ->
                 // :lang(en) matches by the element's *language*, which is inherited from the
                 // nearest ancestor with a lang attribute (not just the element's own lang).
@@ -790,9 +797,10 @@ and pseudoClassSpecificity (pc: CssParser.PseudoClass) : Specificity =
     | CssParser.Is selectors ->
         // :is() takes the specificity of its most specific argument
         selectors |> List.map simpleSpecificity |> List.fold Specificity.max Specificity.zero
-    | CssParser.Has selectors ->
-        // :has() takes the specificity of its most specific argument
-        selectors |> List.map simpleSpecificity |> List.fold Specificity.max Specificity.zero
+    | CssParser.Has args ->
+        // :has() takes the specificity of its most specific argument (the combinator
+        // prefix itself contributes nothing).
+        args |> List.map (snd >> simpleSpecificity) |> List.fold Specificity.max Specificity.zero
     | CssParser.Not simpleSelectors ->
         // :not() takes the specificity of its most specific argument
         simpleSelectors |> List.map simpleSpecificity |> List.fold Specificity.max Specificity.zero

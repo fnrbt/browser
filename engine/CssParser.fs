@@ -84,7 +84,7 @@ type PseudoClass =
     | Not of SimpleSelector list       // :not(sel1, sel2) - matches if none of the selectors match
     | Is of SimpleSelector list        // :is(sel1, sel2) - matches any of the selectors
     | Where of SimpleSelector list     // :where(sel1, sel2) - like :is() but zero specificity
-    | Has of SimpleSelector list       // :has(sel1, sel2) - matches if any selector matches a descendant
+    | Has of (Combinator option * SimpleSelector) list  // :has(sel) / :has(> sel) / :has(+ sel) — None = descendant
     | Lang of string                   // :lang(en) - matches elements with specific language
     | Enabled                          // :enabled - matches enabled form elements
     | Disabled                         // :disabled - matches disabled form elements
@@ -2549,17 +2549,27 @@ and private parseSelectorListPseudoClass state name =
                 | TRBracket -> Some "]"
                 | TEquals -> Some "="
                 | TNumber n -> Some (string n)
+                | TGt -> Some ">"      // :has(> sel) child combinator
+                | TPlus -> Some "+"    // :has(+ sel) adjacent-sibling
+                | TTilde -> Some "~"   // :has(~ sel) general-sibling
                 | _ -> None)
             |> String.concat ""
-        let selectors =
+        let selectorStrings =
             selectorArgs
             |> List.rev
             |> List.map parseTokensToString
             |> List.filter (fun s -> s.Length > 0)
-            |> List.map parseSimpleSelectorArg
+        let selectors = selectorStrings |> List.map parseSimpleSelectorArg
+        // :has() args may carry a leading relative combinator (> child, + / ~ sibling).
+        let parseHasArg (s: string) =
+            let s = s.Trim()
+            if s.StartsWith(">") then (Some Child, parseSimpleSelectorArg (s.Substring(1).Trim()))
+            elif s.StartsWith("+") then (Some AdjacentSibling, parseSimpleSelectorArg (s.Substring(1).Trim()))
+            elif s.StartsWith("~") then (Some GeneralSibling, parseSimpleSelectorArg (s.Substring(1).Trim()))
+            else (None, parseSimpleSelectorArg s)
         match name with
         | "is" -> Is selectors
-        | "has" -> Has selectors
+        | "has" -> Has (selectorStrings |> List.map parseHasArg)
         | _ -> Where selectors
     | _ -> failwith (sprintf "Expected '(' after :%s" name)
 

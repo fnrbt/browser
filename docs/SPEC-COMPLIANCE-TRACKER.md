@@ -255,11 +255,14 @@ HTML tree construction — adoption agency / foster parenting / implied html-hea
 ## 5. Selectors & specificity (`Cascade.fs`, `CssParser.fs`) vs Selectors-4
 
 ### High
-- [~] `:has()`. **(experimental branch)** **Now matches the descendant form: `:has(s1, s2, …)`
-  is true iff any argument simple-selector matches a descendant of the element (O(subtree) per
-  rule). Verified fsi (`.x` child → match; absent/other-class → no-match; nested descendant →
-  match).** Limitation: relative combinators `:has(> x)` / `:has(+ y)` / `:has(~ y)` not modeled
-  (only the descendant form) (`Cascade.fs:566`).
+- [~] `:has()`. **(experimental branch)** **Matches the descendant form `:has(.x)` (any subtree
+  descendant) AND the child form `:has(> .x)` (direct children only). `Has` now carries a per-arg
+  `Combinator option` (None = descendant, `>` = child); the parser reads the leading combinator
+  token. Verified fsi (descendant matches grandchild; `> .x` matches a direct child but NOT a
+  grandchild-only; `> img` present/absent) plus sim 137/137, storage 44/44 (`Cascade.fs:571`,
+  `CssParser.fs`).** Limitation: sibling-relative `:has(+ y)` / `:has(~ y)` parse but never match —
+  they need following-sibling context, which the matcher does not have (it only tracks preceding
+  siblings).
 - [x] Unknown pseudo-elements `failwith` during parse — could drop the rule/stylesheet.
   **Added `UnknownPseudo`/`UnknownPseudoElement`; parsers return them instead of throwing, so
   `::first-line`/`:somefuture` keep the rest of the rules intact (they never match).**
