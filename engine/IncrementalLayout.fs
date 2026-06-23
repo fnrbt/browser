@@ -2257,6 +2257,23 @@ let rec layoutIncremental
                     let getSpan attr (cell: MLayoutBox) =
                         cell.attrs |> Map.tryFind attr |> Option.bind tryParseInt |> Option.defaultValue 1 |> max 1
 
+                    // <col>/<colgroup> width hints (CSS Tables §4). A <col span=N> contributes
+                    // a width hint for N columns; a <colgroup> uses its <col> children, or its
+                    // own span when it has none. Empty when the table has no column elements, so
+                    // tables without <col>/<colgroup> are completely unaffected.
+                    let colWidthHints =
+                        let hints = ResizeArray<float option>()
+                        let addCols span (w: float option) = for _ in 1 .. max 1 span do hints.Add(w)
+                        for child in childList do
+                            if child.tag = "col" then
+                                addCols (getSpan "span" child) child.style.Width
+                            elif child.tag = "colgroup" then
+                                let cols = child.children |> List.filter (fun c -> c.tag = "col")
+                                if cols.IsEmpty then addCols (getSpan "span" child) child.style.Width
+                                else for c in cols do addCols (getSpan "span" c) c.style.Width
+                        hints
+                    let colWidthAt col = if col >= 0 && col < colWidthHints.Count then colWidthHints.[col] else None
+
                     // Build cell grid with rowspan/colspan tracking
                     // occupancy.(row, col) = Some (originRow, originCol, cell) if occupied
                     let maxCols =
@@ -2491,11 +2508,12 @@ let rec layoutIncremental
                             match tableLayout with
                             | TableFixed ->
                                 Array.init numCols (fun col ->
-                                    // Find cell at this column in first row (that starts here)
+                                    // Find cell at this column in first row (that starts here).
+                                    // A <col> width is a fallback when the cell sets none.
                                     match grid.[0, col] with
                                     | Some (cell, _, _, originRow, originCol) when originRow = 0 && originCol = col ->
-                                        cell.style.Width |> Option.defaultValue (childAvailWidth / float numCols)
-                                    | _ -> childAvailWidth / float numCols)
+                                        cell.style.Width |> Option.orElse (colWidthAt col) |> Option.defaultValue (childAvailWidth / float numCols)
+                                    | _ -> colWidthAt col |> Option.defaultValue (childAvailWidth / float numCols))
                             | TableAuto ->
                                 Array.init numCols (fun col ->
                                     let mutable maxW = 0.0
@@ -2509,7 +2527,8 @@ let rec layoutIncremental
                                                     | None -> cellMaxContentWidth cell
                                             maxW <- max maxW w
                                         | _ -> ()
-                                    maxW)
+                                    // A <col> width is an additional preferred/minimum width hint.
+                                    match colWidthAt col with Some cw -> max maxW cw | None -> maxW)
 
                     // Min-content widths per column (for CSS Tables Level 3 interpolation)
                     let colMinWidths =
@@ -2532,6 +2551,7 @@ let rec layoutIncremental
 
                     // Track which columns have explicit CSS widths
                     let colHasExplicitWidth = Array.init numCols (fun col ->
+                        if (colWidthAt col).IsSome then true else
                         let mutable hasExplicit = false
                         for rowIdx in 0 .. numRows - 1 do
                             match grid.[rowIdx, col] with

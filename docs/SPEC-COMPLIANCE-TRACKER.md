@@ -432,9 +432,15 @@ HTML tree construction — adoption agency / foster parenting / implied html-hea
 - [ ] No anonymous table fixup (`:2117-2129`); no border-conflict resolution in collapsed mode
   (`:2576-2581`).
 - [ ] Cell `vertical-align:baseline` (default) unimplemented (`:2552-2556`); `empty-cells` ignored.
-- [ ] `<col>`/`<colgroup>` widths contribute nothing; percentage cell/column widths consumed
-  as px (`:2386,2405`); `table-layout:fixed` entered without definite width; spanning cells
-  excluded from column width calc; rowspan height distributed evenly.
+- [~] `<col>`/`<colgroup>` widths. **(experimental branch)** **`<col>`/`<colgroup>` now contribute
+  per-column width hints (`colWidthHints`/`colWidthAt`, honoring `span` and `<colgroup>` with/without
+  `<col>` children): used as the column width in `table-layout:fixed`, as an extra preferred/minimum
+  width in `table-layout:auto`, and they mark the column as explicit-width for space distribution.
+  Empty when the table has no column elements, so tables without `<col>` are byte-identical.
+  Verified visually (a `<col>` table renders a wide 240px column + narrow 60px column; a control
+  table without `<col>` sizes both to content) and sim 137/137 (`IncrementalLayout.fs` Table case).**
+  Still open: percentage cell/column widths consumed as px (`:2386,2405`); spanning cells excluded
+  from column width calc; rowspan height distributed evenly.
 
 ## 10. Text / fonts (`TextLayout.fs`, `FontCache.fs`, `IncrementalLayout.fs`) vs Text-3 / Fonts-4
 
