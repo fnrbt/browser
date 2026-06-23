@@ -144,15 +144,16 @@ Status key: `[ ]` open · `[~]` partial · `[x]` done.
   font/line-height in `Units.Context`) and container units `cq*` (need container context).
 - [ ] `calc()` has no type system — `calc(10px+5)`→15, `calc(2px*3px)` accepted,
   `calc(100px/2px)`→50 (`Units.fs:73-88`); `%` in calc only resolves against width (`:56-61`).
-- [ ] `grad`/`rad` angles unsupported; `turn` only in conic (`:1313-1327`,`:1404`;
-  `Cascade.fs:3420+`).
+- [~] `grad`/`rad` angles unsupported; `turn` only in conic. **Added `parseAngleDegrees`
+  (deg/grad/rad/turn) and routed HSL hue, linear-gradient direction (+ its detection gate),
+  and conic `from` through it.** Transforms/filters (`Cascade.fs:3420+`) still TODO.
 - [ ] Gradient length-positioned stops dropped in linear/conic (`:1371-1390`); double-position
   stops + interpolation hints unsupported; conic angular stops (`90deg`) lost (`:1590`).
 
 ### Low
-- [ ] 8-bit channels truncate not round (`byte 127.5`→127); `none` keyword unsupported;
-  `ch`/`ex` fixed 0.5·em; calc constants `pi/e/infinity` + math funcs absent; corner
-  gradients fixed 45°.
+- [~] 8-bit channels truncate not round (`byte 127.5`→127) **fixed (round-half-away +
+  invariant-culture parse)**; `none` keyword **now resolves to 0**. Still TODO: `ch`/`ex`
+  fixed 0.5·em; calc constants `pi/e/infinity` + math funcs; corner gradients fixed 45°.
 - [x] **Compliant**: 148 named colors + `transparent`, hex 3/4/6/8, `currentColor`,
   HSL→RGB math, absolute-unit constants.
 

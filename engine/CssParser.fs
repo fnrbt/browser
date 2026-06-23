@@ -1113,28 +1113,50 @@ let parseValueTokens (tokens: Token list) =
         | _ :: rest -> loop acc false rest
     loop [] false tokens
 
+/// Round a float channel value to the nearest 8-bit value, clamped to [0,255].
+/// CSS Color 4 serializes channels by rounding to nearest (not truncating).
+let private roundByte (x: float) : byte =
+    let r = System.Math.Round(x, System.MidpointRounding.AwayFromZero)
+    byte (min 255.0 (max 0.0 r))
+
+/// Parse a CSS <angle> (or bare <number>, treated as degrees) to degrees.
+/// Supports deg, grad, rad, turn per CSS Values 4 §7.1.
+let parseAngleDegrees (s: string) : float option =
+    let s = s.Trim().ToLowerInvariant()
+    let num (str: string) =
+        match System.Double.TryParse(str, System.Globalization.CultureInfo.InvariantCulture) with
+        | (true, v) -> Some v
+        | _ -> None
+    if s.EndsWith("grad") then num (s.Substring(0, s.Length - 4)) |> Option.map (fun v -> v * 0.9)
+    elif s.EndsWith("turn") then num (s.Substring(0, s.Length - 4)) |> Option.map (fun v -> v * 360.0)
+    elif s.EndsWith("deg") then num (s.Substring(0, s.Length - 3))
+    elif s.EndsWith("rad") then num (s.Substring(0, s.Length - 3)) |> Option.map (fun v -> v * 180.0 / System.Math.PI)
+    else num s
+
 /// Parse a color component value (number or percentage) to byte
 let private parseColorComponent (s: string) (maxVal: float) : byte option =
     let s = s.Trim()
-    if s.EndsWith("%") then
-        match System.Double.TryParse(s.Substring(0, s.Length - 1)) with
-        | (true, pct) -> Some (byte (pct / 100.0 * maxVal))
+    if s = "none" then Some 0uy  // CSS Color 4 'none' channel renders as 0
+    elif s.EndsWith("%") then
+        match System.Double.TryParse(s.Substring(0, s.Length - 1), System.Globalization.CultureInfo.InvariantCulture) with
+        | (true, pct) -> Some (roundByte (pct / 100.0 * maxVal))
         | _ -> None
     else
-        match System.Double.TryParse(s) with
-        | (true, v) -> Some (byte (min maxVal (max 0.0 v)))
+        match System.Double.TryParse(s, System.Globalization.CultureInfo.InvariantCulture) with
+        | (true, v) -> Some (roundByte v)
         | _ -> None
 
 /// Parse alpha component (0-1 float or percentage)
 let private parseAlphaComponent (s: string) : byte option =
     let s = s.Trim()
-    if s.EndsWith("%") then
-        match System.Double.TryParse(s.Substring(0, s.Length - 1)) with
-        | (true, pct) -> Some (byte (pct / 100.0 * 255.0))
+    if s = "none" then Some 0uy
+    elif s.EndsWith("%") then
+        match System.Double.TryParse(s.Substring(0, s.Length - 1), System.Globalization.CultureInfo.InvariantCulture) with
+        | (true, pct) -> Some (roundByte (pct / 100.0 * 255.0))
         | _ -> None
     else
-        match System.Double.TryParse(s) with
-        | (true, v) -> Some (byte (v * 255.0))
+        match System.Double.TryParse(s, System.Globalization.CultureInfo.InvariantCulture) with
+        | (true, v) -> Some (roundByte (v * 255.0))
         | _ -> None
 
 /// Convert HSL to RGB
@@ -1145,7 +1167,7 @@ let private hslToRgb (h: float) (s: float) (l: float) : byte * byte * byte =
     let l = l / 100.0
 
     if s = 0.0 then
-        let v = byte (l * 255.0)
+        let v = roundByte (l * 255.0)
         (v, v, v)
     else
         let hue2rgb p q t =
@@ -1162,7 +1184,7 @@ let private hslToRgb (h: float) (s: float) (l: float) : byte * byte * byte =
         let g = hue2rgb p q h
         let b = hue2rgb p q (h - 1.0/3.0)
 
-        (byte (r * 255.0), byte (g * 255.0), byte (b * 255.0))
+        (roundByte (r * 255.0), roundByte (g * 255.0), roundByte (b * 255.0))
 
 /// Parse rgb()/rgba() color function - supports both comma and space syntax
 let private parseRgbFunction (inner: string) : (byte * byte * byte * byte) option =
@@ -1213,13 +1235,8 @@ let private parseHslFunction (inner: string) : (byte * byte * byte * byte) optio
     // Legacy syntax: hsl(360, 100%, 50%) or hsla(360, 100%, 50%, 0.5)
     let inner = inner.Trim()
 
-    // Parse hue (degrees, can have deg suffix or none)
-    let parseHue (s: string) : float option =
-        let s = s.Trim().ToLower()
-        let s = if s.EndsWith("deg") then s.Substring(0, s.Length - 3) else s
-        match System.Double.TryParse(s) with
-        | (true, v) -> Some v
-        | _ -> None
+    // Parse hue: <number> | <angle> (deg/grad/rad/turn), normalized to degrees.
+    let parseHue (s: string) : float option = parseAngleDegrees s
 
     // Parse saturation/lightness (always percentage)
     let parsePercent (s: string) : float option =
@@ -1320,11 +1337,11 @@ let parseGradientDirection (s: string) : float =
     | "to bottom right" | "to right bottom" -> 135.0
     | "to bottom left" | "to left bottom" -> 225.0
     | "to top left" | "to left top" -> 315.0
-    | deg when deg.EndsWith("deg") ->
-        match System.Double.TryParse(deg.Replace("deg", "").Trim()) with
-        | (true, v) -> v
-        | _ -> 180.0  // default to bottom
-    | _ -> 180.0  // default to bottom
+    | angle ->
+        // <angle> in any unit (deg/grad/rad/turn); default to bottom (180deg) if not an angle.
+        match parseAngleDegrees angle with
+        | Some v -> v
+        | None -> 180.0
 
 /// Split a string on commas at paren depth 0 (so commas inside rgb() etc. are preserved)
 let private splitTopLevelCommas (s: string) =
@@ -1400,8 +1417,12 @@ let parseLinearGradient (s: string) (repeating: bool) : GradientValue option =
     | [] -> None
     | first :: rest ->
         // Check if first part is a direction or a color
+        let firstLower = first.Trim().ToLowerInvariant()
+        let looksLikeAngle =
+            firstLower.EndsWith("deg") || firstLower.EndsWith("grad")
+            || firstLower.EndsWith("rad") || firstLower.EndsWith("turn")
         let (angle, colorParts) =
-            if first.StartsWith("to ") || first.EndsWith("deg") then
+            if first.StartsWith("to ") || looksLikeAngle then
                 (parseGradientDirection first, rest)
             else
                 (180.0, parts)  // default direction is "to bottom" = 180deg
@@ -1548,14 +1569,9 @@ let parseConicGradient (s: string) (repeating: bool) : GradientValue option =
             // Find the angle value (ends at "at" or end of string)
             let angleEnd = afterFrom.IndexOf(" at ")
             let angleStr = if angleEnd > 0 then afterFrom.Substring(0, angleEnd) else afterFrom
-            if angleStr.EndsWith("deg") then
-                match System.Double.TryParse(angleStr.Replace("deg", "").Trim()) with
-                | (true, v) -> fromAngle <- v
-                | _ -> ()
-            elif angleStr.EndsWith("turn") then
-                match System.Double.TryParse(angleStr.Replace("turn", "").Trim()) with
-                | (true, v) -> fromAngle <- v * 360.0
-                | _ -> ()
+            match parseAngleDegrees angleStr with
+            | Some v -> fromAngle <- v
+            | None -> ()
 
         // Parse "at <position>"
         if configPart.Contains(" at ") then
