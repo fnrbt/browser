@@ -1435,7 +1435,54 @@ let private parseOklchFunction (inner: string) : (byte * byte * byte * byte) opt
         | _ -> None
     | None -> None
 
-/// Parse a color from string (hex, named, rgb/rgba, hsl/hsla, hwb, oklab, oklch)
+/// CIE Lab (D50; L 0-100, a/b) to sRGB bytes (CSS Color 4 §9).
+let private labToRgb (l: float) (aa: float) (bb: float) : byte * byte * byte =
+    let kappa = 24389.0 / 27.0
+    let eps = 216.0 / 24389.0
+    let fy = (l + 16.0) / 116.0
+    let fx = aa / 500.0 + fy
+    let fz = fy - bb / 200.0
+    let fx3 = fx * fx * fx
+    let fz3 = fz * fz * fz
+    let xr = if fx3 > eps then fx3 else (116.0 * fx - 16.0) / kappa
+    let yr = if l > kappa * eps then fy * fy * fy else l / kappa
+    let zr = if fz3 > eps then fz3 else (116.0 * fz - 16.0) / kappa
+    // Scale by the D50 white point.
+    let x = xr * 0.96422
+    let y = yr
+    let z = zr * 0.82521
+    // Bradford chromatic adaptation D50 -> D65.
+    let xd =  0.9554734527042182 * x   - 0.023098536874261423 * y + 0.0632593086610217 * z
+    let yd = -0.028369706963208136 * x + 1.0099954580058226 * y   + 0.021041398966943008 * z
+    let zd =  0.012314001688319899 * x - 0.020507696433477912 * y + 1.3303659366080753 * z
+    // XYZ (D65) -> linear sRGB.
+    let rl =  3.2409699419045226 * xd - 1.537383177570094 * yd  - 0.4986107602930034 * zd
+    let gl = -0.9692436362808796 * xd + 1.8759675015077202 * yd + 0.04155505740717559 * zd
+    let bl =  0.05563007969699366 * xd - 0.20397695888897652 * yd + 1.0569715142428786 * zd
+    (roundByte (linearToSrgb rl * 255.0), roundByte (linearToSrgb gl * 255.0), roundByte (linearToSrgb bl * 255.0))
+
+/// lab(L a b [/ A]) — L 0-100 (100%), a/b ±125 (100%).
+let private parseLabFunction (inner: string) : (byte * byte * byte * byte) option =
+    match splitColorComps inner with
+    | Some (ls, as_, bs, alphaPart) ->
+        match parseLabComp ls 100.0, parseLabComp as_ 125.0, parseLabComp bs 125.0 with
+        | Some l, Some a, Some b -> let (r, g, bl) = labToRgb l a b in Some (r, g, bl, alphaByte alphaPart)
+        | _ -> None
+    | None -> None
+
+/// lch(L C H [/ A]) — polar form of lab; C is 0-150 (100%), H is an angle.
+let private parseLchFunction (inner: string) : (byte * byte * byte * byte) option =
+    match splitColorComps inner with
+    | Some (ls, cs, hs, alphaPart) ->
+        match parseLabComp ls 100.0, parseLabComp cs 150.0, parseAngleDegrees hs with
+        | Some l, Some c, Some h ->
+            let hr = h * System.Math.PI / 180.0
+            let (r, g, bl) = labToRgb l (c * cos hr) (c * sin hr)
+            Some (r, g, bl, alphaByte alphaPart)
+        | _ -> None
+    | None -> None
+
+/// Parse a color from string (hex, named, rgb/rgba, hsl/hsla, hwb, oklab, oklch, lab, lch)
 let parseColorValue (s: string) : (byte * byte * byte * byte) option =
     let s = s.Trim().ToLower()
     if s.StartsWith("#") then
@@ -1477,6 +1524,10 @@ let parseColorValue (s: string) : (byte * byte * byte * byte) option =
         parseOklabFunction (s.Substring(6, s.Length - 7))
     elif s.StartsWith("oklch(") && s.EndsWith(")") then
         parseOklchFunction (s.Substring(6, s.Length - 7))
+    elif s.StartsWith("lab(") && s.EndsWith(")") then
+        parseLabFunction (s.Substring(4, s.Length - 5))
+    elif s.StartsWith("lch(") && s.EndsWith(")") then
+        parseLchFunction (s.Substring(4, s.Length - 5))
     else
         Map.tryFind s namedColors
 
@@ -2040,7 +2091,8 @@ let rec parseValue (s: string) : Value =
     elif sLower.StartsWith("rgb(") || sLower.StartsWith("rgba(") ||
          sLower.StartsWith("hsl(") || sLower.StartsWith("hsla(") ||
          sLower.StartsWith("hwb(") || sLower.StartsWith("oklab(") ||
-         sLower.StartsWith("oklch(") then
+         sLower.StartsWith("oklch(") || sLower.StartsWith("lab(") ||
+         sLower.StartsWith("lch(") then
         match parseColorValue sLower with
         | Some (r, g, b, a) -> Color (r, g, b, a)
         | None -> Keyword s
