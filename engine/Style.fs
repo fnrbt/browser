@@ -282,6 +282,10 @@ type Style = {
     BackgroundRepeat: BackgroundRepeat option
     BackgroundRepeats: BackgroundRepeat list     // per-layer repeats, source order
     BackgroundClip: BackgroundClip option
+    /// background-origin: the positioning area for background-position/size.
+    /// Reuses the BackgroundClip box values; None defaults to padding-box (per spec),
+    /// unlike clip which defaults to border-box.
+    BackgroundOrigin: BackgroundClip option
     BackgroundAttachment: BackgroundAttachment option
     BorderRadius: float option
     BorderTopLeftRadius: float option
@@ -490,6 +494,7 @@ module Style =
         BackgroundRepeat = None
         BackgroundRepeats = []
         BackgroundClip = None
+        BackgroundOrigin = None
         BackgroundAttachment = None
         BorderRadius = None
         BorderTopLeftRadius = None

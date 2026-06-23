@@ -3066,6 +3066,12 @@ let valueToStyle (ctx: Units.Context) (computed: Map<string, Value>) : Style.Sty
             | Some (Keyword "padding-box") -> Some Style.ClipPaddingBox
             | Some (Keyword "content-box") -> Some Style.ClipContentBox
             | _ -> None
+        BackgroundOrigin =
+            match get "background-origin" with
+            | Some (Keyword "border-box") -> Some Style.ClipBorderBox
+            | Some (Keyword "padding-box") -> Some Style.ClipPaddingBox
+            | Some (Keyword "content-box") -> Some Style.ClipContentBox
+            | _ -> None
         BackgroundAttachment =
             match get "background-attachment" with
             | Some (Keyword "scroll") -> Some Style.AttachScroll

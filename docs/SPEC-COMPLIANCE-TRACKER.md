@@ -520,8 +520,14 @@ HTML tree construction — adoption agency / foster parenting / implied html-hea
 - [x] `thin/medium/thick`→0px; initial `border-width` 0 not `medium`. **`parseBorderWidth`
   maps thin/medium/thick→1/3/5px; border-width now defaults to medium (3px) when a style is
   set; used width forced to 0 for `none`/`hidden`. Shorthand recognizes the keywords.**
-- [ ] `background-origin` missing, default origin wrong (border-box vs padding-box);
-  `background-clip` ignored for images/gradients (`Paint.fs:921`).
+- [~] `background-origin`. **(experimental branch)** **Added `Style.BackgroundOrigin` (reuses the
+  BackgroundClip box values), parsed from the longhand, defaulting to padding-box. Paint resolves
+  background-position/size against this origin box (`getBackgroundOriginBounds`) instead of the
+  border box, so a positioned/sized background image on a bordered element now starts at the padding
+  edge. Verified visually (border-box→outer corner, padding-box default→inside border,
+  content-box→inside border+padding) and sim 137/137, storage 44/44 (`Paint.fs`, `Cascade.fs:3069`,
+  `Style.fs`).** Still pending: `background-clip` for image/gradient layers, and the `background`
+  shorthand doesn't yet split out origin/clip box-keywords.
 
 ### Med
 - [x] box-shadow named/`currentColor`/`hsl()`/etc. colors rendered black. **Shadow color now

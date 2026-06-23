@@ -195,6 +195,23 @@ let getBackgroundBounds (x: float) (y: float) (width: float) (height: float) (st
         let bh = height - border.Top.Width - border.Bottom.Width - padding.Top - padding.Bottom
         (bx, by, bw, bh)
 
+/// Background positioning area (background-origin). Unlike clip, this defaults to
+/// padding-box: background-position and background-size resolve against this box.
+let getBackgroundOriginBounds (x: float) (y: float) (width: float) (height: float) (style: Style.Style) : (float * float * float * float) =
+    let origin = style.BackgroundOrigin |> Option.defaultValue Style.ClipPaddingBox
+    let padding = style.BoxModel.Padding
+    let border = style.BoxModel.Border
+    match origin with
+    | Style.ClipBorderBox -> (x, y, width, height)
+    | Style.ClipPaddingBox ->
+        (x + border.Left.Width, y + border.Top.Width,
+         width - border.Left.Width - border.Right.Width,
+         height - border.Top.Width - border.Bottom.Width)
+    | Style.ClipContentBox ->
+        (x + border.Left.Width + padding.Left, y + border.Top.Width + padding.Top,
+         width - border.Left.Width - border.Right.Width - padding.Left - padding.Right,
+         height - border.Top.Width - border.Bottom.Width - padding.Top - padding.Bottom)
+
 /// Render text decoration line
 let renderTextDecoration (ops: ResizeArray<DrawOp>) (deco: Style.TextDecoration) (textColor: Color) (fontSize: float) (baselineY: float) (startX: float) (endX: float) =
     match deco.Line with
@@ -1008,8 +1025,11 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
                 | Ok bitmap ->
                     let imgW = float bitmap.W
                     let imgH = float bitmap.H
-                    let (finalW, finalH) = calculateBackgroundSize layerSize box.width bgH imgW imgH
-                    let (posX, posY) = calculateBackgroundPosition layerPosition x bgY box.width bgH finalW finalH
+                    // background-position / background-size resolve against the
+                    // background-origin box (default padding-box), not the border box.
+                    let (ox, oy, ow, oh) = getBackgroundOriginBounds x bgY box.width bgH style
+                    let (finalW, finalH) = calculateBackgroundSize layerSize ow oh imgW imgH
+                    let (posX, posY) = calculateBackgroundPosition layerPosition ox oy ow oh finalW finalH
                     match layerRepeat with
                     | Some Style.RepeatX ->
                         let mutable tileX = posX
