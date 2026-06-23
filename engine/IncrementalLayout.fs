@@ -3252,10 +3252,17 @@ let rec layoutIncremental
                         let shrinkToFitMode = availWidth > 50000.0
                         let isOutOfFlow = style.Position = Absolute || style.Position = Fixed
                         let isFloated = style.Float <> FloatNone
-                        match style.Display with
-                        | Block when not shrinkToFitMode && not isOutOfFlow && not isFloated ->
-                            availWidth - margin.Left - margin.Right
-                        | _ -> min contentWidth availWidth
+                        match style.WidthKeyword with
+                        // Intrinsic sizing (CSS Sizing 3). contentWidth is the content measured at
+                        // the available width, so this is exact for non-wrapping content and an
+                        // approximation otherwise (true max/min-content need an unconstrained relayout).
+                        | Some Style.MaxContent | Some Style.MinContent -> contentWidth
+                        | Some Style.FitContent -> min contentWidth availWidth
+                        | None ->
+                            match style.Display with
+                            | Block when not shrinkToFitMode && not isOutOfFlow && not isFloated ->
+                                availWidth - margin.Left - margin.Right
+                            | _ -> min contentWidth availWidth
 
             // Apply min/max width constraints
             let width =

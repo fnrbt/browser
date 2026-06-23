@@ -22,14 +22,18 @@ Risky refactors are developed on `spec-compliance-experimental` (branched off
   functionally complete (raster layers; gradient layers already worked).
 - **`position: sticky` (basic top inset)** — scroll-context stack; sticky box pins to the
   scrollport top as its scrolling ancestor scrolls. Bottom-clamp / other insets are TODO.
+- **Intrinsic-size keywords** — `width: max-content/min-content/fit-content` now shrink-to-fit
+  the content (`WidthKeyword`), instead of being treated as auto/full-width. Verified: 137/137
+  sim regression gate + in-browser (max/fit-content hug their text; auto fills). Exact for
+  non-wrapping content; min-content approximated as max-content (no unconstrained relayout yet).
 - **Elliptical `border-radius`** — the `<h> / <v>` syntax now sets per-corner vertical radii
   (`Border*RadiusY`); the overflow clip and background fill render elliptical corners via a
   new `roundedRectPathDataXY` + `FillPath` (no backend change). Verified in-browser
   (`150px/60px` ellipse, `90px/25px` wide corners, `40px` circular control). Borders still
   use the horizontal radius (elliptical border strokes TODO).
 
-Still on the risky list (not yet started): intrinsic-size keywords (`min/max/fit-content`),
-flexbox §9.7 resolution, table layout, WHATWG HTML tree construction, RTL/bidi, `@layer` ordering.
+Still on the risky list (not yet started): flexbox §9.7 resolution, table layout, WHATWG HTML
+tree construction, RTL/bidi, `@layer` ordering.
 
 **Regression gate found.** `--test` runs the **sim/layout tests first** (137/137 passing on this
 branch — my changes cause no layout regressions) and storage (all passing) before the JS-runtime
@@ -329,8 +333,10 @@ HTML tree construction — adoption agency / foster parenting / implied html-hea
   CSS Overflow 3 makes `visible` compute to `auto` when the other axis is a scrolling value, so
   clipping both is right; there is no case where exactly one axis should clip. Still open:
   `overflow:clip`/`scrollbar-gutter`/`overflow-clip-margin` absent; clips border box not padding box.
-- [ ] Intrinsic-size keywords `min-content/max-content/fit-content` unimplemented; shrink-to-fit
-  faked via 100000px sentinel.
+- [~] Intrinsic-size keywords `min-content/max-content/fit-content` unimplemented. **(experimental)
+  `width: max/min/fit-content` now shrink-to-fit the content via `WidthKeyword` (exact for
+  non-wrapping content; min-content approximated as max-content). Verified: 137/137 sim + visual.**
+  Height intrinsic keywords and true unconstrained min-content relayout still TODO.
 - [~] `vertical-align`: **`sub`/`super` implemented (subscripts lower ~0.2em, superscripts
   raise ~0.33em; `%` offsets parsed) — verified in-browser (H₂O, mc², footnotes, explicit
   super/sub spans).** `text-top`/`text-bottom` still missing; `middle` uses 0.5em x-height

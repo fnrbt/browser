@@ -58,6 +58,8 @@ type TableLayout = TableAuto | TableFixed
 /// Vertical alignment of an inline-level box. VLength is an explicit baseline
 /// offset (value, unit) — positive raises, negative lowers; e.g. "-0.16em".
 type VerticalAlign = Top | Middle | Bottom | Baseline | Sub | Super | VLength of float * string
+/// Intrinsic sizing keyword for width/height (CSS Sizing 3).
+type IntrinsicSize = MinContent | MaxContent | FitContent
 type EmptyCells = Show | Hide
 type CaptionSide = CaptionTop | CaptionBottom
 
@@ -264,6 +266,7 @@ type ContentValue =
 type Style = {
     Display: Display
     Width: float option
+    WidthKeyword: IntrinsicSize option   // width: min/max/fit-content (when set, Width is None)
     Height: float option
     BoxModel: BoxModel.BoxModel
     Color: Color
@@ -468,6 +471,7 @@ module Style =
     let defaults = {
         Display = Block
         Width = None
+        WidthKeyword = None
         Height = None
         BoxModel = BoxModel.BoxModel.defaults
         Color = Color.black

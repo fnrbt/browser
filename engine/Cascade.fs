@@ -2851,6 +2851,12 @@ let valueToStyle (ctx: Units.Context) (computed: Map<string, Value>) : Style.Sty
     {
         Display = display
         Width = get "width" |> Option.bind parseLength
+        WidthKeyword =
+            match get "width" with
+            | Some (Keyword "min-content") -> Some Style.MinContent
+            | Some (Keyword "max-content") -> Some Style.MaxContent
+            | Some (Keyword "fit-content") -> Some Style.FitContent
+            | _ -> None
         Height = get "height" |> Option.bind parseHeightLength
         BoxModel = boxModel
         Color = textColor
