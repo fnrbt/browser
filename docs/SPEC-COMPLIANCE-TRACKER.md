@@ -146,7 +146,9 @@ Status key: `[ ]` open · `[~]` partial · `[x]` done.
   (`IncrementalLayout.fs:1254,1507,…`).
 
 ### Med
-- [ ] System colors missing (`Canvas`, `CanvasText`, `ButtonFace`…).
+- [x] System colors missing. **Added the CSS Color 4 §7 system colors (Canvas, CanvasText,
+  ButtonFace/Text/Border, Field/Text, Highlight(Text), GrayText, Mark(Text), LinkText,
+  AccentColor…) as light-scheme defaults in `namedColors`.**
 - [~] Missing length units. **Added `pc`, `Q`, logical `vi`/`vb`, and small/large/dynamic
   viewport units (`svw/lvw/dvw/svh/…/dvmax`).** Still TODO: `cap`, `ic`, `lh`, `rlh` (need
   font/line-height in `Units.Context`) and container units `cq*` (need container context).

@@ -409,6 +409,28 @@ let namedColors = Map.ofList [
 
     // Transparent
     ("transparent", (0uy, 0uy, 0uy, 0uy))
+
+    // CSS Color 4 §7 system colors (resolved to light-scheme defaults; keys are lowercased
+    // by the caller, so these match case-insensitively).
+    ("canvas", (255uy, 255uy, 255uy, 255uy))
+    ("canvastext", (0uy, 0uy, 0uy, 255uy))
+    ("linktext", (0uy, 0uy, 238uy, 255uy))
+    ("visitedtext", (85uy, 26uy, 139uy, 255uy))
+    ("activetext", (255uy, 0uy, 0uy, 255uy))
+    ("buttonface", (239uy, 239uy, 239uy, 255uy))
+    ("buttontext", (0uy, 0uy, 0uy, 255uy))
+    ("buttonborder", (118uy, 118uy, 118uy, 255uy))
+    ("field", (255uy, 255uy, 255uy, 255uy))
+    ("fieldtext", (0uy, 0uy, 0uy, 255uy))
+    ("highlight", (181uy, 213uy, 255uy, 255uy))
+    ("highlighttext", (0uy, 0uy, 0uy, 255uy))
+    ("selecteditem", (181uy, 213uy, 255uy, 255uy))
+    ("selecteditemtext", (0uy, 0uy, 0uy, 255uy))
+    ("mark", (255uy, 255uy, 0uy, 255uy))
+    ("marktext", (0uy, 0uy, 0uy, 255uy))
+    ("graytext", (128uy, 128uy, 128uy, 255uy))
+    ("accentcolor", (26uy, 115uy, 232uy, 255uy))
+    ("accentcolortext", (255uy, 255uy, 255uy, 255uy))
 ]
 
 // ============================================================================
