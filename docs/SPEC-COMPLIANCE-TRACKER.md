@@ -295,17 +295,19 @@ HTML tree construction — adoption agency / foster parenting / implied html-hea
   (font/margin/border/flex/background/…).** Still TODO: the `all` shorthand property.
 - [ ] Shorthands don't reset omitted longhands — `background:red` keeps prior image;
   `border:1px solid` doesn't reset color; `font:` doesn't reset weight/style (`:1255-1719`).
-- [~] `@layer` cascade ordering. **(experimental branch)** **Block-form `@layer` now carries
-  precedence: `MatchedDecl.LayerOrder` (-1 = unlayered) is assigned by `computeLayerOrders`
-  (first-appearance order of layer name; re-opened named layers reuse their index) and the
-  `cascade` sort applies CSS Cascade §6.1 — layers outrank specificity; for normal decls a
-  later layer wins and unlayered beats every layer; for `!important` the order inverts (earlier
-  layer wins, unlayered important loses to layered). All-`-1` (non-layered) sort is byte-identical
-  to before, so non-layered pages are unaffected. Verified: 9-case fsi probe (later-layer-wins,
-  unlayered-beats-later-layer incl. the prior source-order bug, important-inversion,
-  layered-important-beats-unlayered, reopened-layer, + specificity/source-order/important
-  regressions) all pass.** Limitations: statement-form `@layer a, b, c;` ordering still dropped
-  at parse; layers nested inside `@media`/`@supports` stay unlayered (`:1190`,`:1240`,`:1819`).
+- [~] `@layer` cascade ordering. **(experimental branch)** **`@layer` now carries precedence:
+  `MatchedDecl.LayerOrder` (-1 = unlayered) is assigned by `computeLayerOrders` (first-appearance
+  order of layer name; re-opened named layers reuse their index) and the `cascade` sort applies
+  CSS Cascade §6.1 — layers outrank specificity; for normal decls a later layer wins and unlayered
+  beats every layer; for `!important` the order inverts (earlier layer wins, unlayered important
+  loses to layered). All-`-1` (non-layered) sort is byte-identical to before, so non-layered pages
+  are unaffected. Statement-form `@layer a, b, c;` is now parsed (new `LayerStatement` AST node)
+  and pre-registers names in declared order, so blocks reopening them out of source order use the
+  declared slot (the Tailwind `@layer reset, base, utilities;` pattern). Verified: 13-case fsi
+  probe — 9 precedence/regression cases + statement-form S1 (stmt fixes order → green) vs S2 (no
+  stmt, first-appearance → red) vs S3 (utilities-wins) + S4 (block-only regression) all pass.**
+  Limitations: layers nested inside `@media`/`@supports` stay unlayered; dotted layer names
+  (`a.b`) not modeled (`:1199`,`:1262`,`:1841`; parser `:3089`).
 
 ### Med
 - [ ] `@supports` whitelists known properties, never tests value/parse support; `selector()`

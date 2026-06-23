@@ -202,6 +202,8 @@ and StyleSheetItem =
     | SupportsRule of SupportsRule
     | PageRule of PageRule
     | LayerRule of LayerRule
+    /// Statement-form @layer a, b, c; — declares layer order without a block.
+    | LayerStatement of string list
     | ContainerRule of ContainerRule
     | PropertyRule of PropertyRule
     | ScopeRule of ScopeRule
@@ -3088,22 +3090,34 @@ and private parseFontFaceRule state =
 
 and private parseLayerRule state =
     skipWS state
-    // Check if block form (@layer name { ... }) or statement form (@layer name;)
-    let mutable name = ""
-    match cssPeekToken state with
-    | TIdent n ->
-        cssAdvanceToken state |> ignore
-        name <- n
-    | _ -> ()
+    // Parse the (possibly comma-separated) layer name list. A block form
+    // (@layer name { ... }) has at most one name; statement form
+    // (@layer a, b, c;) declares an ordering across several names.
+    let names = ResizeArray<string>()
+    let mutable parsing = true
+    while parsing do
+        skipWS state
+        match cssPeekToken state with
+        | TIdent n ->
+            cssAdvanceToken state |> ignore
+            names.Add n
+            skipWS state
+            match cssPeekToken state with
+            | TComma -> cssAdvanceToken state |> ignore
+            | _ -> parsing <- false
+        | _ -> parsing <- false
     skipWS state
     match cssPeekToken state with
     | TLBrace ->
         cssExpectLBrace state
         let items = parseBlockItems state
-        Some (LayerRule { Name = (if name = "" then None else Some name); Items = items })
+        let name = if names.Count > 0 then Some names.[0] else None
+        Some (LayerRule { Name = name; Items = items })
     | TSemi ->
         cssAdvanceToken state |> ignore
-        None  // Statement form - just ordering declaration, skip
+        // Statement form: an ordering declaration. Retain the names so the
+        // cascade can pre-register layer precedence (CSS Cascade §6.4.1).
+        if names.Count > 0 then Some (LayerStatement (List.ofSeq names)) else None
     | _ ->
         // Skip to next semicolon or brace block
         skipUntil state TSemi

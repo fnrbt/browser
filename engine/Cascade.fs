@@ -158,6 +158,11 @@ let indexStylesheet (stylesheet: StyleSheet) : IndexedStylesheet =
             // evaluation. Keep them as a source-ordered fallback bucket.
             otherRules <- { Item = item; ItemIndex = ruleIndex } :: otherRules
             ruleIndex <- ruleIndex + 1
+        | CssParser.LayerStatement _ as item ->
+            // Statement-form @layer a, b, c; carries no decls but pre-declares layer
+            // order; keep it in source position so computeLayerOrders can register names.
+            otherRules <- { Item = item; ItemIndex = ruleIndex } :: otherRules
+            ruleIndex <- ruleIndex + 1
         | _ ->
             ruleIndex <- ruleIndex + 1
 
@@ -1187,28 +1192,35 @@ let matchRules (stylesheet: StyleSheet) (elem: Element) (interactiveState: Mutab
 
 /// Assign each top-level @layer in OtherRules a precedence index (CSS Cascade §6.1).
 /// Layers are ordered by first appearance of their name (anonymous layers each get a
-/// fresh index); a re-opened named layer reuses its original index. Returns a map
-/// ItemIndex -> layerIndex covering only LayerRule items; callers default missing
-/// items to -1 (unlayered). NOTE: statement-form ordering (@layer a, b;) and layers
+/// fresh index); a re-opened named layer reuses its original index. Statement-form
+/// @layer a, b, c; pre-registers names in declared order (so blocks reopening them
+/// reuse those slots). Returns a map ItemIndex -> layerIndex covering only block-form
+/// LayerRule items; callers default missing items to -1 (unlayered). NOTE: layers
 /// nested inside @media/@supports are not yet captured — those rules stay unlayered.
 let computeLayerOrders (otherRules: IndexedStyleSheetItem list) : Map<int, int> =
     let mutable nameToIndex = Map.empty<string, int>
     let mutable next = 0
     let mutable result = Map.empty<int, int>
+    let registerName n =
+        match Map.tryFind n nameToIndex with
+        | Some existing -> existing
+        | None ->
+            let i = next
+            nameToIndex <- Map.add n i nameToIndex
+            next <- next + 1
+            i
     for item in otherRules do
         match item.Item with
+        | CssParser.LayerStatement names ->
+            // Pre-declare layer order; @layer a, b, c; fixes a < b < c upfront so a
+            // later-appearing block reopening one of them reuses its declared slot.
+            for n in names do registerName n |> ignore
         | CssParser.LayerRule lr ->
             let idx =
                 match lr.Name with
-                | Some n ->
-                    match Map.tryFind n nameToIndex with
-                    | Some existing -> existing
-                    | None ->
-                        let i = next
-                        nameToIndex <- Map.add n i nameToIndex
-                        next <- next + 1
-                        i
+                | Some n -> registerName n
                 | None ->
+                    // Anonymous layer: always a fresh, unshareable slot.
                     let i = next
                     next <- next + 1
                     i
