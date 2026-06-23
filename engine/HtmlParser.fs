@@ -595,7 +595,8 @@ and private parseChildrenNs (ns: Namespace) (state: ParserState<Token>) stopTag 
         | TEof -> cont <- false
         | TCloseTag name when
             (match stopTag with
-             | Some expected -> name = expected
+             // End tags match their start tag case-insensitively (<DIV>…</div>).
+             | Some expected -> System.String.Equals(name, expected, System.StringComparison.OrdinalIgnoreCase)
              | None -> false) ->
             htmlAdvanceToken state |> ignore
             cont <- false

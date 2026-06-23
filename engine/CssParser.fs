@@ -2030,8 +2030,8 @@ let rec private parseBaseSelector state =
         Universal
     | _ -> failwith "Expected selector"
 
-and private parsePseudoClass name =
-    match name with
+and private parsePseudoClass (name: string) =
+    match name.ToLowerInvariant() with  // pseudo-class names are ASCII case-insensitive
     | "hover" -> Hover
     | "focus" -> Focus
     | "focus-within" -> FocusWithin
@@ -2130,8 +2130,8 @@ and private parseNthPattern (arg: string) : NthPattern =
                 // Default to 0 (no match)
                 NthNumber 0
 
-and private parsePseudoElement name =
-    match name with
+and private parsePseudoElement (name: string) =
+    match name.ToLowerInvariant() with  // pseudo-element names are ASCII case-insensitive
     | "before" -> Before
     | "after" -> After
     | other -> UnknownPseudoElement other  // tolerate ::first-line/::marker/etc. (don't drop the rule)

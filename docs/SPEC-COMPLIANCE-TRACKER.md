@@ -64,7 +64,8 @@ Status key: `[ ]` open · `[~]` partial · `[x]` done.
 
 ### Med
 - [ ] No foster parenting for misnested table content (`:601-628`).
-- [ ] Case-sensitive open/close matching — `<DIV>…</div>` drops `</div>` (`:607-610`).
+- [x] Case-sensitive open/close matching — `<DIV>…</div>` drops `</div>`. **Close-tag match is
+  now `OrdinalIgnoreCase`; verified `<DIV><span>x</span></div>` keeps the span.**
 - [ ] `<textarea>`/`<title>` not RCDATA; `<xmp>/<iframe>/<noembed>/<noframes>` not RAWTEXT
   (`rawTextElements`=script/style/noscript, `:319`).
 - [x] Numeric refs: no C1 (0x80-0x9F)→Win-1252 remap; no 0/surrogate/>0x10FFFF→U+FFFD.
@@ -181,8 +182,10 @@ Status key: `[ ]` open · `[~]` partial · `[x]` done.
 - [x] `~=` mis-implemented as substring `*=`. **Added `TTildeEquals` token + `AttrIncludes`
   op; `matchesAttribute` now does whitespace-list membership ([rel~=no] no longer matches
   "nofollow").**
-- [ ] HTML case-insensitivity not applied to type/attribute/pseudo names — `DIV`, `[DATA-X]`,
-  `:HOVER` fail/throw (`Cascade.fs:407,412`; `CssParser.fs:1972,1993`).
+- [~] HTML case-insensitivity not applied to type/attribute/pseudo names. **Type selectors
+  now match via exact-or-`OrdinalIgnoreCase` (`DIV`↔`<div>`, allocation-free fast path);
+  pseudo-class/element names lowercased at parse (`:HOVER`, `::Before`).** Attribute *names*
+  still case-sensitive (TODO).
 - [ ] `[attr=v i]`/`[s]` case-flags unsupported (`:411-438`); namespaces + `||` combinator absent.
 - [x] `An+B` sign tokens dropped — `2n + 1`, `2n - 1` corrupted. **Token rejoin now keeps
   `TPlus`/`TMinus`; verified `2n+1`→(2,1), `2n - 1`→(2,-1), `-n+3`→(-1,3), odd/even/n/3.**

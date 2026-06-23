@@ -403,9 +403,13 @@ type StyleState() =
     /// Get statistics
     member _.Stats = (prevStyles.Count, dirtyElements.Count)
 
-/// Check if simple selector matches element (without combinators)
+/// Check if simple selector matches element (without combinators).
+/// Type/element names are ASCII case-insensitive in HTML; try exact equality first
+/// (the common case, no allocation) then fall back to an allocation-free ordinal-ignore-case
+/// comparison so `DIV`/`<div>` and mixed-case tags match.
 let matchesSimple (elem: Node) (tag: string) : bool =
-    Dom.Node.tagName elem = tag
+    let t = Dom.Node.tagName elem
+    t = tag || System.String.Equals(t, tag, System.StringComparison.OrdinalIgnoreCase)
 
 /// Check if attribute selector matches
 let private matchesAttribute (elem: Element) (attrName: string) (op: CssParser.AttributeOp) (value: string option) : bool =
