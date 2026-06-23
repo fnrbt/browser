@@ -402,8 +402,11 @@ HTML tree construction — adoption agency / foster parenting / implied html-hea
 ## 12. Backgrounds / borders (`Paint.fs`, `Cascade.fs`, `Style.fs`) vs Backgrounds-3
 
 ### High
-- [ ] No multiple background layers — single-valued fields; only first `url()`; `background`
-  shorthand collapses to image *or* color (`Style.fs:268-276`; `Cascade.fs:1257-1280`).
+- [~] No multiple background layers. **(experimental branch)** **Raster image layers now render:
+  `BackgroundImages` holds all `url()` layers (from the longhand and the `background` shorthand);
+  Paint draws them bottom-up so the first-listed paints on top — verified in-browser (red-on-blue
+  two-layer test).** Limitation: position/size/repeat still shared across layers; `background`
+  shorthand still collapses image vs color.
 - [ ] `border-image` entirely absent.
 - [x] `groove/ridge/inset/outset` render as nothing. **Added `Groove/Ridge/Inset/Outset/
   Hidden` to `BorderStyle`; parse them in `parseBorderStyle`; Paint renders 3D bevels via

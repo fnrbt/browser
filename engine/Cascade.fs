@@ -1329,20 +1329,9 @@ let expandShorthand (decl: MatchedDecl) : MatchedDecl list =
             // will substitute and re-parse it as a gradient at compute time.
             [{ decl with Property = "background-image" }]
         | Keyword s when s.Contains("url(") ->
-            // Extract just the first url() value for background-image
-            let urlStart = s.IndexOf("url(")
-            // Find matching close paren, handling nested quotes
-            let mutable depth = 0
-            let mutable i = urlStart + 4
-            let mutable urlEnd = s.Length
-            while i < s.Length do
-                if s.[i] = '(' then depth <- depth + 1
-                elif s.[i] = ')' then
-                    if depth = 0 then urlEnd <- i + 1; i <- s.Length // break
-                    else depth <- depth - 1
-                i <- i + 1
-            let urlPart = s.Substring(urlStart, urlEnd - urlStart)
-            [{ decl with Property = "background-image"; Value = Keyword urlPart }]
+            // Keep the whole value so every url() layer survives (multi-image backgrounds);
+            // computeStyle's extractAllUrls pulls the urls out and ignores other tokens.
+            [{ decl with Property = "background-image"; Value = Keyword s }]
         | _ -> [{ decl with Property = "background-color" }]
     | "padding" | "margin" ->
         // padding/margin: 20px / 10px 20px / 10px 20px 30px / 10px 20px 30px 40px
@@ -2550,6 +2539,32 @@ let private parseAnimationRange (raw: string) : Style.RangeBound * Style.RangeBo
     | [a] -> (parseRangeBound a, Style.RangeNormal)
     | a :: b :: _ -> (parseRangeBound a, parseRangeBound b)
 
+/// Extract every url() target (unquoted) from a value string, in source order.
+/// Used for multi-layer background-image (e.g. "url(a.png), url(b.png)").
+let private extractAllUrls (s: string) : string list =
+    let urls = ResizeArray<string>()
+    let mutable idx = s.IndexOf("url(")
+    while idx >= 0 do
+        let urlStart = idx + 4
+        let mutable depth = 0
+        let mutable i = urlStart
+        let mutable urlEnd = s.Length
+        let mutable found = false
+        while i < s.Length && not found do
+            (if s.[i] = '(' then depth <- depth + 1
+             elif s.[i] = ')' then
+                 if depth = 0 then urlEnd <- i; found <- true
+                 else depth <- depth - 1)
+            i <- i + 1
+        let inner = s.Substring(urlStart, urlEnd - urlStart).Trim()
+        let cleaned =
+            if inner.Length >= 2 && ((inner.StartsWith("\"") && inner.EndsWith("\"")) || (inner.StartsWith("'") && inner.EndsWith("'")))
+            then inner.Substring(1, inner.Length - 2)
+            else inner
+        if cleaned.Length > 0 then urls.Add(cleaned)
+        idx <- s.IndexOf("url(", max urlEnd (idx + 4))
+    List.ofSeq urls
+
 /// Convert CSS Value to Style properties with unit resolution
 let valueToStyle (ctx: Units.Context) (computed: Map<string, Value>) : Style.Style =
     let get (key: string) : Value option =
@@ -2795,31 +2810,14 @@ let valueToStyle (ctx: Units.Context) (computed: Map<string, Value>) : Style.Sty
         BoxModel = boxModel
         Color = textColor
         BackgroundColor = get "background-color" |> Option.bind parseColor
-        BackgroundImage =
+        BackgroundImages =
             match get "background-image" with
-            | Some (Keyword s) when s.Contains("url(") ->
-                // Extract URL from first url() in the value (may be multi-layer like "url(...), linear-gradient(...)")
-                let urlStart = s.IndexOf("url(") + 4
-                // Find matching close paren
-                let mutable depth = 0
-                let mutable i = urlStart
-                let mutable urlEnd = s.Length
-                let mutable found = false
-                while i < s.Length && not found do
-                    if s.[i] = '(' then depth <- depth + 1
-                    elif s.[i] = ')' then
-                        if depth = 0 then urlEnd <- i; found <- true
-                        else depth <- depth - 1
-                    i <- i + 1
-                let inner = s.Substring(urlStart, urlEnd - urlStart).Trim()
-                if inner.Length > 0 then
-                    if (inner.StartsWith("\"") && inner.EndsWith("\"")) ||
-                       (inner.StartsWith("'") && inner.EndsWith("'")) then
-                        Some (inner.Substring(1, inner.Length - 2))
-                    else
-                        Some inner
-                else
-                    None
+            | Some (Keyword s) when s.Contains("url(") -> extractAllUrls s
+            | _ -> []
+        BackgroundImage =
+            // First (top) raster layer, for back-compat (box-decoration checks etc.).
+            match get "background-image" with
+            | Some (Keyword s) when s.Contains("url(") -> extractAllUrls s |> List.tryHead
             | _ -> None
         BackgroundGradients =
             // Convert a CssParser gradient layer to a Style gradient.

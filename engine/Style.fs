@@ -268,7 +268,8 @@ type Style = {
     BoxModel: BoxModel.BoxModel
     Color: Color
     BackgroundColor: Color option
-    BackgroundImage: string option
+    BackgroundImage: string option       // first (top) raster layer, back-compat
+    BackgroundImages: string list        // all raster image layers, source order (first paints on top)
     // Background gradient layers, in CSS source order (first layer paints on top).
     BackgroundGradients: Gradient list
     BackgroundSize: BackgroundSize option
@@ -463,6 +464,7 @@ module Style =
         Color = Color.black
         BackgroundColor = None
         BackgroundImage = None
+        BackgroundImages = []
         BackgroundGradients = []
         BackgroundSize = None
         BackgroundPosition = None

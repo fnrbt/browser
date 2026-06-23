@@ -903,9 +903,13 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
             ops.Add(SetFillColor bg)
             ops.Add(fillRectWithRadius bx by bw bh style)
          | None -> ())
-        // Background-image (url) layer (on top of color)
-        (
-            match style.BackgroundImage with
+        // Background-image (url) layers, painted bottom-up so the first-listed layer is on top.
+        let bgImageLayers =
+            match style.BackgroundImages with
+            | [] -> (match style.BackgroundImage with Some u -> [u] | None -> [])
+            | xs -> xs
+        for url in List.rev bgImageLayers do
+            match Some url with
             | Some url when Browser.ImageLoader.isSvgUrl url ->
                 // SVG background image: render through our SVG pipeline
                 match Browser.ImageLoader.loadSvgContent url with
@@ -943,7 +947,6 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
                         ops.Add(DrawImage(posX, posY, finalW, finalH, bitmap))
                 | Error _ -> ()
             | None -> ()
-        )
         // Background gradient layers (above color/image; last-listed paints first)
         let bgRadius = style.BorderRadius
         for gradient in List.rev style.BackgroundGradients do
