@@ -597,6 +597,18 @@ let rec private parseElementNs (ns: Namespace) (state: ParserState<Token>) =
         else
             // Regular element with children - pass namespace to children
             let children = parseChildrenNs elemNs state (Some name)
+            // A single newline immediately after <pre>/<listing> is ignored (spec).
+            let children =
+                match name.ToLowerInvariant() with
+                | "pre" | "listing" ->
+                    match children with
+                    | Text t :: rest ->
+                        let t' = if t.StartsWith("\r\n") then t.Substring(2)
+                                 elif t.StartsWith("\n") then t.Substring(1)
+                                 else t
+                        if t' = "" then rest elif System.Object.ReferenceEquals(t', t) || t' = t then children else Text t' :: rest
+                    | _ -> children
+                | _ -> children
             Element (name, elemNs, attrs, children)
     | TEof -> failwith "Unexpected end of input"
     | tok -> failwith (sprintf "Unexpected token: %A" tok)

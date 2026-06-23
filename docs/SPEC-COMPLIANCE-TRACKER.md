@@ -121,8 +121,8 @@ HTML tree construction — adoption agency / foster parenting / implied html-hea
 
 ### Low
 - [~] NULL not → U+FFFD; `implicitlyCloses` whitelist incomplete (no `<p>` close in button
-  scope); `<?…?>` ends at `?>` not first `>`. **`<textarea>` leading-newline now stripped;
-  duplicate attribute names now drop to the first occurrence.** (`<pre>` newline, NULL still TODO.)
+  scope); `<?…?>` ends at `?>` not first `>`. **`<textarea>`/`<pre>`/`<listing>` leading-newline
+  stripped; duplicate attribute names drop to the first occurrence.** (NULL→U+FFFD still TODO.)
 
 ## 2. UA default stylesheet (`UserAgentCss.fs`) vs HTML Rendering
 
