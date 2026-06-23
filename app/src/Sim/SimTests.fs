@@ -1425,7 +1425,7 @@ let private testStyleCacheIncludesUnitContext () =
                 "width", Browser.CssParser.Length (100.0, "%")
                 "height", Browser.CssParser.Length (100.0, "%")
             ]
-        let cache = Browser.Cascade.StyleCache()
+        let cache = Browser.Cascade.createStyleCache ()
         let wideCtx =
             { Browser.Units.Context.defaults with
                 ContainingWidth = Some 1178.0
@@ -1434,8 +1434,8 @@ let private testStyleCacheIncludesUnitContext () =
             { Browser.Units.Context.defaults with
                 ContainingWidth = Some 126.0
                 ContainingHeight = Some 94.5 }
-        let wide = cache.GetOrAdd(wideCtx, computed, fun () -> Browser.Cascade.valueToStyle wideCtx computed)
-        let narrow = cache.GetOrAdd(narrowCtx, computed, fun () -> Browser.Cascade.valueToStyle narrowCtx computed)
+        let wide = Browser.Cascade.styleCacheGetOrAdd cache wideCtx computed (fun () -> Browser.Cascade.valueToStyle wideCtx computed)
+        let narrow = Browser.Cascade.styleCacheGetOrAdd cache narrowCtx computed (fun () -> Browser.Cascade.valueToStyle narrowCtx computed)
         let passed =
             wide.Width = Some 1178.0
             && wide.Height = Some 883.5
@@ -1672,7 +1672,7 @@ let private layoutFor (html: string) (width: float) =
     let ctx = Browser.Units.Context.defaults
     let stats = Browser.IncrementalLayout.createStats()
     let indexed = Browser.Cascade.indexStylesheet stylesheet
-    let styleCache = Browser.Cascade.StyleCache()
+    let styleCache = Browser.Cascade.createStyleCache ()
     let (layoutBox, _) =
         Browser.IncrementalLayout.layoutIncremental
             mutableRoot width Map.empty stylesheet ctx Map.empty stats None (Some indexed) (Some styleCache) [] []

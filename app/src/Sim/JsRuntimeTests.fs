@@ -745,7 +745,7 @@ let rec private linearityExprExists predicate expr =
     | Linearity.LCallIndirect(_, _, _, body)
     | Linearity.LClosureCall(_, _, _, body) -> linearityExprExists predicate body
     | Linearity.LLetCont(_, _, _, contBody, body) -> linearityExprExists predicate contBody || linearityExprExists predicate body
-    | Linearity.LIf(_, thn, els) -> linearityExprExists predicate thn || linearityExprExists predicate els
+    | Linearity.LIfJsBool(_, thn, els) | Linearity.LIfRawBool(_, thn, els) -> linearityExprExists predicate thn || linearityExprExists predicate els
     | Linearity.LTry(body, catches, catchAll) ->
         linearityExprExists predicate body
         || (catches |> List.exists (fun (_, _, h) -> linearityExprExists predicate h))
@@ -793,7 +793,7 @@ let private testLinearityDropSubstitution () =
                 RejectedContName = Some rejected
             } prog
         let rec rejectedBranchHasStaleDrop = function
-            | Linearity.LIf(_, thn, els) -> linearityContainsDrop droppedParam thn || rejectedBranchHasStaleDrop els
+            | Linearity.LIfJsBool(_, thn, els) | Linearity.LIfRawBool(_, thn, els) -> linearityContainsDrop droppedParam thn || rejectedBranchHasStaleDrop els
             | Linearity.LLetVal(_, _, body)
             | Linearity.LLetPrim(_, _, _, body)
             | Linearity.LLetDup(_, _, _, body)
@@ -1000,7 +1000,7 @@ let private testLinearityAwaitResumeCapturesVisibleAsyncRejectByOrigin () =
             | Linearity.LCallIndirect(_, _, _, body)
             | Linearity.LClosureCall(_, _, _, body) -> closureCapturesAsyncReject body
             | Linearity.LLetCont(_, _, _, contBody, body) -> closureCapturesAsyncReject contBody || closureCapturesAsyncReject body
-            | Linearity.LIf(_, thn, els) -> closureCapturesAsyncReject thn || closureCapturesAsyncReject els
+            | Linearity.LIfJsBool(_, thn, els) | Linearity.LIfRawBool(_, thn, els) -> closureCapturesAsyncReject thn || closureCapturesAsyncReject els
             | Linearity.LTry(body, catches, catchAll) ->
                 closureCapturesAsyncReject body
                 || (catches |> List.exists (fun (_, _, handler) -> closureCapturesAsyncReject handler))
@@ -1120,7 +1120,7 @@ let private testLinearityAwaitResumeSynthesizesEnvForRequiredCapture () =
             | Linearity.LLetCont(_, _, _, contBody, body) ->
                 walk contBody
                 walk body
-            | Linearity.LIf(_, thn, els) ->
+            | Linearity.LIfJsBool(_, thn, els) | Linearity.LIfRawBool(_, thn, els) ->
                 walk thn
                 walk els
             | Linearity.LTry(body, catches, catchAll) ->
@@ -1247,7 +1247,7 @@ let private testLinearityAwaitResumePropagatesRequiredCaptureThroughEscapingBoun
             | Linearity.LLetCont(_, _, _, contBody, body) ->
                 walk inLoop contBody
                 walk inLoop body
-            | Linearity.LIf(_, thn, els) ->
+            | Linearity.LIfJsBool(_, thn, els) | Linearity.LIfRawBool(_, thn, els) ->
                 walk inLoop thn
                 walk inLoop els
             | Linearity.LTry(body, catches, catchAll) ->
@@ -1435,7 +1435,7 @@ let private testLinearityAwaitResumePayloadlessThrowRejectsOriginalValue () =
                 fnApplyUsesConstArg valueConsts (Map.add arr constArg arrayConsts) body
             | Linearity.LLetJsNewArray(_, _, body) -> continueWith body
             | Linearity.LLetCont(_, _, _, contBody, body) -> continueWith contBody || continueWith body
-            | Linearity.LIf(_, thn, els) -> continueWith thn || continueWith els
+            | Linearity.LIfJsBool(_, thn, els) | Linearity.LIfRawBool(_, thn, els) -> continueWith thn || continueWith els
             | Linearity.LTry(body, catches, catchAll) ->
                 continueWith body
                 || (catches |> List.exists (fun (_, _, handler) -> continueWith handler))
@@ -1531,7 +1531,7 @@ let private testLinearityAwaitResumeBranchesFreshenContinuationBodies () =
             | Linearity.LCall(_, _, _, body)
             | Linearity.LCallIndirect(_, _, _, body)
             | Linearity.LClosureCall(_, _, _, body) -> collectContNames body
-            | Linearity.LIf(_, thn, els) -> collectContNames thn @ collectContNames els
+            | Linearity.LIfJsBool(_, thn, els) | Linearity.LIfRawBool(_, thn, els) -> collectContNames thn @ collectContNames els
             | Linearity.LTry(body, catches, catchAll) ->
                 collectContNames body
                 @ (catches |> List.collect (fun (_, _, handler) -> collectContNames handler))
@@ -1766,7 +1766,7 @@ let private testLinearityAwaitResumeOutcomeParamAbi () =
                 | Linearity.LClosureCall(_, _, _, body) -> loop body
                 | Linearity.LLetCont(_, _, _, contBody, body) ->
                     match loop contBody with Some found -> Some found | None -> loop body
-                | Linearity.LIf(_, thn, els) ->
+                | Linearity.LIfJsBool(_, thn, els) | Linearity.LIfRawBool(_, thn, els) ->
                     match loop thn with Some found -> Some found | None -> loop els
                 | Linearity.LTry(body, catches, catchAll) ->
                     match loop body with
@@ -1895,7 +1895,7 @@ let private testLoweredAwaitResumeClosureCarriesEnvCallMeta () =
             | Low.PushCatch(_, body)
             | Low.PopCatch(body) ->
                 callMetaStores body
-            | Low.Case(_, thn, els) ->
+            | Low.CaseJsBool(_, thn, els) | Low.CaseRawBool(_, thn, els) ->
                 callMetaStores thn @ callMetaStores els
             | Low.MultiLabel blocks ->
                 blocks |> List.collect (fun (_, _, body) -> callMetaStores body)
