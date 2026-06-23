@@ -184,7 +184,8 @@ Status key: `[ ]` open · `[~]` partial · `[x]` done.
 - [ ] HTML case-insensitivity not applied to type/attribute/pseudo names — `DIV`, `[DATA-X]`,
   `:HOVER` fail/throw (`Cascade.fs:407,412`; `CssParser.fs:1972,1993`).
 - [ ] `[attr=v i]`/`[s]` case-flags unsupported (`:411-438`); namespaces + `||` combinator absent.
-- [ ] `An+B` sign tokens dropped — `2n + 1`, `2n - 1` corrupted (`:2111-2114`).
+- [x] `An+B` sign tokens dropped — `2n + 1`, `2n - 1` corrupted. **Token rejoin now keeps
+  `TPlus`/`TMinus`; verified `2n+1`→(2,1), `2n - 1`→(2,-1), `-n+3`→(-1,3), odd/even/n/3.**
 - [ ] `:lang()` doesn't inherit from ancestors; no list/wildcard.
 
 ### Low

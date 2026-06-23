@@ -2152,6 +2152,8 @@ and private parseNthPseudoClass state name =
             |> List.choose (function
                 | TIdent s -> Some s
                 | TNumber n -> Some (string (int n))
+                | TPlus -> Some "+"   // keep An+B signs (e.g. 2n + 1, -n+3)
+                | TMinus -> Some "-"
                 | _ -> None)
             |> String.concat ""
         let pattern = parseNthPattern argStr
