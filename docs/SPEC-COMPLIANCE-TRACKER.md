@@ -292,8 +292,10 @@ HTML tree construction — adoption agency / foster parenting / implied html-hea
   IncrementalLayout clamp sites; min now wins. Verified via fsi.**
 - [ ] Parent/child margin collapse discards parent's own margin, doesn't transfer out
   (`:302-314,3092`); empty-block self/through-collapse absent.
-- [ ] `overflow-x`/`overflow-y` not independent (`Paint.fs:2240-2252`); `overflow:clip`/
-  `scrollbar-gutter`/`overflow-clip-margin` absent; clips border box not padding box.
+- [~] `overflow-x`/`overflow-y` "not independent" — **on review this is effectively correct**:
+  CSS Overflow 3 makes `visible` compute to `auto` when the other axis is a scrolling value, so
+  clipping both is right; there is no case where exactly one axis should clip. Still open:
+  `overflow:clip`/`scrollbar-gutter`/`overflow-clip-margin` absent; clips border box not padding box.
 - [ ] Intrinsic-size keywords `min-content/max-content/fit-content` unimplemented; shrink-to-fit
   faked via 100000px sentinel.
 - [~] `vertical-align`: **`sub`/`super` implemented (subscripts lower ~0.2em, superscripts
