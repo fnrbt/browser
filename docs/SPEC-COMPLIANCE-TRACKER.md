@@ -11,6 +11,19 @@ bounded · **Low** = edge cases / cosmetic.
 
 Status key: `[ ]` open · `[~]` partial · `[x]` done.
 
+## Experimental branch (`spec-compliance-experimental`)
+
+Risky refactors are developed on `spec-compliance-experimental` (branched off
+`spec-compliance-fixes`) so master/the clean branch stay safe. Landed & screenshot-verified:
+- **Multiple background image layers** — `BackgroundImages` list; Paint draws layers bottom-up
+  (first-listed on top). Shared position/size/repeat is a known limitation.
+- **`position: sticky` (basic top inset)** — scroll-context stack; sticky box pins to the
+  scrollport top as its scrolling ancestor scrolls. Bottom-clamp / other insets are TODO.
+
+Still on the risky list (not yet started): per-layer background position/size, intrinsic-size
+keywords (`min/max/fit-content`), elliptical `border-radius`, flexbox §9.7 resolution, table
+layout, WHATWG HTML tree construction, RTL/bidi, `@layer` ordering.
+
 ## Progress (2026-06-23, branch `spec-compliance-fixes`)
 
 ~30 fixes committed, resolving every safely-addressable item (see the `[x]`/`[~]` entries
