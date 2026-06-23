@@ -235,7 +235,8 @@ let private parseAttrs (state: LexerState) =
         else
             let posBefore = state.Pos
             let attr = parseAttr state
-            if fst attr <> "" then
+            // Drop duplicate attribute names — the spec keeps the first occurrence.
+            if fst attr <> "" && not (attrs |> List.exists (fun (n, _) -> n = fst attr)) then
                 attrs <- attr :: attrs
             skipWhitespace state
             if state.Pos = posBefore then

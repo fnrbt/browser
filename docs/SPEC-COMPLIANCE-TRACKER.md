@@ -81,9 +81,9 @@ Status key: `[ ]` open · `[~]` partial · `[x]` done.
 - [ ] Throw past per-tag try/catch collapses whole document to `<span>` (`:652-663`).
 
 ### Low
-- [~] NULL not → U+FFFD; duplicate attributes kept (spec keeps first); `implicitlyCloses`
-  whitelist incomplete (no `<p>` close in button scope); `<?…?>` ends at `?>` not first `>`.
-  **`<textarea>` leading-newline now stripped** (`<pre>` still TODO).
+- [~] NULL not → U+FFFD; `implicitlyCloses` whitelist incomplete (no `<p>` close in button
+  scope); `<?…?>` ends at `?>` not first `>`. **`<textarea>` leading-newline now stripped;
+  duplicate attribute names now drop to the first occurrence.** (`<pre>` newline, NULL still TODO.)
 
 ## 2. UA default stylesheet (`UserAgentCss.fs`) vs HTML Rendering
 
