@@ -4,7 +4,9 @@ module Browser.Style
 open Browser.DrawOp
 open Browser.BoxModel
 
-type Display = Block | Inline | InlineBlock | Flex | InlineFlex | Grid | Table | TableRow | TableCell | DisplayNone
+// FlowRoot is block-level flow layout that establishes an independent block formatting
+// context (display: flow-root); it lays out like Block but always creates a BFC.
+type Display = Block | Inline | InlineBlock | Flex | InlineFlex | Grid | Table | TableRow | TableCell | FlowRoot | DisplayNone
 type FlexDirection = Row | Column | RowReverse | ColumnReverse
 
 // Flexbox container properties

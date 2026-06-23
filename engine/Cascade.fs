@@ -2613,9 +2613,22 @@ let valueToStyle (ctx: Units.Context) (computed: Map<string, Value>) : Style.Sty
         | Some (Keyword "flex") -> Flex
         | Some (Keyword "inline-flex") -> InlineFlex
         | Some (Keyword "grid") -> Grid
+        | Some (Keyword "inline-grid") -> Grid  // no separate inline-grid box; lay out as grid
+        | Some (Keyword "flow-root") -> FlowRoot
         | Some (Keyword "table") -> Table
         | Some (Keyword "table-row") -> TableRow
         | Some (Keyword "table-cell") -> TableCell
+        // Two-value display syntax (<outside> <inside>), CSS Display 3 §2.
+        | Some (Keyword "block flow") -> Block
+        | Some (Keyword "inline flow") -> Inline
+        | Some (Keyword "block flow-root") -> FlowRoot
+        | Some (Keyword "inline flow-root") -> InlineBlock
+        | Some (Keyword "block flex") -> Flex
+        | Some (Keyword "inline flex") -> InlineFlex
+        | Some (Keyword "block grid") -> Grid
+        | Some (Keyword "inline grid") -> Grid
+        | Some (Keyword "block table") -> Table
+        | Some (Keyword "inline table") -> Table
         | _ -> Block
 
     // Parse per-side padding (prefer specific, fall back to shorthand)

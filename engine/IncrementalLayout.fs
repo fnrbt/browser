@@ -290,6 +290,8 @@ let createsBFC (style: Style.Style) : bool =
     style.Position = Absolute || style.Position = Fixed ||
     // Inline-block creates BFC
     style.Display = InlineBlock ||
+    // flow-root exists precisely to establish an independent BFC
+    style.Display = FlowRoot ||
     // Table cells create BFC
     style.Display = TableCell ||
     // Flex and Grid containers create BFC

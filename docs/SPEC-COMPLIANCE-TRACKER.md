@@ -314,13 +314,16 @@ Status key: `[ ]` open · `[~]` partial · `[x]` done.
 
 ### High
 - [ ] `display:contents` renders a full block instead of eliding.
-- [ ] `display:flow-root` no BFC guarantee — modern clearfix broken.
-- [ ] `inline-grid` becomes block. (All → `Block` at `Cascade.fs:2544`.)
+- [x] `display:flow-root` no BFC guarantee. **Added `FlowRoot` Display case; lays out via the
+  block-flow default arm and `createsBFC` returns true for it — modern clearfix now works.**
+- [~] `inline-grid` becomes block. **Now maps to `Grid` (grid layout).** Outer display is still
+  block-level, not inline-level (no separate inline-grid box).
 
 ### Med
-- [ ] Two-value syntax (`inline flex`, `block flow-root`) → Block; no blockification/
-  inlinification (floated/abspos inline not blockified; flex/grid items keep inline display);
-  layout branches on tag name not computed display (R1).
+- [x] Two-value syntax (`inline flex`, `block flow-root`, …). **Mapped in the display parser
+  (block/inline flow|flow-root|flex|grid|table → the right inner display).**
+- [ ] No blockification/inlinification (floated/abspos inline not blockified; flex/grid items
+  keep inline display); layout branches on tag name not computed display (R1).
 
 ### Low
 - [ ] `visibility:collapse` treated as `hidden` (table-track collapse wrong).
