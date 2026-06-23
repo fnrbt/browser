@@ -66,8 +66,9 @@ Status key: `[ ]` open · `[~]` partial · `[x]` done.
 - [ ] No foster parenting for misnested table content (`:601-628`).
 - [x] Case-sensitive open/close matching — `<DIV>…</div>` drops `</div>`. **Close-tag match is
   now `OrdinalIgnoreCase`; verified `<DIV><span>x</span></div>` keeps the span.**
-- [ ] `<textarea>`/`<title>` not RCDATA; `<xmp>/<iframe>/<noembed>/<noframes>` not RAWTEXT
-  (`rawTextElements`=script/style/noscript, `:319`).
+- [~] `<textarea>`/`<title>` not RCDATA. **Added an `rcdataElements` set (title, textarea):
+  content is read as text (no nested-tag parsing) with character references decoded.**
+  `<xmp>/<iframe>/<noembed>/<noframes>` RAWTEXT still TODO.
 - [x] Numeric refs: no C1 (0x80-0x9F)→Win-1252 remap; no 0/surrogate/>0x10FFFF→U+FFFD.
   **`numericRefToString` applies the C1 table (`&#151;`→— , `&#146;`→’) and maps
   0/surrogate/out-of-range to U+FFFD.**

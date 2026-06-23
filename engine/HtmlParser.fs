@@ -304,8 +304,11 @@ let private parseText (state: LexerState) =
     // in the layout engine handle it. This preserves newlines for <pre> elements.
     TText (decodeEntities text)
 
-/// Raw text elements whose content should not be parsed as HTML
+/// RAWTEXT elements: content is literal text, entities are NOT decoded.
 let private rawTextElements = Set.ofList ["script"; "style"; "noscript"]
+
+/// RCDATA elements: content is text (no nested markup) but character references ARE decoded.
+let private rcdataElements = Set.ofList ["title"; "textarea"]
 
 /// Read raw text content until a matching close tag, returning the text
 let private readRawUntilClose (state: LexerState) (tagName: string) : string =
@@ -344,12 +347,14 @@ let private tokenizeResizeArray input =
         | TEof ->
             tokens.Add tok
             finished <- true
-        | TOpenTag (name, _, false) when Set.contains (name.ToLowerInvariant()) rawTextElements ->
-            // Raw text element: read content as raw text (don't parse as HTML)
-            let rawContent = readRawUntilClose state (name.ToLowerInvariant())
+        | TOpenTag (name, _, false) when
+            (let l = name.ToLowerInvariant() in Set.contains l rawTextElements || Set.contains l rcdataElements) ->
+            // Raw/RCDATA element: read content as text (don't parse nested tags as HTML).
+            let lname = name.ToLowerInvariant()
+            let rawContent = readRawUntilClose state lname
             // Skip past the close tag that readRawUntilClose stopped at
             if not (lexAtEnd state) then
-                let closeTag = "</" + name.ToLowerInvariant()
+                let closeTag = "</" + lname
                 let lowerInput = state.Input.ToLowerInvariant()
                 if state.Pos + closeTag.Length <= state.Input.Length &&
                    lowerInput.IndexOf(closeTag, state.Pos) = state.Pos then
@@ -357,10 +362,12 @@ let private tokenizeResizeArray input =
                     let endIndex = state.Input.IndexOf(">", state.Pos)
                     state.Pos <- if endIndex >= 0 then endIndex + 1 else state.Input.Length
             tokens.Add tok
-            // For <style>, preserve content as text node; for <script>/<noscript>, discard.
-            // The browser currently always runs with scripting enabled, so noscript fallback
-            // markup must not become renderable or script-visible DOM content.
-            if name.ToLowerInvariant() = "style" && rawContent.Trim().Length > 0 then
+            // RCDATA (title/textarea): keep content as a text node with entities decoded.
+            // RAWTEXT: <style> kept verbatim; <script>/<noscript> discarded (scripting is on,
+            // so noscript fallback markup must not become renderable/script-visible content).
+            if Set.contains lname rcdataElements then
+                if rawContent.Length > 0 then tokens.Add (TText (decodeEntities rawContent))
+            elif lname = "style" && rawContent.Trim().Length > 0 then
                 tokens.Add (TText rawContent)
             tokens.Add (TCloseTag name)
         | _ ->
