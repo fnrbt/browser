@@ -254,11 +254,60 @@ let roundedRectPathData (x: float) (y: float) (w: float) (h: float) (tl: float) 
     app "Z"
     p.ToString()
 
+/// Per-corner vertical (y) radii for elliptical corners; returns the (rx, ry) for each corner.
+/// ry defaults to the corner's rx (circular) when no y radius is set. None when no radius at all.
+let getCornerRadiiXY (style: Style.Style) : ((float*float) * (float*float) * (float*float) * (float*float)) option =
+    match getCornerRadii style with
+    | None -> None
+    | Some (tlx, trx, brx, blx) ->
+        let uy = style.BorderRadiusY
+        let pick cy rx = (match cy with Some _ -> cy | None -> uy) |> Option.defaultValue rx
+        Some ((tlx, pick style.BorderTopLeftRadiusY tlx),
+              (trx, pick style.BorderTopRightRadiusY trx),
+              (brx, pick style.BorderBottomRightRadiusY brx),
+              (blx, pick style.BorderBottomLeftRadiusY blx))
+
+/// True when any corner has a vertical radius differing from its horizontal radius.
+let hasEllipticalRadius (style: Style.Style) : bool =
+    match getCornerRadiiXY style with
+    | Some ((a1,a2),(b1,b2),(c1,c2),(d1,d2)) -> a1<>a2 || b1<>b2 || c1<>c2 || d1<>d2
+    | None -> false
+
+/// SVG path data for a rounded rect with elliptical (rx, ry) corners.
+let roundedRectPathDataXY (x: float) (y: float) (w: float) (h: float)
+                          ((tlx,tly):float*float) ((trx,try_):float*float)
+                          ((brx,bry):float*float) ((blx,bly):float*float) : string =
+    let mx = w / 2.0
+    let my = h / 2.0
+    let cx r = max 0.0 (min r mx)
+    let cy r = max 0.0 (min r my)
+    let tlx,tly = cx tlx, cy tly
+    let trx,try_ = cx trx, cy try_
+    let brx,bry = cx brx, cy bry
+    let blx,bly = cx blx, cy bly
+    let p = System.Text.StringBuilder()
+    let app (s: string) = p.Append(s) |> ignore
+    sprintf "M%g %g " (x + tlx) y |> app
+    sprintf "H%g " (x + w - trx) |> app
+    sprintf "A%g %g 0 0 1 %g %g " trx try_ (x + w) (y + try_) |> app
+    sprintf "V%g " (y + h - bry) |> app
+    sprintf "A%g %g 0 0 1 %g %g " brx bry (x + w - brx) (y + h) |> app
+    sprintf "H%g " (x + blx) |> app
+    sprintf "A%g %g 0 0 1 %g %g " blx bly x (y + h - bly) |> app
+    sprintf "V%g " (y + tly) |> app
+    sprintf "A%g %g 0 0 1 %g %g " tlx tly (x + tlx) y |> app
+    app "Z"
+    p.ToString()
+
 /// Fill a rectangle with optional per-corner radii
 let fillRectWithRadius (x: float) (y: float) (w: float) (h: float) (style: Style.Style) : DrawOp =
     match getCornerRadii style with
     | Some (tl, tr, br, bl) ->
-        if tl = tr && tr = br && br = bl then
+        if hasEllipticalRadius style then
+            match getCornerRadiiXY style with
+            | Some (a, b, c, d) -> FillPath(roundedRectPathDataXY x y w h a b c d, DrawOp.NonZero)
+            | None -> FillRect(x, y, w, h)
+        elif tl = tr && tr = br && br = bl then
             // All corners same, use simpler uniform radius
             FillRoundRect(x, y, w, h, tl)
         else
@@ -2309,7 +2358,12 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
         // Clip to the rounded border-box when the container has a border-radius
         // (e.g. overflow:hidden thumbnail rounding the image inside); else a plain rect.
         (match getCornerRadii style with
-         | Some (tl, tr, br, bl) -> ops.Add(SaveClipPath (roundedRectPathData x y box.width box.height tl tr br bl))
+         | Some (tl, tr, br, bl) ->
+            if hasEllipticalRadius style then
+                match getCornerRadiiXY style with
+                | Some (a, b, c, d) -> ops.Add(SaveClipPath (roundedRectPathDataXY x y box.width box.height a b c d))
+                | None -> ops.Add(SaveClipPath (roundedRectPathData x y box.width box.height tl tr br bl))
+            else ops.Add(SaveClipPath (roundedRectPathData x y box.width box.height tl tr br bl))
          | None -> ops.Add(SaveClip(x, y, box.width, box.height)))
         clipWidthStack.Push(box.width)
 

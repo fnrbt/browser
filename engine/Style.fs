@@ -285,6 +285,12 @@ type Style = {
     BorderTopRightRadius: float option
     BorderBottomLeftRadius: float option
     BorderBottomRightRadius: float option
+    // Vertical (y) radii for elliptical corners (the part after `/`). None = circular (= x radius).
+    BorderRadiusY: float option
+    BorderTopLeftRadiusY: float option
+    BorderTopRightRadiusY: float option
+    BorderBottomLeftRadiusY: float option
+    BorderBottomRightRadiusY: float option
     FontSize: float
     FontFamily: string list  // Fallback chain: ["Helvetica", "Arial", "sans-serif"]
     FontWeight: FontWeight
@@ -482,6 +488,11 @@ module Style =
         BorderTopRightRadius = None
         BorderBottomLeftRadius = None
         BorderBottomRightRadius = None
+        BorderRadiusY = None
+        BorderTopLeftRadiusY = None
+        BorderTopRightRadiusY = None
+        BorderBottomLeftRadiusY = None
+        BorderBottomRightRadiusY = None
         FontSize = 16.0
         FontFamily = ["sans-serif"]  // Default fallback chain
         FontWeight = Normal

@@ -22,10 +22,14 @@ Risky refactors are developed on `spec-compliance-experimental` (branched off
   functionally complete (raster layers; gradient layers already worked).
 - **`position: sticky` (basic top inset)** — scroll-context stack; sticky box pins to the
   scrollport top as its scrolling ancestor scrolls. Bottom-clamp / other insets are TODO.
+- **Elliptical `border-radius`** — the `<h> / <v>` syntax now sets per-corner vertical radii
+  (`Border*RadiusY`); the overflow clip and background fill render elliptical corners via a
+  new `roundedRectPathDataXY` + `FillPath` (no backend change). Verified in-browser
+  (`150px/60px` ellipse, `90px/25px` wide corners, `40px` circular control). Borders still
+  use the horizontal radius (elliptical border strokes TODO).
 
 Still on the risky list (not yet started): intrinsic-size keywords (`min/max/fit-content`),
-elliptical `border-radius`, flexbox §9.7 resolution, table layout, WHATWG HTML tree
-construction, RTL/bidi, `@layer` ordering.
+flexbox §9.7 resolution, table layout, WHATWG HTML tree construction, RTL/bidi, `@layer` ordering.
 
 ## Progress (2026-06-23, branch `spec-compliance-fixes`)
 

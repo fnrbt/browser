@@ -1616,30 +1616,36 @@ let expandShorthand (decl: MatchedDecl) : MatchedDecl list =
             { decl with Property = "border-left-color" }
         ]
     | "border-radius" ->
-        // border-radius shorthand: 1-4 values map to corners as below. The elliptical
-        // "<h-radii> / <v-radii>" form is reduced to its horizontal radii (storage is a
-        // single radius per corner).
-        //   1 value: all corners
-        //   2 values: TL/BR = v1, TR/BL = v2
-        //   3 values: TL = v1, TR/BL = v2, BR = v3
-        //   4 values: TL, TR, BR, BL
-        let mkCorners (tl, tr, br, bl) =
-            [ { decl with Property = "border-top-left-radius"; Value = tl }
-              { decl with Property = "border-top-right-radius"; Value = tr }
-              { decl with Property = "border-bottom-right-radius"; Value = br }
-              { decl with Property = "border-bottom-left-radius"; Value = bl } ]
+        // border-radius shorthand: 1-4 values per axis, mapped to corners (TL, TR, BR, BL).
+        // The elliptical "<h-radii> / <v-radii>" form emits the vertical radii as `-y` longhands.
+        //   1: all  2: TL/BR, TR/BL  3: TL, TR/BL, BR  4: TL, TR, BR, BL
+        let corners = ["border-top-left-radius"; "border-top-right-radius"; "border-bottom-right-radius"; "border-bottom-left-radius"]
+        let mapCorners (vals: Value[]) : Value[] =
+            match vals.Length with
+            | 0 -> [| decl.Value; decl.Value; decl.Value; decl.Value |]
+            | 1 -> [| vals.[0]; vals.[0]; vals.[0]; vals.[0] |]
+            | 2 -> [| vals.[0]; vals.[1]; vals.[0]; vals.[1] |]
+            | 3 -> [| vals.[0]; vals.[1]; vals.[2]; vals.[1] |]
+            | _ -> [| vals.[0]; vals.[1]; vals.[2]; vals.[3] |]
+        let parseVals (str: string) =
+            str.Split([|' '|], System.StringSplitOptions.RemoveEmptyEntries) |> Array.map CssParser.parseValue
         match decl.Value with
-        | Keyword s when s.Contains(" ") || s.Contains("/") ->
-            let horiz = (if s.Contains("/") then s.Substring(0, s.IndexOf('/')) else s).Trim()
-            let parts = horiz.Split([|' '|], System.StringSplitOptions.RemoveEmptyEntries)
-            let v i = CssParser.parseValue parts.[i]
-            match parts.Length with
-            | 0 -> mkCorners (decl.Value, decl.Value, decl.Value, decl.Value)
-            | 1 -> mkCorners (v 0, v 0, v 0, v 0)
-            | 2 -> mkCorners (v 0, v 1, v 0, v 1)
-            | 3 -> mkCorners (v 0, v 1, v 2, v 1)
-            | _ -> mkCorners (v 0, v 1, v 2, v 3)
-        | _ -> mkCorners (decl.Value, decl.Value, decl.Value, decl.Value)
+        | Keyword s ->
+            let (hStr, vOpt) =
+                if s.Contains("/") then
+                    let i = s.IndexOf('/')
+                    (s.Substring(0, i).Trim(), Some (s.Substring(i + 1).Trim()))
+                else (s.Trim(), None)
+            let rx = mapCorners (parseVals hStr)
+            let rxDecls = corners |> List.mapi (fun i name -> { decl with Property = name; Value = rx.[i] })
+            let ryDecls =
+                match vOpt with
+                | Some vStr ->
+                    let ry = mapCorners (parseVals vStr)
+                    corners |> List.mapi (fun i name -> { decl with Property = name + "-y"; Value = ry.[i] })
+                | None -> []
+            rxDecls @ ryDecls
+        | _ -> corners |> List.map (fun name -> { decl with Property = name; Value = decl.Value })
     | "outline" ->
         // outline: width style color (order can vary)
         // e.g., outline: 2px solid red
@@ -2969,6 +2975,11 @@ let valueToStyle (ctx: Units.Context) (computed: Map<string, Value>) : Style.Sty
         BorderTopRightRadius = get "border-top-right-radius" |> Option.bind parseLength
         BorderBottomLeftRadius = get "border-bottom-left-radius" |> Option.bind parseLength
         BorderBottomRightRadius = get "border-bottom-right-radius" |> Option.bind parseLength
+        BorderRadiusY = get "border-radius-y" |> Option.bind parseLength
+        BorderTopLeftRadiusY = get "border-top-left-radius-y" |> Option.bind parseLength
+        BorderTopRightRadiusY = get "border-top-right-radius-y" |> Option.bind parseLength
+        BorderBottomLeftRadiusY = get "border-bottom-left-radius-y" |> Option.bind parseLength
+        BorderBottomRightRadiusY = get "border-bottom-right-radius-y" |> Option.bind parseLength
         FontSize = fontSize
         FontFamily =
             let rawValue = get "font-family"
