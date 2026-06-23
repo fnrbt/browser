@@ -22,6 +22,9 @@ Risky refactors are developed on `spec-compliance-experimental` (branched off
   functionally complete (raster layers; gradient layers already worked).
 - **`position: sticky` (basic top inset)** — scroll-context stack; sticky box pins to the
   scrollport top as its scrolling ancestor scrolls. Bottom-clamp / other insets are TODO.
+- **Table `<caption>`** — finds the caption, re-lays it out at the table width, positions it
+  above (default) or below (`caption-side`) the grid, and includes it in the table height.
+  Verified: 137/137 sim + in-browser (top & bottom captions, text centered).
 - **Flexbox §9.7 flexible-length resolution** — replaced the single-pass grow/shrink+clamp with
   the iterative freeze loop: items clamped to min/max are frozen and their freed/absorbed space
   is redistributed to the remaining flexible items. Verified: 137/137 sim regression gate +
@@ -379,12 +382,11 @@ HTML tree construction — adoption agency / foster parenting / implied html-hea
 ## 9. Tables (`IncrementalLayout.fs:2091-2599`) vs Tables-3 / CSS2.1 §17
 
 ### High
-- [ ] `<caption>` never renders — dropped from `rowsWithElements` (`:2117-2129`); `CaptionSide`
-  parsed but never read. **Attempted (experimental, reverted):** positioning the caption box
-  above/below the grid and offsetting the rows works, but the caption is laid out as a generic
-  block at the wrong width, so its centered text (UA `caption{text-align:center}`) lands at the
-  old width. Correct fix needs the caption re-laid-out at the resolved table width before
-  positioning — left for a focused follow-up.
+- [x] `<caption>` never renders. **(experimental) The table layout now finds the `<caption>`,
+  re-lays it out at the resolved table width (via `relayoutCellContent`, so its centered text is
+  placed correctly), offsets the grid down for a top caption, and honors `caption-side` (read
+  from the caption's own style). Verified: 137/137 sim regression gate + in-browser (caption
+  renders above the grid by default, below with `caption-side:bottom`, text centered).**
 
 ### Med-High
 - [ ] Default `border-spacing`=2px should be 0 (`:2097,2101`).

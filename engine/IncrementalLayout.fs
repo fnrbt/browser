@@ -2560,10 +2560,25 @@ let rec layoutIncremental
                                         rowHeights.[r] <- rowHeights.[r] + extra
                             | _ -> ()
 
+                    // A <caption> renders above (default) or below the grid, spanning the table
+                    // width. Re-lay-it-out at the table width so its (UA-centered) text is placed
+                    // correctly — it was initially laid out as a generic block at a different width.
+                    let relaidCaption =
+                        childList |> List.tryFind (fun c -> c.tag = "caption")
+                        |> Option.map (fun c -> relayoutCellContent c tableWidth)
+                    // caption-side is set on the caption element (it's an inherited property),
+                    // not the table, so read it from the caption's own style.
+                    let captionAtBottom =
+                        match relaidCaption with
+                        | Some c -> (match c.style.CaptionSide with Some Style.CaptionBottom -> true | _ -> false)
+                        | None -> false
+                    let captionHeight = match relaidCaption with Some c -> c.height | None -> 0.0
+                    let captionTopOffset = match relaidCaption with Some _ when not captionAtBottom -> captionHeight | _ -> 0.0
+
                     // Position cells
                     let positionedItems = ResizeArray<MLayoutBox>()
                     let rowYPositions = Array.create numRows 0.0
-                    let mutable y = inset.Top + borderSpacingVert
+                    let mutable y = inset.Top + captionTopOffset + borderSpacingVert
                     for rowIdx in 0 .. numRows - 1 do
                         rowYPositions.[rowIdx] <- y
                         y <- y + rowHeights.[rowIdx] + borderSpacingVert
@@ -2644,7 +2659,13 @@ let rec layoutIncremental
                                 positionedItems.Add(positioned)
                             | _ -> ()
 
-                    let totalHeight = y + inset.Bottom
+                    // Place the caption above (default) or below the grid.
+                    match relaidCaption with
+                    | Some cap ->
+                        let capY = if captionAtBottom then y else inset.Top
+                        positionedItems.Add({ cap with x = inset.Left; y = capY })
+                    | None -> ()
+                    let totalHeight = (if captionAtBottom then y + captionHeight else y) + inset.Bottom
                     (tableWidth, totalHeight, positionedItems |> List.ofSeq)
 
                 | TableRow ->
