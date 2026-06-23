@@ -27,18 +27,28 @@ order; scientific-notation + leading-sign numbers; `An+B` signs; type/pseudo/clo
 case-insensitivity; title/textarea RCDATA + textarea leading-newline; duplicate-attribute
 drop; calc `pi/e/infinity`; `flex` 2-value basis + `flex-flow` + `align-content:space-evenly`.
 
-**Verification.** Each change was built (`engine/Engine.fsproj`, 0 errors) and verified with
-targeted `dotnet fsi` probes against `Engine.dll`. The app/browser (`app/App.fsproj`) does
-**not** build — pre-existing, unrelated breakage in the test files `app/src/Sim/SimTests.fs`
-(now-private `Cascade.StyleCache` ctor) and `JsRuntimeTests.fs` (`Linearity.LIf`/`Case` from
-the in-progress BlockCps/CPS refactor) — so `--test` and the headed browser are unavailable,
-and **visual verification is currently impossible**. The remaining open items are
-predominantly layout/paint geometry (margin collapsing, sticky, floats, overflow, %-height,
-intrinsic sizing, flexbox §9.7, tables, anonymous boxes), render changes needing storage/type
-+ Paint work (multiple backgrounds, elliptical/multi-value border-radius, background-position
-lengths, gradient length-stops), or large structural rewrites (WHATWG HTML tree construction,
-RTL/bidi, `@layer` ordering, modern color spaces lab/lch/oklab/oklch/color-mix). Those are
-left open pending a buildable app for visual verification.
+**Build unblocked + visual verification (later in the session).** The app build was restored
+by adapting two lagging test files to the current APIs (`SimTests.fs` → `createStyleCache`/
+`styleCacheGetOrAdd`; `JsRuntimeTests.fs` → the CPS refactor's `LIfJsBool/LIfRawBool` and
+`CaseJsBool/CaseRawBool` splits). `app/App.fsproj` now builds with 0 errors. (`--test` still
+aborts on a separate, pre-existing crash in the in-progress CPS linearity pass,
+`Linearity.fs:5657` "already consumed" — unrelated to these edits.) The **headed browser runs
+for static pages** (no async JS → avoids that crash), so layout/render fixes are now
+**visually verified** via `browser-ctl screenshot`.
+
+Additional render/layout fixes landed with in-browser screenshots: multi-value `border-radius`;
+full box-shadow colors (named/hsl/oklab/currentColor); negative-margin collapse;
+`background-position` keyword/single-value forms; `vertical-align: sub/super`.
+
+**Verification.** Engine changes built clean (`engine/Engine.fsproj`, 0 errors) and verified
+with targeted `dotnet fsi` probes against `Engine.dll`; render/layout changes additionally
+screenshot-verified in the headed browser. The remaining open items are predominantly heavy
+layout/paint geometry (`position:sticky` w/ scroll, floats shortening BFCs, %-height,
+intrinsic sizing, flexbox §9.7 resolution, table layout, anonymous boxes), render changes
+needing storage/type + Paint work (multiple background layers, elliptical border-radius,
+background-position/size lengths, gradient length-stops), or large structural rewrites (WHATWG
+HTML tree construction — adoption agency / foster parenting / implied html-head-body — RTL/bidi,
+`@layer` cascade ordering). Each is a substantial individual effort.
 
 ---
 
