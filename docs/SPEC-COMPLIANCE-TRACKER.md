@@ -246,7 +246,12 @@ HTML tree construction — adoption agency / foster parenting / implied html-hea
 - [ ] No `<dimension>`/`<percentage>`/`<function>` tokens — value reconstruction heuristic
   (unit re-attach by `len≤4`, `:1093`).
 - [ ] `url()` no bad-url detection, no unquoted-escape, no unterminated recovery (`:761-787`).
-- [ ] Unknown-but-valid pseudo-classes/elements `failwith` and drop whole rules (`:2023`,`:2096`).
+- [x] Unknown-but-valid pseudo-classes/elements. **`parsePseudoClass`/`parsePseudoElement` return
+  `UnknownPseudo`/`UnknownPseudoElement` for unrecognized names (never matches) instead of throwing,
+  so a rule using e.g. `:focus-visible` or `::marker` is kept (and its neighbours survive). A
+  genuinely malformed functional pseudo (`:nth-child` with no `(`) is an *invalid* selector and is
+  still dropped per spec via the per-rule error recovery. Verified fsi (3 rules incl.
+  `:focus-visible`/`::marker` all parse; `div:nth-child{…}` drops only that rule) (`CssParser.fs`).**
 - [ ] At-rule dispatch matches on name; `skipUntil` ignores `()`/`[]`/nested depth
   (`:2888`,`:2621-2636`); `@import` conditions and `@media`/`@supports` preludes lossy
   (`:2638-2659`); `@namespace` skipped; `@layer a,b,c;` keeps first name only.
