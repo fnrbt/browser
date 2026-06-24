@@ -155,7 +155,11 @@ HTML tree construction — adoption agency / foster parenting / implied html-hea
 - [x] In-attribute legacy-entity rule — `?a=1&copy=2` → `©`. **Semicolon-less reference
   followed by `=` is now kept literal, so query strings survive.**
 - [ ] DOCTYPE dropped → no quirks flag (`:273-276`); comments dropped, no Comment nodes (`:289-292`).
-- [ ] Self-closing `/` honored on HTML elements — `<div/>…</div>` drops children (`:582-586`).
+- [x] Self-closing `/` on non-void HTML elements. **(experimental branch)** **`<div/>…</div>` no
+  longer drops its children: the `/` is now honored only for foreign (SVG/MathML) elements and void
+  HTML elements; on a non-void HTML element it is ignored (HTML has no self-closing syntax), so the
+  element stays open and parses children. Verified fsi (`<div/>hello</div>` keeps its text child;
+  `<br/>` stays void; `<rect/>` self-closes in SVG) + sim 137/137 (`HtmlParser.fs:586`).**
 - [ ] No CDATA in foreign content — SVG `<![CDATA[…]]>` truncates at first `>` (`:273-276`);
   SVG attribute case not fixed (`viewBox`).
 - [ ] Throw past per-tag try/catch collapses whole document to `<span>` (`:652-663`).

@@ -583,12 +583,15 @@ let rec private parseElementNs (ns: Namespace) (state: ParserState<Token>) =
     | TText text when text.Length > 0 ->
         htmlAdvanceToken state |> ignore
         Text text
-    | TOpenTag (name, attrs, true) ->
-        // Self-closing tag (explicit />) - valid in any namespace
+    | TOpenTag (name, attrs, true) when (getNamespace name ns) <> HTML || isVoidElement name (getNamespace name ns) ->
+        // Self-closing `/` is honored only for foreign (SVG/MathML) elements and for
+        // void HTML elements. On a non-void HTML element the `/` is ignored (HTML has
+        // no self-closing syntax) — handled by the case below, so <div/>…</div> keeps
+        // its children instead of dropping them.
         htmlAdvanceToken state |> ignore
         let elemNs = getNamespace name ns
         Element (name, elemNs, attrs, [])
-    | TOpenTag (name, attrs, false) ->
+    | TOpenTag (name, attrs, _) ->
         htmlAdvanceToken state |> ignore
         let elemNs = getNamespace name ns
         if isVoidElement name elemNs then
