@@ -527,8 +527,10 @@ HTML tree construction — adoption agency / foster parenting / implied html-hea
   `TableRowGroup`/`TableCaption`/`ListItem`; the cascade maps `table-row-group`/`-header-group`/
   `-footer-group` → TableRowGroup, `inline-table` → Table, `table-caption`/`list-item`. Row
   groups are recognized by computed display (not just tag), so a `display:table` div tree with a
-  `display:table-row-group` wrapper renders as a real table (visual-verified, was blank). Sim
-  137/137. Still: `table-column`/`-column-group`, caption/list-item box generation off display.
+  `display:table-row-group` wrapper renders as a real table (visual-verified, was blank).
+  `display:table-caption` is found by display and positioned above/below the grid;
+  `display:list-item` generates a marker. Sim 137/137. Still: `table-column`/`-column-group`,
+  inline-table inline-level flow, caption participating in table width.
 
 ### Med
 - [~] No anonymous table fixup (`:2117-2129`). **Border-conflict resolution in collapsed mode now

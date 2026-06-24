@@ -2816,7 +2816,7 @@ let rec layoutIncremental
                     // width. Re-lay-it-out at the table width so its (UA-centered) text is placed
                     // correctly — it was initially laid out as a generic block at a different width.
                     let relaidCaption =
-                        childList |> List.tryFind (fun c -> c.tag = "caption")
+                        childList |> List.tryFind (fun c -> c.tag = "caption" || c.style.Display = TableCaption)
                         |> Option.map (fun c -> relayoutCellContent c tableWidth)
                     // caption-side is set on the caption element (it's an inherited property),
                     // not the table, so read it from the caption's own style.
