@@ -101,10 +101,12 @@ HTML tree construction — adoption agency / foster parenting / implied html-hea
   `display:table-caption` work regardless of tag (all visual-verified, sim 137/137). Remaining:
   `table-column/-column-group`, `inline-table` inline-level flow, `run-in`, and the residual
   tag-name checks elsewhere in layout/paint.
-- [ ] **R2 — CSS value parsing is a lossy string round-trip**, not a component-value tree
-  (`CssParser.fs:1084+`). Breaks custom-property preservation, real `<dimension>`/
-  `<percentage>`/`<function>` tokens, two-value `display`, units/angles outside a small
-  whitelist, and `@media`/`@supports` preludes.
+- [~] **R2 — CSS value parsing is still a string round-trip, but the worst symptoms are fixed.**
+  Custom properties are now preserved verbatim (case-sensitive names, raw token-stream values
+  parsed at `var()` time); `background: var(--x)` routes to image+color; `border-image` shorthand
+  is parsed (url stripped before the slice/`/` split). Still string-based at core: no real
+  `<dimension>`/`<function>` component-value tree, units/angles outside the whitelist, lossy
+  reconstruction heuristic (e.g. `30fill` gluing), `@media`/`@supports` preludes.
 - [~] **R3 — Cascade has no origin / layer / explicit-defaulting model** (`MatchedDecl` =
   property/value/specificity/order/important). **`inherit/initial/unset/revert` now resolved;
   `MatchedDecl.LayerOrder` + §6.1 layer precedence landed (experimental) — see `@layer` item.**
