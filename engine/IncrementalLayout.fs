@@ -1248,15 +1248,19 @@ let rec layoutIncremental
                         match style.Position with
                         | Absolute | Fixed -> 100000.0  // Shrink-to-fit
                         | _ -> availWidth - margin.Left - margin.Right - padding.Left - padding.Right - borderH
-                // Clamp by max-width so children are constrained properly
-                match style.BoxModel.MaxWidth with
-                | Some maxW ->
-                    let maxContent =
-                        match style.BoxModel.BoxSizing with
-                        | ContentBox -> maxW
-                        | BorderBox -> maxW - padding.Left - padding.Right - borderH
-                    min raw maxContent
-                | None -> raw
+                // Clamp by max-width so children are constrained properly, then floor at 0:
+                // a border-box width smaller than padding+border yields a negative content
+                // width, which must not flow negative available space to children.
+                let clamped =
+                    match style.BoxModel.MaxWidth with
+                    | Some maxW ->
+                        let maxContent =
+                            match style.BoxModel.BoxSizing with
+                            | ContentBox -> maxW
+                            | BorderBox -> maxW - padding.Left - padding.Right - borderH
+                        min raw maxContent
+                    | None -> raw
+                max 0.0 clamped
 
             // For flex row containers, children need intrinsic sizing (not constrained to parent width)
             // This allows flex items to size to their content, then flex algorithm distributes space

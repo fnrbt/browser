@@ -457,8 +457,9 @@ HTML tree construction — adoption agency / foster parenting / implied html-hea
 - [ ] Block-in-inline doesn't split the inline box (`:255-274`); no anonymous table-object gen.
 
 ### Low
-- [ ] z-index ignores opacity/transform stacking contexts; border-box content width can go
-  negative pre-floor; abspos static-position fallback approximate.
+- [~] Border-box content width is now floored at 0 (a `border-box` width smaller than
+  padding+border no longer flows negative available width to children). Still open: z-index
+  ignores opacity/transform stacking contexts; abspos static-position fallback approximate.
 
 ## 8. Flexbox (`IncrementalLayout.fs:1302-1669`) vs Flexbox-1
 
