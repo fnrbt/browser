@@ -26,7 +26,7 @@ let rec build (ctx: Units.Context) (stylesheet: StyleSheet) (elem: Element) (par
     let matchCtxWithChildCount =
         match matchCtx with
         | Some ctx -> Some { ctx with ChildCount = childCount; IsRoot = isRoot }
-        | None -> Some { Ancestors = []; PrecedingSiblings = []; SiblingCtx = None; ChildCount = childCount; IsRoot = true; HasFocusedDescendant = false }
+        | None -> Some { Ancestors = []; PrecedingSiblings = []; FollowingSiblings = []; SiblingCtx = None; ChildCount = childCount; IsRoot = true; HasFocusedDescendant = false }
 
     // Compute style for this element with unit resolution
     // Note: interactiveState is None here - for interactive features, use BrowserWindow's manual approach
@@ -120,9 +120,11 @@ let rec build (ctx: Units.Context) (stylesheet: StyleSheet) (elem: Element) (par
             }
             // Build match context for combinators
             let precedingSiblings = children |> List.take idx |> List.rev
+            let followingSiblings = if idx + 1 < children.Length then children |> List.skip (idx + 1) else []
             let childMatchCtx = Some {
                 Ancestors = elem :: (matchCtx |> Option.map (fun c -> c.Ancestors) |> Option.defaultValue [])
                 PrecedingSiblings = precedingSiblings
+                FollowingSiblings = followingSiblings
                 SiblingCtx = childSiblingCtx
                 ChildCount = 0  // Will be updated in build() when recursing
                 IsRoot = false  // Children are never root elements

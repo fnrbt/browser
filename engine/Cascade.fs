@@ -22,6 +22,7 @@ type SiblingContext = {
 type MatchContext = {
     Ancestors: Element list           // List of ancestors, closest first
     PrecedingSiblings: Element list   // List of preceding siblings, closest first
+    FollowingSiblings: Element list   // List of following siblings, nearest first (for :has(+/~ sel))
     SiblingCtx: SiblingContext option // Sibling position info
     ChildCount: int                   // Number of children (for :empty)
     IsRoot: bool                      // Is this the root element (for :root)
@@ -589,11 +590,16 @@ let rec matches (elem: Element) (interactiveState: MutableDom.InteractiveState o
                 selectors |> List.exists (fun s -> matchesSimpleSelector elem interactiveState s)
             | CssParser.Has args ->
                 // :has(arg, …) matches if any arg is satisfied relative to this element.
-                // Descendant (no combinator) scans the whole subtree; `> sel` checks direct
-                // children. Sibling-relative forms (`+ sel`, `~ sel`) need following-sibling
-                // context, which is not available here, so they never match.
+                // None = descendant (scan the subtree); `> sel` = direct children;
+                // `+ sel` = the immediately following element sibling; `~ sel` = any following
+                // element sibling. The sibling forms read matchCtx.FollowingSiblings (nearest
+                // first); without that context they cannot match.
                 let directChildren =
                     Dom.Node.children elem |> List.filter (function Dom.Element _ -> true | _ -> false)
+                let followingElems () =
+                    match matchCtx with
+                    | Some ctx -> ctx.FollowingSiblings |> List.filter (function Dom.Element _ -> true | _ -> false)
+                    | None -> []
                 args |> List.exists (fun (comb, sel) ->
                     match comb with
                     | None ->
@@ -606,7 +612,22 @@ let rec matches (elem: Element) (interactiveState: MutableDom.InteractiveState o
                         scan elem
                     | Some CssParser.Child ->
                         directChildren |> List.exists (fun c -> matchesSimpleSelector c interactiveState sel)
-                    | Some _ -> false)
+                    | Some CssParser.AdjacentSibling ->
+                        match followingElems () with
+                        | next :: _ -> matchesSimpleSelector next interactiveState sel
+                        | [] -> false
+                    | Some CssParser.GeneralSibling ->
+                        followingElems () |> List.exists (fun s -> matchesSimpleSelector s interactiveState sel)
+                    | Some CssParser.Descendant ->
+                        // ":has(> …)" is the only combinator the parser emits besides +/~; a bare
+                        // Descendant here would be the default (None) — treat defensively as subtree.
+                        let rec scan (node: Node) =
+                            Dom.Node.children node
+                            |> List.exists (fun child ->
+                                match child with
+                                | Dom.Element _ -> matchesSimpleSelector child interactiveState sel || scan child
+                                | _ -> false)
+                        scan elem)
             | CssParser.Lang langCode ->
                 // :lang(en) matches by the element's *language*, which is inherited from the
                 // nearest ancestor with a lang attribute (not just the element's own lang).

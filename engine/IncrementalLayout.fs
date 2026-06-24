@@ -943,7 +943,8 @@ let rec layoutIncremental
     (indexed: Cascade.IndexedStylesheet option)
     (styleCache: Cascade.StyleCache option)
     (ancestors: Dom.Element list)
-    (precedingSiblings: Dom.Element list) : MLayoutBox * LayoutCache =
+    (precedingSiblings: Dom.Element list)
+    (followingSiblings: Dom.Element list) : MLayoutBox * LayoutCache =
 
     // --- Cache check ---
     match Map.tryFind node.id cache with
@@ -977,6 +978,7 @@ let rec layoutIncremental
         let matchCtx = Some {
             Cascade.Ancestors = ancestors
             Cascade.PrecedingSiblings = precedingSiblings
+            Cascade.FollowingSiblings = followingSiblings
             Cascade.SiblingCtx = siblingCtx
             Cascade.ChildCount = childCount
             Cascade.IsRoot = isRoot
@@ -1316,6 +1318,14 @@ let rec layoutIncremental
             let mutable prevSiblings : Dom.Element list = []
             let mutable elementIdx = 0
 
+            // Shallow element view of the children (reused below for preceding siblings) and
+            // O(n) following-sibling suffixes (shared tails): followingSuffixes.[i] holds the
+            // children at indices > i, nearest first, for :has(+ sel)/:has(~ sel).
+            let shallowChildren = nodeChildren |> List.map toShallowElement |> Array.ofList
+            let followingSuffixes : Dom.Element list [] = Array.create (shallowChildren.Length + 1) []
+            for i = shallowChildren.Length - 1 downto 0 do
+                followingSuffixes.[i] <- shallowChildren.[i] :: followingSuffixes.[i + 1]
+
             for (idx, child) in nodeChildren |> List.indexed do
                 let childTag = childTags.[idx]
                 let isElement = childTag <> "#text" && childTag <> "#comment"
@@ -1338,11 +1348,11 @@ let rec layoutIncremental
                 // Pass current element as ancestor for children
                 let childAncestors = elem :: ancestors
                 let (childBox, newCache) =
-                    layoutIncremental child childAvailWidth computedMap stylesheet childCtx cache stats childSiblingCtx indexed styleCache childAncestors prevSiblings
+                    layoutIncremental child childAvailWidth computedMap stylesheet childCtx cache stats childSiblingCtx indexed styleCache childAncestors prevSiblings followingSuffixes.[idx + 1]
                 cache <- newCache
                 childBoxes.Add(childBox)
                 // Track preceding siblings for sibling combinators (~ and +)
-                let childElem = toShallowElement child
+                let childElem = shallowChildren.[idx]
                 prevSiblings <- childElem :: prevSiblings
                 if isElement then elementIdx <- elementIdx + 1
 
@@ -1624,7 +1634,7 @@ let rec layoutIncremental
                                         // exactly that width makes a nested flex-wrap child spuriously
                                         // wrap. The cushion only affects available width, not the box.
                                         let relayoutWidth = if box.style.FlexWrap = Some Wrap then mainSize + 1.0 else mainSize
-                                        let (newBox, nc) = layoutIncremental domChild relayoutWidth computedMap stylesheet childCtx cache stats None indexed styleCache childAncestors []
+                                        let (newBox, nc) = layoutIncremental domChild relayoutWidth computedMap stylesheet childCtx cache stats None indexed styleCache childAncestors [] []
                                         cache <- nc
                                         (newBox, mainSize)
                                     | _ -> (box, mainSize))
@@ -1983,7 +1993,7 @@ let rec layoutIncremental
                                     nodeChildren |> List.find (fun c -> c.id = childBox.nodeId)
                                 let childAncestors = elem :: ancestors
                                 let (reLayouted, newCache') =
-                                    layoutIncremental childNode spanWidth computedMap stylesheet childCtx cache stats siblingCtx indexed styleCache childAncestors precedingSiblings
+                                    layoutIncremental childNode spanWidth computedMap stylesheet childCtx cache stats siblingCtx indexed styleCache childAncestors precedingSiblings []
                                 cache <- newCache'
                                 parentGridColumns <- prevParentCols
                                 parentGridRows <- prevParentRows
@@ -2081,7 +2091,7 @@ let rec layoutIncremental
                                 // (e.g. .grid-areas .sidebar) match during re-layout
                                 let childAncestors = elem :: ancestors
                                 let (reLayouted, newCache') =
-                                    layoutIncremental childNode spanWidth computedMap stylesheet childCtx cache stats siblingCtx indexed styleCache childAncestors precedingSiblings
+                                    layoutIncremental childNode spanWidth computedMap stylesheet childCtx cache stats siblingCtx indexed styleCache childAncestors precedingSiblings []
                                 cache <- newCache'
                                 reLayouted
                             else childBox
@@ -2187,7 +2197,7 @@ let rec layoutIncremental
                                     parentGridGap <- gap
                                     let childNode = nodeChildren |> List.find (fun c -> c.id = childBox.nodeId)
                                     let (reLayouted, newCache') =
-                                        layoutIncremental childNode item.width computedMap stylesheet childCtx cache stats siblingCtx indexed styleCache ancestors precedingSiblings
+                                        layoutIncremental childNode item.width computedMap stylesheet childCtx cache stats siblingCtx indexed styleCache ancestors precedingSiblings []
                                     cache <- newCache'
                                     parentGridRows <- prevParentRows
                                     parentGridGap <- prevParentGap
@@ -2931,7 +2941,7 @@ let rec layoutIncremental
                                     match nodeChildren |> List.tryFind (fun c -> c.id = child.nodeId) with
                                     | Some childNode ->
                                         let (reChild, newCache') =
-                                            layoutIncremental childNode colWidth computedMap stylesheet childCtx cache stats siblingCtx indexed styleCache ancestors precedingSiblings
+                                            layoutIncremental childNode colWidth computedMap stylesheet childCtx cache stats siblingCtx indexed styleCache ancestors precedingSiblings []
                                         cache <- newCache'
                                         reChild
                                     | None -> { child with width = min child.width colWidth })
@@ -3692,7 +3702,7 @@ let layoutRoot
             ViewportWidth = viewportWidth
             ViewportHeight = viewportHeight
             ContainingHeight = Some viewportHeight }
-    let (layoutBox, newCache) = layoutIncremental root viewportWidth Map.empty stylesheet rootCtx cache stats None None None [] []
+    let (layoutBox, newCache) = layoutIncremental root viewportWidth Map.empty stylesheet rootCtx cache stats None None None [] [] []
 
     // Second pass: position absolute/fixed elements
     let rootContainingBlock = ContainingBlock.viewport viewportWidth viewportHeight
@@ -3737,7 +3747,7 @@ let layoutRootOptimized
             ViewportWidth = viewportWidth
             ViewportHeight = viewportHeight
             ContainingHeight = Some viewportHeight }
-    let (layoutBox, newLayoutCache) = layoutIncremental root viewportWidth Map.empty stylesheet rootCtx layoutCache stats None (Some indexed) (Some styleCache) [] []
+    let (layoutBox, newLayoutCache) = layoutIncremental root viewportWidth Map.empty stylesheet rootCtx layoutCache stats None (Some indexed) (Some styleCache) [] [] []
     let flowMs = phase()
 
     // Second pass: position absolute/fixed elements

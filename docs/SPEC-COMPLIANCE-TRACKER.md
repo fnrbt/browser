@@ -273,14 +273,14 @@ HTML tree construction — adoption agency / foster parenting / implied html-hea
 ## 5. Selectors & specificity (`Cascade.fs`, `CssParser.fs`) vs Selectors-4
 
 ### High
-- [~] `:has()`. **(experimental branch)** **Matches the descendant form `:has(.x)` (any subtree
-  descendant) AND the child form `:has(> .x)` (direct children only). `Has` now carries a per-arg
-  `Combinator option` (None = descendant, `>` = child); the parser reads the leading combinator
-  token. Verified fsi (descendant matches grandchild; `> .x` matches a direct child but NOT a
-  grandchild-only; `> img` present/absent) plus sim 137/137, storage 44/44 (`Cascade.fs:571`,
-  `CssParser.fs`).** Limitation: sibling-relative `:has(+ y)` / `:has(~ y)` parse but never match —
-  they need following-sibling context, which the matcher does not have (it only tracks preceding
-  siblings).
+- [x] `:has()`. **(experimental branch)** **All four relative forms work: `:has(.x)` (descendant),
+  `:has(> .x)` (child), `:has(+ .x)` (next-sibling), `:has(~ .x)` (subsequent-sibling). `Has` carries
+  a per-arg `Combinator option` set from the leading combinator token; descendant scans the subtree,
+  `>` checks direct children, and `+`/`~` read `MatchContext.FollowingSiblings`. Following siblings
+  were added to `MatchContext` and threaded through `layoutIncremental` (computed once per parent as
+  O(n) shared-tail suffix lists) and StyleTree. Verified fsi (descendant/child cases + 7 sibling
+  cases: `+` matches only the adjacent sibling, `~` any following) plus sim 137/137, storage 44/44
+  (`Cascade.fs`, `IncrementalLayout.fs`, `StyleTree.fs`).**
 - [x] Unknown pseudo-elements `failwith` during parse — could drop the rule/stylesheet.
   **Added `UnknownPseudo`/`UnknownPseudoElement`; parsers return them instead of throwing, so
   `::first-line`/`:somefuture` keep the rest of the rules intact (they never match).**
