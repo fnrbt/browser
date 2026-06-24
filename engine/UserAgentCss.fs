@@ -89,6 +89,10 @@ colgroup { display: table-column-group; }
 /* Form elements */
 input, textarea, select, button { font-family: inherit; font-size: inherit; }
 input, textarea, select, button { display: inline-block; }
+/* Form controls size with the border box so width/height include padding+border. */
+input, textarea, select, button { box-sizing: border-box; }
+button { text-align: center; }
+textarea { white-space: pre-wrap; }
 
 /* Hidden elements */
 head, title, meta, link, style, script, source, track, param,

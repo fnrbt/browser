@@ -184,8 +184,12 @@ HTML tree construction — adoption agency / foster parenting / implied html-hea
   (renders once table-caption display works, see §9); table `border-spacing:2px` see §9.
 - [ ] `:visited` color, link `cursor:pointer`, `:active` red absent (`:59`); `a` styles
   hrefless anchors.
-- [ ] Form controls lack `box-sizing:border-box`, button `text-align:center`,
-  `textarea{white-space:pre-wrap}` (`:77-78`).
+- [x] Form-control UA defaults. **(experimental branch)** **Added to the UA sheet:
+  `input, textarea, select, button { box-sizing: border-box }` (already-implemented box-sizing now
+  applies, so a fixed-width control includes its padding+border), `button { text-align: center }`,
+  and `textarea { white-space: pre-wrap }` (pairs with the new pre-wrap soft-wrapping). Verified
+  headlessly (a 200px input with padding+border aligns to a 200px reference bar instead of
+  overflowing; a 200px button centers its label) and sim 137/137, storage 44/44 (`UserAgentCss.fs`).**
 
 ### Low
 - [ ] `big{larger}`, `address{italic}`, `q` quotes, `abbr[title]` underline, details/summary
