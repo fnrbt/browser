@@ -252,9 +252,10 @@ HTML tree construction — adoption agency / foster parenting / implied html-hea
   genuinely malformed functional pseudo (`:nth-child` with no `(`) is an *invalid* selector and is
   still dropped per spec via the per-rule error recovery. Verified fsi (3 rules incl.
   `:focus-visible`/`::marker` all parse; `div:nth-child{…}` drops only that rule) (`CssParser.fs`).**
-- [ ] At-rule dispatch matches on name; `skipUntil` ignores `()`/`[]`/nested depth
-  (`:2888`,`:2621-2636`); `@import` conditions and `@media`/`@supports` preludes lossy
-  (`:2638-2659`); `@namespace` skipped; `@layer a,b,c;` keeps first name only.
+- [~] `skipUntil` now balances `{}`/`()`/`[]` so a `;`/`}` inside a nested group no longer
+  ends an at-rule early. `@import` conditions honored (wrapped in `@media`); `@layer a,b,c;`
+  statement form retains all names (`LayerStatement`). Still: `@media`/`@supports` preludes
+  kept as strings (R2); `@namespace` skipped (no namespaced selectors).
 - [x] `Double.TryParse`/`ToLower` use ambient culture → now all invariant-culture float parses + `ToLowerInvariant` throughout CssParser.
 
 ### Low

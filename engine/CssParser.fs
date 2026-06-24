@@ -2996,13 +2996,15 @@ and private serializePseudoClass pc =
     | _ -> ""
 
 and private skipUntil state endTok =
+    // Track nesting of {}, (), and [] so the terminator (`;`/`}`) is only honored at
+    // the top level — a `;` inside `(…)`/`[…]`/`{…}` does not end the at-rule.
     let rec loop depth =
         match cssPeekToken state with
         | TEof -> ()
-        | TLBrace ->
+        | (TLBrace | TLParen | TLBracket) ->
             cssAdvanceToken state |> ignore
             loop (depth + 1)
-        | TRBrace when depth > 0 ->
+        | (TRBrace | TRParen | TRBracket) when depth > 0 ->
             cssAdvanceToken state |> ignore
             loop (depth - 1)
         | tok when cssTokenEquals tok endTok && depth = 0 ->
