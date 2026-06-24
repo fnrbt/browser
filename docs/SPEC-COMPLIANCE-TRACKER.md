@@ -665,6 +665,10 @@ HTML tree construction — adoption agency / foster parenting / implied html-hea
   rounded borders render straight (`Paint.fs:1085`).
 
 ### Low
-- [ ] Outline doesn't follow border-radius; non-mitered border corner seams.
+- [~] Outline follows border-radius. **(experimental branch)** **When the box has a border-radius the
+  outline is now stroked as a rounded rect (radius = border-radius + outline-offset + half the outline
+  width) instead of four straight lines; square boxes keep the straight-line path. Verified headlessly
+  (a `border-radius:24px` box with `outline` + `outline-offset` shows a rounded outline) + sim 137/137,
+  storage 44/44 (`Paint.fs:1265`).** Non-mitered border corner seams still pending.
 - [x] **Correct**: multiple box-shadows, paint order, gradient layer stacking, per-side border
   colors + `currentColor`, overflow clip to rounded corners for color/gradient.

@@ -1264,11 +1264,17 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
             let oh = bgH + outlineWidth + outlineOffset * 2.0
             ops.Add(SetStrokeColor outlineColor)
             ops.Add(SetLineWidth outlineWidth)
-            // Draw four lines for the outline
-            ops.Add(DrawLine(ox, oy, ox + ow, oy, outlineLineStyle))  // Top
-            ops.Add(DrawLine(ox + ow, oy, ox + ow, oy + oh, outlineLineStyle))  // Right
-            ops.Add(DrawLine(ox, oy + oh, ox + ow, oy + oh, outlineLineStyle))  // Bottom
-            ops.Add(DrawLine(ox, oy, ox, oy + oh, outlineLineStyle))  // Left
+            // When the box has a border-radius the outline follows the rounded corners
+            // (its radius grows by the outline offset); otherwise four straight lines.
+            match getCornerRadii style with
+            | Some (tl, _, _, _) when tl > 0.0 ->
+                let r = tl + outlineOffset + outlineWidth / 2.0
+                ops.Add(StrokeRoundRect(ox, oy, ow, oh, max 0.0 r))
+            | _ ->
+                ops.Add(DrawLine(ox, oy, ox + ow, oy, outlineLineStyle))  // Top
+                ops.Add(DrawLine(ox + ow, oy, ox + ow, oy + oh, outlineLineStyle))  // Right
+                ops.Add(DrawLine(ox, oy + oh, ox + ow, oy + oh, outlineLineStyle))  // Bottom
+                ops.Add(DrawLine(ox, oy, ox, oy + oh, outlineLineStyle))  // Left
         | _ -> ()
 
         // Content
