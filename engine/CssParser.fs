@@ -2755,7 +2755,14 @@ and private parseDeclaration state =
             cleanTokens.Add valueTokens.[idx]
         let valueStr = parseValueTokens (List.ofSeq cleanTokens)
         cssMatchSemi state |> ignore
-        { Property = prop.ToLowerInvariant(); Value = parseValue valueStr; Important = important }
+        // Custom properties (CSS Variables): names are case-SENSITIVE (--Foo ≠ --foo) and the
+        // value is an arbitrary token stream preserved verbatim (not parsed/typed/lowercased) —
+        // it is parsed only at var() substitution time. Regular properties are ASCII-lowercased
+        // and typed as before.
+        if prop.StartsWith("--") then
+            { Property = prop; Value = Keyword (valueStr.Trim()); Important = important }
+        else
+            { Property = prop.ToLowerInvariant(); Value = parseValue valueStr; Important = important }
     | _ ->
         // Skip unknown token in declaration block (error recovery)
         while not (cssAtSemi state) && not (cssAtRBrace state) && not (cssAtEof state) do

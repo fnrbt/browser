@@ -2556,6 +2556,11 @@ let rec resolveVar (computed: Map<string, Value>) (v: Value) : Value =
     match v with
     | Var(name, fallback) ->
         match Map.tryFind name computed with
+        // Custom properties are stored as a verbatim Keyword token-stream; parse it in the
+        // context of the using property at substitution time (CSS Variables §3), so a
+        // `--g: linear-gradient(…)` used via var() becomes a real gradient, `--n: 12px` a
+        // length, etc. Nested var()/light-dark() inside resolve recursively.
+        | Some (Keyword s) -> resolveVar computed (CssParser.parseValue s)
         | Some resolved -> resolveVar computed resolved
         | None ->
             match fallback with

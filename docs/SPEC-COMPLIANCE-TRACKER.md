@@ -238,8 +238,13 @@ HTML tree construction — adoption agency / foster parenting / implied html-hea
 ## 3. CSS Syntax (`CssParser.fs`) vs Syntax-3
 
 ### High
-- [ ] Custom-property (`--*`) values not preserved verbatim — typed/normalized and lowercased
-  via `parseValue` (`:2375`), breaking `var()` and case-sensitive `--Name`.
+- [x] Custom properties (`--*`) now preserved verbatim — names are case-sensitive (not
+  lowercased) and values are stored as a raw token-stream `Keyword`, parsed only at `var()`
+  substitution time in the using property's context (`resolveVar` re-parses the string). So
+  `--MyColor` ≠ `--mycolor`, and `var()` of a custom-prop length/color/gradient/nested-var
+  resolves to the right typed value. Visual-verified (case-sensitive lookup, length, gradient
+  via `background-image`, nested var, fallback); sim 137/137. (The `background` *shorthand* +
+  var→gradient gap is a separate pre-existing shorthand-expansion issue.)
 
 ### Med
 - [x] No scientific notation (`1e3`) and no leading `+` on numbers. **`readNumber` consumes an
