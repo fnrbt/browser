@@ -90,21 +90,20 @@ let rec private resolveImports (cssText: string) (baseUrl: string) (depth: int) 
         let mutable m = importRe.Match(result)
         while m.Success do
             let url = m.Groups.[1].Value.Trim()
-            let mediaQuery = m.Groups.[2].Value.Trim().ToLower()
-            // Skip dark mode and high-contrast imports
-            let skip =
-                mediaQuery.Contains("prefers-color-scheme: dark")
-                || mediaQuery.Contains("prefers-contrast: more")
+            // @import media query: wrap the inlined sheet in @media <query> {…}
+            // so the existing media-rule evaluation gates it (CSS Cascade §3.1).
+            let mediaQuery = m.Groups.[2].Value.Trim()
             let imported =
-                if skip then ""
-                else
-                    let resolvedUrl =
-                        if Browser.UrlService.isAbsoluteUrl url then url
-                        else Browser.UrlService.resolve baseUrl url
+                let resolvedUrl =
+                    if Browser.UrlService.isAbsoluteUrl url then url
+                    else Browser.UrlService.resolve baseUrl url
+                let css =
                     try
                         let css = Browser.NetworkService.fetchString resolvedUrl
                         resolveImports css resolvedUrl (depth + 1)
                     with _ -> ""
+                if css = "" || mediaQuery = "" then css
+                else sprintf "@media %s {\n%s\n}" mediaQuery css
             result <- result.Substring(0, m.Index) + imported + result.Substring(m.Index + m.Length)
             m <- importRe.Match(result, m.Index + imported.Length)
         result

@@ -58,20 +58,23 @@ module PageResourceService =
                 let mutable m = importRe.Match(result)
                 while m.Success do
                     let url = m.Groups.[1].Value.Trim()
-                    let mediaQuery = m.Groups.[2].Value.Trim().ToLower()
-                    let shouldSkip =
-                        mediaQuery.Contains("prefers-color-scheme: dark") ||
-                        mediaQuery.Contains("prefers-contrast: more")
+                    // CSS Cascade §3.1: an @import with a media query applies the
+                    // imported sheet only when the query matches. Wrap the inlined
+                    // CSS in @media <query> { … } and let the existing media-rule
+                    // evaluation gate it (so `print`, `(prefers-color-scheme: dark)`,
+                    // width conditions, etc. are all honored rather than always-on).
+                    let mediaQuery = m.Groups.[2].Value.Trim()
                     let imported =
-                        if shouldSkip then ""
-                        else
-                            let resolvedUrl =
-                                if Browser.UrlResolver.isAbsoluteUrl url then url
-                                else Browser.UrlResolver.resolve currentBaseUrl url
+                        let resolvedUrl =
+                            if Browser.UrlResolver.isAbsoluteUrl url then url
+                            else Browser.UrlResolver.resolve currentBaseUrl url
+                        let css =
                             try
                                 let css = fetchString resolvedUrl
                                 resolveImports css resolvedUrl (depth + 1)
                             with _ -> ""
+                        if css = "" || mediaQuery = "" then css
+                        else sprintf "@media %s {\n%s\n}" mediaQuery css
                     result <- result.Substring(0, m.Index) + imported + result.Substring(m.Index + m.Length)
                     m <- importRe.Match(result, m.Index + imported.Length)
                 result

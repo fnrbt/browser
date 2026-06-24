@@ -295,8 +295,10 @@ HTML tree construction — adoption agency / foster parenting / implied html-hea
 - [x] `grad`/`rad` angles unsupported; `turn` only in conic. **Added `parseAngleDegrees`
   (deg/grad/rad/turn) and routed HSL hue, linear-gradient direction (+ its detection gate),
   conic `from`, and transforms/filters (`rotate`/`rotateZ`/`skew`/`hue-rotate`) through it.**
-- [ ] Gradient length-positioned stops dropped in linear/conic (`:1371-1390`); double-position
-  stops + interpolation hints unsupported; conic angular stops (`90deg`) lost (`:1590`).
+- [~] Gradient length-positioned stops now carried (`GradientStop.PositionPx`) and resolved
+  against the gradient line at paint (linear), or against the radius (radial, already);
+  double-position stops (`red 0% 50%`) expand to two stops. Visual-verified. Still TODO:
+  interpolation hints (bare-percentage midpoint) and conic angular stops (`90deg`).
 
 ### Low
 - [~] 8-bit channels truncate not round (`byte 127.5`→127) **fixed (round-half-away +
@@ -392,7 +394,7 @@ HTML tree construction — adoption agency / foster parenting / implied html-hea
   anonymous boxes need it for ellipsis).
 - [~] `var()` defects — fallback **already preserves commas** (`Substring(commaIdx+1)`;
   verified `var(--missing, rgb(1,2,3))`→rgb). Still TODO: IACVT, cycle detection, `@property`.
-- [ ] `@import` prepends all imports before sheet, discards media condition
+- [x] `@import` media condition now honored — imported sheet is wrapped in `@media <query> {…}` so existing media-rule evaluation gates it (print/dark/width).
   (`BrowserApp.fs:808,823`).
 
 ### Low
