@@ -1503,6 +1503,12 @@ let expandShorthand (decl: MatchedDecl) : MatchedDecl list =
             { decl with Property = "background-image" } :: resetOthers "background-image"
         | Keyword s when s.Contains("url(") ->
             { decl with Property = "background-image"; Value = Keyword s } :: resetOthers "background-image"
+        | Var _ ->
+            // A var() background can resolve to a color OR an image; we can't tell until
+            // substitution. Apply it to both longhands and reset the rest — each consumer
+            // ignores an incompatible resolved value (a gradient is not a valid color, etc.).
+            let resets = resetOthers "background-image" |> List.filter (fun d -> d.Property <> "background-color")
+            { decl with Property = "background-image" } :: { decl with Property = "background-color" } :: resets
         | _ -> { decl with Property = "background-color" } :: resetOthers "background-color"
     | "padding" | "margin" ->
         // padding/margin: 20px / 10px 20px / 10px 20px 30px / 10px 20px 30px 40px
