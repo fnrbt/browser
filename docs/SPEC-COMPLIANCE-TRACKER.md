@@ -428,7 +428,7 @@ HTML tree construction — adoption agency / foster parenting / implied html-hea
   `collapseMargins` = max(positives) + min(negatives); verified in-browser (a −25 top margin
   after a +20 bottom now pulls the box up to overlap instead of leaving a gap).** Parent/child
   bottom collapse with negatives and through-collapse of empty blocks still TODO.
-- [ ] Percentage height leaks viewport height through auto-height ancestors (`:1152,3452`).
+- [x] Percentage height no longer leaks viewport height through auto-height ancestors — childCtx carries a definite ContainingHeight only when this box has a definite (or aspect-ratio) height; auto → None so `%` height computes to auto (CSS 2.1 §10.5). Visual-verified (leak hugs text; explicit `height:100%` chain still fills; abspos unaffected).
 
 ### Med
 - [x] min/max clamp order inverted — `min` loses when `min>max`. **Reordered to

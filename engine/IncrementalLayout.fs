@@ -1094,7 +1094,18 @@ let rec layoutIncremental
         // own font-size:em resolve against this element's computed font-size, not the root.
         // (valueToStyle already resolves an element's font-size:em against the incoming
         // ctx.FontSize — i.e. the parent's — and its other em props against its own size.)
-        let childCtx = if style.FontSize = ctx.FontSize then ctx else { ctx with FontSize = style.FontSize }
+        //
+        // Containing height for child percentage-height resolution (CSS 2.1 §10.5): a child's
+        // `%` height resolves against THIS element's height only when that height is definite.
+        // When this element's height is auto, children get None so their `%` height computes
+        // to auto instead of leaking a distant ancestor's (ultimately the viewport's) height
+        // down an auto-height chain. (Abspos % heights are handled by the separate positioning
+        // pass and are unaffected.) Aspect-ratio-derived heights are applied per-branch below.
+        let childCtx =
+            let c = if style.FontSize = ctx.FontSize then ctx else { ctx with FontSize = style.FontSize }
+            match style.Height with
+            | Some _ when c.ContainingHeight = style.Height -> c
+            | h -> { c with ContainingHeight = h }
 
         match node.kind with
         | CommentNode _ ->
@@ -1249,20 +1260,16 @@ let rec layoutIncremental
                 }
                 containerStack <- info :: containerStack
 
-            // Propagate containing height for % height resolution on children
-            let ctx =
-                match style.Height with
-                | Some h -> { ctx with ContainingHeight = Some h }
-                | None ->
-                    // Height is auto, but if it's fixed by aspect-ratio the box still
-                    // has a definite height — propagate it so percentage-height children
-                    // (e.g. an object-fit:cover img with height:100% inside an
-                    // aspect-ratio thumbnail) resolve against this box instead of a
-                    // distant ancestor (which would make the image hugely over-tall).
-                    match style.AspectRatio with
-                    | Some (rw, rh) when rw > 0.0 && rh > 0.0 ->
-                        { ctx with ContainingHeight = Some (ownWidth * rh / rw) }
-                    | _ -> ctx
+            // childCtx already carries the containing height for the definite/auto cases
+            // (set where childCtx is built). One refinement needs the resolved width: when
+            // height is auto but fixed by aspect-ratio, the box has a definite height, so
+            // percentage-height children (e.g. an object-fit:cover img with height:100% in an
+            // aspect-ratio thumbnail) should resolve against it rather than computing to auto.
+            let childCtx =
+                match style.Height, style.AspectRatio with
+                | None, Some (rw, rh) when rw > 0.0 && rh > 0.0 ->
+                    { childCtx with ContainingHeight = Some (ownWidth * rh / rw) }
+                | _ -> childCtx
 
             // Layout children incrementally (each child may hit its own cache)
             let mutable cache = cache
