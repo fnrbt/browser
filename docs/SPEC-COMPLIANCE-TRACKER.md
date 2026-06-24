@@ -570,8 +570,10 @@ HTML tree construction — adoption agency / foster parenting / implied html-hea
   pre-wrap. Verified visually (pre overflows; pre-wrap wraps + keeps 4-space indent + multi-space
   runs; pre-line collapses spaces, keeps newlines, wraps) and sim 137/137 (`IncrementalLayout.fs`
   white-space branches).**
-- [ ] `overflow-wrap`/`word-break:break-all` inert on screen — only affect measurement path
-  (`TextLayout.fs:247-251`).
+- [x] `overflow-wrap`/`word-break:break-all` now break long words on screen — the inline
+  line builder pre-splits a too-wide breakable text word into character-chunk boxes
+  (`charBreakTextBox`) so it wraps within the box instead of overflowing. Visual-verified
+  (a 54-char word wraps to 4 lines in a 200px box; `normal` still overflows). Sim 137/137.
 
 ### Med
 - [~] font-weight `bolder`/`lighter`. **(experimental branch)** **`bolder`/`lighter` now resolve in

@@ -472,6 +472,25 @@ type LineBoxWithPosition = {
 
 /// Build line boxes from inline content, accounting for float exclusions
 /// Returns lines with their Y positions and left offsets
+/// Split an over-wide text word box into character-chunk boxes that each fit `maxW`,
+/// for `word-break: break-all` / `overflow-wrap: break-word|anywhere`. Greedy by character
+/// (CSS Text §6 forbids breaking before the first char). No-op for ≤1-char text.
+let private charBreakTextBox (box: MLayoutBox) (maxW: float) : MLayoutBox list =
+    let text = box.text |> Option.defaultValue ""
+    if text.Length <= 1 || maxW <= 0.0 then [box]
+    else
+        let measure (s: string) = Browser.FontCache.measureTextForStyle box.style s
+        let chunks = ResizeArray<string>()
+        let mutable start = 0
+        for i in 0 .. text.Length - 1 do
+            // If adding char i would overflow and we already have ≥1 char, cut before i.
+            if i > start && measure (text.Substring(start, i - start + 1)) > maxW then
+                chunks.Add(text.Substring(start, i - start))
+                start <- i
+        if start < text.Length then chunks.Add(text.Substring(start))
+        if chunks.Count <= 1 then [box]
+        else chunks |> Seq.map (fun s -> { box with text = Some s; width = measure s }) |> List.ofSeq
+
 let buildLineBoxesWithFloats
     (children: MLayoutBox list)
     (containerWidth: float)
@@ -479,6 +498,22 @@ let buildLineBoxesWithFloats
     (floats: FloatExclusion list)
     (textAlign: TextLayout.TextAlign)
     : LineBoxWithPosition list =
+
+    // word-break:break-all / overflow-wrap: pre-split text words wider than the line so the
+    // wrapper below can break them across lines instead of overflowing. Skipped in
+    // shrink-to-fit/intrinsic mode (sentinel width), where there is no real wrap width.
+    let children =
+        if containerWidth >= 50000.0 then children
+        else
+            children |> List.collect (fun c ->
+                if c.tag <> "text" || c.width <= containerWidth then [c]
+                else
+                    let wb = TextLayout.parseWordBreak c.style.WordBreak
+                    let ow = TextLayout.parseOverflowWrap c.style.OverflowWrap
+                    let shouldBreak =
+                        wb = TextLayout.BreakAll || wb = TextLayout.BreakWord ||
+                        ow = TextLayout.OverflowWrapBreakWord || ow = TextLayout.OverflowWrapAnywhere
+                    if shouldBreak then charBreakTextBox c containerWidth else [c])
 
     let mutable lines = []
     let mutable currentLine = []
