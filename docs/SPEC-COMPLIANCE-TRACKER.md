@@ -493,7 +493,18 @@ HTML tree construction — adoption agency / foster parenting / implied html-hea
 ## 10. Text / fonts (`TextLayout.fs`, `FontCache.fs`, `IncrementalLayout.fs`) vs Text-3 / Fonts-4
 
 ### High
-- [ ] RTL / bidi entirely absent — `direction`/`unicode-bidi` parsed but never read; no UAX #9.
+- [~] RTL / bidi. **(experimental branch)** **The Unicode Bidirectional Algorithm (UAX #9) is now
+  hooked in via the existing `text/bidi` library (`Bidi.Algorithm`): text nodes are reordered to
+  visual (display) order before layout/paint, so RTL scripts and mixed LTR/RTL runs render
+  correctly when painted left-to-right. `TextLayout.toVisualOrder` calls `resolveWith` (ForceRTL
+  when `direction:rtl`, else AutoLTR) + `reorderString`, gated by a cheap RTL-codepoint scan so
+  LTR-only pages pay nothing. Engine now references `Bidi.fsproj`. Verified fsi (Hebrew reverses,
+  LTR unchanged) and headlessly with DejaVu Sans (plain Hebrew renders aleph-rightmost; mixed
+  `AB עברית CD` keeps AB/CD in place and reorders the Hebrew run) + sim 137/137, storage 44/44
+  (`TextLayout.fs`, `IncrementalLayout.fs` TextNode).** Limitations: paragraph-level reorder is
+  per-text-node and pre-line-break (correct for a single visual line, not yet per-line for wrapped
+  RTL or across inline-element boundaries); `unicode-bidi` overrides (`bdo`, isolate) not yet read;
+  `direction:rtl` does not yet right-align block text.
 - [x] `pre-wrap`/`pre-line` soft-wrap. **(experimental branch)** **The combined Pre|PreWrap|PreLine
   flattening branch was split into three: `pre` stays one non-breaking box per inter-newline run
   (overflows, no wrap); `pre-wrap` is tokenized into maximal space/non-space runs as separate boxes

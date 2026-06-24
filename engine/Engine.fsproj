@@ -62,6 +62,7 @@
     <ProjectReference Include="..\..\renderer\Renderer.fsproj" />
     <ProjectReference Include="..\platform\Platform.fsproj" />
     <ProjectReference Include="..\storage\Storage.fsproj" />
+    <ProjectReference Include="..\..\text\bidi\Bidi.fsproj" />
   </ItemGroup>
 
   <!-- Windows-only: Interactive window with WinForms -->

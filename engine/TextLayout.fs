@@ -3,6 +3,24 @@ module Browser.TextLayout
 
 open Browser.Style
 
+/// Reorder a logical-order string to visual (display) order using the Unicode
+/// Bidirectional Algorithm (UAX #9, via the Bidi library). Cheap no-op when the
+/// text has no RTL characters and the paragraph direction is not rtl, so LTR-only
+/// pages pay only a character scan. `isRtl` reflects `direction: rtl`.
+let toVisualOrder (text: string) (isRtl: bool) : string =
+    if isNull text || text.Length = 0 then text
+    else
+        let needsBidi =
+            isRtl ||
+            text |> Seq.exists (fun c ->
+                let u = int c
+                // Hebrew/Arabic/Syriac/Thaana/NKo/Samaritan block + Arabic presentation forms
+                (u >= 0x0590 && u <= 0x08FF) || (u >= 0xFB1D && u <= 0xFEFC))
+        if not needsBidi then text
+        else
+            let dir = if isRtl then Bidi.Types.ForceRTL else Bidi.Types.AutoLTR
+            Bidi.Algorithm.reorderString text (Bidi.Algorithm.resolveWith text dir)
+
 /// White space handling mode
 type WhiteSpace = Normal | Nowrap | Pre | PreWrap | PreLine
 

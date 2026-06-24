@@ -1080,7 +1080,14 @@ let rec layoutIncremental
             node.dirty <- false
             (box, cache)
 
-        | TextNode textContent ->
+        | TextNode rawTextContent ->
+            // Reorder to visual (display) order via the Unicode Bidi Algorithm so RTL
+            // text and mixed LTR/RTL runs render correctly when painted left-to-right.
+            // A no-op for text with no RTL characters in an LTR context, so LTR-only
+            // pages are unaffected. (Paragraph-level: reordering happens per text node,
+            // before line breaking — correct for a single visual line.)
+            let textContent =
+                TextLayout.toVisualOrder rawTextContent (style.Direction = Some "rtl")
             // Measure text dimensions, respecting writing mode
             let isVertical = isVerticalWritingMode style
             let (textWidth, textHeight) =
