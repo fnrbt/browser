@@ -323,8 +323,11 @@ HTML tree construction — adoption agency / foster parenting / implied html-hea
   **Added `UnknownPseudo`/`UnknownPseudoElement`; parsers return them instead of throwing, so
   `::first-line`/`:somefuture` keep the rest of the rules intact (they never match).**
   (Rendering of those pseudo-elements still TODO.)
-- [ ] Structural pseudos fail on left of combinators — `tr:nth-child(even) td`,
-  `div:first-child > p` don't match (`:702,709,719,726`).
+- [x] Structural pseudos on the left of descendant/child combinators now match —
+  `MatchContext.AncestorSiblingCtxs` carries each ancestor's sibling position
+  (threaded through layout), so `tr:nth-child(even) td` and `div:first-child > p`
+  resolve against the ancestor's real position. Visual-verified (zebra rows; first-div
+  `>` p). Sibling-combinator left side (`tr:nth-child(2) + tr`) is still simple-only.
 - [~] `:not/:is/:where/:has` accept only a single *simple* selector per item; structural pseudos
   inside them fail (`Cascade.fs:479`). **`:not()` now accepts a selector list — `:not(.a, .b)`
   parses to `[.a; .b]`, matches when none match, specificity = most-specific arg (fsi-verified).**

@@ -295,7 +295,7 @@ let private testHoverInteraction () =
         let stats = Browser.IncrementalLayout.createStats()
         let (layoutBox, cache) =
             Browser.IncrementalLayout.layoutIncremental
-                mutableRoot 400.0 Map.empty stylesheet ctx Map.empty stats None None None [] [] []
+                mutableRoot 400.0 Map.empty stylesheet ctx Map.empty stats None None None [] [] [] []
 
         let layoutMs = sw.ElapsedMilliseconds - parseMs
         printfn "      layout: %dms" layoutMs
@@ -326,7 +326,7 @@ let private testHoverInteraction () =
         sw2.Restart()
         let (layoutBox2, _cache2) =
             Browser.IncrementalLayout.layoutIncremental
-                mutableRoot 400.0 Map.empty stylesheet ctx cache stats None None None [] [] []
+                mutableRoot 400.0 Map.empty stylesheet ctx cache stats None None None [] [] [] []
         let relayoutMs = sw2.ElapsedMilliseconds
         printfn "      re-layout: %dms" relayoutMs
 
@@ -351,7 +351,7 @@ let private testHoverInteraction () =
         // Re-layout + re-paint after hover out
         let (layoutBox3, _) =
             Browser.IncrementalLayout.layoutIncremental
-                mutableRoot 400.0 Map.empty stylesheet ctx cache stats None None None [] [] []
+                mutableRoot 400.0 Map.empty stylesheet ctx cache stats None None None [] [] [] []
         let ops3 = Browser.Paint.paint layoutBox3
         let cmds3 = Browser.RendererBackend.translate ops3
         let fb3 = window.RenderSingle(fun w h -> [ Clear Color.white ] @ cmds3)
@@ -384,7 +384,7 @@ let private testContentScroll () =
         let stats = Browser.IncrementalLayout.createStats()
         let (layoutBox, _) =
             Browser.IncrementalLayout.layoutIncremental
-                mutableRoot 200.0 Map.empty stylesheet ctx Map.empty stats None None None [] [] []
+                mutableRoot 200.0 Map.empty stylesheet ctx Map.empty stats None None None [] [] [] []
         let ops = Browser.Paint.paint layoutBox
         let cmds = Browser.RendererBackend.translate ops
 
@@ -434,7 +434,7 @@ let private testHitTestAccuracy () =
         let stats = Browser.IncrementalLayout.createStats()
         let (layoutBox, _) =
             Browser.IncrementalLayout.layoutIncremental
-                mutableRoot 200.0 Map.empty stylesheet ctx Map.empty stats None None None [] [] []
+                mutableRoot 200.0 Map.empty stylesheet ctx Map.empty stats None None None [] [] [] []
 
         // Print layout tree positions
         let rec printBoxes indent (box: Browser.IncrementalLayout.MLayoutBox) absX absY =
@@ -533,7 +533,7 @@ let private testHoverWithChromeOffset () =
         let stats = Browser.IncrementalLayout.createStats()
         let (layoutBox, _) =
             Browser.IncrementalLayout.layoutIncremental
-                mutableRoot 400.0 Map.empty stylesheet ctx Map.empty stats None None None [] [] []
+                mutableRoot 400.0 Map.empty stylesheet ctx Map.empty stats None None None [] [] [] []
 
         // Simulate mouse at screen position (100, chromeH + 50) — should be inside the box
         let screenX = 100.0
@@ -552,7 +552,7 @@ let private testHoverWithChromeOffset () =
             let stats2 = Browser.IncrementalLayout.createStats()
             let (layoutBox2, _) =
                 Browser.IncrementalLayout.layoutIncremental
-                    mutableRoot 400.0 Map.empty stylesheet ctx Map.empty stats2 None None None [] [] []
+                    mutableRoot 400.0 Map.empty stylesheet ctx Map.empty stats2 None None None [] [] [] []
             let ops = Browser.Paint.paint layoutBox2
             let cmds = Browser.RendererBackend.translate ops
             let window = App.Sim.SimWindow.SimWindow(400, 200)
@@ -595,7 +595,7 @@ let private testBrowserAppHoverCycle () =
             let stats = Browser.IncrementalLayout.createStats()
             let (box, newCache) =
                 Browser.IncrementalLayout.layoutIncremental
-                    domRoot 400.0 Map.empty stylesheet ctx layoutCache stats None None None [] [] []
+                    domRoot 400.0 Map.empty stylesheet ctx layoutCache stats None None None [] [] [] []
             layoutRoot <- Some box
             layoutCache <- newCache
             let ops = Browser.Paint.paint box
@@ -674,7 +674,7 @@ let private testRasterBenchmark () =
         let stats = Browser.IncrementalLayout.createStats()
         let (layoutBox, _) =
             Browser.IncrementalLayout.layoutIncremental
-                mutableRoot 1024.0 Map.empty stylesheet ctx Map.empty stats None None None [] [] []
+                mutableRoot 1024.0 Map.empty stylesheet ctx Map.empty stats None None None [] [] [] []
         let ops = Browser.Paint.paint layoutBox
         let cmds = Browser.RendererBackend.translate ops
         let pipelineMs = sw.ElapsedMilliseconds
@@ -880,7 +880,7 @@ let private testExternalStylesheet () =
         let stats = Browser.IncrementalLayout.createStats()
         let (layoutBox, _) =
             Browser.IncrementalLayout.layoutIncremental
-                mutableRoot 200.0 Map.empty stylesheet ctx Map.empty stats None None None [] [] []
+                mutableRoot 200.0 Map.empty stylesheet ctx Map.empty stats None None None [] [] [] []
         let ops = Browser.Paint.paint layoutBox
         let cmds = Browser.RendererBackend.translate ops
 
@@ -1675,7 +1675,7 @@ let private layoutFor (html: string) (width: float) =
     let styleCache = Browser.Cascade.createStyleCache ()
     let (layoutBox, _) =
         Browser.IncrementalLayout.layoutIncremental
-            mutableRoot width Map.empty stylesheet ctx Map.empty stats None (Some indexed) (Some styleCache) [] [] []
+            mutableRoot width Map.empty stylesheet ctx Map.empty stats None (Some indexed) (Some styleCache) [] [] [] []
     layoutBox
 
 /// Find a layout box by tag and occurrence index (0-based)
@@ -2584,7 +2584,7 @@ let private paintOpsFor (html: string) (width: float) =
     let stats = Browser.IncrementalLayout.createStats()
     let (layoutBox, _) =
         Browser.IncrementalLayout.layoutIncremental
-            mutableRoot width Map.empty stylesheet ctx Map.empty stats None None None [] [] []
+            mutableRoot width Map.empty stylesheet ctx Map.empty stats None None None [] [] [] []
     let ops = Browser.Paint.paint layoutBox
     (ops, layoutBox, mutableRoot)
 

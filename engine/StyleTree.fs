@@ -26,7 +26,7 @@ let rec build (ctx: Units.Context) (stylesheet: StyleSheet) (elem: Element) (par
     let matchCtxWithChildCount =
         match matchCtx with
         | Some ctx -> Some { ctx with ChildCount = childCount; IsRoot = isRoot }
-        | None -> Some { Ancestors = []; PrecedingSiblings = []; FollowingSiblings = []; SiblingCtx = None; ChildCount = childCount; IsRoot = true; HasFocusedDescendant = false }
+        | None -> Some { Ancestors = []; AncestorSiblingCtxs = []; PrecedingSiblings = []; FollowingSiblings = []; SiblingCtx = None; ChildCount = childCount; IsRoot = true; HasFocusedDescendant = false }
 
     // Compute style for this element with unit resolution
     // Note: interactiveState is None here - for interactive features, use BrowserWindow's manual approach
@@ -123,6 +123,7 @@ let rec build (ctx: Units.Context) (stylesheet: StyleSheet) (elem: Element) (par
             let followingSiblings = if idx + 1 < children.Length then children |> List.skip (idx + 1) else []
             let childMatchCtx = Some {
                 Ancestors = elem :: (matchCtx |> Option.map (fun c -> c.Ancestors) |> Option.defaultValue [])
+                AncestorSiblingCtxs = siblingCtx :: (matchCtx |> Option.map (fun c -> c.AncestorSiblingCtxs) |> Option.defaultValue [])
                 PrecedingSiblings = precedingSiblings
                 FollowingSiblings = followingSiblings
                 SiblingCtx = childSiblingCtx

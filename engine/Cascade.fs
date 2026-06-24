@@ -21,6 +21,7 @@ type SiblingContext = {
 /// Context for combinator selector matching
 type MatchContext = {
     Ancestors: Element list           // List of ancestors, closest first
+    AncestorSiblingCtxs: SiblingContext option list  // Each ancestor's sibling position, parallel to Ancestors (for structural pseudos left of a combinator, e.g. `tr:nth-child(even) td`)
     PrecedingSiblings: Element list   // List of preceding siblings, closest first
     FollowingSiblings: Element list   // List of following siblings, nearest first (for :has(+/~ sel))
     SiblingCtx: SiblingContext option // Sibling position info
@@ -783,23 +784,31 @@ let rec matches (elem: Element) (interactiveState: MutableDom.InteractiveState o
             match matchCtx with
             | None -> false  // No context, can't match combinators
             | Some ctx ->
+                // Sibling contexts parallel to ctx.Ancestors. Padded with None so a
+                // shorter/absent list never throws; lets structural pseudos (`:nth-child`,
+                // `:first-child`, …) on the left of a combinator resolve against the
+                // ancestor's real position rather than always failing.
+                let ancCtxAt i = ctx.AncestorSiblingCtxs |> List.tryItem i |> Option.flatten
                 match combinator with
                 | CssParser.Descendant ->
                     // Left selector must match some ancestor, passing ancestor context for multi-level
-                    let rec walkAncestors (remaining: Element list) =
+                    let rec walkAncestors (remaining: Element list) (sibs: SiblingContext option list) =
                         match remaining with
                         | [] -> false
                         | anc :: rest ->
-                            let ancCtx = Some { ctx with Ancestors = rest; PrecedingSiblings = [] }
-                            if matches anc None None ancCtx leftSel then true
-                            else walkAncestors rest
-                    walkAncestors ctx.Ancestors
+                            let ancSib = match sibs with s :: _ -> s | [] -> None
+                            let restSibs = match sibs with _ :: r -> r | [] -> []
+                            let ancCtx = Some { ctx with Ancestors = rest; AncestorSiblingCtxs = restSibs; PrecedingSiblings = []; SiblingCtx = ancSib }
+                            if matches anc None ancSib ancCtx leftSel then true
+                            else walkAncestors rest restSibs
+                    walkAncestors ctx.Ancestors ctx.AncestorSiblingCtxs
                 | CssParser.Child ->
                     // Left selector must match direct parent (first ancestor)
                     match ctx.Ancestors with
                     | parent :: grandparents ->
-                        let parentCtx = Some { ctx with Ancestors = grandparents; PrecedingSiblings = [] }
-                        matches parent None None parentCtx leftSel
+                        let parentSib = ancCtxAt 0
+                        let parentCtx = Some { ctx with Ancestors = grandparents; AncestorSiblingCtxs = (match ctx.AncestorSiblingCtxs with _ :: r -> r | [] -> []); PrecedingSiblings = []; SiblingCtx = parentSib }
+                        matches parent None parentSib parentCtx leftSel
                     | [] -> false
                 | CssParser.AdjacentSibling ->
                     // Left selector must match immediately preceding element sibling
