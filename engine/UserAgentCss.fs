@@ -59,6 +59,7 @@ strong, b { font-weight: bold; }
 em, i { font-style: italic; }
 u { text-decoration: underline; }
 s, strike, del { text-decoration: line-through; }
+mark { background-color: #ffff00; color: #000000; }
 small { font-size: 13px; }
 sub { font-size: 13px; }
 sup { font-size: 13px; }

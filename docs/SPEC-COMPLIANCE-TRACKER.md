@@ -192,8 +192,11 @@ HTML tree construction — adoption agency / foster parenting / implied html-hea
   overflowing; a 200px button centers its label) and sim 137/137, storage 44/44 (`UserAgentCss.fs`).**
 
 ### Low
-- [ ] `big{larger}`, `address{italic}`, `q` quotes, `abbr[title]` underline, details/summary
-  marker, `mark{color:black}`, `pre[wrap]`/`nobr` missing; non-spec `dt{bold}`; `hr` is a top
+- [~] **`mark { background-color:#ff0; color:#000 }` added (experimental) — verified headlessly
+  (highlighted text renders with a yellow background); sim 137/137, storage 44/44.** Still missing:
+  `big{larger}` (needs `larger`/`smaller` font-size keywords), `q` quotes, `abbr[title]` underline
+  (attempted `text-decoration: underline dotted` — the dotted-underline does not render, so the
+  rule was inert and dropped), details/summary marker, `pre[wrap]`/`nobr`; non-spec `dt{bold}`; `hr`
   border not `inset`.
 
 ## 3. CSS Syntax (`CssParser.fs`) vs Syntax-3
