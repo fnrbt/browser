@@ -214,7 +214,8 @@ let stylesheetUsesDisplayContents (sheet: StyleSheet) : bool =
 type FontFaceDescriptor = {
     Family: string
     Src: string
-    Weight: int
+    Weight: int     // for a `font-weight` range (e.g. `100 900`), the lower bound
+    WeightMax: int  // upper bound of the weight range; = Weight for a single weight
     Style: string  // "normal" or "italic"
 }
 
@@ -287,20 +288,26 @@ let extractFontFaces (stylesheet: CssParser.StyleSheet) : FontFaceDescriptor lis
         match get "font-family", get "src" with
         | Some family, Some src ->
             let family = family.Trim().Trim(''', '"')
-            let weight =
+            // font-weight may be a single value or a range "<min> <max>" (CSS Fonts §4.3
+            // for variable fonts). Parse both bounds; default 400.
+            let weightMin, weightMax =
+                let toNum (tok: string) =
+                    match tok.Trim() with
+                    | "bold" -> Some 700 | "normal" -> Some 400
+                    | s -> match System.Int32.TryParse s with (true, w) -> Some w | _ -> None
                 match get "font-weight" with
-                | Some "bold" -> 700
-                | Some "normal" -> 400
                 | Some s ->
-                    match System.Int32.TryParse(s) with
-                    | (true, w) -> w
-                    | _ -> 400
-                | None -> 400
+                    let parts = s.Trim().Split([| ' ' |], System.StringSplitOptions.RemoveEmptyEntries)
+                    match parts |> Array.choose toNum with
+                    | [| a |] -> a, a
+                    | [| a; b |] -> (min a b), (max a b)
+                    | _ -> 400, 400
+                | None -> 400, 400
             let style =
                 match get "font-style" with
                 | Some "italic" | Some "oblique" -> "italic"
                 | _ -> "normal"
-            Some { Family = family; Src = src; Weight = weight; Style = style }
+            Some { Family = family; Src = src; Weight = weightMin; WeightMax = weightMax; Style = style }
         | _ -> None)
 
 /// Extract @import URLs from stylesheet (in source order)

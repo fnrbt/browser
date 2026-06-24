@@ -635,8 +635,11 @@ HTML tree construction — adoption agency / foster parenting / implied html-hea
   (a 180px box wraps `https://…/very/long/path` at slashes and `anti-disestablishmentarian`
   at the hyphen); sim 137/137. Still: full UAX #14 class table, `hyphens`, `tab-size`,
   `break-spaces`.
-- [ ] `@font-face` ignores `unicode-range` and weight/style ranges (`Cascade.fs:251-264`);
-  `font-stretch`/`font-width` unsupported.
+- [~] `@font-face` `font-weight` RANGE now parsed (`<min> <max>` → `Weight`/`WeightMax`), and a
+  variable-font face is registered at the range bounds + the 400/700 stops inside it so
+  exact-weight requests hit and the nearest-weight fallback covers the rest. Still: `unicode-range`
+  (subset gating done heuristically by URL marker, not parsed), `font-style` ranges (oblique angle),
+  `font-stretch`/`font-width`.
 - [~] `line-height:<length>`/`%` now compute to an absolute px at the specifying element and
   inherit as that absolute (`canonicalizeLineHeight`, CSS2.1 §10.8.1); unitless stays a factor.
   Visual-verified (wide-spaced small-font child under a `%` parent). Still: `normal`=1.15 fixed;

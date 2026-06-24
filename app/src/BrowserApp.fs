@@ -892,7 +892,7 @@ let private loadContent (state: BrowserState) (baseUrl: string) (html: string) =
             let fontFaces = Browser.StyleService.extractFontFaces stylesheet
             let candidates =
                 fontFaces
-                |> List.choose (fun ff ->
+                |> List.collect (fun ff ->
                     // CSS @font-face src is a fallback list. We can decode
                     // OTF/TTF/WOFF/WOFF2 via OpenType.Font.load; EOT (legacy
                     // Microsoft container) and SVG fonts we can't, so prefer
@@ -908,10 +908,17 @@ let private loadContent (state: BrowserState) (baseUrl: string) (html: string) =
                             else Browser.UrlService.resolve baseUrl url
                         if not (shouldFetchResource state resolved baseUrl "font") then
                             eprintfn "[adblock] Blocked font: %s" resolved
-                            None
+                            []
                         else
-                            Some (resolved, ff.Family, ff.Weight, ff.Style = "italic")
-                    | [] -> None)
+                            // A weight RANGE (variable font) registers the same face at the
+                            // bounds and the common 400/700 stops inside the range, so exact-weight
+                            // requests hit and the nearest-weight fallback covers the rest.
+                            let weights =
+                                [ ff.Weight; ff.WeightMax; 400; 700 ]
+                                |> List.filter (fun w -> w >= ff.Weight && w <= ff.WeightMax)
+                                |> List.distinct
+                            weights |> List.map (fun w -> (resolved, ff.Family, w, ff.Style = "italic"))
+                    | [] -> [])
                 |> List.distinct
             // A family|weight|italic is often split across several @font-face blocks
             // by unicode-range (e.g. Google Fonts "latin" vs "latin-ext" vs "cyrillic"),
