@@ -447,8 +447,13 @@ HTML tree construction — adoption agency / foster parenting / implied html-hea
   Empty when the table has no column elements, so tables without `<col>` are byte-identical.
   Verified visually (a `<col>` table renders a wide 240px column + narrow 60px column; a control
   table without `<col>` sizes both to content) and sim 137/137 (`IncrementalLayout.fs` Table case).**
-  Still open: percentage cell/column widths consumed as px (`:2386,2405`); spanning cells excluded
-  from column width calc; rowspan height distributed evenly.
+  **Spanning cells now contribute to column widths (experimental): a colspan>1 cell whose width
+  exceeds the sum of its spanned columns (plus inter-column spacing) widens those columns, excess
+  distributed equally — no-op when the table has no spanning cells. Verified visually (a wide
+  colspan=2 header widens its two narrow columns so the content fits inside the border; control
+  table unaffected) + sim 137/137, storage 44/44.** Still open: percentage cell/column widths
+  consumed as px (`:2386,2405`); spanning-cell distribution not yet applied to the min-content pass;
+  rowspan height distributed evenly.
 
 ## 10. Text / fonts (`TextLayout.fs`, `FontCache.fs`, `IncrementalLayout.fs`) vs Text-3 / Fonts-4
 

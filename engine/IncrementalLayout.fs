@@ -2515,20 +2515,43 @@ let rec layoutIncremental
                                         cell.style.Width |> Option.orElse (colWidthAt col) |> Option.defaultValue (childAvailWidth / float numCols)
                                     | _ -> colWidthAt col |> Option.defaultValue (childAvailWidth / float numCols))
                             | TableAuto ->
-                                Array.init numCols (fun col ->
-                                    let mutable maxW = 0.0
-                                    for rowIdx in 0 .. numRows - 1 do
+                                let widths =
+                                    Array.init numCols (fun col ->
+                                        let mutable maxW = 0.0
+                                        for rowIdx in 0 .. numRows - 1 do
+                                            match grid.[rowIdx, col] with
+                                            | Some (cell, 1, _, _, originCol) when originCol = col ->
+                                                // Per CSS Tables: width on a cell is a minimum — column
+                                                // must expand if content is wider
+                                                let w = match cell.style.Width with
+                                                        | Some cssW -> max cssW (cellMaxContentWidth cell)
+                                                        | None -> cellMaxContentWidth cell
+                                                maxW <- max maxW w
+                                            | _ -> ()
+                                        // A <col> width is an additional preferred/minimum width hint.
+                                        match colWidthAt col with Some cw -> max maxW cw | None -> maxW)
+                                // CSS Tables: a colspan>1 cell whose width exceeds the sum of its
+                                // spanned columns (plus the spacing between them) widens those
+                                // columns so the spanning content fits, distributing the excess
+                                // equally. No-op when the table has no spanning cells.
+                                for rowIdx in 0 .. numRows - 1 do
+                                    for col in 0 .. numCols - 1 do
                                         match grid.[rowIdx, col] with
-                                        | Some (cell, 1, _, _, originCol) when originCol = col ->
-                                            // Per CSS Tables: width on a cell is a minimum — column
-                                            // must expand if content is wider
-                                            let w = match cell.style.Width with
-                                                    | Some cssW -> max cssW (cellMaxContentWidth cell)
-                                                    | None -> cellMaxContentWidth cell
-                                            maxW <- max maxW w
+                                        | Some (cell, colspan, _, originRow, originCol)
+                                                when colspan > 1 && originRow = rowIdx && originCol = col ->
+                                            let endCol = min (col + colspan) numCols
+                                            let required =
+                                                match cell.style.Width with
+                                                | Some cssW -> max cssW (cellMaxContentWidth cell)
+                                                | None -> cellMaxContentWidth cell
+                                            let spacingInside = borderSpacing * float (max 0 (endCol - col - 1))
+                                            let mutable curSum = spacingInside
+                                            for c in col .. endCol - 1 do curSum <- curSum + widths.[c]
+                                            if required > curSum && endCol > col then
+                                                let per = (required - curSum) / float (endCol - col)
+                                                for c in col .. endCol - 1 do widths.[c] <- widths.[c] + per
                                         | _ -> ()
-                                    // A <col> width is an additional preferred/minimum width hint.
-                                    match colWidthAt col with Some cw -> max maxW cw | None -> maxW)
+                                widths
 
                     // Min-content widths per column (for CSS Tables Level 3 interpolation)
                     let colMinWidths =
