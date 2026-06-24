@@ -117,11 +117,17 @@ HTML tree construction — adoption agency / foster parenting / implied html-hea
   foster parenting, the adoption agency (bubble-close + reconstruct), `<p>` implicit close, RCDATA
   `title`/`textarea`, CDATA, and now Comment nodes all work. Remaining: the formal insertion-mode/
   stack-of-open-elements rewrite (a from-scratch state machine) and DOCTYPE quirks detection.
-- [~] **R5 — Duplicated subsystems.** UA-default scaling FIXED: headings now use `em` in the UA
-  sheet (`h1`=2em … `h6`=0.6875em) so they scale with the base font-size; the sheet wins over the
-  `applyUADefaults` em values (the remaining duplication is a harmless cleanup). Still diverging:
-  the two text systems — `TextLayout.layoutSegmentsWithBreak` (measurement) vs the on-screen
-  `buildLineBoxesWithFloats` (both now have break-all/UAX-14, but maintained separately).
+- [~] **R5 — Duplicated subsystems.** UA-default scaling FIXED (headings use `em` in the UA sheet).
+  Text systems: the **drift-prone duplication is removed** — char-break and UAX-14 hyphen/solidus
+  splitting are now shared primitives (`TextLayout.splitAtCharBoundaries`/`splitAtBreakOpportunities`)
+  called by both the measurement path (`layoutSegmentsWithBreak`) and the on-screen inline FC
+  (`buildLineBoxesWithFloats`). Remaining: the two still have separate *line-break decision* loops.
+  Fully collapsing them is blocked structurally — the inline FC's break is coupled to vertical
+  position (a line's available width depends on which floats it overlaps, which depends on prior
+  lines' heights), and the measurement path can't route through the inline FC (it would recurse,
+  and it's the lighter hot path). So a single engine needs the inline FC's break decision decoupled
+  from its float-aware positioning — a larger refactor with smaller marginal payoff now that the
+  drift source is shared.
 
 ## Top fixes by impact
 
