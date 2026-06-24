@@ -410,7 +410,10 @@ HTML tree construction — adoption agency / foster parenting / implied html-hea
   (`a.b`) not modeled (`:1199`,`:1262`,`:1841`; parser `:3089`).
 
 ### Med
-- [ ] `@supports` whitelists known properties, never tests value/parse support; `selector()`
+- [~] `@supports` now value-tests the main feature-query case: `(display: <v>)` checks the value
+  against the display values we actually support, so `(display: grid)`/`(flex)`/`(contents)` are
+  true but `(display: ruby)` is false. Other properties still pass on the property name (no full
+  value grammar — R2). Still: `selector()`
   always fails (`:972-1013`).
 - [~] `@media` — most of the audited "gaps" are correct for a light screen UA: `print`/`speech`
   never match (we are `screen`), `prefers-color-scheme: light` matches (no dark setting), and

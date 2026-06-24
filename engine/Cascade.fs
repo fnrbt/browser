@@ -1175,11 +1175,26 @@ let rec evaluateSupportsCondition (condition: string) : bool =
         let inner = c.TrimStart('(').TrimEnd(')')
         let colonIdx = inner.IndexOf(':')
         if colonIdx > 0 then
-            let prop = inner.Substring(0, colonIdx).Trim().ToLower()
-            // Check for vendor-prefixed properties (always say no) or known properties
+            let prop = inner.Substring(0, colonIdx).Trim().ToLowerInvariant()
+            let value = inner.Substring(colonIdx + 1).Trim().ToLowerInvariant()
+            // Vendor-prefixed → unsupported; custom props always supported.
             if prop.StartsWith("-") then false
-            elif prop.StartsWith("--") then true  // CSS custom properties always supported
-            else knownSupportsProperties.Contains(prop)
+            elif prop.StartsWith("--") then true
+            elif not (knownSupportsProperties.Contains(prop)) then false
+            else
+                // Beyond the property name, value-test the feature-query cases where our support
+                // is value-specific, so e.g. `@supports (display: grid)` is true but
+                // `(display: ruby)` is false. Other properties pass on the name (we lack a full
+                // value grammar — see R2).
+                match prop with
+                | "display" ->
+                    (match value with
+                     | "block" | "inline" | "inline-block" | "flex" | "inline-flex" | "grid"
+                     | "inline-grid" | "flow-root" | "none" | "table" | "inline-table" | "table-row"
+                     | "table-cell" | "table-row-group" | "table-header-group" | "table-footer-group"
+                     | "table-caption" | "list-item" | "contents" -> true
+                     | _ -> value.StartsWith("block ") || value.StartsWith("inline "))  // two-value
+                | _ -> true
         else
             false  // Can't parse, don't match
 
