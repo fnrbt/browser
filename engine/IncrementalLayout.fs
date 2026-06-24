@@ -2363,7 +2363,7 @@ let rec layoutIncremental
                     let isTableCell (box: MLayoutBox) =
                         box.style.Display = TableCell || box.tag = "td" || box.tag = "th"
                     let isTableRowGroup (box: MLayoutBox) =
-                        box.tag = "thead" || box.tag = "tbody" || box.tag = "tfoot"
+                        box.style.Display = TableRowGroup || box.tag = "thead" || box.tag = "tbody" || box.tag = "tfoot"
 
                     // Build grid structure from rows
                     // Flatten through <thead>/<tbody>/<tfoot> row groups to find <tr> elements

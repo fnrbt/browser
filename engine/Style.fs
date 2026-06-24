@@ -6,7 +6,7 @@ open Browser.BoxModel
 
 // FlowRoot is block-level flow layout that establishes an independent block formatting
 // context (display: flow-root); it lays out like Block but always creates a BFC.
-type Display = Block | Inline | InlineBlock | Flex | InlineFlex | Grid | Table | TableRow | TableCell | FlowRoot | DisplayNone
+type Display = Block | Inline | InlineBlock | Flex | InlineFlex | Grid | Table | TableRow | TableCell | TableRowGroup | TableCaption | ListItem | FlowRoot | DisplayNone
 type FlexDirection = Row | Column | RowReverse | ColumnReverse
 
 // Flexbox container properties

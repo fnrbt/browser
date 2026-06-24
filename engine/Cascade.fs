@@ -2942,8 +2942,14 @@ let valueToStyle (ctx: Units.Context) (computed: Map<string, Value>) : Style.Sty
         | Some (Keyword "inline-grid") -> Grid  // no separate inline-grid box; lay out as grid
         | Some (Keyword "flow-root") -> FlowRoot
         | Some (Keyword "table") -> Table
+        | Some (Keyword "inline-table") -> Table  // inline-level table; laid out as a table
         | Some (Keyword "table-row") -> TableRow
         | Some (Keyword "table-cell") -> TableCell
+        | Some (Keyword "table-row-group")
+        | Some (Keyword "table-header-group")
+        | Some (Keyword "table-footer-group") -> TableRowGroup
+        | Some (Keyword "table-caption") -> TableCaption
+        | Some (Keyword "list-item") -> ListItem
         // Two-value display syntax (<outside> <inside>), CSS Display 3 §2.
         | Some (Keyword "block flow") -> Block
         | Some (Keyword "inline flow") -> Inline

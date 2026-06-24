@@ -523,8 +523,12 @@ HTML tree construction — adoption agency / foster parenting / implied html-hea
 
 ### Med-High
 - [x] Default `border-spacing` now 0 (CSS 2.1 §17.6.1 initial value), was 2px.
-- [ ] CSS internal-table display values + `inline-table` collapse to Block (R1); row groups
-  recognized by tag name only (`:2111-2112`).
+- [~] CSS table display values now drive layout (R1 increment): `Display` enum gained
+  `TableRowGroup`/`TableCaption`/`ListItem`; the cascade maps `table-row-group`/`-header-group`/
+  `-footer-group` → TableRowGroup, `inline-table` → Table, `table-caption`/`list-item`. Row
+  groups are recognized by computed display (not just tag), so a `display:table` div tree with a
+  `display:table-row-group` wrapper renders as a real table (visual-verified, was blank). Sim
+  137/137. Still: `table-column`/`-column-group`, caption/list-item box generation off display.
 
 ### Med
 - [~] No anonymous table fixup (`:2117-2129`). **Border-conflict resolution in collapsed mode now

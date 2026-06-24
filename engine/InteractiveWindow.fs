@@ -329,10 +329,16 @@ let getComputedStyleValue (state: BrowserState) (nodeId: MutableDom.NodeId) (pro
             | Style.Inline -> Some "inline"
             | Style.InlineBlock -> Some "inline-block"
             | Style.Flex -> Some "flex"
+            | Style.InlineFlex -> Some "inline-flex"
             | Style.Grid -> Some "grid"
             | Style.Table -> Some "table"
             | Style.TableRow -> Some "table-row"
             | Style.TableCell -> Some "table-cell"
+            | Style.TableRowGroup -> Some "table-row-group"
+            | Style.TableCaption -> Some "table-caption"
+            | Style.ListItem -> Some "list-item"
+            | Style.FlowRoot -> Some "flow-root"
+            | Style.DisplayNone -> Some "none"
         | "width" -> Some (sprintf "%.0fpx" box.width)
         | "height" -> Some (sprintf "%.0fpx" box.height)
         | "position" ->
