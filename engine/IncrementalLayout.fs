@@ -851,10 +851,21 @@ let computeAbsolutePosition (child: MLayoutBox) (containingBlock: ContainingBloc
     let marginT = style.BoxModel.Margin.Top
     let marginR = style.BoxModel.Margin.Right
     let marginB = style.BoxModel.Margin.Bottom
+    let mLAuto = style.BoxModel.MarginLeftAuto
+    let mRAuto = style.BoxModel.MarginRightAuto
     let (x, newWidth) =
         match style.Left, style.Right with
         | Some left, Some right ->
-            (cbX + left + marginL, Some (cbWidth - left - right - marginL - marginR))
+            // CSS 2.1 §10.3.7: with left, right and an explicit width, the slack
+            // goes to auto margins — both auto centers, one auto absorbs; otherwise
+            // it is over-constrained and `right` is ignored (LTR, left+width win).
+            match style.Width with
+            | Some w ->
+                let slack = cbWidth - left - right - w
+                if mLAuto && mRAuto then (cbX + left + slack / 2.0, Some w)
+                elif mLAuto then (cbX + left + slack - marginR, Some w)
+                else (cbX + left + marginL, Some w)
+            | None -> (cbX + left + marginL, Some (cbWidth - left - right - marginL - marginR))
         | Some left, None -> (cbX + left + marginL, None)
         | None, Some right -> (cbX + cbWidth - child.width - right - marginR, None)
         | None, None -> (staticAbsX, None)
@@ -862,7 +873,11 @@ let computeAbsolutePosition (child: MLayoutBox) (containingBlock: ContainingBloc
     let (y, newHeight) =
         match style.Top, style.Bottom with
         | Some top, Some bottom ->
-            (cbY + top + marginT, Some (cbHeight - top - bottom - marginT - marginB))
+            match style.Height with
+            // Vertical auto-margin centering is not tracked (no MarginTop/BottomAuto);
+            // with an explicit height + top + bottom we honor the height at `top`.
+            | Some h -> (cbY + top + marginT, Some h)
+            | None -> (cbY + top + marginT, Some (cbHeight - top - bottom - marginT - marginB))
         | Some top, None -> (cbY + top + marginT, None)
         | None, Some bottom -> (cbY + cbHeight - child.height - bottom - marginB, None)
         | None, None -> (staticAbsY, None)

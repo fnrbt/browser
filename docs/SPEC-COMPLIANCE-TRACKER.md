@@ -407,8 +407,13 @@ HTML tree construction — adoption agency / foster parenting / implied html-hea
   `max(0, scrollportTop + top − naturalTop + scrollY)` so it pins to the top edge as its
   scrolling ancestor scrolls. Verified in-browser (header pinned at top while content scrolls;
   no offset at scroll 0).** TODO: bottom-of-containing-block clamp, `bottom`/`left`/`right` insets.
-- [ ] Abspos auto-margin centering unimplemented — `left:0;right:0;width:200px;margin:auto`
-  doesn't center (`:795-809`).
+- [~] Abspos auto-margin centering. **(experimental branch)** **CSS 2.1 §10.3.7: when an absolutely
+  positioned box has both `left` and `right` plus an explicit `width`, the slack now goes to auto
+  horizontal margins — both auto centers, one auto absorbs (right-aligns), otherwise it stays
+  over-constrained (`right` ignored, left+width win). Verified headlessly (`left:0;right:0;width:200px;
+  margin:auto` centers at x=150 in a 500px container; `margin-left:auto` right-aligns at x=300) + sim
+  137/137, storage 44/44 (`IncrementalLayout.fs:850`).** Vertical auto-margin centering
+  (`top/bottom`+height) not done — `MarginTop/BottomAuto` aren't tracked.
 - [~] Negative-margin collapse unsupported — plain `max`. **Fixed adjacent-sibling collapse via
   `collapseMargins` = max(positives) + min(negatives); verified in-browser (a −25 top margin
   after a +20 bottom now pulls the box up to overlap instead of leaving a gap).** Parent/child
