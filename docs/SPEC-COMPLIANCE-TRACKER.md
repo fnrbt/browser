@@ -291,8 +291,10 @@ HTML tree construction — adoption agency / foster parenting / implied html-hea
 - [~] Missing length units. **Added `pc`, `Q`, logical `vi`/`vb`, and small/large/dynamic
   viewport units (`svw/lvw/dvw/svh/…/dvmax`).** Still TODO: `cap`, `ic`, `lh`, `rlh` (need
   font/line-height in `Units.Context`) and container units `cq*` (need container context).
-- [ ] `calc()` has no type system — `calc(10px+5)`→15, `calc(2px*3px)` accepted,
-  `calc(100px/2px)`→50 (`Units.fs:73-88`); `%` in calc only resolves against width (`:56-61`).
+- [~] `calc()` now type-checks (`evalCalcTyped`, CSS Values §10): `+`/`-` require matching
+  types, `*` needs ≥1 number (length·length invalid), `/` needs a number divisor. `calc(10px+5)`,
+  `calc(2px*3px)`, `calc(100px/2px)` now evaluate to invalid (`None`) instead of a nonsense
+  number; valid forms unchanged. fsi-verified. Still: `%` in calc only resolves against width.
 - [x] `grad`/`rad` angles unsupported; `turn` only in conic. **Added `parseAngleDegrees`
   (deg/grad/rad/turn) and routed HSL hue, linear-gradient direction (+ its detection gate),
   conic `from`, and transforms/filters (`rotate`/`rotateZ`/`skew`/`hue-rotate`) through it.**

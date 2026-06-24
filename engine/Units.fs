@@ -74,43 +74,58 @@ let lengthToPixels (ctx: Context) (v: float) (unit: string) : float option =
         Some (v / 100.0 * max ctx.ViewportWidth ctx.ViewportHeight)
     | _ -> None  // Unknown unit
 
-/// Evaluate a calc() expression AST to pixels
-let rec evalCalc (ctx: Context) (expr: CalcExpr) : float option =
+/// Evaluate a calc() expression to a (value, isDimension) pair, enforcing CSS Values §10
+/// calc type rules. `isDimension` is true for lengths/percentages (a "length-percentage")
+/// and false for plain `<number>`s. Operations that are not type-valid return None so the
+/// whole calc (and the declaration using it) is treated as invalid rather than producing a
+/// nonsense number: `+`/`-` require matching types; `*` requires at least one number
+/// (length·length is invalid); `/` requires the divisor to be a number.
+let rec evalCalcTyped (ctx: Context) (expr: CalcExpr) : (float * bool) option =
     match expr with
-    | CalcNum n -> Some n
-    | CalcLength (v, unit) -> lengthToPixels ctx v unit
+    | CalcNum n -> Some (n, false)
+    | CalcLength (v, unit) ->
+        match lengthToPixels ctx v unit with
+        | Some px -> Some (px, true)
+        | None -> None
     | CalcAdd (left, right) ->
-        match evalCalc ctx left, evalCalc ctx right with
-        | Some l, Some r -> Some (l + r)
+        match evalCalcTyped ctx left, evalCalcTyped ctx right with
+        | Some (l, ld), Some (r, rd) when ld = rd -> Some (l + r, ld)
         | _ -> None
     | CalcSub (left, right) ->
-        match evalCalc ctx left, evalCalc ctx right with
-        | Some l, Some r -> Some (l - r)
+        match evalCalcTyped ctx left, evalCalcTyped ctx right with
+        | Some (l, ld), Some (r, rd) when ld = rd -> Some (l - r, ld)
         | _ -> None
     | CalcMul (left, right) ->
-        match evalCalc ctx left, evalCalc ctx right with
-        | Some l, Some r -> Some (l * r)
-        | _ -> None
+        match evalCalcTyped ctx left, evalCalcTyped ctx right with
+        | Some (l, false), Some (r, rd) -> Some (l * r, rd)   // number * x
+        | Some (l, ld), Some (r, false) -> Some (l * r, ld)   // x * number
+        | _ -> None                                           // dimension * dimension invalid
     | CalcDiv (left, right) ->
-        match evalCalc ctx left, evalCalc ctx right with
-        | Some l, Some r when r <> 0.0 -> Some (l / r)
-        | _ -> None
+        match evalCalcTyped ctx left, evalCalcTyped ctx right with
+        | Some (l, ld), Some (r, false) when r <> 0.0 -> Some (l / r, ld)  // x / number
+        | _ -> None                                           // / dimension (or /0) invalid
     | CalcMin args ->
-        let values = args |> List.choose (evalCalc ctx)
-        if values.Length = args.Length && values.Length > 0 then
-            Some (List.min values)
-        else None
-    | CalcMax args ->
-        let values = args |> List.choose (evalCalc ctx)
-        if values.Length = args.Length && values.Length > 0 then
-            Some (List.max values)
-        else None
-    | CalcClamp (minExpr, valExpr, maxExpr) ->
-        match evalCalc ctx minExpr, evalCalc ctx valExpr, evalCalc ctx maxExpr with
-        | Some minVal, Some value, Some maxVal ->
-            // clamp(min, val, max) = max(min, min(val, max))
-            Some (max minVal (min value maxVal))
+        let values = args |> List.choose (evalCalcTyped ctx)
+        match values with
+        | (_, d0) :: _ when values.Length = args.Length && values |> List.forall (fun (_, d) -> d = d0) ->
+            Some (values |> List.map fst |> List.min, d0)
         | _ -> None
+    | CalcMax args ->
+        let values = args |> List.choose (evalCalcTyped ctx)
+        match values with
+        | (_, d0) :: _ when values.Length = args.Length && values |> List.forall (fun (_, d) -> d = d0) ->
+            Some (values |> List.map fst |> List.max, d0)
+        | _ -> None
+    | CalcClamp (minExpr, valExpr, maxExpr) ->
+        match evalCalcTyped ctx minExpr, evalCalcTyped ctx valExpr, evalCalcTyped ctx maxExpr with
+        | Some (minVal, dmin), Some (value, dval), Some (maxVal, dmax) when dmin = dval && dval = dmax ->
+            // clamp(min, val, max) = max(min, min(val, max))
+            Some (max minVal (min value maxVal), dval)
+        | _ -> None
+
+/// Evaluate a calc() expression AST to pixels (discarding the type tag).
+let evalCalc (ctx: Context) (expr: CalcExpr) : float option =
+    evalCalcTyped ctx expr |> Option.map fst
 
 /// Convert length value to pixels
 let toPixels (ctx: Context) (value: Value) : float option =
