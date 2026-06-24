@@ -688,6 +688,30 @@ let private ensureDocumentStructure (topLevel: Node list) : Node =
             | _ -> Element ("body", HTML, [], looseBody)
         Element ("html", HTML, [], [head; body])
 
+/// Foster parenting (WHATWG tree construction): content that ends up as a direct
+/// child of a <table> but is not table content (a row/section/caption/col, or
+/// whitespace) is moved to just BEFORE the table in its parent. Post-parse tree
+/// transform; a no-op for tables whose direct children are all table content.
+let private isTableChildContent (n: Node) =
+    match n with
+    | Element (("tr" | "thead" | "tbody" | "tfoot" | "caption" | "colgroup" | "col"), _, _, _) -> true
+    | Text s when s.Trim().Length = 0 -> true   // inter-element whitespace stays
+    | Comment _ -> true
+    | _ -> false
+
+let rec private fosterParent (node: Node) : Node =
+    match node with
+    | Element (tag, ns, attrs, kids) ->
+        let kids = kids |> List.map fosterParent
+        let newKids =
+            kids |> List.collect (function
+                | Element ("table", tns, tattrs, tkids) ->
+                    let fostered, kept = tkids |> List.partition (fun n -> not (isTableChildContent n))
+                    fostered @ [ Element ("table", tns, tattrs, kept) ]
+                | child -> [child])
+        Element (tag, ns, attrs, newKids)
+    | _ -> node
+
 /// Parse HTML/SVG document
 let parse html =
     try
@@ -706,7 +730,7 @@ let parse html =
                 | _ ->
                     children.Add (parseElementNs HTML state)
             let children = List.ofSeq children
-            ensureDocumentStructure children
+            ensureDocumentStructure children |> fosterParent
         with ex ->
             let currentTok =
                 match htmlPeekToken state with

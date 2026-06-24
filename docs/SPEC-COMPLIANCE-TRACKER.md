@@ -150,7 +150,12 @@ HTML tree construction — adoption agency / foster parenting / implied html-hea
   `&hearts;`, etc.).**
 
 ### Med
-- [ ] No foster parenting for misnested table content (`:601-628`).
+- [x] Foster parenting for misnested table content. **(experimental branch)** **A post-parse
+  transform (`fosterParent`) moves any direct `<table>` child that isn't table content
+  (a row/section/caption/col, or whitespace/comment) to just BEFORE the table in its parent, per
+  WHATWG tree construction. No-op for well-formed tables. Verified fsi (`<table>foo<tr>…` → `foo`
+  fostered before the table; a `<div>` directly in a table fostered out; well-formed table
+  unchanged) + sim 137/137, storage 44/44 (`HtmlParser.fs`).**
 - [x] Case-sensitive open/close matching — `<DIV>…</div>` drops `</div>`. **Close-tag match is
   now `OrdinalIgnoreCase`; verified `<DIV><span>x</span></div>` keeps the span.**
 - [~] `<textarea>`/`<title>` not RCDATA. **Added an `rcdataElements` set (title, textarea):
