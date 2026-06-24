@@ -585,8 +585,10 @@ HTML tree construction — adoption agency / foster parenting / implied html-hea
   never tab-stopped; `break-spaces` unsupported.
 - [ ] `@font-face` ignores `unicode-range` and weight/style ranges (`Cascade.fs:251-264`);
   `font-stretch`/`font-width` unsupported.
-- [ ] `line-height:<length>`/`%` inherited as ratio not computed absolute (`Cascade.fs:2784-2797`);
-  `normal`=1.15 fixed; `vertical-align:sub/super/text-top/text-bottom` missing.
+- [~] `line-height:<length>`/`%` now compute to an absolute px at the specifying element and
+  inherit as that absolute (`canonicalizeLineHeight`, CSS2.1 §10.8.1); unitless stays a factor.
+  Visual-verified (wide-spaced small-font child under a `%` parent). Still: `normal`=1.15 fixed;
+  `vertical-align:text-top/text-bottom` missing.
 - [~] `text-overflow:ellipsis` not gated on `overflow:hidden`/`nowrap`. **Now uses the proper
   `…` (U+2026) glyph instead of ASCII `...`.** (gating on overflow/nowrap still TODO.)
 

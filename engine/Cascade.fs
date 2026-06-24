@@ -4508,6 +4508,41 @@ let valueToStyle (ctx: Units.Context) (computed: Map<string, Value>) : Style.Sty
     }
 
 /// Compute final style for element (returns computed values map)
+/// CSS2.1 §10.8.1: a `line-height` given as a `<length>` or `<percentage>` computes to an
+/// absolute length at the element where it is specified, and that absolute value is what
+/// descendants inherit. Only a unitless `<number>` inherits as a factor (re-resolved per
+/// element). We canonicalize %/font-relative line-heights to an absolute `px` in the computed
+/// map so inheritance carries the absolute, matching browsers. `normal`, unitless, and `px`
+/// are left untouched.
+let canonicalizeLineHeight (ctx: Units.Context) (computed: Map<string, Value>) : Map<string, Value> =
+    match Map.tryFind "line-height" computed with
+    | None -> computed
+    | Some raw ->
+        let lh = match raw with
+                 | Keyword s -> CssParser.parseValue s
+                 | other -> other
+        match lh with
+        | Keyword _ -> computed                 // normal / unrecognized — keep
+        | Length (_, "") -> computed            // unitless factor — keep
+        | Length (_, "px") -> computed          // already absolute
+        | _ ->
+            // Element's own font-size (em in font-size is vs parent = ctx.FontSize).
+            let fs =
+                match Map.tryFind "font-size" computed with
+                | Some v ->
+                    let v = match v with Keyword s -> CssParser.parseValue s | o -> o
+                    match v with
+                    | Length (pct, "%") -> pct / 100.0 * ctx.FontSize
+                    | _ -> Units.resolve ctx v |> Option.defaultValue ctx.FontSize
+                | None -> ctx.FontSize
+            let absPx =
+                match lh with
+                | Length (pct, "%") -> Some (pct / 100.0 * fs)        // % of own font-size
+                | other -> Units.resolve { ctx with FontSize = fs } other  // em/rem/pt/… vs own font-size
+            match absPx with
+            | Some px -> Map.add "line-height" (Length (px, "px")) computed
+            | None -> computed
+
 let computeElementStyle (ctx: Units.Context) (stylesheet: StyleSheet) (elem: Element) (parentComputed: Map<string, Value>) (interactiveState: MutableDom.InteractiveState option) (siblingCtx: SiblingContext option) (matchCtx: MatchContext option) : Map<string, Value> =
     // 1. Match rules from stylesheet (using viewport dimensions for media queries)
     let sheetDecls = matchRules stylesheet elem interactiveState siblingCtx matchCtx ctx.ViewportWidth ctx.ViewportHeight
@@ -4522,6 +4557,7 @@ let computeElementStyle (ctx: Units.Context) (stylesheet: StyleSheet) (elem: Ele
     // 4. Apply inheritance and initial values
     let tagName = Dom.Node.tagName elem
     computeStyle cascaded parentComputed tagName (Some elem)
+    |> canonicalizeLineHeight ctx
 
 /// Compute style with unit resolution
 let computeElementStyleResolved (ctx: Units.Context) (stylesheet: StyleSheet) (elem: Element) (parentComputed: Map<string, Value>) (interactiveState: MutableDom.InteractiveState option) (siblingCtx: SiblingContext option) (matchCtx: MatchContext option) : Style.Style * Map<string, Value> =
@@ -4729,6 +4765,7 @@ let computeElementStyleIndexed (ctx: Units.Context) (indexed: IndexedStylesheet)
     // 4. Apply inheritance and initial values
     let tagName = Dom.Node.tagName elem
     computeStyle cascaded parentComputed tagName (Some elem)
+    |> canonicalizeLineHeight ctx
 
 /// Compute style with indexed matching and unit resolution
 let computeElementStyleIndexedResolved (ctx: Units.Context) (indexed: IndexedStylesheet) (elem: Element) (parentComputed: Map<string, Value>) (interactiveState: MutableDom.InteractiveState option) (siblingCtx: SiblingContext option) (matchCtx: MatchContext option) (containers: ContainerInfo list) : Style.Style * Map<string, Value> =
