@@ -507,8 +507,11 @@ HTML tree construction — adoption agency / foster parenting / implied html-hea
   and sim 137/137 (`:1617-1695`). **Now also handles the COLUMN main axis (top/bottom auto), using
   the new MarginTop/BottomAuto box-model flags — verified headlessly (`margin-top:auto` in a
   fixed-height column flex pushes the item to the bottom); sim 137/137, storage 44/44.****
-- [ ] Automatic minimum size (`min-*:auto`=min-content) unimplemented — items shrink to 0
-  and clip (`:1450`).
+- [~] Flexbox automatic minimum size (Flexbox §4.5) — a row flex item with `min-width:auto`
+  and `overflow:visible` now floors its shrink at its main-axis min-content (`minContentInlineSize`:
+  longest word / replaced width / recursive child max), so it no longer shrinks to 0 and clips.
+  Visual-verified (a long-word item keeps its min-content width and wraps; normal items
+  unaffected); sim 137/137. Column-axis (min-height:auto) automatic minimum still TODO.
 
 ### Med
 - [~] `align-items:baseline` stubbed to 0 (`:1603`); justify-content disabled in shrink-to-fit

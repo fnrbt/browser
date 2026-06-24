@@ -453,6 +453,23 @@ let isReplacedTag (tag: string) =
     || tag = "canvas" || tag = "video" || tag = "math"
     || tag = "object" || tag = "embed"
 
+/// Approximate min-content inline size of a laid-out box, for CSS Flexbox §4.5 automatic
+/// minimum size: the longest unbreakable word for text, the used width for replaced content,
+/// otherwise the max of descendants' min-content plus this box's horizontal padding+border.
+let rec minContentInlineSize (b: MLayoutBox) : float =
+    if b.tag = "text" then
+        match b.text with
+        | Some text ->
+            let words = text.Split([| ' '; '\t'; '\n'; '\r' |], System.StringSplitOptions.RemoveEmptyEntries)
+            words |> Array.fold (fun acc w -> max acc (Browser.FontCache.measureTextForStyle b.style w)) 0.0
+        | None -> 0.0
+    elif isReplacedTag b.tag then b.width
+    else
+        let childMax = b.children |> List.fold (fun acc c -> max acc (minContentInlineSize c)) 0.0
+        let pad = b.style.BoxModel.Padding.Left + b.style.BoxModel.Padding.Right
+        let bord = b.style.BoxModel.Border.Left.Width + b.style.BoxModel.Border.Right.Width
+        childMax + pad + bord
+
 /// Resolve a `vertical-align: <length>` offset to pixels. Positive raises the
 /// box above the baseline, negative lowers it. em/rem resolve against font-size;
 /// % is relative to the line height.
@@ -1630,7 +1647,18 @@ let rec layoutIncremental
                         let arr =
                             itemsWithFactors
                             |> List.map (fun (c, g, s, basis) ->
-                                let mn = (if isRow then c.style.BoxModel.MinWidth else c.style.BoxModel.MinHeight) |> Option.defaultValue 0.0
+                                let mn =
+                                    match (if isRow then c.style.BoxModel.MinWidth else c.style.BoxModel.MinHeight) with
+                                    | Some v -> v
+                                    | None ->
+                                        // min-*:auto ⇒ automatic minimum size (Flexbox §4.5): the
+                                        // main-axis min-content, so an item doesn't shrink below its
+                                        // content and clip. A scroll container (overflow != visible)
+                                        // clips instead and keeps 0. Row (inline) axis only.
+                                        let overflowVisible =
+                                            (c.style.OverflowX |> Option.forall (fun o -> o = Visible)) &&
+                                            (c.style.OverflowY |> Option.forall (fun o -> o = Visible))
+                                        if isRow && overflowVisible then min basis (minContentInlineSize c) else 0.0
                                 let mx = (if isRow then c.style.BoxModel.MaxWidth else c.style.BoxModel.MaxHeight) |> Option.defaultValue System.Double.MaxValue
                                 (c, g, s, basis, mn, mx))
                             |> List.toArray
