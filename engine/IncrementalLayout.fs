@@ -1728,11 +1728,13 @@ let rec layoutIncremental
                         // justify-content is ignored. Only the row main axis tracks auto-ness
                         // (MarginLeft/RightAuto); column main-axis autos are not yet modeled.
                         let autoMarginCount =
-                            if isRow then
-                                lineItemsWithSize |> List.sumBy (fun (c, _) ->
+                            lineItemsWithSize |> List.sumBy (fun (c, _) ->
+                                if isRow then
                                     (if c.style.BoxModel.MarginLeftAuto then 1 else 0)
-                                    + (if c.style.BoxModel.MarginRightAuto then 1 else 0))
-                            else 0
+                                    + (if c.style.BoxModel.MarginRightAuto then 1 else 0)
+                                else
+                                    (if c.style.BoxModel.MarginTopAuto then 1 else 0)
+                                    + (if c.style.BoxModel.MarginBottomAuto then 1 else 0))
                         let hasAutoMargins = autoMarginCount > 0 && lineFreeSpace > 0.0
                         let autoMarginExtra = if hasAutoMargins then lineFreeSpace / float autoMarginCount else 0.0
                         // For row-reverse/column-reverse the main-start and main-end are
@@ -1797,8 +1799,8 @@ let rec layoutIncremental
 
                             // Add leading margin before item. A main-axis auto margin
                             // (row left/right) additionally absorbs its share of free space.
-                            let leadingAuto = isRow && childBox.style.BoxModel.MarginLeftAuto
-                            let trailingAuto = isRow && childBox.style.BoxModel.MarginRightAuto
+                            let leadingAuto = if isRow then childBox.style.BoxModel.MarginLeftAuto else childBox.style.BoxModel.MarginTopAuto
+                            let trailingAuto = if isRow then childBox.style.BoxModel.MarginRightAuto else childBox.style.BoxModel.MarginBottomAuto
                             let mainMarginStart = (if isRow then childMargin.Left else childMargin.Top) + (if leadingAuto then autoMarginExtra else 0.0)
                             let mainMarginEnd = (if isRow then childMargin.Right else childMargin.Bottom) + (if trailingAuto then autoMarginExtra else 0.0)
                             let crossMarginStart = if isRow then childMargin.Top else childMargin.Left

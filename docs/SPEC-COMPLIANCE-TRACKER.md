@@ -475,7 +475,9 @@ HTML tree construction — adoption agency / foster parenting / implied html-hea
   (`MarginLeftAuto`/`MarginRightAuto`) before justify-content, and justify-content is ignored when
   any auto margin takes space. Verified visually (`margin-left:auto` → A B left + C flush right;
   single `margin:0 auto` → centered; auto both sides on the middle item → A left/B center/C right)
-  and sim 137/137 (`:1617-1695`). Limitation: column main-axis auto (top/bottom) not tracked yet.**
+  and sim 137/137 (`:1617-1695`). **Now also handles the COLUMN main axis (top/bottom auto), using
+  the new MarginTop/BottomAuto box-model flags — verified headlessly (`margin-top:auto` in a
+  fixed-height column flex pushes the item to the bottom); sim 137/137, storage 44/44.****
 - [ ] Automatic minimum size (`min-*:auto`=min-content) unimplemented — items shrink to 0
   and clip (`:1450`).
 
