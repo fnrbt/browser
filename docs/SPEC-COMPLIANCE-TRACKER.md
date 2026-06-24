@@ -440,8 +440,12 @@ HTML tree construction — adoption agency / foster parenting / implied html-hea
 - [x] min/max clamp order inverted — `min` loses when `min>max`. **Reordered to
   `max(minW, min(maxW, w))` in `BoxModel.constrainWidth`/`constrainHeight` and the two
   IncrementalLayout clamp sites; min now wins. Verified via fsi.**
-- [ ] Parent/child margin collapse discards parent's own margin, doesn't transfer out
-  (`:302-314,3092`); empty-block self/through-collapse absent.
+- [~] Parent/child margin collapse now transfers OUT (CSS 2.1 §8.3.1): when a block collapses
+  its top/bottom margin with its first/last in-flow child, the collapsed `max(own, child)`
+  margin is carried on the block's own outer box (`outerMarginTop/Bottom`) so the parent
+  positions it correctly, instead of discarding the child's margin. Recurses through nested
+  collapses. Visual-verified (child `margin-top:60` transfers out past parent `margin-top:10`;
+  padded parent correctly does NOT collapse). Sim 137/137. Empty-block self/through-collapse TODO.
 - [~] `overflow-x`/`overflow-y` "not independent" — **on review this is effectively correct**:
   CSS Overflow 3 makes `visible` compute to `auto` when the other axis is a scrolling value, so
   clipping both is right; there is no case where exactly one axis should clip. Still open:

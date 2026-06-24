@@ -1474,6 +1474,14 @@ let rec layoutIncremental
                 let afterList = afterBox |> Option.toList
                 beforeList @ (childBoxes |> List.ofSeq) @ afterList
 
+            // Margin-collapse transfer-out (CSS 2.1 §8.3.1): when a block collapses its top/
+            // bottom margin with its first/last in-flow child, the COLLAPSED margin belongs on
+            // this block's own outer box so the parent positions it by max(own, child) — instead
+            // of discarding the child's margin. The block layout updates these; other layout
+            // modes leave them as the element's own margins. They feed the returned box's style.
+            let mutable outerMarginTop = style.BoxModel.Margin.Top
+            let mutable outerMarginBottom = style.BoxModel.Margin.Bottom
+
             // Determine layout mode
             let (contentWidth, contentHeight, positionedBoxes) =
                 match style.Display with
@@ -3361,7 +3369,11 @@ let rec layoutIncremental
                                 // Margin collapse (handles negative margins, not just max).
                                 let collapsedMargin =
                                     if isFirstChild && parentCollapsesTop then
-                                        0.0  // First child's top margin collapses with parent's top margin
+                                        // The first child's top margin collapses with the parent's
+                                        // and transfers OUT onto the parent's own outer top margin,
+                                        // so the parent positions by max(own, child) — not 0.
+                                        outerMarginTop <- collapseMargins style.BoxModel.Margin.Top childMargin.Top
+                                        0.0
                                     elif isFirstChild then
                                         childMargin.Top  // First child but parent has padding/border
                                     else
@@ -3461,6 +3473,10 @@ let rec layoutIncremental
                                 y - prevMarginBottom  // Last child's margin collapses with parent
                             else
                                 y
+                        // The last child's bottom margin collapses with the parent's and transfers
+                        // OUT onto the parent's outer bottom margin (it was removed from height above).
+                        if parentCollapsesBottom then
+                            outerMarginBottom <- collapseMargins style.BoxModel.Margin.Bottom prevMarginBottom
 
                         // Container height must encompass floats
                         let finalHeight = max adjustedY (max leftFloatMaxY rightFloatMaxY)
@@ -3799,9 +3815,14 @@ let rec layoutIncremental
             if isContainer then
                 containerStack <- savedContainerStack
 
+            // Carry any margin transferred out by parent/child collapse on the outer box, so the
+            // parent positions this block by the collapsed margin (no-op when unchanged).
+            let outerStyle =
+                if outerMarginTop = style.BoxModel.Margin.Top && outerMarginBottom = style.BoxModel.Margin.Bottom then style
+                else { style with BoxModel = { style.BoxModel with Margin = { style.BoxModel.Margin with Top = outerMarginTop; Bottom = outerMarginBottom } } }
             let box = {
                 nodeId = node.id; tag = tag; text = None; attrs = attrs
-                style = style; x = 0.0; y = 0.0; width = width; height = height
+                style = outerStyle; x = 0.0; y = 0.0; width = width; height = height
                 children = positionedBoxes; recomputed = true
             }
             // Cache stores with recomputed=false (for future cache hits)
