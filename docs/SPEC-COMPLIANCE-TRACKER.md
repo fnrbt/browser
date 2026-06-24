@@ -220,8 +220,11 @@ HTML tree construction — adoption agency / foster parenting / implied html-hea
 - [~] `fieldset`/`legend`: **added block display + spec padding/margins + groove border**
   (border renders once groove border-style is implemented, see §12). `caption` added to sheet
   (renders once table-caption display works, see §9); table `border-spacing:2px` see §9.
-- [ ] `:visited` color, link `cursor:pointer`, `:active` red absent (`:59`); `a` styles
-  hrefless anchors.
+- [~] `:link` now requires an `href` (an `a`/`area`/`link` with href), so it no longer matches
+  bare `<a name>` anchors. (The UA `a {…}` link styling is intentionally kept at element
+  specificity — without an origin tier a higher-specificity `a:link` UA rule would beat author
+  `a` rules; that scoping waits on the origin-tier item.) `:visited` stays never-match (privacy);
+  `cursor`/`:active` not rendered headless. Sim 137/137.
 - [x] Form-control UA defaults. **(experimental branch)** **Added to the UA sheet:
   `input, textarea, select, button { box-sizing: border-box }` (already-implemented box-sizing now
   applies, so a fixed-width control includes its padding+border), `button { text-align: center }`,

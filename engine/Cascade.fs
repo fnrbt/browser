@@ -609,8 +609,10 @@ let rec matches (elem: Element) (interactiveState: MutableDom.InteractiveState o
             | CssParser.Active ->
                 match interactiveState with Some state -> state.IsActive | None -> false
             | CssParser.Link ->
-                // :link matches anchor elements (we treat all anchors as unvisited)
-                Dom.Node.tagName elem = "a"
+                // :link matches an unvisited hyperlink — an a/area/link element WITH an href
+                // (a bare <a name> anchor is not a link). We treat every link as unvisited.
+                let tag = Dom.Node.tagName elem
+                (tag = "a" || tag = "area" || tag = "link") && (Dom.Node.attr "href" elem |> Option.isSome)
             | CssParser.Visited ->
                 // :visited matches visited links (we don't track visits, so never matches)
                 false

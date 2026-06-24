@@ -69,7 +69,8 @@ sup { font-size: 13px; }
 code, kbd, samp { font-family: monospace; font-size: 14px; }
 pre { display: block; font-family: monospace; font-size: 14px; white-space: pre; margin-top: 16px; margin-bottom: 16px; }
 
-/* Links */
+/* Links — kept at element specificity (no origin tier yet, so a higher-specificity
+   a:link UA rule would wrongly beat author `a {…}` rules). */
 a { color: #0000ee; text-decoration: underline; }
 
 /* Horizontal rule */
