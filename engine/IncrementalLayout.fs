@@ -496,36 +496,23 @@ type LineBoxWithPosition = {
 /// (CSS Text §6 forbids breaking before the first char). No-op for ≤1-char text.
 let private charBreakTextBox (box: MLayoutBox) (maxW: float) : MLayoutBox list =
     let text = box.text |> Option.defaultValue ""
-    if text.Length <= 1 || maxW <= 0.0 then [box]
-    else
-        let measure (s: string) = Browser.FontCache.measureTextForStyle box.style s
-        let chunks = ResizeArray<string>()
-        let mutable start = 0
-        for i in 0 .. text.Length - 1 do
-            // If adding char i would overflow and we already have ≥1 char, cut before i.
-            if i > start && measure (text.Substring(start, i - start + 1)) > maxW then
-                chunks.Add(text.Substring(start, i - start))
-                start <- i
-        if start < text.Length then chunks.Add(text.Substring(start))
-        if chunks.Count <= 1 then [box]
-        else chunks |> Seq.map (fun s -> { box with text = Some s; width = measure s }) |> List.ofSeq
+    let measure (s: string) = Browser.FontCache.measureTextForStyle box.style s
+    // Shared with the pure-text path (TextLayout.splitAtCharBoundaries) so break-all behaves
+    // identically in both line engines.
+    match TextLayout.splitAtCharBoundaries measure text maxW with
+    | [_] -> [box]
+    | chunks -> chunks |> List.map (fun s -> { box with text = Some s; width = measure s })
 
 /// Split an over-wide text word at UAX #14 break opportunities — after a hyphen-minus or a
 /// solidus (`/`) — so a long hyphenated word or URL wraps at sensible points under normal
 /// `white-space` instead of overflowing. The break char stays with the preceding piece.
 let private breakAtOpportunities (box: MLayoutBox) : MLayoutBox list =
     let text = box.text |> Option.defaultValue ""
-    let pieces = ResizeArray<string>()
-    let sb = System.Text.StringBuilder()
-    for i in 0 .. text.Length - 1 do
-        let ch = text.[i]
-        sb.Append(ch) |> ignore
-        // Opportunity after '-'/'/'—but not as the word's very last char (no empty tail piece).
-        if (ch = '-' || ch = '/') && i < text.Length - 1 then
-            pieces.Add(sb.ToString()); sb.Clear() |> ignore
-    if sb.Length > 0 then pieces.Add(sb.ToString())
-    if pieces.Count <= 1 then [box]
-    else pieces |> Seq.map (fun s -> { box with text = Some s; width = Browser.FontCache.measureTextForStyle box.style s }) |> List.ofSeq
+    // Shared with the pure-text path (TextLayout.splitAtBreakOpportunities) so UAX #14
+    // hyphen/solidus breaking matches in both line engines.
+    match TextLayout.splitAtBreakOpportunities text with
+    | [_] -> [box]
+    | pieces -> pieces |> List.map (fun s -> { box with text = Some s; width = Browser.FontCache.measureTextForStyle box.style s })
 
 let buildLineBoxesWithFloats
     (children: MLayoutBox list)

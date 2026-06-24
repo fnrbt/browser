@@ -220,34 +220,46 @@ type TextLine = {
     Y: float
 }
 
-/// Break a word into smaller segments at character boundaries
-let private breakWordAtChars (style: Style) (text: string) (maxWidth: float) (charWidth: float) (letterSpacing: float) : MeasuredSegment list =
+// ── Shared word-breaking primitives ───────────────────────────────────────────────
+// Both line-layout paths — the pure-text wrapper (`layoutSegmentsWithBreak`, below) and the
+// on-screen inline formatting context (`IncrementalLayout.buildLineBoxesWithFloats`) — break
+// over-wide words through these, so the two engines stay consistent (CSS Text §6 / UAX #14).
+
+/// Greedy split of `text` into chunks that each fit `maxW`, for `word-break: break-all` /
+/// `overflow-wrap` (CSS Text §6 forbids a break before the first char). `measure` returns the
+/// rendered width of a substring (including letter-spacing where relevant).
+let splitAtCharBoundaries (measure: string -> float) (text: string) (maxW: float) : string list =
+    if text.Length <= 1 || maxW <= 0.0 then [text]
+    else
+        let chunks = ResizeArray<string>()
+        let mutable start = 0
+        for i in 0 .. text.Length - 1 do
+            if i > start && measure (text.Substring(start, i - start + 1)) > maxW then
+                chunks.Add(text.Substring(start, i - start)); start <- i
+        if start < text.Length then chunks.Add(text.Substring(start))
+        List.ofSeq chunks
+
+/// Split `text` after each hyphen-minus or solidus — UAX #14 break opportunities — so a long
+/// hyphenated word or URL can wrap under normal `white-space`. The break char stays with the
+/// preceding piece; no trailing empty piece.
+let splitAtBreakOpportunities (text: string) : string list =
+    let pieces = ResizeArray<string>()
+    let sb = System.Text.StringBuilder()
+    for i in 0 .. text.Length - 1 do
+        sb.Append(text.[i]) |> ignore
+        if (text.[i] = '-' || text.[i] = '/') && i < text.Length - 1 then
+            pieces.Add(sb.ToString()); sb.Clear() |> ignore
+    if sb.Length > 0 then pieces.Add(sb.ToString())
+    if pieces.Count <= 1 then [text] else List.ofSeq pieces
+
+/// Break a word into smaller segments at character boundaries (shared primitive above).
+let private breakWordAtChars (style: Style) (text: string) (maxWidth: float) (letterSpacing: float) : MeasuredSegment list =
     if text.Length = 0 then []
     else
         let height = style.FontSize * (match style.LineHeight with Some lh -> lh | None -> 1.15)
-        let segments = ResizeArray<MeasuredSegment>()
-        let mutable currentStart = 0
-        let mutable currentWidth = 0.0
-
-        for i = 0 to text.Length - 1 do
-            let charW = charWidth + (if i > currentStart then letterSpacing else 0.0)
-            if currentWidth + charW > maxWidth && i > currentStart then
-                // Break here
-                let substr = text.Substring(currentStart, i - currentStart)
-                let w = measureBaseWidth style substr + float (max 0 (substr.Length - 1)) * letterSpacing
-                segments.Add({ Text = substr; Width = w; Height = height; IsNewline = false })
-                currentStart <- i
-                currentWidth <- charWidth
-            else
-                currentWidth <- currentWidth + charW
-
-        // Add remaining text
-        if currentStart < text.Length then
-            let substr = text.Substring(currentStart)
-            let w = measureBaseWidth style substr + float (max 0 (substr.Length - 1)) * letterSpacing
-            segments.Add({ Text = substr; Width = w; Height = height; IsNewline = false })
-
-        segments |> List.ofSeq
+        let measure (s: string) = measureBaseWidth style s + float (max 0 (s.Length - 1)) * letterSpacing
+        splitAtCharBoundaries measure text maxWidth
+        |> List.map (fun substr -> { Text = substr; Width = measure substr; Height = height; IsNewline = false })
 
 /// Layout segments with word-break and overflow-wrap support
 let layoutSegmentsWithBreak (segments: MeasuredSegment list) (maxWidth: float) (align: TextAlign) (whiteSpace: WhiteSpace) (wordSpacing: float option) (defaultHeight: float) (wordBreak: WordBreak) (overflowWrap: OverflowWrap) (style: Style option) : TextLine list =
@@ -397,7 +409,7 @@ let layoutSegmentsWithBreak (segments: MeasuredSegment list) (maxWidth: float) (
                         // Word too long - break it at character boundaries
                         match style with
                         | Some s ->
-                            let brokenParts = breakWordAtChars s seg.Text maxWidth charWidth letterSpacing
+                            let brokenParts = breakWordAtChars s seg.Text maxWidth letterSpacing
                             // Guard: if breaking didn't help (same number of parts), just place the word as-is
                             if brokenParts.Length <= 1 then
                                 buildLines rest [seg] seg.Width yOffset lines
@@ -423,7 +435,7 @@ let layoutSegmentsWithBreak (segments: MeasuredSegment list) (maxWidth: float) (
                         let line = finalizeLine currentLine currentWidth height yOffset align false  // Not last line
                         match style with
                         | Some s ->
-                            let brokenParts = breakWordAtChars s seg.Text maxWidth charWidth letterSpacing
+                            let brokenParts = breakWordAtChars s seg.Text maxWidth letterSpacing
                             // Guard: if breaking didn't help (same number of parts), just place word on new line
                             if brokenParts.Length <= 1 then
                                 buildLines rest [seg] seg.Width (yOffset + height) (line :: lines)
