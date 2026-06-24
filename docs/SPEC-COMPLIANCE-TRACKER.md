@@ -134,8 +134,16 @@ HTML tree construction — adoption agency / foster parenting / implied html-hea
 ## 1. HTML parser (`HtmlParser.fs`) vs WHATWG parsing
 
 ### High
-- [ ] No adoption agency / active formatting elements — `<b><i>x</b>y</i>` loses italics;
-  unclosed `<b>/<i>/<a>` never reconstructed; stray close tags discarded (`:601-628`,`:613-621`).
+- [~] Adoption agency / active formatting elements. **(experimental branch)** **Implemented for the
+  common mis-nest: `parseElementNs`/`parseChildrenNs` thread the open-ancestor list down; a mis-nested
+  end tag matching an open ancestor bubbles up (uncconsumed) until the matching element closes, and
+  the formatting elements (`a b big code em font i nobr s small strike strong tt u`) it cut short are
+  reconstructed (re-opened) for the following siblings. So `<b><i>x</b>y</i>` now yields
+  `<b><i>x</i></b><i>y</i>` (x bold+italic, y italic-only). Verified fsi (the canonical case +
+  `<em>a<strong>b</em>c</strong>` reconstructs strong for c; well-formed nesting unchanged) + sim
+  137/137, storage 44/44, all HTML-parser tests pass (`HtmlParser.fs`).** Not the full WHATWG
+  algorithm (no furthest-block/bookmark steps, no per-occurrence count limit), but covers the typical
+  formatting mis-nest. Truly stray close tags are still discarded.
 - [x] Implied `html/head/body`. **(experimental branch)** **`parse` now normalizes the top-level
   nodes into the implied document tree via `ensureDocumentStructure`: a well-formed single `<html>`
   root is preserved; otherwise an `html > (head, body)` is built — head-content tags

@@ -588,31 +588,42 @@ let private implicitlyCloses (parentTag: string) (childTag: string) : bool =
     | _ -> false
 
 /// Parse element with namespace context
-let rec private parseElementNs (ns: Namespace) (state: ParserState<Token>) =
+/// HTML formatting elements (per WHATWG): when one of these is closed by a
+/// misnested end tag for an ancestor, it is "reconstructed" so following content
+/// stays inside it — this is the heart of the adoption-agency behavior.
+let private formattingElements =
+    Set.ofList [ "a"; "b"; "big"; "code"; "em"; "font"; "i"; "nobr"; "s"; "small"; "strike"; "strong"; "tt"; "u" ]
+
+/// A formatting element to reconstruct: (tag, namespace, attributes), outermost first.
+type private Reconstruct = (string * Namespace * (string * string) list) list
+
+// parseElementNs / parseChildrenNs thread the list of currently-open ancestor tags
+// (`openTags`) down and return, besides the node(s):
+//   - bubbleClose: an end tag that matched an OPEN ANCESTOR and was not consumed —
+//     it bubbles up until the matching element consumes it (mis-nested close).
+//   - reconstruct: formatting elements that were closed prematurely by such a
+//     bubble and must be re-opened for subsequent siblings.
+let rec private parseElementNs (ns: Namespace) (state: ParserState<Token>) (openTags: string list)
+    : Node * string option * Reconstruct =
     match htmlPeekToken state with
     | TText text when text.Length > 0 ->
         htmlAdvanceToken state |> ignore
-        Text text
+        (Text text, None, [])
     | TOpenTag (name, attrs, true) when (getNamespace name ns) <> HTML || isVoidElement name (getNamespace name ns) ->
-        // Self-closing `/` is honored only for foreign (SVG/MathML) elements and for
-        // void HTML elements. On a non-void HTML element the `/` is ignored (HTML has
-        // no self-closing syntax) — handled by the case below, so <div/>…</div> keeps
-        // its children instead of dropping them.
+        // Self-closing `/` honored only for foreign elements and void HTML elements.
         htmlAdvanceToken state |> ignore
-        let elemNs = getNamespace name ns
-        Element (name, elemNs, attrs, [])
+        (Element (name, getNamespace name ns, attrs, []), None, [])
     | TOpenTag (name, attrs, _) ->
         htmlAdvanceToken state |> ignore
         let elemNs = getNamespace name ns
         if isVoidElement name elemNs then
-            // Void element (no closing tag needed in HTML)
-            Element (name, elemNs, attrs, [])
+            (Element (name, elemNs, attrs, []), None, [])
         else
-            // Regular element with children - pass namespace to children
-            let children = parseChildrenNs elemNs state (Some name)
+            let lname = name.ToLowerInvariant()
+            let (children, bubble, crec) = parseChildrenNs elemNs state (Some name) (lname :: openTags)
             // A single newline immediately after <pre>/<listing> is ignored (spec).
             let children =
-                match name.ToLowerInvariant() with
+                match lname with
                 | "pre" | "listing" ->
                     match children with
                     | Text t :: rest ->
@@ -622,40 +633,89 @@ let rec private parseElementNs (ns: Namespace) (state: ParserState<Token>) =
                         if t' = "" then rest elif System.Object.ReferenceEquals(t', t) || t' = t then children else Text t' :: rest
                     | _ -> children
                 | _ -> children
-            Element (name, elemNs, attrs, children)
+            let elem = Element (name, elemNs, attrs, children)
+            // If a mis-nested ancestor close cut this element short and it is a
+            // formatting element, mark it for reconstruction (prepend = outermost first).
+            let reconstruct =
+                if bubble.IsSome && formattingElements.Contains lname then (name, elemNs, attrs) :: crec
+                else crec
+            (elem, bubble, reconstruct)
     | TEof -> failwith "Unexpected end of input"
     | tok -> failwith (sprintf "Unexpected token: %A" tok)
 
-/// Parse children with namespace context
-and private parseChildrenNs (ns: Namespace) (state: ParserState<Token>) stopTag =
+/// Parse children with namespace context. Returns (children, bubbleClose, reconstruct).
+and private parseChildrenNs (ns: Namespace) (state: ParserState<Token>) stopTag (openTags: string list)
+    : Node list * string option * Reconstruct =
     let children = ResizeArray<Node>()
     let mutable cont = true
+    let mutable bubble = None
+    let mutable pendingReconstruct : Reconstruct = []
+    // Reconstruct a chain of formatting elements [outer..inner], parsing subsequent
+    // content into the innermost until it (or an ancestor) closes.
+    let rec buildReconstructed (recon: Reconstruct) : Node * string option * Reconstruct =
+        match recon with
+        | [] -> failwith "unreachable"
+        | [ (tag, tns, tattrs) ] ->
+            let (kids, b, r) = parseChildrenNs tns state (Some tag) (tag.ToLowerInvariant() :: openTags)
+            (Element (tag, tns, tattrs, kids), b, r)
+        | (tag, tns, tattrs) :: rest ->
+            let (inner, b, r) = buildReconstructed rest
+            (Element (tag, tns, tattrs, [inner]), b, r)
     while cont do
         match htmlPeekToken state with
         | TEof -> cont <- false
         | TCloseTag name when
             (match stopTag with
-             // End tags match their start tag case-insensitively (<DIV>…</div>).
              | Some expected -> System.String.Equals(name, expected, System.StringComparison.OrdinalIgnoreCase)
              | None -> false) ->
+            // Matching end tag: consume and stop.
             htmlAdvanceToken state |> ignore
             cont <- false
+        | TCloseTag name when List.contains (name.ToLowerInvariant()) openTags ->
+            // End tag for an OPEN ANCESTOR (mis-nested). Do NOT consume — bubble it up
+            // so the matching ancestor closes; the formatting elements between here and
+            // it get reconstructed.
+            bubble <- Some (name.ToLowerInvariant())
+            cont <- false
         | TCloseTag _ ->
-            // Mismatched close tag — per HTML5 we'd reconstruct, but the safe
-            // approximation is to ignore the stray tag and keep parsing the
-            // current parent's children. Stopping here was wrong: pages like
-            // bmoat.com that write `<p><h1>…</h1></p>` end up with an orphan
-            // `</p>` after the h1, and the previous behaviour broke out of
-            // `<main>` and dropped every following sibling (tables, h2s,
-            // movie cards) on the floor.
+            // Truly stray end tag — ignore it and keep parsing.
             htmlAdvanceToken state |> ignore
         | TOpenTag (childName, _, _) when
             stopTag.IsSome && implicitlyCloses stopTag.Value (childName.ToLowerInvariant()) ->
-            // This child tag implicitly closes the parent - stop without consuming
             cont <- false
         | TText _ | TOpenTag _ ->
-            children.Add (parseElementNs ns state)
-    List.ofSeq children
+            if not (List.isEmpty pendingReconstruct) then
+                // Re-open the active formatting elements before inserting content.
+                let (node, b, r) = buildReconstructed pendingReconstruct
+                children.Add node
+                pendingReconstruct <- []
+                match b with
+                | Some t when (match stopTag with Some e -> System.String.Equals(t, e, System.StringComparison.OrdinalIgnoreCase) | None -> false) ->
+                    htmlAdvanceToken state |> ignore  // consume our own matching close
+                    pendingReconstruct <- r
+                    cont <- false
+                | Some t -> bubble <- Some t; pendingReconstruct <- r; cont <- false
+                | None -> pendingReconstruct <- r
+            else
+                let (child, cbubble, crec) = parseElementNs ns state openTags
+                children.Add child
+                match cbubble with
+                | Some t when (match stopTag with Some e -> System.String.Equals(t, e, System.StringComparison.OrdinalIgnoreCase) | None -> false) ->
+                    // The bubbled close is OUR end tag: consume it and stop; pass the
+                    // prematurely-closed formatting elements up for the parent to reopen.
+                    htmlAdvanceToken state |> ignore
+                    pendingReconstruct <- crec
+                    cont <- false
+                | Some t ->
+                    // Bubbles past us too — propagate.
+                    bubble <- Some t
+                    pendingReconstruct <- crec
+                    cont <- false
+                | None ->
+                    // Child closed normally but may have left formatting elements to
+                    // reconstruct for following siblings.
+                    pendingReconstruct <- crec
+    (List.ofSeq children, bubble, pendingReconstruct)
 
 /// Normalize the parsed top-level nodes into the implied document structure
 /// html > (head, body), per WHATWG tree construction. A document that already has
@@ -728,7 +788,10 @@ let parse html =
                     // Stray close tag at top level - skip it
                     htmlAdvanceToken state |> ignore
                 | _ ->
-                    children.Add (parseElementNs HTML state)
+                    // At the document level there are no open ancestors, so a bubbled
+                    // ancestor close / reconstruct is vanishingly rare here; ignore them.
+                    let (node, _, _) = parseElementNs HTML state []
+                    children.Add node
             let children = List.ofSeq children
             ensureDocumentStructure children |> fosterParent
         with ex ->
@@ -757,7 +820,8 @@ let parseFragment html =
                 | TCloseTag _ ->
                     htmlAdvanceToken state |> ignore
                 | _ ->
-                    children.Add (parseElementNs HTML state)
+                    let (node, _, _) = parseElementNs HTML state []
+                    children.Add node
             List.ofSeq children
         with ex ->
             let currentTok =
