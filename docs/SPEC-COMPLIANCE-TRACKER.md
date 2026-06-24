@@ -112,14 +112,16 @@ HTML tree construction — adoption agency / foster parenting / implied html-hea
   `MatchedDecl.LayerOrder` + §6.1 layer precedence landed (experimental) — see `@layer` item.**
   Still missing: origin tiers (UA/user/author) in the sort; shorthands don't reset omitted
   longhands.
-- [ ] **R4 — HTML parser is two-phase recursive descent, not the WHATWG state machine**
-  (`HtmlParser.fs`). No insertion modes, stack of open elements, adoption agency, foster
-  parenting, implied `html/head/body`; DOCTYPE/comments dropped.
-- [ ] **R5 — Duplicated subsystems that diverge.** Two UA-default systems
-  (`UserAgentCss.fs` px vs `Cascade.fs:1888 applyUADefaults` em — sheet wins, so headings/
-  lists/`small` don't scale). Two text systems (`TextLayout.layoutSegmentsWithBreak` does
-  wrapping/justify/break-all but is measurement-only; on-screen `buildLineBoxesWithFloats`
-  re-implements a naive subset).
+- [~] **R4 — HTML parser is still recursive-descent (no insertion-mode state machine), but its
+  concrete WHATWG gaps are largely closed:** implied `html/head/body` (`ensureDocumentStructure`),
+  foster parenting, the adoption agency (bubble-close + reconstruct), `<p>` implicit close, RCDATA
+  `title`/`textarea`, CDATA, and now Comment nodes all work. Remaining: the formal insertion-mode/
+  stack-of-open-elements rewrite (a from-scratch state machine) and DOCTYPE quirks detection.
+- [~] **R5 — Duplicated subsystems.** UA-default scaling FIXED: headings now use `em` in the UA
+  sheet (`h1`=2em … `h6`=0.6875em) so they scale with the base font-size; the sheet wins over the
+  `applyUADefaults` em values (the remaining duplication is a harmless cleanup). Still diverging:
+  the two text systems — `TextLayout.layoutSegmentsWithBreak` (measurement) vs the on-screen
+  `buildLineBoxesWithFloats` (both now have break-all/UAX-14, but maintained separately).
 
 ## Top fixes by impact
 
