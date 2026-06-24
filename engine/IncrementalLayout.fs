@@ -2279,14 +2279,15 @@ let rec layoutIncremental
                 | Table ->
                     // CSS Table layout with colspan and rowspan support
                     let childList = allChildBoxes
+                    // CSS 2.1 §17.6.1: initial value of border-spacing is 0.
                     let borderSpacingH =
                         match style.BorderSpacing with
                         | Some bs -> bs.Horizontal
-                        | None -> 2.0
+                        | None -> 0.0
                     let borderSpacingV =
                         match style.BorderSpacing with
                         | Some bs -> bs.Vertical
-                        | None -> 2.0
+                        | None -> 0.0
                     let borderCollapse = style.BorderCollapse |> Option.defaultValue Separate
                     let tableLayout = style.TableLayout |> Option.defaultValue TableAuto
                     let borderSpacing = if borderCollapse = Collapse then 0.0 else borderSpacingH

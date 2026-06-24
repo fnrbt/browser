@@ -499,7 +499,7 @@ HTML tree construction — adoption agency / foster parenting / implied html-hea
   renders above the grid by default, below with `caption-side:bottom`, text centered).**
 
 ### Med-High
-- [ ] Default `border-spacing`=2px should be 0 (`:2097,2101`).
+- [x] Default `border-spacing` now 0 (CSS 2.1 §17.6.1 initial value), was 2px.
 - [ ] CSS internal-table display values + `inline-table` collapse to Block (R1); row groups
   recognized by tag name only (`:2111-2112`).
 
