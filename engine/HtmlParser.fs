@@ -776,8 +776,10 @@ let rec private fosterParent (node: Node) : Node =
 let parse html =
     try
         let state = tokenizeArray html |> createArray
-        try
-            let children = ResizeArray<Node>()
+        // Accumulate top-level nodes outside the inner try so a mid-parse throw can still
+        // return everything parsed so far rather than collapsing the whole document.
+        let children = ResizeArray<Node>()
+        (try
             let mutable finished = false
             while not finished do
                 match htmlPeekToken state with
@@ -792,20 +794,22 @@ let parse html =
                     // ancestor close / reconstruct is vanishingly rare here; ignore them.
                     let (node, _, _) = parseElementNs HTML state []
                     children.Add node
-            let children = List.ofSeq children
-            ensureDocumentStructure children |> fosterParent
-        with ex ->
+         with ex ->
             let currentTok =
                 match htmlPeekToken state with
                 | TEof -> "EOF"
                 | tok -> sprintf "%A" tok
             printfn "HTML parse error at token %d/%d (%s): %s" state.Pos state.Tokens.Length currentTok ex.Message
-            eprintfn "%s" (ex.ToString())
-            Element ("span", HTML, [], [])
+            eprintfn "%s" (ex.ToString()))
+        // Build a valid document from whatever was parsed (possibly partial) — the WHATWG
+        // parser never aborts the tree, so a throw must not discard already-parsed content.
+        ensureDocumentStructure (List.ofSeq children) |> fosterParent
     with ex ->
+        // Tokenization itself failed — return an empty but valid html/head/body document
+        // rather than a bare <span>.
         printfn "HTML parse error before token parse: %s" ex.Message
         eprintfn "%s" (ex.ToString())
-        Element ("span", HTML, [], [])
+        ensureDocumentStructure [] |> fosterParent
 
 /// Parse an HTML fragment, returning a list of nodes (for innerHTML)
 let parseFragment html =

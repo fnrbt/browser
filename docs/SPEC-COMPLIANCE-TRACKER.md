@@ -186,7 +186,9 @@ HTML tree construction — adoption agency / foster parenting / implied html-hea
   `>`-containing CDATA survives; doctype still parses) + sim 137/137 (`HtmlParser.fs:263`).** Still
   pending: the CDATA body is skipped, not kept as a text node (needs parser-level foreign-content
   tracking); SVG attribute case (`viewBox`) not fixed.
-- [ ] Throw past per-tag try/catch collapses whole document to `<span>` (`:652-663`).
+- [x] A throw mid-parse no longer collapses the whole document to `<span>`: top-level nodes
+  accumulate outside the inner try, so on error the already-parsed content is returned wrapped
+  in a valid html/head/body (and tokenize failure yields an empty-but-valid document).
 
 ### Low
 - [~] NULL not → U+FFFD; `implicitlyCloses` whitelist incomplete (no `<p>` close in button
