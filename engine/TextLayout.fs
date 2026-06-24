@@ -50,14 +50,23 @@ let applyTextTransform (text: string) (transform: Style.TextTransform) : string 
     | Style.Uppercase -> text.ToUpperInvariant()
     | Style.Lowercase -> text.ToLowerInvariant()
     | Style.Capitalize ->
-        // Capitalize first letter of each word
-        let words = text.Split(' ')
-        words
-        |> Array.map (fun w ->
-            if w.Length > 0 then
-                System.Char.ToUpperInvariant(w.[0]).ToString() + w.Substring(1).ToLowerInvariant()
-            else w)
-        |> String.concat " "
+        // CSS Text §2.1: titlecase the first typographic *letter* of each word; leave
+        // the rest of the word unchanged (NOT lowercased). A word starts after any
+        // whitespace, and leading punctuation/digits are skipped to find that letter
+        // ("(hello" → "(Hello", "iPhone" → "IPhone").
+        let sb = System.Text.StringBuilder(text.Length)
+        let mutable atBoundary = true
+        for ch in text do
+            if System.Char.IsWhiteSpace ch then
+                atBoundary <- true
+                sb.Append(ch) |> ignore
+            elif atBoundary && System.Char.IsLetter ch then
+                sb.Append(System.Char.ToUpperInvariant ch) |> ignore
+                atBoundary <- false
+            else
+                sb.Append(ch) |> ignore
+                if System.Char.IsLetter ch then atBoundary <- false
+        sb.ToString()
 
 /// Check if a character is CJK (Chinese, Japanese, Korean) and can be a line break point
 let private isCJK (c: char) : bool =

@@ -594,8 +594,10 @@ HTML tree construction — adoption agency / foster parenting / implied html-hea
   `…` (U+2026) glyph instead of ASCII `...`.** (gating on overflow/nowrap still TODO.)
 
 ### Low
-- [ ] `capitalize` ASCII-space boundaries, locale-insensitive; CJK breaking codepoint-range;
-  `oblique <angle>` ignored; letter-spacing n-1 model.
+- [~] `capitalize` now breaks on any whitespace, titlecases the first *letter* (skipping
+  leading punctuation/digits), and leaves the rest of each word unchanged (CSS Text §2.1):
+  `iPhone`→`IPhone`, `(quick)`→`(Quick)` (fsi-verified). Still locale-insensitive (no Turkish
+  casing). Separately: CJK breaking codepoint-range; `oblique <angle>`; letter-spacing n-1.
 - [x] **OK**: family fallback iteration, generic→fontconfig, half-leading model.
 
 ## 11. `display` & formatting contexts (Display-3)
