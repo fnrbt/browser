@@ -475,8 +475,12 @@ HTML tree construction — adoption agency / foster parenting / implied html-hea
   raise ~0.33em; `%` offsets parsed) — verified in-browser (H₂O, mc², footnotes, explicit
   super/sub spans).** `text-top`/`text-bottom` still missing; `middle` uses 0.5em x-height
   (`:536-547`); inline-block baseline = bottom edge (`:530`); `line-height:normal`=1.15 fixed.
-- [ ] Floats don't shorten adjacent block BFCs (`:3039-3078`); `clear` only sees same-loop
-  floats; float width via sentinel; `aspect-ratio` only height-from-width, before clamp.
+- [~] A block formatting context next to a float now shortens/shifts into the band beside it
+  (CSS 2.1 §9.5) instead of overlapping — the classic float + `overflow:hidden` column / media
+  object. Auto-width BFCs shrink to the band and re-flow their inline content there; explicit
+  widths are respected. Visual-verified (overflow:hidden column sits right of a left float);
+  sim 137/137. (BFC children with block descendants — needing full re-layout — and `clear`
+  cross-loop / float-width-sentinel / aspect-ratio-clamp remain.)
 - [ ] Block-in-inline doesn't split the inline box (`:255-274`); no anonymous table-object gen.
 
 ### Low

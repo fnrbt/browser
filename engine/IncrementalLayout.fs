@@ -3466,7 +3466,41 @@ let rec layoutIncremental
                                     |> List.ofSeq
 
                                 let finalChild =
-                                    if not activeFloats.IsEmpty && hasOnlyInlineChildren (childBox.children |> List.filter (fun c -> not (isWhitespaceOnly c))) && not childBox.children.IsEmpty then
+                                    if not activeFloats.IsEmpty && createsBFC childBox.style
+                                       && hasOnlyInlineChildren (childBox.children |> List.filter (fun c -> not (isWhitespaceOnly c))) && not childBox.children.IsEmpty then
+                                        // CSS 2.1 §9.5: a block formatting context next to a float does NOT
+                                        // overlap it — its border box shortens and shifts into the band beside
+                                        // the float (the classic "media object" / float + overflow:hidden column).
+                                        let (bandWidth, leftOff) = availableWidthWithFloats activeFloats ownWidth
+                                        let childInset : BoxModel.Sides<float> =
+                                            { Top = childBox.style.BoxModel.Padding.Top + childBox.style.BoxModel.Border.Top.Width
+                                              Right = childBox.style.BoxModel.Padding.Right + childBox.style.BoxModel.Border.Right.Width
+                                              Bottom = childBox.style.BoxModel.Padding.Bottom + childBox.style.BoxModel.Border.Bottom.Width
+                                              Left = childBox.style.BoxModel.Padding.Left + childBox.style.BoxModel.Border.Left.Width }
+                                        // Auto-width shrinks to the band; an explicit width is respected.
+                                        let newOuterWidth =
+                                            match childBox.style.Width with
+                                            | Some _ -> childBox.width
+                                            | None -> max 0.0 (bandWidth - childMargin.Left - childMargin.Right)
+                                        let newContentWidth = max 0.0 (newOuterWidth - childInset.Left - childInset.Right)
+                                        let textAlign = parseTextAlignDir childBox.style.TextAlign (childBox.style.Direction = Some "rtl")
+                                        let flatChildren = flattenInlineContent childBox.children
+                                        let remeasured =
+                                            flatChildren |> List.map (fun c ->
+                                                if c.tag = "text" then
+                                                    let (w, h) = measureText c.style (c.text |> Option.defaultValue "") newContentWidth
+                                                    { c with width = w; height = h }
+                                                else c)
+                                        // No float exclusions: the whole BFC box lives in the band.
+                                        let (_, newHeight, newItems) =
+                                            layoutInlineFormattingContext remeasured newContentWidth childInset textAlign
+                                        { childBox with
+                                            x = inset.Left + leftOff + childMargin.Left + xOffset
+                                            y = y + yOffset
+                                            width = newOuterWidth
+                                            height = newHeight + childInset.Top + childInset.Bottom
+                                            children = newItems }
+                                    elif not activeFloats.IsEmpty && hasOnlyInlineChildren (childBox.children |> List.filter (fun c -> not (isWhitespaceOnly c))) && not childBox.children.IsEmpty then
                                         // Translate float exclusions to child's coordinate space
                                         let translatedFloats =
                                             activeFloats |> List.map (fun f ->
