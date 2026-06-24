@@ -987,7 +987,16 @@ let rec layoutIncremental
         let elem =
             if isComment then Unchecked.defaultof<Dom.Element>
             else toShallowElement node
-        let childCount = (MutableDom.effectiveChildren node).Length
+        // Selectors-4 :empty — significant children only: whitespace-only text and
+        // comments do not prevent a match. (ChildCount feeds only the :empty pseudo.)
+        let childCount =
+            MutableDom.effectiveChildren node
+            |> List.filter (fun c ->
+                match c.kind with
+                | MutableDom.CommentNode _ -> false
+                | MutableDom.TextNode t -> not (System.String.IsNullOrWhiteSpace t)
+                | _ -> true)
+            |> List.length
         let isRoot = ancestors.IsEmpty && siblingCtx.IsNone
         let rec hasAnyFocusedDescendant (n: DomNode) =
             if n.interactiveState.IsFocused then true

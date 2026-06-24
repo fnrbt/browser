@@ -16,8 +16,15 @@ type StyledNode = {
 
 /// Build styled tree from DOM and stylesheet with unit resolution
 let rec build (ctx: Units.Context) (stylesheet: StyleSheet) (elem: Element) (parentComputed: Map<string, Value>) (siblingCtx: SiblingContext option) (matchCtx: MatchContext option) : StyledNode =
-    // Count children for :empty pseudo-class
-    let childCount = (Dom.Node.children elem).Length
+    // Count children for :empty (Selectors-4: whitespace-only text and comments don't count)
+    let childCount =
+        Dom.Node.children elem
+        |> List.filter (fun c ->
+            match c with
+            | Dom.Comment _ -> false
+            | Dom.Text t -> not (System.String.IsNullOrWhiteSpace t)
+            | _ -> true)
+        |> List.length
 
     // Check if this is the root element (no ancestors)
     let isRoot = match matchCtx with | Some ctx -> ctx.Ancestors.IsEmpty | None -> true

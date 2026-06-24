@@ -354,7 +354,8 @@ HTML tree construction — adoption agency / foster parenting / implied html-hea
   (via `MatchContext.Ancestors`), not just the element's own `lang`.** List/wildcard args still TODO.
 
 ### Low
-- [ ] `:empty` counts whitespace/comment children; `:target`/`:visited` always false,
+- [x] `:empty` now ignores whitespace-only text and comments (Selectors-4); visual-verified.
+  `:target`/`:visited` always false,
   `:focus-visible`=`:focus`; `:link` matches hrefless `<a>`; specificity 4-tuple folds inline.
 - [x] **Correct**: descendant/child/+/~, `^=/$=/*=/|=`, nth math, `:where()`=0 /
   `:not/:is` specificity shape, pseudo-element=type / attr=class / universal=0.
