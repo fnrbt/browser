@@ -1758,11 +1758,18 @@ let parseGradientStops (content: string) : GradientStop list =
                     stops <- { Color = color; Position = None; PositionPx = None } :: stops
                 else
                     for tok in posTokens do
+                        let tl = tok.Trim().ToLowerInvariant()
+                        let isAngle = tl.EndsWith("deg") || tl.EndsWith("grad") || tl.EndsWith("rad") || tl.EndsWith("turn")
                         let stop =
                             if tok.EndsWith("%") then
                                 match System.Double.TryParse(tok.TrimEnd('%').Trim(), System.Globalization.CultureInfo.InvariantCulture) with
                                 | (true, v) -> { Color = color; Position = Some (v / 100.0); PositionPx = None }
                                 | _ -> { Color = color; Position = None; PositionPx = None }
+                            elif isAngle then
+                                // Conic-gradient angular stop: a fraction of a full 360° turn.
+                                match parseAngleDegrees tok with
+                                | Some d -> { Color = color; Position = Some (d / 360.0); PositionPx = None }
+                                | None -> { Color = color; Position = None; PositionPx = None }
                             else
                                 match lengthTokenToPx tok with
                                 | Some px -> { Color = color; Position = None; PositionPx = Some px }

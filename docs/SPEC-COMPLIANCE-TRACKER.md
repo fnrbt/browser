@@ -327,8 +327,7 @@ HTML tree construction — adoption agency / foster parenting / implied html-hea
   conic `from`, and transforms/filters (`rotate`/`rotateZ`/`skew`/`hue-rotate`) through it.**
 - [~] Gradient length-positioned stops now carried (`GradientStop.PositionPx`) and resolved
   against the gradient line at paint (linear), or against the radius (radial, already);
-  double-position stops (`red 0% 50%`) expand to two stops. Visual-verified. Still TODO:
-  interpolation hints (bare-percentage midpoint) and conic angular stops (`90deg`).
+  double-position stops (`red 0% 50%`) expand to two stops. Visual-verified. Conic angular stops (`90deg`) now map to a fraction of 360°. Still TODO: interpolation hints (bare-percentage midpoint).
 
 ### Low
 - [~] 8-bit channels truncate not round (`byte 127.5`→127) **fixed (round-half-away +
