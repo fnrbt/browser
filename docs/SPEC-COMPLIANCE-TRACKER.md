@@ -398,8 +398,11 @@ HTML tree construction — adoption agency / foster parenting / implied html-hea
 ### Med
 - [ ] `@supports` whitelists known properties, never tests value/parse support; `selector()`
   always fails (`:972-1013`).
-- [ ] `@media` gaps — `prefers-color-scheme` hardcoded light, `print`/`speech` never match,
-  em/rem assume 16px, no range syntax (`:828-970`).
+- [~] `@media` — most of the audited "gaps" are correct for a light screen UA: `print`/`speech`
+  never match (we are `screen`), `prefers-color-scheme: light` matches (no dark setting), and
+  `em`/`rem` resolving against 16px is per-spec (media-query font-size is the initial value).
+  Range syntax (`width >= 64rem`, reversed forms) IS supported (`evaluateMediaQuery`). Genuine
+  residual: no way to follow a user dark-mode preference (no UA setting exists).
 - [~] Inherited-property set wrong. **Added `border-collapse`, `border-spacing`, `empty-cells`,
   `caption-side`, `cursor`, `quotes`, `list-style-image`, `font-variant`, `font-stretch`,
   `tab-size`, `hyphens`, `text-shadow`, `caret-color` to the inherited set; `text-align`
