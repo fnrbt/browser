@@ -634,8 +634,10 @@ HTML tree construction — adoption agency / foster parenting / implied html-hea
 ### Med
 - [x] Two-value syntax (`inline flex`, `block flow-root`, …). **Mapped in the display parser
   (block/inline flow|flow-root|flex|grid|table → the right inner display).**
-- [ ] No blockification/inlinification (floated/abspos inline not blockified; flex/grid items
-  keep inline display); layout branches on tag name not computed display (R1).
+- [~] Floated / absolutely-positioned boxes now blockify (CSS Display §2.7): `inline`/
+  `inline-block` → `block`, `inline-flex` → `flex` when `float` or `position:absolute|fixed`.
+  Verified 137/137 + in-browser. Still: flex/grid-item blockification (needs parent display)
+  and the broader tag-name layout dispatch (R1).
 
 ### Low
 - [x] `visibility:collapse` table-track collapse. **(experimental branch)** **A `<tr>` (or row group)

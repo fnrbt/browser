@@ -2957,6 +2957,20 @@ let valueToStyle (ctx: Units.Context) (computed: Map<string, Value>) : Style.Sty
         | Some (Keyword "inline table") -> Table
         | _ -> Block
 
+    // CSS Display §2.7 blockification: a floated or absolutely/fixed-positioned box has its
+    // computed display blockified (inline-level → block-level), so e.g. `span{float:left}` or
+    // an abspos inline becomes a block-level container. (The flex/grid-item case needs the
+    // parent's display and is handled at layout time.)
+    let display =
+        let isFloated = match get "float" with Some (Keyword ("left" | "right")) -> true | _ -> false
+        let isOutOfFlow = match get "position" with Some (Keyword ("absolute" | "fixed")) -> true | _ -> false
+        if isFloated || isOutOfFlow then
+            match display with
+            | Inline | InlineBlock -> Block
+            | InlineFlex -> Flex
+            | other -> other
+        else display
+
     // Parse per-side padding (prefer specific, fall back to shorthand)
     let padding : BoxModel.Sides<float> = {
         Top = get "padding-top" |> Option.bind parseLength |> Option.orElse (get "padding" |> Option.bind parseLength) |> Option.defaultValue 0.0
