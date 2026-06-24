@@ -2793,9 +2793,45 @@ let rec layoutIncremental
                                         let border = cell.style.BoxModel.Border
                                         let isLastRow = rowIdx + rowspan >= numRows
                                         let isLastCol = colIdx + colspan >= numCols
+                                        // CSS 2.1 §17.6.2.1 border-conflict resolution at each shared
+                                        // edge: `hidden` suppresses; else the wider border wins; on
+                                        // equal width the higher style priority wins
+                                        // (double>solid>dashed>dotted>ridge>outset>groove>inset); on a
+                                        // full tie the earlier (top/left) cell wins. Each cell draws
+                                        // its top+left (resolved against the neighbour above/left); the
+                                        // neighbour's bottom/right is suppressed except on the table edge.
+                                        let stylePriority (s: BoxModel.BorderStyle) =
+                                            match s with
+                                            | BoxModel.Double -> 8 | BoxModel.Solid -> 7
+                                            | BoxModel.Dashed -> 6 | BoxModel.Dotted -> 5
+                                            | BoxModel.Ridge -> 4 | BoxModel.Outset -> 3
+                                            | BoxModel.Groove -> 2 | BoxModel.Inset -> 1
+                                            | BoxModel.NoBorder | BoxModel.Hidden -> 0
+                                        let resolve (first: BoxModel.Border) (second: BoxModel.Border) =
+                                            if first.Style = BoxModel.Hidden || second.Style = BoxModel.Hidden then
+                                                { first with Width = 0.0; Style = BoxModel.Hidden }
+                                            elif first.Width <> second.Width then
+                                                (if first.Width > second.Width then first else second)
+                                            elif stylePriority first.Style <> stylePriority second.Style then
+                                                (if stylePriority first.Style > stylePriority second.Style then first else second)
+                                            else first
+                                        let neighbourBorder r c (pick: BoxModel.Sides<BoxModel.Border> -> BoxModel.Border) =
+                                            if r >= 0 && r < numRows && c >= 0 && c < numCols then
+                                                match relaidGrid.[r, c] with
+                                                | Some (nc, _, _, _, _) -> Some (pick nc.style.BoxModel.Border)
+                                                | None -> None
+                                            else None
+                                        let topResolved =
+                                            match neighbourBorder (rowIdx - 1) colIdx (fun b -> b.Bottom) with
+                                            | Some above -> resolve above border.Top
+                                            | None -> border.Top
+                                        let leftResolved =
+                                            match neighbourBorder rowIdx (colIdx - 1) (fun b -> b.Right) with
+                                            | Some lft -> resolve lft border.Left
+                                            | None -> border.Left
                                         let newBorder = {
-                                            Top = border.Top
-                                            Left = border.Left
+                                            Top = topResolved
+                                            Left = leftResolved
                                             Right = if isLastCol then border.Right else { border.Right with Width = 0.0 }
                                             Bottom = if isLastRow then border.Bottom else { border.Bottom with Width = 0.0 }
                                         }

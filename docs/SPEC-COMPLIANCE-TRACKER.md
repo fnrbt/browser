@@ -455,8 +455,13 @@ HTML tree construction — adoption agency / foster parenting / implied html-hea
   recognized by tag name only (`:2111-2112`).
 
 ### Med
-- [ ] No anonymous table fixup (`:2117-2129`); no border-conflict resolution in collapsed mode
-  (`:2576-2581`).
+- [~] No anonymous table fixup (`:2117-2129`). **Border-conflict resolution in collapsed mode now
+  implemented (experimental): at each shared edge CSS 2.1 §17.6.2.1 is applied — `hidden` suppresses,
+  else the wider border wins, ties broken by style priority
+  (double>solid>dashed>dotted>ridge>outset>groove>inset) then the earlier (top/left) cell. Each cell
+  resolves its top/left against the neighbour above/left. Verified headlessly (a 6px cell border wins
+  every shared edge against 1px neighbours) + sim 137/137, storage 44/44 (`IncrementalLayout.fs`
+  Table cell placement).** Anonymous table-object fixup still missing.
 - [~] Cell `vertical-align:baseline` (default) unimplemented (`:2552-2556`). **`empty-cells` now
   honored (experimental): in separate-border mode an empty cell (no text/replaced descendant)
   draws neither border nor background when `empty-cells:hide`. No-op for `show`/collapse/non-empty
