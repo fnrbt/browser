@@ -859,6 +859,7 @@ let private loadContent (state: BrowserState) (baseUrl: string) (html: string) =
         // fetched after parser-blocking scripts so resource loading cannot
         // perturb first-script execution.
         tab.CurrentCss <- inlineCss
+        Browser.Cascade.documentUaRuleCount <- (Browser.StyleService.parseStylesheet defaultCss).Length
         let stylesheet =
             [ defaultCss ] @ inlineCssTexts @ [ cosmeticCss ]
             |> List.collect Browser.StyleService.parseStylesheet
@@ -1053,6 +1054,7 @@ let private loadContent (state: BrowserState) (baseUrl: string) (html: string) =
         logLoadStage "fetchExternalCss"
         let externalCss = externalCssTexts |> String.concat "\n"
         tab.CurrentCss <- externalCss + "\n" + inlineCss
+        Browser.Cascade.documentUaRuleCount <- (Browser.StyleService.parseStylesheet defaultCss).Length
         let fullStylesheet =
             [ defaultCss ] @ externalCssTexts @ inlineCssTexts @ [ cosmeticCss ]
             |> List.collect Browser.StyleService.parseStylesheet

@@ -425,8 +425,11 @@ HTML tree construction — adoption agency / foster parenting / implied html-hea
   (`BrowserApp.fs:808,823`).
 
 ### Low
-- [ ] No origin tier in sort; important doesn't invert origin/layer order; shorthand parsing
-  heuristic/lossy; double-expand pass can tie longhand vs shorthand.
+- [~] Origin tier now in the cascade sort (CSS Cascade §6.4): `MatchedDecl.IsUA` (set from the
+  prepended UA-sheet rule count, `documentUaRuleCount`/`indexStylesheetWithOrigin`); normal
+  author beats normal UA regardless of specificity, and `!important` inverts (UA-important beats
+  author-important). Visual-verified (author `div{direction:rtl}` now beats UA `[dir=ltr]`).
+  Sim 137/137. Still: shorthand parsing heuristic/lossy; double-expand longhand/shorthand tie.
 
 ## 7. Block/inline box model, positioning, overflow (`IncrementalLayout.fs`, `BoxModel.fs`)
 

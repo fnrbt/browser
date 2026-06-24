@@ -1145,7 +1145,7 @@ let rec layoutIncremental
                         hostDecls |> List.mapi (fun i d ->
                             { Cascade.Property = d.Property; Cascade.Value = d.Value
                               Cascade.Specificity = (0, 0, 1, 0); Cascade.Order = i
-                              Cascade.Important = d.Important; Cascade.LayerOrder = -1 })
+                              Cascade.Important = d.Important; Cascade.LayerOrder = -1; Cascade.IsUA = false })
                     let hostCascaded = Cascade.cascade hostMatched
                     // Merge :host cascaded values into the computed map (host overrides document defaults)
                     let mergedCascaded = Map.fold (fun acc k v -> Map.add k v acc) computedMap hostCascaded
@@ -3925,8 +3925,9 @@ let layoutRootOptimized
             delta
         else 0L
 
-    // Index the stylesheet for faster matching (can be reused across frames)
-    let indexed = Cascade.indexStylesheet stylesheet
+    // Index the stylesheet for faster matching (can be reused across frames). Origin-aware:
+    // the first documentUaRuleCount rules are user-agent (prepended).
+    let indexed = Cascade.indexStylesheetWithOrigin stylesheet Cascade.documentUaRuleCount
     docUsesDisplayContents <- Cascade.stylesheetUsesDisplayContents stylesheet
     let indexMs = phase()
     let styleCache = Cascade.createStyleCache ()

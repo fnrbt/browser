@@ -166,6 +166,8 @@ let run (config: SimConfig) : SimResult =
                 Browser.ResourceDomService.extractStyleText dom |> String.concat "\n"
                 |> resolveCssUrls baseUrl
 
+            // Record how many leading rules are user-agent (prepended) for origin-aware cascading.
+            Browser.Cascade.documentUaRuleCount <- (Browser.StyleService.parseStylesheet defaultCss).Length
             let stylesheet = Browser.StyleService.parseStylesheet (defaultCss + "\n" + externalCss + "\n" + styleCss)
             eprintfn "[timing] CSS parse: %dms (%d rules)" sw.ElapsedMilliseconds stylesheet.Length; sw.Restart()
             let ctx = Browser.StyleService.defaultsContext

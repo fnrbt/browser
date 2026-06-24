@@ -81,6 +81,8 @@ type IndexedStylesheet = {
     MediaRules: IndexedStyleSheetItem list  // Media rules need runtime evaluation
     ContainerRules: IndexedStyleSheetItem list  // Container rules need per-element evaluation
     OtherRules: IndexedStyleSheetItem list  // @supports/@layer and other nested rules
+    /// Rules with RuleIndex < UaRuleCount are user-agent origin (the UA sheet is prepended).
+    UaRuleCount: int
 }
 
 /// Extract the key selector (rightmost simple selector) from a selector
@@ -109,8 +111,9 @@ let getSelectorKeys (selector: CssParser.Selector) : SelectorKey list =
     | CssParser.Universal -> [UniversalKey]
     | _ -> [UniversalKey]  // Complex selectors go to universal bucket
 
-/// Build an indexed stylesheet from a parsed stylesheet
-let indexStylesheet (stylesheet: StyleSheet) : IndexedStylesheet =
+/// Build an indexed stylesheet from a parsed stylesheet. `uaRuleCount` = number of leading
+/// rules that came from the user-agent stylesheet (prepended), for origin-aware cascading.
+let indexStylesheetWithOrigin (stylesheet: StyleSheet) (uaRuleCount: int) : IndexedStylesheet =
     let mutable byId = Map.empty<string, IndexedRule list>
     let mutable byClass = Map.empty<string, IndexedRule list>
     let mutable byTag = Map.empty<string, IndexedRule list>
@@ -176,7 +179,17 @@ let indexStylesheet (stylesheet: StyleSheet) : IndexedStylesheet =
         MediaRules = List.rev mediaRules
         ContainerRules = List.rev containerRules
         OtherRules = List.rev otherRules
+        UaRuleCount = uaRuleCount
     }
+
+/// Build an indexed stylesheet with no origin distinction (all author).
+let indexStylesheet (stylesheet: StyleSheet) : IndexedStylesheet =
+    indexStylesheetWithOrigin stylesheet 0
+
+/// Number of leading rules in the document stylesheet that come from the user-agent sheet
+/// (it is prepended). The render pipeline sets this before layout so origin-aware cascading
+/// can tell UA from author. Single-threaded; reset per document.
+let mutable documentUaRuleCount = 0
 
 /// Whether any rule in the stylesheet sets `display: contents` (recursing into
 /// nested at-rules). Used to gate the display:contents child-hoist so pages that
@@ -932,6 +945,9 @@ type MatchedDecl = {
     /// layers for normal decls; loses to all layered !important). 0,1,2,… = layer
     /// declaration order (later layer wins for normal; earlier wins for !important).
     LayerOrder: int
+    /// Origin (CSS Cascade §6.4): true for the user-agent stylesheet, false for author.
+    /// Normal author beats normal UA regardless of specificity; for !important it inverts.
+    IsUA: bool
 }
 
 /// Get inline style declarations from element
@@ -962,6 +978,7 @@ let getInlineStyle (elem: Element) : MatchedDecl list =
                         Order = i
                         Important = important
                         LayerOrder = -1
+                        IsUA = false
                     }
                 else None
             else None)
@@ -1295,6 +1312,7 @@ let matchRules (stylesheet: StyleSheet) (elem: Element) (interactiveState: Mutab
                     Order = ruleIdx * 1000 + declIdx  // Source order
                     Important = decl.Important
                     LayerOrder = -1
+                    IsUA = false
                 })
         | None -> [])
     |> List.concat
@@ -1341,8 +1359,9 @@ let computeLayerOrders (otherRules: IndexedStyleSheetItem list) : Map<int, int> 
 let matchRulesIndexed (indexed: IndexedStylesheet) (elem: Element) (interactiveState: MutableDom.InteractiveState option) (siblingCtx: SiblingContext option) (matchCtx: MatchContext option) (viewportWidth: float) (viewportHeight: float) (containers: ContainerInfo list) : MatchedDecl list =
     let itemOrderStride = 100000
     let ruleOrderStride = 1000
+    let uaCount = indexed.UaRuleCount
     let layerOrders = computeLayerOrders indexed.OtherRules
-    let collectRuleDecls orderBase (rule: CssParser.Rule) =
+    let collectRuleDecls isUA orderBase (rule: CssParser.Rule) =
         let matched = rule.Selectors |> List.tryFind (matches elem interactiveState siblingCtx matchCtx)
         match matched with
         | Some selector ->
@@ -1356,13 +1375,15 @@ let matchRulesIndexed (indexed: IndexedStylesheet) (elem: Element) (interactiveS
                     Order = orderBase + declIdx
                     Important = decl.Important
                     LayerOrder = -1
+                    IsUA = isUA
                 })
         | None -> []
     let collectItemDecls (indexedItem: IndexedStyleSheetItem) =
         let layerOrder = Map.tryFind indexedItem.ItemIndex layerOrders |> Option.defaultValue -1
+        let isUA = indexedItem.ItemIndex < uaCount
         flattenRules viewportWidth viewportHeight [indexedItem.Item]
         |> List.mapi (fun nestedIdx rule -> indexedItem.ItemIndex * itemOrderStride + nestedIdx * ruleOrderStride, rule)
-        |> List.collect (fun (orderBase, rule) -> collectRuleDecls orderBase rule)
+        |> List.collect (fun (orderBase, rule) -> collectRuleDecls isUA orderBase rule)
         |> (if layerOrder < 0 then id else List.map (fun d -> { d with LayerOrder = layerOrder }))
 
     // Get element's id, classes, and tag for lookup
@@ -1418,8 +1439,8 @@ let matchRulesIndexed (indexed: IndexedStylesheet) (elem: Element) (interactiveS
     // Match candidate rules against element
     let normalDecls =
         candidates
-        |> Seq.collect (fun indexed ->
-            collectRuleDecls (indexed.RuleIndex * itemOrderStride) indexed.Rule)
+        |> Seq.collect (fun ir ->
+            collectRuleDecls (ir.RuleIndex < uaCount) (ir.RuleIndex * itemOrderStride) ir.Rule)
         |> Seq.toList
 
     // Process container rules (evaluated against ancestor container context)
@@ -1435,7 +1456,7 @@ let matchRulesIndexed (indexed: IndexedStylesheet) (elem: Element) (interactiveS
                         |> List.mapi (fun nestedIdx rule -> indexedItem.ItemIndex * itemOrderStride + nestedIdx * ruleOrderStride, rule)
                     else []
                 | _ -> [])
-            |> List.collect (fun (orderBase, rule) -> collectRuleDecls orderBase rule)
+            |> List.collect (fun (orderBase, rule) -> collectRuleDecls false orderBase rule)
 
     normalDecls @ mediaDecls @ otherDecls @ containerDecls
 
@@ -2022,6 +2043,13 @@ let cascade (decls: MatchedDecl list) : Map<string, Value> =
         // !important declarations always beat non-important
         let impCmp = compare (if a.Important then 1 else 0) (if b.Important then 1 else 0)
         if impCmp <> 0 then impCmp
+        else
+        // CSS Cascade §6.4: origin+importance is a coarser tier than layers/specificity.
+        // Normal: author beats user-agent (regardless of specificity). !important inverts:
+        // UA-important beats author-important.
+        let originRank (d: MatchedDecl) = if d.Important then (if d.IsUA then 1 else 0) else (if d.IsUA then 0 else 1)
+        let oCmp = compare (originRank a) (originRank b)
+        if oCmp <> 0 then oCmp
         else
             // CSS Cascade §6.1: within the same importance, cascade layers outrank
             // specificity. For normal decls a later layer wins and unlayered
@@ -4728,6 +4756,7 @@ let computePseudoElementStyle (ctx: Units.Context) (stylesheet: StyleSheet) (ele
                             Order = ruleIdx * 1000 + declIdx
                             Important = decl.Important
                             LayerOrder = -1
+                            IsUA = false
                         }))
                 | _ -> None)
             |> Option.defaultValue [])
@@ -4766,6 +4795,7 @@ let computePseudoElementStyleIndexed (ctx: Units.Context) (indexed: IndexedStyle
                     Order = orderBase + declIdx
                     Important = decl.Important
                     LayerOrder = -1
+                    IsUA = false
                 })
         | None -> []
     let layerOrders = computeLayerOrders indexed.OtherRules
