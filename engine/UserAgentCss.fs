@@ -26,12 +26,15 @@ fieldset { margin-left: 2px; margin-right: 2px; padding-top: 0.35em; padding-bot
 legend { padding-left: 2px; padding-right: 2px; }
 
 /* Headings */
-h1 { display: block; font-size: 32px; font-weight: bold; margin-top: 21px; margin-bottom: 21px; }
-h2 { display: block; font-size: 24px; font-weight: bold; margin-top: 20px; margin-bottom: 20px; }
-h3 { display: block; font-size: 19px; font-weight: bold; margin-top: 18px; margin-bottom: 18px; }
-h4 { display: block; font-size: 16px; font-weight: bold; margin-top: 21px; margin-bottom: 21px; }
-h5 { display: block; font-size: 13px; font-weight: bold; margin-top: 22px; margin-bottom: 22px; }
-h6 { display: block; font-size: 11px; font-weight: bold; margin-top: 24px; margin-bottom: 24px; }
+/* Heading font-size uses em so it scales with the inherited (base) font-size.
+   The em values are exact at the 16px default (2em=32, 1.5em=24, 1.1875em=19, …),
+   so default rendering is unchanged but headings now scale with a page's base size. */
+h1 { display: block; font-size: 2em; font-weight: bold; margin-top: 21px; margin-bottom: 21px; }
+h2 { display: block; font-size: 1.5em; font-weight: bold; margin-top: 20px; margin-bottom: 20px; }
+h3 { display: block; font-size: 1.1875em; font-weight: bold; margin-top: 18px; margin-bottom: 18px; }
+h4 { display: block; font-size: 1em; font-weight: bold; margin-top: 21px; margin-bottom: 21px; }
+h5 { display: block; font-size: 0.8125em; font-weight: bold; margin-top: 22px; margin-bottom: 22px; }
+h6 { display: block; font-size: 0.6875em; font-weight: bold; margin-top: 24px; margin-bottom: 24px; }
 
 /* Paragraphs */
 p { margin-top: 16px; margin-bottom: 16px; }
