@@ -481,7 +481,11 @@ HTML tree construction — adoption agency / foster parenting / implied html-hea
   widths are respected. Visual-verified (overflow:hidden column sits right of a left float);
   sim 137/137. (BFC children with block descendants — needing full re-layout — and `clear`
   cross-loop / float-width-sentinel / aspect-ratio-clamp remain.)
-- [ ] Block-in-inline doesn't split the inline box (`:255-274`); no anonymous table-object gen.
+- [~] Block-in-inline DOES split now: a block inside an inline element is laid out on its own
+  line with the inline content before/after on separate lines (anonymous-block grouping in the
+  block stacker) — visual-verified. Still missing: anonymous table-object generation (a bare
+  `display:table-cell` without a table stacks as blocks instead of forming a row); the split
+  inline's background covers the anonymous block width rather than just the text run.
 
 ### Low
 - [~] Border-box content width is now floored at 0 (a `border-box` width smaller than
