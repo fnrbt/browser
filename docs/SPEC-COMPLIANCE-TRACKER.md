@@ -93,13 +93,14 @@ HTML tree construction — adoption agency / foster parenting / implied html-hea
 
 ## Cross-cutting root causes (fixing these resolves many items below)
 
-- [ ] **R1 — `Style.Display` enum is missing most values** (`Style.fs:7`). `list-item`,
-  `flow-root`, `contents`, `inline-grid`, `run-in`, and all internal table values
-  (`table-row-group/-header-group/-footer-group/-column/-column-group/-caption`) collapse
-  to `Block` (`Cascade.fs:2544`). To compensate, **layout branches on HTML tag name, not
-  computed `display`** (`IncrementalLayout.fs:2107-2112`; `Paint.fs:2156`). Box generation
-  must follow computed display. Unblocks tables (captions, row groups), list markers,
-  flow-root, contents, inline-grid.
+- [~] **R1 — `Style.Display` enum expanded; key box generation now follows computed display.**
+  Added `TableRowGroup`/`TableCaption`/`ListItem`; `flow-root`/`inline-grid` already mapped.
+  Box generation now keys off computed display for: table row groups (`isTableRowGroup`),
+  table caption (`relaidCaption`), list markers (`display:list-item`), and the table/flex/grid
+  dispatch (already display-driven). So `display:table` div trees, `display:list-item`, and
+  `display:table-caption` work regardless of tag (all visual-verified, sim 137/137). Remaining:
+  `table-column/-column-group`, `inline-table` inline-level flow, `run-in`, and the residual
+  tag-name checks elsewhere in layout/paint.
 - [ ] **R2 — CSS value parsing is a lossy string round-trip**, not a component-value tree
   (`CssParser.fs:1084+`). Breaks custom-property preservation, real `<dimension>`/
   `<percentage>`/`<function>` tokens, two-value `display`, units/angles outside a small
