@@ -452,13 +452,20 @@ let parseWhiteSpace (value: string option) : WhiteSpace =
 
 /// Parse text-align property. start/end resolve against the inline base direction;
 /// the engine only supports left-to-right, so start=left and end=right.
-let parseTextAlign (value: string option) : TextAlign =
+/// Resolve text-align, mapping the direction-relative `start`/`end` (and the unset
+/// default, which is `start`) per the inline base direction: in LTR, start=left;
+/// in RTL, start=right. `isRtl` reflects `direction: rtl`.
+let parseTextAlignDir (value: string option) (isRtl: bool) : TextAlign =
     match value with
     | Some "center" -> Center
-    | Some "right" | Some "end" -> Right
     | Some "justify" -> Justify
-    | Some "left" | Some "start" -> Left
-    | _ -> Left
+    | Some "right" -> Right
+    | Some "left" -> Left
+    | Some "end" -> if isRtl then Left else Right
+    | Some "start" | None -> if isRtl then Right else Left
+    | _ -> if isRtl then Right else Left
+
+let parseTextAlign (value: string option) : TextAlign = parseTextAlignDir value false
 
 /// Parse vertical-align property
 let parseVerticalAlign (value: string option) : VerticalAlign =

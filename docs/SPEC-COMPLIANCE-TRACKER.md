@@ -503,8 +503,11 @@ HTML tree construction — adoption agency / foster parenting / implied html-hea
   `AB עברית CD` keeps AB/CD in place and reorders the Hebrew run) + sim 137/137, storage 44/44
   (`TextLayout.fs`, `IncrementalLayout.fs` TextNode).** Limitations: paragraph-level reorder is
   per-text-node and pre-line-break (correct for a single visual line, not yet per-line for wrapped
-  RTL or across inline-element boundaries); `unicode-bidi` overrides (`bdo`, isolate) not yet read;
-  `direction:rtl` does not yet right-align block text.
+  RTL or across inline-element boundaries); `unicode-bidi` overrides (`bdo`, isolate) not yet read.
+  **`direction:rtl` now right-aligns block text: `text-align` resolves the logical `start`/`end` (and
+  the unset default) against `direction` in `valueToStyle`, and the `dir` attribute maps to
+  `direction` via UA `[dir=ltr/rtl i]` rules. Verified headlessly (CSS `direction:rtl` and `dir=rtl`
+  both right-align; LTR stays left) + sim 137/137.**
 - [x] `pre-wrap`/`pre-line` soft-wrap. **(experimental branch)** **The combined Pre|PreWrap|PreLine
   flattening branch was split into three: `pre` stays one non-breaking box per inter-newline run
   (overflows, no wrap); `pre-wrap` is tokenized into maximal space/non-space runs as separate boxes

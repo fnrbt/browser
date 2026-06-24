@@ -47,7 +47,7 @@ let private ticksToMs ticks =
 /// Measure text and return (width, height)
 let measureText (style: Style.Style) (text: string) (availWidth: float) : float * float =
     let whiteSpace = parseWhiteSpace style.WhiteSpace
-    let textAlign = parseTextAlign style.TextAlign
+    let textAlign = parseTextAlignDir style.TextAlign (style.Direction = Some "rtl")
     let wordBreak = parseWordBreak style.WordBreak
     let overflowWrap = parseOverflowWrap style.OverflowWrap
     let transformedText = applyTextTransform text style.TextTransform
@@ -2472,7 +2472,7 @@ let rec layoutIncremental
                         if hasOnlyInlineChildren cell.children && not cell.children.IsEmpty then
                             // Re-run inline formatting context with correct width
                             let flatChildren = flattenInlineContent cell.children
-                            let textAlign = parseTextAlign cell.style.TextAlign
+                            let textAlign = parseTextAlignDir cell.style.TextAlign (cell.style.Direction = Some "rtl")
                             let (_, ch, newChildren) = layoutInlineFormattingContext flatChildren contentWidth cellPad textAlign
                             { cell with width = newWidth; children = newChildren; height = ch }
                         else
@@ -2483,7 +2483,7 @@ let rec layoutIncremental
                             let hasInlineContent = significantNonFloat |> List.forall isInlineLevel && not significantNonFloat.IsEmpty
                             if hasInlineContent && not floatChildren.IsEmpty then
                                 // Float + inline: position floats and wrap text around them
-                                let textAlign = parseTextAlign cell.style.TextAlign
+                                let textAlign = parseTextAlignDir cell.style.TextAlign (cell.style.Direction = Some "rtl")
                                 let floatExclusions = ResizeArray<FloatExclusion>()
                                 let positionedItems = ResizeArray<MLayoutBox>()
                                 let mutable floatY = cellPad.Top
@@ -2514,7 +2514,7 @@ let rec layoutIncremental
                                     let cw = newW - pad.Left - pad.Right
                                     if hasOnlyInlineChildren block.children && not block.children.IsEmpty then
                                         let flatChildren = flattenInlineContent block.children
-                                        let textAlign = parseTextAlign block.style.TextAlign
+                                        let textAlign = parseTextAlignDir block.style.TextAlign (block.style.Direction = Some "rtl")
                                         let (_, ch, newCh) = layoutInlineFormattingContext flatChildren cw pad textAlign
                                         { block with width = newW; children = newCh; height = ch }
                                     else
@@ -2906,7 +2906,7 @@ let rec layoutIncremental
                             flattenInlineContent childList
                         else childList
                     if hasOnlyInlineChildren flatChildren && not flatChildren.IsEmpty then
-                        let textAlign = parseTextAlign style.TextAlign
+                        let textAlign = parseTextAlignDir style.TextAlign (style.Direction = Some "rtl")
                         layoutInlineFormattingContext flatChildren childAvailWidth inset textAlign
                     else
                         // Mixed content after flattening (e.g. <font> wrapping <table> and text).
@@ -2919,7 +2919,7 @@ let rec layoutIncremental
                         let flushInlineRun () =
                             if currentInlineRun.Count > 0 then
                                 let flatRun = flattenInlineContent (currentInlineRun |> List.ofSeq)
-                                let textAlign = parseTextAlign style.TextAlign
+                                let textAlign = parseTextAlignDir style.TextAlign (style.Direction = Some "rtl")
                                 let (_, rh, rChildren) = layoutInlineFormattingContext flatRun childAvailWidth { BoxModel.Sides.Top = 0.0; Bottom = 0.0; Left = inset.Left; Right = inset.Right } textAlign
                                 for rc in rChildren do
                                     positionedItems.Add({ rc with y = rc.y + y })
@@ -3053,7 +3053,7 @@ let rec layoutIncremental
                             // text-align only applies at block container level, not within inline elements
                             let textAlign =
                                 if style.Display = Inline then TextLayout.Left
-                                else parseTextAlign style.TextAlign
+                                else parseTextAlignDir style.TextAlign (style.Direction = Some "rtl")
                             // After flattening, block elements may be exposed (block-in-inline).
                             // Re-check and use anonymous block boxes if needed.
                             if hasOnlyInlineChildren flatChildren then
@@ -3096,7 +3096,7 @@ let rec layoutIncremental
                                 (cWidth, cHeight, positionedItems |> List.ofSeq)
                         elif hasInlineContent && not floatChildren.IsEmpty then
                             // Mixed: floats + inline content - inline content wraps around floats
-                            let textAlign = parseTextAlign style.TextAlign
+                            let textAlign = parseTextAlignDir style.TextAlign (style.Direction = Some "rtl")
                             let positionedItems = ResizeArray<MLayoutBox>()
                             let floatExclusions = ResizeArray<FloatExclusion>()
                             let mutable y = inset.Top
@@ -3195,7 +3195,7 @@ let rec layoutIncremental
                           | Choice1Of2 inlineChildren ->
                             // Anonymous inline formatting context for consecutive inline children
                             let flatChildren = flattenInlineContent inlineChildren
-                            let textAlign = parseTextAlign style.TextAlign
+                            let textAlign = parseTextAlignDir style.TextAlign (style.Direction = Some "rtl")
                             let zeroPad = { BoxModel.Sides.Top = 0.0; Right = 0.0; Bottom = 0.0; Left = 0.0 }
                             let prevY = y
                             let (anonWidth, anonHeight, anonItems) =
@@ -3342,7 +3342,7 @@ let rec layoutIncremental
                                             Left = childPadding.Left + childBorder.Left.Width
                                         }
                                         let childContentWidth = childBox.width - childInset.Left - childInset.Right
-                                        let textAlign = parseTextAlign childBox.style.TextAlign
+                                        let textAlign = parseTextAlignDir childBox.style.TextAlign (childBox.style.Direction = Some "rtl")
 
                                         // Flatten and re-measure text nodes with float-narrowed width so wrapping works
                                         let flatChildren = flattenInlineContent childBox.children

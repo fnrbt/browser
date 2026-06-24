@@ -1300,7 +1300,7 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
                         last.XOffset + last.Advance + float charIdx * letterSpacing
                     else result
             let whiteSpace = TextLayout.parseWhiteSpace style.WhiteSpace
-            let textAlign = TextLayout.parseTextAlign style.TextAlign
+            let textAlign = TextLayout.parseTextAlignDir style.TextAlign (style.Direction = Some "rtl")
             let wordBreak = TextLayout.parseWordBreak style.WordBreak
             let overflowWrap = TextLayout.parseOverflowWrap style.OverflowWrap
 

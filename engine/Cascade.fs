@@ -3180,11 +3180,13 @@ let valueToStyle (ctx: Units.Context) (computed: Map<string, Value>) : Style.Sty
                 | Some px when fontSize > 0.0 -> Some (px / fontSize)
                 | _ -> None
         TextAlign =
-            // Resolve logical start/end against the inline base direction. The engine is
-            // LTR-only, so start=left and end=right; normalizing here covers every consumer.
+            // Resolve logical start/end against the inline base direction (`direction`):
+            // in LTR start=left/end=right, in RTL start=right/end=left. Normalizing here
+            // covers every consumer.
+            let isRtl = (match get "direction" with Some (Keyword "rtl") -> true | _ -> false)
             match get "text-align" with
-            | Some (Keyword "start") -> Some "left"
-            | Some (Keyword "end") -> Some "right"
+            | Some (Keyword "start") -> Some (if isRtl then "right" else "left")
+            | Some (Keyword "end") -> Some (if isRtl then "left" else "right")
             | Some (Keyword a) -> Some a
             | _ -> None
         TextAlignLast =
