@@ -176,6 +176,25 @@ let indexStylesheet (stylesheet: StyleSheet) : IndexedStylesheet =
         OtherRules = List.rev otherRules
     }
 
+/// Whether any rule in the stylesheet sets `display: contents` (recursing into
+/// nested at-rules). Used to gate the display:contents child-hoist so pages that
+/// never use the feature pay nothing. (Inline-only display:contents — with no CSS
+/// rule — is not detected here; it is rare.)
+let stylesheetUsesDisplayContents (sheet: StyleSheet) : bool =
+    let declSetsContents (d: CssParser.Declaration) =
+        d.Property = "display" && (match d.Value with Keyword "contents" -> true | _ -> false)
+    let rec scan (items: CssParser.StyleSheetItem list) =
+        items |> List.exists (fun item ->
+            match item with
+            | CssParser.NormalRule r -> r.Declarations |> List.exists declSetsContents
+            | CssParser.MediaRule m -> scan m.Items
+            | CssParser.SupportsRule s -> scan s.Items
+            | CssParser.LayerRule l -> scan l.Items
+            | CssParser.ContainerRule c -> scan c.Items
+            | CssParser.ScopeRule sc -> scan sc.Items
+            | _ -> false)
+    scan sheet
+
 /// Descriptor for an @font-face rule
 type FontFaceDescriptor = {
     Family: string

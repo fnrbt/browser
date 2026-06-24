@@ -26,6 +26,9 @@ let mutable private containerStack: Cascade.ContainerInfo list = []
 /// Animation/transition style overrides: applied during layout for layout-affecting properties
 let mutable private animStyleOverrides: Map<MutableDom.NodeId, Style.Style> = Map.empty
 let setAnimStyleOverrides (s: Map<MutableDom.NodeId, Style.Style>) = animStyleOverrides <- s
+/// Set once per layout root: does the document's CSS use `display: contents`? When
+/// false (the overwhelming common case) the child-hoist is skipped entirely.
+let mutable private docUsesDisplayContents = false
 
 let private envFlag name =
     match Environment.GetEnvironmentVariable(name) with
@@ -1227,7 +1230,29 @@ let rec layoutIncremental
             // Layout children incrementally (each child may hit its own cache)
             let mutable cache = cache
             let childBoxes = ResizeArray<MLayoutBox>()
-            let nodeChildren = MutableDom.effectiveChildren node
+            let nodeChildren =
+                let raw = MutableDom.effectiveChildren node
+                if not docUsesDisplayContents then raw
+                else
+                    // display:contents — the element generates no box; hoist its children into
+                    // this element's child list so they lay out (and the flex/grid re-layout's
+                    // box<->child index mapping stays 1:1) as if they were direct children.
+                    let isContents (n: MutableDom.DomNode) =
+                        match n.kind with
+                        | MutableDom.ElementNode _ ->
+                            let elem = toShallowElement n
+                            let decls =
+                                match indexed with
+                                | Some idx -> Cascade.matchRulesIndexed idx elem None None None ctx.ViewportWidth ctx.ViewportHeight []
+                                | None -> Cascade.matchRules stylesheet elem None None None ctx.ViewportWidth ctx.ViewportHeight
+                            match Cascade.cascade (decls @ Cascade.getInlineStyle elem) |> Map.tryFind "display" with
+                            | Some (Browser.CssParser.Keyword "contents") -> true
+                            | _ -> false
+                        | _ -> false
+                    let rec expand nodes =
+                        nodes |> List.collect (fun n ->
+                            if isContents n then expand (MutableDom.effectiveChildren n) else [n])
+                    expand raw
             let totalChildren = nodeChildren.Length
 
             // Shadow DOM CSS isolation: if this node has a shadow root,
@@ -3661,6 +3686,7 @@ let layoutRoot
     (stats: LayoutStats) : MLayoutBox * LayoutCache =
 
     // First pass: normal flow layout (no optimization)
+    docUsesDisplayContents <- Cascade.stylesheetUsesDisplayContents stylesheet
     let rootCtx =
         { ctx with
             ViewportWidth = viewportWidth
@@ -3700,6 +3726,7 @@ let layoutRootOptimized
 
     // Index the stylesheet for faster matching (can be reused across frames)
     let indexed = Cascade.indexStylesheet stylesheet
+    docUsesDisplayContents <- Cascade.stylesheetUsesDisplayContents stylesheet
     let indexMs = phase()
     let styleCache = Cascade.createStyleCache ()
     let cacheCreateMs = phase()

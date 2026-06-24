@@ -522,7 +522,16 @@ HTML tree construction — adoption agency / foster parenting / implied html-hea
 ## 11. `display` & formatting contexts (Display-3)
 
 ### High
-- [ ] `display:contents` renders a full block instead of eliding.
+- [x] `display:contents`. **(experimental branch)** **Now elides the box: a display:contents
+  element generates no box and its children are hoisted into the parent's child list at the DOM
+  level (in `layoutIncremental`, before the child-layout loop), so they participate directly in the
+  parent's formatting context — and the flex/grid re-layout's box↔child index mapping stays 1:1
+  (the earlier box-level splice broke that and dropped siblings). Gated on `docUsesDisplayContents`
+  (a one-time stylesheet scan via `Cascade.stylesheetUsesDisplayContents`), so pages that never use
+  it pay nothing. Verified headlessly: a `display:contents` wrapper inside a flex row is hoisted so
+  its two children become flex siblings (A G B P in one row), while a control wrapper stays a single
+  flex item with its children stacked. Sim 137/137.** Limitation: inline-only `style="display:contents"`
+  with no CSS rule isn't detected by the gate (rare); contents element's own box-model is dropped.
 - [x] `display:flow-root` no BFC guarantee. **Added `FlowRoot` Display case; lays out via the
   block-flow default arm and `createsBFC` returns true for it — modern clearfix now works.**
 - [~] `inline-grid` becomes block. **Now maps to `Grid` (grid layout).** Outer display is still
