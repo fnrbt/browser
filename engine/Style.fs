@@ -158,7 +158,8 @@ type BackgroundAttachment =
 // CSS Gradients
 type GradientColorStop = {
     Color: Color
-    Position: float option  // 0.0 to 1.0, None means auto
+    Position: float option    // 0.0 to 1.0, None means auto
+    PositionPx: float option  // length stop, resolved against the gradient line at paint
 }
 
 type GradientDirection =

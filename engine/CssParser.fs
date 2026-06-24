@@ -5,7 +5,10 @@ module Browser.CssParser
 // AST
 // ============================================================================
 
-type GradientStop = { Color: byte * byte * byte * byte; Position: float option }
+// Position is a fraction (0..1) parsed from a percentage stop; PositionPx is a
+// length stop (px, resolved against the gradient line at paint time). At most one
+// is Some; both None means auto-distribute.
+type GradientStop = { Color: byte * byte * byte * byte; Position: float option; PositionPx: float option }
 type GradientValue =
     | LinearGradientValue of angle: float * stops: GradientStop list * repeating: bool
     // isCircle; atX/atY are position percentages; sizeKeyword is the ending-shape
@@ -1697,6 +1700,17 @@ let private splitStopColorPos (part: string) : string * string =
         else (part.Substring(0, endParen + 1).Trim(), part.Substring(endParen + 1).Trim())
 
 /// Parse gradient color stops from content string
+let private lengthTokenToPx (tok: string) : float option =
+    let t = tok.Trim().ToLowerInvariant()
+    let tryNum (unit: string) (perUnit: float) =
+        match System.Double.TryParse(t.Substring(0, t.Length - unit.Length), System.Globalization.CultureInfo.InvariantCulture) with
+        | (true, v) -> Some (v * perUnit)
+        | _ -> None
+    if t.EndsWith("rem") then tryNum "rem" 16.0
+    elif t.EndsWith("em") then tryNum "em" 16.0
+    elif t.EndsWith("px") then tryNum "px" 1.0
+    else None
+
 let parseGradientStops (content: string) : GradientStop list =
     let parts = splitTopLevelCommas content
     let mutable stops = []
@@ -1705,16 +1719,27 @@ let parseGradientStops (content: string) : GradientStop list =
         if colorStr.Length > 0 then
             match parseColorValue colorStr with
             | Some (r, g, b, a) ->
-                let pos =
-                    if posStr.Length > 0 then
-                        // Only percentage positions become a fraction here; length
-                        // positions (e.g. 34rem) are recovered by the radial parser.
-                        let p = posStr.Replace("%", "").Trim()
-                        match System.Double.TryParse(p, System.Globalization.CultureInfo.InvariantCulture) with
-                        | (true, v) -> Some (v / 100.0)
-                        | _ -> None
-                    else None
-                stops <- { Color = (r, g, b, a); Position = pos } :: stops
+                let color = (r, g, b, a)
+                // posStr may carry one or two position tokens. Two is the
+                // double-position shorthand ("red 10% 30%" ≡ "red 10%, red 30%").
+                // A token is a percentage (→ Position fraction) or a length
+                // (px/em/rem → PositionPx, resolved at paint).
+                let posTokens =
+                    posStr.Split([| ' '; '\t' |], System.StringSplitOptions.RemoveEmptyEntries)
+                if posTokens.Length = 0 then
+                    stops <- { Color = color; Position = None; PositionPx = None } :: stops
+                else
+                    for tok in posTokens do
+                        let stop =
+                            if tok.EndsWith("%") then
+                                match System.Double.TryParse(tok.TrimEnd('%').Trim(), System.Globalization.CultureInfo.InvariantCulture) with
+                                | (true, v) -> { Color = color; Position = Some (v / 100.0); PositionPx = None }
+                                | _ -> { Color = color; Position = None; PositionPx = None }
+                            else
+                                match lengthTokenToPx tok with
+                                | Some px -> { Color = color; Position = None; PositionPx = Some px }
+                                | None -> { Color = color; Position = None; PositionPx = None }
+                        stops <- stop :: stops
             | None -> ()
     List.rev stops
 
@@ -1744,17 +1769,6 @@ let parseLinearGradient (s: string) (repeating: bool) : GradientValue option =
         else None
 
 /// Convert a CSS length token (px/rem/em) to px. rem/em use a 16px base.
-let private lengthTokenToPx (tok: string) : float option =
-    let t = tok.Trim().ToLowerInvariant()
-    let tryNum (unit: string) (perUnit: float) =
-        match System.Double.TryParse(t.Substring(0, t.Length - unit.Length), System.Globalization.CultureInfo.InvariantCulture) with
-        | (true, v) -> Some (v * perUnit)
-        | _ -> None
-    if t.EndsWith("rem") then tryNum "rem" 16.0
-    elif t.EndsWith("em") then tryNum "em" 16.0
-    elif t.EndsWith("px") then tryNum "px" 1.0
-    else None
-
 /// Map a single position keyword to a percentage (x: left/center/right, y: top/center/bottom).
 let private positionKeywordPct (kw: string) : float option =
     match kw.Trim().ToLowerInvariant() with
@@ -1841,7 +1855,7 @@ let parseRadialGradient (s: string) (repeating: bool) : GradientValue option =
                     | Some px -> Some (px / r)
                     | None -> basePos
                 let color = if i < stopArr.Length then stopArr.[i].Color else (0uy,0uy,0uy,0uy)
-                { Color = color; Position = pos })
+                { Color = color; Position = pos; PositionPx = None })
         | _ -> stops
 
     if stops.Length >= 2 then
@@ -3491,7 +3505,7 @@ let parseColorValueBenchmarkShape (_css: string) =
 
 let addGradientStopRecordBenchmarkShape (_css: string) =
     let stops = ResizeArray()
-    stops.Add({ Color = (255uy, 0uy, 0uy, 255uy); Position = None })
+    stops.Add({ Color = (255uy, 0uy, 0uy, 255uy); Position = None; PositionPx = None })
     stops.Count
 
 let parseGradientStopColorCountBenchmarkShape (_css: string) =

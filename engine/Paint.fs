@@ -1068,8 +1068,20 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
                             | Style.ToBottomLeft -> 225.0
                             | Style.ToBottomRight -> 135.0
                             | Style.Angle deg -> deg
+                // CSS gradient-line length for this angle (0deg = "to top",
+                // increasing clockwise): |W·sin α| + |H·cos α|. Length-positioned
+                // stops are a fraction of that line.
+                let lineLen =
+                    let rad = angle * System.Math.PI / 180.0
+                    abs (box.width * sin rad) + abs (bgH * cos rad)
                 let colorStops = stops |> List.mapi (fun i stop ->
-                    let pos = stop.Position |> Option.defaultValue (float i / float (max 1 (stops.Length - 1)))
+                    let pos =
+                        match stop.Position with
+                        | Some f -> f
+                        | None ->
+                            match stop.PositionPx with
+                            | Some px when lineLen > 0.0 -> px / lineLen
+                            | _ -> float i / float (max 1 (stops.Length - 1))
                     (pos, stop.Color))
                 ops.Add(FillLinearGradient(x, bgY, box.width, bgH, angle, colorStops, bgRadius, repeating))
             | Style.RadialGradient (_shape, size, position, radiusPx, stops, repeating) ->
