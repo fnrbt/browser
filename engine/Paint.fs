@@ -2300,8 +2300,8 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
                 ops.Add(SetFillColor(Color.rgba 255uy 255uy 255uy 128uy))
                 ops.Add(FillRect(x, y, box.width, box.height))
 
-        // Draw list markers for <li> elements
-        if box.tag = "li" then
+        // Draw list markers for <li> and any `display: list-item` element (CSS Lists §3)
+        if box.tag = "li" || box.style.Display = Style.ListItem then
             // Determine marker position (inside vs outside)
             let isInside = style.ListStylePosition = Some Style.Inside
             let markerX = if isInside then x else x - 20.0
@@ -2316,7 +2316,8 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
                     match parentTag with
                     | Some "ul" -> Some Style.Disc
                     | Some "ol" -> Some Style.Decimal
-                    | _ -> None
+                    // A non-list `display:list-item` defaults to the initial list-style-type, disc.
+                    | _ -> if box.style.Display = Style.ListItem then Some Style.Disc else None
 
             match markerType with
             | Some Style.NoMarker -> ()  // No marker
