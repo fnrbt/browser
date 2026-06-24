@@ -262,8 +262,11 @@ HTML tree construction — adoption agency / foster parenting / implied html-hea
   `e[+-]?digits` exponent and a leading `+`/`-`; the `+` tokenizer case starts a number when
   followed by a digit/dot; parse uses invariant culture. Verified `1e3px`→1000px, `+5px`→5px,
   `2e-1`→0.2 end-to-end.**
-- [ ] No `<dimension>`/`<percentage>`/`<function>` tokens — value reconstruction heuristic
-  (unit re-attach by `len≤4`, `:1093`).
+- [~] Value reconstruction no longer mis-glues: a number is re-attached to a following ident
+  only when that ident is an actual CSS unit (`cssUnits` set), not by the old `len≤4` guess —
+  so `30 fill`/`1.5 grid` keep their space while `30px`/`2fr` stay a dimension (fsi-verified,
+  sim 137/137). Still no true component-value `<dimension>`/`<function>` token tree (values are
+  still reconstructed to a string then re-parsed); a full tree is the remaining R2 core work.
 - [~] `url()` bad-url: an unquoted url containing a quote or open-paren now yields an empty
   (invalid) url rather than fetching a malformed value (CSS Syntax §4.3.6); whitespace is
   tolerated for lenient data URIs. Unterminated unquoted url consumes to EOF (per spec). Still:

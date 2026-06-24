@@ -1139,6 +1139,21 @@ let private skipWS (state: ParserState<Token>) =
     while cssAtWhitespace state do
         cssAdvanceToken state |> ignore
 
+/// CSS dimension units — a number immediately followed by one of these is a single
+/// <dimension>/<percentage> token (no space when reconstructing the value string).
+let private cssUnits =
+    System.Collections.Generic.HashSet<string>(
+        [ "px"; "em"; "rem"; "ex"; "ch"; "cap"; "ic"; "lh"; "rlh"
+          "vw"; "vh"; "vmin"; "vmax"; "vi"; "vb"
+          "svw"; "svh"; "svmin"; "svmax"; "svi"; "svb"
+          "lvw"; "lvh"; "lvmin"; "lvmax"; "lvi"; "lvb"
+          "dvw"; "dvh"; "dvmin"; "dvmax"; "dvi"; "dvb"
+          "cm"; "mm"; "q"; "in"; "pt"; "pc"
+          "deg"; "grad"; "rad"; "turn"
+          "s"; "ms"; "hz"; "khz"
+          "dpi"; "dpcm"; "dppx"; "x"; "fr" ],
+        System.StringComparer.OrdinalIgnoreCase)
+
 let parseValueTokens (tokens: Token list) =
     // Reconstruct value string, preserving function call syntax
     // Track if previous was a number to avoid spacing before units like "px", "em", "fr"
@@ -1146,9 +1161,10 @@ let parseValueTokens (tokens: Token list) =
         match tokens with
         | [] -> String.concat "" (List.rev acc)
         | (TIdent s) :: rest ->
-            // No space if previous was a number AND this looks like a unit (px, em, %, etc.)
-            // But keep space if it's a keyword like "auto", "solid", "center"
-            let isUnit = s.Length <= 4 && s <> "auto" && s <> "none" && s <> "left" && s <> "right" && s <> "top" && s <> "bottom" && s <> "both"
+            // Glue to a preceding number only when this ident is an actual CSS unit, so a
+            // dimension like `30px`/`2fr` stays joined while a keyword like `fill`/`grid`/`bold`
+            // keeps its space (the old ≤4-char heuristic mis-glued e.g. `30 fill` → `30fill`).
+            let isUnit = cssUnits.Contains s
             let prefix = if acc.IsEmpty || List.head acc = "(" || (prevWasNumber && isUnit) then "" else " "
             loop ((prefix + s) :: acc) false rest
         | (TString s) :: rest ->
