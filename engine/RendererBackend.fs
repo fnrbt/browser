@@ -462,6 +462,11 @@ let rec translate (ops: DrawOp list) : Renderer.Cmd list =
             let dstRect = R.rect x y w h
             emit (Renderer.Cmd.DrawImage(fb, srcRect, dstRect, false))
 
+        | DrawOp.DrawImageRegion(dx, dy, dw, dh, sx, sy, sw, sh, fb) ->
+            let srcRect = R.rect sx sy sw sh
+            let dstRect = R.rect dx dy dw dh
+            emit (Renderer.Cmd.DrawImage(fb, srcRect, dstRect, true))
+
         | DrawBoxShadow(x, y, w, h, offsetX, offsetY, blur, spread, color, inset, radius) ->
             let c = toColor color
             let cr = radius |> Option.map (fun r -> r * 1.0<R.px>)

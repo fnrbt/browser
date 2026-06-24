@@ -1480,6 +1480,29 @@ let expandShorthand (decl: MatchedDecl) : MatchedDecl list =
         | None -> [decl]
     else
     match decl.Property with
+    | "border-image" ->
+        // Expand into source/slice/repeat longhands so the rest of the pipeline (and the
+        // style cache) sees the same longhands as the explicit longhand form. Slice numbers
+        // (+ optional `fill`) precede any `/`; the url is the source; one of
+        // stretch/repeat/round/space is the repeat.
+        match decl.Value with
+        | Keyword s ->
+            let urlM = System.Text.RegularExpressions.Regex.Match(s, "url\\(\\s*[\"']?([^\"')]+)[\"']?\\s*\\)")
+            // Strip url() FIRST (a resolved file:/// url contains '/'), THEN split slice from
+            // width/outset on the top-level '/'.
+            let noUrl = System.Text.RegularExpressions.Regex.Replace(s, @"url\([^)]*\)", " ")
+            let cleaned = match noUrl.IndexOf('/') with -1 -> noUrl | i -> noUrl.Substring(0, i)
+            let nums =
+                System.Text.RegularExpressions.Regex.Matches(cleaned, @"\d+\.?\d*%?")
+                |> Seq.cast<System.Text.RegularExpressions.Match> |> Seq.map (fun m -> m.Value) |> Seq.toList
+            let sliceStr = String.concat " " (nums @ (if cleaned.Contains("fill") then ["fill"] else []))
+            let repeatStr =
+                s.Split([| ' '; '/' |], System.StringSplitOptions.RemoveEmptyEntries)
+                |> Array.tryFind (fun t -> t = "stretch" || t = "repeat" || t = "round" || t = "space")
+            [ if urlM.Success then yield { decl with Property = "border-image-source"; Value = Keyword (sprintf "url(\"%s\")" urlM.Groups.[1].Value) }
+              if sliceStr <> "" then yield { decl with Property = "border-image-slice"; Value = Keyword sliceStr }
+              match repeatStr with Some r -> yield { decl with Property = "border-image-repeat"; Value = Keyword r } | None -> () ]
+        | _ -> [decl]
     | "background" ->
         // The background shorthand RESETS all of its longhands: the component the value
         // names is set, and every omitted longhand reverts to its initial value
@@ -3110,6 +3133,34 @@ let valueToStyle (ctx: Units.Context) (computed: Map<string, Value>) : Style.Sty
             match get "background-image" with
             | Some (Keyword s) when s.Contains("url(") -> extractAllUrls s |> List.tryHead
             | _ -> None
+        BorderImageSource =
+            // `border-image-source` longhand, else the url in the `border-image` shorthand.
+            let urlOf v = match v with Some (Keyword s) when s.Contains("url(") -> extractAllUrls s |> List.tryHead | _ -> None
+            match urlOf (get "border-image-source") with Some u -> Some u | None -> urlOf (get "border-image")
+        BorderImageSlice =
+            // The slice run = number/% tokens (+ optional `fill`) before any `/`.
+            let asStr v = match v with Some (Keyword s) -> Some s | Some (Length (n, u)) -> Some (sprintf "%g%s" n u) | _ -> None
+            let fromShorthand (s: string) =
+                // Drop the url() FIRST (a resolved file:/// url contains '/'), THEN take the part
+                // before the top-level `/` (slice precedes width/outset), then pull number(%)
+                // tokens (robust to "30fill" gluing) and the optional `fill` keyword.
+                let noUrl = System.Text.RegularExpressions.Regex.Replace(s, @"url\([^)]*\)", " ")
+                let cleaned = match noUrl.IndexOf('/') with -1 -> noUrl | i -> noUrl.Substring(0, i)
+                let nums =
+                    System.Text.RegularExpressions.Regex.Matches(cleaned, @"\d+\.?\d*%?")
+                    |> Seq.cast<System.Text.RegularExpressions.Match> |> Seq.map (fun m -> m.Value) |> Seq.toList
+                let parts = nums @ (if cleaned.Contains("fill") then ["fill"] else [])
+                if parts.IsEmpty then None else Some (String.concat " " parts)
+            match asStr (get "border-image-slice") with
+            | Some s -> Some s
+            | None -> match get "border-image" with Some (Keyword s) -> fromShorthand s | _ -> None
+        BorderImageRepeat =
+            let repeatOf (s: string) =
+                s.Split([| ' '; '/'; ',' |], System.StringSplitOptions.RemoveEmptyEntries)
+                |> Array.tryFind (fun t -> t = "stretch" || t = "repeat" || t = "round" || t = "space")
+            match get "border-image-repeat" with
+            | Some (Keyword s) -> Some s
+            | _ -> match get "border-image" with Some (Keyword s) -> repeatOf s | _ -> None
         BackgroundGradients =
             // Convert a CssParser gradient layer to a Style gradient.
             let convertStop (s: GradientStop) : Style.GradientColorStop =

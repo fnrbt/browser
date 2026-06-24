@@ -1259,6 +1259,67 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
                     ops.Add(SetLineWidth bL)
                     ops.Add(DrawLine(x + bL / 2.0, bgY, x + bL / 2.0, bgY + bgH, borderStyleToLineStyle borders.Left.Style))
 
+        // border-image (CSS Backgrounds §6) — a 9-slice image painted over the border box,
+        // replacing the normal border. Drawn after the plain border so it covers it. Raster
+        // sources only; default `stretch` repeat (round/repeat/space approximated as stretch).
+        match style.BorderImageSource with
+        | Some url when not (Browser.ImageLoader.isSvgUrl url) && (bT > 0.0 || bR > 0.0 || bB > 0.0 || bL > 0.0) ->
+            match Browser.ImageLoader.loadImage url with
+            | Ok bmp ->
+                let iw = float bmp.W
+                let ih = float bmp.H
+                if iw > 0.0 && ih > 0.0 then
+                    // Parse border-image-slice into per-side image-pixel insets (+ fill flag).
+                    let sliceSpec = style.BorderImageSlice |> Option.defaultValue "100%"
+                    let fill = sliceSpec.Contains("fill")
+                    // Pull number(%) tokens by regex so a glued "30fill" still yields 30.
+                    let nums =
+                        System.Text.RegularExpressions.Regex.Matches(sliceSpec, @"\d+\.?\d*%?")
+                        |> Seq.cast<System.Text.RegularExpressions.Match> |> Seq.map (fun m -> m.Value) |> Seq.toArray
+                    let sidePx (tok: string) (dim: float) =
+                        if tok.EndsWith("%") then
+                            match System.Double.TryParse(tok.TrimEnd('%'), System.Globalization.CultureInfo.InvariantCulture) with
+                            | true, v -> v / 100.0 * dim | _ -> dim
+                        else
+                            match System.Double.TryParse(tok, System.Globalization.CultureInfo.InvariantCulture) with
+                            | true, v -> v | _ -> dim  // unitless = image pixels
+                    // 1-4 value box pattern (top, right, bottom, left).
+                    let (st, sr, sb, sl) =
+                        match nums with
+                        | [| a |] -> (sidePx a ih, sidePx a iw, sidePx a ih, sidePx a iw)
+                        | [| a; b |] -> (sidePx a ih, sidePx b iw, sidePx a ih, sidePx b iw)
+                        | [| a; b; c |] -> (sidePx a ih, sidePx b iw, sidePx c ih, sidePx b iw)
+                        | [| a; b; c; d |] -> (sidePx a ih, sidePx b iw, sidePx c ih, sidePx d iw)
+                        | _ -> (ih, iw, ih, iw)
+                    // Clamp slices so opposite slices don't exceed the image.
+                    let st = min st ih
+                    let sb = min sb (ih - 0.0)
+                    let sl = min sl iw
+                    let sr = min sr iw
+                    let bx, by, bw, bh = x, bgY, box.width, bgH
+                    // Source/dest middle spans.
+                    let smw = max 0.0 (iw - sl - sr)
+                    let smh = max 0.0 (ih - st - sb)
+                    let dmw = max 0.0 (bw - bL - bR)
+                    let dmh = max 0.0 (bh - bT - bB)
+                    let region dx dy dw dh sxx syy sww shh =
+                        if dw > 0.0 && dh > 0.0 && sww > 0.0 && shh > 0.0 then
+                            ops.Add(DrawImageRegion(dx, dy, dw, dh, sxx, syy, sww, shh, bmp))
+                    // Corners
+                    region bx by bL bT 0.0 0.0 sl st
+                    region (bx + bw - bR) by bR bT (iw - sr) 0.0 sr st
+                    region bx (by + bh - bB) bL bB 0.0 (ih - sb) sl sb
+                    region (bx + bw - bR) (by + bh - bB) bR bB (iw - sr) (ih - sb) sr sb
+                    // Edges (stretched)
+                    region (bx + bL) by dmw bT sl 0.0 smw st
+                    region (bx + bL) (by + bh - bB) dmw bB sl (ih - sb) smw sb
+                    region bx (by + bT) bL dmh 0.0 st sl smh
+                    region (bx + bw - bR) (by + bT) bR dmh (iw - sr) st sr smh
+                    // Center (only when `fill`)
+                    if fill then region (bx + bL) (by + bT) dmw dmh sl st smw smh
+            | Error _ -> ()
+        | _ -> ()
+
         // Outline (drawn outside the border, doesn't affect layout)
         match style.OutlineStyle, style.OutlineWidth, style.OutlineColor with
         | Some outlineStyle, Some outlineWidth, Some outlineColor when outlineWidth > 0.0 ->

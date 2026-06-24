@@ -221,6 +221,10 @@ let rec execute (ctx: Context) (op: DrawOp) =
         // For now, this is a placeholder - full implementation would require image loading
         ()
 
+    | DrawImageRegion (dx, dy, dw, dh, sx, sy, sw, sh, bitmap) ->
+        // Canvas image drawing is a placeholder (see DrawImage above).
+        ()
+
     | DrawBoxShadow (x, y, w, h, offsetX, offsetY, blur, spread, color, inset, radius) ->
         if not inset then
             // Set shadow properties

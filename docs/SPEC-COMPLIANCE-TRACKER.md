@@ -675,7 +675,13 @@ HTML tree construction — adoption agency / foster parenting / implied html-hea
   Paint draws them bottom-up so the first-listed paints on top — verified in-browser (red-on-blue
   two-layer test).** Limitation: position/size/repeat still shared across layers; `background`
   shorthand still collapses image vs color.
-- [ ] `border-image` entirely absent.
+- [~] `border-image` now renders — a new `DrawImageRegion` draw op (dst+src rects, already
+  supported by the renderer backend) drives a 9-slice paint over the border box from a raster
+  `border-image-source`. `border-image-slice` (1-4 numbers/% + `fill`) and the `border-image`
+  shorthand are parsed (shorthand expands to longhands; url stripped before the slice/`/` split).
+  Visual-verified (corners/edges placed correctly; `fill` paints the center). Sim 137/137.
+  Still: `round`/`repeat`/`space` repeat (approximated as stretch), `border-image-width`/`-outset`,
+  SVG/gradient sources.
 - [x] `groove/ridge/inset/outset` render as nothing. **Added `Groove/Ridge/Inset/Outset/
   Hidden` to `BorderStyle`; parse them in `parseBorderStyle`; Paint renders 3D bevels via
   per-side light/dark shading (`bevelColor`).** (groove≈inset / ridge≈outset single-tone.)
