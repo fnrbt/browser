@@ -567,10 +567,14 @@ let private implicitlyCloses (parentTag: string) (childTag: string) : bool =
     | "head", ("body" | "div" | "p" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6"
               | "ul" | "ol" | "li" | "table" | "form" | "main" | "nav" | "section"
               | "article" | "aside" | "header" | "footer" | "figure") -> true
+    // HTML §13.2.6.4.7: a start tag for any of these closes an open <p>.
     | "p", ("p" | "div" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6"
            | "ul" | "ol" | "table" | "form" | "blockquote" | "pre"
            | "header" | "footer" | "section" | "article" | "aside" | "nav"
-           | "main" | "figure" | "figcaption" | "details" | "summary") -> true
+           | "main" | "figure" | "figcaption" | "details" | "summary"
+           | "address" | "center" | "dialog" | "dir" | "dl" | "fieldset"
+           | "hgroup" | "hr" | "listing" | "menu" | "plaintext" | "search"
+           | "xmp") -> true
     | "li", "li" -> true
     | "dt", ("dt" | "dd") -> true
     | "dd", ("dd" | "dt") -> true
