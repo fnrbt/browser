@@ -508,6 +508,23 @@ let private charBreakTextBox (box: MLayoutBox) (maxW: float) : MLayoutBox list =
         if chunks.Count <= 1 then [box]
         else chunks |> Seq.map (fun s -> { box with text = Some s; width = measure s }) |> List.ofSeq
 
+/// Split an over-wide text word at UAX #14 break opportunities — after a hyphen-minus or a
+/// solidus (`/`) — so a long hyphenated word or URL wraps at sensible points under normal
+/// `white-space` instead of overflowing. The break char stays with the preceding piece.
+let private breakAtOpportunities (box: MLayoutBox) : MLayoutBox list =
+    let text = box.text |> Option.defaultValue ""
+    let pieces = ResizeArray<string>()
+    let sb = System.Text.StringBuilder()
+    for i in 0 .. text.Length - 1 do
+        let ch = text.[i]
+        sb.Append(ch) |> ignore
+        // Opportunity after '-'/'/'—but not as the word's very last char (no empty tail piece).
+        if (ch = '-' || ch = '/') && i < text.Length - 1 then
+            pieces.Add(sb.ToString()); sb.Clear() |> ignore
+    if sb.Length > 0 then pieces.Add(sb.ToString())
+    if pieces.Count <= 1 then [box]
+    else pieces |> Seq.map (fun s -> { box with text = Some s; width = Browser.FontCache.measureTextForStyle box.style s }) |> List.ofSeq
+
 let buildLineBoxesWithFloats
     (children: MLayoutBox list)
     (containerWidth: float)
@@ -530,7 +547,8 @@ let buildLineBoxesWithFloats
                     let shouldBreak =
                         wb = TextLayout.BreakAll || wb = TextLayout.BreakWord ||
                         ow = TextLayout.OverflowWrapBreakWord || ow = TextLayout.OverflowWrapAnywhere
-                    if shouldBreak then charBreakTextBox c containerWidth else [c])
+                    if shouldBreak then charBreakTextBox c containerWidth
+                    else breakAtOpportunities c)
 
     let mutable lines = []
     let mutable currentLine = []

@@ -615,8 +615,12 @@ HTML tree construction — adoption agency / foster parenting / implied html-hea
   (`IncrementalLayout.fs:473`); `word-spacing` ineffective on screen. **`text-align:start/end`
   now normalized to left/right (LTR) at cascade storage; initial is `start`.** (justify/
   word-spacing still TODO.)
-- [ ] No UAX #14 break opportunities (only ASCII spaces); `hyphens` unsupported; tabs/`tab-size`
-  never tab-stopped; `break-spaces` unsupported.
+- [~] UAX #14: beyond ASCII spaces and CJK (already per-char), an over-wide normal-`white-space`
+  word now also breaks after a hyphen-minus or solidus (`breakAtOpportunities`), so long
+  hyphenated words and URLs wrap at sensible points instead of overflowing. Visual-verified
+  (a 180px box wraps `https://…/very/long/path` at slashes and `anti-disestablishmentarian`
+  at the hyphen); sim 137/137. Still: full UAX #14 class table, `hyphens`, `tab-size`,
+  `break-spaces`.
 - [ ] `@font-face` ignores `unicode-range` and weight/style ranges (`Cascade.fs:251-264`);
   `font-stretch`/`font-width` unsupported.
 - [~] `line-height:<length>`/`%` now compute to an absolute px at the specifying element and
