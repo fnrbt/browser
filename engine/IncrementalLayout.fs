@@ -196,7 +196,9 @@ let rec flattenInlineContent (children: MLayoutBox list) : MLayoutBox list =
         { template with text = Some " "; width = 0.0 }
 
     children |> List.collect (fun child ->
-        if child.tag = "text" then
+        if child.tag = "comment" then
+            []  // Comment nodes generate no box and don't affect inline flow.
+        elif child.tag = "text" then
             let text = child.text |> Option.defaultValue ""
             let whiteSpace = TextLayout.parseWhiteSpace child.style.WhiteSpace
             match whiteSpace with
@@ -3313,6 +3315,8 @@ let rec layoutIncremental
                             for child in allChildBoxes do
                                 if child.style.Display = DisplayNone then
                                     ()  // Skip display:none elements entirely
+                                elif child.tag = "comment" then
+                                    ()  // Comment nodes generate no box and don't break the inline run
                                 elif isWhitespaceOnly child then
                                     // Keep whitespace in inline runs (might be inter-element space)
                                     if currentInlineRun.Count > 0 then currentInlineRun.Add(child)

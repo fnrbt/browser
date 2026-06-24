@@ -177,7 +177,11 @@ HTML tree construction — adoption agency / foster parenting / implied html-hea
   0/surrogate/out-of-range to U+FFFD.**
 - [x] In-attribute legacy-entity rule — `?a=1&copy=2` → `©`. **Semicolon-less reference
   followed by `=` is now kept literal, so query strings survive.**
-- [ ] DOCTYPE dropped → no quirks flag (`:273-276`); comments dropped, no Comment nodes (`:289-292`).
+- [~] Comments now become real Comment DOM nodes (`<!-- … -->` → `TComment` → `Dom.Comment`),
+  so JS/frameworks that read binding comments (knockout-style `<!-- ko -->`) see them. They
+  generate no box and are skipped in inline grouping/flatten, so layout/whitespace is unchanged
+  (visual-verified: inline text with interspersed comments stays on one line). Still: DOCTYPE is
+  dropped → no quirks-mode flag (modern pages are standards anyway).
 - [x] Self-closing `/` on non-void HTML elements. **(experimental branch)** **`<div/>…</div>` no
   longer drops its children: the `/` is now honored only for foreign (SVG/MathML) elements and void
   HTML elements; on a non-void HTML element it is ignored (HTML has no self-closing syntax), so the

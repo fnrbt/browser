@@ -11,6 +11,7 @@ type Token =
     | TOpenTag of name: string * attrs: (string * string) list * selfClosing: bool
     | TCloseTag of name: string
     | TText of string
+    | TComment of string
     | TEof
 
 type LexerState = {
@@ -283,9 +284,17 @@ let private parseTag (state: LexerState) =
         state.Pos <- if endIndex >= 0 then endIndex + 2 else length
         TText ""  // Emit empty text (will be filtered)
     elif state.Pos < length && input.[state.Pos] = '!' then
-        // HTML comment (<!-- ... -->) or doctype (<!DOCTYPE ...>)
-        skipComment state
-        TText ""  // Emit empty text (will be filtered)
+        // HTML comment (<!-- ... -->) → keep as a Comment node; doctype/CDATA → skip.
+        if state.Pos + 2 < length && input.[state.Pos + 1] = '-' && input.[state.Pos + 2] = '-' then
+            state.Pos <- state.Pos + 3  // skip "!--"
+            let bodyStart = state.Pos
+            let endIndex = input.IndexOf("-->", state.Pos)
+            let body = if endIndex >= 0 then input.Substring(bodyStart, endIndex - bodyStart) else input.Substring(bodyStart)
+            state.Pos <- if endIndex >= 0 then endIndex + 3 else length
+            TComment body
+        else
+            skipComment state
+            TText ""  // doctype/CDATA — emit empty text (will be filtered)
     elif state.Pos < length && input.[state.Pos] = '/' then
         state.Pos <- state.Pos + 1
         let name = readIdent state
@@ -408,6 +417,7 @@ let private htmlTokenShape token =
     match token with
     | TEof -> 1
     | TText text -> 10 + text.Length
+    | TComment body -> 15 + body.Length
     | TCloseTag name -> 20 + name.Length
     | TOpenTag (name, attrs, selfClosing) ->
         30 + name.Length + attrs.Length + (if selfClosing then 1 else 0)
@@ -609,6 +619,9 @@ let rec private parseElementNs (ns: Namespace) (state: ParserState<Token>) (open
     | TText text when text.Length > 0 ->
         htmlAdvanceToken state |> ignore
         (Text text, None, [])
+    | TComment body ->
+        htmlAdvanceToken state |> ignore
+        (Comment body, None, [])
     | TOpenTag (name, attrs, true) when (getNamespace name ns) <> HTML || isVoidElement name (getNamespace name ns) ->
         // Self-closing `/` honored only for foreign elements and void HTML elements.
         htmlAdvanceToken state |> ignore
@@ -683,7 +696,7 @@ and private parseChildrenNs (ns: Namespace) (state: ParserState<Token>) stopTag 
         | TOpenTag (childName, _, _) when
             stopTag.IsSome && implicitlyCloses stopTag.Value (childName.ToLowerInvariant()) ->
             cont <- false
-        | TText _ | TOpenTag _ ->
+        | TText _ | TComment _ | TOpenTag _ ->
             if not (List.isEmpty pendingReconstruct) then
                 // Re-open the active formatting elements before inserting content.
                 let (node, b, r) = buildReconstructed pendingReconstruct
