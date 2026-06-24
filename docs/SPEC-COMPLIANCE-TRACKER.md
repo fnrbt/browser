@@ -264,8 +264,11 @@ HTML tree construction — adoption agency / foster parenting / implied html-hea
   CSS Color 4 reference values (primaries, mixing, alpha, nested functional colors).**
   Caveats: `color-mix()` interpolates in sRGB regardless of the requested `in <space>` (exact
   for `in srgb`); rarer `color()` spaces (rec2020/a98/prophoto/xyz-d50) still fall through.
-- [ ] `rem` ignores root font-size — `Units.RootFontSize` defaults 16, never assigned
-  (`Units.fs:30,49`).
+- [x] `rem` root font-size. **(experimental branch)** **`layoutRootOptimized` now cascades the root
+  element's own font-size and sets `ctx.RootFontSize` from it before laying out, so `rem` resolves
+  against the root (`html`) font-size instead of a hardcoded 16. Verified headlessly (`html{font-size:20px}`
+  → a `5rem` box is 100px, matching a 100px reference, not 80px) + sim 137/137, storage 44/44
+  (`IncrementalLayout.fs`).**
 - [x] `em` propagation. **(experimental branch)** **Fixed: `layoutIncremental` passed the same
   `ctx` (root `FontSize`) to children, so `font-size: em` and child `em` units resolved against the
   root, never the parent. Now each element lays out its children with `childCtx = { ctx with

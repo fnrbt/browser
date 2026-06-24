@@ -3784,11 +3784,22 @@ let layoutRootOptimized
     let styleCache = Cascade.createStyleCache ()
     let cacheCreateMs = phase()
 
+    // Resolve the root element's font-size so `rem` units use it (CSS: rem = the
+    // root element's computed font-size) instead of a hardcoded 16px.
+    let rootFontSize =
+        match root.kind with
+        | MutableDom.ElementNode _ ->
+            let elem = toShallowElement root
+            let decls = Cascade.matchRulesIndexed indexed elem None None None viewportWidth viewportHeight []
+            let computed = Cascade.computeStyle (Cascade.cascade decls) Map.empty (Dom.Node.tagName elem) (Some elem)
+            (Cascade.valueToStyle ctx computed).FontSize
+        | _ -> ctx.RootFontSize
     // First pass: normal flow layout with indexed matching and style caching
     let rootCtx =
         { ctx with
             ViewportWidth = viewportWidth
             ViewportHeight = viewportHeight
+            RootFontSize = rootFontSize
             ContainingHeight = Some viewportHeight }
     let (layoutBox, newLayoutCache) = layoutIncremental root viewportWidth Map.empty stylesheet rootCtx layoutCache stats None (Some indexed) (Some styleCache) [] [] []
     let flowMs = phase()
