@@ -233,8 +233,14 @@ HTML tree construction — adoption agency / foster parenting / implied html-hea
   for `in srgb`); rarer `color()` spaces (rec2020/a98/prophoto/xyz-d50) still fall through.
 - [ ] `rem` ignores root font-size — `Units.RootFontSize` defaults 16, never assigned
   (`Units.fs:30,49`).
-- [ ] `em` mis-compounds in live render path — `ctx.FontSize` never propagated to children
-  (`IncrementalLayout.fs:1254,1507,…`).
+- [x] `em` propagation. **(experimental branch)** **Fixed: `layoutIncremental` passed the same
+  `ctx` (root `FontSize`) to children, so `font-size: em` and child `em` units resolved against the
+  root, never the parent. Now each element lays out its children with `childCtx = { ctx with
+  FontSize = style.FontSize }`, threaded through all six child-layout call sites. `valueToStyle` was
+  already correct (an element's `font-size: em` resolves against the incoming `ctx.FontSize` = the
+  parent's, its other `em` props against its own size), so this child-propagation change makes the
+  whole chain compound correctly. Verified headlessly (2em in a 20px parent → 40px; nested 1.5em→2em
+  → 60px) and sim 137/137, storage 44/44.**
 
 ### Med
 - [x] System colors missing. **Added the CSS Color 4 §7 system colors (Canvas, CanvasText,
