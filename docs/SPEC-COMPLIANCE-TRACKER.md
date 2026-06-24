@@ -612,7 +612,12 @@ HTML tree construction — adoption agency / foster parenting / implied html-hea
   keep inline display); layout branches on tag name not computed display (R1).
 
 ### Low
-- [ ] `visibility:collapse` treated as `hidden` (table-track collapse wrong).
+- [x] `visibility:collapse` table-track collapse. **(experimental branch)** **A `<tr>` (or row group)
+  with `visibility:collapse` is now removed from the table grid — it occupies no height and its cells
+  don't render (CSS 2.1 §17.5.5) — instead of being treated like `hidden` (which kept the row's
+  space). Verified headlessly (a 3-row table with the middle row collapsed renders A directly above
+  C, no gap) + sim 137/137, storage 44/44 (`IncrementalLayout.fs` Table row collection).** (For
+  non-table elements `collapse` still behaves as `hidden`, which is correct.)
 - [x] **Correct**: `none` suppresses subtree; `visibility:hidden` paints children; block-level
   `grid` works.
 

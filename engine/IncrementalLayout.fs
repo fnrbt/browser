@@ -2302,14 +2302,18 @@ let rec layoutIncremental
                     // Build grid structure from rows
                     // Flatten through <thead>/<tbody>/<tfoot> row groups to find <tr> elements
                     // Keep row elements for height style access
+                    // A row (or row group) with visibility:collapse is removed from the
+                    // table: it occupies no height and its cells don't render (CSS 2.1 §17.5.5).
+                    let isCollapsed (b: MLayoutBox) = b.style.Visibility = Some Browser.Style.VisibilityCollapse
                     let rowsWithElements =
                         let allRows = ResizeArray<MLayoutBox option * MLayoutBox list>()
                         for child in childList do
                             if isTableRow child then
-                                allRows.Add(Some child, child.children |> List.filter isTableCell)
-                            elif isTableRowGroup child then
+                                if not (isCollapsed child) then
+                                    allRows.Add(Some child, child.children |> List.filter isTableCell)
+                            elif isTableRowGroup child && not (isCollapsed child) then
                                 for grandchild in child.children do
-                                    if isTableRow grandchild then
+                                    if isTableRow grandchild && not (isCollapsed grandchild) then
                                         allRows.Add(Some grandchild, grandchild.children |> List.filter isTableCell)
                         if allRows.Count = 0 then
                             [(None, childList |> List.filter isTableCell)]
