@@ -258,7 +258,10 @@ HTML tree construction — adoption agency / foster parenting / implied html-hea
   `2e-1`→0.2 end-to-end.**
 - [ ] No `<dimension>`/`<percentage>`/`<function>` tokens — value reconstruction heuristic
   (unit re-attach by `len≤4`, `:1093`).
-- [ ] `url()` no bad-url detection, no unquoted-escape, no unterminated recovery (`:761-787`).
+- [~] `url()` bad-url: an unquoted url containing a quote or open-paren now yields an empty
+  (invalid) url rather than fetching a malformed value (CSS Syntax §4.3.6); whitespace is
+  tolerated for lenient data URIs. Unterminated unquoted url consumes to EOF (per spec). Still:
+  no unquoted-escape handling.
 - [x] Unknown-but-valid pseudo-classes/elements. **`parsePseudoClass`/`parsePseudoElement` return
   `UnknownPseudo`/`UnknownPseudoElement` for unrecognized names (never matches) instead of throwing,
   so a rule using e.g. `:focus-visible` or `::marker` is kept (and its neighbours survive). A

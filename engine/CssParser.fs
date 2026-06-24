@@ -834,7 +834,13 @@ let rec private nextToken (state: LexerState) =
                     if p < length then
                         p <- p + 1
                     state.Pos <- p
-                    TIdent (sprintf "url(\"%s\")" urlContent)
+                    // CSS Syntax §4.3.6: an unquoted url containing a quote or an open paren is a
+                    // bad-url (it must be quoted) — consume it but yield an empty (invalid) url so a
+                    // malformed value isn't fetched. Whitespace is tolerated (lenient, for data URIs).
+                    if urlContent.Contains("\"") || urlContent.Contains("'") || urlContent.Contains("(") then
+                        TIdent "url(\"\")"
+                    else
+                        TIdent (sprintf "url(\"%s\")" urlContent)
             else
                 TIdent ident
         | _ ->
