@@ -1436,18 +1436,29 @@ let expandShorthand (decl: MatchedDecl) : MatchedDecl list =
     else
     match decl.Property with
     | "background" ->
-        // background shorthand: detect url(), gradient, or color
+        // The background shorthand RESETS all of its longhands: the component the value
+        // names is set, and every omitted longhand reverts to its initial value
+        // (CSS Backgrounds §3.10) — so e.g. `background: red` clears a prior
+        // background-image. We still only parse a single component (color OR image),
+        // which is a pre-existing limitation, but the reset is what was missing.
+        let resetOthers (specified: string) =
+            [ "background-color", Keyword "transparent"
+              "background-image", Keyword "none"
+              "background-position", Keyword "0% 0%"
+              "background-size", Keyword "auto"
+              "background-repeat", Keyword "repeat"
+              "background-origin", Keyword "padding-box"
+              "background-clip", Keyword "border-box"
+              "background-attachment", Keyword "scroll" ]
+            |> List.filter (fun (p, _) -> p <> specified)
+            |> List.map (fun (p, v) -> { decl with Property = p; Value = v })
         match decl.Value with
-        | Gradient _ | Gradients _ -> [{ decl with Property = "background-image" }]
+        | Gradient _ | Gradients _ -> { decl with Property = "background-image" } :: resetOthers "background-image"
         | Keyword s when s.Contains("gradient(") ->
-            // Gradient value deferred as a raw string (contains var()); resolveVar
-            // will substitute and re-parse it as a gradient at compute time.
-            [{ decl with Property = "background-image" }]
+            { decl with Property = "background-image" } :: resetOthers "background-image"
         | Keyword s when s.Contains("url(") ->
-            // Keep the whole value so every url() layer survives (multi-image backgrounds);
-            // computeStyle's extractAllUrls pulls the urls out and ignores other tokens.
-            [{ decl with Property = "background-image"; Value = Keyword s }]
-        | _ -> [{ decl with Property = "background-color" }]
+            { decl with Property = "background-image"; Value = Keyword s } :: resetOthers "background-image"
+        | _ -> { decl with Property = "background-color" } :: resetOthers "background-color"
     | "padding" | "margin" ->
         // padding/margin: 20px / 10px 20px / 10px 20px 30px / 10px 20px 30px 40px
         let prefix = decl.Property

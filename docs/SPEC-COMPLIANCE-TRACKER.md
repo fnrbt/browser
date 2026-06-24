@@ -351,8 +351,13 @@ HTML tree construction — adoption agency / foster parenting / implied html-hea
   `computeStyle` (inherit→parent, initial→initial value, unset→inherit-or-initial by property,
   revert→keep pre-author value); `expandShorthand` propagates the keyword to each longhand
   (font/margin/border/flex/background/…).** Still TODO: the `all` shorthand property.
-- [ ] Shorthands don't reset omitted longhands — `background:red` keeps prior image;
-  `border:1px solid` doesn't reset color; `font:` doesn't reset weight/style (`:1255-1719`).
+- [~] Shorthands don't reset omitted longhands. **(experimental branch)** **`background` now resets
+  all its longhands: the named component is set and every omitted one reverts to its initial
+  (image→none, color→transparent, position→0% 0%, size→auto, repeat→repeat, origin→padding-box,
+  clip→border-box, attachment→scroll), so `background:red` clears a prior `background-image` and
+  `background:url(..)` clears a prior `background-color`. Verified fsi + sim 137/137, storage 44/44
+  (`Cascade.fs` expandShorthand).** Still pending: `border:1px solid` doesn't reset color; `font:`
+  doesn't reset weight/style; multi-component `background` still parses a single component.
 - [~] `@layer` cascade ordering. **(experimental branch)** **`@layer` now carries precedence:
   `MatchedDecl.LayerOrder` (-1 = unlayered) is assigned by `computeLayerOrders` (first-appearance
   order of layer name; re-opened named layers reuse their index) and the `cascade` sort applies
