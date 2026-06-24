@@ -657,6 +657,37 @@ and private parseChildrenNs (ns: Namespace) (state: ParserState<Token>) stopTag 
             children.Add (parseElementNs ns state)
     List.ofSeq children
 
+/// Normalize the parsed top-level nodes into the implied document structure
+/// html > (head, body), per WHATWG tree construction. A document that already has
+/// a single <html> root is kept as-is (well-formed). Otherwise head-content tags
+/// (title/base/link/meta/style) go into <head>, everything else into <body>;
+/// explicit top-level <head>/<body> are reused.
+let private isHeadContent (n: Node) =
+    match n with
+    | Element (("title" | "base" | "link" | "meta" | "style"), _, _, _) -> true
+    | _ -> false
+
+let private ensureDocumentStructure (topLevel: Node list) : Node =
+    match topLevel with
+    | [ (Element ("html", _, _, _)) as html ] -> html
+    | _ ->
+        let existingHead = topLevel |> List.tryPick (function Element ("head", _, _, _) as h -> Some h | _ -> None)
+        let existingBody = topLevel |> List.tryPick (function Element ("body", _, _, _) as b -> Some b | _ -> None)
+        // If an <html> element exists among several top-level nodes, fold its children in.
+        let topLevel =
+            topLevel |> List.collect (function Element ("html", _, _, kids) -> kids | n -> [n])
+        let loose = topLevel |> List.filter (function Element (("head" | "body"), _, _, _) -> false | _ -> true)
+        let looseHead, looseBody = loose |> List.partition isHeadContent
+        let head =
+            match existingHead with
+            | Some (Element ("head", ns, attrs, kids)) -> Element ("head", ns, attrs, kids @ looseHead)
+            | _ -> Element ("head", HTML, [], looseHead)
+        let body =
+            match existingBody with
+            | Some (Element ("body", ns, attrs, kids)) -> Element ("body", ns, attrs, looseBody @ kids)
+            | _ -> Element ("body", HTML, [], looseBody)
+        Element ("html", HTML, [], [head; body])
+
 /// Parse HTML/SVG document
 let parse html =
     try
@@ -675,10 +706,7 @@ let parse html =
                 | _ ->
                     children.Add (parseElementNs HTML state)
             let children = List.ofSeq children
-            match children with
-            | [] -> Element ("span", HTML, [], [])
-            | [single] -> single
-            | multiple -> Element ("div", HTML, [], multiple)
+            ensureDocumentStructure children
         with ex ->
             let currentTok =
                 match htmlPeekToken state with

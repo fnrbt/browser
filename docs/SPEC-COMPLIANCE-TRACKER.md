@@ -136,8 +136,15 @@ HTML tree construction — adoption agency / foster parenting / implied html-hea
 ### High
 - [ ] No adoption agency / active formatting elements — `<b><i>x</b>y</i>` loses italics;
   unclosed `<b>/<i>/<a>` never reconstructed; stray close tags discarded (`:601-628`,`:613-621`).
-- [ ] No implied `html/head/body` — returns synthetic `<span>`/bare child/bogus `<div>`
-  wrapper (`:648-651`); `document.body`/`head` wrong/absent.
+- [x] Implied `html/head/body`. **(experimental branch)** **`parse` now normalizes the top-level
+  nodes into the implied document tree via `ensureDocumentStructure`: a well-formed single `<html>`
+  root is preserved; otherwise an `html > (head, body)` is built — head-content tags
+  (title/base/link/meta/style) go into `<head>`, everything else into `<body>`, and explicit
+  top-level `<head>`/`<body>` (and an `<html>` among several roots) are reused — instead of the old
+  synthetic `<span>`/bogus `<div>` wrapper. So `document.body`/`head` exist and content gets the UA
+  body margin. Verified fsi (full doc preserved; `<div>`/two-divs/loose-title+p/`<body>`-without-html
+  all produce correct `html>head,body`) + sim 137/137, storage 44/44, chrome render tests unchanged
+  (`HtmlParser.fs`).**
 - [x] Named-entity table ~40 entries, case-insensitive. **Replaced `lookupEntity` with
   `WebUtility.HtmlDecode` — full case-sensitive HTML5 named set (`&aacute;`≠`&Aacute;`,
   `&hearts;`, etc.).**
