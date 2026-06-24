@@ -160,8 +160,12 @@ HTML tree construction — adoption agency / foster parenting / implied html-hea
   HTML elements; on a non-void HTML element it is ignored (HTML has no self-closing syntax), so the
   element stays open and parses children. Verified fsi (`<div/>hello</div>` keeps its text child;
   `<br/>` stays void; `<rect/>` self-closes in SVG) + sim 137/137 (`HtmlParser.fs:586`).**
-- [ ] No CDATA in foreign content — SVG `<![CDATA[…]]>` truncates at first `>` (`:273-276`);
-  SVG attribute case not fixed (`viewBox`).
+- [~] CDATA no longer truncates the document. **(experimental branch)** **`<![CDATA[…]]>` is now
+  recognized in the lexer and skipped to `]]>` instead of the first `>`, so a CDATA body containing
+  `>` (common in SVG) no longer corrupts the rest of the parse. Verified fsi (a `<rect>` after a
+  `>`-containing CDATA survives; doctype still parses) + sim 137/137 (`HtmlParser.fs:263`).** Still
+  pending: the CDATA body is skipped, not kept as a text node (needs parser-level foreign-content
+  tracking); SVG attribute case (`viewBox`) not fixed.
 - [ ] Throw past per-tag try/catch collapses whole document to `<span>` (`:652-663`).
 
 ### Low

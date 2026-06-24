@@ -260,6 +260,12 @@ let private skipComment (state: LexerState) =
             // "<! -" but not "<!--", skip to next '>'
             let endIndex = input.IndexOf(">", state.Pos)
             state.Pos <- if endIndex >= 0 then endIndex + 1 else length
+    elif state.Pos + 7 <= length && input.Substring(state.Pos, 7) = "[CDATA[" then
+        // CDATA section (<![CDATA[ ... ]]>). Its body may contain '>' (common in
+        // foreign/SVG content), so end at "]]>" rather than the first '>', which would
+        // truncate the document. (The body is still skipped, not yet kept as text.)
+        let endIndex = input.IndexOf("]]>", state.Pos)
+        state.Pos <- if endIndex >= 0 then endIndex + 3 else length
     else
         // "<!" followed by non-dash (e.g. <!DOCTYPE>), skip to next '>'
         let endIndex = input.IndexOf(">", state.Pos)
