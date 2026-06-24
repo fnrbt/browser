@@ -765,7 +765,7 @@ let rec private nextToken (state: LexerState) =
                         p <- p + 1
                     state.Pos <- p
                     let numStr = input.Substring(numStart, p - numStart)
-                    match System.Double.TryParse(numStr) with
+                    match System.Double.TryParse(numStr, System.Globalization.CultureInfo.InvariantCulture) with
                     | true, n -> TNumber n
                     | false, _ -> TMinus  // Fallback to minus operator
                 elif p < length && (isIdentStart input.[p] || input.[p] = '\\') then
@@ -799,7 +799,7 @@ let rec private nextToken (state: LexerState) =
         | c when isIdentStart c ->
             let ident = readIdent state
             // Handle url() specially: read content as raw URL token
-            if ident.ToLower() = "url" && state.Pos < length && input.[state.Pos] = '(' then
+            if ident.ToLowerInvariant() = "url" && state.Pos < length && input.[state.Pos] = '(' then
                 state.Pos <- state.Pos + 1  // skip '('
                 // Skip whitespace
                 let mutable p = state.Pos
@@ -1285,7 +1285,7 @@ let private parseHslFunction (inner: string) : (byte * byte * byte * byte) optio
     let parsePercent (s: string) : float option =
         let s = s.Trim()
         let s = if s.EndsWith("%") then s.Substring(0, s.Length - 1) else s
-        match System.Double.TryParse(s) with
+        match System.Double.TryParse(s, System.Globalization.CultureInfo.InvariantCulture) with
         | (true, v) -> Some v
         | _ -> None
 
@@ -1587,7 +1587,7 @@ let private parseColorMixWith (parseColor: string -> (byte * byte * byte * byte)
 
 /// Parse a color from string (hex, named, rgb/rgba, hsl/hsla, hwb, oklab/oklch, lab/lch, color(), color-mix())
 let rec parseColorValue (s: string) : (byte * byte * byte * byte) option =
-    let s = s.Trim().ToLower()
+    let s = s.Trim().ToLowerInvariant()
     if s.StartsWith("#") then
         let hex = s.Substring(1)
         match hex.Length with
@@ -1640,7 +1640,7 @@ let rec parseColorValue (s: string) : (byte * byte * byte * byte) option =
 
 /// Parse linear-gradient direction
 let parseGradientDirection (s: string) : float =
-    match s.Trim().ToLower() with
+    match s.Trim().ToLowerInvariant() with
     | "to top" -> 0.0
     | "to right" -> 90.0
     | "to bottom" -> 180.0
@@ -1710,7 +1710,7 @@ let parseGradientStops (content: string) : GradientStop list =
                         // Only percentage positions become a fraction here; length
                         // positions (e.g. 34rem) are recovered by the radial parser.
                         let p = posStr.Replace("%", "").Trim()
-                        match System.Double.TryParse(p) with
+                        match System.Double.TryParse(p, System.Globalization.CultureInfo.InvariantCulture) with
                         | (true, v) -> Some (v / 100.0)
                         | _ -> None
                     else None
@@ -1745,9 +1745,9 @@ let parseLinearGradient (s: string) (repeating: bool) : GradientValue option =
 
 /// Convert a CSS length token (px/rem/em) to px. rem/em use a 16px base.
 let private lengthTokenToPx (tok: string) : float option =
-    let t = tok.Trim().ToLower()
+    let t = tok.Trim().ToLowerInvariant()
     let tryNum (unit: string) (perUnit: float) =
-        match System.Double.TryParse(t.Substring(0, t.Length - unit.Length)) with
+        match System.Double.TryParse(t.Substring(0, t.Length - unit.Length), System.Globalization.CultureInfo.InvariantCulture) with
         | (true, v) -> Some (v * perUnit)
         | _ -> None
     if t.EndsWith("rem") then tryNum "rem" 16.0
@@ -1757,12 +1757,12 @@ let private lengthTokenToPx (tok: string) : float option =
 
 /// Map a single position keyword to a percentage (x: left/center/right, y: top/center/bottom).
 let private positionKeywordPct (kw: string) : float option =
-    match kw.Trim().ToLower() with
+    match kw.Trim().ToLowerInvariant() with
     | "left" | "top" -> Some 0.0
     | "center" -> Some 50.0
     | "right" | "bottom" -> Some 100.0
     | s when s.EndsWith("%") ->
-        match System.Double.TryParse(s.Substring(0, s.Length - 1)) with
+        match System.Double.TryParse(s.Substring(0, s.Length - 1), System.Globalization.CultureInfo.InvariantCulture) with
         | (true, v) -> Some v
         | _ -> None
     | _ -> None
@@ -1794,17 +1794,17 @@ let parseRadialGradient (s: string) (repeating: bool) : GradientValue option =
         let cfg = configPart.Trim()
         // Split off the "at <position>" clause if present.
         let (shapeSize, posStr) =
-            let idx = cfg.ToLower().IndexOf(" at ")
-            if cfg.ToLower().StartsWith("at ") then ("", cfg.Substring(3))
+            let idx = cfg.ToLowerInvariant().IndexOf(" at ")
+            if cfg.ToLowerInvariant().StartsWith("at ") then ("", cfg.Substring(3))
             elif idx >= 0 then (cfg.Substring(0, idx), cfg.Substring(idx + 4))
             else (cfg, "")
         // Shape / size keywords / explicit length radius
         for tok in shapeSize.Split(' ') |> Array.filter (fun w -> w.Length > 0) do
-            match tok.ToLower() with
+            match tok.ToLowerInvariant() with
             | "circle" -> isCircle <- true
             | "ellipse" -> ()
             | "closest-side" | "closest-corner" | "farthest-side" | "farthest-corner" ->
-                sizeKeyword <- tok.ToLower()
+                sizeKeyword <- tok.ToLowerInvariant()
             | _ ->
                 match lengthTokenToPx tok with
                 | Some px -> explicitRadiusPx <- Some px
@@ -1863,7 +1863,7 @@ let parseConicGradient (s: string) (repeating: bool) : GradientValue option =
     let parts = inner.Split([|','|], 2)
     let (configPart, stopsPart) =
         if parts.Length = 2 then
-            let firstPart = parts.[0].Trim().ToLower()
+            let firstPart = parts.[0].Trim().ToLowerInvariant()
             // Check if first part contains position/angle keywords
             if firstPart.StartsWith("from ") || firstPart.StartsWith("at ") || firstPart.Contains(" at ") then
                 (firstPart, parts.[1])
@@ -1898,7 +1898,7 @@ let parseConicGradient (s: string) (repeating: bool) : GradientValue option =
                 | "center" -> atX <- 50.0
                 | "right" -> atX <- 100.0
                 | _ when xStr.EndsWith("%") ->
-                    match System.Double.TryParse(xStr.Replace("%", "")) with
+                    match System.Double.TryParse(xStr.Replace("%", ""), System.Globalization.CultureInfo.InvariantCulture) with
                     | (true, v) -> atX <- v
                     | _ -> ()
                 | _ -> ()
@@ -1910,7 +1910,7 @@ let parseConicGradient (s: string) (repeating: bool) : GradientValue option =
                 | "center" -> atY <- 50.0
                 | "bottom" -> atY <- 100.0
                 | _ when yStr.EndsWith("%") ->
-                    match System.Double.TryParse(yStr.Replace("%", "")) with
+                    match System.Double.TryParse(yStr.Replace("%", ""), System.Globalization.CultureInfo.InvariantCulture) with
                     | (true, v) -> atY <- v
                     | _ -> ()
                 | _ -> ()
@@ -1954,7 +1954,7 @@ let private parseMathExpr (inner: string) : CalcExpr option =
                 while pos < len && System.Char.IsLetter(inner.[pos]) || (pos < len && inner.[pos] = '%') do
                     pos <- pos + 1
                 let unit = if pos > unitStart then inner.Substring(unitStart, pos - unitStart) else ""
-                match System.Double.TryParse(numStr) with
+                match System.Double.TryParse(numStr, System.Globalization.CultureInfo.InvariantCulture) with
                 | (true, num) -> Some (num, unit)
                 | _ -> None
 
@@ -1965,7 +1965,7 @@ let private parseMathExpr (inner: string) : CalcExpr option =
             let start = pos
             while pos < len && (System.Char.IsLetterOrDigit(inner.[pos]) || inner.[pos] = '-') do
                 pos <- pos + 1
-            Some (inner.Substring(start, pos - start).ToLower())
+            Some (inner.Substring(start, pos - start).ToLowerInvariant())
 
     let rec parseExpr () : CalcExpr option =
         match parseTerm () with
@@ -2118,7 +2118,7 @@ let parseClamp (s: string) : CalcExpr option =
 
 /// True if a value token is one of the CSS gradient functions.
 let isGradientFn (p: string) : bool =
-    let pl = p.Trim().ToLower()
+    let pl = p.Trim().ToLowerInvariant()
     (pl.StartsWith("linear-gradient(") || pl.StartsWith("repeating-linear-gradient(") ||
      pl.StartsWith("radial-gradient(") || pl.StartsWith("repeating-radial-gradient(") ||
      pl.StartsWith("conic-gradient(") || pl.StartsWith("repeating-conic-gradient(")) &&
@@ -2126,7 +2126,7 @@ let isGradientFn (p: string) : bool =
 
 /// Parse a single gradient-function layer into a GradientValue.
 let parseGradientLayer (p: string) : GradientValue option =
-    let pl = p.Trim().ToLower()
+    let pl = p.Trim().ToLowerInvariant()
     if pl.StartsWith("repeating-linear-gradient(") then parseLinearGradient p true
     elif pl.StartsWith("linear-gradient(") then parseLinearGradient p false
     elif pl.StartsWith("repeating-radial-gradient(") then parseRadialGradient p true
@@ -2154,7 +2154,7 @@ let private isWholeVar (s: string) : bool =
 
 let rec parseValue (s: string) : Value =
     let s = s.Trim()
-    let sLower = s.ToLower()
+    let sLower = s.ToLowerInvariant()
     // var() handling, in ONE place. Structured parsers (calc/gradient/rgb/...) can't
     // see a var() buried inside them and would mis-parse, so we resolve var() centrally:
     //   * a whole value that is exactly one var(...) -> Var (resolver handles it, with fallback)
@@ -2222,7 +2222,7 @@ let rec parseValue (s: string) : Value =
         if unit.Contains(" ") then
             Keyword s
         else
-            match System.Double.TryParse(numStr) with
+            match System.Double.TryParse(numStr, System.Globalization.CultureInfo.InvariantCulture) with
             | (true, num) -> Length (num, unit)
             | _ -> Keyword s
     else
@@ -2398,7 +2398,7 @@ and private parseSimpleSelectorArg (arg: string) : SimpleSelector =
         SElement arg
 
 and private parseNthPattern (arg: string) : NthPattern =
-    let arg = arg.Trim().ToLower()
+    let arg = arg.Trim().ToLowerInvariant()
     match arg with
     | "odd" -> NthOdd
     | "even" -> NthEven
@@ -2735,7 +2735,7 @@ and private parseDeclaration state =
             cleanTokens.Add valueTokens.[idx]
         let valueStr = parseValueTokens (List.ofSeq cleanTokens)
         cssMatchSemi state |> ignore
-        { Property = prop.ToLower(); Value = parseValue valueStr; Important = important }
+        { Property = prop.ToLowerInvariant(); Value = parseValue valueStr; Important = important }
     | _ ->
         // Skip unknown token in declaration block (error recovery)
         while not (cssAtSemi state) && not (cssAtRBrace state) && not (cssAtEof state) do

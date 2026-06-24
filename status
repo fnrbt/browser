@@ -1,0 +1,52 @@
+
+The change
+
+The rewrite targets the JS engine's #1 YouTube cost: O(N²) shape churn from map-like objects. The fix is to stop objects from ever growing or relocating. Named-property values move out of the object into a separate, resizable props array that the object points to, indexed by the shape's slot index (not hashed). The object becomes small and fixed-size; only the props array reallocates when more slots are needed.
+
+Old layout: [packed:4][shapeId:4][value slots @ +8 ?] ? value slot i lived in-object at obj+8+i*4, and the object grew/relocated to add slots.
+
+New layout:
+- Object ? fixed 24 bytes, gcSlotCount = 4: [packed][shapeId][Props][DynMap][Hidden] at offsets 0/4/8/12/16.
+- Props array ? a first-class heap node, tag 8: one 32-bit header (tag | magic 0x42 | capacity<<16) then slots at +4 + i*4. Reachable only via the object's Props ref (compressed offset at obj+8). The proto is props[0]; named props are props[1..]. GC scans tag-2 objects' three refs (Props/DynMap/Hidden) and scans/forwards the tag-8 props array, repointing Props when it moves. Growth allocates a new props array, copies, and repoints Props ? the object never moves.
+
+The critical structural fact: three code locations touch object slots and must agree on the layout ? (a) the runtime builtins (raw load32i/store32i in Builtins.fs, themselves CPS/optimizing-compiled); (b) the BaselineV4 inline x64 codegen (the monomorphic-IC read/write words and the static object-literal word); (c) the optimizing/CPS compiler's object codegen. It turns out (c) routes every object operation through the builtins (obj_create_default, obj_set_prop, obj_get_by_name), so it's covered by (a). The real lockstep requirement is (a) builtins + (b) baseline inline codegen must flip to props-array together.
+
+The bugs after the change
+
+There's a stable "milestone" state where the basics work on both paths: {a:7}.a ? 7, var o={}; o.a=1;o.b=2;o.c=3 ? 1,2,3, computed/dynamic-map keys, arrays, console.log, var x=3; x. But these crash: Object.keys/JSON.stringify, prototype-method access (o.toString, Object.prototype.hasOwnProperty), new + proto chains, Array.prototype methods (push/join), and delete.
+
+Instrumentation explained why the milestone works at all: objects are allocated new-layout (24-byte + props array), but the baseline IC read/write words still access slots in-object (obj+8+slot*4). For a new-layout object, obj+8/+12/+16 are the Props/DynMap/Hidden header fields ? so the IC effectively uses the header region as slots 0?3. Small objects "work" because write and read use the same wrong in-object location. Enumeration crashes because the props-array builtins (objGetShapeChain, obj_keys_enum) read the genuinely-empty props array. So the milestone is an accidental, in-object-consistent hack, and the props-array builtins are only exercised by the slow/enumeration paths ? which is exactly the set that crashes.
+
+What I tried
+
+Working from the milestone, I found and fixed several genuine bugs (all preserved in $CLAUDE_JOB_DIR/tmp backups, not in the tree):
+
+1. objSetNamedObjectPropCommit ? the authoritative new-property value writer, used by the bootstrap to install every prototype method ? still wrote the in-object slot (absPtr+8+newSlotIdx*4). The earlier regex sweep missed it because it used an intermediate slotAddr variable. Fixed to write the props array + card-mark it.
+2. scanExisting (in obj_define_own_data_by_name) ? same in-object write. Fixed.
+3. 8 array-element reads/writes were wrongly props-indirected by the pass-2 regex (arrays are inline at +8, not objects). Reverted them (these caused the Object.keys/array crashes).
+4. Companions must be new-layout. The earlier decision to keep function companions old-layout was wrong: the shared writers (Commit/NewShape/EnsureCapacity/CachedChild) and readers (objGetShapeChain/objGetShapeOwn, used by objGetFunctionCompanionByHash) can't serve two layouts. Converted 5 creation sites + 11 access sites to new-layout.
+
+Then this turn I did the BaselineV4 inline conversion (the real "Phase 6"):
+- The 5 IC read slot reads (compileNamedReadICWord, compileMethodNamedReadICWord, compileGlobalBindingReadICWord): [R8+RDX] (abs-obj + byteOffset) ? [propsAbs + RDX ? 4], where propsAbs = [R8+8] + heapBase.
+- The 2 IC write stores (compileGlobalNamedWriteICWord, compileNamedWriteICWord): same redirect.
+- The static object-literal word (compileObjectLiteralStaticWord) fully rewritten to allocate a 24-byte object + props array, proto = props[0] at obj+28, slot i at obj+28+i*4.
+
+All of it builds cleanly.
+
+To get ground truth (static reading kept contradicting runtime), I added instrumentation: first a dbg_peek(objBits, byteOff) global builtin to read raw heap ? but calling it hung bootstrap. Then perf-counter slots (39?44), filtered on the property-name hash so bootstrap noise didn't clobber them. That worked and produced the decisive data: for the literal {a:7}, the write went through NewShape to slot 1 (value 57 = smi 7), but the read never matched in objGetShapeChain and reported propsRef=0 ? i.e., the read object had no props array. For the statement o.a=7, write and read slots agreed and it worked. That's what proved the milestone is the in-object-overlap hack and that the literal path's write target diverges from where the variable points.
+
+Why I'm stuck
+
+After converting everything to props-array ? builtins, IC read/write words, static word, companions, Commit ? the default path is still broken at the root: var x=3; x and console.log("hi") both fail with "Cannot read properties of undefined." Global/globalThis reads return undefined. So a write/read disagreement persists even with the entire layout converted.
+
+The wall is fourfold:
+
+1. The half-converted intermediate is unverifiable. Mixed layout corrupts the heap (a write through one convention lands on another's header/Props ref), which makes behavior nondeterministic-looking and, worse, crashes or hangs every instrumentation channel I tried ? the dbg_peek builtin hung bootstrap, and small programs segfault during init intermittently. I can't get a reliable read on where a value lands vs. where it's read in the broken build, so each x64 edit is a blind change I can't confirm.
+2. Static analysis kept contradicting the runtime ? roughly six times I traced a code path to a conclusion that the observed behavior flatly disproved (e.g., "this write uses Commit, so milestone o4 should be undefined" ? yet o4=7). That means there are dispatch interactions I can't see by reading: the transition cache, shape pre-registration side effects, the cold-vs-warm IC populate path, and the globalThis special-case all interplay.
+3. Each fix exposes another layer. Commit ? companions ? array reverts ? IC words ? static word, and the root failure just moved from "enumeration crashes" to "globals read undefined."
+4. Two concrete, unverified suspects remain (documented in the object-layout-rewrite memory):
+  - The IC byteOffset cache: my IC read computes propsAbs + byteOffset ? 4, assuming the cached offset is the old 8 + slot*4. If the IC-populate code (the slow path that fills the IC after a miss) caches a props-relative offset instead, the ?4 is wrong. Read and populate must agree, and I haven't located/confirmed the populate site.
+  - globalThis storage: globals are installed via setByValue with a runtime name, which can route to the per-object dynmap (objSetComputedKey) rather than shape props. obj_get_by_name's globalThis branch falls back to the old dyn_prop_get table, not objDynMapGet ? which would make console/globals read undefined. (Caveat: console.log works at the milestone, so this isn't the whole story.)
+
+I've restored the tree to the stable milestone (build clean, basics green on both paths) and preserved the complete conversion in backups (Builtins.fully-converted-builtins.fs, BaselineV4.ic-static-converted.fs). The honest blocker is verification: completing this needs a debugging channel that survives the broken intermediate ? a native debugger on the JIT region, or PerfCounter dumps wired so bootstrap can't hang ? so the IC-byteOffset and globalThis-dynmap hypotheses can be checked and fixed for real instead of blind-edited.
+

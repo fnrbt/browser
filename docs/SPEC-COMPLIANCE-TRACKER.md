@@ -255,7 +255,7 @@ HTML tree construction — adoption agency / foster parenting / implied html-hea
 - [ ] At-rule dispatch matches on name; `skipUntil` ignores `()`/`[]`/nested depth
   (`:2888`,`:2621-2636`); `@import` conditions and `@media`/`@supports` preludes lossy
   (`:2638-2659`); `@namespace` skipped; `@layer a,b,c;` keeps first name only.
-- [ ] `Double.TryParse`/`ToLower` use ambient culture (`:557`,`:2375`) not invariant/ASCII.
+- [x] `Double.TryParse`/`ToLower` use ambient culture → now all invariant-culture float parses + `ToLowerInvariant` throughout CssParser.
 
 ### Low
 - [ ] No `<CDO>`/`<CDC>` (`<!-- -->` guards); no `<bad-string>` (newline-in-string appended);
