@@ -52,6 +52,8 @@ type BoxModel = {
     /// Track which margins are "auto" (for centering)
     MarginLeftAuto: bool
     MarginRightAuto: bool
+    MarginTopAuto: bool
+    MarginBottomAuto: bool
     /// Box sizing mode
     BoxSizing: BoxSizing
     /// Width constraints
@@ -69,6 +71,8 @@ module BoxModel =
         Margin = Sides.zero
         MarginLeftAuto = false
         MarginRightAuto = false
+        MarginTopAuto = false
+        MarginBottomAuto = false
         BoxSizing = ContentBox
         MinWidth = None
         MaxWidth = None

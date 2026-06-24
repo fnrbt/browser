@@ -874,9 +874,11 @@ let computeAbsolutePosition (child: MLayoutBox) (containingBlock: ContainingBloc
         match style.Top, style.Bottom with
         | Some top, Some bottom ->
             match style.Height with
-            // Vertical auto-margin centering is not tracked (no MarginTop/BottomAuto);
-            // with an explicit height + top + bottom we honor the height at `top`.
-            | Some h -> (cbY + top + marginT, Some h)
+            | Some h ->
+                let slack = cbHeight - top - bottom - h
+                if style.BoxModel.MarginTopAuto && style.BoxModel.MarginBottomAuto then (cbY + top + slack / 2.0, Some h)
+                elif style.BoxModel.MarginTopAuto then (cbY + top + slack - marginB, Some h)
+                else (cbY + top + marginT, Some h)
             | None -> (cbY + top + marginT, Some (cbHeight - top - bottom - marginT - marginB))
         | Some top, None -> (cbY + top + marginT, None)
         | None, Some bottom -> (cbY + cbHeight - child.height - bottom - marginB, None)

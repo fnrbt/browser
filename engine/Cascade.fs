@@ -2929,6 +2929,8 @@ let valueToStyle (ctx: Units.Context) (computed: Map<string, Value>) : Style.Sty
 
     let marginLeftAuto = isAutoMargin "margin-left"
     let marginRightAuto = isAutoMargin "margin-right"
+    let marginTopAuto = isAutoMargin "margin-top"
+    let marginBottomAuto = isAutoMargin "margin-bottom"
 
     let margin : BoxModel.Sides<float> = {
         Top = get "margin-top" |> Option.bind parseLength |> Option.orElse (get "margin" |> Option.bind parseLength) |> Option.defaultValue 0.0
@@ -3001,6 +3003,8 @@ let valueToStyle (ctx: Units.Context) (computed: Map<string, Value>) : Style.Sty
         Margin = margin
         MarginLeftAuto = marginLeftAuto
         MarginRightAuto = marginRightAuto
+        MarginTopAuto = marginTopAuto
+        MarginBottomAuto = marginBottomAuto
         BoxSizing = boxSizing
         MinWidth = minWidth
         MaxWidth = maxWidth
