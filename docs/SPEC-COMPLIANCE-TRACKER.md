@@ -328,9 +328,11 @@ HTML tree construction — adoption agency / foster parenting / implied html-hea
   (threaded through layout), so `tr:nth-child(even) td` and `div:first-child > p`
   resolve against the ancestor's real position. Visual-verified (zebra rows; first-div
   `>` p). Sibling-combinator left side (`tr:nth-child(2) + tr`) is still simple-only.
-- [~] `:not/:is/:where/:has` accept only a single *simple* selector per item; structural pseudos
-  inside them fail (`Cascade.fs:479`). **`:not()` now accepts a selector list — `:not(.a, .b)`
-  parses to `[.a; .b]`, matches when none match, specificity = most-specific arg (fsi-verified).**
+- [~] `:not/:is/:where/:has` accept only a single *simple* selector per item.
+  **`:not()` accepts a selector list — `:not(.a, .b)` matches when none match, specificity =
+  most-specific arg.** **Structural pseudos inside `:is()/:where()/:not()` now resolve against
+  the subject's context (`matchesSimpleSelectorCtx`) — `:not(:first-child)`, `:is(:nth-child(2))`
+  visual-verified.** Still simple-only: compound/combinator selectors inside these functions.
 
 ### Med
 - [x] `~=` mis-implemented as substring `*=`. **Added `TTildeEquals` token + `AttrIncludes`

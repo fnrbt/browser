@@ -480,8 +480,24 @@ let private matchesAttribute (elem: Element) (attrName: string) (op: CssParser.A
         // Attribute doesn't exist - all selector types fail
         false
 
-/// Check if a simple selector matches element (for :not() argument)
-let matchesSimpleSelector (elem: Element) (interactiveState: MutableDom.InteractiveState option) (simpleSelector: CssParser.SimpleSelector) : bool =
+/// Helper to match nth patterns (used by nth-child, nth-last-child, nth-of-type, nth-last-of-type)
+let matchNthPattern (pattern: CssParser.NthPattern) (pos: int) : bool =
+    match pattern with
+    | CssParser.NthNumber n -> pos = n
+    | CssParser.NthOdd -> pos % 2 = 1
+    | CssParser.NthEven -> pos % 2 = 0
+    | CssParser.NthFormula (a, b) ->
+        // an + b formula: check if pos = a*n + b for some non-negative n
+        if a = 0 then pos = b
+        elif a > 0 then (pos - b) >= 0 && (pos - b) % a = 0
+        else (pos - b) <= 0 && (pos - b) % a = 0
+
+/// Check if a simple selector matches element (for :is()/:where()/:not() arguments).
+/// siblingCtx/matchCtx carry the subject element's structural position so structural
+/// pseudo-classes (:nth-child, :first-child, :empty, :root, …) work inside these
+/// functional pseudos; pass None/None where that context is unavailable (e.g. when
+/// scanning :has() descendants, whose positions are not tracked).
+let matchesSimpleSelectorCtx (elem: Element) (interactiveState: MutableDom.InteractiveState option) (siblingCtx: SiblingContext option) (matchCtx: MatchContext option) (simpleSelector: CssParser.SimpleSelector) : bool =
     match simpleSelector with
     | CssParser.SElement tag -> matchesSimple elem tag
     | CssParser.SClass cls ->
@@ -519,19 +535,37 @@ let matchesSimpleSelector (elem: Element) (interactiveState: MutableDom.Interact
         | CssParser.Host ->
             // :host matches the shadow host element; handled via shadow stylesheet context
             false  // Not matched in simple selector context
+        // Structural pseudo-classes resolve against the subject's sibling/match context
+        // (available when this runs on the subject element, e.g. inside :is()/:not()).
+        | CssParser.FirstChild ->
+            match siblingCtx with Some c -> c.Index = 0 | None -> false
+        | CssParser.LastChild ->
+            match siblingCtx with Some c -> c.Index = c.TotalSiblings - 1 | None -> false
+        | CssParser.NthChild pattern ->
+            match siblingCtx with Some c -> matchNthPattern pattern (c.Index + 1) | None -> false
+        | CssParser.NthLastChild pattern ->
+            match siblingCtx with Some c -> matchNthPattern pattern (c.TotalSiblings - c.Index) | None -> false
+        | CssParser.NthOfType pattern ->
+            match siblingCtx with Some c -> matchNthPattern pattern (c.TypeIndex + 1) | None -> false
+        | CssParser.NthLastOfType pattern ->
+            match siblingCtx with Some c -> matchNthPattern pattern (c.TypeCount - c.TypeIndex) | None -> false
+        | CssParser.FirstOfType ->
+            match siblingCtx with Some c -> c.TypeIndex = 0 | None -> false
+        | CssParser.LastOfType ->
+            match siblingCtx with Some c -> c.TypeIndex = c.TypeCount - 1 | None -> false
+        | CssParser.OnlyChild ->
+            match siblingCtx with Some c -> c.TotalSiblings = 1 | None -> false
+        | CssParser.OnlyOfType ->
+            match siblingCtx with Some c -> c.TypeCount = 1 | None -> false
+        | CssParser.Empty ->
+            match matchCtx with Some c -> c.ChildCount = 0 | None -> false
+        | CssParser.Root ->
+            match matchCtx with Some c -> c.IsRoot | None -> false
         | _ -> false
 
-/// Helper to match nth patterns (used by nth-child, nth-last-child, nth-of-type, nth-last-of-type)
-let matchNthPattern (pattern: CssParser.NthPattern) (pos: int) : bool =
-    match pattern with
-    | CssParser.NthNumber n -> pos = n
-    | CssParser.NthOdd -> pos % 2 = 1
-    | CssParser.NthEven -> pos % 2 = 0
-    | CssParser.NthFormula (a, b) ->
-        // an + b formula: check if pos = a*n + b for some non-negative n
-        if a = 0 then pos = b
-        elif a > 0 then (pos - b) >= 0 && (pos - b) % a = 0
-        else (pos - b) <= 0 && (pos - b) % a = 0
+/// Back-compat shim: match a simple selector without structural context.
+let matchesSimpleSelector (elem: Element) (interactiveState: MutableDom.InteractiveState option) (simpleSelector: CssParser.SimpleSelector) : bool =
+    matchesSimpleSelectorCtx elem interactiveState None None simpleSelector
 
 /// Check if selector matches element (with optional interactive state, sibling context, and match context for combinators)
 let rec matches (elem: Element) (interactiveState: MutableDom.InteractiveState option) (siblingCtx: SiblingContext option) (matchCtx: MatchContext option) (selector: Selector) : bool =
@@ -584,11 +618,12 @@ let rec matches (elem: Element) (interactiveState: MutableDom.InteractiveState o
                 // :root matches only the root element
                 match matchCtx with Some ctx -> ctx.IsRoot | None -> false
             | CssParser.Is selectors ->
-                // :is() matches if any of the selectors match
-                selectors |> List.exists (fun s -> matchesSimpleSelector elem interactiveState s)
+                // :is() matches if any of the selectors match (structural pseudos inside
+                // resolve against the subject's context)
+                selectors |> List.exists (fun s -> matchesSimpleSelectorCtx elem interactiveState siblingCtx matchCtx s)
             | CssParser.Where selectors ->
                 // :where() is like :is() but doesn't contribute to specificity (handled elsewhere)
-                selectors |> List.exists (fun s -> matchesSimpleSelector elem interactiveState s)
+                selectors |> List.exists (fun s -> matchesSimpleSelectorCtx elem interactiveState siblingCtx matchCtx s)
             | CssParser.Has args ->
                 // :has(arg, …) matches if any arg is satisfied relative to this element.
                 // None = descendant (scan the subtree); `> sel` = direct children;
@@ -759,8 +794,9 @@ let rec matches (elem: Element) (interactiveState: MutableDom.InteractiveState o
             | CssParser.OnlyOfType ->
                 match siblingCtx with Some ctx -> ctx.TypeCount = 1 | None -> false
             | CssParser.Not simpleSelectors ->
-                // :not(s1, s2, …) matches if NONE of the argument selectors match.
-                not (simpleSelectors |> List.exists (matchesSimpleSelector elem interactiveState))
+                // :not(s1, s2, …) matches if NONE of the argument selectors match
+                // (structural pseudos inside resolve against the subject's context).
+                not (simpleSelectors |> List.exists (fun s -> matchesSimpleSelectorCtx elem interactiveState siblingCtx matchCtx s))
             | CssParser.Empty ->
                 // :empty matches elements with no children (text or element nodes)
                 match matchCtx with
