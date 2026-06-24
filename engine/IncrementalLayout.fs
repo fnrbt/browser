@@ -2747,7 +2747,7 @@ let rec layoutIncremental
                                 // (Previous impl halved right/bottom AND zeroed
                                 // top/left of inner cells, yielding ½ + 0 = ½ on
                                 // every shared seam — visibly missing at 1px.)
-                                let adjustedCell =
+                                let baseCell =
                                     if borderCollapse = Collapse then
                                         let border = cell.style.BoxModel.Border
                                         let isLastRow = rowIdx + rowspan >= numRows
@@ -2762,6 +2762,22 @@ let rec layoutIncremental
                                         { cell with style = { cell.style with BoxModel = newBoxModel } }
                                     else
                                         cell
+                                // empty-cells:hide — in separate-border mode, an empty cell (no
+                                // text/replaced content) draws neither border nor background.
+                                let adjustedCell =
+                                    let rec hasContent (b: MLayoutBox) =
+                                        (b.tag = "text" && (b.text |> Option.map (fun t -> t.Trim().Length > 0) |> Option.defaultValue false))
+                                        || isReplacedTag b.tag
+                                        || (b.children |> List.exists hasContent)
+                                    let cellIsEmpty = not (cell.children |> List.exists hasContent)
+                                    if borderCollapse = Separate && cellIsEmpty && cell.style.EmptyCells = Some Browser.Style.Hide then
+                                        let bm = baseCell.style.BoxModel
+                                        let b = bm.Border
+                                        let noBorder =
+                                            { Top = { b.Top with Width = 0.0 }; Left = { b.Left with Width = 0.0 }
+                                              Right = { b.Right with Width = 0.0 }; Bottom = { b.Bottom with Width = 0.0 } }
+                                        { baseCell with style = { baseCell.style with BackgroundColor = None; BackgroundImage = None; BackgroundImages = []; BoxModel = { bm with Border = noBorder } } }
+                                    else baseCell
 
                                 let positioned = {
                                     adjustedCell with

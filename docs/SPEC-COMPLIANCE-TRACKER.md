@@ -439,7 +439,11 @@ HTML tree construction — adoption agency / foster parenting / implied html-hea
 ### Med
 - [ ] No anonymous table fixup (`:2117-2129`); no border-conflict resolution in collapsed mode
   (`:2576-2581`).
-- [ ] Cell `vertical-align:baseline` (default) unimplemented (`:2552-2556`); `empty-cells` ignored.
+- [~] Cell `vertical-align:baseline` (default) unimplemented (`:2552-2556`). **`empty-cells` now
+  honored (experimental): in separate-border mode an empty cell (no text/replaced descendant)
+  draws neither border nor background when `empty-cells:hide`. No-op for `show`/collapse/non-empty
+  cells. Verified visually (hide blanks the empty cells, keeps filled ones; control shows all) +
+  sim 137/137 (`IncrementalLayout.fs` Table cell placement).**
 - [~] `<col>`/`<colgroup>` widths. **(experimental branch)** **`<col>`/`<colgroup>` now contribute
   per-column width hints (`colWidthHints`/`colWidthAt`, honoring `span` and `<colgroup>` with/without
   `<col>` children): used as the column width in `table-layout:fixed`, as an extra preferred/minimum
