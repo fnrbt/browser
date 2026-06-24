@@ -601,7 +601,11 @@ let private readString (state: LexerState) quote =
     let length = input.Length
     let mutable pos = state.Pos + 1
     let sb = System.Text.StringBuilder()
-    while pos < length && input.[pos] <> quote do
+    // CSS Syntax §4.3.5: a raw (unescaped) newline ends a *bad-string*; it is NOT part of the
+    // string and must be left for the tokenizer (an escaped newline, handled below, is a line
+    // continuation). Stopping here prevents an unterminated string from swallowing the rest of
+    // the stylesheet.
+    while pos < length && input.[pos] <> quote && input.[pos] <> '\n' && input.[pos] <> '\r' do
         if input.[pos] = '\\' then
             pos <- pos + 1 // skip backslash
             if pos < length then
@@ -629,7 +633,9 @@ let private readString (state: LexerState) quote =
         else
             sb.Append(input.[pos]) |> ignore
             pos <- pos + 1
-    if pos < length then
+    // Consume the closing quote only if we actually stopped on it; a newline (bad-string) or
+    // EOF is left in place so the next token resumes correctly.
+    if pos < length && input.[pos] = quote then
         pos <- pos + 1
     state.Pos <- pos
     sb.ToString()

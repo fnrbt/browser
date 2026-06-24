@@ -261,8 +261,10 @@ HTML tree construction — adoption agency / foster parenting / implied html-hea
 - [x] `Double.TryParse`/`ToLower` use ambient culture → now all invariant-culture float parses + `ToLowerInvariant` throughout CssParser.
 
 ### Low
-- [ ] No `<CDO>`/`<CDC>` (`<!-- -->` guards); no `<bad-string>` (newline-in-string appended);
-  unknown delimiters dropped (`:790`); `#` always hash-token, no id-type flag.
+- [~] `<bad-string>` now handled — a raw newline inside a string ends it (CSS Syntax §4.3.5)
+  and is left for the tokenizer, so an unterminated string no longer swallows the rest of the
+  sheet (fsi-verified: the following rule survives). Still: no `<CDO>`/`<CDC>` guards; unknown
+  delimiters dropped; `#` always hash-token, no id-type flag.
 
 ## 4. CSS Color / Values / Units (`CssParser.fs`, `Units.fs`)
 
