@@ -1210,6 +1210,33 @@ let private testComputedStyleSpecificity () =
         passed, sprintf "color=%s (expect red from #id)" c
     )
 
+let private testCascadeOriginTier () =
+    test "Cascade origin: author normal beats UA normal, UA important beats author important" (fun () ->
+        let prevUaCount = Browser.Cascade.documentUaRuleCount
+        try
+            let ctx = Browser.Units.Context.defaults
+            let elem = Browser.Dom.Element ("div", Browser.Dom.HTML, [("class", "target")], [])
+            let uaNormal = Browser.CssParser.parse ".target { color: red; }"
+            let authorNormal = Browser.CssParser.parse "div { color: rgb(0, 0, 255); }"
+            Browser.Cascade.documentUaRuleCount <- uaNormal.Length
+            let normalStyle, _ =
+                Browser.Cascade.computeElementStyleResolved ctx (uaNormal @ authorNormal) elem Map.empty None None None
+
+            let uaImportant = Browser.CssParser.parse ".target { color: red !important; }"
+            let authorImportant = Browser.CssParser.parse "div { color: rgb(0, 0, 255) !important; }"
+            Browser.Cascade.documentUaRuleCount <- uaImportant.Length
+            let importantStyle, _ =
+                Browser.Cascade.computeElementStyleResolved ctx (uaImportant @ authorImportant) elem Map.empty None None None
+
+            let passed =
+                normalStyle.Color = Browser.DrawOp.Color.rgb 0uy 0uy 255uy
+                && importantStyle.Color = Browser.DrawOp.Color.rgb 255uy 0uy 0uy
+            passed,
+            sprintf "normal=%A important=%A" normalStyle.Color importantStyle.Color
+        finally
+            Browser.Cascade.documentUaRuleCount <- prevUaCount
+    )
+
 let private testComputedStyleInheritance () =
     test "getComputedStyle: color inherited from parent" (fun () ->
         let html = """<html><head><style>.red { color: red; }</style></head>
@@ -4524,6 +4551,7 @@ let runAll () =
     testComputedStyleClassSelector()
     testComputedStyleIdSelector()
     testComputedStyleSpecificity()
+    testCascadeOriginTier()
     testComputedStyleInheritance()
     testComputedStyleInlineOverride()
     testComputedStyleMultipleRules()

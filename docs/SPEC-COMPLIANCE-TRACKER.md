@@ -537,11 +537,12 @@ work (per-line/cross-inline bidi, `@layer` nesting/details, quirks-mode layout c
   (`BrowserApp.fs:808,823`).
 
 ### Low
-- [~] Origin tier now in the cascade sort (CSS Cascade §6.4): `MatchedDecl.IsUA` (set from the
+- [x] Origin tier now in the cascade sort (CSS Cascade §6.4): `MatchedDecl.IsUA` (set from the
   prepended UA-sheet rule count, `documentUaRuleCount`/`indexStylesheetWithOrigin`); normal
   author beats normal UA regardless of specificity, and `!important` inverts (UA-important beats
-  author-important). Visual-verified (author `div{direction:rtl}` now beats UA `[dir=ltr]`).
-  Sim 137/137. Still: shorthand parsing heuristic/lossy; double-expand longhand/shorthand tie.
+  author-important). This is covered on both indexed and non-indexed paths: author `a { ... }`
+  beats the more-specific UA `a:link`, bare `<a name>` is no longer link-styled, normal author
+  beats UA, and UA-important beats author-important. Sim 191/191.
 
 ## 7. Block/inline box model, positioning, overflow (`IncrementalLayout.fs`, `BoxModel.fs`)
 
