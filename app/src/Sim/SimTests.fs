@@ -1561,6 +1561,34 @@ let private testSupportsKnownPropertyValueValidation () =
         sprintf "selectors=%A expected=%A" selectors expected
     )
 
+let private testSupportsShorthandValueValidation () =
+    test "@supports: common shorthand values are validated" (fun () ->
+        let css = """
+            @supports (margin: 1px auto -2em 5%) { .margin { color: red; } }
+            @supports (padding: 1px 2px 3px 4px) { .padding { color: red; } }
+            @supports (padding: 1px auto) { .badpadding { color: red; } }
+            @supports (border: 2px dashed oklch(65% 0.2 30)) { .border { color: red; } }
+            @supports (border: dashed dashed) { .badborder { color: red; } }
+            @supports (border-radius: 10px 20px / 30% 40%) { .radius { color: red; } }
+            @supports (border-radius: 10px / auto) { .badradius { color: red; } }
+            @supports (outline: thick solid currentcolor) { .outline { color: red; } }
+            .base { color: black; }
+        """
+        let stylesheet = Browser.CssParser.parse css
+        let rules = Browser.Cascade.flattenRules 1024.0 768.0 stylesheet
+        let selectorText selector =
+            match selector with
+            | Browser.CssParser.Class cls -> "." + cls
+            | _ -> sprintf "%A" selector
+        let selectors =
+            rules
+            |> List.collect (fun r -> r.Selectors)
+            |> List.map selectorText
+        let expected = [".margin"; ".padding"; ".border"; ".radius"; ".outline"; ".base"]
+        selectors = expected,
+        sprintf "selectors=%A expected=%A" selectors expected
+    )
+
 let private testFontFaceParsing () =
     test "@font-face: declarations extracted" (fun () ->
         let css = """@font-face { font-family: "MyFont"; src: url(https://example.com/font.woff2); font-weight: bold; font-style: italic; unicode-range: U+0020-007F, U+0100-024F; }"""
@@ -5481,6 +5509,7 @@ let runAll () =
     testSupportsNotCondition()
     testSupportsSelectorFunction()
     testSupportsKnownPropertyValueValidation()
+    testSupportsShorthandValueValidation()
     testFontFaceParsing()
     testFontFaceUnicodeRangeParsing()
     testFontFaceUrlExtraction()

@@ -1430,13 +1430,16 @@ let private knownSupportsProperties =
         "flex"; "flex-direction"; "flex-wrap"; "justify-content"; "align-items"; "align-content"
         "flex-grow"; "flex-shrink"; "flex-basis"; "order"; "align-self"
         "grid-template-columns"; "grid-template-rows"; "grid-auto-flow"; "grid-column"; "grid-row"; "gap"
-        "border"; "border-radius"; "box-shadow"; "text-shadow"; "transform"; "transition"; "animation"
+        "border"; "border-top"; "border-right"; "border-bottom"; "border-left"
+        "border-width"; "border-style"; "border-color"; "border-radius"
+        "border-top-left-radius"; "border-top-right-radius"; "border-bottom-right-radius"; "border-bottom-left-radius"
+        "box-shadow"; "text-shadow"; "transform"; "transition"; "animation"
         "animation-timeline"; "animation-range"; "scroll-timeline"; "view-timeline"
         "scroll-timeline-name"; "scroll-timeline-axis"; "view-timeline-name"; "view-timeline-axis"
         "filter"; "backdrop-filter"; "mix-blend-mode"; "visibility"; "cursor"; "pointer-events"
         "white-space"; "word-break"; "overflow-wrap"; "text-overflow"; "text-transform"; "text-decoration"
         "letter-spacing"; "word-spacing"; "box-sizing"; "min-width"; "max-width"; "min-height"; "max-height"
-        "float"; "clear"; "object-fit"; "aspect-ratio"; "outline"; "list-style"; "content"
+        "float"; "clear"; "object-fit"; "aspect-ratio"; "outline"; "outline-width"; "outline-style"; "outline-color"; "outline-offset"; "list-style"; "content"
         "border-collapse"; "table-layout"; "vertical-align"; "column-count"; "column-width"
         "resize"; "user-select"; "will-change"; "backface-visibility"; "color-scheme"; "appearance"
     ]
@@ -1600,6 +1603,72 @@ let private supportsIntegerValue allowNegative (value: string) =
     | true, n -> allowNegative || n >= 0
     | _ -> false
 
+let private splitTopLevelWhitespace (value: string) =
+    let parts = ResizeArray<string>()
+    let sb = System.Text.StringBuilder()
+    let mutable depth = 0
+    let flush () =
+        if sb.Length > 0 then
+            parts.Add(sb.ToString())
+            sb.Clear() |> ignore
+    for ch in value do
+        match ch with
+        | '(' -> depth <- depth + 1; sb.Append(ch) |> ignore
+        | ')' -> depth <- max 0 (depth - 1); sb.Append(ch) |> ignore
+        | c when System.Char.IsWhiteSpace c && depth = 0 -> flush ()
+        | _ -> sb.Append(ch) |> ignore
+    flush ()
+    parts |> Seq.toList
+
+let private supportsLengthList minCount maxCount allowNegative allowAuto allowNormal (value: string) =
+    let parts = splitTopLevelWhitespace value
+    parts.Length >= minCount
+    && parts.Length <= maxCount
+    && parts |> List.forall (fun p ->
+        (allowAuto && p = "auto")
+        || (allowNormal && p = "normal")
+        || supportsLengthValue allowNegative false p)
+
+let private borderStyleKeywords =
+    Set.ofList ["none"; "hidden"; "dotted"; "dashed"; "solid"; "double"; "groove"; "ridge"; "inset"; "outset"]
+
+let private supportsBorderStyleValue (value: string) =
+    Set.contains value borderStyleKeywords
+
+let private supportsBorderWidthValue (value: string) =
+    value = "thin" || value = "medium" || value = "thick" || supportsLengthValue false false value
+
+let private supportsTokenList minCount maxCount predicate (value: string) =
+    let parts = splitTopLevelWhitespace value
+    parts.Length >= minCount
+    && parts.Length <= maxCount
+    && parts |> List.forall predicate
+
+let private supportsBorderSideShorthand (value: string) =
+    let parts = splitTopLevelWhitespace value
+    if parts.IsEmpty || parts.Length > 3 then false
+    else
+        let mutable sawWidth = false
+        let mutable sawStyle = false
+        let mutable sawColor = false
+        parts |> List.forall (fun p ->
+            if not sawWidth && (p = "thin" || p = "medium" || p = "thick" || supportsLengthValue false false p) then
+                sawWidth <- true
+                true
+            elif not sawStyle && supportsBorderStyleValue p then
+                sawStyle <- true
+                true
+            elif not sawColor && supportsColorValue p then
+                sawColor <- true
+                true
+            else false)
+
+let private supportsBorderRadiusShorthand (value: string) =
+    let slashParts = value.Split([|'/'|], 2)
+    slashParts.Length <= 2
+    && slashParts
+       |> Array.forall (fun part -> supportsLengthList 1 4 false false false (part.Trim()))
+
 let private supportsKnownPropertyValue prop value =
     if supportsCssWideKeyword value then true
     else
@@ -1615,14 +1684,25 @@ let private supportsKnownPropertyValue prop value =
             || value = "max-content"
             || value = "fit-content"
             || supportsLengthValue false false value
-        | "top" | "right" | "bottom" | "left" | "margin" | "margin-top" | "margin-right" | "margin-bottom" | "margin-left"
+        | "top" | "right" | "bottom" | "left" | "margin-top" | "margin-right" | "margin-bottom" | "margin-left"
         | "letter-spacing" | "word-spacing" | "text-indent" | "outline-offset" ->
             value = "auto" || value = "normal" || supportsLengthValue true false value
-        | "padding" | "padding-top" | "padding-right" | "padding-bottom" | "padding-left"
-        | "gap" | "row-gap" | "column-gap" | "border-radius" | "outline-width"
+        | "padding-top" | "padding-right" | "padding-bottom" | "padding-left"
+        | "gap" | "row-gap" | "column-gap" | "outline-width"
         | "border-top-width" | "border-right-width" | "border-bottom-width" | "border-left-width"
         | "column-rule-width" | "overflow-clip-margin" ->
             value = "normal" || value = "thin" || value = "medium" || value = "thick" || supportsLengthValue false false value
+        | "margin" -> supportsLengthList 1 4 true true false value
+        | "padding" -> supportsLengthList 1 4 false false false value
+        | "border-width" -> supportsTokenList 1 4 supportsBorderWidthValue value
+        | "border-style" -> supportsTokenList 1 4 supportsBorderStyleValue value
+        | "border-color" -> supportsTokenList 1 4 supportsColorValue value
+        | "border-radius" | "border-top-left-radius" | "border-top-right-radius" | "border-bottom-right-radius" | "border-bottom-left-radius" ->
+            supportsBorderRadiusShorthand value
+        | "border" | "border-top" | "border-right" | "border-bottom" | "border-left" ->
+            supportsBorderSideShorthand value
+        | "outline" ->
+            supportsBorderSideShorthand value
         | "font-size" -> value = "larger" || value = "smaller" || value = "medium" || supportsLengthValue false false value
         | "line-height" -> value = "normal" || supportsLengthValue false true value
         | "opacity" | "flex-grow" | "flex-shrink" -> supportsNumberValue false value
