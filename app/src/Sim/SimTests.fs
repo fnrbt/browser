@@ -1773,6 +1773,33 @@ let private testBackgroundPositionEdgeOffsets () =
         | None -> false, "BackgroundPositionValue was None"
     )
 
+let private testBackgroundSizePercentResolvesAgainstOrigin () =
+    test "background-size percentages resolve against origin box" (fun () ->
+        let html = """<html><head><style>
+            #target { background-size: 50% 25%; }
+        </style></head><body><div id="target"></div></body></html>"""
+        let computed = computeStyleForId html "target"
+        let style = Browser.Cascade.valueToStyle Browser.Units.Context.defaults computed
+        match style.BackgroundSizeValue with
+        | Some size ->
+            let (w, h) = Browser.Paint.calculateBackgroundSizeValue (Some size) 200.0 80.0 40.0 20.0
+            let explicitPercent = w = 100.0 && h = 20.0
+            let autoHtml = """<html><head><style>
+                #target { background-size: 50% auto; }
+            </style></head><body><div id="target"></div></body></html>"""
+            let autoStyle =
+                computeStyleForId autoHtml "target"
+                |> Browser.Cascade.valueToStyle Browser.Units.Context.defaults
+            match autoStyle.BackgroundSizeValue with
+            | Some autoSize ->
+                let (autoW, autoH) = Browser.Paint.calculateBackgroundSizeValue (Some autoSize) 200.0 80.0 40.0 20.0
+                let autoPreservesAspect = autoW = 100.0 && autoH = 50.0
+                explicitPercent && autoPreservesAspect,
+                sprintf "explicit=(%.1f, %.1f) auto=(%.1f, %.1f)" w h autoW autoH
+            | None -> false, "Auto BackgroundSizeValue was None"
+        | None -> false, "BackgroundSizeValue was None"
+    )
+
 let private testDisplayTableColumnSizesCssTables () =
     test "display:table-column sizes CSS table columns" (fun () ->
         let html = """<html><head><style>
@@ -5044,6 +5071,7 @@ let runAll () =
     testBackgroundShorthandContentBoxClip()
     testBackgroundShorthandMultiLayerLists()
     testBackgroundPositionEdgeOffsets()
+    testBackgroundSizePercentResolvesAgainstOrigin()
     testDisplayTableColumnSizesCssTables()
     testTablePercentCellWidthsUseTableWidth()
     testTablePercentColumnWidthsUseTableWidth()

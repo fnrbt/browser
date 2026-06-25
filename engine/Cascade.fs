@@ -3828,6 +3828,32 @@ let valueToStyle (ctx: Units.Context) (computed: Map<string, Value>) : Style.Sty
         MaxHeight = maxHeight
     }
 
+    let parseBackgroundSizeComponent (s: string) =
+        let s = s.Trim().ToLower()
+        if s = "auto" then Some Style.SizeAuto
+        elif s.EndsWith("%") then
+            match System.Double.TryParse(s.Substring(0, s.Length - 1), System.Globalization.CultureInfo.InvariantCulture) with
+            | true, pct -> Some (Style.SizePercent pct)
+            | _ -> None
+        else
+            match parseLength (Keyword s) with
+            | Some px -> Some (Style.SizePx px)
+            | None -> None
+
+    let parseBackgroundSizeValue (p: string) : Style.BackgroundSizeValue option =
+        match p.Trim().ToLower() with
+        | "cover" | "contain" -> None
+        | "auto" -> Some { Width = Style.SizeAuto; Height = Style.SizeAuto }
+        | s ->
+            let toks = s.Split([|' '|], System.StringSplitOptions.RemoveEmptyEntries)
+            if toks.Length >= 2 then
+                match parseBackgroundSizeComponent toks.[0], parseBackgroundSizeComponent toks.[1] with
+                | Some w, Some h -> Some { Width = w; Height = h }
+                | _ -> None
+            elif toks.Length = 1 then
+                parseBackgroundSizeComponent toks.[0] |> Option.map (fun w -> { Width = w; Height = Style.SizeAuto })
+            else None
+
     {
         Display = display
         Width = get "width" |> Option.bind parseLength
@@ -3945,6 +3971,17 @@ let valueToStyle (ctx: Units.Context) (computed: Map<string, Value>) : Style.Sty
             match get "background-size" with
             | Some (Keyword s) -> s.Split(',') |> Array.choose parseOneSize |> Array.toList
             | _ -> []
+        BackgroundSizeValues =
+            match get "background-size" with
+            | Some (Keyword s) -> s.Split(',') |> Array.choose parseBackgroundSizeValue |> Array.toList
+            | Some (Length (n, u)) ->
+                parseBackgroundSizeValue (sprintf "%g%s" n u) |> Option.toList
+            | _ -> []
+        BackgroundSizeValue =
+            match get "background-size" with
+            | Some (Keyword s) -> s.Split(',') |> Array.tryHead |> Option.bind parseBackgroundSizeValue
+            | Some (Length (n, u)) -> parseBackgroundSizeValue (sprintf "%g%s" n u)
+            | _ -> None
         BackgroundRepeats =
             let parseOneRepeat (p: string) : Style.BackgroundRepeat option =
                 match p.Trim().ToLower() with

@@ -370,6 +370,25 @@ let calculateBackgroundSize (bgSize: Style.BackgroundSize option) (boxWidth: flo
         (imgWidth * scale, h)
     | Some Style.AutoSize | None -> (imgWidth, imgHeight)
 
+let calculateBackgroundSizeValue (bgSize: Style.BackgroundSizeValue option) (boxWidth: float) (boxHeight: float) (imgWidth: float) (imgHeight: float) : float * float =
+    let resolve axis fallback =
+        match axis with
+        | Style.SizeAuto -> None
+        | Style.SizePx px -> Some px
+        | Style.SizePercent pct -> Some (fallback * pct / 100.0)
+    match bgSize with
+    | Some size ->
+        match resolve size.Width boxWidth, resolve size.Height boxHeight with
+        | Some w, Some h -> (w, h)
+        | Some w, None ->
+            let scale = w / imgWidth
+            (w, imgHeight * scale)
+        | None, Some h ->
+            let scale = h / imgHeight
+            (imgWidth * scale, h)
+        | None, None -> (imgWidth, imgHeight)
+    | None -> (imgWidth, imgHeight)
+
 /// Calculate background image position based on background-position
 let calculateBackgroundPosition (bgPos: (float * float) option) (boxX: float) (boxY: float) (boxWidth: float) (boxHeight: float) (imgWidth: float) (imgHeight: float) : float * float =
     match bgPos with
@@ -1051,6 +1070,10 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
             match style.BackgroundSizes with
             | [] -> style.BackgroundSize
             | ss -> List.tryItem (i % List.length ss) ss
+        let layerSizeValueFor i =
+            match style.BackgroundSizeValues with
+            | [] -> style.BackgroundSizeValue
+            | ss -> List.tryItem (i % List.length ss) ss
         let layerRepeatFor i =
             match style.BackgroundRepeats with
             | [] -> style.BackgroundRepeat
@@ -1063,6 +1086,7 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
             let layerPosition = layerPositionFor layerIdx
             let layerPositionValue = layerPositionValueFor layerIdx
             let layerSize = layerSizeFor layerIdx
+            let layerSizeValue = layerSizeValueFor layerIdx
             let layerRepeat = layerRepeatFor layerIdx
             match Some url with
             | Some url when Browser.ImageLoader.isSvgUrl url ->
@@ -1080,7 +1104,10 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
                     // background-position / background-size resolve against the
                     // background-origin box (default padding-box), not the border box.
                     let (ox, oy, ow, oh) = getBackgroundOriginBounds x bgY box.width bgH style
-                    let (finalW, finalH) = calculateBackgroundSize layerSize ow oh imgW imgH
+                    let (finalW, finalH) =
+                        match layerSizeValue with
+                        | Some _ -> calculateBackgroundSizeValue layerSizeValue ow oh imgW imgH
+                        | None -> calculateBackgroundSize layerSize ow oh imgW imgH
                     if finalW > 0.0 && finalH > 0.0 then
                         let (posX, posY) =
                             match layerPositionValue with

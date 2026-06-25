@@ -901,7 +901,9 @@ work (per-line/cross-inline bidi, `@layer` nesting/details, quirks-mode layout c
   Lengths/edge-offsets now have typed per-axis storage (`BackgroundPositionValue`) and paint resolves
   offsets against the background-origin positioning area; verified by `right 10px bottom 20px`
   regression.
-  `background-size:%` ignored; `background-repeat:space/round` + offset-tile gap;
+  `background-size:%` now has typed px/percent/auto storage (`BackgroundSizeValue`) and paint resolves
+  percentages against the background-origin positioning area while preserving intrinsic aspect for
+  auto dimensions. Still: `background-repeat:space/round` + offset-tile gap;
   `background-attachment:fixed` inert; dashed/dotted
   rounded borders render straight (`Paint.fs:1085`).
 
