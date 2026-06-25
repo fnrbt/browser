@@ -1338,7 +1338,8 @@ let rec evaluateSupportsCondition (condition: string) : bool =
                      | "block" | "inline" | "inline-block" | "flex" | "inline-flex" | "grid"
                      | "inline-grid" | "flow-root" | "none" | "table" | "inline-table" | "table-row"
                      | "table-cell" | "table-row-group" | "table-header-group" | "table-footer-group"
-                     | "table-column" | "table-column-group" | "table-caption" | "list-item" | "contents" -> true
+                     | "table-column" | "table-column-group" | "table-caption" | "list-item" | "run-in"
+                     | "contents" -> true
                      | _ -> value.StartsWith("block ") || value.StartsWith("inline "))  // two-value
                 | _ -> true
         else
@@ -3363,6 +3364,7 @@ let valueToStyle (ctx: Units.Context) (computed: Map<string, Value>) : Style.Sty
         | Some (Keyword "table-column-group") -> TableColumnGroup
         | Some (Keyword "table-caption") -> TableCaption
         | Some (Keyword "list-item") -> ListItem
+        | Some (Keyword "run-in") -> RunIn
         // Two-value display syntax (<outside> <inside>), CSS Display 3 §2.
         | Some (Keyword "block flow") -> Block
         | Some (Keyword "inline flow") -> Inline
@@ -3388,6 +3390,7 @@ let valueToStyle (ctx: Units.Context) (computed: Map<string, Value>) : Style.Sty
             | Inline | InlineBlock -> Block
             | InlineFlex -> Flex
             | InlineTable -> Table
+            | RunIn -> Block
             | other -> other
         else display
 

@@ -104,7 +104,10 @@ work (per-line/cross-inline bidi, `@layer` nesting/details, quirks-mode layout c
   `InlineTable`, lays out through the table algorithm, and participates in inline formatting
   instead of block-stacking. The table internal-object collector and list marker painting now treat
   computed display as authoritative instead of forcing table/list behavior from semantic tag names
-  (sim 166/166). Remaining: `run-in` and any non-display semantic hooks that still need spec review.
+  (sim 166/166). `display:run-in` now has a distinct `RunIn` computed value, serializes through
+  computed style, and participates in `@supports`; layout still conservatively falls back to block
+  until true run-in merging is implemented (sim 168/168). Remaining: true `run-in` formatting and
+  any non-display semantic hooks that still need spec review.
 - [~] **R2 — CSS values now parse into a real CSS Syntax-3 component-value tree.** `ComponentValue`
   (ident / number / `<dimension>` / `<percentage>` / string / hash / comma / delim / whitespace /
   **function** / simple block) + `parseComponentValues` (CSS Syntax §5.4: combines sign+number+unit
@@ -181,7 +184,7 @@ work (per-line/cross-inline bidi, `@layer` nesting/details, quirks-mode layout c
 
 ## Current Highest-Impact Residuals
 
-1. [ ] Finish R1 residual display work: `run-in` and any remaining non-display semantic hooks.
+1. [ ] Finish R1 residual display work: true `run-in` formatting and any remaining non-display semantic hooks.
 2. [ ] Route typed value parsers (`calc`, gradients, transforms, media/supports preludes) directly
    over the Syntax-3 component-value tree instead of serialized strings.
 3. [ ] Finish table layout residuals: anonymous table-object fixup, percentage column/cell widths,

@@ -1309,6 +1309,15 @@ let private testSupportsRuleParsing () =
         passed, sprintf "flattenRules count=%d (expect 2)" rules.Length
     )
 
+let private testSupportsRunInDisplay () =
+    test "@supports: display run-in is recognized" (fun () ->
+        let css = "@supports (display: run-in) { .run { color: red; } } .other { color: blue; }"
+        let stylesheet = Browser.CssParser.parse css
+        let rules = Browser.Cascade.flattenRules 1024.0 768.0 stylesheet
+        let passed = rules.Length = 2
+        passed, sprintf "flattenRules count=%d (expect 2)" rules.Length
+    )
+
 let private testSupportsRuleUnknownProperty () =
     test "@supports: unknown property excluded" (fun () ->
         let css = "@supports (-webkit-backdrop-filter: blur(10px)) { .blur { opacity: 0.5; } } .normal { color: blue; }"
@@ -1539,6 +1548,18 @@ let private testInlineTableStaysInlineLevel () =
             && greenNextLine = 0
         passed,
         sprintf "display=%A redTop=%d greenSameLine=%d greenNextLine=%d" computed.Display redTop greenSameLine greenNextLine
+    )
+
+let private testRunInDisplayComputed () =
+    test "display:run-in preserves computed display" (fun () ->
+        let style =
+            Map.ofList ["display", Browser.CssParser.Keyword "run-in"]
+            |> Browser.Cascade.valueToStyle Browser.Units.Context.defaults
+        let html = """<html><head><style>#target { display: run-in; }</style></head><body><div id="target">Run</div></body></html>"""
+        let computed = computeStyleForId html "target"
+        let displayText = getStr computed "display"
+        let passed = style.Display = Browser.Style.RunIn && displayText = "run-in"
+        passed, sprintf "style=%A computed=%s" style.Display displayText
     )
 
 let private testDisplayOverridesSemanticListMarker () =
@@ -4004,6 +4025,7 @@ let runAll () =
     printfn ""
     printfn "--- CSS Features ---"
     testSupportsRuleParsing()
+    testSupportsRunInDisplay()
     testSupportsRuleUnknownProperty()
     testSupportsNotCondition()
     testSupportsSelectorFunction()
@@ -4020,6 +4042,7 @@ let runAll () =
     testBackgroundShorthandContentBoxClip()
     testDisplayTableColumnSizesCssTables()
     testInlineTableStaysInlineLevel()
+    testRunInDisplayComputed()
     testDisplayOverridesSemanticListMarker()
     testDisplayOverridesTableInternalTagFallback()
     testHtmlParserNullAndDuplicateAttrCase()
