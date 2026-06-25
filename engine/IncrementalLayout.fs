@@ -539,264 +539,171 @@ let buildLineBoxesWithFloats
                     if shouldBreak then charBreakTextBox c containerWidth
                     else breakAtOpportunities c)
 
-    let mutable lines = []
-    let mutable currentLine = []
-    let mutable currentX = 0.0
-    // Track the line's extent above and below the baseline separately, instead of
-    // a single max-height. Non-baseline-aligned boxes (vertical-align:middle, a
-    // replaced element resting on the baseline, …) contribute different amounts
-    // above vs below, so the baseline is not simply max-height. The line's
-    // baseline = max ascent; its height = max ascent + max descent.
-    let mutable lineAscent = 0.0
-    let mutable lineDescent = 0.0
-    let mutable currentY = startY
+    // ---- Per-item preparation. Each surviving child is measured into one
+    // TextLayout.BreakItem; the shared breaker then decides line membership, x,
+    // and float placement. The opaque payload is the InlineBox the formatter
+    // emits. (Break DECISION + running x/line-height/whitespace-collapse now live
+    // once, in TextLayout.breakIntoLines, shared with the measurement path.)
+    let items =
+        children |> List.choose (fun child ->
+            // Skip display:none children entirely — they shouldn't break whitespace collapsing
+            if child.style.Display = DisplayNone then None else
 
-    let currentLineHeight () = if lineAscent + lineDescent > 0.0 then lineAscent + lineDescent else 20.0
+            let childWidth = child.width
+            let childHeight = child.height
+            // An atomic inline-level box (replaced element, or an inline-block/empty
+            // inline with no text inside) has no text baseline of its own — its
+            // baseline is the bottom margin edge. An inline box wrapping text (e.g.
+            // <a>) aligns by its inner text baseline so it sits with the surrounding
+            // text. img/svg are display:inline, so distinguish on tag + text content,
+            // not on Display alone.
+            let innerText =
+                if child.tag = "text" then None
+                else
+                    let rec findFirstText (box: MLayoutBox) =
+                        if box.tag = "text" then Some box
+                        else box.children |> List.tryPick findFirstText
+                    findFirstText child
+            // A box carrying its own text directly (e.g. ::before/::after pseudo
+            // boxes, tag="pseudo") aligns on the text baseline like a text node.
+            let hasOwnText = child.tag <> "text" && (child.text |> Option.exists (fun t -> t <> ""))
+            let isAtomic = child.tag <> "text" && (isReplacedTag child.tag || (innerText.IsNone && not hasOwnText))
+            let childBaseline =
+                if child.tag = "text" then textBaseline child.style
+                elif isAtomic then childHeight  // bottom margin edge rests on the baseline
+                else match innerText with Some textNode -> textBaseline textNode.style | None -> textBaseline child.style
+            // How far this child extends above and below the line's baseline.
+            let (baseAbove, baseBelow) =
+                if isAtomic then (childHeight, 0.0)  // baseline/top/bottom: rests on the baseline
+                else (childBaseline, max 0.0 (childHeight - childBaseline))
+            let (childAbove, childBelow) =
+                match child.style.VerticalAlign with
+                | Some Browser.Style.Middle when isAtomic ->
+                    // Center the box at baseline + x-height/2 of the parent font
+                    // (font-size inherits onto replaced elements). x-height ≈ 0.5em.
+                    let xh = 0.5 * child.style.FontSize
+                    (childHeight / 2.0 + xh / 2.0, max 0.0 (childHeight / 2.0 - xh / 2.0))
+                | Some (Browser.Style.VLength (v, u)) ->
+                    // Explicit baseline offset: raise (positive) shifts both edges up.
+                    let off = verticalAlignOffsetPx child.style v u
+                    (max 0.0 (baseAbove + off), max 0.0 (baseBelow - off))
+                | Some Browser.Style.Super ->
+                    let off = 0.33 * child.style.FontSize
+                    (max 0.0 (baseAbove + off), max 0.0 (baseBelow - off))
+                | Some Browser.Style.Sub ->
+                    let off = -0.2 * child.style.FontSize
+                    (max 0.0 (baseAbove + off), max 0.0 (baseBelow - off))
+                | _ -> (baseAbove, baseBelow)
 
-    // Get available width at current Y position
-    let getLineWidth () =
-        let active = activeFloatsAt floats currentY (currentLineHeight ())
-        let (availW, _) = availableWidthWithFloats active containerWidth
-        availW
+            // Inline elements have horizontal margins
+            let marginLeft = if child.tag <> "text" then child.style.BoxModel.Margin.Left else 0.0
+            let marginRight = if child.tag <> "text" then child.style.BoxModel.Margin.Right else 0.0
 
-    // Get left offset at current Y position
-    let getLeftOffset () =
-        let active = activeFloatsAt floats currentY (currentLineHeight ())
-        let (_, leftOff) = availableWidthWithFloats active containerWidth
-        leftOff
-
-    let finishLine () =
-        if not currentLine.IsEmpty then
-            let lineWidth = currentX
-            let leftOffset = getLeftOffset ()
-            let lineAvailWidth = getLineWidth ()
-
-            // Apply text-align within the available width. When the container
-            // is in shrink-to-fit mode (availWidth is the ~100000 sentinel),
-            // align against the line content itself, not the sentinel: parent
-            // will shrink to content width anyway, so center/right relative to
-            // the sentinel would push text far off-screen.
-            let alignWidth =
-                if lineAvailWidth > 50000.0 then lineWidth else lineAvailWidth
-            let xOffset =
-                match textAlign with
-                | TextLayout.Right -> alignWidth - lineWidth
-                | TextLayout.Center -> (alignWidth - lineWidth) / 2.0
-                | _ -> 0.0
-
-            // Adjust boxes in line with alignment offset
-            let alignedBoxes =
-                currentLine
-                |> List.rev
-                |> List.map (fun (box, x) -> (box, x + xOffset))
-
-            let lineHeight = lineAscent + lineDescent
-            let lineBox = {
-                Boxes = alignedBoxes
-                Width = lineWidth
-                Height = lineHeight
-                Baseline = lineAscent
-            }
-            lines <- { LineBox = lineBox; Y = currentY; LeftOffset = leftOffset } :: lines
-
-            currentY <- currentY + lineHeight
-            currentLine <- []
-            currentX <- 0.0
-            lineAscent <- 0.0
-            lineDescent <- 0.0
-
-    // Track pending inter-element whitespace
-    // In normal whitespace mode, spaces at text node boundaries represent
-    // whitespace between inline elements that should collapse to a single space
-    let mutable pendingSpace = 0.0
-
-    for child in children do
-        // Skip display:none children entirely — they shouldn't break whitespace collapsing
-        if child.style.Display = DisplayNone then () else
-
-        let childWidth = child.width
-        let childHeight = child.height
-        // An atomic inline-level box (replaced element, or an inline-block/empty
-        // inline with no text inside) has no text baseline of its own — its
-        // baseline is the bottom margin edge. An inline box wrapping text (e.g.
-        // <a>) aligns by its inner text baseline so it sits with the surrounding
-        // text. img/svg are display:inline, so distinguish on tag + text content,
-        // not on Display alone.
-        let innerText =
-            if child.tag = "text" then None
-            else
-                let rec findFirstText (box: MLayoutBox) =
-                    if box.tag = "text" then Some box
-                    else box.children |> List.tryPick findFirstText
-                findFirstText child
-        // A box carrying its own text directly (e.g. ::before/::after pseudo
-        // boxes, tag="pseudo") aligns on the text baseline like a text node.
-        let hasOwnText = child.tag <> "text" && (child.text |> Option.exists (fun t -> t <> ""))
-        let isAtomic = child.tag <> "text" && (isReplacedTag child.tag || (innerText.IsNone && not hasOwnText))
-        let childBaseline =
-            if child.tag = "text" then textBaseline child.style
-            elif isAtomic then childHeight  // bottom margin edge rests on the baseline
-            else match innerText with Some textNode -> textBaseline textNode.style | None -> textBaseline child.style
-        // How far this child extends above and below the line's baseline.
-        let (baseAbove, baseBelow) =
-            if isAtomic then (childHeight, 0.0)  // baseline/top/bottom: rests on the baseline
-            else (childBaseline, max 0.0 (childHeight - childBaseline))
-        let (childAbove, childBelow) =
-            match child.style.VerticalAlign with
-            | Some Browser.Style.Middle when isAtomic ->
-                // Center the box at baseline + x-height/2 of the parent font
-                // (font-size inherits onto replaced elements). x-height ≈ 0.5em.
-                let xh = 0.5 * child.style.FontSize
-                (childHeight / 2.0 + xh / 2.0, max 0.0 (childHeight / 2.0 - xh / 2.0))
-            | Some (Browser.Style.VLength (v, u)) ->
-                // Explicit baseline offset: raise (positive) shifts both edges up.
-                let off = verticalAlignOffsetPx child.style v u
-                (max 0.0 (baseAbove + off), max 0.0 (baseBelow - off))
-            | Some Browser.Style.Super ->
-                let off = 0.33 * child.style.FontSize
-                (max 0.0 (baseAbove + off), max 0.0 (baseBelow - off))
-            | Some Browser.Style.Sub ->
-                let off = -0.2 * child.style.FontSize
-                (max 0.0 (baseAbove + off), max 0.0 (baseBelow - off))
-            | _ -> (baseAbove, baseBelow)
-
-        // Inline elements have horizontal margins
-        let marginLeft = if child.tag <> "text" then child.style.BoxModel.Margin.Left else 0.0
-        let marginRight = if child.tag <> "text" then child.style.BoxModel.Margin.Right else 0.0
-
-        // Check if this child has leading whitespace (adds to pending space)
-        // For inline elements, look into the first text descendant
-        let leadingSpace =
-            if child.tag = "text" then
-                let originalText = child.text |> Option.defaultValue ""
-                let whiteSpace = child.style.WhiteSpace |> Option.defaultValue ""
-                let isNormal = whiteSpace = "" || whiteSpace = "normal"
-                if isNormal && originalText.Length > 0 && System.Char.IsWhiteSpace(originalText.[0]) then
-                    Browser.FontCache.measureTextForStyle child.style " "
-                else 0.0
-            elif child.style.Display = Inline then
-                let rec findFirstText (box: MLayoutBox) =
-                    if box.tag = "text" then Some box
-                    else box.children |> List.tryPick findFirstText
-                match findFirstText child with
-                | Some textNode ->
-                    let originalText = textNode.text |> Option.defaultValue ""
-                    let whiteSpace = textNode.style.WhiteSpace |> Option.defaultValue ""
+            // Leading whitespace — for inline elements, look into the first text descendant
+            let leadingSpace =
+                if child.tag = "text" then
+                    let originalText = child.text |> Option.defaultValue ""
+                    let whiteSpace = child.style.WhiteSpace |> Option.defaultValue ""
                     let isNormal = whiteSpace = "" || whiteSpace = "normal"
                     if isNormal && originalText.Length > 0 && System.Char.IsWhiteSpace(originalText.[0]) then
-                        Browser.FontCache.measureTextForStyle textNode.style " "
+                        Browser.FontCache.measureTextForStyle child.style " "
                     else 0.0
-                | None -> 0.0
-            else 0.0
-
-        // Resolve inter-element space: take the max of pending trailing space and leading space
-        let interElementSpace =
-            if currentX > 0.0 then max pendingSpace leadingSpace
-            else 0.0
-
-        // For whitespace-only text nodes that collapsed to zero width, just record the space
-        // Also keep the signal node in the line so it survives through relayout
-        if child.tag = "text" && childWidth = 0.0 && leadingSpace > 0.0 then
-            pendingSpace <- max pendingSpace leadingSpace
-            let signalBox = TextRun (" ", child.style, 0.0, 0.0, childBaseline, child.nodeId)
-            currentLine <- (signalBox, currentX) :: currentLine
-        else
-
-        // Check trailing whitespace on this child
-        // For inline elements, look into the last text descendant
-        let trailingSpace =
-            if child.tag = "text" then
-                let originalText = child.text |> Option.defaultValue ""
-                let whiteSpace = child.style.WhiteSpace |> Option.defaultValue ""
-                let isNormal = whiteSpace = "" || whiteSpace = "normal"
-                if isNormal && originalText.Length > 0 && System.Char.IsWhiteSpace(originalText.[originalText.Length - 1]) then
-                    Browser.FontCache.measureTextForStyle child.style " "
+                elif child.style.Display = Inline then
+                    let rec findFirstText (box: MLayoutBox) =
+                        if box.tag = "text" then Some box
+                        else box.children |> List.tryPick findFirstText
+                    match findFirstText child with
+                    | Some textNode ->
+                        let originalText = textNode.text |> Option.defaultValue ""
+                        let whiteSpace = textNode.style.WhiteSpace |> Option.defaultValue ""
+                        let isNormal = whiteSpace = "" || whiteSpace = "normal"
+                        if isNormal && originalText.Length > 0 && System.Char.IsWhiteSpace(originalText.[0]) then
+                            Browser.FontCache.measureTextForStyle textNode.style " "
+                        else 0.0
+                    | None -> 0.0
                 else 0.0
-            elif child.style.Display = Inline then
-                let rec findLastText (box: MLayoutBox) =
-                    if box.tag = "text" then Some box
-                    else box.children |> List.rev |> List.tryPick findLastText
-                match findLastText child with
-                | Some textNode ->
-                    let originalText = textNode.text |> Option.defaultValue ""
-                    let whiteSpace = textNode.style.WhiteSpace |> Option.defaultValue ""
+
+            // Trailing whitespace — for inline elements, look into the last text descendant
+            let trailingSpace =
+                if child.tag = "text" then
+                    let originalText = child.text |> Option.defaultValue ""
+                    let whiteSpace = child.style.WhiteSpace |> Option.defaultValue ""
                     let isNormal = whiteSpace = "" || whiteSpace = "normal"
                     if isNormal && originalText.Length > 0 && System.Char.IsWhiteSpace(originalText.[originalText.Length - 1]) then
-                        Browser.FontCache.measureTextForStyle textNode.style " "
+                        Browser.FontCache.measureTextForStyle child.style " "
                     else 0.0
-                | None -> 0.0
-            else 0.0
+                elif child.style.Display = Inline then
+                    let rec findLastText (box: MLayoutBox) =
+                        if box.tag = "text" then Some box
+                        else box.children |> List.rev |> List.tryPick findLastText
+                    match findLastText child with
+                    | Some textNode ->
+                        let originalText = textNode.text |> Option.defaultValue ""
+                        let whiteSpace = textNode.style.WhiteSpace |> Option.defaultValue ""
+                        let isNormal = whiteSpace = "" || whiteSpace = "normal"
+                        if isNormal && originalText.Length > 0 && System.Char.IsWhiteSpace(originalText.[originalText.Length - 1]) then
+                            Browser.FontCache.measureTextForStyle textNode.style " "
+                        else 0.0
+                    | None -> 0.0
+                else 0.0
 
-        let totalChildWidth = childWidth + marginLeft + marginRight + interElementSpace
-
-        // Handle <br> — force a line break
-        if child.tag = "br" then
-            let defaultH = child.style.FontSize * (child.style.LineHeight |> Option.defaultValue 1.15)
-            // An empty line still occupies a line-height's worth of space.
-            if currentLine.IsEmpty then
-                let asc = textBaseline child.style
-                lineAscent <- max lineAscent asc
-                lineDescent <- max lineDescent (max 0.0 (defaultH - asc))
-            finishLine ()
-            pendingSpace <- 0.0
-        else
-
-        // Get current line's available width (may change due to floats)
-        let lineAvailWidth = getLineWidth ()
-
-        // Check if child fits on current line
-        if currentX > 0.0 && currentX + totalChildWidth > lineAvailWidth then
-            finishLine ()
-            pendingSpace <- 0.0
-
-        // If child is too wide even for an empty line beside floats,
-        // try to drop below the shortest float
-        let mutable attempts = 0
-        while currentX = 0.0 && totalChildWidth > getLineWidth () && attempts < 10 do
-            let active = activeFloatsAt floats currentY 1.0
-            if active.IsEmpty then
-                attempts <- 10  // No floats, can't drop further
+            if child.tag = "br" then
+                // Forced line break. An otherwise-empty <br> line still reserves a
+                // line-height's worth of space (BrAscent/BrDefaultHeight).
+                let defaultH = child.style.FontSize * (child.style.LineHeight |> Option.defaultValue 1.15)
+                Some { TextLayout.breakItem 0.0 0.0 0.0 (TextRun ("", child.style, 0.0, 0.0, childBaseline, child.nodeId)) with
+                         IsBr = true; BrAscent = textBaseline child.style; BrDefaultHeight = defaultH }
+            elif child.tag = "text" && childWidth = 0.0 && leadingSpace > 0.0 then
+                // Whitespace-only text node that collapsed to zero width: keep it as a
+                // zero-width signal node so it survives relayout, and record the space.
+                let signalBox = TextRun (" ", child.style, 0.0, 0.0, childBaseline, child.nodeId)
+                Some { TextLayout.breakItem 0.0 0.0 0.0 signalBox with IsSignal = true; LeadingSpace = leadingSpace }
             else
-                // Find the float that ends soonest
-                let shortestFloat = active |> List.minBy (fun f -> f.Bottom)
-                currentY <- shortestFloat.Bottom
-                attempts <- attempts + 1
+                let inlineBox =
+                    if child.tag = "text" then
+                        TextRun (child.text |> Option.defaultValue "", child.style, childWidth, childHeight, childBaseline, child.nodeId)
+                    else
+                        InlineElement (child, childBaseline)
+                // Every line box reserves the font "strut". A line whose only content
+                // is a baseline-resting atomic box otherwise gets zero descent, so the
+                // element sits too low in e.g. align-items:end; fold the strut in.
+                let (strutAbove, strutBelow) =
+                    if isAtomic then
+                        let strutH = child.style.FontSize * (child.style.LineHeight |> Option.defaultValue 1.15)
+                        let strutAsc = textBaseline child.style
+                        (strutAsc, max 0.0 (strutH - strutAsc))
+                    else (0.0, 0.0)
+                Some { Width = childWidth; MarginLeft = marginLeft; MarginRight = marginRight
+                       Above = childAbove; Below = childBelow
+                       StrutAbove = strutAbove; StrutBelow = strutBelow
+                       LeadingSpace = leadingSpace; TrailingSpace = trailingSpace
+                       IsSignal = false; IsBr = false; BrAscent = 0.0; BrDefaultHeight = 0.0
+                       Payload = inlineBox })
 
-        // Add inter-element space before positioning (only if not at line start)
-        if currentX > 0.0 then
-            currentX <- currentX + interElementSpace
+    // Float-aware available-width band, and drop-below-shortest-float, for the breaker.
+    let widthAt y h =
+        let active = activeFloatsAt floats y h
+        availableWidthWithFloats active containerWidth
+    let dropBelow y =
+        let active = activeFloatsAt floats y 1.0
+        if List.isEmpty active then None
+        else Some ((active |> List.minBy (fun f -> f.Bottom)).Bottom)
 
-        // Apply left margin before positioning
-        currentX <- currentX + marginLeft
-
-        // Add child to current line
-        // Add child to current line
-        let inlineBox =
-            if child.tag = "text" then
-                TextRun (child.text |> Option.defaultValue "", child.style, childWidth, childHeight, childBaseline, child.nodeId)
-            else
-                InlineElement (child, childBaseline)
-
-        currentLine <- (inlineBox, currentX) :: currentLine
-        currentX <- currentX + childWidth + marginRight
-        lineAscent <- max lineAscent childAbove
-        lineDescent <- max lineDescent childBelow
-        // Every line box reserves the font "strut" — the inherited font's
-        // ascent/descent over the line-height. Text already contributes it, but a
-        // line whose only content is a baseline-resting replaced element (e.g. an
-        // icon-only <a>) otherwise gets zero descent, so the element sits too low
-        // in an align-items:end flex. Fold the strut in for atomic boxes.
-        if isAtomic then
-            let strutH = child.style.FontSize * (child.style.LineHeight |> Option.defaultValue 1.15)
-            let strutAsc = textBaseline child.style
-            lineAscent <- max lineAscent strutAsc
-            lineDescent <- max lineDescent (max 0.0 (strutH - strutAsc))
-
-        // Set pending space for the next element
-        pendingSpace <- trailingSpace
-
-    finishLine ()
-    List.rev lines
+    TextLayout.breakIntoLines items widthAt dropBelow startY
+    |> List.map (fun bl ->
+        let lineWidth = bl.Width
+        // text-align within the available width. In shrink-to-fit mode (sentinel
+        // avail width) align against the content, not the sentinel, so center/right
+        // don't push text far off-screen.
+        let alignWidth = if bl.AvailWidth > 50000.0 then lineWidth else bl.AvailWidth
+        let xOffset =
+            match textAlign with
+            | TextLayout.Right -> alignWidth - lineWidth
+            | TextLayout.Center -> (alignWidth - lineWidth) / 2.0
+            | _ -> 0.0
+        let alignedBoxes = bl.Items |> List.map (fun (box, x) -> (box, x + xOffset))
+        { LineBox = { Boxes = alignedBoxes; Width = lineWidth; Height = bl.Height; Baseline = bl.Baseline }
+          Y = bl.Y; LeftOffset = bl.LeftOffset })
 
 /// Build line boxes from inline content (no float exclusions - backward compatible)
 let buildLineBoxes (children: MLayoutBox list) (availWidth: float) (textAlign: TextLayout.TextAlign) : LineBox list =

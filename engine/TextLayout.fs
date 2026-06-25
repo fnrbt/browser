@@ -252,6 +252,119 @@ let splitAtBreakOpportunities (text: string) : string list =
     if sb.Length > 0 then pieces.Add(sb.ToString())
     if pieces.Count <= 1 then [text] else List.ofSeq pieces
 
+// ===========================================================================
+// Shared line-breaking core
+// ===========================================================================
+// One greedy line breaker, used by BOTH the measurement path
+// (layoutSegmentsWithBreak) and the on-screen inline formatting context
+// (IncrementalLayout.buildLineBoxesWithFloats). The two callers differ only in
+// (a) how they prepare items and emit output, and (b) the available-width
+// function: the measurer passes a constant width and never drops below floats;
+// the inline FC passes a float-aware width and a drop-below callback. The break
+// DECISION — and the running x / line-height / whitespace-collapse that it
+// depends on — lives here, once.
+//
+// 'p is an opaque per-item payload the caller maps back to its own box type.
+
+/// A single inline-level item handed to the breaker. Widths/spaces are already
+/// measured by the caller; the breaker only decides line membership + x.
+type BreakItem<'p> =
+    { Width: float            // content advance width (excludes horizontal margins)
+      MarginLeft: float
+      MarginRight: float
+      Above: float            // extent above the line baseline (line ascent contribution)
+      Below: float            // extent below the line baseline (line descent contribution)
+      StrutAbove: float       // extra ascent folded in unconditionally (atomic strut); 0 if none
+      StrutBelow: float       // extra descent folded in unconditionally (atomic strut); 0 if none
+      LeadingSpace: float     // collapsible whitespace before this item
+      TrailingSpace: float    // collapsible whitespace after this item
+      IsSignal: bool          // zero-width whitespace marker: records pending space, occupies no width
+      IsBr: bool              // forced line break (<br>)
+      BrAscent: float         // ascent reserved for an otherwise-empty <br> line
+      BrDefaultHeight: float  // line-height reserved for an otherwise-empty <br> line
+      Payload: 'p }
+
+/// One produced line. Items carry their natural x within the line (no alignment
+/// offset applied — each caller layers its own text-align/justify on top).
+type BreakLine<'p> =
+    { Items: ('p * float) list   // (payload, natural x), in source order
+      Y: float
+      LeftOffset: float          // left inset from floats at this line's band
+      AvailWidth: float          // available content width at this line's band
+      Width: float               // content width actually used
+      Height: float
+      Baseline: float }          // distance from line top to the shared baseline
+
+/// Default item: a plain run with no margins/spaces/strut/br.
+let breakItem (width: float) (above: float) (below: float) (payload: 'p) : BreakItem<'p> =
+    { Width = width; MarginLeft = 0.0; MarginRight = 0.0; Above = above; Below = below
+      StrutAbove = 0.0; StrutBelow = 0.0; LeadingSpace = 0.0; TrailingSpace = 0.0
+      IsSignal = false; IsBr = false; BrAscent = 0.0; BrDefaultHeight = 0.0; Payload = payload }
+
+/// Greedy break. `widthAt y lineHeight -> (availWidth, leftOffset)` answers the
+/// available band at a vertical position (float-aware for the inline FC, constant
+/// for the measurer). `dropBelow y -> Some y'` drops past the shortest float when
+/// an item cannot fit beside floats even on an empty line (None when no floats).
+let breakIntoLines (items: BreakItem<'p> list)
+                   (widthAt: float -> float -> float * float)
+                   (dropBelow: float -> float option)
+                   (startY: float) : BreakLine<'p> list =
+    let lines = ResizeArray<BreakLine<'p>>()
+    let mutable currentLine : ('p * float) list = []   // (payload, x), reversed
+    let mutable currentX = 0.0
+    let mutable lineAscent = 0.0
+    let mutable lineDescent = 0.0
+    let mutable currentY = startY
+    let mutable pendingSpace = 0.0
+    let currentLineHeight () = if lineAscent + lineDescent > 0.0 then lineAscent + lineDescent else 20.0
+    let finishLine () =
+        if not (List.isEmpty currentLine) then
+            let (availW, leftOff) = widthAt currentY (currentLineHeight ())
+            lines.Add
+                { Items = List.rev currentLine
+                  Y = currentY; LeftOffset = leftOff; AvailWidth = availW
+                  Width = currentX; Height = lineAscent + lineDescent; Baseline = lineAscent }
+            currentY <- currentY + lineAscent + lineDescent
+            currentLine <- []
+            currentX <- 0.0
+            lineAscent <- 0.0
+            lineDescent <- 0.0
+    for item in items do
+        if item.IsSignal then
+            // Whitespace-only run that collapsed to zero width: record the pending
+            // space and keep the marker in the line so it survives relayout.
+            pendingSpace <- max pendingSpace item.LeadingSpace
+            currentLine <- (item.Payload, currentX) :: currentLine
+        elif item.IsBr then
+            if List.isEmpty currentLine then
+                lineAscent <- max lineAscent item.BrAscent
+                lineDescent <- max lineDescent (max 0.0 (item.BrDefaultHeight - item.BrAscent))
+            finishLine ()
+            pendingSpace <- 0.0
+        else
+            let interElementSpace = if currentX > 0.0 then max pendingSpace item.LeadingSpace else 0.0
+            let totalChildWidth = item.Width + item.MarginLeft + item.MarginRight + interElementSpace
+            let (availW0, _) = widthAt currentY (currentLineHeight ())
+            if currentX > 0.0 && currentX + totalChildWidth > availW0 then
+                finishLine ()
+            // Too wide even for an empty line beside floats: drop below the shortest float.
+            let mutable attempts = 0
+            while currentX = 0.0 && (fst (widthAt currentY (currentLineHeight ())) < totalChildWidth) && attempts < 10 do
+                match dropBelow currentY with
+                | None -> attempts <- 10
+                | Some y -> currentY <- y; attempts <- attempts + 1
+            if currentX > 0.0 then currentX <- currentX + interElementSpace
+            currentX <- currentX + item.MarginLeft
+            currentLine <- (item.Payload, currentX) :: currentLine
+            currentX <- currentX + item.Width + item.MarginRight
+            lineAscent <- max lineAscent item.Above
+            lineDescent <- max lineDescent item.Below
+            lineAscent <- max lineAscent item.StrutAbove
+            lineDescent <- max lineDescent item.StrutBelow
+            pendingSpace <- item.TrailingSpace
+    finishLine ()
+    List.ofSeq lines
+
 /// Break a word into smaller segments at character boundaries (shared primitive above).
 let private breakWordAtChars (style: Style) (text: string) (maxWidth: float) (letterSpacing: float) : MeasuredSegment list =
     if text.Length = 0 then []
