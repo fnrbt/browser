@@ -3992,6 +3992,29 @@ let private testOverflowClipMarginExpandsClipEdge () =
         passed, sprintf "plainLeak=%d marginVisible=%d marginClipped=%d clipMargin=%A" plainLeak marginVisible marginClipped style.OverflowClipMargin
     )
 
+let private testOverflowClipsToPaddingBox () =
+    test "overflow clipping preserves border area" (fun () ->
+        let html = """<html><head><style>
+            body { margin: 0; background: white; }
+            #clip {
+                box-sizing: border-box;
+                width: 80px; height: 40px;
+                border: 10px solid blue;
+                overflow: clip;
+                background: white;
+            }
+            #child { width: 100px; height: 20px; background: red; }
+        </style></head><body><div id="clip"><div id="child"></div></div></body></html>"""
+        let fb = renderOnce html 120 60
+        let red = Color.rgba 255uy 0uy 0uy 255uy
+        let blue = Color.rgba 0uy 0uy 255uy 255uy
+        let contentRed = countColor fb 15 15 45 10 red 30
+        let borderRed = countColor fb 72 12 6 16 red 30
+        let borderBlue = countColor fb 72 12 6 16 blue 30
+        let passed = contentRed > 100 && borderRed = 0 && borderBlue > 50
+        passed, sprintf "contentRed=%d borderRed=%d borderBlue=%d" contentRed borderRed borderBlue
+    )
+
 let private testOrderedListPresentationalHints () =
     test "Ordered list presentational hints affect marker text" (fun () ->
         let html = """<html><head><style>
@@ -4961,6 +4984,7 @@ let runAll () =
     testTextOverflowEllipsisRequiresClipAndNowrap()
     testOverflowClipClipsWithoutScrollbar()
     testOverflowClipMarginExpandsClipEdge()
+    testOverflowClipsToPaddingBox()
     testOrderedListPresentationalHints()
 
     printfn ""

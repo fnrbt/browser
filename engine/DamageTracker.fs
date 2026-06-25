@@ -145,8 +145,13 @@ let rec paintClipped (box: MLayoutBox) (dirtyRects: Rect list) (absX: float) (ab
             | _ -> false
 
         if shouldClip then
+            let border = box.style.BoxModel.Border
             let clipMargin = if hasOverflowClip then box.style.OverflowClipMargin |> Option.defaultValue 0.0 else 0.0
-            ops.Add(SaveClip(x - clipMargin, y - clipMargin, box.width + clipMargin * 2.0, box.height + clipMargin * 2.0))
+            let clipX = x + border.Left.Width - clipMargin
+            let clipY = y + border.Top.Width - clipMargin
+            let clipWidth = max 0.0 (box.width - border.Left.Width - border.Right.Width) + clipMargin * 2.0
+            let clipHeight = max 0.0 (box.height - border.Top.Width - border.Bottom.Width) + clipMargin * 2.0
+            ops.Add(SaveClip(clipX, clipY, clipWidth, clipHeight))
 
         // Children (recursively, still clipped)
         for child in box.children do

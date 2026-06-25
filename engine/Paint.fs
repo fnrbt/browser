@@ -2517,13 +2517,18 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
         | _ -> false
 
     if shouldClip then
+        let border = style.BoxModel.Border
         let clipMargin = if hasOverflowClip then style.OverflowClipMargin |> Option.defaultValue 0.0 else 0.0
-        let clipX = x - clipMargin
-        let clipY = y - clipMargin
-        let clipWidth = box.width + clipMargin * 2.0
-        let clipHeight = box.height + clipMargin * 2.0
-        // Clip to the rounded border-box when the container has a border-radius
-        // (e.g. overflow:hidden thumbnail rounding the image inside); else a plain rect.
+        let paddingX = x + border.Left.Width
+        let paddingY = y + border.Top.Width
+        let paddingWidth = max 0.0 (box.width - border.Left.Width - border.Right.Width)
+        let paddingHeight = max 0.0 (box.height - border.Top.Width - border.Bottom.Width)
+        let clipX = paddingX - clipMargin
+        let clipY = paddingY - clipMargin
+        let clipWidth = paddingWidth + clipMargin * 2.0
+        let clipHeight = paddingHeight + clipMargin * 2.0
+        // Overflow clips to the padding box. For rounded boxes, approximate the
+        // padding-box corner curve by reusing the existing radius path machinery.
         (match getCornerRadii style with
          | Some (tl, tr, br, bl) ->
             if hasEllipticalRadius style then
@@ -2532,7 +2537,7 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
                 | None -> ops.Add(SaveClipPath (roundedRectPathData clipX clipY clipWidth clipHeight tl tr br bl))
             else ops.Add(SaveClipPath (roundedRectPathData clipX clipY clipWidth clipHeight tl tr br bl))
          | None -> ops.Add(SaveClip(clipX, clipY, clipWidth, clipHeight)))
-        clipWidthStack.Push(box.width)
+        clipWidthStack.Push(clipWidth)
 
     // Apply scroll offset for this box
     let mutable scrollSy = 0.0
