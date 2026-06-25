@@ -1812,6 +1812,43 @@ let private testUaDtNormalWeightDefault () =
             Browser.Cascade.documentUaRuleCount <- prevUaCount
     )
 
+let private testUaDetailsSummaryDisclosureMarker () =
+    test "UA default summary disclosure marker follows details open state" (fun () ->
+        let sheet = Browser.CssParser.parse Browser.UserAgentCss.css
+        let prevUaCount = Browser.Cascade.documentUaRuleCount
+        Browser.Cascade.documentUaRuleCount <- sheet.Length
+        try
+            let ctx = Browser.Units.Context.defaults
+            let summary = Browser.Dom.Element ("summary", Browser.Dom.HTML, [], [])
+            let siblingCtx: Browser.Cascade.SiblingContext option =
+                Some { Index = 0; TotalSiblings = 1; TypeIndex = 0; TypeCount = 1; TagName = "summary" }
+            let matchCtx parent : Browser.Cascade.MatchContext option =
+                Some {
+                    Ancestors = [parent]
+                    AncestorSiblingCtxs = [None]
+                    PrecedingSiblings = []
+                    FollowingSiblings = []
+                    SiblingCtx = siblingCtx
+                    ChildCount = 0
+                    IsRoot = false
+                    HasFocusedDescendant = false
+                }
+            let closedParent = Browser.Dom.Element ("details", Browser.Dom.HTML, [], [summary])
+            let openParent = Browser.Dom.Element ("details", Browser.Dom.HTML, [("open", "")], [summary])
+            let closedStyle, _ =
+                Browser.Cascade.computeElementStyleResolved ctx sheet summary Map.empty None siblingCtx (matchCtx closedParent)
+            let openStyle, _ =
+                Browser.Cascade.computeElementStyleResolved ctx sheet summary Map.empty None siblingCtx (matchCtx openParent)
+            let passed =
+                closedStyle.Display = Browser.Style.ListItem
+                && closedStyle.ListStyleType = Some Browser.Style.DisclosureClosed
+                && openStyle.Display = Browser.Style.ListItem
+                && openStyle.ListStyleType = Some Browser.Style.DisclosureOpen
+            passed, sprintf "closed=(%A,%A) open=(%A,%A)" closedStyle.Display closedStyle.ListStyleType openStyle.Display openStyle.ListStyleType
+        finally
+            Browser.Cascade.documentUaRuleCount <- prevUaCount
+    )
+
 let private testTransitionInterpolationMargin () =
     test "Transition interpolation: margin-top" (fun () ->
         let s1 = { Browser.Style.Style.defaults with BoxModel = { Browser.Style.Style.defaults.BoxModel with Margin = { Top = 0.0; Right = 0.0; Bottom = 0.0; Left = 0.0 } } }
@@ -3897,6 +3934,7 @@ let runAll () =
     testUaInlineElementDefaults()
     testUaHrInsetBorderDefault()
     testUaDtNormalWeightDefault()
+    testUaDetailsSummaryDisclosureMarker()
     testTransitionInterpolationMargin()
     testTransitionInterpolationFontSize()
     testTransitionInterpolationBorderRadius()

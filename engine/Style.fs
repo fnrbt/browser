@@ -85,6 +85,7 @@ type ListStyleType =
     | Decimal | DecimalLeadingZero
     | LowerAlpha | UpperAlpha
     | LowerRoman | UpperRoman
+    | DisclosureClosed | DisclosureOpen
 
 type ListStylePosition = Inside | Outside
 

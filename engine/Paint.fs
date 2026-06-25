@@ -2464,6 +2464,16 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
                 let bulletX = if isInside then x + 2.0 else x - 13.0
                 ops.Add(SetFillColor style.Color)
                 ops.Add(FillRect(bulletX, bulletY, 6.0, 6.0))
+            | Some Style.DisclosureClosed ->
+                let cy = y + style.FontSize / 2.0
+                let cx = if isInside then x + 6.0 else x - 10.0
+                ops.Add(SetFillColor style.Color)
+                ops.Add(FillPolygon [(cx - 3.0, cy - 5.0); (cx - 3.0, cy + 5.0); (cx + 5.0, cy)])
+            | Some Style.DisclosureOpen ->
+                let cy = y + style.FontSize / 2.0
+                let cx = if isInside then x + 6.0 else x - 10.0
+                ops.Add(SetFillColor style.Color)
+                ops.Add(FillPolygon [(cx - 5.0, cy - 3.0); (cx + 5.0, cy - 3.0); (cx, cy + 5.0)])
             | Some Style.Decimal ->
                 let numberText = sprintf "%d." markerNumber
                 ops.Add(SetFillColor style.Color)

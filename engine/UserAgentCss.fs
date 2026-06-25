@@ -16,8 +16,10 @@ body {
 
 /* Block elements */
 div, p, main, section, article, aside, nav, header, footer, figure, figcaption,
-blockquote, pre, hr, address, details, summary, center,
+blockquote, pre, hr, address, details, center,
 fieldset, legend, form, menu, dir, listing, xmp, plaintext, search, dialog { display: block; }
+summary { display: list-item; list-style-type: disclosure-closed; }
+details[open] > summary { list-style-type: disclosure-open; }
 center { text-align: center; }
 address { font-style: italic; }
 

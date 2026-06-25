@@ -43,7 +43,7 @@ Risky refactors are developed on `spec-compliance-experimental` (branched off
 Still on the risky list / incomplete: table layout, RTL/bidi, `@layer` ordering, and the
 remaining layout hooks for quirks mode. WHATWG HTML tree construction itself has landed.
 
-**Regression gate found.** `--test` runs the **sim/layout tests first** (160/160 passing on this
+**Regression gate found.** `--test` runs the **sim/layout tests first** (161/161 passing on this
 branch — my changes cause no layout regressions) and storage (all passing) before the JS-runtime
 tests. The JS-runtime / chrome / dom-fixture failures (~10) are all the in-progress CPS refactor's
 JS-engine issues (Timer/microtask globals, DOM bridge), unrelated to any CSS/layout change here.
@@ -302,13 +302,13 @@ work (per-line/cross-inline bidi, `@layer` nesting/details, quirks-mode layout c
   overflowing; a 200px button centers its label) and sim 137/137, storage 44/44 (`UserAgentCss.fs`).**
 
 ### Low
-- [~] **`mark { background-color:#ff0; color:#000 }` added (experimental) — verified headlessly
+- [x] **`mark { background-color:#ff0; color:#000 }` added (experimental) — verified headlessly
   (highlighted text renders with a yellow background); sim 137/137, storage 44/44.**
   `font-size:larger/smaller` now resolves relative to the parent and UA `big`/`small` use those
   keywords. UA `q` now emits generated open/close quotes, `nobr` uses `white-space:nowrap`, and
   `pre[wrap]` uses `white-space:pre-wrap`. `abbr[title]` now gets a dotted underline via
   `text-decoration` shorthand expansion. UA `hr` now uses an inset border, and non-spec `dt{bold}`
-  was removed. Still missing: details/summary marker.
+  was removed. `summary` now uses `display:list-item` with closed/open disclosure markers.
 
 ## 3. CSS Syntax (`CssParser.fs`) vs Syntax-3
 
@@ -642,7 +642,7 @@ work (per-line/cross-inline bidi, `@layer` nesting/details, quirks-mode layout c
   `display:table-row-group` wrapper renders as a real table (visual-verified, was blank).
   `display:table-column`/`table-column-group` now contribute column width hints even without
   `<col>` tags, `display:table-caption` is found by display and positioned above/below the grid,
-  and `display:list-item` generates a marker. Sim 160/160. Still: inline-table inline-level flow,
+  and `display:list-item` generates a marker. Sim 161/161. Still: inline-table inline-level flow,
   caption participating in table width.
 
 ### Med

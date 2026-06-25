@@ -2091,7 +2091,8 @@ let expandShorthand (decl: MatchedDecl) : MatchedDecl list =
             let parts = value.Split([|' '|], System.StringSplitOptions.RemoveEmptyEntries)
             let results = ResizeArray<MatchedDecl>()
             let typeKeywords = ["disc"; "circle"; "square"; "decimal"; "decimal-leading-zero";
-                                "lower-alpha"; "upper-alpha"; "lower-roman"; "upper-roman"; "none"]
+                                "lower-alpha"; "upper-alpha"; "lower-roman"; "upper-roman";
+                                "disclosure-closed"; "disclosure-open"; "none"]
             let positionKeywords = ["inside"; "outside"]
             for part in parts do
                 let partLower = part.ToLower()
@@ -2477,7 +2478,7 @@ let getElementDefaultDisplay (tagName: string) : Value =
     // icons in text break onto their own line.
     | "img" | "svg" | "button" | "input" | "select" | "textarea" -> Keyword "inline-block"
     // List items
-    | "li" -> Keyword "list-item"
+    | "li" | "summary" -> Keyword "list-item"
     // Table elements
     | "table" -> Keyword "table"
     | "tr" -> Keyword "table-row"
@@ -2573,6 +2574,8 @@ let applyUADefaults (tagName: string) (style: Map<string, Value>) : Map<string, 
         s <- Map.add "margin-top" (Length (1.0, "em")) s
         s <- Map.add "margin-bottom" (Length (1.0, "em")) s
         s <- Map.add "padding-left" (Length (40.0, "px")) s
+    | "summary" ->
+        s <- Map.add "list-style-type" (Keyword "disclosure-closed") s
     // Underline / strikethrough
     | "u" | "ins" ->
         s <- Map.add "text-decoration" (Keyword "underline") s
@@ -4737,6 +4740,8 @@ let valueToStyle (ctx: Units.Context) (computed: Map<string, Value>) : Style.Sty
             | Some (Keyword "upper-alpha") -> Some Style.UpperAlpha
             | Some (Keyword "lower-roman") -> Some Style.LowerRoman
             | Some (Keyword "upper-roman") -> Some Style.UpperRoman
+            | Some (Keyword "disclosure-closed") -> Some Style.DisclosureClosed
+            | Some (Keyword "disclosure-open") -> Some Style.DisclosureOpen
             | _ -> None
 
         ListStylePosition =
