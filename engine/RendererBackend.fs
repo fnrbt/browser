@@ -128,6 +128,13 @@ let private pointsToPath (points: (float * float) list) (close: bool) : R.PathSe
 let private rectPath x y w h : R.PathSeg list =
     [ R.MoveTo(R.vec2 x y); R.LineTo(R.vec2 (x+w) y); R.LineTo(R.vec2 (x+w) (y+h)); R.LineTo(R.vec2 x (y+h)); R.Close ]
 
+/// Fill path for a gradient background: a rounded rect when the box has a
+/// border-radius (so the gradient clips to the corners), else a plain rect.
+let private gradientFillPath x y w h (radius: float option) : R.PathSeg list =
+    match radius with
+    | Some r when r > 0.0 -> Renderer.Raster.roundedRectPath (R.rect x y w h) (r * 1.0<R.px>)
+    | _ -> rectPath x y w h
+
 // ============================================================================
 // Gradient angle to p0/p1 conversion
 // ============================================================================
@@ -498,23 +505,23 @@ let rec translate (ops: DrawOp list) : Renderer.Cmd list =
                 [R.DropShadow(offsetX, offsetY, int blur, c)],
                 [Renderer.Cmd.DrawGlyphs(R.vec2 0.0 0.0, [run], R.Solid c)]))
 
-        | FillLinearGradient(x, y, w, h, angle, stops, _radius, repeating) ->
+        | FillLinearGradient(x, y, w, h, angle, stops, radius, repeating) ->
             let (p0, p1) = linearGradientEndpoints x y w h angle
             let spread = if repeating then R.Repeat else R.Pad
             let paint = R.LinearGradient(p0, p1, toGradientStops stops, spread)
-            emit (Renderer.Cmd.FillPath(rectPath x y w h, paint, R.NonZero))
+            emit (Renderer.Cmd.FillPath(gradientFillPath x y w h radius, paint, R.NonZero))
 
-        | FillRadialGradient(x, y, w, h, cx, cy, r, stops, _radius, repeating) ->
+        | FillRadialGradient(x, y, w, h, cx, cy, r, stops, radius, repeating) ->
             let spread = if repeating then R.Repeat else R.Pad
             let paint = R.RadialGradient(R.vec2 cx cy, (max 0.0 r) * 1.0<R.px>, toGradientStops stops, spread)
-            emit (Renderer.Cmd.FillPath(rectPath x y w h, paint, R.NonZero))
+            emit (Renderer.Cmd.FillPath(gradientFillPath x y w h radius, paint, R.NonZero))
 
-        | FillConicGradient(x, y, w, h, fromAngle, atXPct, atYPct, stops, _radius, _repeating) ->
+        | FillConicGradient(x, y, w, h, fromAngle, atXPct, atYPct, stops, radius, _repeating) ->
             let cx = x + w * (atXPct / 100.0)
             let cy = y + h * (atYPct / 100.0)
             let startAngle = (fromAngle - 90.0) * System.Math.PI / 180.0
             let paint = R.ConicGradient(R.vec2 cx cy, startAngle, toGradientStops stops, R.Pad)
-            emit (Renderer.Cmd.FillPath(rectPath x y w h, paint, R.NonZero))
+            emit (Renderer.Cmd.FillPath(gradientFillPath x y w h radius, paint, R.NonZero))
 
         | SaveLayerWithFilters(_x, _y, _w, _h, filters) ->
             let inner = ResizeArray<Renderer.Cmd>()

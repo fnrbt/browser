@@ -1053,8 +1053,11 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
                         ops.Add(DrawImage(posX, posY, finalW, finalH, bitmap))
                 | Error _ -> ()
             | None -> ()
-        // Background gradient layers (above color/image; last-listed paints first)
-        let bgRadius = style.BorderRadius
+        // Background gradient layers (above color/image; last-listed paints first).
+        // Use the resolved corner radius (getCornerRadii) rather than the raw
+        // uniform field — the `border-radius` shorthand expands to the per-corner
+        // longhands, so style.BorderRadius is None for e.g. `border-radius: 40px`.
+        let bgRadius = match getCornerRadii style with Some (tl, _, _, _) -> Some tl | None -> None
         for gradient in List.rev style.BackgroundGradients do
             match gradient with
             | Style.LinearGradient (dir, stops, repeating) ->
