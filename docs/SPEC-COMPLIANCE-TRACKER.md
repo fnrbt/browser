@@ -809,7 +809,8 @@ work (per-line/cross-inline bidi, `@layer` nesting/details, quirks-mode layout c
 - [~] `capitalize` now breaks on any whitespace, titlecases the first *letter* (skipping
   leading punctuation/digits), and leaves the rest of each word unchanged (CSS Text §2.1):
   `iPhone`→`IPhone`, `(quick)`→`(Quick)` (fsi-verified). Still locale-insensitive (no Turkish
-  casing). Separately: CJK breaking codepoint-range; `oblique <angle>`; letter-spacing n-1.
+  casing). Letter spacing is now regression-covered as inter-letter gaps only (single glyph has no
+  trailing gap, two glyphs get one gap). Separately: CJK breaking codepoint-range; `oblique <angle>`.
 - [x] **OK**: family fallback iteration, generic→fontconfig, half-leading model.
 
 ## 11. `display` & formatting contexts (Display-3)

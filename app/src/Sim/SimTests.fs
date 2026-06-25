@@ -3021,6 +3021,26 @@ let private testInlineWordSpacingAffectsLayout () =
         | _ -> false, "Could not find A/B text boxes"
     )
 
+let private testLetterSpacingAddsInterLetterGapsOnly () =
+    test "letter-spacing adds inter-letter gaps only" (fun () ->
+        let textWidth txt =
+            let html = sprintf """<html><head><style>
+                body { margin: 0; }
+                .t { font-family: sans-serif; font-size: 20px; line-height: 1; letter-spacing: 20px; }
+            </style></head><body><div class="t">%s</div></body></html>""" txt
+            let root = layoutFor html 300.0
+            textBoxes root |> List.tryHead
+        match textWidth "A", textWidth "AA" with
+        | Some single, Some pair ->
+            let baseSingle = Browser.FontCache.measureTextForStyle single.style "A"
+            let basePair = Browser.FontCache.measureTextForStyle pair.style "AA"
+            let singleNoTrailingGap = abs (single.width - baseSingle) < 1.0
+            let pairHasOneGap = abs (pair.width - (basePair + 20.0)) < 1.0
+            let passed = singleNoTrailingGap && pairHasOneGap
+            passed, sprintf "single=%.2f baseSingle=%.2f pair=%.2f expectedPair=%.2f" single.width baseSingle pair.width (basePair + 20.0)
+        | _ -> false, "Could not find text boxes"
+    )
+
 let private testInlineJustifyExpandsFirstLineGaps () =
     test "text-align:justify expands inline formatting gaps" (fun () ->
         let gapFor align =
@@ -4951,6 +4971,7 @@ let runAll () =
     testCssClassSelector()
     testDescendantVsCompoundSelector()
     testInlineWordSpacingAffectsLayout()
+    testLetterSpacingAddsInterLetterGapsOnly()
     testInlineJustifyExpandsFirstLineGaps()
     testBdoRtlOverridesTextOrder()
     testVerticalAlignTextTopBottom()
