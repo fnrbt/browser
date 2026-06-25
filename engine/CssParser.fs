@@ -1139,53 +1139,112 @@ let private skipWS (state: ParserState<Token>) =
     while cssAtWhitespace state do
         cssAdvanceToken state |> ignore
 
-/// CSS dimension units — a number immediately followed by one of these is a single
-/// <dimension>/<percentage> token (no space when reconstructing the value string).
-let private cssUnits =
-    System.Collections.Generic.HashSet<string>(
-        [ "px"; "em"; "rem"; "ex"; "ch"; "cap"; "ic"; "lh"; "rlh"
-          "vw"; "vh"; "vmin"; "vmax"; "vi"; "vb"
-          "svw"; "svh"; "svmin"; "svmax"; "svi"; "svb"
-          "lvw"; "lvh"; "lvmin"; "lvmax"; "lvi"; "lvb"
-          "dvw"; "dvh"; "dvmin"; "dvmax"; "dvi"; "dvb"
-          "cm"; "mm"; "q"; "in"; "pt"; "pc"
-          "deg"; "grad"; "rad"; "turn"
-          "s"; "ms"; "hz"; "khz"
-          "dpi"; "dpcm"; "dppx"; "x"; "fr" ],
-        System.StringComparer.OrdinalIgnoreCase)
+// ============================================================================
+// CSS Syntax-3 component-value tree
+// ============================================================================
+// A structured representation of a declaration value (CSS Syntax §5.4): instead
+// of heuristically restringifying the token stream (parseValueTokens, which drops
+// the author's whitespace and re-inserts it — producing `translate(-5px,  -5px)`
+// double-spaces and unit-whitelist gluing), values parse into a faithful tree of
+// preserved tokens, functions, and simple blocks. serializeComponentValues then
+// round-trips it losslessly. This is the canonical value model; the typed `Value`
+// parser still consumes the (now-faithful) serialization.
 
-let parseValueTokens (tokens: Token list) =
-    // Reconstruct value string, preserving function call syntax
-    // Track if previous was a number to avoid spacing before units like "px", "em", "fr"
-    let rec loop acc prevWasNumber tokens =
-        match tokens with
-        | [] -> String.concat "" (List.rev acc)
-        | (TIdent s) :: rest ->
-            // Glue to a preceding number only when this ident is an actual CSS unit, so a
-            // dimension like `30px`/`2fr` stays joined while a keyword like `fill`/`grid`/`bold`
-            // keeps its space (the old ≤4-char heuristic mis-glued e.g. `30 fill` → `30fill`).
-            let isUnit = cssUnits.Contains s
-            let prefix = if acc.IsEmpty || List.head acc = "(" || (prevWasNumber && isUnit) then "" else " "
-            loop ((prefix + s) :: acc) false rest
-        | (TString s) :: rest ->
-            let prefix = if acc.IsEmpty || List.head acc = "(" then "" else " "
-            loop ((prefix + "\"" + s + "\"") :: acc) false rest
-        | (THash s) :: rest ->
-            let prefix = if acc.IsEmpty || List.head acc = "(" then "" else " "
-            loop ((prefix + "#" + s) :: acc) false rest
-        | (TNumber n) :: rest ->
-            let prefix = if acc.IsEmpty || List.head acc = "(" then "" else " "
-            loop ((prefix + string n) :: acc) true rest
-        | TLParen :: rest -> loop ("(" :: acc) false rest
-        | TRParen :: rest -> loop (")" :: acc) false rest
-        | TComma :: rest -> loop (", " :: acc) false rest
-        | TPercent :: rest -> loop ("%" :: acc) false rest  // % attaches to previous number
-        | TMinus :: rest -> loop (" - " :: acc) false rest   // Subtraction operator
-        | TSlash :: rest -> loop (" / " :: acc) false rest   // Division operator
-        | TPlus :: rest -> loop (" + " :: acc) false rest    // Addition operator (also used in calc)
-        | TStar :: rest -> loop (" * " :: acc) false rest    // Multiplication operator
-        | _ :: rest -> loop acc false rest
-    loop [] false tokens
+type ComponentValue =
+    | CvIdent of string
+    | CvNumber of float
+    | CvDimension of float * string          // value, unit (e.g. 5,"px")
+    | CvPercentage of float
+    | CvString of string
+    | CvHash of string
+    | CvComma
+    | CvDelim of string                      // a single preserved delimiter (-, +, *, /, >, ~, =, .)
+    | CvWhitespace
+    | CvFunction of string * ComponentValue list   // name + argument component values (incl commas/ws)
+    | CvBlock of string * ComponentValue list      // "(" | "[" | "{" + contents
+
+/// Format a CSS number without a trailing ".0" (5.0 → "5", 0.5 → "0.5", -5.0 → "-5").
+let private fmtCssNumber (n: float) : string =
+    if System.Double.IsNaN n || System.Double.IsInfinity n then "0"
+    elif n = floor n && abs n < 1e15 then sprintf "%d" (int64 n)
+    else n.ToString("0.################", System.Globalization.CultureInfo.InvariantCulture)
+
+/// Parse a declaration value's token list into a component-value tree
+/// (CSS Syntax §5.4.7 "consume a list of component values").
+let parseComponentValues (tokens: Token list) : ComponentValue list =
+    let arr = List.toArray tokens
+    let n = arr.Length
+    // Consume component values from `start` until `closer` (or EOF). Returns
+    // (values, indexAfterCloser). Functions/blocks recurse.
+    let rec consume (start: int) (closer: Token option) : ComponentValue list * int =
+        let out = ResizeArray<ComponentValue>()
+        let mutable i = start
+        let mutable stop = false
+        while not stop && i < n do
+            let tok = arr.[i]
+            match closer with
+            | Some c when tok = c -> i <- i + 1; stop <- true
+            | _ ->
+                match tok with
+                | TWhitespace -> out.Add CvWhitespace; i <- i + 1
+                | TComma -> out.Add CvComma; i <- i + 1
+                | TString s -> out.Add (CvString s); i <- i + 1
+                | THash s -> out.Add (CvHash s); i <- i + 1
+                | TLParen -> let (inner, ni) = consume (i + 1) (Some TRParen) in out.Add (CvBlock ("(", inner)); i <- ni
+                | TLBracket -> let (inner, ni) = consume (i + 1) (Some TRBracket) in out.Add (CvBlock ("[", inner)); i <- ni
+                | TLBrace -> let (inner, ni) = consume (i + 1) (Some TRBrace) in out.Add (CvBlock ("{", inner)); i <- ni
+                | TRParen | TRBracket | TRBrace -> i <- i + 1   // unmatched closer: drop (error recovery)
+                | TNumber num ->
+                    // A number immediately followed (no whitespace token) by an ident is a
+                    // <dimension>; by '%' is a <percentage>; otherwise a bare <number>.
+                    if i + 1 < n && (match arr.[i + 1] with TIdent _ -> true | _ -> false) then
+                        let unit = match arr.[i + 1] with TIdent u -> u | _ -> ""
+                        out.Add (CvDimension (num, unit)); i <- i + 2
+                    elif i + 1 < n && arr.[i + 1] = TPercent then
+                        out.Add (CvPercentage num); i <- i + 2
+                    else
+                        out.Add (CvNumber num); i <- i + 1
+                | TIdent name ->
+                    // An ident immediately followed by '(' is a function.
+                    if i + 1 < n && arr.[i + 1] = TLParen then
+                        let (args, ni) = consume (i + 2) (Some TRParen)
+                        out.Add (CvFunction (name, args)); i <- ni
+                    else
+                        out.Add (CvIdent name); i <- i + 1
+                | TPercent -> out.Add (CvDelim "%"); i <- i + 1   // stray % (no preceding number)
+                | TMinus -> out.Add (CvDelim "-"); i <- i + 1
+                | TPlus -> out.Add (CvDelim "+"); i <- i + 1
+                | TStar -> out.Add (CvDelim "*"); i <- i + 1
+                | TSlash -> out.Add (CvDelim "/"); i <- i + 1
+                | TDot -> out.Add (CvDelim "."); i <- i + 1
+                | TColon -> out.Add (CvDelim ":"); i <- i + 1
+                | TGt -> out.Add (CvDelim ">"); i <- i + 1
+                | TTilde -> out.Add (CvDelim "~"); i <- i + 1
+                | TEquals -> out.Add (CvDelim "="); i <- i + 1
+                | TExclamation -> out.Add (CvDelim "!"); i <- i + 1
+                | TEof -> stop <- true
+                | _ -> i <- i + 1   // TSemi/TAt*/attribute-ops shouldn't appear inside a value; skip
+        (List.ofSeq out, i)
+    fst (consume 0 None)
+
+/// Serialize a component-value tree back to a faithful CSS string (CSS Syntax §"serialization").
+let rec serializeComponentValues (cvs: ComponentValue list) : string =
+    let sb = System.Text.StringBuilder()
+    let closeOf op = match op with "(" -> ")" | "[" -> "]" | "{" -> "}" | _ -> ""
+    for cv in cvs do
+        match cv with
+        | CvIdent s -> sb.Append s |> ignore
+        | CvNumber num -> sb.Append (fmtCssNumber num) |> ignore
+        | CvDimension (num, unit) -> sb.Append (fmtCssNumber num) |> ignore; sb.Append unit |> ignore
+        | CvPercentage num -> sb.Append (fmtCssNumber num) |> ignore; sb.Append '%' |> ignore
+        | CvString s -> sb.Append '"' |> ignore; sb.Append s |> ignore; sb.Append '"' |> ignore
+        | CvHash s -> sb.Append '#' |> ignore; sb.Append s |> ignore
+        | CvComma -> sb.Append ',' |> ignore
+        | CvDelim d -> sb.Append d |> ignore
+        | CvWhitespace -> sb.Append ' ' |> ignore
+        | CvFunction (name, args) -> sb.Append name |> ignore; sb.Append '(' |> ignore; sb.Append (serializeComponentValues args) |> ignore; sb.Append ')' |> ignore
+        | CvBlock (op, inner) -> sb.Append op |> ignore; sb.Append (serializeComponentValues inner) |> ignore; sb.Append (closeOf op) |> ignore
+    sb.ToString()
 
 /// Round a float channel value to the nearest 8-bit value, clamped to [0,255].
 /// CSS Color 4 serializes channels by rounding to nearest (not truncating).
@@ -2782,7 +2841,10 @@ and private parseDeclaration state =
         let cleanTokens = ResizeArray<Token>()
         for idx in 0 .. cleanEnd do
             cleanTokens.Add valueTokens.[idx]
-        let valueStr = parseValueTokens (List.ofSeq cleanTokens)
+        // Build the CSS Syntax-3 component-value tree and serialize it faithfully — this
+        // preserves the author's whitespace and signed dimensions instead of the old
+        // heuristic restringify (which produced `translate(-5px,  -5px)` and broke `14px/1.5`).
+        let valueStr = (serializeComponentValues (parseComponentValues (List.ofSeq cleanTokens))).Trim()
         cssMatchSemi state |> ignore
         // Custom properties (CSS Variables): names are case-SENSITIVE (--Foo ≠ --foo) and the
         // value is an arbitrary token stream preserved verbatim (not parsed/typed/lowercased) —

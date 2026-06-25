@@ -101,12 +101,20 @@ HTML tree construction — adoption agency / foster parenting / implied html-hea
   `display:table-caption` work regardless of tag (all visual-verified, sim 137/137). Remaining:
   `table-column/-column-group`, `inline-table` inline-level flow, `run-in`, and the residual
   tag-name checks elsewhere in layout/paint.
-- [~] **R2 — CSS value parsing is still a string round-trip, but the worst symptoms are fixed.**
-  Custom properties are now preserved verbatim (case-sensitive names, raw token-stream values
-  parsed at `var()` time); `background: var(--x)` routes to image+color; `border-image` shorthand
-  is parsed (url stripped before the slice/`/` split). Still string-based at core: no real
-  `<dimension>`/`<function>` component-value tree, units/angles outside the whitelist, lossy
-  reconstruction heuristic (e.g. `30fill` gluing), `@media`/`@supports` preludes.
+- [~] **R2 — CSS values now parse into a real CSS Syntax-3 component-value tree.** `ComponentValue`
+  (ident / number / `<dimension>` / `<percentage>` / string / hash / comma / delim / whitespace /
+  **function** / simple block) + `parseComponentValues` (CSS Syntax §5.4: combines sign+number+unit
+  into a dimension by token *adjacency*, number+`%` into a percentage, ident+`(` into a function,
+  recursing into blocks) + `serializeComponentValues` (faithful, preserves the author's whitespace).
+  `parseDeclaration` now builds the tree and serializes it, **replacing the lossy heuristic
+  restringify** (`parseValueTokens` + the unit whitelist are deleted). This kills the spurious
+  spacing — `translate(-5px,-5px)` no longer becomes `translate(-5px,  -5px)`, `rgb(255,0,0)` keeps
+  its form, and the font shorthand `14px/1.5` stays glued (was broken to `14px /  1.5`). Verified on
+  a 30-value diff (21 now serialize more faithfully, 0 regressions), 137/137 sim, and a
+  transforms/gradients/shadow/font/calc render. Custom properties still preserved verbatim.
+  Remaining (smaller): route the typed `Value`/`calc`/gradient/transform parsers to consume the tree
+  directly instead of re-parsing the serialization; `@media`/`@supports` prelude trees; raw
+  number-text preservation for custom props (numbers currently round-trip through `float`).
 - [~] **R3 — Cascade has no origin / layer / explicit-defaulting model** (`MatchedDecl` =
   property/value/specificity/order/important). **`inherit/initial/unset/revert` now resolved;
   `MatchedDecl.LayerOrder` + §6.1 layer precedence landed (experimental) — see `@layer` item.**
