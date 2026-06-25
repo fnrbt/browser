@@ -1568,6 +1568,27 @@ let private testTablePercentColumnWidthsUseTableWidth () =
         sprintf "redWide=%d redLeak=%d greenRemainder=%d" redWide redLeak greenRemainder
     )
 
+let private testTableCaptionWidthParticipatesInAutoTableWidth () =
+    test "table caption width participates in auto table width" (fun () ->
+        let html = """<html><head><style>
+            body { margin: 0; background: white; }
+            table { border-spacing: 0; table-layout: auto; margin: 0; }
+            caption { width: 160px; height: 20px; padding: 0; background: blue; color: transparent; }
+            td { width: 40px; height: 20px; padding: 0; background: red; }
+        </style></head><body>
+            <table><caption>caption</caption><tr><td></td></tr></table>
+        </body></html>"""
+        let fb = renderOnce html 220 60
+        let blue = Color.rgba 0uy 0uy 255uy 255uy
+        let red = Color.rgba 255uy 0uy 0uy 255uy
+        let captionLeft = countColor fb 5 5 40 10 blue 30
+        let captionRight = countColor fb 115 5 40 10 blue 30
+        let cellStretched = countColor fb 115 25 40 10 red 30
+        let passed = captionLeft > 300 && captionRight > 300 && cellStretched > 300
+        passed,
+        sprintf "captionLeft=%d captionRight=%d cellStretched=%d" captionLeft captionRight cellStretched
+    )
+
 let private testAnonymousTableCellsFormRow () =
     test "anonymous table cells form a row" (fun () ->
         let html = """<html><head><style>
@@ -4112,6 +4133,7 @@ let runAll () =
     testDisplayTableColumnSizesCssTables()
     testTablePercentCellWidthsUseTableWidth()
     testTablePercentColumnWidthsUseTableWidth()
+    testTableCaptionWidthParticipatesInAutoTableWidth()
     testAnonymousTableCellsFormRow()
     testInlineTableStaysInlineLevel()
     testRunInDisplayComputed()

@@ -2792,10 +2792,18 @@ let rec layoutIncremental
                         match style.BoxModel.MaxWidth with
                         | Some mw -> mw
                         | None -> System.Double.MaxValue
+                    let captionBox = childList |> List.tryFind (fun c -> c.style.Display = TableCaption)
+                    let captionWidthContribution =
+                        match captionBox with
+                        | Some caption ->
+                            match absoluteStyleWidth caption with
+                            | Some w -> w
+                            | None -> cellMaxContentWidth caption
+                        | None -> 0.0
                     let tableWidth =
                         match style.Width with
                         | Some w -> min w maxWConstraint
-                        | None -> min (sumMax + spacingWidth + inset.Left + inset.Right) maxWConstraint
+                        | None -> min (max (sumMax + spacingWidth + inset.Left + inset.Right) captionWidthContribution) maxWConstraint
                     let availableForCols = tableWidth - spacingWidth - inset.Left - inset.Right
                     let percentColumnWidths =
                         Array.init numCols (fun col ->
@@ -2909,8 +2917,7 @@ let rec layoutIncremental
                     // width. Re-lay-it-out at the table width so its (UA-centered) text is placed
                     // correctly — it was initially laid out as a generic block at a different width.
                     let relaidCaption =
-                        childList |> List.tryFind (fun c -> c.style.Display = TableCaption)
-                        |> Option.map (fun c -> relayoutCellContent c tableWidth)
+                        captionBox |> Option.map (fun c -> relayoutCellContent c tableWidth)
                     // caption-side is set on the caption element (it's an inherited property),
                     // not the table, so read it from the caption's own style.
                     let captionAtBottom =

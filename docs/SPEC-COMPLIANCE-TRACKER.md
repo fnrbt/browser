@@ -22,9 +22,10 @@ Risky refactors are developed on `spec-compliance-experimental` (branched off
   functionally complete (raster layers; gradient layers already worked).
 - **`position: sticky` (basic top inset)** — scroll-context stack; sticky box pins to the
   scrollport top as its scrolling ancestor scrolls. Bottom-clamp / other insets are TODO.
-- **Table `<caption>`** — finds the caption, re-lays it out at the table width, positions it
-  above (default) or below (`caption-side`) the grid, and includes it in the table height.
-  Verified: 137/137 sim + in-browser (top & bottom captions, text centered).
+- **Table `<caption>`** — finds the caption, lets caption width participate in auto table width,
+  re-lays it out at the table width, positions it above (default) or below (`caption-side`) the grid,
+  and includes it in the table height. Verified: sim 172/172 + in-browser (top & bottom captions,
+  text centered).
 - **Flexbox §9.7 flexible-length resolution** — replaced the single-pass grow/shrink+clamp with
   the iterative freeze loop: items clamped to min/max are frozen and their freed/absorbed space
   is redistributed to the remaining flexible items. Verified: 137/137 sim regression gate +
@@ -187,8 +188,8 @@ work (per-line/cross-inline bidi, `@layer` nesting/details, quirks-mode layout c
 1. [ ] Finish R1 residual display work: true `run-in` formatting and any remaining non-display semantic hooks.
 2. [ ] Route typed value parsers (`calc`, gradients, transforms, media/supports preludes) directly
    over the Syntax-3 component-value tree instead of serialized strings.
-3. [ ] Finish table layout residuals: fuller anonymous table-object fixup,
-   rowspan height distribution, and caption/table width participation.
+3. [ ] Finish table layout residuals: fuller anonymous table-object fixup
+   and rowspan height distribution.
 4. [ ] Finish RTL/bidi beyond the current per-text-node single-line reorder: wrapped-line reorder,
    cross-inline runs, and `unicode-bidi` controls.
 5. [ ] Finish text spacing/justification: full inline-FC `justify`, fuller
@@ -634,10 +635,11 @@ work (per-line/cross-inline bidi, `@layer` nesting/details, quirks-mode layout c
 
 ### High
 - [x] `<caption>` never renders. **(experimental) The table layout now finds the `<caption>`,
-  re-lays it out at the resolved table width (via `relayoutCellContent`, so its centered text is
-  placed correctly), offsets the grid down for a top caption, and honors `caption-side` (read
-  from the caption's own style). Verified: 137/137 sim regression gate + in-browser (caption
-  renders above the grid by default, below with `caption-side:bottom`, text centered).**
+  lets caption width contribute to `width:auto` table sizing, re-lays it out at the resolved table
+  width (via `relayoutCellContent`, so its centered text is placed correctly), offsets the grid
+  down for a top caption, and honors `caption-side` (read from the caption's own style). Verified:
+  sim 172/172 + in-browser (caption renders above the grid by default, below with
+  `caption-side:bottom`, text centered).**
 
 ### Med-High
 - [x] Default `border-spacing` now 0 (CSS 2.1 §17.6.1 initial value), was 2px.
@@ -651,7 +653,7 @@ work (per-line/cross-inline bidi, `@layer` nesting/details, quirks-mode layout c
   `<col>` tags, `display:table-caption` is found by display and positioned above/below the grid,
   and `display:list-item` generates a marker. `display:inline-table` now keeps table layout while
   participating inline, and percentage `<col>`/computed table-column width hints resolve against
-  the table column area. Sim 171/171. Still: caption participating in table width.
+  the table column area. Sim 172/172.
 
 ### Med
 - [~] No full anonymous table fixup (`:2117-2129`). **Border-conflict resolution in collapsed mode now
