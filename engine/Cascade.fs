@@ -2595,6 +2595,15 @@ let applyPresentationalAttributes (elem: Element) (style: Map<string, Value>) : 
     | Some "middle" -> s <- Map.add "vertical-align" (Keyword "middle") s
     | Some "bottom" -> s <- Map.add "vertical-align" (Keyword "bottom") s
     | _ -> ()
+    // ol/li type -> list-style-type presentational hint
+    if tagName = "ol" || tagName = "li" then
+        match attr "type" with
+        | Some "1" -> s <- Map.add "list-style-type" (Keyword "decimal") s
+        | Some "a" -> s <- Map.add "list-style-type" (Keyword "lower-alpha") s
+        | Some "A" -> s <- Map.add "list-style-type" (Keyword "upper-alpha") s
+        | Some "i" -> s <- Map.add "list-style-type" (Keyword "lower-roman") s
+        | Some "I" -> s <- Map.add "list-style-type" (Keyword "upper-roman") s
+        | _ -> ()
     // cellspacing -> border-spacing (on table)
     match attr "cellspacing" with
     | Some sp ->

@@ -2919,6 +2919,36 @@ let private testTextOverflowEllipsisRequiresClipAndNowrap () =
         passed, sprintf "eligible=%b visibleOverflow=%b wrapping=%b" eligible visibleOverflow wrapping
     )
 
+let private testOrderedListPresentationalHints () =
+    test "Ordered list presentational hints affect marker text" (fun () ->
+        let html = """<html><head><style>
+            body { margin: 0; font-family: sans-serif; font-size: 16px; }
+            #css-wins { list-style-type: lower-roman; }
+        </style></head><body>
+            <ol start="4" type="A">
+                <li>four</li>
+                <li value="8">eight</li>
+                <li>nine</li>
+                <li type="i" value="3">three roman</li>
+            </ol>
+            <ol reversed>
+                <li>three</li>
+                <li value="10">ten</li>
+                <li>nine</li>
+            </ol>
+            <ol id="css-wins" type="A" start="2">
+                <li>two roman</li>
+            </ol>
+        </body></html>"""
+        let (ops, _, _) = paintOpsFor html 500.0
+        let texts = emittedText ops
+        let expected = ["D."; "H."; "I."; "iii."; "3."; "10."; "9."; "ii."]
+        let missing = expected |> List.filter (fun t -> not (texts |> List.contains t))
+        let cssOverrideHeld = not (texts |> List.contains "B.")
+        missing.IsEmpty && cssOverrideHeld,
+        sprintf "missing=%A cssOverrideHeld=%b texts=%A" missing cssOverrideHeld texts
+    )
+
 let private testFormInputRendersPixels () =
     test "Text input renders with border and background" (fun () ->
         let html = """<html><head><style>body { margin: 0; }</style></head>
@@ -3812,6 +3842,7 @@ let runAll () =
     testCSSAwareCheckboxAccentColor()
     testCollectFocusableSkipsDisabled()
     testTextOverflowEllipsisRequiresClipAndNowrap()
+    testOrderedListPresentationalHints()
 
     printfn ""
     printfn "--- CSS Animation & Transition ---"

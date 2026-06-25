@@ -819,11 +819,28 @@ let drawPlaceholder (ops: ResizeArray<DrawOp>) x y w h =
 let getSvgFloat (attrs: Map<string, string>) name def =
     getSvgAttr attrs name |> Option.bind (fun s -> try Some (float s) with _ -> None) |> Option.defaultValue def
 
+let private tryFindAttrCI (name: string) (attrs: Map<string, string>) =
+    attrs
+    |> Seq.tryPick (fun kv ->
+        if System.String.Equals(kv.Key, name, System.StringComparison.OrdinalIgnoreCase) then Some kv.Value
+        else None)
+
+let private tryParseIntAttr (name: string) (attrs: Map<string, string>) =
+    match tryFindAttrCI name attrs with
+    | Some value ->
+        match System.Int32.TryParse(value.Trim()) with
+        | true, n -> Some n
+        | false, _ -> None
+    | None -> None
+
+let private isHtmlBooleanAttrPresent (name: string) (attrs: Map<string, string>) =
+    tryFindAttrCI name attrs |> Option.isSome
+
 /// Stack tracking current overflow clip width for text-overflow: ellipsis
 let private clipWidthStack = System.Collections.Generic.Stack<float>()
 
 /// Paint a layout box at absolute canvas coordinates with optional parent context
-let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (parentTag: string option) (childIndex: int) (svgCtx: SvgContext) : DrawOp list =
+let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (parentTag: string option) (childIndex: int) (listMarkerValue: int option) (svgCtx: SvgContext) : DrawOp list =
     // Skip display:none elements entirely — layout gives them zero-size boxes
     // but without attrs, so paint code may misinterpret them (e.g. input type default)
     if box.style.Display = Style.DisplayNone then [] else
@@ -1738,7 +1755,7 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
                     // Paint iframe content with translation
                     ops.Add(Save)
                     ops.Add(Translate(x, y))
-                    let iframeOps = paintBoxWithContext 0.0 0.0 iframeLayout None 0 emptySvgCtx
+                    let iframeOps = paintBoxWithContext 0.0 0.0 iframeLayout None 0 None emptySvgCtx
                     ops.AddRange(iframeOps)
                     ops.Add(Restore)
 
@@ -1990,7 +2007,7 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
                                 // Render pattern children to DrawOps
                                 let patternOps =
                                     patternChildren
-                                    |> List.collect (fun child -> paintBoxWithContext 0.0 0.0 child None 0 svgCtx)
+                                    |> List.collect (fun child -> paintBoxWithContext 0.0 0.0 child None 0 None svgCtx)
                                 ops.Add(FillPathWithPattern (pathData, fillRule, patternOps, pattern.Width, pattern.Height))
                             | _ ->
                                 // Reference not found, fall back to black
@@ -2112,7 +2129,7 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
                     // Paint the referenced symbol's children
                     let mutable cidx = 0
                     for child in symbolBox.children do
-                        ops.AddRange(paintBoxWithContext 0.0 0.0 child (Some symbolBox.tag) cidx svgCtx)
+                        ops.AddRange(paintBoxWithContext 0.0 0.0 child (Some symbolBox.tag) cidx None svgCtx)
                         cidx <- cidx + 1
                     ops.Add(Restore)
                 | None -> ()  // Reference not found
@@ -2404,6 +2421,30 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
                     | Some "ol" -> Some Style.Decimal
                     // A non-list `display:list-item` defaults to the initial list-style-type, disc.
                     | _ -> if box.style.Display = Style.ListItem then Some Style.Disc else None
+            let markerNumber = listMarkerValue |> Option.defaultValue (childIndex + 1)
+            let alphaMarker upper n =
+                if n <= 0 then string n
+                else
+                    let baseCode = if upper then int 'A' else int 'a'
+                    string (char (baseCode + ((n - 1) % 26)))
+            let romanMarker upper n =
+                if n <= 0 then string n
+                else
+                    let numerals =
+                        if upper then
+                            [(1000, "M"); (900, "CM"); (500, "D"); (400, "CD");
+                             (100, "C"); (90, "XC"); (50, "L"); (40, "XL");
+                             (10, "X"); (9, "IX"); (5, "V"); (4, "IV"); (1, "I")]
+                        else
+                            [(1000, "m"); (900, "cm"); (500, "d"); (400, "cd");
+                             (100, "c"); (90, "xc"); (50, "l"); (40, "xl");
+                             (10, "x"); (9, "ix"); (5, "v"); (4, "iv"); (1, "i")]
+                    let rec convert remaining result =
+                        if remaining = 0 then result
+                        else
+                            let (value, numeral) = numerals |> List.find (fun (v, _) -> v <= remaining)
+                            convert (remaining - value) (result + numeral)
+                    convert n ""
 
             match markerType with
             | Some Style.NoMarker -> ()  // No marker
@@ -2424,49 +2465,27 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
                 ops.Add(SetFillColor style.Color)
                 ops.Add(FillRect(bulletX, bulletY, 6.0, 6.0))
             | Some Style.Decimal ->
-                let numberText = sprintf "%d." (childIndex + 1)
+                let numberText = sprintf "%d." markerNumber
                 ops.Add(SetFillColor style.Color)
                 emitShapedText ops numberText markerX markerY style.FontFamily style.FontSize (fontWeightToInt style.FontWeight) (fontStyleToItalic style.FontStyle) 0.0
             | Some Style.DecimalLeadingZero ->
-                let numberText = sprintf "%02d." (childIndex + 1)
+                let numberText = sprintf "%02d." markerNumber
                 ops.Add(SetFillColor style.Color)
                 emitShapedText ops numberText markerX markerY style.FontFamily style.FontSize (fontWeightToInt style.FontWeight) (fontStyleToItalic style.FontStyle) 0.0
             | Some Style.LowerAlpha ->
-                let letter = char (int 'a' + (childIndex % 26))
-                let numberText = sprintf "%c." letter
+                let numberText = sprintf "%s." (alphaMarker false markerNumber)
                 ops.Add(SetFillColor style.Color)
                 emitShapedText ops numberText markerX markerY style.FontFamily style.FontSize (fontWeightToInt style.FontWeight) (fontStyleToItalic style.FontStyle) 0.0
             | Some Style.UpperAlpha ->
-                let letter = char (int 'A' + (childIndex % 26))
-                let numberText = sprintf "%c." letter
+                let numberText = sprintf "%s." (alphaMarker true markerNumber)
                 ops.Add(SetFillColor style.Color)
                 emitShapedText ops numberText markerX markerY style.FontFamily style.FontSize (fontWeightToInt style.FontWeight) (fontStyleToItalic style.FontStyle) 0.0
             | Some Style.LowerRoman ->
-                let romanNumeral n =
-                    let numerals = [(1000, "m"); (900, "cm"); (500, "d"); (400, "cd");
-                                    (100, "c"); (90, "xc"); (50, "l"); (40, "xl");
-                                    (10, "x"); (9, "ix"); (5, "v"); (4, "iv"); (1, "i")]
-                    let rec convert remaining result =
-                        if remaining = 0 then result
-                        else
-                            let (value, numeral) = numerals |> List.find (fun (v, _) -> v <= remaining)
-                            convert (remaining - value) (result + numeral)
-                    convert n ""
-                let numberText = sprintf "%s." (romanNumeral (childIndex + 1))
+                let numberText = sprintf "%s." (romanMarker false markerNumber)
                 ops.Add(SetFillColor style.Color)
                 emitShapedText ops numberText markerX markerY style.FontFamily style.FontSize (fontWeightToInt style.FontWeight) (fontStyleToItalic style.FontStyle) 0.0
             | Some Style.UpperRoman ->
-                let romanNumeral n =
-                    let numerals = [(1000, "M"); (900, "CM"); (500, "D"); (400, "CD");
-                                    (100, "C"); (90, "XC"); (50, "L"); (40, "XL");
-                                    (10, "X"); (9, "IX"); (5, "V"); (4, "IV"); (1, "I")]
-                    let rec convert remaining result =
-                        if remaining = 0 then result
-                        else
-                            let (value, numeral) = numerals |> List.find (fun (v, _) -> v <= remaining)
-                            convert (remaining - value) (result + numeral)
-                    convert n ""
-                let numberText = sprintf "%s." (romanNumeral (childIndex + 1))
+                let numberText = sprintf "%s." (romanMarker true markerNumber)
                 ops.Add(SetFillColor style.Color)
                 emitShapedText ops numberText markerX markerY style.FontFamily style.FontSize (fontWeightToInt style.FontWeight) (fontStyleToItalic style.FontStyle) 0.0
             | None -> ()  // No parent list element
@@ -2579,8 +2598,32 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
         let ordered =
             if List.isEmpty neg && List.isEmpty pos then indexed
             else neg @ mid @ pos
+        let isListItemBox (child: MLayoutBox) =
+            child.tag = "li" || child.style.Display = Style.ListItem
+        let orderedListChildValues =
+            if box.tag = "ol" then
+                let listItems = indexed |> List.filter (fun (_, child) -> isListItemBox child)
+                let reversed = isHtmlBooleanAttrPresent "reversed" box.attrs
+                let start =
+                    match tryParseIntAttr "start" box.attrs with
+                    | Some n -> n
+                    | None -> if reversed then listItems.Length else 1
+                let step = if reversed then -1 else 1
+                let values = System.Collections.Generic.Dictionary<int, int>()
+                let mutable current = start
+                for (idx, child) in indexed do
+                    if isListItemBox child then
+                        let markerValue = tryParseIntAttr "value" child.attrs |> Option.defaultValue current
+                        values.[idx] <- markerValue
+                        current <- markerValue + step
+                values
+            else System.Collections.Generic.Dictionary<int, int>()
         for (idx, child) in ordered do
-            ops.AddRange(paintBoxWithContext childAbsX childAbsY child (Some box.tag) idx childSvgCtx)
+            let markerValue =
+                match orderedListChildValues.TryGetValue idx with
+                | true, value -> Some value
+                | false, _ -> None
+            ops.AddRange(paintBoxWithContext childAbsX childAbsY child (Some box.tag) idx markerValue childSvgCtx)
         ignore childCount
 
     // Draw column rules between multi-column columns
@@ -2729,7 +2772,7 @@ let rec paintBox (absX: float) (absY: float) (box: MLayoutBox) : DrawOp list =
     let ctx =
         if Map.isEmpty docSymbols then emptySvgCtx
         else { emptySvgCtx with Symbols = docSymbols }
-    paintBoxWithContext absX absY box None 0 ctx
+    paintBoxWithContext absX absY box None 0 None ctx
 
 /// Paint a layout box and its children
 let paint (box: MLayoutBox) : DrawOp list =
@@ -2759,7 +2802,7 @@ do renderSvgImageImpl <- Some (fun svgText x y w h ->
                 // Override both box dimensions and SVG width/height attributes to match target size
                 let attrs = attrs |> Map.add "width" (string w) |> Map.add "height" (string h)
                 let svgBox = { svgBox with x = 0.0; y = 0.0; width = w; height = h; attrs = attrs }
-                let ops = paintBoxWithContext 0.0 0.0 svgBox None 0 emptySvgCtx
+                let ops = paintBoxWithContext 0.0 0.0 svgBox None 0 None emptySvgCtx
                 [Save; Translate(x, y)] @ ops @ [Restore]
             | None -> []
         | None -> []
