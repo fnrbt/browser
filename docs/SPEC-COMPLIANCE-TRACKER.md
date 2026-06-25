@@ -188,8 +188,7 @@ work (per-line/cross-inline bidi, `@layer` nesting/details, quirks-mode layout c
 1. [ ] Finish R1 residual display work: true `run-in` formatting and any remaining non-display semantic hooks.
 2. [ ] Route typed value parsers (`calc`, gradients, transforms, media/supports preludes) directly
    over the Syntax-3 component-value tree instead of serialized strings.
-3. [ ] Finish table layout residuals: fuller anonymous table-object fixup
-   and spanning-cell min-content distribution.
+3. [ ] Finish table layout residuals: fuller anonymous table-object fixup.
 4. [ ] Finish RTL/bidi beyond the current per-text-node single-line reorder: wrapped-line reorder,
    cross-inline runs, and `unicode-bidi` controls.
 5. [ ] Finish text spacing/justification: full inline-FC `justify`, fuller
@@ -688,8 +687,9 @@ work (per-line/cross-inline bidi, `@layer` nesting/details, quirks-mode layout c
   table unaffected) + sim 137/137, storage 44/44.** Percentage cell and column widths now keep
   their raw computed percentage through layout boxes/hints and resolve against the table column
   area instead of the outer containing block; zero-width auto columns receive remaining fixed table
-  width rather than scaling the explicit percentage column (sim 173/173). Still open:
-  spanning-cell distribution not yet applied to the min-content pass.
+  width rather than scaling the explicit percentage column. Spanning cells now contribute to both
+  preferred/max and min-content column width passes, so constrained-width auto tables do not collapse
+  below a spanning cell's required width (sim 174/174).
 
 ## 10. Text / fonts (`TextLayout.fs`, `FontCache.fs`, `IncrementalLayout.fs`) vs Text-3 / Fonts-4
 

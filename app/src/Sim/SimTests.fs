@@ -1617,6 +1617,33 @@ let private testTableRowspanDistributesHeightAcrossRows () =
         sprintf "redLower=%d greenTop=%d blueSecondRow=%d blueNotEarly=%d" redLower greenTop blueSecondRow blueNotEarly
     )
 
+let private testTableColspanContributesToMinContentWidths () =
+    test "table colspan contributes to min-content widths" (fun () ->
+        let html = """<html><head><style>
+            body { margin: 0; background: white; }
+            table { width: 50px; border-spacing: 0; table-layout: auto; margin: 0; }
+            td { height: 20px; padding: 0; }
+            .wide { width: 120px; background: red; }
+            .left { background: green; }
+            .right { background: blue; }
+        </style></head><body>
+            <table>
+                <tr><td class="wide" colspan="2"></td></tr>
+                <tr><td class="left"></td><td class="right"></td></tr>
+            </table>
+        </body></html>"""
+        let fb = renderOnce html 150 60
+        let red = Color.rgba 255uy 0uy 0uy 255uy
+        let green = Color.rgba 0uy 128uy 0uy 255uy
+        let blue = Color.rgba 0uy 0uy 255uy 255uy
+        let redRight = countColor fb 90 5 25 10 red 30
+        let greenLeft = countColor fb 10 25 30 10 green 30
+        let blueRight = countColor fb 70 25 30 10 blue 30
+        let passed = redRight > 200 && greenLeft > 250 && blueRight > 250
+        passed,
+        sprintf "redRight=%d greenLeft=%d blueRight=%d" redRight greenLeft blueRight
+    )
+
 let private testAnonymousTableCellsFormRow () =
     test "anonymous table cells form a row" (fun () ->
         let html = """<html><head><style>
@@ -4163,6 +4190,7 @@ let runAll () =
     testTablePercentColumnWidthsUseTableWidth()
     testTableCaptionWidthParticipatesInAutoTableWidth()
     testTableRowspanDistributesHeightAcrossRows()
+    testTableColspanContributesToMinContentWidths()
     testAnonymousTableCellsFormRow()
     testInlineTableStaysInlineLevel()
     testRunInDisplayComputed()

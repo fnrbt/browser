@@ -2759,7 +2759,7 @@ let rec layoutIncremental
                             match tableLayout with
                             | TableFixed -> columnWidths // Fixed layout doesn't interpolate
                             | TableAuto ->
-                                Array.init numCols (fun col ->
+                                let widths = Array.init numCols (fun col ->
                                     let mutable maxW = 0.0
                                     for rowIdx in 0 .. numRows - 1 do
                                         match grid.[rowIdx, col] with
@@ -2770,6 +2770,24 @@ let rec layoutIncremental
                                             maxW <- max maxW w
                                         | _ -> ()
                                     maxW)
+                                for rowIdx in 0 .. numRows - 1 do
+                                    for col in 0 .. numCols - 1 do
+                                        match grid.[rowIdx, col] with
+                                        | Some (cell, colspan, _, originRow, originCol)
+                                                when colspan > 1 && originRow = rowIdx && originCol = col ->
+                                            let endCol = min (col + colspan) numCols
+                                            let required =
+                                                match absoluteStyleWidth cell with
+                                                | Some cssW -> max cssW (cellMinContentWidth cell)
+                                                | None -> cellMinContentWidth cell
+                                            let spacingInside = borderSpacing * float (max 0 (endCol - col - 1))
+                                            let mutable curSum = spacingInside
+                                            for c in col .. endCol - 1 do curSum <- curSum + widths.[c]
+                                            if required > curSum && endCol > col then
+                                                let per = (required - curSum) / float (endCol - col)
+                                                for c in col .. endCol - 1 do widths.[c] <- widths.[c] + per
+                                        | _ -> ()
+                                widths
 
                     // Track which columns have explicit CSS widths
                     let colHasExplicitWidth = Array.init numCols (fun col ->
