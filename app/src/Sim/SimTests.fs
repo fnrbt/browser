@@ -1944,6 +1944,32 @@ let private testHtmlParserRawTextElements () =
         cases |> List.map snd |> String.concat "; "
     )
 
+let private testHtmlParserCommentsAndQuirksMode () =
+    test "HtmlParser: comments preserved and doctype quirks detected" (fun () ->
+        let parsed = Browser.HtmlParser.parse "<div>a<!-- ko x -->b<!--/ko--></div>"
+        let rec findDiv node =
+            match node with
+            | Browser.Dom.Element ("div", _, _, _) -> Some node
+            | Browser.Dom.Element (_, _, _, children) -> children |> List.tryPick findDiv
+            | _ -> None
+        let commentTexts =
+            match findDiv parsed with
+            | Some div ->
+                Browser.Dom.Node.children div
+                |> List.choose (function Browser.Dom.Comment s -> Some s | _ -> None)
+            | None -> []
+        let _, standards = Browser.HtmlParser.parseDocumentWithQuirks "<!doctype html><p>x</p>"
+        let _, quirks = Browser.HtmlParser.parseDocumentWithQuirks "<!doctype foo><p>x</p>"
+        let _, limited = Browser.HtmlParser.parseDocumentWithQuirks "<!doctype html public \"-//W3C//DTD XHTML 1.0 Frameset//EN\"><p>x</p>"
+        let passed =
+            commentTexts = [" ko x "; "/ko"]
+            && standards = 0
+            && quirks = 1
+            && limited = 2
+        passed,
+        sprintf "comments=%A modes=(%d,%d,%d)" commentTexts standards quirks limited
+    )
+
 let private testHtmlParserSvgCdataKeepsText () =
     test "HtmlParser: SVG CDATA keeps text" (fun () ->
         let parsed = Browser.HtmlParser.parse """<svg><text><![CDATA[a > b &amp; c]]></text><rect width="10"></rect></svg>"""
@@ -4511,6 +4537,7 @@ let runAll () =
     testDisplayOverridesTableInternalTagFallback()
     testHtmlParserNullAndDuplicateAttrCase()
     testHtmlParserRawTextElements()
+    testHtmlParserCommentsAndQuirksMode()
     testHtmlParserSvgCdataKeepsText()
     testHtmlParserProcessingInstructionStopsAtQuestionGt()
     testHtmlParserSvgAttributeCaseAdjustment()

@@ -244,11 +244,13 @@ work (per-line/cross-inline bidi, `@layer` nesting/details, quirks-mode layout c
   0/surrogate/out-of-range to U+FFFD.**
 - [x] In-attribute legacy-entity rule — `?a=1&copy=2` → `©`. **Semicolon-less reference
   followed by `=` is now kept literal, so query strings survive.**
-- [~] Comments now become real Comment DOM nodes (`<!-- … -->` → `TComment` → `Dom.Comment`),
+- [x] Comments now become real Comment DOM nodes (`<!-- … -->` → `TComment` → `Dom.Comment`),
   so JS/frameworks that read binding comments (knockout-style `<!-- ko -->`) see them. They
   generate no box and are skipped in inline grouping/flatten, so layout/whitespace is unchanged
-  (visual-verified: inline text with interspersed comments stays on one line). Still: DOCTYPE is
-  dropped → no quirks-mode flag (modern pages are standards anyway).
+  (visual-verified: inline text with interspersed comments stays on one line). DOCTYPE tokens are
+  parsed into `TDoctype`, and `parseDocumentWithQuirks` exposes the detected no-quirks/quirks/
+  limited-quirks flag. Sim covers preserved comment nodes plus standards/quirks/limited doctypes
+  (sim 189/189).
 - [x] Self-closing `/` on non-void HTML elements. **(experimental branch)** **`<div/>…</div>` no
   longer drops its children: the `/` is now honored only for foreign (SVG/MathML) elements and void
   HTML elements; on a non-void HTML element it is ignored (HTML has no self-closing syntax), so the
