@@ -122,10 +122,13 @@ HTML tree construction — adoption agency / foster parenting / implied html-hea
   longhand reset added** (CSS Cascade §7.3): the leaf shorthands that omit components — `font`,
   `outline`, `list-style` — now emit `initial` for every longhand the value didn't name
   (`expandShorthandWithReset`), so e.g. `font: 14px serif` clears an earlier `font-weight: bold`.
-  Verified: 7 cascade unit checks (reset / explicit-kept / specificity-still-wins / origin tiers /
-  importance inversion), 137/137 sim, and a font/outline reset render. Remaining edge cases (small):
-  `border`/`flex`/`animation` omitted-longhand reset (intermediate or special-default expansions);
-  the user origin tier (UA/user/author — user stylesheets aren't surfaced).
+  The `border`/`border-<side>` shorthand also resets omitted width/style/color to `initial`
+  (medium / none / currentcolor), so `border: 1px solid` clears a prior border-color. `flex` already
+  emits all three longhands. Verified: 11 cascade unit checks (font/outline/list-style + border
+  reset, explicit-kept, specificity-still-wins, origin tiers, importance inversion), 137/137 sim, and
+  font/outline + border-color reset renders. Remaining edge cases (small): `animation` omitted-longhand
+  reset (8 longhands, special defaults); the user origin tier (UA/user/author — user stylesheets
+  aren't surfaced).
 - [x] **R4 — HTML parser is now a from-scratch WHATWG insertion-mode state machine.** The
   recursive-descent builder is gone, replaced (HTML §13.2.6) by a stack of open elements, a list of
   active formatting elements with reconstruction, the full **adoption agency** algorithm, **foster
@@ -154,8 +157,16 @@ HTML tree construction — adoption agency / foster parenting / implied html-hea
   UAX-14 hyphen/solidus splitting were already shared primitives. Both hand-written greedy
   `buildLines` loops are deleted. Net: the inline FC, layout sizing, and paint glyph wrapping break
   identically by construction. (137/137 sim; render pixel-identical pre/post — stash A/B verified.)
-  Note: pre-existing Paint-path quirks unaffected by this refactor (pre-wrap `\n\n` blank line not
-  rendered; `text-align-last` not wired through paint) remain as separate, smaller items.
+  Note: pre-existing Paint-path quirks remain as separate items. **`text-align-last`** is parsed,
+  inherited, computed (`Style.TextAlignLast`) and correctly applied in the *justify* paint path
+  (`layoutSegmentsWithBreak`/`finalizeLine` → `eff=Right` verified) — but ordinary non-justify block
+  text is positioned by the inline-FC line boxes (`buildLineBoxesWithFloats`), which align every line
+  uniformly (no last-line case), so the effect isn't visible there. Fixing it needs last-line
+  alignment in the inline FC, not a paint tweak. (pre-wrap `\n\n` blank line not rendered: same area.)
+- [x] **Gradient backgrounds clip to `border-radius`** — the gradient paint read the raw uniform
+  `style.BorderRadius` (None once `border-radius` expands to per-corner longhands) and the headless
+  `RendererBackend` filled gradients with a plain rect; now uses `getCornerRadii` + a rounded path, so
+  conic/linear/radial backgrounds clip to the corners (a conic with a radius renders a circle).
 
 ## Top fixes by impact
 
