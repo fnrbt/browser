@@ -115,6 +115,8 @@ template, base, datalist, noframes, rp { display: none; }
 /* The dir attribute sets the inline base direction (inherited). */
 [dir="ltr" i] { direction: ltr; }
 [dir="rtl" i] { direction: rtl; }
+bdo { unicode-bidi: bidi-override; }
+bdi { unicode-bidi: isolate; }
 /* <option> content is painted by the <select> chrome itself (just the selected one).
    Hide options so they don't also render below the select as a list. */
 option, optgroup { display: none; }

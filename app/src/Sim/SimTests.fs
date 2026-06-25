@@ -2537,6 +2537,18 @@ let private testInlineJustifyExpandsFirstLineGaps () =
         | _ -> false, "Could not find first-line Alpha/Beta text boxes"
     )
 
+let private testBdoRtlOverridesTextOrder () =
+    test "unicode-bidi: bdo rtl overrides text order" (fun () ->
+        let html = """<html><body><div><span style="direction:rtl">abc</span> <bdo style="direction:rtl;unicode-bidi:bidi-override">abc</bdo></div></body></html>"""
+        let root = layoutFor html 220.0
+        let texts = textBoxes root |> List.choose (fun b -> b.text)
+        match texts with
+        | normal :: overridden :: _ ->
+            let passed = normal = "abc" && overridden = "cba"
+            passed, sprintf "normal=%s overridden=%s" normal overridden
+        | _ -> false, sprintf "texts=%A" texts
+    )
+
 let private testPreWrapPreservesBlankLines () =
     test "pre-wrap preserves blank lines in inline layout" (fun () ->
         let html = """<html><head><style>
@@ -4303,6 +4315,7 @@ let runAll () =
     testDescendantVsCompoundSelector()
     testInlineWordSpacingAffectsLayout()
     testInlineJustifyExpandsFirstLineGaps()
+    testBdoRtlOverridesTextOrder()
     testVerticalAlignTextTopBottom()
     testPreWrapPreservesBlankLines()
     testTabSizeAffectsPreservedWhitespace()

@@ -195,6 +195,12 @@ let isWhitespaceOnly (box: MLayoutBox) : bool =
      | Some t -> t.Trim().Length = 0
      | None -> true)
 
+let private isUnicodeBidiOverride (style: Style.Style) =
+    match style.UnicodeBidi with
+    | Some "bidi-override"
+    | Some "isolate-override" -> true
+    | _ -> false
+
 /// Flatten inline tree into word-level boxes for proper inline flow.
 /// In a real browser, text from nested inline elements flows together in line boxes.
 /// This function "unboxes" inline elements and splits text into individual words,
@@ -1039,7 +1045,7 @@ let rec positionAbsoluteElements (box: MLayoutBox) (containingBlock: ContainingB
 ///   - indexed: Pre-indexed stylesheet for O(1) selector lookup
 ///   - styleCache: Cache for deduplicating Style records
 ///   - ancestors: List of ancestor elements for descendant/child selectors
-let rec layoutIncremental
+let rec private layoutIncrementalWithBidi
     (node: DomNode)
     (availWidth: float)
     (parentComputed: Map<string, Value>)
@@ -1053,7 +1059,8 @@ let rec layoutIncremental
     (ancestors: Dom.Element list)
     (precedingSiblings: Dom.Element list)
     (followingSiblings: Dom.Element list)
-    (ancestorSibCtxs: Cascade.SiblingContext option list) : MLayoutBox * LayoutCache =
+    (ancestorSibCtxs: Cascade.SiblingContext option list)
+    (bidiOverrideContext: (bool * string option) option) : MLayoutBox * LayoutCache =
 
     // --- Cache check ---
     match Map.tryFind node.id cache with
@@ -1220,8 +1227,17 @@ let rec layoutIncremental
             // A no-op for text with no RTL characters in an LTR context, so LTR-only
             // pages are unaffected. (Paragraph-level: reordering happens per text node,
             // before line breaking — correct for a single visual line.)
+            let unicodeBidi =
+                match style.UnicodeBidi with
+                | Some s when s <> "normal" -> Some s
+                | _ ->
+                    match Map.tryFind "unicode-bidi" parentComputed with
+                    | Some (CssParser.Keyword s) when s <> "normal" -> Some s
+                    | _ -> None
             let textContent =
-                TextLayout.toVisualOrder rawTextContent (style.Direction = Some "rtl")
+                match bidiOverrideContext with
+                | Some (isRtl, unicodeBidi) -> TextLayout.toVisualOrder rawTextContent isRtl unicodeBidi
+                | None -> TextLayout.toVisualOrder rawTextContent (style.Direction = Some "rtl") unicodeBidi
             // Measure text dimensions, respecting writing mode
             let isVertical = isVerticalWritingMode style
             let (textWidth, textHeight) =
@@ -1343,6 +1359,12 @@ let rec layoutIncremental
                     100000.0
                 else
                     ownWidth
+
+            let childBidiOverrideContext =
+                if isUnicodeBidiOverride style then
+                    Some (style.Direction = Some "rtl", style.UnicodeBidi)
+                else
+                    bidiOverrideContext
 
             // If this element is a container, push it onto the container stack for descendants
             let isContainer = style.ContainerType.IsSome && style.ContainerType.Value <> "normal"
@@ -1491,7 +1513,7 @@ let rec layoutIncremental
                 // Pass current element as ancestor for children
                 let childAncestors = elem :: ancestors
                 let (childBox, newCache) =
-                    layoutIncremental child childAvailWidth computedMap stylesheet childCtx cache stats childSiblingCtx indexed styleCache childAncestors prevSiblings followingSuffixes.[idx + 1] (siblingCtx :: ancestorSibCtxs)
+                    layoutIncrementalWithBidi child childAvailWidth computedMap stylesheet childCtx cache stats childSiblingCtx indexed styleCache childAncestors prevSiblings followingSuffixes.[idx + 1] (siblingCtx :: ancestorSibCtxs) childBidiOverrideContext
                 cache <- newCache
                 childBoxes.Add(childBox)
                 // Track preceding siblings for sibling combinators (~ and +)
@@ -1796,7 +1818,7 @@ let rec layoutIncremental
                                         // exactly that width makes a nested flex-wrap child spuriously
                                         // wrap. The cushion only affects available width, not the box.
                                         let relayoutWidth = if box.style.FlexWrap = Some Wrap then mainSize + 1.0 else mainSize
-                                        let (newBox, nc) = layoutIncremental domChild relayoutWidth computedMap stylesheet childCtx cache stats None indexed styleCache childAncestors [] [] (siblingCtx :: ancestorSibCtxs)
+                                        let (newBox, nc) = layoutIncrementalWithBidi domChild relayoutWidth computedMap stylesheet childCtx cache stats None indexed styleCache childAncestors [] [] (siblingCtx :: ancestorSibCtxs) childBidiOverrideContext
                                         cache <- nc
                                         (newBox, mainSize)
                                     | _ -> (box, mainSize))
@@ -2157,7 +2179,7 @@ let rec layoutIncremental
                                     nodeChildren |> List.find (fun c -> c.id = childBox.nodeId)
                                 let childAncestors = elem :: ancestors
                                 let (reLayouted, newCache') =
-                                    layoutIncremental childNode spanWidth computedMap stylesheet childCtx cache stats siblingCtx indexed styleCache childAncestors precedingSiblings [] (siblingCtx :: ancestorSibCtxs)
+                                    layoutIncrementalWithBidi childNode spanWidth computedMap stylesheet childCtx cache stats siblingCtx indexed styleCache childAncestors precedingSiblings [] (siblingCtx :: ancestorSibCtxs) childBidiOverrideContext
                                 cache <- newCache'
                                 parentGridColumns <- prevParentCols
                                 parentGridRows <- prevParentRows
@@ -2255,7 +2277,7 @@ let rec layoutIncremental
                                 // (e.g. .grid-areas .sidebar) match during re-layout
                                 let childAncestors = elem :: ancestors
                                 let (reLayouted, newCache') =
-                                    layoutIncremental childNode spanWidth computedMap stylesheet childCtx cache stats siblingCtx indexed styleCache childAncestors precedingSiblings [] (siblingCtx :: ancestorSibCtxs)
+                                    layoutIncrementalWithBidi childNode spanWidth computedMap stylesheet childCtx cache stats siblingCtx indexed styleCache childAncestors precedingSiblings [] (siblingCtx :: ancestorSibCtxs) childBidiOverrideContext
                                 cache <- newCache'
                                 reLayouted
                             else childBox
@@ -2361,7 +2383,7 @@ let rec layoutIncremental
                                     parentGridGap <- gap
                                     let childNode = nodeChildren |> List.find (fun c -> c.id = childBox.nodeId)
                                     let (reLayouted, newCache') =
-                                        layoutIncremental childNode item.width computedMap stylesheet childCtx cache stats siblingCtx indexed styleCache ancestors precedingSiblings [] ancestorSibCtxs
+                                        layoutIncrementalWithBidi childNode item.width computedMap stylesheet childCtx cache stats siblingCtx indexed styleCache ancestors precedingSiblings [] ancestorSibCtxs childBidiOverrideContext
                                     cache <- newCache'
                                     parentGridRows <- prevParentRows
                                     parentGridGap <- prevParentGap
@@ -3231,7 +3253,7 @@ let rec layoutIncremental
                                     match nodeChildren |> List.tryFind (fun c -> c.id = child.nodeId) with
                                     | Some childNode ->
                                         let (reChild, newCache') =
-                                            layoutIncremental childNode colWidth computedMap stylesheet childCtx cache stats siblingCtx indexed styleCache ancestors precedingSiblings [] ancestorSibCtxs
+                                            layoutIncrementalWithBidi childNode colWidth computedMap stylesheet childCtx cache stats siblingCtx indexed styleCache ancestors precedingSiblings [] ancestorSibCtxs childBidiOverrideContext
                                         cache <- newCache'
                                         reChild
                                     | None -> { child with width = min child.width colWidth })
@@ -4158,6 +4180,25 @@ let rec layoutIncremental
             let entry = { box = clearRecomputed box; computedMap = computedMap; availableWidth = availWidth }
             node.dirty <- false
             (box, Map.add node.id entry cache)
+
+let layoutIncremental
+    (node: DomNode)
+    (availWidth: float)
+    (parentComputed: Map<string, Value>)
+    (stylesheet: StyleSheet)
+    (ctx: Units.Context)
+    (cache: LayoutCache)
+    (stats: LayoutStats)
+    (siblingCtx: Cascade.SiblingContext option)
+    (indexed: Cascade.IndexedStylesheet option)
+    (styleCache: Cascade.StyleCache option)
+    (ancestors: Dom.Element list)
+    (precedingSiblings: Dom.Element list)
+    (followingSiblings: Dom.Element list)
+    (ancestorSibCtxs: Cascade.SiblingContext option list) : MLayoutBox * LayoutCache =
+    layoutIncrementalWithBidi
+        node availWidth parentComputed stylesheet ctx cache stats siblingCtx indexed styleCache
+        ancestors precedingSiblings followingSiblings ancestorSibCtxs None
 
 let private rootMatchContextForMetrics =
     Some {

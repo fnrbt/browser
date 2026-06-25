@@ -2683,6 +2683,7 @@ let initialValues = Map.ofList [
     "white-space", Keyword "normal"
     "word-break", Keyword "normal"
     "overflow-wrap", Keyword "normal"
+    "unicode-bidi", Keyword "normal"
     "text-decoration", Keyword "none"
     "text-transform", Keyword "none"
     "letter-spacing", Keyword "normal"

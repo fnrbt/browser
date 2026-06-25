@@ -193,7 +193,7 @@ work (per-line/cross-inline bidi, `@layer` nesting/details, quirks-mode layout c
    over the Syntax-3 component-value tree instead of serialized strings.
 3. [ ] Finish table layout residuals: fuller anonymous table-object fixup.
 4. [ ] Finish RTL/bidi beyond the current per-text-node single-line reorder: wrapped-line reorder,
-   cross-inline runs, and `unicode-bidi` controls.
+   cross-inline runs, and full `unicode-bidi` isolate/embed/plaintext controls.
 5. [ ] Finish text spacing: fuller UAX #14 line breaking and hyphenation.
 6. [ ] Finish cascade/render edge cases: user-origin tier and remaining advanced background
    shorthand corners.
@@ -712,9 +712,13 @@ work (per-line/cross-inline bidi, `@layer` nesting/details, quirks-mode layout c
   LTR-only pages pay nothing. Engine now references `Bidi.fsproj`. Verified fsi (Hebrew reverses,
   LTR unchanged) and headlessly with DejaVu Sans (plain Hebrew renders aleph-rightmost; mixed
   `AB עברית CD` keeps AB/CD in place and reorders the Hebrew run) + sim 137/137, storage 44/44
-  (`TextLayout.fs`, `IncrementalLayout.fs` TextNode).** Limitations: paragraph-level reorder is
-  per-text-node and pre-line-break (correct for a single visual line, not yet per-line for wrapped
-  RTL or across inline-element boundaries); `unicode-bidi` overrides (`bdo`, isolate) not yet read.
+  (`TextLayout.fs`, `IncrementalLayout.fs` TextNode).** Basic `unicode-bidi:bidi-override` /
+  `isolate-override` now propagates as an explicit layout context to descendant text nodes; RTL
+  override reverses text elements for `bdo`-style content, UA CSS assigns `bdo`/`bdi` defaults, and
+  sim covers `direction:rtl; unicode-bidi:bidi-override` producing `cba` from `abc` (sim 183/183).
+  Limitations: paragraph-level reorder is per-text-node and pre-line-break (correct for a single
+  visual line, not yet per-line for wrapped RTL or across inline-element boundaries); full
+  `unicode-bidi` isolate/embed/plaintext behavior is not yet implemented.
   **`direction:rtl` now right-aligns block text: `text-align` resolves the logical `start`/`end` (and
   the unset default) against `direction` in `valueToStyle`, and the `dir` attribute maps to
   `direction` via UA `[dir=ltr/rtl i]` rules. Verified headlessly (CSS `direction:rtl` and `dir=rtl`

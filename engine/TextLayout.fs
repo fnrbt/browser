@@ -3,23 +3,37 @@ module Browser.TextLayout
 
 open Browser.Style
 
+let private reverseTextElements (text: string) : string =
+    let e = System.Globalization.StringInfo.GetTextElementEnumerator(text)
+    let parts = ResizeArray<string>()
+    while e.MoveNext() do
+        parts.Add(e.GetTextElement())
+    parts |> Seq.rev |> String.concat ""
+
 /// Reorder a logical-order string to visual (display) order using the Unicode
 /// Bidirectional Algorithm (UAX #9, via the Bidi library). Cheap no-op when the
 /// text has no RTL characters and the paragraph direction is not rtl, so LTR-only
 /// pages pay only a character scan. `isRtl` reflects `direction: rtl`.
-let toVisualOrder (text: string) (isRtl: bool) : string =
+let toVisualOrder (text: string) (isRtl: bool) (unicodeBidi: string option) : string =
     if isNull text || text.Length = 0 then text
     else
-        let needsBidi =
-            isRtl ||
-            text |> Seq.exists (fun c ->
-                let u = int c
-                // Hebrew/Arabic/Syriac/Thaana/NKo/Samaritan block + Arabic presentation forms
-                (u >= 0x0590 && u <= 0x08FF) || (u >= 0xFB1D && u <= 0xFEFC))
-        if not needsBidi then text
+        let isOverride =
+            match unicodeBidi with
+            | Some "bidi-override" | Some "isolate-override" -> true
+            | _ -> false
+        if isOverride then
+            if isRtl then reverseTextElements text else text
         else
-            let dir = if isRtl then Bidi.Types.ForceRTL else Bidi.Types.AutoLTR
-            Bidi.Algorithm.reorderString text (Bidi.Algorithm.resolveWith text dir)
+            let needsBidi =
+                isRtl ||
+                text |> Seq.exists (fun c ->
+                    let u = int c
+                    // Hebrew/Arabic/Syriac/Thaana/NKo/Samaritan block + Arabic presentation forms
+                    (u >= 0x0590 && u <= 0x08FF) || (u >= 0xFB1D && u <= 0xFEFC))
+            if not needsBidi then text
+            else
+                let dir = if isRtl then Bidi.Types.ForceRTL else Bidi.Types.AutoLTR
+                Bidi.Algorithm.reorderString text (Bidi.Algorithm.resolveWith text dir)
 
 /// White space handling mode
 type WhiteSpace = Normal | Nowrap | Pre | PreWrap | PreLine | BreakSpaces
