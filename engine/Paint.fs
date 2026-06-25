@@ -1404,7 +1404,7 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
             // Break text into segments and layout into lines
             let layoutText =
                 match whiteSpace with
-                | TextLayout.Pre | TextLayout.PreWrap -> TextLayout.expandTabs style.TabSize transformedText
+                | TextLayout.Pre | TextLayout.PreWrap | TextLayout.BreakSpaces -> TextLayout.expandTabs style.TabSize transformedText
                 | _ -> transformedText
             let segments = TextLayout.breakWords layoutText whiteSpace
             let measuredSegments = segments |> List.map (TextLayout.measureSegment style)
@@ -1522,9 +1522,12 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
                     let effectiveWidth =
                         if clipWidthStack.Count > 0 then min box.width (clipWidthStack.Peek())
                         else box.width
+                    let canUseTextOverflow =
+                        clipWidthStack.Count > 0 &&
+                        whiteSpace = TextLayout.Nowrap
                     let (displayText, displayWidth) =
                         match style.TextOverflow with
-                        | Some Style.TextOverflowEllipsis when lineWidth > effectiveWidth ->
+                        | Some Style.TextOverflowEllipsis when canUseTextOverflow && lineWidth > effectiveWidth ->
                             let ellipsis = "…"  // … (CSS text-overflow uses U+2026, not "...")
                             let ellipsisWidth = Browser.FontCache.measureTextForStyle style ellipsis
                             let availWidth = effectiveWidth - ellipsisWidth

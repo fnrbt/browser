@@ -22,7 +22,7 @@ let toVisualOrder (text: string) (isRtl: bool) : string =
             Bidi.Algorithm.reorderString text (Bidi.Algorithm.resolveWith text dir)
 
 /// White space handling mode
-type WhiteSpace = Normal | Nowrap | Pre | PreWrap | PreLine
+type WhiteSpace = Normal | Nowrap | Pre | PreWrap | PreLine | BreakSpaces
 
 /// Text alignment
 type TextAlign = Left | Center | Right | Justify
@@ -179,6 +179,26 @@ let breakWords (text: string) (whiteSpace: WhiteSpace) : TextSegment list =
                 |> List.collect (fun w ->
                     breakWithCJK w |> List.map (fun seg -> { Text = seg; IsNewline = false }))
             words @ [{ Text = ""; IsNewline = true }])
+        |> (fun segs -> if segs.Length > 0 then segs |> List.take (segs.Length - 1) else segs)
+
+    | BreakSpaces ->
+        // Preserve spaces and allow a wrap opportunity after each preserved space.
+        text.Split([|'\n'|])
+        |> Array.toList
+        |> List.collect (fun line ->
+            let segs = ResizeArray<TextSegment>()
+            let mutable i = 0
+            while i < line.Length do
+                if line.[i] = ' ' then
+                    segs.Add({ Text = " "; IsNewline = false })
+                    i <- i + 1
+                else
+                    let start = i
+                    while i < line.Length && line.[i] <> ' ' do i <- i + 1
+                    let chunk = line.Substring(start, i - start)
+                    for part in breakWithCJK chunk do
+                        segs.Add({ Text = part; IsNewline = false })
+            (segs |> List.ofSeq) @ [{ Text = ""; IsNewline = true }])
         |> (fun segs -> if segs.Length > 0 then segs |> List.take (segs.Length - 1) else segs)
 
     | Normal ->
@@ -519,7 +539,7 @@ let layoutSegmentsWithBreak (segments: MeasuredSegment list) (maxWidth: float) (
 
         buildLines segments [] 0.0 0.0 []
 
-    | Normal | PreWrap | PreLine ->
+    | Normal | PreWrap | PreLine | BreakSpaces ->
         // Multi-line with wrapping (and newline handling for PreWrap/PreLine).
         // The greedy wrap DECISION is delegated to the shared core
         // (breakIntoLines), so this path and the on-screen inline FC break
@@ -547,6 +567,7 @@ let layoutSegmentsWithBreak (segments: MeasuredSegment list) (maxWidth: float) (
         let buildItemsForRun (run: MeasuredSegment list) : BreakItem<MeasuredSegment> list =
             let items = ResizeArray<BreakItem<MeasuredSegment>>()
             let mutable prevWord : MeasuredSegment option = None
+            let explicitSpaces = whiteSpace = BreakSpaces
             for seg in run do
                 if seg.Text.Length = 0 then () else
                 let parts =
@@ -563,6 +584,7 @@ let layoutSegmentsWithBreak (segments: MeasuredSegment list) (maxWidth: float) (
                     // glued character-chunks of a single broken word.
                     let leading =
                         if k > 0 then 0.0
+                        elif explicitSpaces then 0.0
                         else
                             match prevWord with
                             | None -> 0.0
@@ -624,6 +646,7 @@ let parseWhiteSpace (value: string option) : WhiteSpace =
     | Some "pre" -> Pre
     | Some "pre-wrap" -> PreWrap
     | Some "pre-line" -> PreLine
+    | Some "break-spaces" -> BreakSpaces
     | _ -> Normal
 
 /// Parse text-align property. start/end resolve against the inline base direction;

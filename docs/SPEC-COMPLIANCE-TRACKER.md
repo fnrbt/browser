@@ -43,7 +43,7 @@ Risky refactors are developed on `spec-compliance-experimental` (branched off
 Still on the risky list / incomplete: table layout, RTL/bidi, `@layer` ordering, and the
 remaining layout hooks for quirks mode. WHATWG HTML tree construction itself has landed.
 
-**Regression gate found.** `--test` runs the **sim/layout tests first** (147/147 passing on this
+**Regression gate found.** `--test` runs the **sim/layout tests first** (149/149 passing on this
 branch — my changes cause no layout regressions) and storage (all passing) before the JS-runtime
 tests. The JS-runtime / chrome / dom-fixture failures (~10) are all the in-progress CPS refactor's
 JS-engine issues (Timer/microtask globals, DOM bridge), unrelated to any CSS/layout change here.
@@ -100,7 +100,7 @@ work (per-line/cross-inline bidi, `@layer` nesting/details, quirks-mode layout c
   (`display:list-item`), and the table/flex/grid
   dispatch (already display-driven). So `display:table` div trees, `display:list-item`, and
   `display:table-caption`, and CSS `display:table-column/-column-group` column width hints work
-  regardless of tag (visual/sim-verified, sim 147/147). Remaining: true `inline-table`
+  regardless of tag (visual/sim-verified, sim 149/149). Remaining: true `inline-table`
   inline-level flow, `run-in`, and the residual tag-name checks elsewhere in layout/paint.
 - [~] **R2 — CSS values now parse into a real CSS Syntax-3 component-value tree.** `ComponentValue`
   (ident / number / `<dimension>` / `<percentage>` / string / hash / comma / delim / whitespace /
@@ -129,7 +129,7 @@ work (per-line/cross-inline bidi, `@layer` nesting/details, quirks-mode layout c
   resettable longhand while excluding `direction`, `unicode-bidi`, and custom properties. `flex`
   already emits all three longhands. Verified: cascade unit/probe coverage for font/outline/
   list-style + border reset, animation reset, `all:initial`, explicit-kept, specificity-still-wins,
-  origin tiers, importance inversion; 147/147 sim and font/outline + border-color reset renders.
+  origin tiers, importance inversion; 149/149 sim and font/outline + border-color reset renders.
   Remaining edge case: the user origin tier (UA/user/author — user stylesheets aren't surfaced).
 - [x] **R4 — HTML parser is now a from-scratch WHATWG insertion-mode state machine.** The
   recursive-descent builder is gone, replaced (HTML §13.2.6) by a stack of open elements, a list of
@@ -174,7 +174,7 @@ work (per-line/cross-inline bidi, `@layer` nesting/details, quirks-mode layout c
   Non-color background layers are clipped to the resolved border/padding/content box, and
   `background` now carries one box keyword to both origin+clip or two keywords to origin then clip
   while preserving typed gradient values. Verified with a sim regression: `background:
-  linear-gradient(red, red) content-box` paints only the content area, not padding; sim 147/147.
+  linear-gradient(red, red) content-box` paints only the content area, not padding; sim 149/149.
 
 ## Current Highest-Impact Residuals
 
@@ -187,7 +187,7 @@ work (per-line/cross-inline bidi, `@layer` nesting/details, quirks-mode layout c
 4. [ ] Finish RTL/bidi beyond the current per-text-node single-line reorder: wrapped-line reorder,
    cross-inline runs, and `unicode-bidi` controls.
 5. [ ] Finish text spacing/justification: full inline-FC `justify`, fuller
-   UAX #14/hyphenation/break-spaces.
+   UAX #14/hyphenation.
 6. [ ] Finish cascade/render edge cases: user-origin tier,
    nested/qualified `@layer`, and background image/gradient clipping/origin shorthand gaps.
 
@@ -632,7 +632,7 @@ work (per-line/cross-inline bidi, `@layer` nesting/details, quirks-mode layout c
   `display:table-row-group` wrapper renders as a real table (visual-verified, was blank).
   `display:table-column`/`table-column-group` now contribute column width hints even without
   `<col>` tags, `display:table-caption` is found by display and positioned above/below the grid,
-  and `display:list-item` generates a marker. Sim 147/147. Still: inline-table inline-level flow,
+  and `display:list-item` generates a marker. Sim 149/149. Still: inline-table inline-level flow,
   caption participating in table width.
 
 ### Med
@@ -691,7 +691,7 @@ work (per-line/cross-inline bidi, `@layer` nesting/details, quirks-mode layout c
   pre-wrap. Verified visually (pre overflows; pre-wrap wraps + keeps 4-space indent + multi-space
   runs; pre-line collapses spaces, keeps newlines, wraps) and sim 137/137 (`IncrementalLayout.fs`
   white-space branches). Blank `pre-wrap` lines now survive shared-breaker empty-line finalization
-  (`a\n\nb` reserves the middle line); verified by layout regression, sim 147/147.**
+  (`a\n\nb` reserves the middle line); verified by layout regression, sim 149/149.**
 - [x] `overflow-wrap`/`word-break:break-all` now break long words on screen — the inline
   line builder pre-splits a too-wide breakable text word into character-chunk boxes
   (`charBreakTextBox`) so it wraps within the box instead of overflowing. Visual-verified
@@ -708,16 +708,19 @@ work (per-line/cross-inline bidi, `@layer` nesting/details, quirks-mode layout c
   **`text-align:start/end` now normalizes against direction and `text-align-last` is honored by
   the inline FC for ordinary block text. `word-spacing` now feeds the on-screen inline formatting
   context's collapsed and preserved space widths, matching the measurement/paint wrapper path.
-  Verified by layout regression (`A B` gap increases under `word-spacing:40px`) + sim 147/147.
+  Verified by layout regression (`A B` gap increases under `word-spacing:40px`) + sim 149/149.
   `tab-size` now expands tab characters to computed tab stops in preserved whitespace before
-  layout/paint, so `white-space:pre` width changes with `tab-size`; verified by layout regression.**
+  layout/paint, so `white-space:pre` width changes with `tab-size`; verified by layout regression.
+  `break-spaces` is now a distinct whitespace mode with explicit per-space boxes, so preserved
+  spaces create wrap opportunities instead of falling back to normal whitespace.**
   Full inline-FC `justify` spacing remains TODO.
 - [~] UAX #14: beyond ASCII spaces and CJK (already per-char), an over-wide normal-`white-space`
   word now also breaks after a hyphen-minus or solidus (`breakAtOpportunities`), so long
   hyphenated words and URLs wrap at sensible points instead of overflowing. Visual-verified
   (a 180px box wraps `https://…/very/long/path` at slashes and `anti-disestablishmentarian`
-  at the hyphen); sim 137/137. `tab-size` is now consumed in preserved whitespace layout/paint.
-  Still: full UAX #14 class table, `hyphens`, `break-spaces`.
+  at the hyphen); sim 137/137. `tab-size` is now consumed in preserved whitespace layout/paint,
+  and `break-spaces` preserves spaces with per-space wrap opportunities. Still: full UAX #14 class
+  table, `hyphens`.
 - [~] `@font-face` `font-weight` RANGE now parsed (`<min> <max>` → `Weight`/`WeightMax`), and a
   variable-font face is registered at the range bounds + the 400/700 stops inside it so
   exact-weight requests hit and the nearest-weight fallback covers the rest. Still: `unicode-range`
@@ -727,8 +730,9 @@ work (per-line/cross-inline bidi, `@layer` nesting/details, quirks-mode layout c
   inherit as that absolute (`canonicalizeLineHeight`, CSS2.1 §10.8.1); unitless stays a factor.
   Visual-verified (wide-spaced small-font child under a `%` parent). Still: `normal`=1.15 fixed;
   `vertical-align:text-top/text-bottom` missing.
-- [~] `text-overflow:ellipsis` not gated on `overflow:hidden`/`nowrap`. **Now uses the proper
-  `…` (U+2026) glyph instead of ASCII `...`.** (gating on overflow/nowrap still TODO.)
+- [x] `text-overflow:ellipsis` gated on `overflow:hidden`/`nowrap`. **Now uses the proper
+  `…` (U+2026) glyph instead of ASCII `...`, and only emits ellipsis when an overflow clip is
+  active and `white-space:nowrap` prevents wrapping.** Verified by paint-op regression.
 
 ### Low
 - [~] `capitalize` now breaks on any whitespace, titlecases the first *letter* (skipping
@@ -810,7 +814,7 @@ work (per-line/cross-inline bidi, `@layer` nesting/details, quirks-mode layout c
   `Style.fs`).** **Background image/gradient layers now also honor `background-clip`, and the
   `background` shorthand splits origin/clip box keywords while preserving typed gradient values.
   Verified by sim: a shorthand `linear-gradient(...) content-box` paints only the content box;
-  sim 147/147, storage 44/44.** Still pending: richer multi-layer shorthand parsing beyond
+  sim 149/149, storage 44/44.** Still pending: richer multi-layer shorthand parsing beyond
   box-keyword extraction.
 
 ### Med

@@ -1883,6 +1883,24 @@ let private testTabSizeAffectsPreservedWhitespace () =
         | _ -> false, "Could not find tab text box"
     )
 
+let private testBreakSpacesPreservesAndWrapsSpaces () =
+    test "white-space:break-spaces preserves spaces for wrapping" (fun () ->
+        let bDelta mode =
+            let html = sprintf """<html><head><style>
+                body { margin: 0; }
+                .t { width: 35px; white-space: %s; font-family: sans-serif; font-size: 20px; line-height: 1; }
+            </style></head><body><div class="t">a    b</div></body></html>""" mode
+            let root = layoutFor html 200.0
+            match textBoxes root with
+            | a :: b :: _ -> Some (b.y - a.y)
+            | _ -> None
+        match bDelta "normal", bDelta "break-spaces" with
+        | Some normalDelta, Some breakDelta ->
+            let passed = normalDelta < 5.0 && breakDelta > 15.0
+            passed, sprintf "normalDelta=%.1f breakDelta=%.1f" normalDelta breakDelta
+        | _ -> false, "Could not find a/b text boxes"
+    )
+
 let private testSubgridColumnsInherited () =
     test "subgrid: child inherits parent column widths" (fun () ->
         // Parent: 3 columns (100px, 200px, 100px), child spans all 3 with subgrid
@@ -2784,6 +2802,29 @@ let private paintOpsFor (html: string) (width: float) =
     let ops = Browser.Paint.paint layoutBox
     (ops, layoutBox, mutableRoot)
 
+let private emittedText (ops: Browser.DrawOp.DrawOp list) =
+    ops
+    |> List.choose (function
+        | Browser.DrawOp.FillText (text, _, _) -> Some text
+        | Browser.DrawOp.DrawGlyphs (_, _, _, _, _, _, text) -> Some text
+        | _ -> None)
+
+let private testTextOverflowEllipsisRequiresClipAndNowrap () =
+    test "text-overflow ellipsis requires overflow clip and nowrap" (fun () ->
+        let text = "abcdefghijklmnop"
+        let htmlFor extra =
+            sprintf """<html><head><style>body { margin: 0; }</style></head>
+                <body><div style="width:50px;font-family:sans-serif;font-size:20px;text-overflow:ellipsis;%s">%s</div></body></html>""" extra text
+        let hasEllipsis extra =
+            let (ops, _, _) = paintOpsFor (htmlFor extra) 200.0
+            emittedText ops |> List.exists (fun t -> t.Contains("…"))
+        let eligible = hasEllipsis "overflow:hidden;white-space:nowrap;"
+        let visibleOverflow = hasEllipsis "white-space:nowrap;"
+        let wrapping = hasEllipsis "overflow:hidden;white-space:normal;"
+        let passed = eligible && not visibleOverflow && not wrapping
+        passed, sprintf "eligible=%b visibleOverflow=%b wrapping=%b" eligible visibleOverflow wrapping
+    )
+
 let private testFormInputRendersPixels () =
     test "Text input renders with border and background" (fun () ->
         let html = """<html><head><style>body { margin: 0; }</style></head>
@@ -3543,6 +3584,7 @@ let runAll () =
     testInlineWordSpacingAffectsLayout()
     testPreWrapPreservesBlankLines()
     testTabSizeAffectsPreservedWhitespace()
+    testBreakSpacesPreservesAndWrapsSpaces()
 
     printfn ""
     printfn "--- Benchmark ---"
@@ -3671,6 +3713,7 @@ let runAll () =
     testFormResetLogicClearsValues()
     testCSSAwareCheckboxAccentColor()
     testCollectFocusableSkipsDisabled()
+    testTextOverflowEllipsisRequiresClipAndNowrap()
 
     printfn ""
     printfn "--- CSS Animation & Transition ---"

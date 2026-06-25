@@ -53,7 +53,7 @@ let measureText (style: Style.Style) (text: string) (availWidth: float) : float 
     let transformedText = applyTextTransform text style.TextTransform
     let layoutText =
         match whiteSpace with
-        | Pre | PreWrap -> expandTabs style.TabSize transformedText
+        | Pre | PreWrap | BreakSpaces -> expandTabs style.TabSize transformedText
         | _ -> transformedText
     let segments = breakWords layoutText whiteSpace
     let measuredSegments = segments |> List.map (measureSegment style)
@@ -287,6 +287,30 @@ let rec flattenInlineContent (children: MLayoutBox list) : MLayoutBox list =
                     if i < parts.Length - 1 then
                         result.Add({ child with tag = "br"; text = None; width = 0.0; height = 0.0; children = []; style = { child.style with Display = Inline } })
                 result |> List.ofSeq
+            | TextLayout.BreakSpaces ->
+                // break-spaces: like pre-wrap, but each preserved space is its own
+                // breakable box, so soft wrapping can occur after every space.
+                let parts = (TextLayout.expandTabs child.style.TabSize text).Split('\n')
+                let result = ResizeArray<MLayoutBox>()
+                let lh = child.style.FontSize * (child.style.LineHeight |> Option.defaultValue 1.15)
+                let baseSpace = max 0.0 (Browser.FontCache.measureTextForStyle child.style "x x" - Browser.FontCache.measureTextForStyle child.style "xx")
+                let spaceAdvance = baseSpace + (child.style.WordSpacing |> Option.defaultValue 0.0)
+                for i in 0 .. parts.Length - 1 do
+                    let line = parts.[i]
+                    let mutable k = 0
+                    while k < line.Length do
+                        if line.[k] = ' ' then
+                            result.Add({ child with text = Some " "; width = spaceAdvance; height = lh })
+                            k <- k + 1
+                        else
+                            let start = k
+                            while k < line.Length && line.[k] <> ' ' do k <- k + 1
+                            let tok = line.Substring(start, k - start)
+                            let (mw, _) = measureText child.style tok 100000.0
+                            result.Add({ child with text = Some tok; width = mw; height = lh })
+                    if i < parts.Length - 1 then
+                        result.Add({ child with tag = "br"; text = None; width = 0.0; height = 0.0; children = []; style = { child.style with Display = Inline } })
+                result |> List.ofSeq
             | TextLayout.PreLine ->
                 // pre-line: collapse whitespace runs to a single space, preserve newlines,
                 // soft-wrap. Newlines become <br>; within each line emit word boxes separated
@@ -313,7 +337,7 @@ let rec flattenInlineContent (children: MLayoutBox list) : MLayoutBox list =
             // Exception: in white-space:pre mode, always flatten so newlines produce line breaks.
             let hasBorder = child.style.BoxModel.Border.Top.Width > 0.0 || child.style.BoxModel.Border.Left.Width > 0.0
             let hasBoxDecoration = child.style.BackgroundColor.IsSome || child.style.BorderRadius.IsSome || hasBorder || child.style.BackgroundImage.IsSome
-            let isPreFormatted = match child.style.WhiteSpace with Some "pre" | Some "pre-wrap" | Some "pre-line" -> true | _ -> false
+            let isPreFormatted = match child.style.WhiteSpace with Some "pre" | Some "pre-wrap" | Some "pre-line" | Some "break-spaces" -> true | _ -> false
             if hasBoxDecoration && not isPreFormatted then
                 [child]  // Keep as inline box to preserve background/border styling
             else
