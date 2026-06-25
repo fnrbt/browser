@@ -409,7 +409,10 @@ work (per-line/cross-inline bidi, `@layer` nesting/details, quirks-mode layout c
 - [~] `calc()` now type-checks (`evalCalcTyped`, CSS Values §10): `+`/`-` require matching
   types, `*` needs ≥1 number (length·length invalid), `/` needs a number divisor. `calc(10px+5)`,
   `calc(2px*3px)`, `calc(100px/2px)` now evaluate to invalid (`None`) instead of a nonsense
-  number; valid forms unchanged. fsi-verified. Still: `%` in calc only resolves against width.
+  number; valid forms unchanged. Top-level `min()`/`max()`/`clamp()` now route through the shared
+  recursive math parser, so nested arguments like `min(max(...), calc(...))` parse correctly and
+  malformed unclosed nested math does not become `Calc`. fsi/sim-verified. Still: `%` in calc only
+  resolves against width.
 - [x] `grad`/`rad` angles unsupported; `turn` only in conic. **Added `parseAngleDegrees`
   (deg/grad/rad/turn) and routed HSL hue, linear-gradient direction (+ its detection gate),
   conic `from`, and transforms/filters (`rotate`/`rotateZ`/`skew`/`hue-rotate`) through it.**
@@ -420,8 +423,9 @@ work (per-line/cross-inline bidi, `@layer` nesting/details, quirks-mode layout c
 ### Low
 - [~] 8-bit channels truncate not round (`byte 127.5`→127) **fixed (round-half-away +
   invariant-culture parse)**; `none` keyword **now resolves to 0**; **calc constants
-  `pi`/`e`/`infinity`/`nan` added**. Still TODO: `ch`/`ex` fixed 0.5·em; calc math functions
-  (sin/cos/round/…); corner gradients fixed 45°.
+  `pi`/`e`/`infinity`/`nan` added**. `ch`/`ex` now resolve through `Units.Context` fallback ratios
+  and are regression-covered with non-default ratios. Still TODO: real font metrics for these units,
+  calc math functions (sin/cos/round/…); corner gradients fixed 45°.
 - [x] **Compliant**: 148 named colors + `transparent`, hex 3/4/6/8, `currentColor`,
   HSL→RGB math, absolute-unit constants.
 

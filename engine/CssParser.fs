@@ -2205,27 +2205,26 @@ let private parseMathExpr (inner: string) : CalcExpr option =
                 skipWhitespace ()
                 if pos < len && inner.[pos] = '(' then
                     pos <- pos + 1
+                    let closeParen () =
+                        skipWhitespace ()
+                        if pos < len && inner.[pos] = ')' then
+                            pos <- pos + 1
+                            true
+                        else
+                            false
                     match funcName with
                     | "min" ->
                         let args = parseArgList ()
-                        skipWhitespace ()
-                        if pos < len && inner.[pos] = ')' then pos <- pos + 1
-                        if args.Length >= 1 then Some (CalcMin args) else None
+                        if closeParen () && args.Length >= 1 then Some (CalcMin args) else None
                     | "max" ->
                         let args = parseArgList ()
-                        skipWhitespace ()
-                        if pos < len && inner.[pos] = ')' then pos <- pos + 1
-                        if args.Length >= 1 then Some (CalcMax args) else None
+                        if closeParen () && args.Length >= 1 then Some (CalcMax args) else None
                     | "clamp" ->
                         let args = parseArgList ()
-                        skipWhitespace ()
-                        if pos < len && inner.[pos] = ')' then pos <- pos + 1
-                        if args.Length = 3 then Some (CalcClamp (args.[0], args.[1], args.[2])) else None
+                        if closeParen () && args.Length = 3 then Some (CalcClamp (args.[0], args.[1], args.[2])) else None
                     | "calc" ->
                         let result = parseExpr ()
-                        skipWhitespace ()
-                        if pos < len && inner.[pos] = ')' then pos <- pos + 1
-                        result
+                        if closeParen () then result else None
                     | _ ->
                         // Unknown function, rollback
                         pos <- savedPos
@@ -2247,7 +2246,11 @@ let private parseMathExpr (inner: string) : CalcExpr option =
             | Some (num, unit) -> Some (CalcLength (num, unit))
             | None -> None
 
-    parseExpr ()
+    match parseExpr () with
+    | Some expr ->
+        skipWhitespace ()
+        if pos = len then Some expr else None
+    | None -> None
 
 /// Parse a calc() expression
 /// Supports: calc(100% - 20px), calc(50% + 10px), calc(2 * 10px), etc.
@@ -2259,26 +2262,17 @@ let parseCalc (s: string) : CalcExpr option =
 /// Parse a min() expression
 /// Supports: min(10px, 50%, 100vw)
 let parseMin (s: string) : CalcExpr option =
-    // Remove "min(" prefix and ")" suffix
-    let inner = s.Substring(4, s.Length - 5).Trim()
-    let args = inner.Split(',') |> Array.toList |> List.choose (fun arg -> parseMathExpr (arg.Trim()))
-    if args.Length >= 1 then Some (CalcMin args) else None
+    parseMathExpr (s.Trim())
 
 /// Parse a max() expression
 /// Supports: max(10px, 50%, 100vw)
 let parseMax (s: string) : CalcExpr option =
-    // Remove "max(" prefix and ")" suffix
-    let inner = s.Substring(4, s.Length - 5).Trim()
-    let args = inner.Split(',') |> Array.toList |> List.choose (fun arg -> parseMathExpr (arg.Trim()))
-    if args.Length >= 1 then Some (CalcMax args) else None
+    parseMathExpr (s.Trim())
 
 /// Parse a clamp() expression
 /// Supports: clamp(10px, 50%, 100px)
 let parseClamp (s: string) : CalcExpr option =
-    // Remove "clamp(" prefix and ")" suffix
-    let inner = s.Substring(6, s.Length - 7).Trim()
-    let args = inner.Split(',') |> Array.toList |> List.choose (fun arg -> parseMathExpr (arg.Trim()))
-    if args.Length = 3 then Some (CalcClamp (args.[0], args.[1], args.[2])) else None
+    parseMathExpr (s.Trim())
 
 /// True if a value token is one of the CSS gradient functions.
 let isGradientFn (p: string) : bool =

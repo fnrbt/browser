@@ -2616,10 +2616,14 @@ let private testFontRelativeLengthUnits () =
                 FontSize = 20.0
                 LineHeight = 30.0
                 RootLineHeight = 24.0
+                ChRatio = 0.6
+                ExRatio = 0.45
                 CapRatio = 0.75
                 IcRatio = 1.1 }
         let direct =
-            Browser.Units.lengthToPixels ctx 2.0 "cap" = Some 30.0
+            Browser.Units.lengthToPixels ctx 2.0 "ch" = Some 24.0
+            && Browser.Units.lengthToPixels ctx 2.0 "ex" = Some 18.0
+            && Browser.Units.lengthToPixels ctx 2.0 "cap" = Some 30.0
             && Browser.Units.lengthToPixels ctx 2.0 "ic" = Some 44.0
             && Browser.Units.lengthToPixels ctx 2.0 "lh" = Some 60.0
             && Browser.Units.lengthToPixels ctx 2.0 "rlh" = Some 48.0
@@ -2641,6 +2645,24 @@ let private testFontRelativeLengthUnits () =
             && close margin.Left 15.0
             && close margin.Right 22.0
         passed, sprintf "direct=%b width=%A height=%A margin=(%f,%f)" direct style.Width style.Height margin.Left margin.Right
+    )
+
+let private testCssNestedMathFunctions () =
+    test "CSS math functions parse nested top-level arguments" (fun () ->
+        let ctx = { Browser.Units.Context.defaults with ContainingWidth = Some 200.0 }
+        let eval value =
+            match Browser.CssParser.parseValue value with
+            | Browser.CssParser.Calc expr -> Browser.Units.evalCalc ctx expr
+            | other -> failwithf "expected Calc for %s, got %A" value other
+        let nestedMin = eval "min(max(10px, 20px), calc(50px - 5px))"
+        let nestedClamp = eval "clamp(10px, min(25px, 50%), max(30px, 20px))"
+        let invalidMissingParen =
+            match Browser.CssParser.parseValue "min(max(10px, 20px), calc(50px - 5px)" with
+            | Browser.CssParser.Calc _ -> false
+            | _ -> true
+        let closeOpt expected actual = actual |> Option.exists (fun v -> abs (v - expected) < 0.01)
+        closeOpt 20.0 nestedMin && closeOpt 25.0 nestedClamp && invalidMissingParen,
+        sprintf "nestedMin=%A nestedClamp=%A invalidMissingParen=%b" nestedMin nestedClamp invalidMissingParen
     )
 
 let private testRelativeFontSizeKeywords () =
@@ -5362,6 +5384,7 @@ let runAll () =
     testTransitionCommaSeparated()
     testStyleCacheIncludesUnitContext()
     testFontRelativeLengthUnits()
+    testCssNestedMathFunctions()
     testRelativeFontSizeKeywords()
     testUaBlockMarginsScaleWithFontSize()
     testUaInlineElementDefaults()
