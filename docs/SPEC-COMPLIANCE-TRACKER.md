@@ -720,10 +720,10 @@ work (per-line/cross-inline bidi, `@layer` nesting/details, quirks-mode layout c
 
 ### Med-High
 - [x] Default `border-spacing` now 0 (CSS 2.1 §17.6.1 initial value), was 2px.
-- [~] CSS table display values now drive layout (R1 increment): `Display` enum gained
+- [x] CSS table display values now drive layout (R1 increment): `Display` enum gained
   `TableRowGroup`/`TableColumn`/`TableColumnGroup`/`TableCaption`/`ListItem`; the cascade maps
   `table-row-group`/`-header-group`/`-footer-group` → TableRowGroup, `table-column`/
-  `table-column-group`, `inline-table` → Table, `table-caption`/`list-item`. Row groups are
+  `table-column-group`, `inline-table` → InlineTable, `table-caption`/`list-item`. Row groups are
   recognized by computed display (not just tag), so a `display:table` div tree with a
   `display:table-row-group` wrapper renders as a real table (visual-verified, was blank).
   `display:table-column`/`table-column-group` now contribute column width hints even without
@@ -754,7 +754,7 @@ work (per-line/cross-inline bidi, `@layer` nesting/details, quirks-mode layout c
   extra height across the rows it covers, and non-spanning cells in later rows are positioned after
   the distributed row height. Added a sim regression with a two-row span that would fail if the
   spanned rows stayed at their independent 10px heights; sim 173/173.
-- [~] `<col>`/`<colgroup>` widths. **(experimental branch)** **`<col>`/`<colgroup>` now contribute
+- [x] `<col>`/`<colgroup>` widths. **(experimental branch)** **`<col>`/`<colgroup>` now contribute
   per-column width hints (`colWidthHints`/`colWidthAt`, honoring `span` and `<colgroup>` with/without
   `<col>` children): used as the column width in `table-layout:fixed`, as an extra preferred/minimum
   width in `table-layout:auto`, and they mark the column as explicit-width for space distribution.
