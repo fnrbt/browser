@@ -200,8 +200,7 @@ let decoStyleToLineStyle (style: Style.TextDecorationStyle) : LineStyle =
     | Style.DecoWavy -> Wavy
 
 /// Calculate background rectangle based on background-clip
-let getBackgroundBounds (x: float) (y: float) (width: float) (height: float) (style: Style.Style) : (float * float * float * float) =
-    let clip = style.BackgroundClip |> Option.defaultValue Style.ClipBorderBox
+let private getBackgroundBoundsForClip (clip: Style.BackgroundClip) (x: float) (y: float) (width: float) (height: float) (style: Style.Style) : (float * float * float * float) =
     let padding = style.BoxModel.Padding
     let border = style.BoxModel.Border
     match clip with
@@ -220,10 +219,13 @@ let getBackgroundBounds (x: float) (y: float) (width: float) (height: float) (st
         let bh = height - border.Top.Width - border.Bottom.Width - padding.Top - padding.Bottom
         (bx, by, bw, bh)
 
+let getBackgroundBounds (x: float) (y: float) (width: float) (height: float) (style: Style.Style) : (float * float * float * float) =
+    let clip = style.BackgroundClip |> Option.defaultValue Style.ClipBorderBox
+    getBackgroundBoundsForClip clip x y width height style
+
 /// Background positioning area (background-origin). Unlike clip, this defaults to
 /// padding-box: background-position and background-size resolve against this box.
-let getBackgroundOriginBounds (x: float) (y: float) (width: float) (height: float) (style: Style.Style) : (float * float * float * float) =
-    let origin = style.BackgroundOrigin |> Option.defaultValue Style.ClipPaddingBox
+let private getBackgroundOriginBoundsForOrigin (origin: Style.BackgroundClip) (x: float) (y: float) (width: float) (height: float) (style: Style.Style) : (float * float * float * float) =
     let padding = style.BoxModel.Padding
     let border = style.BoxModel.Border
     match origin with
@@ -236,6 +238,10 @@ let getBackgroundOriginBounds (x: float) (y: float) (width: float) (height: floa
         (x + border.Left.Width + padding.Left, y + border.Top.Width + padding.Top,
          width - border.Left.Width - border.Right.Width - padding.Left - padding.Right,
          height - border.Top.Width - border.Bottom.Width - padding.Top - padding.Bottom)
+
+let getBackgroundOriginBounds (x: float) (y: float) (width: float) (height: float) (style: Style.Style) : (float * float * float * float) =
+    let origin = style.BackgroundOrigin |> Option.defaultValue Style.ClipPaddingBox
+    getBackgroundOriginBoundsForOrigin origin x y width height style
 
 /// Render text decoration line
 let renderTextDecoration (ops: ResizeArray<DrawOp>) (deco: Style.TextDecoration) (textColor: Color) (fontSize: float) (baselineY: float) (startX: float) (endX: float) =
@@ -341,8 +347,8 @@ let roundedRectPathDataXY (x: float) (y: float) (w: float) (h: float)
     app "Z"
     p.ToString()
 
-let private saveBackgroundClip (ops: ResizeArray<DrawOp>) (x: float) (y: float) (width: float) (height: float) (style: Style.Style) =
-    let (cx, cy, cw, ch) = getBackgroundBounds x y width height style
+let private saveBackgroundLayerClip (clip: Style.BackgroundClip) (ops: ResizeArray<DrawOp>) (x: float) (y: float) (width: float) (height: float) (style: Style.Style) =
+    let (cx, cy, cw, ch) = getBackgroundBoundsForClip clip x y width height style
     if cw > 0.0 && ch > 0.0 then
         match getCornerRadii style with
         | Some (tl, tr, br, bl) ->
@@ -1192,6 +1198,14 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
             match style.BackgroundRepeats with
             | [] -> style.BackgroundRepeat
             | rs -> List.tryItem (i % List.length rs) rs
+        let layerClipFor i =
+            match style.BackgroundClips with
+            | [] -> style.BackgroundClip |> Option.defaultValue Style.ClipBorderBox
+            | cs -> List.item (i % List.length cs) cs
+        let layerOriginFor i =
+            match style.BackgroundOrigins with
+            | [] -> style.BackgroundOrigin |> Option.defaultValue Style.ClipPaddingBox
+            | os -> List.item (i % List.length os) os
         // Use the resolved corner radius (getCornerRadii) rather than the raw
         // uniform field — the `border-radius` shorthand expands to the per-corner
         // longhands, so style.BorderRadius is None for e.g. `border-radius: 40px`.
@@ -1202,6 +1216,7 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
             let layerSize = layerSizeFor layerIdx
             let layerSizeValue = layerSizeValueFor layerIdx
             let layerRepeat = layerRepeatFor layerIdx
+            let layerOrigin = layerOriginFor layerIdx
             if Browser.ImageLoader.isSvgUrl url then
                 // SVG background image: render through our SVG pipeline
                 match Browser.ImageLoader.loadSvgContent url with
@@ -1224,7 +1239,7 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
                              viewportPaintContext.ScrollY,
                              viewportPaintContext.ViewportWidth,
                              viewportPaintContext.ViewportHeight)
-                        | _ -> getBackgroundOriginBounds x bgY box.width bgH style
+                        | _ -> getBackgroundOriginBoundsForOrigin layerOrigin x bgY box.width bgH style
                     let (finalW, finalH) =
                         match layerSizeValue with
                         | Some _ -> calculateBackgroundSizeValue layerSizeValue ow oh imgW imgH
@@ -1301,25 +1316,23 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
                     let pos = stop.Position |> Option.defaultValue (float i / float (max 1 (stops.Length - 1)))
                     (pos, stop.Color))
                 ops.Add(FillConicGradient(x, bgY, box.width, bgH, fromAngle, atX, atY, colorStops, bgRadius, repeating))
-        let hasBackgroundImageLayers =
-            (not style.BackgroundLayers.IsEmpty) || (not bgImageLayers.IsEmpty) || (not style.BackgroundGradients.IsEmpty)
-        let didBackgroundClip =
-            if hasBackgroundImageLayers then saveBackgroundClip ops x bgY box.width bgH style
-            else false
+        let withBackgroundLayerClip layerIdx paintLayer =
+            let didClip = saveBackgroundLayerClip (layerClipFor layerIdx) ops x bgY box.width bgH style
+            paintLayer()
+            if didClip then ops.Add(RestoreClip)
         match style.BackgroundLayers with
         | _ :: _ as layers ->
             for (layerIdx, layer) in List.rev (List.mapi (fun i layer -> (i, layer)) layers) do
-                match layer with
-                | Style.BackgroundUrl url -> emitImageLayer layerIdx url
-                | Style.BackgroundGradient gradient -> emitGradientLayer gradient
+                withBackgroundLayerClip layerIdx (fun () ->
+                    match layer with
+                    | Style.BackgroundUrl url -> emitImageLayer layerIdx url
+                    | Style.BackgroundGradient gradient -> emitGradientLayer gradient)
         | [] ->
             // Back-compat path for callers that still populate only the legacy split fields.
             for (layerIdx, url) in List.rev (List.mapi (fun i u -> (i, u)) bgImageLayers) do
-                emitImageLayer layerIdx url
+                withBackgroundLayerClip layerIdx (fun () -> emitImageLayer layerIdx url)
             for gradient in List.rev style.BackgroundGradients do
-                emitGradientLayer gradient
-        if didBackgroundClip then
-            ops.Add(RestoreClip)
+                withBackgroundLayerClip 0 (fun () -> emitGradientLayer gradient)
 
         // Borders
         let borders = style.BoxModel.Border

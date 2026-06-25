@@ -1923,6 +1923,31 @@ let private testBackgroundShorthandMultiLayerLists () =
             style.BackgroundRepeats
     )
 
+let private testBackgroundShorthandMultiLayerBoxes () =
+    test "background shorthand keeps per-layer origin and clip boxes" (fun () ->
+        let html = """<html><body style="margin:0;background:white">
+            <div id="target" style="width:80px;height:80px;padding:20px;background:linear-gradient(red, red) content-box, linear-gradient(blue, blue) padding-box"></div>
+        </body></html>"""
+        let computed = computeStyleForId html "target"
+        let style = Browser.Cascade.valueToStyle Browser.Units.Context.defaults computed
+        let expectedBoxes = [Browser.Style.ClipContentBox; Browser.Style.ClipPaddingBox]
+        let fb = renderOnce html 160 150
+        let red = Color.rgba 255uy 0uy 0uy 255uy
+        let blue = Color.rgba 0uy 0uy 255uy 255uy
+        let contentRed = countColor fb 25 25 70 70 red 30
+        let paddingBlue = countColor fb 5 5 110 12 blue 30
+        let paddingRed = countColor fb 5 5 110 12 red 30
+        let passed =
+            style.BackgroundOrigins = expectedBoxes &&
+            style.BackgroundClips = expectedBoxes &&
+            contentRed > 4000 &&
+            paddingBlue > 900 &&
+            paddingRed = 0
+        passed,
+        sprintf "origins=%A clips=%A contentRed=%d paddingBlue=%d paddingRed=%d"
+            style.BackgroundOrigins style.BackgroundClips contentRed paddingBlue paddingRed
+    )
+
 let private testBackgroundMixedUrlGradientLayerOrder () =
     test "background mixed url/gradient layers keep source order" (fun () ->
         let oldSyncMode = Browser.ImageLoader.syncMode
@@ -5810,6 +5835,7 @@ let runAll () =
     testPropertyRuleRegisteredCustomProperties()
     testBackgroundShorthandContentBoxClip()
     testBackgroundShorthandMultiLayerLists()
+    testBackgroundShorthandMultiLayerBoxes()
     testBackgroundMixedUrlGradientLayerOrder()
     testBackgroundPositionEdgeOffsets()
     testBackgroundSizePercentResolvesAgainstOrigin()

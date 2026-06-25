@@ -2391,6 +2391,7 @@ let expandShorthand (decl: MatchedDecl) : MatchedDecl list =
                     let mutable repeat = None
                     let mutable attachment = None
                     let mutable color = None
+                    let boxes = ResizeArray<string>()
                     let position = ResizeArray<string>()
                     let size = ResizeArray<string>()
                     let mutable afterSlash = false
@@ -2407,7 +2408,7 @@ let expandShorthand (decl: MatchedDecl) : MatchedDecl list =
                         elif Set.contains lw attachmentKeywords then
                             attachment <- Some lw
                         elif Set.contains lw backgroundBoxKeywords then
-                            ()
+                            boxes.Add lw
                         elif word = "/" then
                             afterSlash <- true
                         elif word.Contains("/") then
@@ -2423,26 +2424,35 @@ let expandShorthand (decl: MatchedDecl) : MatchedDecl list =
                         if position.Count = 0 then "0% 0%" else String.concat " " (Seq.toList position)
                     let sizeText =
                         if size.Count = 0 then "auto" else String.concat " " (Seq.toList size)
+                    let originText, clipText =
+                        match Seq.toList boxes with
+                        | first :: second :: _ -> first, second
+                        | [single] -> single, single
+                        | [] -> "padding-box", "border-box"
                     (Option.defaultValue "none" image,
                      positionText,
                      sizeText,
                      Option.defaultValue "repeat" repeat,
                      Option.defaultValue "scroll" attachment,
+                     originText,
+                     clipText,
                      color)
                 let parsed = layers |> List.map parseLayer
-                let images = parsed |> List.map (fun (image, _, _, _, _, _) -> image)
+                let images = parsed |> List.map (fun (image, _, _, _, _, _, _, _) -> image)
                 let imageText = String.concat ", " images
                 let imageValue =
                     if images |> List.exists (fun image -> image.Contains("url(")) then Keyword imageText
                     else CssParser.parseValue imageText
-                let positions = parsed |> List.map (fun (_, position, _, _, _, _) -> position) |> String.concat ", "
-                let sizes = parsed |> List.map (fun (_, _, size, _, _, _) -> size) |> String.concat ", "
-                let repeats = parsed |> List.map (fun (_, _, _, repeat, _, _) -> repeat) |> String.concat ", "
-                let attachments = parsed |> List.map (fun (_, _, _, _, attachment, _) -> attachment) |> String.concat ", "
+                let positions = parsed |> List.map (fun (_, position, _, _, _, _, _, _) -> position) |> String.concat ", "
+                let sizes = parsed |> List.map (fun (_, _, size, _, _, _, _, _) -> size) |> String.concat ", "
+                let repeats = parsed |> List.map (fun (_, _, _, repeat, _, _, _, _) -> repeat) |> String.concat ", "
+                let attachments = parsed |> List.map (fun (_, _, _, _, attachment, _, _, _) -> attachment) |> String.concat ", "
+                let origins = parsed |> List.map (fun (_, _, _, _, _, origin, _, _) -> origin) |> String.concat ", "
+                let clips = parsed |> List.map (fun (_, _, _, _, _, _, clip, _) -> clip) |> String.concat ", "
                 let colorDecl =
                     parsed
                     |> List.rev
-                    |> List.tryPick (fun (_, _, _, _, _, color) -> color)
+                    |> List.tryPick (fun (_, _, _, _, _, _, _, color) -> color)
                     |> Option.map (fun color -> { decl with Property = "background-color"; Value = CssParser.parseValue color })
                     |> Option.defaultValue { decl with Property = "background-color"; Value = Keyword "transparent" }
                 let main =
@@ -2451,8 +2461,10 @@ let expandShorthand (decl: MatchedDecl) : MatchedDecl list =
                       { decl with Property = "background-size"; Value = Keyword sizes }
                       { decl with Property = "background-repeat"; Value = Keyword repeats }
                       { decl with Property = "background-attachment"; Value = Keyword attachments }
+                      { decl with Property = "background-origin"; Value = Keyword origins }
+                      { decl with Property = "background-clip"; Value = Keyword clips }
                       colorDecl ]
-                withReset (main @ boxDeclsFromKeyword s)
+                withReset main
         match decl.Value with
         | Gradient _ | Gradients _ -> withReset [{ decl with Property = "background-image" }]
         | Keyword s when s.Contains("gradient(") ->
@@ -4427,6 +4439,13 @@ let valueToStyle (ctx: Units.Context) (computed: Map<string, Value>) : Style.Sty
                 parseBackgroundSizeComponent toks.[0] |> Option.map (fun w -> { Width = w; Height = Style.SizeAuto })
             else None
 
+    let parseBackgroundBoxKeyword (s: string) : Style.BackgroundClip option =
+        match s.Trim().ToLowerInvariant() with
+        | "border-box" -> Some Style.ClipBorderBox
+        | "padding-box" -> Some Style.ClipPaddingBox
+        | "content-box" -> Some Style.ClipContentBox
+        | _ -> None
+
     {
         Display = display
         Width = get "width" |> Option.bind parseLength
@@ -4667,16 +4686,20 @@ let valueToStyle (ctx: Units.Context) (computed: Map<string, Value>) : Style.Sty
             | _ -> None
         BackgroundClip =
             match get "background-clip" with
-            | Some (Keyword "border-box") -> Some Style.ClipBorderBox
-            | Some (Keyword "padding-box") -> Some Style.ClipPaddingBox
-            | Some (Keyword "content-box") -> Some Style.ClipContentBox
+            | Some (Keyword s) -> splitTopLevelCommas s |> List.tryHead |> Option.bind parseBackgroundBoxKeyword
             | _ -> None
+        BackgroundClips =
+            match get "background-clip" with
+            | Some (Keyword s) -> splitTopLevelCommas s |> List.choose parseBackgroundBoxKeyword
+            | _ -> []
         BackgroundOrigin =
             match get "background-origin" with
-            | Some (Keyword "border-box") -> Some Style.ClipBorderBox
-            | Some (Keyword "padding-box") -> Some Style.ClipPaddingBox
-            | Some (Keyword "content-box") -> Some Style.ClipContentBox
+            | Some (Keyword s) -> splitTopLevelCommas s |> List.tryHead |> Option.bind parseBackgroundBoxKeyword
             | _ -> None
+        BackgroundOrigins =
+            match get "background-origin" with
+            | Some (Keyword s) -> splitTopLevelCommas s |> List.choose parseBackgroundBoxKeyword
+            | _ -> []
         BackgroundAttachment =
             match get "background-attachment" with
             | Some (Keyword "scroll") -> Some Style.AttachScroll

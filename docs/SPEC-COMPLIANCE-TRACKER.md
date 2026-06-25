@@ -916,7 +916,7 @@ work (per-line/cross-inline bidi, `@layer` nesting/details, quirks-mode layout c
 - [x] `thin/medium/thick`→0px; initial `border-width` 0 not `medium`. **`parseBorderWidth`
   maps thin/medium/thick→1/3/5px; border-width now defaults to medium (3px) when a style is
   set; used width forced to 0 for `none`/`hidden`. Shorthand recognizes the keywords.**
-- [~] `background-origin`. **(experimental branch)** **Added `Style.BackgroundOrigin` (reuses the
+- [x] `background-origin`. **(experimental branch)** **Added `Style.BackgroundOrigin` (reuses the
   BackgroundClip box values), parsed from the longhand, defaulting to padding-box. Paint resolves
   background-position/size against this origin box (`getBackgroundOriginBounds`) instead of the
   border box, so a positioned/sized background image on a bordered element now starts at the padding
@@ -927,7 +927,10 @@ work (per-line/cross-inline bidi, `@layer` nesting/details, quirks-mode layout c
   and expands basic comma-separated image layers into the renderer-facing image/position/size/repeat
   lists. Verified by sim: a shorthand `linear-gradient(...) content-box` paints only the content
   box, and `background: url(top) ... , url(back) ...` produces two positioned/sized/repeated layers.**
-  Still pending: per-layer origin/clip storage.
+  Per-layer `background-origin`/`background-clip` storage now survives shorthand and longhand
+  parsing, and paint clips each image/gradient layer against its own resolved box. Verified by
+  sim: a top `content-box` gradient layer over a lower `padding-box` gradient layer keeps the
+  content red and padding blue.
 
 ### Med
 - [x] box-shadow named/`currentColor`/`hsl()`/etc. colors rendered black. **Shadow color now
