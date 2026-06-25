@@ -4015,6 +4015,50 @@ let private testOverflowClipsToPaddingBox () =
         passed, sprintf "contentRed=%d borderRed=%d borderBlue=%d" contentRed borderRed borderBlue
     )
 
+let private testOverflowClipMarginVisualBoxKeywords () =
+    test "overflow-clip-margin visual-box keywords" (fun () ->
+        let html = """<html><head><style>
+            body { margin: 0; background: white; }
+            .box {
+                box-sizing: border-box;
+                width: 100px; height: 60px;
+                border: 10px solid blue;
+                padding: 10px;
+                overflow: clip;
+                background: white;
+            }
+            .child { width: 100px; height: 20px; background: red; }
+            #content { margin-top: 10px; overflow-clip-margin: content-box; }
+            #border { margin-top: 10px; overflow-clip-margin: 0 border-box; }
+        </style></head><body>
+            <div id="padding" class="box"><div class="child"></div></div>
+            <div id="content" class="box"><div class="child"></div></div>
+            <div id="border" class="box"><div class="child"></div></div>
+        </body></html>"""
+        let fb = renderOnce html 130 220
+        let red = Color.rgba 255uy 0uy 0uy 255uy
+        let blue = Color.rgba 0uy 0uy 255uy 255uy
+        let paddingRightPaint = countColor fb 82 22 6 12 red 30
+        let contentRightPaint = countColor fb 82 92 6 12 red 30
+        let contentInsidePaint = countColor fb 72 92 6 12 red 30
+        let borderRightPaint = countColor fb 92 162 6 12 red 30
+        let borderWasOverpainted = countColor fb 92 162 6 12 blue 30
+        let contentStyle = Browser.Cascade.valueToStyle Browser.Units.Context.defaults (computeStyleForId html "content")
+        let borderStyle = Browser.Cascade.valueToStyle Browser.Units.Context.defaults (computeStyleForId html "border")
+        let passed =
+            paddingRightPaint > 40 &&
+            contentRightPaint = 0 &&
+            contentInsidePaint > 40 &&
+            borderRightPaint > 40 &&
+            borderWasOverpainted = 0 &&
+            contentStyle.OverflowClipBox = Some Browser.Style.ClipContentBox &&
+            borderStyle.OverflowClipBox = Some Browser.Style.ClipBorderBox
+        passed,
+            sprintf "paddingRight=%d contentRight=%d contentInside=%d borderRight=%d borderBlue=%d boxes=(%A,%A)"
+                paddingRightPaint contentRightPaint contentInsidePaint borderRightPaint borderWasOverpainted
+                contentStyle.OverflowClipBox borderStyle.OverflowClipBox
+    )
+
 let private testOrderedListPresentationalHints () =
     test "Ordered list presentational hints affect marker text" (fun () ->
         let html = """<html><head><style>
@@ -4985,6 +5029,7 @@ let runAll () =
     testOverflowClipClipsWithoutScrollbar()
     testOverflowClipMarginExpandsClipEdge()
     testOverflowClipsToPaddingBox()
+    testOverflowClipMarginVisualBoxKeywords()
     testOrderedListPresentationalHints()
 
     printfn ""

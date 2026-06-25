@@ -587,7 +587,8 @@ work (per-line/cross-inline bidi, `@layer` nesting/details, quirks-mode layout c
   now parses/computes as a distinct non-scrollable clipping value and clips paint/damage without
   scrollbars. `overflow-clip-margin:<length>` now expands the `clip` edge for paint/damage.
   Overflow clipping now uses the padding box, so overflowing children no longer paint over borders.
-  Still open: `scrollbar-gutter` absent; `overflow-clip-margin` visual-box keywords.
+  `overflow-clip-margin` now accepts visual-box keywords (`content-box`/`padding-box`/`border-box`)
+  in either order with the length. Still open: `scrollbar-gutter` absent.
 - [~] Intrinsic-size keywords `min-content/max-content/fit-content` unimplemented. **(experimental)
   `width: max/min/fit-content` now shrink-to-fit the content via `WidthKeyword` (exact for
   non-wrapping content; min-content approximated as max-content). Verified: 137/137 sim + visual.**

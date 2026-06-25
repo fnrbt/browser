@@ -2518,15 +2518,27 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
 
     if shouldClip then
         let border = style.BoxModel.Border
+        let padding = style.BoxModel.Padding
+        let clipBox = if hasOverflowClip then style.OverflowClipBox |> Option.defaultValue Style.ClipPaddingBox else Style.ClipPaddingBox
         let clipMargin = if hasOverflowClip then style.OverflowClipMargin |> Option.defaultValue 0.0 else 0.0
-        let paddingX = x + border.Left.Width
-        let paddingY = y + border.Top.Width
-        let paddingWidth = max 0.0 (box.width - border.Left.Width - border.Right.Width)
-        let paddingHeight = max 0.0 (box.height - border.Top.Width - border.Bottom.Width)
-        let clipX = paddingX - clipMargin
-        let clipY = paddingY - clipMargin
-        let clipWidth = paddingWidth + clipMargin * 2.0
-        let clipHeight = paddingHeight + clipMargin * 2.0
+        let (originX, originY, originWidth, originHeight) =
+            match clipBox with
+            | Style.ClipBorderBox ->
+                (x, y, box.width, box.height)
+            | Style.ClipPaddingBox ->
+                (x + border.Left.Width,
+                 y + border.Top.Width,
+                 max 0.0 (box.width - border.Left.Width - border.Right.Width),
+                 max 0.0 (box.height - border.Top.Width - border.Bottom.Width))
+            | Style.ClipContentBox ->
+                (x + border.Left.Width + padding.Left,
+                 y + border.Top.Width + padding.Top,
+                 max 0.0 (box.width - border.Left.Width - border.Right.Width - padding.Left - padding.Right),
+                 max 0.0 (box.height - border.Top.Width - border.Bottom.Width - padding.Top - padding.Bottom))
+        let clipX = originX - clipMargin
+        let clipY = originY - clipMargin
+        let clipWidth = originWidth + clipMargin * 2.0
+        let clipHeight = originHeight + clipMargin * 2.0
         // Overflow clips to the padding box. For rounded boxes, approximate the
         // padding-box corner curve by reusing the existing radius path machinery.
         (match getCornerRadii style with

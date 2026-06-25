@@ -3529,6 +3529,36 @@ let valueToStyle (ctx: Units.Context) (computed: Map<string, Value>) : Style.Sty
             | Length (_, "%") -> None  // Can't resolve % height without containing height
             | _ -> Units.resolve selfCtx value
 
+    let parseOverflowClipMargin value =
+        let parseBox token =
+            match token with
+            | "border-box" -> Some Style.ClipBorderBox
+            | "padding-box" -> Some Style.ClipPaddingBox
+            | "content-box" -> Some Style.ClipContentBox
+            | _ -> None
+        let parseLen token =
+            parseLengthFromString token
+            |> Option.bind (Units.resolve selfCtx)
+            |> Option.bind (fun px -> if px >= 0.0 then Some px else None)
+
+        let tokens =
+            match value with
+            | Keyword s -> s.Split([| ' '; '\t'; '\r'; '\n' |], System.StringSplitOptions.RemoveEmptyEntries) |> Array.toList
+            | Length _ -> [valueToString value]
+            | _ -> []
+
+        let mutable visualBox = None
+        let mutable length = None
+        let mutable valid = not tokens.IsEmpty
+        for token in tokens do
+            match parseBox token, parseLen token with
+            | Some box, _ when visualBox.IsNone -> visualBox <- Some box
+            | None, Some px when length.IsNone -> length <- Some px
+            | _ -> valid <- false
+
+        if valid then Some (visualBox |> Option.defaultValue Style.ClipPaddingBox, length |> Option.defaultValue 0.0)
+        else None
+
     let parseHexColor (hex: string) : DrawOp.Color option =
         let hex = hex.TrimStart('#')
         try
@@ -4341,8 +4371,12 @@ let valueToStyle (ctx: Units.Context) (computed: Map<string, Value>) : Style.Sty
                 | _ -> None
         OverflowClipMargin =
             get "overflow-clip-margin"
-            |> Option.bind parseLength
-            |> Option.bind (fun v -> if v >= 0.0 then Some v else None)
+            |> Option.bind parseOverflowClipMargin
+            |> Option.map snd
+        OverflowClipBox =
+            get "overflow-clip-margin"
+            |> Option.bind parseOverflowClipMargin
+            |> Option.map fst
 
         // Float Layout
         Float =

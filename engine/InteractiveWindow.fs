@@ -369,9 +369,15 @@ let getComputedStyleValue (state: BrowserState) (nodeId: MutableDom.NodeId) (pro
             | Some Style.Clip -> Some "clip"
             | None -> Some "visible"
         | "overflow-clip-margin" ->
-            match s.OverflowClipMargin with
-            | Some v -> Some (sprintf "%.0fpx" v)
-            | None -> Some "0px"
+            let visualBox =
+                match s.OverflowClipBox with
+                | Some Style.ClipBorderBox -> Some "border-box"
+                | Some Style.ClipContentBox -> Some "content-box"
+                | Some Style.ClipPaddingBox | None -> None
+            let length = s.OverflowClipMargin |> Option.defaultValue 0.0
+            match visualBox with
+            | Some box -> Some (sprintf "%s %.0fpx" box length)
+            | None -> Some (sprintf "%.0fpx" length)
         | "opacity" ->
             match s.Opacity with
             | Some o -> Some (sprintf "%g" o)

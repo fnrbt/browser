@@ -146,11 +146,27 @@ let rec paintClipped (box: MLayoutBox) (dirtyRects: Rect list) (absX: float) (ab
 
         if shouldClip then
             let border = box.style.BoxModel.Border
+            let padding = box.style.BoxModel.Padding
+            let clipBox = if hasOverflowClip then box.style.OverflowClipBox |> Option.defaultValue Style.ClipPaddingBox else Style.ClipPaddingBox
             let clipMargin = if hasOverflowClip then box.style.OverflowClipMargin |> Option.defaultValue 0.0 else 0.0
-            let clipX = x + border.Left.Width - clipMargin
-            let clipY = y + border.Top.Width - clipMargin
-            let clipWidth = max 0.0 (box.width - border.Left.Width - border.Right.Width) + clipMargin * 2.0
-            let clipHeight = max 0.0 (box.height - border.Top.Width - border.Bottom.Width) + clipMargin * 2.0
+            let (originX, originY, originWidth, originHeight) =
+                match clipBox with
+                | Style.ClipBorderBox ->
+                    (x, y, box.width, box.height)
+                | Style.ClipPaddingBox ->
+                    (x + border.Left.Width,
+                     y + border.Top.Width,
+                     max 0.0 (box.width - border.Left.Width - border.Right.Width),
+                     max 0.0 (box.height - border.Top.Width - border.Bottom.Width))
+                | Style.ClipContentBox ->
+                    (x + border.Left.Width + padding.Left,
+                     y + border.Top.Width + padding.Top,
+                     max 0.0 (box.width - border.Left.Width - border.Right.Width - padding.Left - padding.Right),
+                     max 0.0 (box.height - border.Top.Width - border.Bottom.Width - padding.Top - padding.Bottom))
+            let clipX = originX - clipMargin
+            let clipY = originY - clipMargin
+            let clipWidth = originWidth + clipMargin * 2.0
+            let clipHeight = originHeight + clipMargin * 2.0
             ops.Add(SaveClip(clipX, clipY, clipWidth, clipHeight))
 
         // Children (recursively, still clipped)

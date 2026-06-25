@@ -388,6 +388,7 @@ type Style = {
     OverflowX: Overflow option
     OverflowY: Overflow option
     OverflowClipMargin: float option
+    OverflowClipBox: BackgroundClip option
 
     // Float Layout
     Float: Float
@@ -576,6 +577,7 @@ module Style =
         OverflowX = None
         OverflowY = None
         OverflowClipMargin = None
+        OverflowClipBox = None
         Float = FloatNone
         Clear = ClearNone
         BoxShadow = None
