@@ -1846,6 +1846,47 @@ let private testVarCycleUsesFallback () =
         passed, sprintf "color=%A" style.Color
     )
 
+let private testPropertyRuleRegisteredCustomProperties () =
+    test "@property: registered custom properties apply initial/inherits/syntax" (fun () ->
+        let css = """
+            @property --tone { syntax: "<color>"; inherits: false; initial-value: green; }
+            @property --accent { syntax: "<color>"; inherits: true; initial-value: blue; }
+            @property --space { syntax: "<length>"; inherits: false; initial-value: 4px; }
+            .parent { --tone: red; --accent: red; }
+            .child { color: var(--tone); background-color: var(--accent); --space: red; width: var(--space); }
+        """
+        let stylesheet = Browser.CssParser.parse css
+        let regs = Browser.Cascade.extractCustomPropertyRegistrations stylesheet
+        let parent = Browser.Dom.el "div" ["class", "parent"] []
+        let child = Browser.Dom.el "div" ["class", "child"] []
+        let parentComputed =
+            Browser.Cascade.computeElementStyle Browser.Units.Context.defaults stylesheet parent Map.empty None None None
+        let childComputed =
+            Browser.Cascade.computeElementStyle Browser.Units.Context.defaults stylesheet child parentComputed None None None
+        let childStyle = Browser.Cascade.valueToStyle Browser.Units.Context.defaults childComputed
+
+        let indexed = Browser.Cascade.indexStylesheet stylesheet
+        let indexedChildComputed =
+            Browser.Cascade.computeElementStyleIndexed Browser.Units.Context.defaults indexed child parentComputed None None None []
+        let indexedChildStyle = Browser.Cascade.valueToStyle Browser.Units.Context.defaults indexedChildComputed
+
+        let green = Browser.DrawOp.Color.rgba 0uy 128uy 0uy 255uy
+        let red = Browser.DrawOp.Color.rgba 255uy 0uy 0uy 255uy
+        let passed =
+            regs.ContainsKey("--tone")
+            && childStyle.Color = green
+            && childStyle.BackgroundColor = Some red
+            && childStyle.Width = Some 4.0
+            && indexedChildStyle.Color = green
+            && indexedChildStyle.BackgroundColor = Some red
+            && indexedChildStyle.Width = Some 4.0
+        passed,
+        sprintf "regs=%A color=%A bg=%A width=%A indexed=(%A,%A,%A)"
+            (regs |> Map.toList |> List.map fst)
+            childStyle.Color childStyle.BackgroundColor childStyle.Width
+            indexedChildStyle.Color indexedChildStyle.BackgroundColor indexedChildStyle.Width
+    )
+
 let private testBackgroundShorthandContentBoxClip () =
     test "background shorthand clips gradient to content-box" (fun () ->
         let html = """<html><body style="margin:0;background:white">
@@ -5551,6 +5592,7 @@ let runAll () =
     testAnimationShorthandResetsOmittedLonghands()
     testAllShorthandResetsKnownLonghands()
     testVarCycleUsesFallback()
+    testPropertyRuleRegisteredCustomProperties()
     testBackgroundShorthandContentBoxClip()
     testBackgroundShorthandMultiLayerLists()
     testBackgroundPositionEdgeOffsets()

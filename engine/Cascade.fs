@@ -65,6 +65,13 @@ type IndexedStyleSheetItem = {
     ItemIndex: int
 }
 
+type CustomPropertyRegistration = {
+    Name: string
+    Syntax: string
+    Inherits: bool
+    InitialValue: Value option
+}
+
 /// Container query context for @container evaluation
 type ContainerInfo = {
     Name: string option
@@ -82,6 +89,7 @@ type IndexedStylesheet = {
     MediaRules: IndexedStyleSheetItem list  // Media rules need runtime evaluation
     ContainerRules: IndexedStyleSheetItem list  // Container rules need per-element evaluation
     OtherRules: IndexedStyleSheetItem list  // @supports/@layer and other nested rules
+    CustomProperties: Map<string, CustomPropertyRegistration>
     /// Rules with RuleIndex < UaRuleCount are user-agent origin (the UA sheet is prepended).
     UaRuleCount: int
 }
@@ -151,6 +159,57 @@ let stylesheetUsesHas (stylesheet: StyleSheet) : bool =
             stylesheetUsesHasCache.[key] <- usesHas
             usesHas)
 
+let private rawDescriptorValue (v: Value) =
+    match v with
+    | Keyword s -> s.Trim().Trim('"').Trim('\'')
+    | Length (n, u) -> sprintf "%g%s" n u
+    | Color (r, g, b, a) ->
+        if a < 255uy then sprintf "rgba(%d, %d, %d, %g)" r g b (float a / 255.0)
+        else sprintf "rgb(%d, %d, %d)" r g b
+    | CurrentColor -> "currentcolor"
+    | _ -> ""
+
+let private propertyRegistrationFromRule (rule: CssParser.PropertyRule) : CustomPropertyRegistration option =
+    if not (rule.Name.StartsWith("--")) then None
+    else
+        let get prop =
+            rule.Declarations
+            |> List.tryFindBack (fun d -> d.Property = prop)
+            |> Option.map (fun d -> d.Value)
+        let syntax =
+            get "syntax"
+            |> Option.map rawDescriptorValue
+            |> Option.defaultValue "*"
+        let inherits =
+            match get "inherits" |> Option.map rawDescriptorValue with
+            | Some s when s.Equals("false", System.StringComparison.OrdinalIgnoreCase) -> false
+            | Some s when s.Equals("true", System.StringComparison.OrdinalIgnoreCase) -> true
+            | _ -> true
+        let initialValue = get "initial-value"
+        Some {
+            Name = rule.Name
+            Syntax = syntax
+            Inherits = inherits
+            InitialValue = initialValue
+        }
+
+let extractCustomPropertyRegistrations (stylesheet: CssParser.StyleSheet) : Map<string, CustomPropertyRegistration> =
+    let rec collect items =
+        items
+        |> List.collect (function
+            | CssParser.PropertyRule pr ->
+                match propertyRegistrationFromRule pr with
+                | Some reg -> [reg]
+                | None -> []
+            | CssParser.MediaRule mr -> collect mr.Items
+            | CssParser.SupportsRule sr -> collect sr.Items
+            | CssParser.LayerRule lr -> collect lr.Items
+            | CssParser.ContainerRule cr -> collect cr.Items
+            | CssParser.ScopeRule sc -> collect sc.Items
+            | _ -> [])
+    collect stylesheet
+    |> List.fold (fun acc reg -> Map.add reg.Name reg acc) Map.empty
+
 /// Build an indexed stylesheet from a parsed stylesheet. `uaRuleCount` = number of leading
 /// rules that came from the user-agent stylesheet (prepended), for origin-aware cascading.
 let indexStylesheetWithOrigin (stylesheet: StyleSheet) (uaRuleCount: int) : IndexedStylesheet =
@@ -161,6 +220,7 @@ let indexStylesheetWithOrigin (stylesheet: StyleSheet) (uaRuleCount: int) : Inde
     let mutable mediaRules = []
     let mutable containerRules = []
     let mutable otherRules = []
+    let customProperties = extractCustomPropertyRegistrations stylesheet
     let mutable ruleIndex = 0
 
     for cssRule in stylesheet do
@@ -219,6 +279,7 @@ let indexStylesheetWithOrigin (stylesheet: StyleSheet) (uaRuleCount: int) : Inde
         MediaRules = List.rev mediaRules
         ContainerRules = List.rev containerRules
         OtherRules = List.rev otherRules
+        CustomProperties = customProperties
         UaRuleCount = uaRuleCount
     }
 
@@ -3358,8 +3419,75 @@ let applyPresentationalAttributes (elem: Element) (style: Map<string, Value>) : 
     | None -> ()
     s
 
+let private isRegisteredCustomValueValid (ctx: Units.Context) (syntax: string) (value: Value) =
+    let s = syntax.Trim().Trim('"').Trim('\'').ToLowerInvariant()
+    match s with
+    | "*" -> true
+    | "<color>" ->
+        match value with
+        | Color _ | CurrentColor -> true
+        | Keyword kw -> parseColorValue kw |> Option.isSome
+        | _ -> false
+    | "<length>" ->
+        match value with
+        | Length (_, "%") -> false
+        | Length (n, unit) -> Units.lengthToPixels ctx n unit |> Option.isSome
+        | Calc expr ->
+            match Units.evalCalcTyped ctx expr with
+            | Some (_, true) -> true
+            | _ -> false
+        | _ -> false
+    | "<percentage>" ->
+        match value with
+        | Length (_, "%") -> true
+        | _ -> false
+    | "<length-percentage>" ->
+        match value with
+        | Length (n, unit) -> unit = "%" || Units.lengthToPixels ctx n unit |> Option.isSome
+        | Calc expr ->
+            match Units.evalCalcTyped ctx expr with
+            | Some (_, true) -> true
+            | _ -> false
+        | _ -> false
+    | "<number>" ->
+        match value with
+        | Length (_, "") -> true
+        | Keyword kw ->
+            match System.Double.TryParse(kw, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture) with
+            | true, _ -> true
+            | _ -> false
+        | Calc expr ->
+            match Units.evalCalcTyped ctx expr with
+            | Some (_, false) -> true
+            | _ -> false
+        | _ -> false
+    | "<integer>" ->
+        match value with
+        | Length (n, "") -> abs (n - round n) < 0.000001
+        | Keyword kw ->
+            match System.Int32.TryParse(kw, System.Globalization.NumberStyles.Integer, System.Globalization.CultureInfo.InvariantCulture) with
+            | true, _ -> true
+            | _ -> false
+        | _ -> false
+    | _ -> true
+
+let private normalizeRegisteredCustomValue (syntax: string) (value: Value) =
+    let s = syntax.Trim().Trim('"').Trim('\'')
+    if s = "*" then value
+    else
+        match value with
+        | Keyword raw -> CssParser.parseValue raw
+        | _ -> value
+
+let private registeredCustomFallback (registrations: Map<string, CustomPropertyRegistration>) (parentStyle: Map<string, Value>) name =
+    match Map.tryFind name registrations with
+    | Some reg when reg.Inherits ->
+        Map.tryFind name parentStyle |> Option.orElse reg.InitialValue
+    | Some reg -> reg.InitialValue
+    | None -> None
+
 /// Apply inheritance and initial values
-let computeStyle (cascaded: Map<string, Value>) (parentStyle: Map<string, Value>) (tagName: string) (elem: Element option) : Map<string, Value> =
+let computeStyleWithRegistrations (ctx: Units.Context) (registrations: Map<string, CustomPropertyRegistration>) (cascaded: Map<string, Value>) (parentStyle: Map<string, Value>) (tagName: string) (elem: Element option) : Map<string, Value> =
     // Start with initial values
     let mutable style = initialValues
 
@@ -3371,10 +3499,30 @@ let computeStyle (cascaded: Map<string, Value>) (parentStyle: Map<string, Value>
         if Set.contains prop inheritedProperties then
             style <- Map.add prop value style
 
-    // Inherit custom properties (--*) from parent
+    // Seed registered custom properties from either their inherited parent value or
+    // registration initial-value before unregistered custom properties inherit.
+    for KeyValue(name, reg) in registrations do
+        match Map.tryFind name parentStyle, reg.InitialValue with
+        | Some pv, _ when reg.Inherits -> style <- Map.add name pv style
+        | _, Some iv -> style <- Map.add name iv style
+        | _ -> ()
+
+    // Inherit custom properties (--*) from parent. Registered custom properties
+    // obey their own `inherits:` descriptor; unregistered custom properties inherit.
     for KeyValue(prop, value) in parentStyle do
         if prop.StartsWith("--") then
-            style <- Map.add prop value style
+            match Map.tryFind prop registrations with
+            | Some reg when not reg.Inherits -> ()
+            | _ ->
+                style <- Map.add prop value style
+
+    // Ensure non-inheriting registered props with no parent override still get
+    // their initial value after the generic custom-property inheritance pass.
+    for KeyValue(name, reg) in registrations do
+        if not (Map.containsKey name style) then
+            match reg.InitialValue with
+            | Some iv -> style <- Map.add name iv style
+            | None -> ()
 
     // Apply presentational HTML attributes (lower priority than CSS)
     match elem with
@@ -3388,12 +3536,21 @@ let computeStyle (cascaded: Map<string, Value>) (parentStyle: Map<string, Value>
         | None ->
             match Map.tryFind prop initialValues with
             | Some iv -> Map.add prop iv s
-            | None -> Map.remove prop s
+            | None ->
+                match registeredCustomFallback registrations parentStyle prop with
+                | Some fallback -> Map.add prop fallback s
+                | None -> Map.remove prop s
     // Reset a property to its initial value (or drop it if we have no initial recorded).
     let initialValue prop s =
         match Map.tryFind prop initialValues with
         | Some iv -> Map.add prop iv s
-        | None -> Map.remove prop s
+        | None ->
+            match Map.tryFind prop registrations with
+            | Some reg ->
+                match reg.InitialValue with
+                | Some iv -> Map.add prop iv s
+                | None -> Map.remove prop s
+            | None -> Map.remove prop s
 
     // Apply cascaded values (highest priority), resolving CSS-wide keywords (CSS Cascade §7.3).
     // 'revert'/'revert-layer' are approximated by keeping the pre-author value (UA defaults +
@@ -3404,10 +3561,28 @@ let computeStyle (cascaded: Map<string, Value>) (parentStyle: Map<string, Value>
             | Keyword "inherit" -> inheritValue prop style
             | Keyword "initial" -> initialValue prop style
             | Keyword "unset" ->
-                if Set.contains prop inheritedProperties then inheritValue prop style
+                if Set.contains prop inheritedProperties || (prop.StartsWith("--") && Map.tryFind prop registrations |> Option.map (fun r -> r.Inherits) |> Option.defaultValue false) then inheritValue prop style
                 else initialValue prop style
             | Keyword "revert" | Keyword "revert-layer" -> style
             | _ -> Map.add prop value style
+
+    // Registered custom properties are invalid at computed-value time if their
+    // assigned token stream does not match the descriptor syntax. Fall back to
+    // the inherited value (when registered as inheriting) or initial-value.
+    for KeyValue(name, reg) in registrations do
+        match Map.tryFind name style with
+        | Some value ->
+            let normalized = normalizeRegisteredCustomValue reg.Syntax value
+            if isRegisteredCustomValueValid ctx reg.Syntax normalized then
+                style <- Map.add name normalized style
+            else
+                match registeredCustomFallback registrations parentStyle name with
+                | Some fallback -> style <- Map.add name fallback style
+                | None -> style <- Map.remove name style
+        | _ ->
+            match registeredCustomFallback registrations parentStyle name with
+            | Some fallback -> style <- Map.add name fallback style
+            | None -> style <- Map.remove name style
 
     // Resolve relative font-weight keywords (bolder/lighter) against the parent's
     // computed weight (CSS Fonts §2.2.1 bucketed mapping). Store the resolved absolute
@@ -3431,6 +3606,10 @@ let computeStyle (cascaded: Map<string, Value>) (parentStyle: Map<string, Value>
     | _ -> ()
 
     style
+
+/// Apply inheritance and initial values
+let computeStyle (cascaded: Map<string, Value>) (parentStyle: Map<string, Value>) (tagName: string) (elem: Element option) : Map<string, Value> =
+    computeStyleWithRegistrations Units.Context.defaults Map.empty cascaded parentStyle tagName elem
 
 /// Convert a CSS Value to its string representation for var() substitution
 let valueToString (v: Value) : string =
@@ -5791,7 +5970,8 @@ let computeElementStyle (ctx: Units.Context) (stylesheet: StyleSheet) (elem: Ele
 
     // 4. Apply inheritance and initial values
     let tagName = Dom.Node.tagName elem
-    computeStyle cascaded parentComputed tagName (Some elem)
+    let registrations = extractCustomPropertyRegistrations stylesheet
+    computeStyleWithRegistrations ctx registrations cascaded parentComputed tagName (Some elem)
     |> canonicalizeLineHeight ctx
 
 /// Compute style with unit resolution
@@ -6000,7 +6180,7 @@ let computeElementStyleIndexed (ctx: Units.Context) (indexed: IndexedStylesheet)
 
     // 4. Apply inheritance and initial values
     let tagName = Dom.Node.tagName elem
-    computeStyle cascaded parentComputed tagName (Some elem)
+    computeStyleWithRegistrations ctx indexed.CustomProperties cascaded parentComputed tagName (Some elem)
     |> canonicalizeLineHeight ctx
 
 /// Compute style with indexed matching and unit resolution

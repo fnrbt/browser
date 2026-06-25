@@ -566,7 +566,11 @@ work (per-line/cross-inline bidi, `@layer` nesting/details, quirks-mode layout c
   verified `var(--missing, rgb(1,2,3))`→rgb). Cyclic custom-property references now resolve as
   invalid internally so an outer `var(--a, fallback)` uses its fallback instead of recursing
   indefinitely; sim covers `--a:var(--a); color:var(--a, green)` resolving green (sim 184/184).
-  Still TODO: broader IACVT handling and `@property`.
+  `@property` now parses registration blocks, extracts registrations into normal and indexed
+  stylesheets, honors `inherits:` plus `initial-value`, and validates common descriptor syntaxes
+  (`<color>`, `<length>`, `<percentage>`, `<length-percentage>`, `<number>`, `<integer>`) so invalid
+  registered custom-property assignments fall back before `var()` substitution. Still TODO:
+  broader IACVT handling for unresolved `var()`/full syntax grammar and animation typing.
 - [x] `@import` media condition now honored — imported sheet is wrapped in `@media <query> {…}` so existing media-rule evaluation gates it (print/dark/width).
   (`BrowserApp.fs:808,823`).
 

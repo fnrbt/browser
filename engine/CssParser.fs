@@ -3487,6 +3487,23 @@ and private parseFontFaceRule state =
     cssExpectRBrace state
     FontFaceRule { Declarations = decls }
 
+and private parsePropertyRule state =
+    skipWS state
+    match cssPeekToken state with
+    | TIdent name when name.StartsWith("--") ->
+        cssAdvanceToken state |> ignore
+        skipWS state
+        cssExpectLBrace state
+        let decls = parseDeclarations state
+        skipWS state
+        cssExpectRBrace state
+        let rule: PropertyRule = { Name = name; Declarations = decls }
+        rule
+    | _ ->
+        cssRecoverRule state true
+        let rule: PropertyRule = { Name = ""; Declarations = [] }
+        rule
+
 and private parseLayerRule state =
     skipWS state
     // Parse the (possibly comma-separated) layer name list. A block form
@@ -3645,6 +3662,10 @@ and private parseStyleSheetItem state =
     | TAtKeyword "font-face" ->
         cssAdvanceToken state |> ignore
         Some (parseFontFaceRule state)
+    | TAtKeyword "property" ->
+        cssAdvanceToken state |> ignore
+        let rule: PropertyRule = parsePropertyRule state
+        if rule.Name = "" then None else Some (PropertyRule rule)
     | TAtKeyword "layer" ->
         cssAdvanceToken state |> ignore
         parseLayerRule state
