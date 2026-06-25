@@ -4059,6 +4059,31 @@ let private testOverflowClipMarginVisualBoxKeywords () =
                 contentStyle.OverflowClipBox borderStyle.OverflowClipBox
     )
 
+let private testBackgroundImageClipsToBorderRadius () =
+    test "background image clips to border-radius" (fun () ->
+        let svg =
+            "data:image/svg+xml,%3Csvg%20xmlns%3D%22http://www.w3.org/2000/svg%22%20width%3D%2260%22%20height%3D%2260%22%3E%3Crect%20width%3D%2260%22%20height%3D%2260%22%20fill%3D%22red%22/%3E%3C/svg%3E"
+        let html =
+            sprintf """<html><head><style>
+                body { margin: 0; background: white; }
+                #bg {
+                    width: 60px; height: 60px;
+                    border-radius: 20px;
+                    background-image: url("%s");
+                    background-size: 60px 60px;
+                    background-repeat: no-repeat;
+                }
+            </style></head><body><div id="bg"></div></body></html>""" svg
+        let (ops, _, _) = paintOpsFor html 100.0
+        let hasRoundedClip =
+            ops
+            |> List.exists (function
+                | Browser.DrawOp.SaveClipPath path -> path.Contains("A20")
+                | _ -> false)
+        let passed = hasRoundedClip
+        passed, sprintf "roundedClip=%b" hasRoundedClip
+    )
+
 let private testOrderedListPresentationalHints () =
     test "Ordered list presentational hints affect marker text" (fun () ->
         let html = """<html><head><style>
@@ -5030,6 +5055,7 @@ let runAll () =
     testOverflowClipMarginExpandsClipEdge()
     testOverflowClipsToPaddingBox()
     testOverflowClipMarginVisualBoxKeywords()
+    testBackgroundImageClipsToBorderRadius()
     testOrderedListPresentationalHints()
 
     printfn ""

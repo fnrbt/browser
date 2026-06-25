@@ -214,14 +214,6 @@ let getBackgroundOriginBounds (x: float) (y: float) (width: float) (height: floa
          width - border.Left.Width - border.Right.Width - padding.Left - padding.Right,
          height - border.Top.Width - border.Bottom.Width - padding.Top - padding.Bottom)
 
-let private saveBackgroundClip (ops: ResizeArray<DrawOp>) (x: float) (y: float) (width: float) (height: float) (style: Style.Style) =
-    let (cx, cy, cw, ch) = getBackgroundBounds x y width height style
-    if cw > 0.0 && ch > 0.0 then
-        ops.Add(SaveClip(cx, cy, cw, ch))
-        true
-    else
-        false
-
 /// Render text decoration line
 let renderTextDecoration (ops: ResizeArray<DrawOp>) (deco: Style.TextDecoration) (textColor: Color) (fontSize: float) (baselineY: float) (startX: float) (endX: float) =
     match deco.Line with
@@ -325,6 +317,23 @@ let roundedRectPathDataXY (x: float) (y: float) (w: float) (h: float)
     sprintf "A%g %g 0 0 1 %g %g " tlx tly (x + tlx) y |> app
     app "Z"
     p.ToString()
+
+let private saveBackgroundClip (ops: ResizeArray<DrawOp>) (x: float) (y: float) (width: float) (height: float) (style: Style.Style) =
+    let (cx, cy, cw, ch) = getBackgroundBounds x y width height style
+    if cw > 0.0 && ch > 0.0 then
+        match getCornerRadii style with
+        | Some (tl, tr, br, bl) ->
+            if hasEllipticalRadius style then
+                match getCornerRadiiXY style with
+                | Some (a, b, c, d) -> ops.Add(SaveClipPath(roundedRectPathDataXY cx cy cw ch a b c d))
+                | None -> ops.Add(SaveClip(cx, cy, cw, ch))
+            else
+                ops.Add(SaveClipPath(roundedRectPathData cx cy cw ch tl tr br bl))
+        | None ->
+            ops.Add(SaveClip(cx, cy, cw, ch))
+        true
+    else
+        false
 
 /// Fill a rectangle with optional per-corner radii
 let fillRectWithRadius (x: float) (y: float) (w: float) (h: float) (style: Style.Style) : DrawOp =

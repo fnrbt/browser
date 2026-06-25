@@ -866,8 +866,8 @@ work (per-line/cross-inline bidi, `@layer` nesting/details, quirks-mode layout c
 - [~] Multi-value `border-radius` dropped — shorthand assigned the whole string to all 4
   corners. **Fixed: splits 1-4 values per corner (`30px 30px 0 0` rounds top only, `0 30px 0
   30px` the diagonal, `50%` a circle); elliptical `<h> / <v>` now renders real elliptical
-  corners (clip + background fill) — see the experimental branch.** Raster bg still not
-  clipped to the radius; elliptical border *strokes* still circular.
+  corners (clip + background fill) — see the experimental branch. Background image layers now
+  clip to the resolved border radius.** Elliptical border *strokes* still circular.
 
 ### Med-High
 - [x] `thin/medium/thick`→0px; initial `border-width` 0 not `medium`. **`parseBorderWidth`
