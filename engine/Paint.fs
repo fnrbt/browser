@@ -1473,12 +1473,79 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
                     let sb = min sb (ih - 0.0)
                     let sl = min sl iw
                     let sr = min sr iw
-                    let bx, by, bw, bh = x, bgY, box.width, bgH
+                    let sideTokens (spec: string option) (defaults: string * string * string * string) =
+                        match spec with
+                        | Some raw ->
+                            let parts =
+                                raw.Split([| ' '; '\t'; '\r'; '\n' |], StringSplitOptions.RemoveEmptyEntries)
+                                |> Array.filter (fun p -> p <> "fill")
+                            match parts with
+                            | [| a |] -> (a, a, a, a)
+                            | [| a; b |] -> (a, b, a, b)
+                            | [| a; b; c |] -> (a, b, c, b)
+                            | [| a; b; c; d |] -> (a, b, c, d)
+                            | _ -> defaults
+                        | None -> defaults
+                    let parseNumber (text: string) =
+                        match Double.TryParse(text, Globalization.NumberStyles.Float, Globalization.CultureInfo.InvariantCulture) with
+                        | true, v -> Some v
+                        | _ -> None
+                    let parsePx (text: string) =
+                        let t = text.Trim().ToLowerInvariant()
+                        if t.EndsWith("px") then parseNumber (t.Substring(0, t.Length - 2))
+                        else None
+                    let parsePercent (text: string) basis =
+                        let t = text.Trim().ToLowerInvariant()
+                        if t.EndsWith("%") then
+                            parseNumber (t.Substring(0, t.Length - 1)) |> Option.map (fun v -> v / 100.0 * basis)
+                        else None
+                    let borderImageOutset (token: string) borderWidth =
+                        let t = token.Trim().ToLowerInvariant()
+                        match parsePx t with
+                        | Some px -> max 0.0 px
+                        | None ->
+                            match parseNumber t with
+                            | Some n -> max 0.0 (n * borderWidth)
+                            | None -> 0.0
+                    let outTSpec, outRSpec, outBSpec, outLSpec =
+                        sideTokens style.BorderImageOutset ("0", "0", "0", "0")
+                    let outT = borderImageOutset outTSpec bT
+                    let outR = borderImageOutset outRSpec bR
+                    let outB = borderImageOutset outBSpec bB
+                    let outL = borderImageOutset outLSpec bL
+                    let bx, by, bw, bh = x - outL, bgY - outT, box.width + outL + outR, bgH + outT + outB
+                    let borderImageWidth (token: string) borderWidth slicePx percentBasis =
+                        let t = token.Trim().ToLowerInvariant()
+                        if t = "auto" then max 0.0 slicePx
+                        else
+                            match parsePercent t percentBasis with
+                            | Some px -> max 0.0 px
+                            | None ->
+                                match parsePx t with
+                                | Some px -> max 0.0 px
+                                | None ->
+                                    match parseNumber t with
+                                    | Some n -> max 0.0 (n * borderWidth)
+                                    | None -> max 0.0 borderWidth
+                    let widthTSpec, widthRSpec, widthBSpec, widthLSpec =
+                        sideTokens style.BorderImageWidth ("1", "1", "1", "1")
+                    let biT0 = borderImageWidth widthTSpec bT st bh
+                    let biR0 = borderImageWidth widthRSpec bR sr bw
+                    let biB0 = borderImageWidth widthBSpec bB sb bh
+                    let biL0 = borderImageWidth widthLSpec bL sl bw
+                    let scalePair a b total =
+                        let sum = a + b
+                        if sum > total && sum > 0.0 then
+                            let f = max 0.0 total / sum
+                            a * f, b * f
+                        else a, b
+                    let biL, biR = scalePair biL0 biR0 bw
+                    let biT, biB = scalePair biT0 biB0 bh
                     // Source/dest middle spans.
                     let smw = max 0.0 (iw - sl - sr)
                     let smh = max 0.0 (ih - st - sb)
-                    let dmw = max 0.0 (bw - bL - bR)
-                    let dmh = max 0.0 (bh - bT - bB)
+                    let dmw = max 0.0 (bw - biL - biR)
+                    let dmh = max 0.0 (bh - biT - biB)
                     let region dx dy dw dh sxx syy sww shh =
                         if dw > 0.0 && dh > 0.0 && sww > 0.0 && shh > 0.0 then
                             ops.Add(DrawImageRegion(dx, dy, dw, dh, sxx, syy, sww, shh, bmp))
@@ -1546,17 +1613,17 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
                                         region dx (dy + gap + float i * (sh + gap)) dw sh sx sy sw sh
                             | _ -> stretch ()
                     // Corners
-                    region bx by bL bT 0.0 0.0 sl st
-                    region (bx + bw - bR) by bR bT (iw - sr) 0.0 sr st
-                    region bx (by + bh - bB) bL bB 0.0 (ih - sb) sl sb
-                    region (bx + bw - bR) (by + bh - bB) bR bB (iw - sr) (ih - sb) sr sb
+                    region bx by biL biT 0.0 0.0 sl st
+                    region (bx + bw - biR) by biR biT (iw - sr) 0.0 sr st
+                    region bx (by + bh - biB) biL biB 0.0 (ih - sb) sl sb
+                    region (bx + bw - biR) (by + bh - biB) biR biB (iw - sr) (ih - sb) sr sb
                     // Edges
-                    tileHorizontal repeatH (bx + bL) by dmw bT sl 0.0 smw st
-                    tileHorizontal repeatH (bx + bL) (by + bh - bB) dmw bB sl (ih - sb) smw sb
-                    tileVertical repeatV bx (by + bT) bL dmh 0.0 st sl smh
-                    tileVertical repeatV (bx + bw - bR) (by + bT) bR dmh (iw - sr) st sr smh
+                    tileHorizontal repeatH (bx + biL) by dmw biT sl 0.0 smw st
+                    tileHorizontal repeatH (bx + biL) (by + bh - biB) dmw biB sl (ih - sb) smw sb
+                    tileVertical repeatV bx (by + biT) biL dmh 0.0 st sl smh
+                    tileVertical repeatV (bx + bw - biR) (by + biT) biR dmh (iw - sr) st sr smh
                     // Center (only when `fill`)
-                    if fill then region (bx + bL) (by + bT) dmw dmh sl st smw smh
+                    if fill then region (bx + biL) (by + biT) dmw dmh sl st smw smh
             | Error _ -> ()
         | _ -> ()
 

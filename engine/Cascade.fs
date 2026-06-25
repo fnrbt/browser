@@ -1516,7 +1516,7 @@ let private allShorthandLonghands =
         "border-top-color"; "border-right-color"; "border-bottom-color"; "border-left-color"
         "border-top-left-radius"; "border-top-right-radius"; "border-bottom-right-radius"; "border-bottom-left-radius"
         "border-top-left-radius-y"; "border-top-right-radius-y"; "border-bottom-right-radius-y"; "border-bottom-left-radius-y"
-        "border-image-source"; "border-image-slice"; "border-image-repeat"
+        "border-image-source"; "border-image-slice"; "border-image-width"; "border-image-outset"; "border-image-repeat"
         "outline-width"; "outline-style"; "outline-color"; "outline-offset"
         "color"; "background-color"; "background-image"; "background-position"; "background-size"
         "background-repeat"; "background-origin"; "background-clip"; "background-attachment"
@@ -2251,14 +2251,28 @@ let expandShorthand (decl: MatchedDecl) : MatchedDecl list =
         match decl.Value with
         | Keyword s ->
             let urlM = System.Text.RegularExpressions.Regex.Match(s, "url\\(\\s*[\"']?([^\"')]+)[\"']?\\s*\\)")
-            // Strip url() FIRST (a resolved file:/// url contains '/'), THEN split slice from
-            // width/outset on the top-level '/'.
             let noUrl = System.Text.RegularExpressions.Regex.Replace(s, @"url\([^)]*\)", " ")
-            let cleaned = match noUrl.IndexOf('/') with -1 -> noUrl | i -> noUrl.Substring(0, i)
+            let slashParts = noUrl.Split([| '/' |], System.StringSplitOptions.None)
+            let cleaned = if slashParts.Length > 0 then slashParts.[0] else noUrl
+            let stripRepeatModes (part: string) =
+                let modes = set ["stretch"; "repeat"; "round"; "space"]
+                part.Split([| ' '; '\t'; '\r'; '\n' |], System.StringSplitOptions.RemoveEmptyEntries)
+                |> Array.filter (fun t -> not (Set.contains t modes))
+                |> String.concat " "
             let nums =
                 System.Text.RegularExpressions.Regex.Matches(cleaned, @"\d+\.?\d*%?")
                 |> Seq.cast<System.Text.RegularExpressions.Match> |> Seq.map (fun m -> m.Value) |> Seq.toList
             let sliceStr = String.concat " " (nums @ (if cleaned.Contains("fill") then ["fill"] else []))
+            let widthStr =
+                if slashParts.Length > 1 then
+                    let text = stripRepeatModes slashParts.[1]
+                    if text = "" then None else Some text
+                else None
+            let outsetStr =
+                if slashParts.Length > 2 then
+                    let text = stripRepeatModes slashParts.[2]
+                    if text = "" then None else Some text
+                else None
             let repeatStr =
                 let noUrlForRepeat = System.Text.RegularExpressions.Regex.Replace(s, @"url\([^)]*\)", " ")
                 let modes =
@@ -2268,6 +2282,8 @@ let expandShorthand (decl: MatchedDecl) : MatchedDecl list =
                 if modes.Length = 0 then None else Some (String.concat " " modes)
             [ if urlM.Success then yield { decl with Property = "border-image-source"; Value = Keyword (sprintf "url(\"%s\")" urlM.Groups.[1].Value) }
               if sliceStr <> "" then yield { decl with Property = "border-image-slice"; Value = Keyword sliceStr }
+              match widthStr with Some w -> yield { decl with Property = "border-image-width"; Value = Keyword w } | None -> ()
+              match outsetStr with Some o -> yield { decl with Property = "border-image-outset"; Value = Keyword o } | None -> ()
               match repeatStr with Some r -> yield { decl with Property = "border-image-repeat"; Value = Keyword r } | None -> () ]
         | _ -> [decl]
     | "background" ->
@@ -4452,6 +4468,38 @@ let valueToStyle (ctx: Units.Context) (computed: Map<string, Value>) : Style.Sty
                 let parts = nums @ (if cleaned.Contains("fill") then ["fill"] else [])
                 if parts.IsEmpty then None else Some (String.concat " " parts)
             match asStr (get "border-image-slice") with
+            | Some s -> Some s
+            | None -> match get "border-image" with Some (Keyword s) -> fromShorthand s | _ -> None
+        BorderImageWidth =
+            let asStr v = match v with Some (Keyword s) -> Some s | Some (Length (n, u)) -> Some (sprintf "%g%s" n u) | _ -> None
+            let fromShorthand (s: string) =
+                let noUrl = System.Text.RegularExpressions.Regex.Replace(s, @"url\([^)]*\)", " ")
+                let parts = noUrl.Split([| '/' |], System.StringSplitOptions.None)
+                if parts.Length > 1 then
+                    let modes = set ["stretch"; "repeat"; "round"; "space"]
+                    let text =
+                        parts.[1].Split([| ' '; '\t'; '\r'; '\n' |], System.StringSplitOptions.RemoveEmptyEntries)
+                        |> Array.filter (fun t -> not (Set.contains t modes))
+                        |> String.concat " "
+                    if text = "" then None else Some text
+                else None
+            match asStr (get "border-image-width") with
+            | Some s -> Some s
+            | None -> match get "border-image" with Some (Keyword s) -> fromShorthand s | _ -> None
+        BorderImageOutset =
+            let asStr v = match v with Some (Keyword s) -> Some s | Some (Length (n, u)) -> Some (sprintf "%g%s" n u) | _ -> None
+            let fromShorthand (s: string) =
+                let noUrl = System.Text.RegularExpressions.Regex.Replace(s, @"url\([^)]*\)", " ")
+                let parts = noUrl.Split([| '/' |], System.StringSplitOptions.None)
+                if parts.Length > 2 then
+                    let modes = set ["stretch"; "repeat"; "round"; "space"]
+                    let text =
+                        parts.[2].Split([| ' '; '\t'; '\r'; '\n' |], System.StringSplitOptions.RemoveEmptyEntries)
+                        |> Array.filter (fun t -> not (Set.contains t modes))
+                        |> String.concat " "
+                    if text = "" then None else Some text
+                else None
+            match asStr (get "border-image-outset") with
             | Some s -> Some s
             | None -> match get "border-image" with Some (Keyword s) -> fromShorthand s | _ -> None
         BorderImageRepeat =

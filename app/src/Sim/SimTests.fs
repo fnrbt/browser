@@ -4813,6 +4813,69 @@ let private testBorderImageRepeatModesTileEdges () =
             Browser.ImageLoader.syncMode <- oldSyncMode
     )
 
+let private testBorderImageWidthOutsetAffectsPaintArea () =
+    test "border-image width/outset affect destination slices" (fun () ->
+        let oldSyncMode = Browser.ImageLoader.syncMode
+        try
+            Browser.ImageLoader.syncMode <- true
+            Platform.ImageDecode.init ignore
+            let pngPath = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "browser-border-image-30x30.png")
+            if not (System.IO.File.Exists pngPath) then
+                let fb = Framebuffer.create 30 30 Color.red
+                App.Sim.ImageCompare.writePng pngPath fb
+
+            let topLeftCornerFor css =
+                let html =
+                    sprintf """<html><head><style>
+                        body { margin: 0; }
+                        #target {
+                            width: 100px; height: 50px;
+                            border: 10px solid transparent;
+                            border-image-source: url("%s");
+                            border-image-slice: 10;
+                            %s
+                        }
+                    </style></head><body><div id="target"></div></body></html>""" pngPath css
+                let (ops, _, _) = paintOpsFor html 160.0
+                ops
+                |> List.tryPick (function
+                    | Browser.DrawOp.DrawImageRegion (dx, dy, dw, dh, sx, sy, sw, sh, _) ->
+                        if abs sx < 0.001 && abs sy < 0.001 && abs (sw - 10.0) < 0.001 && abs (sh - 10.0) < 0.001 then
+                            Some (dx, dy, dw, dh)
+                        else None
+                    | _ -> None)
+
+            let pxCorner =
+                topLeftCornerFor "border-image-width: 5px 20px 15px 25px; border-image-outset: 3px 4px 5px 6px;"
+            let numberCorner =
+                topLeftCornerFor "border-image-width: 2; border-image-outset: 0.5;"
+            let shorthandStyle =
+                sprintf """<html><head><style>
+                    #target { border-image: url("%s") 10 / 5px 20px 15px 25px / 3px 4px 5px 6px repeat; }
+                </style></head><body><div id="target"></div></body></html>""" pngPath
+                |> fun html -> computeStyleForId html "target"
+                |> Browser.Cascade.valueToStyle Browser.Units.Context.defaults
+
+            let nearly a b = abs (a - b) < 0.001
+            let pxOk =
+                match pxCorner with
+                | Some (dx, dy, dw, dh) -> nearly dx (-6.0) && nearly dy (-3.0) && nearly dw 25.0 && nearly dh 5.0
+                | None -> false
+            let numberOk =
+                match numberCorner with
+                | Some (dx, dy, dw, dh) -> nearly dx (-5.0) && nearly dy (-5.0) && nearly dw 20.0 && nearly dh 20.0
+                | None -> false
+            let shorthandOk =
+                shorthandStyle.BorderImageWidth = Some "5px 20px 15px 25px" &&
+                shorthandStyle.BorderImageOutset = Some "3px 4px 5px 6px" &&
+                shorthandStyle.BorderImageRepeat = Some "repeat"
+            pxOk && numberOk && shorthandOk,
+            sprintf "pxCorner=%A numberCorner=%A width=%A outset=%A repeat=%A"
+                pxCorner numberCorner shorthandStyle.BorderImageWidth shorthandStyle.BorderImageOutset shorthandStyle.BorderImageRepeat
+        finally
+            Browser.ImageLoader.syncMode <- oldSyncMode
+    )
+
 let private testOrderedListPresentationalHints () =
     test "Ordered list presentational hints affect marker text" (fun () ->
         let html = """<html><head><style>
@@ -5804,6 +5867,7 @@ let runAll () =
     testBackgroundImageClipsToBorderRadius()
     testRoundedDashedDottedBordersUseRoundedStroke()
     testBorderImageRepeatModesTileEdges()
+    testBorderImageWidthOutsetAffectsPaintArea()
     testOrderedListPresentationalHints()
 
     printfn ""

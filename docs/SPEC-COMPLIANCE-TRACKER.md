@@ -898,7 +898,8 @@ work (per-line/cross-inline bidi, `@layer` nesting/details, quirks-mode layout c
   shorthand are parsed (shorthand expands to longhands; url stripped before the slice/`/` split).
   Visual-verified (corners/edges placed correctly; `fill` paints the center). `repeat`/`round`/`space`
   edge tiling now emits tiled `DrawImageRegion` ops, including two-keyword horizontal/vertical repeat.
-  Still: `border-image-width`/`-outset`, SVG/gradient sources.
+  `border-image-width` and `border-image-outset` now adjust the destination 9-slice area, including
+  shorthand extraction and unitless border-width multipliers. Still: SVG/gradient sources.
 - [x] `groove/ridge/inset/outset` render as nothing. **Added `Groove/Ridge/Inset/Outset/
   Hidden` to `BorderStyle`; parse them in `parseBorderStyle`; Paint renders 3D bevels via
   per-side light/dark shading (`bevelColor`).** (groove≈inset / ridge≈outset single-tone.)

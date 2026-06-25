@@ -301,10 +301,12 @@ type Style = {
     BackgroundColor: Color option
     BackgroundImage: string option       // first (top) raster layer, back-compat
     BackgroundImages: string list        // all raster image layers, source order (first paints on top)
-    // border-image (Backgrounds §6): source url, slice spec, and repeat — kept as raw strings
+    // border-image (Backgrounds §6): source url, slice/width/outset specs, and repeat — kept as raw strings
     // and resolved at paint (9-slice). None source ⇒ no border image.
     BorderImageSource: string option
     BorderImageSlice: string option
+    BorderImageWidth: string option
+    BorderImageOutset: string option
     BorderImageRepeat: string option
     // Background gradient layers, in CSS source order (first layer paints on top).
     BackgroundGradients: Gradient list
@@ -527,6 +529,8 @@ module Style =
         BackgroundImage = None
         BorderImageSource = None
         BorderImageSlice = None
+        BorderImageWidth = None
+        BorderImageOutset = None
         BorderImageRepeat = None
         BackgroundImages = []
         BackgroundGradients = []
