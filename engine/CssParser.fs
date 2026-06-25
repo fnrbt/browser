@@ -2122,10 +2122,13 @@ let private parseMathExpr (inner: string) : CalcExpr option =
             // Parse sign
             if pos < len && (inner.[pos] = '-' || inner.[pos] = '+') then
                 pos <- pos + 1
+            let digitStart = pos
             // Parse digits and decimal
             while pos < len && (System.Char.IsDigit(inner.[pos]) || inner.[pos] = '.') do
                 pos <- pos + 1
-            if pos = start then None
+            if pos = digitStart then
+                pos <- start
+                None
             else
                 let numStr = inner.Substring(start, pos - start)
                 // Parse unit
@@ -2145,6 +2148,29 @@ let private parseMathExpr (inner: string) : CalcExpr option =
             while pos < len && (System.Char.IsLetterOrDigit(inner.[pos]) || inner.[pos] = '-') do
                 pos <- pos + 1
             Some (inner.Substring(start, pos - start).ToLowerInvariant())
+
+    let numericConstant = function
+        | "pi" -> Some System.Math.PI
+        | "e" -> Some System.Math.E
+        | "infinity" -> Some System.Double.PositiveInfinity
+        | "nan" -> Some System.Double.NaN
+        | _ -> None
+
+    let parseSignedNumericConstant () =
+        let savedPos = pos
+        if pos < len && (inner.[pos] = '-' || inner.[pos] = '+') then
+            let sign = if inner.[pos] = '-' then -1.0 else 1.0
+            pos <- pos + 1
+            match tryParseIdent () with
+            | Some name ->
+                match numericConstant name with
+                | Some value -> Some (CalcNum (sign * value))
+                | None -> pos <- savedPos; None
+            | None ->
+                pos <- savedPos
+                None
+        else
+            None
 
     let tryParseRoundStrategy () =
         let savedPos = pos
@@ -2316,20 +2342,20 @@ let private parseMathExpr (inner: string) : CalcExpr option =
                         None
                 else
                     // Not a function call — maybe a numeric constant (CSS Values 4 §10.4).
-                    match funcName with
-                    | "pi" -> Some (CalcNum System.Math.PI)
-                    | "e" -> Some (CalcNum System.Math.E)
-                    | "infinity" -> Some (CalcNum System.Double.PositiveInfinity)
-                    | "nan" -> Some (CalcNum System.Double.NaN)
-                    | _ -> pos <- savedPos; None
+                    match numericConstant funcName with
+                    | Some value -> Some (CalcNum value)
+                    | None -> pos <- savedPos; None
             | None ->
                 pos <- savedPos
                 None
         else
-            match parseNumber () with
-            | Some (num, "") -> Some (CalcNum num)
-            | Some (num, unit) -> Some (CalcLength (num, unit))
-            | None -> None
+            match parseSignedNumericConstant () with
+            | Some expr -> Some expr
+            | None ->
+                match parseNumber () with
+                | Some (num, "") -> Some (CalcNum num)
+                | Some (num, unit) -> Some (CalcLength (num, unit))
+                | None -> None
 
     match parseExpr () with
     | Some expr ->

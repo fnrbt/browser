@@ -2673,7 +2673,13 @@ let private testCssNestedMathFunctions () =
             match Browser.CssParser.parseValue "sin(10px)" with
             | Browser.CssParser.Calc expr -> Browser.Units.evalCalc ctx expr |> Option.isNone
             | _ -> true
+        let positiveInfinity = eval "calc(+infinity)"
+        let negativeInfinity = eval "calc(-infinity)"
+        let negativeNaN = eval "calc(-nan)"
         let closeOpt expected actual = actual |> Option.exists (fun v -> abs (v - expected) < 0.01)
+        let isPositiveInfinity actual = actual |> Option.exists System.Double.IsPositiveInfinity
+        let isNegativeInfinity actual = actual |> Option.exists System.Double.IsNegativeInfinity
+        let isNaN actual = actual |> Option.exists System.Double.IsNaN
         closeOpt 20.0 nestedMin
         && closeOpt 25.0 nestedClamp
         && invalidMissingParen
@@ -2683,9 +2689,12 @@ let private testCssNestedMathFunctions () =
         && closeOpt 3.0 roundNumber
         && closeOpt 20.0 roundLength
         && invalidRoundLengthNoStep
-        && invalidTrigLength,
-        sprintf "nestedMin=%A nestedClamp=%A trigLength=%A absLength=%A signLength=%A roundNumber=%A roundLength=%A invalidMissingParen=%b invalidRoundLengthNoStep=%b invalidTrigLength=%b"
-            nestedMin nestedClamp trigLength absLength signLength roundNumber roundLength invalidMissingParen invalidRoundLengthNoStep invalidTrigLength
+        && invalidTrigLength
+        && isPositiveInfinity positiveInfinity
+        && isNegativeInfinity negativeInfinity
+        && isNaN negativeNaN,
+        sprintf "nestedMin=%A nestedClamp=%A trigLength=%A absLength=%A signLength=%A roundNumber=%A roundLength=%A posInf=%A negInf=%A negNaN=%A invalidMissingParen=%b invalidRoundLengthNoStep=%b invalidTrigLength=%b"
+            nestedMin nestedClamp trigLength absLength signLength roundNumber roundLength positiveInfinity negativeInfinity negativeNaN invalidMissingParen invalidRoundLengthNoStep invalidTrigLength
     )
 
 let private testRelativeFontSizeKeywords () =
