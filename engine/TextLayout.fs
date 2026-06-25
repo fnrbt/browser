@@ -494,75 +494,91 @@ let layoutSegmentsWithBreak (segments: MeasuredSegment list) (maxWidth: float) (
         buildLines segments [] 0.0 0.0 []
 
     | Normal | PreWrap | PreLine ->
-        // Multi-line with wrapping (and newline handling for PreWrap/PreLine)
-        let rec buildLines (remaining: MeasuredSegment list) (currentLine: MeasuredSegment list) (currentWidth: float) (yOffset: float) (lines: TextLine list) : TextLine list =
-            match remaining with
-            | [] ->
-                if currentLine |> List.exists (fun s -> s.Text.Length > 0) then
-                    let height = lineHeightOrDefault defaultHeight currentLine
-                    let line = finalizeLine currentLine currentWidth height yOffset align true  // Last line
-                    List.rev (line :: lines)
-                elif not lines.IsEmpty then
-                    List.rev lines
-                else
-                    []
-            | seg :: rest ->
-                if seg.IsNewline then
-                    // Force line break - check if there's more content after
-                    let hasMoreContent = rest |> List.exists (fun s -> s.Text.Length > 0 || s.IsNewline)
-                    let height = lineHeightOrDefault defaultHeight currentLine
-                    let line = finalizeLine currentLine currentWidth height yOffset align (not hasMoreContent)
-                    buildLines rest [] 0.0 (yOffset + height) (line :: lines)
-                elif seg.Text.Length = 0 then
-                    // Skip empty segments
-                    buildLines rest currentLine currentWidth yOffset lines
-                elif currentLine.IsEmpty then
-                    // First word on line
-                    if shouldBreakWords && seg.Width > maxWidth && seg.Text.Length > 1 then
-                        // Word too long - break it at character boundaries
-                        match style with
-                        | Some s ->
-                            let brokenParts = breakWordAtChars s seg.Text maxWidth letterSpacing
-                            // Guard: if breaking didn't help (same number of parts), just place the word as-is
-                            if brokenParts.Length <= 1 then
-                                buildLines rest [seg] seg.Width yOffset lines
-                            else
-                                buildLines (brokenParts @ rest) currentLine currentWidth yOffset lines
-                        | None ->
-                            // No style info, just add the segment
-                            buildLines rest [seg] seg.Width yOffset lines
-                    else
-                        buildLines rest [seg] seg.Width yOffset lines
-                else
-                    // Check if we should skip space (both last and current are single CJK)
-                    let isSingleCJK (text: string) = text.Length = 1 && isCJK text.[0]
-                    let lastWasCJK = currentLine |> List.tryHead |> Option.map (fun s -> isSingleCJK s.Text) |> Option.defaultValue false
-                    let currentIsCJK = isSingleCJK seg.Text
-                    let effectiveSpace = if lastWasCJK && currentIsCJK then 0.0 else spaceWidth
-                    if currentWidth + effectiveSpace + seg.Width <= maxWidth then
-                        // Word fits on current line
-                        buildLines rest (seg :: currentLine) (currentWidth + effectiveSpace + seg.Width) yOffset lines
-                    elif shouldBreakWords && seg.Width > maxWidth then
-                        // Word doesn't fit and is too long - flush current line first, then break the word
-                        let height = lineHeightOrDefault defaultHeight currentLine
-                        let line = finalizeLine currentLine currentWidth height yOffset align false  // Not last line
-                        match style with
-                        | Some s ->
-                            let brokenParts = breakWordAtChars s seg.Text maxWidth letterSpacing
-                            // Guard: if breaking didn't help (same number of parts), just place word on new line
-                            if brokenParts.Length <= 1 then
-                                buildLines rest [seg] seg.Width (yOffset + height) (line :: lines)
-                            else
-                                buildLines (brokenParts @ rest) [] 0.0 (yOffset + height) (line :: lines)
-                        | None ->
-                            buildLines rest [seg] seg.Width (yOffset + height) (line :: lines)
-                    else
-                        // Normal word doesn't fit - flush current line and start new one with this word
-                        let height = lineHeightOrDefault defaultHeight currentLine
-                        let line = finalizeLine currentLine currentWidth height yOffset align false  // Not last line
-                        buildLines rest [seg] seg.Width (yOffset + height) (line :: lines)
+        // Multi-line with wrapping (and newline handling for PreWrap/PreLine).
+        // The greedy wrap DECISION is delegated to the shared core
+        // (breakIntoLines), so this path and the on-screen inline FC break
+        // identically. This wrapper only (a) splits at forced newlines to
+        // preserve blank lines, (b) prepares items (CJK-aware spacing, over-wide
+        // word pre-splitting), and (c) positions each line via finalizeLine
+        // (justify / text-align-last / CJK skip-space).
+        let isSingleCJK (text: string) = text.Length = 1 && isCJK text.[0]
 
-        buildLines segments [] 0.0 0.0 []
+        // Split the segment stream into runs separated by forced newlines.
+        // N newlines ⇒ N+1 runs; an empty run between two newlines is a blank line.
+        let runs =
+            let acc = ResizeArray<MeasuredSegment list>()
+            let cur = ResizeArray<MeasuredSegment>()
+            for seg in segments do
+                if seg.IsNewline then
+                    acc.Add(List.ofSeq cur); cur.Clear()
+                else cur.Add(seg)
+            acc.Add(List.ofSeq cur)
+            List.ofSeq acc
+
+        // Prepare one run's words into break items. Over-wide words are
+        // pre-split at character boundaries (when word-break/overflow-wrap
+        // allows), exactly as the inline FC does, so the two engines agree.
+        let buildItemsForRun (run: MeasuredSegment list) : BreakItem<MeasuredSegment> list =
+            let items = ResizeArray<BreakItem<MeasuredSegment>>()
+            let mutable prevWord : MeasuredSegment option = None
+            for seg in run do
+                if seg.Text.Length = 0 then () else
+                let parts =
+                    if shouldBreakWords && seg.Width > maxWidth && seg.Text.Length > 1 then
+                        match style with
+                        | Some s ->
+                            let broken = breakWordAtChars s seg.Text maxWidth letterSpacing
+                            if broken.Length <= 1 then [seg] else broken
+                        | None -> [seg]
+                    else [seg]
+                parts |> List.iteri (fun k part ->
+                    // Inter-word space: a single space, except suppressed between
+                    // two adjacent single CJK characters, and zero between the
+                    // glued character-chunks of a single broken word.
+                    let leading =
+                        if k > 0 then 0.0
+                        else
+                            match prevWord with
+                            | None -> 0.0
+                            | Some pw -> if isSingleCJK pw.Text && isSingleCJK part.Text then 0.0 else spaceWidth
+                    items.Add
+                        { Width = part.Width; MarginLeft = 0.0; MarginRight = 0.0
+                          Above = part.Height; Below = 0.0
+                          StrutAbove = 0.0; StrutBelow = 0.0
+                          LeadingSpace = leading; TrailingSpace = 0.0
+                          IsSignal = false; IsBr = false; BrAscent = 0.0; BrDefaultHeight = 0.0
+                          Payload = part })
+                prevWord <- List.tryLast parts
+            List.ofSeq items
+
+        let widthAtConst _ _ = (maxWidth, 0.0)
+        let dropNone _ = None
+
+        // Collect line specs (words in source order, width, height, y), then
+        // finalize. Only the last emitted line is the "last line" (text-align-last).
+        let specs = ResizeArray<MeasuredSegment list * float * float * float>()
+        let mutable currentY = 0.0
+        let lastIdx = runs.Length - 1
+        runs |> List.iteri (fun i run ->
+            if run |> List.exists (fun s -> s.Text.Length > 0) then
+                let items = buildItemsForRun run
+                let bls = breakIntoLines items widthAtConst dropNone currentY
+                for bl in bls do
+                    specs.Add(bl.Items |> List.map fst, bl.Width, bl.Height, bl.Y)
+                match List.tryLast bls with
+                | Some bl -> currentY <- bl.Y + bl.Height
+                | None -> ()
+            elif i < lastIdx then
+                // Empty run before a newline ⇒ a forced blank line.
+                specs.Add([], 0.0, defaultHeight, currentY)
+                currentY <- currentY + defaultHeight)
+
+        let count = specs.Count
+        specs
+        |> Seq.mapi (fun i (words, w, h, y) ->
+            // finalizeLine reverses its input back to source order.
+            finalizeLine (List.rev words) w h y align (i = count - 1))
+        |> List.ofSeq
 
 /// Layout segments into lines with wrapping and newline handling (default word-break)
 let layoutSegments (segments: MeasuredSegment list) (maxWidth: float) (align: TextAlign) (whiteSpace: WhiteSpace) (wordSpacing: float option) (defaultHeight: float) : TextLine list =
