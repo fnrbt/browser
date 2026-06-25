@@ -199,7 +199,7 @@ let isInlineLevel (box: MLayoutBox) : bool =
     | Absolute | Fixed -> false
     | _ ->
         match box.style.Display with
-        | Inline | InlineBlock | InlineFlex | InlineTable -> true
+        | Inline | InlineBlock | InlineFlex | InlineGrid | InlineTable -> true
         | _ -> box.tag = "text"  // Text nodes are always inline
 
 /// Check if a text node contains only whitespace
@@ -400,7 +400,7 @@ let createsBFC (style: Style.Style) : bool =
     // Table cells create BFC
     style.Display = TableCell ||
     // Flex and Grid containers create BFC
-    style.Display = Flex || style.Display = InlineFlex || style.Display = Grid ||
+    style.Display = Flex || style.Display = InlineFlex || style.Display = Grid || style.Display = InlineGrid ||
     // Overflow other than visible creates BFC
     (style.OverflowX |> Option.exists (fun o -> o <> Visible)) ||
     (style.OverflowY |> Option.exists (fun o -> o <> Visible))
@@ -1387,7 +1387,7 @@ let rec private layoutIncrementalWithBidi
                 elif style.Float <> FloatNone then
                     // Floated elements use shrink-to-fit: measure children at intrinsic width
                     100000.0
-                elif (style.Display = InlineBlock || style.Display = InlineFlex || style.Display = InlineTable) && style.Width.IsNone then
+                elif (style.Display = InlineBlock || style.Display = InlineFlex || style.Display = InlineGrid || style.Display = InlineTable) && style.Width.IsNone then
                     // Inline-block / inline-flex / inline-table without explicit width use shrink-to-fit
                     // so they don't expand to fill the parent's content area.
                     100000.0
@@ -2101,7 +2101,7 @@ let rec private layoutIncrementalWithBidi
                         positionedItems.Add({ oof with x = inset.Left; y = inset.Top })
                     (cWidth, cHeight, positionedItems |> List.ofSeq)
 
-                | Grid ->
+                | Grid | InlineGrid ->
                     // CSS Grid layout — filter whitespace text nodes (like flex)
                     let childList = allChildBoxes |> List.filter (fun c -> not (isWhitespaceOnly c))
                     // Subgrid inherits parent gap if own gap not set
@@ -2232,7 +2232,7 @@ let rec private layoutIncrementalWithBidi
                     // re-laid-out with these tracks injected via module-level state.
                     let childList =
                         childList |> List.mapi (fun idx childBox ->
-                            if childBox.style.Display = Grid && childBox.style.SubgridColumns then
+                            if (childBox.style.Display = Grid || childBox.style.Display = InlineGrid) && childBox.style.SubgridColumns then
                                 let prevParentCols = parentGridColumns
                                 let prevParentRows = parentGridRows
                                 let prevParentGap = parentGridGap
@@ -2452,12 +2452,12 @@ let rec private layoutIncrementalWithBidi
                     // Re-layout subgrid row children: now that rowHeights are known,
                     // any child with SubgridRows gets parent row heights injected
                     let positionedItems =
-                        let hasRowSubgrid = childList |> List.exists (fun c -> c.style.Display = Grid && c.style.SubgridRows)
+                        let hasRowSubgrid = childList |> List.exists (fun c -> (c.style.Display = Grid || c.style.Display = InlineGrid) && c.style.SubgridRows)
                         if hasRowSubgrid then
                             let result = ResizeArray<MLayoutBox>()
                             for (idx, item) in positionedItems |> Seq.indexed do
                                 let childBox = childList.[idx]
-                                if childBox.style.Display = Grid && childBox.style.SubgridRows && rowHeights.Count > 0 then
+                                if (childBox.style.Display = Grid || childBox.style.Display = InlineGrid) && childBox.style.SubgridRows && rowHeights.Count > 0 then
                                     let (_, _, rowStart, rowSpan) = gridPositions.[idx]
                                     let rowIdx = rowStart - 1
                                     let endRow = min (rowIdx + rowSpan) rowHeights.Count

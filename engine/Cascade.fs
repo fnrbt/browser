@@ -4270,7 +4270,7 @@ let valueToStyle (ctx: Units.Context) (computed: Map<string, Value>) : Style.Sty
         | Some (Keyword "flex") -> Flex
         | Some (Keyword "inline-flex") -> InlineFlex
         | Some (Keyword "grid") -> Grid
-        | Some (Keyword "inline-grid") -> Grid  // no separate inline-grid box; lay out as grid
+        | Some (Keyword "inline-grid") -> InlineGrid
         | Some (Keyword "flow-root") -> FlowRoot
         | Some (Keyword "table") -> Table
         | Some (Keyword "inline-table") -> InlineTable
@@ -4292,7 +4292,7 @@ let valueToStyle (ctx: Units.Context) (computed: Map<string, Value>) : Style.Sty
         | Some (Keyword "block flex") -> Flex
         | Some (Keyword "inline flex") -> InlineFlex
         | Some (Keyword "block grid") -> Grid
-        | Some (Keyword "inline grid") -> Grid
+        | Some (Keyword "inline grid") -> InlineGrid
         | Some (Keyword "block table") -> Table
         | Some (Keyword "inline table") -> InlineTable
         | _ -> Block
@@ -4308,6 +4308,7 @@ let valueToStyle (ctx: Units.Context) (computed: Map<string, Value>) : Style.Sty
             match display with
             | Inline | InlineBlock -> Block
             | InlineFlex -> Flex
+            | InlineGrid -> Grid
             | InlineTable -> Table
             | RunIn -> Block
             | other -> other
@@ -4930,12 +4931,18 @@ let valueToStyle (ctx: Units.Context) (computed: Map<string, Value>) : Style.Sty
             | Some (Keyword s) when s.Trim() <> "subgrid" ->
                 let tracks = parseGridTrackList s
                 if tracks.IsEmpty then None else Some tracks
+            | Some (Length (v, "%")) -> Some [Style.GridPercent v]
+            | Some v ->
+                parseLength v |> Option.map (fun px -> [Style.GridPx px])
             | _ -> None
         GridTemplateRows =
             match get "grid-template-rows" with
             | Some (Keyword s) when s.Trim() <> "subgrid" ->
                 let tracks = parseGridTrackList s
                 if tracks.IsEmpty then None else Some tracks
+            | Some (Length (v, "%")) -> Some [Style.GridPercent v]
+            | Some v ->
+                parseLength v |> Option.map (fun px -> [Style.GridPx px])
             | _ -> None
         SubgridColumns =
             match get "grid-template-columns" with
@@ -4959,6 +4966,9 @@ let valueToStyle (ctx: Units.Context) (computed: Map<string, Value>) : Style.Sty
                 match System.Double.TryParse(s.Substring(0, s.Length - 2)) with
                 | (true, v) -> Some (Style.GridPx v)
                 | _ -> None
+            | Some (Length (v, "%")) -> Some (Style.GridPercent v)
+            | Some v ->
+                parseLength v |> Option.map Style.GridPx
             | _ -> None
         GridAutoColumns =
             match get "grid-auto-columns" with
@@ -4967,6 +4977,9 @@ let valueToStyle (ctx: Units.Context) (computed: Map<string, Value>) : Style.Sty
                 match System.Double.TryParse(s.Substring(0, s.Length - 2)) with
                 | (true, v) -> Some (Style.GridPx v)
                 | _ -> None
+            | Some (Length (v, "%")) -> Some (Style.GridPercent v)
+            | Some v ->
+                parseLength v |> Option.map Style.GridPx
             | _ -> None
 
         // Grid item properties

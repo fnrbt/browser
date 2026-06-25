@@ -870,8 +870,10 @@ work (per-line/cross-inline bidi, `@layer` nesting/details, quirks-mode layout c
   with no CSS rule isn't detected by the gate (rare); contents element's own box-model is dropped.
 - [x] `display:flow-root` no BFC guarantee. **Added `FlowRoot` Display case; lays out via the
   block-flow default arm and `createsBFC` returns true for it — modern clearfix now works.**
-- [~] `inline-grid` becomes block. **Now maps to `Grid` (grid layout).** Outer display is still
-  block-level, not inline-level (no separate inline-grid box).
+- [x] `inline-grid` becomes block. **Added an `InlineGrid` display case: it keeps grid inner
+  layout, participates as an inline-level atomic box, blockifies to `Grid` for float/abspos, and
+  parses single typed grid track lengths (`40px`, `%`) so shrink-to-fit inline grids size from
+  their explicit tracks. Sim-covered.**
 
 ### Med
 - [x] Two-value syntax (`inline flex`, `block flow-root`, …). **Mapped in the display parser

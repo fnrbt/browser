@@ -2395,6 +2395,35 @@ let private testInlineTableStaysInlineLevel () =
         sprintf "display=%A redTop=%d greenSameLine=%d greenNextLine=%d" computed.Display redTop greenSameLine greenNextLine
     )
 
+let private testInlineGridStaysInlineLevel () =
+    test "display:inline-grid keeps grid layout but participates inline" (fun () ->
+        let computed =
+            Map.ofList ["display", Browser.CssParser.Keyword "inline-grid"]
+            |> Browser.Cascade.valueToStyle Browser.Units.Context.defaults
+        let html = """<html><head><style>
+            body { margin: 0; background: white; }
+            .ig { display: inline-grid; grid-template-columns: 40px; vertical-align: top; }
+            .cell { width: 40px; height: 20px; }
+            .red { background: red; }
+            .green { background: green; }
+        </style></head><body>
+            <div class="ig"><div class="cell red"></div></div><div class="ig"><div class="cell green"></div></div>
+        </body></html>"""
+        let fb = renderOnce html 120 50
+        let red = Color.rgba 255uy 0uy 0uy 255uy
+        let green = Color.rgba 0uy 128uy 0uy 255uy
+        let redTop = countColor fb 5 5 30 10 red 30
+        let greenSameLine = countColor fb 45 5 30 10 green 30
+        let greenNextLine = countColor fb 5 25 30 10 green 30
+        let passed =
+            computed.Display = Browser.Style.InlineGrid
+            && redTop > 200
+            && greenSameLine > 200
+            && greenNextLine = 0
+        passed,
+        sprintf "display=%A redTop=%d greenSameLine=%d greenNextLine=%d" computed.Display redTop greenSameLine greenNextLine
+    )
+
 let private testRunInDisplayComputed () =
     test "display:run-in preserves computed display" (fun () ->
         let style =
@@ -5943,6 +5972,7 @@ let runAll () =
     testAnonymousTableCellsFormRow()
     testAnonymousTableRowsShareColumnWidths()
     testInlineTableStaysInlineLevel()
+    testInlineGridStaysInlineLevel()
     testRunInDisplayComputed()
     testRunInMergesIntoFollowingBlock()
     testDisplayOverridesSemanticListMarker()
