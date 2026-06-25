@@ -458,12 +458,13 @@ work (per-line/cross-inline bidi, `@layer` nesting/details, quirks-mode layout c
   case-insensitively across selector matching, indexed rule lookup, inline style, pseudo-classes,
   dirty style keys, and presentational attributes.** SVG/foreign attributes keep their adjusted
   names rather than participating in HTML selector case-folding.
-- [~] `[attr=v i]`/`[s]` case-flags. **(experimental branch)** **The attribute-selector value now
+- [x] `[attr=v i]`/`[s]` case-flags. **(experimental branch)** **The attribute-selector value now
   carries a case-insensitivity flag (`value: (string*bool) option`); the parser reads the trailing
   `i`/`s` modifier and `matchesAttribute` folds both operands to lower-case (invariant) when `i`.
   Works for all operators (`=`, `^=`, `$=`, `*=`, `|=`, `~=`); default and `s` stay case-sensitive.
-  Verified fsi (10 cases) and sim 137/137, storage 44/44 (`CssParser.fs` parseAttributeSelector,
-  `Cascade.fs:420`).** Namespaces + `||` column combinator still absent.
+  Sim coverage verifies positive `i` matches and negative `s`/whole-token cases across the operator
+  family (`CssParser.fs` parseAttributeSelector, `Cascade.fs` `matchesAttribute`).** Namespaces + `||`
+  column combinator remain separate selector work.
 - [x] `An+B` sign tokens dropped — `2n + 1`, `2n - 1` corrupted. **Token rejoin now keeps
   `TPlus`/`TMinus`; verified `2n+1`→(2,1), `2n - 1`→(2,-1), `-n+3`→(-1,3), odd/even/n/3.**
 - [x] `:lang()` **now inherits the language from the nearest ancestor with a `lang` attribute

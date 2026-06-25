@@ -2114,6 +2114,55 @@ let private testHtmlAttributeNameCaseSelectors () =
         passed, sprintf "color=%s bg=%s width=%s height=%s borderTop=%s" color bg width height borderTop
     )
 
+let private testAttributeSelectorCaseFlags () =
+    test "Attribute selector i/s flags control value matching" (fun () ->
+        let elem =
+            Browser.Dom.Element(
+                "div",
+                Browser.Dom.HTML,
+                [("data-kind", "AlphaBeta"); ("data-list", "One Two"); ("data-lang", "EN-us")],
+                [])
+        let css = """
+            [data-kind="alphabeta" i] { width: 1px; }
+            [data-kind="alphabeta" s] { height: 2px; }
+            [data-kind^="alpha" i] { margin-top: 3px; }
+            [data-kind$="BETA" s] { margin-right: 4px; }
+            [data-kind*="HAB" i] { margin-bottom: 5px; }
+            [data-lang|="en" i] { margin-left: 6px; }
+            [data-list~="two" i] { padding-top: 7px; }
+            [data-list~="ne" i] { padding-right: 8px; }
+        """
+        let computed =
+            Browser.Cascade.computeElementStyle
+                Browser.Units.Context.defaults
+                (Browser.CssParser.parse css)
+                elem
+                Map.empty
+                None
+                None
+                None
+        let width = getStr computed "width"
+        let height = getStr computed "height"
+        let mt = getStr computed "margin-top"
+        let mr = getStr computed "margin-right"
+        let mb = getStr computed "margin-bottom"
+        let ml = getStr computed "margin-left"
+        let pt = getStr computed "padding-top"
+        let pr = getStr computed "padding-right"
+        let passed =
+            width = "1px"
+            && height <> "2px"
+            && mt = "3px"
+            && mr <> "4px"
+            && mb = "5px"
+            && ml = "6px"
+            && pt = "7px"
+            && pr <> "8px"
+        passed,
+        sprintf "width=%s height=%s mt=%s mr=%s mb=%s ml=%s pt=%s pr=%s"
+            width height mt mr mb ml pt pr
+    )
+
 let private testUnquotedUrlEscapesAndBadUrl () =
     test "url() unquoted escapes and bad-url handling" (fun () ->
         let stylesheet = Browser.CssParser.parse """a { background-image: url(foo\(bar\).png); list-style-image: url(bad(thing).png); }"""
@@ -4603,6 +4652,7 @@ let runAll () =
     testHtmlParserProcessingInstructionStopsAtQuestionGt()
     testHtmlParserSvgAttributeCaseAdjustment()
     testHtmlAttributeNameCaseSelectors()
+    testAttributeSelectorCaseFlags()
     testUnquotedUrlEscapesAndBadUrl()
     testTransitionCommaSeparated()
     testStyleCacheIncludesUnitContext()
