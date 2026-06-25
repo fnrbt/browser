@@ -177,6 +177,35 @@ let private scoreMutableDomRootOnly (node: MutableDom.DomNode) =
     + (if node.dirty then 29L else 0L)
     + (if node.subtreeDirty then 31L else 0L)
 
+let private scoreMutableDomRootId (node: MutableDom.DomNode) =
+    int64 node.id
+
+let private scoreMutableDomRootChildCount (node: MutableDom.DomNode) =
+    int64 node.children.Length
+
+let private scoreMutableDomRootKind (node: MutableDom.DomNode) =
+    match node.kind with
+    | MutableDom.TextNode text ->
+        101L + int64 text.Length
+    | MutableDom.CommentNode text ->
+        211L + int64 text.Length
+    | MutableDom.ElementNode (tag, attrs, styles, listeners) ->
+        307L
+        + int64 tag.Length * 7L
+        + int64 attrs.Count * 11L
+        + int64 styles.Count * 13L
+        + int64 listeners.Length * 17L
+
+let private scoreMutableDomFactoryNextId () =
+    let factory = MutableDom.createFactory ()
+    int64 factory.nextId
+
+let private scoreMutableDomCreateElementIds () =
+    let factory = MutableDom.createFactory ()
+    let first = MutableDom.createElement factory "main" []
+    let second = MutableDom.createElement factory "section" []
+    int64 first.id * 100L + int64 second.id
+
 let rec private scoreMutableDomShape (node: MutableDom.DomNode) =
     let kindScore =
         match node.kind with
@@ -1032,6 +1061,21 @@ let htmlLayoutMutableDomBench (iterations: int) =
 
 let htmlLayoutMutableDomRootOnlyBench (iterations: int) =
     runBench iterations (fun i -> mutableDomForIteration i |> scoreMutableDomRootOnly)
+
+let htmlLayoutMutableDomRootIdBench (iterations: int) =
+    runBench iterations (fun i -> mutableDomForIteration i |> scoreMutableDomRootId)
+
+let htmlLayoutMutableDomRootChildCountBench (iterations: int) =
+    runBench iterations (fun i -> mutableDomForIteration i |> scoreMutableDomRootChildCount)
+
+let htmlLayoutMutableDomRootKindBench (iterations: int) =
+    runBench iterations (fun i -> mutableDomForIteration i |> scoreMutableDomRootKind)
+
+let htmlLayoutMutableDomFactoryNextIdBench (iterations: int) =
+    runBench iterations (fun _ -> scoreMutableDomFactoryNextId ())
+
+let htmlLayoutMutableDomCreateElementIdsBench (iterations: int) =
+    runBench iterations (fun _ -> scoreMutableDomCreateElementIds ())
 
 let htmlLayoutMutableDomShapeBench (iterations: int) =
     runBench iterations (fun i -> mutableDomForIteration i |> scoreMutableDomShape)

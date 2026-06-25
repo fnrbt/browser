@@ -7848,6 +7848,29 @@ and private inferLocalNumericParamShapes (env: LowerEnv) (fn: Binding) (seedShap
             | "ToDouble"
             | "ToSingle" -> true
             | _ -> false
+        let intConversionShape name =
+            match name with
+            | "int8"
+            | "sbyte"
+            | "ToSByte" -> Some(IntValue(W8, Signed))
+            | "byte"
+            | "uint8"
+            | "ToByte" -> Some(IntValue(W8, Unsigned))
+            | "int16"
+            | "ToInt16" -> Some(IntValue(W16, Signed))
+            | "uint16" -> Some(IntValue(W16, Unsigned))
+            | "int"
+            | "int32"
+            | "ToInt32" -> Some int32Shape
+            | "uint"
+            | "uint32"
+            | "ToUInt32" -> Some unsignedInt32Shape
+            | "int64"
+            | "ToInt64" -> Some int64Shape
+            | "uint64"
+            | "ToUInt64" -> Some unsignedInt64Shape
+            | "char" -> Some CharValue
+            | _ -> None
         let rec numericParamNamesInExpr aliases expr =
             match caseName expr with
             | "Ident"
@@ -7909,7 +7932,17 @@ and private inferLocalNumericParamShapes (env: LowerEnv) (fn: Binding) (seedShap
                                 ||> List.fold (fun acc name -> markIntParam name int32Shape acc)
                             | _ -> acc)
                     else
-                        shapes
+                        match intConversionShape (lastName funcExpr) with
+                        | Some inferredIntShape ->
+                            (shapes, List.zip args argShapes)
+                            ||> List.fold (fun acc (arg, shape) ->
+                                match shape with
+                                | UnknownValue ->
+                                    (acc, numericParamNamesInExpr aliases arg)
+                                    ||> List.fold (fun acc name -> markIntParam name inferredIntShape acc)
+                                | _ -> acc)
+                        | None ->
+                            shapes
                 args |> List.fold (collect env aliases) shapes'
             | "MatchLambda" ->
                 let argShapeForCurrent shapes =
@@ -13366,6 +13399,12 @@ and private adaptCallArgumentsForCallee env funcExpr (values: LoweredExpr list) 
 and private adaptCallArgumentsForCalleeWithSourceArgs env funcExpr (argExprs: obj list) (values: LoweredExpr list) =
     let values =
         match values, argExprs with
+        | [], [] ->
+            match functionParamShapesForCall env funcExpr 1 with
+            | Some [_] ->
+                [{ Expr = intLit 0L; Shape = int32Shape }]
+            | _ ->
+                values
         | [], [argExpr] when unitConst argExpr ->
             match functionParamShapesForCall env funcExpr 1 with
             | Some [_] ->
@@ -19352,6 +19391,39 @@ let private buildHighLangEntry parseTree entryName args =
             | HL.Lit(HL.LString _) -> StringValue
             | HL.Lit(HL.LInt n) -> shapeOfIntLiteral n
             | _ -> UnknownValue)
+    let declaredParamShapes =
+        let functionNames =
+            rawBindings
+            |> List.filter isFunctionBinding
+            |> List.map _.Name
+            |> Set.ofList
+        rawBindings
+        |> List.choose (fun binding ->
+            if binding.IsFunction then
+                let annotated =
+                    binding.ParamTypeNames
+                    |> List.map (fun typeName -> shapeOfParam typeShapes typeName)
+                    |> fun shapes ->
+                        binding.Params
+                        |> List.mapi (fun i _ ->
+                            shapes
+                            |> List.tryItem i
+                            |> Option.defaultValue UnknownValue)
+                let numericEnv = {
+                    Constants = typeShapes.EnumCases
+                    TopValues = Map.empty
+                    Locals = functionNames
+                    Values = declaredFunctionShapes
+                    FunctionParamShapes = Map.empty
+                    NameAliases = topLevelAliasesForBinding rawBindings binding
+                    Types = typeShapes
+                    ModulePath = binding.ModulePath
+                    OpenedModules = binding.OpenedModules
+                }
+                Some((binding.Name, binding.Params.Length), inferLocalNumericParamShapes numericEnv binding annotated)
+            else
+                None)
+        |> Map.ofList
     let topLevelParamShapes, topLevelFunctionShapes =
         timeFcsEntryPhase
             (sprintf "top-level-shape-inference entry=%s bindings=%d" entryName rawBindings.Length)
@@ -19359,7 +19431,7 @@ let private buildHighLangEntry parseTree entryName args =
                 if useFcsTopLevelFunctionShapeInference() then
                     inferTopLevelFunctionParamShapes typeShapes rawBindings entryName argShapes
                 else
-                    Map.empty, declaredFunctionShapes)
+                    declaredParamShapes, declaredFunctionShapes)
     timeFcsEntryPhase
         (sprintf "lower-bindings entry=%s bindings=%d" entryName rawBindings.Length)
         (fun () ->
@@ -20736,6 +20808,11 @@ let private benchmarkDotnetLayoutComponent componentName iterations =
         | "html-layout-dom-attr-count" -> Browser.FcsHtmlLayoutBench.htmlLayoutDomAttrCountBench
         | "html-layout-mutable-dom" -> Browser.FcsHtmlLayoutBench.htmlLayoutMutableDomBench
         | "html-layout-mutable-dom-root-only" -> Browser.FcsHtmlLayoutBench.htmlLayoutMutableDomRootOnlyBench
+        | "html-layout-mutable-dom-root-id" -> Browser.FcsHtmlLayoutBench.htmlLayoutMutableDomRootIdBench
+        | "html-layout-mutable-dom-root-child-count" -> Browser.FcsHtmlLayoutBench.htmlLayoutMutableDomRootChildCountBench
+        | "html-layout-mutable-dom-root-kind" -> Browser.FcsHtmlLayoutBench.htmlLayoutMutableDomRootKindBench
+        | "html-layout-mutable-dom-factory-next-id" -> Browser.FcsHtmlLayoutBench.htmlLayoutMutableDomFactoryNextIdBench
+        | "html-layout-mutable-dom-create-element-ids" -> Browser.FcsHtmlLayoutBench.htmlLayoutMutableDomCreateElementIdsBench
         | "html-layout-mutable-dom-shape" -> Browser.FcsHtmlLayoutBench.htmlLayoutMutableDomShapeBench
         | "html-layout-mutable-dom-attrs" -> Browser.FcsHtmlLayoutBench.htmlLayoutMutableDomAttrsBench
         | "html-layout-mutable-dom-styles" -> Browser.FcsHtmlLayoutBench.htmlLayoutMutableDomStylesBench
