@@ -474,6 +474,8 @@ type Token =
     | TPercent         // %  - percentage unit
     | TWhitespace      // Space between selectors (potential descendant combinator)
     | TExclamation     // ! - used in !important
+    | TCDO             // <!-- top-level legacy HTML comment opener
+    | TCDC             // --> top-level legacy HTML comment closer
     | TEof
 
 type LexerState = {
@@ -776,11 +778,18 @@ let rec private nextToken (state: LexerState) =
                 TIdent ">="
             else TGt
         | '<' ->
-            advance state |> ignore
-            if not (atEnd state) && peek state = '=' then
+            if pos + 3 < length && input.[pos + 1] = '!' && input.[pos + 2] = '-' && input.[pos + 3] = '-' then
+                state.Pos <- pos + 4
+                TCDO
+            else
                 advance state |> ignore
-                TIdent "<="
-            else TIdent "<"
+                if not (atEnd state) && peek state = '=' then
+                    advance state |> ignore
+                    TIdent "<="
+                else TIdent "<"
+        | '-' when pos + 2 < length && input.[pos + 1] = '-' && input.[pos + 2] = '>' ->
+            state.Pos <- pos + 3
+            TCDC
         | '+' ->
             // +5, +.5, +5px start a number; a lone '+' is the adjacent-sibling combinator.
             if pos + 1 < length &&
@@ -788,7 +797,8 @@ let rec private nextToken (state: LexerState) =
                 (input.[pos + 1] = '.' && pos + 2 < length && isDigit input.[pos + 2])) then
                 TNumber (readNumber state)
             else
-                advance state |> ignore; TPlus
+                advance state |> ignore
+                TPlus
         | '~' ->
             if pos + 1 < length && input.[pos + 1] = '=' then
                 state.Pos <- pos + 2
@@ -939,6 +949,8 @@ let private tokenKindBenchmarkCode tok =
     | TExclamation -> 30
     | TEof -> 31
     | TTildeEquals -> 32
+    | TCDO -> 33
+    | TCDC -> 34
 
 let private nextTokenWindowFromBenchmarkShape (css: string) startIndex =
     let state = { Input = css; Pos = 0 }
@@ -3380,6 +3392,11 @@ and private parseKeyframesRule state =
 and private parseStyleSheetItem state =
     skipWS state
     match cssPeekToken state with
+    | TCDO | TCDC ->
+        // CSS Syntax: top-level legacy HTML comment guards are ignored so
+        // <style><!-- ... --></style> preserves the rules inside.
+        cssAdvanceToken state |> ignore
+        None
     | TAtKeyword "media" ->
         cssAdvanceToken state |> ignore
         Some (parseMediaRule state)

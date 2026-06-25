@@ -1372,6 +1372,20 @@ let private testLayerStatementForm () =
         passed, sprintf "flattenRules count=%d (expect 1)" rules.Length
     )
 
+let private testCdoCdcGuardsIgnored () =
+    test "CSS parser ignores top-level CDO/CDC guards" (fun () ->
+        let css = ".before { color: blue; } <!-- .guarded { color: red; } --> .after { color: green; }"
+        let stylesheet = Browser.CssParser.parse css
+        let rules = Browser.Cascade.flattenRules 1024.0 768.0 stylesheet
+        let selectorTexts =
+            rules
+            |> List.collect (fun r -> r.Selectors)
+            |> List.map (sprintf "%A")
+        let has (needle: string) = selectorTexts |> List.exists (fun s -> s.Contains(needle))
+        let passed = rules.Length = 3 && has "before" && has "guarded" && has "after"
+        passed, sprintf "rules=%d selectors=%A" rules.Length selectorTexts
+    )
+
 let private testContainerRuleParsing () =
     test "@container: rules parsed and indexed" (fun () ->
         let css = "@container sidebar (min-width: 300px) { .card { color: red; } } .other { color: blue; }"
@@ -3611,6 +3625,7 @@ let runAll () =
     testFontFaceUrlExtraction()
     testLayerRuleParsing()
     testLayerStatementForm()
+    testCdoCdcGuardsIgnored()
     testContainerRuleParsing()
     testAnimationShorthand()
     testAnimationShorthandResetsOmittedLonghands()
