@@ -391,6 +391,18 @@ let createsBFC (style: Style.Style) : bool =
     (style.OverflowX |> Option.exists (fun o -> o <> Visible)) ||
     (style.OverflowY |> Option.exists (fun o -> o <> Visible))
 
+let private scrollbarGutterWidth = 12.0
+
+let private reservedScrollbarGutterWidth (style: Style.Style) =
+    let canReserve =
+        match style.OverflowY with
+        | Some Style.Scroll | Some Style.Auto | Some Style.Hidden -> true
+        | _ -> false
+    match style.ScrollbarGutter, canReserve with
+    | Some (Style.ScrollbarGutterStable bothEdges), true ->
+        if bothEdges then scrollbarGutterWidth * 2.0 else scrollbarGutterWidth
+    | _ -> 0.0
+
 /// Check if parent margin can collapse with first child margin
 let canCollapseTopMargin (padding: BoxModel.Sides<float>) (border: BoxModel.Sides<BoxModel.Border>) (style: Style.Style) : bool =
     padding.Top = 0.0 &&
@@ -1342,6 +1354,8 @@ let rec private layoutIncrementalWithBidi
 
             // For flex row containers, children need intrinsic sizing (not constrained to parent width)
             // This allows flex items to size to their content, then flex algorithm distributes space
+            let scrollbarGutterReserve = min ownWidth (reservedScrollbarGutterWidth style)
+            let ownWidthForChildren = max 0.0 (ownWidth - scrollbarGutterReserve)
             let isFlexRow =
                 (style.Display = Flex || style.Display = InlineFlex) &&
                 (match style.FlexDirection with Some Column | Some ColumnReverse -> false | _ -> true)
@@ -1358,7 +1372,7 @@ let rec private layoutIncrementalWithBidi
                     // so they don't expand to fill the parent's content area.
                     100000.0
                 else
-                    ownWidth
+                    ownWidthForChildren
 
             let childBidiOverrideContext =
                 if isUnicodeBidiOverride style then
@@ -3923,6 +3937,8 @@ let rec private layoutIncrementalWithBidi
                         let cHeight = finalHeight + inset.Bottom
 
                         (cWidth, cHeight, positionedItems |> List.ofSeq)
+
+            let contentWidth = contentWidth + scrollbarGutterReserve
 
             // Helper to parse numeric attribute (for SVG)
             let parseAttrFloat (name: string) : float option =

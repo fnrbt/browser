@@ -1243,7 +1243,7 @@ let private knownSupportsProperties =
     Set.ofList [
         "display"; "color"; "background-color"; "background"; "width"; "height"; "margin"; "padding"
         "font-size"; "font-family"; "font-weight"; "font-style"; "line-height"; "text-align"
-        "position"; "top"; "right"; "bottom"; "left"; "z-index"; "overflow"; "opacity"
+        "position"; "top"; "right"; "bottom"; "left"; "z-index"; "overflow"; "scrollbar-gutter"; "opacity"
         "flex"; "flex-direction"; "flex-wrap"; "justify-content"; "align-items"; "align-content"
         "flex-grow"; "flex-shrink"; "flex-basis"; "order"; "align-self"
         "grid-template-columns"; "grid-template-rows"; "grid-auto-flow"; "grid-column"; "grid-row"; "gap"
@@ -1277,7 +1277,7 @@ let private allShorthandLonghands =
         "text-align"; "text-align-last"; "text-indent"; "text-overflow"; "white-space"; "word-break"
         "overflow-wrap"; "text-decoration"; "text-decoration-line"; "text-decoration-style"; "text-decoration-color"
         "text-transform"; "letter-spacing"; "word-spacing"; "text-shadow"; "tab-size"; "hyphens"
-        "visibility"; "opacity"; "overflow-x"; "overflow-y"; "overflow-clip-margin"; "cursor"; "pointer-events"; "resize"; "user-select"
+        "visibility"; "opacity"; "overflow-x"; "overflow-y"; "scrollbar-gutter"; "overflow-clip-margin"; "cursor"; "pointer-events"; "resize"; "user-select"
         "list-style-type"; "list-style-position"; "list-style-image"; "content"
         "flex-direction"; "flex-wrap"; "justify-content"; "align-items"; "align-content"; "align-self"
         "flex-grow"; "flex-shrink"; "flex-basis"; "order"; "gap"; "row-gap"; "column-gap"
@@ -2717,6 +2717,7 @@ let initialValues = Map.ofList [
     "text-shadow", Keyword "none"
     "opacity", Length (1.0, "")
     "visibility", Keyword "visible"
+    "scrollbar-gutter", Keyword "auto"
     "overflow-clip-margin", Length (0.0, "px")
     "transform", Keyword "none"
     "transform-origin", Keyword "50% 50%"
@@ -4486,6 +4487,16 @@ let valueToStyle (ctx: Units.Context) (computed: Map<string, Value>) : Style.Sty
                 | Some (Keyword "auto") -> Some Style.Auto
                 | Some (Keyword "clip") -> Some Style.Clip
                 | _ -> None
+        ScrollbarGutter =
+            match get "scrollbar-gutter" with
+            | Some (Keyword "auto") -> Some Style.ScrollbarGutterAuto
+            | Some (Keyword s) ->
+                let tokens = s.Split([|' '; '\t'; '\r'; '\n'|], System.StringSplitOptions.RemoveEmptyEntries) |> Array.toList
+                match tokens with
+                | ["stable"] -> Some (Style.ScrollbarGutterStable false)
+                | ["stable"; "both-edges"] | ["both-edges"; "stable"] -> Some (Style.ScrollbarGutterStable true)
+                | _ -> None
+            | _ -> None
         OverflowClipMargin =
             get "overflow-clip-margin"
             |> Option.bind parseOverflowClipMargin

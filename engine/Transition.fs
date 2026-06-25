@@ -595,6 +595,7 @@ let private styleLayoutEquivalent (a: Style) (b: Style) =
     && a.Left = b.Left
     && a.OverflowX = b.OverflowX
     && a.OverflowY = b.OverflowY
+    && a.ScrollbarGutter = b.ScrollbarGutter
     && a.OverflowClipMargin = b.OverflowClipMargin
     && a.OverflowClipBox = b.OverflowClipBox
     && a.Float = b.Float

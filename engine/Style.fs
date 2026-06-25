@@ -41,6 +41,10 @@ type Position = Static | Relative | Absolute | Fixed | Sticky
 // Overflow
 type Overflow = Visible | Hidden | Scroll | Auto | Clip
 
+type ScrollbarGutter =
+    | ScrollbarGutterAuto
+    | ScrollbarGutterStable of bothEdges: bool
+
 // Float Layout
 type Float = FloatNone | FloatLeft | FloatRight
 type Clear = ClearNone | ClearLeft | ClearRight | ClearBoth
@@ -413,6 +417,7 @@ type Style = {
     // Overflow
     OverflowX: Overflow option
     OverflowY: Overflow option
+    ScrollbarGutter: ScrollbarGutter option
     OverflowClipMargin: float option
     OverflowClipBox: BackgroundClip option
 
@@ -606,6 +611,7 @@ module Style =
         ZIndex = None
         OverflowX = None
         OverflowY = None
+        ScrollbarGutter = None
         OverflowClipMargin = None
         OverflowClipBox = None
         Float = FloatNone

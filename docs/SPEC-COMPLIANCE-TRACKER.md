@@ -588,7 +588,9 @@ work (per-line/cross-inline bidi, `@layer` nesting/details, quirks-mode layout c
   scrollbars. `overflow-clip-margin:<length>` now expands the `clip` edge for paint/damage.
   Overflow clipping now uses the padding box, so overflowing children no longer paint over borders.
   `overflow-clip-margin` now accepts visual-box keywords (`content-box`/`padding-box`/`border-box`)
-  in either order with the length. Still open: `scrollbar-gutter` absent.
+  in either order with the length. `scrollbar-gutter:auto|stable|stable both-edges` now parses and
+  stable vertical gutters reserve inline content space in horizontal writing mode. Still open:
+  exact classic-vs-overlay scrollbar metrics and vertical writing-mode gutter placement.
 - [~] Intrinsic-size keywords `min-content/max-content/fit-content` unimplemented. **(experimental)
   `width: max/min/fit-content` now shrink-to-fit the content via `WidthKeyword` (exact for
   non-wrapping content; min-content approximated as max-content). Verified: 137/137 sim + visual.**

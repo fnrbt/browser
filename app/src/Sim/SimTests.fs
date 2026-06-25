@@ -4303,6 +4303,41 @@ let private testOverflowClipMarginVisualBoxKeywords () =
                 contentStyle.OverflowClipBox borderStyle.OverflowClipBox
     )
 
+let private testScrollbarGutterStableReservesInlineSpace () =
+    test "scrollbar-gutter stable reserves inline space" (fun () ->
+        let html = """<html><head><style>
+            body { margin: 0; }
+            .host { width: 100px; height: 40px; overflow: auto; }
+            .child { height: 10px; }
+            #stable { scrollbar-gutter: stable; }
+            #both { scrollbar-gutter: stable both-edges; }
+        </style></head><body>
+            <div id="stable" class="host"><div id="stableChild" class="child"></div></div>
+            <div id="both" class="host"><div id="bothChild" class="child"></div></div>
+        </body></html>"""
+        let (_, layoutBox, _) = paintOpsFor html 140.0
+        let rec findById id (box: Browser.IncrementalLayout.MLayoutBox) =
+            if box.attrs.TryFind "id" = Some id then Some box
+            else box.children |> List.tryPick (findById id)
+        let stableStyle =
+            computeStyleForId html "stable"
+            |> Browser.Cascade.valueToStyle Browser.Units.Context.defaults
+        let bothStyle =
+            computeStyleForId html "both"
+            |> Browser.Cascade.valueToStyle Browser.Units.Context.defaults
+        match findById "stableChild" layoutBox, findById "bothChild" layoutBox with
+        | Some stableChild, Some bothChild ->
+            let passed =
+                stableStyle.ScrollbarGutter = Some (Browser.Style.ScrollbarGutterStable false) &&
+                bothStyle.ScrollbarGutter = Some (Browser.Style.ScrollbarGutterStable true) &&
+                abs (stableChild.width - 88.0) < 0.001 &&
+                abs (bothChild.width - 76.0) < 0.001
+            passed,
+                sprintf "gutter=(%A,%A) widths=(%.1f,%.1f)"
+                    stableStyle.ScrollbarGutter bothStyle.ScrollbarGutter stableChild.width bothChild.width
+        | a, b -> false, sprintf "missing children stable=%A both=%A" a.IsSome b.IsSome
+    )
+
 let private testBackgroundImageClipsToBorderRadius () =
     test "background image clips to border-radius" (fun () ->
         let svg =
@@ -5329,6 +5364,7 @@ let runAll () =
     testOverflowClipMarginExpandsClipEdge()
     testOverflowClipsToPaddingBox()
     testOverflowClipMarginVisualBoxKeywords()
+    testScrollbarGutterStableReservesInlineSpace()
     testBackgroundImageClipsToBorderRadius()
     testRoundedDashedDottedBordersUseRoundedStroke()
     testOrderedListPresentationalHints()
