@@ -1734,6 +1734,26 @@ let private testRunInDisplayComputed () =
         passed, sprintf "style=%A computed=%s" style.Display displayText
     )
 
+let private testRunInMergesIntoFollowingBlock () =
+    test "display:run-in merges into following block" (fun () ->
+        let html = """<html><head><style>
+            body { margin: 0; background: white; }
+            .run { display: run-in; width: 40px; height: 20px; background: red; }
+            .block { margin: 0; height: 20px; background: green; }
+        </style></head><body>
+            <div class="run"></div><p class="block"></p>
+        </body></html>"""
+        let fb = renderOnce html 120 60
+        let red = Color.rgba 255uy 0uy 0uy 255uy
+        let green = Color.rgba 0uy 128uy 0uy 255uy
+        let redTop = countColor fb 5 5 25 10 red 30
+        let greenSameLine = countColor fb 50 5 40 10 green 30
+        let greenNextLine = countColor fb 50 25 40 10 green 30
+        let passed = redTop > 200 && greenSameLine > 300 && greenNextLine = 0
+        passed,
+        sprintf "redTop=%d greenSameLine=%d greenNextLine=%d" redTop greenSameLine greenNextLine
+    )
+
 let private testDisplayOverridesSemanticListMarker () =
     test "display override on li suppresses list marker" (fun () ->
         let html = """<html><head><style>
@@ -4223,6 +4243,7 @@ let runAll () =
     testAnonymousTableRowsShareColumnWidths()
     testInlineTableStaysInlineLevel()
     testRunInDisplayComputed()
+    testRunInMergesIntoFollowingBlock()
     testDisplayOverridesSemanticListMarker()
     testDisplayOverridesTableInternalTagFallback()
     testHtmlParserNullAndDuplicateAttrCase()

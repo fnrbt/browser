@@ -3379,6 +3379,33 @@ let rec layoutIncremental
                         let mutable isFirstChild = true
                         let positionedItems = ResizeArray<MLayoutBox>()
 
+                        let canReceiveRunIn (box: MLayoutBox) =
+                            box.style.Position <> Absolute
+                            && box.style.Position <> Fixed
+                            && match box.style.Display with
+                               | Block | FlowRoot | ListItem -> true
+                               | _ -> false
+
+                        let inlineRunInBox (box: MLayoutBox) =
+                            { box with x = 0.0; y = 0.0; style = { box.style with Display = Inline } }
+
+                        let prependRunInsToBlock (runIns: MLayoutBox list) (block: MLayoutBox) =
+                            if runIns.IsEmpty || not (canReceiveRunIn block) then block
+                            else
+                                let mergedChildren = (runIns |> List.map inlineRunInBox) @ block.children
+                                if not (hasOnlyInlineChildren mergedChildren) then block
+                                else
+                                    let flatChildren = flattenInlineContent mergedChildren
+                                    if not (hasOnlyInlineChildren flatChildren) then block
+                                    else
+                                        let pad = block.style.BoxModel.Padding
+                                        let contentWidth = max 0.0 (block.width - pad.Left - pad.Right)
+                                        let textAlign = parseTextAlignDir block.style.TextAlign (block.style.Direction = Some "rtl")
+                                        let textAlignLast = TextLayout.parseTextAlignLastDir block.style.TextAlignLast (block.style.Direction = Some "rtl")
+                                        let (_, mergedHeight, mergedItems) =
+                                            layoutInlineFormattingContextWithLast flatChildren contentWidth pad textAlign textAlignLast
+                                        { block with children = mergedItems; height = max block.height mergedHeight }
+
                         // Group children into anonymous block boxes for mixed inline/block content:
                         // Consecutive inline children form an anonymous inline formatting context,
                         // consecutive table-cell children form one anonymous table row, consecutive
@@ -3389,6 +3416,7 @@ let rec layoutIncremental
                             let currentInlineRun = ResizeArray<MLayoutBox>()
                             let currentTableCellRun = ResizeArray<MLayoutBox>()
                             let currentTableRowRun = ResizeArray<MLayoutBox>()
+                            let pendingRunIns = ResizeArray<MLayoutBox>()
                             let flushInlineRun () =
                                 if currentInlineRun.Count > 0 then
                                     groups.Add(Choice1Of4 (currentInlineRun |> List.ofSeq))
@@ -3401,6 +3429,10 @@ let rec layoutIncremental
                                 if currentTableRowRun.Count > 0 then
                                     groups.Add(Choice4Of4 (currentTableRowRun |> List.ofSeq))
                                     currentTableRowRun.Clear()
+                            let flushRunInsAsBlocks () =
+                                if pendingRunIns.Count > 0 then
+                                    for runIn in pendingRunIns do groups.Add(Choice2Of4 runIn)
+                                    pendingRunIns.Clear()
                             for child in allChildBoxes do
                                 if child.style.Display = DisplayNone then
                                     ()  // Skip display:none elements entirely
@@ -3410,14 +3442,22 @@ let rec layoutIncremental
                                     // Keep whitespace in inline runs (might be inter-element space)
                                     if currentInlineRun.Count > 0 then currentInlineRun.Add(child)
                                 elif child.style.Display = TableCell then
+                                    flushRunInsAsBlocks ()
                                     flushInlineRun ()
                                     flushTableRowRun ()
                                     currentTableCellRun.Add(child)
                                 elif child.style.Display = TableRow && style.Display <> TableRowGroup then
+                                    flushRunInsAsBlocks ()
                                     flushInlineRun ()
                                     flushTableCellRun ()
                                     currentTableRowRun.Add(child)
+                                elif child.style.Display = RunIn then
+                                    flushInlineRun ()
+                                    flushTableCellRun ()
+                                    flushTableRowRun ()
+                                    pendingRunIns.Add(child)
                                 elif isInlineLevel child then
+                                    flushRunInsAsBlocks ()
                                     flushTableCellRun ()
                                     flushTableRowRun ()
                                     currentInlineRun.Add(child)
@@ -3425,10 +3465,17 @@ let rec layoutIncremental
                                     flushInlineRun ()
                                     flushTableCellRun ()
                                     flushTableRowRun ()
-                                    groups.Add(Choice2Of4 child)
+                                    if pendingRunIns.Count > 0 && canReceiveRunIn child then
+                                        let merged = prependRunInsToBlock (pendingRunIns |> List.ofSeq) child
+                                        pendingRunIns.Clear()
+                                        groups.Add(Choice2Of4 merged)
+                                    else
+                                        flushRunInsAsBlocks ()
+                                        groups.Add(Choice2Of4 child)
                             flushInlineRun ()
                             flushTableCellRun ()
                             flushTableRowRun ()
+                            flushRunInsAsBlocks ()
                             groups |> List.ofSeq
 
                         let mutable groupIdx = 0
