@@ -1773,6 +1773,31 @@ let private testUaInlineElementDefaults () =
             Browser.Cascade.documentUaRuleCount <- prevUaCount
     )
 
+let private testUaHrInsetBorderDefault () =
+    test "UA default hr border is inset" (fun () ->
+        let sheet = Browser.CssParser.parse Browser.UserAgentCss.css
+        let prevUaCount = Browser.Cascade.documentUaRuleCount
+        Browser.Cascade.documentUaRuleCount <- sheet.Length
+        try
+            let ctx = Browser.Units.Context.defaults
+            let hr = Browser.Dom.Element ("hr", Browser.Dom.HTML, [], [])
+            let style, _ = Browser.Cascade.computeElementStyleResolved ctx sheet hr Map.empty None None None
+            let border = style.BoxModel.Border
+            let allInset =
+                border.Top.Style = Browser.BoxModel.Inset
+                && border.Right.Style = Browser.BoxModel.Inset
+                && border.Bottom.Style = Browser.BoxModel.Inset
+                && border.Left.Style = Browser.BoxModel.Inset
+            let allOnePx =
+                abs (border.Top.Width - 1.0) < 0.01
+                && abs (border.Right.Width - 1.0) < 0.01
+                && abs (border.Bottom.Width - 1.0) < 0.01
+                && abs (border.Left.Width - 1.0) < 0.01
+            allInset && allOnePx, sprintf "border=%A" border
+        finally
+            Browser.Cascade.documentUaRuleCount <- prevUaCount
+    )
+
 let private testTransitionInterpolationMargin () =
     test "Transition interpolation: margin-top" (fun () ->
         let s1 = { Browser.Style.Style.defaults with BoxModel = { Browser.Style.Style.defaults.BoxModel with Margin = { Top = 0.0; Right = 0.0; Bottom = 0.0; Left = 0.0 } } }
@@ -3856,6 +3881,7 @@ let runAll () =
     testFontRelativeLengthUnits()
     testRelativeFontSizeKeywords()
     testUaInlineElementDefaults()
+    testUaHrInsetBorderDefault()
     testTransitionInterpolationMargin()
     testTransitionInterpolationFontSize()
     testTransitionInterpolationBorderRadius()

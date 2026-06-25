@@ -2585,9 +2585,18 @@ let applyUADefaults (tagName: string) (style: Map<string, Value>) : Map<string, 
     | "hr" ->
         s <- Map.add "margin-top" (Length (0.5, "em")) s
         s <- Map.add "margin-bottom" (Length (0.5, "em")) s
-        s <- Map.add "border-top-style" (Keyword "solid") s
+        s <- Map.add "border-top-style" (Keyword "inset") s
+        s <- Map.add "border-right-style" (Keyword "inset") s
+        s <- Map.add "border-bottom-style" (Keyword "inset") s
+        s <- Map.add "border-left-style" (Keyword "inset") s
         s <- Map.add "border-top-width" (Length (1.0, "px")) s
+        s <- Map.add "border-right-width" (Length (1.0, "px")) s
+        s <- Map.add "border-bottom-width" (Length (1.0, "px")) s
+        s <- Map.add "border-left-width" (Length (1.0, "px")) s
         s <- Map.add "border-top-color" (Color (128uy, 128uy, 128uy, 255uy)) s
+        s <- Map.add "border-right-color" (Color (128uy, 128uy, 128uy, 255uy)) s
+        s <- Map.add "border-bottom-color" (Color (128uy, 128uy, 128uy, 255uy)) s
+        s <- Map.add "border-left-color" (Color (128uy, 128uy, 128uy, 255uy)) s
     // Table cells — per HTML spec, default vertical-align is middle
     | "td" | "th" ->
         s <- Map.add "padding-top" (Length (1.0, "px")) s

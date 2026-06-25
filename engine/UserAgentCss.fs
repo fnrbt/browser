@@ -80,7 +80,7 @@ abbr[title] { text-decoration: underline dotted; }
 a { color: #0000ee; text-decoration: underline; }
 
 /* Horizontal rule */
-hr { display: block; margin-top: 8px; margin-bottom: 8px; border-top: 1px solid #ccc; }
+hr { display: block; margin-top: 8px; margin-bottom: 8px; border: 1px inset #808080; }
 
 /* Blockquote */
 blockquote { margin-top: 16px; margin-bottom: 16px; margin-left: 40px; margin-right: 40px; }
