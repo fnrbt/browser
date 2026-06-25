@@ -1247,6 +1247,52 @@ let private testComputedStyleInheritance () =
         passed, sprintf "color=%s (expect inherited red)" c
     )
 
+let private testAdditionalInheritedProperties () =
+    test "Cascade inherits table/list/font/text auxiliary properties" (fun () ->
+        let html = """<html><head><style>
+            #parent {
+                border-collapse: collapse;
+                border-spacing: 7px;
+                empty-cells: hide;
+                caption-side: bottom;
+                cursor: pointer;
+                quotes: "«" "»";
+                list-style-image: url(marker.png);
+                font-variant: small-caps;
+                font-stretch: condensed;
+                tab-size: 4;
+                hyphens: auto;
+                text-shadow: 1px 2px 3px red;
+                caret-color: rgb(1, 2, 3);
+                text-align: right;
+            }
+        </style></head>
+        <body><div id="parent"><span id="child">Inherited</span></div></body></html>"""
+        let computed = computeStyleForId html "child"
+        let checks =
+            [
+                "border-collapse", "collapse"
+                "border-spacing", "7px"
+                "empty-cells", "hide"
+                "caption-side", "bottom"
+                "cursor", "pointer"
+                "quotes", "\"«\" \"»\""
+                "list-style-image", "url(\"marker.png\")"
+                "font-variant", "small-caps"
+                "font-stretch", "condensed"
+                "tab-size", "4"
+                "hyphens", "auto"
+                "text-shadow", "1px 2px 3px red"
+                "caret-color", "rgb(1, 2, 3)"
+                "text-align", "right"
+            ]
+        let actual = checks |> List.map (fun (prop, _) -> prop, getStr computed prop)
+        let passed =
+            checks
+            |> List.forall (fun (prop, expected) -> getStr computed prop = expected)
+        passed, sprintf "actual=%A" actual
+    )
+
 let private testComputedStyleInlineOverride () =
     test "getComputedStyle: inline style overrides stylesheet" (fun () ->
         let html = """<html><head><style>#box { color: blue; }</style></head>
@@ -4633,6 +4679,7 @@ let runAll () =
     testComputedStyleSpecificity()
     testCascadeOriginTier()
     testComputedStyleInheritance()
+    testAdditionalInheritedProperties()
     testComputedStyleInlineOverride()
     testComputedStyleMultipleRules()
     testComputedStyleDeepInheritance()

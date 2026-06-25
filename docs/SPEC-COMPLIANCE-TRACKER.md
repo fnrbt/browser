@@ -525,11 +525,12 @@ work (per-line/cross-inline bidi, `@layer` nesting/details, quirks-mode layout c
   `em`/`rem` resolving against 16px is per-spec (media-query font-size is the initial value).
   Range syntax (`width >= 64rem`, reversed forms) IS supported (`evaluateMediaQuery`). Genuine
   residual: no way to follow a user dark-mode preference (no UA setting exists).
-- [~] Inherited-property set wrong. **Added `border-collapse`, `border-spacing`, `empty-cells`,
+- [x] Inherited-property set wrong. **Added `border-collapse`, `border-spacing`, `empty-cells`,
   `caption-side`, `cursor`, `quotes`, `list-style-image`, `font-variant`, `font-stretch`,
   `tab-size`, `hyphens`, `text-shadow`, `caret-color` to the inherited set; `text-align`
-  initial is now `start`.** `text-overflow` kept force-inherited (deliberate — text nodes in
-  anonymous boxes need it for ellipsis).
+  initial is now `start`.** Sim coverage verifies those auxiliary inherited properties through a
+  parent/child cascade. `text-overflow` remains force-inherited deliberately because text nodes in
+  anonymous boxes need it for ellipsis.
 - [~] `var()` defects — fallback **already preserves commas** (`Substring(commaIdx+1)`;
   verified `var(--missing, rgb(1,2,3))`→rgb). Cyclic custom-property references now resolve as
   invalid internally so an outer `var(--a, fallback)` uses its fallback instead of recursing
