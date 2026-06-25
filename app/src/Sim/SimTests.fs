@@ -2209,6 +2209,38 @@ let private testUaInlineElementDefaults () =
             Browser.Cascade.documentUaRuleCount <- prevUaCount
     )
 
+let private testUaLinkRuleScopesToHref () =
+    test "UA a:link styles only href links and author a rules still override" (fun () ->
+        let ua = Browser.CssParser.parse Browser.UserAgentCss.css
+        let author = Browser.CssParser.parse "a { color: rgb(10, 20, 30); text-decoration: none; }"
+        let prevUaCount = Browser.Cascade.documentUaRuleCount
+        let ctx = Browser.Units.Context.defaults
+        let href = Browser.Dom.Element ("a", Browser.Dom.HTML, [("href", "/x")], [])
+        let named = Browser.Dom.Element ("a", Browser.Dom.HTML, [("name", "x")], [])
+        try
+            Browser.Cascade.documentUaRuleCount <- ua.Length
+            let hrefUa, _ = Browser.Cascade.computeElementStyleResolved ctx ua href Map.empty None None None
+            let namedUa, _ = Browser.Cascade.computeElementStyleResolved ctx ua named Map.empty None None None
+            let hrefAuthor, _ = Browser.Cascade.computeElementStyleResolved ctx (ua @ author) href Map.empty None None None
+            let passed =
+                hrefUa.Color = Browser.DrawOp.Color.rgb 0uy 0uy 238uy
+                && hrefUa.TextDecoration.Line = Browser.Style.Underline
+                && namedUa.Color = Browser.DrawOp.Color.black
+                && namedUa.TextDecoration.Line = Browser.Style.NoDecoration
+                && hrefAuthor.Color = Browser.DrawOp.Color.rgb 10uy 20uy 30uy
+                && hrefAuthor.TextDecoration.Line = Browser.Style.NoDecoration
+            passed,
+            sprintf "href=%A/%A named=%A/%A author=%A/%A"
+                hrefUa.Color
+                hrefUa.TextDecoration.Line
+                namedUa.Color
+                namedUa.TextDecoration.Line
+                hrefAuthor.Color
+                hrefAuthor.TextDecoration.Line
+        finally
+            Browser.Cascade.documentUaRuleCount <- prevUaCount
+    )
+
 let private testUaHrInsetBorderDefault () =
     test "UA default hr border is inset" (fun () ->
         let sheet = Browser.CssParser.parse Browser.UserAgentCss.css
@@ -4490,6 +4522,7 @@ let runAll () =
     testRelativeFontSizeKeywords()
     testUaBlockMarginsScaleWithFontSize()
     testUaInlineElementDefaults()
+    testUaLinkRuleScopesToHref()
     testUaHrInsetBorderDefault()
     testUaFieldsetLegendDefaults()
     testUaDtNormalWeightDefault()

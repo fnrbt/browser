@@ -1538,6 +1538,7 @@ let matchRules (stylesheet: StyleSheet) (elem: Element) (interactiveState: Mutab
         match matched with
         | Some selector ->
             let spec = specificity selector
+            let isUA = documentUaRuleCount > 0 && (orderBase / 1000) < documentUaRuleCount
             rule.Declarations
             |> List.mapi (fun declIdx decl ->
                 {
@@ -1547,7 +1548,7 @@ let matchRules (stylesheet: StyleSheet) (elem: Element) (interactiveState: Mutab
                     Order = orderBase + declIdx
                     Important = decl.Important
                     LayerOrder = -1
-                    IsUA = false
+                    IsUA = isUA
                 })
         | None -> []
     collectLayeredStyleDecls viewportWidth viewportHeight collectRuleDecls stylesheet
@@ -2782,10 +2783,6 @@ let applyUADefaults (tagName: string) (style: Map<string, Value>) : Map<string, 
         s <- Map.add "margin-bottom" (Length (1.0, "em")) s
         s <- Map.add "margin-left" (Length (40.0, "px")) s
         s <- Map.add "margin-right" (Length (40.0, "px")) s
-    // Links
-    | "a" ->
-        s <- Map.add "color" (Color (0uy, 0uy, 238uy, 255uy)) s
-        s <- Map.add "text-decoration" (Keyword "underline") s
     // Bold/italic
     | "b" | "strong" ->
         s <- Map.add "font-weight" (Keyword "bold") s

@@ -76,9 +76,8 @@ q::before { content: open-quote; }
 q::after { content: close-quote; }
 abbr[title] { text-decoration: underline dotted; }
 
-/* Links — kept at element specificity (no origin tier yet, so a higher-specificity
-   a:link UA rule would wrongly beat author `a {…}` rules). */
-a { color: #0000ee; text-decoration: underline; }
+/* Links */
+a:link { color: #0000ee; text-decoration: underline; }
 
 /* Horizontal rule */
 hr { display: block; margin-top: 8px; margin-bottom: 8px; border: 1px inset #808080; }

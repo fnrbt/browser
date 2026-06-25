@@ -300,11 +300,12 @@ work (per-line/cross-inline bidi, `@layer` nesting/details, quirks-mode layout c
   and `legend` horizontal padding. Groove/ridge/inset/outset borders render through the 3D bevel
   border path. `caption` added to sheet (renders through table-caption display, see §9);
   table `border-spacing:2px` see §9.
-- [~] `:link` now requires an `href` (an `a`/`area`/`link` with href), so it no longer matches
-  bare `<a name>` anchors. (The UA `a {…}` link styling is intentionally kept at element
-  specificity — without an origin tier a higher-specificity `a:link` UA rule would beat author
-  `a` rules; that scoping waits on the origin-tier item.) `:visited` stays never-match (privacy);
-  `cursor`/`:active` not rendered headless. Sim 137/137.
+- [x] `:link` now requires an `href` (an `a`/`area`/`link` with href), so it no longer matches
+  bare `<a name>` anchors. The UA sheet now scopes link styling to `a:link` instead of broad
+  `a`, the duplicate hardcoded anchor defaults are removed from `applyElementDefaults`, and the
+  non-indexed cascade path honors `documentUaRuleCount` so normal author `a { ... }` still beats
+  the more-specific UA `a:link` rule. `:visited` stays never-match (privacy); `cursor`/`:active`
+  not rendered headless. Sim 188/188.
 - [x] Form-control UA defaults. **(experimental branch)** **Added to the UA sheet:
   `input, textarea, select, button { box-sizing: border-box }` (already-implemented box-sizing now
   applies, so a fixed-width control includes its padding+border), `button { text-align: center }`,
