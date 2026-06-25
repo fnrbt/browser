@@ -10630,6 +10630,8 @@ and private lowerApplyFunctionExpr env fnExpr (extraArgs: LoweredExpr list) =
             lowerMapChangeValue env (lowerExprWithShape env keyExpr) changeExpr source
         | name, [fnExpr], [source] when isCollectionOp "tryFind" name lastName ->
             lowerListFindValue env fnExpr source true
+        | name, [fnExpr], [source] when isCollectionOp "tryFindIndex" name lastName ->
+            lowerListTryFindIndexValue env fnExpr source
         | name, [fnExpr], [source] when isCollectionOp "tryPick" name lastName ->
             lowerListTryPickValue env fnExpr source
         | name, [fnExpr], [source] when isCollectionOp "skipWhile" name lastName ->
@@ -11827,6 +11829,57 @@ and private lowerListFindValue env fnExpr source tryFind =
 
 and private lowerListFind env fnExpr listExpr tryFind =
     lowerListFindValue env fnExpr (lowerExprWithShape env listExpr) tryFind
+
+and private lowerListTryFindIndexValue env fnExpr source =
+    let sourceId = freshIdent "list_tryfindindex_source"
+    let curId = freshIdent "list_tryfindindex_cur"
+    let indexId = freshIdent "list_tryfindindex_index"
+    let foundId = freshIdent "list_tryfindindex_found"
+    let resultId = freshIdent "list_tryfindindex_result"
+    let itemId = freshIdent "list_tryfindindex_item"
+    let cur = HL.Var curId
+    let item = { Expr = HL.Var itemId; Shape = arrayElementShape source.Shape }
+    let applied = lowerApplyFunctionExpr env fnExpr [item]
+    let indexValue = { Expr = HL.Var indexId; Shape = int32Shape }
+    {
+        Expr =
+            HL.Let(
+                [sourceId],
+                lowerToListValue source,
+                HL.Let(
+                    [curId],
+                    HL.Var sourceId,
+                    HL.Let(
+                        [indexId],
+                        intLit 0L,
+                        HL.Let(
+                            [foundId],
+                            intLit 0L,
+                            HL.Let(
+                                [resultId],
+                                lowerOptionNone (),
+                                HL.Let(
+                                    [itemId],
+                                    intLit 0L,
+                                    HL.Seq(
+                                        HL.whileLoop
+                                            (HL.Op(IAnd W64, [listIsConsRaw cur; HL.Op(ICmp(W64, Eq), [HL.Var foundId; intLit 0L])]))
+                                            (HL.Seq(
+                                                HL.Set(itemId, listHeadUnchecked cur),
+                                                HL.Seq(
+                                                    HL.IfRawBool(
+                                                        applied.Expr,
+                                                        HL.Seq(HL.Set(foundId, intLit 1L), HL.Set(resultId, lowerOptionSomeValue indexValue)),
+                                                        intLit 0L),
+                                                    HL.Seq(
+                                                        HL.Set(curId, listTailUnchecked cur),
+                                                        HL.Set(indexId, HL.Op(IAdd W64, [HL.Var indexId; intLit 1L])))))),
+                                        HL.Var resultId)))))))
+        Shape = OptionValue int32Shape
+    }
+
+and private lowerListTryFindIndex env fnExpr listExpr =
+    lowerListTryFindIndexValue env fnExpr (lowerExprWithShape env listExpr)
 
 and private lowerListTryPickValue env fnExpr source =
     let sourceId = freshIdent "list_trypick_source"
@@ -16025,6 +16078,14 @@ and private lowerApplication env expr =
                 let source = { Expr = HL.Var listId; Shape = UnknownValue }
                 { Expr = closureValue "partial_list_tryfind_fn" [listId] (lowerListFindValue env fnExpr source true).Expr; Shape = UnknownValue }
             | _ -> failwithf "List.tryFind expected two arguments, got %d" argExprs.Length
+        | name, _ when isCollectionOp "tryFindIndex" name lastName ->
+            match argExprs with
+            | [fnExpr; listExpr] -> lowerListTryFindIndex env fnExpr listExpr
+            | [fnExpr] ->
+                let listId = freshIdent "partial_list_tryfindindex"
+                let source = { Expr = HL.Var listId; Shape = UnknownValue }
+                { Expr = closureValue "partial_list_tryfindindex_fn" [listId] (lowerListTryFindIndexValue env fnExpr source).Expr; Shape = UnknownValue }
+            | _ -> failwithf "List.tryFindIndex expected one or two arguments, got %d" argExprs.Length
         | name, _ when isCollectionOp "tryPick" name lastName ->
             match argExprs with
             | [fnExpr; listExpr] -> lowerListTryPickValue env fnExpr (lowerExprWithShape env listExpr)
