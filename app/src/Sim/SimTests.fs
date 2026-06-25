@@ -1540,6 +1540,27 @@ let private testBackgroundShorthandContentBoxClip () =
         passed, sprintf "contentRed=%d paddingWhite=%d topPaddingRed=%d" contentRed paddingWhite topPaddingRed
     )
 
+let private testBackgroundShorthandMultiLayerLists () =
+    test "background shorthand expands multi-layer image lists" (fun () ->
+        let html = """<html><head><style>
+            #target { background: url(top.png) left top / contain no-repeat, url(back.png) right bottom / cover repeat; }
+        </style></head><body><div id="target"></div></body></html>"""
+        let computed = computeStyleForId html "target"
+        let style = Browser.Cascade.valueToStyle Browser.Units.Context.defaults computed
+        let expectedSizes = [Browser.Style.Contain; Browser.Style.Cover]
+        let passed =
+            style.BackgroundImages = ["top.png"; "back.png"] &&
+            style.BackgroundPositions = [(0.0, 0.0); (100.0, 100.0)] &&
+            style.BackgroundSizes = expectedSizes &&
+            style.BackgroundRepeats = [Browser.Style.NoRepeat; Browser.Style.Repeat]
+        passed,
+        sprintf "images=%A positions=%A sizes=%A repeats=%A"
+            style.BackgroundImages
+            style.BackgroundPositions
+            style.BackgroundSizes
+            style.BackgroundRepeats
+    )
+
 let private testDisplayTableColumnSizesCssTables () =
     test "display:table-column sizes CSS table columns" (fun () ->
         let html = """<html><head><style>
@@ -4287,6 +4308,7 @@ let runAll () =
     testAnimationShorthandResetsOmittedLonghands()
     testAllShorthandResetsKnownLonghands()
     testBackgroundShorthandContentBoxClip()
+    testBackgroundShorthandMultiLayerLists()
     testDisplayTableColumnSizesCssTables()
     testTablePercentCellWidthsUseTableWidth()
     testTablePercentColumnWidthsUseTableWidth()

@@ -181,8 +181,10 @@ work (per-line/cross-inline bidi, `@layer` nesting/details, quirks-mode layout c
 - [x] **Background image/gradient layers honor `background-clip`; shorthand box keywords parsed.**
   Non-color background layers are clipped to the resolved border/padding/content box, and
   `background` now carries one box keyword to both origin+clip or two keywords to origin then clip
-  while preserving typed gradient values. Verified with a sim regression: `background:
-  linear-gradient(red, red) content-box` paints only the content area, not padding; sim 154/154.
+  while preserving typed gradient values; basic multi-layer shorthand expansion feeds the
+  renderer-facing image/position/size/repeat lists. Verified with sim regressions: `background:
+  linear-gradient(red, red) content-box` paints only the content area, not padding, and
+  `background: url(top) ... , url(back) ...` produces two positioned/sized/repeated layers.
 
 ## Current Highest-Impact Residuals
 
@@ -195,7 +197,7 @@ work (per-line/cross-inline bidi, `@layer` nesting/details, quirks-mode layout c
 5. [ ] Finish text spacing/justification: full inline-FC `justify`, fuller
    UAX #14/hyphenation.
 6. [ ] Finish cascade/render edge cases: user-origin tier,
-   deeper `@layer` sublayer edge cases, and richer multi-layer background shorthand parsing.
+   deeper `@layer` sublayer edge cases, and remaining advanced background shorthand corners.
 
 ---
 
@@ -479,8 +481,11 @@ work (per-line/cross-inline bidi, `@layer` nesting/details, quirks-mode layout c
   `border`/`border-<side>` now resets omitted width/style/color to initial, so `border:1px solid`
   clears a previous border color and `font:14px serif` clears a previous weight/style. `animation`
   now resets omitted longhands to their initial values (`fill-mode:none`, `timing-function:ease`,
-  etc.). Verified via cascade checks/probes + sim/render probes. Still pending: richer multi-layer
-  `background` shorthand parsing.
+  etc.). `background` shorthand now expands comma-separated image layers into the existing
+  per-layer `background-image`/`position`/`size`/`repeat`/`attachment` lists, while preserving the
+  global origin/clip box keywords. Verified via cascade checks/probes + sim/render probes. Still
+  pending: advanced background shorthand corners such as per-layer origin/clip storage and mixed
+  url+gradient layer typing.
 - [~] `@layer` cascade ordering. **(experimental branch)** **`@layer` now carries precedence:
   `MatchedDecl.LayerOrder` (-1 = unlayered) is assigned by source-ordered stylesheet walkers
   (first-appearance order of layer name; re-opened named layers reuse their index) and the

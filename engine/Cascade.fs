@@ -1843,20 +1843,113 @@ let expandShorthand (decl: MatchedDecl) : MatchedDecl list =
                 topLevelWords s
                 |> List.filter (fun w -> not (Set.contains (w.Trim().ToLowerInvariant()) backgroundBoxKeywords))
             String.concat " " parts
+        let splitTopLevelCommas (s: string) =
+            let layers = ResizeArray<string>()
+            let sb = System.Text.StringBuilder()
+            let mutable depth = 0
+            let flush () =
+                let text = sb.ToString().Trim()
+                if text <> "" then layers.Add text
+                sb.Clear() |> ignore
+            for ch in s do
+                match ch with
+                | '(' -> depth <- depth + 1; sb.Append(ch) |> ignore
+                | ')' -> depth <- max 0 (depth - 1); sb.Append(ch) |> ignore
+                | ',' when depth = 0 -> flush()
+                | _ -> sb.Append(ch) |> ignore
+            flush()
+            layers |> Seq.toList
+        let isColorToken (w: string) =
+            match CssParser.parseValue w with
+            | Color _ | CurrentColor -> true
+            | Keyword kw when kw = "transparent" -> true
+            | _ -> false
         let keywordDecls (s: string) =
-            let boxes = boxDeclsFromKeyword s
-            let core = stripBoxKeywords s
-            let coreValue = CssParser.parseValue core
-            let hasCore = core.Trim() <> ""
-            let hasGradient = core.Contains("gradient(")
-            let hasUrl = core.Contains("url(")
-            let main =
-                if not hasCore then []
-                elif hasGradient || hasUrl then
-                    [ { decl with Property = "background-image"; Value = coreValue } ]
-                else
-                    [ { decl with Property = "background-color"; Value = coreValue } ]
-            withReset (main @ boxes)
+            let layers = splitTopLevelCommas s
+            if layers.Length <= 1 then
+                let boxes = boxDeclsFromKeyword s
+                let core = stripBoxKeywords s
+                let coreValue = CssParser.parseValue core
+                let hasCore = core.Trim() <> ""
+                let hasGradient = core.Contains("gradient(")
+                let hasUrl = core.Contains("url(")
+                let main =
+                    if not hasCore then []
+                    elif hasGradient || hasUrl then
+                        [ { decl with Property = "background-image"; Value = coreValue } ]
+                    else
+                        [ { decl with Property = "background-color"; Value = coreValue } ]
+                withReset (main @ boxes)
+            else
+                let repeatKeywords = set ["repeat"; "repeat-x"; "repeat-y"; "no-repeat"]
+                let attachmentKeywords = set ["scroll"; "fixed"; "local"]
+                let parseLayer (layer: string) =
+                    let mutable image = None
+                    let mutable repeat = None
+                    let mutable attachment = None
+                    let mutable color = None
+                    let position = ResizeArray<string>()
+                    let size = ResizeArray<string>()
+                    let mutable afterSlash = false
+                    let addPositionPart (part: string) =
+                        let text = part.Trim()
+                        if text <> "" then
+                            if afterSlash then size.Add text else position.Add text
+                    for word in topLevelWords layer do
+                        let lw = word.Trim().ToLowerInvariant()
+                        if lw.Contains("url(") || lw.Contains("gradient(") then
+                            image <- Some word
+                        elif Set.contains lw repeatKeywords then
+                            repeat <- Some lw
+                        elif Set.contains lw attachmentKeywords then
+                            attachment <- Some lw
+                        elif Set.contains lw backgroundBoxKeywords then
+                            ()
+                        elif word = "/" then
+                            afterSlash <- true
+                        elif word.Contains("/") then
+                            let slash = word.IndexOf('/')
+                            addPositionPart (word.Substring(0, slash))
+                            afterSlash <- true
+                            addPositionPart (word.Substring(slash + 1))
+                        elif color.IsNone && isColorToken word then
+                            color <- Some word
+                        else
+                            addPositionPart word
+                    let positionText =
+                        if position.Count = 0 then "0% 0%" else String.concat " " (Seq.toList position)
+                    let sizeText =
+                        if size.Count = 0 then "auto" else String.concat " " (Seq.toList size)
+                    (Option.defaultValue "none" image,
+                     positionText,
+                     sizeText,
+                     Option.defaultValue "repeat" repeat,
+                     Option.defaultValue "scroll" attachment,
+                     color)
+                let parsed = layers |> List.map parseLayer
+                let images = parsed |> List.map (fun (image, _, _, _, _, _) -> image)
+                let imageText = String.concat ", " images
+                let imageValue =
+                    if images |> List.exists (fun image -> image.Contains("url(")) then Keyword imageText
+                    else CssParser.parseValue imageText
+                let positions = parsed |> List.map (fun (_, position, _, _, _, _) -> position) |> String.concat ", "
+                let sizes = parsed |> List.map (fun (_, _, size, _, _, _) -> size) |> String.concat ", "
+                let repeats = parsed |> List.map (fun (_, _, _, repeat, _, _) -> repeat) |> String.concat ", "
+                let attachments = parsed |> List.map (fun (_, _, _, _, attachment, _) -> attachment) |> String.concat ", "
+                let colorDecl =
+                    parsed
+                    |> List.rev
+                    |> List.tryPick (fun (_, _, _, _, _, color) -> color)
+                    |> Option.map (fun color -> { decl with Property = "background-color"; Value = CssParser.parseValue color })
+                    |> Option.defaultValue { decl with Property = "background-color"; Value = Keyword "transparent" }
+                let main =
+                    [ { decl with Property = "background-image"; Value = imageValue }
+                      { decl with Property = "background-position"; Value = Keyword positions }
+                      { decl with Property = "background-size"; Value = Keyword sizes }
+                      { decl with Property = "background-repeat"; Value = Keyword repeats }
+                      { decl with Property = "background-attachment"; Value = Keyword attachments }
+                      colorDecl ]
+                withReset (main @ boxDeclsFromKeyword s)
         match decl.Value with
         | Gradient _ | Gradients _ -> withReset [{ decl with Property = "background-image" }]
         | Keyword s when s.Contains("gradient(") ->
