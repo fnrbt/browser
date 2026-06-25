@@ -3353,14 +3353,20 @@ let rec layoutIncremental
 
                         // Group children into anonymous block boxes for mixed inline/block content:
                         // Consecutive inline children form an anonymous inline formatting context,
-                        // while block children are laid out individually.
+                        // consecutive table-cell children form one anonymous table row, while
+                        // block children are laid out individually.
                         let groupedChildren =
-                            let groups = ResizeArray<Choice<MLayoutBox list, MLayoutBox>>()
+                            let groups = ResizeArray<Choice<MLayoutBox list, MLayoutBox, MLayoutBox list>>()
                             let currentInlineRun = ResizeArray<MLayoutBox>()
+                            let currentTableCellRun = ResizeArray<MLayoutBox>()
                             let flushInlineRun () =
                                 if currentInlineRun.Count > 0 then
-                                    groups.Add(Choice1Of2 (currentInlineRun |> List.ofSeq))
+                                    groups.Add(Choice1Of3 (currentInlineRun |> List.ofSeq))
                                     currentInlineRun.Clear()
+                            let flushTableCellRun () =
+                                if currentTableCellRun.Count > 0 then
+                                    groups.Add(Choice3Of3 (currentTableCellRun |> List.ofSeq))
+                                    currentTableCellRun.Clear()
                             for child in allChildBoxes do
                                 if child.style.Display = DisplayNone then
                                     ()  // Skip display:none elements entirely
@@ -3369,18 +3375,24 @@ let rec layoutIncremental
                                 elif isWhitespaceOnly child then
                                     // Keep whitespace in inline runs (might be inter-element space)
                                     if currentInlineRun.Count > 0 then currentInlineRun.Add(child)
+                                elif child.style.Display = TableCell then
+                                    flushInlineRun ()
+                                    currentTableCellRun.Add(child)
                                 elif isInlineLevel child then
+                                    flushTableCellRun ()
                                     currentInlineRun.Add(child)
                                 else
                                     flushInlineRun ()
-                                    groups.Add(Choice2Of2 child)
+                                    flushTableCellRun ()
+                                    groups.Add(Choice2Of3 child)
                             flushInlineRun ()
+                            flushTableCellRun ()
                             groups |> List.ofSeq
 
                         let mutable groupIdx = 0
                         for group in groupedChildren do
                           match group with
-                          | Choice1Of2 inlineChildren ->
+                          | Choice1Of3 inlineChildren ->
                             // Anonymous inline formatting context for consecutive inline children
                             let flatChildren = flattenInlineContent inlineChildren
                             let textAlign = parseTextAlignDir style.TextAlign (style.Direction = Some "rtl")
@@ -3397,7 +3409,26 @@ let rec layoutIncremental
                             maxWidth <- max maxWidth anonWidth
                             isFirstChild <- false
                             groupIdx <- groupIdx + 1
-                          | Choice2Of2 childBox ->
+                          | Choice3Of3 tableCells ->
+                            // CSS Tables anonymous object fixup, narrow block-flow slice:
+                            // consecutive table-cell boxes without an explicit table/table-row
+                            // parent generate an anonymous row instead of stacking vertically.
+                            let rowY = y
+                            let mutable rowX = inset.Left
+                            let mutable rowHeight = 0.0
+                            let mutable rowWidth = 0.0
+                            for cell in tableCells do
+                                let positioned = { cell with x = rowX; y = rowY }
+                                positionedItems.Add(positioned)
+                                rowX <- rowX + cell.width
+                                rowWidth <- rowWidth + cell.width
+                                rowHeight <- max rowHeight cell.height
+                            y <- y + rowHeight
+                            maxWidth <- max maxWidth rowWidth
+                            prevMarginBottom <- 0.0
+                            isFirstChild <- false
+                            groupIdx <- groupIdx + 1
+                          | Choice2Of3 childBox ->
                             groupIdx <- groupIdx + 1
 
                             // Skip whitespace-only text nodes in block formatting context

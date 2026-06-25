@@ -1542,6 +1542,26 @@ let private testTablePercentCellWidthsUseTableWidth () =
         sprintf "cellRed=%d cellLeak=%d cellGreen=%d" cellRed cellRedLeak cellGreen
     )
 
+let private testAnonymousTableCellsFormRow () =
+    test "anonymous table cells form a row" (fun () ->
+        let html = """<html><head><style>
+            body { margin: 0; background: white; }
+            .cell { display: table-cell; width: 40px; height: 20px; padding: 0; }
+            .red { background: red; }
+            .green { background: green; }
+        </style></head><body>
+            <div class="cell red"></div><div class="cell green"></div>
+        </body></html>"""
+        let fb = renderOnce html 100 50
+        let red = Color.rgba 255uy 0uy 0uy 255uy
+        let green = Color.rgba 0uy 128uy 0uy 255uy
+        let redTop = countColor fb 5 5 30 10 red 30
+        let greenSameLine = countColor fb 45 5 30 10 green 30
+        let greenNextLine = countColor fb 5 25 30 10 green 30
+        let passed = redTop > 200 && greenSameLine > 200 && greenNextLine = 0
+        passed, sprintf "redTop=%d greenSameLine=%d greenNextLine=%d" redTop greenSameLine greenNextLine
+    )
+
 let private testInlineTableStaysInlineLevel () =
     test "display:inline-table keeps table layout but participates inline" (fun () ->
         let computed =
@@ -4065,6 +4085,7 @@ let runAll () =
     testBackgroundShorthandContentBoxClip()
     testDisplayTableColumnSizesCssTables()
     testTablePercentCellWidthsUseTableWidth()
+    testAnonymousTableCellsFormRow()
     testInlineTableStaysInlineLevel()
     testRunInDisplayComputed()
     testDisplayOverridesSemanticListMarker()

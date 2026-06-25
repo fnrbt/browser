@@ -187,8 +187,8 @@ work (per-line/cross-inline bidi, `@layer` nesting/details, quirks-mode layout c
 1. [ ] Finish R1 residual display work: true `run-in` formatting and any remaining non-display semantic hooks.
 2. [ ] Route typed value parsers (`calc`, gradients, transforms, media/supports preludes) directly
    over the Syntax-3 component-value tree instead of serialized strings.
-3. [ ] Finish table layout residuals: anonymous table-object fixup, percentage column widths,
-   rowspan height distribution, and caption/table width participation.
+3. [ ] Finish table layout residuals: fuller anonymous table-object fixup, percentage column
+   widths, rowspan height distribution, and caption/table width participation.
 4. [ ] Finish RTL/bidi beyond the current per-text-node single-line reorder: wrapped-line reorder,
    cross-inline runs, and `unicode-bidi` controls.
 5. [ ] Finish text spacing/justification: full inline-FC `justify`, fuller
@@ -575,9 +575,10 @@ work (per-line/cross-inline bidi, `@layer` nesting/details, quirks-mode layout c
   cross-loop / float-width-sentinel / aspect-ratio-clamp remain.)
 - [~] Block-in-inline DOES split now: a block inside an inline element is laid out on its own
   line with the inline content before/after on separate lines (anonymous-block grouping in the
-  block stacker) — visual-verified. Still missing: anonymous table-object generation (a bare
-  `display:table-cell` without a table stacks as blocks instead of forming a row); the split
-  inline's background covers the anonymous block width rather than just the text run.
+  block stacker) — visual-verified. Consecutive bare `display:table-cell` children in block flow
+  now form one anonymous row instead of stacking vertically (sim 170/170). Still missing: fuller
+  anonymous table-object generation for mixed malformed table trees; the split inline's background
+  covers the anonymous block width rather than just the text run.
 
 ### Low
 - [~] Border-box content width is now floored at 0 (a `border-box` width smaller than
@@ -652,13 +653,15 @@ work (per-line/cross-inline bidi, `@layer` nesting/details, quirks-mode layout c
   caption participating in table width.
 
 ### Med
-- [~] No anonymous table fixup (`:2117-2129`). **Border-conflict resolution in collapsed mode now
+- [~] No full anonymous table fixup (`:2117-2129`). **Border-conflict resolution in collapsed mode now
   implemented (experimental): at each shared edge CSS 2.1 §17.6.2.1 is applied — `hidden` suppresses,
   else the wider border wins, ties broken by style priority
   (double>solid>dashed>dotted>ridge>outset>groove>inset) then the earlier (top/left) cell. Each cell
   resolves its top/left against the neighbour above/left. Verified headlessly (a 6px cell border wins
   every shared edge against 1px neighbours) + sim 137/137, storage 44/44 (`IncrementalLayout.fs`
-  Table cell placement).** Anonymous table-object fixup still missing.
+  Table cell placement).** Consecutive bare `display:table-cell` children in block flow now form one
+  anonymous row (sim 170/170). Still missing: wrapper synthesis for mixed malformed table trees,
+  row groups, and other full anonymous table-object cases.
 - [~] Cell `vertical-align:baseline` (default) unimplemented (`:2552-2556`). **`empty-cells` now
   honored (experimental): in separate-border mode an empty cell (no text/replaced descendant)
   draws neither border nor background when `empty-cells:hide`. No-op for `show`/collapse/non-empty
