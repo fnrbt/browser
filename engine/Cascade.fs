@@ -2260,8 +2260,12 @@ let expandShorthand (decl: MatchedDecl) : MatchedDecl list =
                 |> Seq.cast<System.Text.RegularExpressions.Match> |> Seq.map (fun m -> m.Value) |> Seq.toList
             let sliceStr = String.concat " " (nums @ (if cleaned.Contains("fill") then ["fill"] else []))
             let repeatStr =
-                s.Split([| ' '; '/' |], System.StringSplitOptions.RemoveEmptyEntries)
-                |> Array.tryFind (fun t -> t = "stretch" || t = "repeat" || t = "round" || t = "space")
+                let noUrlForRepeat = System.Text.RegularExpressions.Regex.Replace(s, @"url\([^)]*\)", " ")
+                let modes =
+                    noUrlForRepeat.Split([| ' '; '/'; ',' |], System.StringSplitOptions.RemoveEmptyEntries)
+                    |> Array.filter (fun t -> t = "stretch" || t = "repeat" || t = "round" || t = "space")
+                    |> Array.truncate 2
+                if modes.Length = 0 then None else Some (String.concat " " modes)
             [ if urlM.Success then yield { decl with Property = "border-image-source"; Value = Keyword (sprintf "url(\"%s\")" urlM.Groups.[1].Value) }
               if sliceStr <> "" then yield { decl with Property = "border-image-slice"; Value = Keyword sliceStr }
               match repeatStr with Some r -> yield { decl with Property = "border-image-repeat"; Value = Keyword r } | None -> () ]
@@ -4452,8 +4456,12 @@ let valueToStyle (ctx: Units.Context) (computed: Map<string, Value>) : Style.Sty
             | None -> match get "border-image" with Some (Keyword s) -> fromShorthand s | _ -> None
         BorderImageRepeat =
             let repeatOf (s: string) =
-                s.Split([| ' '; '/'; ',' |], System.StringSplitOptions.RemoveEmptyEntries)
-                |> Array.tryFind (fun t -> t = "stretch" || t = "repeat" || t = "round" || t = "space")
+                let noUrl = System.Text.RegularExpressions.Regex.Replace(s, @"url\([^)]*\)", " ")
+                let modes =
+                    noUrl.Split([| ' '; '/'; ',' |], System.StringSplitOptions.RemoveEmptyEntries)
+                    |> Array.filter (fun t -> t = "stretch" || t = "repeat" || t = "round" || t = "space")
+                    |> Array.truncate 2
+                if modes.Length = 0 then None else Some (String.concat " " modes)
             match get "border-image-repeat" with
             | Some (Keyword s) -> Some s
             | _ -> match get "border-image" with Some (Keyword s) -> repeatOf s | _ -> None

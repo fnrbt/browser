@@ -4748,6 +4748,71 @@ let private testRoundedDashedDottedBordersUseRoundedStroke () =
                 roundedStrokeCount dashPatternCount straightLineCount
     )
 
+let private testBorderImageRepeatModesTileEdges () =
+    test "border-image repeat/round/space tile edges" (fun () ->
+        let oldSyncMode = Browser.ImageLoader.syncMode
+        try
+            Browser.ImageLoader.syncMode <- true
+            Platform.ImageDecode.init ignore
+            let pngPath = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "browser-border-image-30x30.png")
+            if not (System.IO.File.Exists pngPath) then
+                let fb = Framebuffer.create 30 30 Color.red
+                App.Sim.ImageCompare.writePng pngPath fb
+
+            let topEdgeRegions (repeatCss: string) =
+                let html =
+                    sprintf """<html><head><style>
+                        body { margin: 0; }
+                        #target {
+                            width: 95px; height: 50px;
+                            border: 10px solid transparent;
+                            border-image-source: url("%s");
+                            border-image-slice: 10;
+                            %s
+                        }
+                    </style></head><body><div id="target"></div></body></html>""" pngPath repeatCss
+                let (ops, _, _) = paintOpsFor html 140.0
+                ops
+                |> List.choose (function
+                    | Browser.DrawOp.DrawImageRegion (dx, dy, dw, dh, sx, sy, sw, sh, _) ->
+                        if abs (sx - 10.0) < 0.001 &&
+                           abs sy < 0.001 &&
+                           abs (sh - 10.0) < 0.001 &&
+                           abs (dh - 10.0) < 0.001 then
+                            Some (dx, dy, dw, dh, sx, sy, sw, sh)
+                        else None
+                    | _ -> None)
+                |> List.sortBy (fun (dx, _, _, _, _, _, _, _) -> dx)
+
+            let repeatTop = topEdgeRegions "border-image-repeat: repeat;"
+            let roundTop = topEdgeRegions "border-image-repeat: round;"
+            let spaceTop = topEdgeRegions "border-image-repeat: space;"
+            let shorthandStyle =
+                sprintf """<html><head><style>
+                    #target { border-image: url("%s") 10 repeat round; }
+                </style></head><body><div id="target"></div></body></html>""" pngPath
+                |> fun html -> computeStyleForId html "target"
+                |> Browser.Cascade.valueToStyle Browser.Units.Context.defaults
+
+            let repeatOk =
+                repeatTop.Length > 1 &&
+                repeatTop |> List.exists (fun (_, _, dw, _, _, _, sw, _) -> dw < 10.0 && sw < 10.0)
+            let roundOk =
+                roundTop.Length > 1 &&
+                roundTop |> List.forall (fun (_, _, dw, _, _, _, sw, _) -> abs (sw - 10.0) < 0.001 && abs (dw - 10.0) > 0.01)
+            let spaceOk =
+                spaceTop.Length > 1 &&
+                spaceTop
+                |> List.pairwise
+                |> List.exists (fun ((x1, _, w1, _, _, _, _, _), (x2, _, _, _, _, _, _, _)) -> x2 - (x1 + w1) > 0.1)
+            let shorthandOk = shorthandStyle.BorderImageRepeat = Some "repeat round"
+            repeatOk && roundOk && spaceOk && shorthandOk,
+            sprintf "repeat=%A round=%A space=%A shorthand=%A"
+                repeatTop roundTop spaceTop shorthandStyle.BorderImageRepeat
+        finally
+            Browser.ImageLoader.syncMode <- oldSyncMode
+    )
+
 let private testOrderedListPresentationalHints () =
     test "Ordered list presentational hints affect marker text" (fun () ->
         let html = """<html><head><style>
@@ -5738,6 +5803,7 @@ let runAll () =
     testScrollbarGutterStableReservesInlineSpace()
     testBackgroundImageClipsToBorderRadius()
     testRoundedDashedDottedBordersUseRoundedStroke()
+    testBorderImageRepeatModesTileEdges()
     testOrderedListPresentationalHints()
 
     printfn ""

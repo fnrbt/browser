@@ -1,6 +1,7 @@
 /// Convert layout boxes to draw operations
 module Browser.Paint
 
+open System
 open Browser.DrawOp
 open Browser.IncrementalLayout
 
@@ -1436,8 +1437,8 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
                     ops.Add(DrawLine(x + bL / 2.0, bgY, x + bL / 2.0, bgY + bgH, borderStyleToLineStyle borders.Left.Style))
 
         // border-image (CSS Backgrounds §6) — a 9-slice image painted over the border box,
-        // replacing the normal border. Drawn after the plain border so it covers it. Raster
-        // sources only; default `stretch` repeat (round/repeat/space approximated as stretch).
+        // replacing the normal border. Drawn after the plain border so it covers it.
+        // Raster sources only.
         match style.BorderImageSource with
         | Some url when not (Browser.ImageLoader.isSvgUrl url) && (bT > 0.0 || bR > 0.0 || bB > 0.0 || bL > 0.0) ->
             match Browser.ImageLoader.loadImage url with
@@ -1481,16 +1482,79 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
                     let region dx dy dw dh sxx syy sww shh =
                         if dw > 0.0 && dh > 0.0 && sww > 0.0 && shh > 0.0 then
                             ops.Add(DrawImageRegion(dx, dy, dw, dh, sxx, syy, sww, shh, bmp))
+                    let repeatH, repeatV =
+                        match style.BorderImageRepeat with
+                        | Some raw ->
+                            let parts = raw.ToLowerInvariant().Split([| ' '; '\t'; '\r'; '\n' |], StringSplitOptions.RemoveEmptyEntries)
+                            match parts with
+                            | [| a |] -> a, a
+                            | [| a; b |] -> a, b
+                            | _ -> "stretch", "stretch"
+                        | None -> "stretch", "stretch"
+                    let tileHorizontal mode dx dy dw dh sx sy sw sh =
+                        let stretch () = region dx dy dw dh sx sy sw sh
+                        if dw <= 0.0 || dh <= 0.0 || sw <= 0.0 || sh <= 0.0 then ()
+                        else
+                            match mode with
+                            | "repeat" ->
+                                let tileW = sw
+                                let mutable px = dx
+                                let endX = dx + dw
+                                while px < endX - 0.001 do
+                                    let w = min tileW (endX - px)
+                                    let srcW = sw * (w / tileW)
+                                    region px dy w dh sx sy srcW sh
+                                    px <- px + w
+                            | "round" ->
+                                let n = max 1 (int (Math.Round(dw / sw, MidpointRounding.AwayFromZero)))
+                                let tileW = dw / float n
+                                for i in 0 .. n - 1 do
+                                    region (dx + float i * tileW) dy tileW dh sx sy sw sh
+                            | "space" ->
+                                let n = int (Math.Floor(dw / sw))
+                                if n <= 0 then stretch ()
+                                else
+                                    let gap = (dw - float n * sw) / float (n + 1)
+                                    for i in 0 .. n - 1 do
+                                        region (dx + gap + float i * (sw + gap)) dy sw dh sx sy sw sh
+                            | _ -> stretch ()
+                    let tileVertical mode dx dy dw dh sx sy sw sh =
+                        let stretch () = region dx dy dw dh sx sy sw sh
+                        if dw <= 0.0 || dh <= 0.0 || sw <= 0.0 || sh <= 0.0 then ()
+                        else
+                            match mode with
+                            | "repeat" ->
+                                let tileH = sh
+                                let mutable py = dy
+                                let endY = dy + dh
+                                while py < endY - 0.001 do
+                                    let h = min tileH (endY - py)
+                                    let srcH = sh * (h / tileH)
+                                    region dx py dw h sx sy sw srcH
+                                    py <- py + h
+                            | "round" ->
+                                let n = max 1 (int (Math.Round(dh / sh, MidpointRounding.AwayFromZero)))
+                                let tileH = dh / float n
+                                for i in 0 .. n - 1 do
+                                    region dx (dy + float i * tileH) dw tileH sx sy sw sh
+                            | "space" ->
+                                let n = int (Math.Floor(dh / sh))
+                                if n <= 0 then stretch ()
+                                else
+                                    let gap = (dh - float n * sh) / float (n + 1)
+                                    for i in 0 .. n - 1 do
+                                        region dx (dy + gap + float i * (sh + gap)) dw sh sx sy sw sh
+                            | _ -> stretch ()
                     // Corners
                     region bx by bL bT 0.0 0.0 sl st
                     region (bx + bw - bR) by bR bT (iw - sr) 0.0 sr st
                     region bx (by + bh - bB) bL bB 0.0 (ih - sb) sl sb
                     region (bx + bw - bR) (by + bh - bB) bR bB (iw - sr) (ih - sb) sr sb
-                    // Edges (stretched)
-                    region (bx + bL) by dmw bT sl 0.0 smw st
-                    region (bx + bL) (by + bh - bB) dmw bB sl (ih - sb) smw sb
-                    region bx (by + bT) bL dmh 0.0 st sl smh
-                    region (bx + bw - bR) (by + bT) bR dmh (iw - sr) st sr smh
+                    // Edges
+                    tileHorizontal repeatH (bx + bL) by dmw bT sl 0.0 smw st
+                    tileHorizontal repeatH (bx + bL) (by + bh - bB) dmw bB sl (ih - sb) smw sb
+                    tileVertical repeatV bx (by + bT) bL dmh 0.0 st sl smh
+                    tileVertical repeatV (bx + bw - bR) (by + bT) bR dmh (iw - sr) st sr smh
                     // Center (only when `fill`)
                     if fill then region (bx + bL) (by + bT) dmw dmh sl st smw smh
             | Error _ -> ()
