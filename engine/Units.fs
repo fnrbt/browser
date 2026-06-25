@@ -9,6 +9,10 @@ type Context = {
     RootFontSize: float
     /// Parent font size (for em)
     FontSize: float
+    /// Current element line height in px (for lh)
+    LineHeight: float
+    /// Root element line height in px (for rlh)
+    RootLineHeight: float
     /// Viewport width (for vw, %)
     ViewportWidth: float
     /// Viewport height (for vh)
@@ -23,21 +27,33 @@ type Context = {
     /// X-height as ratio of FontSize (for ex unit)
     /// Default 0.5 is typical approximation
     ExRatio: float
+    /// Cap-height as ratio of FontSize (for cap unit)
+    /// Default 0.7 is a typical fallback when font metrics are unavailable
+    CapRatio: float
+    /// CJK ideograph advance as ratio of FontSize (for ic unit)
+    /// Default 1.0 approximates a square ideograph
+    IcRatio: float
 }
 
 module Context =
     let defaults = {
         RootFontSize = 16.0
         FontSize = 16.0
+        LineHeight = 18.4
+        RootLineHeight = 18.4
         ViewportWidth = 800.0
         ViewportHeight = 600.0
         ContainingWidth = None
         ContainingHeight = None
         ChRatio = 0.5   // Typical for proportional fonts
         ExRatio = 0.5   // X-height is typically ~0.5em
+        CapRatio = 0.7  // Cap-height fallback
+        IcRatio = 1.0   // Ideograph advance fallback
     }
 
     let withFontSize size (ctx: Context) = { ctx with FontSize = size }
+    let withFontSizeAndLineHeight size lineHeight (ctx: Context) =
+        { ctx with FontSize = size; LineHeight = lineHeight }
     let withContainingWidth w (ctx: Context) = { ctx with ContainingWidth = Some w }
     let withContainingHeight h (ctx: Context) = { ctx with ContainingHeight = Some h }
 
@@ -49,6 +65,10 @@ let lengthToPixels (ctx: Context) (v: float) (unit: string) : float option =
     | "rem" -> Some (v * ctx.RootFontSize)
     | "ch" -> Some (v * ctx.FontSize * ctx.ChRatio)  // Width of "0" character
     | "ex" -> Some (v * ctx.FontSize * ctx.ExRatio)  // X-height of font
+    | "cap" -> Some (v * ctx.FontSize * ctx.CapRatio)
+    | "ic" -> Some (v * ctx.FontSize * ctx.IcRatio)
+    | "lh" -> Some (v * ctx.LineHeight)
+    | "rlh" -> Some (v * ctx.RootLineHeight)
     | "pt" -> Some (v * 1.333333)  // 1pt = 1.333px
     | "pc" -> Some (v * 16.0)  // 1pc = 12pt = 16px
     | "cm" -> Some (v * 37.795276)  // 1cm ≈ 37.8px

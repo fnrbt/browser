@@ -43,7 +43,7 @@ Risky refactors are developed on `spec-compliance-experimental` (branched off
 Still on the risky list / incomplete: table layout, RTL/bidi, `@layer` ordering, and the
 remaining layout hooks for quirks mode. WHATWG HTML tree construction itself has landed.
 
-**Regression gate found.** `--test` runs the **sim/layout tests first** (154/154 passing on this
+**Regression gate found.** `--test` runs the **sim/layout tests first** (155/155 passing on this
 branch — my changes cause no layout regressions) and storage (all passing) before the JS-runtime
 tests. The JS-runtime / chrome / dom-fixture failures (~10) are all the in-progress CPS refactor's
 JS-engine issues (Timer/microtask globals, DOM bridge), unrelated to any CSS/layout change here.
@@ -380,9 +380,11 @@ work (per-line/cross-inline bidi, `@layer` nesting/details, quirks-mode layout c
 - [x] System colors missing. **Added the CSS Color 4 §7 system colors (Canvas, CanvasText,
   ButtonFace/Text/Border, Field/Text, Highlight(Text), GrayText, Mark(Text), LinkText,
   AccentColor…) as light-scheme defaults in `namedColors`.**
-- [~] Missing length units. **Added `pc`, `Q`, logical `vi`/`vb`, and small/large/dynamic
-  viewport units (`svw/lvw/dvw/svh/…/dvmax`).** Still TODO: `cap`, `ic`, `lh`, `rlh` (need
-  font/line-height in `Units.Context`) and container units `cq*` (need container context).
+- [~] Missing length units. **Added `pc`, `Q`, logical `vi`/`vb`, small/large/dynamic
+  viewport units (`svw/lvw/dvw/svh/…/dvmax`), plus `cap`, `ic`, `lh`, and `rlh` through
+  `Units.Context` font-metric ratios/current-root line-height.** Still TODO: container units
+  `cq*` (need container context); `ch`/`ex`/`cap`/`ic` use fallback ratios until real font
+  metrics are threaded into unit resolution.
 - [~] `calc()` now type-checks (`evalCalcTyped`, CSS Values §10): `+`/`-` require matching
   types, `*` needs ≥1 number (length·length invalid), `/` needs a number divisor. `calc(10px+5)`,
   `calc(2px*3px)`, `calc(100px/2px)` now evaluate to invalid (`None`) instead of a nonsense
@@ -639,7 +641,7 @@ work (per-line/cross-inline bidi, `@layer` nesting/details, quirks-mode layout c
   `display:table-row-group` wrapper renders as a real table (visual-verified, was blank).
   `display:table-column`/`table-column-group` now contribute column width hints even without
   `<col>` tags, `display:table-caption` is found by display and positioned above/below the grid,
-  and `display:list-item` generates a marker. Sim 154/154. Still: inline-table inline-level flow,
+  and `display:list-item` generates a marker. Sim 155/155. Still: inline-table inline-level flow,
   caption participating in table width.
 
 ### Med

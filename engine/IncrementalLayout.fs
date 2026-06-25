@@ -1139,7 +1139,10 @@ let rec layoutIncremental
         // down an auto-height chain. (Abspos % heights are handled by the separate positioning
         // pass and are unaffected.) Aspect-ratio-derived heights are applied per-branch below.
         let childCtx =
-            let c = if style.FontSize = ctx.FontSize then ctx else { ctx with FontSize = style.FontSize }
+            let ownLineHeight = style.FontSize * (style.LineHeight |> Option.defaultValue 1.15)
+            let c =
+                if style.FontSize = ctx.FontSize && ownLineHeight = ctx.LineHeight then ctx
+                else { ctx with FontSize = style.FontSize; LineHeight = ownLineHeight }
             match style.Height with
             | Some _ when c.ContainingHeight = style.Height -> c
             | h -> { c with ContainingHeight = h }
@@ -3901,6 +3904,37 @@ let rec layoutIncremental
             node.dirty <- false
             (box, Map.add node.id entry cache)
 
+let private rootMatchContextForMetrics =
+    Some {
+        Cascade.Ancestors = []
+        Cascade.AncestorSiblingCtxs = []
+        Cascade.PrecedingSiblings = []
+        Cascade.FollowingSiblings = []
+        Cascade.SiblingCtx = None
+        Cascade.ChildCount = 0
+        Cascade.IsRoot = true
+        Cascade.HasFocusedDescendant = false
+    }
+
+let private rootFontAndLineHeight
+    (ctx: Units.Context)
+    (stylesheet: StyleSheet)
+    (indexed: Cascade.IndexedStylesheet option)
+    (root: DomNode) : float * float =
+    match root.kind with
+    | MutableDom.ElementNode _ ->
+        let elem = toShallowElement root
+        let computed =
+            match indexed with
+            | Some idx -> Cascade.computeElementStyleIndexed ctx idx elem Map.empty None None rootMatchContextForMetrics []
+            | None -> Cascade.computeElementStyle ctx stylesheet elem Map.empty None None rootMatchContextForMetrics
+        let style = Cascade.valueToStyle ctx computed
+        let rootFontSize = style.FontSize
+        let rootLineHeight = rootFontSize * (style.LineHeight |> Option.defaultValue 1.15)
+        (rootFontSize, rootLineHeight)
+    | _ ->
+        (ctx.RootFontSize, ctx.RootLineHeight)
+
 /// Layout the entire tree from the root, including absolute/fixed positioning
 let layoutRoot
     (root: DomNode)
@@ -3913,10 +3947,14 @@ let layoutRoot
 
     // First pass: normal flow layout (no optimization)
     docUsesDisplayContents <- Cascade.stylesheetUsesDisplayContents stylesheet
+    let metricsCtx = { ctx with ViewportWidth = viewportWidth; ViewportHeight = viewportHeight }
+    let (rootFontSize, rootLineHeight) = rootFontAndLineHeight metricsCtx stylesheet None root
     let rootCtx =
         { ctx with
             ViewportWidth = viewportWidth
             ViewportHeight = viewportHeight
+            RootFontSize = rootFontSize
+            RootLineHeight = rootLineHeight
             ContainingHeight = Some viewportHeight }
     let (layoutBox, newCache) = layoutIncremental root viewportWidth Map.empty stylesheet rootCtx cache stats None None None [] [] [] []
 
@@ -3958,22 +3996,16 @@ let layoutRootOptimized
     let styleCache = Cascade.createStyleCache ()
     let cacheCreateMs = phase()
 
-    // Resolve the root element's font-size so `rem` units use it (CSS: rem = the
-    // root element's computed font-size) instead of a hardcoded 16px.
-    let rootFontSize =
-        match root.kind with
-        | MutableDom.ElementNode _ ->
-            let elem = toShallowElement root
-            let decls = Cascade.matchRulesIndexed indexed elem None None None viewportWidth viewportHeight []
-            let computed = Cascade.computeStyle (Cascade.cascade decls) Map.empty (Dom.Node.tagName elem) (Some elem)
-            (Cascade.valueToStyle ctx computed).FontSize
-        | _ -> ctx.RootFontSize
+    // Resolve root metrics so `rem` and `rlh` use the root element's computed values.
+    let metricsCtx = { ctx with ViewportWidth = viewportWidth; ViewportHeight = viewportHeight }
+    let (rootFontSize, rootLineHeight) = rootFontAndLineHeight metricsCtx stylesheet (Some indexed) root
     // First pass: normal flow layout with indexed matching and style caching
     let rootCtx =
         { ctx with
             ViewportWidth = viewportWidth
             ViewportHeight = viewportHeight
             RootFontSize = rootFontSize
+            RootLineHeight = rootLineHeight
             ContainingHeight = Some viewportHeight }
     let (layoutBox, newLayoutCache) = layoutIncremental root viewportWidth Map.empty stylesheet rootCtx layoutCache stats None (Some indexed) (Some styleCache) [] [] [] []
     let flowMs = phase()

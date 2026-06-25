@@ -461,12 +461,16 @@ let private rootUnitsContext viewportWidth viewportHeight : Units.Context =
     {
         RootFontSize = 16.0
         FontSize = 16.0
+        LineHeight = 18.4
+        RootLineHeight = 18.4
         ViewportWidth = viewportWidth
         ViewportHeight = viewportHeight
         ContainingWidth = Some viewportWidth
         ContainingHeight = Some viewportHeight
         ChRatio = 0.5
         ExRatio = 0.5
+        CapRatio = 0.7
+        IcRatio = 1.0
     }
 
 let private rootStyleInputs html viewportWidth viewportHeight =

@@ -3127,8 +3127,30 @@ let valueToStyle (ctx: Units.Context) (computed: Map<string, Value>) : Style.Sty
             | _ -> Units.resolve ctx v |> Option.defaultValue ctx.FontSize
         | None -> ctx.FontSize
 
-    // For all other properties, em is relative to element's OWN font-size
-    let selfCtx = { ctx with FontSize = fontSize }
+    let lineHeight =
+        // line-height: unitless values are multipliers, values with units are pixels
+        match get "line-height" with
+        | Some (Keyword "normal") | None -> None
+        | Some (Length (v, "")) -> Some v  // Unitless: it IS the multiplier
+        | Some (Length (v, "%")) -> Some (v / 100.0)  // Percentage of font-size
+        | Some value ->
+            // Has units (px, em, pt, lh, etc.) - resolve to pixels, convert to multiplier.
+            // `lh` inside line-height itself resolves against the inherited/current context
+            // to avoid a self-referential computed value.
+            let resolved =
+                match value with
+                | Keyword s -> parseLengthFromString s |> Option.defaultValue value
+                | other -> other
+            match Units.resolve { ctx with FontSize = fontSize } resolved with
+            | Some px when fontSize > 0.0 -> Some (px / fontSize)
+            | _ -> None
+
+    let lineHeightPx =
+        fontSize * (lineHeight |> Option.defaultValue 1.15)
+
+    // For all other properties, em/cap/ic/lh units are relative to the element's
+    // own computed font-size/line-height.
+    let selfCtx = { ctx with FontSize = fontSize; LineHeight = lineHeightPx }
 
     let parseLength value =
         // Convert Keyword strings to proper Length values first
@@ -3547,20 +3569,7 @@ let valueToStyle (ctx: Units.Context) (computed: Map<string, Value>) : Style.Sty
             | Some (Keyword "italic") -> Style.Italic
             | Some (Keyword "oblique") -> Style.Oblique
             | _ -> Style.NormalStyle
-        LineHeight =
-            // line-height: unitless values are multipliers, values with units are pixels
-            match get "line-height" with
-            | Some (Keyword "normal") | None -> None
-            | Some (Length (v, "")) -> Some v  // Unitless: it IS the multiplier
-            | Some (Length (v, "%")) -> Some (v / 100.0)  // Percentage of font-size
-            | Some value ->
-                // Has units (px, em, pt, etc) - resolve to pixels, convert to multiplier
-                let resolved = match value with
-                               | Keyword s -> parseLengthFromString s |> Option.defaultValue value
-                               | other -> other
-                match Units.resolve ctx resolved with
-                | Some px when fontSize > 0.0 -> Some (px / fontSize)
-                | _ -> None
+        LineHeight = lineHeight
         TextAlign =
             // Resolve logical start/end against the inline base direction (`direction`):
             // in LTR start=left/end=right, in RTL start=right/end=left. Normalizing here
@@ -4860,7 +4869,7 @@ let canonicalizeLineHeight (ctx: Units.Context) (computed: Map<string, Value>) :
             let absPx =
                 match lh with
                 | Length (pct, "%") -> Some (pct / 100.0 * fs)        // % of own font-size
-                | other -> Units.resolve { ctx with FontSize = fs } other  // em/rem/pt/… vs own font-size
+                | other -> Units.resolve { ctx with FontSize = fs } other  // em/rem/lh/rlh/… vs context
             match absPx with
             | Some px -> Map.add "line-height" (Length (px, "px")) computed
             | None -> computed

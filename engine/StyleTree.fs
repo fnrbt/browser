@@ -39,8 +39,9 @@ let rec build (ctx: Units.Context) (stylesheet: StyleSheet) (elem: Element) (par
     // Note: interactiveState is None here - for interactive features, use BrowserWindow's manual approach
     let (style, computed) = computeElementStyleResolved ctx stylesheet elem parentComputed None siblingCtx matchCtxWithChildCount
 
-    // Update context for children (font-size propagates)
-    let childCtx = Units.Context.withFontSize style.FontSize ctx
+    // Update context for children (font-size and line-height propagate)
+    let ownLineHeight = style.FontSize * (style.LineHeight |> Option.defaultValue 1.15)
+    let childCtx = Units.Context.withFontSizeAndLineHeight style.FontSize ownLineHeight ctx
 
     // Check for pseudo-elements
     let beforeStyle = Cascade.computePseudoElementStyle childCtx stylesheet elem computed CssParser.Before

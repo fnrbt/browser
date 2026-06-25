@@ -1671,6 +1671,41 @@ let private testStyleCacheIncludesUnitContext () =
         passed, sprintf "wide=(%A,%A) narrow=(%A,%A)" wide.Width wide.Height narrow.Width narrow.Height
     )
 
+let private testFontRelativeLengthUnits () =
+    test "CSS length units cap/ic/lh/rlh resolve from unit context" (fun () ->
+        let close a b = abs (a - b) < 0.01
+        let ctx =
+            { Browser.Units.Context.defaults with
+                FontSize = 20.0
+                LineHeight = 30.0
+                RootLineHeight = 24.0
+                CapRatio = 0.75
+                IcRatio = 1.1 }
+        let direct =
+            Browser.Units.lengthToPixels ctx 2.0 "cap" = Some 30.0
+            && Browser.Units.lengthToPixels ctx 2.0 "ic" = Some 44.0
+            && Browser.Units.lengthToPixels ctx 2.0 "lh" = Some 60.0
+            && Browser.Units.lengthToPixels ctx 2.0 "rlh" = Some 48.0
+        let computed =
+            Map.ofList [
+                "font-size", Browser.CssParser.Length (10.0, "px")
+                "line-height", Browser.CssParser.Length (3.0, "")
+                "width", Browser.CssParser.Length (2.0, "lh")
+                "height", Browser.CssParser.Length (1.0, "rlh")
+                "margin-left", Browser.CssParser.Length (2.0, "cap")
+                "margin-right", Browser.CssParser.Length (2.0, "ic")
+            ]
+        let style = Browser.Cascade.valueToStyle ctx computed
+        let margin = style.BoxModel.Margin
+        let passed =
+            direct
+            && (style.Width |> Option.exists (fun v -> close v 60.0))
+            && (style.Height |> Option.exists (fun v -> close v 24.0))
+            && close margin.Left 15.0
+            && close margin.Right 22.0
+        passed, sprintf "direct=%b width=%A height=%A margin=(%f,%f)" direct style.Width style.Height margin.Left margin.Right
+    )
+
 let private testTransitionInterpolationMargin () =
     test "Transition interpolation: margin-top" (fun () ->
         let s1 = { Browser.Style.Style.defaults with BoxModel = { Browser.Style.Style.defaults.BoxModel with Margin = { Top = 0.0; Right = 0.0; Bottom = 0.0; Left = 0.0 } } }
@@ -3750,6 +3785,7 @@ let runAll () =
     testUnquotedUrlEscapesAndBadUrl()
     testTransitionCommaSeparated()
     testStyleCacheIncludesUnitContext()
+    testFontRelativeLengthUnits()
     testTransitionInterpolationMargin()
     testTransitionInterpolationFontSize()
     testTransitionInterpolationBorderRadius()
