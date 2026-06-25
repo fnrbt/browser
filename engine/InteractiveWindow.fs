@@ -358,6 +358,7 @@ let getComputedStyleValue (state: BrowserState) (nodeId: MutableDom.NodeId) (pro
             | Some Style.Hidden -> Some "hidden"
             | Some Style.Scroll -> Some "scroll"
             | Some Style.Auto -> Some "auto"
+            | Some Style.Clip -> Some "clip"
             | None -> Some "visible"
         | "overflow-y" ->
             match s.OverflowY with
@@ -365,6 +366,7 @@ let getComputedStyleValue (state: BrowserState) (nodeId: MutableDom.NodeId) (pro
             | Some Style.Hidden -> Some "hidden"
             | Some Style.Scroll -> Some "scroll"
             | Some Style.Auto -> Some "auto"
+            | Some Style.Clip -> Some "clip"
             | None -> Some "visible"
         | "opacity" ->
             match s.Opacity with

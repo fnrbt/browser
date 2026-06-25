@@ -39,7 +39,7 @@ type GridPlacement = {
 type Position = Static | Relative | Absolute | Fixed | Sticky
 
 // Overflow
-type Overflow = Visible | Hidden | Scroll | Auto
+type Overflow = Visible | Hidden | Scroll | Auto | Clip
 
 // Float Layout
 type Float = FloatNone | FloatLeft | FloatRight

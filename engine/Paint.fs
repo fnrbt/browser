@@ -2509,7 +2509,8 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
         match style.OverflowX, style.OverflowY with
         | Some Style.Hidden, _ | _, Some Style.Hidden
         | Some Style.Scroll, _ | _, Some Style.Scroll
-        | Some Style.Auto, _ | _, Some Style.Auto -> true
+        | Some Style.Auto, _ | _, Some Style.Auto
+        | Some Style.Clip, _ | _, Some Style.Clip -> true
         | _ -> false
 
     if shouldClip then

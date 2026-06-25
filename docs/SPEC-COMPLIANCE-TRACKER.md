@@ -583,8 +583,10 @@ work (per-line/cross-inline bidi, `@layer` nesting/details, quirks-mode layout c
   padded parent correctly does NOT collapse). Sim 137/137. Empty-block self/through-collapse TODO.
 - [~] `overflow-x`/`overflow-y` "not independent" — **on review this is effectively correct**:
   CSS Overflow 3 makes `visible` compute to `auto` when the other axis is a scrolling value, so
-  clipping both is right; there is no case where exactly one axis should clip. Still open:
-  `overflow:clip`/`scrollbar-gutter`/`overflow-clip-margin` absent; clips border box not padding box.
+  clipping both is right; there is no case where exactly one axis should clip. `overflow:clip`
+  now parses/computes as a distinct non-scrollable clipping value and clips paint/damage without
+  scrollbars. Still open: `scrollbar-gutter`/`overflow-clip-margin` absent; clips border box not
+  padding box.
 - [~] Intrinsic-size keywords `min-content/max-content/fit-content` unimplemented. **(experimental)
   `width: max/min/fit-content` now shrink-to-fit the content via `WidthKeyword` (exact for
   non-wrapping content; min-content approximated as max-content). Verified: 137/137 sim + visual.**

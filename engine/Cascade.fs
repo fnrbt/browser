@@ -4312,6 +4312,7 @@ let valueToStyle (ctx: Units.Context) (computed: Map<string, Value>) : Style.Sty
             | Some (Keyword "hidden") -> Some Style.Hidden
             | Some (Keyword "scroll") -> Some Style.Scroll
             | Some (Keyword "auto") -> Some Style.Auto
+            | Some (Keyword "clip") -> Some Style.Clip
             | _ ->
                 // Fallback to "overflow" for both axes
                 match get "overflow" with
@@ -4319,6 +4320,7 @@ let valueToStyle (ctx: Units.Context) (computed: Map<string, Value>) : Style.Sty
                 | Some (Keyword "hidden") -> Some Style.Hidden
                 | Some (Keyword "scroll") -> Some Style.Scroll
                 | Some (Keyword "auto") -> Some Style.Auto
+                | Some (Keyword "clip") -> Some Style.Clip
                 | _ -> None
         OverflowY =
             match get "overflow-y" with
@@ -4326,6 +4328,7 @@ let valueToStyle (ctx: Units.Context) (computed: Map<string, Value>) : Style.Sty
             | Some (Keyword "hidden") -> Some Style.Hidden
             | Some (Keyword "scroll") -> Some Style.Scroll
             | Some (Keyword "auto") -> Some Style.Auto
+            | Some (Keyword "clip") -> Some Style.Clip
             | _ ->
                 // Fallback to "overflow" for both axes
                 match get "overflow" with
@@ -4333,6 +4336,7 @@ let valueToStyle (ctx: Units.Context) (computed: Map<string, Value>) : Style.Sty
                 | Some (Keyword "hidden") -> Some Style.Hidden
                 | Some (Keyword "scroll") -> Some Style.Scroll
                 | Some (Keyword "auto") -> Some Style.Auto
+                | Some (Keyword "clip") -> Some Style.Clip
                 | _ -> None
 
         // Float Layout

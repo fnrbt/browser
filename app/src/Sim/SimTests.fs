@@ -3953,6 +3953,23 @@ let private testTextOverflowEllipsisRequiresClipAndNowrap () =
         passed, sprintf "eligible=%b visibleOverflow=%b wrapping=%b" eligible visibleOverflow wrapping
     )
 
+let private testOverflowClipClipsWithoutScrollbar () =
+    test "overflow:clip clips child paint" (fun () ->
+        let html = """<html><head><style>
+            body { margin: 0; background: white; }
+            #clip { width: 50px; height: 50px; overflow: clip; background: white; }
+            #child { width: 100px; height: 50px; background: red; }
+        </style></head><body><div id="clip"><div id="child"></div></div></body></html>"""
+        let fb = renderOnce html 120 80
+        let red = Color.rgba 255uy 0uy 0uy 255uy
+        let insideRed = countColor fb 0 0 50 50 red 30
+        let leakedRed = countColor fb 55 0 50 50 red 30
+        let computed = computeStyleForId html "clip"
+        let style = Browser.Cascade.valueToStyle Browser.Units.Context.defaults computed
+        let passed = insideRed > 1000 && leakedRed = 0 && style.OverflowX = Some Browser.Style.Clip && style.OverflowY = Some Browser.Style.Clip
+        passed, sprintf "insideRed=%d leakedRed=%d overflow=(%A,%A)" insideRed leakedRed style.OverflowX style.OverflowY
+    )
+
 let private testOrderedListPresentationalHints () =
     test "Ordered list presentational hints affect marker text" (fun () ->
         let html = """<html><head><style>
@@ -4920,6 +4937,7 @@ let runAll () =
     testCSSAwareCheckboxAccentColor()
     testCollectFocusableSkipsDisabled()
     testTextOverflowEllipsisRequiresClipAndNowrap()
+    testOverflowClipClipsWithoutScrollbar()
     testOrderedListPresentationalHints()
 
     printfn ""
