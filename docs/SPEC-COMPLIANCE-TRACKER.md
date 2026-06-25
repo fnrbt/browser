@@ -195,7 +195,7 @@ work (per-line/cross-inline bidi, `@layer` nesting/details, quirks-mode layout c
 5. [ ] Finish text spacing/justification: full inline-FC `justify`, fuller
    UAX #14/hyphenation.
 6. [ ] Finish cascade/render edge cases: user-origin tier,
-   nested/qualified `@layer`, and richer multi-layer background shorthand parsing.
+   deeper `@layer` sublayer edge cases, and richer multi-layer background shorthand parsing.
 
 ---
 
@@ -492,9 +492,10 @@ work (per-line/cross-inline bidi, `@layer` nesting/details, quirks-mode layout c
   them out of source order use the declared slot (the Tailwind `@layer reset, base, utilities;`
   pattern). Verified: 13-case fsi probe — 9 precedence/regression cases + statement-form S1
   (stmt fixes order → green) vs S2 (no stmt, first-appearance → red) vs S3 (utilities-wins) + S4
-  (block-only regression) all pass; sim coverage also verifies nested `@media` and indexed
-  nested `@supports` layer order.**
-  Limitations: dotted/qualified layer names (`a.b`) are not modeled yet.
+  (block-only regression) all pass; sim coverage also verifies nested `@media`, indexed nested
+  `@supports`, and explicit qualified names such as `theme.utilities`.**
+  Limitations: implicit sublayer composition from nested layer blocks (for example
+  `@layer theme { @layer base { ... } }` becoming `theme.base`) is not modeled yet.
 
 ### Med
 - [~] `@supports` now value-tests the main feature-query case: `(display: <v>)` checks the value

@@ -3304,34 +3304,67 @@ and private parseLayerRule state =
     // (@layer name { ... }) has at most one name; statement form
     // (@layer a, b, c;) declares an ordering across several names.
     let names = ResizeArray<string>()
-    let mutable parsing = true
-    while parsing do
+    let parseLayerName () =
         skipWS state
         match cssPeekToken state with
-        | TIdent n ->
+        | TIdent first ->
             cssAdvanceToken state |> ignore
+            let parts = ResizeArray<string>()
+            parts.Add first
+            let mutable valid = true
+            let mutable parsingParts = true
+            while valid && parsingParts do
+                match cssPeekToken state with
+                | TDot ->
+                    cssAdvanceToken state |> ignore
+                    match cssPeekToken state with
+                    | TIdent part ->
+                        cssAdvanceToken state |> ignore
+                        parts.Add part
+                    | _ ->
+                        valid <- false
+                | _ ->
+                    parsingParts <- false
+            if valid then Some (String.concat "." (Seq.toList parts)), false else None, true
+        | _ -> None, false
+    let mutable invalidName = false
+    let mutable parsing = true
+    while parsing do
+        match parseLayerName () with
+        | Some n, false ->
             names.Add n
             skipWS state
             match cssPeekToken state with
             | TComma -> cssAdvanceToken state |> ignore
             | _ -> parsing <- false
-        | _ -> parsing <- false
+        | None, true ->
+            invalidName <- true
+            parsing <- false
+        | None, false ->
+            parsing <- false
+        | Some _, true ->
+            invalidName <- true
+            parsing <- false
     skipWS state
-    match cssPeekToken state with
-    | TLBrace ->
-        cssExpectLBrace state
-        let items = parseBlockItems state
-        let name = if names.Count > 0 then Some names.[0] else None
-        Some (LayerRule { Name = name; Items = items })
-    | TSemi ->
-        cssAdvanceToken state |> ignore
-        // Statement form: an ordering declaration. Retain the names so the
-        // cascade can pre-register layer precedence (CSS Cascade §6.4.1).
-        if names.Count > 0 then Some (LayerStatement (List.ofSeq names)) else None
-    | _ ->
-        // Skip to next semicolon or brace block
+    if invalidName then
         skipUntil state TSemi
         None
+    else
+        match cssPeekToken state with
+        | TLBrace ->
+            cssExpectLBrace state
+            let items = parseBlockItems state
+            let name = if names.Count > 0 then Some names.[0] else None
+            Some (LayerRule { Name = name; Items = items })
+        | TSemi ->
+            cssAdvanceToken state |> ignore
+            // Statement form: an ordering declaration. Retain the names so the
+            // cascade can pre-register layer precedence (CSS Cascade §6.4.1).
+            if names.Count > 0 then Some (LayerStatement (List.ofSeq names)) else None
+        | _ ->
+            // Skip to next semicolon or brace block
+            skipUntil state TSemi
+            None
 
 and private parseContainerRule state =
     skipWS state

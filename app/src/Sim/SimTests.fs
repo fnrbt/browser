@@ -1440,6 +1440,19 @@ let private testIndexedNestedSupportsLayerCascadeOrder () =
         passed, sprintf "color=%s (expect blue from later utilities layer)" color
     )
 
+let private testQualifiedLayerNameCascadeOrder () =
+    test "@layer: qualified names preserve statement order" (fun () ->
+        let html = """<html><head><style>
+            @layer theme.base, theme.utilities;
+            @layer theme.utilities { #target { color: blue; } }
+            @layer theme.base { #target { color: red; } }
+        </style></head><body><div id="target">Layered</div></body></html>"""
+        let computed = computeStyleForId html "target"
+        let color = getStr computed "color"
+        let passed = color = "rgb(0, 0, 255)"
+        passed, sprintf "color=%s (expect blue from theme.utilities layer)" color
+    )
+
 let private testCdoCdcGuardsIgnored () =
     test "CSS parser ignores top-level CDO/CDC guards" (fun () ->
         let css = ".before { color: blue; } <!-- .guarded { color: red; } --> .after { color: green; }"
@@ -4267,6 +4280,7 @@ let runAll () =
     testLayerStatementForm()
     testNestedMediaLayerCascadeOrder()
     testIndexedNestedSupportsLayerCascadeOrder()
+    testQualifiedLayerNameCascadeOrder()
     testCdoCdcGuardsIgnored()
     testContainerRuleParsing()
     testAnimationShorthand()
