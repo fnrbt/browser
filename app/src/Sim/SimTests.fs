@@ -1589,6 +1589,34 @@ let private testTableCaptionWidthParticipatesInAutoTableWidth () =
         sprintf "captionLeft=%d captionRight=%d cellStretched=%d" captionLeft captionRight cellStretched
     )
 
+let private testTableRowspanDistributesHeightAcrossRows () =
+    test "table rowspan distributes height across rows" (fun () ->
+        let html = """<html><head><style>
+            body { margin: 0; background: white; }
+            table { border-spacing: 0; margin: 0; }
+            td { width: 40px; height: 10px; padding: 0; }
+            .span { height: 60px; background: red; }
+            .top { background: green; }
+            .bottom { background: blue; }
+        </style></head><body>
+            <table>
+                <tr><td class="span" rowspan="2"></td><td class="top"></td></tr>
+                <tr><td class="bottom"></td></tr>
+            </table>
+        </body></html>"""
+        let fb = renderOnce html 100 80
+        let red = Color.rgba 255uy 0uy 0uy 255uy
+        let green = Color.rgba 0uy 128uy 0uy 255uy
+        let blue = Color.rgba 0uy 0uy 255uy 255uy
+        let redLower = countColor fb 5 42 30 12 red 30
+        let greenTop = countColor fb 45 5 30 10 green 30
+        let blueSecondRow = countColor fb 45 35 30 10 blue 30
+        let blueNotEarly = countColor fb 45 15 30 10 blue 30
+        let passed = redLower > 250 && greenTop > 250 && blueSecondRow > 250 && blueNotEarly = 0
+        passed,
+        sprintf "redLower=%d greenTop=%d blueSecondRow=%d blueNotEarly=%d" redLower greenTop blueSecondRow blueNotEarly
+    )
+
 let private testAnonymousTableCellsFormRow () =
     test "anonymous table cells form a row" (fun () ->
         let html = """<html><head><style>
@@ -4134,6 +4162,7 @@ let runAll () =
     testTablePercentCellWidthsUseTableWidth()
     testTablePercentColumnWidthsUseTableWidth()
     testTableCaptionWidthParticipatesInAutoTableWidth()
+    testTableRowspanDistributesHeightAcrossRows()
     testAnonymousTableCellsFormRow()
     testInlineTableStaysInlineLevel()
     testRunInDisplayComputed()

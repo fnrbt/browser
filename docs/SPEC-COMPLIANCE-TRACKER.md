@@ -189,7 +189,7 @@ work (per-line/cross-inline bidi, `@layer` nesting/details, quirks-mode layout c
 2. [ ] Route typed value parsers (`calc`, gradients, transforms, media/supports preludes) directly
    over the Syntax-3 component-value tree instead of serialized strings.
 3. [ ] Finish table layout residuals: fuller anonymous table-object fixup
-   and rowspan height distribution.
+   and spanning-cell min-content distribution.
 4. [ ] Finish RTL/bidi beyond the current per-text-node single-line reorder: wrapped-line reorder,
    cross-inline runs, and `unicode-bidi` controls.
 5. [ ] Finish text spacing/justification: full inline-FC `justify`, fuller
@@ -670,6 +670,10 @@ work (per-line/cross-inline bidi, `@layer` nesting/details, quirks-mode layout c
   draws neither border nor background when `empty-cells:hide`. No-op for `show`/collapse/non-empty
   cells. Verified visually (hide blanks the empty cells, keeps filled ones; control shows all) +
   sim 137/137 (`IncrementalLayout.fs` Table cell placement).**
+- [x] Rowspan height distribution. The existing second pass distributes a tall row-spanning cell's
+  extra height across the rows it covers, and non-spanning cells in later rows are positioned after
+  the distributed row height. Added a sim regression with a two-row span that would fail if the
+  spanned rows stayed at their independent 10px heights; sim 173/173.
 - [~] `<col>`/`<colgroup>` widths. **(experimental branch)** **`<col>`/`<colgroup>` now contribute
   per-column width hints (`colWidthHints`/`colWidthAt`, honoring `span` and `<colgroup>` with/without
   `<col>` children): used as the column width in `table-layout:fixed`, as an extra preferred/minimum
@@ -684,9 +688,8 @@ work (per-line/cross-inline bidi, `@layer` nesting/details, quirks-mode layout c
   table unaffected) + sim 137/137, storage 44/44.** Percentage cell and column widths now keep
   their raw computed percentage through layout boxes/hints and resolve against the table column
   area instead of the outer containing block; zero-width auto columns receive remaining fixed table
-  width rather than scaling the explicit percentage column (sim 171/171). Still open:
-  spanning-cell distribution not yet applied to the min-content pass; rowspan height distribution
-  needs more coverage.
+  width rather than scaling the explicit percentage column (sim 173/173). Still open:
+  spanning-cell distribution not yet applied to the min-content pass.
 
 ## 10. Text / fonts (`TextLayout.fs`, `FontCache.fs`, `IncrementalLayout.fs`) vs Text-3 / Fonts-4
 
