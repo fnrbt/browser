@@ -217,6 +217,10 @@ type Gradient =
     | RadialGradient of shape: RadialShape * size: RadialSize * position: (float * float) option * radiusPx: float option * stops: GradientColorStop list * repeating: bool
     | ConicGradient of fromAngle: float * atX: float * atY: float * stops: GradientColorStop list * repeating: bool
 
+type BackgroundLayer =
+    | BackgroundUrl of string
+    | BackgroundGradient of Gradient
+
 // CSS Transitions
 type TransitionTiming =
     | Linear
@@ -301,6 +305,7 @@ type Style = {
     BackgroundColor: Color option
     BackgroundImage: string option       // first (top) raster layer, back-compat
     BackgroundImages: string list        // all raster image layers, source order (first paints on top)
+    BackgroundLayers: BackgroundLayer list // all url/gradient layers, source order (first paints on top)
     // border-image (Backgrounds §6): source url, slice/width/outset specs, and repeat — kept as raw strings
     // and resolved at paint (9-slice). None source ⇒ no border image.
     BorderImageSource: string option
@@ -533,6 +538,7 @@ module Style =
         BorderImageOutset = None
         BorderImageRepeat = None
         BackgroundImages = []
+        BackgroundLayers = []
         BackgroundGradients = []
         BackgroundSize = None
         BackgroundSizes = []

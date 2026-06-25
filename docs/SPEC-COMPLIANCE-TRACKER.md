@@ -520,9 +520,10 @@ work (per-line/cross-inline bidi, `@layer` nesting/details, quirks-mode layout c
   now resets omitted longhands to their initial values (`fill-mode:none`, `timing-function:ease`,
   etc.). `background` shorthand now expands comma-separated image layers into the existing
   per-layer `background-image`/`position`/`size`/`repeat`/`attachment` lists, while preserving the
-  global origin/clip box keywords. Verified via cascade checks/probes + sim/render probes. Still
-  pending: advanced background shorthand corners such as per-layer origin/clip storage and mixed
-  url+gradient layer typing.
+  global origin/clip box keywords. Mixed `url()` + gradient background-image layers now preserve
+  source order through `Style.BackgroundLayers`, and paint emits them bottom-up so the first listed
+  layer stays on top. Verified via cascade checks/probes + sim/render probes. Still pending:
+  advanced background shorthand corners such as per-layer origin/clip storage.
 - [~] `@layer` cascade ordering. **(experimental branch)** **`@layer` now carries precedence:
   `MatchedDecl.LayerOrder` (-1 = unlayered) is assigned by source-ordered stylesheet walkers
   (first-appearance order of layer name; re-opened named layers reuse their index) and the
@@ -890,8 +891,9 @@ work (per-line/cross-inline bidi, `@layer` nesting/details, quirks-mode layout c
 - [~] No multiple background layers. **(experimental branch)** **Raster image layers now render:
   `BackgroundImages` holds all `url()` layers (from the longhand and the `background` shorthand);
   Paint draws them bottom-up so the first-listed paints on top, with per-layer position/size/repeat
-  lists cycling by layer — verified in-browser (red-on-blue two-layer test) and by sim coverage.**
-  Limitation: mixed url+gradient layer typing still collapses image-vs-gradient storage.
+  lists cycling by layer — verified in-browser (red-on-blue two-layer test) and by sim coverage.
+  Mixed url+gradient layer order is now preserved by `BackgroundLayers` and regression-covered.**
+  Limitation: per-layer origin/clip storage is still collapsed to the element-wide fields.
 - [~] `border-image` now renders — a new `DrawImageRegion` draw op (dst+src rects, already
   supported by the renderer backend) drives a 9-slice paint over the border box from a raster
   `border-image-source`. `border-image-slice` (1-4 numbers/% + `fill`) and the `border-image`
@@ -925,8 +927,7 @@ work (per-line/cross-inline bidi, `@layer` nesting/details, quirks-mode layout c
   and expands basic comma-separated image layers into the renderer-facing image/position/size/repeat
   lists. Verified by sim: a shorthand `linear-gradient(...) content-box` paints only the content
   box, and `background: url(top) ... , url(back) ...` produces two positioned/sized/repeated layers.**
-  Still pending: per-layer origin/clip storage and mixed
-  url+gradient layer typing.
+  Still pending: per-layer origin/clip storage.
 
 ### Med
 - [x] box-shadow named/`currentColor`/`hsl()`/etc. colors rendered black. **Shadow color now

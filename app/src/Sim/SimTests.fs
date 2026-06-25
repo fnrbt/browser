@@ -1923,6 +1923,74 @@ let private testBackgroundShorthandMultiLayerLists () =
             style.BackgroundRepeats
     )
 
+let private testBackgroundMixedUrlGradientLayerOrder () =
+    test "background mixed url/gradient layers keep source order" (fun () ->
+        let oldSyncMode = Browser.ImageLoader.syncMode
+        try
+            Browser.ImageLoader.syncMode <- true
+            Platform.ImageDecode.init ignore
+            let pngPath = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "browser-background-layer-1x1.png")
+            if not (System.IO.File.Exists pngPath) then
+                let fb = Framebuffer.create 1 1 Color.blue
+                App.Sim.ImageCompare.writePng pngPath fb
+
+            let htmlFor imageValue =
+                sprintf """<html><head><style>
+                    body { margin: 0; }
+                    #target {
+                        width: 40px; height: 40px;
+                        background-image: %s;
+                        background-size: 40px 40px, 40px 40px;
+                        background-repeat: no-repeat, no-repeat;
+                    }
+                </style></head><body><div id="target"></div></body></html>""" imageValue
+            let layerKinds html =
+                let style =
+                    computeStyleForId html "target"
+                    |> Browser.Cascade.valueToStyle Browser.Units.Context.defaults
+                style.BackgroundLayers
+                |> List.map (function
+                    | Browser.Style.BackgroundUrl _ -> "url"
+                    | Browser.Style.BackgroundGradient _ -> "gradient")
+            let paintKinds html =
+                let dom = Browser.HtmlParser.parse html
+                let factory = Browser.MutableDom.createFactory()
+                let mutableRoot = Browser.MutableDom.fromDomNode factory dom
+                let styleCss = Browser.IframeLoader.extractStyleText dom |> String.concat "\n"
+                let defaultCss = "body { font-family: sans-serif; font-size: 16px; color: black; background: white; }"
+                let stylesheet = Browser.CssParser.parse (defaultCss + "\n" + styleCss)
+                Browser.Interactive.clearRegistry()
+                Browser.Interactive.registerNode mutableRoot
+                let stats = Browser.IncrementalLayout.createStats()
+                let (layoutBox, _) =
+                    Browser.IncrementalLayout.layoutIncremental
+                        mutableRoot 80.0 Map.empty stylesheet Browser.Units.Context.defaults Map.empty stats None None None [] [] [] []
+                let ops = Browser.Paint.paint layoutBox
+                ops
+                |> List.choose (function
+                    | Browser.DrawOp.DrawImage _ -> Some "url"
+                    | Browser.DrawOp.FillLinearGradient _ -> Some "gradient"
+                    | Browser.DrawOp.FillRadialGradient _ -> Some "gradient"
+                    | Browser.DrawOp.FillConicGradient _ -> Some "gradient"
+                    | _ -> None)
+            let gradientTop = htmlFor (sprintf "linear-gradient(red, red), url(\"%s\")" pngPath)
+            let urlTop = htmlFor (sprintf "url(\"%s\"), linear-gradient(red, red)" pngPath)
+            let gradientTopLayers = layerKinds gradientTop
+            let urlTopLayers = layerKinds urlTop
+            let gradientTopPaint = paintKinds gradientTop
+            let urlTopPaint = paintKinds urlTop
+            let passed =
+                gradientTopLayers = ["gradient"; "url"] &&
+                urlTopLayers = ["url"; "gradient"] &&
+                gradientTopPaint = ["url"; "gradient"] &&
+                urlTopPaint = ["gradient"; "url"]
+            passed,
+            sprintf "gradientTop layers=%A paint=%A; urlTop layers=%A paint=%A"
+                gradientTopLayers gradientTopPaint urlTopLayers urlTopPaint
+        finally
+            Browser.ImageLoader.syncMode <- oldSyncMode
+    )
+
 let private testBackgroundPositionEdgeOffsets () =
     test "background-position supports edge length offsets" (fun () ->
         let html = """<html><head><style>
@@ -5742,6 +5810,7 @@ let runAll () =
     testPropertyRuleRegisteredCustomProperties()
     testBackgroundShorthandContentBoxClip()
     testBackgroundShorthandMultiLayerLists()
+    testBackgroundMixedUrlGradientLayerOrder()
     testBackgroundPositionEdgeOffsets()
     testBackgroundSizePercentResolvesAgainstOrigin()
     testBackgroundRepeatSpaceRound()

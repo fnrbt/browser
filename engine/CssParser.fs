@@ -2511,11 +2511,14 @@ let rec parseValue (s: string) : Value =
         | None -> Keyword s
     elif isGradientFn (splitTopLevelCommas s |> Array.tryHead |> Option.defaultValue "") then
         // One or more comma-separated gradient layers (e.g. a layered background).
-        let layers = splitTopLevelCommas s |> Array.choose parseGradientLayer |> Array.toList
-        match layers with
-        | [] -> Keyword s
-        | [single] -> Gradient single
-        | many -> Gradients many
+        let parts = splitTopLevelCommas s
+        let layers = parts |> Array.choose parseGradientLayer |> Array.toList
+        if layers.Length <> parts.Length then Keyword s
+        else
+            match layers with
+            | [] -> Keyword s
+            | [single] -> Gradient single
+            | many -> Gradients many
     elif sLower.StartsWith("rgb(") || sLower.StartsWith("rgba(") ||
          sLower.StartsWith("hsl(") || sLower.StartsWith("hsla(") ||
          sLower.StartsWith("hwb(") || sLower.StartsWith("oklab(") ||

@@ -1192,25 +1192,24 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
             match style.BackgroundRepeats with
             | [] -> style.BackgroundRepeat
             | rs -> List.tryItem (i % List.length rs) rs
-        let hasBackgroundImageLayers = (not bgImageLayers.IsEmpty) || (not style.BackgroundGradients.IsEmpty)
-        let didBackgroundClip =
-            if hasBackgroundImageLayers then saveBackgroundClip ops x bgY box.width bgH style
-            else false
-        for (layerIdx, url) in List.rev (List.mapi (fun i u -> (i, u)) bgImageLayers) do
+        // Use the resolved corner radius (getCornerRadii) rather than the raw
+        // uniform field — the `border-radius` shorthand expands to the per-corner
+        // longhands, so style.BorderRadius is None for e.g. `border-radius: 40px`.
+        let bgRadius = match getCornerRadii style with Some (tl, _, _, _) -> Some tl | None -> None
+        let emitImageLayer layerIdx url =
             let layerPosition = layerPositionFor layerIdx
             let layerPositionValue = layerPositionValueFor layerIdx
             let layerSize = layerSizeFor layerIdx
             let layerSizeValue = layerSizeValueFor layerIdx
             let layerRepeat = layerRepeatFor layerIdx
-            match Some url with
-            | Some url when Browser.ImageLoader.isSvgUrl url ->
+            if Browser.ImageLoader.isSvgUrl url then
                 // SVG background image: render through our SVG pipeline
                 match Browser.ImageLoader.loadSvgContent url with
                 | Ok svgText ->
                     let svgOps = renderSvgImage svgText x bgY box.width bgH
                     ops.AddRange(svgOps)
                 | Error _ -> ()
-            | Some url ->
+            else
                 match Browser.ImageLoader.loadImage url with
                 | Ok bitmap ->
                     let imgW = float bitmap.W
@@ -1240,13 +1239,7 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
                             for tileX in tiles.Xs do
                                 ops.Add(DrawImage(tileX, tileY, tiles.TileWidth, tiles.TileHeight, bitmap))
                 | Error _ -> ()
-            | None -> ()
-        // Background gradient layers (above color/image; last-listed paints first).
-        // Use the resolved corner radius (getCornerRadii) rather than the raw
-        // uniform field — the `border-radius` shorthand expands to the per-corner
-        // longhands, so style.BorderRadius is None for e.g. `border-radius: 40px`.
-        let bgRadius = match getCornerRadii style with Some (tl, _, _, _) -> Some tl | None -> None
-        for gradient in List.rev style.BackgroundGradients do
+        let emitGradientLayer gradient =
             match gradient with
             | Style.LinearGradient (dir, stops, repeating) ->
                 let angle = match dir with
@@ -1308,6 +1301,23 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
                     let pos = stop.Position |> Option.defaultValue (float i / float (max 1 (stops.Length - 1)))
                     (pos, stop.Color))
                 ops.Add(FillConicGradient(x, bgY, box.width, bgH, fromAngle, atX, atY, colorStops, bgRadius, repeating))
+        let hasBackgroundImageLayers =
+            (not style.BackgroundLayers.IsEmpty) || (not bgImageLayers.IsEmpty) || (not style.BackgroundGradients.IsEmpty)
+        let didBackgroundClip =
+            if hasBackgroundImageLayers then saveBackgroundClip ops x bgY box.width bgH style
+            else false
+        match style.BackgroundLayers with
+        | _ :: _ as layers ->
+            for (layerIdx, layer) in List.rev (List.mapi (fun i layer -> (i, layer)) layers) do
+                match layer with
+                | Style.BackgroundUrl url -> emitImageLayer layerIdx url
+                | Style.BackgroundGradient gradient -> emitGradientLayer gradient
+        | [] ->
+            // Back-compat path for callers that still populate only the legacy split fields.
+            for (layerIdx, url) in List.rev (List.mapi (fun i u -> (i, u)) bgImageLayers) do
+                emitImageLayer layerIdx url
+            for gradient in List.rev style.BackgroundGradients do
+                emitGradientLayer gradient
         if didBackgroundClip then
             ops.Add(RestoreClip)
 

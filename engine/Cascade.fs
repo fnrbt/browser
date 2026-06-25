@@ -4444,6 +4444,41 @@ let valueToStyle (ctx: Units.Context) (computed: Map<string, Value>) : Style.Sty
             match get "background-image" with
             | Some (Keyword s) when s.Contains("url(") -> extractAllUrls s
             | _ -> []
+        BackgroundLayers =
+            let convertStop (s: GradientStop) : Style.GradientColorStop =
+                let (r, g, b, a) = s.Color
+                { Color = DrawOp.Color.rgba r g b a; Position = s.Position; PositionPx = s.PositionPx }
+            let sizeOfKeyword = function
+                | "closest-side" -> Style.ClosestSide
+                | "closest-corner" -> Style.ClosestCorner
+                | "farthest-side" -> Style.FarthestSide
+                | _ -> Style.FarthestCorner
+            let convertGradientLayer (g: GradientValue) : Style.Gradient =
+                match g with
+                | LinearGradientValue (angle, stops, repeating) ->
+                    Style.LinearGradient (Style.Angle angle, stops |> List.map convertStop, repeating)
+                | RadialGradientValue (isCircle, atX, atY, sizeKw, radiusPx, stops, repeating) ->
+                    let shape : Style.RadialShape = if isCircle then Style.RadialShape.Circle else Style.RadialShape.Ellipse
+                    Style.RadialGradient (shape, sizeOfKeyword sizeKw, Some (atX, atY), radiusPx, stops |> List.map convertStop, repeating)
+                | ConicGradientValue (fromAngle, atX, atY, stops, repeating) ->
+                    Style.ConicGradient (fromAngle, atX, atY, stops |> List.map convertStop, repeating)
+            let backgroundValue =
+                match get "background-image" with
+                | Some value -> Some value
+                | None -> get "background"
+            match backgroundValue with
+            | Some (Gradient g) -> [Style.BackgroundGradient (convertGradientLayer g)]
+            | Some (Gradients gs) -> gs |> List.map (convertGradientLayer >> Style.BackgroundGradient)
+            | Some (Keyword s) ->
+                splitTopLevelCommas s
+                |> List.choose (fun layer ->
+                    let text = layer.Trim()
+                    if text = "" || text = "none" then None
+                    elif text.Contains("url(") then
+                        extractAllUrls text |> List.tryHead |> Option.map Style.BackgroundUrl
+                    else
+                        CssParser.parseGradientLayer text |> Option.map (convertGradientLayer >> Style.BackgroundGradient))
+            | _ -> []
         BackgroundImage =
             // First (top) raster layer, for back-compat (box-decoration checks etc.).
             match get "background-image" with
