@@ -366,11 +366,12 @@ work (per-line/cross-inline bidi, `@layer` nesting/details, quirks-mode layout c
 - [x] `Double.TryParse`/`ToLower` use ambient culture → now all invariant-culture float parses + `ToLowerInvariant` throughout CssParser.
 
 ### Low
-- [~] `<bad-string>` now handled — a raw newline inside a string ends it (CSS Syntax §4.3.5)
+- [x] `<bad-string>` now handled — a raw newline inside a string ends it (CSS Syntax §4.3.5)
   and is left for the tokenizer, so an unterminated string no longer swallows the rest of the
-  sheet (fsi-verified: the following rule survives). **Top-level `<CDO>`/`<CDC>` legacy HTML
+  sheet (the following rule survives). **Top-level `<CDO>`/`<CDC>` legacy HTML
   comment guards are now tokenized and ignored, so rules before, inside, and after the guards
-  survive.** Unknown delimiters are still dropped; `#` always hash-token, no id-type flag.
+  survive.** Otherwise-unclassified delimiter tokens are preserved in component values, and hash
+  tokens now carry the CSS Syntax id flag so `#123` is not accepted as an ID selector. Sim 193/193.
 
 ## 4. CSS Color / Values / Units (`CssParser.fs`, `Units.fs`)
 

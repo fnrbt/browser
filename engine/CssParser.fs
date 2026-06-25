@@ -444,7 +444,7 @@ let namedColors = Map.ofList [
 
 type Token =
     | TIdent of string
-    | THash of string
+    | THash of string * idType: bool
     | TNumber of float
     | TDot
     | TStar
@@ -476,6 +476,7 @@ type Token =
     | TExclamation     // ! - used in !important
     | TCDO             // <!-- top-level legacy HTML comment opener
     | TCDC             // --> top-level legacy HTML comment closer
+    | TDelim of string // preserved delimiter token for otherwise-unclassified punctuation
     | TEof
 
 type LexerState = {
@@ -749,23 +750,22 @@ let rec private nextToken (state: LexerState) =
                 state.Pos <- pos + 2
                 TCaretEquals
             else
-                // Fallback - just skip unknown char
                 state.Pos <- pos + 1
-                nextToken state
+                TDelim "^"
         | '$' ->
             if pos + 1 < length && input.[pos + 1] = '=' then
                 state.Pos <- pos + 2
                 TDollarEquals
             else
                 state.Pos <- pos + 1
-                nextToken state
+                TDelim "$"
         | '|' ->
             if pos + 1 < length && input.[pos + 1] = '=' then
                 state.Pos <- pos + 2
                 TPipeEquals
             else
                 state.Pos <- pos + 1
-                nextToken state
+                TDelim "|"
         | '&' ->
             // CSS Nesting parent selector marker — emit as identifier so we
             // can detect and substitute it in parseRuleBodyWithNesting.
@@ -786,7 +786,7 @@ let rec private nextToken (state: LexerState) =
                 if not (atEnd state) && peek state = '=' then
                     advance state |> ignore
                     TIdent "<="
-                else TIdent "<"
+                else TDelim "<"
         | '-' when pos + 2 < length && input.[pos + 1] = '-' && input.[pos + 2] = '>' ->
             state.Pos <- pos + 3
             TCDC
@@ -859,7 +859,8 @@ let rec private nextToken (state: LexerState) =
         | '\'' -> TString (readString state '\'')
         | '#' ->
             state.Pos <- pos + 1
-            THash (readIdent state)
+            let idType = state.Pos < length && (isIdentStart input.[state.Pos] || input.[state.Pos] = '\\')
+            THash (readIdent state, idType)
         | '@' ->
             state.Pos <- pos + 1
             TAtKeyword (readIdent state)
@@ -896,7 +897,7 @@ let rec private nextToken (state: LexerState) =
                 TIdent ident
         | _ ->
             state.Pos <- pos + 1
-            nextToken state
+            TDelim (string c)
 
 let private tokenizeResizeArray (input: string) =
     let state = { Input = input; Pos = 0 }
@@ -951,6 +952,7 @@ let private tokenKindBenchmarkCode tok =
     | TTildeEquals -> 32
     | TCDO -> 33
     | TCDC -> 34
+    | TDelim _ -> 35
 
 let private nextTokenWindowFromBenchmarkShape (css: string) startIndex =
     let state = { Input = css; Pos = 0 }
@@ -1040,7 +1042,7 @@ let private cssAdvanceToken (state: ParserState<Token>) =
 let private cssTokenEquals left right =
     match left, right with
     | TIdent a, TIdent b -> a = b
-    | THash a, THash b -> a = b
+    | THash (a, ai), THash (b, bi) -> a = b && ai = bi
     | TNumber a, TNumber b -> a = b
     | TDot, TDot
     | TStar, TStar
@@ -1242,7 +1244,7 @@ let parseComponentValues (tokens: Token list) : ComponentValue list =
                 | TWhitespace -> out.Add CvWhitespace; i <- i + 1
                 | TComma -> out.Add CvComma; i <- i + 1
                 | TString s -> out.Add (CvString s); i <- i + 1
-                | THash s -> out.Add (CvHash s); i <- i + 1
+                | THash (s, _) -> out.Add (CvHash s); i <- i + 1
                 | TLParen -> let (inner, ni) = consume (i + 1) (Some TRParen) in out.Add (CvBlock ("(", inner)); i <- ni
                 | TLBracket -> let (inner, ni) = consume (i + 1) (Some TRBracket) in out.Add (CvBlock ("[", inner)); i <- ni
                 | TLBrace -> let (inner, ni) = consume (i + 1) (Some TRBrace) in out.Add (CvBlock ("{", inner)); i <- ni
@@ -1275,6 +1277,7 @@ let parseComponentValues (tokens: Token list) : ComponentValue list =
                 | TTilde -> out.Add (CvDelim "~"); i <- i + 1
                 | TEquals -> out.Add (CvDelim "="); i <- i + 1
                 | TExclamation -> out.Add (CvDelim "!"); i <- i + 1
+                | TDelim d -> out.Add (CvDelim d); i <- i + 1
                 | TEof -> stop <- true
                 | _ -> i <- i + 1   // TSemi/TAt*/attribute-ops shouldn't appear inside a value; skip
         (List.ofSeq out, i)
@@ -2480,9 +2483,11 @@ let rec private parseBaseSelector state =
             cssAdvanceToken state |> ignore
             Class name
         | _ -> failwith "Expected class name after '.'"
-    | THash id ->
+    | THash (id, true) ->
         cssAdvanceToken state |> ignore
         Id id
+    | THash _ ->
+        failwith "Hash token is not a valid ID selector"
     | TLBracket ->
         // Standalone attribute selector: [attr=value]
         cssAdvanceToken state |> ignore
@@ -2651,7 +2656,7 @@ and private parseNotPseudoClass state =
             |> List.rev
             |> List.choose (function
                 | TIdent s -> Some s
-                | THash s -> Some ("#" + s)
+                | THash (s, _) -> Some ("#" + s)
                 | TDot -> Some "."
                 | TColon -> Some ":"
                 | TLBracket -> Some "["
@@ -2703,7 +2708,7 @@ and private parseSelectorListPseudoClass state name =
             tokens
             |> List.choose (function
                 | TIdent s -> Some s
-                | THash s -> Some ("#" + s)
+                | THash (s, _) -> Some ("#" + s)
                 | TDot -> Some "."
                 | TColon -> Some ":"
                 | TLBracket -> Some "["
@@ -2781,10 +2786,12 @@ and private parseSimpleSelector state =
                 cssAdvanceToken state |> ignore
                 selector <- Compound (selector, Class name)
             | _ -> failwith "Expected class name after '.'"
-        | THash id ->
+        | THash (id, true) ->
             // Additional ID in compound selector (e.g., .btn#main) - rare but valid
             cssAdvanceToken state |> ignore
             selector <- Compound (selector, Id id)
+        | THash _ ->
+            failwith "Hash token is not a valid ID selector"
         | TLBracket ->
             // Attribute selector following element/class/id
             cssAdvanceToken state |> ignore
@@ -2823,7 +2830,7 @@ and private parseSimpleSelector state =
 
 and private isSelectorStart tok =
     match tok with
-    | TIdent _ | THash _ | TDot | TStar | TLBracket | TColon -> true
+    | TIdent _ | THash (_, true) | TDot | TStar | TLBracket | TColon -> true
     | _ -> false
 
 and private parseCompoundSelector state =
@@ -3028,7 +3035,7 @@ and private looksLikeNestedSelector state tok =
     match tok with
     | TColon -> true     // :where(...), :is(...), :hover, etc.
     | TDot -> true       // .child
-    | THash _ -> true    // #id
+    | THash (_, true) -> true    // #id
     | TStar -> true      // *
     | TIdent "&" -> true // & nesting marker
     | TIdent _ ->
@@ -3053,7 +3060,7 @@ and private readSelectorTokens state : string =
             ParserCombinators.advance state |> ignore
             match tok with
             | TIdent s -> sb.Append(s) |> ignore
-            | THash h -> sb.Append('#').Append(h) |> ignore
+            | THash (h, _) -> sb.Append('#').Append(h) |> ignore
             | TDot -> sb.Append('.') |> ignore
             | TStar -> sb.Append('*') |> ignore
             | TColon -> sb.Append(':') |> ignore
@@ -3193,9 +3200,10 @@ and private parseMediaRule state =
             | TIdent s -> s
             | TNumber n -> string n
             | TColon -> ":"
-            | THash h -> "#" + h
+            | THash (h, _) -> "#" + h
             | TString s -> s
             | TGt -> ">"  // bare `>` in a media range, e.g. (width > 600px)
+            | TDelim d -> d
             | TLParen -> "("
             | TRParen -> ")"
             | _ -> ""
@@ -3254,7 +3262,7 @@ and private parseSupportsRule state =
     // Read condition tokens until '{'
     let tokenText = function
         | TIdent s -> s
-        | THash h -> "#" + h
+        | THash (h, _) -> "#" + h
         | TNumber n -> fmtCssNumber n
         | TDot -> "."
         | TStar -> "*"
@@ -3269,6 +3277,7 @@ and private parseSupportsRule state =
         | TStarEquals -> "*="
         | TPipeEquals -> "|="
         | TTildeEquals -> "~="
+        | TDelim d -> d
         | TColon -> ":"
         | TDoubleColon -> "::"
         | TSemi -> ";"

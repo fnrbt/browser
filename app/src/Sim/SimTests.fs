@@ -1509,6 +1509,37 @@ let private testCdoCdcGuardsIgnored () =
         passed, sprintf "rules=%d selectors=%A" rules.Length selectorTexts
     )
 
+let private testCssBadStringRecoveryAndDelimiters () =
+    test "CSS parser recovers from bad strings and preserves delimiters" (fun () ->
+        let css = ".bad { content: \"unterminated\n} .after { --probe: ? | ^ $; color: green; }"
+        let invalidHashCss = "#123 { color: red; } #valid { color: blue; } .ok { color: green; }"
+        let invalidHashRules = Browser.Cascade.flattenRules 1024.0 768.0 (Browser.CssParser.parse invalidHashCss)
+        let invalidHashSelectors =
+            invalidHashRules
+            |> List.collect (fun r -> r.Selectors)
+            |> List.map (sprintf "%A")
+        let invalidHashOk =
+            invalidHashRules.Length = 2
+            && invalidHashSelectors |> List.exists (fun s -> s.Contains("valid"))
+            && invalidHashSelectors |> List.exists (fun s -> s.Contains("ok"))
+            && not (invalidHashSelectors |> List.exists (fun s -> s.Contains("123")))
+        match Browser.CssParser.parse css with
+        | [Browser.CssParser.NormalRule _bad; Browser.CssParser.NormalRule after] ->
+            let propValue =
+                after.Declarations
+                |> List.tryPick (fun d -> if d.Property = "--probe" then Some d.Value else None)
+            let colorValue =
+                after.Declarations
+                |> List.tryPick (fun d -> if d.Property = "color" then Some d.Value else None)
+            let passed =
+                propValue = Some (Browser.CssParser.Keyword "? | ^ $")
+                && colorValue = Some (Browser.CssParser.Color (0uy, 128uy, 0uy, 255uy))
+                && invalidHashOk
+            passed, sprintf "probe=%A color=%A hashSelectors=%A" propValue colorValue invalidHashSelectors
+        | other ->
+            false, sprintf "unexpected stylesheet=%A" other
+    )
+
 let private testContainerRuleParsing () =
     test "@container: rules parsed and indexed" (fun () ->
         let css = "@container sidebar (min-width: 300px) { .card { color: red; } } .other { color: blue; }"
@@ -4624,6 +4655,7 @@ let runAll () =
     testQualifiedLayerNameCascadeOrder()
     testNestedLayerBlocksComposeNames()
     testCdoCdcGuardsIgnored()
+    testCssBadStringRecoveryAndDelimiters()
     testContainerRuleParsing()
     testAnimationShorthand()
     testAnimationShorthandResetsOmittedLonghands()
