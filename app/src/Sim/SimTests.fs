@@ -1518,6 +1518,35 @@ let private testSupportsSelectorFunction () =
         passed, sprintf "flattenRules count=%d selectors=%A (expect selector true, invalid selector false, base true)" rules.Length selectors
     )
 
+let private testSupportsKnownPropertyValueValidation () =
+    test "@supports: known properties validate values" (fun () ->
+        let css = """
+            @supports (position: sticky) { .sticky { color: red; } }
+            @supports (position: center) { .badpos { color: red; } }
+            @supports (overflow: clip) { .clip { color: red; } }
+            @supports (overflow: sideways) { .badoverflow { color: red; } }
+            @supports (width: min-content) { .minc { color: red; } }
+            @supports (width: banana) { .badwidth { color: red; } }
+            @supports (color: oklch(65% 0.2 30)) { .okcolor { color: red; } }
+            @supports (color: no-such-color) { .badcolor { color: red; } }
+            @supports (--theme-token: anything here) { .custom { color: red; } }
+            .base { color: black; }
+        """
+        let stylesheet = Browser.CssParser.parse css
+        let rules = Browser.Cascade.flattenRules 1024.0 768.0 stylesheet
+        let selectorText selector =
+            match selector with
+            | Browser.CssParser.Class cls -> "." + cls
+            | _ -> sprintf "%A" selector
+        let selectors =
+            rules
+            |> List.collect (fun r -> r.Selectors)
+            |> List.map selectorText
+        let expected = [".sticky"; ".clip"; ".minc"; ".okcolor"; ".custom"; ".base"]
+        selectors = expected,
+        sprintf "selectors=%A expected=%A" selectors expected
+    )
+
 let private testFontFaceParsing () =
     test "@font-face: declarations extracted" (fun () ->
         let css = """@font-face { font-family: "MyFont"; src: url(https://example.com/font.woff2); font-weight: bold; font-style: italic; unicode-range: U+0020-007F, U+0100-024F; }"""
@@ -5268,6 +5297,7 @@ let runAll () =
     testSupportsRuleUnknownProperty()
     testSupportsNotCondition()
     testSupportsSelectorFunction()
+    testSupportsKnownPropertyValueValidation()
     testFontFaceParsing()
     testFontFaceUnicodeRangeParsing()
     testFontFaceUrlExtraction()

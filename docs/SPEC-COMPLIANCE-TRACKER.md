@@ -525,11 +525,14 @@ work (per-line/cross-inline bidi, `@layer` nesting/details, quirks-mode layout c
   plumbing and per-origin layer maps once user stylesheets exist.
 
 ### Med
-- [~] `@supports` now value-tests the main feature-query case: `(display: <v>)` checks the value
-  against the display values we actually support, so `(display: grid)`/`(flex)`/`(contents)` are
-  true but `(display: ruby)` is false. Other properties still pass on the property name (no full
-  value grammar — R2). `selector(...)` now runs through the real selector-list parser, so supported
-  selectors (including `:has(...)`) match and malformed selector text fails.
+- [~] `@supports` now value-tests common supported properties instead of accepting every known
+  property name. `display` checks the exact display values we support, and keyword-only properties
+  (`position`, `overflow`, flex alignment/direction, table/layout visibility, object-fit, etc.),
+  colors, lengths, numbers, and integers reject unsupported values. Sim verifies true/false cases
+  for `position`, `overflow`, `width`, modern color values, and custom properties. `selector(...)`
+  runs through the real selector-list parser, so supported selectors (including `:has(...)`) match
+  and malformed selector text fails. Remaining: broad shorthand and full property value grammar
+  coverage (R2).
 - [x] `@media` — most of the audited "gaps" are correct for a light screen UA: `print`/`speech`
   never match (we are `screen`), `prefers-color-scheme` follows `MediaEnvironment`, and
   `em`/`rem` resolving against 16px is per-spec (media-query font-size is the initial value).

@@ -1475,6 +1475,130 @@ let private evaluateSupportsSelectorFunction (condition: string) =
     else
         false
 
+let private supportedDisplayValues =
+    Set.ofList [
+        "block"; "inline"; "inline-block"; "flex"; "inline-flex"; "grid"; "inline-grid"
+        "flow-root"; "none"; "table"; "inline-table"; "table-row"; "table-cell"
+        "table-row-group"; "table-header-group"; "table-footer-group"; "table-column"
+        "table-column-group"; "table-caption"; "list-item"; "run-in"; "contents"
+        "block flow"; "inline flow"; "block flow-root"; "inline flow-root"
+        "block flex"; "inline flex"; "block grid"; "inline grid"; "block table"; "inline table"
+    ]
+
+let private supportedKeywordValues =
+    Map.ofList [
+        "position", Set.ofList ["static"; "relative"; "absolute"; "fixed"; "sticky"]
+        "overflow", Set.ofList ["visible"; "hidden"; "scroll"; "auto"; "clip"]
+        "overflow-x", Set.ofList ["visible"; "hidden"; "scroll"; "auto"; "clip"]
+        "overflow-y", Set.ofList ["visible"; "hidden"; "scroll"; "auto"; "clip"]
+        "box-sizing", Set.ofList ["content-box"; "border-box"]
+        "text-align", Set.ofList ["left"; "right"; "center"; "justify"; "start"; "end"]
+        "text-align-last", Set.ofList ["auto"; "left"; "right"; "center"; "justify"; "start"; "end"]
+        "white-space", Set.ofList ["normal"; "nowrap"; "pre"; "pre-wrap"; "pre-line"; "break-spaces"]
+        "word-break", Set.ofList ["normal"; "break-all"; "keep-all"]
+        "overflow-wrap", Set.ofList ["normal"; "break-word"; "anywhere"]
+        "text-overflow", Set.ofList ["clip"; "ellipsis"]
+        "text-transform", Set.ofList ["none"; "uppercase"; "lowercase"; "capitalize"]
+        "flex-direction", Set.ofList ["row"; "column"; "row-reverse"; "column-reverse"]
+        "flex-wrap", Set.ofList ["nowrap"; "wrap"; "wrap-reverse"]
+        "justify-content", Set.ofList ["flex-start"; "flex-end"; "start"; "end"; "self-start"; "self-end"; "left"; "right"; "center"; "space-between"; "space-around"; "space-evenly"]
+        "align-items", Set.ofList ["flex-start"; "flex-end"; "start"; "end"; "self-start"; "self-end"; "center"; "stretch"; "baseline"]
+        "align-content", Set.ofList ["flex-start"; "flex-end"; "center"; "space-between"; "space-around"; "space-evenly"; "stretch"]
+        "align-self", Set.ofList ["auto"; "flex-start"; "flex-end"; "start"; "end"; "self-start"; "self-end"; "center"; "stretch"; "baseline"]
+        "float", Set.ofList ["none"; "left"; "right"]
+        "clear", Set.ofList ["none"; "left"; "right"; "both"]
+        "visibility", Set.ofList ["visible"; "hidden"; "collapse"]
+        "table-layout", Set.ofList ["auto"; "fixed"]
+        "border-collapse", Set.ofList ["separate"; "collapse"]
+        "vertical-align", Set.ofList ["top"; "middle"; "bottom"; "text-top"; "text-bottom"; "baseline"; "sub"; "super"; "sup"]
+        "object-fit", Set.ofList ["fill"; "contain"; "cover"; "none"; "scale-down"]
+        "resize", Set.ofList ["none"; "both"; "horizontal"; "vertical"]
+        "user-select", Set.ofList ["auto"; "text"; "none"; "all"]
+        "pointer-events", Set.ofList ["auto"; "none"]
+        "mix-blend-mode", Set.ofList ["normal"; "multiply"; "screen"; "overlay"; "darken"; "lighten"; "color-dodge"; "color-burn"; "hard-light"; "soft-light"; "difference"; "exclusion"; "hue"; "saturation"; "color"; "luminosity"]
+        "appearance", Set.ofList ["none"; "auto"]
+        "touch-action", Set.ofList ["auto"; "none"; "pan-x"; "pan-y"; "manipulation"]
+        "scroll-behavior", Set.ofList ["auto"; "smooth"]
+        "overscroll-behavior", Set.ofList ["auto"; "contain"; "none"]
+        "hyphens", Set.ofList ["none"; "manual"; "auto"]
+        "content-visibility", Set.ofList ["visible"; "auto"; "hidden"]
+        "direction", Set.ofList ["ltr"; "rtl"]
+        "writing-mode", Set.ofList ["horizontal-tb"; "vertical-rl"; "vertical-lr"]
+        "text-orientation", Set.ofList ["mixed"; "upright"; "sideways"]
+        "unicode-bidi", Set.ofList ["normal"; "embed"; "isolate"; "bidi-override"; "isolate-override"; "plaintext"]
+        "isolation", Set.ofList ["auto"; "isolate"]
+        "backface-visibility", Set.ofList ["visible"; "hidden"]
+        "color-scheme", Set.ofList ["light"; "dark"; "normal"]
+    ]
+
+let private supportedCssWideKeywords =
+    Set.ofList ["inherit"; "initial"; "unset"; "revert"; "revert-layer"]
+
+let private supportsCssWideKeyword value =
+    Set.contains value supportedCssWideKeywords
+
+let private supportsColorValue value =
+    match CssParser.parseValue value with
+    | CssParser.Color _ | CssParser.CurrentColor -> true
+    | _ -> false
+
+let private supportsLengthValue allowNegative allowUnitless value =
+    match CssParser.parseValue value with
+    | CssParser.Length (n, unit) ->
+        (allowNegative || n >= 0.0)
+        && ((allowUnitless && unit = "") || unit = "%" || (Units.lengthToPixels Units.Context.defaults n unit |> Option.isSome))
+    | CssParser.Calc expr ->
+        match Units.evalCalcTyped { Units.Context.defaults with ContainingWidth = Some 100.0; ContainingHeight = Some 100.0 } expr with
+        | Some (_, true) -> true
+        | _ -> false
+    | _ -> false
+
+let private supportsNumberValue allowNegative value =
+    match CssParser.parseValue value with
+    | CssParser.Length (n, "") -> allowNegative || n >= 0.0
+    | CssParser.Keyword s ->
+        match System.Double.TryParse(s, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture) with
+        | true, n -> allowNegative || n >= 0.0
+        | _ -> false
+    | _ -> false
+
+let private supportsIntegerValue allowNegative (value: string) =
+    match System.Int32.TryParse(value, System.Globalization.NumberStyles.Integer, System.Globalization.CultureInfo.InvariantCulture) with
+    | true, n -> allowNegative || n >= 0
+    | _ -> false
+
+let private supportsKnownPropertyValue prop value =
+    if supportsCssWideKeyword value then true
+    else
+        match prop with
+        | "display" -> Set.contains value supportedDisplayValues
+        | "color" | "background-color" | "outline-color" | "caret-color" | "accent-color"
+        | "text-decoration-color" | "border-top-color" | "border-right-color" | "border-bottom-color" | "border-left-color"
+        | "column-rule-color" -> supportsColorValue value
+        | "width" | "height" | "min-width" | "max-width" | "min-height" | "max-height"
+        | "flex-basis" | "column-width" ->
+            value = "auto"
+            || value = "min-content"
+            || value = "max-content"
+            || value = "fit-content"
+            || supportsLengthValue false false value
+        | "top" | "right" | "bottom" | "left" | "margin" | "margin-top" | "margin-right" | "margin-bottom" | "margin-left"
+        | "letter-spacing" | "word-spacing" | "text-indent" | "outline-offset" ->
+            value = "auto" || value = "normal" || supportsLengthValue true false value
+        | "padding" | "padding-top" | "padding-right" | "padding-bottom" | "padding-left"
+        | "gap" | "row-gap" | "column-gap" | "border-radius" | "outline-width"
+        | "border-top-width" | "border-right-width" | "border-bottom-width" | "border-left-width"
+        | "column-rule-width" | "overflow-clip-margin" ->
+            value = "normal" || value = "thin" || value = "medium" || value = "thick" || supportsLengthValue false false value
+        | "font-size" -> value = "larger" || value = "smaller" || value = "medium" || supportsLengthValue false false value
+        | "line-height" -> value = "normal" || supportsLengthValue false true value
+        | "opacity" | "flex-grow" | "flex-shrink" -> supportsNumberValue false value
+        | "order" | "z-index" | "orphans" | "widows" -> value = "auto" || supportsIntegerValue true value
+        | _ ->
+            match Map.tryFind prop supportedKeywordValues with
+            | Some values -> Set.contains value values
+            | None -> true
+
 /// Evaluate @supports condition: checks if (property: value) pairs reference known CSS properties
 let rec evaluateSupportsCondition (condition: string) : bool =
     let c = condition.Trim()
@@ -1498,24 +1622,10 @@ let rec evaluateSupportsCondition (condition: string) : bool =
             let prop = inner.Substring(0, colonIdx).Trim().ToLowerInvariant()
             let value = inner.Substring(colonIdx + 1).Trim().ToLowerInvariant()
             // Vendor-prefixed → unsupported; custom props always supported.
-            if prop.StartsWith("-") then false
-            elif prop.StartsWith("--") then true
+            if prop.StartsWith("--") then true
+            elif prop.StartsWith("-") then false
             elif not (knownSupportsProperties.Contains(prop)) then false
-            else
-                // Beyond the property name, value-test the feature-query cases where our support
-                // is value-specific, so e.g. `@supports (display: grid)` is true but
-                // `(display: ruby)` is false. Other properties pass on the name (we lack a full
-                // value grammar — see R2).
-                match prop with
-                | "display" ->
-                    (match value with
-                     | "block" | "inline" | "inline-block" | "flex" | "inline-flex" | "grid"
-                     | "inline-grid" | "flow-root" | "none" | "table" | "inline-table" | "table-row"
-                     | "table-cell" | "table-row-group" | "table-header-group" | "table-footer-group"
-                     | "table-column" | "table-column-group" | "table-caption" | "list-item" | "run-in"
-                     | "contents" -> true
-                     | _ -> value.StartsWith("block ") || value.StartsWith("inline "))  // two-value
-                | _ -> true
+            else supportsKnownPropertyValue prop value
         else
             false  // Can't parse, don't match
 
