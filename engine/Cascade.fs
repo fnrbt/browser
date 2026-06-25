@@ -2101,6 +2101,30 @@ let expandShorthand (decl: MatchedDecl) : MatchedDecl list =
                     results.Add({ decl with Property = "list-style-position"; Value = Keyword partLower })
             if results.Count > 0 then List.ofSeq results else [decl]
         | _ -> [decl]
+    | "text-decoration" ->
+        // text-decoration shorthand: line || style || color. The style model carries one
+        // decoration line, so this preserves the existing single-line behavior while
+        // allowing common forms such as `underline dotted`.
+        match decl.Value with
+        | Keyword value ->
+            let parts = value.Split([|' '|], System.StringSplitOptions.RemoveEmptyEntries)
+            let results = ResizeArray<MatchedDecl>()
+            let lineKeywords = set ["none"; "underline"; "overline"; "line-through"]
+            let styleKeywords = set ["solid"; "double"; "dotted"; "dashed"; "wavy"]
+            for part in parts do
+                let partLower = part.ToLowerInvariant()
+                if Set.contains partLower lineKeywords then
+                    results.Add({ decl with Property = "text-decoration-line"; Value = Keyword partLower })
+                elif Set.contains partLower styleKeywords then
+                    results.Add({ decl with Property = "text-decoration-style"; Value = Keyword partLower })
+                else
+                    let colorValue = CssParser.parseValue part
+                    match colorValue with
+                    | Color _ | CurrentColor ->
+                        results.Add({ decl with Property = "text-decoration-color"; Value = colorValue })
+                    | _ -> ()
+            if results.Count > 0 then List.ofSeq results else [decl]
+        | _ -> [decl]
     | "animation" ->
         // animation shorthand: name duration [timing] [delay] [iteration-count] [direction] [fill-mode] [play-state]
         match decl.Value with

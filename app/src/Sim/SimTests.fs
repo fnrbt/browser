@@ -1738,7 +1738,7 @@ let private testRelativeFontSizeKeywords () =
     )
 
 let private testUaInlineElementDefaults () =
-    test "UA defaults for q/nobr/pre[wrap]" (fun () ->
+    test "UA defaults for q/nobr/pre[wrap]/abbr[title]" (fun () ->
         let sheet = Browser.CssParser.parse Browser.UserAgentCss.css
         let prevUaCount = Browser.Cascade.documentUaRuleCount
         Browser.Cascade.documentUaRuleCount <- sheet.Length
@@ -1749,6 +1749,8 @@ let private testUaInlineElementDefaults () =
 
             let nobrStyle, _ = styleOf (Browser.Dom.Element ("nobr", Browser.Dom.HTML, [], []))
             let preWrapStyle, _ = styleOf (Browser.Dom.Element ("pre", Browser.Dom.HTML, [("wrap", "")], []))
+            let abbrStyle, _ = styleOf (Browser.Dom.Element ("abbr", Browser.Dom.HTML, [("title", "abbreviation")], []))
+            let plainAbbrStyle, _ = styleOf (Browser.Dom.Element ("abbr", Browser.Dom.HTML, [], []))
             let qElem = Browser.Dom.Element ("q", Browser.Dom.HTML, [], [])
             let _, qComputed = styleOf qElem
             let beforeContent =
@@ -1761,9 +1763,12 @@ let private testUaInlineElementDefaults () =
             let passed =
                 nobrStyle.WhiteSpace = Some "nowrap"
                 && preWrapStyle.WhiteSpace = Some "pre-wrap"
+                && abbrStyle.TextDecoration.Line = Browser.Style.Underline
+                && abbrStyle.TextDecoration.Style = Browser.Style.DecoDotted
+                && plainAbbrStyle.TextDecoration.Line = Browser.Style.NoDecoration
                 && beforeContent = Some Browser.Style.ContentOpenQuote
                 && afterContent = Some Browser.Style.ContentCloseQuote
-            passed, sprintf "nobr=%A pre[wrap]=%A before=%A after=%A" nobrStyle.WhiteSpace preWrapStyle.WhiteSpace beforeContent afterContent
+            passed, sprintf "nobr=%A pre[wrap]=%A abbr=%A plainAbbr=%A before=%A after=%A" nobrStyle.WhiteSpace preWrapStyle.WhiteSpace abbrStyle.TextDecoration plainAbbrStyle.TextDecoration beforeContent afterContent
         finally
             Browser.Cascade.documentUaRuleCount <- prevUaCount
     )

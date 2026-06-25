@@ -306,9 +306,8 @@ work (per-line/cross-inline bidi, `@layer` nesting/details, quirks-mode layout c
   (highlighted text renders with a yellow background); sim 137/137, storage 44/44.**
   `font-size:larger/smaller` now resolves relative to the parent and UA `big`/`small` use those
   keywords. UA `q` now emits generated open/close quotes, `nobr` uses `white-space:nowrap`, and
-  `pre[wrap]` uses `white-space:pre-wrap`. Still missing: `abbr[title]` underline
-  (attempted `text-decoration: underline dotted` — the dotted-underline does not render, so the
-  rule was inert and dropped), details/summary marker; non-spec `dt{bold}`; `hr`
+  `pre[wrap]` uses `white-space:pre-wrap`. `abbr[title]` now gets a dotted underline via
+  `text-decoration` shorthand expansion. Still missing: details/summary marker; non-spec `dt{bold}`; `hr`
   border not `inset`.
 
 ## 3. CSS Syntax (`CssParser.fs`) vs Syntax-3

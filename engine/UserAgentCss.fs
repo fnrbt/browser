@@ -73,6 +73,7 @@ pre[wrap] { white-space: pre-wrap; }
 nobr { white-space: nowrap; }
 q::before { content: open-quote; }
 q::after { content: close-quote; }
+abbr[title] { text-decoration: underline dotted; }
 
 /* Links — kept at element specificity (no origin tier yet, so a higher-specificity
    a:link UA rule would wrongly beat author `a {…}` rules). */
