@@ -1676,6 +1676,37 @@ let rec private layoutIncrementalWithBidi
                     let lines = wrapChildren childList
                     let lines = if flexWrap = WrapReverse then List.rev lines else lines
 
+                    let flexItemBaseline (box: MLayoutBox) =
+                        let rec firstTextOffset accY (b: MLayoutBox) =
+                            if b.tag = "text" then Some (accY, b)
+                            else b.children |> List.tryPick (fun child -> firstTextOffset (accY + child.y) child)
+                        if isReplacedTag box.tag then box.height
+                        else
+                            match firstTextOffset 0.0 box with
+                            | Some (textY, textBox) -> textY + textBaseline textBox.style
+                            | None -> box.height
+
+                    let baselineLineCrossSize (items: MLayoutBox list) =
+                        let baselineItems =
+                            if isRow then
+                                items
+                                |> List.filter (fun c -> (c.style.AlignSelf |> Option.defaultValue alignItems) = AlignBaseline)
+                            else []
+                        if baselineItems.IsEmpty then None
+                        else
+                            let lineBaseline =
+                                baselineItems
+                                |> List.map (fun c -> c.style.BoxModel.Margin.Top + flexItemBaseline c)
+                                |> List.max
+                            let baselineCross =
+                                baselineItems
+                                |> List.map (fun c ->
+                                    let m = c.style.BoxModel.Margin
+                                    let b = flexItemBaseline c
+                                    lineBaseline + max 0.0 (c.height - b) + m.Bottom)
+                                |> List.max
+                            Some baselineCross
+
                     // Layout each line and compute line sizes
                     let layoutLine (lineItems: MLayoutBox list) : (MLayoutBox * float) list * float =
                         // Calculate total basis using flex-basis if set, otherwise natural size
@@ -1789,10 +1820,15 @@ let rec private layoutIncrementalWithBidi
                         // otherwise the container is too short and swallows the margin.
                         let lineCrossSize =
                             if lineItems.IsEmpty then 0.0
-                            else lineItems |> List.map (fun c ->
-                                let m = c.style.BoxModel.Margin
-                                let crossMargin = if isRow then m.Top + m.Bottom else m.Left + m.Right
-                                (if isRow then c.height else c.width) + crossMargin) |> List.max
+                            else
+                                let outerCross =
+                                    lineItems |> List.map (fun c ->
+                                        let m = c.style.BoxModel.Margin
+                                        let crossMargin = if isRow then m.Top + m.Bottom else m.Left + m.Right
+                                        (if isRow then c.height else c.width) + crossMargin) |> List.max
+                                match baselineLineCrossSize lineItems with
+                                | Some baselineCross -> max outerCross baselineCross
+                                | None -> outerCross
                         (clampedItems, lineCrossSize)
 
                     let laidOutLines = lines |> List.map layoutLine
@@ -1873,6 +1909,16 @@ let rec private layoutIncrementalWithBidi
 
                     for (lineIdx, (lineItemsWithSize, _)) in laidOutLines |> List.indexed do
                         let lineCrossSize = stretchedLineCrossSizes.[lineIdx]
+                        let lineBaseline =
+                            if isRow then
+                                let baselineItems =
+                                    lineItemsWithSize
+                                    |> List.choose (fun (c, _) ->
+                                        if (c.style.AlignSelf |> Option.defaultValue alignItems) = AlignBaseline then
+                                            Some (c.style.BoxModel.Margin.Top + flexItemBaseline c)
+                                        else None)
+                                if baselineItems.IsEmpty then None else Some (baselineItems |> List.max)
+                            else None
                         // Apply justify-content for this line (include margins in total)
                         let lineMainSize =
                             (lineItemsWithSize |> List.sumBy (fun (c, sz) ->
@@ -1945,7 +1991,10 @@ let rec private layoutIncrementalWithBidi
                                 | AlignFlexStart -> 0.0
                                 | AlignFlexEnd -> lineCrossSize - childOuterCross
                                 | AlignCenter -> (lineCrossSize - childOuterCross) / 2.0
-                                | AlignBaseline -> 0.0  // TODO: proper baseline alignment
+                                | AlignBaseline ->
+                                    match lineBaseline with
+                                    | Some baseline when isRow -> baseline - (childMargin.Top + flexItemBaseline childBox)
+                                    | _ -> 0.0
                                 | AlignStretch -> 0.0
 
                             // Apply relative/sticky positioning offset

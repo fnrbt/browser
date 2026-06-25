@@ -2902,6 +2902,43 @@ let private textBoxes (box: Browser.IncrementalLayout.MLayoutBox) =
     collect box
     found |> Seq.toList
 
+let private testFlexBaselineAlignment () =
+    test "Flex align-items:baseline aligns text baselines" (fun () ->
+        let html = """<html><head><style>
+            body { margin: 0; }
+            #row { display: flex; align-items: baseline; font-family: sans-serif; line-height: 1; }
+            #big { font-size: 40px; }
+            #small { font-size: 20px; }
+        </style></head><body><div id="row"><div id="big">Big</div><div id="small">Small</div></div></body></html>"""
+        let root = layoutFor html 300.0
+        let rec findById id absX absY (box: Browser.IncrementalLayout.MLayoutBox) =
+            let x = absX + box.x
+            let y = absY + box.y
+            if box.attrs.TryFind "id" = Some id then Some (box, x, y)
+            else box.children |> List.tryPick (findById id x y)
+        let firstTextBaseline absY (box: Browser.IncrementalLayout.MLayoutBox) =
+            let rec findText y (b: Browser.IncrementalLayout.MLayoutBox) =
+                if b.tag = "text" then Some (y, b)
+                else b.children |> List.tryPick (fun child -> findText (y + child.y) child)
+            match findText 0.0 box with
+            | Some (textY, textBox) ->
+                let metrics = Browser.FontCache.metricsForStyle textBox.style
+                let fontHeight = metrics.Ascender + abs metrics.Descender
+                let lineHeight = textBox.style.FontSize * (textBox.style.LineHeight |> Option.defaultValue 1.15)
+                Some (absY + textY + metrics.Ascender + (lineHeight - fontHeight) / 2.0)
+            | None -> None
+        match findById "big" 0.0 0.0 root, findById "small" 0.0 0.0 root with
+        | Some (big, _, bigY), Some (small, _, smallY) ->
+            match firstTextBaseline bigY big, firstTextBaseline smallY small with
+            | Some bigBaseline, Some smallBaseline ->
+                let baselinesAligned = abs (bigBaseline - smallBaseline) < 1.0
+                let smallShiftedDown = smallY > bigY + 5.0
+                let passed = baselinesAligned && smallShiftedDown
+                passed, sprintf "bigY=%.2f smallY=%.2f baselines=(%.2f, %.2f)" bigY smallY bigBaseline smallBaseline
+            | _ -> false, "Could not find text baselines"
+        | _ -> false, "Could not find flex item boxes"
+    )
+
 let private testVerticalAlignTextTopBottom () =
     test "vertical-align:text-top/text-bottom moves inline boxes" (fun () ->
         let html = """<html><head><style>
@@ -4868,6 +4905,7 @@ let runAll () =
     printfn "--- Layout (Extended) ---"
     testFlexboxGap()
     testNestedFlexbox()
+    testFlexBaselineAlignment()
     testInlineBlockLayout()
     testCssClassSelector()
     testDescendantVsCompoundSelector()

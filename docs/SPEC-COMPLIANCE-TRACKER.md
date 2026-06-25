@@ -655,10 +655,11 @@ work (per-line/cross-inline bidi, `@layer` nesting/details, quirks-mode layout c
   unaffected); sim 137/137. Column-axis (min-height:auto) automatic minimum still TODO.
 
 ### Med
-- [~] `align-items:baseline` stubbed to 0 (`:1603`); justify-content disabled in shrink-to-fit
-  (`:1566`); wrap uses raw basis. **Fixed: `flex: 1 200px` now puts the length in flex-basis
-  (not shrink); `flex-flow: <dir> || <wrap>` is expanded (order-independent);
-  `align-content: space-evenly` added (type + parse + cross-axis distribution).**
+- [~] `align-items:baseline` now aligns row flex items on their first text baseline instead of
+  using the flex-start stub; verified by a layout regression with mixed font sizes. `flex: 1 200px`
+  now puts the length in flex-basis (not shrink); `flex-flow: <dir> || <wrap>` is expanded
+  (order-independent); `align-content: space-evenly` added (type + parse + cross-axis distribution).
+  Still: column-axis baseline, justify-content disabled in shrink-to-fit, wrap uses raw basis.
 - [x] **Correct**: row/column axis swap, wrap line-breaking, justify-content values, align
   stretch/start/end/center, `order`.
 
