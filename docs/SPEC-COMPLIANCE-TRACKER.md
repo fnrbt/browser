@@ -117,17 +117,21 @@ HTML tree construction — adoption agency / foster parenting / implied html-hea
   foster parenting, the adoption agency (bubble-close + reconstruct), `<p>` implicit close, RCDATA
   `title`/`textarea`, CDATA, and now Comment nodes all work. Remaining: the formal insertion-mode/
   stack-of-open-elements rewrite (a from-scratch state machine) and DOCTYPE quirks detection.
-- [~] **R5 — Duplicated subsystems.** UA-default scaling FIXED (headings use `em` in the UA sheet).
-  Text systems: the **drift-prone duplication is removed** — char-break and UAX-14 hyphen/solidus
-  splitting are now shared primitives (`TextLayout.splitAtCharBoundaries`/`splitAtBreakOpportunities`)
-  called by both the measurement path (`layoutSegmentsWithBreak`) and the on-screen inline FC
-  (`buildLineBoxesWithFloats`). Remaining: the two still have separate *line-break decision* loops.
-  Fully collapsing them is blocked structurally — the inline FC's break is coupled to vertical
-  position (a line's available width depends on which floats it overlaps, which depends on prior
-  lines' heights), and the measurement path can't route through the inline FC (it would recurse,
-  and it's the lighter hot path). So a single engine needs the inline FC's break decision decoupled
-  from its float-aware positioning — a larger refactor with smaller marginal payoff now that the
-  drift source is shared.
+- [x] **R5 — Duplicated subsystems (text line-breaking).** UA-default scaling FIXED (headings use
+  `em` in the UA sheet). The two parallel line engines are **unified**: there is now ONE greedy
+  line-breaker, `TextLayout.breakIntoLines`, parameterized over an opaque payload and two float
+  callbacks (`widthAt` / `dropBelow`). Both callers route their break DECISION through it —
+  the on-screen inline FC (`buildLineBoxesWithFloats`, passing float-aware width + drop-below) and
+  the measurement/paint wrapper (`layoutSegmentsWithBreak`, passing a constant width). Each keeps
+  only its own concerns layered on top: the inline FC its box prep + text-align; the wrapper its
+  forced-newline/blank-line handling, CJK spacing, over-wide word pre-splitting, and finalizeLine
+  positioning (justify / text-align-last). The float-vs-position coupling that blocked this is
+  handled inside the shared loop (it asks `widthAt currentY lineHeight` per line). Char-break and
+  UAX-14 hyphen/solidus splitting were already shared primitives. Both hand-written greedy
+  `buildLines` loops are deleted. Net: the inline FC, layout sizing, and paint glyph wrapping break
+  identically by construction. (137/137 sim; render pixel-identical pre/post — stash A/B verified.)
+  Note: pre-existing Paint-path quirks unaffected by this refactor (pre-wrap `\n\n` blank line not
+  rendered; `text-align-last` not wired through paint) remain as separate, smaller items.
 
 ## Top fixes by impact
 
