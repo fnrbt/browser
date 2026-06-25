@@ -2450,17 +2450,20 @@ let rec layoutIncremental
                     // own span when it has none. Empty when the table has no column elements, so
                     // tables without <col>/<colgroup> are completely unaffected.
                     let colWidthHints =
-                        let hints = ResizeArray<float option>()
-                        let addCols span (w: float option) = for _ in 1 .. max 1 span do hints.Add(w)
+                        let hints = ResizeArray<float option * float option>()
+                        let addCols span (box: MLayoutBox) =
+                            let hint = (absoluteStyleWidth box, specifiedWidthPercent box)
+                            for _ in 1 .. max 1 span do hints.Add(hint)
                         for child in childList do
                             if isTableColumn child then
-                                addCols (getSpan "span" child) (absoluteStyleWidth child)
+                                addCols (getSpan "span" child) child
                             elif isTableColumnGroup child then
                                 let cols = child.children |> List.filter isTableColumn
-                                if cols.IsEmpty then addCols (getSpan "span" child) (absoluteStyleWidth child)
-                                else for c in cols do addCols (getSpan "span" c) (absoluteStyleWidth c)
+                                if cols.IsEmpty then addCols (getSpan "span" child) child
+                                else for c in cols do addCols (getSpan "span" c) c
                         hints
-                    let colWidthAt col = if col >= 0 && col < colWidthHints.Count then colWidthHints.[col] else None
+                    let colWidthAt col = if col >= 0 && col < colWidthHints.Count then fst colWidthHints.[col] else None
+                    let colWidthPercentAt col = if col >= 0 && col < colWidthHints.Count then snd colWidthHints.[col] else None
 
                     // Build cell grid with rowspan/colspan tracking
                     // occupancy.(row, col) = Some (originRow, originCol, cell) if occupied
@@ -2770,7 +2773,7 @@ let rec layoutIncremental
 
                     // Track which columns have explicit CSS widths
                     let colHasExplicitWidth = Array.init numCols (fun col ->
-                        if (colWidthAt col).IsSome then true else
+                        if (colWidthAt col).IsSome || (colWidthPercentAt col).IsSome then true else
                         let mutable hasExplicit = false
                         for rowIdx in 0 .. numRows - 1 do
                             match grid.[rowIdx, col] with
@@ -2796,7 +2799,7 @@ let rec layoutIncremental
                     let availableForCols = tableWidth - spacingWidth - inset.Left - inset.Right
                     let percentColumnWidths =
                         Array.init numCols (fun col ->
-                            let mutable pct = None
+                            let mutable pct = colWidthPercentAt col
                             for rowIdx in 0 .. numRows - 1 do
                                 match grid.[rowIdx, col] with
                                 | Some (cell, colspan, _, _, originCol) when originCol = col && colspan = 1 ->

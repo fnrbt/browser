@@ -1542,6 +1542,32 @@ let private testTablePercentCellWidthsUseTableWidth () =
         sprintf "cellRed=%d cellLeak=%d cellGreen=%d" cellRed cellRedLeak cellGreen
     )
 
+let private testTablePercentColumnWidthsUseTableWidth () =
+    test "table percentage column widths use table width" (fun () ->
+        let html = """<html><head><style>
+            body { margin: 0; background: white; }
+            table { width: 200px; border-spacing: 0; table-layout: auto; margin: 0; }
+            col.wide { width: 50%; }
+            td { height: 20px; padding: 0; }
+            .red { background: red; }
+            .green { background: green; }
+        </style></head><body>
+            <table>
+                <colgroup><col class="wide"><col></colgroup>
+                <tr><td class="red"></td><td class="green"></td></tr>
+            </table>
+        </body></html>"""
+        let fb = renderOnce html 260 40
+        let red = Color.rgba 255uy 0uy 0uy 255uy
+        let green = Color.rgba 0uy 128uy 0uy 255uy
+        let redWide = countColor fb 5 5 90 10 red 30
+        let redLeak = countColor fb 120 5 50 10 red 30
+        let greenRemainder = countColor fb 130 5 50 10 green 30
+        let passed = redWide > 800 && redLeak = 0 && greenRemainder > 400
+        passed,
+        sprintf "redWide=%d redLeak=%d greenRemainder=%d" redWide redLeak greenRemainder
+    )
+
 let private testAnonymousTableCellsFormRow () =
     test "anonymous table cells form a row" (fun () ->
         let html = """<html><head><style>
@@ -4085,6 +4111,7 @@ let runAll () =
     testBackgroundShorthandContentBoxClip()
     testDisplayTableColumnSizesCssTables()
     testTablePercentCellWidthsUseTableWidth()
+    testTablePercentColumnWidthsUseTableWidth()
     testAnonymousTableCellsFormRow()
     testInlineTableStaysInlineLevel()
     testRunInDisplayComputed()
