@@ -1402,6 +1402,44 @@ let private testLayerStatementForm () =
         passed, sprintf "flattenRules count=%d (expect 1)" rules.Length
     )
 
+let private testNestedMediaLayerCascadeOrder () =
+    test "@layer: nested @media rules keep layer order" (fun () ->
+        let html = """<html><head><style>
+            @layer base, utilities;
+            @media screen { @layer base { #target { color: red; } } }
+            @layer utilities { #target { color: blue; } }
+        </style></head><body><div id="target">Layered</div></body></html>"""
+        let computed = computeStyleForId html "target"
+        let color = getStr computed "color"
+        let passed = color = "rgb(0, 0, 255)"
+        passed, sprintf "color=%s (expect blue from later utilities layer)" color
+    )
+
+let private testIndexedNestedSupportsLayerCascadeOrder () =
+    test "@layer: indexed nested @supports rules keep layer order" (fun () ->
+        let css = """
+            @layer base, utilities;
+            @supports (display: flex) { @layer base { #target { color: red; } } }
+            @layer utilities { #target { color: blue; } }
+        """
+        let stylesheet = Browser.CssParser.parse css
+        let indexed = Browser.Cascade.indexStylesheet stylesheet
+        let elem = Browser.Dom.Element("div", Browser.Dom.HTML, ["id", "target"], [])
+        let computed =
+            Browser.Cascade.computeElementStyleIndexed
+                Browser.Units.Context.defaults
+                indexed
+                elem
+                Map.empty
+                None
+                None
+                None
+                []
+        let color = getStr computed "color"
+        let passed = color = "rgb(0, 0, 255)"
+        passed, sprintf "color=%s (expect blue from later utilities layer)" color
+    )
+
 let private testCdoCdcGuardsIgnored () =
     test "CSS parser ignores top-level CDO/CDC guards" (fun () ->
         let css = ".before { color: blue; } <!-- .guarded { color: red; } --> .after { color: green; }"
@@ -4227,6 +4265,8 @@ let runAll () =
     testFontFaceUrlExtraction()
     testLayerRuleParsing()
     testLayerStatementForm()
+    testNestedMediaLayerCascadeOrder()
+    testIndexedNestedSupportsLayerCascadeOrder()
     testCdoCdcGuardsIgnored()
     testContainerRuleParsing()
     testAnimationShorthand()

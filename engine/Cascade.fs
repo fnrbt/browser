@@ -1464,10 +1464,64 @@ let rec flattenRules (viewportWidth: float) (viewportHeight: float) (items: Styl
             []
         | _ -> [])
 
+let private collectLayeredStyleDecls
+    (viewportWidth: float)
+    (viewportHeight: float)
+    (collectRuleDecls: int -> CssParser.Rule -> MatchedDecl list)
+    (items: StyleSheetItem list)
+    : MatchedDecl list =
+    let mutable nameToIndex = Map.empty<string, int>
+    let mutable nextLayer = 0
+    let registerName n =
+        match Map.tryFind n nameToIndex with
+        | Some existing -> existing
+        | None ->
+            let i = nextLayer
+            nameToIndex <- Map.add n i nameToIndex
+            nextLayer <- nextLayer + 1
+            i
+    let registerAnonymous () =
+        let i = nextLayer
+        nextLayer <- nextLayer + 1
+        i
+    let results = ResizeArray<MatchedDecl>()
+    let addDecls activeLayer decls =
+        match activeLayer with
+        | Some layerOrder ->
+            decls |> List.iter (fun d -> results.Add { d with LayerOrder = layerOrder })
+        | None ->
+            decls |> List.iter results.Add
+
+    let rec collectItems activeLayer ruleIdx items =
+        let mutable nextRuleIdx = ruleIdx
+        for item in items do
+            match item with
+            | CssParser.NormalRule rule ->
+                collectRuleDecls (nextRuleIdx * 1000) rule |> addDecls activeLayer
+                nextRuleIdx <- nextRuleIdx + 1
+            | CssParser.MediaRule mediaRule ->
+                if evaluateMediaQuery mediaRule.Query viewportWidth viewportHeight then
+                    nextRuleIdx <- collectItems activeLayer nextRuleIdx mediaRule.Items
+            | CssParser.SupportsRule sr ->
+                if evaluateSupportsCondition sr.Condition then
+                    nextRuleIdx <- collectItems activeLayer nextRuleIdx sr.Items
+            | CssParser.LayerRule lr ->
+                let layerOrder =
+                    match lr.Name with
+                    | Some n -> registerName n
+                    | None -> registerAnonymous ()
+                nextRuleIdx <- collectItems (Some layerOrder) nextRuleIdx lr.Items
+            | CssParser.LayerStatement names ->
+                for n in names do registerName n |> ignore
+            | _ -> ()
+        nextRuleIdx
+
+    collectItems None 0 items |> ignore
+    results |> Seq.toList
+
 /// Match stylesheet rules against element (with optional interactive state and sibling context)
 let matchRules (stylesheet: StyleSheet) (elem: Element) (interactiveState: MutableDom.InteractiveState option) (siblingCtx: SiblingContext option) (matchCtx: MatchContext option) (viewportWidth: float) (viewportHeight: float) : MatchedDecl list =
-    flattenRules viewportWidth viewportHeight stylesheet
-    |> List.mapi (fun ruleIdx rule ->
+    let collectRuleDecls orderBase (rule: CssParser.Rule) =
         let matched = rule.Selectors |> List.tryFind (matches elem interactiveState siblingCtx matchCtx)
         match matched with
         | Some selector ->
@@ -1478,25 +1532,30 @@ let matchRules (stylesheet: StyleSheet) (elem: Element) (interactiveState: Mutab
                     Property = decl.Property
                     Value = decl.Value
                     Specificity = spec
-                    Order = ruleIdx * 1000 + declIdx  // Source order
+                    Order = orderBase + declIdx
                     Important = decl.Important
                     LayerOrder = -1
                     IsUA = false
                 })
-        | None -> [])
-    |> List.concat
+        | None -> []
+    collectLayeredStyleDecls viewportWidth viewportHeight collectRuleDecls stylesheet
 
-/// Assign each top-level @layer in OtherRules a precedence index (CSS Cascade §6.1).
-/// Layers are ordered by first appearance of their name (anonymous layers each get a
-/// fresh index); a re-opened named layer reuses its original index. Statement-form
-/// @layer a, b, c; pre-registers names in declared order (so blocks reopening them
-/// reuse those slots). Returns a map ItemIndex -> layerIndex covering only block-form
-/// LayerRule items; callers default missing items to -1 (unlayered). NOTE: layers
-/// nested inside @media/@supports are not yet captured — those rules stay unlayered.
-let computeLayerOrders (otherRules: IndexedStyleSheetItem list) : Map<int, int> =
+/// Recursively collect declarations from indexed conditional/group rules while carrying
+/// CSS cascade layer order. Layers are ordered by first matching appearance of their
+/// name; anonymous layers each get a fresh slot. Statement-form @layer a, b, c;
+/// pre-registers names in declared order, so later blocks reopening those names reuse
+/// the declared precedence.
+let private collectLayeredIndexedDecls
+    (viewportWidth: float)
+    (viewportHeight: float)
+    (itemOrderStride: int)
+    (ruleOrderStride: int)
+    (uaCount: int)
+    (collectRuleDecls: bool -> int -> CssParser.Rule -> MatchedDecl list)
+    (indexedItems: IndexedStyleSheetItem list)
+    : MatchedDecl list =
     let mutable nameToIndex = Map.empty<string, int>
     let mutable next = 0
-    let mutable result = Map.empty<int, int>
     let registerName n =
         match Map.tryFind n nameToIndex with
         | Some existing -> existing
@@ -1505,31 +1564,60 @@ let computeLayerOrders (otherRules: IndexedStyleSheetItem list) : Map<int, int> 
             nameToIndex <- Map.add n i nameToIndex
             next <- next + 1
             i
-    for item in otherRules do
-        match item.Item with
+    let registerAnonymous () =
+        let i = next
+        next <- next + 1
+        i
+    let results = ResizeArray<MatchedDecl>()
+    let addDecls activeLayer decls =
+        match activeLayer with
+        | Some layerOrder ->
+            decls
+            |> List.iter (fun d -> results.Add { d with LayerOrder = layerOrder })
+        | None ->
+            decls |> List.iter results.Add
+
+    let rec collectItems isUA itemIndex activeLayer nestedIdx items =
+        let mutable nextNestedIdx = nestedIdx
+        for item in items do
+            match item with
+            | CssParser.NormalRule rule ->
+                let orderBase = itemIndex * itemOrderStride + nextNestedIdx * ruleOrderStride
+                collectRuleDecls isUA orderBase rule |> addDecls activeLayer
+                nextNestedIdx <- nextNestedIdx + 1
+            | CssParser.MediaRule mediaRule ->
+                if evaluateMediaQuery mediaRule.Query viewportWidth viewportHeight then
+                    nextNestedIdx <- collectItems isUA itemIndex activeLayer nextNestedIdx mediaRule.Items
+            | CssParser.SupportsRule sr ->
+                if evaluateSupportsCondition sr.Condition then
+                    nextNestedIdx <- collectItems isUA itemIndex activeLayer nextNestedIdx sr.Items
+            | CssParser.LayerRule lr ->
+                let layerOrder =
+                    match lr.Name with
+                    | Some n -> registerName n
+                    | None -> registerAnonymous ()
+                nextNestedIdx <- collectItems isUA itemIndex (Some layerOrder) nextNestedIdx lr.Items
+            | CssParser.LayerStatement names ->
+                for n in names do registerName n |> ignore
+            | _ -> ()
+        nextNestedIdx
+
+    indexedItems
+    |> List.sortBy (fun indexedItem -> indexedItem.ItemIndex)
+    |> List.iter (fun indexedItem ->
+        let isUA = indexedItem.ItemIndex < uaCount
+        match indexedItem.Item with
         | CssParser.LayerStatement names ->
-            // Pre-declare layer order; @layer a, b, c; fixes a < b < c upfront so a
-            // later-appearing block reopening one of them reuses its declared slot.
             for n in names do registerName n |> ignore
-        | CssParser.LayerRule lr ->
-            let idx =
-                match lr.Name with
-                | Some n -> registerName n
-                | None ->
-                    // Anonymous layer: always a fresh, unshareable slot.
-                    let i = next
-                    next <- next + 1
-                    i
-            result <- Map.add item.ItemIndex idx result
-        | _ -> ()
-    result
+        | _ ->
+            collectItems isUA indexedItem.ItemIndex None 0 [indexedItem.Item] |> ignore)
+    results |> Seq.toList
 
 /// Match indexed stylesheet rules against element (optimized version)
 let matchRulesIndexed (indexed: IndexedStylesheet) (elem: Element) (interactiveState: MutableDom.InteractiveState option) (siblingCtx: SiblingContext option) (matchCtx: MatchContext option) (viewportWidth: float) (viewportHeight: float) (containers: ContainerInfo list) : MatchedDecl list =
     let itemOrderStride = 100000
     let ruleOrderStride = 1000
     let uaCount = indexed.UaRuleCount
-    let layerOrders = computeLayerOrders indexed.OtherRules
     let collectRuleDecls isUA orderBase (rule: CssParser.Rule) =
         let matched = rule.Selectors |> List.tryFind (matches elem interactiveState siblingCtx matchCtx)
         match matched with
@@ -1547,13 +1635,6 @@ let matchRulesIndexed (indexed: IndexedStylesheet) (elem: Element) (interactiveS
                     IsUA = isUA
                 })
         | None -> []
-    let collectItemDecls (indexedItem: IndexedStyleSheetItem) =
-        let layerOrder = Map.tryFind indexedItem.ItemIndex layerOrders |> Option.defaultValue -1
-        let isUA = indexedItem.ItemIndex < uaCount
-        flattenRules viewportWidth viewportHeight [indexedItem.Item]
-        |> List.mapi (fun nestedIdx rule -> indexedItem.ItemIndex * itemOrderStride + nestedIdx * ruleOrderStride, rule)
-        |> List.collect (fun (orderBase, rule) -> collectRuleDecls isUA orderBase rule)
-        |> (if layerOrder < 0 then id else List.map (fun d -> { d with LayerOrder = layerOrder }))
 
     // Get element's id, classes, and tag for lookup
     let elemId = htmlAttr "id" elem
@@ -1596,14 +1677,17 @@ let matchRulesIndexed (indexed: IndexedStylesheet) (elem: Element) (interactiveS
     for r in indexed.Universal do
         if seen.Add(r.RuleIndex) then candidates.Add(r)
 
-    // Process media rules (need runtime evaluation)
-    let mediaDecls =
-        indexed.MediaRules
-        |> List.collect collectItemDecls
-
-    let otherDecls =
-        indexed.OtherRules
-        |> List.collect collectItemDecls
+    // Process media/supports/layer rules in source order so nested @layer context is
+    // preserved across conditional groups.
+    let groupedDecls =
+        collectLayeredIndexedDecls
+            viewportWidth
+            viewportHeight
+            itemOrderStride
+            ruleOrderStride
+            uaCount
+            collectRuleDecls
+            (indexed.MediaRules @ indexed.OtherRules)
 
     // Match candidate rules against element
     let normalDecls =
@@ -1627,7 +1711,7 @@ let matchRulesIndexed (indexed: IndexedStylesheet) (elem: Element) (interactiveS
                 | _ -> [])
             |> List.collect (fun (orderBase, rule) -> collectRuleDecls false orderBase rule)
 
-    normalDecls @ mediaDecls @ otherDecls @ containerDecls
+    normalDecls @ groupedDecls @ containerDecls
 
 /// Expand CSS shorthand properties
 let expandShorthand (decl: MatchedDecl) : MatchedDecl list =
@@ -5142,14 +5226,6 @@ let computePseudoElementStyleIndexed (ctx: Units.Context) (indexed: IndexedStyle
                     IsUA = false
                 })
         | None -> []
-    let layerOrders = computeLayerOrders indexed.OtherRules
-    let collectItemDecls (indexedItem: IndexedStyleSheetItem) =
-        let layerOrder = Map.tryFind indexedItem.ItemIndex layerOrders |> Option.defaultValue -1
-        flattenRules ctx.ViewportWidth ctx.ViewportHeight [indexedItem.Item]
-        |> List.mapi (fun nestedIdx rule -> indexedItem.ItemIndex * itemOrderStride + nestedIdx * ruleOrderStride, rule)
-        |> List.collect (fun (orderBase, rule) -> collectRuleDecls orderBase rule)
-        |> (if layerOrder < 0 then id else List.map (fun d -> { d with LayerOrder = layerOrder }))
-
     let elemId = htmlAttr "id" elem
     let elemClasses =
         htmlAttr "class" elem
@@ -5190,9 +5266,16 @@ let computePseudoElementStyleIndexed (ctx: Units.Context) (indexed: IndexedStyle
         |> Seq.collect (fun indexedRule ->
             collectRuleDecls (indexedRule.RuleIndex * itemOrderStride) indexedRule.Rule)
         |> Seq.toList
-    let mediaDecls = indexed.MediaRules |> List.collect collectItemDecls
-    let otherDecls = indexed.OtherRules |> List.collect collectItemDecls
-    let pseudoDecls = normalDecls @ mediaDecls @ otherDecls
+    let groupedDecls =
+        collectLayeredIndexedDecls
+            ctx.ViewportWidth
+            ctx.ViewportHeight
+            itemOrderStride
+            ruleOrderStride
+            indexed.UaRuleCount
+            (fun _ orderBase rule -> collectRuleDecls orderBase rule)
+            (indexed.MediaRules @ indexed.OtherRules)
+    let pseudoDecls = normalDecls @ groupedDecls
 
     if List.isEmpty pseudoDecls then
         None

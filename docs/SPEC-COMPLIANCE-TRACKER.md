@@ -195,7 +195,7 @@ work (per-line/cross-inline bidi, `@layer` nesting/details, quirks-mode layout c
 5. [ ] Finish text spacing/justification: full inline-FC `justify`, fuller
    UAX #14/hyphenation.
 6. [ ] Finish cascade/render edge cases: user-origin tier,
-   nested/qualified `@layer`, and background image/gradient clipping/origin shorthand gaps.
+   nested/qualified `@layer`, and richer multi-layer background shorthand parsing.
 
 ---
 
@@ -482,18 +482,19 @@ work (per-line/cross-inline bidi, `@layer` nesting/details, quirks-mode layout c
   etc.). Verified via cascade checks/probes + sim/render probes. Still pending: richer multi-layer
   `background` shorthand parsing.
 - [~] `@layer` cascade ordering. **(experimental branch)** **`@layer` now carries precedence:
-  `MatchedDecl.LayerOrder` (-1 = unlayered) is assigned by `computeLayerOrders` (first-appearance
-  order of layer name; re-opened named layers reuse their index) and the `cascade` sort applies
-  CSS Cascade §6.1 — layers outrank specificity; for normal decls a later layer wins and unlayered
-  beats every layer; for `!important` the order inverts (earlier layer wins, unlayered important
-  loses to layered). All-`-1` (non-layered) sort is byte-identical to before, so non-layered pages
-  are unaffected. Statement-form `@layer a, b, c;` is now parsed (new `LayerStatement` AST node)
-  and pre-registers names in declared order, so blocks reopening them out of source order use the
-  declared slot (the Tailwind `@layer reset, base, utilities;` pattern). Verified: 13-case fsi
-  probe — 9 precedence/regression cases + statement-form S1 (stmt fixes order → green) vs S2 (no
-  stmt, first-appearance → red) vs S3 (utilities-wins) + S4 (block-only regression) all pass.**
-  Limitations: layers nested inside `@media`/`@supports` stay unlayered; dotted layer names
-  (`a.b`) not modeled (`:1199`,`:1262`,`:1841`; parser `:3089`).
+  `MatchedDecl.LayerOrder` (-1 = unlayered) is assigned by source-ordered stylesheet walkers
+  (first-appearance order of layer name; re-opened named layers reuse their index) and the
+  `cascade` sort applies CSS Cascade §6.1 — layers outrank specificity; for normal decls a later
+  layer wins and unlayered beats every layer; for `!important` the order inverts (earlier layer
+  wins, unlayered important loses to layered). All-`-1` (non-layered) sort is byte-identical to
+  before, so non-layered pages are unaffected. Statement-form `@layer a, b, c;` is now parsed
+  (new `LayerStatement` AST node) and pre-registers names in declared order, so blocks reopening
+  them out of source order use the declared slot (the Tailwind `@layer reset, base, utilities;`
+  pattern). Verified: 13-case fsi probe — 9 precedence/regression cases + statement-form S1
+  (stmt fixes order → green) vs S2 (no stmt, first-appearance → red) vs S3 (utilities-wins) + S4
+  (block-only regression) all pass; sim coverage also verifies nested `@media` and indexed
+  nested `@supports` layer order.**
+  Limitations: dotted/qualified layer names (`a.b`) are not modeled yet.
 
 ### Med
 - [~] `@supports` now value-tests the main feature-query case: `(display: <v>)` checks the value
