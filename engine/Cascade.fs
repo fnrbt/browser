@@ -810,10 +810,10 @@ let rec matches (elem: Element) (interactiveState: MutableDom.InteractiveState o
                             Some (child, childSiblingCtx, Some childMatchCtx)
                         | _ -> None)
                     |> List.choose id
-                let followingElementRecords ctx =
-                    let allSiblings = (List.rev ctx.PrecedingSiblings) @ [elem] @ ctx.FollowingSiblings
+                let followingElementRecordsFor current currentSiblingCtx (ctx: MatchContext) =
+                    let allSiblings = (List.rev ctx.PrecedingSiblings) @ [current] @ ctx.FollowingSiblings
                     let currentIndex =
-                        siblingCtx
+                        currentSiblingCtx
                         |> Option.map (fun c -> c.Index)
                         |> Option.defaultValue (ctx.PrecedingSiblings |> List.filter isElement |> List.length)
                     ctx.FollowingSiblings
@@ -822,7 +822,7 @@ let rec matches (elem: Element) (interactiveState: MutableDom.InteractiveState o
                         if isElement sib then Some (rawOffset, sib) else None)
                     |> List.mapi (fun elementOffset (rawOffset, sib) ->
                         let precedingForSibling =
-                            (ctx.FollowingSiblings |> List.take rawOffset |> List.rev) @ [elem] @ ctx.PrecedingSiblings
+                            (ctx.FollowingSiblings |> List.take rawOffset |> List.rev) @ [current] @ ctx.PrecedingSiblings
                         let tag = elementTag sib
                         let sibCtx =
                             { Index = currentIndex + elementOffset + 1
@@ -836,6 +836,39 @@ let rec matches (elem: Element) (interactiveState: MutableDom.InteractiveState o
                                 FollowingSiblings = if rawOffset + 1 < ctx.FollowingSiblings.Length then ctx.FollowingSiblings |> List.skip (rawOffset + 1) else []
                                 SiblingCtx = Some sibCtx }
                         sib, Some sibCtx, Some sibMatchCtx)
+                let rec descendantElementRecords parent parentSiblingCtx parentMatchCtx =
+                    elementChildRecords parent parentSiblingCtx parentMatchCtx
+                    |> List.collect (fun (child, childSiblingCtx, childMatchCtx) ->
+                        let childRecord = (child, childSiblingCtx, childMatchCtx)
+                        childRecord :: descendantElementRecords child childSiblingCtx (Option.get childMatchCtx))
+                let nextRelativeRecords (current, currentSiblingCtx, currentMatchCtx) combinator =
+                    match currentMatchCtx with
+                    | None -> []
+                    | Some ctx ->
+                        match combinator with
+                        | CssParser.Descendant ->
+                            descendantElementRecords current currentSiblingCtx ctx
+                        | CssParser.Child ->
+                            elementChildRecords current currentSiblingCtx ctx
+                        | CssParser.AdjacentSibling ->
+                            followingElementRecordsFor current currentSiblingCtx ctx |> List.truncate 1
+                        | CssParser.GeneralSibling ->
+                            followingElementRecordsFor current currentSiblingCtx ctx
+                let rec anchoredSelectorEndpoints selector startRecord =
+                    let (current, currentSiblingCtx, currentMatchCtx) = startRecord
+                    match selector with
+                    | CssParser.Combined (leftSel, combinator, rightSel) ->
+                        anchoredSelectorEndpoints leftSel startRecord
+                        |> List.collect (fun leftEndpoint ->
+                            nextRelativeRecords leftEndpoint combinator
+                            |> List.filter (fun (candidate, candidateSiblingCtx, candidateMatchCtx) ->
+                                matches candidate interactiveState candidateSiblingCtx candidateMatchCtx rightSel))
+                    | _ ->
+                        if matches current interactiveState currentSiblingCtx currentMatchCtx selector then [startRecord]
+                        else []
+                let relativeSelectorMatches startRecords sel =
+                    startRecords
+                    |> List.exists (fun startRecord -> anchoredSelectorEndpoints sel startRecord |> List.isEmpty |> not)
                 args |> List.exists (fun (comb, sel) ->
                     match comb with
                     | None ->
@@ -852,21 +885,20 @@ let rec matches (elem: Element) (interactiveState: MutableDom.InteractiveState o
                         match matchCtx with
                         | Some ctx ->
                             elementChildRecords elem siblingCtx ctx
-                            |> List.exists (fun (child, childSiblingCtx, childMatchCtx) ->
-                                matches child interactiveState childSiblingCtx childMatchCtx sel)
+                            |> fun records -> relativeSelectorMatches records sel
                         | None -> false
                     | Some CssParser.AdjacentSibling ->
                         match matchCtx with
                         | Some ctx ->
-                            match followingElementRecords ctx with
-                            | (next, nextSiblingCtx, nextMatchCtx) :: _ -> matches next interactiveState nextSiblingCtx nextMatchCtx sel
-                            | [] -> false
+                            followingElementRecordsFor elem siblingCtx ctx
+                            |> List.truncate 1
+                            |> fun records -> relativeSelectorMatches records sel
                         | None -> false
                     | Some CssParser.GeneralSibling ->
                         match matchCtx with
                         | Some ctx ->
-                            followingElementRecords ctx
-                            |> List.exists (fun (sib, sibCtx, sibMatchCtx) -> matches sib interactiveState sibCtx sibMatchCtx sel)
+                            followingElementRecordsFor elem siblingCtx ctx
+                            |> fun records -> relativeSelectorMatches records sel
                         | None -> false
                     | Some CssParser.Descendant ->
                         // ":has(> …)" is the only combinator the parser emits besides +/~; a bare

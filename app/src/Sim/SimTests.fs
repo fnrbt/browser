@@ -1156,23 +1156,37 @@ let private testFunctionalPseudoComplexSelectors () =
             #c:has(.inner.deep) { background: green; }
             #d:has(.inner .leaf) { background: blue; }
             #e:is(.parent > .child) { background: green; }
+            #f:has(> .branch .leaf) { background: green; }
+            #g:has(> .missing .leaf) { background: green; }
+            #h:has(+ .sibling .leaf) { background: blue; }
+            #i:has(~ .later .leaf) { background: green; }
         </style></head><body>
             <div id="a" class="target featured primary"></div>
             <div id="b" class="target featured"></div>
             <div id="c" class="target"><span class="inner deep"></span></div>
             <div id="d" class="target"><span class="inner"><span class="leaf"></span></span></div>
             <div class="parent"><div id="e" class="target child"></div></div>
+            <div id="f" class="target"><span class="branch"><span class="leaf"></span></span></div>
+            <div id="g" class="target"><span><span class="missing"><span class="leaf"></span></span></span></div>
+            <div id="h" class="target"></div><div class="sibling target"><span class="leaf"></span></div>
+            <div id="i" class="target"></div><div class="gap target"></div><div class="later target"><span class="leaf"></span></div>
         </body></html>"""
-        let fb = renderOnce html 80 120
+        let fb = renderOnce html 80 260
         let green = Color.rgba 0uy 128uy 0uy 255uy
         let blue = Color.rgba 0uy 0uy 255uy 255uy
+        let red = Color.rgba 255uy 0uy 0uy 255uy
         let aGreen = App.Sim.ImageCompare.pixelMatches fb 5 5 green 30
         let bBlue = App.Sim.ImageCompare.pixelMatches fb 5 25 blue 30
         let cGreen = App.Sim.ImageCompare.pixelMatches fb 5 45 green 30
         let dBlue = App.Sim.ImageCompare.pixelMatches fb 5 65 blue 30
         let eGreen = App.Sim.ImageCompare.pixelMatches fb 5 85 green 30
-        aGreen && bBlue && cGreen && dBlue && eGreen,
-        sprintf "aGreen=%b bBlue=%b cGreen=%b dBlue=%b eGreen=%b" aGreen bBlue cGreen dBlue eGreen
+        let fGreen = App.Sim.ImageCompare.pixelMatches fb 5 105 green 30
+        let gRed = App.Sim.ImageCompare.pixelMatches fb 5 125 red 30
+        let hBlue = App.Sim.ImageCompare.pixelMatches fb 5 145 blue 30
+        let iGreen = App.Sim.ImageCompare.pixelMatches fb 5 185 green 30
+        aGreen && bBlue && cGreen && dBlue && eGreen && fGreen && gRed && hBlue && iGreen,
+        sprintf "aGreen=%b bBlue=%b cGreen=%b dBlue=%b eGreen=%b fGreen=%b gRed=%b hBlue=%b iGreen=%b"
+            aGreen bBlue cGreen dBlue eGreen fGreen gRed hBlue iGreen
     )
 
 // =============================================================================

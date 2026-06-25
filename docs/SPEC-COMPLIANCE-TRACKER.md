@@ -447,7 +447,7 @@ work (per-line/cross-inline bidi, `@layer` nesting/details, quirks-mode layout c
   `>` p). Sibling combinators now synthesize the left sibling's own structural context,
   counting CSS element siblings separately from raw text/comment nodes, so
   `div:nth-child(2) + div` and `div:nth-child(3) ~ div` match. Sim 212/212.
-- [~] `:not/:is/:where/:has` accept only a single *simple* selector per item.
+- [x] `:not/:is/:where/:has` accept only a single *simple* selector per item.
   **`:not()` accepts a selector list — `:not(.a, .b)` matches when none match, specificity =
   most-specific arg.** **Structural pseudos inside `:is()/:where()/:not()` now resolve against
   the subject's context (`matchesSimpleSelectorCtx`) — `:not(:first-child)`, `:is(:nth-child(2))`
@@ -456,8 +456,10 @@ work (per-line/cross-inline bidi, `@layer` nesting/details, quirks-mode layout c
   specificity, and `:has()` descendant scans get real match contexts. Incremental layout now passes
   cascade a descendant-preserving DOM view so indexed `:has()` can see children. Verified by sim:
   `:is(.featured.primary)`, `:not(.featured.primary)`, `:has(.inner.deep)`,
-  `:has(.inner .leaf)`, and `:is(.parent > .child)`; sim 213/213.** Remaining: complete
-  relative-selector anchoring for complex `:has(> …)` / `:has(+ …)` / `:has(~ …)` arguments.
+  `:has(.inner .leaf)`, and `:is(.parent > .child)`. `:has()` now also anchors complex relative
+  arguments after `>`, `+`, and `~` on the required child/sibling before walking later combinators
+  (`:has(> .branch .leaf)`, `:has(+ .sibling .leaf)`, `:has(~ .later .leaf)`), with a negative
+  direct-child case preventing overbroad descendant scanning; sim 214/214.**
 
 ### Med
 - [x] `~=` mis-implemented as substring `*=`. **Added `TTildeEquals` token + `AttrIncludes`
