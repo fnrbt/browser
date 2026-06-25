@@ -270,7 +270,8 @@ let private skipComment (state: LexerState) =
     elif state.Pos + 7 <= length && input.Substring(state.Pos, 7) = "[CDATA[" then
         // CDATA section (<![CDATA[ ... ]]>). Its body may contain '>' (common in
         // foreign/SVG content), so end at "]]>" rather than the first '>', which would
-        // truncate the document. (The body is still skipped, not yet kept as text.)
+        // truncate the document. `parseTag` preserves well-formed CDATA bodies; this
+        // fallback still skips malformed declaration paths safely.
         let endIndex = input.IndexOf("]]>", state.Pos)
         state.Pos <- if endIndex >= 0 then endIndex + 3 else length
     else
@@ -324,7 +325,7 @@ let private parseTag (state: LexerState) =
         state.Pos <- if endIndex >= 0 then endIndex + 2 else length
         TText ""  // Emit empty text (will be filtered)
     elif state.Pos < length && input.[state.Pos] = '!' then
-        // HTML comment (<!-- ... -->) → keep as a Comment node; doctype/CDATA → skip.
+        // HTML comment (<!-- ... -->) → keep as a Comment node; CDATA → text.
         if state.Pos + 2 < length && input.[state.Pos + 1] = '-' && input.[state.Pos + 2] = '-' then
             state.Pos <- state.Pos + 3  // skip "!--"
             let bodyStart = state.Pos
@@ -332,6 +333,13 @@ let private parseTag (state: LexerState) =
             let body = if endIndex >= 0 then input.Substring(bodyStart, endIndex - bodyStart) else input.Substring(bodyStart)
             state.Pos <- if endIndex >= 0 then endIndex + 3 else length
             TComment body
+        elif state.Pos + 8 <= length && input.Substring(state.Pos, 8) = "![CDATA[" then
+            state.Pos <- state.Pos + 8
+            let bodyStart = state.Pos
+            let endIndex = input.IndexOf("]]>", state.Pos)
+            let body = if endIndex >= 0 then input.Substring(bodyStart, endIndex - bodyStart) else input.Substring(bodyStart)
+            state.Pos <- if endIndex >= 0 then endIndex + 3 else length
+            TText body
         elif state.Pos + 8 <= length &&
              input.Substring(state.Pos, 8).ToLowerInvariant() = "!doctype" then
             // <!doctype ...> — capture name/public/system for quirks detection.

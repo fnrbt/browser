@@ -1944,6 +1944,26 @@ let private testHtmlParserRawTextElements () =
         cases |> List.map snd |> String.concat "; "
     )
 
+let private testHtmlParserSvgCdataKeepsText () =
+    test "HtmlParser: SVG CDATA keeps text" (fun () ->
+        let parsed = Browser.HtmlParser.parse """<svg><text><![CDATA[a > b &amp; c]]></text><rect width="10"></rect></svg>"""
+        let rec findTag tag node =
+            match node with
+            | Browser.Dom.Element (name, _, _, _) when name = tag -> Some node
+            | Browser.Dom.Element (_, _, _, children) -> children |> List.tryPick (findTag tag)
+            | _ -> None
+        let textContent node =
+            Browser.Dom.Node.children node
+            |> List.choose Browser.Dom.Node.textContent
+            |> String.concat ""
+        match findTag "text" parsed, findTag "rect" parsed with
+        | Some textNode, Some _ ->
+            let text = textContent textNode
+            text = "a > b &amp; c", sprintf "text=%A" text
+        | textNode, rectNode ->
+            false, sprintf "textNode=%A rectNode=%A" textNode rectNode
+    )
+
 let private testHtmlParserProcessingInstructionStopsAtQuestionGt () =
     test "HtmlParser: processing instruction skips through ?>" (fun () ->
         let parsed = Browser.HtmlParser.parse "<div><?pi a>b?><span>x</span></div>"
@@ -4387,6 +4407,7 @@ let runAll () =
     testDisplayOverridesTableInternalTagFallback()
     testHtmlParserNullAndDuplicateAttrCase()
     testHtmlParserRawTextElements()
+    testHtmlParserSvgCdataKeepsText()
     testHtmlParserProcessingInstructionStopsAtQuestionGt()
     testHtmlParserSvgAttributeCaseAdjustment()
     testHtmlAttributeNameCaseSelectors()

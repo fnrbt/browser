@@ -254,14 +254,15 @@ work (per-line/cross-inline bidi, `@layer` nesting/details, quirks-mode layout c
   HTML elements; on a non-void HTML element it is ignored (HTML has no self-closing syntax), so the
   element stays open and parses children. Verified fsi (`<div/>hello</div>` keeps its text child;
   `<br/>` stays void; `<rect/>` self-closes in SVG) + sim 137/137 (`HtmlParser.fs:586`).**
-- [~] CDATA no longer truncates the document. **(experimental branch)** **`<![CDATA[…]]>` is now
+- [x] CDATA no longer truncates the document. **(experimental branch)** **`<![CDATA[…]]>` is now
   recognized in the lexer and skipped to `]]>` instead of the first `>`, so a CDATA body containing
   `>` (common in SVG) no longer corrupts the rest of the parse. Verified fsi (a `<rect>` after a
   `>`-containing CDATA survives; doctype still parses) + sim 137/137 (`HtmlParser.fs:263`).**
   SVG foreign-content attribute names now adjust common camel-case names (`viewbox` → `viewBox`,
   `preserveaspectratio` → `preserveAspectRatio`, gradient/filter/pattern/mask/marker attrs).
-  Verified by parser regression + sim 154/154. Still pending: the CDATA body is skipped, not kept
-  as a text node (needs parser-level foreign-content tracking).
+  Verified by parser regression + sim 154/154. CDATA bodies are now emitted as text tokens rather
+  than skipped, preserving literal text such as `a > b &amp; c` inside SVG `<text>` while keeping
+  following elements parseable; sim covers this path (sim 185/185).
 - [x] A throw mid-parse no longer collapses the whole document to `<span>`: top-level nodes
   accumulate outside the inner try, so on error the already-parsed content is returned wrapped
   in a valid html/head/body (and tokenize failure yields an empty-but-valid document).
