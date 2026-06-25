@@ -3509,6 +3509,36 @@ let private layoutFor (html: string) (width: float) =
             mutableRoot width Map.empty stylesheet ctx Map.empty stats None (Some indexed) (Some styleCache) [] [] [] []
     layoutBox
 
+let private testFlexGridItemsBlockifyDisplay () =
+    test "flex/grid items blockify inline outer display" (fun () ->
+        let html = """<html><head><style>
+            body { margin: 0; }
+            #flex { display: flex; }
+            #grid { display: grid; grid-template-columns: 40px 40px; }
+            #flexInline { display: inline; }
+            #flexInlineFlex { display: inline-flex; }
+            #gridInlineGrid { display: inline-grid; grid-template-columns: 20px; }
+            #gridInlineTable { display: inline-table; }
+        </style></head><body>
+            <div id="flex"><span id="flexInline">A</span><span id="flexInlineFlex">B</span></div>
+            <div id="grid"><span id="gridInlineGrid"><span>C</span></span><span id="gridInlineTable">D</span></div>
+        </body></html>"""
+        let root = layoutFor html 300.0
+        let rec findById id (box: Browser.IncrementalLayout.MLayoutBox) =
+            if box.attrs.TryFind "id" = Some id then Some box
+            else box.children |> List.tryPick (findById id)
+        let displayOf id = findById id root |> Option.map (fun b -> b.style.Display)
+        let passed =
+            displayOf "flexInline" = Some Browser.Style.Block
+            && displayOf "flexInlineFlex" = Some Browser.Style.Flex
+            && displayOf "gridInlineGrid" = Some Browser.Style.Grid
+            && displayOf "gridInlineTable" = Some Browser.Style.Table
+        passed,
+        sprintf "flexInline=%A flexInlineFlex=%A gridInlineGrid=%A gridInlineTable=%A"
+            (displayOf "flexInline") (displayOf "flexInlineFlex")
+            (displayOf "gridInlineGrid") (displayOf "gridInlineTable")
+    )
+
 /// Find a layout box by tag and occurrence index (0-based)
 let rec private findBoxByTag (tag: string) (idx: int) (box: Browser.IncrementalLayout.MLayoutBox) : Browser.IncrementalLayout.MLayoutBox option =
     let mutable found = ResizeArray<Browser.IncrementalLayout.MLayoutBox>()
@@ -5893,6 +5923,7 @@ let runAll () =
     printfn "--- Layout (Extended) ---"
     testFlexboxGap()
     testNestedFlexbox()
+    testFlexGridItemsBlockifyDisplay()
     testFlexBaselineAlignment()
     testInlineBlockLayout()
     testCssClassSelector()

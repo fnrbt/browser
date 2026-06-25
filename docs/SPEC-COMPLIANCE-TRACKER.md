@@ -109,8 +109,10 @@ work (per-line/cross-inline bidi, `@layer` nesting/details, quirks-mode layout c
   (sim 166/166). `display:run-in` now has a distinct `RunIn` computed value, serializes through
   computed style, and participates in `@supports`; a run-in immediately followed by an eligible
   block/list/flow-root with inline contents is merged into that block's first line instead of
-  stacking as a separate block (sim 176/176). Remaining: any non-display semantic hooks that still
-  need spec review and deeper run-in edge cases.
+  stacking as a separate block (sim 176/176). Flex/grid-item blockification now happens before
+  child layout and is included in the layout-cache key, so inline/inline-flex/inline-grid/
+  inline-table items get the block-level outer display required by Display §2.7. Remaining: any
+  non-display semantic hooks that still need spec review and deeper run-in edge cases.
 - [~] **R2 — CSS values now parse into a real CSS Syntax-3 component-value tree.** `ComponentValue`
   (ident / number / `<dimension>` / `<percentage>` / string / hash / comma / delim / whitespace /
   **function** / simple block) + `parseComponentValues` (CSS Syntax §5.4: combines sign+number+unit
@@ -878,10 +880,11 @@ work (per-line/cross-inline bidi, `@layer` nesting/details, quirks-mode layout c
 ### Med
 - [x] Two-value syntax (`inline flex`, `block flow-root`, …). **Mapped in the display parser
   (block/inline flow|flow-root|flex|grid|table → the right inner display).**
-- [~] Floated / absolutely-positioned boxes now blockify (CSS Display §2.7): `inline`/
-  `inline-block` → `block`, `inline-flex` → `flex` when `float` or `position:absolute|fixed`.
-  Verified 137/137 + in-browser. Still: flex/grid-item blockification (needs parent display)
-  and the broader tag-name layout dispatch (R1).
+- [x] Floated / absolutely-positioned / flex-item / grid-item boxes blockify (CSS Display §2.7):
+  `inline`/`inline-block` → `block`, `inline-flex` → `flex`, `inline-grid` → `grid`, and
+  `inline-table` → `table`. Float/abspos blockification happens during cascade; flex/grid-item
+  blockification happens at layout entry using parent display context and is part of the cache key.
+  Sim-covered.
 
 ### Low
 - [x] `visibility:collapse` table-track collapse. **(experimental branch)** **A `<tr>` (or row group)

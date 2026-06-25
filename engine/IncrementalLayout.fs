@@ -108,6 +108,7 @@ type CacheEntry = {
     box: MLayoutBox
     computedMap: Map<string, Value>  // Passed to children as parent computed style
     availableWidth: float            // Must match current context for cache hit
+    blockifiedAsItem: bool            // Flex/grid-item blockification affects computed display
 }
 
 type LayoutCache = Map<NodeId, CacheEntry>
@@ -404,6 +405,22 @@ let createsBFC (style: Style.Style) : bool =
     // Overflow other than visible creates BFC
     (style.OverflowX |> Option.exists (fun o -> o <> Visible)) ||
     (style.OverflowY |> Option.exists (fun o -> o <> Visible))
+
+let private blockifyFlexGridItemStyle (style: Style.Style) : Style.Style =
+    let display =
+        match style.Display with
+        | Inline | InlineBlock -> Block
+        | InlineFlex -> Flex
+        | InlineGrid -> Grid
+        | InlineTable -> Table
+        | RunIn -> Block
+        | other -> other
+    if display = style.Display then style else { style with Display = display }
+
+let private displayBlockifiesChildren (display: Style.Display) : bool =
+    match display with
+    | Flex | InlineFlex | Grid | InlineGrid -> true
+    | _ -> false
 
 let private scrollbarGutterWidth = 12.0
 
@@ -1086,6 +1103,7 @@ let rec private layoutIncrementalWithBidi
     (precedingSiblings: Dom.Element list)
     (followingSiblings: Dom.Element list)
     (ancestorSibCtxs: Cascade.SiblingContext option list)
+    (blockifyAsFlexGridItem: bool)
     (bidiOverrideContext: (bool * string option) option) : MLayoutBox * LayoutCache =
 
     // --- Cache check ---
@@ -1094,6 +1112,7 @@ let rec private layoutIncrementalWithBidi
         when not node.dirty
           && not node.subtreeDirty
           && entry.availableWidth = availWidth
+          && entry.blockifiedAsItem = blockifyAsFlexGridItem
           && not (Map.containsKey node.id animStyleOverrides) ->
         // Cache hit! Skip entire subtree.
         stats.cacheHits <- stats.cacheHits + 1
@@ -1214,6 +1233,11 @@ let rec private layoutIncrementalWithBidi
                     (hostStyle, hostComputed)
             | None -> (style, computedMap)
 
+        let style =
+            match node.kind with
+            | ElementNode _ when blockifyAsFlexGridItem -> blockifyFlexGridItemStyle style
+            | _ -> style
+
         // Apply animation/transition overrides (layout-affecting properties like width/height/margin)
         let style =
             match Map.tryFind node.id animStyleOverrides with
@@ -1289,7 +1313,7 @@ let rec private layoutIncrementalWithBidi
                 children = []; recomputed = true
             }
             // Cache stores with recomputed=false (for future cache hits)
-            let entry = { box = { box with recomputed = false }; computedMap = computedMap; availableWidth = availWidth }
+            let entry = { box = { box with recomputed = false }; computedMap = computedMap; availableWidth = availWidth; blockifiedAsItem = blockifyAsFlexGridItem }
             node.dirty <- false
             (box, Map.add node.id entry cache)
 
@@ -1518,6 +1542,7 @@ let rec private layoutIncrementalWithBidi
             let mutable typeIndexMap = Map.empty<string, int>
             let mutable prevSiblings : Dom.Element list = []
             let mutable elementIdx = 0
+            let blockifyChildrenAsItems = displayBlockifiesChildren style.Display
 
             // Selector-facing element view of the children (reused below for preceding siblings) and
             // O(n) following-sibling suffixes (shared tails): followingSuffixes.[i] holds the
@@ -1549,7 +1574,7 @@ let rec private layoutIncrementalWithBidi
                 // Pass current element as ancestor for children
                 let childAncestors = elem :: ancestors
                 let (childBox, newCache) =
-                    layoutIncrementalWithBidi child childAvailWidth computedMap stylesheet childCtx cache stats childSiblingCtx indexed styleCache childAncestors prevSiblings followingSuffixes.[idx + 1] (siblingCtx :: ancestorSibCtxs) childBidiOverrideContext
+                    layoutIncrementalWithBidi child childAvailWidth computedMap stylesheet childCtx cache stats childSiblingCtx indexed styleCache childAncestors prevSiblings followingSuffixes.[idx + 1] (siblingCtx :: ancestorSibCtxs) blockifyChildrenAsItems childBidiOverrideContext
                 cache <- newCache
                 childBoxes.Add(childBox)
                 // Track preceding siblings for sibling combinators (~ and +)
@@ -1890,7 +1915,7 @@ let rec private layoutIncrementalWithBidi
                                         // exactly that width makes a nested flex-wrap child spuriously
                                         // wrap. The cushion only affects available width, not the box.
                                         let relayoutWidth = if box.style.FlexWrap = Some Wrap then mainSize + 1.0 else mainSize
-                                        let (newBox, nc) = layoutIncrementalWithBidi domChild relayoutWidth computedMap stylesheet childCtx cache stats None indexed styleCache childAncestors [] [] (siblingCtx :: ancestorSibCtxs) childBidiOverrideContext
+                                        let (newBox, nc) = layoutIncrementalWithBidi domChild relayoutWidth computedMap stylesheet childCtx cache stats None indexed styleCache childAncestors [] [] (siblingCtx :: ancestorSibCtxs) true childBidiOverrideContext
                                         cache <- nc
                                         (newBox, mainSize)
                                     | _ -> (box, mainSize))
@@ -2264,7 +2289,7 @@ let rec private layoutIncrementalWithBidi
                                     nodeChildren |> List.find (fun c -> c.id = childBox.nodeId)
                                 let childAncestors = elem :: ancestors
                                 let (reLayouted, newCache') =
-                                    layoutIncrementalWithBidi childNode spanWidth computedMap stylesheet childCtx cache stats siblingCtx indexed styleCache childAncestors precedingSiblings [] (siblingCtx :: ancestorSibCtxs) childBidiOverrideContext
+                                    layoutIncrementalWithBidi childNode spanWidth computedMap stylesheet childCtx cache stats siblingCtx indexed styleCache childAncestors precedingSiblings [] (siblingCtx :: ancestorSibCtxs) true childBidiOverrideContext
                                 cache <- newCache'
                                 parentGridColumns <- prevParentCols
                                 parentGridRows <- prevParentRows
@@ -2362,7 +2387,7 @@ let rec private layoutIncrementalWithBidi
                                 // (e.g. .grid-areas .sidebar) match during re-layout
                                 let childAncestors = elem :: ancestors
                                 let (reLayouted, newCache') =
-                                    layoutIncrementalWithBidi childNode spanWidth computedMap stylesheet childCtx cache stats siblingCtx indexed styleCache childAncestors precedingSiblings [] (siblingCtx :: ancestorSibCtxs) childBidiOverrideContext
+                                    layoutIncrementalWithBidi childNode spanWidth computedMap stylesheet childCtx cache stats siblingCtx indexed styleCache childAncestors precedingSiblings [] (siblingCtx :: ancestorSibCtxs) true childBidiOverrideContext
                                 cache <- newCache'
                                 reLayouted
                             else childBox
@@ -2468,7 +2493,7 @@ let rec private layoutIncrementalWithBidi
                                     parentGridGap <- gap
                                     let childNode = nodeChildren |> List.find (fun c -> c.id = childBox.nodeId)
                                     let (reLayouted, newCache') =
-                                        layoutIncrementalWithBidi childNode item.width computedMap stylesheet childCtx cache stats siblingCtx indexed styleCache ancestors precedingSiblings [] ancestorSibCtxs childBidiOverrideContext
+                                        layoutIncrementalWithBidi childNode item.width computedMap stylesheet childCtx cache stats siblingCtx indexed styleCache ancestors precedingSiblings [] ancestorSibCtxs true childBidiOverrideContext
                                     cache <- newCache'
                                     parentGridRows <- prevParentRows
                                     parentGridGap <- prevParentGap
@@ -3378,7 +3403,7 @@ let rec private layoutIncrementalWithBidi
                                     match nodeChildren |> List.tryFind (fun c -> c.id = child.nodeId) with
                                     | Some childNode ->
                                         let (reChild, newCache') =
-                                            layoutIncrementalWithBidi childNode colWidth computedMap stylesheet childCtx cache stats siblingCtx indexed styleCache ancestors precedingSiblings [] ancestorSibCtxs childBidiOverrideContext
+                                            layoutIncrementalWithBidi childNode colWidth computedMap stylesheet childCtx cache stats siblingCtx indexed styleCache ancestors precedingSiblings [] ancestorSibCtxs false childBidiOverrideContext
                                         cache <- newCache'
                                         reChild
                                     | None -> { child with width = min child.width colWidth })
@@ -4306,7 +4331,7 @@ let rec private layoutIncrementalWithBidi
                 children = positionedBoxes; recomputed = true
             }
             // Cache stores with recomputed=false (for future cache hits)
-            let entry = { box = clearRecomputed box; computedMap = computedMap; availableWidth = availWidth }
+            let entry = { box = clearRecomputed box; computedMap = computedMap; availableWidth = availWidth; blockifiedAsItem = blockifyAsFlexGridItem }
             node.dirty <- false
             (box, Map.add node.id entry cache)
 
@@ -4327,7 +4352,7 @@ let layoutIncremental
     (ancestorSibCtxs: Cascade.SiblingContext option list) : MLayoutBox * LayoutCache =
     layoutIncrementalWithBidi
         node availWidth parentComputed stylesheet ctx cache stats siblingCtx indexed styleCache
-        ancestors precedingSiblings followingSiblings ancestorSibCtxs None
+        ancestors precedingSiblings followingSiblings ancestorSibCtxs false None
 
 let private rootMatchContextForMetrics =
     Some {
