@@ -1910,6 +1910,38 @@ let private testHtmlParserNullAndDuplicateAttrCase () =
             false, "missing div"
     )
 
+let private testHtmlParserImpliedEndTags () =
+    test "HtmlParser: implied end tags close list/dl/select/ruby items" (fun () ->
+        let html = "<ul><li>one<li>two</ul><dl><dt>a<dd>b<dt>c</dl><select><option>a<option>b<optgroup><option>c</select><ruby><rb>a<rt>b<rp>(<rtc><rt>c</ruby>"
+        let parsed = Browser.HtmlParser.parse html
+        let rec findTag tag node =
+            match node with
+            | Browser.Dom.Element (name, _, _, _) when name = tag -> Some node
+            | Browser.Dom.Element (_, _, _, children) -> children |> List.tryPick (findTag tag)
+            | _ -> None
+        let childTags node =
+            Browser.Dom.Node.children node |> List.map Browser.Dom.Node.tagName
+        let childElementTags node =
+            Browser.Dom.Node.children node
+            |> List.choose (function Browser.Dom.Element (name, _, _, _) -> Some name | _ -> None)
+        let firstLiHasNestedLi =
+            findTag "ul" parsed
+            |> Option.bind (fun ul -> Browser.Dom.Node.children ul |> List.tryHead)
+            |> Option.exists (fun li -> Browser.Dom.Node.children li |> List.exists (function Browser.Dom.Element ("li", _, _, _) -> true | _ -> false))
+        let ulTags = findTag "ul" parsed |> Option.map childElementTags |> Option.defaultValue []
+        let dlTags = findTag "dl" parsed |> Option.map childElementTags |> Option.defaultValue []
+        let selectTags = findTag "select" parsed |> Option.map childElementTags |> Option.defaultValue []
+        let rubyTags = findTag "ruby" parsed |> Option.map childTags |> Option.defaultValue []
+        let passed =
+            ulTags = ["li"; "li"]
+            && not firstLiHasNestedLi
+            && dlTags = ["dt"; "dd"; "dt"]
+            && selectTags = ["option"; "option"; "optgroup"]
+            && rubyTags = ["rb"; "rt"; "rp"; "rtc"]
+        passed,
+        sprintf "ul=%A nestedLi=%b dl=%A select=%A ruby=%A" ulTags firstLiHasNestedLi dlTags selectTags rubyTags
+    )
+
 let private testHtmlParserRawTextElements () =
     test "HtmlParser: RAWTEXT elements keep literal text" (fun () ->
         let html = "<xmp><b>&amp;</b></xmp><iframe><span>fallback</span></iframe><noembed><i>x</i></noembed><noframes><em>y</em></noframes>"
@@ -4536,6 +4568,7 @@ let runAll () =
     testDisplayOverridesSemanticListMarker()
     testDisplayOverridesTableInternalTagFallback()
     testHtmlParserNullAndDuplicateAttrCase()
+    testHtmlParserImpliedEndTags()
     testHtmlParserRawTextElements()
     testHtmlParserCommentsAndQuirksMode()
     testHtmlParserSvgCdataKeepsText()

@@ -270,10 +270,13 @@ work (per-line/cross-inline bidi, `@layer` nesting/details, quirks-mode layout c
   in a valid html/head/body (and tokenize failure yields an empty-but-valid document).
 
 ### Low
-- [~] `implicitlyCloses` whitelist incomplete. **Literal NULL now maps to U+FFFD in text/attributes,
+- [x] `implicitlyCloses` whitelist incomplete. **Literal NULL now maps to U+FFFD in text/attributes,
   `<textarea>`/`<pre>`/`<listing>` leading-newline is stripped, duplicate attribute names drop to the
   first occurrence case-insensitively, and `<?...?>` skips through the closing `?>` even when the
-  body contains `>`.** Verified with parser regressions + sim 154/154.
+  body contains `>`.** The tree builder's implied-end set now covers
+  `dd/dt/li/optgroup/option/p/rb/rp/rt/rtc`, with handlers for list, definition-list, select, and
+  ruby start tags. Parser regression covers those closure shapes plus the earlier tokenizer fixes
+  (sim 190/190).
 
 ## 2. UA default stylesheet (`UserAgentCss.fs`) vs HTML Rendering
 
