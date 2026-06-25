@@ -3180,11 +3180,33 @@ and private skipUntil state endTok =
         | (TLBrace | TLParen | TLBracket) ->
             cssAdvanceToken state |> ignore
             loop (depth + 1)
+        | tok when cssTokenEquals tok endTok && depth = 0 ->
+            cssAdvanceToken state |> ignore
+        | ((TRBrace | TRParen | TRBracket) as tok) when depth > 0 ->
+            cssAdvanceToken state |> ignore
+            let nextDepth = depth - 1
+            if not (cssTokenEquals tok endTok && nextDepth = 0) then
+                loop nextDepth
+        | _ ->
+            cssAdvanceToken state |> ignore
+            loop depth
+    loop 0
+
+and private skipUnknownAtRule state =
+    let rec loop depth =
+        match cssPeekToken state with
+        | TEof -> ()
+        | TSemi when depth = 0 ->
+            cssAdvanceToken state |> ignore
+        | TLBrace when depth = 0 ->
+            cssAdvanceToken state |> ignore
+            skipUntil state TRBrace
+        | (TLBrace | TLParen | TLBracket) ->
+            cssAdvanceToken state |> ignore
+            loop (depth + 1)
         | (TRBrace | TRParen | TRBracket) when depth > 0 ->
             cssAdvanceToken state |> ignore
             loop (depth - 1)
-        | tok when cssTokenEquals tok endTok && depth = 0 ->
-            cssAdvanceToken state |> ignore
         | _ ->
             cssAdvanceToken state |> ignore
             loop depth
@@ -3506,7 +3528,7 @@ and private parseStyleSheetItem state =
         | "charset" | "namespace" ->
             skipUntil state TSemi
         | _ ->
-            skipUntil state TRBrace
+            skipUnknownAtRule state
         None
     | TRBrace ->
         // Stray closing brace at top level — consume it to avoid infinite loop

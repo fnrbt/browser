@@ -1586,6 +1586,31 @@ let private testCssBadStringRecoveryAndDelimiters () =
             false, sprintf "unexpected stylesheet=%A" other
     )
 
+let private testCssBalancedAtRuleSkipRecovery () =
+    test "CSS parser balanced at-rule skips preserve following rules" (fun () ->
+        let css = """
+            @unknown media(foo; bar) { .lost { color: red; } @inner { a: b; } }
+            .after { color: green; }
+            @unknown-semicolon func(foo; bar);
+            .semi { color: blue; }
+            @namespace svg url("http://example.test/ns");
+            .tail { color: red; }
+        """
+        let rules = Browser.Cascade.flattenRules 1024.0 768.0 (Browser.CssParser.parse css)
+        let selectorTexts =
+            rules
+            |> List.collect (fun r -> r.Selectors)
+            |> List.map (sprintf "%A")
+        let has (needle: string) = selectorTexts |> List.exists (fun s -> s.Contains needle)
+        let passed =
+            rules.Length = 3
+            && has "after"
+            && has "semi"
+            && has "tail"
+            && not (has "lost")
+        passed, sprintf "rules=%d selectors=%A" rules.Length selectorTexts
+    )
+
 let private testContainerRuleParsing () =
     test "@container: rules parsed and indexed" (fun () ->
         let css = "@container sidebar (min-width: 300px) { .card { color: red; } } .other { color: blue; }"
@@ -4721,6 +4746,7 @@ let runAll () =
     testNestedLayerBlocksComposeNames()
     testCdoCdcGuardsIgnored()
     testCssBadStringRecoveryAndDelimiters()
+    testCssBalancedAtRuleSkipRecovery()
     testContainerRuleParsing()
     testAnimationShorthand()
     testAnimationShorthandResetsOmittedLonghands()

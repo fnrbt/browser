@@ -359,10 +359,12 @@ work (per-line/cross-inline bidi, `@layer` nesting/details, quirks-mode layout c
   genuinely malformed functional pseudo (`:nth-child` with no `(`) is an *invalid* selector and is
   still dropped per spec via the per-rule error recovery. Verified fsi (3 rules incl.
   `:focus-visible`/`::marker` all parse; `div:nth-child{…}` drops only that rule) (`CssParser.fs`).**
-- [~] `skipUntil` now balances `{}`/`()`/`[]` so a `;`/`}` inside a nested group no longer
+- [x] `skipUntil` now balances `{}`/`()`/`[]` so a `;`/`}` inside a nested group no longer
   ends an at-rule early. `@import` conditions honored (wrapped in `@media`); `@layer a,b,c;`
-  statement form retains all names (`LayerStatement`). Still: `@media`/`@supports` preludes
-  kept as strings (R2); `@namespace` skipped (no namespaced selectors).
+  statement form retains all names (`LayerStatement`). Unknown statement/block at-rules now skip
+  only their own body/prelude, preserving following rules, and `@namespace` is skipped without
+  swallowing the next rule. R2 still tracks structured `@media`/`@supports` preludes; namespaced
+  selectors remain separate selector work.
 - [x] `Double.TryParse`/`ToLower` use ambient culture → now all invariant-culture float parses + `ToLowerInvariant` throughout CssParser.
 
 ### Low
