@@ -4328,6 +4328,29 @@ let private testBackgroundImageClipsToBorderRadius () =
         passed, sprintf "roundedClip=%b" hasRoundedClip
     )
 
+let private testRoundedDashedDottedBordersUseRoundedStroke () =
+    test "dashed/dotted rounded borders use rounded stroke" (fun () ->
+        let html = """<html><head><style>
+            body { margin: 0; }
+            .box { width: 60px; height: 40px; border: 6px dashed red; border-radius: 14px; }
+            #dotted { border-style: dotted; }
+        </style></head><body><div id="dashed" class="box"></div><div id="dotted" class="box"></div></body></html>"""
+        let (ops, _, _) = paintOpsFor html 120.0
+        let roundedStrokeCount =
+            ops
+            |> List.sumBy (function Browser.DrawOp.StrokeRoundRect _ -> 1 | _ -> 0)
+        let dashPatternCount =
+            ops
+            |> List.sumBy (function Browser.DrawOp.SetStrokeDashArray _ -> 1 | _ -> 0)
+        let straightLineCount =
+            ops
+            |> List.sumBy (function Browser.DrawOp.DrawLine _ -> 1 | _ -> 0)
+        let passed = roundedStrokeCount >= 2 && dashPatternCount >= 2 && straightLineCount = 0
+        passed,
+            sprintf "roundedStroke=%d dashPattern=%d straightLines=%d"
+                roundedStrokeCount dashPatternCount straightLineCount
+    )
+
 let private testOrderedListPresentationalHints () =
     test "Ordered list presentational hints affect marker text" (fun () ->
         let html = """<html><head><style>
@@ -5307,6 +5330,7 @@ let runAll () =
     testOverflowClipsToPaddingBox()
     testOverflowClipMarginVisualBoxKeywords()
     testBackgroundImageClipsToBorderRadius()
+    testRoundedDashedDottedBordersUseRoundedStroke()
     testOrderedListPresentationalHints()
 
     printfn ""

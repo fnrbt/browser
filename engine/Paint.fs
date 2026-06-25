@@ -1316,7 +1316,8 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
         let bB = borders.Bottom.Width
         let bL = borders.Left.Width
         let hasRadius = getCornerRadii style |> Option.isSome
-        let allSolid = borders.Top.Style = BoxModel.Solid && borders.Right.Style = BoxModel.Solid && borders.Bottom.Style = BoxModel.Solid && borders.Left.Style = BoxModel.Solid
+        let uniformStyle = borders.Top.Style = borders.Right.Style && borders.Right.Style = borders.Bottom.Style && borders.Bottom.Style = borders.Left.Style
+        let allSolid = borders.Top.Style = BoxModel.Solid && uniformStyle
         let uniformWidth = bT = bR && bR = bB && bB = bL && bT > 0.0
         let uniformColor = borders.Top.Color = borders.Right.Color && borders.Right.Color = borders.Bottom.Color && borders.Bottom.Color = borders.Left.Color
 
@@ -1347,6 +1348,20 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
                 ops.Add(SetStrokeColor borders.Top.Color)
                 ops.Add(SetLineWidth bT)
                 ops.Add(StrokeRoundRect(x + half, bgY + half, box.width - bT, bgH - bT, max 0.0 (r - half)))
+        elif hasRadius && uniformStyle && uniformWidth && uniformColor && (borders.Top.Style = BoxModel.Dashed || borders.Top.Style = BoxModel.Dotted) then
+            let r = match getCornerRadii style with Some (tl, _, _, _) -> tl | None -> 0.0
+            let half = bT / 2.0
+            let dashPattern, cap =
+                match borders.Top.Style with
+                | BoxModel.Dotted -> [0.0; bT * 2.0], "round"
+                | _ -> [bT * 3.0; bT * 1.5], "butt"
+            ops.Add(Save)
+            ops.Add(SetStrokeColor borders.Top.Color)
+            ops.Add(SetLineWidth bT)
+            ops.Add(SetStrokeCap cap)
+            ops.Add(SetStrokeDashArray(dashPattern, 0.0))
+            ops.Add(StrokeRoundRect(x + half, bgY + half, box.width - bT, bgH - bT, max 0.0 (r - half)))
+            ops.Add(Restore)
         elif hasRadius && allSolid && uniformWidth then
             // Non-uniform color border with radius: draw per-side using clip regions
             let r = match getCornerRadii style with Some (tl, _, _, _) -> tl | None -> 0.0

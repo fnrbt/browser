@@ -906,7 +906,8 @@ work (per-line/cross-inline bidi, `@layer` nesting/details, quirks-mode layout c
   auto dimensions. `background-repeat:space/round` is parsed and planned/emitted for raster image
   layers, including spaced gaps and rounded tile scaling. `background-attachment:fixed` now resolves
   image positioning against the viewport paint area and repaints fixed-background pages when document
-  scroll changes. Still: dashed/dotted rounded borders render straight (`Paint.fs:1085`).
+  scroll changes. Uniform dashed/dotted rounded borders now emit rounded stroked outlines with dash
+  patterns instead of straight per-side lines.
 
 ### Low
 - [~] Outline follows border-radius. **(experimental branch)** **When the box has a border-radius the
