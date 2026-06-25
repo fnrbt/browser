@@ -1664,6 +1664,34 @@ let private testAnonymousTableCellsFormRow () =
         passed, sprintf "redTop=%d greenSameLine=%d greenNextLine=%d" redTop greenSameLine greenNextLine
     )
 
+let private testAnonymousTableRowsShareColumnWidths () =
+    test "anonymous table rows share column widths" (fun () ->
+        let html = """<html><head><style>
+            body { margin: 0; background: white; }
+            .row { display: table-row; }
+            .cell { display: table-cell; height: 20px; padding: 0; }
+            .wide { width: 80px; }
+            .narrow { width: 20px; }
+            .red { background: red; }
+            .green { background: green; }
+            .blue { background: blue; }
+            .yellow { background: yellow; }
+        </style></head><body>
+            <div class="row"><div class="cell wide red"></div><div class="cell narrow green"></div></div>
+            <div class="row"><div class="cell narrow blue"></div><div class="cell wide yellow"></div></div>
+        </body></html>"""
+        let fb = renderOnce html 130 60
+        let blue = Color.rgba 0uy 0uy 255uy 255uy
+        let yellow = Color.rgba 255uy 255uy 0uy 255uy
+        let blueFirstCol = countColor fb 5 25 15 10 blue 30
+        let blueExpanded = countColor fb 35 25 30 10 blue 30
+        let yellowAligned = countColor fb 85 25 30 10 yellow 30
+        let yellowTooEarly = countColor fb 25 25 30 10 yellow 30
+        let passed = blueFirstCol > 120 && blueExpanded > 250 && yellowAligned > 250 && yellowTooEarly = 0
+        passed,
+        sprintf "blueFirstCol=%d blueExpanded=%d yellowAligned=%d yellowTooEarly=%d" blueFirstCol blueExpanded yellowAligned yellowTooEarly
+    )
+
 let private testInlineTableStaysInlineLevel () =
     test "display:inline-table keeps table layout but participates inline" (fun () ->
         let computed =
@@ -4192,6 +4220,7 @@ let runAll () =
     testTableRowspanDistributesHeightAcrossRows()
     testTableColspanContributesToMinContentWidths()
     testAnonymousTableCellsFormRow()
+    testAnonymousTableRowsShareColumnWidths()
     testInlineTableStaysInlineLevel()
     testRunInDisplayComputed()
     testDisplayOverridesSemanticListMarker()

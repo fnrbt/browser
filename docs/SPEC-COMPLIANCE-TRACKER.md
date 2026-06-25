@@ -576,7 +576,8 @@ work (per-line/cross-inline bidi, `@layer` nesting/details, quirks-mode layout c
 - [~] Block-in-inline DOES split now: a block inside an inline element is laid out on its own
   line with the inline content before/after on separate lines (anonymous-block grouping in the
   block stacker) — visual-verified. Consecutive bare `display:table-cell` children in block flow
-  now form one anonymous row instead of stacking vertically (sim 170/170). Still missing: fuller
+  now form one anonymous row instead of stacking vertically, and consecutive bare
+  `display:table-row` boxes share anonymous column widths (sim 175/175). Still missing: fuller
   anonymous table-object generation for mixed malformed table trees; the split inline's background
   covers the anonymous block width rather than just the text run.
 
@@ -662,8 +663,9 @@ work (per-line/cross-inline bidi, `@layer` nesting/details, quirks-mode layout c
   resolves its top/left against the neighbour above/left. Verified headlessly (a 6px cell border wins
   every shared edge against 1px neighbours) + sim 137/137, storage 44/44 (`IncrementalLayout.fs`
   Table cell placement).** Consecutive bare `display:table-cell` children in block flow now form one
-  anonymous row (sim 170/170). Still missing: wrapper synthesis for mixed malformed table trees,
-  row groups, and other full anonymous table-object cases.
+  anonymous row, and consecutive bare `display:table-row` boxes share column widths (sim 175/175).
+  Still missing: wrapper synthesis for mixed malformed table trees, row groups, and other full
+  anonymous table-object cases.
 - [~] Cell `vertical-align:baseline` (default) unimplemented (`:2552-2556`). **`empty-cells` now
   honored (experimental): in separate-border mode an empty cell (no text/replaced descendant)
   draws neither border nor background when `empty-cells:hide`. No-op for `show`/collapse/non-empty
