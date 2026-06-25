@@ -8236,6 +8236,30 @@ and private lowerArrayTryHeadValue (source: LoweredExpr) =
         Shape = OptionValue elemShape
     }
 
+and private lowerArrayTryLastValue (source: LoweredExpr) =
+    let sourceId = freshIdent "array_trylast_source"
+    let lenId = freshIdent "array_trylast_len"
+    let sourceValue = HL.Var sourceId
+    let len = HL.Var lenId
+    let elemShape = arrayElementShape source.Shape
+    {
+        Expr =
+            HL.Let(
+                [sourceId],
+                source.Expr,
+                HL.Let(
+                    [lenId],
+                    arrayLengthForShape source.Shape sourceValue,
+                    HL.IfRawBool(
+                        HL.Op(ICmp(W64, Gt), [len; intLit 0L]),
+                        lowerOptionSomeValue {
+                            Expr = arrayGetForShape source.Shape sourceValue (HL.Op(ISub W64, [len; intLit 1L]))
+                            Shape = elemShape
+                        },
+                        lowerOptionNone ())))
+        Shape = OptionValue elemShape
+    }
+
 and private lowerListTryHeadValue (source: LoweredExpr) =
     let sourceId = freshIdent "list_tryhead_source"
     let sourceValue = HL.Var sourceId
@@ -8252,6 +8276,45 @@ and private lowerListTryHeadValue (source: LoweredExpr) =
                         Shape = elemShape
                     },
                     lowerOptionNone ()))
+        Shape = OptionValue elemShape
+    }
+
+and private lowerListTryLastValue (source: LoweredExpr) =
+    let sourceId = freshIdent "list_trylast_source"
+    let curId = freshIdent "list_trylast_cur"
+    let resultId = freshIdent "list_trylast_result"
+    let itemId = freshIdent "list_trylast_item"
+    let cur = HL.Var curId
+    let item = HL.Var itemId
+    let elemShape = arrayElementShape source.Shape
+    let itemValue =
+        {
+            Expr = aggregateSlotLoadExprForShape elemShape item
+            Shape = elemShape
+        }
+    {
+        Expr =
+            HL.Let(
+                [sourceId],
+                lowerToListValue source,
+                HL.Let(
+                    [curId],
+                    HL.Var sourceId,
+                    HL.Let(
+                        [resultId],
+                        lowerOptionNone (),
+                        HL.Let(
+                            [itemId],
+                            intLit 0L,
+                            HL.Seq(
+                                HL.whileLoop
+                                    (listIsConsRaw cur)
+                                    (HL.Seq(
+                                        HL.Set(itemId, listHeadUnchecked cur),
+                                        HL.Seq(
+                                            HL.Set(resultId, lowerOptionSomeValue itemValue),
+                                            HL.Set(curId, listTailUnchecked cur)))),
+                                HL.Var resultId)))))
         Shape = OptionValue elemShape
     }
 
@@ -9336,6 +9399,31 @@ and private lowerStringTryHeadValue (source: LoweredExpr) =
                     HL.Op(ICmp(W64, Gt), [lowerLengthValue { source with Expr = sourceValue; Shape = StringValue }; intLit 0L]),
                     lowerOptionSomeValue headValue,
                     lowerOptionNone ()))
+        Shape = OptionValue CharValue
+    }
+
+and private lowerStringTryLastValue (source: LoweredExpr) =
+    let sourceId = freshIdent "string_trylast_source"
+    let lenId = freshIdent "string_trylast_len"
+    let sourceValue = HL.Var sourceId
+    let len = HL.Var lenId
+    let lastValue =
+        {
+            Expr = stringCharCodeAtValue sourceValue (HL.Op(ISub W64, [len; intLit 1L]))
+            Shape = CharValue
+        }
+    {
+        Expr =
+            HL.Let(
+                [sourceId],
+                source.Expr,
+                HL.Let(
+                    [lenId],
+                    lowerLengthValue { source with Expr = sourceValue; Shape = StringValue },
+                    HL.IfRawBool(
+                        HL.Op(ICmp(W64, Gt), [len; intLit 0L]),
+                        lowerOptionSomeValue lastValue,
+                        lowerOptionNone ())))
         Shape = OptionValue CharValue
     }
 
@@ -10656,6 +10744,10 @@ and private lowerApplyFunctionExpr env fnExpr (extraArgs: LoweredExpr list) =
             if isListShape source.Shape then lowerListTryHeadValue source
             elif source.Shape = StringValue then lowerStringTryHeadValue source
             else lowerArrayTryHeadValue source
+        | name, [], [source] when isCollectionOp "tryLast" name lastName ->
+            if isListShape source.Shape then lowerListTryLastValue source
+            elif source.Shape = StringValue then lowerStringTryLastValue source
+            else lowerArrayTryLastValue source
         | name, [], [source] when isListToArrayConversion name lastName ->
             { Expr = lowerToArrayValue source; Shape = ArrayValue(arrayElementShape source.Shape) }
         | name, [], [source] when isSeqToArrayConversion name lastName ->
@@ -10865,6 +10957,10 @@ and private lowerApplyFunctionExpr env fnExpr (extraArgs: LoweredExpr list) =
                 if isListShape source.Shape then lowerListTryHeadValue source
                 elif source.Shape = StringValue then lowerStringTryHeadValue source
                 else lowerArrayTryHeadValue source
+            | _, [source] when isCollectionOp "tryLast" funcName lastName ->
+                if isListShape source.Shape then lowerListTryLastValue source
+                elif source.Shape = StringValue then lowerStringTryLastValue source
+                else lowerArrayTryLastValue source
             | _, [source] when isCollectionOp "min" funcName lastName && isFSharpArrayShape source.Shape ->
                 lowerArrayMinMaxValue (ICmp(W64, Lt)) 0L source
             | _, [source] when isCollectionOp "min" funcName lastName && isListShape source.Shape ->
@@ -16081,6 +16177,16 @@ and private lowerApplication env expr =
             | [value] when value.Shape = StringValue -> lowerStringTryHeadValue value
             | [value] -> lowerArrayTryHeadValue value
             | _ -> failwithf "%s expected one argument, got %d" funcName loweredArgs.Length
+        | name, _ when isCollectionOp "tryLast" name lastName ->
+            match loweredArgs with
+            | [value] when isListShape value.Shape -> lowerListTryLastValue value
+            | [value] when value.Shape = StringValue -> lowerStringTryLastValue value
+            | [value] -> lowerArrayTryLastValue value
+            | [] ->
+                let sourceId = freshIdent "partial_collection_trylast_source"
+                let source = { Expr = HL.Var sourceId; Shape = ListValue UnknownValue }
+                { Expr = closureValue "partial_collection_trylast_fn" [sourceId] (lowerListTryLastValue source).Expr; Shape = UnknownValue }
+            | _ -> failwithf "%s expected zero or one arguments, got %d" funcName loweredArgs.Length
         | name, _ when isMapOp "map" canonicalFuncName lastName || isMapOp "map" funcName lastName ->
             match argExprs with
             | [fnExpr; mapExpr] -> lowerMapMapValue env fnExpr (lowerExprWithShape env mapExpr)
@@ -21004,6 +21110,7 @@ let private benchmarkDotnetLayoutComponent componentName iterations =
         | "box-option-cast" -> Browser.FcsSetConstructorBench.boxOptionCastBench
         | "map-change-update-remove" -> Browser.FcsSetConstructorBench.mapChangeUpdateRemoveBench
         | "list-concat" -> Browser.FcsSetConstructorBench.listConcatBench
+        | "list-trylast" -> Browser.FcsSetConstructorBench.listTryLastBench
         | "map-contains-key" -> Browser.FcsSetConstructorBench.mapContainsKeyBench
         | "unit-callback-int" -> Browser.FcsSetConstructorBench.unitCallbackIntBench
         | "unit-callback-record" -> Browser.FcsSetConstructorBench.unitCallbackRecordBench

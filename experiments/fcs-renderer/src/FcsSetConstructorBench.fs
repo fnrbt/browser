@@ -697,6 +697,26 @@ let listConcatBench (iterations: int) =
         i <- i + 1
     checksum
 
+let listTryLastBench (iterations: int) =
+    let mutable checksum = 0L
+    let mutable i = 0
+    while i < iterations do
+        let values =
+            if i % 4 = 0 then []
+            else [ i % 7; i % 11; i % 13 ]
+        match List.tryLast values with
+        | Some value -> checksum <- checksum + int64 value * 17L + int64 values.Length
+        | None -> checksum <- checksum + 23L
+
+        let arrayValues =
+            if i % 5 = 0 then [||]
+            else [| i % 3; i % 5; i % 17; i % 19 |]
+        match Array.tryLast arrayValues with
+        | Some value -> checksum <- checksum + int64 value * 29L + int64 arrayValues.Length
+        | None -> checksum <- checksum + 31L
+        i <- i + 1
+    checksum
+
 let mapContainsKeyBench (iterations: int) =
     let mutable values =
         Map.empty<string, int>
