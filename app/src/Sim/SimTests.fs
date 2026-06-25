@@ -2669,6 +2669,24 @@ let private testMediaQueryEmUnits () =
         passed, sprintf "40em=%b 100em=%b" result result2
     )
 
+let private testMediaQueryColorSchemePreference () =
+    test "@media prefers-color-scheme follows media environment" (fun () ->
+        let prev = Browser.Cascade.getMediaEnvironment()
+        try
+            Browser.Cascade.setMediaEnvironment { prev with PrefersColorScheme = "dark" }
+            let darkMatches = Browser.Cascade.evaluateMediaQuery "(prefers-color-scheme: dark)" 1280.0 800.0
+            let lightMisses = Browser.Cascade.evaluateMediaQuery "(prefers-color-scheme: light)" 1280.0 800.0
+            Browser.Cascade.setMediaEnvironment { prev with PrefersColorScheme = "light" }
+            let lightMatches = Browser.Cascade.evaluateMediaQuery "(prefers-color-scheme: light)" 1280.0 800.0
+            let darkMisses = Browser.Cascade.evaluateMediaQuery "(prefers-color-scheme: dark)" 1280.0 800.0
+            let passed = darkMatches && not lightMisses && lightMatches && not darkMisses
+            passed,
+            sprintf "darkMatches=%b lightMisses=%b lightMatches=%b darkMisses=%b"
+                darkMatches lightMisses lightMatches darkMisses
+        finally
+            Browser.Cascade.setMediaEnvironment prev
+    )
+
 let private testStickyPositionParsed () =
     test "position: sticky parsed and treated as positioned" (fun () ->
         let html = """<html><head><style>
@@ -4754,6 +4772,7 @@ let runAll () =
     testMediaQueryNotPrint()
     testMediaQueryCommaOr()
     testMediaQueryEmUnits()
+    testMediaQueryColorSchemePreference()
     testStickyPositionParsed()
     testGridTemplateAreasParsing()
     testGridAreaOnChild()

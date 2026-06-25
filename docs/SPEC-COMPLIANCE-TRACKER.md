@@ -520,11 +520,11 @@ work (per-line/cross-inline bidi, `@layer` nesting/details, quirks-mode layout c
   true but `(display: ruby)` is false. Other properties still pass on the property name (no full
   value grammar — R2). `selector(...)` now runs through the real selector-list parser, so supported
   selectors (including `:has(...)`) match and malformed selector text fails.
-- [~] `@media` — most of the audited "gaps" are correct for a light screen UA: `print`/`speech`
-  never match (we are `screen`), `prefers-color-scheme: light` matches (no dark setting), and
+- [x] `@media` — most of the audited "gaps" are correct for a light screen UA: `print`/`speech`
+  never match (we are `screen`), `prefers-color-scheme` follows `MediaEnvironment`, and
   `em`/`rem` resolving against 16px is per-spec (media-query font-size is the initial value).
-  Range syntax (`width >= 64rem`, reversed forms) IS supported (`evaluateMediaQuery`). Genuine
-  residual: no way to follow a user dark-mode preference (no UA setting exists).
+  Range syntax (`width >= 64rem`, reversed forms) IS supported (`evaluateMediaQuery`). Sim coverage
+  verifies print/screen, comma OR, em units, and light/dark color-scheme preference.
 - [x] Inherited-property set wrong. **Added `border-collapse`, `border-spacing`, `empty-cells`,
   `caption-side`, `cursor`, `quotes`, `list-style-image`, `font-variant`, `font-stretch`,
   `tab-size`, `hyphens`, `text-shadow`, `caret-color` to the inherited set; `text-align`

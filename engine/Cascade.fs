@@ -1070,8 +1070,29 @@ let getInlineStyle (elem: Element) : MatchedDecl list =
         |> Array.toList
     | None -> []
 
+type MediaEnvironment = {
+    PrefersColorScheme: string
+    PrefersContrast: string
+    PrefersReducedMotion: string
+    PrefersReducedTransparency: string
+}
+
+let defaultMediaEnvironment = {
+    PrefersColorScheme = "light"
+    PrefersContrast = "no-preference"
+    PrefersReducedMotion = "no-preference"
+    PrefersReducedTransparency = "no-preference"
+}
+
+let mutable private currentMediaEnvironment = defaultMediaEnvironment
+
+let getMediaEnvironment () = currentMediaEnvironment
+
+let setMediaEnvironment env =
+    currentMediaEnvironment <- env
+
 /// Simple media query evaluator
-let evaluateMediaQuery (query: string) (viewportWidth: float) (viewportHeight: float) : bool =
+let evaluateMediaQueryWithEnvironment (env: MediaEnvironment) (query: string) (viewportWidth: float) (viewportHeight: float) : bool =
     // Parse a length value with units (px, em, rem)
     let parseMediaValue (valueStr: string) =
         if valueStr.EndsWith("px") then
@@ -1152,10 +1173,10 @@ let evaluateMediaQuery (query: string) (viewportWidth: float) (viewportHeight: f
                 if valueStr = "landscape" then viewportWidth > viewportHeight
                 elif valueStr = "portrait" then viewportHeight >= viewportWidth
                 else false
-            | "prefers-color-scheme", _ -> valueStr = "light"
-            | "prefers-contrast", _ -> valueStr = "no-preference"
-            | "prefers-reduced-motion", _ -> valueStr = "no-preference"
-            | "prefers-reduced-transparency", _ -> valueStr = "no-preference"
+            | "prefers-color-scheme", _ -> valueStr = env.PrefersColorScheme
+            | "prefers-contrast", _ -> valueStr = env.PrefersContrast
+            | "prefers-reduced-motion", _ -> valueStr = env.PrefersReducedMotion
+            | "prefers-reduced-transparency", _ -> valueStr = env.PrefersReducedTransparency
             | "color", _ -> true          // We support color
             | "color-index", _ -> false   // No color index
             | "monochrome", _ -> false    // Not monochrome
@@ -1214,6 +1235,9 @@ let evaluateMediaQuery (query: string) (viewportWidth: float) (viewportHeight: f
     // Support comma-separated queries (OR logic): "@media screen, print" etc.
     let branches = query.Split(',')
     branches |> Array.exists evalSingle
+
+let evaluateMediaQuery (query: string) (viewportWidth: float) (viewportHeight: float) : bool =
+    evaluateMediaQueryWithEnvironment currentMediaEnvironment query viewportWidth viewportHeight
 
 let private knownSupportsProperties =
     Set.ofList [
