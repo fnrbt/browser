@@ -2101,6 +2101,28 @@ let private textBoxes (box: Browser.IncrementalLayout.MLayoutBox) =
     collect box
     found |> Seq.toList
 
+let private testVerticalAlignTextTopBottom () =
+    test "vertical-align:text-top/text-bottom moves inline boxes" (fun () ->
+        let html = """<html><head><style>
+            .t { font-family: sans-serif; font-size: 40px; line-height: 1; }
+            .probe { display: inline-block; width: 12px; height: 12px; background: black; }
+            #top { vertical-align: text-top; }
+            #base { vertical-align: baseline; }
+            #bottom { vertical-align: text-bottom; }
+        </style></head><body><div class="t">X<span id="top" class="probe"></span><span id="base" class="probe"></span><span id="bottom" class="probe"></span></div></body></html>"""
+        let layout = layoutFor html 300.0
+        let rec findById id absX absY (box: Browser.IncrementalLayout.MLayoutBox) =
+            let x = absX + box.x
+            let y = absY + box.y
+            if box.attrs.TryFind "id" = Some id then Some (box, x, y)
+            else box.children |> List.tryPick (findById id x y)
+        match findById "top" 0.0 0.0 layout, findById "base" 0.0 0.0 layout, findById "bottom" 0.0 0.0 layout with
+        | Some (_, _, topY), Some (_, _, baseY), Some (_, _, bottomY) ->
+            let passed = topY < baseY - 1.0 && bottomY > baseY + 1.0
+            passed, sprintf "topY=%f baseY=%f bottomY=%f" topY baseY bottomY
+        | _ -> false, "missing probe boxes"
+    )
+
 let private testInlineWordSpacingAffectsLayout () =
     test "word-spacing affects inline formatting layout" (fun () ->
         let gapFor spacing =
@@ -3884,6 +3906,7 @@ let runAll () =
     testCssClassSelector()
     testDescendantVsCompoundSelector()
     testInlineWordSpacingAffectsLayout()
+    testVerticalAlignTextTopBottom()
     testPreWrapPreservesBlankLines()
     testTabSizeAffectsPreservedWhitespace()
     testBreakSpacesPreservesAndWrapsSpaces()

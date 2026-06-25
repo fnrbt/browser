@@ -4517,6 +4517,8 @@ let valueToStyle (ctx: Units.Context) (computed: Map<string, Value>) : Style.Sty
             | Some (Keyword "top") -> Some Style.Top
             | Some (Keyword "middle") -> Some Style.Middle
             | Some (Keyword "bottom") -> Some Style.Bottom
+            | Some (Keyword "text-top") -> Some Style.TextTop
+            | Some (Keyword "text-bottom") -> Some Style.TextBottom
             | Some (Keyword "baseline") -> Some Style.Baseline
             | Some (Keyword ("sub")) -> Some Style.Sub
             | Some (Keyword ("super" | "sup")) -> Some Style.Super

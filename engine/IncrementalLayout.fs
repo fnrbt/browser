@@ -614,6 +614,13 @@ let buildLineBoxesWithFloatsAndLast
                 else (childBaseline, max 0.0 (childHeight - childBaseline))
             let (childAbove, childBelow) =
                 match child.style.VerticalAlign with
+                | Some Browser.Style.TextTop ->
+                    let textTopAbove = textBaseline child.style
+                    (textTopAbove, max 0.0 (childHeight - textTopAbove))
+                | Some Browser.Style.TextBottom ->
+                    let lineHeight = child.style.FontSize * (child.style.LineHeight |> Option.defaultValue 1.15)
+                    let textBottomBelow = max 0.0 (lineHeight - textBaseline child.style)
+                    (max 0.0 (childHeight - textBottomBelow), textBottomBelow)
                 | Some Browser.Style.Middle when isAtomic ->
                     // Center the box at baseline + x-height/2 of the parent font
                     // (font-size inherits onto replaced elements). x-height ≈ 0.5em.
@@ -808,6 +815,12 @@ let layoutInlineFormattingContextWithFloatsAndLast
                     match child.style.VerticalAlign with
                     | Some va when va = Browser.Style.Top -> 0.0
                     | Some va when va = Browser.Style.Bottom -> line.Height - child.height
+                    | Some va when va = Browser.Style.TextTop ->
+                        line.Baseline - textBaseline child.style
+                    | Some va when va = Browser.Style.TextBottom ->
+                        let lineHeight = child.style.FontSize * (child.style.LineHeight |> Option.defaultValue 1.15)
+                        let textBottomBelow = max 0.0 (lineHeight - textBaseline child.style)
+                        line.Baseline + textBottomBelow - child.height
                     | Some va when va = Browser.Style.Middle ->
                         // Center the box at baseline + x-height/2 of the parent font.
                         let xh = 0.5 * child.style.FontSize

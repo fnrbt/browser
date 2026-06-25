@@ -43,7 +43,7 @@ Risky refactors are developed on `spec-compliance-experimental` (branched off
 Still on the risky list / incomplete: table layout, RTL/bidi, `@layer` ordering, and the
 remaining layout hooks for quirks mode. WHATWG HTML tree construction itself has landed.
 
-**Regression gate found.** `--test` runs the **sim/layout tests first** (161/161 passing on this
+**Regression gate found.** `--test` runs the **sim/layout tests first** (162/162 passing on this
 branch — my changes cause no layout regressions) and storage (all passing) before the JS-runtime
 tests. The JS-runtime / chrome / dom-fixture failures (~10) are all the in-progress CPS refactor's
 JS-engine issues (Timer/microtask globals, DOM bridge), unrelated to any CSS/layout change here.
@@ -559,8 +559,9 @@ work (per-line/cross-inline bidi, `@layer` nesting/details, quirks-mode layout c
   Height intrinsic keywords and true unconstrained min-content relayout still TODO.
 - [~] `vertical-align`: **`sub`/`super` implemented (subscripts lower ~0.2em, superscripts
   raise ~0.33em; `%` offsets parsed) — verified in-browser (H₂O, mc², footnotes, explicit
-  super/sub spans).** `text-top`/`text-bottom` still missing; `middle` uses 0.5em x-height
-  (`:536-547`); inline-block baseline = bottom edge (`:530`); `line-height:normal`=1.15 fixed.
+  super/sub spans).** `text-top`/`text-bottom` now align inline boxes against the line text
+  metrics. `middle` uses 0.5em x-height (`:536-547`); inline-block baseline = bottom edge
+  (`:530`); `line-height:normal`=1.15 fixed.
 - [~] A block formatting context next to a float now shortens/shifts into the band beside it
   (CSS 2.1 §9.5) instead of overlapping — the classic float + `overflow:hidden` column / media
   object. Auto-width BFCs shrink to the band and re-flow their inline content there; explicit
@@ -642,7 +643,7 @@ work (per-line/cross-inline bidi, `@layer` nesting/details, quirks-mode layout c
   `display:table-row-group` wrapper renders as a real table (visual-verified, was blank).
   `display:table-column`/`table-column-group` now contribute column width hints even without
   `<col>` tags, `display:table-caption` is found by display and positioned above/below the grid,
-  and `display:list-item` generates a marker. Sim 161/161. Still: inline-table inline-level flow,
+  and `display:list-item` generates a marker. Sim 162/162. Still: inline-table inline-level flow,
   caption participating in table width.
 
 ### Med
@@ -738,8 +739,7 @@ work (per-line/cross-inline bidi, `@layer` nesting/details, quirks-mode layout c
   `font-stretch`/`font-width`.
 - [~] `line-height:<length>`/`%` now compute to an absolute px at the specifying element and
   inherit as that absolute (`canonicalizeLineHeight`, CSS2.1 §10.8.1); unitless stays a factor.
-  Visual-verified (wide-spaced small-font child under a `%` parent). Still: `normal`=1.15 fixed;
-  `vertical-align:text-top/text-bottom` missing.
+  Visual-verified (wide-spaced small-font child under a `%` parent). Still: `normal`=1.15 fixed.
 - [x] `text-overflow:ellipsis` gated on `overflow:hidden`/`nowrap`. **Now uses the proper
   `…` (U+2026) glyph instead of ASCII `...`, and only emits ellipsis when an overflow clip is
   active and `white-space:nowrap` prevents wrapping.** Verified by paint-op regression.
