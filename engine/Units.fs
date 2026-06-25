@@ -147,6 +147,11 @@ let private roundMultiple strategy value step =
         | RoundDown -> lower
         | RoundToZero -> if value >= 0.0 then lower else upper
 
+let private sameTypedValues (values: (float * bool) list) =
+    match values with
+    | (_, d0) :: _ when values |> List.forall (fun (_, d) -> d = d0) -> Some d0
+    | _ -> None
+
 let rec evalCalcTypedWithPercentageBase (percentageBase: float option) (ctx: Context) (expr: CalcExpr) : (float * bool) option =
     match expr with
     | CalcNum n -> Some (n, false)
@@ -202,8 +207,35 @@ let rec evalCalcTypedWithPercentageBase (percentageBase: float option) (ctx: Con
             | CalcSin when not isDimension -> Some (sin value, false)
             | CalcCos when not isDimension -> Some (cos value, false)
             | CalcTan when not isDimension -> Some (tan value, false)
+            | CalcSqrt when not isDimension -> Some (sqrt value, false)
+            | CalcExp when not isDimension -> Some (exp value, false)
+            | CalcLog when not isDimension -> Some (log value, false)
             | _ -> None
         | None -> None
+    | CalcBinary (func, left, right) ->
+        match evalCalcTypedWithPercentageBase percentageBase ctx left, evalCalcTypedWithPercentageBase percentageBase ctx right with
+        | Some (l, false), Some (r, false) ->
+            match func with
+            | CalcPow -> Some (l ** r, false)
+            | CalcLogBase when r > 0.0 && r <> 1.0 -> Some (log l / log r, false)
+            | CalcMod when r <> 0.0 -> Some (l - floor (l / r) * r, false)
+            | CalcRem when r <> 0.0 -> Some (l - truncate (l / r) * r, false)
+            | _ -> None
+        | Some (l, ld), Some (r, rd) when ld = rd && func = CalcMod && r <> 0.0 ->
+            Some (l - floor (l / r) * r, ld)
+        | Some (l, ld), Some (r, rd) when ld = rd && func = CalcRem && r <> 0.0 ->
+            Some (l - truncate (l / r) * r, ld)
+        | _ -> None
+    | CalcVariadic (func, args) ->
+        let values = args |> List.choose (evalCalcTypedWithPercentageBase percentageBase ctx)
+        match func, values with
+        | CalcHypot, _ when values.Length = args.Length ->
+            match sameTypedValues values with
+            | Some isDimension ->
+                let sumSquares = values |> List.sumBy (fun (v, _) -> v * v)
+                Some (sqrt sumSquares, isDimension)
+            | None -> None
+        | _ -> None
     | CalcRound (strategy, valueExpr, stepExpr) ->
         match evalCalcTypedWithPercentageBase percentageBase ctx valueExpr, stepExpr with
         | Some (value, false), None ->

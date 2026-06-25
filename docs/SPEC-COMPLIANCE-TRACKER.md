@@ -429,11 +429,13 @@ work (per-line/cross-inline bidi, `@layer` nesting/details, quirks-mode layout c
   `pi`/`e`/`infinity`/signed `infinity`/`nan` added**. `ch`/`ex` now resolve through
   `Units.Context` fallback ratios and are regression-covered with non-default ratios. **CSS
   Values-4 math increment:** `abs()` now preserves the input type, `sign()` returns a number,
-  `sin()`/`cos()`/`tan()` evaluate numeric arguments, and `round()` supports
-  `nearest`/`up`/`down`/`to-zero` with a same-type explicit step (or default `1` for numbers). Sim
-  covers top-level and nested use plus invalid dimensional trig and missing dimensional round step.
-  Still TODO: real font metrics for these units, angle-typed trig, inverse/exponential/mod/rem/hypot/log
-  math functions; corner gradients fixed 45°.
+  `sin()`/`cos()`/`tan()` evaluate numeric arguments, `round()` supports
+  `nearest`/`up`/`down`/`to-zero` with a same-type explicit step (or default `1` for numbers),
+  and numeric `sqrt()`/`exp()`/`log()`/`pow()` plus typed `hypot()`/`mod()`/`rem()` parse and
+  evaluate with dimensional consistency checks. Sim covers top-level and nested use plus invalid
+  dimensional trig, missing dimensional round step, dimensional `pow()`, and mixed-type `hypot()`.
+  Still TODO: real font metrics for these units, angle-typed trig, inverse trig/atan2 and some
+  edge-domain details; corner gradients fixed 45°.
 - [x] **Compliant**: 148 named colors + `transparent`, hex 3/4/6/8, `currentColor`,
   HSL→RGB math, absolute-unit constants.
 

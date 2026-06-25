@@ -24,6 +24,18 @@ type CalcUnaryFunction =
     | CalcSin
     | CalcCos
     | CalcTan
+    | CalcSqrt
+    | CalcExp
+    | CalcLog
+
+type CalcBinaryFunction =
+    | CalcPow
+    | CalcMod
+    | CalcRem
+    | CalcLogBase
+
+type CalcVariadicFunction =
+    | CalcHypot
 
 type CalcRoundStrategy =
     | RoundNearest
@@ -42,6 +54,8 @@ type CalcExpr =
     | CalcMax of CalcExpr list              // max(a, b, ...)
     | CalcClamp of CalcExpr * CalcExpr * CalcExpr  // clamp(min, val, max)
     | CalcUnary of CalcUnaryFunction * CalcExpr
+    | CalcBinary of CalcBinaryFunction * CalcExpr * CalcExpr
+    | CalcVariadic of CalcVariadicFunction * CalcExpr list
     | CalcRound of CalcRoundStrategy * CalcExpr * CalcExpr option
 
 type Value =
@@ -2334,6 +2348,32 @@ let private parseMathExpr (inner: string) : CalcExpr option =
                     | "tan" ->
                         let args = parseArgList ()
                         if closeParen () && args.Length = 1 then Some (CalcUnary (CalcTan, args.[0])) else None
+                    | "sqrt" ->
+                        let args = parseArgList ()
+                        if closeParen () && args.Length = 1 then Some (CalcUnary (CalcSqrt, args.[0])) else None
+                    | "exp" ->
+                        let args = parseArgList ()
+                        if closeParen () && args.Length = 1 then Some (CalcUnary (CalcExp, args.[0])) else None
+                    | "log" ->
+                        let args = parseArgList ()
+                        if closeParen () then
+                            match args with
+                            | [arg] -> Some (CalcUnary (CalcLog, arg))
+                            | [value; base'] -> Some (CalcBinary (CalcLogBase, value, base'))
+                            | _ -> None
+                        else None
+                    | "pow" ->
+                        let args = parseArgList ()
+                        if closeParen () && args.Length = 2 then Some (CalcBinary (CalcPow, args.[0], args.[1])) else None
+                    | "mod" ->
+                        let args = parseArgList ()
+                        if closeParen () && args.Length = 2 then Some (CalcBinary (CalcMod, args.[0], args.[1])) else None
+                    | "rem" ->
+                        let args = parseArgList ()
+                        if closeParen () && args.Length = 2 then Some (CalcBinary (CalcRem, args.[0], args.[1])) else None
+                    | "hypot" ->
+                        let args = parseArgList ()
+                        if closeParen () && not args.IsEmpty then Some (CalcVariadic (CalcHypot, args)) else None
                     | "round" ->
                         parseRoundFunction closeParen
                     | _ ->
@@ -2395,6 +2435,13 @@ let private isMathFunctionValue (sLower: string) =
     || sLower.StartsWith("sin(")
     || sLower.StartsWith("cos(")
     || sLower.StartsWith("tan(")
+    || sLower.StartsWith("sqrt(")
+    || sLower.StartsWith("exp(")
+    || sLower.StartsWith("log(")
+    || sLower.StartsWith("pow(")
+    || sLower.StartsWith("mod(")
+    || sLower.StartsWith("rem(")
+    || sLower.StartsWith("hypot(")
     || sLower.StartsWith("round(")
 
 let private parseMathFunctionValue (s: string) (sLower: string) =

@@ -2771,12 +2771,27 @@ let private testCssNestedMathFunctions () =
         let signLength = eval "sign(-20px)"
         let roundNumber = eval "round(2.6)"
         let roundLength = eval "round(down, 26px, 10px)"
+        let sqrtNumber = eval "sqrt(81)"
+        let expNumber = eval "round(exp(1), 0.001)"
+        let logNumber = eval "log(8, 2)"
+        let powNumber = eval "pow(2, 5)"
+        let hypotLength = eval "hypot(3px, 4px)"
+        let modLength = eval "mod(17px, 5px)"
+        let remNumber = eval "rem(-17, 5)"
         let invalidRoundLengthNoStep =
             match Browser.CssParser.parseValue "round(26px)" with
             | Browser.CssParser.Calc expr -> Browser.Units.evalCalc ctx expr |> Option.isNone
             | _ -> true
         let invalidTrigLength =
             match Browser.CssParser.parseValue "sin(10px)" with
+            | Browser.CssParser.Calc expr -> Browser.Units.evalCalc ctx expr |> Option.isNone
+            | _ -> true
+        let invalidPowLength =
+            match Browser.CssParser.parseValue "pow(2px, 3)" with
+            | Browser.CssParser.Calc expr -> Browser.Units.evalCalc ctx expr |> Option.isNone
+            | _ -> true
+        let invalidHypotMixed =
+            match Browser.CssParser.parseValue "hypot(3px, 4)" with
             | Browser.CssParser.Calc expr -> Browser.Units.evalCalc ctx expr |> Option.isNone
             | _ -> true
         let positiveInfinity = eval "calc(+infinity)"
@@ -2794,13 +2809,22 @@ let private testCssNestedMathFunctions () =
         && closeOpt -1.0 signLength
         && closeOpt 3.0 roundNumber
         && closeOpt 20.0 roundLength
+        && closeOpt 9.0 sqrtNumber
+        && closeOpt 2.718 expNumber
+        && closeOpt 3.0 logNumber
+        && closeOpt 32.0 powNumber
+        && closeOpt 5.0 hypotLength
+        && closeOpt 2.0 modLength
+        && closeOpt -2.0 remNumber
         && invalidRoundLengthNoStep
         && invalidTrigLength
+        && invalidPowLength
+        && invalidHypotMixed
         && isPositiveInfinity positiveInfinity
         && isNegativeInfinity negativeInfinity
         && isNaN negativeNaN,
-        sprintf "nestedMin=%A nestedClamp=%A trigLength=%A absLength=%A signLength=%A roundNumber=%A roundLength=%A posInf=%A negInf=%A negNaN=%A invalidMissingParen=%b invalidRoundLengthNoStep=%b invalidTrigLength=%b"
-            nestedMin nestedClamp trigLength absLength signLength roundNumber roundLength positiveInfinity negativeInfinity negativeNaN invalidMissingParen invalidRoundLengthNoStep invalidTrigLength
+        sprintf "nestedMin=%A nestedClamp=%A trigLength=%A absLength=%A signLength=%A roundNumber=%A roundLength=%A sqrt=%A exp=%A log=%A pow=%A hypot=%A mod=%A rem=%A posInf=%A negInf=%A negNaN=%A invalidMissingParen=%b invalidRoundLengthNoStep=%b invalidTrigLength=%b invalidPowLength=%b invalidHypotMixed=%b"
+            nestedMin nestedClamp trigLength absLength signLength roundNumber roundLength sqrtNumber expNumber logNumber powNumber hypotLength modLength remNumber positiveInfinity negativeInfinity negativeNaN invalidMissingParen invalidRoundLengthNoStep invalidTrigLength invalidPowLength invalidHypotMixed
     )
 
 let private testRelativeFontSizeKeywords () =
