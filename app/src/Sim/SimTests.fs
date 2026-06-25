@@ -1737,6 +1737,37 @@ let private testRelativeFontSizeKeywords () =
         passed, sprintf "larger=%f smaller=%f big=%f small=%f" larger.FontSize smaller.FontSize bigStyle.FontSize smallStyle.FontSize
     )
 
+let private testUaInlineElementDefaults () =
+    test "UA defaults for q/nobr/pre[wrap]" (fun () ->
+        let sheet = Browser.CssParser.parse Browser.UserAgentCss.css
+        let prevUaCount = Browser.Cascade.documentUaRuleCount
+        Browser.Cascade.documentUaRuleCount <- sheet.Length
+        try
+            let ctx = Browser.Units.Context.defaults
+            let styleOf elem =
+                Browser.Cascade.computeElementStyleResolved ctx sheet elem Map.empty None None None
+
+            let nobrStyle, _ = styleOf (Browser.Dom.Element ("nobr", Browser.Dom.HTML, [], []))
+            let preWrapStyle, _ = styleOf (Browser.Dom.Element ("pre", Browser.Dom.HTML, [("wrap", "")], []))
+            let qElem = Browser.Dom.Element ("q", Browser.Dom.HTML, [], [])
+            let _, qComputed = styleOf qElem
+            let beforeContent =
+                Browser.Cascade.computePseudoElementStyle ctx sheet qElem qComputed Browser.CssParser.Before
+                |> Option.bind (fun s -> s.Content)
+            let afterContent =
+                Browser.Cascade.computePseudoElementStyle ctx sheet qElem qComputed Browser.CssParser.After
+                |> Option.bind (fun s -> s.Content)
+
+            let passed =
+                nobrStyle.WhiteSpace = Some "nowrap"
+                && preWrapStyle.WhiteSpace = Some "pre-wrap"
+                && beforeContent = Some Browser.Style.ContentOpenQuote
+                && afterContent = Some Browser.Style.ContentCloseQuote
+            passed, sprintf "nobr=%A pre[wrap]=%A before=%A after=%A" nobrStyle.WhiteSpace preWrapStyle.WhiteSpace beforeContent afterContent
+        finally
+            Browser.Cascade.documentUaRuleCount <- prevUaCount
+    )
+
 let private testTransitionInterpolationMargin () =
     test "Transition interpolation: margin-top" (fun () ->
         let s1 = { Browser.Style.Style.defaults with BoxModel = { Browser.Style.Style.defaults.BoxModel with Margin = { Top = 0.0; Right = 0.0; Bottom = 0.0; Left = 0.0 } } }
@@ -3819,6 +3850,7 @@ let runAll () =
     testStyleCacheIncludesUnitContext()
     testFontRelativeLengthUnits()
     testRelativeFontSizeKeywords()
+    testUaInlineElementDefaults()
     testTransitionInterpolationMargin()
     testTransitionInterpolationFontSize()
     testTransitionInterpolationBorderRadius()

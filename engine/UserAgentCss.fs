@@ -56,7 +56,7 @@ dd { display: block; margin-left: 40px; }
 
 /* Inline elements */
 a, span, strong, b, em, i, u, s, strike, del, small, sub, sup, code, kbd, samp,
-abbr, cite, dfn, mark, q, time, var, label, font, big, tt, bdo, bdi, data,
+abbr, cite, dfn, mark, q, time, var, label, font, big, tt, nobr, bdo, bdi, data,
 wbr, ruby, rt, rp, output, meter, progress, map, area, ins { display: inline; }
 strong, b { font-weight: bold; }
 em, i { font-style: italic; }
@@ -69,6 +69,10 @@ sub { font-size: 13px; }
 sup { font-size: 13px; }
 code, kbd, samp { font-family: monospace; font-size: 14px; }
 pre { display: block; font-family: monospace; font-size: 14px; white-space: pre; margin-top: 16px; margin-bottom: 16px; }
+pre[wrap] { white-space: pre-wrap; }
+nobr { white-space: nowrap; }
+q::before { content: open-quote; }
+q::after { content: close-quote; }
 
 /* Links — kept at element specificity (no origin tier yet, so a higher-specificity
    a:link UA rule would wrongly beat author `a {…}` rules). */

@@ -2542,6 +2542,8 @@ let applyUADefaults (tagName: string) (style: Map<string, Value>) : Map<string, 
         s <- Map.add "white-space" (Keyword "pre") s
         s <- Map.add "margin-top" (Length (1.0, "em")) s
         s <- Map.add "margin-bottom" (Length (1.0, "em")) s
+    | "nobr" ->
+        s <- Map.add "white-space" (Keyword "nowrap") s
     // Lists
     | "ul" | "ol" ->
         s <- Map.add "margin-top" (Length (1.0, "em")) s
