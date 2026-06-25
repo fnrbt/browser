@@ -100,6 +100,23 @@ let lengthToPixels (ctx: Context) (v: float) (unit: string) : float option =
 /// whole calc (and the declaration using it) is treated as invalid rather than producing a
 /// nonsense number: `+`/`-` require matching types; `*` requires at least one number
 /// (length·length is invalid); `/` requires the divisor to be a number.
+let private roundMultiple strategy value step =
+    if step = 0.0 then
+        System.Double.NaN
+    else
+        let step = abs step
+        let quotient = value / step
+        let lower = floor quotient * step
+        let upper = ceil quotient * step
+        match strategy with
+        | RoundNearest ->
+            let lowerDistance = abs (value - lower)
+            let upperDistance = abs (upper - value)
+            if lowerDistance < upperDistance then lower else upper
+        | RoundUp -> upper
+        | RoundDown -> lower
+        | RoundToZero -> if value >= 0.0 then lower else upper
+
 let rec evalCalcTyped (ctx: Context) (expr: CalcExpr) : (float * bool) option =
     match expr with
     | CalcNum n -> Some (n, false)
@@ -141,6 +158,31 @@ let rec evalCalcTyped (ctx: Context) (expr: CalcExpr) : (float * bool) option =
         | Some (minVal, dmin), Some (value, dval), Some (maxVal, dmax) when dmin = dval && dval = dmax ->
             // clamp(min, val, max) = max(min, min(val, max))
             Some (max minVal (min value maxVal), dval)
+        | _ -> None
+    | CalcUnary (func, arg) ->
+        match evalCalcTyped ctx arg with
+        | Some (value, isDimension) ->
+            match func with
+            | CalcAbs -> Some (abs value, isDimension)
+            | CalcSign ->
+                if System.Double.IsNaN value then Some (System.Double.NaN, false)
+                elif value > 0.0 then Some (1.0, false)
+                elif value < 0.0 then Some (-1.0, false)
+                else Some (0.0, false)
+            | CalcSin when not isDimension -> Some (sin value, false)
+            | CalcCos when not isDimension -> Some (cos value, false)
+            | CalcTan when not isDimension -> Some (tan value, false)
+            | _ -> None
+        | None -> None
+    | CalcRound (strategy, valueExpr, stepExpr) ->
+        match evalCalcTyped ctx valueExpr, stepExpr with
+        | Some (value, false), None ->
+            Some (roundMultiple strategy value 1.0, false)
+        | Some (value, valueDim), Some step ->
+            match evalCalcTyped ctx step with
+            | Some (stepValue, stepDim) when valueDim = stepDim ->
+                Some (roundMultiple strategy value stepValue, valueDim)
+            | _ -> None
         | _ -> None
 
 /// Evaluate a calc() expression AST to pixels (discarding the type tag).

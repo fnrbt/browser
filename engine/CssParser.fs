@@ -18,6 +18,19 @@ type GradientValue =
     | ConicGradientValue of fromAngle: float * atX: float * atY: float * stops: GradientStop list * repeating: bool
 
 /// Calc expression AST
+type CalcUnaryFunction =
+    | CalcAbs
+    | CalcSign
+    | CalcSin
+    | CalcCos
+    | CalcTan
+
+type CalcRoundStrategy =
+    | RoundNearest
+    | RoundUp
+    | RoundDown
+    | RoundToZero
+
 type CalcExpr =
     | CalcNum of float                      // Plain number (for multiplication/division)
     | CalcLength of float * string          // Length with unit (10px, 50%, 2em)
@@ -28,6 +41,8 @@ type CalcExpr =
     | CalcMin of CalcExpr list              // min(a, b, ...)
     | CalcMax of CalcExpr list              // max(a, b, ...)
     | CalcClamp of CalcExpr * CalcExpr * CalcExpr  // clamp(min, val, max)
+    | CalcUnary of CalcUnaryFunction * CalcExpr
+    | CalcRound of CalcRoundStrategy * CalcExpr * CalcExpr option
 
 type Value =
     | Keyword of string
@@ -2131,6 +2146,45 @@ let private parseMathExpr (inner: string) : CalcExpr option =
                 pos <- pos + 1
             Some (inner.Substring(start, pos - start).ToLowerInvariant())
 
+    let tryParseRoundStrategy () =
+        let savedPos = pos
+        match tryParseIdent () with
+        | Some "nearest" ->
+            skipWhitespace ()
+            if pos < len && inner.[pos] = ',' then
+                pos <- pos + 1
+                Some RoundNearest
+            else
+                pos <- savedPos
+                None
+        | Some "up" ->
+            skipWhitespace ()
+            if pos < len && inner.[pos] = ',' then
+                pos <- pos + 1
+                Some RoundUp
+            else
+                pos <- savedPos
+                None
+        | Some "down" ->
+            skipWhitespace ()
+            if pos < len && inner.[pos] = ',' then
+                pos <- pos + 1
+                Some RoundDown
+            else
+                pos <- savedPos
+                None
+        | Some "to-zero" ->
+            skipWhitespace ()
+            if pos < len && inner.[pos] = ',' then
+                pos <- pos + 1
+                Some RoundToZero
+            else
+                pos <- savedPos
+                None
+        | _ ->
+            pos <- savedPos
+            None
+
     let rec parseExpr () : CalcExpr option =
         match parseTerm () with
         | None -> None
@@ -2187,6 +2241,20 @@ let private parseMathExpr (inner: string) : CalcExpr option =
             | None -> cont <- false
         List.rev args
 
+    and parseRoundFunction closeParen =
+        let strategy = tryParseRoundStrategy () |> Option.defaultValue RoundNearest
+        match parseExpr () with
+        | None -> None
+        | Some value ->
+            skipWhitespace ()
+            let step =
+                if pos < len && inner.[pos] = ',' then
+                    pos <- pos + 1
+                    parseExpr ()
+                else
+                    None
+            if closeParen () then Some (CalcRound (strategy, value, step)) else None
+
     and parseFactor () : CalcExpr option =
         skipWhitespace ()
         if pos >= len then None
@@ -2225,6 +2293,23 @@ let private parseMathExpr (inner: string) : CalcExpr option =
                     | "calc" ->
                         let result = parseExpr ()
                         if closeParen () then result else None
+                    | "abs" ->
+                        let args = parseArgList ()
+                        if closeParen () && args.Length = 1 then Some (CalcUnary (CalcAbs, args.[0])) else None
+                    | "sign" ->
+                        let args = parseArgList ()
+                        if closeParen () && args.Length = 1 then Some (CalcUnary (CalcSign, args.[0])) else None
+                    | "sin" ->
+                        let args = parseArgList ()
+                        if closeParen () && args.Length = 1 then Some (CalcUnary (CalcSin, args.[0])) else None
+                    | "cos" ->
+                        let args = parseArgList ()
+                        if closeParen () && args.Length = 1 then Some (CalcUnary (CalcCos, args.[0])) else None
+                    | "tan" ->
+                        let args = parseArgList ()
+                        if closeParen () && args.Length = 1 then Some (CalcUnary (CalcTan, args.[0])) else None
+                    | "round" ->
+                        parseRoundFunction closeParen
                     | _ ->
                         // Unknown function, rollback
                         pos <- savedPos
@@ -2273,6 +2358,23 @@ let parseMax (s: string) : CalcExpr option =
 /// Supports: clamp(10px, 50%, 100px)
 let parseClamp (s: string) : CalcExpr option =
     parseMathExpr (s.Trim())
+
+let private isMathFunctionValue (sLower: string) =
+    sLower.StartsWith("calc(")
+    || sLower.StartsWith("min(")
+    || sLower.StartsWith("max(")
+    || sLower.StartsWith("clamp(")
+    || sLower.StartsWith("abs(")
+    || sLower.StartsWith("sign(")
+    || sLower.StartsWith("sin(")
+    || sLower.StartsWith("cos(")
+    || sLower.StartsWith("tan(")
+    || sLower.StartsWith("round(")
+
+let private parseMathFunctionValue (s: string) (sLower: string) =
+    if sLower.StartsWith("calc(") && s.EndsWith(")") then parseCalc s
+    elif s.EndsWith(")") && isMathFunctionValue sLower then parseMathExpr (s.Trim())
+    else None
 
 /// True if a value token is one of the CSS gradient functions.
 let isGradientFn (p: string) : bool =
@@ -2330,20 +2432,8 @@ let rec parseValue (s: string) : Value =
             let fallback = inner.Substring(commaIdx + 1).Trim()
             Var(name, Some (parseValue fallback))
     elif containsVar then Keyword s
-    elif sLower.StartsWith("calc(") && s.EndsWith(")") then
-        match parseCalc s with
-        | Some expr -> Calc expr
-        | None -> Keyword s
-    elif sLower.StartsWith("min(") && s.EndsWith(")") then
-        match parseMin s with
-        | Some expr -> Calc expr
-        | None -> Keyword s
-    elif sLower.StartsWith("max(") && s.EndsWith(")") then
-        match parseMax s with
-        | Some expr -> Calc expr
-        | None -> Keyword s
-    elif sLower.StartsWith("clamp(") && s.EndsWith(")") then
-        match parseClamp s with
+    elif isMathFunctionValue sLower && s.EndsWith(")") then
+        match parseMathFunctionValue s sLower with
         | Some expr -> Calc expr
         | None -> Keyword s
     elif isGradientFn (splitTopLevelCommas s |> Array.tryHead |> Option.defaultValue "") then

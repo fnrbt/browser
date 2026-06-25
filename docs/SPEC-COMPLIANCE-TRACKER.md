@@ -424,8 +424,12 @@ work (per-line/cross-inline bidi, `@layer` nesting/details, quirks-mode layout c
 - [~] 8-bit channels truncate not round (`byte 127.5`→127) **fixed (round-half-away +
   invariant-culture parse)**; `none` keyword **now resolves to 0**; **calc constants
   `pi`/`e`/`infinity`/`nan` added**. `ch`/`ex` now resolve through `Units.Context` fallback ratios
-  and are regression-covered with non-default ratios. Still TODO: real font metrics for these units,
-  calc math functions (sin/cos/round/…); corner gradients fixed 45°.
+  and are regression-covered with non-default ratios. **CSS Values-4 math increment:** `abs()` now
+  preserves the input type, `sign()` returns a number, `sin()`/`cos()`/`tan()` evaluate numeric
+  arguments, and `round()` supports `nearest`/`up`/`down`/`to-zero` with a same-type explicit step
+  (or default `1` for numbers). Sim covers top-level and nested use plus invalid dimensional trig
+  and missing dimensional round step. Still TODO: real font metrics for these units, angle-typed
+  trig, inverse/exponential/mod/rem/hypot/log math functions; corner gradients fixed 45°.
 - [x] **Compliant**: 148 named colors + `transparent`, hex 3/4/6/8, `currentColor`,
   HSL→RGB math, absolute-unit constants.
 

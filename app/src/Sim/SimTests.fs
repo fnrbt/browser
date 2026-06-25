@@ -2648,7 +2648,7 @@ let private testFontRelativeLengthUnits () =
     )
 
 let private testCssNestedMathFunctions () =
-    test "CSS math functions parse nested top-level arguments" (fun () ->
+    test "CSS math functions parse and evaluate typed arguments" (fun () ->
         let ctx = { Browser.Units.Context.defaults with ContainingWidth = Some 200.0 }
         let eval value =
             match Browser.CssParser.parseValue value with
@@ -2660,9 +2660,32 @@ let private testCssNestedMathFunctions () =
             match Browser.CssParser.parseValue "min(max(10px, 20px), calc(50px - 5px)" with
             | Browser.CssParser.Calc _ -> false
             | _ -> true
+        let trigLength = eval "calc(100px * sin(pi / 2))"
+        let absLength = eval "abs(-20px)"
+        let signLength = eval "sign(-20px)"
+        let roundNumber = eval "round(2.6)"
+        let roundLength = eval "round(down, 26px, 10px)"
+        let invalidRoundLengthNoStep =
+            match Browser.CssParser.parseValue "round(26px)" with
+            | Browser.CssParser.Calc expr -> Browser.Units.evalCalc ctx expr |> Option.isNone
+            | _ -> true
+        let invalidTrigLength =
+            match Browser.CssParser.parseValue "sin(10px)" with
+            | Browser.CssParser.Calc expr -> Browser.Units.evalCalc ctx expr |> Option.isNone
+            | _ -> true
         let closeOpt expected actual = actual |> Option.exists (fun v -> abs (v - expected) < 0.01)
-        closeOpt 20.0 nestedMin && closeOpt 25.0 nestedClamp && invalidMissingParen,
-        sprintf "nestedMin=%A nestedClamp=%A invalidMissingParen=%b" nestedMin nestedClamp invalidMissingParen
+        closeOpt 20.0 nestedMin
+        && closeOpt 25.0 nestedClamp
+        && invalidMissingParen
+        && closeOpt 100.0 trigLength
+        && closeOpt 20.0 absLength
+        && closeOpt -1.0 signLength
+        && closeOpt 3.0 roundNumber
+        && closeOpt 20.0 roundLength
+        && invalidRoundLengthNoStep
+        && invalidTrigLength,
+        sprintf "nestedMin=%A nestedClamp=%A trigLength=%A absLength=%A signLength=%A roundNumber=%A roundLength=%A invalidMissingParen=%b invalidRoundLengthNoStep=%b invalidTrigLength=%b"
+            nestedMin nestedClamp trigLength absLength signLength roundNumber roundLength invalidMissingParen invalidRoundLengthNoStep invalidTrigLength
     )
 
 let private testRelativeFontSizeKeywords () =
