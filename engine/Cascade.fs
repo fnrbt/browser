@@ -1826,16 +1826,20 @@ let expandShorthand (decl: MatchedDecl) : MatchedDecl list =
                 let side = decl.Property.Substring(7) // "top", "bottom", "left", "right"
                 (sprintf "border-%s-width" side, sprintf "border-%s-style" side, sprintf "border-%s-color" side)
 
+        // The border[-side] shorthand sets all of width/style/color; an omitted
+        // component reverts to its initial value (medium / none / currentcolor) so
+        // e.g. `border: 1px solid` clears a previously-set border-color. The
+        // `initial` reset propagates per-side on the second expand pass.
         let results = ResizeArray<MatchedDecl>()
         match width with
         | Some w -> results.Add({ decl with Property = widthProp; Value = w })
-        | None -> ()
+        | None -> results.Add({ decl with Property = widthProp; Value = Keyword "initial" })
         match style with
         | Some s -> results.Add({ decl with Property = styleProp; Value = s })
-        | None -> ()
+        | None -> results.Add({ decl with Property = styleProp; Value = Keyword "initial" })
         match color with
         | Some c -> results.Add({ decl with Property = colorProp; Value = c })
-        | None -> ()
+        | None -> results.Add({ decl with Property = colorProp; Value = Keyword "initial" })
 
         results |> List.ofSeq
     | "border-width" ->
