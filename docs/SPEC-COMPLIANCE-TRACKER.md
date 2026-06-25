@@ -698,11 +698,13 @@ work (per-line/cross-inline bidi, `@layer` nesting/details, quirks-mode layout c
   anonymous row, and consecutive bare `display:table-row` boxes share column widths (sim 175/175).
   Still missing: wrapper synthesis for mixed malformed table trees, row groups, and other full
   anonymous table-object cases.
-- [~] Cell `vertical-align:baseline` (default) unimplemented (`:2552-2556`). **`empty-cells` now
-  honored (experimental): in separate-border mode an empty cell (no text/replaced descendant)
-  draws neither border nor background when `empty-cells:hide`. No-op for `show`/collapse/non-empty
-  cells. Verified visually (hide blanks the empty cells, keeps filled ones; control shows all) +
-  sim 137/137 (`IncrementalLayout.fs` Table cell placement).**
+- [~] Cell `vertical-align:baseline` now aligns same-row, non-rowspan cell content on the first text
+  baseline, growing the row if the shared baseline/descent needs more height; verified by mixed-font
+  table-cell regression. **`empty-cells` now honored (experimental): in separate-border mode an empty
+  cell (no text/replaced descendant) draws neither border nor background when `empty-cells:hide`.
+  No-op for `show`/collapse/non-empty cells. Verified visually (hide blanks the empty cells, keeps
+  filled ones; control shows all) + sim 137/137 (`IncrementalLayout.fs` Table cell placement).**
+  Still: rowspan baseline participation and full Tables-3 baseline-source edge cases.
 - [x] Rowspan height distribution. The existing second pass distributes a tall row-spanning cell's
   extra height across the rows it covers, and non-spanning cells in later rows are positioned after
   the distributed row height. Added a sim regression with a two-row span that would fail if the

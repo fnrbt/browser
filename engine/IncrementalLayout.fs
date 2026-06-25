@@ -3040,6 +3040,42 @@ let rec private layoutIncrementalWithBidi
                                         rowHeights.[r] <- rowHeights.[r] + extra
                             | _ -> ()
 
+                    let cellContentBaseline (cell: MLayoutBox) =
+                        let rec firstTextOffset accY (b: MLayoutBox) =
+                            if b.tag = "text" then Some (accY, b)
+                            else b.children |> List.tryPick (fun child -> firstTextOffset (accY + child.y) child)
+                        match firstTextOffset 0.0 cell with
+                        | Some (textY, textBox) -> textY + textBaseline textBox.style
+                        | None -> cell.height
+
+                    let isCellBaselineAligned (cell: MLayoutBox) =
+                        match cell.style.VerticalAlign with
+                        | None | Some Browser.Style.Baseline -> true
+                        | _ -> false
+
+                    // CSS table cells default to vertical-align:baseline. Align origin cells
+                    // within each row on their first text baseline, and grow the row if the
+                    // shared baseline plus the deepest descent needs more space. Rowspan
+                    // baseline participation is left to the rowspan height pass above.
+                    let rowBaselines : float option [] =
+                        Array.init numRows (fun rowIdx ->
+                            let baselines = ResizeArray<float>()
+                            let descents = ResizeArray<float>()
+                            for colIdx in 0 .. numCols - 1 do
+                                match relaidGrid.[rowIdx, colIdx] with
+                                | Some (cell, _, rowspan, originRow, originCol)
+                                        when originRow = rowIdx && originCol = colIdx && rowspan = 1 && isCellBaselineAligned cell ->
+                                    let b = cellContentBaseline cell
+                                    baselines.Add(b)
+                                    descents.Add(max 0.0 (cell.height - b))
+                                | _ -> ()
+                            if baselines.Count = 0 then None
+                            else
+                                let rowBaseline = baselines |> Seq.max
+                                let requiredHeight = rowBaseline + (descents |> Seq.max)
+                                rowHeights.[rowIdx] <- max rowHeights.[rowIdx] requiredHeight
+                                Some rowBaseline)
+
                     // A <caption> renders above (default) or below the grid, spanning the table
                     // width. Re-lay-it-out at the table width so its (UA-centered) text is placed
                     // correctly — it was initially laid out as a generic block at a different width.
@@ -3096,6 +3132,10 @@ let rec private layoutIncrementalWithBidi
                                     match cell.style.VerticalAlign with
                                     | Some va when va = Browser.Style.Middle -> (cellHeight - cell.height) / 2.0
                                     | Some va when va = Browser.Style.Bottom -> cellHeight - cell.height
+                                    | None | Some Browser.Style.Baseline ->
+                                        match rowBaselines.[rowIdx] with
+                                        | Some rowBaseline when rowspan = 1 -> max 0.0 (rowBaseline - cellContentBaseline cell)
+                                        | _ -> 0.0
                                     | _ -> 0.0
                                 let shiftedChildren =
                                     if contentVerticalOffset <> 0.0 then
