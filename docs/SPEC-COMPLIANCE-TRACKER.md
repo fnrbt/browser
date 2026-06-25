@@ -112,11 +112,21 @@ HTML tree construction — adoption agency / foster parenting / implied html-hea
   `MatchedDecl.LayerOrder` + §6.1 layer precedence landed (experimental) — see `@layer` item.**
   Still missing: origin tiers (UA/user/author) in the sort; shorthands don't reset omitted
   longhands.
-- [~] **R4 — HTML parser is still recursive-descent (no insertion-mode state machine), but its
-  concrete WHATWG gaps are largely closed:** implied `html/head/body` (`ensureDocumentStructure`),
-  foster parenting, the adoption agency (bubble-close + reconstruct), `<p>` implicit close, RCDATA
-  `title`/`textarea`, CDATA, and now Comment nodes all work. Remaining: the formal insertion-mode/
-  stack-of-open-elements rewrite (a from-scratch state machine) and DOCTYPE quirks detection.
+- [x] **R4 — HTML parser is now a from-scratch WHATWG insertion-mode state machine.** The
+  recursive-descent builder is gone, replaced (HTML §13.2.6) by a stack of open elements, a list of
+  active formatting elements with reconstruction, the full **adoption agency** algorithm, **foster
+  parenting** (flag-gated, during construction), generate-implied-end-tags, reset-insertion-mode,
+  and the insertion-mode dispatch (initial → before/in head → after head → in body → text → table
+  family: in-table/table-text/caption/column-group/table-body/row/cell → select/+in-table →
+  template → after body → frameset → after-after; plus simplified foreign content for SVG/MathML).
+  Builds an internal mutable tree then freezes to the immutable `Dom.Node`. A `TDoctype` token was
+  added and **DOCTYPE quirks detection** implemented (`parseDocumentWithQuirks` returns 0/1/2;
+  detection verified on 5 cases). Verified more spec-correct than the old builder on a 25-snippet
+  A/B diff (adoption agency clones formatting across blocks, implicit `tbody`, `<h2>` closes `<h1>`,
+  button scope, head always present), the `<b>a<i>b<u>c</b>d</i>e</u>f` adoption torture test
+  matches html5lib, and a table/adoption/list page renders correctly. 137/137 sim.
+  Follow-up (small): wire the detected quirks mode into layout (currently detected + exposed but not
+  yet consumed); full template-content document fragment + complete foreign attribute adjustment.
 - [x] **R5 — Duplicated subsystems (text line-breaking).** UA-default scaling FIXED (headings use
   `em` in the UA sheet). The two parallel line engines are **unified**: there is now ONE greedy
   line-breaker, `TextLayout.breakIntoLines`, parameterized over an opaque payload and two float
