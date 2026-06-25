@@ -51,7 +51,7 @@ ul ul ul { list-style-type: square; }
 
 /* Definition lists */
 dl { display: block; margin-top: 16px; margin-bottom: 16px; }
-dt { display: block; font-weight: bold; }
+dt { display: block; }
 dd { display: block; margin-left: 40px; }
 
 /* Inline elements */

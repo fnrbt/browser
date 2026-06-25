@@ -1798,6 +1798,20 @@ let private testUaHrInsetBorderDefault () =
             Browser.Cascade.documentUaRuleCount <- prevUaCount
     )
 
+let private testUaDtNormalWeightDefault () =
+    test "UA default dt font-weight is normal" (fun () ->
+        let sheet = Browser.CssParser.parse Browser.UserAgentCss.css
+        let prevUaCount = Browser.Cascade.documentUaRuleCount
+        Browser.Cascade.documentUaRuleCount <- sheet.Length
+        try
+            let ctx = Browser.Units.Context.defaults
+            let dt = Browser.Dom.Element ("dt", Browser.Dom.HTML, [], [])
+            let style, _ = Browser.Cascade.computeElementStyleResolved ctx sheet dt Map.empty None None None
+            style.FontWeight = Browser.Style.Normal, sprintf "fontWeight=%A" style.FontWeight
+        finally
+            Browser.Cascade.documentUaRuleCount <- prevUaCount
+    )
+
 let private testTransitionInterpolationMargin () =
     test "Transition interpolation: margin-top" (fun () ->
         let s1 = { Browser.Style.Style.defaults with BoxModel = { Browser.Style.Style.defaults.BoxModel with Margin = { Top = 0.0; Right = 0.0; Bottom = 0.0; Left = 0.0 } } }
@@ -3882,6 +3896,7 @@ let runAll () =
     testRelativeFontSizeKeywords()
     testUaInlineElementDefaults()
     testUaHrInsetBorderDefault()
+    testUaDtNormalWeightDefault()
     testTransitionInterpolationMargin()
     testTransitionInterpolationFontSize()
     testTransitionInterpolationBorderRadius()
