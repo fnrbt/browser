@@ -854,9 +854,9 @@ work (per-line/cross-inline bidi, `@layer` nesting/details, quirks-mode layout c
 ### High
 - [~] No multiple background layers. **(experimental branch)** **Raster image layers now render:
   `BackgroundImages` holds all `url()` layers (from the longhand and the `background` shorthand);
-  Paint draws them bottom-up so the first-listed paints on top — verified in-browser (red-on-blue
-  two-layer test).** Limitation: position/size/repeat still shared across layers; `background`
-  shorthand still collapses image vs color.
+  Paint draws them bottom-up so the first-listed paints on top, with per-layer position/size/repeat
+  lists cycling by layer — verified in-browser (red-on-blue two-layer test) and by sim coverage.**
+  Limitation: mixed url+gradient layer typing still collapses image-vs-gradient storage.
 - [~] `border-image` now renders — a new `DrawImageRegion` draw op (dst+src rects, already
   supported by the renderer backend) drives a 9-slice paint over the border box from a raster
   `border-image-source`. `border-image-slice` (1-4 numbers/% + `fill`) and the `border-image`
@@ -896,7 +896,7 @@ work (per-line/cross-inline bidi, `@layer` nesting/details, quirks-mode layout c
   goes through the full `parseColorValue` (named/hsl/hwb/oklab/…); default + `currentcolor`
   resolve to the element color; length-vs-color token detection fixed. Verified in-browser
   (gray, rebeccapurple, currentColor ring, hsl green all render correctly).**
-- [~] `background-position`: **1-value and keyword forms now work (center / right / top / `25%`
+- [x] `background-position`: **1-value and keyword forms now work (center / right / top / `25%`
   / `left top` / `top right` reordered / `center bottom`), verified via fsi across 9 cases.**
   Lengths/edge-offsets now have typed per-axis storage (`BackgroundPositionValue`) and paint resolves
   offsets against the background-origin positioning area; verified by `right 10px bottom 20px`
