@@ -115,11 +115,17 @@ HTML tree construction — adoption agency / foster parenting / implied html-hea
   Remaining (smaller): route the typed `Value`/`calc`/gradient/transform parsers to consume the tree
   directly instead of re-parsing the serialization; `@media`/`@supports` prelude trees; raw
   number-text preservation for custom props (numbers currently round-trip through `float`).
-- [~] **R3 — Cascade has no origin / layer / explicit-defaulting model** (`MatchedDecl` =
-  property/value/specificity/order/important). **`inherit/initial/unset/revert` now resolved;
-  `MatchedDecl.LayerOrder` + §6.1 layer precedence landed (experimental) — see `@layer` item.**
-  Still missing: origin tiers (UA/user/author) in the sort; shorthands don't reset omitted
-  longhands.
+- [x] **R3 — Cascade origin / layer / explicit-defaulting model.** `inherit/initial/unset/revert`
+  resolved; `MatchedDecl.LayerOrder` + §6.1 layer precedence; and the §6.4 sort now applies the
+  **origin+importance tiers** (`MatchedDecl.IsUA`: normal author beats normal UA; for `!important`
+  it inverts so UA-important beats author-important) above layers → specificity → order. **Shorthand
+  longhand reset added** (CSS Cascade §7.3): the leaf shorthands that omit components — `font`,
+  `outline`, `list-style` — now emit `initial` for every longhand the value didn't name
+  (`expandShorthandWithReset`), so e.g. `font: 14px serif` clears an earlier `font-weight: bold`.
+  Verified: 7 cascade unit checks (reset / explicit-kept / specificity-still-wins / origin tiers /
+  importance inversion), 137/137 sim, and a font/outline reset render. Remaining edge cases (small):
+  `border`/`flex`/`animation` omitted-longhand reset (intermediate or special-default expansions);
+  the user origin tier (UA/user/author — user stylesheets aren't surfaced).
 - [x] **R4 — HTML parser is now a from-scratch WHATWG insertion-mode state machine.** The
   recursive-descent builder is gone, replaced (HTML §13.2.6) by a stack of open elements, a list of
   active formatting elements with reconstruction, the full **adoption agency** algorithm, **foster

@@ -2056,10 +2056,37 @@ let expandShorthand (decl: MatchedDecl) : MatchedDecl list =
         | _ -> [decl]
     | _ -> [decl]
 
+/// Leaf shorthands whose per-component expansion may leave longhands unspecified.
+/// Per CSS Cascade §7.3 a shorthand sets ALL its longhands, so any the value did
+/// not name reverts to its initial — e.g. `font: 14px serif` must reset font-weight/
+/// font-style/line-height, and `outline: 1px solid` must reset outline-color.
+/// (Box shorthands and `background` already emit every longhand; `border`/`flex`
+/// go through intermediate shorthands / have special defaults and are excluded.)
+let private leafShorthandLonghands (prop: string) : string list option =
+    match prop with
+    | "font" -> Some ["font-style"; "font-variant"; "font-weight"; "font-size"; "line-height"; "font-family"]
+    | "outline" -> Some ["outline-width"; "outline-style"; "outline-color"]
+    | "list-style" -> Some ["list-style-type"; "list-style-position"; "list-style-image"]
+    | _ -> None
+
+let expandShorthandWithReset (decl: MatchedDecl) : MatchedDecl list =
+    let expanded = expandShorthand decl
+    match leafShorthandLonghands decl.Property with
+    // Only reset when expansion actually produced longhands (not the unparsed
+    // `[decl]` fallback, which keeps Property = the shorthand name).
+    | Some longhands when expanded |> List.exists (fun d -> d.Property <> decl.Property) ->
+        let produced = expanded |> List.map (fun d -> d.Property) |> Set.ofList
+        let resets =
+            longhands
+            |> List.filter (fun lh -> not (Set.contains lh produced))
+            |> List.map (fun lh -> { decl with Property = lh; Value = Keyword "initial" })
+        expanded @ resets
+    | _ -> expanded
+
 /// Apply cascade: !important wins, then specificity, then source order
 let cascade (decls: MatchedDecl list) : Map<string, Value> =
     decls
-    |> List.collect expandShorthand  // Expand shorthands first
+    |> List.collect expandShorthandWithReset  // Expand shorthands first (+ reset omitted longhands)
     |> List.collect expandShorthand  // Expand again for nested shorthands (border -> border-width -> border-top-width)
     |> List.sortWith (fun a b ->
         // !important declarations always beat non-important
