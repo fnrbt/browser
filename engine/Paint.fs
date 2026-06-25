@@ -378,6 +378,13 @@ let calculateBackgroundPosition (bgPos: (float * float) option) (boxX: float) (b
          boxY + (boxHeight - imgHeight) * yPct / 100.0)
     | None -> (boxX, boxY)
 
+let calculateBackgroundPositionValue (bgPos: Style.BackgroundPositionValue option) (boxX: float) (boxY: float) (boxWidth: float) (boxHeight: float) (imgWidth: float) (imgHeight: float) : float * float =
+    match bgPos with
+    | Some pos ->
+        (boxX + (boxWidth - imgWidth) * pos.X.Percent / 100.0 + pos.X.Offset,
+         boxY + (boxHeight - imgHeight) * pos.Y.Percent / 100.0 + pos.Y.Offset)
+    | None -> (boxX, boxY)
+
 /// SVG inherited style context
 type SvgContext = {
     Fill: string option
@@ -1036,6 +1043,10 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
             match style.BackgroundPositions with
             | [] -> style.BackgroundPosition
             | ps -> List.tryItem (i % List.length ps) ps
+        let layerPositionValueFor i =
+            match style.BackgroundPositionValues with
+            | [] -> style.BackgroundPositionValue
+            | ps -> List.tryItem (i % List.length ps) ps
         let layerSizeFor i =
             match style.BackgroundSizes with
             | [] -> style.BackgroundSize
@@ -1050,6 +1061,7 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
             else false
         for (layerIdx, url) in List.rev (List.mapi (fun i u -> (i, u)) bgImageLayers) do
             let layerPosition = layerPositionFor layerIdx
+            let layerPositionValue = layerPositionValueFor layerIdx
             let layerSize = layerSizeFor layerIdx
             let layerRepeat = layerRepeatFor layerIdx
             match Some url with
@@ -1070,7 +1082,10 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
                     let (ox, oy, ow, oh) = getBackgroundOriginBounds x bgY box.width bgH style
                     let (finalW, finalH) = calculateBackgroundSize layerSize ow oh imgW imgH
                     if finalW > 0.0 && finalH > 0.0 then
-                        let (posX, posY) = calculateBackgroundPosition layerPosition ox oy ow oh finalW finalH
+                        let (posX, posY) =
+                            match layerPositionValue with
+                            | Some _ -> calculateBackgroundPositionValue layerPositionValue ox oy ow oh finalW finalH
+                            | None -> calculateBackgroundPosition layerPosition ox oy ow oh finalW finalH
                         match layerRepeat with
                         | Some Style.RepeatX ->
                             let mutable tileX = posX

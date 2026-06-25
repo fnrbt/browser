@@ -146,6 +146,16 @@ type BackgroundRepeat =
     | RepeatY
     | NoRepeat
 
+type BackgroundPositionAxis = {
+    Percent: float
+    Offset: float
+}
+
+type BackgroundPositionValue = {
+    X: BackgroundPositionAxis
+    Y: BackgroundPositionAxis
+}
+
 type BackgroundClip =
     | ClipBorderBox     // Background extends to outer edge of border (default)
     | ClipPaddingBox    // Background extends to outer edge of padding
@@ -286,6 +296,8 @@ type Style = {
     BackgroundSizes: BackgroundSize list         // per-layer sizes, source order
     BackgroundPosition: (float * float) option  // (x%, y%) — first layer, back-compat
     BackgroundPositions: (float * float) list    // per-layer positions, source order
+    BackgroundPositionValue: BackgroundPositionValue option
+    BackgroundPositionValues: BackgroundPositionValue list
     BackgroundRepeat: BackgroundRepeat option
     BackgroundRepeats: BackgroundRepeat list     // per-layer repeats, source order
     BackgroundClip: BackgroundClip option
@@ -503,6 +515,8 @@ module Style =
         BackgroundSizes = []
         BackgroundPosition = None
         BackgroundPositions = []
+        BackgroundPositionValue = None
+        BackgroundPositionValues = []
         BackgroundRepeat = None
         BackgroundRepeats = []
         BackgroundClip = None

@@ -898,7 +898,9 @@ work (per-line/cross-inline bidi, `@layer` nesting/details, quirks-mode layout c
   (gray, rebeccapurple, currentColor ring, hsl green all render correctly).**
 - [~] `background-position`: **1-value and keyword forms now work (center / right / top / `25%`
   / `left top` / `top right` reordered / `center bottom`), verified via fsi across 9 cases.**
-  Lengths/edge-offsets still need a non-percentage storage model (TODO).
+  Lengths/edge-offsets now have typed per-axis storage (`BackgroundPositionValue`) and paint resolves
+  offsets against the background-origin positioning area; verified by `right 10px bottom 20px`
+  regression.
   `background-size:%` ignored; `background-repeat:space/round` + offset-tile gap;
   `background-attachment:fixed` inert; dashed/dotted
   rounded borders render straight (`Paint.fs:1085`).

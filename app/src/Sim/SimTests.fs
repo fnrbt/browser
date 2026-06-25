@@ -1754,6 +1754,25 @@ let private testBackgroundShorthandMultiLayerLists () =
             style.BackgroundRepeats
     )
 
+let private testBackgroundPositionEdgeOffsets () =
+    test "background-position supports edge length offsets" (fun () ->
+        let html = """<html><head><style>
+            #target { background-position: right 10px bottom 20px; }
+        </style></head><body><div id="target"></div></body></html>"""
+        let computed = computeStyleForId html "target"
+        let style = Browser.Cascade.valueToStyle Browser.Units.Context.defaults computed
+        match style.BackgroundPositionValue with
+        | Some p ->
+            let (x, y) = Browser.Paint.calculateBackgroundPositionValue (Some p) 0.0 0.0 100.0 80.0 30.0 20.0
+            let parsed =
+                p.X.Percent = 100.0 && p.X.Offset = -10.0 &&
+                p.Y.Percent = 100.0 && p.Y.Offset = -20.0
+            let resolved = abs (x - 60.0) < 0.1 && abs (y - 40.0) < 0.1
+            parsed && resolved,
+            sprintf "pos=%A resolved=(%.1f, %.1f)" p x y
+        | None -> false, "BackgroundPositionValue was None"
+    )
+
 let private testDisplayTableColumnSizesCssTables () =
     test "display:table-column sizes CSS table columns" (fun () ->
         let html = """<html><head><style>
@@ -5024,6 +5043,7 @@ let runAll () =
     testVarCycleUsesFallback()
     testBackgroundShorthandContentBoxClip()
     testBackgroundShorthandMultiLayerLists()
+    testBackgroundPositionEdgeOffsets()
     testDisplayTableColumnSizesCssTables()
     testTablePercentCellWidthsUseTableWidth()
     testTablePercentColumnWidthsUseTableWidth()
