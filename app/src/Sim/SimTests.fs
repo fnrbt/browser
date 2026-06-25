@@ -1453,6 +1453,21 @@ let private testQualifiedLayerNameCascadeOrder () =
         passed, sprintf "color=%s (expect blue from theme.utilities layer)" color
     )
 
+let private testNestedLayerBlocksComposeNames () =
+    test "@layer: nested blocks compose sublayer names" (fun () ->
+        let html = """<html><head><style>
+            @layer theme.base, theme.utilities;
+            @layer theme {
+                @layer utilities { #target { color: blue; } }
+                @layer base { #target { color: red; } }
+            }
+        </style></head><body><div id="target">Layered</div></body></html>"""
+        let computed = computeStyleForId html "target"
+        let color = getStr computed "color"
+        let passed = color = "rgb(0, 0, 255)"
+        passed, sprintf "color=%s (expect blue from composed theme.utilities layer)" color
+    )
+
 let private testCdoCdcGuardsIgnored () =
     test "CSS parser ignores top-level CDO/CDC guards" (fun () ->
         let css = ".before { color: blue; } <!-- .guarded { color: red; } --> .after { color: green; }"
@@ -4302,6 +4317,7 @@ let runAll () =
     testNestedMediaLayerCascadeOrder()
     testIndexedNestedSupportsLayerCascadeOrder()
     testQualifiedLayerNameCascadeOrder()
+    testNestedLayerBlocksComposeNames()
     testCdoCdcGuardsIgnored()
     testContainerRuleParsing()
     testAnimationShorthand()

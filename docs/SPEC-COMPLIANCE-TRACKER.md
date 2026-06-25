@@ -196,8 +196,8 @@ work (per-line/cross-inline bidi, `@layer` nesting/details, quirks-mode layout c
    cross-inline runs, and `unicode-bidi` controls.
 5. [ ] Finish text spacing/justification: full inline-FC `justify`, fuller
    UAX #14/hyphenation.
-6. [ ] Finish cascade/render edge cases: user-origin tier,
-   deeper `@layer` sublayer edge cases, and remaining advanced background shorthand corners.
+6. [ ] Finish cascade/render edge cases: user-origin tier and remaining advanced background
+   shorthand corners.
 
 ---
 
@@ -498,9 +498,10 @@ work (per-line/cross-inline bidi, `@layer` nesting/details, quirks-mode layout c
   pattern). Verified: 13-case fsi probe — 9 precedence/regression cases + statement-form S1
   (stmt fixes order → green) vs S2 (no stmt, first-appearance → red) vs S3 (utilities-wins) + S4
   (block-only regression) all pass; sim coverage also verifies nested `@media`, indexed nested
-  `@supports`, and explicit qualified names such as `theme.utilities`.**
-  Limitations: implicit sublayer composition from nested layer blocks (for example
-  `@layer theme { @layer base { ... } }` becoming `theme.base`) is not modeled yet.
+  `@supports`, explicit qualified names such as `theme.utilities`, and implicit sublayer
+  composition from nested layer blocks (`@layer theme { @layer base { ... } }` maps to
+  `theme.base`).** Remaining edge cases are lower-level integration details such as imported layer
+  plumbing and per-origin layer maps once user stylesheets exist.
 
 ### Med
 - [~] `@supports` now value-tests the main feature-query case: `(display: <v>)` checks the value

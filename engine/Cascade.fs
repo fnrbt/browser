@@ -1492,7 +1492,7 @@ let private collectLayeredStyleDecls
         | None ->
             decls |> List.iter results.Add
 
-    let rec collectItems activeLayer ruleIdx items =
+    let rec collectItems activeLayer activeLayerName ruleIdx items =
         let mutable nextRuleIdx = ruleIdx
         for item in items do
             match item with
@@ -1501,22 +1501,34 @@ let private collectLayeredStyleDecls
                 nextRuleIdx <- nextRuleIdx + 1
             | CssParser.MediaRule mediaRule ->
                 if evaluateMediaQuery mediaRule.Query viewportWidth viewportHeight then
-                    nextRuleIdx <- collectItems activeLayer nextRuleIdx mediaRule.Items
+                    nextRuleIdx <- collectItems activeLayer activeLayerName nextRuleIdx mediaRule.Items
             | CssParser.SupportsRule sr ->
                 if evaluateSupportsCondition sr.Condition then
-                    nextRuleIdx <- collectItems activeLayer nextRuleIdx sr.Items
+                    nextRuleIdx <- collectItems activeLayer activeLayerName nextRuleIdx sr.Items
             | CssParser.LayerRule lr ->
-                let layerOrder =
+                let layerName =
                     match lr.Name with
+                    | Some n ->
+                        match activeLayerName with
+                        | Some parent -> Some (parent + "." + n)
+                        | None -> Some n
+                    | None -> None
+                let layerOrder =
+                    match layerName with
                     | Some n -> registerName n
                     | None -> registerAnonymous ()
-                nextRuleIdx <- collectItems (Some layerOrder) nextRuleIdx lr.Items
+                nextRuleIdx <- collectItems (Some layerOrder) layerName nextRuleIdx lr.Items
             | CssParser.LayerStatement names ->
-                for n in names do registerName n |> ignore
+                for n in names do
+                    let qualified =
+                        match activeLayerName with
+                        | Some parent -> parent + "." + n
+                        | None -> n
+                    registerName qualified |> ignore
             | _ -> ()
         nextRuleIdx
 
-    collectItems None 0 items |> ignore
+    collectItems None None 0 items |> ignore
     results |> Seq.toList
 
 /// Match stylesheet rules against element (with optional interactive state and sibling context)
@@ -1577,7 +1589,7 @@ let private collectLayeredIndexedDecls
         | None ->
             decls |> List.iter results.Add
 
-    let rec collectItems isUA itemIndex activeLayer nestedIdx items =
+    let rec collectItems isUA itemIndex activeLayer activeLayerName nestedIdx items =
         let mutable nextNestedIdx = nestedIdx
         for item in items do
             match item with
@@ -1587,18 +1599,30 @@ let private collectLayeredIndexedDecls
                 nextNestedIdx <- nextNestedIdx + 1
             | CssParser.MediaRule mediaRule ->
                 if evaluateMediaQuery mediaRule.Query viewportWidth viewportHeight then
-                    nextNestedIdx <- collectItems isUA itemIndex activeLayer nextNestedIdx mediaRule.Items
+                    nextNestedIdx <- collectItems isUA itemIndex activeLayer activeLayerName nextNestedIdx mediaRule.Items
             | CssParser.SupportsRule sr ->
                 if evaluateSupportsCondition sr.Condition then
-                    nextNestedIdx <- collectItems isUA itemIndex activeLayer nextNestedIdx sr.Items
+                    nextNestedIdx <- collectItems isUA itemIndex activeLayer activeLayerName nextNestedIdx sr.Items
             | CssParser.LayerRule lr ->
-                let layerOrder =
+                let layerName =
                     match lr.Name with
+                    | Some n ->
+                        match activeLayerName with
+                        | Some parent -> Some (parent + "." + n)
+                        | None -> Some n
+                    | None -> None
+                let layerOrder =
+                    match layerName with
                     | Some n -> registerName n
                     | None -> registerAnonymous ()
-                nextNestedIdx <- collectItems isUA itemIndex (Some layerOrder) nextNestedIdx lr.Items
+                nextNestedIdx <- collectItems isUA itemIndex (Some layerOrder) layerName nextNestedIdx lr.Items
             | CssParser.LayerStatement names ->
-                for n in names do registerName n |> ignore
+                for n in names do
+                    let qualified =
+                        match activeLayerName with
+                        | Some parent -> parent + "." + n
+                        | None -> n
+                    registerName qualified |> ignore
             | _ -> ()
         nextNestedIdx
 
@@ -1610,7 +1634,7 @@ let private collectLayeredIndexedDecls
         | CssParser.LayerStatement names ->
             for n in names do registerName n |> ignore
         | _ ->
-            collectItems isUA indexedItem.ItemIndex None 0 [indexedItem.Item] |> ignore)
+            collectItems isUA indexedItem.ItemIndex None None 0 [indexedItem.Item] |> ignore)
     results |> Seq.toList
 
 /// Match indexed stylesheet rules against element (optimized version)
