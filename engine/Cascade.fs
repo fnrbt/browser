@@ -3353,7 +3353,7 @@ let valueToStyle (ctx: Units.Context) (computed: Map<string, Value>) : Style.Sty
         | Some (Keyword "inline-grid") -> Grid  // no separate inline-grid box; lay out as grid
         | Some (Keyword "flow-root") -> FlowRoot
         | Some (Keyword "table") -> Table
-        | Some (Keyword "inline-table") -> Table  // inline-level table; laid out as a table
+        | Some (Keyword "inline-table") -> InlineTable
         | Some (Keyword "table-row") -> TableRow
         | Some (Keyword "table-cell") -> TableCell
         | Some (Keyword "table-row-group")
@@ -3373,7 +3373,7 @@ let valueToStyle (ctx: Units.Context) (computed: Map<string, Value>) : Style.Sty
         | Some (Keyword "block grid") -> Grid
         | Some (Keyword "inline grid") -> Grid
         | Some (Keyword "block table") -> Table
-        | Some (Keyword "inline table") -> Table
+        | Some (Keyword "inline table") -> InlineTable
         | _ -> Block
 
     // CSS Display §2.7 blockification: a floated or absolutely/fixed-positioned box has its
@@ -3387,6 +3387,7 @@ let valueToStyle (ctx: Units.Context) (computed: Map<string, Value>) : Style.Sty
             match display with
             | Inline | InlineBlock -> Block
             | InlineFlex -> Flex
+            | InlineTable -> Table
             | other -> other
         else display
 

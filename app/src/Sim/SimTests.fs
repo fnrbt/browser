@@ -1511,6 +1511,36 @@ let private testDisplayTableColumnSizesCssTables () =
         passed, sprintf "red=%d green=%d earlyGreen=%d" redCount greenCount gapGreen
     )
 
+let private testInlineTableStaysInlineLevel () =
+    test "display:inline-table keeps table layout but participates inline" (fun () ->
+        let computed =
+            Map.ofList ["display", Browser.CssParser.Keyword "inline-table"]
+            |> Browser.Cascade.valueToStyle Browser.Units.Context.defaults
+        let html = """<html><head><style>
+            body { margin: 0; background: white; }
+            .it { display: inline-table; border-spacing: 0; vertical-align: top; }
+            .row { display: table-row; }
+            .cell { display: table-cell; width: 40px; height: 20px; }
+            .red { background: red; }
+            .green { background: green; }
+        </style></head><body>
+            <div class="it"><div class="row"><div class="cell red"></div></div></div><div class="it"><div class="row"><div class="cell green"></div></div></div>
+        </body></html>"""
+        let fb = renderOnce html 120 50
+        let red = Color.rgba 255uy 0uy 0uy 255uy
+        let green = Color.rgba 0uy 128uy 0uy 255uy
+        let redTop = countColor fb 5 5 30 10 red 30
+        let greenSameLine = countColor fb 45 5 30 10 green 30
+        let greenNextLine = countColor fb 5 25 30 10 green 30
+        let passed =
+            computed.Display = Browser.Style.InlineTable
+            && redTop > 200
+            && greenSameLine > 200
+            && greenNextLine = 0
+        passed,
+        sprintf "display=%A redTop=%d greenSameLine=%d greenNextLine=%d" computed.Display redTop greenSameLine greenNextLine
+    )
+
 let private testHtmlParserNullAndDuplicateAttrCase () =
     test "HtmlParser: NULL replacement and duplicate attrs are case-insensitive" (fun () ->
         let html = "<div ID=\"first\" id=\"second\" ClAsS=\"hot\">a" + string (char 0) + "b</div>"
@@ -3954,6 +3984,7 @@ let runAll () =
     testAllShorthandResetsKnownLonghands()
     testBackgroundShorthandContentBoxClip()
     testDisplayTableColumnSizesCssTables()
+    testInlineTableStaysInlineLevel()
     testHtmlParserNullAndDuplicateAttrCase()
     testHtmlParserRawTextElements()
     testHtmlParserProcessingInstructionStopsAtQuestionGt()

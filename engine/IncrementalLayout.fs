@@ -184,7 +184,7 @@ let isInlineLevel (box: MLayoutBox) : bool =
     | Absolute | Fixed -> false
     | _ ->
         match box.style.Display with
-        | Inline | InlineBlock | InlineFlex -> true
+        | Inline | InlineBlock | InlineFlex | InlineTable -> true
         | _ -> box.tag = "text"  // Text nodes are always inline
 
 /// Check if a text node contains only whitespace
@@ -373,7 +373,7 @@ let createsBFC (style: Style.Style) : bool =
     // Absolutely positioned elements create BFC
     style.Position = Absolute || style.Position = Fixed ||
     // Inline-block creates BFC
-    style.Display = InlineBlock ||
+    style.Display = InlineBlock || style.Display = InlineTable ||
     // flow-root exists precisely to establish an independent BFC
     style.Display = FlowRoot ||
     // Table cells create BFC
@@ -1293,8 +1293,8 @@ let rec layoutIncremental
                 elif style.Float <> FloatNone then
                     // Floated elements use shrink-to-fit: measure children at intrinsic width
                     100000.0
-                elif (style.Display = InlineBlock || style.Display = InlineFlex) && style.Width.IsNone then
-                    // Inline-block / inline-flex without explicit width use shrink-to-fit
+                elif (style.Display = InlineBlock || style.Display = InlineFlex || style.Display = InlineTable) && style.Width.IsNone then
+                    // Inline-block / inline-flex / inline-table without explicit width use shrink-to-fit
                     // so they don't expand to fill the parent's content area.
                     100000.0
                 else
@@ -2370,7 +2370,7 @@ let rec layoutIncremental
 
                     (totalWidth, totalHeight, finalItems |> List.ofSeq)
 
-                | Table ->
+                | Table | InlineTable ->
                     // CSS Table layout with colspan and rowspan support
                     let childList = allChildBoxes
                     // CSS 2.1 §17.6.1: initial value of border-spacing is 0.
@@ -2654,7 +2654,7 @@ let rec layoutIncremental
                                                 let chW =
                                                     match ch.style.Display with
                                                     | Block when ch.style.Width.IsNone -> cw
-                                                    | Table when ch.style.Width.IsNone -> min ch.width cw
+                                                    | Table | InlineTable when ch.style.Width.IsNone -> min ch.width cw
                                                     | _ -> ch.width
                                                 let relaid = relayoutBlock ch chW
                                                 let chMargin = ch.style.BoxModel.Margin
@@ -2669,7 +2669,7 @@ let rec layoutIncremental
                                         let childW =
                                             match child.style.Display with
                                             | Block when child.style.Width.IsNone -> contentWidth
-                                            | Table when child.style.Width.IsNone -> min child.width contentWidth
+                                            | Table | InlineTable when child.style.Width.IsNone -> min child.width contentWidth
                                             | _ -> child.width
                                         let relaid = relayoutBlock child childW
                                         let childMargin = child.style.BoxModel.Margin

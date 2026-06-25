@@ -100,8 +100,10 @@ work (per-line/cross-inline bidi, `@layer` nesting/details, quirks-mode layout c
   (`display:list-item`), and the table/flex/grid
   dispatch (already display-driven). So `display:table` div trees, `display:list-item`, and
   `display:table-caption`, and CSS `display:table-column/-column-group` column width hints work
-  regardless of tag (visual/sim-verified, sim 154/154). Remaining: true `inline-table`
-  inline-level flow, `run-in`, and the residual tag-name checks elsewhere in layout/paint.
+  regardless of tag (visual/sim-verified, sim 154/154). `display:inline-table` is now preserved as
+  `InlineTable`, lays out through the table algorithm, and participates in inline formatting
+  instead of block-stacking (sim 164/164). Remaining: `run-in` and the residual tag-name checks
+  elsewhere in layout/paint.
 - [~] **R2 — CSS values now parse into a real CSS Syntax-3 component-value tree.** `ComponentValue`
   (ident / number / `<dimension>` / `<percentage>` / string / hash / comma / delim / whitespace /
   **function** / simple block) + `parseComponentValues` (CSS Syntax §5.4: combines sign+number+unit
@@ -178,8 +180,7 @@ work (per-line/cross-inline bidi, `@layer` nesting/details, quirks-mode layout c
 
 ## Current Highest-Impact Residuals
 
-1. [ ] Finish R1 residual display work: true inline-table outer display, `run-in`, and remaining
-   tag-name checks.
+1. [ ] Finish R1 residual display work: `run-in` and remaining tag-name checks.
 2. [ ] Route typed value parsers (`calc`, gradients, transforms, media/supports preludes) directly
    over the Syntax-3 component-value tree instead of serialized strings.
 3. [ ] Finish table layout residuals: anonymous table-object fixup, percentage column/cell widths,
