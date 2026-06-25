@@ -295,9 +295,11 @@ work (per-line/cross-inline bidi, `@layer` nesting/details, quirks-mode layout c
   now map through the presentational-attribute cascade hook, so author CSS can still override them;
   ordered-list marker paint now honors `start`, `reversed`, and `li[value]` sequence resets.
   Verified by paint-op regression + sim 154/154.**
-- [~] `fieldset`/`legend`: **added block display + spec padding/margins + groove border**
-  (border renders once groove border-style is implemented, see §12). `caption` added to sheet
-  (renders once table-caption display works, see §9); table `border-spacing:2px` see §9.
+- [x] `fieldset`/`legend`: **added block display + spec padding/margins + groove border**
+  and verified that the UA sheet resolves `fieldset` margins/padding plus a 2px `groove` border
+  and `legend` horizontal padding. Groove/ridge/inset/outset borders render through the 3D bevel
+  border path. `caption` added to sheet (renders through table-caption display, see §9);
+  table `border-spacing:2px` see §9.
 - [~] `:link` now requires an `href` (an `a`/`area`/`link` with href), so it no longer matches
   bare `<a name>` anchors. (The UA `a {…}` link styling is intentionally kept at element
   specificity — without an origin tier a higher-specificity `a:link` UA rule would beat author

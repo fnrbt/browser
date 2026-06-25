@@ -2234,6 +2234,47 @@ let private testUaHrInsetBorderDefault () =
             Browser.Cascade.documentUaRuleCount <- prevUaCount
     )
 
+let private testUaFieldsetLegendDefaults () =
+    test "UA defaults for fieldset and legend" (fun () ->
+        let close a b = abs (a - b) < 0.05
+        let sheet = Browser.CssParser.parse Browser.UserAgentCss.css
+        let prevUaCount = Browser.Cascade.documentUaRuleCount
+        Browser.Cascade.documentUaRuleCount <- sheet.Length
+        try
+            let ctx = Browser.Units.Context.defaults
+            let styleOf tag =
+                Browser.Dom.Element (tag, Browser.Dom.HTML, [], [])
+                |> fun elem -> Browser.Cascade.computeElementStyleResolved ctx sheet elem Map.empty None None None |> fst
+            let fieldset = styleOf "fieldset"
+            let legend = styleOf "legend"
+            let border = fieldset.BoxModel.Border
+            let padding = fieldset.BoxModel.Padding
+            let margin = fieldset.BoxModel.Margin
+            let passed =
+                fieldset.Display = Browser.Style.Block
+                && legend.Display = Browser.Style.Block
+                && close margin.Left 2.0
+                && close margin.Right 2.0
+                && close padding.Top 5.6
+                && close padding.Bottom 10.0
+                && close padding.Left 12.0
+                && close padding.Right 12.0
+                && border.Top.Style = Browser.BoxModel.Groove
+                && close border.Top.Width 2.0
+                && close legend.BoxModel.Padding.Left 2.0
+                && close legend.BoxModel.Padding.Right 2.0
+            passed,
+            sprintf "fieldset display=%A margin=%A padding=%A border=%A legend display=%A padding=%A"
+                fieldset.Display
+                margin
+                padding
+                border.Top
+                legend.Display
+                legend.BoxModel.Padding
+        finally
+            Browser.Cascade.documentUaRuleCount <- prevUaCount
+    )
+
 let private testUaDtNormalWeightDefault () =
     test "UA default dt font-weight is normal" (fun () ->
         let sheet = Browser.CssParser.parse Browser.UserAgentCss.css
@@ -4450,6 +4491,7 @@ let runAll () =
     testUaBlockMarginsScaleWithFontSize()
     testUaInlineElementDefaults()
     testUaHrInsetBorderDefault()
+    testUaFieldsetLegendDefaults()
     testUaDtNormalWeightDefault()
     testUaDetailsSummaryDisclosureMarker()
     testTransitionInterpolationMargin()
