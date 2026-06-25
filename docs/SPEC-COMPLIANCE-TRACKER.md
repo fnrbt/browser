@@ -411,8 +411,10 @@ work (per-line/cross-inline bidi, `@layer` nesting/details, quirks-mode layout c
   `calc(2px*3px)`, `calc(100px/2px)` now evaluate to invalid (`None`) instead of a nonsense
   number; valid forms unchanged. Top-level `min()`/`max()`/`clamp()` now route through the shared
   recursive math parser, so nested arguments like `min(max(...), calc(...))` parse correctly and
-  malformed unclosed nested math does not become `Calc`. fsi/sim-verified. Still: `%` in calc only
-  resolves against width.
+  malformed unclosed nested math does not become `Calc`. `calc()` percentage resolution now carries
+  an explicit property-axis basis: width/left/right use containing width, while height/top/bottom
+  use containing height and stay unresolved when no height basis exists. fsi/sim-verified. Still:
+  broader typed percentage bases outside the current length-percentage style paths.
 - [x] `grad`/`rad` angles unsupported; `turn` only in conic. **Added `parseAngleDegrees`
   (deg/grad/rad/turn) and routed HSL hue, linear-gradient direction (+ its detection gate),
   conic `from`, and transforms/filters (`rotate`/`rotateZ`/`skew`/`hue-rotate`) through it.**

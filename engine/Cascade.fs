@@ -3882,12 +3882,12 @@ let valueToStyle (ctx: Units.Context) (computed: Map<string, Value>) : Style.Sty
         match selfCtx.ContainingHeight with
         | Some ch ->
             // Use containing height for percentage resolution
-            let heightCtx = { selfCtx with ContainingWidth = Some ch }
-            Units.resolve heightCtx value
+            Units.resolveWithPercentageBase (Some ch) selfCtx value
         | None ->
             // No containing height — only resolve non-percentage values
             match value with
             | Length (_, "%") -> None  // Can't resolve % height without containing height
+            | Calc _ -> Units.resolveWithPercentageBase None selfCtx value
             | _ -> Units.resolve selfCtx value
 
     let parseOverflowClipMargin value =

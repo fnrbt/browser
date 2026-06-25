@@ -57,8 +57,9 @@ module Context =
     let withContainingWidth w (ctx: Context) = { ctx with ContainingWidth = Some w }
     let withContainingHeight h (ctx: Context) = { ctx with ContainingHeight = Some h }
 
-/// Convert length with unit to pixels
-let lengthToPixels (ctx: Context) (v: float) (unit: string) : float option =
+/// Convert length with unit to pixels. `percentageBase` overrides the default
+/// width-based percentage basis for contexts such as height/top/bottom.
+let lengthToPixelsWithPercentageBase (percentageBase: float option) (ctx: Context) (v: float) (unit: string) : float option =
     match unit with
     | "px" | "" -> Some v
     | "em" -> Some (v * ctx.FontSize)
@@ -77,8 +78,9 @@ let lengthToPixels (ctx: Context) (v: float) (unit: string) : float option =
     | "in" -> Some (v * 96.0)  // 1in = 96px
     | "%" ->
         // Percentage depends on property context
-        // For now, assume containing width (caller can adjust)
-        match ctx.ContainingWidth with
+        // Width-like properties use containing width; height-like callers pass
+        // an explicit containing-height basis.
+        match percentageBase with
         | Some w -> Some (v / 100.0 * w)
         | None -> None
     // Viewport-relative units. We have no dynamic UA chrome, so the small/large/dynamic
@@ -93,6 +95,10 @@ let lengthToPixels (ctx: Context) (v: float) (unit: string) : float option =
     | "vmax" | "svmax" | "lvmax" | "dvmax" ->
         Some (v / 100.0 * max ctx.ViewportWidth ctx.ViewportHeight)
     | _ -> None  // Unknown unit
+
+/// Convert length with unit to pixels
+let lengthToPixels (ctx: Context) (v: float) (unit: string) : float option =
+    lengthToPixelsWithPercentageBase ctx.ContainingWidth ctx v unit
 
 /// Evaluate a calc() expression to a (value, isDimension) pair, enforcing CSS Values §10
 /// calc type rules. `isDimension` is true for lengths/percentages (a "length-percentage")
@@ -117,50 +123,50 @@ let private roundMultiple strategy value step =
         | RoundDown -> lower
         | RoundToZero -> if value >= 0.0 then lower else upper
 
-let rec evalCalcTyped (ctx: Context) (expr: CalcExpr) : (float * bool) option =
+let rec evalCalcTypedWithPercentageBase (percentageBase: float option) (ctx: Context) (expr: CalcExpr) : (float * bool) option =
     match expr with
     | CalcNum n -> Some (n, false)
     | CalcLength (v, unit) ->
-        match lengthToPixels ctx v unit with
+        match lengthToPixelsWithPercentageBase percentageBase ctx v unit with
         | Some px -> Some (px, true)
         | None -> None
     | CalcAdd (left, right) ->
-        match evalCalcTyped ctx left, evalCalcTyped ctx right with
+        match evalCalcTypedWithPercentageBase percentageBase ctx left, evalCalcTypedWithPercentageBase percentageBase ctx right with
         | Some (l, ld), Some (r, rd) when ld = rd -> Some (l + r, ld)
         | _ -> None
     | CalcSub (left, right) ->
-        match evalCalcTyped ctx left, evalCalcTyped ctx right with
+        match evalCalcTypedWithPercentageBase percentageBase ctx left, evalCalcTypedWithPercentageBase percentageBase ctx right with
         | Some (l, ld), Some (r, rd) when ld = rd -> Some (l - r, ld)
         | _ -> None
     | CalcMul (left, right) ->
-        match evalCalcTyped ctx left, evalCalcTyped ctx right with
+        match evalCalcTypedWithPercentageBase percentageBase ctx left, evalCalcTypedWithPercentageBase percentageBase ctx right with
         | Some (l, false), Some (r, rd) -> Some (l * r, rd)   // number * x
         | Some (l, ld), Some (r, false) -> Some (l * r, ld)   // x * number
         | _ -> None                                           // dimension * dimension invalid
     | CalcDiv (left, right) ->
-        match evalCalcTyped ctx left, evalCalcTyped ctx right with
+        match evalCalcTypedWithPercentageBase percentageBase ctx left, evalCalcTypedWithPercentageBase percentageBase ctx right with
         | Some (l, ld), Some (r, false) when r <> 0.0 -> Some (l / r, ld)  // x / number
         | _ -> None                                           // / dimension (or /0) invalid
     | CalcMin args ->
-        let values = args |> List.choose (evalCalcTyped ctx)
+        let values = args |> List.choose (evalCalcTypedWithPercentageBase percentageBase ctx)
         match values with
         | (_, d0) :: _ when values.Length = args.Length && values |> List.forall (fun (_, d) -> d = d0) ->
             Some (values |> List.map fst |> List.min, d0)
         | _ -> None
     | CalcMax args ->
-        let values = args |> List.choose (evalCalcTyped ctx)
+        let values = args |> List.choose (evalCalcTypedWithPercentageBase percentageBase ctx)
         match values with
         | (_, d0) :: _ when values.Length = args.Length && values |> List.forall (fun (_, d) -> d = d0) ->
             Some (values |> List.map fst |> List.max, d0)
         | _ -> None
     | CalcClamp (minExpr, valExpr, maxExpr) ->
-        match evalCalcTyped ctx minExpr, evalCalcTyped ctx valExpr, evalCalcTyped ctx maxExpr with
+        match evalCalcTypedWithPercentageBase percentageBase ctx minExpr, evalCalcTypedWithPercentageBase percentageBase ctx valExpr, evalCalcTypedWithPercentageBase percentageBase ctx maxExpr with
         | Some (minVal, dmin), Some (value, dval), Some (maxVal, dmax) when dmin = dval && dval = dmax ->
             // clamp(min, val, max) = max(min, min(val, max))
             Some (max minVal (min value maxVal), dval)
         | _ -> None
     | CalcUnary (func, arg) ->
-        match evalCalcTyped ctx arg with
+        match evalCalcTypedWithPercentageBase percentageBase ctx arg with
         | Some (value, isDimension) ->
             match func with
             | CalcAbs -> Some (abs value, isDimension)
@@ -175,32 +181,46 @@ let rec evalCalcTyped (ctx: Context) (expr: CalcExpr) : (float * bool) option =
             | _ -> None
         | None -> None
     | CalcRound (strategy, valueExpr, stepExpr) ->
-        match evalCalcTyped ctx valueExpr, stepExpr with
+        match evalCalcTypedWithPercentageBase percentageBase ctx valueExpr, stepExpr with
         | Some (value, false), None ->
             Some (roundMultiple strategy value 1.0, false)
         | Some (value, valueDim), Some step ->
-            match evalCalcTyped ctx step with
+            match evalCalcTypedWithPercentageBase percentageBase ctx step with
             | Some (stepValue, stepDim) when valueDim = stepDim ->
                 Some (roundMultiple strategy value stepValue, valueDim)
             | _ -> None
         | _ -> None
 
+let evalCalcTyped (ctx: Context) (expr: CalcExpr) : (float * bool) option =
+    evalCalcTypedWithPercentageBase ctx.ContainingWidth ctx expr
+
 /// Evaluate a calc() expression AST to pixels (discarding the type tag).
 let evalCalc (ctx: Context) (expr: CalcExpr) : float option =
     evalCalcTyped ctx expr |> Option.map fst
 
+let evalCalcWithPercentageBase (percentageBase: float option) (ctx: Context) (expr: CalcExpr) : float option =
+    evalCalcTypedWithPercentageBase percentageBase ctx expr |> Option.map fst
+
+/// Convert length value to pixels
+let toPixelsWithPercentageBase (percentageBase: float option) (ctx: Context) (value: Value) : float option =
+    match value with
+    | Length (v, unit) -> lengthToPixelsWithPercentageBase percentageBase ctx v unit
+    | Calc expr -> evalCalcWithPercentageBase percentageBase ctx expr
+    | _ -> None
+
 /// Convert length value to pixels
 let toPixels (ctx: Context) (value: Value) : float option =
+    toPixelsWithPercentageBase ctx.ContainingWidth ctx value
+
+/// Resolve value with context (handles calc, units)
+let resolveWithPercentageBase (percentageBase: float option) (ctx: Context) (value: Value) : float option =
     match value with
-    | Length (v, unit) -> lengthToPixels ctx v unit
-    | Calc expr -> evalCalc ctx expr
-    | _ -> None
+    | Keyword "auto" -> None
+    | _ -> toPixelsWithPercentageBase percentageBase ctx value
 
 /// Resolve value with context (handles calc, units)
 let resolve (ctx: Context) (value: Value) : float option =
-    match value with
-    | Keyword "auto" -> None
-    | _ -> toPixels ctx value
+    resolveWithPercentageBase ctx.ContainingWidth ctx value
 
 /// Helper: resolve with default
 let resolveOr (ctx: Context) (value: Value) (defaultVal: float) : float =

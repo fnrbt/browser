@@ -2608,6 +2608,45 @@ let private testStyleCacheIncludesUnitContext () =
         passed, sprintf "wide=(%A,%A) narrow=(%A,%A)" wide.Width wide.Height narrow.Width narrow.Height
     )
 
+let private testCssCalcPercentageAxisResolution () =
+    test "CSS calc percentages resolve against property axis" (fun () ->
+        let close expected actual = actual |> Option.exists (fun v -> abs (v - expected) < 0.01)
+        let value s = Browser.CssParser.parseValue s
+        let computed =
+            Map.ofList [
+                "width", value "calc(50% + 10px)"
+                "height", value "calc(50% + 10px)"
+                "left", value "calc(25% + 5px)"
+                "right", value "calc(25% + 5px)"
+                "top", value "calc(25% + 5px)"
+                "bottom", value "calc(25% + 5px)"
+            ]
+        let ctx =
+            { Browser.Units.Context.defaults with
+                ContainingWidth = Some 200.0
+                ContainingHeight = Some 80.0 }
+        let style = Browser.Cascade.valueToStyle ctx computed
+        let noHeightStyle =
+            Browser.Cascade.valueToStyle { ctx with ContainingHeight = None } computed
+        let calcNoPercentHeight =
+            Browser.Cascade.valueToStyle
+                { ctx with ContainingHeight = None }
+                (Map.ofList ["height", value "calc(10px + 5px)"])
+        let passed =
+            close 110.0 style.Width
+            && close 50.0 style.Height
+            && close 55.0 style.Left
+            && close 55.0 style.Right
+            && close 25.0 style.Top
+            && close 25.0 style.Bottom
+            && noHeightStyle.Height.IsNone
+            && noHeightStyle.Top.IsNone
+            && close 15.0 calcNoPercentHeight.Height
+        passed,
+        sprintf "width=%A height=%A left=%A right=%A top=%A bottom=%A noHeight=(%A,%A) calcNoPercentHeight=%A"
+            style.Width style.Height style.Left style.Right style.Top style.Bottom noHeightStyle.Height noHeightStyle.Top calcNoPercentHeight.Height
+    )
+
 let private testFontRelativeLengthUnits () =
     test "CSS length units cap/ic/lh/rlh resolve from unit context" (fun () ->
         let close a b = abs (a - b) < 0.01
@@ -5415,6 +5454,7 @@ let runAll () =
     testUnquotedUrlEscapesAndBadUrl()
     testTransitionCommaSeparated()
     testStyleCacheIncludesUnitContext()
+    testCssCalcPercentageAxisResolution()
     testFontRelativeLengthUnits()
     testCssNestedMathFunctions()
     testRelativeFontSizeKeywords()
