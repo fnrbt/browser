@@ -3219,6 +3219,30 @@ let private tryKnownIntegerConstant name =
     | "RegexOptions.CultureInvariant"
     | "System.Text.RegularExpressions.RegexOptions.CultureInvariant" ->
         Some { Expr = intLit 512L; Shape = EnumValue "System.Text.RegularExpressions.RegexOptions" }
+    | "CurrentCulture"
+    | "StringComparison.CurrentCulture"
+    | "System.StringComparison.CurrentCulture" ->
+        Some { Expr = intLit 0L; Shape = EnumValue "System.StringComparison" }
+    | "CurrentCultureIgnoreCase"
+    | "StringComparison.CurrentCultureIgnoreCase"
+    | "System.StringComparison.CurrentCultureIgnoreCase" ->
+        Some { Expr = intLit 1L; Shape = EnumValue "System.StringComparison" }
+    | "InvariantCulture"
+    | "StringComparison.InvariantCulture"
+    | "System.StringComparison.InvariantCulture" ->
+        Some { Expr = intLit 2L; Shape = EnumValue "System.StringComparison" }
+    | "InvariantCultureIgnoreCase"
+    | "StringComparison.InvariantCultureIgnoreCase"
+    | "System.StringComparison.InvariantCultureIgnoreCase" ->
+        Some { Expr = intLit 3L; Shape = EnumValue "System.StringComparison" }
+    | "Ordinal"
+    | "StringComparison.Ordinal"
+    | "System.StringComparison.Ordinal" ->
+        Some { Expr = intLit 4L; Shape = EnumValue "System.StringComparison" }
+    | "OrdinalIgnoreCase"
+    | "StringComparison.OrdinalIgnoreCase"
+    | "System.StringComparison.OrdinalIgnoreCase" ->
+        Some { Expr = intLit 5L; Shape = EnumValue "System.StringComparison" }
     | _ -> None
 
 let private tryKnownOpaqueStaticValue name =
@@ -3665,17 +3689,6 @@ let private closureValue prefix paramIds body =
 let private closureValueWithBindings prefix bindings paramIds body =
     let closure = closureValue prefix paramIds body
     List.foldBack (fun (name, value) acc -> HL.Let([name], value, acc)) bindings closure
-
-let private tryLowerKnownFunctionValue (env: LowerEnv) name =
-    if Set.contains name env.Locals then
-        None
-    else
-        match name with
-        | "id" ->
-            let argId = freshIdent "id_arg"
-            Some { Expr = closureValue "id_fn" [argId] (HL.Var argId); Shape = UnknownValue }
-        | _ ->
-            None
 
 let private dwJsNullLit =
     intLit (int64 Js.Value.Tagged.jsNull)
@@ -4224,6 +4237,11 @@ and private lowerExprWithShape (env: LowerEnv) (expr: obj) : LoweredExpr =
             if name = "None" && not (Set.contains name env.Locals) then
                 { Expr = lowerOptionNone (); Shape = UnionValue fsharpOptionUnionName }
             elif not (Set.contains name env.Locals) then
+                let fullName = qualifiedName names
+                let canonicalFullName = resolveAlias env fullName
+                if canonicalFullName <> fullName then
+                    lowerAliasedReference env canonicalFullName
+                else
                 match tryLowerZeroFieldUnionCase env name with
                 | Some lowered -> lowered
                 | None ->
@@ -6185,26 +6203,59 @@ and private lowerLetOrUse env expr =
                     |> Seq.map (fun kv -> sprintf "%s=%A" kv.Key kv.Value)
                     |> String.concat "; "
                 eprintfn "[fcs-local-shapes] final group=%s params={%s} returns={%s}" (String.concat "," (fnGroup |> List.map _.Name)) paramSummary returnSummary
+            let fnRenames =
+                fnGroup
+                |> List.map (fun fn -> fn.Name, Js.IR.Ident.name (freshIdent ("local_" + fn.Name)))
+                |> Map.ofList
+            let renameFnName name =
+                Map.tryFind name fnRenames |> Option.defaultValue name
+            let fnPairs =
+                fnGroup
+                |> List.map (fun fn ->
+                    fn,
+                    {
+                        fn with
+                            Name = renameFnName fn.Name
+                            SimpleName = renameFnName fn.SimpleName
+                    })
+            let renamedReturnShapes =
+                functionReturnShapes
+                |> Map.toSeq
+                |> Seq.map (fun (name, shape) -> renameFnName name, shape)
+                |> Map.ofSeq
+            let envWithRenamedFunctionNames =
+                {
+                    env with
+                        Locals =
+                            fnRenames
+                            |> Map.toSeq
+                            |> Seq.map snd
+                            |> Set.ofSeq
+                            |> Set.union env.Locals
+                        NameAliases =
+                            (env.NameAliases, fnRenames)
+                            ||> Map.fold (fun acc rawName renamedName -> Map.add rawName renamedName acc)
+                }
             let envWithFunctions =
                 let values =
                     if useFcsLocalFunctionReturnShapeInference() || not (Map.isEmpty annotatedReturnShapes) then
-                        (env.Values, functionReturnShapes)
+                        (env.Values, renamedReturnShapes)
                         ||> Map.fold (fun acc name shape ->
                             match shape with
                             | UnknownValue -> acc
                             | _ -> Map.add name shape acc)
                     else
                         env.Values
-                { envWithFunctionNames with Values = values }
+                { envWithRenamedFunctionNames with Values = values }
             let loweredFunctions =
-                fnGroup
-                |> List.map (fun fn ->
+                fnPairs
+                |> List.map (fun (originalFn, fn) ->
                     let paramSet = Set.ofList fn.Params
                     let paramValues =
                         bindingParamValuesWithBody
                             env.Types
-                            fn
-                            (Map.tryFind fn.Name inferredParamShapes |> Option.defaultValue [])
+                            originalFn
+                            (Map.tryFind originalFn.Name inferredParamShapes |> Option.defaultValue [])
                     let fnEnv = {
                         envWithFunctions with
                             Locals = Set.union envWithFunctions.Locals paramSet
@@ -9455,6 +9506,74 @@ and private lowerStringIsNullOrEmptyValue (value: LoweredExpr) =
             HL.Op(ICmp(W64, Eq), [valueExpr; dwJsNullLit]),
             intLit 1L,
             HL.Op(ICmp(W64, Eq), [lowerLengthValue { value with Expr = valueExpr; Shape = StringValue }; intLit 0L])))
+
+and private lowerStringCharCodeAtValue source index =
+    let builtin =
+        if useFSharpUncheckedStringBuiltins() then
+            "fsharp_string_char_code_at_unchecked"
+        elif useFSharpFastStringBuiltins() then
+            "fsharp_string_char_code_at"
+        else
+            "js_string_char_code_at"
+    call builtin [source; index]
+
+and private lowerStringIsNullOrWhiteSpaceValue (value: LoweredExpr) =
+    let valueId = freshIdent "string_is_null_or_whitespace"
+    let lenId = freshIdent "string_is_null_or_whitespace_len"
+    let indexId = freshIdent "string_is_null_or_whitespace_index"
+    let resultId = freshIdent "string_is_null_or_whitespace_result"
+    let valueExpr = HL.Var valueId
+    let len = HL.Var lenId
+    let index = HL.Var indexId
+    let result = HL.Var resultId
+    let code = lowerStringCharCodeAtValue valueExpr index
+    let isWhitespace =
+        lowerKnownCharPredicateValue "IsWhiteSpace" { Expr = code; Shape = CharValue }
+        |> Option.map _.Expr
+        |> Option.defaultValue (intLit 0L)
+    let scanBody =
+        HL.Seq(
+            HL.IfRawBool(isWhitespace, intLit 0L, HL.Set(resultId, intLit 0L)),
+            HL.Set(indexId, HL.Op(IAdd W64, [index; intLit 1L])))
+    HL.Let(
+        [valueId],
+        value.Expr,
+        HL.IfRawBool(
+            HL.Op(ICmp(W64, Eq), [valueExpr; dwJsNullLit]),
+            intLit 1L,
+            HL.Let(
+                [lenId],
+                lowerLengthValue { value with Expr = valueExpr; Shape = StringValue },
+                HL.Let(
+                    [indexId],
+                    intLit 0L,
+                    HL.Let(
+                        [resultId],
+                        intLit 1L,
+                        HL.Seq(
+                            HL.whileLoop
+                                (HL.Op(IAnd W64, [HL.Op(ICmp(W64, Lt), [index; len]); result]))
+                                scanBody,
+                            result))))))
+
+and private tryLowerKnownFunctionValue (env: LowerEnv) name =
+    if Set.contains name env.Locals then
+        None
+    else
+        match name with
+        | "id" ->
+            let argId = freshIdent "id_arg"
+            Some { Expr = closureValue "id_fn" [argId] (HL.Var argId); Shape = UnknownValue }
+        | "IsNullOrEmpty" ->
+            let argId = freshIdent "string_is_null_or_empty_arg"
+            let value = { Expr = HL.Var argId; Shape = StringValue }
+            Some { Expr = closureValue "string_is_null_or_empty_fn" [argId] (lowerStringIsNullOrEmptyValue value); Shape = UnknownValue }
+        | "IsNullOrWhiteSpace" ->
+            let argId = freshIdent "string_is_null_or_whitespace_arg"
+            let value = { Expr = HL.Var argId; Shape = StringValue }
+            Some { Expr = closureValue "string_is_null_or_whitespace_fn" [argId] (lowerStringIsNullOrWhiteSpaceValue value); Shape = UnknownValue }
+        | _ ->
+            None
 
 and private lowerArrayToListConversionValue (source: LoweredExpr) =
     match source.Shape with
@@ -14948,6 +15067,14 @@ and private lowerApplication env expr =
         else
             { result with Expr = HL.LetRec(lambdaBindings, result.Expr) }
 
+    let fallbackCallableExpr () =
+        if not isInstanceMethodApplication
+           && canonicalFuncName <> funcName
+           && (Map.containsKey canonicalFuncName env.Values || Map.containsKey canonicalFuncName env.TopValues) then
+            HL.Var(sourceIdent canonicalFuncName)
+        else
+            (lowerExprWithShape env funcExpr).Expr
+
     let result =
         match funcName, lastName with
         | _, "lock" ->
@@ -15140,6 +15267,10 @@ and private lowerApplication env expr =
             match loweredArgs with
             | [value] -> { Expr = lowerStringIsNullOrEmptyValue value; Shape = int32Shape }
             | _ -> failwithf "String.IsNullOrEmpty expected one argument, got %d" loweredArgs.Length
+        | _, "IsNullOrWhiteSpace" ->
+            match loweredArgs with
+            | [value] -> { Expr = lowerStringIsNullOrWhiteSpaceValue value; Shape = int32Shape }
+            | _ -> failwithf "String.IsNullOrWhiteSpace expected one argument, got %d" loweredArgs.Length
         | name, "HtmlDecode" when isHtmlDecodeCall name lastName || isHtmlDecodeCall canonicalFuncName lastName ->
             match loweredMethodArgs () with
             | [value] -> lowerHtmlDecodeValue { value with Shape = StringValue }
@@ -16356,7 +16487,7 @@ and private lowerApplication env expr =
                             {
                                 Expr =
                                     HL.Call(
-                                        (lowerExprWithShape env funcExpr).Expr,
+                                        fallbackCallableExpr (),
                                         adaptCallArgumentsForCalleeWithSourceArgs env funcExpr argExprs loweredArgs)
                                 Shape = callShape
                             }
@@ -18770,6 +18901,24 @@ let private lowerEnvConstants typeShapes constants =
         Map.ofList [
             "AwayFromZero", 1L
             "System.MidpointRounding.AwayFromZero", 1L
+            "CurrentCulture", 0L
+            "StringComparison.CurrentCulture", 0L
+            "System.StringComparison.CurrentCulture", 0L
+            "CurrentCultureIgnoreCase", 1L
+            "StringComparison.CurrentCultureIgnoreCase", 1L
+            "System.StringComparison.CurrentCultureIgnoreCase", 1L
+            "InvariantCulture", 2L
+            "StringComparison.InvariantCulture", 2L
+            "System.StringComparison.InvariantCulture", 2L
+            "InvariantCultureIgnoreCase", 3L
+            "StringComparison.InvariantCultureIgnoreCase", 3L
+            "System.StringComparison.InvariantCultureIgnoreCase", 3L
+            "Ordinal", 4L
+            "StringComparison.Ordinal", 4L
+            "System.StringComparison.Ordinal", 4L
+            "OrdinalIgnoreCase", 5L
+            "StringComparison.OrdinalIgnoreCase", 5L
+            "System.StringComparison.OrdinalIgnoreCase", 5L
         ]
     typeShapes.EnumCases
     |> Map.fold (fun acc key value -> Map.add key value acc) constants
@@ -19090,7 +19239,7 @@ let private sourceExprChildren expr =
                         |> snd
                         |> List.collect (snd >> immediateExprs)
                     | None ->
-                        []
+                        childrenOf value |> List.collect immediateExprs
         unionCaseAndFields expr
         |> snd
         |> List.collect (snd >> immediateExprs)
@@ -19258,7 +19407,11 @@ let private sourceValueReferences (binding: Binding) =
             | "DotIndexedSet" ->
                 collectChildren locals
             | "Record" ->
-                collectChildren locals
+                let copyRefs =
+                    tryRecordCopyExpr fields
+                    |> Option.map (collect locals)
+                    |> Option.defaultValue Set.empty
+                Set.union copyRefs (collectChildren locals)
             | _ ->
                 match sourceExprChildren expr with
                 | [] -> collectIdentTexts expr |> pathRefs
@@ -23657,10 +23810,25 @@ let private checkFcsLanes () =
     printfn "fcs-lanes=ok"
     0
 
+let private dumpBindings paths =
+    parseWithFcsMany paths
+    |> collectModuleBindings
+    |> List.map parseTopLevelBinding
+    |> List.iter (fun binding ->
+        printfn
+            "%s kind=%s params=%d simple=%s module=%s opens=%s"
+            binding.Name
+            (if binding.IsFunction then "fn" else "value")
+            binding.Params.Length
+            binding.SimpleName
+            (String.concat "." binding.ModulePath)
+            (binding.OpenedModules |> List.map (String.concat ".") |> String.concat ";"))
+
 let private usage () =
     eprintfn "usage:"
     eprintfn "  FcsLayoutCompiler <input.fs> <output.mc>"
     eprintfn "  FcsLayoutCompiler --scan <input1.fs> [input2.fs ...]"
+    eprintfn "  FcsLayoutCompiler --dump-bindings <input1.fs> [input2.fs ...]"
     eprintfn "  FcsLayoutCompiler --dump-shapes <input.fs>"
     eprintfn "  FcsLayoutCompiler --check-pinned-contracts"
     eprintfn "  FcsLayoutCompiler --check-fcs-signedness"
@@ -23700,6 +23868,9 @@ let main argv =
             |> Array.map Scan.reportFile
             |> Array.toList
             |> Scan.print
+            0
+        | args when args.Length >= 2 && args.[0] = "--dump-bindings" ->
+            args.[1..] |> Array.toList |> dumpBindings
             0
         | [| "--dump-shapes"; input |] ->
             Dump.print input
