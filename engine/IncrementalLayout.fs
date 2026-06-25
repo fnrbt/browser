@@ -3941,10 +3941,12 @@ let rec private layoutIncrementalWithBidi
                                 isFirstChild <- false
 
                         // Handle bottom margin collapse: if parent can collapse with last child,
-                        // subtract the last child's bottom margin from container height
+                        // remove the last child's bottom margin from container height. This must
+                        // transfer both positive and negative margins out; leaving a negative
+                        // bottom margin inside the height makes following siblings overlap too far.
                         let parentCollapsesBottom = canCollapseBottomMargin padding border style
                         let adjustedY =
-                            if parentCollapsesBottom && prevMarginBottom > 0.0 then
+                            if parentCollapsesBottom then
                                 y - prevMarginBottom  // Last child's margin collapses with parent
                             else
                                 y

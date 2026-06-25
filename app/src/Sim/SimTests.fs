@@ -3326,6 +3326,38 @@ let private testStickyPositionParsed () =
         passed, sprintf "position=%A top=%A" style.Position style.Top
     )
 
+let private testNegativeBottomMarginCollapseTransfersOut () =
+    test "negative child bottom margin collapses outside parent height" (fun () ->
+        let html = """<html><head><style>
+            body { margin: 0; }
+            #child { height: 20px; margin-bottom: -10px; }
+            #next { height: 10px; }
+        </style></head><body>
+            <div id="parent"><div id="child"></div></div>
+            <div id="next"></div>
+        </body></html>"""
+        let dom = Browser.HtmlParser.parse html
+        let factory = Browser.MutableDom.createFactory()
+        let mutableRoot = Browser.MutableDom.fromDomNode factory dom
+        let styleCss = Browser.IframeLoader.extractStyleText dom |> String.concat "\n"
+        let stylesheet = Browser.CssParser.parse (Browser.UserAgentCss.css + "\n" + styleCss)
+        Browser.Interactive.clearRegistry()
+        Browser.Interactive.registerNode mutableRoot
+        let stats = Browser.IncrementalLayout.createStats()
+        let (layoutBox, _) =
+            Browser.IncrementalLayout.layoutIncremental
+                mutableRoot 120.0 Map.empty stylesheet Browser.Units.Context.defaults Map.empty stats None None None [] [] [] []
+        let rec findById id (box: Browser.IncrementalLayout.MLayoutBox) =
+            if Map.tryFind "id" box.attrs = Some id then Some box
+            else box.children |> List.tryPick (findById id)
+        match findById "parent" layoutBox, findById "next" layoutBox with
+        | Some parent, Some next ->
+            let close a b = abs (a - b) < 0.01
+            let passed = close parent.height 20.0 && close next.y 10.0
+            passed, sprintf "parent.height=%.1f next.y=%.1f" parent.height next.y
+        | _ -> false, "missing parent or next layout box"
+    )
+
 let private testGridTemplateAreasParsing () =
     test "grid-template-areas: parsed into area map" (fun () ->
         let html = """<html><head><style>
@@ -5952,6 +5984,7 @@ let runAll () =
     testMediaQueryColorSchemePreference()
     testStickyPositionParsed()
     testStickyElementScrollContainerInsets()
+    testNegativeBottomMarginCollapseTransfersOut()
     testGridTemplateAreasParsing()
     testGridAreaOnChild()
     testTransform3dParsing()

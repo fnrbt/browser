@@ -604,8 +604,10 @@ work (per-line/cross-inline bidi, `@layer` nesting/details, quirks-mode layout c
   (`IncrementalLayout.fs`, `BoxModel.fs`, `Cascade.fs`).**
 - [~] Negative-margin collapse unsupported — plain `max`. **Fixed adjacent-sibling collapse via
   `collapseMargins` = max(positives) + min(negatives); verified in-browser (a −25 top margin
-  after a +20 bottom now pulls the box up to overlap instead of leaving a gap).** Parent/child
-  bottom collapse with negatives and through-collapse of empty blocks still TODO.
+  after a +20 bottom now pulls the box up to overlap instead of leaving a gap). Parent/child
+  bottom collapse now transfers the last child's bottom margin out regardless of sign, so a
+  negative child bottom margin shortens the following sibling offset without shortening the
+  parent's content height.** Through-collapse of empty blocks still TODO.
 - [x] Percentage height no longer leaks viewport height through auto-height ancestors — childCtx carries a definite ContainingHeight only when this box has a definite (or aspect-ratio) height; auto → None so `%` height computes to auto (CSS 2.1 §10.5). Visual-verified (leak hugs text; explicit `height:100%` chain still fills; abspos unaffected).
 
 ### Med
@@ -617,8 +619,9 @@ work (per-line/cross-inline bidi, `@layer` nesting/details, quirks-mode layout c
   margin is carried on the block's own outer box (`outerMarginTop/Bottom`) so the parent
   positions it correctly, instead of discarding the child's margin. Recurses through nested
   collapses. Visual-verified (child `margin-top:60` transfers out past parent `margin-top:10`;
-  padded parent correctly does NOT collapse). Sim 137/137. Empty-block self/through-collapse TODO.
-- [~] `overflow-x`/`overflow-y` "not independent" — **on review this is effectively correct**:
+  padded parent correctly does NOT collapse). Negative child bottom margins now transfer out
+  correctly. Empty-block self/through-collapse TODO.
+- [x] `overflow-x`/`overflow-y` "not independent" — **on review this is effectively correct**:
   CSS Overflow 3 makes `visible` compute to `auto` when the other axis is a scrolling value, so
   clipping both is right; there is no case where exactly one axis should clip. `overflow:clip`
   now parses/computes as a distinct non-scrollable clipping value and clips paint/damage without
