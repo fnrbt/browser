@@ -2142,6 +2142,37 @@ let private testRelativeFontSizeKeywords () =
         passed, sprintf "larger=%f smaller=%f big=%f small=%f" larger.FontSize smaller.FontSize bigStyle.FontSize smallStyle.FontSize
     )
 
+let private testUaBlockMarginsScaleWithFontSize () =
+    test "UA block margins scale with font size" (fun () ->
+        let close a b = abs (a - b) < 0.05
+        let sheet = Browser.CssParser.parse Browser.UserAgentCss.css
+        let prevUaCount = Browser.Cascade.documentUaRuleCount
+        Browser.Cascade.documentUaRuleCount <- sheet.Length
+        try
+            let parentSize = 20.0
+            let ctx = { Browser.Units.Context.defaults with FontSize = parentSize }
+            let parentComputed = Map.ofList ["font-size", Browser.CssParser.Length (parentSize, "px")]
+            let styleOf tag =
+                Browser.Dom.Element (tag, Browser.Dom.HTML, [], [])
+                |> fun elem -> Browser.Cascade.computeElementStyleResolved ctx sheet elem parentComputed None None None |> fst
+            let pStyle = styleOf "p"
+            let ulStyle = styleOf "ul"
+            let h1Style = styleOf "h1"
+            let passed =
+                close pStyle.BoxModel.Margin.Top 20.0
+                && close ulStyle.BoxModel.Margin.Bottom 20.0
+                && close h1Style.FontSize 40.0
+                && close h1Style.BoxModel.Margin.Top 26.8
+            passed,
+            sprintf "p.mt=%.2f ul.mb=%.2f h1.fs=%.2f h1.mt=%.2f"
+                pStyle.BoxModel.Margin.Top
+                ulStyle.BoxModel.Margin.Bottom
+                h1Style.FontSize
+                h1Style.BoxModel.Margin.Top
+        finally
+            Browser.Cascade.documentUaRuleCount <- prevUaCount
+    )
+
 let private testUaInlineElementDefaults () =
     test "UA defaults for q/nobr/pre[wrap]/abbr[title]" (fun () ->
         let sheet = Browser.CssParser.parse Browser.UserAgentCss.css
@@ -4416,6 +4447,7 @@ let runAll () =
     testStyleCacheIncludesUnitContext()
     testFontRelativeLengthUnits()
     testRelativeFontSizeKeywords()
+    testUaBlockMarginsScaleWithFontSize()
     testUaInlineElementDefaults()
     testUaHrInsetBorderDefault()
     testUaDtNormalWeightDefault()

@@ -28,21 +28,20 @@ fieldset { margin-left: 2px; margin-right: 2px; padding-top: 0.35em; padding-bot
 legend { padding-left: 2px; padding-right: 2px; }
 
 /* Headings */
-/* Heading font-size uses em so it scales with the inherited (base) font-size.
-   The em values are exact at the 16px default (2em=32, 1.5em=24, 1.1875em=19, …),
-   so default rendering is unchanged but headings now scale with a page's base size. */
-h1 { display: block; font-size: 2em; font-weight: bold; margin-top: 21px; margin-bottom: 21px; }
-h2 { display: block; font-size: 1.5em; font-weight: bold; margin-top: 20px; margin-bottom: 20px; }
-h3 { display: block; font-size: 1.1875em; font-weight: bold; margin-top: 18px; margin-bottom: 18px; }
-h4 { display: block; font-size: 1em; font-weight: bold; margin-top: 21px; margin-bottom: 21px; }
-h5 { display: block; font-size: 0.8125em; font-weight: bold; margin-top: 22px; margin-bottom: 22px; }
-h6 { display: block; font-size: 0.6875em; font-weight: bold; margin-top: 24px; margin-bottom: 24px; }
+/* Heading font-size and block margins use em so they scale with the inherited
+   base font-size. */
+h1 { display: block; font-size: 2em; font-weight: bold; margin-top: 0.67em; margin-bottom: 0.67em; }
+h2 { display: block; font-size: 1.5em; font-weight: bold; margin-top: 0.83em; margin-bottom: 0.83em; }
+h3 { display: block; font-size: 1.1875em; font-weight: bold; margin-top: 1em; margin-bottom: 1em; }
+h4 { display: block; font-size: 1em; font-weight: bold; margin-top: 1.33em; margin-bottom: 1.33em; }
+h5 { display: block; font-size: 0.8125em; font-weight: bold; margin-top: 1.67em; margin-bottom: 1.67em; }
+h6 { display: block; font-size: 0.6875em; font-weight: bold; margin-top: 2.33em; margin-bottom: 2.33em; }
 
 /* Paragraphs */
-p { margin-top: 16px; margin-bottom: 16px; }
+p { margin-top: 1em; margin-bottom: 1em; }
 
 /* Lists */
-ul, ol { display: block; margin-top: 16px; margin-bottom: 16px; padding-left: 40px; }
+ul, ol { display: block; margin-top: 1em; margin-bottom: 1em; padding-left: 40px; }
 li { display: list-item; }
 ul { list-style-type: disc; }
 ol { list-style-type: decimal; }
@@ -52,7 +51,7 @@ ul ul { list-style-type: circle; }
 ul ul ul { list-style-type: square; }
 
 /* Definition lists */
-dl { display: block; margin-top: 16px; margin-bottom: 16px; }
+dl { display: block; margin-top: 1em; margin-bottom: 1em; }
 dt { display: block; }
 dd { display: block; margin-left: 40px; }
 
@@ -70,7 +69,7 @@ small { font-size: smaller; }
 sub { font-size: 13px; }
 sup { font-size: 13px; }
 code, kbd, samp { font-family: monospace; font-size: 14px; }
-pre { display: block; font-family: monospace; font-size: 14px; white-space: pre; margin-top: 16px; margin-bottom: 16px; }
+pre { display: block; font-family: monospace; font-size: 14px; white-space: pre; margin-top: 1em; margin-bottom: 1em; }
 pre[wrap] { white-space: pre-wrap; }
 nobr { white-space: nowrap; }
 q::before { content: open-quote; }
@@ -85,7 +84,7 @@ a { color: #0000ee; text-decoration: underline; }
 hr { display: block; margin-top: 8px; margin-bottom: 8px; border: 1px inset #808080; }
 
 /* Blockquote */
-blockquote { margin-top: 16px; margin-bottom: 16px; margin-left: 40px; margin-right: 40px; }
+blockquote { margin-top: 1em; margin-bottom: 1em; margin-left: 40px; margin-right: 40px; }
 
 /* Table elements */
 table { display: table; border-collapse: separate; text-align: left; }

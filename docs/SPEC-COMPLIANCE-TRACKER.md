@@ -283,12 +283,13 @@ work (per-line/cross-inline bidi, `@layer` nesting/details, quirks-mode layout c
 ### Med
 - [x] `<noscript>` set to `display:inline` (`:85`) despite scripting on → fallback leaks.
   **Changed to `display:none`.**
-- [~] Headings now scale. **(experimental branch)** **`h1`–`h6` font-size switched from fixed px to
+- [x] Headings and block margins now scale. **(experimental branch)** **`h1`–`h6` font-size switched from fixed px to
   `em` (2em/1.5em/1.1875em/1em/0.8125em/0.6875em — exact at the 16px default, so default rendering is
   unchanged) so headings scale with the inherited base font-size. Now functional thanks to the
   em-propagation fix. Verified headlessly (headings in a 28px-base container render ~75% larger than
-  in a 16px container) + sim 137/137 (`UserAgentCss.fs`).** Heading/p/list *margins* are still fixed
-  px (don't scale); nested-list `margin-block:0` done.
+  in a 16px container). Heading/p/list/dl/pre/blockquote block margins now use `em` where the UA
+  defaults require font-relative spacing; sim covers `p`/`ul`/`h1` margins under a 20px parent font
+  (sim 186/186, `UserAgentCss.fs`).** Nested-list `margin-block:0` done separately below.
 - [x] Nested-list `margin-block:0` + marker progression disc→circle→square. **Added
   `ul ul,…{margin:0}` and `ul ul{circle}`/`ul ul ul{square}`. `ol[type]`/`li[type]`
   now map through the presentational-attribute cascade hook, so author CSS can still override them;
