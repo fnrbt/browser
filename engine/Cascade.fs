@@ -217,7 +217,44 @@ type FontFaceDescriptor = {
     Weight: int     // for a `font-weight` range (e.g. `100 900`), the lower bound
     WeightMax: int  // upper bound of the weight range; = Weight for a single weight
     Style: string  // "normal" or "italic"
+    UnicodeRanges: (int * int) list
 }
+
+let private parseHexInt (s: string) : int option =
+    match System.Int32.TryParse(s, System.Globalization.NumberStyles.HexNumber, System.Globalization.CultureInfo.InvariantCulture) with
+    | true, v -> Some v
+    | _ -> None
+
+let private parseUnicodeRangePart (part: string) : (int * int) option =
+    let p = part.Trim()
+    if p.Length < 2 || not (p.StartsWith("U", System.StringComparison.OrdinalIgnoreCase)) then
+        None
+    else
+        let bodyStart = if p.Length >= 2 && p.[1] = '+' then 2 else 1
+        let body = p.Substring(bodyStart).Trim()
+        if body.Length = 0 then
+            None
+        elif body.Contains("?") then
+            let lo = body.Replace("?", "0")
+            let hi = body.Replace("?", "F")
+            match parseHexInt lo, parseHexInt hi with
+            | Some a, Some b -> Some (max 0 a, min 0x10FFFF b)
+            | _ -> None
+        else
+            match body.Split([|'-'|], 2, System.StringSplitOptions.TrimEntries) with
+            | [| single |] ->
+                parseHexInt single |> Option.map (fun cp -> (max 0 cp, min 0x10FFFF cp))
+            | [| lo; hi |] ->
+                match parseHexInt lo, parseHexInt hi with
+                | Some a, Some b when a <= b -> Some (max 0 a, min 0x10FFFF b)
+                | Some a, Some b -> Some (max 0 b, min 0x10FFFF a)
+                | _ -> None
+            | _ -> None
+
+let parseUnicodeRanges (value: string) : (int * int) list =
+    value.Split([|','|], System.StringSplitOptions.RemoveEmptyEntries)
+    |> Array.choose parseUnicodeRangePart
+    |> Array.toList
 
 /// Extract all font URLs from a @font-face `src:` descriptor (in source order).
 /// CSS allows multiple `url(...) format("woff2"), url(...) format("woff")`
@@ -307,7 +344,11 @@ let extractFontFaces (stylesheet: CssParser.StyleSheet) : FontFaceDescriptor lis
                 match get "font-style" with
                 | Some "italic" | Some "oblique" -> "italic"
                 | _ -> "normal"
-            Some { Family = family; Src = src; Weight = weightMin; WeightMax = weightMax; Style = style }
+            let unicodeRanges =
+                get "unicode-range"
+                |> Option.map parseUnicodeRanges
+                |> Option.defaultValue []
+            Some { Family = family; Src = src; Weight = weightMin; WeightMax = weightMax; Style = style; UnicodeRanges = unicodeRanges }
         | _ -> None)
 
 /// Extract @import URLs from stylesheet (in source order)

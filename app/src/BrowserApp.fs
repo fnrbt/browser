@@ -917,30 +917,47 @@ let private loadContent (state: BrowserState) (baseUrl: string) (html: string) =
                                 [ ff.Weight; ff.WeightMax; 400; 700 ]
                                 |> List.filter (fun w -> w >= ff.Weight && w <= ff.WeightMax)
                                 |> List.distinct
-                            weights |> List.map (fun w -> (resolved, ff.Family, w, ff.Style = "italic"))
+                            weights |> List.map (fun w -> (resolved, ff.Family, w, ff.Style = "italic", ff.UnicodeRanges))
                     | [] -> [])
                 |> List.distinct
             // A family|weight|italic is often split across several @font-face blocks
             // by unicode-range (e.g. Google Fonts "latin" vs "latin-ext" vs "cyrillic"),
-            // each shipping ONLY its subset's glyphs. We register one face per subset
-            // class and chain them for per-glyph fallback (FontCache.registerWebFont),
-            // ordering basic-latin first so it becomes the single-font primary for
-            // ordinary text while latin-ext still covers chars like "ł". We don't parse
-            // unicode-range, so use the conventional "-ext"/"latin"/… URL markers, and
-            // cap to latin + latin-ext + one "other" to avoid pulling every subset.
+            // each shipping only its subset's glyphs. Register one face per declared
+            // range and chain them for per-glyph fallback (FontCache.registerWebFont),
+            // ordering basic Latin first so it becomes the single-font primary for
+            // ordinary text while latin-ext still covers chars like "ł".
+            let intersects lo hi ranges =
+                ranges |> List.exists (fun (a, b) -> a <= hi && b >= lo)
             let subsetRank (url: string) =
                 let u = url.ToLowerInvariant()
                 if u.Contains("latin-ext") || u.Contains("-ext-") || u.Contains("-ext.") then 2
                 elif u.Contains("latin") then 0
                 else 1
+            let rangeRank url ranges =
+                if List.isEmpty ranges then
+                    subsetRank url
+                elif intersects 0x0000 0x007F ranges then
+                    0
+                elif intersects 0x0080 0x024F ranges then
+                    2
+                else
+                    1
+            let rangeKey url ranges =
+                if List.isEmpty ranges then
+                    sprintf "legacy:%d" (subsetRank url)
+                else
+                    ranges
+                    |> List.map (fun (lo, hi) -> sprintf "%X-%X" lo hi)
+                    |> String.concat ","
             let seenFaces = System.Collections.Generic.HashSet<string>(System.StringComparer.OrdinalIgnoreCase)
             let queued =
                 candidates
-                |> List.sortBy (fun (resolved, _, _, _) -> subsetRank resolved)
-                |> List.choose (fun (resolved, family, weight, italic) ->
-                    // One face per (family|weight|italic, subset class): latin first,
-                    // then latin-ext, then a single non-latin subset as a last resort.
-                    let faceKey = sprintf "%s|%d|%b|%d" family weight italic (subsetRank resolved)
+                |> List.sortBy (fun (resolved, _, _, _, ranges) -> rangeRank resolved ranges)
+                |> List.choose (fun (resolved, family, weight, italic, ranges) ->
+                    // One face per (family|weight|italic, unicode-range). When a sheet
+                    // omits unicode-range, keep the old URL-marker class fallback so we
+                    // still avoid fetching every non-compliant subset URL.
+                    let faceKey = sprintf "%s|%d|%b|%s" family weight italic (rangeKey resolved ranges)
                     if seenFaces.Add(faceKey) then
                         Some (resolved, family, weight, italic)
                     else

@@ -43,7 +43,7 @@ Risky refactors are developed on `spec-compliance-experimental` (branched off
 Still on the risky list / incomplete: table layout, RTL/bidi, `@layer` ordering, and the
 remaining layout hooks for quirks mode. WHATWG HTML tree construction itself has landed.
 
-**Regression gate found.** `--test` runs the **sim/layout tests first** (162/162 passing on this
+**Regression gate found.** `--test` runs the **sim/layout tests first** (163/163 passing on this
 branch — my changes cause no layout regressions) and storage (all passing) before the JS-runtime
 tests. The JS-runtime / chrome / dom-fixture failures (~10) are all the in-progress CPS refactor's
 JS-engine issues (Timer/microtask globals, DOM bridge), unrelated to any CSS/layout change here.
@@ -643,7 +643,7 @@ work (per-line/cross-inline bidi, `@layer` nesting/details, quirks-mode layout c
   `display:table-row-group` wrapper renders as a real table (visual-verified, was blank).
   `display:table-column`/`table-column-group` now contribute column width hints even without
   `<col>` tags, `display:table-caption` is found by display and positioned above/below the grid,
-  and `display:list-item` generates a marker. Sim 162/162. Still: inline-table inline-level flow,
+  and `display:list-item` generates a marker. Sim 163/163. Still: inline-table inline-level flow,
   caption participating in table width.
 
 ### Med
@@ -734,9 +734,10 @@ work (per-line/cross-inline bidi, `@layer` nesting/details, quirks-mode layout c
   table, `hyphens`.
 - [~] `@font-face` `font-weight` RANGE now parsed (`<min> <max>` → `Weight`/`WeightMax`), and a
   variable-font face is registered at the range bounds + the 400/700 stops inside it so
-  exact-weight requests hit and the nearest-weight fallback covers the rest. Still: `unicode-range`
-  (subset gating done heuristically by URL marker, not parsed), `font-style` ranges (oblique angle),
-  `font-stretch`/`font-width`.
+  exact-weight requests hit and the nearest-weight fallback covers the rest. `unicode-range` is now
+  parsed for single codepoints, ranges, and wildcard ranges, and the webfont load queue deduplicates
+  split subset faces by declared range instead of URL markers when metadata exists. Still:
+  `font-style` ranges (oblique angle), `font-stretch`/`font-width`.
 - [~] `line-height:<length>`/`%` now compute to an absolute px at the specifying element and
   inherit as that absolute (`canonicalizeLineHeight`, CSS2.1 §10.8.1); unitless stays a factor.
   Visual-verified (wide-spaced small-font child under a `%` parent). Still: `normal`=1.15 fixed.

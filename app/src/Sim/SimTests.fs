@@ -1343,20 +1343,29 @@ let private testSupportsSelectorFunction () =
 
 let private testFontFaceParsing () =
     test "@font-face: declarations extracted" (fun () ->
-        let css = """@font-face { font-family: "MyFont"; src: url(https://example.com/font.woff2); font-weight: bold; font-style: italic; }"""
+        let css = """@font-face { font-family: "MyFont"; src: url(https://example.com/font.woff2); font-weight: bold; font-style: italic; unicode-range: U+0020-007F, U+0100-024F; }"""
         let stylesheet = Browser.CssParser.parse css
         let fontFaces = Browser.Cascade.extractFontFaces stylesheet
         let passed = fontFaces.Length = 1
                      && fontFaces.[0].Family = "MyFont"
                      && fontFaces.[0].Weight = 700
                      && fontFaces.[0].Style = "italic"
+                     && fontFaces.[0].UnicodeRanges = [(0x0020, 0x007F); (0x0100, 0x024F)]
         let src = if fontFaces.Length > 0 then fontFaces.[0].Src else ""
-        passed, sprintf "count=%d family=%s weight=%d style=%s src=%s"
+        passed, sprintf "count=%d family=%s weight=%d style=%s ranges=%A src=%s"
             fontFaces.Length
             (if fontFaces.Length > 0 then fontFaces.[0].Family else "")
             (if fontFaces.Length > 0 then fontFaces.[0].Weight else 0)
             (if fontFaces.Length > 0 then fontFaces.[0].Style else "")
+            (if fontFaces.Length > 0 then fontFaces.[0].UnicodeRanges else [])
             src
+    )
+
+let private testFontFaceUnicodeRangeParsing () =
+    test "@font-face: unicode-range parses wildcards and ranges" (fun () ->
+        let ranges = Browser.Cascade.parseUnicodeRanges "U+26, U+4??, U+1F300-1F5FF"
+        let expected = [(0x26, 0x26); (0x400, 0x4FF); (0x1F300, 0x1F5FF)]
+        ranges = expected, sprintf "ranges=%A (expect %A)" ranges expected
     )
 
 let private testFontFaceUrlExtraction () =
@@ -3934,6 +3943,7 @@ let runAll () =
     testSupportsNotCondition()
     testSupportsSelectorFunction()
     testFontFaceParsing()
+    testFontFaceUnicodeRangeParsing()
     testFontFaceUrlExtraction()
     testLayerRuleParsing()
     testLayerStatementForm()
