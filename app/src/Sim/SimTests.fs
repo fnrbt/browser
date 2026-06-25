@@ -1513,6 +1513,40 @@ let private testHtmlParserNullAndDuplicateAttrCase () =
             false, "missing div"
     )
 
+let private testHtmlParserRawTextElements () =
+    test "HtmlParser: RAWTEXT elements keep literal text" (fun () ->
+        let html = "<xmp><b>&amp;</b></xmp><iframe><span>fallback</span></iframe><noembed><i>x</i></noembed><noframes><em>y</em></noframes>"
+        let parsed = Browser.HtmlParser.parse html
+        let rec findTag tag node =
+            match node with
+            | Browser.Dom.Element (name, _, _, _) when name = tag -> Some node
+            | Browser.Dom.Element (_, _, _, children) -> children |> List.tryPick (findTag tag)
+            | _ -> None
+        let textOf node =
+            Browser.Dom.Node.children node
+            |> List.choose Browser.Dom.Node.textContent
+            |> String.concat ""
+        let rec hasTag tag node =
+            match node with
+            | Browser.Dom.Element (name, _, _, children) ->
+                name = tag || (children |> List.exists (hasTag tag))
+            | _ -> false
+        let check outer nested expected =
+            match findTag outer parsed with
+            | Some node ->
+                textOf node = expected && not (hasTag nested node),
+                sprintf "%s text=%A nested=%b" outer (textOf node) (hasTag nested node)
+            | None ->
+                false, sprintf "missing %s" outer
+        let cases =
+            [ check "xmp" "b" "<b>&amp;</b>"
+              check "iframe" "span" "<span>fallback</span>"
+              check "noembed" "i" "<i>x</i>"
+              check "noframes" "em" "<em>y</em>" ]
+        cases |> List.forall fst,
+        cases |> List.map snd |> String.concat "; "
+    )
+
 let private testHtmlAttributeNameCaseSelectors () =
     test "HTML attribute names match case-insensitively in selectors" (fun () ->
         let elem =
@@ -3633,6 +3667,7 @@ let runAll () =
     testBackgroundShorthandContentBoxClip()
     testDisplayTableColumnSizesCssTables()
     testHtmlParserNullAndDuplicateAttrCase()
+    testHtmlParserRawTextElements()
     testHtmlAttributeNameCaseSelectors()
     testUnquotedUrlEscapesAndBadUrl()
     testTransitionCommaSeparated()

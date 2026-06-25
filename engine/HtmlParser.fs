@@ -367,7 +367,7 @@ let private parseText (state: LexerState) =
     TText (decodeEntities text)
 
 /// RAWTEXT elements: content is literal text, entities are NOT decoded.
-let private rawTextElements = Set.ofList ["script"; "style"; "noscript"]
+let private rawTextElements = Set.ofList ["script"; "style"; "noscript"; "xmp"; "iframe"; "noembed"; "noframes"]
 
 /// RCDATA elements: content is text (no nested markup) but character references ARE decoded.
 let private rcdataElements = Set.ofList ["title"; "textarea"]
@@ -425,8 +425,9 @@ let private tokenizeResizeArray input =
                     state.Pos <- if endIndex >= 0 then endIndex + 1 else state.Input.Length
             tokens.Add tok
             // RCDATA (title/textarea): keep content as a text node with entities decoded.
-            // RAWTEXT: <style> kept verbatim; <script>/<noscript> discarded (scripting is on,
-            // so noscript fallback markup must not become renderable/script-visible content).
+            // RAWTEXT: <style>/<xmp>/<iframe>/<noembed>/<noframes> kept verbatim;
+            // <script>/<noscript> discarded (scripting is on, so noscript fallback
+            // markup must not become renderable/script-visible content).
             if Set.contains lname rcdataElements then
                 // A single newline immediately after <textarea> is ignored (spec).
                 let content =
@@ -436,7 +437,7 @@ let private tokenizeResizeArray input =
                         else rawContent
                     else rawContent
                 if content.Length > 0 then tokens.Add (TText (decodeEntities content))
-            elif lname = "style" && rawContent.Trim().Length > 0 then
+            elif lname <> "script" && lname <> "noscript" && rawContent.Length > 0 then
                 tokens.Add (TText rawContent)
             tokens.Add (TCloseTag name)
         | _ ->
