@@ -398,13 +398,51 @@ type ElementKey = {
     Path: int list  // Index path from root
 }
 
+let private htmlAttr (key: string) (elem: Element) : string option =
+    match Dom.Node.ns elem with
+    | Some Dom.HTML ->
+        Dom.Node.attrs elem
+        |> List.tryPick (fun (k, v) ->
+            if k = key || System.String.Equals(k, key, System.StringComparison.OrdinalIgnoreCase) then Some v else None)
+    | _ ->
+        Dom.Node.attr key elem
+
+let private matchesLanguageRange (language: string) (range: string) : bool =
+    let lang = language.Trim().ToLowerInvariant()
+    let range = range.Trim().ToLowerInvariant()
+    if lang = "" || range = "" then
+        false
+    elif range = "*" then
+        true
+    elif not (range.Contains("*")) then
+        lang = range || lang.StartsWith(range + "-")
+    else
+        let parts = range.Split([|'-'|], System.StringSplitOptions.RemoveEmptyEntries)
+        if parts.Length = 0 then
+            false
+        else
+            let pattern =
+                parts
+                |> Array.mapi (fun i part ->
+                    let body =
+                        if part = "*" then
+                            "[a-z0-9]+(?:-[a-z0-9]+)*"
+                        else
+                            System.Text.RegularExpressions.Regex.Escape(part)
+                    if i = 0 then body else "-" + body)
+                |> String.concat ""
+            System.Text.RegularExpressions.Regex.IsMatch(
+                lang,
+                "^" + pattern + "(?:-.*)?$",
+                System.Text.RegularExpressions.RegexOptions.CultureInvariant)
+
 /// Create an element key
 let makeElementKey (elem: Element) (path: int list) : ElementKey =
     {
         Tag = Dom.Node.tagName elem
-        Id = Dom.Node.attr "id" elem
+        Id = htmlAttr "id" elem
         Classes =
-            Dom.Node.attr "class" elem
+            htmlAttr "class" elem
             |> Option.map (fun s -> s.Split([|' '|], System.StringSplitOptions.RemoveEmptyEntries) |> Array.toList)
             |> Option.defaultValue []
         Path = path
@@ -459,7 +497,7 @@ let matchesSimple (elem: Node) (tag: string) : bool =
 
 /// Check if attribute selector matches
 let private matchesAttribute (elem: Element) (attrName: string) (op: CssParser.AttributeOp) (value: (string * bool) option) : bool =
-    match Dom.Node.attr attrName elem with
+    match htmlAttr attrName elem with
     | Some rawAttrVal ->
         // value carries the match string and a case-insensitivity flag (the `i`/`s`
         // modifier). When case-insensitive, fold both operands to lower case (invariant).
@@ -521,11 +559,11 @@ let matchesSimpleSelectorCtx (elem: Element) (interactiveState: MutableDom.Inter
     match simpleSelector with
     | CssParser.SElement tag -> matchesSimple elem tag
     | CssParser.SClass cls ->
-        match Dom.Node.attr "class" elem with
+        match htmlAttr "class" elem with
         | Some classAttr -> classAttr.Split([|' '; '\n'; '\r'; '\t'|], System.StringSplitOptions.RemoveEmptyEntries) |> Array.contains cls
         | None -> false
     | CssParser.SId id ->
-        match Dom.Node.attr "id" elem with
+        match htmlAttr "id" elem with
         | Some elemId -> elemId = id
         | None -> false
     | CssParser.SUniversal -> true
@@ -541,17 +579,17 @@ let matchesSimpleSelectorCtx (elem: Element) (interactiveState: MutableDom.Inter
             match interactiveState with Some state -> state.IsActive | None -> false
         | CssParser.Checked ->
             let tag = Dom.Node.tagName elem
-            let inputType = Dom.Node.attr "type" elem |> Option.defaultValue ""
-            let hasChecked = Dom.Node.attr "checked" elem |> Option.isSome
+            let inputType = htmlAttr "type" elem |> Option.defaultValue ""
+            let hasChecked = htmlAttr "checked" elem |> Option.isSome
             tag = "input" && (inputType = "checkbox" || inputType = "radio") && hasChecked
         | CssParser.Disabled ->
-            Dom.Node.attr "disabled" elem |> Option.isSome
+            htmlAttr "disabled" elem |> Option.isSome
         | CssParser.Enabled ->
             let tag = Dom.Node.tagName elem
             let isFormElement = tag = "input" || tag = "select" || tag = "textarea" || tag = "button"
-            isFormElement && (Dom.Node.attr "disabled" elem |> Option.isNone)
+            isFormElement && (htmlAttr "disabled" elem |> Option.isNone)
         | CssParser.AnyLink ->
-            Dom.Node.tagName elem = "a" && (Dom.Node.attr "href" elem |> Option.isSome)
+            Dom.Node.tagName elem = "a" && (htmlAttr "href" elem |> Option.isSome)
         | CssParser.Host ->
             // :host matches the shadow host element; handled via shadow stylesheet context
             false  // Not matched in simple selector context
@@ -593,11 +631,11 @@ let rec matches (elem: Element) (interactiveState: MutableDom.InteractiveState o
     | Universal -> true
     | Element tag -> matchesSimple elem tag
     | Class cls ->
-        match Dom.Node.attr "class" elem with
+        match htmlAttr "class" elem with
         | Some classAttr -> classAttr.Split([|' '; '\n'; '\r'; '\t'|], System.StringSplitOptions.RemoveEmptyEntries) |> Array.contains cls
         | None -> false
     | Id id ->
-        match Dom.Node.attr "id" elem with
+        match htmlAttr "id" elem with
         | Some elemId -> elemId = id
         | None -> false
     | Attribute (attrName, op, value) ->
@@ -632,7 +670,7 @@ let rec matches (elem: Element) (interactiveState: MutableDom.InteractiveState o
                 // :link matches an unvisited hyperlink — an a/area/link element WITH an href
                 // (a bare <a name> anchor is not a link). We treat every link as unvisited.
                 let tag = Dom.Node.tagName elem
-                (tag = "a" || tag = "area" || tag = "link") && (Dom.Node.attr "href" elem |> Option.isSome)
+                (tag = "a" || tag = "area" || tag = "link") && (htmlAttr "href" elem |> Option.isSome)
             | CssParser.Visited ->
                 // :visited matches visited links (we don't track visits, so never matches)
                 false
@@ -686,68 +724,66 @@ let rec matches (elem: Element) (interactiveState: MutableDom.InteractiveState o
                                 | Dom.Element _ -> matchesSimpleSelector child interactiveState sel || scan child
                                 | _ -> false)
                         scan elem)
-            | CssParser.Lang langCode ->
+            | CssParser.Lang langRanges ->
                 // :lang(en) matches by the element's *language*, which is inherited from the
                 // nearest ancestor with a lang attribute (not just the element's own lang).
                 let effectiveLang =
-                    match Dom.Node.attr "lang" elem with
+                    match htmlAttr "lang" elem with
                     | Some l when l <> "" -> Some l
                     | _ ->
                         match matchCtx with
                         | Some ctx ->
                             ctx.Ancestors
-                            |> List.tryPick (fun a -> match Dom.Node.attr "lang" a with Some l when l <> "" -> Some l | _ -> None)
+                            |> List.tryPick (fun a -> match htmlAttr "lang" a with Some l when l <> "" -> Some l | _ -> None)
                         | None -> None
                 match effectiveLang with
                 | Some lang ->
-                    let lang = lang.ToLowerInvariant()
-                    let code = langCode.ToLowerInvariant()
-                    lang = code || lang.StartsWith(code + "-")
+                    langRanges |> List.exists (matchesLanguageRange lang)
                 | None -> false
             | CssParser.Enabled ->
                 // :enabled matches form elements that are not disabled
                 let tag = Dom.Node.tagName elem
                 let isFormElement = tag = "input" || tag = "button" || tag = "select" || tag = "textarea"
-                let hasDisabled = Dom.Node.attr "disabled" elem |> Option.isSome
+                let hasDisabled = htmlAttr "disabled" elem |> Option.isSome
                 isFormElement && not hasDisabled
             | CssParser.Disabled ->
                 // :disabled matches form elements with disabled attribute
                 let tag = Dom.Node.tagName elem
                 let isFormElement = tag = "input" || tag = "button" || tag = "select" || tag = "textarea"
-                let hasDisabled = Dom.Node.attr "disabled" elem |> Option.isSome
+                let hasDisabled = htmlAttr "disabled" elem |> Option.isSome
                 isFormElement && hasDisabled
             | CssParser.PlaceholderShown ->
                 // :placeholder-shown matches inputs with placeholder and empty value
                 // Since we don't have actual form values, we check if placeholder exists
                 let tag = Dom.Node.tagName elem
-                let hasPlaceholder = Dom.Node.attr "placeholder" elem |> Option.isSome
-                let isEmpty = Dom.Node.attr "value" elem |> Option.map (fun v -> v.Trim() = "") |> Option.defaultValue true
+                let hasPlaceholder = htmlAttr "placeholder" elem |> Option.isSome
+                let isEmpty = htmlAttr "value" elem |> Option.map (fun v -> v.Trim() = "") |> Option.defaultValue true
                 (tag = "input" || tag = "textarea") && hasPlaceholder && isEmpty
             | CssParser.ReadOnly ->
                 // :read-only matches inputs that are not editable
                 let tag = Dom.Node.tagName elem
                 let isFormElement = tag = "input" || tag = "textarea"
-                let hasReadOnly = Dom.Node.attr "readonly" elem |> Option.isSome
-                let hasDisabled = Dom.Node.attr "disabled" elem |> Option.isSome
+                let hasReadOnly = htmlAttr "readonly" elem |> Option.isSome
+                let hasDisabled = htmlAttr "disabled" elem |> Option.isSome
                 isFormElement && (hasReadOnly || hasDisabled)
             | CssParser.ReadWrite ->
                 // :read-write matches inputs that are editable
                 let tag = Dom.Node.tagName elem
                 let isFormElement = tag = "input" || tag = "textarea"
-                let hasReadOnly = Dom.Node.attr "readonly" elem |> Option.isSome
-                let hasDisabled = Dom.Node.attr "disabled" elem |> Option.isSome
+                let hasReadOnly = htmlAttr "readonly" elem |> Option.isSome
+                let hasDisabled = htmlAttr "disabled" elem |> Option.isSome
                 isFormElement && not hasReadOnly && not hasDisabled
             | CssParser.Required ->
                 // :required matches form elements with required attribute
                 let tag = Dom.Node.tagName elem
                 let isFormElement = tag = "input" || tag = "select" || tag = "textarea"
-                let hasRequired = Dom.Node.attr "required" elem |> Option.isSome
+                let hasRequired = htmlAttr "required" elem |> Option.isSome
                 isFormElement && hasRequired
             | CssParser.Optional ->
                 // :optional matches form elements without required attribute
                 let tag = Dom.Node.tagName elem
                 let isFormElement = tag = "input" || tag = "select" || tag = "textarea"
-                let hasRequired = Dom.Node.attr "required" elem |> Option.isSome
+                let hasRequired = htmlAttr "required" elem |> Option.isSome
                 isFormElement && not hasRequired
             | CssParser.Scope ->
                 // :scope matches the scoping root; in a stylesheet that's the document root.
@@ -756,18 +792,18 @@ let rec matches (elem: Element) (interactiveState: MutableDom.InteractiveState o
             | CssParser.AnyLink ->
                 // :any-link matches any anchor with href
                 let tag = Dom.Node.tagName elem
-                let hasHref = Dom.Node.attr "href" elem |> Option.isSome
+                let hasHref = htmlAttr "href" elem |> Option.isSome
                 tag = "a" && hasHref
             | CssParser.Checked ->
                 // :checked matches checked checkboxes and radios
                 let tag = Dom.Node.tagName elem
-                let inputType = Dom.Node.attr "type" elem |> Option.defaultValue ""
-                let hasChecked = Dom.Node.attr "checked" elem |> Option.isSome
+                let inputType = htmlAttr "type" elem |> Option.defaultValue ""
+                let hasChecked = htmlAttr "checked" elem |> Option.isSome
                 tag = "input" && (inputType = "checkbox" || inputType = "radio") && hasChecked
             | CssParser.Indeterminate ->
                 // :indeterminate matches indeterminate checkboxes, radios without a selected option, or progress without value
                 let tag = Dom.Node.tagName elem
-                let hasIndeterminate = Dom.Node.attr "indeterminate" elem |> Option.isSome
+                let hasIndeterminate = htmlAttr "indeterminate" elem |> Option.isSome
                 (tag = "input" || tag = "progress") && hasIndeterminate
             | CssParser.Target ->
                 // :target matches element with ID matching URL fragment
@@ -959,7 +995,7 @@ type MatchedDecl = {
 
 /// Get inline style declarations from element
 let getInlineStyle (elem: Element) : MatchedDecl list =
-    match Dom.Node.attr "style" elem with
+    match htmlAttr "style" elem with
     | Some styleAttr ->
         // Parse inline style (property: value; property: value)
         styleAttr.Split(';')
@@ -1157,6 +1193,41 @@ let private knownSupportsProperties =
         "resize"; "user-select"; "will-change"; "backface-visibility"; "color-scheme"; "appearance"
     ]
 
+let private allShorthandLonghands =
+    [
+        "display"; "position"; "top"; "right"; "bottom"; "left"; "z-index"; "float"; "clear"
+        "width"; "height"; "min-width"; "max-width"; "min-height"; "max-height"; "box-sizing"
+        "margin-top"; "margin-right"; "margin-bottom"; "margin-left"
+        "padding-top"; "padding-right"; "padding-bottom"; "padding-left"
+        "border-top-width"; "border-right-width"; "border-bottom-width"; "border-left-width"
+        "border-top-style"; "border-right-style"; "border-bottom-style"; "border-left-style"
+        "border-top-color"; "border-right-color"; "border-bottom-color"; "border-left-color"
+        "border-top-left-radius"; "border-top-right-radius"; "border-bottom-right-radius"; "border-bottom-left-radius"
+        "border-top-left-radius-y"; "border-top-right-radius-y"; "border-bottom-right-radius-y"; "border-bottom-left-radius-y"
+        "border-image-source"; "border-image-slice"; "border-image-repeat"
+        "outline-width"; "outline-style"; "outline-color"; "outline-offset"
+        "color"; "background-color"; "background-image"; "background-position"; "background-size"
+        "background-repeat"; "background-origin"; "background-clip"; "background-attachment"
+        "font-family"; "font-size"; "font-weight"; "font-style"; "font-variant"; "font-stretch"; "line-height"
+        "text-align"; "text-align-last"; "text-indent"; "text-overflow"; "white-space"; "word-break"
+        "overflow-wrap"; "text-decoration"; "text-decoration-line"; "text-decoration-style"; "text-decoration-color"
+        "text-transform"; "letter-spacing"; "word-spacing"; "text-shadow"; "tab-size"; "hyphens"
+        "visibility"; "opacity"; "overflow-x"; "overflow-y"; "cursor"; "pointer-events"; "resize"; "user-select"
+        "list-style-type"; "list-style-position"; "list-style-image"; "content"
+        "flex-direction"; "flex-wrap"; "justify-content"; "align-items"; "align-content"; "align-self"
+        "flex-grow"; "flex-shrink"; "flex-basis"; "order"; "gap"; "row-gap"; "column-gap"
+        "grid-template-columns"; "grid-template-rows"; "grid-auto-flow"; "grid-column"; "grid-row"; "grid-area"
+        "border-collapse"; "border-spacing"; "table-layout"; "caption-side"; "empty-cells"; "vertical-align"
+        "column-count"; "column-width"; "column-gap"; "column-rule-width"; "column-rule-style"; "column-rule-color"
+        "object-fit"; "object-position"; "aspect-ratio"; "filter"; "backdrop-filter"; "mix-blend-mode"
+        "transform"; "transform-origin"; "transition"; "animation-name"; "animation-duration"
+        "animation-timing-function"; "animation-delay"; "animation-iteration-count"; "animation-direction"
+        "animation-fill-mode"; "animation-play-state"; "animation-timeline"; "animation-range"
+        "scroll-timeline-name"; "scroll-timeline-axis"; "view-timeline-name"; "view-timeline-axis"
+        "color-scheme"; "appearance"; "caret-color"; "accent-color"; "touch-action"; "scroll-behavior"
+        "overscroll-behavior"; "orphans"; "widows"; "quotes"; "content-visibility"; "writing-mode"; "text-orientation"
+    ]
+
 /// Evaluate @supports condition: checks if (property: value) pairs reference known CSS properties
 let rec evaluateSupportsCondition (condition: string) : bool =
     let c = condition.Trim()
@@ -1192,7 +1263,7 @@ let rec evaluateSupportsCondition (condition: string) : bool =
                      | "block" | "inline" | "inline-block" | "flex" | "inline-flex" | "grid"
                      | "inline-grid" | "flow-root" | "none" | "table" | "inline-table" | "table-row"
                      | "table-cell" | "table-row-group" | "table-header-group" | "table-footer-group"
-                     | "table-caption" | "list-item" | "contents" -> true
+                     | "table-column" | "table-column-group" | "table-caption" | "list-item" | "contents" -> true
                      | _ -> value.StartsWith("block ") || value.StartsWith("inline "))  // two-value
                 | _ -> true
         else
@@ -1409,9 +1480,9 @@ let matchRulesIndexed (indexed: IndexedStylesheet) (elem: Element) (interactiveS
         |> (if layerOrder < 0 then id else List.map (fun d -> { d with LayerOrder = layerOrder }))
 
     // Get element's id, classes, and tag for lookup
-    let elemId = Dom.Node.attr "id" elem
+    let elemId = htmlAttr "id" elem
     let elemClasses =
-        Dom.Node.attr "class" elem
+        htmlAttr "class" elem
         |> Option.map (fun s -> s.Split([|' '|], System.StringSplitOptions.RemoveEmptyEntries) |> Array.toList)
         |> Option.defaultValue []
     let elemTag = Dom.Node.tagName elem
@@ -1518,6 +1589,10 @@ let expandShorthand (decl: MatchedDecl) : MatchedDecl list =
         | "place-content" -> Some ["align-content"; "justify-content"]
         | "outline" -> Some ["outline-width"; "outline-style"; "outline-color"]
         | "text-decoration" -> Some ["text-decoration-line"; "text-decoration-style"; "text-decoration-color"]
+        | "animation" -> Some ["animation-name"; "animation-duration"; "animation-timing-function"; "animation-delay";
+                                "animation-iteration-count"; "animation-direction"; "animation-fill-mode";
+                                "animation-play-state"; "animation-timeline"; "animation-range"]
+        | "all" -> Some allShorthandLonghands
         | _ -> None
     if isCssWide then
         match shorthandLonghands with
@@ -1552,9 +1627,9 @@ let expandShorthand (decl: MatchedDecl) : MatchedDecl list =
         // The background shorthand RESETS all of its longhands: the component the value
         // names is set, and every omitted longhand reverts to its initial value
         // (CSS Backgrounds §3.10) — so e.g. `background: red` clears a prior
-        // background-image. We still only parse a single component (color OR image),
-        // which is a pre-existing limitation, but the reset is what was missing.
-        let resetOthers (specified: string) =
+        // background-image. This is still a single-layer shorthand parser, but it
+        // preserves the box keywords that drive background-origin/background-clip.
+        let backgroundInitials =
             [ "background-color", Keyword "transparent"
               "background-image", Keyword "none"
               "background-position", Keyword "0% 0%"
@@ -1563,21 +1638,78 @@ let expandShorthand (decl: MatchedDecl) : MatchedDecl list =
               "background-origin", Keyword "padding-box"
               "background-clip", Keyword "border-box"
               "background-attachment", Keyword "scroll" ]
-            |> List.filter (fun (p, _) -> p <> specified)
-            |> List.map (fun (p, v) -> { decl with Property = p; Value = v })
+        let withReset (specifiedDecls: MatchedDecl list) =
+            let specified =
+                specifiedDecls
+                |> List.map (fun d -> d.Property)
+                |> Set.ofList
+            specifiedDecls @
+            (backgroundInitials
+             |> List.filter (fun (p, _) -> not (Set.contains p specified))
+             |> List.map (fun (p, v) -> { decl with Property = p; Value = v }))
+        let backgroundBoxKeywords = set ["border-box"; "padding-box"; "content-box"]
+        let topLevelWords (s: string) =
+            let words = ResizeArray<string>()
+            let sb = System.Text.StringBuilder()
+            let mutable depth = 0
+            let flush () =
+                if sb.Length > 0 then
+                    words.Add(sb.ToString())
+                    sb.Clear() |> ignore
+            for ch in s do
+                match ch with
+                | '(' -> depth <- depth + 1; sb.Append(ch) |> ignore
+                | ')' -> depth <- max 0 (depth - 1); sb.Append(ch) |> ignore
+                | ' ' | '\t' | '\n' | '\r' when depth = 0 -> flush()
+                | _ -> sb.Append(ch) |> ignore
+            flush()
+            words |> Seq.toList
+        let boxDeclsFromKeyword (s: string) =
+            let boxes =
+                topLevelWords s
+                |> List.choose (fun w ->
+                    let lw = w.Trim().ToLowerInvariant()
+                    if Set.contains lw backgroundBoxKeywords then Some lw else None)
+            match boxes with
+            | first :: second :: _ ->
+                [ { decl with Property = "background-origin"; Value = Keyword first }
+                  { decl with Property = "background-clip"; Value = Keyword second } ]
+            | [single] ->
+                [ { decl with Property = "background-origin"; Value = Keyword single }
+                  { decl with Property = "background-clip"; Value = Keyword single } ]
+            | [] -> []
+        let stripBoxKeywords (s: string) =
+            let parts =
+                topLevelWords s
+                |> List.filter (fun w -> not (Set.contains (w.Trim().ToLowerInvariant()) backgroundBoxKeywords))
+            String.concat " " parts
+        let keywordDecls (s: string) =
+            let boxes = boxDeclsFromKeyword s
+            let core = stripBoxKeywords s
+            let coreValue = CssParser.parseValue core
+            let hasCore = core.Trim() <> ""
+            let hasGradient = core.Contains("gradient(")
+            let hasUrl = core.Contains("url(")
+            let main =
+                if not hasCore then []
+                elif hasGradient || hasUrl then
+                    [ { decl with Property = "background-image"; Value = coreValue } ]
+                else
+                    [ { decl with Property = "background-color"; Value = coreValue } ]
+            withReset (main @ boxes)
         match decl.Value with
-        | Gradient _ | Gradients _ -> { decl with Property = "background-image" } :: resetOthers "background-image"
+        | Gradient _ | Gradients _ -> withReset [{ decl with Property = "background-image" }]
         | Keyword s when s.Contains("gradient(") ->
-            { decl with Property = "background-image" } :: resetOthers "background-image"
+            keywordDecls s
         | Keyword s when s.Contains("url(") ->
-            { decl with Property = "background-image"; Value = Keyword s } :: resetOthers "background-image"
+            keywordDecls s
         | Var _ ->
             // A var() background can resolve to a color OR an image; we can't tell until
             // substitution. Apply it to both longhands and reset the rest — each consumer
             // ignores an incompatible resolved value (a gradient is not a valid color, etc.).
-            let resets = resetOthers "background-image" |> List.filter (fun d -> d.Property <> "background-color")
-            { decl with Property = "background-image" } :: { decl with Property = "background-color" } :: resets
-        | _ -> { decl with Property = "background-color" } :: resetOthers "background-color"
+            withReset [{ decl with Property = "background-image" }; { decl with Property = "background-color" }]
+        | Keyword s -> keywordDecls s
+        | _ -> withReset [{ decl with Property = "background-color" }]
     | "padding" | "margin" ->
         // padding/margin: 20px / 10px 20px / 10px 20px 30px / 10px 20px 30px 40px
         let prefix = decl.Property
@@ -2071,6 +2203,9 @@ let private leafShorthandLonghands (prop: string) : string list option =
     | "font" -> Some ["font-style"; "font-variant"; "font-weight"; "font-size"; "line-height"; "font-family"]
     | "outline" -> Some ["outline-width"; "outline-style"; "outline-color"]
     | "list-style" -> Some ["list-style-type"; "list-style-position"; "list-style-image"]
+    | "animation" -> Some ["animation-name"; "animation-duration"; "animation-timing-function"; "animation-delay";
+                           "animation-iteration-count"; "animation-direction"; "animation-fill-mode";
+                           "animation-play-state"; "animation-timeline"; "animation-range"]
     | _ -> None
 
 let expandShorthandWithReset (decl: MatchedDecl) : MatchedDecl list =
@@ -2240,6 +2375,7 @@ let initialValues = Map.ofList [
     "font-style", Keyword "normal"
     "line-height", Keyword "normal"
     "text-align", Keyword "start"  // initial is 'start' (normalized to left for LTR)
+    "text-align-last", Keyword "auto"
     "text-indent", Length (0.0, "px")
     "text-overflow", Keyword "clip"
     "white-space", Keyword "normal"
@@ -2259,6 +2395,16 @@ let initialValues = Map.ofList [
     "outline-style", Keyword "none"
     "outline-color", Keyword "currentColor"
     "outline-offset", Length (0.0, "px")
+    "animation-name", Keyword "none"
+    "animation-duration", Keyword "0s"
+    "animation-timing-function", Keyword "ease"
+    "animation-delay", Keyword "0s"
+    "animation-iteration-count", Keyword "1"
+    "animation-direction", Keyword "normal"
+    "animation-fill-mode", Keyword "none"
+    "animation-play-state", Keyword "running"
+    "animation-timeline", Keyword "auto"
+    "animation-range", Keyword "normal"
 ]
 
 /// Get element-specific default display value (user-agent stylesheet)
@@ -2404,7 +2550,7 @@ let applyUADefaults (tagName: string) (style: Map<string, Value>) : Map<string, 
 /// These have lower specificity than author CSS but override UA defaults.
 let applyPresentationalAttributes (elem: Element) (style: Map<string, Value>) : Map<string, Value> =
     let mutable s = style
-    let attr name = Dom.Node.attr name elem
+    let attr name = htmlAttr name elem
     let tagName = Dom.Node.tagName elem
     // bgcolor -> background-color
     match attr "bgcolor" with
@@ -3065,6 +3211,8 @@ let valueToStyle (ctx: Units.Context) (computed: Map<string, Value>) : Style.Sty
         | Some (Keyword "table-row-group")
         | Some (Keyword "table-header-group")
         | Some (Keyword "table-footer-group") -> TableRowGroup
+        | Some (Keyword "table-column") -> TableColumn
+        | Some (Keyword "table-column-group") -> TableColumnGroup
         | Some (Keyword "table-caption") -> TableCaption
         | Some (Keyword "list-item") -> ListItem
         // Two-value display syntax (<outside> <inside>), CSS Display 3 §2.
@@ -4859,9 +5007,9 @@ let computePseudoElementStyleIndexed (ctx: Units.Context) (indexed: IndexedStyle
         |> List.collect (fun (orderBase, rule) -> collectRuleDecls orderBase rule)
         |> (if layerOrder < 0 then id else List.map (fun d -> { d with LayerOrder = layerOrder }))
 
-    let elemId = Dom.Node.attr "id" elem
+    let elemId = htmlAttr "id" elem
     let elemClasses =
-        Dom.Node.attr "class" elem
+        htmlAttr "class" elem
         |> Option.map (fun s -> s.Split([|' '|], System.StringSplitOptions.RemoveEmptyEntries) |> Array.toList)
         |> Option.defaultValue []
     let elemTag = Dom.Node.tagName elem

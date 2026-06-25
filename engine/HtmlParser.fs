@@ -138,7 +138,8 @@ let private lookupEntity (entity: string) : string option =
 
 /// Decode HTML character entities in a string
 let private decodeEntities (text: string) : string =
-    if text.IndexOf('&') < 0 then text  // Fast path: no entities
+    let replaceNulls (s: string) = s.Replace("\u0000", "\uFFFD")
+    if text.IndexOf('&') < 0 then replaceNulls text  // Fast path: no entities
     else
         let sb = System.Text.StringBuilder(text.Length)
         let mutable i = 0
@@ -191,7 +192,7 @@ let private decodeEntities (text: string) : string =
                         sb.Append('&') |> ignore
                         i <- i + 1
             else
-                sb.Append(text.[i]) |> ignore
+                sb.Append(if text.[i] = '\u0000' then '\uFFFD' else text.[i]) |> ignore
                 i <- i + 1
         sb.ToString()
 
@@ -238,7 +239,8 @@ let private parseAttrs (state: LexerState) =
             let posBefore = state.Pos
             let attr = parseAttr state
             // Drop duplicate attribute names — the spec keeps the first occurrence.
-            if fst attr <> "" && not (attrs |> List.exists (fun (n, _) -> n = fst attr)) then
+            if fst attr <> "" &&
+               not (attrs |> List.exists (fun (n, _) -> System.String.Equals(n, fst attr, System.StringComparison.OrdinalIgnoreCase))) then
                 attrs <- attr :: attrs
             skipWhitespace state
             if state.Pos = posBefore then

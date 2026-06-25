@@ -212,6 +212,14 @@ let getBackgroundOriginBounds (x: float) (y: float) (width: float) (height: floa
          width - border.Left.Width - border.Right.Width - padding.Left - padding.Right,
          height - border.Top.Width - border.Bottom.Width - padding.Top - padding.Bottom)
 
+let private saveBackgroundClip (ops: ResizeArray<DrawOp>) (x: float) (y: float) (width: float) (height: float) (style: Style.Style) =
+    let (cx, cy, cw, ch) = getBackgroundBounds x y width height style
+    if cw > 0.0 && ch > 0.0 then
+        ops.Add(SaveClip(cx, cy, cw, ch))
+        true
+    else
+        false
+
 /// Render text decoration line
 let renderTextDecoration (ops: ResizeArray<DrawOp>) (deco: Style.TextDecoration) (textColor: Color) (fontSize: float) (baselineY: float) (startX: float) (endX: float) =
     match deco.Line with
@@ -1008,6 +1016,10 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
             match style.BackgroundRepeats with
             | [] -> style.BackgroundRepeat
             | rs -> List.tryItem (i % List.length rs) rs
+        let hasBackgroundImageLayers = (not bgImageLayers.IsEmpty) || (not style.BackgroundGradients.IsEmpty)
+        let didBackgroundClip =
+            if hasBackgroundImageLayers then saveBackgroundClip ops x bgY box.width bgH style
+            else false
         for (layerIdx, url) in List.rev (List.mapi (fun i u -> (i, u)) bgImageLayers) do
             let layerPosition = layerPositionFor layerIdx
             let layerSize = layerSizeFor layerIdx
@@ -1029,28 +1041,29 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
                     // background-origin box (default padding-box), not the border box.
                     let (ox, oy, ow, oh) = getBackgroundOriginBounds x bgY box.width bgH style
                     let (finalW, finalH) = calculateBackgroundSize layerSize ow oh imgW imgH
-                    let (posX, posY) = calculateBackgroundPosition layerPosition ox oy ow oh finalW finalH
-                    match layerRepeat with
-                    | Some Style.RepeatX ->
-                        let mutable tileX = posX
-                        while tileX < x + box.width do
-                            ops.Add(DrawImage(tileX, posY, finalW, finalH, bitmap))
-                            tileX <- tileX + finalW
-                    | Some Style.RepeatY ->
-                        let mutable tileY = posY
-                        while tileY < bgY + bgH do
-                            ops.Add(DrawImage(posX, tileY, finalW, finalH, bitmap))
-                            tileY <- tileY + finalH
-                    | Some Style.Repeat ->
-                        let mutable tileY = posY
-                        while tileY < bgY + bgH do
+                    if finalW > 0.0 && finalH > 0.0 then
+                        let (posX, posY) = calculateBackgroundPosition layerPosition ox oy ow oh finalW finalH
+                        match layerRepeat with
+                        | Some Style.RepeatX ->
                             let mutable tileX = posX
                             while tileX < x + box.width do
-                                ops.Add(DrawImage(tileX, tileY, finalW, finalH, bitmap))
+                                ops.Add(DrawImage(tileX, posY, finalW, finalH, bitmap))
                                 tileX <- tileX + finalW
-                            tileY <- tileY + finalH
-                    | Some Style.NoRepeat | None ->
-                        ops.Add(DrawImage(posX, posY, finalW, finalH, bitmap))
+                        | Some Style.RepeatY ->
+                            let mutable tileY = posY
+                            while tileY < bgY + bgH do
+                                ops.Add(DrawImage(posX, tileY, finalW, finalH, bitmap))
+                                tileY <- tileY + finalH
+                        | Some Style.Repeat ->
+                            let mutable tileY = posY
+                            while tileY < bgY + bgH do
+                                let mutable tileX = posX
+                                while tileX < x + box.width do
+                                    ops.Add(DrawImage(tileX, tileY, finalW, finalH, bitmap))
+                                    tileX <- tileX + finalW
+                                tileY <- tileY + finalH
+                        | Some Style.NoRepeat | None ->
+                            ops.Add(DrawImage(posX, posY, finalW, finalH, bitmap))
                 | Error _ -> ()
             | None -> ()
         // Background gradient layers (above color/image; last-listed paints first).
@@ -1120,6 +1133,8 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
                     let pos = stop.Position |> Option.defaultValue (float i / float (max 1 (stops.Length - 1)))
                     (pos, stop.Color))
                 ops.Add(FillConicGradient(x, bgY, box.width, bgH, fromAngle, atX, atY, colorStops, bgRadius, repeating))
+        if didBackgroundClip then
+            ops.Add(RestoreClip)
 
         // Borders
         let borders = style.BoxModel.Border
@@ -1387,7 +1402,11 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
             let overflowWrap = TextLayout.parseOverflowWrap style.OverflowWrap
 
             // Break text into segments and layout into lines
-            let segments = TextLayout.breakWords transformedText whiteSpace
+            let layoutText =
+                match whiteSpace with
+                | TextLayout.Pre | TextLayout.PreWrap -> TextLayout.expandTabs style.TabSize transformedText
+                | _ -> transformedText
+            let segments = TextLayout.breakWords layoutText whiteSpace
             let measuredSegments = segments |> List.map (TextLayout.measureSegment style)
             let lineHeight = style.LineHeight |> Option.defaultValue 1.15
             let defaultHeight = style.FontSize * lineHeight

@@ -40,10 +40,10 @@ Risky refactors are developed on `spec-compliance-experimental` (branched off
   (`150px/60px` ellipse, `90px/25px` wide corners, `40px` circular control). Borders still
   use the horizontal radius (elliptical border strokes TODO).
 
-Still on the risky list (not yet started): table layout, WHATWG HTML tree construction,
-RTL/bidi, `@layer` ordering.
+Still on the risky list / incomplete: table layout, RTL/bidi, `@layer` ordering, and the
+remaining layout hooks for quirks mode. WHATWG HTML tree construction itself has landed.
 
-**Regression gate found.** `--test` runs the **sim/layout tests first** (137/137 passing on this
+**Regression gate found.** `--test` runs the **sim/layout tests first** (147/147 passing on this
 branch — my changes cause no layout regressions) and storage (all passing) before the JS-runtime
 tests. The JS-runtime / chrome / dom-fixture failures (~10) are all the in-progress CPS refactor's
 JS-engine issues (Timer/microtask globals, DOM bridge), unrelated to any CSS/layout change here.
@@ -59,12 +59,13 @@ modern color-function suite — `hwb()`, `oklab()`, `oklch()`, `lab()`, `lch()`,
 (srgb/srgb-linear/xyz/display-p3), `color-mix()` — all verified against CSS Color 4 reference
 primaries**; system colors; `[attr~=]`; border styles (groove/ridge/inset/outset/hidden) +
 thin/medium/thick widths; `text-align:start/end`; full case-sensitive HTML entity table +
-C1/U+FFFD numeric fixups + attribute `&copy=` guard; CSS-wide keywords
-inherit/initial/unset/revert (longhand + shorthand); `display:flow-root` + two-value syntax +
+C1/U+FFFD numeric fixups + literal NULL replacement + attribute `&copy=` guard; CSS-wide keywords
+inherit/initial/unset/revert + `all` (longhand + shorthand); `display:flow-root` + two-value syntax +
 inline-grid; tolerant unknown pseudo parsing; corrected inherited-property set; min/max clamp
 order; scientific-notation + leading-sign numbers; `An+B` signs; type/pseudo/close-tag
-case-insensitivity; title/textarea RCDATA + textarea leading-newline; duplicate-attribute
-drop; calc `pi/e/infinity`; `flex` 2-value basis + `flex-flow` + `align-content:space-evenly`.
+case-insensitivity; HTML attribute-name case-insensitivity in selectors; title/textarea RCDATA +
+textarea leading-newline; duplicate-attribute drop; calc `pi/e/infinity`; `flex` 2-value basis +
+`flex-flow` + `align-content:space-evenly`.
 
 **Build unblocked + visual verification (later in the session).** The app build was restored
 by adapting two lagging test files to the current APIs (`SimTests.fs` → `createStyleCache`/
@@ -82,25 +83,25 @@ full box-shadow colors (named/hsl/oklab/currentColor); negative-margin collapse;
 **Verification.** Engine changes built clean (`engine/Engine.fsproj`, 0 errors) and verified
 with targeted `dotnet fsi` probes against `Engine.dll`; render/layout changes additionally
 screenshot-verified in the headed browser. The remaining open items are predominantly heavy
-layout/paint geometry (`position:sticky` w/ scroll, floats shortening BFCs, %-height,
-intrinsic sizing, flexbox §9.7 resolution, table layout, anonymous boxes), render changes
-needing storage/type + Paint work (multiple background layers, elliptical border-radius,
-background-position/size lengths, gradient length-stops), or large structural rewrites (WHATWG
-HTML tree construction — adoption agency / foster parenting / implied html-head-body — RTL/bidi,
-`@layer` cascade ordering). Each is a substantial individual effort.
+layout/paint geometry (`position:sticky` clamp/insets, advanced float interactions, table layout,
+anonymous table boxes), render changes needing storage/type + Paint work (full background shorthand
+layer parsing beyond box keywords, elliptical border strokes), or larger semantic
+work (per-line/cross-inline bidi, `@layer` nesting/details, quirks-mode layout consumption).
 
 ---
 
 ## Cross-cutting root causes (fixing these resolves many items below)
 
 - [~] **R1 — `Style.Display` enum expanded; key box generation now follows computed display.**
-  Added `TableRowGroup`/`TableCaption`/`ListItem`; `flow-root`/`inline-grid` already mapped.
+  Added `TableRowGroup`/`TableColumn`/`TableColumnGroup`/`TableCaption`/`ListItem`;
+  `flow-root`/`inline-grid` already mapped.
   Box generation now keys off computed display for: table row groups (`isTableRowGroup`),
-  table caption (`relaidCaption`), list markers (`display:list-item`), and the table/flex/grid
+  table columns/column groups (`colWidthHints`), table caption (`relaidCaption`), list markers
+  (`display:list-item`), and the table/flex/grid
   dispatch (already display-driven). So `display:table` div trees, `display:list-item`, and
-  `display:table-caption` work regardless of tag (all visual-verified, sim 137/137). Remaining:
-  `table-column/-column-group`, `inline-table` inline-level flow, `run-in`, and the residual
-  tag-name checks elsewhere in layout/paint.
+  `display:table-caption`, and CSS `display:table-column/-column-group` column width hints work
+  regardless of tag (visual/sim-verified, sim 147/147). Remaining: true `inline-table`
+  inline-level flow, `run-in`, and the residual tag-name checks elsewhere in layout/paint.
 - [~] **R2 — CSS values now parse into a real CSS Syntax-3 component-value tree.** `ComponentValue`
   (ident / number / `<dimension>` / `<percentage>` / string / hash / comma / delim / whitespace /
   **function** / simple block) + `parseComponentValues` (CSS Syntax §5.4: combines sign+number+unit
@@ -123,12 +124,13 @@ HTML tree construction — adoption agency / foster parenting / implied html-hea
   `outline`, `list-style` — now emit `initial` for every longhand the value didn't name
   (`expandShorthandWithReset`), so e.g. `font: 14px serif` clears an earlier `font-weight: bold`.
   The `border`/`border-<side>` shorthand also resets omitted width/style/color to `initial`
-  (medium / none / currentcolor), so `border: 1px solid` clears a prior border-color. `flex` already
-  emits all three longhands. Verified: 11 cascade unit checks (font/outline/list-style + border
-  reset, explicit-kept, specificity-still-wins, origin tiers, importance inversion), 137/137 sim, and
-  font/outline + border-color reset renders. Remaining edge cases (small): `animation` omitted-longhand
-  reset (8 longhands, special defaults); the user origin tier (UA/user/author — user stylesheets
-  aren't surfaced).
+  (medium / none / currentcolor), so `border: 1px solid` clears a prior border-color. `animation`
+  now resets its omitted longhands to their special initial values, and `all` resets every known
+  resettable longhand while excluding `direction`, `unicode-bidi`, and custom properties. `flex`
+  already emits all three longhands. Verified: cascade unit/probe coverage for font/outline/
+  list-style + border reset, animation reset, `all:initial`, explicit-kept, specificity-still-wins,
+  origin tiers, importance inversion; 147/147 sim and font/outline + border-color reset renders.
+  Remaining edge case: the user origin tier (UA/user/author — user stylesheets aren't surfaced).
 - [x] **R4 — HTML parser is now a from-scratch WHATWG insertion-mode state machine.** The
   recursive-descent builder is gone, replaced (HTML §13.2.6) by a stack of open elements, a list of
   active formatting elements with reconstruction, the full **adoption agency** algorithm, **foster
@@ -158,26 +160,36 @@ HTML tree construction — adoption agency / foster parenting / implied html-hea
   `buildLines` loops are deleted. Net: the inline FC, layout sizing, and paint glyph wrapping break
   identically by construction. (137/137 sim; render pixel-identical pre/post — stash A/B verified.)
   Note: pre-existing Paint-path quirks remain as separate items. **`text-align-last`** is parsed,
-  inherited, computed (`Style.TextAlignLast`) and correctly applied in the *justify* paint path
-  (`layoutSegmentsWithBreak`/`finalizeLine` → `eff=Right` verified) — but ordinary non-justify block
-  text is positioned by the inline-FC line boxes (`buildLineBoxesWithFloats`), which align every line
-  uniformly (no last-line case), so the effect isn't visible there. Fixing it needs last-line
-  alignment in the inline FC, not a paint tweak. (pre-wrap `\n\n` blank line not rendered: same area.)
+  inherited, computed (`Style.TextAlignLast`) and now applied by both text layout paths:
+  `layoutSegmentsWithBreak`/`finalizeLine` and the on-screen inline FC
+  (`buildLineBoxesWithFloatsAndLast`). Verified with an `Engine.dll` FSI layout probe:
+  final-line `right`/`end` shifts only the last line to the right, `center` centers it, and prior
+  lines remain under `text-align:left`. Blank `pre-wrap` lines now survive empty-line finalization
+  in the shared breaker, so `a\n\nb` preserves the middle line.
 - [x] **Gradient backgrounds clip to `border-radius`** — the gradient paint read the raw uniform
   `style.BorderRadius` (None once `border-radius` expands to per-corner longhands) and the headless
   `RendererBackend` filled gradients with a plain rect; now uses `getCornerRadii` + a rounded path, so
   conic/linear/radial backgrounds clip to the corners (a conic with a radius renders a circle).
+- [x] **Background image/gradient layers honor `background-clip`; shorthand box keywords parsed.**
+  Non-color background layers are clipped to the resolved border/padding/content box, and
+  `background` now carries one box keyword to both origin+clip or two keywords to origin then clip
+  while preserving typed gradient values. Verified with a sim regression: `background:
+  linear-gradient(red, red) content-box` paints only the content area, not padding; sim 147/147.
 
-## Top fixes by impact
+## Current Highest-Impact Residuals
 
-1. [ ] Expand `Display` enum + drive layout/markers off computed display (R1).
-2. [ ] Add CSS-wide keywords + shorthand longhand reset (R3).
-3. [ ] Fix `rem`/`em` font-size threading (`Units.RootFontSize` never set; `ctx.FontSize`
-   never propagated).
-4. [ ] Make `overflow-wrap`/`word-break`/`pre-wrap` wrap on screen; implement RTL/bidi.
-5. [ ] HTML tree construction: implied `html/head/body`, RCDATA `title`/`textarea`,
-   case-insensitive tag matching, real named-entity table (R4).
-6. [ ] Flexbox: `*-reverse`, §9.7 iterative resolution, auto margins, auto min-size.
+1. [ ] Finish R1 residual display work: true inline-table outer display, `run-in`, and remaining
+   tag-name checks.
+2. [ ] Route typed value parsers (`calc`, gradients, transforms, media/supports preludes) directly
+   over the Syntax-3 component-value tree instead of serialized strings.
+3. [ ] Finish table layout residuals: anonymous table-object fixup, percentage column/cell widths,
+   rowspan height distribution, and caption/table width participation.
+4. [ ] Finish RTL/bidi beyond the current per-text-node single-line reorder: wrapped-line reorder,
+   cross-inline runs, and `unicode-bidi` controls.
+5. [ ] Finish text spacing/justification: full inline-FC `justify`, fuller
+   UAX #14/hyphenation/break-spaces.
+6. [ ] Finish cascade/render edge cases: user-origin tier,
+   nested/qualified `@layer`, and background image/gradient clipping/origin shorthand gaps.
 
 ---
 
@@ -245,9 +257,10 @@ HTML tree construction — adoption agency / foster parenting / implied html-hea
   in a valid html/head/body (and tokenize failure yields an empty-but-valid document).
 
 ### Low
-- [~] NULL not → U+FFFD; `implicitlyCloses` whitelist incomplete (no `<p>` close in button
-  scope); `<?…?>` ends at `?>` not first `>`. **`<textarea>`/`<pre>`/`<listing>` leading-newline
-  stripped; duplicate attribute names drop to the first occurrence.** (NULL→U+FFFD still TODO.)
+- [~] `implicitlyCloses` whitelist incomplete (no `<p>` close in button scope); `<?…?>` ends at
+  `?>` not first `>`. **Literal NULL now maps to U+FFFD in text/attributes, `<textarea>`/`<pre>`/
+  `<listing>` leading-newline is stripped, and duplicate attribute names drop to the first occurrence
+  case-insensitively.** Verified with an `Engine.dll` parser probe.
 
 ## 2. UA default stylesheet (`UserAgentCss.fs`) vs HTML Rendering
 
@@ -307,15 +320,16 @@ HTML tree construction — adoption agency / foster parenting / implied html-hea
   `e[+-]?digits` exponent and a leading `+`/`-`; the `+` tokenizer case starts a number when
   followed by a digit/dot; parse uses invariant culture. Verified `1e3px`→1000px, `+5px`→5px,
   `2e-1`→0.2 end-to-end.**
-- [~] Value reconstruction no longer mis-glues: a number is re-attached to a following ident
-  only when that ident is an actual CSS unit (`cssUnits` set), not by the old `len≤4` guess —
-  so `30 fill`/`1.5 grid` keep their space while `30px`/`2fr` stay a dimension (fsi-verified,
-  sim 137/137). Still no true component-value `<dimension>`/`<function>` token tree (values are
-  still reconstructed to a string then re-parsed); a full tree is the remaining R2 core work.
-- [~] `url()` bad-url: an unquoted url containing a quote or open-paren now yields an empty
-  (invalid) url rather than fetching a malformed value (CSS Syntax §4.3.6); whitespace is
-  tolerated for lenient data URIs. Unterminated unquoted url consumes to EOF (per spec). Still:
-  no unquoted-escape handling.
+- [x] Value reconstruction no longer mis-glues: declaration values now parse through a Syntax-3
+  component-value tree and serialize faithfully enough for existing typed parsers. Numeric-unit
+  adjacency is token-based (`30px` stays a dimension; `30 fill` keeps the space), functions keep
+  their argument spacing (`translate(-5px,-5px)` no longer grows spaces), and font shorthand
+  slash syntax stays glued. Remaining R2 follow-up is not reconstruction correctness but routing
+  typed parsers directly over the tree instead of the serialized form.
+- [x] `url()` bad-url + unquoted escapes. **Unquoted URL content is now scanned to the unescaped
+  close-paren, CSS escapes are decoded (`url(foo\\(bar\\).png)` keeps the literal parens), and an
+  unescaped quote/open-paren/newline yields an empty invalid URL while consuming through the outer
+  close.** Whitespace is tolerated for lenient data URIs; unterminated unquoted URL consumes to EOF.
 - [x] Unknown-but-valid pseudo-classes/elements. **`parsePseudoClass`/`parsePseudoElement` return
   `UnknownPseudo`/`UnknownPseudoElement` for unrecognized names (never matches) instead of throwing,
   so a rule using e.g. `:focus-visible` or `::marker` is kept (and its neighbours survive). A
@@ -412,10 +426,11 @@ HTML tree construction — adoption agency / foster parenting / implied html-hea
 - [x] `~=` mis-implemented as substring `*=`. **Added `TTildeEquals` token + `AttrIncludes`
   op; `matchesAttribute` now does whitespace-list membership ([rel~=no] no longer matches
   "nofollow").**
-- [~] HTML case-insensitivity not applied to type/attribute/pseudo names. **Type selectors
-  now match via exact-or-`OrdinalIgnoreCase` (`DIV`↔`<div>`, allocation-free fast path);
-  pseudo-class/element names lowercased at parse (`:HOVER`, `::Before`).** Attribute *names*
-  still case-sensitive (TODO).
+- [x] HTML case-insensitivity for type/attribute/pseudo names. **Type selectors match via
+  exact-or-`OrdinalIgnoreCase` (`DIV`↔`<div>`, allocation-free fast path); pseudo-class/element
+  names are lowercased at parse (`:HOVER`, `::Before`); HTML attribute names are matched
+  case-insensitively across selector matching, indexed rule lookup, inline style, pseudo-classes,
+  dirty style keys, and presentational attributes.** SVG/foreign attributes remain exact.
 - [~] `[attr=v i]`/`[s]` case-flags. **(experimental branch)** **The attribute-selector value now
   carries a case-insensitivity flag (`value: (string*bool) option`); the parser reads the trailing
   `i`/`s` modifier and `matchesAttribute` folds both operands to lower-case (invariant) when `i`.
@@ -424,8 +439,9 @@ HTML tree construction — adoption agency / foster parenting / implied html-hea
   `Cascade.fs:420`).** Namespaces + `||` column combinator still absent.
 - [x] `An+B` sign tokens dropped — `2n + 1`, `2n - 1` corrupted. **Token rejoin now keeps
   `TPlus`/`TMinus`; verified `2n+1`→(2,1), `2n - 1`→(2,-1), `-n+3`→(-1,3), odd/even/n/3.**
-- [~] `:lang()` **now inherits the language from the nearest ancestor with a `lang` attribute
-  (via `MatchContext.Ancestors`), not just the element's own `lang`.** List/wildcard args still TODO.
+- [x] `:lang()` **now inherits the language from the nearest ancestor with a `lang` attribute
+  (via `MatchContext.Ancestors`), not just the element's own `lang`, and supports comma-separated
+  language ranges plus wildcard components (`:lang(en, *-Latn)`).** Verified through computed style.
 
 ### Low
 - [x] `:empty` now ignores whitespace-only text and comments (Selectors-4); visual-verified.
@@ -437,17 +453,18 @@ HTML tree construction — adoption agency / foster parenting / implied html-hea
 ## 6. Cascade / inheritance (`Cascade.fs`, `Style.fs`) vs Cascade-5
 
 ### High
-- [~] No CSS-wide keywords. **`inherit/initial/unset/revert/revert-layer` now resolved in
+- [x] CSS-wide keywords. **`inherit/initial/unset/revert/revert-layer` now resolved in
   `computeStyle` (inherit→parent, initial→initial value, unset→inherit-or-initial by property,
   revert→keep pre-author value); `expandShorthand` propagates the keyword to each longhand
-  (font/margin/border/flex/background/…).** Still TODO: the `all` shorthand property.
-- [~] Shorthands don't reset omitted longhands. **(experimental branch)** **`background` now resets
-  all its longhands: the named component is set and every omitted one reverts to its initial
-  (image→none, color→transparent, position→0% 0%, size→auto, repeat→repeat, origin→padding-box,
-  clip→border-box, attachment→scroll), so `background:red` clears a prior `background-image` and
-  `background:url(..)` clears a prior `background-color`. Verified fsi + sim 137/137, storage 44/44
-  (`Cascade.fs` expandShorthand).** Still pending: `border:1px solid` doesn't reset color; `font:`
-  doesn't reset weight/style; multi-component `background` still parses a single component.
+  (font/margin/border/flex/background/…). `all` resets every known resettable longhand to the
+  requested CSS-wide value while excluding `direction`, `unicode-bidi`, and custom properties.**
+- [~] Shorthands don't reset omitted longhands. **(experimental branch)** `background` resets all
+  its longhands; `font`, `outline`, and `list-style` use `expandShorthandWithReset`; and
+  `border`/`border-<side>` now resets omitted width/style/color to initial, so `border:1px solid`
+  clears a previous border color and `font:14px serif` clears a previous weight/style. `animation`
+  now resets omitted longhands to their initial values (`fill-mode:none`, `timing-function:ease`,
+  etc.). Verified via cascade checks/probes + sim/render probes. Still pending: richer multi-layer
+  `background` shorthand parsing.
 - [~] `@layer` cascade ordering. **(experimental branch)** **`@layer` now carries precedence:
   `MatchedDecl.LayerOrder` (-1 = unlayered) is assigned by `computeLayerOrders` (first-appearance
   order of layer name; re-opened named layers reuse their index) and the `cascade` sort applies
@@ -608,13 +625,15 @@ HTML tree construction — adoption agency / foster parenting / implied html-hea
 ### Med-High
 - [x] Default `border-spacing` now 0 (CSS 2.1 §17.6.1 initial value), was 2px.
 - [~] CSS table display values now drive layout (R1 increment): `Display` enum gained
-  `TableRowGroup`/`TableCaption`/`ListItem`; the cascade maps `table-row-group`/`-header-group`/
-  `-footer-group` → TableRowGroup, `inline-table` → Table, `table-caption`/`list-item`. Row
-  groups are recognized by computed display (not just tag), so a `display:table` div tree with a
+  `TableRowGroup`/`TableColumn`/`TableColumnGroup`/`TableCaption`/`ListItem`; the cascade maps
+  `table-row-group`/`-header-group`/`-footer-group` → TableRowGroup, `table-column`/
+  `table-column-group`, `inline-table` → Table, `table-caption`/`list-item`. Row groups are
+  recognized by computed display (not just tag), so a `display:table` div tree with a
   `display:table-row-group` wrapper renders as a real table (visual-verified, was blank).
-  `display:table-caption` is found by display and positioned above/below the grid;
-  `display:list-item` generates a marker. Sim 137/137. Still: `table-column`/`-column-group`,
-  inline-table inline-level flow, caption participating in table width.
+  `display:table-column`/`table-column-group` now contribute column width hints even without
+  `<col>` tags, `display:table-caption` is found by display and positioned above/below the grid,
+  and `display:list-item` generates a marker. Sim 147/147. Still: inline-table inline-level flow,
+  caption participating in table width.
 
 ### Med
 - [~] No anonymous table fixup (`:2117-2129`). **Border-conflict resolution in collapsed mode now
@@ -671,7 +690,8 @@ HTML tree construction — adoption agency / foster parenting / implied html-hea
   derived as width("x x")−width("xx") since `measureText` strips whitespace-only tokens under
   pre-wrap. Verified visually (pre overflows; pre-wrap wraps + keeps 4-space indent + multi-space
   runs; pre-line collapses spaces, keeps newlines, wraps) and sim 137/137 (`IncrementalLayout.fs`
-  white-space branches).**
+  white-space branches). Blank `pre-wrap` lines now survive shared-breaker empty-line finalization
+  (`a\n\nb` reserves the middle line); verified by layout regression, sim 147/147.**
 - [x] `overflow-wrap`/`word-break:break-all` now break long words on screen — the inline
   line builder pre-splits a too-wide breakable text word into character-chunk boxes
   (`charBreakTextBox`) so it wraps within the box instead of overflowing. Visual-verified
@@ -684,16 +704,20 @@ HTML tree construction — adoption agency / foster parenting / implied html-hea
   absolute number so it propagates down the inheritance chain. Verified fsi (8 cases incl. chain).**
   Rendering is still binary `<700` vs `≥700` at the font layer (`FontCache.fs:81`), so the computed
   value is now correct (e.g. getComputedStyle) but synthetic-bold still only crosses the 700 line.
-- [~] Justify doesn't work for mixed inline content — no `Justify` case in real line builder
-  (`IncrementalLayout.fs:473`); `word-spacing` ineffective on screen. **`text-align:start/end`
-  now normalized to left/right (LTR) at cascade storage; initial is `start`.** (justify/
-  word-spacing still TODO.)
+- [~] Justify doesn't work for mixed inline content.
+  **`text-align:start/end` now normalizes against direction and `text-align-last` is honored by
+  the inline FC for ordinary block text. `word-spacing` now feeds the on-screen inline formatting
+  context's collapsed and preserved space widths, matching the measurement/paint wrapper path.
+  Verified by layout regression (`A B` gap increases under `word-spacing:40px`) + sim 147/147.
+  `tab-size` now expands tab characters to computed tab stops in preserved whitespace before
+  layout/paint, so `white-space:pre` width changes with `tab-size`; verified by layout regression.**
+  Full inline-FC `justify` spacing remains TODO.
 - [~] UAX #14: beyond ASCII spaces and CJK (already per-char), an over-wide normal-`white-space`
   word now also breaks after a hyphen-minus or solidus (`breakAtOpportunities`), so long
   hyphenated words and URLs wrap at sensible points instead of overflowing. Visual-verified
   (a 180px box wraps `https://…/very/long/path` at slashes and `anti-disestablishmentarian`
-  at the hyphen); sim 137/137. Still: full UAX #14 class table, `hyphens`, `tab-size`,
-  `break-spaces`.
+  at the hyphen); sim 137/137. `tab-size` is now consumed in preserved whitespace layout/paint.
+  Still: full UAX #14 class table, `hyphens`, `break-spaces`.
 - [~] `@font-face` `font-weight` RANGE now parsed (`<min> <max>` → `Weight`/`WeightMax`), and a
   variable-font face is registered at the range bounds + the 400/700 stops inside it so
   exact-weight requests hit and the nearest-weight fallback covers the rest. Still: `unicode-range`
@@ -783,8 +807,11 @@ HTML tree construction — adoption agency / foster parenting / implied html-hea
   border box, so a positioned/sized background image on a bordered element now starts at the padding
   edge. Verified visually (border-box→outer corner, padding-box default→inside border,
   content-box→inside border+padding) and sim 137/137, storage 44/44 (`Paint.fs`, `Cascade.fs:3069`,
-  `Style.fs`).** Still pending: `background-clip` for image/gradient layers, and the `background`
-  shorthand doesn't yet split out origin/clip box-keywords.
+  `Style.fs`).** **Background image/gradient layers now also honor `background-clip`, and the
+  `background` shorthand splits origin/clip box keywords while preserving typed gradient values.
+  Verified by sim: a shorthand `linear-gradient(...) content-box` paints only the content box;
+  sim 147/147, storage 44/44.** Still pending: richer multi-layer shorthand parsing beyond
+  box-keyword extraction.
 
 ### Med
 - [x] box-shadow named/`currentColor`/`hsl()`/etc. colors rendered black. **Shadow color now

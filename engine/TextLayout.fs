@@ -115,6 +115,30 @@ let private breakWithCJK (text: string) : string list =
 /// Returns list of (text, isNewline) where isNewline indicates a forced line break
 type TextSegment = { Text: string; IsNewline: bool }
 
+let expandTabs (tabSize: int option) (text: string) : string =
+    let tab = tabSize |> Option.defaultValue 8 |> max 1
+    if isNull text || text.IndexOf('\t') < 0 then
+        text
+    else
+        let sb = System.Text.StringBuilder(text.Length)
+        let mutable column = 0
+        for ch in text do
+            match ch with
+            | '\t' ->
+                let spaces = tab - (column % tab)
+                sb.Append(' ', spaces) |> ignore
+                column <- column + spaces
+            | '\n' ->
+                sb.Append(ch) |> ignore
+                column <- 0
+            | '\r' ->
+                sb.Append(ch) |> ignore
+                column <- 0
+            | _ ->
+                sb.Append(ch) |> ignore
+                column <- column + 1
+        sb.ToString()
+
 let breakWords (text: string) (whiteSpace: WhiteSpace) : TextSegment list =
     match whiteSpace with
     | Pre ->
@@ -220,6 +244,17 @@ type TextLine = {
     Y: float
 }
 
+let parseTextAlignLastDir (value: string option) (isRtl: bool) : TextAlign option =
+    match value with
+    | Some "center" -> Some Center
+    | Some "justify" -> Some Justify
+    | Some "right" -> Some Right
+    | Some "left" -> Some Left
+    | Some "end" -> Some (if isRtl then Left else Right)
+    | Some "start" -> Some (if isRtl then Right else Left)
+    | Some "auto" | None -> None
+    | _ -> None
+
 // ── Shared word-breaking primitives ───────────────────────────────────────────────
 // Both line-layout paths — the pure-text wrapper (`layoutSegmentsWithBreak`, below) and the
 // on-screen inline formatting context (`IncrementalLayout.buildLineBoxesWithFloats`) — break
@@ -318,7 +353,7 @@ let breakIntoLines (items: BreakItem<'p> list)
     let mutable pendingSpace = 0.0
     let currentLineHeight () = if lineAscent + lineDescent > 0.0 then lineAscent + lineDescent else 20.0
     let finishLine () =
-        if not (List.isEmpty currentLine) then
+        if not (List.isEmpty currentLine) || lineAscent + lineDescent > 0.0 then
             let (availW, leftOff) = widthAt currentY (currentLineHeight ())
             lines.Add
                 { Items = List.rev currentLine
@@ -402,18 +437,9 @@ let layoutSegmentsWithBreak (segments: MeasuredSegment list) (maxWidth: float) (
         overflowWrap = OverflowWrapBreakWord ||
         overflowWrap = OverflowWrapAnywhere
 
-    // Get text-align-last from style if available
     let textAlignLast =
         style
-        |> Option.bind (fun s -> s.TextAlignLast)
-        |> Option.bind (fun v ->
-            match v with
-            | "left" -> Some Left
-            | "center" -> Some Center
-            | "right" -> Some Right
-            | "justify" -> Some Justify
-            | "auto" -> None  // Auto means use text-align
-            | _ -> None)
+        |> Option.bind (fun s -> parseTextAlignLastDir s.TextAlignLast (s.Direction = Some "rtl"))
 
     let finalizeLine (words: MeasuredSegment list) (width: float) (height: float) (y: float) (align: TextAlign) (isLastLine: bool) : TextLine =
         let words = List.rev words

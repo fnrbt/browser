@@ -1403,6 +1403,139 @@ let private testAnimationShorthand () =
         passed, sprintf "name=%s dur=%s timing=%s delay=%s iter=%s dir=%s fill=%s" name dur timing delay iter dir fill
     )
 
+let private testAnimationShorthandResetsOmittedLonghands () =
+    test "animation shorthand resets omitted longhands" (fun () ->
+        let elem = Browser.Dom.el "div" [] []
+        let css = "div { animation-duration: 5s; animation-fill-mode: both; animation: fade 2s; }"
+        let computed = Browser.Cascade.computeElementStyle Browser.Units.Context.defaults (Browser.CssParser.parse css) elem Map.empty None None None
+        let name = getStr computed "animation-name"
+        let dur = getStr computed "animation-duration"
+        let timing = getStr computed "animation-timing-function"
+        let fill = getStr computed "animation-fill-mode"
+        let iter = getStr computed "animation-iteration-count"
+        let passed = name = "fade" && dur = "2s" && timing = "ease" && fill = "none" && iter = "1"
+        passed, sprintf "name=%s dur=%s timing=%s fill=%s iter=%s" name dur timing fill iter
+    )
+
+let private testAllShorthandResetsKnownLonghands () =
+    test "all shorthand resets known longhands except direction" (fun () ->
+        let elem = Browser.Dom.el "div" [] []
+        let css = "div { color: red; font-size: 30px; direction: rtl; animation-name: spin; all: initial; }"
+        let computed = Browser.Cascade.computeElementStyle Browser.Units.Context.defaults (Browser.CssParser.parse css) elem Map.empty None None None
+        let color = getStr computed "color"
+        let fontSize = getStr computed "font-size"
+        let direction = getStr computed "direction"
+        let animationName = getStr computed "animation-name"
+        let passed = color = "rgb(0, 0, 0)" && fontSize = "16px" && direction = "rtl" && animationName = "none"
+        passed, sprintf "color=%s font-size=%s direction=%s animation-name=%s" color fontSize direction animationName
+    )
+
+let private testBackgroundShorthandContentBoxClip () =
+    test "background shorthand clips gradient to content-box" (fun () ->
+        let html = """<html><body style="margin:0;background:white">
+            <div style="width:80px;height:80px;padding:20px;border:10px solid black;background:linear-gradient(red, red) content-box"></div>
+        </body></html>"""
+        let fb = renderOnce html 180 160
+        let red = Color.rgba 255uy 0uy 0uy 255uy
+        let white = Color.rgba 255uy 255uy 255uy 255uy
+        let contentRed = countColor fb 35 35 70 70 red 30
+        let paddingWhite = countColor fb 12 12 16 100 white 30
+        let topPaddingRed = countColor fb 35 12 70 16 red 30
+        let passed = contentRed > 4000 && paddingWhite > 1000 && topPaddingRed = 0
+        passed, sprintf "contentRed=%d paddingWhite=%d topPaddingRed=%d" contentRed paddingWhite topPaddingRed
+    )
+
+let private testDisplayTableColumnSizesCssTables () =
+    test "display:table-column sizes CSS table columns" (fun () ->
+        let html = """<html><head><style>
+            body { margin: 0; }
+            .table { display: table; border-spacing: 0; }
+            .c1 { display: table-column; width: 150px; }
+            .c2 { display: table-column; width: 50px; }
+            .row { display: table-row; }
+            .cell { display: table-cell; height: 30px; }
+            .red { background: red; }
+            .green { background: green; }
+        </style></head><body>
+            <div class="table">
+                <div class="c1"></div>
+                <div class="c2"></div>
+                <div class="row">
+                    <div class="cell red"></div>
+                    <div class="cell green"></div>
+                </div>
+            </div>
+        </body></html>"""
+        let fb = renderOnce html 220 60
+        let red = Color.rgba 255uy 0uy 0uy 255uy
+        let green = Color.rgba 0uy 128uy 0uy 255uy
+        let redCount = countColor fb 10 5 130 20 red 30
+        let greenCount = countColor fb 160 5 40 20 green 30
+        let gapGreen = countColor fb 120 5 20 20 green 30
+        let passed = redCount > 1000 && greenCount > 300 && gapGreen = 0
+        passed, sprintf "red=%d green=%d earlyGreen=%d" redCount greenCount gapGreen
+    )
+
+let private testHtmlParserNullAndDuplicateAttrCase () =
+    test "HtmlParser: NULL replacement and duplicate attrs are case-insensitive" (fun () ->
+        let html = "<div ID=\"first\" id=\"second\" ClAsS=\"hot\">a" + string (char 0) + "b</div>"
+        let parsed = Browser.HtmlParser.parse html
+        let rec findDiv node =
+            match node with
+            | Browser.Dom.Element (tag, _, _, _) when tag = "div" -> Some node
+            | Browser.Dom.Element (_, _, _, children) -> children |> List.tryPick findDiv
+            | _ -> None
+        match findDiv parsed with
+        | Some div ->
+            let attrs = Browser.Dom.Node.attrs div
+            let texts = Browser.Dom.Node.children div |> List.choose Browser.Dom.Node.textContent
+            let idFirst = attrs |> List.contains ("ID", "first")
+            let idSecondDropped = not (attrs |> List.exists (fun (k, v) -> k = "id" && v = "second"))
+            let classKept = attrs |> List.contains ("ClAsS", "hot")
+            let nulReplaced = texts = ["a\uFFFDb"]
+            idFirst && idSecondDropped && classKept && nulReplaced,
+            sprintf "attrs=%A texts=%A" attrs texts
+        | None ->
+            false, "missing div"
+    )
+
+let private testHtmlAttributeNameCaseSelectors () =
+    test "HTML attribute names match case-insensitively in selectors" (fun () ->
+        let elem =
+            Browser.Dom.Element(
+                "div",
+                Browser.Dom.HTML,
+                [("ID", "target"); ("ClAsS", "hot"); ("STYLE", "color: rgb(1,2,3)"); ("LANG", "sr-Latn-RS")],
+                [])
+        let css = "#target { background-color: rgb(4,5,6); } .hot { width: 12px; } [id=target] { height: 8px; } :lang(en, *-Latn) { border-top-width: 3px; }"
+        let computed = Browser.Cascade.computeElementStyle Browser.Units.Context.defaults (Browser.CssParser.parse css) elem Map.empty None None None
+        let color = getStr computed "color"
+        let bg = getStr computed "background-color"
+        let width = getStr computed "width"
+        let height = getStr computed "height"
+        let borderTop = getStr computed "border-top-width"
+        let passed = color = "rgb(1, 2, 3)" && bg = "rgb(4, 5, 6)" && width = "12px" && height = "8px" && borderTop = "3px"
+        passed, sprintf "color=%s bg=%s width=%s height=%s borderTop=%s" color bg width height borderTop
+    )
+
+let private testUnquotedUrlEscapesAndBadUrl () =
+    test "url() unquoted escapes and bad-url handling" (fun () ->
+        let stylesheet = Browser.CssParser.parse """a { background-image: url(foo\(bar\).png); list-style-image: url(bad(thing).png); }"""
+        match stylesheet with
+        | [Browser.CssParser.NormalRule rule] ->
+            let valueOf prop =
+                rule.Declarations
+                |> List.tryPick (fun d -> if d.Property = prop then Some d.Value else None)
+            let bg = valueOf "background-image"
+            let bad = valueOf "list-style-image"
+            let passed =
+                bg = Some (Browser.CssParser.Keyword "url(\"foo(bar).png\")") &&
+                bad = Some (Browser.CssParser.Keyword "url(\"\")")
+            passed, sprintf "background=%A bad=%A" bg bad
+        | other ->
+            false, sprintf "unexpected stylesheet=%A" other
+    )
+
 let private testTransitionCommaSeparated () =
     test "transition: comma-separated produces multiple records" (fun () ->
         let html = """<html><head><style>
@@ -1686,6 +1819,69 @@ let rec private findBoxByTag (tag: string) (idx: int) (box: Browser.IncrementalL
         for c in b.children do collect c
     collect box
     if idx < found.Count then Some found.[idx] else None
+
+let private textBoxes (box: Browser.IncrementalLayout.MLayoutBox) =
+    let found = ResizeArray<Browser.IncrementalLayout.MLayoutBox>()
+    let rec collect (b: Browser.IncrementalLayout.MLayoutBox) =
+        if b.tag = "text" && (b.text |> Option.exists (fun t -> t <> "" && t <> " ")) then
+            found.Add(b)
+        for c in b.children do collect c
+    collect box
+    found |> Seq.toList
+
+let private testInlineWordSpacingAffectsLayout () =
+    test "word-spacing affects inline formatting layout" (fun () ->
+        let gapFor spacing =
+            let html = sprintf """<html><head><style>
+                body { margin: 0; }
+                .t { font-family: sans-serif; font-size: 20px; line-height: 1; word-spacing: %gpx; }
+            </style></head><body><div class="t">A B</div></body></html>""" spacing
+            let root = layoutFor html 300.0
+            match textBoxes root with
+            | a :: b :: _ -> Some (b.x - (a.x + a.width))
+            | _ -> None
+        match gapFor 0.0, gapFor 40.0 with
+        | Some normalGap, Some spacedGap ->
+            let delta = spacedGap - normalGap
+            let passed = delta > 30.0
+            passed, sprintf "normalGap=%.1f spacedGap=%.1f delta=%.1f" normalGap spacedGap delta
+        | _ -> false, "Could not find A/B text boxes"
+    )
+
+let private testPreWrapPreservesBlankLines () =
+    test "pre-wrap preserves blank lines in inline layout" (fun () ->
+        let html = """<html><head><style>
+            body { margin: 0; }
+            .t { white-space: pre-wrap; font-family: sans-serif; font-size: 20px; line-height: 1; }
+        </style></head><body><div class="t">a
+
+b</div></body></html>"""
+        let root = layoutFor html 300.0
+        match textBoxes root with
+        | a :: b :: _ ->
+            let delta = b.y - a.y
+            let passed = delta > 35.0
+            passed, sprintf "a.y=%.1f b.y=%.1f delta=%.1f" a.y b.y delta
+        | _ -> false, "Could not find a/b text boxes"
+    )
+
+let private testTabSizeAffectsPreservedWhitespace () =
+    test "tab-size affects preserved whitespace width" (fun () ->
+        let widthFor tabSize =
+            let tab = string '\t'
+            let html = sprintf """<html><head><style>
+                body { margin: 0; }
+                .t { white-space: pre; font-family: sans-serif; font-size: 20px; line-height: 1; tab-size: %d; }
+            </style></head><body><div class="t">a%sb</div></body></html>""" tabSize tab
+            let root = layoutFor html 400.0
+            textBoxes root |> List.tryHead |> Option.map (fun b -> b.width)
+        match widthFor 2, widthFor 8 with
+        | Some small, Some large ->
+            let delta = large - small
+            let passed = delta > 30.0
+            passed, sprintf "tab2=%.1f tab8=%.1f delta=%.1f" small large delta
+        | _ -> false, "Could not find tab text box"
+    )
 
 let private testSubgridColumnsInherited () =
     test "subgrid: child inherits parent column widths" (fun () ->
@@ -3344,6 +3540,9 @@ let runAll () =
     testInlineBlockLayout()
     testCssClassSelector()
     testDescendantVsCompoundSelector()
+    testInlineWordSpacingAffectsLayout()
+    testPreWrapPreservesBlankLines()
+    testTabSizeAffectsPreservedWhitespace()
 
     printfn ""
     printfn "--- Benchmark ---"
@@ -3372,6 +3571,13 @@ let runAll () =
     testLayerStatementForm()
     testContainerRuleParsing()
     testAnimationShorthand()
+    testAnimationShorthandResetsOmittedLonghands()
+    testAllShorthandResetsKnownLonghands()
+    testBackgroundShorthandContentBoxClip()
+    testDisplayTableColumnSizesCssTables()
+    testHtmlParserNullAndDuplicateAttrCase()
+    testHtmlAttributeNameCaseSelectors()
+    testUnquotedUrlEscapesAndBadUrl()
     testTransitionCommaSeparated()
     testStyleCacheIncludesUnitContext()
     testTransitionInterpolationMargin()

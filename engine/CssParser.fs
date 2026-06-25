@@ -88,7 +88,7 @@ type PseudoClass =
     | Is of SimpleSelector list        // :is(sel1, sel2) - matches any of the selectors
     | Where of SimpleSelector list     // :where(sel1, sel2) - like :is() but zero specificity
     | Has of (Combinator option * SimpleSelector) list  // :has(sel) / :has(> sel) / :has(+ sel) — None = descendant
-    | Lang of string                   // :lang(en) - matches elements with specific language
+    | Lang of string list              // :lang(en, fr, *-Latn) - language ranges
     | Enabled                          // :enabled - matches enabled form elements
     | Disabled                         // :disabled - matches disabled form elements
     | PlaceholderShown                 // :placeholder-shown - input with visible placeholder
@@ -640,6 +640,57 @@ let private readString (state: LexerState) quote =
     state.Pos <- pos
     sb.ToString()
 
+let private readUnquotedUrl (state: LexerState) =
+    let input = state.Input
+    let length = input.Length
+    let mutable pos = state.Pos
+    let sb = System.Text.StringBuilder()
+    let mutable bad = false
+    let mutable done' = false
+    let mutable badParenDepth = 0
+    while pos < length && not done' do
+        let c = input.[pos]
+        match c with
+        | ')' when badParenDepth = 0 ->
+            pos <- pos + 1
+            done' <- true
+        | ')' ->
+            badParenDepth <- badParenDepth - 1
+            pos <- pos + 1
+        | '(' ->
+            bad <- true
+            badParenDepth <- badParenDepth + 1
+            pos <- pos + 1
+        | '"' | '\'' | '\n' | '\r' ->
+            bad <- true
+            pos <- pos + 1
+        | '\\' ->
+            pos <- pos + 1
+            if pos < length then
+                let escaped = input.[pos]
+                if isHexDigit escaped then
+                    let hexStart = pos
+                    let mutable hexCount = 0
+                    while pos < length && hexCount < 6 && isHexDigit input.[pos] do
+                        pos <- pos + 1
+                        hexCount <- hexCount + 1
+                    let hexStr = input.Substring(hexStart, pos - hexStart)
+                    match System.Int32.TryParse(hexStr, System.Globalization.NumberStyles.HexNumber, System.Globalization.CultureInfo.InvariantCulture) with
+                    | true, codePoint when codePoint > 0 && codePoint <= 0x10FFFF ->
+                        sb.Append(System.Char.ConvertFromUtf32(codePoint)) |> ignore
+                    | _ ->
+                        sb.Append('\\').Append(hexStr) |> ignore
+                    if pos < length && (input.[pos] = ' ' || input.[pos] = '\t' || input.[pos] = '\n' || input.[pos] = '\r') then
+                        pos <- pos + 1
+                else
+                    sb.Append(escaped) |> ignore
+                    pos <- pos + 1
+        | _ ->
+            sb.Append(c) |> ignore
+            pos <- pos + 1
+    state.Pos <- pos
+    if bad then "" else sb.ToString().Trim()
+
 let rec private nextToken (state: LexerState) =
     // Consume all contiguous whitespace and CSS comments as a group.
     // If any were consumed, emit a single TWhitespace token.
@@ -826,21 +877,11 @@ let rec private nextToken (state: LexerState) =
                     state.Pos <- p
                     TIdent (sprintf "url(\"%s\")" urlStr)
                 else
-                    // Unquoted URL: read until ')'
-                    let urlStart = state.Pos
-                    while p < length && input.[p] <> ')' do
-                        p <- p + 1
-                    let urlContent = input.Substring(urlStart, p - urlStart).Trim()
-                    if p < length then
-                        p <- p + 1
-                    state.Pos <- p
-                    // CSS Syntax §4.3.6: an unquoted url containing a quote or an open paren is a
-                    // bad-url (it must be quoted) — consume it but yield an empty (invalid) url so a
-                    // malformed value isn't fetched. Whitespace is tolerated (lenient, for data URIs).
-                    if urlContent.Contains("\"") || urlContent.Contains("'") || urlContent.Contains("(") then
-                        TIdent "url(\"\")"
-                    else
-                        TIdent (sprintf "url(\"%s\")" urlContent)
+                    // Unquoted URL: read until the unescaped ')', decoding CSS escapes on the way.
+                    // Unescaped quotes/open-parens/newlines still make a bad-url; escaped forms are
+                    // ordinary URL characters.
+                    let urlContent = readUnquotedUrl state
+                    TIdent (sprintf "url(\"%s\")" urlContent)
             else
                 TIdent ident
         | _ ->
@@ -2685,20 +2726,32 @@ and private parseLangPseudoClass state =
     match cssPeekToken state with
     | TLParen ->
         cssAdvanceToken state |> ignore
-        // Collect language identifier tokens
-        let mutable langTokens = []
+        // Collect comma-separated language ranges. Selectors 4 allows wildcard
+        // language ranges (for example :lang(*-Latn)).
+        let mutable ranges = []
+        let mutable current = []
+        let flush () =
+            let range =
+                current
+                |> List.rev
+                |> List.choose (function
+                    | TIdent s -> Some s
+                    | TString s -> Some s
+                    | TMinus -> Some "-"
+                    | TStar -> Some "*"
+                    | _ -> None)
+                |> String.concat ""
+                |> fun s -> s.Trim()
+            if range <> "" then
+                ranges <- range :: ranges
+            current <- []
         while not (cssAtRParen state) && not (cssAtEof state) do
-            langTokens <- cssAdvanceToken state :: langTokens
+            match cssAdvanceToken state with
+            | TComma -> flush ()
+            | tok -> current <- tok :: current
         cssMatchRParen state |> ignore
-        let langStr =
-            langTokens
-            |> List.rev
-            |> List.choose (function
-                | TIdent s -> Some s
-                | TMinus -> Some "-"
-                | _ -> None)
-            |> String.concat ""
-        Lang langStr
+        flush ()
+        Lang (ranges |> List.rev)
     | _ -> failwith "Expected '(' after :lang"
 
 and private parseSimpleSelector state =
