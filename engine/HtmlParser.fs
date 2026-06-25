@@ -641,6 +641,75 @@ let rec private fosterParent (node: Node) : Node =
 
 let private ln (s: string) = s.ToLowerInvariant()
 
+let private svgAttributeNameAdjustments =
+    Map.ofList [
+        "attributename", "attributeName"
+        "attributetype", "attributeType"
+        "basefrequency", "baseFrequency"
+        "baseprofile", "baseProfile"
+        "calcmode", "calcMode"
+        "clippathunits", "clipPathUnits"
+        "diffuseconstant", "diffuseConstant"
+        "edgemode", "edgeMode"
+        "filterunits", "filterUnits"
+        "glyphref", "glyphRef"
+        "gradienttransform", "gradientTransform"
+        "gradientunits", "gradientUnits"
+        "kernelmatrix", "kernelMatrix"
+        "kernelunitlength", "kernelUnitLength"
+        "keypoints", "keyPoints"
+        "keysplines", "keySplines"
+        "keytimes", "keyTimes"
+        "lengthadjust", "lengthAdjust"
+        "limitingconeangle", "limitingConeAngle"
+        "markerheight", "markerHeight"
+        "markerunits", "markerUnits"
+        "markerwidth", "markerWidth"
+        "maskcontentunits", "maskContentUnits"
+        "maskunits", "maskUnits"
+        "numoctaves", "numOctaves"
+        "pathlength", "pathLength"
+        "patterncontentunits", "patternContentUnits"
+        "patterntransform", "patternTransform"
+        "patternunits", "patternUnits"
+        "pointsatx", "pointsAtX"
+        "pointsaty", "pointsAtY"
+        "pointsatz", "pointsAtZ"
+        "preservealpha", "preserveAlpha"
+        "preserveaspectratio", "preserveAspectRatio"
+        "primitiveunits", "primitiveUnits"
+        "refx", "refX"
+        "refy", "refY"
+        "repeatcount", "repeatCount"
+        "repeatdur", "repeatDur"
+        "requiredextensions", "requiredExtensions"
+        "requiredfeatures", "requiredFeatures"
+        "specularconstant", "specularConstant"
+        "specularexponent", "specularExponent"
+        "spreadmethod", "spreadMethod"
+        "startoffset", "startOffset"
+        "stddeviation", "stdDeviation"
+        "stitchtiles", "stitchTiles"
+        "surfacescale", "surfaceScale"
+        "systemlanguage", "systemLanguage"
+        "tablevalues", "tableValues"
+        "targetx", "targetX"
+        "targety", "targetY"
+        "textlength", "textLength"
+        "viewbox", "viewBox"
+        "viewtarget", "viewTarget"
+        "xchannelselector", "xChannelSelector"
+        "ychannelselector", "yChannelSelector"
+        "zoomandpan", "zoomAndPan"
+    ]
+
+let private adjustSvgAttrs attrs =
+    attrs
+    |> List.map (fun (name, value) ->
+        match svgAttributeNameAdjustments.TryFind(ln name) with
+        | Some adjusted -> (adjusted, value)
+        | None -> (name, value))
+
 /// Internal mutable build-tree node.
 type private TbKind = Document | Elem | Txt | Cmt | Marker
 
@@ -796,6 +865,7 @@ let private insertComment (b: Builder) (data: string) =
 
 /// Create + insert an element for a start tag, push it on the open-elements stack.
 let private insertElementNs (b: Builder) (name: string) (ns: Namespace) (attrs: (string * string) list) : TbNode =
+    let attrs = if ns = SVG then adjustSvgAttrs attrs else attrs
     let node = tbElem name ns attrs
     let (parent, idx) = appropriatePlace b
     insertNodeAt parent idx node

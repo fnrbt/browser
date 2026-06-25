@@ -43,7 +43,7 @@ Risky refactors are developed on `spec-compliance-experimental` (branched off
 Still on the risky list / incomplete: table layout, RTL/bidi, `@layer` ordering, and the
 remaining layout hooks for quirks mode. WHATWG HTML tree construction itself has landed.
 
-**Regression gate found.** `--test` runs the **sim/layout tests first** (152/152 passing on this
+**Regression gate found.** `--test` runs the **sim/layout tests first** (153/153 passing on this
 branch — my changes cause no layout regressions) and storage (all passing) before the JS-runtime
 tests. The JS-runtime / chrome / dom-fixture failures (~10) are all the in-progress CPS refactor's
 JS-engine issues (Timer/microtask globals, DOM bridge), unrelated to any CSS/layout change here.
@@ -63,9 +63,9 @@ C1/U+FFFD numeric fixups + literal NULL replacement + attribute `&copy=` guard; 
 inherit/initial/unset/revert + `all` (longhand + shorthand); `display:flow-root` + two-value syntax +
 inline-grid; tolerant unknown pseudo parsing; corrected inherited-property set; min/max clamp
 order; scientific-notation + leading-sign numbers; `An+B` signs; type/pseudo/close-tag
-case-insensitivity; HTML attribute-name case-insensitivity in selectors; title/textarea RCDATA +
-textarea leading-newline; duplicate-attribute drop; calc `pi/e/infinity`; `flex` 2-value basis +
-`flex-flow` + `align-content:space-evenly`.
+case-insensitivity; HTML attribute-name case-insensitivity in selectors; SVG foreign attribute-name
+case adjustment; title/textarea RCDATA + textarea leading-newline; duplicate-attribute drop;
+calc `pi/e/infinity`; `flex` 2-value basis + `flex-flow` + `align-content:space-evenly`.
 
 **Build unblocked + visual verification (later in the session).** The app build was restored
 by adapting two lagging test files to the current APIs (`SimTests.fs` → `createStyleCache`/
@@ -100,7 +100,7 @@ work (per-line/cross-inline bidi, `@layer` nesting/details, quirks-mode layout c
   (`display:list-item`), and the table/flex/grid
   dispatch (already display-driven). So `display:table` div trees, `display:list-item`, and
   `display:table-caption`, and CSS `display:table-column/-column-group` column width hints work
-  regardless of tag (visual/sim-verified, sim 152/152). Remaining: true `inline-table`
+  regardless of tag (visual/sim-verified, sim 153/153). Remaining: true `inline-table`
   inline-level flow, `run-in`, and the residual tag-name checks elsewhere in layout/paint.
 - [~] **R2 — CSS values now parse into a real CSS Syntax-3 component-value tree.** `ComponentValue`
   (ident / number / `<dimension>` / `<percentage>` / string / hash / comma / delim / whitespace /
@@ -129,7 +129,7 @@ work (per-line/cross-inline bidi, `@layer` nesting/details, quirks-mode layout c
   resettable longhand while excluding `direction`, `unicode-bidi`, and custom properties. `flex`
   already emits all three longhands. Verified: cascade unit/probe coverage for font/outline/
   list-style + border reset, animation reset, `all:initial`, explicit-kept, specificity-still-wins,
-  origin tiers, importance inversion; 152/152 sim and font/outline + border-color reset renders.
+  origin tiers, importance inversion; 153/153 sim and font/outline + border-color reset renders.
   Remaining edge case: the user origin tier (UA/user/author — user stylesheets aren't surfaced).
 - [x] **R4 — HTML parser is now a from-scratch WHATWG insertion-mode state machine.** The
   recursive-descent builder is gone, replaced (HTML §13.2.6) by a stack of open elements, a list of
@@ -145,7 +145,7 @@ work (per-line/cross-inline bidi, `@layer` nesting/details, quirks-mode layout c
   button scope, head always present), the `<b>a<i>b<u>c</b>d</i>e</u>f` adoption torture test
   matches html5lib, and a table/adoption/list page renders correctly. 137/137 sim.
   Follow-up (small): wire the detected quirks mode into layout (currently detected + exposed but not
-  yet consumed); full template-content document fragment + complete foreign attribute adjustment.
+  yet consumed); full template-content document fragment + full foreign attribute adjustment.
 - [x] **R5 — Duplicated subsystems (text line-breaking).** UA-default scaling FIXED (headings use
   `em` in the UA sheet). The two parallel line engines are **unified**: there is now ONE greedy
   line-breaker, `TextLayout.breakIntoLines`, parameterized over an opaque payload and two float
@@ -174,7 +174,7 @@ work (per-line/cross-inline bidi, `@layer` nesting/details, quirks-mode layout c
   Non-color background layers are clipped to the resolved border/padding/content box, and
   `background` now carries one box keyword to both origin+clip or two keywords to origin then clip
   while preserving typed gradient values. Verified with a sim regression: `background:
-  linear-gradient(red, red) content-box` paints only the content area, not padding; sim 152/152.
+  linear-gradient(red, red) content-box` paints only the content area, not padding; sim 153/153.
 
 ## Current Highest-Impact Residuals
 
@@ -231,7 +231,7 @@ work (per-line/cross-inline bidi, `@layer` nesting/details, quirks-mode layout c
 - [x] `<textarea>`/`<title>` not RCDATA; `<xmp>/<iframe>/<noembed>/<noframes>` not
   RAWTEXT. **`rcdataElements` decodes title/textarea text without nested-tag parsing;
   `rawTextElements` now includes xmp/iframe/noembed/noframes and preserves literal text
-  without parsing apparent child tags. Verified by parser regression + sim 152/152.**
+  without parsing apparent child tags. Verified by parser regression + sim 153/153.**
 - [x] Numeric refs: no C1 (0x80-0x9F)→Win-1252 remap; no 0/surrogate/>0x10FFFF→U+FFFD.
   **`numericRefToString` applies the C1 table (`&#151;`→— , `&#146;`→’) and maps
   0/surrogate/out-of-range to U+FFFD.**
@@ -250,9 +250,11 @@ work (per-line/cross-inline bidi, `@layer` nesting/details, quirks-mode layout c
 - [~] CDATA no longer truncates the document. **(experimental branch)** **`<![CDATA[…]]>` is now
   recognized in the lexer and skipped to `]]>` instead of the first `>`, so a CDATA body containing
   `>` (common in SVG) no longer corrupts the rest of the parse. Verified fsi (a `<rect>` after a
-  `>`-containing CDATA survives; doctype still parses) + sim 137/137 (`HtmlParser.fs:263`).** Still
-  pending: the CDATA body is skipped, not kept as a text node (needs parser-level foreign-content
-  tracking); SVG attribute case (`viewBox`) not fixed.
+  `>`-containing CDATA survives; doctype still parses) + sim 137/137 (`HtmlParser.fs:263`).**
+  SVG foreign-content attribute names now adjust common camel-case names (`viewbox` → `viewBox`,
+  `preserveaspectratio` → `preserveAspectRatio`, gradient/filter/pattern/mask/marker attrs).
+  Verified by parser regression + sim 153/153. Still pending: the CDATA body is skipped, not kept
+  as a text node (needs parser-level foreign-content tracking).
 - [x] A throw mid-parse no longer collapses the whole document to `<span>`: top-level nodes
   accumulate outside the inner try, so on error the already-parsed content is returned wrapped
   in a valid html/head/body (and tokenize failure yields an empty-but-valid document).
@@ -261,7 +263,7 @@ work (per-line/cross-inline bidi, `@layer` nesting/details, quirks-mode layout c
 - [~] `implicitlyCloses` whitelist incomplete. **Literal NULL now maps to U+FFFD in text/attributes,
   `<textarea>`/`<pre>`/`<listing>` leading-newline is stripped, duplicate attribute names drop to the
   first occurrence case-insensitively, and `<?...?>` skips through the closing `?>` even when the
-  body contains `>`.** Verified with parser regressions + sim 152/152.
+  body contains `>`.** Verified with parser regressions + sim 153/153.
 
 ## 2. UA default stylesheet (`UserAgentCss.fs`) vs HTML Rendering
 
@@ -432,7 +434,8 @@ work (per-line/cross-inline bidi, `@layer` nesting/details, quirks-mode layout c
   exact-or-`OrdinalIgnoreCase` (`DIV`↔`<div>`, allocation-free fast path); pseudo-class/element
   names are lowercased at parse (`:HOVER`, `::Before`); HTML attribute names are matched
   case-insensitively across selector matching, indexed rule lookup, inline style, pseudo-classes,
-  dirty style keys, and presentational attributes.** SVG/foreign attributes remain exact.
+  dirty style keys, and presentational attributes.** SVG/foreign attributes keep their adjusted
+  names rather than participating in HTML selector case-folding.
 - [~] `[attr=v i]`/`[s]` case-flags. **(experimental branch)** **The attribute-selector value now
   carries a case-insensitivity flag (`value: (string*bool) option`); the parser reads the trailing
   `i`/`s` modifier and `matchesAttribute` folds both operands to lower-case (invariant) when `i`.
@@ -634,7 +637,7 @@ work (per-line/cross-inline bidi, `@layer` nesting/details, quirks-mode layout c
   `display:table-row-group` wrapper renders as a real table (visual-verified, was blank).
   `display:table-column`/`table-column-group` now contribute column width hints even without
   `<col>` tags, `display:table-caption` is found by display and positioned above/below the grid,
-  and `display:list-item` generates a marker. Sim 152/152. Still: inline-table inline-level flow,
+  and `display:list-item` generates a marker. Sim 153/153. Still: inline-table inline-level flow,
   caption participating in table width.
 
 ### Med
@@ -693,7 +696,7 @@ work (per-line/cross-inline bidi, `@layer` nesting/details, quirks-mode layout c
   pre-wrap. Verified visually (pre overflows; pre-wrap wraps + keeps 4-space indent + multi-space
   runs; pre-line collapses spaces, keeps newlines, wraps) and sim 137/137 (`IncrementalLayout.fs`
   white-space branches). Blank `pre-wrap` lines now survive shared-breaker empty-line finalization
-  (`a\n\nb` reserves the middle line); verified by layout regression, sim 152/152.**
+  (`a\n\nb` reserves the middle line); verified by layout regression, sim 153/153.**
 - [x] `overflow-wrap`/`word-break:break-all` now break long words on screen — the inline
   line builder pre-splits a too-wide breakable text word into character-chunk boxes
   (`charBreakTextBox`) so it wraps within the box instead of overflowing. Visual-verified
@@ -710,7 +713,7 @@ work (per-line/cross-inline bidi, `@layer` nesting/details, quirks-mode layout c
   **`text-align:start/end` now normalizes against direction and `text-align-last` is honored by
   the inline FC for ordinary block text. `word-spacing` now feeds the on-screen inline formatting
   context's collapsed and preserved space widths, matching the measurement/paint wrapper path.
-  Verified by layout regression (`A B` gap increases under `word-spacing:40px`) + sim 152/152.
+  Verified by layout regression (`A B` gap increases under `word-spacing:40px`) + sim 153/153.
   `tab-size` now expands tab characters to computed tab stops in preserved whitespace before
   layout/paint, so `white-space:pre` width changes with `tab-size`; verified by layout regression.
   `break-spaces` is now a distinct whitespace mode with explicit per-space boxes, so preserved
@@ -816,7 +819,7 @@ work (per-line/cross-inline bidi, `@layer` nesting/details, quirks-mode layout c
   `Style.fs`).** **Background image/gradient layers now also honor `background-clip`, and the
   `background` shorthand splits origin/clip box keywords while preserving typed gradient values.
   Verified by sim: a shorthand `linear-gradient(...) content-box` paints only the content box;
-  sim 152/152, storage 44/44.** Still pending: richer multi-layer shorthand parsing beyond
+  sim 153/153, storage 44/44.** Still pending: richer multi-layer shorthand parsing beyond
   box-keyword extraction.
 
 ### Med

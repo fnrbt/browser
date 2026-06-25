@@ -1569,6 +1569,30 @@ let private testHtmlParserProcessingInstructionStopsAtQuestionGt () =
             false, "missing div"
     )
 
+let private testHtmlParserSvgAttributeCaseAdjustment () =
+    test "HtmlParser: SVG attributes adjust to camel-case names" (fun () ->
+        let parsed =
+            Browser.HtmlParser.parse
+                "<svg viewbox='0 0 10 20' preserveaspectratio='none'><defs><linearGradient id='g' gradientunits='userSpaceOnUse' gradienttransform='rotate(45)'></linearGradient></defs></svg>"
+        let rec findTag tag node =
+            match node with
+            | Browser.Dom.Element (name, _, _, _) when name = tag -> Some node
+            | Browser.Dom.Element (_, _, _, children) -> children |> List.tryPick (findTag tag)
+            | _ -> None
+        let hasAttr key value node =
+            Browser.Dom.Node.attrs node |> List.contains (key, value)
+        match findTag "svg" parsed, findTag "linearGradient" parsed with
+        | Some svg, Some gradient ->
+            let ok =
+                hasAttr "viewBox" "0 0 10 20" svg &&
+                hasAttr "preserveAspectRatio" "none" svg &&
+                hasAttr "gradientUnits" "userSpaceOnUse" gradient &&
+                hasAttr "gradientTransform" "rotate(45)" gradient
+            ok, sprintf "svgAttrs=%A gradientAttrs=%A" (Browser.Dom.Node.attrs svg) (Browser.Dom.Node.attrs gradient)
+        | svg, gradient ->
+            false, sprintf "svg=%b gradient=%b" svg.IsSome gradient.IsSome
+    )
+
 let private testHtmlAttributeNameCaseSelectors () =
     test "HTML attribute names match case-insensitively in selectors" (fun () ->
         let elem =
@@ -3691,6 +3715,7 @@ let runAll () =
     testHtmlParserNullAndDuplicateAttrCase()
     testHtmlParserRawTextElements()
     testHtmlParserProcessingInstructionStopsAtQuestionGt()
+    testHtmlParserSvgAttributeCaseAdjustment()
     testHtmlAttributeNameCaseSelectors()
     testUnquotedUrlEscapesAndBadUrl()
     testTransitionCommaSeparated()
