@@ -21,7 +21,8 @@ Risky refactors are developed on `spec-compliance-experimental` (branched off
   size/repeat fsi-verified through the same indexing path. Multi-background feature is now
   functionally complete (raster layers; gradient layers already worked).
 - **`position: sticky` (basic top inset)** — scroll-context stack; sticky box pins to the
-  scrollport top as its scrolling ancestor scrolls. Bottom-clamp / other insets are TODO.
+  scrollport edge as its scrolling ancestor scrolls. Top/bottom/left/right insets are now covered
+  for element scroll containers; remaining work is the full containing-block clamp in that path.
 - **Table `<caption>`** — finds the caption, lets caption width participate in auto table width,
   re-lays it out at the table width, positions it above (default) or below (`caption-side`) the grid,
   and includes it in the table height. Verified: sim 172/172 + in-browser (top & bottom captions,
@@ -195,8 +196,7 @@ work (per-line/cross-inline bidi, `@layer` nesting/details, quirks-mode layout c
 4. [ ] Finish RTL/bidi beyond the current per-text-node single-line reorder: wrapped-line reorder,
    cross-inline runs, and full `unicode-bidi` isolate/embed/plaintext controls.
 5. [ ] Finish text spacing: fuller UAX #14 line breaking and hyphenation.
-6. [ ] Finish cascade/render edge cases: user-origin tier and remaining advanced background
-   shorthand corners.
+6. [ ] Finish cascade/render edge cases: user-origin tier and generated/SVG `border-image` sources.
 
 ---
 
@@ -513,17 +513,17 @@ work (per-line/cross-inline bidi, `@layer` nesting/details, quirks-mode layout c
   revert→keep pre-author value); `expandShorthand` propagates the keyword to each longhand
   (font/margin/border/flex/background/…). `all` resets every known resettable longhand to the
   requested CSS-wide value while excluding `direction`, `unicode-bidi`, and custom properties.**
-- [~] Shorthands don't reset omitted longhands. **(experimental branch)** `background` resets all
+- [x] Shorthands don't reset omitted longhands. **(experimental branch)** `background` resets all
   its longhands; `font`, `outline`, and `list-style` use `expandShorthandWithReset`; and
   `border`/`border-<side>` now resets omitted width/style/color to initial, so `border:1px solid`
   clears a previous border color and `font:14px serif` clears a previous weight/style. `animation`
   now resets omitted longhands to their initial values (`fill-mode:none`, `timing-function:ease`,
   etc.). `background` shorthand now expands comma-separated image layers into the existing
   per-layer `background-image`/`position`/`size`/`repeat`/`attachment` lists, while preserving the
-  global origin/clip box keywords. Mixed `url()` + gradient background-image layers now preserve
+  per-layer origin/clip box keywords. Mixed `url()` + gradient background-image layers now preserve
   source order through `Style.BackgroundLayers`, and paint emits them bottom-up so the first listed
-  layer stays on top. Verified via cascade checks/probes + sim/render probes. Still pending:
-  advanced background shorthand corners such as per-layer origin/clip storage.
+  layer stays on top. Verified via cascade checks/probes + sim/render probes, including per-layer
+  origin/clip storage.
 - [~] `@layer` cascade ordering. **(experimental branch)** **`@layer` now carries precedence:
   `MatchedDecl.LayerOrder` (-1 = unlayered) is assigned by source-ordered stylesheet walkers
   (first-appearance order of layer name; re-opened named layers reuse their index) and the
@@ -590,7 +590,10 @@ work (per-line/cross-inline bidi, `@layer` nesting/details, quirks-mode layout c
   works: scroll containers push a (scrollY, scrollportTop) context; a sticky box translates by
   `max(0, scrollportTop + top − naturalTop + scrollY)` so it pins to the top edge as its
   scrolling ancestor scrolls. Verified in-browser (header pinned at top while content scrolls;
-  no offset at scroll 0).** TODO: bottom-of-containing-block clamp, `bottom`/`left`/`right` insets.
+  no offset at scroll 0). Element scroll containers now carry the full scrollport rect into paint,
+  so sticky `top`/`bottom`/`left`/`right` insets translate against the corresponding scrollport
+  edge; sim verifies all four emitted sticky translations.** TODO: full containing-block clamp for
+  element scroll-container sticky paint.
 - [x] Abspos auto-margin centering (both axes). **(experimental branch)** **CSS 2.1 §10.3.7: when an
   absolutely positioned box has both `left`+`right` (or `top`+`bottom`) plus an explicit width (or
   height), the slack goes to auto margins — both auto centers, one auto absorbs (aligns to the other
@@ -888,12 +891,12 @@ work (per-line/cross-inline bidi, `@layer` nesting/details, quirks-mode layout c
 ## 12. Backgrounds / borders (`Paint.fs`, `Cascade.fs`, `Style.fs`) vs Backgrounds-3
 
 ### High
-- [~] No multiple background layers. **(experimental branch)** **Raster image layers now render:
+- [x] No multiple background layers. **(experimental branch)** **Raster image layers now render:
   `BackgroundImages` holds all `url()` layers (from the longhand and the `background` shorthand);
   Paint draws them bottom-up so the first-listed paints on top, with per-layer position/size/repeat
   lists cycling by layer — verified in-browser (red-on-blue two-layer test) and by sim coverage.
-  Mixed url+gradient layer order is now preserved by `BackgroundLayers` and regression-covered.**
-  Limitation: per-layer origin/clip storage is still collapsed to the element-wide fields.
+  Mixed url+gradient layer order is now preserved by `BackgroundLayers` and regression-covered.
+  Per-layer origin/clip storage is also preserved and paint clips each layer against its own box.**
 - [~] `border-image` now renders — a new `DrawImageRegion` draw op (dst+src rects, already
   supported by the renderer backend) drives a 9-slice paint over the border box from a raster
   `border-image-source`. `border-image-slice` (1-4 numbers/% + `fill`) and the `border-image`

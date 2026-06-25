@@ -33,9 +33,10 @@ let setViewportPaintContext scrollX scrollY viewportWidth viewportHeight =
           ViewportWidth = max 0.0 viewportWidth
           ViewportHeight = max 0.0 viewportHeight }
 
-/// Stack of (scrollY, scrollportTopY) for the nearest scrolling ancestor, used by
-/// position:sticky to offset a sticky box back toward the scrollport edge.
-let private stickyScrollCtx = System.Collections.Generic.Stack<float * float>()
+/// Stack of (scrollX, scrollY, scrollportX, scrollportY, scrollportW, scrollportH)
+/// for the nearest scrolling ancestor, used by position:sticky to offset a sticky
+/// box back toward the scrollport edge.
+let private stickyScrollCtx = System.Collections.Generic.Stack<float * float * float * float * float * float>()
 
 /// Form values per node (set by InteractiveWindow before painting)
 let mutable formValues: Map<Browser.MutableDom.NodeId, string> = Map.empty
@@ -1025,21 +1026,27 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
     // - Absolute/Fixed: positions set in second pass (positionAbsoluteElements)
     let (x, y) = (baseX, baseY)
 
-    // position:sticky — shift the box back toward the scrollport's top edge as the nearest
-    // scrolling ancestor scrolls, so it "sticks" at its `top` inset. (Basic top-only version;
-    // the bottom-of-containing-block clamp is not yet applied.)
+    // position:sticky — shift the box back toward the scrollport edge as the nearest
+    // scrolling ancestor scrolls. The containing-block clamp is handled by the page-level
+    // fixup; this paint-time path covers element scroll containers.
     let appliedSticky =
         if style.Position = Style.Sticky && stickyScrollCtx.Count > 0 then
-            let (sy, portTopY) = stickyScrollCtx.Peek()
-            match style.Top with
-            | Some t ->
-                let dy = max 0.0 (portTopY + t - baseY + sy)
-                if dy > 0.5 then
-                    ops.Add(Save)
-                    ops.Add(Translate(0.0, dy))
-                    true
-                else false
-            | None -> false
+            let (sx, sy, portX, portY, portW, portH) = stickyScrollCtx.Peek()
+            let dx =
+                match style.Left, style.Right with
+                | Some l, _ -> max 0.0 (portX + l - baseX + sx)
+                | None, Some r -> min 0.0 (portX + portW - r - box.width - baseX + sx)
+                | None, None -> 0.0
+            let dy =
+                match style.Top, style.Bottom with
+                | Some t, _ -> max 0.0 (portY + t - baseY + sy)
+                | None, Some b -> min 0.0 (portY + portH - b - box.height - baseY + sy)
+                | None, None -> 0.0
+            if abs dx > 0.5 || abs dy > 0.5 then
+                ops.Add(Save)
+                ops.Add(Translate(dx, dy))
+                true
+            else false
         else false
 
     if traceImageContainerPaintEnabled()
@@ -2870,6 +2877,7 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
         clipWidthStack.Push(clipWidth)
 
     // Apply scroll offset for this box
+    let mutable scrollSx = 0.0
     let mutable scrollSy = 0.0
     let hasScrollOffset =
         if box.nodeId > 0 then
@@ -2877,13 +2885,14 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
             | Some (sx, sy) when sx <> 0.0 || sy <> 0.0 ->
                 ops.Add(Save)
                 ops.Add(Translate(-sx, -sy))
+                scrollSx <- sx
                 scrollSy <- sy
                 true
             | _ -> false
         else false
     // A scrolling box is the sticky-positioning context for its descendants: push its
-    // scroll offset + scrollport top so sticky children can offset themselves.
-    if hasScrollOffset then stickyScrollCtx.Push((scrollSy, y))
+    // scroll offset + scrollport rect so sticky children can offset themselves.
+    if hasScrollOffset then stickyScrollCtx.Push((scrollSx, scrollSy, x, y, box.width, box.height))
 
     // Paint children (pass accumulated position and SVG context)
     // Merge current element's style into context for SVG elements

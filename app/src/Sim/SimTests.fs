@@ -4636,6 +4636,66 @@ let private emittedText (ops: Browser.DrawOp.DrawOp list) =
         | Browser.DrawOp.DrawGlyphs (_, _, _, _, _, _, text) -> Some text
         | _ -> None)
 
+let private testStickyElementScrollContainerInsets () =
+    test "position: sticky supports element scrollport insets" (fun () ->
+        let html = """<html><head><style>
+            body { margin: 0; background: white; }
+            .scroll { width: 80px; height: 80px; overflow: scroll; }
+            .inner { width: 160px; height: 160px; }
+            .item { width: 20px; height: 20px; background: red; }
+            #topItem { position: sticky; top: 5px; margin-top: 60px; }
+            #bottomItem { position: sticky; bottom: 5px; margin-top: 120px; }
+            #leftItem { position: sticky; left: 5px; margin-left: 60px; }
+            #rightItem { position: sticky; right: 5px; margin-left: 120px; }
+        </style></head><body>
+            <div id="topScroll" class="scroll"><div class="inner"><div id="topItem" class="item"></div></div></div>
+            <div id="bottomScroll" class="scroll"><div class="inner"><div id="bottomItem" class="item"></div></div></div>
+            <div id="leftScroll" class="scroll"><div class="inner"><div id="leftItem" class="item"></div></div></div>
+            <div id="rightScroll" class="scroll"><div class="inner"><div id="rightItem" class="item"></div></div></div>
+        </body></html>"""
+        let dom = Browser.HtmlParser.parse html
+        let factory = Browser.MutableDom.createFactory()
+        let mutableRoot = Browser.MutableDom.fromDomNode factory dom
+        let styleCss = Browser.IframeLoader.extractStyleText dom |> String.concat "\n"
+        let stylesheet = Browser.CssParser.parse ("body { font-family: sans-serif; font-size: 16px; color: black; background: white; }\n" + styleCss)
+        Browser.Interactive.clearRegistry()
+        Browser.Interactive.registerNode mutableRoot
+        let stats = Browser.IncrementalLayout.createStats()
+        let (layoutBox, _) =
+            Browser.IncrementalLayout.layoutIncremental
+                mutableRoot 120.0 Map.empty stylesheet Browser.Units.Context.defaults Map.empty stats None None None [] [] [] []
+        let rec findById id (box: Browser.IncrementalLayout.MLayoutBox) =
+            if Map.tryFind "id" box.attrs = Some id then Some box
+            else box.children |> List.tryPick (findById id)
+        let scrollState =
+            [ "topScroll", (0.0, 70.0)
+              "bottomScroll", (0.0, 10.0)
+              "leftScroll", (70.0, 0.0)
+              "rightScroll", (10.0, 0.0) ]
+            |> List.choose (fun (id, scroll) -> findById id layoutBox |> Option.map (fun box -> box.nodeId, scroll))
+            |> Map.ofList
+        let oldScrollState = Browser.Paint.scrollState
+        try
+            Browser.Paint.setScrollState scrollState
+            let ops = Browser.Paint.paint layoutBox
+            let translations =
+                ops
+                |> List.choose (function
+                    | Browser.DrawOp.Translate (tx, ty) -> Some (tx, ty)
+                    | _ -> None)
+            let close a b = abs (a - b) < 0.01
+            let hasTranslate x y =
+                translations |> List.exists (fun (tx, ty) -> close tx x && close ty y)
+            let passed =
+                hasTranslate 0.0 15.0 &&
+                hasTranslate 0.0 -55.0 &&
+                hasTranslate 15.0 0.0 &&
+                hasTranslate -55.0 0.0
+            passed, sprintf "scrollState=%A translations=%A" scrollState translations
+        finally
+            Browser.Paint.setScrollState oldScrollState
+    )
+
 let private testTextOverflowEllipsisRequiresClipAndNowrap () =
     test "text-overflow ellipsis requires overflow clip and nowrap" (fun () ->
         let text = "abcdefghijklmnop"
@@ -5891,6 +5951,7 @@ let runAll () =
     testMediaQueryEmUnits()
     testMediaQueryColorSchemePreference()
     testStickyPositionParsed()
+    testStickyElementScrollContainerInsets()
     testGridTemplateAreasParsing()
     testGridAreaOnChild()
     testTransform3dParsing()
