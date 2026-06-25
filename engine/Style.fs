@@ -155,6 +155,8 @@ type BackgroundRepeat =
     | RepeatX
     | RepeatY
     | NoRepeat
+    | RepeatSpace
+    | RepeatRound
 
 type BackgroundPositionAxis = {
     Percent: float

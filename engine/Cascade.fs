@@ -1930,7 +1930,7 @@ let expandShorthand (decl: MatchedDecl) : MatchedDecl list =
                         [ { decl with Property = "background-color"; Value = coreValue } ]
                 withReset (main @ boxes)
             else
-                let repeatKeywords = set ["repeat"; "repeat-x"; "repeat-y"; "no-repeat"]
+                let repeatKeywords = set ["repeat"; "repeat-x"; "repeat-y"; "no-repeat"; "space"; "round"]
                 let attachmentKeywords = set ["scroll"; "fixed"; "local"]
                 let parseLayer (layer: string) =
                     let mutable image = None
@@ -3989,6 +3989,8 @@ let valueToStyle (ctx: Units.Context) (computed: Map<string, Value>) : Style.Sty
                 | "repeat-x" -> Some Style.RepeatX
                 | "repeat-y" -> Some Style.RepeatY
                 | "no-repeat" -> Some Style.NoRepeat
+                | "space" -> Some Style.RepeatSpace
+                | "round" -> Some Style.RepeatRound
                 | _ -> None
             match get "background-repeat" with
             | Some (Keyword s) -> s.Split(',') |> Array.choose parseOneRepeat |> Array.toList
@@ -4016,6 +4018,8 @@ let valueToStyle (ctx: Units.Context) (computed: Map<string, Value>) : Style.Sty
             | Some (Keyword "repeat-x") -> Some Style.RepeatX
             | Some (Keyword "repeat-y") -> Some Style.RepeatY
             | Some (Keyword "no-repeat") -> Some Style.NoRepeat
+            | Some (Keyword "space") -> Some Style.RepeatSpace
+            | Some (Keyword "round") -> Some Style.RepeatRound
             | _ -> None
         BackgroundClip =
             match get "background-clip" with

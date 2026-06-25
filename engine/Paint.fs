@@ -404,6 +404,66 @@ let calculateBackgroundPositionValue (bgPos: Style.BackgroundPositionValue optio
          boxY + (boxHeight - imgHeight) * pos.Y.Percent / 100.0 + pos.Y.Offset)
     | None -> (boxX, boxY)
 
+type BackgroundTilePlan = {
+    Xs: float list
+    Ys: float list
+    TileWidth: float
+    TileHeight: float
+}
+
+let private repeatSpacePositions areaStart areaSize positionedStart tileSize =
+    if tileSize <= 0.0 then [positionedStart]
+    elif tileSize > areaSize then [areaStart + (areaSize - tileSize) / 2.0]
+    else
+        let count = max 1 (int (floor (areaSize / tileSize)))
+        if count <= 1 then [positionedStart]
+        else
+            let gap = (areaSize - (float count * tileSize)) / float (count - 1)
+            [ for i in 0 .. count - 1 -> areaStart + float i * (tileSize + gap) ]
+
+let private repeatNormalPositions start areaStart areaSize tileSize =
+    if tileSize <= 0.0 then [start]
+    else
+        let areaEnd = areaStart + areaSize
+        let mutable first = start
+        while first - tileSize >= areaStart do
+            first <- first - tileSize
+        let positions = ResizeArray<float>()
+        let mutable cur = first
+        while cur < areaEnd do
+            positions.Add(cur)
+            cur <- cur + tileSize
+        positions |> Seq.toList
+
+let planBackgroundTiles (repeatMode: Style.BackgroundRepeat option) (originX: float) (originY: float) (originW: float) (originH: float) (posX: float) (posY: float) (tileW: float) (tileH: float) : BackgroundTilePlan =
+    let normalX w = repeatNormalPositions posX originX originW w
+    let normalY h = repeatNormalPositions posY originY originH h
+    match repeatMode with
+    | Some Style.RepeatX ->
+        { Xs = normalX tileW; Ys = [posY]; TileWidth = tileW; TileHeight = tileH }
+    | Some Style.RepeatY ->
+        { Xs = [posX]; Ys = normalY tileH; TileWidth = tileW; TileHeight = tileH }
+    | Some Style.Repeat ->
+        { Xs = normalX tileW; Ys = normalY tileH; TileWidth = tileW; TileHeight = tileH }
+    | Some Style.RepeatSpace ->
+        { Xs = repeatSpacePositions originX originW posX tileW
+          Ys = repeatSpacePositions originY originH posY tileH
+          TileWidth = tileW
+          TileHeight = tileH }
+    | Some Style.RepeatRound ->
+        let nearestPositiveCount area tile =
+            if tile > 0.0 then max 1 (int (floor ((area / tile) + 0.5))) else 1
+        let countX = nearestPositiveCount originW tileW
+        let countY = nearestPositiveCount originH tileH
+        let w = originW / float countX
+        let h = originH / float countY
+        { Xs = [ for i in 0 .. countX - 1 -> originX + float i * w ]
+          Ys = [ for i in 0 .. countY - 1 -> originY + float i * h ]
+          TileWidth = w
+          TileHeight = h }
+    | Some Style.NoRepeat | None ->
+        { Xs = [posX]; Ys = [posY]; TileWidth = tileW; TileHeight = tileH }
+
 /// SVG inherited style context
 type SvgContext = {
     Fill: string option
@@ -1113,27 +1173,10 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
                             match layerPositionValue with
                             | Some _ -> calculateBackgroundPositionValue layerPositionValue ox oy ow oh finalW finalH
                             | None -> calculateBackgroundPosition layerPosition ox oy ow oh finalW finalH
-                        match layerRepeat with
-                        | Some Style.RepeatX ->
-                            let mutable tileX = posX
-                            while tileX < x + box.width do
-                                ops.Add(DrawImage(tileX, posY, finalW, finalH, bitmap))
-                                tileX <- tileX + finalW
-                        | Some Style.RepeatY ->
-                            let mutable tileY = posY
-                            while tileY < bgY + bgH do
-                                ops.Add(DrawImage(posX, tileY, finalW, finalH, bitmap))
-                                tileY <- tileY + finalH
-                        | Some Style.Repeat ->
-                            let mutable tileY = posY
-                            while tileY < bgY + bgH do
-                                let mutable tileX = posX
-                                while tileX < x + box.width do
-                                    ops.Add(DrawImage(tileX, tileY, finalW, finalH, bitmap))
-                                    tileX <- tileX + finalW
-                                tileY <- tileY + finalH
-                        | Some Style.NoRepeat | None ->
-                            ops.Add(DrawImage(posX, posY, finalW, finalH, bitmap))
+                        let tiles = planBackgroundTiles layerRepeat ox oy ow oh posX posY finalW finalH
+                        for tileY in tiles.Ys do
+                            for tileX in tiles.Xs do
+                                ops.Add(DrawImage(tileX, tileY, tiles.TileWidth, tiles.TileHeight, bitmap))
                 | Error _ -> ()
             | None -> ()
         // Background gradient layers (above color/image; last-listed paints first).

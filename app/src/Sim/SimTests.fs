@@ -1800,6 +1800,45 @@ let private testBackgroundSizePercentResolvesAgainstOrigin () =
         | None -> false, "BackgroundSizeValue was None"
     )
 
+let private testBackgroundRepeatSpaceRound () =
+    test "background-repeat space/round parsed and planned" (fun () ->
+        let html = """<html><head><style>
+            #space { background-repeat: space; }
+            #round { background-repeat: round; }
+        </style></head><body><div id="space"></div><div id="round"></div></body></html>"""
+        let spaceStyle =
+            computeStyleForId html "space"
+            |> Browser.Cascade.valueToStyle Browser.Units.Context.defaults
+        let roundStyle =
+            computeStyleForId html "round"
+            |> Browser.Cascade.valueToStyle Browser.Units.Context.defaults
+        let spacePlan = Browser.Paint.planBackgroundTiles (Some Browser.Style.RepeatSpace) 0.0 0.0 100.0 40.0 0.0 0.0 30.0 10.0
+        let singleSpacePlan = Browser.Paint.planBackgroundTiles (Some Browser.Style.RepeatSpace) 0.0 0.0 100.0 40.0 20.0 5.0 60.0 30.0
+        let roundPlan = Browser.Paint.planBackgroundTiles (Some Browser.Style.RepeatRound) 0.0 0.0 100.0 40.0 0.0 0.0 30.0 18.0
+        let parseOk =
+            spaceStyle.BackgroundRepeat = Some Browser.Style.RepeatSpace &&
+            roundStyle.BackgroundRepeat = Some Browser.Style.RepeatRound
+        let spaceOk =
+            spacePlan.Xs = [0.0; 35.0; 70.0] &&
+            spacePlan.Ys = [0.0; 10.0; 20.0; 30.0] &&
+            spacePlan.TileWidth = 30.0 &&
+            spacePlan.TileHeight = 10.0
+        let singleSpaceOk =
+            singleSpacePlan.Xs = [20.0] &&
+            singleSpacePlan.Ys = [5.0] &&
+            singleSpacePlan.TileWidth = 60.0 &&
+            singleSpacePlan.TileHeight = 30.0
+        let nearlyEqual a b = abs (a - b) < 0.0001
+        let roundOk =
+            roundPlan.Xs.Length = 3 &&
+            List.forall2 nearlyEqual roundPlan.Xs [0.0; 33.33333333; 66.66666667] &&
+            roundPlan.Ys = [0.0; 20.0] &&
+            nearlyEqual roundPlan.TileWidth 33.33333333 &&
+            roundPlan.TileHeight = 20.0
+        parseOk && spaceOk && singleSpaceOk && roundOk,
+        sprintf "parse=(%A,%A) space=%A singleSpace=%A round=%A" spaceStyle.BackgroundRepeat roundStyle.BackgroundRepeat spacePlan singleSpacePlan roundPlan
+    )
+
 let private testDisplayTableColumnSizesCssTables () =
     test "display:table-column sizes CSS table columns" (fun () ->
         let html = """<html><head><style>
@@ -5072,6 +5111,7 @@ let runAll () =
     testBackgroundShorthandMultiLayerLists()
     testBackgroundPositionEdgeOffsets()
     testBackgroundSizePercentResolvesAgainstOrigin()
+    testBackgroundRepeatSpaceRound()
     testDisplayTableColumnSizesCssTables()
     testTablePercentCellWidthsUseTableWidth()
     testTablePercentColumnWidthsUseTableWidth()

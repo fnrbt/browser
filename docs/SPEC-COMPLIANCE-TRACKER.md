@@ -903,7 +903,8 @@ work (per-line/cross-inline bidi, `@layer` nesting/details, quirks-mode layout c
   regression.
   `background-size:%` now has typed px/percent/auto storage (`BackgroundSizeValue`) and paint resolves
   percentages against the background-origin positioning area while preserving intrinsic aspect for
-  auto dimensions. Still: `background-repeat:space/round` + offset-tile gap;
+  auto dimensions. `background-repeat:space/round` is parsed and planned/emitted for raster image
+  layers, including spaced gaps and rounded tile scaling. Still:
   `background-attachment:fixed` inert; dashed/dotted
   rounded borders render straight (`Paint.fs:1085`).
 
