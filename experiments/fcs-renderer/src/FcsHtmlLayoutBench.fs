@@ -450,7 +450,9 @@ let private scoreRootShallowElement (root: MutableDom.DomNode) =
 let private rootMatchContext (root: MutableDom.DomNode) =
     Some {
         Cascade.Ancestors = []
+        Cascade.AncestorSiblingCtxs = []
         Cascade.PrecedingSiblings = []
+        Cascade.FollowingSiblings = []
         Cascade.SiblingCtx = None
         Cascade.ChildCount = root.children.Length
         Cascade.IsRoot = true

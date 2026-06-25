@@ -4678,7 +4678,7 @@ let valueToStyle (ctx: Units.Context) (computed: Map<string, Value>) : Style.Sty
             | _ -> None
         OutlineColor =
             match get "outline-color" with
-            | Some (Color (r, g, b, a)) -> Some { R = r; G = g; B = b; A = a }
+            | Some (Color (r, g, b, a)) -> Some (DrawOp.Color.rgba r g b a)
             | Some CurrentColor -> Some textColor  // Use the computed text color
             | Some (Keyword "currentColor") -> Some textColor  // Legacy keyword handling
             | _ -> None

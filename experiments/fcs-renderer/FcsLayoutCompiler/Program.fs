@@ -7841,6 +7841,13 @@ and private resolveUnionCaseForArgExprs (env: LowerEnv) funcName caseName argExp
     |> List.tryFind (fun (_, caseShape, _, valueCount) -> valueCount = caseShape.Fields.Length)
     |> Option.orElseWith (fun () -> expandedCandidates |> List.tryHead)
 
+and private hasUnionCaseArityForArgExprs (env: LowerEnv) funcName caseName argExprs =
+    prioritizedUnionCaseCandidates env funcName caseName
+    |> List.exists (fun (_, caseShape) ->
+        let expanded = expandTupledArgs caseShape.Fields.Length argExprs
+        let valueCount = expanded |> List.filter (unitConst >> not) |> List.length
+        valueCount = caseShape.Fields.Length)
+
 and private resolveUnionCaseForArgValues (env: LowerEnv) funcName caseName (argValues: LoweredExpr list) =
     prioritizedUnionCaseCandidates env funcName caseName
     |> List.tryFind (fun (_, caseShape) -> argValues.Length = caseShape.Fields.Length)
@@ -13789,6 +13796,7 @@ and private lowerApplication env expr =
     let lastName =
         let pieces = funcName.Split('.', StringSplitOptions.RemoveEmptyEntries)
         if pieces.Length = 0 then funcName else pieces.[pieces.Length - 1]
+    let isInstanceMethodApplication = caseName funcExpr = "DotGet"
     let canonicalFuncName = resolveFunctionAlias env funcExpr funcName lastName
     let fallbackCallShape () =
         match resolveValueShape env canonicalFuncName with
@@ -15135,7 +15143,10 @@ and private lowerApplication env expr =
             let rightId = freshIdent "partial_neq"
             let right = { Expr = HL.Var rightId; Shape = left.Shape }
             { Expr = closureValueWithBindings "partial_neq_fn" [leftId, leftArg.Expr] [rightId] (neqExpr left right); Shape = UnknownValue }
-        | _, caseName when Map.containsKey caseName env.Types.UnionCases ->
+        | _, caseName when
+            not isInstanceMethodApplication
+            && Map.containsKey caseName env.Types.UnionCases
+            && hasUnionCaseArityForArgExprs env funcName caseName argExprs ->
             lowerStandaloneUnionConstruction env funcName caseName argExprs
         | name, _ when name.EndsWith("Native.loadI8", StringComparison.Ordinal) || name = "loadI8" ->
             match args with
