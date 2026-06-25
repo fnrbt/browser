@@ -10,6 +10,28 @@ open Browser.IncrementalLayout
 let mutable scrollState: Map<Browser.MutableDom.NodeId, float * float> = Map.empty
 let setScrollState s = scrollState <- s
 
+type ViewportPaintContext = {
+    ScrollX: float
+    ScrollY: float
+    ViewportWidth: float
+    ViewportHeight: float
+}
+
+let private defaultViewportPaintContext =
+    { ScrollX = 0.0
+      ScrollY = 0.0
+      ViewportWidth = 0.0
+      ViewportHeight = 0.0 }
+
+let mutable viewportPaintContext = defaultViewportPaintContext
+
+let setViewportPaintContext scrollX scrollY viewportWidth viewportHeight =
+    viewportPaintContext <-
+        { ScrollX = max 0.0 scrollX
+          ScrollY = max 0.0 scrollY
+          ViewportWidth = max 0.0 viewportWidth
+          ViewportHeight = max 0.0 viewportHeight }
+
 /// Stack of (scrollY, scrollportTopY) for the nearest scrolling ancestor, used by
 /// position:sticky to offset a sticky box back toward the scrollport edge.
 let private stickyScrollCtx = System.Collections.Generic.Stack<float * float>()
@@ -1162,8 +1184,16 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
                     let imgW = float bitmap.W
                     let imgH = float bitmap.H
                     // background-position / background-size resolve against the
-                    // background-origin box (default padding-box), not the border box.
-                    let (ox, oy, ow, oh) = getBackgroundOriginBounds x bgY box.width bgH style
+                    // background-origin box (default padding-box), except fixed
+                    // backgrounds, whose positioning area is the viewport.
+                    let (ox, oy, ow, oh) =
+                        match style.BackgroundAttachment with
+                        | Some Style.AttachFixed when viewportPaintContext.ViewportWidth > 0.0 && viewportPaintContext.ViewportHeight > 0.0 ->
+                            (viewportPaintContext.ScrollX,
+                             viewportPaintContext.ScrollY,
+                             viewportPaintContext.ViewportWidth,
+                             viewportPaintContext.ViewportHeight)
+                        | _ -> getBackgroundOriginBounds x bgY box.width bgH style
                     let (finalW, finalH) =
                         match layerSizeValue with
                         | Some _ -> calculateBackgroundSizeValue layerSizeValue ow oh imgW imgH

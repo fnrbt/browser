@@ -498,6 +498,7 @@ module RenderService =
     let setFormValues = Browser.Paint.setFormValues
     let setCanvasFramebuffers = Browser.Paint.setCanvasFramebuffers
     let setVideoFramebuffers = Browser.Paint.setVideoFramebuffers
+    let setViewportPaintContext = Browser.Paint.setViewportPaintContext
     let paint = Browser.Paint.paint
     let translate = Browser.RendererBackend.translate
     let registerWebFont = Browser.FontCache.registerWebFont

@@ -904,9 +904,9 @@ work (per-line/cross-inline bidi, `@layer` nesting/details, quirks-mode layout c
   `background-size:%` now has typed px/percent/auto storage (`BackgroundSizeValue`) and paint resolves
   percentages against the background-origin positioning area while preserving intrinsic aspect for
   auto dimensions. `background-repeat:space/round` is parsed and planned/emitted for raster image
-  layers, including spaced gaps and rounded tile scaling. Still:
-  `background-attachment:fixed` inert; dashed/dotted
-  rounded borders render straight (`Paint.fs:1085`).
+  layers, including spaced gaps and rounded tile scaling. `background-attachment:fixed` now resolves
+  image positioning against the viewport paint area and repaints fixed-background pages when document
+  scroll changes. Still: dashed/dotted rounded borders render straight (`Paint.fs:1085`).
 
 ### Low
 - [~] Outline follows border-radius. **(experimental branch)** **When the box has a border-radius the

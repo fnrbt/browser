@@ -1839,6 +1839,67 @@ let private testBackgroundRepeatSpaceRound () =
         sprintf "parse=(%A,%A) space=%A singleSpace=%A round=%A" spaceStyle.BackgroundRepeat roundStyle.BackgroundRepeat spacePlan singleSpacePlan roundPlan
     )
 
+let private testBackgroundAttachmentFixedUsesViewport () =
+    test "background-attachment fixed uses viewport positioning area" (fun () ->
+        let oldSyncMode = Browser.ImageLoader.syncMode
+        try
+            Browser.ImageLoader.syncMode <- true
+            Platform.ImageDecode.init ignore
+            let pngPath = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "browser-fixed-bg-1x1.png")
+            if not (System.IO.File.Exists pngPath) then
+                let bytes =
+                    System.Convert.FromBase64String(
+                        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/p9sAAAAASUVORK5CYII=")
+                System.IO.File.WriteAllBytes(pngPath, bytes)
+            match Platform.ImageDecode.decodeToFramebuffer pngPath with
+            | Error err -> false, sprintf "decode failed: %s" err
+            | Ok _ ->
+                Browser.Paint.setViewportPaintContext 0.0 40.0 100.0 80.0
+                let html =
+                    sprintf """<html><head><style>
+                        body { margin: 0; }
+                        #bg {
+                            width: 100px; height: 80px;
+                            background-image: url("%s");
+                            background-size: 20px 20px;
+                            background-position: left top;
+                            background-repeat: no-repeat;
+                            background-attachment: fixed;
+                        }
+                    </style></head><body><div id="bg"></div></body></html>""" pngPath
+                let ops =
+                    let dom = Browser.HtmlParser.parse html
+                    let factory = Browser.MutableDom.createFactory()
+                    let mutableRoot = Browser.MutableDom.fromDomNode factory dom
+                    let styleCss = Browser.ResourceDomService.extractStyleText dom |> String.concat "\n"
+                    let stylesheet = Browser.CssParser.parse (Browser.UserAgentCss.css + "\n" + styleCss)
+                    let stats = Browser.IncrementalLayout.createStats()
+                    let (layoutBox, _) =
+                        Browser.IncrementalLayout.layoutIncremental
+                            mutableRoot 120.0 Map.empty stylesheet Browser.Units.Context.defaults Map.empty stats None None None [] [] [] []
+                    Browser.Paint.paint layoutBox
+                let imageRects =
+                    ops
+                    |> List.choose (function
+                        | Browser.DrawOp.DrawImage (x, y, w, h, _) -> Some (x, y, w, h)
+                        | _ -> None)
+                let parsed =
+                    computeStyleForId html "bg"
+                    |> Browser.Cascade.valueToStyle Browser.Units.Context.defaults
+                let fixedAtViewportTop =
+                    imageRects
+                    |> List.exists (fun (x, y, w, h) ->
+                        abs x < 0.0001 &&
+                        abs (y - 40.0) < 0.0001 &&
+                        abs (w - 20.0) < 0.0001 &&
+                        abs (h - 20.0) < 0.0001)
+                fixedAtViewportTop && parsed.BackgroundAttachment = Some Browser.Style.AttachFixed,
+                sprintf "attachment=%A imageRects=%A" parsed.BackgroundAttachment imageRects
+        finally
+            Browser.Paint.setViewportPaintContext 0.0 0.0 0.0 0.0
+            Browser.ImageLoader.syncMode <- oldSyncMode
+    )
+
 let private testDisplayTableColumnSizesCssTables () =
     test "display:table-column sizes CSS table columns" (fun () ->
         let html = """<html><head><style>
@@ -5112,6 +5173,7 @@ let runAll () =
     testBackgroundPositionEdgeOffsets()
     testBackgroundSizePercentResolvesAgainstOrigin()
     testBackgroundRepeatSpaceRound()
+    testBackgroundAttachmentFixedUsesViewport()
     testDisplayTableColumnSizesCssTables()
     testTablePercentCellWidthsUseTableWidth()
     testTablePercentColumnWidthsUseTableWidth()

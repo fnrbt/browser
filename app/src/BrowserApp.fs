@@ -188,7 +188,10 @@ type TabState = {
     mutable LayoutBoxMap: Map<Browser.MutableDom.NodeId, Browser.IncrementalLayout.MLayoutBox>
     mutable PendingTransitionSnapshot: Map<Browser.MutableDom.NodeId, Browser.Style.Style> option
     mutable HasStickyElements: bool
+    mutable HasFixedBackgrounds: bool
     mutable LastStickyScrollY: float
+    mutable LastFixedBackgroundScrollX: float
+    mutable LastFixedBackgroundScrollY: float
 }
 
 let private createTabState () : TabState = {
@@ -217,7 +220,10 @@ let private createTabState () : TabState = {
     LayoutBoxMap = Map.empty
     PendingTransitionSnapshot = None
     HasStickyElements = false
+    HasFixedBackgrounds = false
     LastStickyScrollY = 0.0
+    LastFixedBackgroundScrollX = 0.0
+    LastFixedBackgroundScrollY = 0.0
 }
 
 let private markContentRepaintDirty (tab: TabState) =
@@ -1162,6 +1168,11 @@ let rec private hasStickyDescendant (box: Browser.IncrementalLayout.MLayoutBox) 
     if box.style.Position = Browser.Style.Sticky then true
     else box.children |> List.exists hasStickyDescendant
 
+/// Check if any layout box has a viewport-fixed background image.
+let rec private hasFixedBackgroundDescendant (box: Browser.IncrementalLayout.MLayoutBox) : bool =
+    if box.style.BackgroundAttachment = Some Browser.Style.AttachFixed then true
+    else box.children |> List.exists hasFixedBackgroundDescendant
+
 /// Build a map from nodeId to MLayoutBox by walking the layout tree
 let rec private buildLayoutBoxMap (box: Browser.IncrementalLayout.MLayoutBox) (acc: Map<Browser.MutableDom.NodeId, Browser.IncrementalLayout.MLayoutBox>) =
     let acc = if box.nodeId > 0 then Map.add box.nodeId box acc else acc
@@ -1369,10 +1380,15 @@ let private snapshotTransitionStyles (layoutBoxMap: Map<Browser.MutableDom.NodeI
     |> Map.filter (fun _ box -> box.style.Transition.IsSome)
     |> Map.map (fun _ box -> box.style)
 
-let private updatePaintInputs (tab: TabState) =
+let private updatePaintInputs (state: BrowserState) (tab: TabState) (viewportHeight: int) =
     Browser.RenderService.setFormValues tab.FormValues
     Browser.RenderService.setCanvasFramebuffers (Some (App.BrowserDomBridge.getCanvasFramebuffers()))
     Browser.RenderService.setVideoFramebuffers (Browser.VideoService.getFramebuffers())
+    Browser.RenderService.setViewportPaintContext
+        (tab.ContentScrollX.Peek() / state.ZoomLevel)
+        (tab.ContentScrollY.Peek() / state.ZoomLevel)
+        (float state.Width / state.ZoomLevel)
+        (float viewportHeight / state.ZoomLevel)
 
 let private paintExistingLayout (state: BrowserState) (height: int) =
     let tab = getActiveTab state
@@ -1398,10 +1414,12 @@ let private paintExistingLayout (state: BrowserState) (height: int) =
             let now = animClock.Elapsed.TotalMilliseconds
             let overrides = Browser.TransitionService.buildStyleOverrides tab.ActiveAnimations tab.ActiveTransitions now
             Browser.RenderService.setStyleOverrides overrides
-            updatePaintInputs tab
+            updatePaintInputs state tab height
             let ops = Browser.RenderService.paint paintBox
             logStage "paint"
             tab.ContentCmds <- Browser.RenderService.translate ops
+            tab.LastFixedBackgroundScrollX <- tab.ContentScrollX.Peek()
+            tab.LastFixedBackgroundScrollY <- tab.ContentScrollY.Peek()
             logStage "translate"
         with ex ->
             eprintfn "HTML repaint error: %O" ex
@@ -1483,6 +1501,7 @@ let private updateContent (state: BrowserState) (width: int) (height: int) =
 
             // Detect and apply sticky positioning fixup
             tab.HasStickyElements <- hasStickyDescendant layoutBox
+            tab.HasFixedBackgrounds <- hasFixedBackgroundDescendant layoutBox
             let scrollY = tab.ContentScrollY.Peek()
             let viewportH = float height
             let paintBox =
@@ -1492,10 +1511,12 @@ let private updateContent (state: BrowserState) (width: int) (height: int) =
                 else layoutBox
 
             Browser.SelectionService.setDomRoot domRoot
-            updatePaintInputs tab
+            updatePaintInputs state tab height
             let ops = Browser.RenderService.paint paintBox
             logStage "paint"
             tab.ContentCmds <- Browser.RenderService.translate ops
+            tab.LastFixedBackgroundScrollX <- tab.ContentScrollX.Peek()
+            tab.LastFixedBackgroundScrollY <- tab.ContentScrollY.Peek()
             logStage "translate"
         with ex ->
             eprintfn "HTML render error: %O" ex
@@ -2495,6 +2516,12 @@ let private render (state: BrowserState) (width: int) (height: int) : Cmd list =
     let tab = getActiveTab state
     let chromeH = int Chrome.chromeHeight
 
+    if tab.HasFixedBackgrounds && not tab.ContentDirty then
+        let curScrollX = tab.ContentScrollX.Peek()
+        let curScrollY = tab.ContentScrollY.Peek()
+        if curScrollX <> tab.LastFixedBackgroundScrollX || curScrollY <> tab.LastFixedBackgroundScrollY then
+            tab.ContentRepaintDirty <- true
+
     // Re-render content if dirty
     let wasDirty = tab.ContentDirty || tab.ContentRepaintDirty
     if tab.ContentDirty then
@@ -2511,9 +2538,11 @@ let private render (state: BrowserState) (width: int) (height: int) : Cmd list =
             | Some layoutBox ->
                 let viewportH = float (height - chromeH)
                 let paintBox = applyStickyFixup curScroll viewportH layoutBox
-                updatePaintInputs tab
+                updatePaintInputs state tab (height - chromeH)
                 let ops = Browser.RenderService.paint paintBox
                 tab.ContentCmds <- Browser.RenderService.translate ops
+                tab.LastFixedBackgroundScrollX <- tab.ContentScrollX.Peek()
+                tab.LastFixedBackgroundScrollY <- tab.ContentScrollY.Peek()
             | None -> ()
 
     let zoom = state.ZoomLevel
@@ -3218,6 +3247,11 @@ let run (argv: string array) =
             let tab = getActiveTab state
             if Platform.VideoDecode.hasPlayingSession() then
                 markContentRepaintDirty tab
+            if tab.HasFixedBackgrounds && not tab.ContentDirty then
+                let curScrollX = tab.ContentScrollX.Peek()
+                let curScrollY = tab.ContentScrollY.Peek()
+                if curScrollX <> tab.LastFixedBackgroundScrollX || curScrollY <> tab.LastFixedBackgroundScrollY then
+                    tab.ContentRepaintDirty <- true
             if tab.ContentDirty then
                 updateContent state width height
             elif tab.ContentRepaintDirty then
