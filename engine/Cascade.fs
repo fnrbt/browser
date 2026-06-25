@@ -68,6 +68,7 @@ type IndexedStyleSheetItem = {
 /// Container query context for @container evaluation
 type ContainerInfo = {
     Name: string option
+    ContainerType: string
     Width: float
     Height: float
 }

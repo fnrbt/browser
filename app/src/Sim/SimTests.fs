@@ -2647,6 +2647,45 @@ let private testCssCalcPercentageAxisResolution () =
             style.Width style.Height style.Left style.Right style.Top style.Bottom noHeightStyle.Height noHeightStyle.Top calcNoPercentHeight.Height
     )
 
+let private testCssContainerRelativeLengthUnits () =
+    test "CSS container query length units resolve per axis" (fun () ->
+        let close a b = abs (a - b) < 0.01
+        let value s = Browser.CssParser.parseValue s
+        let computed =
+            Map.ofList [
+                "width", value "50cqw"
+                "height", value "25cqh"
+                "margin-left", value "10cqi"
+                "margin-top", value "20cqb"
+                "padding-left", value "5cqmin"
+                "padding-right", value "5cqmax"
+            ]
+        let ctx =
+            { Browser.Units.Context.defaults with
+                ViewportWidth = 800.0
+                ViewportHeight = 600.0
+                QueryContainerWidth = Some 200.0
+                QueryContainerHeight = Some 100.0 }
+        let style = Browser.Cascade.valueToStyle ctx computed
+        let fallback = Browser.Cascade.valueToStyle { ctx with QueryContainerWidth = None; QueryContainerHeight = None } computed
+        let passed =
+            style.Width |> Option.exists (close 100.0)
+            && style.Height |> Option.exists (close 25.0)
+            && close style.BoxModel.Margin.Left 20.0
+            && close style.BoxModel.Margin.Top 20.0
+            && close style.BoxModel.Padding.Left 5.0
+            && close style.BoxModel.Padding.Right 10.0
+            && fallback.Width |> Option.exists (close 400.0)
+            && fallback.Height |> Option.exists (close 150.0)
+            && close fallback.BoxModel.Padding.Left 30.0
+            && close fallback.BoxModel.Padding.Right 40.0
+        passed,
+        sprintf "style=(w=%A h=%A ml=%.1f mt=%.1f pl=%.1f pr=%.1f) fallback=(w=%A h=%A pl=%.1f pr=%.1f)"
+            style.Width style.Height style.BoxModel.Margin.Left style.BoxModel.Margin.Top
+            style.BoxModel.Padding.Left style.BoxModel.Padding.Right
+            fallback.Width fallback.Height fallback.BoxModel.Padding.Left fallback.BoxModel.Padding.Right
+    )
+
 let private testFontRelativeLengthUnits () =
     test "CSS length units cap/ic/lh/rlh resolve from unit context" (fun () ->
         let close a b = abs (a - b) < 0.01
@@ -3920,6 +3959,43 @@ let private testContainerQueryBlockAxis () =
             // container-type: size with height: 300px → min-height: 200px matches → green
             let passed = c.style.BackgroundColor = Some { R = 0uy; G = 128uy; B = 0uy; A = 255uy }
             passed, sprintf "bg=%A (expect green)" c.style.BackgroundColor
+        | None -> false, "Could not find child box"
+    )
+
+let private testContainerRelativeUnitsInLayout () =
+    test "@container: cq units use nearest eligible ancestor" (fun () ->
+        let html = """<html><head><style>
+            body { margin: 0; }
+            .outer { container-type: inline-size; width: 400px; height: 300px; }
+            .inner { container-type: size; width: 200px; height: 100px; }
+            .child {
+                width: 50cqw;
+                height: 25cqh;
+                margin-left: 10cqi;
+                margin-top: 20cqb;
+                padding-left: 5cqmin;
+                padding-right: 5cqmax;
+                box-sizing: border-box;
+            }
+        </style></head><body>
+            <div class="outer"><div class="inner"><div class="child">Hi</div></div></div>
+        </body></html>"""
+        let root = layoutFor html 800.0
+        let child = findBoxByTag "div" 2 root
+        match child with
+        | Some c ->
+            let close a b = abs (a - b) < 1.0
+            let passed =
+                close c.style.Width.Value 100.0
+                && close c.style.Height.Value 25.0
+                && close c.style.BoxModel.Margin.Left 20.0
+                && close c.style.BoxModel.Margin.Top 20.0
+                && close c.style.BoxModel.Padding.Left 5.0
+                && close c.style.BoxModel.Padding.Right 10.0
+            passed,
+            sprintf "w=%A h=%A margin=(%.1f,%.1f) padding=(%.1f,%.1f)"
+                c.style.Width c.style.Height c.style.BoxModel.Margin.Left c.style.BoxModel.Margin.Top
+                c.style.BoxModel.Padding.Left c.style.BoxModel.Padding.Right
         | None -> false, "Could not find child box"
     )
 
@@ -5455,6 +5531,7 @@ let runAll () =
     testTransitionCommaSeparated()
     testStyleCacheIncludesUnitContext()
     testCssCalcPercentageAxisResolution()
+    testCssContainerRelativeLengthUnits()
     testFontRelativeLengthUnits()
     testCssNestedMathFunctions()
     testRelativeFontSizeKeywords()
@@ -5507,6 +5584,7 @@ let runAll () =
     testContainerQueryNoContainer()
     testContainerShorthandParsing()
     testContainerQueryBlockAxis()
+    testContainerRelativeUnitsInLayout()
 
     printfn ""
     printfn "--- Subgrid Rows ---"

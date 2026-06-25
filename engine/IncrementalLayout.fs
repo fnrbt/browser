@@ -23,6 +23,14 @@ let mutable private parentGridRows: float[] option = None
 let mutable private parentGridGap: float = 0.0
 /// Container query context: list of ancestor containers (nearest first)
 let mutable private containerStack: Cascade.ContainerInfo list = []
+let private queryContainerWidth () =
+    containerStack
+    |> List.tryFind (fun c -> c.ContainerType = "inline-size" || c.ContainerType = "size")
+    |> Option.map (fun c -> c.Width)
+let private queryContainerHeight () =
+    containerStack
+    |> List.tryFind (fun c -> c.ContainerType = "size")
+    |> Option.map (fun c -> c.Height)
 /// Animation/transition style overrides: applied during layout for layout-affecting properties
 let mutable private animStyleOverrides: Map<MutableDom.NodeId, Style.Style> = Map.empty
 let setAnimStyleOverrides (s: Map<MutableDom.NodeId, Style.Style>) = animStyleOverrides <- s
@@ -1129,8 +1137,13 @@ let rec private layoutIncrementalWithBidi
             Cascade.IsRoot = isRoot
             Cascade.HasFocusedDescendant = hasFocusedDesc
         }
-        // Update context with containing width for percentage resolution
-        let ctxWithContaining = { ctx with ContainingWidth = Some availWidth }
+        // Update context with containing width for percentage resolution and the
+        // nearest eligible query-container sizes for cq* units.
+        let ctxWithContaining =
+            { ctx with
+                ContainingWidth = Some availWidth
+                QueryContainerWidth = queryContainerWidth ()
+                QueryContainerHeight = queryContainerHeight () }
         let styleStart = if stats.traceProfile then Stopwatch.GetTimestamp() else 0L
         let (style, computedMap) =
             if isComment then
@@ -1399,6 +1412,7 @@ let rec private layoutIncrementalWithBidi
                     else 0.0
                 let info : Cascade.ContainerInfo = {
                     Name = style.ContainerName
+                    ContainerType = style.ContainerType.Value
                     Width = ownWidth
                     Height = containerHeight
                 }

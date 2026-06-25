@@ -402,10 +402,11 @@ work (per-line/cross-inline bidi, `@layer` nesting/details, quirks-mode layout c
   ButtonFace/Text/Border, Field/Text, Highlight(Text), GrayText, Mark(Text), LinkText,
   AccentColor…) as light-scheme defaults in `namedColors`.**
 - [~] Missing length units. **Added `pc`, `Q`, logical `vi`/`vb`, small/large/dynamic
-  viewport units (`svw/lvw/dvw/svh/…/dvmax`), plus `cap`, `ic`, `lh`, and `rlh` through
-  `Units.Context` font-metric ratios/current-root line-height.** Still TODO: container units
-  `cq*` (need container context); `ch`/`ex`/`cap`/`ic` use fallback ratios until real font
-  metrics are threaded into unit resolution.
+  viewport units (`svw/lvw/dvw/svh/…/dvmax`), `cq*` container query units with per-axis
+  nearest eligible query-container context and small-viewport fallback, plus `cap`, `ic`,
+  `lh`, and `rlh` through `Units.Context` font-metric ratios/current-root line-height.**
+  Still TODO: `ch`/`ex`/`cap`/`ic` use fallback ratios until real font metrics are threaded
+  into unit resolution.
 - [~] `calc()` now type-checks (`evalCalcTyped`, CSS Values §10): `+`/`-` require matching
   types, `*` needs ≥1 number (length·length invalid), `/` needs a number divisor. `calc(10px+5)`,
   `calc(2px*3px)`, `calc(100px/2px)` now evaluate to invalid (`None`) instead of a nonsense

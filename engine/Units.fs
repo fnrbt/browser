@@ -21,6 +21,10 @@ type Context = {
     ContainingWidth: float option
     /// Parent height (for % in heights)
     ContainingHeight: float option
+    /// Nearest query container inline/width axis in px (for cqw/cqi/cqmin/cqmax)
+    QueryContainerWidth: float option
+    /// Nearest query container block/height axis in px (for cqh/cqb/cqmin/cqmax)
+    QueryContainerHeight: float option
     /// Width of "0" character as ratio of FontSize (for ch unit)
     /// Default 0.5 is typical for proportional fonts
     ChRatio: float
@@ -45,6 +49,8 @@ module Context =
         ViewportHeight = 600.0
         ContainingWidth = None
         ContainingHeight = None
+        QueryContainerWidth = None
+        QueryContainerHeight = None
         ChRatio = 0.5   // Typical for proportional fonts
         ExRatio = 0.5   // X-height is typically ~0.5em
         CapRatio = 0.7  // Cap-height fallback
@@ -56,6 +62,8 @@ module Context =
         { ctx with FontSize = size; LineHeight = lineHeight }
     let withContainingWidth w (ctx: Context) = { ctx with ContainingWidth = Some w }
     let withContainingHeight h (ctx: Context) = { ctx with ContainingHeight = Some h }
+    let withQueryContainer width height (ctx: Context) =
+        { ctx with QueryContainerWidth = width; QueryContainerHeight = height }
 
 /// Convert length with unit to pixels. `percentageBase` overrides the default
 /// width-based percentage basis for contexts such as height/top/bottom.
@@ -94,6 +102,22 @@ let lengthToPixelsWithPercentageBase (percentageBase: float option) (ctx: Contex
         Some (v / 100.0 * min ctx.ViewportWidth ctx.ViewportHeight)
     | "vmax" | "svmax" | "lvmax" | "dvmax" ->
         Some (v / 100.0 * max ctx.ViewportWidth ctx.ViewportHeight)
+    // Container query length units. In horizontal-tb, inline=width and block=height.
+    // If no eligible query container exists on an axis, CSS Conditional 5 falls back
+    // to the small viewport size for that axis; this engine has no viewport chrome
+    // distinction, so sv* equals the current viewport dimensions.
+    | "cqw" | "cqi" ->
+        Some (v / 100.0 * (ctx.QueryContainerWidth |> Option.defaultValue ctx.ViewportWidth))
+    | "cqh" | "cqb" ->
+        Some (v / 100.0 * (ctx.QueryContainerHeight |> Option.defaultValue ctx.ViewportHeight))
+    | "cqmin" ->
+        let inlineSize = ctx.QueryContainerWidth |> Option.defaultValue ctx.ViewportWidth
+        let blockSize = ctx.QueryContainerHeight |> Option.defaultValue ctx.ViewportHeight
+        Some (v / 100.0 * min inlineSize blockSize)
+    | "cqmax" ->
+        let inlineSize = ctx.QueryContainerWidth |> Option.defaultValue ctx.ViewportWidth
+        let blockSize = ctx.QueryContainerHeight |> Option.defaultValue ctx.ViewportHeight
+        Some (v / 100.0 * max inlineSize blockSize)
     | _ -> None  // Unknown unit
 
 /// Convert length with unit to pixels
