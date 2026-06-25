@@ -634,9 +634,10 @@ work (per-line/cross-inline bidi, `@layer` nesting/details, quirks-mode layout c
   stable vertical gutters reserve inline content space in horizontal writing mode. Still open:
   exact classic-vs-overlay scrollbar metrics and vertical writing-mode gutter placement.
 - [~] Intrinsic-size keywords `min-content/max-content/fit-content` unimplemented. **(experimental)
-  `width: max/min/fit-content` now shrink-to-fit the content via `WidthKeyword` (exact for
-  non-wrapping content; min-content approximated as max-content). Verified: 137/137 sim + visual.**
-  Height intrinsic keywords and true unconstrained min-content relayout still TODO.
+  `width: max/min/fit-content` now shrink-to-fit the content via `WidthKeyword`; `height:
+  max/min/fit-content` now preserves `HeightKeyword` and resolves to measured content height for
+  normal non-replaced boxes. Verified by sim.** Remaining: true unconstrained min-content relayout
+  (current min-content approximation matches max-content for both axes).
 - [~] `vertical-align`: **`sub`/`super` implemented (subscripts lower ~0.2em, superscripts
   raise ~0.33em; `%` offsets parsed) — verified in-browser (H₂O, mc², footnotes, explicit
   super/sub spans).** `text-top`/`text-bottom` now align inline boxes against the line text

@@ -3539,6 +3539,46 @@ let private testFlexGridItemsBlockifyDisplay () =
             (displayOf "gridInlineGrid") (displayOf "gridInlineTable")
     )
 
+let private testHeightIntrinsicKeywordsUseContentHeight () =
+    test "height intrinsic keywords preserve keyword and use content height" (fun () ->
+        let html = """<html><head><style>
+            body { margin: 0; }
+            #target { height: max-content; padding: 3px; border-width: 2px; border-style: solid; }
+            #minc { height: min-content; }
+            #fitc { height: fit-content; }
+            .child { height: 20px; width: 10px; }
+        </style></head><body>
+            <div id="target"><div class="child"></div></div>
+            <div id="minc"><div class="child"></div></div>
+            <div id="fitc"><div class="child"></div></div>
+        </body></html>"""
+        let targetStyle =
+            computeStyleForId html "target"
+            |> Browser.Cascade.valueToStyle Browser.Units.Context.defaults
+        let minStyle =
+            computeStyleForId html "minc"
+            |> Browser.Cascade.valueToStyle Browser.Units.Context.defaults
+        let fitStyle =
+            computeStyleForId html "fitc"
+            |> Browser.Cascade.valueToStyle Browser.Units.Context.defaults
+        let root = layoutFor html 200.0
+        let rec findById id (box: Browser.IncrementalLayout.MLayoutBox) =
+            if box.attrs.TryFind "id" = Some id then Some box
+            else box.children |> List.tryPick (findById id)
+        match findById "target" root with
+        | Some target ->
+            let keywordOk =
+                targetStyle.Height.IsNone
+                && targetStyle.HeightKeyword = Some Browser.Style.MaxContent
+                && minStyle.HeightKeyword = Some Browser.Style.MinContent
+                && fitStyle.HeightKeyword = Some Browser.Style.FitContent
+            let heightOk = abs (target.height - 30.0) < 1.0
+            keywordOk && heightOk,
+            sprintf "targetHeight=%.1f targetKeyword=%A minKeyword=%A fitKeyword=%A"
+                target.height targetStyle.HeightKeyword minStyle.HeightKeyword fitStyle.HeightKeyword
+        | None -> false, "target not found"
+    )
+
 /// Find a layout box by tag and occurrence index (0-based)
 let rec private findBoxByTag (tag: string) (idx: int) (box: Browser.IncrementalLayout.MLayoutBox) : Browser.IncrementalLayout.MLayoutBox option =
     let mutable found = ResizeArray<Browser.IncrementalLayout.MLayoutBox>()
@@ -5924,6 +5964,7 @@ let runAll () =
     testFlexboxGap()
     testNestedFlexbox()
     testFlexGridItemsBlockifyDisplay()
+    testHeightIntrinsicKeywordsUseContentHeight()
     testFlexBaselineAlignment()
     testInlineBlockLayout()
     testCssClassSelector()

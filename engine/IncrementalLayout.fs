@@ -4300,13 +4300,20 @@ let rec private layoutIncrementalWithBidi
                         if overflowY = Visible then max specH contentHeight
                         else specH
                     | None ->
-                        // If aspect-ratio is set and we have a width, calculate height from it
-                        match style.AspectRatio with
-                        | Some (ratioW, ratioH) when ratioW > 0.0 ->
-                            let contentW = width - padding.Left - padding.Right - borderH
-                            let computedH = contentW * ratioH / ratioW
-                            computedH + padding.Top + padding.Bottom + borderV
-                        | _ -> contentHeight
+                        match style.HeightKeyword with
+                        // Approximate intrinsic block sizes from the measured content height.
+                        // True min-content needs a separate constrained relayout, matching the
+                        // current width-keyword approximation.
+                        | Some Style.MaxContent | Some Style.MinContent | Some Style.FitContent ->
+                            contentHeight
+                        | None ->
+                            // If aspect-ratio is set and we have a width, calculate height from it
+                            match style.AspectRatio with
+                            | Some (ratioW, ratioH) when ratioW > 0.0 ->
+                                let contentW = width - padding.Left - padding.Right - borderH
+                                let computedH = contentW * ratioH / ratioW
+                                computedH + padding.Top + padding.Bottom + borderV
+                            | _ -> contentHeight
 
             // Apply min/max height constraints
             let height =

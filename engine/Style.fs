@@ -300,6 +300,7 @@ type Style = {
     Width: float option
     WidthKeyword: IntrinsicSize option   // width: min/max/fit-content (when set, Width is None)
     Height: float option
+    HeightKeyword: IntrinsicSize option  // height: min/max/fit-content (when set, Height is None)
     BoxModel: BoxModel.BoxModel
     Color: Color
     BackgroundColor: Color option
@@ -530,6 +531,7 @@ module Style =
         Width = None
         WidthKeyword = None
         Height = None
+        HeightKeyword = None
         BoxModel = BoxModel.BoxModel.defaults
         Color = Color.black
         BackgroundColor = None
