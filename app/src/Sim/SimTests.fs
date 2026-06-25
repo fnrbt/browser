@@ -4748,6 +4748,25 @@ let private testRoundedDashedDottedBordersUseRoundedStroke () =
                 roundedStrokeCount dashPatternCount straightLineCount
     )
 
+let private testEllipticalBorderAndOutlineUseStrokePath () =
+    test "elliptical border-radius strokes use path arcs" (fun () ->
+        let html = """<html><head><style>
+            body { margin: 0; }
+            #border { width: 80px; height: 40px; border: 4px solid red; border-radius: 20px / 10px; }
+            #outline { width: 80px; height: 40px; margin-top: 20px; outline: 4px solid blue; outline-offset: 2px; border-radius: 20px / 10px; }
+        </style></head><body><div id="border"></div><div id="outline"></div></body></html>"""
+        let (ops, _, _) = paintOpsFor html 140.0
+        let paths =
+            ops
+            |> List.choose (function
+                | Browser.DrawOp.StrokePath path -> Some path
+                | _ -> None)
+        let borderPathOk = paths |> List.exists (fun p -> p.Contains("A18 8"))
+        let outlinePathOk = paths |> List.exists (fun p -> p.Contains("A24 14"))
+        borderPathOk && outlinePathOk,
+        sprintf "paths=%A" paths
+    )
+
 let private testBorderImageRepeatModesTileEdges () =
     test "border-image repeat/round/space tile edges" (fun () ->
         let oldSyncMode = Browser.ImageLoader.syncMode
@@ -5866,6 +5885,7 @@ let runAll () =
     testScrollbarGutterStableReservesInlineSpace()
     testBackgroundImageClipsToBorderRadius()
     testRoundedDashedDottedBordersUseRoundedStroke()
+    testEllipticalBorderAndOutlineUseStrokePath()
     testBorderImageRepeatModesTileEdges()
     testBorderImageWidthOutsetAffectsPaintArea()
     testOrderedListPresentationalHints()

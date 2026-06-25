@@ -375,6 +375,37 @@ let fillRectWithRadius (x: float) (y: float) (w: float) (h: float) (style: Style
     | None ->
         FillRect(x, y, w, h)
 
+let private adjustRadiusPair delta ((rx, ry): float * float) =
+    (max 0.0 (rx + delta), max 0.0 (ry + delta))
+
+let private isUniformCircular ((tlx, tly), (trx, try_), (brx, bry), (blx, bly)) =
+    tlx = tly && trx = try_ && brx = bry && blx = bly &&
+    tlx = trx && trx = brx && brx = blx
+
+let private fillRectWithRadiusDelta (x: float) (y: float) (w: float) (h: float) (style: Style.Style) (delta: float) : DrawOp =
+    match getCornerRadiiXY style with
+    | Some (tl, tr, br, bl) ->
+        let tl, tr, br, bl = adjustRadiusPair delta tl, adjustRadiusPair delta tr, adjustRadiusPair delta br, adjustRadiusPair delta bl
+        if isUniformCircular (tl, tr, br, bl) then
+            let r = fst tl
+            FillRoundRect(x, y, w, h, r)
+        else
+            FillPath(roundedRectPathDataXY x y w h tl tr br bl, DrawOp.NonZero)
+    | None ->
+        FillRect(x, y, w, h)
+
+let private strokeRectWithRadiusDelta (x: float) (y: float) (w: float) (h: float) (style: Style.Style) (delta: float) : DrawOp =
+    match getCornerRadiiXY style with
+    | Some (tl, tr, br, bl) ->
+        let tl, tr, br, bl = adjustRadiusPair delta tl, adjustRadiusPair delta tr, adjustRadiusPair delta br, adjustRadiusPair delta bl
+        if isUniformCircular (tl, tr, br, bl) then
+            let r = fst tl
+            StrokeRoundRect(x, y, w, h, r)
+        else
+            StrokePath(roundedRectPathDataXY x y w h tl tr br bl)
+    | None ->
+        StrokeRoundRect(x, y, w, h, 0.0)
+
 /// Calculate background image dimensions based on background-size
 let calculateBackgroundSize (bgSize: Style.BackgroundSize option) (boxWidth: float) (boxHeight: float) (imgWidth: float) (imgHeight: float) : float * float =
     match bgSize with
@@ -1323,7 +1354,6 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
         let uniformColor = borders.Top.Color = borders.Right.Color && borders.Right.Color = borders.Bottom.Color && borders.Bottom.Color = borders.Left.Color
 
         if hasRadius && allSolid && uniformWidth && uniformColor then
-            let r = match getCornerRadii style with Some (tl, _, _, _) -> tl | None -> 0.0
             // The "fill the whole border-box with border colour, then fill the
             // inner padding-box with the background" technique avoids AA seams at
             // the corners — but it only works for an OPAQUE background. For a
@@ -1335,12 +1365,11 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
             let bgOpaque = match style.BackgroundColor with Some bg -> bg.A >= 255uy | None -> false
             if bgOpaque then
                 ops.Add(SetFillColor borders.Top.Color)
-                ops.Add(FillRoundRect(x, bgY, box.width, bgH, r))
+                ops.Add(fillRectWithRadiusDelta x bgY box.width bgH style 0.0)
                 match style.BackgroundColor with
                 | Some bg ->
-                    let innerR = max 0.0 (r - bT)
                     ops.Add(SetFillColor bg)
-                    ops.Add(FillRoundRect(x + bT, bgY + bT, box.width - bT * 2.0, bgH - bT * 2.0, innerR))
+                    ops.Add(fillRectWithRadiusDelta (x + bT) (bgY + bT) (box.width - bT * 2.0) (bgH - bT * 2.0) style (-bT))
                 | None -> ()
             else
                 // Stroke the border ring centred on the border path, leaving the
@@ -1348,9 +1377,8 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
                 let half = bT / 2.0
                 ops.Add(SetStrokeColor borders.Top.Color)
                 ops.Add(SetLineWidth bT)
-                ops.Add(StrokeRoundRect(x + half, bgY + half, box.width - bT, bgH - bT, max 0.0 (r - half)))
+                ops.Add(strokeRectWithRadiusDelta (x + half) (bgY + half) (box.width - bT) (bgH - bT) style (-half))
         elif hasRadius && uniformStyle && uniformWidth && uniformColor && (borders.Top.Style = BoxModel.Dashed || borders.Top.Style = BoxModel.Dotted) then
-            let r = match getCornerRadii style with Some (tl, _, _, _) -> tl | None -> 0.0
             let half = bT / 2.0
             let dashPattern, cap =
                 match borders.Top.Style with
@@ -1361,13 +1389,11 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
             ops.Add(SetLineWidth bT)
             ops.Add(SetStrokeCap cap)
             ops.Add(SetStrokeDashArray(dashPattern, 0.0))
-            ops.Add(StrokeRoundRect(x + half, bgY + half, box.width - bT, bgH - bT, max 0.0 (r - half)))
+            ops.Add(strokeRectWithRadiusDelta (x + half) (bgY + half) (box.width - bT) (bgH - bT) style (-half))
             ops.Add(Restore)
         elif hasRadius && allSolid && uniformWidth then
             // Non-uniform color border with radius: draw per-side using clip regions
-            let r = match getCornerRadii style with Some (tl, _, _, _) -> tl | None -> 0.0
             let half = bT / 2.0
-            let strokeR = max 0.0 (r - half)
             let sx = x + half
             let sy = bgY + half
             let sw = box.width - bT
@@ -1377,28 +1403,28 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
                 ops.Add(SaveClip(x, bgY, box.width, bgH / 2.0))
                 ops.Add(SetStrokeColor borders.Top.Color)
                 ops.Add(SetLineWidth bT)
-                ops.Add(StrokeRoundRect(sx, sy, sw, sh, strokeR))
+                ops.Add(strokeRectWithRadiusDelta sx sy sw sh style (-half))
                 ops.Add(RestoreClip)
             // Bottom side: clip to lower half
             if borders.Bottom.Style <> BoxModel.NoBorder && bB > 0.0 then
                 ops.Add(SaveClip(x, bgY + bgH / 2.0, box.width, bgH / 2.0))
                 ops.Add(SetStrokeColor borders.Bottom.Color)
                 ops.Add(SetLineWidth bT)
-                ops.Add(StrokeRoundRect(sx, sy, sw, sh, strokeR))
+                ops.Add(strokeRectWithRadiusDelta sx sy sw sh style (-half))
                 ops.Add(RestoreClip)
             // Right side: clip to right half
             if borders.Right.Style <> BoxModel.NoBorder && bR > 0.0 then
                 ops.Add(SaveClip(x + box.width / 2.0, bgY, box.width / 2.0, bgH))
                 ops.Add(SetStrokeColor borders.Right.Color)
                 ops.Add(SetLineWidth bT)
-                ops.Add(StrokeRoundRect(sx, sy, sw, sh, strokeR))
+                ops.Add(strokeRectWithRadiusDelta sx sy sw sh style (-half))
                 ops.Add(RestoreClip)
             // Left side: clip to left half
             if borders.Left.Style <> BoxModel.NoBorder && bL > 0.0 then
                 ops.Add(SaveClip(x, bgY, box.width / 2.0, bgH))
                 ops.Add(SetStrokeColor borders.Left.Color)
                 ops.Add(SetLineWidth bT)
-                ops.Add(StrokeRoundRect(sx, sy, sw, sh, strokeR))
+                ops.Add(strokeRectWithRadiusDelta sx sy sw sh style (-half))
                 ops.Add(RestoreClip)
         else
             // Per-side border drawing (no radius support for mixed borders).
@@ -1647,9 +1673,8 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
             // When the box has a border-radius the outline follows the rounded corners
             // (its radius grows by the outline offset); otherwise four straight lines.
             match getCornerRadii style with
-            | Some (tl, _, _, _) when tl > 0.0 ->
-                let r = tl + outlineOffset + outlineWidth / 2.0
-                ops.Add(StrokeRoundRect(ox, oy, ow, oh, max 0.0 r))
+            | Some _ ->
+                ops.Add(strokeRectWithRadiusDelta ox oy ow oh style (outlineOffset + outlineWidth / 2.0))
             | _ ->
                 ops.Add(DrawLine(ox, oy, ox + ow, oy, outlineLineStyle))  // Top
                 ops.Add(DrawLine(ox + ow, oy, ox + ow, oy + oh, outlineLineStyle))  // Right

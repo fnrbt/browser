@@ -903,11 +903,12 @@ work (per-line/cross-inline bidi, `@layer` nesting/details, quirks-mode layout c
 - [x] `groove/ridge/inset/outset` render as nothing. **Added `Groove/Ridge/Inset/Outset/
   Hidden` to `BorderStyle`; parse them in `parseBorderStyle`; Paint renders 3D bevels via
   per-side light/dark shading (`bevelColor`).** (groove≈inset / ridge≈outset single-tone.)
-- [~] Multi-value `border-radius` dropped — shorthand assigned the whole string to all 4
+- [x] Multi-value `border-radius` dropped — shorthand assigned the whole string to all 4
   corners. **Fixed: splits 1-4 values per corner (`30px 30px 0 0` rounds top only, `0 30px 0
   30px` the diagonal, `50%` a circle); elliptical `<h> / <v>` now renders real elliptical
   corners (clip + background fill) — see the experimental branch. Background image layers now
-  clip to the resolved border radius.** Elliptical border *strokes* still circular.
+  clip to the resolved border radius. Elliptical/per-corner border strokes now emit `StrokePath`
+  rounded-rect arcs instead of collapsing to a circular `StrokeRoundRect`.**
 
 ### Med-High
 - [x] `thin/medium/thick`→0px; initial `border-width` 0 not `medium`. **`parseBorderWidth`
@@ -946,10 +947,11 @@ work (per-line/cross-inline bidi, `@layer` nesting/details, quirks-mode layout c
   patterns instead of straight per-side lines.
 
 ### Low
-- [~] Outline follows border-radius. **(experimental branch)** **When the box has a border-radius the
+- [x] Outline follows border-radius. **(experimental branch)** **When the box has a border-radius the
   outline is now stroked as a rounded rect (radius = border-radius + outline-offset + half the outline
   width) instead of four straight lines; square boxes keep the straight-line path. Verified headlessly
   (a `border-radius:24px` box with `outline` + `outline-offset` shows a rounded outline) + sim 137/137,
-  storage 44/44 (`Paint.fs:1265`).** Non-mitered border corner seams still pending.
+  storage 44/44 (`Paint.fs:1265`). Per-corner/elliptical outline radii now also emit `StrokePath`
+  rounded-rect arcs.**
 - [x] **Correct**: multiple box-shadows, paint order, gradient layer stacking, per-side border
   colors + `currentColor`, overflow clip to rounded corners for color/gradient.
