@@ -1520,6 +1520,28 @@ let private testDisplayTableColumnSizesCssTables () =
         passed, sprintf "red=%d green=%d earlyGreen=%d" redCount greenCount gapGreen
     )
 
+let private testTablePercentCellWidthsUseTableWidth () =
+    test "table percentage cell widths use table width" (fun () ->
+        let html = """<html><head><style>
+            body { margin: 0; background: white; }
+            table { width: 200px; border-spacing: 0; table-layout: auto; margin: 0; }
+            td { height: 20px; padding: 0; }
+            .cellpct td:first-child { width: 50%; background: red; }
+            .cellpct td:last-child { background: green; }
+        </style></head><body>
+            <table class="cellpct"><tr><td></td><td></td></tr></table>
+        </body></html>"""
+        let fb = renderOnce html 260 40
+        let red = Color.rgba 255uy 0uy 0uy 255uy
+        let green = Color.rgba 0uy 128uy 0uy 255uy
+        let cellRed = countColor fb 5 5 90 10 red 30
+        let cellRedLeak = countColor fb 120 5 50 10 red 30
+        let cellGreen = countColor fb 130 5 50 10 green 30
+        let passed = cellRed > 800 && cellRedLeak = 0 && cellGreen > 400
+        passed,
+        sprintf "cellRed=%d cellLeak=%d cellGreen=%d" cellRed cellRedLeak cellGreen
+    )
+
 let private testInlineTableStaysInlineLevel () =
     test "display:inline-table keeps table layout but participates inline" (fun () ->
         let computed =
@@ -3606,6 +3628,7 @@ let private testDetectTransitions () =
         let style2 = { style1 with BackgroundColor = Some { R = 0uy; G = 0uy; B = 255uy; A = 255uy } }
         let box1 : Browser.IncrementalLayout.MLayoutBox = {
             nodeId = 10; tag = "div"; text = None; attrs = Map.empty
+            computed = Map.empty
             style = style2; x = 0.0; y = 0.0; width = 100.0; height = 50.0
             children = []; recomputed = true }
         let prevStyles = Map.ofList [ (10, style1) ]
@@ -4041,6 +4064,7 @@ let runAll () =
     testAllShorthandResetsKnownLonghands()
     testBackgroundShorthandContentBoxClip()
     testDisplayTableColumnSizesCssTables()
+    testTablePercentCellWidthsUseTableWidth()
     testInlineTableStaysInlineLevel()
     testRunInDisplayComputed()
     testDisplayOverridesSemanticListMarker()

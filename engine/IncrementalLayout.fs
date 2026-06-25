@@ -85,6 +85,7 @@ type MLayoutBox = {
     tag: string             // Element tag or "text"
     text: string option     // Content (for text nodes)
     attrs: Map<string, string>  // Element attributes (for img src, etc.)
+    computed: Map<string, Value>
     style: Style.Style
     x: float
     y: float
@@ -463,6 +464,7 @@ let createPseudoElementBox (pseudoStyle: Style.Style) (text: string) (availWidth
             tag = "pseudo"
             text = if isEmpty then None else Some text
             attrs = Map.empty
+            computed = Map.empty
             style = pseudoStyle
             x = 0.0
             y = 0.0
@@ -799,6 +801,7 @@ let layoutInlineFormattingContextWithFloatsAndLast
                     tag = "text"
                     text = Some text
                     attrs = Map.empty
+                    computed = Map.empty
                     style = style
                     x = padding.Left + leftOffset + xOffset
                     y = lineY + yOffset
@@ -1166,6 +1169,7 @@ let rec layoutIncremental
             // render bookkeeping.
             let box = {
                 nodeId = 0; tag = "comment"; text = None; attrs = Map.empty
+                computed = computedMap
                 style = style; x = 0.0; y = 0.0; width = 0.0; height = 0.0
                 children = []; recomputed = true
             }
@@ -1194,6 +1198,7 @@ let rec layoutIncremental
             // Text boxes use measured width (for inline flow) - text-align handled by parent
             let box = {
                 nodeId = node.id; tag = "text"; text = Some textContent; attrs = Map.empty
+                computed = computedMap
                 style = style; x = 0.0; y = 0.0; width = textWidth; height = textHeight
                 children = []; recomputed = true
             }
@@ -1207,6 +1212,7 @@ let rec layoutIncremental
             if style.Display = DisplayNone || tag = "style" || tag = "script" || tag = "head" || tag = "title" || tag = "meta" || tag = "link" then
                 let box = {
                     nodeId = node.id; tag = tag; text = None; attrs = Map.empty
+                    computed = computedMap
                     style = style; x = 0.0; y = 0.0; width = 0.0; height = 0.0
                     children = []; recomputed = true
                 }
@@ -2426,6 +2432,18 @@ let rec layoutIncremental
                     let tryParseInt s = try Some (int s) with _ -> None
                     let getSpan attr (cell: MLayoutBox) =
                         cell.attrs |> Map.tryFind attr |> Option.bind tryParseInt |> Option.defaultValue 1 |> max 1
+                    let specifiedWidthPercent (box: MLayoutBox) =
+                        match box.computed |> Map.tryFind "width" with
+                        | Some (Length (pct, "%")) -> Some pct
+                        | Some (Keyword s) when s.Trim().EndsWith("%", StringComparison.Ordinal) ->
+                            match Double.TryParse(s.Trim().TrimEnd('%')) with
+                            | true, pct -> Some pct
+                            | _ -> None
+                        | _ -> None
+                    let absoluteStyleWidth (box: MLayoutBox) =
+                        match specifiedWidthPercent box with
+                        | Some _ -> None
+                        | None -> box.style.Width
 
                     // <col>/<colgroup> width hints (CSS Tables §4). A <col span=N> contributes
                     // a width hint for N columns; a <colgroup> uses its <col> children, or its
@@ -2436,11 +2454,11 @@ let rec layoutIncremental
                         let addCols span (w: float option) = for _ in 1 .. max 1 span do hints.Add(w)
                         for child in childList do
                             if isTableColumn child then
-                                addCols (getSpan "span" child) child.style.Width
+                                addCols (getSpan "span" child) (absoluteStyleWidth child)
                             elif isTableColumnGroup child then
                                 let cols = child.children |> List.filter isTableColumn
-                                if cols.IsEmpty then addCols (getSpan "span" child) child.style.Width
-                                else for c in cols do addCols (getSpan "span" c) c.style.Width
+                                if cols.IsEmpty then addCols (getSpan "span" child) (absoluteStyleWidth child)
+                                else for c in cols do addCols (getSpan "span" c) (absoluteStyleWidth c)
                         hints
                     let colWidthAt col = if col >= 0 && col < colWidthHints.Count then colWidthHints.[col] else None
 
@@ -2690,7 +2708,7 @@ let rec layoutIncremental
                                     // A <col> width is a fallback when the cell sets none.
                                     match grid.[0, col] with
                                     | Some (cell, _, _, originRow, originCol) when originRow = 0 && originCol = col ->
-                                        cell.style.Width |> Option.orElse (colWidthAt col) |> Option.defaultValue (childAvailWidth / float numCols)
+                                        absoluteStyleWidth cell |> Option.orElse (colWidthAt col) |> Option.defaultValue (childAvailWidth / float numCols)
                                     | _ -> colWidthAt col |> Option.defaultValue (childAvailWidth / float numCols))
                             | TableAuto ->
                                 let widths =
@@ -2701,7 +2719,7 @@ let rec layoutIncremental
                                             | Some (cell, 1, _, _, originCol) when originCol = col ->
                                                 // Per CSS Tables: width on a cell is a minimum — column
                                                 // must expand if content is wider
-                                                let w = match cell.style.Width with
+                                                let w = match absoluteStyleWidth cell with
                                                         | Some cssW -> max cssW (cellMaxContentWidth cell)
                                                         | None -> cellMaxContentWidth cell
                                                 maxW <- max maxW w
@@ -2719,7 +2737,7 @@ let rec layoutIncremental
                                                 when colspan > 1 && originRow = rowIdx && originCol = col ->
                                             let endCol = min (col + colspan) numCols
                                             let required =
-                                                match cell.style.Width with
+                                                match absoluteStyleWidth cell with
                                                 | Some cssW -> max cssW (cellMaxContentWidth cell)
                                                 | None -> cellMaxContentWidth cell
                                             let spacingInside = borderSpacing * float (max 0 (endCol - col - 1))
@@ -2743,7 +2761,7 @@ let rec layoutIncremental
                                     for rowIdx in 0 .. numRows - 1 do
                                         match grid.[rowIdx, col] with
                                         | Some (cell, 1, _, _, originCol) when originCol = col ->
-                                            let w = match cell.style.Width with
+                                            let w = match absoluteStyleWidth cell with
                                                     | Some cssW -> max cssW (cellMinContentWidth cell)
                                                     | None -> cellMinContentWidth cell
                                             maxW <- max maxW w
@@ -2757,7 +2775,7 @@ let rec layoutIncremental
                         for rowIdx in 0 .. numRows - 1 do
                             match grid.[rowIdx, col] with
                             | Some (cell, colspan, _, _, originCol) when originCol = col && colspan = 1 ->
-                                if cell.style.Width.IsSome then hasExplicit <- true
+                                if (absoluteStyleWidth cell).IsSome || (specifiedWidthPercent cell).IsSome then hasExplicit <- true
                             | _ -> ()
                         hasExplicit)
 
@@ -2776,18 +2794,49 @@ let rec layoutIncremental
                         | Some w -> min w maxWConstraint
                         | None -> min (sumMax + spacingWidth + inset.Left + inset.Right) maxWConstraint
                     let availableForCols = tableWidth - spacingWidth - inset.Left - inset.Right
+                    let percentColumnWidths =
+                        Array.init numCols (fun col ->
+                            let mutable pct = None
+                            for rowIdx in 0 .. numRows - 1 do
+                                match grid.[rowIdx, col] with
+                                | Some (cell, colspan, _, _, originCol) when originCol = col && colspan = 1 ->
+                                    match specifiedWidthPercent cell, pct with
+                                    | Some p, Some cur -> pct <- Some (max cur p)
+                                    | Some p, None -> pct <- Some p
+                                    | _ -> ()
+                                | _ -> ()
+                            pct |> Option.map (fun p -> max 0.0 availableForCols * p / 100.0))
+                    let colMinWidths =
+                        Array.init numCols (fun i ->
+                            match percentColumnWidths.[i] with
+                            | Some w -> max colMinWidths.[i] w
+                            | None -> colMinWidths.[i])
+                    let columnWidths =
+                        Array.init numCols (fun i ->
+                            match percentColumnWidths.[i] with
+                            | Some w -> max columnWidths.[i] w
+                            | None -> columnWidths.[i])
+                    let sumMin = colMinWidths |> Array.sum
+                    let sumMax = columnWidths |> Array.sum
                     let columnWidths =
                         if availableForCols <= sumMin then
                             colMinWidths
                         elif availableForCols >= sumMax then
                             // Beyond max-content: start at max, distribute excess proportionally
                             let excess = availableForCols - sumMax
-                            let autoMaxTotal = Array.init numCols (fun i ->
-                                if colHasExplicitWidth.[i] then 0.0 else columnWidths.[i]) |> Array.sum
+                            let autoCols =
+                                [| for i in 0 .. numCols - 1 do
+                                    if not colHasExplicitWidth.[i] then i |]
+                            let autoMaxTotal = autoCols |> Array.sumBy (fun i -> columnWidths.[i])
                             if autoMaxTotal > 0.0 then
                                 Array.init numCols (fun i ->
                                     if colHasExplicitWidth.[i] then columnWidths.[i]
                                     else columnWidths.[i] + (columnWidths.[i] / autoMaxTotal) * excess)
+                            elif autoCols.Length > 0 then
+                                let perAuto = excess / float autoCols.Length
+                                Array.init numCols (fun i ->
+                                    if colHasExplicitWidth.[i] then columnWidths.[i]
+                                    else columnWidths.[i] + perAuto)
                             else
                                 // All explicit: distribute proportionally to explicit widths
                                 if sumMax > 0.0 then
@@ -3909,6 +3958,7 @@ let rec layoutIncremental
                 else { style with BoxModel = { style.BoxModel with Margin = { style.BoxModel.Margin with Top = outerMarginTop; Bottom = outerMarginBottom } } }
             let box = {
                 nodeId = node.id; tag = tag; text = None; attrs = attrs
+                computed = computedMap
                 style = outerStyle; x = 0.0; y = 0.0; width = width; height = height
                 children = positionedBoxes; recomputed = true
             }

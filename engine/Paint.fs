@@ -58,6 +58,7 @@ let rec private domToLayoutBox (node: Browser.Dom.Node) : MLayoutBox option =
             tag = tag
             text = None
             attrs = Map.ofList attrs
+            computed = Map.empty
             style = Browser.Style.Style.defaults
             x = 0.0; y = 0.0; width = 0.0; height = 0.0
             children = children |> List.choose domToLayoutBox
@@ -66,6 +67,7 @@ let rec private domToLayoutBox (node: Browser.Dom.Node) : MLayoutBox option =
     | Browser.Dom.Text t ->
         Some {
             nodeId = 0; tag = "text"; text = Some t; attrs = Map.empty
+            computed = Map.empty
             style = Browser.Style.Style.defaults
             x = 0.0; y = 0.0; width = 0.0; height = 0.0
             children = []; recomputed = true

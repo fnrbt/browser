@@ -187,7 +187,7 @@ work (per-line/cross-inline bidi, `@layer` nesting/details, quirks-mode layout c
 1. [ ] Finish R1 residual display work: true `run-in` formatting and any remaining non-display semantic hooks.
 2. [ ] Route typed value parsers (`calc`, gradients, transforms, media/supports preludes) directly
    over the Syntax-3 component-value tree instead of serialized strings.
-3. [ ] Finish table layout residuals: anonymous table-object fixup, percentage column/cell widths,
+3. [ ] Finish table layout residuals: anonymous table-object fixup, percentage column widths,
    rowspan height distribution, and caption/table width participation.
 4. [ ] Finish RTL/bidi beyond the current per-text-node single-line reorder: wrapped-line reorder,
    cross-inline runs, and `unicode-bidi` controls.
@@ -675,9 +675,12 @@ work (per-line/cross-inline bidi, `@layer` nesting/details, quirks-mode layout c
   exceeds the sum of its spanned columns (plus inter-column spacing) widens those columns, excess
   distributed equally — no-op when the table has no spanning cells. Verified visually (a wide
   colspan=2 header widens its two narrow columns so the content fits inside the border; control
-  table unaffected) + sim 137/137, storage 44/44.** Still open: percentage cell/column widths
-  consumed as px (`:2386,2405`); spanning-cell distribution not yet applied to the min-content pass;
-  rowspan height distributed evenly.
+  table unaffected) + sim 137/137, storage 44/44.** Percentage cell widths now keep their raw
+  computed percentage through layout boxes and resolve against the table column area instead of the
+  outer containing block; zero-width auto columns receive remaining fixed table width rather than
+  scaling the explicit percentage column (sim 169/169). Still open: percentage column hints via
+  `table-column`/`<col>`; spanning-cell distribution not yet applied to the min-content pass;
+  rowspan height distribution needs more coverage.
 
 ## 10. Text / fonts (`TextLayout.fs`, `FontCache.fs`, `IncrementalLayout.fs`) vs Text-3 / Fonts-4
 
