@@ -2505,6 +2505,9 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
             | None -> ()  // No parent list element
 
     // Apply clipping if overflow is hidden/scroll/auto
+    let hasOverflowClip =
+        style.OverflowX = Some Style.Clip || style.OverflowY = Some Style.Clip
+
     let shouldClip =
         match style.OverflowX, style.OverflowY with
         | Some Style.Hidden, _ | _, Some Style.Hidden
@@ -2514,16 +2517,21 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
         | _ -> false
 
     if shouldClip then
+        let clipMargin = if hasOverflowClip then style.OverflowClipMargin |> Option.defaultValue 0.0 else 0.0
+        let clipX = x - clipMargin
+        let clipY = y - clipMargin
+        let clipWidth = box.width + clipMargin * 2.0
+        let clipHeight = box.height + clipMargin * 2.0
         // Clip to the rounded border-box when the container has a border-radius
         // (e.g. overflow:hidden thumbnail rounding the image inside); else a plain rect.
         (match getCornerRadii style with
          | Some (tl, tr, br, bl) ->
             if hasEllipticalRadius style then
                 match getCornerRadiiXY style with
-                | Some (a, b, c, d) -> ops.Add(SaveClipPath (roundedRectPathDataXY x y box.width box.height a b c d))
-                | None -> ops.Add(SaveClipPath (roundedRectPathData x y box.width box.height tl tr br bl))
-            else ops.Add(SaveClipPath (roundedRectPathData x y box.width box.height tl tr br bl))
-         | None -> ops.Add(SaveClip(x, y, box.width, box.height)))
+                | Some (a, b, c, d) -> ops.Add(SaveClipPath (roundedRectPathDataXY clipX clipY clipWidth clipHeight a b c d))
+                | None -> ops.Add(SaveClipPath (roundedRectPathData clipX clipY clipWidth clipHeight tl tr br bl))
+            else ops.Add(SaveClipPath (roundedRectPathData clipX clipY clipWidth clipHeight tl tr br bl))
+         | None -> ops.Add(SaveClip(clipX, clipY, clipWidth, clipHeight)))
         clipWidthStack.Push(box.width)
 
     // Apply scroll offset for this box

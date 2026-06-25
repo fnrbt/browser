@@ -1277,7 +1277,7 @@ let private allShorthandLonghands =
         "text-align"; "text-align-last"; "text-indent"; "text-overflow"; "white-space"; "word-break"
         "overflow-wrap"; "text-decoration"; "text-decoration-line"; "text-decoration-style"; "text-decoration-color"
         "text-transform"; "letter-spacing"; "word-spacing"; "text-shadow"; "tab-size"; "hyphens"
-        "visibility"; "opacity"; "overflow-x"; "overflow-y"; "cursor"; "pointer-events"; "resize"; "user-select"
+        "visibility"; "opacity"; "overflow-x"; "overflow-y"; "overflow-clip-margin"; "cursor"; "pointer-events"; "resize"; "user-select"
         "list-style-type"; "list-style-position"; "list-style-image"; "content"
         "flex-direction"; "flex-wrap"; "justify-content"; "align-items"; "align-content"; "align-self"
         "flex-grow"; "flex-shrink"; "flex-basis"; "order"; "gap"; "row-gap"; "column-gap"
@@ -2717,6 +2717,7 @@ let initialValues = Map.ofList [
     "text-shadow", Keyword "none"
     "opacity", Length (1.0, "")
     "visibility", Keyword "visible"
+    "overflow-clip-margin", Length (0.0, "px")
     "transform", Keyword "none"
     "transform-origin", Keyword "50% 50%"
     "outline-width", Length (0.0, "px")
@@ -4338,6 +4339,10 @@ let valueToStyle (ctx: Units.Context) (computed: Map<string, Value>) : Style.Sty
                 | Some (Keyword "auto") -> Some Style.Auto
                 | Some (Keyword "clip") -> Some Style.Clip
                 | _ -> None
+        OverflowClipMargin =
+            get "overflow-clip-margin"
+            |> Option.bind parseLength
+            |> Option.bind (fun v -> if v >= 0.0 then Some v else None)
 
         // Float Layout
         Float =

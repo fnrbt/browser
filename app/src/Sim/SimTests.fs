@@ -3970,6 +3970,28 @@ let private testOverflowClipClipsWithoutScrollbar () =
         passed, sprintf "insideRed=%d leakedRed=%d overflow=(%A,%A)" insideRed leakedRed style.OverflowX style.OverflowY
     )
 
+let private testOverflowClipMarginExpandsClipEdge () =
+    test "overflow-clip-margin expands clip edge" (fun () ->
+        let html = """<html><head><style>
+            body { margin: 0; background: white; }
+            .clip { width: 50px; height: 20px; overflow: clip; background: white; }
+            .child { width: 80px; height: 20px; background: red; }
+            #margin { margin-top: 10px; overflow-clip-margin: 10px; }
+        </style></head><body>
+            <div id="plain" class="clip"><div class="child"></div></div>
+            <div id="margin" class="clip"><div class="child"></div></div>
+        </body></html>"""
+        let fb = renderOnce html 100 60
+        let red = Color.rgba 255uy 0uy 0uy 255uy
+        let plainLeak = countColor fb 55 0 5 20 red 30
+        let marginVisible = countColor fb 55 30 5 20 red 30
+        let marginClipped = countColor fb 75 30 5 20 red 30
+        let computed = computeStyleForId html "margin"
+        let style = Browser.Cascade.valueToStyle Browser.Units.Context.defaults computed
+        let passed = plainLeak = 0 && marginVisible > 50 && marginClipped = 0 && style.OverflowClipMargin = Some 10.0
+        passed, sprintf "plainLeak=%d marginVisible=%d marginClipped=%d clipMargin=%A" plainLeak marginVisible marginClipped style.OverflowClipMargin
+    )
+
 let private testOrderedListPresentationalHints () =
     test "Ordered list presentational hints affect marker text" (fun () ->
         let html = """<html><head><style>
@@ -4938,6 +4960,7 @@ let runAll () =
     testCollectFocusableSkipsDisabled()
     testTextOverflowEllipsisRequiresClipAndNowrap()
     testOverflowClipClipsWithoutScrollbar()
+    testOverflowClipMarginExpandsClipEdge()
     testOrderedListPresentationalHints()
 
     printfn ""

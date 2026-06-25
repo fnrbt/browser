@@ -368,6 +368,10 @@ let getComputedStyleValue (state: BrowserState) (nodeId: MutableDom.NodeId) (pro
             | Some Style.Auto -> Some "auto"
             | Some Style.Clip -> Some "clip"
             | None -> Some "visible"
+        | "overflow-clip-margin" ->
+            match s.OverflowClipMargin with
+            | Some v -> Some (sprintf "%.0fpx" v)
+            | None -> Some "0px"
         | "opacity" ->
             match s.Opacity with
             | Some o -> Some (sprintf "%g" o)

@@ -585,8 +585,9 @@ work (per-line/cross-inline bidi, `@layer` nesting/details, quirks-mode layout c
   CSS Overflow 3 makes `visible` compute to `auto` when the other axis is a scrolling value, so
   clipping both is right; there is no case where exactly one axis should clip. `overflow:clip`
   now parses/computes as a distinct non-scrollable clipping value and clips paint/damage without
-  scrollbars. Still open: `scrollbar-gutter`/`overflow-clip-margin` absent; clips border box not
-  padding box.
+  scrollbars. `overflow-clip-margin:<length>` now expands the `clip` edge for paint/damage.
+  Still open: `scrollbar-gutter` absent; clips border box not padding box; `overflow-clip-margin`
+  visual-box keywords.
 - [~] Intrinsic-size keywords `min-content/max-content/fit-content` unimplemented. **(experimental)
   `width: max/min/fit-content` now shrink-to-fit the content via `WidthKeyword` (exact for
   non-wrapping content; min-content approximated as max-content). Verified: 137/137 sim + visual.**

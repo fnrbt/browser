@@ -133,6 +133,9 @@ let rec paintClipped (box: MLayoutBox) (dirtyRects: Rect list) (absX: float) (ab
         | None -> ()
 
         // Apply clipping if overflow is hidden/scroll/auto
+        let hasOverflowClip =
+            box.style.OverflowX = Some Style.Clip || box.style.OverflowY = Some Style.Clip
+
         let shouldClip =
             match box.style.OverflowX, box.style.OverflowY with
             | Some Style.Hidden, _ | _, Some Style.Hidden
@@ -142,7 +145,8 @@ let rec paintClipped (box: MLayoutBox) (dirtyRects: Rect list) (absX: float) (ab
             | _ -> false
 
         if shouldClip then
-            ops.Add(SaveClip(x, y, box.width, box.height))
+            let clipMargin = if hasOverflowClip then box.style.OverflowClipMargin |> Option.defaultValue 0.0 else 0.0
+            ops.Add(SaveClip(x - clipMargin, y - clipMargin, box.width + clipMargin * 2.0, box.height + clipMargin * 2.0))
 
         // Children (recursively, still clipped)
         for child in box.children do
