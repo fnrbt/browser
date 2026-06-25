@@ -92,6 +92,345 @@ module private QualifiedProbe =
         ({ Display = display
            Width = if i % 3 = 0 then None else Some (i + 11) }, i)
 
+type private DictCacheValue =
+    | DictCacheKeyword of string
+    | DictCachePx of int
+
+type private DictCacheContext =
+    { ViewportWidth: int
+      ViewportHeight: int }
+
+type private DictCacheStyle =
+    { Display: ProbeDisplay
+      Width: int option
+      Label: string }
+
+type private DictCache =
+    { Cache: System.Collections.Generic.Dictionary<Map<string, DictCacheValue> * DictCacheContext, DictCacheStyle>
+      mutable Hits: int
+      mutable Misses: int }
+
+let private createDictCache () : DictCache =
+    { Cache = System.Collections.Generic.Dictionary<Map<string, DictCacheValue> * DictCacheContext, DictCacheStyle>()
+      Hits = 0
+      Misses = 0 }
+
+let dictionaryCounterFieldBench (iterations: int) =
+    let mutable checksum = 0L
+    let mutable i = 0
+    while i < iterations do
+        let cache = createDictCache ()
+        cache.Misses <- cache.Misses + 1
+        checksum <-
+            checksum
+            + int64 cache.Cache.Count * 29L
+            + int64 cache.Hits * 101L
+            + int64 cache.Misses * 103L
+        i <- i + 1
+    checksum
+
+let dictionaryCounterFieldBeforeSetBench (iterations: int) =
+    let mutable checksum = 0L
+    let mutable i = 0
+    while i < iterations do
+        let cache = createDictCache ()
+        checksum <- checksum + int64 cache.Cache.Count * 29L
+        cache.Misses <- cache.Misses + 1
+        checksum <- checksum + int64 cache.Hits * 101L + int64 cache.Misses * 103L
+        i <- i + 1
+    checksum
+
+let private dictCacheGetOrAdd (cache: DictCache) (ctx: DictCacheContext) computed (compute: unit -> DictCacheStyle) : DictCacheStyle =
+    let key = (computed, ctx)
+    match cache.Cache.TryGetValue(key) with
+    | true, style ->
+        cache.Hits <- cache.Hits + 1
+        style
+    | false, _ ->
+        cache.Misses <- cache.Misses + 1
+        let style = compute ()
+        cache.Cache.[key] <- style
+        style
+
+let private callUnitInt (compute: unit -> int) =
+    compute ()
+
+let unitCallbackIntBench (iterations: int) =
+    let mutable checksum = 0L
+    let mutable i = 0
+    while i < iterations do
+        let value = callUnitInt (fun () -> i + 7)
+        checksum <- checksum + int64 value * 13L
+        i <- i + 1
+    checksum
+
+let private callUnitDictCacheStyle (compute: unit -> DictCacheStyle) =
+    compute ()
+
+let unitCallbackRecordBench (iterations: int) =
+    let mutable checksum = 0L
+    let mutable i = 0
+    while i < iterations do
+        let style =
+            callUnitDictCacheStyle (fun () ->
+                { Display = ProbeBlock
+                  Width = Some (i + 11)
+                  Label = if i % 2 = 0 then "a" else "bb" })
+        checksum <-
+            checksum
+            + int64 (style.Width |> Option.defaultValue 0) * 17L
+            + int64 style.Label.Length * 19L
+        i <- i + 1
+    checksum
+
+type private MutableCounter =
+    { mutable Hits: int
+      mutable Misses: int }
+
+let mutableCounterFieldBench (iterations: int) =
+    let mutable checksum = 0L
+    let mutable i = 0
+    while i < iterations do
+        let counter = { Hits = 0; Misses = 0 }
+        counter.Misses <- counter.Misses + 1
+        checksum <- checksum + int64 counter.Hits * 101L + int64 counter.Misses * 103L
+        i <- i + 1
+    checksum
+
+type private MutableCounterWithRoot =
+    { Label: string
+      mutable Hits: int
+      mutable Misses: int }
+
+let mutableCounterWithRootFieldBench (iterations: int) =
+    let mutable checksum = 0L
+    let mutable i = 0
+    while i < iterations do
+        let counter = { Label = (if i % 2 = 0 then "a" else "bb"); Hits = 0; Misses = 0 }
+        counter.Misses <- counter.Misses + 1
+        checksum <-
+            checksum
+            + int64 counter.Hits * 101L
+            + int64 counter.Misses * 103L
+            + int64 counter.Label.Length * 107L
+        i <- i + 1
+    checksum
+
+let resizeArrayEmptyCountBench (iterations: int) =
+    let mutable checksum = 0L
+    let mutable i = 0
+    while i < iterations do
+        let items = System.Collections.Generic.List<int>()
+        if iterations < 0 then
+            items.Add i
+        checksum <- checksum + int64 items.Count * 29L
+        i <- i + 1
+    checksum
+
+let private dictCacheTryComputeNoSet (cache: DictCache) (ctx: DictCacheContext) computed (compute: unit -> DictCacheStyle) : DictCacheStyle =
+    let key = (computed, ctx)
+    match cache.Cache.TryGetValue(key) with
+    | true, style -> style
+    | false, _ -> compute ()
+
+let dictionaryTupleRecordTryComputeNoSetBench (iterations: int) =
+    let mutable checksum = 0L
+    let mutable i = 0
+    while i < iterations do
+        let cache = createDictCache ()
+        let ctx =
+            { ViewportWidth = if i % 3 = 0 then 420 else 360
+              ViewportHeight = 640 }
+        let computed = Map.empty |> Map.add "width" (DictCachePx ctx.ViewportWidth)
+        let style =
+            dictCacheTryComputeNoSet cache ctx computed (fun () ->
+                { Display = ProbeBlock
+                  Width = Some ctx.ViewportWidth
+                  Label = if i % 2 = 0 then "a" else "b" })
+        checksum <- checksum + int64 (style.Width |> Option.defaultValue 0) + int64 style.Label.Length * 23L
+        i <- i + 1
+    checksum
+
+let private dictCacheComputeAndSet (cache: DictCache) (ctx: DictCacheContext) computed (compute: unit -> DictCacheStyle) : DictCacheStyle =
+    let key = (computed, ctx)
+    let style = compute ()
+    cache.Cache.[key] <- style
+    style
+
+let dictionaryTupleRecordComputeSetBench (iterations: int) =
+    let mutable checksum = 0L
+    let mutable i = 0
+    while i < iterations do
+        let cache = createDictCache ()
+        let ctx =
+            { ViewportWidth = if i % 3 = 0 then 420 else 360
+              ViewportHeight = 640 }
+        let computed = Map.empty |> Map.add "width" (DictCachePx ctx.ViewportWidth)
+        let style =
+            dictCacheComputeAndSet cache ctx computed (fun () ->
+                { Display = ProbeBlock
+                  Width = Some ctx.ViewportWidth
+                  Label = if i % 2 = 0 then "a" else "b" })
+        checksum <- checksum + int64 cache.Cache.Count * 29L + int64 (style.Width |> Option.defaultValue 0)
+        i <- i + 1
+    checksum
+
+let dictionaryTupleRecordCacheBench (iterations: int) =
+    let mutable checksum = 0L
+    let mutable i = 0
+    while i < iterations do
+        let cache = createDictCache ()
+        let ctx =
+            { ViewportWidth = if i % 3 = 0 then 420 else 360
+              ViewportHeight = 640 }
+        let computed =
+            Map.empty
+            |> Map.add "display" (DictCacheKeyword "block")
+            |> Map.add "width" (DictCachePx ctx.ViewportWidth)
+            |> Map.add "label" (DictCacheKeyword (if i % 2 = 0 then "a" else "b"))
+        let style =
+            dictCacheGetOrAdd cache ctx computed (fun () ->
+                { Display = ProbeBlock
+                  Width = Some ctx.ViewportWidth
+                  Label = if i % 2 = 0 then "a" else "b" })
+        checksum <-
+            checksum
+            + int64 cache.Hits * 101L
+            + int64 cache.Misses * 103L
+            + int64 style.Label.Length * 107L
+            + int64 (style.Width |> Option.defaultValue 0)
+        i <- i + 1
+    checksum
+
+let dictionaryTryGetBoolPatternBench (iterations: int) =
+    let mutable checksum = 0L
+    let mutable i = 0
+    while i < iterations do
+        let values = System.Collections.Generic.Dictionary<string, int>()
+        values.["a"] <- i + 3
+        let key = if i % 2 = 0 then "a" else "missing"
+        match values.TryGetValue(key) with
+        | true, value -> checksum <- checksum + int64 value * 11L
+        | false, _ -> checksum <- checksum + 17L
+        i <- i + 1
+    checksum
+
+let private dictionaryTryGetParam (values: System.Collections.Generic.Dictionary<string, int>) key =
+    match values.TryGetValue(key) with
+    | true, value -> int64 value * 11L
+    | false, _ -> 17L
+
+let dictionaryTryGetParamBoolPatternBench (iterations: int) =
+    let mutable checksum = 0L
+    let mutable i = 0
+    while i < iterations do
+        let values = System.Collections.Generic.Dictionary<string, int>()
+        values.["a"] <- i + 3
+        let key = if i % 2 = 0 then "a" else "missing"
+        checksum <- checksum + dictionaryTryGetParam values key
+        i <- i + 1
+    checksum
+
+type private SimpleDictionaryCache =
+    { Cache: System.Collections.Generic.Dictionary<string, int> }
+
+type private TupleDictionaryCache =
+    { Cache: System.Collections.Generic.Dictionary<(string * int), int> }
+
+type private MapTupleContext =
+    { Width: int
+      Height: int }
+
+type private MapTupleDictionaryCache =
+    { Cache: System.Collections.Generic.Dictionary<(Map<string, int> * MapTupleContext), int> }
+
+type private UnparenthesizedMapTupleDictionaryCache =
+    { Cache: System.Collections.Generic.Dictionary<Map<string, int> * MapTupleContext, int> }
+
+let private simpleDictionaryCacheTryGet (cache: SimpleDictionaryCache) key =
+    match cache.Cache.TryGetValue(key) with
+    | true, value -> int64 value * 11L
+    | false, _ -> 17L
+
+let dictionaryRecordFieldTryGetBench (iterations: int) =
+    let mutable checksum = 0L
+    let mutable i = 0
+    while i < iterations do
+        let cache: SimpleDictionaryCache =
+            { Cache = System.Collections.Generic.Dictionary<string, int>() }
+        cache.Cache.["a"] <- i + 3
+        let key = if i % 2 = 0 then "a" else "missing"
+        checksum <- checksum + simpleDictionaryCacheTryGet cache key
+        i <- i + 1
+    checksum
+
+let private tupleDictionaryCacheTryGet (cache: TupleDictionaryCache) key =
+    match cache.Cache.TryGetValue(key) with
+    | true, value -> int64 value * 11L
+    | false, _ -> 17L
+
+let dictionaryTupleKeyRecordFieldTryGetBench (iterations: int) =
+    let mutable checksum = 0L
+    let mutable i = 0
+    while i < iterations do
+        let cache: TupleDictionaryCache =
+            { Cache = System.Collections.Generic.Dictionary<(string * int), int>() }
+        cache.Cache.[("a", i % 3)] <- i + 3
+        let key = if i % 2 = 0 then ("a", i % 3) else ("missing", i % 3)
+        checksum <- checksum + tupleDictionaryCacheTryGet cache key
+        i <- i + 1
+    checksum
+
+let private mapTupleDictionaryCacheTryGet (cache: MapTupleDictionaryCache) key =
+    match cache.Cache.TryGetValue(key) with
+    | true, value -> int64 value * 11L
+    | false, _ -> 17L
+
+let dictionaryMapTupleKeyRecordFieldTryGetBench (iterations: int) =
+    let mutable checksum = 0L
+    let mutable i = 0
+    while i < iterations do
+        let cache: MapTupleDictionaryCache =
+            { Cache = System.Collections.Generic.Dictionary<(Map<string, int> * MapTupleContext), int>() }
+        let ctx =
+            { Width = if i % 3 = 0 then 420 else 360
+              Height = 640 }
+        let mapKey = Map.empty |> Map.add "width" ctx.Width |> Map.add "height" ctx.Height
+        cache.Cache.[(mapKey, ctx)] <- i + 3
+        let key = if i % 2 = 0 then (mapKey, ctx) else (Map.empty, ctx)
+        checksum <- checksum + mapTupleDictionaryCacheTryGet cache key
+        i <- i + 1
+    checksum
+
+let dictionaryMapTupleKeyEmptyTryGetBench (iterations: int) =
+    let mutable checksum = 0L
+    let mutable i = 0
+    while i < iterations do
+        let cache: MapTupleDictionaryCache =
+            { Cache = System.Collections.Generic.Dictionary<(Map<string, int> * MapTupleContext), int>() }
+        let ctx = { Width = 360; Height = 640 }
+        let key = (Map.empty |> Map.add "width" ctx.Width, ctx)
+        checksum <- checksum + mapTupleDictionaryCacheTryGet cache key
+        i <- i + 1
+    checksum
+
+let private unparenthesizedMapTupleDictionaryCacheTryGet (cache: UnparenthesizedMapTupleDictionaryCache) key =
+    match cache.Cache.TryGetValue(key) with
+    | true, value -> int64 value * 11L
+    | false, _ -> 17L
+
+let dictionaryUnparenthesizedMapTupleKeyEmptyTryGetBench (iterations: int) =
+    let mutable checksum = 0L
+    let mutable i = 0
+    while i < iterations do
+        let cache: UnparenthesizedMapTupleDictionaryCache =
+            { Cache = System.Collections.Generic.Dictionary<Map<string, int> * MapTupleContext, int>() }
+        let ctx = { Width = 360; Height = 640 }
+        let key = (Map.empty |> Map.add "width" ctx.Width, ctx)
+        checksum <- checksum + unparenthesizedMapTupleDictionaryCacheTryGet cache key
+        i <- i + 1
+    checksum
+
 let optionIsNoneBooleanChainBench (iterations: int) =
     let mutable checksum = 0L
     let mutable i = 0

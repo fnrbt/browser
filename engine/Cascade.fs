@@ -397,7 +397,7 @@ type StyleCache = {
     mutable Misses: int
 }
 
-let createStyleCache () =
+let createStyleCache () : StyleCache =
     {
         Cache = System.Collections.Generic.Dictionary<Map<string, Value> * Units.Context, Style.Style>()
         Hits = 0

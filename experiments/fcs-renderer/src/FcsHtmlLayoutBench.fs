@@ -526,6 +526,27 @@ let private scoreRootComputedStyleMap
     (ctx: Units.Context) =
     rootComputedStyleMap root stylesheet ctx |> scoreComputedStyleMap
 
+let private scoreStyleParts childCount (style: Style.Style) =
+    let box = style.BoxModel
+    let displayAndChildren =
+        displayCode style.Display * 1000L + int64 childCount
+    let widthAndHeight =
+        scoreFloatOption style.Width * 1000L + scoreFloatOption style.Height
+    let spacing =
+        scaled box.Padding.Top * 3L
+        + scaled box.Padding.Right * 5L
+        + scaled box.Padding.Bottom * 7L
+        + scaled box.Padding.Left * 11L
+        + scaled box.Border.Top.Width * 13L
+        + scaled box.Border.Right.Width * 17L
+        + scaled box.Border.Bottom.Width * 19L
+        + scaled box.Border.Left.Width * 23L
+        + scaled box.Margin.Top * 29L
+        + scaled box.Margin.Right * 31L
+        + scaled box.Margin.Bottom * 37L
+        + scaled box.Margin.Left * 41L
+    displayAndChildren * 1000000000000L + widthAndHeight * 1000000L + spacing
+
 let private scoreRootCascadeStyleParts
     (root: MutableDom.DomNode)
     (stylesheet: CssParser.StyleSheet)
@@ -543,25 +564,7 @@ let private scoreRootCascadeStyleParts
             (rootMatchContext root)
             (Cascade.createStyleCache ())
             []
-    let box = style.BoxModel
-    let displayAndChildren =
-        displayCode style.Display * 1000L + int64 childCount
-    let widthAndHeight =
-        scoreFloatOption style.Width * 1000L + scoreFloatOption style.Height
-    let spacing =
-        scaled box.Padding.Top * 3L
-        + scaled box.Padding.Right * 5L
-        + scaled box.Padding.Bottom * 7L
-        + scaled box.Padding.Left * 11L
-        + scaled box.Border.Top.Width * 13L
-        + scaled box.Border.Right.Width * 17L
-        + scaled box.Border.Bottom.Width * 19L
-        + scaled box.Border.Left.Width * 23L
-        + scaled box.Margin.Top * 29L
-        + scaled box.Margin.Right * 31L
-        + scaled box.Margin.Bottom * 37L
-        + scaled box.Margin.Left * 41L
-    displayAndChildren * 1000000000000L + widthAndHeight * 1000000L + spacing
+    scoreStyleParts childCount style
 
 let private scoreRootCascadeStylePartsDirect
     (root: MutableDom.DomNode)
@@ -579,25 +582,48 @@ let private scoreRootCascadeStylePartsDirect
             None
             (rootMatchContext root)
             []
-    let box = style.BoxModel
-    let displayAndChildren =
-        displayCode style.Display * 1000L + int64 childCount
-    let widthAndHeight =
-        scoreFloatOption style.Width * 1000L + scoreFloatOption style.Height
-    let spacing =
-        scaled box.Padding.Top * 3L
-        + scaled box.Padding.Right * 5L
-        + scaled box.Padding.Bottom * 7L
-        + scaled box.Padding.Left * 11L
-        + scaled box.Border.Top.Width * 13L
-        + scaled box.Border.Right.Width * 17L
-        + scaled box.Border.Bottom.Width * 19L
-        + scaled box.Border.Left.Width * 23L
-        + scaled box.Margin.Top * 29L
-        + scaled box.Margin.Right * 31L
-        + scaled box.Margin.Bottom * 37L
-        + scaled box.Margin.Left * 41L
-    displayAndChildren * 1000000000000L + widthAndHeight * 1000000L + spacing
+    scoreStyleParts childCount style
+
+let private scoreRootCascadeStyleCacheTryOnly
+    (root: MutableDom.DomNode)
+    (stylesheet: CssParser.StyleSheet)
+    (ctx: Units.Context) =
+    let indexed = Cascade.indexStylesheet stylesheet
+    let computed =
+        Cascade.computeElementStyleIndexed
+            ctx
+            indexed
+            (shallowElementFromMutable root)
+            Map.empty
+            (Some root.interactiveState)
+            None
+            (rootMatchContext root)
+            []
+    let cache = Cascade.createStyleCache ()
+    match cache.Cache.TryGetValue((computed, ctx)) with
+    | true, style -> scoreStyleParts root.children.Length style + 17L
+    | false, _ -> int64 root.children.Length * 1009L + 23L
+
+let private scoreRootCascadeStyleCacheSetOnly
+    (root: MutableDom.DomNode)
+    (stylesheet: CssParser.StyleSheet)
+    (ctx: Units.Context) =
+    let childCount = root.children.Length
+    let indexed = Cascade.indexStylesheet stylesheet
+    let computed =
+        Cascade.computeElementStyleIndexed
+            ctx
+            indexed
+            (shallowElementFromMutable root)
+            Map.empty
+            (Some root.interactiveState)
+            None
+            (rootMatchContext root)
+            []
+    let style = Cascade.valueToStyle ctx computed
+    let cache = Cascade.createStyleCache ()
+    cache.Cache.[(computed, ctx)] <- style
+    scoreStyleParts childCount style
 
 let private runHtmlLayoutRootStyleParts html viewportWidth viewportHeight =
     let root, stylesheet, ctx = rootStyleInputs html viewportWidth viewportHeight
@@ -606,6 +632,14 @@ let private runHtmlLayoutRootStyleParts html viewportWidth viewportHeight =
 let private runHtmlLayoutRootStylePartsDirect html viewportWidth viewportHeight =
     let root, stylesheet, ctx = rootStyleInputs html viewportWidth viewportHeight
     scoreRootCascadeStylePartsDirect root stylesheet ctx
+
+let private runHtmlLayoutRootStyleCacheTryOnly html viewportWidth viewportHeight =
+    let root, stylesheet, ctx = rootStyleInputs html viewportWidth viewportHeight
+    scoreRootCascadeStyleCacheTryOnly root stylesheet ctx
+
+let private runHtmlLayoutRootStyleCacheSetOnly html viewportWidth viewportHeight =
+    let root, stylesheet, ctx = rootStyleInputs html viewportWidth viewportHeight
+    scoreRootCascadeStyleCacheSetOnly root stylesheet ctx
 
 let private runHtmlLayoutRootMatchedDecls html viewportWidth viewportHeight =
     let root, stylesheet, ctx = rootStyleInputs html viewportWidth viewportHeight
@@ -1088,6 +1122,21 @@ let htmlLayoutRootStylePartsBench (iterations: int) =
         let html = if i % 2 = 0 then htmlA else htmlB
         let width = if i % 3 = 0 then 420.0 else 360.0
         runHtmlLayoutRootStyleParts html width 640.0)
+
+let htmlLayoutRootStylePartsA360Bench (iterations: int) =
+    runBench iterations (fun _ -> runHtmlLayoutRootStyleParts htmlA 360.0 640.0)
+
+let htmlLayoutRootStylePartsA420Bench (iterations: int) =
+    runBench iterations (fun _ -> runHtmlLayoutRootStyleParts htmlA 420.0 640.0)
+
+let htmlLayoutRootStylePartsB360Bench (iterations: int) =
+    runBench iterations (fun _ -> runHtmlLayoutRootStyleParts htmlB 360.0 640.0)
+
+let htmlLayoutRootStyleCacheTryB360Bench (iterations: int) =
+    runBench iterations (fun _ -> runHtmlLayoutRootStyleCacheTryOnly htmlB 360.0 640.0)
+
+let htmlLayoutRootStyleCacheSetB360Bench (iterations: int) =
+    runBench iterations (fun _ -> runHtmlLayoutRootStyleCacheSetOnly htmlB 360.0 640.0)
 
 let htmlLayoutRootStylePartsDirectBench (iterations: int) =
     runBench iterations (fun i ->
