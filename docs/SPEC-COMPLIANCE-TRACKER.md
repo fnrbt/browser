@@ -693,11 +693,11 @@ work (per-line/cross-inline bidi, `@layer` nesting/details, quirks-mode layout c
   and sim 137/137 (`:1617-1695`). **Now also handles the COLUMN main axis (top/bottom auto), using
   the new MarginTop/BottomAuto box-model flags — verified headlessly (`margin-top:auto` in a
   fixed-height column flex pushes the item to the bottom); sim 137/137, storage 44/44.****
-- [~] Flexbox automatic minimum size (Flexbox §4.5) — a row flex item with `min-width:auto`
-  and `overflow:visible` now floors its shrink at its main-axis min-content (`minContentInlineSize`:
-  longest word / replaced width / recursive child max), so it no longer shrinks to 0 and clips.
-  Visual-verified (a long-word item keeps its min-content width and wraps; normal items
-  unaffected); sim 137/137. Column-axis (min-height:auto) automatic minimum still TODO.
+- [x] Flexbox automatic minimum size (Flexbox §4.5) — row flex items with `min-width:auto`
+  and `overflow:visible` floor shrink at main-axis min-content (`minContentInlineSize`: longest
+  word / replaced width / recursive child max). Column flex items with `min-height:auto` now use
+  the laid-out content block size as the column-axis content minimum. Scroll/hidden overflow still
+  keeps the automatic minimum at 0. Sim-covered.
 
 ### Med
 - [~] `align-items:baseline` now aligns row flex items on their first text baseline instead of

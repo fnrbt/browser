@@ -3579,6 +3579,31 @@ let private testHeightIntrinsicKeywordsUseContentHeight () =
         | None -> false, "target not found"
     )
 
+let private testColumnFlexAutoMinHeightUsesContentHeight () =
+    test "column flex min-height:auto floors shrink at content height" (fun () ->
+        let html = """<html><head><style>
+            body { margin: 0; }
+            .col { display: flex; flex-direction: column; height: 30px; width: 100px; }
+            .item { flex: 1 1 auto; }
+            .hidden { overflow: hidden; }
+            .child { height: 80px; width: 10px; }
+        </style></head><body>
+            <div class="col"><div id="visible" class="item"><div class="child"></div></div></div>
+            <div class="col"><div id="hidden" class="item hidden"><div class="child"></div></div></div>
+        </body></html>"""
+        let root = layoutFor html 200.0
+        let rec findById id (box: Browser.IncrementalLayout.MLayoutBox) =
+            if box.attrs.TryFind "id" = Some id then Some box
+            else box.children |> List.tryPick (findById id)
+        match findById "visible" root, findById "hidden" root with
+        | Some visible, Some hidden ->
+            let visibleFloored = visible.height >= 79.0
+            let hiddenShrunk = hidden.height <= 31.0
+            visibleFloored && hiddenShrunk,
+            sprintf "visible=%.1f hidden=%.1f" visible.height hidden.height
+        | _ -> false, "flex items not found"
+    )
+
 /// Find a layout box by tag and occurrence index (0-based)
 let rec private findBoxByTag (tag: string) (idx: int) (box: Browser.IncrementalLayout.MLayoutBox) : Browser.IncrementalLayout.MLayoutBox option =
     let mutable found = ResizeArray<Browser.IncrementalLayout.MLayoutBox>()
@@ -5965,6 +5990,7 @@ let runAll () =
     testNestedFlexbox()
     testFlexGridItemsBlockifyDisplay()
     testHeightIntrinsicKeywordsUseContentHeight()
+    testColumnFlexAutoMinHeightUsesContentHeight()
     testFlexBaselineAlignment()
     testInlineBlockLayout()
     testCssClassSelector()

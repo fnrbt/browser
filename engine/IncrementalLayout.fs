@@ -558,6 +558,12 @@ let rec minContentInlineSize (b: MLayoutBox) : float =
         let bord = b.style.BoxModel.Border.Left.Width + b.style.BoxModel.Border.Right.Width
         childMax + pad + bord
 
+/// Approximate min-content block size for column flex automatic minimum size.
+/// The subtree has already been laid out, so the used block size is the best local
+/// evidence we have without a separate intrinsic relayout pass.
+let minContentBlockSize (b: MLayoutBox) : float =
+    b.height
+
 /// Resolve a `vertical-align: <length>` offset to pixels. Positive raises the
 /// box above the baseline, negative lowers it. em/rem resolve against font-size;
 /// % is relative to the line height.
@@ -1813,11 +1819,16 @@ let rec private layoutIncrementalWithBidi
                                         // min-*:auto ⇒ automatic minimum size (Flexbox §4.5): the
                                         // main-axis min-content, so an item doesn't shrink below its
                                         // content and clip. A scroll container (overflow != visible)
-                                        // clips instead and keeps 0. Row (inline) axis only.
+                                        // clips instead and keeps 0.
                                         let overflowVisible =
                                             (c.style.OverflowX |> Option.forall (fun o -> o = Visible)) &&
                                             (c.style.OverflowY |> Option.forall (fun o -> o = Visible))
-                                        if isRow && overflowVisible then min basis (minContentInlineSize c) else 0.0
+                                        if overflowVisible then
+                                            let contentMin =
+                                                if isRow then minContentInlineSize c
+                                                else minContentBlockSize c
+                                            min basis contentMin
+                                        else 0.0
                                 let mx = (if isRow then c.style.BoxModel.MaxWidth else c.style.BoxModel.MaxHeight) |> Option.defaultValue System.Double.MaxValue
                                 (c, g, s, basis, mn, mx))
                             |> List.toArray
