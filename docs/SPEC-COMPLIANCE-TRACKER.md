@@ -194,8 +194,7 @@ work (per-line/cross-inline bidi, `@layer` nesting/details, quirks-mode layout c
 3. [ ] Finish table layout residuals: fuller anonymous table-object fixup.
 4. [ ] Finish RTL/bidi beyond the current per-text-node single-line reorder: wrapped-line reorder,
    cross-inline runs, and `unicode-bidi` controls.
-5. [ ] Finish text spacing/justification: full inline-FC `justify`, fuller
-   UAX #14/hyphenation.
+5. [ ] Finish text spacing: fuller UAX #14 line breaking and hyphenation.
 6. [ ] Finish cascade/render edge cases: user-origin tier and remaining advanced background
    shorthand corners.
 
@@ -743,7 +742,7 @@ work (per-line/cross-inline bidi, `@layer` nesting/details, quirks-mode layout c
   absolute number so it propagates down the inheritance chain. Verified fsi (8 cases incl. chain).**
   Rendering is still binary `<700` vs `≥700` at the font layer (`FontCache.fs:81`), so the computed
   value is now correct (e.g. getComputedStyle) but synthetic-bold still only crosses the 700 line.
-- [~] Justify doesn't work for mixed inline content.
+- [x] Inline-FC text spacing / justify basics.
   **`text-align:start/end` now normalizes against direction and `text-align-last` is honored by
   the inline FC for ordinary block text. `word-spacing` now feeds the on-screen inline formatting
   context's collapsed and preserved space widths, matching the measurement/paint wrapper path.
@@ -751,8 +750,10 @@ work (per-line/cross-inline bidi, `@layer` nesting/details, quirks-mode layout c
   `tab-size` now expands tab characters to computed tab stops in preserved whitespace before
   layout/paint, so `white-space:pre` width changes with `tab-size`; verified by layout regression.
   `break-spaces` is now a distinct whitespace mode with explicit per-space boxes, so preserved
-  spaces create wrap opportunities instead of falling back to normal whitespace.**
-  Full inline-FC `justify` spacing remains TODO.
+  spaces create wrap opportunities instead of falling back to normal whitespace. `text-align:
+  justify` now expands natural word gaps on non-final inline-formatting-context lines, sharing the
+  existing text-align-last behavior so default final lines remain unexpanded. Verified by layout
+  regression (`Alpha Beta Gamma` first-line gap grows under `justify`) + sim 182/182.**
 - [~] UAX #14: beyond ASCII spaces and CJK (already per-char), an over-wide normal-`white-space`
   word now also breaks after a hyphen-minus or solidus (`breakAtOpportunities`), so long
   hyphenated words and URLs wrap at sensible points instead of overflowing. Visual-verified
@@ -851,10 +852,12 @@ work (per-line/cross-inline bidi, `@layer` nesting/details, quirks-mode layout c
   edge. Verified visually (border-box→outer corner, padding-box default→inside border,
   content-box→inside border+padding) and sim 137/137, storage 44/44 (`Paint.fs`, `Cascade.fs:3069`,
   `Style.fs`).** **Background image/gradient layers now also honor `background-clip`, and the
-  `background` shorthand splits origin/clip box keywords while preserving typed gradient values.
-  Verified by sim: a shorthand `linear-gradient(...) content-box` paints only the content box;
-  sim 154/154, storage 44/44.** Still pending: richer multi-layer shorthand parsing beyond
-  box-keyword extraction.
+  `background` shorthand splits origin/clip box keywords while preserving typed gradient values
+  and expands basic comma-separated image layers into the renderer-facing image/position/size/repeat
+  lists. Verified by sim: a shorthand `linear-gradient(...) content-box` paints only the content
+  box, and `background: url(top) ... , url(back) ...` produces two positioned/sized/repeated layers.**
+  Still pending: per-layer origin/clip storage and mixed
+  url+gradient layer typing.
 
 ### Med
 - [x] box-shadow named/`currentColor`/`hsl()`/etc. colors rendered black. **Shadow color now

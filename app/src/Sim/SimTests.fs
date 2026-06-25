@@ -2516,6 +2516,27 @@ let private testInlineWordSpacingAffectsLayout () =
         | _ -> false, "Could not find A/B text boxes"
     )
 
+let private testInlineJustifyExpandsFirstLineGaps () =
+    test "text-align:justify expands inline formatting gaps" (fun () ->
+        let gapFor align =
+            let html = sprintf """<html><head><style>
+                body { margin: 0; }
+                .t { width: 130px; font-family: sans-serif; font-size: 20px; line-height: 1; text-align: %s; }
+            </style></head><body><div class="t">Alpha Beta Gamma</div></body></html>""" align
+            let root = layoutFor html 220.0
+            let boxes = textBoxes root
+            match boxes with
+            | alpha :: beta :: _ when abs (alpha.y - beta.y) < 1.0 ->
+                Some (beta.x - (alpha.x + alpha.width))
+            | _ -> None
+        match gapFor "left", gapFor "justify" with
+        | Some leftGap, Some justifyGap ->
+            let delta = justifyGap - leftGap
+            let passed = delta > 15.0
+            passed, sprintf "leftGap=%.1f justifyGap=%.1f delta=%.1f" leftGap justifyGap delta
+        | _ -> false, "Could not find first-line Alpha/Beta text boxes"
+    )
+
 let private testPreWrapPreservesBlankLines () =
     test "pre-wrap preserves blank lines in inline layout" (fun () ->
         let html = """<html><head><style>
@@ -4281,6 +4302,7 @@ let runAll () =
     testCssClassSelector()
     testDescendantVsCompoundSelector()
     testInlineWordSpacingAffectsLayout()
+    testInlineJustifyExpandsFirstLineGaps()
     testVerticalAlignTextTopBottom()
     testPreWrapPreservesBlankLines()
     testTabSizeAffectsPreservedWhitespace()

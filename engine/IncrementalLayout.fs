@@ -753,7 +753,45 @@ let buildLineBoxesWithFloatsAndLast
             | TextLayout.Right -> alignWidth - lineWidth
             | TextLayout.Center -> (alignWidth - lineWidth) / 2.0
             | _ -> 0.0
-        let alignedBoxes = bl.Items |> List.map (fun (box, x) -> (box, x + xOffset))
+        let inlineBoxWidth = function
+            | TextRun (_, _, width, _, _, _) -> width
+            | InlineElement (box, _) -> box.width
+            | LineBreak -> 0.0
+        let hasInkOrAdvance = function
+            | TextRun (text, _, width, _, _, _) -> width > 0.0 && text <> ""
+            | InlineElement (box, _) -> box.width > 0.0 || box.height > 0.0
+            | LineBreak -> false
+        let countJustifyGaps (items: (InlineBox * float) list) =
+            let mutable previousEnd = 0.0
+            let mutable seen = false
+            let mutable gaps = 0
+            for (box, x) in items do
+                if hasInkOrAdvance box then
+                    if seen && x > previousEnd + 0.01 then
+                        gaps <- gaps + 1
+                    previousEnd <- x + inlineBoxWidth box
+                    seen <- true
+            gaps
+        let alignedBoxes =
+            if effectiveTextAlign = TextLayout.Justify && alignWidth > lineWidth then
+                let gapCount = countJustifyGaps bl.Items
+                if gapCount <= 0 then
+                    bl.Items |> List.map (fun (box, x) -> (box, x + xOffset))
+                else
+                    let extraPerGap = (alignWidth - lineWidth) / float gapCount
+                    let mutable previousEnd = 0.0
+                    let mutable seen = false
+                    let mutable extraOffset = 0.0
+                    bl.Items
+                    |> List.map (fun (box, x) ->
+                        if hasInkOrAdvance box then
+                            if seen && x > previousEnd + 0.01 then
+                                extraOffset <- extraOffset + extraPerGap
+                            previousEnd <- x + inlineBoxWidth box
+                            seen <- true
+                        (box, x + xOffset + extraOffset))
+            else
+                bl.Items |> List.map (fun (box, x) -> (box, x + xOffset))
         { LineBox = { Boxes = alignedBoxes; Width = lineWidth; Height = bl.Height; Baseline = bl.Baseline }
           Y = bl.Y; LeftOffset = bl.LeftOffset })
 
