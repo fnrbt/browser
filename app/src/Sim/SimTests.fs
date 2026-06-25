@@ -1540,6 +1540,17 @@ let private testAllShorthandResetsKnownLonghands () =
         passed, sprintf "color=%s font-size=%s direction=%s animation-name=%s" color fontSize direction animationName
     )
 
+let private testVarCycleUsesFallback () =
+    test "var(): cyclic custom property uses fallback" (fun () ->
+        let elem = Browser.Dom.el "div" [] []
+        let css = "div { --a: var(--a); color: var(--a, green); }"
+        let computed = Browser.Cascade.computeElementStyle Browser.Units.Context.defaults (Browser.CssParser.parse css) elem Map.empty None None None
+        let style = Browser.Cascade.valueToStyle Browser.Units.Context.defaults computed
+        let expected = Browser.DrawOp.Color.rgba 0uy 128uy 0uy 255uy
+        let passed = style.Color = expected
+        passed, sprintf "color=%A" style.Color
+    )
+
 let private testBackgroundShorthandContentBoxClip () =
     test "background shorthand clips gradient to content-box" (fun () ->
         let html = """<html><body style="margin:0;background:white">
@@ -4358,6 +4369,7 @@ let runAll () =
     testAnimationShorthand()
     testAnimationShorthandResetsOmittedLonghands()
     testAllShorthandResetsKnownLonghands()
+    testVarCycleUsesFallback()
     testBackgroundShorthandContentBoxClip()
     testBackgroundShorthandMultiLayerLists()
     testDisplayTableColumnSizesCssTables()

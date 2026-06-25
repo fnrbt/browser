@@ -519,7 +519,10 @@ work (per-line/cross-inline bidi, `@layer` nesting/details, quirks-mode layout c
   initial is now `start`.** `text-overflow` kept force-inherited (deliberate — text nodes in
   anonymous boxes need it for ellipsis).
 - [~] `var()` defects — fallback **already preserves commas** (`Substring(commaIdx+1)`;
-  verified `var(--missing, rgb(1,2,3))`→rgb). Still TODO: IACVT, cycle detection, `@property`.
+  verified `var(--missing, rgb(1,2,3))`→rgb). Cyclic custom-property references now resolve as
+  invalid internally so an outer `var(--a, fallback)` uses its fallback instead of recursing
+  indefinitely; sim covers `--a:var(--a); color:var(--a, green)` resolving green (sim 184/184).
+  Still TODO: broader IACVT handling and `@property`.
 - [x] `@import` media condition now honored — imported sheet is wrapped in `@media <query> {…}` so existing media-rule evaluation gates it (print/dark/width).
   (`BrowserApp.fs:808,823`).
 

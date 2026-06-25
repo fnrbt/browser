@@ -3136,29 +3136,41 @@ let private substituteVars (computed: Map<string, Value>) (s: string) : string =
             | None -> ()
     result
 
-/// Resolve var() references in a CSS Value
-let rec resolveVar (computed: Map<string, Value>) (v: Value) : Value =
+/// Resolve var() references in a CSS Value. The internal option result lets cyclic
+/// custom properties become invalid so an outer var() can still use its fallback.
+let rec private tryResolveVar (computed: Map<string, Value>) (seen: Set<string>) (v: Value) : Value option =
     match v with
     | Var(name, fallback) ->
-        match Map.tryFind name computed with
-        // Custom properties are stored as a verbatim Keyword token-stream; parse it in the
-        // context of the using property at substitution time (CSS Variables §3), so a
-        // `--g: linear-gradient(…)` used via var() becomes a real gradient, `--n: 12px` a
-        // length, etc. Nested var()/light-dark() inside resolve recursively.
-        | Some (Keyword s) -> resolveVar computed (CssParser.parseValue s)
-        | Some resolved -> resolveVar computed resolved
-        | None ->
-            match fallback with
-            | Some fb -> resolveVar computed fb
-            | None -> Keyword "unset"
+        let fallbackValue () =
+            fallback |> Option.bind (tryResolveVar computed seen)
+        if Set.contains name seen then
+            fallbackValue ()
+        else
+            match Map.tryFind name computed with
+            // Custom properties are stored as a verbatim Keyword token-stream; parse it in the
+            // context of the using property at substitution time (CSS Variables §3), so a
+            // `--g: linear-gradient(…)` used via var() becomes a real gradient, `--n: 12px` a
+            // length, etc. Nested var()/light-dark() inside resolve recursively.
+            | Some (Keyword s) ->
+                match tryResolveVar computed (Set.add name seen) (CssParser.parseValue s) with
+                | Some resolved -> Some resolved
+                | None -> fallbackValue ()
+            | Some resolved ->
+                match tryResolveVar computed (Set.add name seen) resolved with
+                | Some resolved -> Some resolved
+                | None -> fallbackValue ()
+            | None -> fallbackValue ()
     | Keyword s when s.Contains("var(") || s.Contains("light-dark(") ->
         // String contains var() or light-dark() - substitute and re-parse.
         // substituteVars handles both; we still need to enter this branch even
         // when only light-dark() is present (e.g. --background:light-dark(...)
         // has no var() but must resolve to the scheme-appropriate branch).
         let substituted = substituteVars computed s
-        CssParser.parseValue substituted
-    | other -> other
+        tryResolveVar computed seen (CssParser.parseValue substituted)
+    | other -> Some other
+
+let resolveVar (computed: Map<string, Value>) (v: Value) : Value =
+    tryResolveVar computed Set.empty v |> Option.defaultValue (Keyword "unset")
 
 /// Parse a single grid track size token (e.g. "1fr", "100px", "auto", "50%")
 let rec private parseGridTrack (t: string) : Style.GridTrackSize =
