@@ -1547,6 +1547,28 @@ let private testHtmlParserRawTextElements () =
         cases |> List.map snd |> String.concat "; "
     )
 
+let private testHtmlParserProcessingInstructionStopsAtQuestionGt () =
+    test "HtmlParser: processing instruction skips through ?>" (fun () ->
+        let parsed = Browser.HtmlParser.parse "<div><?pi a>b?><span>x</span></div>"
+        let rec findTag tag node =
+            match node with
+            | Browser.Dom.Element (name, _, _, _) when name = tag -> Some node
+            | Browser.Dom.Element (_, _, _, children) -> children |> List.tryPick (findTag tag)
+            | _ -> None
+        match findTag "div" parsed with
+        | Some div ->
+            let children = Browser.Dom.Node.children div
+            let text = children |> List.choose Browser.Dom.Node.textContent |> String.concat ""
+            let spanCount =
+                children
+                |> List.filter (function Browser.Dom.Element ("span", _, _, _) -> true | _ -> false)
+                |> List.length
+            text = "" && spanCount = 1,
+            sprintf "text=%A spanCount=%d children=%A" text spanCount (children |> List.map Browser.Dom.Node.tagName)
+        | None ->
+            false, "missing div"
+    )
+
 let private testHtmlAttributeNameCaseSelectors () =
     test "HTML attribute names match case-insensitively in selectors" (fun () ->
         let elem =
@@ -3668,6 +3690,7 @@ let runAll () =
     testDisplayTableColumnSizesCssTables()
     testHtmlParserNullAndDuplicateAttrCase()
     testHtmlParserRawTextElements()
+    testHtmlParserProcessingInstructionStopsAtQuestionGt()
     testHtmlAttributeNameCaseSelectors()
     testUnquotedUrlEscapesAndBadUrl()
     testTransitionCommaSeparated()

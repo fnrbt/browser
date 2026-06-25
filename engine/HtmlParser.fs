@@ -465,6 +465,8 @@ let private htmlTokenShape token =
     | TEof -> 1
     | TText text -> 10 + text.Length
     | TComment body -> 15 + body.Length
+    | TDoctype (name, publicId, systemId, forceQuirks) ->
+        18 + name.Length + (publicId |> Option.map String.length |> Option.defaultValue 0) + (systemId |> Option.map String.length |> Option.defaultValue 0) + (if forceQuirks then 1 else 0)
     | TCloseTag name -> 20 + name.Length
     | TOpenTag (name, attrs, selfClosing) ->
         30 + name.Length + attrs.Length + (if selfClosing then 1 else 0)
