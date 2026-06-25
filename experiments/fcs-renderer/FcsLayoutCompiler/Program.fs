@@ -3997,6 +3997,10 @@ let private isListCollectionOp opName fullName lastName =
         || fullName = "List." + opName
         || fullName.EndsWith(".List." + opName, StringComparison.Ordinal))
 
+let private isQualifiedListCollectionOp opName fullName =
+    fullName = "List." + opName
+    || fullName.EndsWith(".List." + opName, StringComparison.Ordinal)
+
 let private isMapOp opName fullName lastName =
     fullName = "Map." + opName
     || fullName.EndsWith(".Map." + opName, StringComparison.Ordinal)
@@ -9551,6 +9555,92 @@ and private lowerListTakeValue (count: LoweredExpr) (source: LoweredExpr) =
         Shape = ListValue elemShape
     }
 
+and private lowerListSkipValue (count: LoweredExpr) (source: LoweredExpr) =
+    let countId = freshIdent "list_skip_count"
+    let sourceId = freshIdent "list_skip_source"
+    let curId = freshIdent "list_skip_cur"
+    let remainingId = freshIdent "list_skip_remaining"
+    let cur = HL.Var curId
+    let remaining = HL.Var remainingId
+    {
+        Expr =
+            HL.Let(
+                [countId],
+                count.Expr,
+                HL.Let(
+                    [sourceId],
+                    lowerToListValue source,
+                    HL.Let(
+                        [curId],
+                        HL.Var sourceId,
+                        HL.Let(
+                            [remainingId],
+                            HL.Var countId,
+                            HL.Seq(
+                                HL.whileLoop
+                                    (HL.Op(IAnd W64, [
+                                        HL.Op(ICmp(W64, Gt), [remaining; intLit 0L])
+                                        listIsConsRaw cur
+                                    ]))
+                                    (HL.Seq(
+                                        HL.Set(curId, listTailUnchecked cur),
+                                        HL.Set(remainingId, HL.Op(ISub W64, [remaining; intLit 1L])))),
+                                HL.Var curId)))))
+        Shape = ListValue(arrayElementShape source.Shape)
+    }
+
+and private lowerArrayTruncateValue (count: LoweredExpr) (source: LoweredExpr) =
+    let sourceId = freshIdent "array_truncate_source"
+    let countId = freshIdent "array_truncate_count"
+    let lenId = freshIdent "array_truncate_len"
+    let takeId = freshIdent "array_truncate_take"
+    let iId = freshIdent "array_truncate_i"
+    let resultId = freshIdent "array_truncate_result"
+    let array = HL.Var sourceId
+    let len = HL.Var lenId
+    let countValue = HL.Var countId
+    let take = HL.Var takeId
+    let i = HL.Var iId
+    let result = HL.Var resultId
+    let elemShape = arrayElementShape source.Shape
+    let clampedCount =
+        HL.IfRawBool(
+            HL.Op(ICmp(W64, Lt), [countValue; intLit 0L]),
+            intLit 0L,
+            HL.IfRawBool(
+                HL.Op(ICmp(W64, Gt), [countValue; len]),
+                len,
+                countValue))
+    {
+        Expr =
+            HL.Let(
+                [sourceId],
+                source.Expr,
+                HL.Let(
+                    [countId],
+                    count.Expr,
+                    HL.Let(
+                        [lenId],
+                        arrayLengthForShape source.Shape array,
+                        HL.Let(
+                            [takeId],
+                            clampedCount,
+                            HL.Let(
+                                [resultId],
+                                fsharpFixedArrayAlloc elemShape take,
+                                HL.Let(
+                                    [iId],
+                                    intLit 0L,
+                                    HL.Seq(
+                                        HL.whileLoop
+                                            (HL.Op(ICmp(W64, Lt), [i; take]))
+                                            (HL.Seq(
+                                                fsharpArraySetRawForShape elemShape result i (arrayGetForShape source.Shape array i),
+                                                HL.Set(iId, HL.Op(IAdd W64, [i; intLit 1L])))),
+                                        result)))))))
+        Shape = ArrayValue elemShape
+    }
+
 and private lowerStringConcatValue (sep: LoweredExpr) (source: LoweredExpr) =
     let sepId = freshIdent "string_concat_sep"
     let sourceId = freshIdent "string_concat_source"
@@ -10365,6 +10455,10 @@ and private lowerApplyFunctionExpr env fnExpr (extraArgs: LoweredExpr list) =
             lowerMathRoundValue value
         | "Round", [], [value; _mode] when shouldLowerMathMember env funcName canonicalFuncName lastName ->
             lowerMathRoundValue value
+        | "round", [], [value] ->
+            lowerMathRoundValue value
+        | "truncate", [], [value] ->
+            lowerMathTruncateValue value
         | mathName, [], [value] when shouldLowerUnaryFloatMath env funcName canonicalFuncName mathName ->
             lowerUnaryFloatMathValue mathName value
         | "min", [leftExpr], [right] ->
@@ -10473,6 +10567,12 @@ and private lowerApplyFunctionExpr env fnExpr (extraArgs: LoweredExpr list) =
             lowerCollectionContainsValue name lastName (lowerExprWithShape env itemExpr) source
         | name, [countExpr], [source] when isCollectionOp "take" name lastName ->
             lowerListTakeValue (lowerExprWithShape env countExpr) source
+        | name, [countExpr], [source] when (name = "Array.truncate" || name.EndsWith(".Array.truncate", StringComparison.Ordinal) || (lastName = "truncate" && isFSharpArrayShape source.Shape)) ->
+            lowerArrayTruncateValue (lowerExprWithShape env countExpr) source
+        | name, [countExpr], [source] when isQualifiedListCollectionOp "truncate" name || (lastName = "truncate" && isListShape source.Shape) ->
+            lowerListTakeValue (lowerExprWithShape env countExpr) source
+        | name, [countExpr], [source] when isCollectionOp "skip" name lastName ->
+            lowerListSkipValue (lowerExprWithShape env countExpr) source
         | name, [fnExpr], [source] when isMapOp "map" canonicalFuncName lastName || isMapOp "map" funcName lastName ->
             lowerMapMapValue env fnExpr source
         | name, [fnExpr], [source] when isArrayCollectionOp "map" name lastName || (isCollectionOp "map" name lastName && isFSharpArrayShape source.Shape) ->
@@ -10496,6 +10596,8 @@ and private lowerApplyFunctionExpr env fnExpr (extraArgs: LoweredExpr list) =
             lowerCollectionIteriValue env fnExpr source
         | name, [fnExpr], [source] when isCollectionOp "collect" name lastName ->
             lowerListCollectValue env fnExpr source
+        | name, [fnExpr], [source] when isCollectionOp "countBy" name lastName ->
+            lowerListCountByValue env fnExpr source
         | name, [fnExpr; stateExpr], [source] when isMapOp "fold" name lastName ->
             lowerMapFoldValue env fnExpr (lowerExprWithShape env stateExpr) source
         | name, [fnExpr; stateExpr], [source] when isCollectionOp "fold" name lastName ->
@@ -10558,6 +10660,10 @@ and private lowerApplyFunctionExpr env fnExpr (extraArgs: LoweredExpr list) =
                 lowerMathRoundValue value
             | "Round", [value; _mode] when shouldLowerMathMember env funcName canonicalFuncName lastName ->
                 lowerMathRoundValue value
+            | "round", [value] ->
+                lowerMathRoundValue value
+            | "truncate", [value] ->
+                lowerMathTruncateValue value
             | mathName, [value] when shouldLowerUnaryFloatMath env funcName canonicalFuncName mathName ->
                 lowerUnaryFloatMathValue mathName value
             | _, [source] when isDictConversion funcName lastName || isDictConversion canonicalFuncName lastName ->
@@ -10683,6 +10789,8 @@ and private lowerApplyFunctionExpr env fnExpr (extraArgs: LoweredExpr list) =
                 lowerMathRoundValue value
             | "floor", [value] ->
                 { Expr = call "math_floor" [toFloatValue value]; Shape = FloatValue }
+            | "ceil", [value] ->
+                { Expr = call "math_ceil" [toFloatValue value]; Shape = FloatValue }
             | "min", [source] when isFSharpArrayShape source.Shape -> lowerArrayMinMaxValue (ICmp(W64, Lt)) 0L source
             | "min", [source] when isListShape source.Shape -> lowerListMinMaxValue (ICmp(W64, Lt)) 0L source
             | "min", values -> numericMinMaxOrPartial (ICmp(W64, Lt)) 0L values
@@ -11063,6 +11171,119 @@ and private lowerListCollectValue env fnExpr source =
 
 and private lowerListCollect env fnExpr listExpr =
     lowerListCollectValue env fnExpr (lowerExprWithShape env listExpr)
+
+and private lowerListCountByValue env fnExpr source =
+    let sourceId = freshIdent "list_countby_source"
+    let curId = freshIdent "list_countby_cur"
+    let resultId = freshIdent "list_countby_result"
+    let itemId = freshIdent "list_countby_item"
+    let keyId = freshIdent "list_countby_key"
+    let scanId = freshIdent "list_countby_scan"
+    let prefixId = freshIdent "list_countby_prefix_rev"
+    let foundId = freshIdent "list_countby_found"
+    let rebuiltId = freshIdent "list_countby_rebuilt"
+    let pairId = freshIdent "list_countby_pair"
+    let updatedPairId = freshIdent "list_countby_updated_pair"
+    let cur = HL.Var curId
+    let scan = HL.Var scanId
+    let item = { Expr = HL.Var itemId; Shape = arrayElementShape source.Shape }
+    let key = lowerApplyFunctionExpr env fnExpr [item]
+    let keyShape = key.Shape
+    let countShape = int32Shape
+    let entryShape = TupleValue [keyShape; countShape]
+    let keyValue = { Expr = HL.Var keyId; Shape = keyShape }
+    let pair = HL.Var pairId
+    let pairKey =
+        {
+            Expr = aggregateSlotLoadExprForShape keyShape (fsharpPackedFieldGet pair 0L)
+            Shape = keyShape
+        }
+    let pairCount =
+        aggregateSlotLoadExprForShape countShape (fsharpPackedFieldGet pair 1L)
+    let updatedPair =
+        fsharpTupleNewWithMask
+            [aggregateSlotExpr keyValue; aggregateSlotExprForShape countShape (HL.Op(IAdd W64, [pairCount; intLit 1L]))]
+            [aggregateSlotIsGcRoot keyShape; false]
+    let newPair =
+        fsharpTupleNewWithMask
+            [aggregateSlotExpr keyValue; aggregateSlotExprForShape countShape (intLit 1L)]
+            [aggregateSlotIsGcRoot keyShape; false]
+    let rebuiltWithUpdated =
+        let prefix = { Expr = lowerListRevValue (HL.Var prefixId); Shape = ListValue entryShape }
+        let suffix =
+            {
+                Expr = listConsWithHeadShape (HL.Var updatedPairId) (listTailUnchecked scan) entryShape
+                Shape = ListValue entryShape
+            }
+        (lowerListAppendValues prefix suffix).Expr
+    let appendNew =
+        let result = { Expr = HL.Var resultId; Shape = ListValue entryShape }
+        let singleton = { Expr = listConsWithHeadShape newPair listNilValue entryShape; Shape = ListValue entryShape }
+        (lowerListAppendValues result singleton).Expr
+    let innerLoop =
+        HL.whileLoop
+            (HL.Op(IAnd W64, [listIsConsRaw scan; HL.Op(ICmp(W64, Eq), [HL.Var foundId; intLit 0L])]))
+            (HL.Seq(
+                HL.Set(pairId, listHeadUnchecked scan),
+                HL.IfRawBool(
+                    eqExpr pairKey keyValue,
+                    HL.Let(
+                        [updatedPairId],
+                        updatedPair,
+                        HL.Seq(
+                            HL.Set(rebuiltId, rebuiltWithUpdated),
+                            HL.Set(foundId, intLit 1L))),
+                    HL.Seq(
+                        HL.Set(prefixId, listConsWithHeadShape pair (HL.Var prefixId) entryShape),
+                        HL.Set(scanId, listTailUnchecked scan)))))
+    let afterInner =
+        HL.Seq(
+            HL.Set(resultId, HL.IfRawBool(HL.Var foundId, HL.Var rebuiltId, appendNew)),
+            HL.Set(curId, listTailUnchecked cur))
+    let outerLoopBody =
+        HL.Seq(
+            HL.Set(itemId, listHeadUnchecked cur),
+            HL.Let(
+                [keyId],
+                key.Expr,
+                HL.Let(
+                    [scanId],
+                    HL.Var resultId,
+                    HL.Let(
+                        [prefixId],
+                        listNilValue,
+                        HL.Let(
+                            [foundId],
+                            intLit 0L,
+                            HL.Let(
+                                [rebuiltId],
+                                HL.Var resultId,
+                                HL.Let(
+                                    [pairId],
+                                    intLit 0L,
+                                    HL.Seq(innerLoop, afterInner))))))))
+    {
+        Expr =
+            HL.Let(
+                [sourceId],
+                lowerToListValue source,
+                HL.Let(
+                    [curId],
+                    HL.Var sourceId,
+                    HL.Let(
+                        [resultId],
+                        listNilValue,
+                        HL.Let(
+                            [itemId],
+                            intLit 0L,
+                            HL.Seq(
+                                HL.whileLoop (listIsConsRaw cur) outerLoopBody,
+                                HL.Var resultId)))))
+        Shape = ListValue entryShape
+    }
+
+and private lowerListCountBy env fnExpr listExpr =
+    lowerListCountByValue env fnExpr (lowerExprWithShape env listExpr)
 
 and private lowerListConcatValue source =
     let sourceId = freshIdent "list_concat_source"
@@ -13031,6 +13252,21 @@ and private lowerMathRoundValue (value: LoweredExpr) =
         { Expr = taggedNumberToRawFloat64BitsExpr rounded; Shape = RawFloat64Value }
     else
         { Expr = rounded; Shape = FloatValue }
+
+and private lowerMathTruncateValue (value: LoweredExpr) =
+    let rawId = freshIdent "truncate_raw"
+    let truncated =
+        HL.Let(
+            [rawId],
+            toRawFloat64Value value,
+            HL.IfRawBool(
+                rawFloatCompareBool 0L (HL.Var rawId) (rawFloat64BitsLit 0.0),
+                call "math_ceil" [toFloatValue value],
+                call "math_floor" [toFloatValue value]))
+    if useFcsRawFloatIntrinsics() then
+        { Expr = taggedNumberToRawFloat64BitsExpr truncated; Shape = RawFloat64Value }
+    else
+        { Expr = truncated; Shape = FloatValue }
 
 and private lowerUnaryFloatMathValue name (value: LoweredExpr) =
     let rawIntrinsic, builtinName =
@@ -15319,10 +15555,22 @@ and private lowerApplication env expr =
             | [value] -> lowerMathRoundValue value
             | [value; _mode] -> lowerMathRoundValue value
             | args -> failwithf "Math.Round expected one or two arguments, got %d" args.Length
+        | _, "round" ->
+            match loweredArgs with
+            | [value] -> lowerMathRoundValue value
+            | _ -> failwithf "round expected one argument, got %d" loweredArgs.Length
+        | _, "truncate" ->
+            match loweredArgs with
+            | [value] -> lowerMathTruncateValue value
+            | _ -> failwithf "truncate expected one argument, got %d" loweredArgs.Length
         | _, "floor" ->
             match loweredArgs with
             | [value] -> { Expr = call "math_floor" [toFloatValue value]; Shape = FloatValue }
             | _ -> failwithf "floor expected one argument, got %d" loweredArgs.Length
+        | _, "ceil" ->
+            match loweredArgs with
+            | [value] -> { Expr = call "math_ceil" [toFloatValue value]; Shape = FloatValue }
+            | _ -> failwithf "ceil expected one argument, got %d" loweredArgs.Length
         | _, "string" ->
             match loweredArgs with
             | [value] when value.Shape = StringValue -> value
@@ -15574,6 +15822,36 @@ and private lowerApplication env expr =
                 let countValue = { count with Expr = HL.Var countId }
                 { Expr = closureValueWithBindings "partial_list_take_fn" [countId, count.Expr] [listId] (lowerListTakeValue countValue source).Expr; Shape = UnknownValue }
             | _ -> failwithf "List.take expected one or two arguments, got %d" loweredArgs.Length
+        | name, _ when isQualifiedListCollectionOp "truncate" name || (lastName = "truncate" && loweredArgs.Length = 2 && isListShape loweredArgs.[1].Shape) ->
+            match loweredArgs with
+            | [count; source] -> lowerListTakeValue count source
+            | [count] when isQualifiedListCollectionOp "truncate" name ->
+                let countId = freshIdent "partial_list_truncate_count"
+                let listId = freshIdent "partial_list_truncate"
+                let source = { Expr = HL.Var listId; Shape = ListValue UnknownValue }
+                let countValue = { count with Expr = HL.Var countId }
+                { Expr = closureValueWithBindings "partial_list_truncate_fn" [countId, count.Expr] [listId] (lowerListTakeValue countValue source).Expr; Shape = UnknownValue }
+            | _ -> failwithf "List.truncate expected one or two arguments, got %d" loweredArgs.Length
+        | name, _ when name = "Array.truncate" || name.EndsWith(".Array.truncate", StringComparison.Ordinal) || (lastName = "truncate" && loweredArgs.Length = 2 && isFSharpArrayShape loweredArgs.[1].Shape) ->
+            match loweredArgs with
+            | [count; source] -> lowerArrayTruncateValue count source
+            | [count] when name = "Array.truncate" || name.EndsWith(".Array.truncate", StringComparison.Ordinal) ->
+                let countId = freshIdent "partial_array_truncate_count"
+                let arrayId = freshIdent "partial_array_truncate"
+                let source = { Expr = HL.Var arrayId; Shape = ArrayValue UnknownValue }
+                let countValue = { count with Expr = HL.Var countId }
+                { Expr = closureValueWithBindings "partial_array_truncate_fn" [countId, count.Expr] [arrayId] (lowerArrayTruncateValue countValue source).Expr; Shape = UnknownValue }
+            | _ -> failwithf "Array.truncate expected one or two arguments, got %d" loweredArgs.Length
+        | name, _ when isCollectionOp "skip" name lastName ->
+            match loweredArgs with
+            | [count; source] -> lowerListSkipValue count source
+            | [count] ->
+                let countId = freshIdent "partial_list_skip_count"
+                let listId = freshIdent "partial_list_skip"
+                let source = { Expr = HL.Var listId; Shape = UnknownValue }
+                let countValue = { count with Expr = HL.Var countId }
+                { Expr = closureValueWithBindings "partial_list_skip_fn" [countId, count.Expr] [listId] (lowerListSkipValue countValue source).Expr; Shape = UnknownValue }
+            | _ -> failwithf "List.skip expected one or two arguments, got %d" loweredArgs.Length
         | name, _ when isCollectionOp "tryHead" name lastName ->
             match loweredArgs with
             | [value] when isListShape value.Shape -> lowerListTryHeadValue value
@@ -15642,6 +15920,14 @@ and private lowerApplication env expr =
                 let source = { Expr = HL.Var listId; Shape = UnknownValue }
                 { Expr = closureValue "partial_list_collect_fn" [listId] (lowerListCollectValue env fnExpr source).Expr; Shape = UnknownValue }
             | _ -> failwithf "List.collect expected two arguments, got %d" argExprs.Length
+        | name, _ when isCollectionOp "countBy" name lastName ->
+            match argExprs with
+            | [fnExpr; listExpr] -> lowerListCountBy env fnExpr listExpr
+            | [fnExpr] ->
+                let listId = freshIdent "partial_list_countby"
+                let source = { Expr = HL.Var listId; Shape = UnknownValue }
+                { Expr = closureValue "partial_list_countby_fn" [listId] (lowerListCountByValue env fnExpr source).Expr; Shape = UnknownValue }
+            | _ -> failwithf "List.countBy expected one or two arguments, got %d" argExprs.Length
         | name, _ when isMapOp "fold" name lastName ->
             match argExprs with
             | [fnExpr; stateExpr; sourceExpr] -> lowerMapFold env fnExpr stateExpr sourceExpr
