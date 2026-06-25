@@ -451,7 +451,13 @@ work (per-line/cross-inline bidi, `@layer` nesting/details, quirks-mode layout c
   **`:not()` accepts a selector list — `:not(.a, .b)` matches when none match, specificity =
   most-specific arg.** **Structural pseudos inside `:is()/:where()/:not()` now resolve against
   the subject's context (`matchesSimpleSelectorCtx`) — `:not(:first-child)`, `:is(:nth-child(2))`
-  visual-verified.** Still simple-only: compound/combinator selectors inside these functions.
+  visual-verified.** **Function arguments now carry real `Selector` ASTs rather than a separate
+  simple-selector subset: `:is()`/`:where()`/`:not()` match full selector arguments with full
+  specificity, and `:has()` descendant scans get real match contexts. Incremental layout now passes
+  cascade a descendant-preserving DOM view so indexed `:has()` can see children. Verified by sim:
+  `:is(.featured.primary)`, `:not(.featured.primary)`, `:has(.inner.deep)`,
+  `:has(.inner .leaf)`, and `:is(.parent > .child)`; sim 213/213.** Remaining: complete
+  relative-selector anchoring for complex `:has(> …)` / `:has(+ …)` / `:has(~ …)` arguments.
 
 ### Med
 - [x] `~=` mis-implemented as substring `*=`. **Added `TTildeEquals` token + `AttrIncludes`

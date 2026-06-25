@@ -144,13 +144,19 @@ let availableWidthWithFloats (floats: FloatExclusion list) (containerWidth: floa
     let availWidth = containerWidth - leftExclusion - rightExclusion
     (availWidth, leftExclusion)  // (available width, left offset)
 
-/// Convert mutable node to shallow Dom.Node (for cascade selector matching)
-let private toShallowElement (node: DomNode) : Dom.Node =
+/// Convert mutable node to a Dom.Node for cascade selector matching.
+/// Selectors such as :has() need descendant structure, so this cannot be shallow.
+let rec private toCascadeElement includeDescendants (node: DomNode) : Dom.Node =
     match node.kind with
     | TextNode text -> Dom.Text text
     | CommentNode text -> Dom.Comment text
     | ElementNode (tag, attrs, _, _) ->
-        Dom.Element (tag, Dom.HTML, Map.toList attrs, [])
+        let children =
+            if includeDescendants then
+                MutableDom.effectiveChildren node |> List.map (toCascadeElement true)
+            else
+                []
+        Dom.Element (tag, Dom.HTML, Map.toList attrs, children)
 
 /// Layout statistics for debugging
 type LayoutStats = {
@@ -1092,11 +1098,12 @@ let rec private layoutIncrementalWithBidi
             match node.kind with
             | CommentNode _ -> true
             | _ -> false
+        let includeSelectorDescendants = Cascade.stylesheetUsesHas stylesheet
 
         // Compute style - use indexed/cached path if available
         let elem =
             if isComment then Unchecked.defaultof<Dom.Element>
-            else toShallowElement node
+            else toCascadeElement includeSelectorDescendants node
         // Selectors-4 :empty — significant children only: whitespace-only text and
         // comments do not prevent a match. (ChildCount feeds only the :empty pseudo.)
         let childCount =
@@ -1421,7 +1428,7 @@ let rec private layoutIncrementalWithBidi
                     let isContents (n: MutableDom.DomNode) =
                         match n.kind with
                         | MutableDom.ElementNode _ ->
-                            let elem = toShallowElement n
+                            let elem = toCascadeElement includeSelectorDescendants n
                             let decls =
                                 match indexed with
                                 | Some idx -> Cascade.matchRulesIndexed idx elem None None None ctx.ViewportWidth ctx.ViewportHeight []
@@ -1470,6 +1477,7 @@ let rec private layoutIncrementalWithBidi
                         stats.shadowIndexTicks <- stats.shadowIndexTicks + elapsedTicks shadowIndexStart
                     (shadowSheet, Some shadowIndexed, Some (Cascade.createStyleCache ()))
                 | None -> (stylesheet, indexed, styleCache)
+            let includeSelectorDescendants = Cascade.stylesheetUsesHas stylesheet
 
             // Precompute tag names and type counts for nth-of-type selectors
             let getTagName (n: MutableDom.DomNode) =
@@ -1497,13 +1505,13 @@ let rec private layoutIncrementalWithBidi
             let mutable prevSiblings : Dom.Element list = []
             let mutable elementIdx = 0
 
-            // Shallow element view of the children (reused below for preceding siblings) and
+            // Selector-facing element view of the children (reused below for preceding siblings) and
             // O(n) following-sibling suffixes (shared tails): followingSuffixes.[i] holds the
             // children at indices > i, nearest first, for :has(+ sel)/:has(~ sel).
-            let shallowChildren = nodeChildren |> List.map toShallowElement |> Array.ofList
-            let followingSuffixes : Dom.Element list [] = Array.create (shallowChildren.Length + 1) []
-            for i = shallowChildren.Length - 1 downto 0 do
-                followingSuffixes.[i] <- shallowChildren.[i] :: followingSuffixes.[i + 1]
+            let cascadeChildren = nodeChildren |> List.map (toCascadeElement includeSelectorDescendants) |> Array.ofList
+            let followingSuffixes : Dom.Element list [] = Array.create (cascadeChildren.Length + 1) []
+            for i = cascadeChildren.Length - 1 downto 0 do
+                followingSuffixes.[i] <- cascadeChildren.[i] :: followingSuffixes.[i + 1]
 
             for (idx, child) in nodeChildren |> List.indexed do
                 let childTag = childTags.[idx]
@@ -1531,7 +1539,7 @@ let rec private layoutIncrementalWithBidi
                 cache <- newCache
                 childBoxes.Add(childBox)
                 // Track preceding siblings for sibling combinators (~ and +)
-                let childElem = shallowChildren.[idx]
+                let childElem = cascadeChildren.[idx]
                 prevSiblings <- childElem :: prevSiblings
                 if isElement then elementIdx <- elementIdx + 1
 
@@ -4324,7 +4332,7 @@ let private rootFontAndLineHeight
     (root: DomNode) : float * float =
     match root.kind with
     | MutableDom.ElementNode _ ->
-        let elem = toShallowElement root
+        let elem = toCascadeElement (Cascade.stylesheetUsesHas stylesheet) root
         let computed =
             match indexed with
             | Some idx -> Cascade.computeElementStyleIndexed ctx idx elem Map.empty None None rootMatchContextForMetrics []

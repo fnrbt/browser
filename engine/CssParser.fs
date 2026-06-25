@@ -84,10 +84,10 @@ type PseudoClass =
     | LastOfType                       // :last-of-type
     | OnlyChild                        // :only-child - only child of parent
     | OnlyOfType                       // :only-of-type - only sibling of its type
-    | Not of SimpleSelector list       // :not(sel1, sel2) - matches if none of the selectors match
-    | Is of SimpleSelector list        // :is(sel1, sel2) - matches any of the selectors
-    | Where of SimpleSelector list     // :where(sel1, sel2) - like :is() but zero specificity
-    | Has of (Combinator option * SimpleSelector) list  // :has(sel) / :has(> sel) / :has(+ sel) — None = descendant
+    | Not of Selector list             // :not(sel1, sel2) - matches if none of the selectors match
+    | Is of Selector list              // :is(sel1, sel2) - matches any of the selectors
+    | Where of Selector list           // :where(sel1, sel2) - like :is() but zero specificity
+    | Has of (Combinator option * Selector) list  // :has(sel) / :has(> sel) / :has(+ sel) — None = descendant
     | Lang of string list              // :lang(en, fr, *-Latn) - language ranges
     | Enabled                          // :enabled - matches enabled form elements
     | Disabled                         // :disabled - matches disabled form elements
@@ -115,7 +115,7 @@ and SimpleSelector =
     | SAttribute of attrName: string * op: AttributeOp * value: (string * bool) option
     | SPseudoClass of PseudoClass  // For :not(:hover) etc.
 
-type Selector =
+and Selector =
     | Element of string
     | Class of string
     | Id of string
@@ -2633,109 +2633,110 @@ and private parseNthPseudoClass state name =
         | _ -> NthChild pattern
     | _ -> failwith (sprintf "Expected '(' after :%s" name)
 
+and private selectorTokenText = function
+    | TIdent s -> s
+    | THash (s, _) -> "#" + s
+    | TNumber n -> n.ToString(System.Globalization.CultureInfo.InvariantCulture)
+    | TDot -> "."
+    | TStar -> "*"
+    | TComma -> ","
+    | TLParen -> "("
+    | TRParen -> ")"
+    | TLBrace -> "{"
+    | TRBrace -> "}"
+    | TLBracket -> "["
+    | TRBracket -> "]"
+    | TEquals -> "="
+    | TCaretEquals -> "^="
+    | TDollarEquals -> "$="
+    | TStarEquals -> "*="
+    | TPipeEquals -> "|="
+    | TTildeEquals -> "~="
+    | TColon -> ":"
+    | TDoubleColon -> "::"
+    | TString s -> "\"" + s.Replace("\\", "\\\\").Replace("\"", "\\\"") + "\""
+    | TGt -> ">"
+    | TPlus -> "+"
+    | TTilde -> "~"
+    | TMinus -> "-"
+    | TSlash -> "/"
+    | TPercent -> "%"
+    | TWhitespace -> " "
+    | TExclamation -> "!"
+    | TCDO -> "<!--"
+    | TCDC -> "-->"
+    | TDelim s -> s
+    | TAtKeyword s -> "@" + s
+    | TSemi -> ";"
+    | TEof -> ""
+
+and private collectSelectorArgumentTokens state =
+    let mutable selectorArgs = []
+    let mutable currentArg = []
+    let mutable parenDepth = 1
+    while parenDepth > 0 && not (cssAtEof state) do
+        match cssAdvanceToken state with
+        | TLParen ->
+            parenDepth <- parenDepth + 1
+            currentArg <- TLParen :: currentArg
+        | TRParen ->
+            parenDepth <- parenDepth - 1
+            if parenDepth > 0 then
+                currentArg <- TRParen :: currentArg
+        | TComma when parenDepth = 1 ->
+            if not currentArg.IsEmpty then
+                selectorArgs <- (List.rev currentArg) :: selectorArgs
+                currentArg <- []
+        | tok ->
+            currentArg <- tok :: currentArg
+    if not currentArg.IsEmpty then
+        selectorArgs <- (List.rev currentArg) :: selectorArgs
+    selectorArgs |> List.rev
+
+and private parseSelectorTokens tokens =
+    let text = tokens |> List.map selectorTokenText |> String.concat "" |> fun s -> s.Trim()
+    if text = "" then None
+    else
+        try
+            let st = createTokenState text
+            skipWS st
+            let selectors = parseSelectorList st
+            skipWS st
+            match selectors with
+            | [selector] when cssParserAtEnd st || cssAtEof st -> Some selector
+            | _ -> None
+        with _ ->
+            None
+
+and private parseSelectorArgumentList state =
+    collectSelectorArgumentTokens state
+    |> List.choose parseSelectorTokens
+
 and private parseNotPseudoClass state =
     match cssPeekToken state with
     | TLParen ->
         cssAdvanceToken state |> ignore
-        // Collect tokens until matching closing paren (tracking depth)
-        let mutable argTokens = []
-        let mutable parenDepth = 1
-        while parenDepth > 0 && not (cssAtEof state) do
-            match cssAdvanceToken state with
-            | TLParen ->
-                parenDepth <- parenDepth + 1
-                argTokens <- TLParen :: argTokens
-            | TRParen ->
-                parenDepth <- parenDepth - 1
-                if parenDepth > 0 then
-                    argTokens <- TRParen :: argTokens
-            | tok -> argTokens <- tok :: argTokens
-        // Convert tokens to string for parsing
-        let argStr =
-            argTokens
-            |> List.rev
-            |> List.choose (function
-                | TIdent s -> Some s
-                | THash (s, _) -> Some ("#" + s)
-                | TDot -> Some "."
-                | TColon -> Some ":"
-                | TLBracket -> Some "["
-                | TRBracket -> Some "]"
-                | TEquals -> Some "="
-                | TComma -> Some ","   // keep commas so :not(a, b) splits into a list
-                | TNumber n -> Some (string n)
-                | _ -> None)
-            |> String.concat ""
-        // :not() takes a selector list (CSS Selectors 4).
-        let args =
-            argStr.Split(',')
-            |> Array.map (fun s -> s.Trim())
-            |> Array.filter (fun s -> s <> "")
-            |> Array.map parseSimpleSelectorArg
-            |> Array.toList
-        Not args
+        Not (parseSelectorArgumentList state)
     | _ -> failwith "Expected '(' after :not"
 
 and private parseSelectorListPseudoClass state name =
     match cssPeekToken state with
     | TLParen ->
         cssAdvanceToken state |> ignore
-        // Collect tokens until closing paren, split by comma
-        let mutable selectorArgs = []
-        let mutable currentArg = []
-        let mutable parenDepth = 1
-        while parenDepth > 0 && not (cssAtEof state) do
-            match cssAdvanceToken state with
-            | TLParen ->
-                parenDepth <- parenDepth + 1
-                currentArg <- TLParen :: currentArg
-            | TRParen ->
-                parenDepth <- parenDepth - 1
-                if parenDepth > 0 then
-                    currentArg <- TRParen :: currentArg
-            | TComma when parenDepth = 1 ->
-                // End of this selector, start new one
-                if not currentArg.IsEmpty then
-                    selectorArgs <- (List.rev currentArg) :: selectorArgs
-                    currentArg <- []
-            | tok ->
-                currentArg <- tok :: currentArg
-        // Add last selector
-        if not currentArg.IsEmpty then
-            selectorArgs <- (List.rev currentArg) :: selectorArgs
-        // Parse each selector argument
-        let parseTokensToString tokens =
-            tokens
-            |> List.choose (function
-                | TIdent s -> Some s
-                | THash (s, _) -> Some ("#" + s)
-                | TDot -> Some "."
-                | TColon -> Some ":"
-                | TLBracket -> Some "["
-                | TRBracket -> Some "]"
-                | TEquals -> Some "="
-                | TNumber n -> Some (string n)
-                | TGt -> Some ">"      // :has(> sel) child combinator
-                | TPlus -> Some "+"    // :has(+ sel) adjacent-sibling
-                | TTilde -> Some "~"   // :has(~ sel) general-sibling
-                | _ -> None)
-            |> String.concat ""
-        let selectorStrings =
-            selectorArgs
-            |> List.rev
-            |> List.map parseTokensToString
-            |> List.filter (fun s -> s.Length > 0)
-        let selectors = selectorStrings |> List.map parseSimpleSelectorArg
-        // :has() args may carry a leading relative combinator (> child, + / ~ sibling).
-        let parseHasArg (s: string) =
-            let s = s.Trim()
-            if s.StartsWith(">") then (Some Child, parseSimpleSelectorArg (s.Substring(1).Trim()))
-            elif s.StartsWith("+") then (Some AdjacentSibling, parseSimpleSelectorArg (s.Substring(1).Trim()))
-            elif s.StartsWith("~") then (Some GeneralSibling, parseSimpleSelectorArg (s.Substring(1).Trim()))
-            else (None, parseSimpleSelectorArg s)
+        let selectorArgs = collectSelectorArgumentTokens state
+        let selectors = selectorArgs |> List.choose parseSelectorTokens
+        let parseHasArg tokens =
+            let tokens = tokens |> List.skipWhile (function TWhitespace -> true | _ -> false)
+            match tokens with
+            | TGt :: rest -> Some (Some Child, rest)
+            | TPlus :: rest -> Some (Some AdjacentSibling, rest)
+            | TTilde :: rest -> Some (Some GeneralSibling, rest)
+            | _ -> Some (None, tokens)
+            |> Option.bind (fun (comb, selectorTokens) ->
+                parseSelectorTokens selectorTokens |> Option.map (fun selector -> comb, selector))
         match name with
         | "is" -> Is selectors
-        | "has" -> Has (selectorStrings |> List.map parseHasArg)
+        | "has" -> Has (selectorArgs |> List.choose parseHasArg)
         | _ -> Where selectors
     | _ -> failwith (sprintf "Expected '(' after :%s" name)
 

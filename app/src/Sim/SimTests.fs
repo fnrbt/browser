@@ -1145,6 +1145,36 @@ let private testStructuralLeftSiblingCombinators () =
         sprintf "aRed=%b bRed=%b cGreen=%b dBlue=%b eBlue=%b" aRed bRed cGreen dBlue eBlue
     )
 
+let private testFunctionalPseudoComplexSelectors () =
+    test "Functional pseudo-classes accept complex selectors" (fun () ->
+        let html = """<html><head><style>
+            body { margin: 0; }
+            span { display: none; }
+            .target { width: 30px; height: 20px; background: red; }
+            #a:is(.featured.primary) { background: green; }
+            #b:not(.featured.primary) { background: blue; }
+            #c:has(.inner.deep) { background: green; }
+            #d:has(.inner .leaf) { background: blue; }
+            #e:is(.parent > .child) { background: green; }
+        </style></head><body>
+            <div id="a" class="target featured primary"></div>
+            <div id="b" class="target featured"></div>
+            <div id="c" class="target"><span class="inner deep"></span></div>
+            <div id="d" class="target"><span class="inner"><span class="leaf"></span></span></div>
+            <div class="parent"><div id="e" class="target child"></div></div>
+        </body></html>"""
+        let fb = renderOnce html 80 120
+        let green = Color.rgba 0uy 128uy 0uy 255uy
+        let blue = Color.rgba 0uy 0uy 255uy 255uy
+        let aGreen = App.Sim.ImageCompare.pixelMatches fb 5 5 green 30
+        let bBlue = App.Sim.ImageCompare.pixelMatches fb 5 25 blue 30
+        let cGreen = App.Sim.ImageCompare.pixelMatches fb 5 45 green 30
+        let dBlue = App.Sim.ImageCompare.pixelMatches fb 5 65 blue 30
+        let eGreen = App.Sim.ImageCompare.pixelMatches fb 5 85 green 30
+        aGreen && bBlue && cGreen && dBlue && eGreen,
+        sprintf "aGreen=%b bBlue=%b cGreen=%b dBlue=%b eGreen=%b" aGreen bBlue cGreen dBlue eGreen
+    )
+
 // =============================================================================
 // 16. getComputedStyle / CSS cascade tests
 // =============================================================================
@@ -5202,6 +5232,7 @@ let runAll () =
     testCssClassSelector()
     testDescendantVsCompoundSelector()
     testStructuralLeftSiblingCombinators()
+    testFunctionalPseudoComplexSelectors()
     testInlineWordSpacingAffectsLayout()
     testLetterSpacingAddsInterLetterGapsOnly()
     testInlineJustifyExpandsFirstLineGaps()

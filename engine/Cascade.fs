@@ -111,6 +111,45 @@ let getSelectorKeys (selector: CssParser.Selector) : SelectorKey list =
     | CssParser.Universal -> [UniversalKey]
     | _ -> [UniversalKey]  // Complex selectors go to universal bucket
 
+let rec selectorUsesHas (selector: CssParser.Selector) : bool =
+    match selector with
+    | CssParser.WithPseudoClass (_, CssParser.Has _) -> true
+    | CssParser.WithPseudoClass (baseSelector, CssParser.Is selectors)
+    | CssParser.WithPseudoClass (baseSelector, CssParser.Where selectors)
+    | CssParser.WithPseudoClass (baseSelector, CssParser.Not selectors) ->
+        selectorUsesHas baseSelector || (selectors |> List.exists selectorUsesHas)
+    | CssParser.WithPseudoClass (baseSelector, _) -> selectorUsesHas baseSelector
+    | CssParser.WithPseudoElement (baseSelector, _) -> selectorUsesHas baseSelector
+    | CssParser.WithAttribute (baseSelector, _, _, _) -> selectorUsesHas baseSelector
+    | CssParser.Compound (left, right) -> selectorUsesHas left || selectorUsesHas right
+    | CssParser.Combined (left, _, right) -> selectorUsesHas left || selectorUsesHas right
+    | _ -> false
+
+let private stylesheetUsesHasCache =
+    System.Collections.Generic.Dictionary<obj, bool>(HashIdentity.Reference)
+
+let private computeStylesheetUsesHas (stylesheet: StyleSheet) : bool =
+    let rec itemUsesHas item =
+        match item with
+        | CssParser.NormalRule rule -> rule.Selectors |> List.exists selectorUsesHas
+        | CssParser.MediaRule rule -> rule.Items |> List.exists itemUsesHas
+        | CssParser.SupportsRule rule -> rule.Items |> List.exists itemUsesHas
+        | CssParser.LayerRule rule -> rule.Items |> List.exists itemUsesHas
+        | CssParser.ContainerRule rule -> rule.Items |> List.exists itemUsesHas
+        | CssParser.ScopeRule rule -> rule.Items |> List.exists itemUsesHas
+        | _ -> false
+    stylesheet |> List.exists itemUsesHas
+
+let stylesheetUsesHas (stylesheet: StyleSheet) : bool =
+    let key = box stylesheet
+    lock stylesheetUsesHasCache (fun () ->
+        match stylesheetUsesHasCache.TryGetValue key with
+        | true, usesHas -> usesHas
+        | false, _ ->
+            let usesHas = computeStylesheetUsesHas stylesheet
+            stylesheetUsesHasCache.[key] <- usesHas
+            usesHas)
+
 /// Build an indexed stylesheet from a parsed stylesheet. `uaRuleCount` = number of leading
 /// rules that came from the user-agent stylesheet (prepended), for origin-aware cascading.
 let indexStylesheetWithOrigin (stylesheet: StyleSheet) (uaRuleCount: int) : IndexedStylesheet =
@@ -721,50 +760,126 @@ let rec matches (elem: Element) (interactiveState: MutableDom.InteractiveState o
             | CssParser.Is selectors ->
                 // :is() matches if any of the selectors match (structural pseudos inside
                 // resolve against the subject's context)
-                selectors |> List.exists (fun s -> matchesSimpleSelectorCtx elem interactiveState siblingCtx matchCtx s)
+                selectors |> List.exists (fun s -> matches elem interactiveState siblingCtx matchCtx s)
             | CssParser.Where selectors ->
                 // :where() is like :is() but doesn't contribute to specificity (handled elsewhere)
-                selectors |> List.exists (fun s -> matchesSimpleSelectorCtx elem interactiveState siblingCtx matchCtx s)
+                selectors |> List.exists (fun s -> matches elem interactiveState siblingCtx matchCtx s)
             | CssParser.Has args ->
                 // :has(arg, …) matches if any arg is satisfied relative to this element.
                 // None = descendant (scan the subtree); `> sel` = direct children;
                 // `+ sel` = the immediately following element sibling; `~ sel` = any following
                 // element sibling. The sibling forms read matchCtx.FollowingSiblings (nearest
                 // first); without that context they cannot match.
-                let directChildren =
-                    Dom.Node.children elem |> List.filter (function Dom.Element _ -> true | _ -> false)
-                let followingElems () =
-                    match matchCtx with
-                    | Some ctx -> ctx.FollowingSiblings |> List.filter (function Dom.Element _ -> true | _ -> false)
-                    | None -> []
+                let isElement = function Dom.Element _ -> true | _ -> false
+                let elementTag = function Dom.Element (tag, _, _, _) -> tag | _ -> ""
+                let elementChildRecords parent parentSiblingCtx parentMatchCtx =
+                    let children = Dom.Node.children parent
+                    let allElementChildren = children |> List.filter isElement
+                    let totalElementChildren = allElementChildren.Length
+                    let tagCounts =
+                        allElementChildren
+                        |> List.countBy elementTag
+                        |> Map.ofList
+                    let mutable typeIndexMap = Map.empty<string, int>
+                    let mutable elementIdx = 0
+                    children
+                    |> List.mapi (fun idx child ->
+                        match child with
+                        | Dom.Element _ ->
+                            let tag = elementTag child
+                            let typeIdx = typeIndexMap |> Map.tryFind tag |> Option.defaultValue 0
+                            typeIndexMap <- Map.add tag (typeIdx + 1) typeIndexMap
+                            let childSiblingCtx =
+                                Some {
+                                    Index = elementIdx
+                                    TotalSiblings = totalElementChildren
+                                    TypeIndex = typeIdx
+                                    TypeCount = tagCounts |> Map.tryFind tag |> Option.defaultValue 0
+                                    TagName = tag
+                                }
+                            let childMatchCtx =
+                                { Ancestors = parent :: parentMatchCtx.Ancestors
+                                  AncestorSiblingCtxs = parentSiblingCtx :: parentMatchCtx.AncestorSiblingCtxs
+                                  PrecedingSiblings = children |> List.take idx |> List.rev
+                                  FollowingSiblings = if idx + 1 < children.Length then children |> List.skip (idx + 1) else []
+                                  SiblingCtx = childSiblingCtx
+                                  ChildCount = Dom.Node.children child |> List.length
+                                  IsRoot = false
+                                  HasFocusedDescendant = false }
+                            elementIdx <- elementIdx + 1
+                            Some (child, childSiblingCtx, Some childMatchCtx)
+                        | _ -> None)
+                    |> List.choose id
+                let followingElementRecords ctx =
+                    let allSiblings = (List.rev ctx.PrecedingSiblings) @ [elem] @ ctx.FollowingSiblings
+                    let currentIndex =
+                        siblingCtx
+                        |> Option.map (fun c -> c.Index)
+                        |> Option.defaultValue (ctx.PrecedingSiblings |> List.filter isElement |> List.length)
+                    ctx.FollowingSiblings
+                    |> List.mapi (fun rawOffset sib -> rawOffset, sib)
+                    |> List.choose (fun (rawOffset, sib) ->
+                        if isElement sib then Some (rawOffset, sib) else None)
+                    |> List.mapi (fun elementOffset (rawOffset, sib) ->
+                        let precedingForSibling =
+                            (ctx.FollowingSiblings |> List.take rawOffset |> List.rev) @ [elem] @ ctx.PrecedingSiblings
+                        let tag = elementTag sib
+                        let sibCtx =
+                            { Index = currentIndex + elementOffset + 1
+                              TotalSiblings = allSiblings |> List.filter isElement |> List.length
+                              TypeIndex = precedingForSibling |> List.filter (fun e -> isElement e && elementTag e = tag) |> List.length
+                              TypeCount = allSiblings |> List.filter (fun e -> isElement e && elementTag e = tag) |> List.length
+                              TagName = tag }
+                        let sibMatchCtx =
+                            { ctx with
+                                PrecedingSiblings = precedingForSibling
+                                FollowingSiblings = if rawOffset + 1 < ctx.FollowingSiblings.Length then ctx.FollowingSiblings |> List.skip (rawOffset + 1) else []
+                                SiblingCtx = Some sibCtx }
+                        sib, Some sibCtx, Some sibMatchCtx)
                 args |> List.exists (fun (comb, sel) ->
                     match comb with
                     | None ->
-                        let rec scan (node: Node) =
-                            Dom.Node.children node
-                            |> List.exists (fun child ->
-                                match child with
-                                | Dom.Element _ -> matchesSimpleSelector child interactiveState sel || scan child
-                                | _ -> false)
-                        scan elem
+                        match matchCtx with
+                        | Some ctx ->
+                            let rec scan parent parentSiblingCtx parentMatchCtx =
+                                elementChildRecords parent parentSiblingCtx parentMatchCtx
+                                |> List.exists (fun (child, childSiblingCtx, childMatchCtx) ->
+                                    matches child interactiveState childSiblingCtx childMatchCtx sel ||
+                                    scan child childSiblingCtx (Option.get childMatchCtx))
+                            scan elem siblingCtx ctx
+                        | None -> false
                     | Some CssParser.Child ->
-                        directChildren |> List.exists (fun c -> matchesSimpleSelector c interactiveState sel)
+                        match matchCtx with
+                        | Some ctx ->
+                            elementChildRecords elem siblingCtx ctx
+                            |> List.exists (fun (child, childSiblingCtx, childMatchCtx) ->
+                                matches child interactiveState childSiblingCtx childMatchCtx sel)
+                        | None -> false
                     | Some CssParser.AdjacentSibling ->
-                        match followingElems () with
-                        | next :: _ -> matchesSimpleSelector next interactiveState sel
-                        | [] -> false
+                        match matchCtx with
+                        | Some ctx ->
+                            match followingElementRecords ctx with
+                            | (next, nextSiblingCtx, nextMatchCtx) :: _ -> matches next interactiveState nextSiblingCtx nextMatchCtx sel
+                            | [] -> false
+                        | None -> false
                     | Some CssParser.GeneralSibling ->
-                        followingElems () |> List.exists (fun s -> matchesSimpleSelector s interactiveState sel)
+                        match matchCtx with
+                        | Some ctx ->
+                            followingElementRecords ctx
+                            |> List.exists (fun (sib, sibCtx, sibMatchCtx) -> matches sib interactiveState sibCtx sibMatchCtx sel)
+                        | None -> false
                     | Some CssParser.Descendant ->
                         // ":has(> …)" is the only combinator the parser emits besides +/~; a bare
                         // Descendant here would be the default (None) — treat defensively as subtree.
-                        let rec scan (node: Node) =
-                            Dom.Node.children node
-                            |> List.exists (fun child ->
-                                match child with
-                                | Dom.Element _ -> matchesSimpleSelector child interactiveState sel || scan child
-                                | _ -> false)
-                        scan elem)
+                        match matchCtx with
+                        | Some ctx ->
+                            let rec scan parent parentSiblingCtx parentMatchCtx =
+                                elementChildRecords parent parentSiblingCtx parentMatchCtx
+                                |> List.exists (fun (child, childSiblingCtx, childMatchCtx) ->
+                                    matches child interactiveState childSiblingCtx childMatchCtx sel ||
+                                    scan child childSiblingCtx (Option.get childMatchCtx))
+                            scan elem siblingCtx ctx
+                        | None -> false)
             | CssParser.Lang langRanges ->
                 // :lang(en) matches by the element's *language*, which is inherited from the
                 // nearest ancestor with a lang attribute (not just the element's own lang).
@@ -895,7 +1010,7 @@ let rec matches (elem: Element) (interactiveState: MutableDom.InteractiveState o
             | CssParser.Not simpleSelectors ->
                 // :not(s1, s2, …) matches if NONE of the argument selectors match
                 // (structural pseudos inside resolve against the subject's context).
-                not (simpleSelectors |> List.exists (fun s -> matchesSimpleSelectorCtx elem interactiveState siblingCtx matchCtx s))
+                not (simpleSelectors |> List.exists (fun s -> matches elem interactiveState siblingCtx matchCtx s))
             | CssParser.Empty ->
                 // :empty matches elements with no children (text or element nodes)
                 match matchCtx with
@@ -1015,14 +1130,14 @@ and pseudoClassSpecificity (pc: CssParser.PseudoClass) : Specificity =
         Specificity.zero
     | CssParser.Is selectors ->
         // :is() takes the specificity of its most specific argument
-        selectors |> List.map simpleSpecificity |> List.fold Specificity.max Specificity.zero
+        selectors |> List.map specificity |> List.fold Specificity.max Specificity.zero
     | CssParser.Has args ->
         // :has() takes the specificity of its most specific argument (the combinator
         // prefix itself contributes nothing).
-        args |> List.map (snd >> simpleSpecificity) |> List.fold Specificity.max Specificity.zero
+        args |> List.map (snd >> specificity) |> List.fold Specificity.max Specificity.zero
     | CssParser.Not simpleSelectors ->
         // :not() takes the specificity of its most specific argument
-        simpleSelectors |> List.map simpleSpecificity |> List.fold Specificity.max Specificity.zero
+        simpleSelectors |> List.map specificity |> List.fold Specificity.max Specificity.zero
     | _ ->
         // All other pseudo-classes have class-level specificity
         (0, 0, 1, 0)
@@ -5511,7 +5626,7 @@ let rec baseMatches (elem: Element) (selector: Selector) : bool =
             false
         | CssParser.Not inners ->
             // :not(list) matches when the base matches and none of the inner selectors match
-            baseMatches elem baseSelector && not (inners |> List.exists (matchesSimpleSelector elem None))
+            baseMatches elem baseSelector && not (inners |> List.exists (baseMatches elem))
         | _ ->
             // Structural pseudo-classes: match the base and let the pseudo-class be lenient
             baseMatches elem baseSelector
