@@ -444,7 +444,9 @@ work (per-line/cross-inline bidi, `@layer` nesting/details, quirks-mode layout c
   `MatchContext.AncestorSiblingCtxs` carries each ancestor's sibling position
   (threaded through layout), so `tr:nth-child(even) td` and `div:first-child > p`
   resolve against the ancestor's real position. Visual-verified (zebra rows; first-div
-  `>` p). Sibling-combinator left side (`tr:nth-child(2) + tr`) is still simple-only.
+  `>` p). Sibling combinators now synthesize the left sibling's own structural context,
+  counting CSS element siblings separately from raw text/comment nodes, so
+  `div:nth-child(2) + div` and `div:nth-child(3) ~ div` match. Sim 212/212.
 - [~] `:not/:is/:where/:has` accept only a single *simple* selector per item.
   **`:not()` accepts a selector list — `:not(.a, .b)` matches when none match, specificity =
   most-specific arg.** **Structural pseudos inside `:is()/:where()/:not()` now resolve against

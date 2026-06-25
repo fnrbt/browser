@@ -1118,6 +1118,33 @@ let private testDescendantVsCompoundSelector () =
         passed, sprintf "green=%d red=%d" greenCount redCount
     )
 
+let private testStructuralLeftSiblingCombinators () =
+    test "Structural pseudo left of sibling combinators matches" (fun () ->
+        let html = """<html><head><style>
+            body { margin: 0; }
+            div { width: 30px; height: 20px; background: red; }
+            div:nth-child(2) + div { background: green; }
+            div:nth-child(3) ~ div { background: blue; }
+        </style></head><body>
+            <div id="a"></div>
+            <div id="b"></div>
+            <div id="c"></div>
+            <div id="d"></div>
+            <div id="e"></div>
+        </body></html>"""
+        let fb = renderOnce html 80 120
+        let red = Color.rgba 255uy 0uy 0uy 255uy
+        let green = Color.rgba 0uy 128uy 0uy 255uy
+        let blue = Color.rgba 0uy 0uy 255uy 255uy
+        let aRed = App.Sim.ImageCompare.pixelMatches fb 5 5 red 30
+        let bRed = App.Sim.ImageCompare.pixelMatches fb 5 25 red 30
+        let cGreen = App.Sim.ImageCompare.pixelMatches fb 5 45 green 30
+        let dBlue = App.Sim.ImageCompare.pixelMatches fb 5 65 blue 30
+        let eBlue = App.Sim.ImageCompare.pixelMatches fb 5 85 blue 30
+        aRed && bRed && cGreen && dBlue && eBlue,
+        sprintf "aRed=%b bRed=%b cGreen=%b dBlue=%b eBlue=%b" aRed bRed cGreen dBlue eBlue
+    )
+
 // =============================================================================
 // 16. getComputedStyle / CSS cascade tests
 // =============================================================================
@@ -5174,6 +5201,7 @@ let runAll () =
     testInlineBlockLayout()
     testCssClassSelector()
     testDescendantVsCompoundSelector()
+    testStructuralLeftSiblingCombinators()
     testInlineWordSpacingAffectsLayout()
     testLetterSpacingAddsInterLetterGapsOnly()
     testInlineJustifyExpandsFirstLineGaps()

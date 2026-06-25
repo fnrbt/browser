@@ -924,6 +924,34 @@ let rec matches (elem: Element) (interactiveState: MutableDom.InteractiveState o
                 // `:first-child`, …) on the left of a combinator resolve against the
                 // ancestor's real position rather than always failing.
                 let ancCtxAt i = ctx.AncestorSiblingCtxs |> List.tryItem i |> Option.flatten
+                let elementTag = function
+                    | Dom.Element (tag, _, _, _) -> tag
+                    | _ -> ""
+                let isElement = function
+                    | Dom.Element _ -> true
+                    | _ -> false
+                let currentIndex =
+                    siblingCtx
+                    |> Option.map (fun c -> c.Index)
+                    |> Option.defaultValue ctx.PrecedingSiblings.Length
+                let siblingContextForPreceding rawOffset elementOffset sib =
+                    let tag = elementTag sib
+                    let olderSiblings = ctx.PrecedingSiblings |> List.skip (rawOffset + 1)
+                    let followingForSibling =
+                        (ctx.PrecedingSiblings |> List.take rawOffset) @ [elem] @ ctx.FollowingSiblings
+                    let allSiblings = (List.rev ctx.PrecedingSiblings) @ [elem] @ ctx.FollowingSiblings
+                    let sibCtx =
+                        { Index = max 0 (currentIndex - elementOffset - 1)
+                          TotalSiblings = allSiblings |> List.filter isElement |> List.length
+                          TypeIndex = olderSiblings |> List.filter (fun e -> isElement e && elementTag e = tag) |> List.length
+                          TypeCount = allSiblings |> List.filter (fun e -> isElement e && elementTag e = tag) |> List.length
+                          TagName = tag }
+                    let matchCtx =
+                        { ctx with
+                            PrecedingSiblings = olderSiblings
+                            FollowingSiblings = followingForSibling
+                            SiblingCtx = Some sibCtx }
+                    Some sibCtx, Some matchCtx
                 match combinator with
                 | CssParser.Descendant ->
                     // Left selector must match some ancestor, passing ancestor context for multi-level
@@ -947,20 +975,27 @@ let rec matches (elem: Element) (interactiveState: MutableDom.InteractiveState o
                     | [] -> false
                 | CssParser.AdjacentSibling ->
                     // Left selector must match immediately preceding element sibling
-                    // Siblings share the same ancestors, so pass ancestor context
-                    // Skip text/comment nodes — CSS sibling combinators only consider elements
-                    let sibCtx = Some { ctx with PrecedingSiblings = [] }
-                    let prevElements = ctx.PrecedingSiblings |> List.filter (fun sib -> match sib with Dom.Element _ -> true | _ -> false)
-                    match prevElements with
-                    | prevSib :: _ -> matches prevSib None None sibCtx leftSel
-                    | [] -> false
+                    // Siblings share ancestors, but structural pseudo-classes on
+                    // the left selector must resolve against the sibling's own
+                    // sibling position, not the current element's position.
+                    let prevElement = ctx.PrecedingSiblings |> List.tryFindIndex isElement
+                    match prevElement with
+                    | Some rawOffset ->
+                        let prevSib = ctx.PrecedingSiblings.[rawOffset]
+                        let leftSiblingCtx, leftMatchCtx = siblingContextForPreceding rawOffset 0 prevSib
+                        matches prevSib None leftSiblingCtx leftMatchCtx leftSel
+                    | None -> false
                 | CssParser.GeneralSibling ->
                     // Left selector must match any preceding element sibling
-                    let sibCtx = Some { ctx with PrecedingSiblings = [] }
-                    ctx.PrecedingSiblings |> List.exists (fun sib ->
-                        match sib with
-                        | Dom.Element _ -> matches sib None None sibCtx leftSel
-                        | _ -> false)
+                    ctx.PrecedingSiblings
+                    |> List.mapi (fun i sib -> i, sib)
+                    |> List.choose (fun (rawOffset, sib) ->
+                        if isElement sib then Some (rawOffset, sib) else None)
+                    |> List.mapi (fun elementOffset (rawOffset, sib) -> elementOffset, rawOffset, sib)
+                    |> List.exists (fun (elementOffset, rawOffset, sib) ->
+                            let leftSiblingCtx, leftMatchCtx = siblingContextForPreceding rawOffset elementOffset sib
+                            matches sib None leftSiblingCtx leftMatchCtx leftSel
+                    )
 
 /// Calculate specificity of a SimpleSelector (used by :is(), :where(), :not())
 let rec simpleSpecificity (simpleSelector: CssParser.SimpleSelector) : Specificity =
