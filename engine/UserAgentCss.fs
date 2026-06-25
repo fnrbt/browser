@@ -63,7 +63,8 @@ em, i { font-style: italic; }
 u { text-decoration: underline; }
 s, strike, del { text-decoration: line-through; }
 mark { background-color: #ffff00; color: #000000; }
-small { font-size: 13px; }
+big { font-size: larger; }
+small { font-size: smaller; }
 sub { font-size: 13px; }
 sup { font-size: 13px; }
 code, kbd, samp { font-family: monospace; font-size: 14px; }

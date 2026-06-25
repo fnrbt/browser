@@ -1718,6 +1718,25 @@ let private testFontRelativeLengthUnits () =
         passed, sprintf "direct=%b width=%A height=%A margin=(%f,%f)" direct style.Width style.Height margin.Left margin.Right
     )
 
+let private testRelativeFontSizeKeywords () =
+    test "font-size larger/smaller keywords resolve from parent size" (fun () ->
+        let close a b = abs (a - b) < 0.01
+        let ctx = { Browser.Units.Context.defaults with FontSize = 20.0 }
+        let larger = Browser.Cascade.valueToStyle ctx (Map.ofList ["font-size", Browser.CssParser.Keyword "larger"])
+        let smaller = Browser.Cascade.valueToStyle ctx (Map.ofList ["font-size", Browser.CssParser.Keyword "smaller"])
+        let sheet = Browser.CssParser.parse Browser.UserAgentCss.css
+        let bigElem = Browser.Dom.Element ("big", Browser.Dom.HTML, [], [])
+        let smallElem = Browser.Dom.Element ("small", Browser.Dom.HTML, [], [])
+        let bigStyle = Browser.Cascade.computeElementStyleResolved Browser.Units.Context.defaults sheet bigElem Map.empty None None None |> fst
+        let smallStyle = Browser.Cascade.computeElementStyleResolved Browser.Units.Context.defaults sheet smallElem Map.empty None None None |> fst
+        let passed =
+            close larger.FontSize 24.0
+            && close smaller.FontSize (20.0 / 1.2)
+            && close bigStyle.FontSize 19.2
+            && close smallStyle.FontSize (16.0 / 1.2)
+        passed, sprintf "larger=%f smaller=%f big=%f small=%f" larger.FontSize smaller.FontSize bigStyle.FontSize smallStyle.FontSize
+    )
+
 let private testTransitionInterpolationMargin () =
     test "Transition interpolation: margin-top" (fun () ->
         let s1 = { Browser.Style.Style.defaults with BoxModel = { Browser.Style.Style.defaults.BoxModel with Margin = { Top = 0.0; Right = 0.0; Bottom = 0.0; Left = 0.0 } } }
@@ -3799,6 +3818,7 @@ let runAll () =
     testTransitionCommaSeparated()
     testStyleCacheIncludesUnitContext()
     testFontRelativeLengthUnits()
+    testRelativeFontSizeKeywords()
     testTransitionInterpolationMargin()
     testTransitionInterpolationFontSize()
     testTransitionInterpolationBorderRadius()

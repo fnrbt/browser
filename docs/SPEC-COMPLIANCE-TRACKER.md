@@ -43,7 +43,7 @@ Risky refactors are developed on `spec-compliance-experimental` (branched off
 Still on the risky list / incomplete: table layout, RTL/bidi, `@layer` ordering, and the
 remaining layout hooks for quirks mode. WHATWG HTML tree construction itself has landed.
 
-**Regression gate found.** `--test` runs the **sim/layout tests first** (156/156 passing on this
+**Regression gate found.** `--test` runs the **sim/layout tests first** (157/157 passing on this
 branch — my changes cause no layout regressions) and storage (all passing) before the JS-runtime
 tests. The JS-runtime / chrome / dom-fixture failures (~10) are all the in-progress CPS refactor's
 JS-engine issues (Timer/microtask globals, DOM bridge), unrelated to any CSS/layout change here.
@@ -303,8 +303,9 @@ work (per-line/cross-inline bidi, `@layer` nesting/details, quirks-mode layout c
 
 ### Low
 - [~] **`mark { background-color:#ff0; color:#000 }` added (experimental) — verified headlessly
-  (highlighted text renders with a yellow background); sim 137/137, storage 44/44.** Still missing:
-  `big{larger}` (needs `larger`/`smaller` font-size keywords), `q` quotes, `abbr[title]` underline
+  (highlighted text renders with a yellow background); sim 137/137, storage 44/44.**
+  `font-size:larger/smaller` now resolves relative to the parent and UA `big`/`small` use those
+  keywords. Still missing: `q` quotes, `abbr[title]` underline
   (attempted `text-decoration: underline dotted` — the dotted-underline does not render, so the
   rule was inert and dropped), details/summary marker, `pre[wrap]`/`nobr`; non-spec `dt{bold}`; `hr`
   border not `inset`.
@@ -641,7 +642,7 @@ work (per-line/cross-inline bidi, `@layer` nesting/details, quirks-mode layout c
   `display:table-row-group` wrapper renders as a real table (visual-verified, was blank).
   `display:table-column`/`table-column-group` now contribute column width hints even without
   `<col>` tags, `display:table-caption` is found by display and positioned above/below the grid,
-  and `display:list-item` generates a marker. Sim 156/156. Still: inline-table inline-level flow,
+  and `display:list-item` generates a marker. Sim 157/157. Still: inline-table inline-level flow,
   caption participating in table width.
 
 ### Med

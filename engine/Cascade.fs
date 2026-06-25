@@ -2523,8 +2523,10 @@ let applyUADefaults (tagName: string) (style: Map<string, Value>) : Map<string, 
     | "i" | "em" | "cite" | "var" | "dfn" ->
         s <- Map.add "font-style" (Keyword "italic") s
     // Small
+    | "big" ->
+        s <- Map.add "font-size" (Keyword "larger") s
     | "small" ->
-        s <- Map.add "font-size" (Length (0.83, "em")) s
+        s <- Map.add "font-size" (Keyword "smaller") s
     // Sub/Sup
     | "sub" ->
         s <- Map.add "font-size" (Length (0.83, "em")) s
@@ -3152,6 +3154,8 @@ let valueToStyle (ctx: Units.Context) (computed: Map<string, Value>) : Style.Sty
     // Compute element's own font-size first (em in font-size is relative to PARENT)
     let fontSize =
         match get "font-size" with
+        | Some (Keyword "larger") -> ctx.FontSize * 1.2
+        | Some (Keyword "smaller") -> ctx.FontSize / 1.2
         | Some v ->
             let v = match v with
                     | Keyword s -> parseLengthFromString s |> Option.defaultValue v
