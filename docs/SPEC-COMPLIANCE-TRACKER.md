@@ -759,12 +759,13 @@ work (per-line/cross-inline bidi, `@layer` nesting/details, quirks-mode layout c
   (a 54-char word wraps to 4 lines in a 200px box; `normal` still overflows). Sim 137/137.
 
 ### Med
-- [~] font-weight `bolder`/`lighter`. **(experimental branch)** **`bolder`/`lighter` now resolve in
+- [x] font-weight `bolder`/`lighter`. **(experimental branch)** **`bolder`/`lighter` now resolve in
   `computeStyle` against the parent's computed weight via the CSS Fonts §2.2.1 bucketed mapping
   (bolder: <400→400, <600→700, else→900; lighter: <600→100, <800→400, else→700) and store the
-  absolute number so it propagates down the inheritance chain. Verified fsi (8 cases incl. chain).**
-  Rendering is still binary `<700` vs `≥700` at the font layer (`FontCache.fs:81`), so the computed
-  value is now correct (e.g. getComputedStyle) but synthetic-bold still only crosses the 700 line.
+  absolute number so it propagates down the inheritance chain. Sim coverage verifies bolder/lighter
+  buckets through parent/child computed style.** Rendering is still binary `<700` vs `≥700` at the
+  font layer (`FontCache.fs:81`), so the computed value is correct (e.g. getComputedStyle) but
+  synthetic-bold still only crosses the 700 line.
 - [x] Inline-FC text spacing / justify basics.
   **`text-align:start/end` now normalizes against direction and `text-align-last` is honored by
   the inline FC for ordinary block text. `word-spacing` now feeds the on-screen inline formatting

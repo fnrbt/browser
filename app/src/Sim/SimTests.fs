@@ -1293,6 +1293,44 @@ let private testAdditionalInheritedProperties () =
         passed, sprintf "actual=%A" actual
     )
 
+let private testRelativeFontWeightKeywords () =
+    test "Cascade resolves bolder/lighter against parent font weight" (fun () ->
+        let html = """<html><head><style>
+            #p300 { font-weight: 300; } #c300 { font-weight: bolder; }
+            #p500 { font-weight: 500; } #c500 { font-weight: bolder; }
+            #p800 { font-weight: 800; } #c800 { font-weight: bolder; }
+            #l500 { font-weight: 500; } #lc500 { font-weight: lighter; }
+            #l700 { font-weight: 700; } #lc700 { font-weight: lighter; }
+            #l900 { font-weight: 900; } #lc900 { font-weight: lighter; }
+        </style></head>
+        <body>
+            <div id="p300"><span id="c300">A</span></div>
+            <div id="p500"><span id="c500">B</span></div>
+            <div id="p800"><span id="c800">C</span></div>
+            <div id="l500"><span id="lc500">D</span></div>
+            <div id="l700"><span id="lc700">E</span></div>
+            <div id="l900"><span id="lc900">F</span></div>
+        </body></html>"""
+        let weight id =
+            match Map.tryFind "font-weight" (computeStyleForId html id) with
+            | Some (Browser.CssParser.Length (v, "")) -> int v
+            | Some (Browser.CssParser.Keyword "normal") -> 400
+            | Some (Browser.CssParser.Keyword "bold") -> 700
+            | other -> -1
+        let actual =
+            [
+                "c300", weight "c300"
+                "c500", weight "c500"
+                "c800", weight "c800"
+                "lc500", weight "lc500"
+                "lc700", weight "lc700"
+                "lc900", weight "lc900"
+            ]
+        let expected = [("c300", 400); ("c500", 700); ("c800", 900); ("lc500", 100); ("lc700", 400); ("lc900", 700)]
+        let passed = actual = expected
+        passed, sprintf "actual=%A expected=%A" actual expected
+    )
+
 let private testComputedStyleInlineOverride () =
     test "getComputedStyle: inline style overrides stylesheet" (fun () ->
         let html = """<html><head><style>#box { color: blue; }</style></head>
@@ -4723,6 +4761,7 @@ let runAll () =
     testCascadeOriginTier()
     testComputedStyleInheritance()
     testAdditionalInheritedProperties()
+    testRelativeFontWeightKeywords()
     testComputedStyleInlineOverride()
     testComputedStyleMultipleRules()
     testComputedStyleDeepInheritance()
