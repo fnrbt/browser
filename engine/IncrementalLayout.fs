@@ -2388,15 +2388,15 @@ let rec layoutIncremental
                     let borderSpacingVert = if borderCollapse = Collapse then 0.0 else borderSpacingV
 
                     let isTableRow (box: MLayoutBox) =
-                        box.style.Display = TableRow || box.tag = "tr"
+                        box.style.Display = TableRow
                     let isTableCell (box: MLayoutBox) =
-                        box.style.Display = TableCell || box.tag = "td" || box.tag = "th"
+                        box.style.Display = TableCell
                     let isTableRowGroup (box: MLayoutBox) =
-                        box.style.Display = TableRowGroup || box.tag = "thead" || box.tag = "tbody" || box.tag = "tfoot"
+                        box.style.Display = TableRowGroup
                     let isTableColumn (box: MLayoutBox) =
-                        box.style.Display = TableColumn || box.tag = "col"
+                        box.style.Display = TableColumn
                     let isTableColumnGroup (box: MLayoutBox) =
-                        box.style.Display = TableColumnGroup || box.tag = "colgroup"
+                        box.style.Display = TableColumnGroup
 
                     // Build grid structure from rows
                     // Flatten through <thead>/<tbody>/<tfoot> row groups to find <tr> elements
@@ -2857,7 +2857,7 @@ let rec layoutIncremental
                     // width. Re-lay-it-out at the table width so its (UA-centered) text is placed
                     // correctly — it was initially laid out as a generic block at a different width.
                     let relaidCaption =
-                        childList |> List.tryFind (fun c -> c.tag = "caption" || c.style.Display = TableCaption)
+                        childList |> List.tryFind (fun c -> c.style.Display = TableCaption)
                         |> Option.map (fun c -> relayoutCellContent c tableWidth)
                     // caption-side is set on the caption element (it's an inherited property),
                     // not the table, so read it from the caption's own style.

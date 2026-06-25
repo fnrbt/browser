@@ -2403,8 +2403,10 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
                 ops.Add(SetFillColor(Color.rgba 255uy 255uy 255uy 128uy))
                 ops.Add(FillRect(x, y, box.width, box.height))
 
-        // Draw list markers for <li> and any `display: list-item` element (CSS Lists §3)
-        if box.tag = "li" || box.style.Display = Style.ListItem then
+        // Draw list markers for boxes whose computed display is list-item (CSS Lists §3).
+        // The UA stylesheet gives <li> that display by default; author display overrides
+        // must be authoritative here.
+        if box.style.Display = Style.ListItem then
             // Determine marker position (inside vs outside)
             let isInside = style.ListStylePosition = Some Style.Inside
             let markerX = if isInside then x else x - 20.0
@@ -2420,7 +2422,7 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
                     | Some "ul" -> Some Style.Disc
                     | Some "ol" -> Some Style.Decimal
                     // A non-list `display:list-item` defaults to the initial list-style-type, disc.
-                    | _ -> if box.style.Display = Style.ListItem then Some Style.Disc else None
+                    | _ -> Some Style.Disc
             let markerNumber = listMarkerValue |> Option.defaultValue (childIndex + 1)
             let alphaMarker upper n =
                 if n <= 0 then string n
@@ -2609,7 +2611,7 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
             if List.isEmpty neg && List.isEmpty pos then indexed
             else neg @ mid @ pos
         let isListItemBox (child: MLayoutBox) =
-            child.tag = "li" || child.style.Display = Style.ListItem
+            child.style.Display = Style.ListItem
         let orderedListChildValues =
             if box.tag = "ol" then
                 let listItems = indexed |> List.filter (fun (_, child) -> isListItemBox child)

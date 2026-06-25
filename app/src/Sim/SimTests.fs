@@ -1541,6 +1541,41 @@ let private testInlineTableStaysInlineLevel () =
         sprintf "display=%A redTop=%d greenSameLine=%d greenNextLine=%d" computed.Display redTop greenSameLine greenNextLine
     )
 
+let private testDisplayOverridesSemanticListMarker () =
+    test "display override on li suppresses list marker" (fun () ->
+        let html = """<html><head><style>
+            body { margin: 0; background: white; }
+            ul { margin: 0; padding: 0; list-style-position: inside; }
+            li { height: 24px; color: black; font-size: 20px; line-height: 24px; }
+            .block { display: block; }
+            .item { display: list-item; }
+        </style></head><body><ul><li class="block"></li><li class="item"></li></ul></body></html>"""
+        let fb = renderOnce html 100 60
+        let black = Color.rgba 0uy 0uy 0uy 255uy
+        let blockMarkerInk = countColor fb 1 1 20 22 black 20
+        let forcedMarkerInk = countColor fb 1 25 20 22 black 20
+        let passed = blockMarkerInk = 0 && forcedMarkerInk > 5
+        passed, sprintf "blockMarker=%d forcedMarker=%d" blockMarkerInk forcedMarkerInk
+    )
+
+let private testDisplayOverridesTableInternalTagFallback () =
+    test "display override on tr is not forced by tag name" (fun () ->
+        let html = """<html><head><style>
+            body { margin: 0; background: white; }
+            table { border-spacing: 0; }
+            tr { display: block; }
+            td { width: 40px; height: 20px; background: red; }
+        </style></head><body><table><tr><td></td></tr></table></body></html>"""
+        let fb = renderOnce html 80 40
+        let red = Color.rgba 255uy 0uy 0uy 255uy
+        let redCount = countColor fb 0 0 60 30 red 30
+        let computed =
+            Map.ofList ["display", Browser.CssParser.Keyword "block"]
+            |> Browser.Cascade.valueToStyle Browser.Units.Context.defaults
+        let passed = computed.Display = Browser.Style.Block && redCount = 0
+        passed, sprintf "display=%A red=%d" computed.Display redCount
+    )
+
 let private testHtmlParserNullAndDuplicateAttrCase () =
     test "HtmlParser: NULL replacement and duplicate attrs are case-insensitive" (fun () ->
         let html = "<div ID=\"first\" id=\"second\" ClAsS=\"hot\">a" + string (char 0) + "b</div>"
@@ -3985,6 +4020,8 @@ let runAll () =
     testBackgroundShorthandContentBoxClip()
     testDisplayTableColumnSizesCssTables()
     testInlineTableStaysInlineLevel()
+    testDisplayOverridesSemanticListMarker()
+    testDisplayOverridesTableInternalTagFallback()
     testHtmlParserNullAndDuplicateAttrCase()
     testHtmlParserRawTextElements()
     testHtmlParserProcessingInstructionStopsAtQuestionGt()
