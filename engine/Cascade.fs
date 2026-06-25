@@ -1228,6 +1228,38 @@ let private allShorthandLonghands =
         "overscroll-behavior"; "orphans"; "widows"; "quotes"; "content-visibility"; "writing-mode"; "text-orientation"
     ]
 
+let private stripBalancedOuterParens (text: string) =
+    let rec strip (s: string) =
+        let s = s.Trim()
+        if s.Length >= 2 && s.[0] = '(' && s.[s.Length - 1] = ')' then
+            let mutable depth = 0
+            let mutable closesBeforeEnd = false
+            for i in 0 .. s.Length - 1 do
+                match s.[i] with
+                | '(' -> depth <- depth + 1
+                | ')' ->
+                    depth <- depth - 1
+                    if depth = 0 && i < s.Length - 1 then closesBeforeEnd <- true
+                | _ -> ()
+            if not closesBeforeEnd && depth = 0 then
+                strip (s.Substring(1, s.Length - 2))
+            else s
+        else s
+    strip text
+
+let private evaluateSupportsSelectorFunction (condition: string) =
+    let c = stripBalancedOuterParens condition
+    let openIdx = c.IndexOf('(')
+    if openIdx > 0 && c.EndsWith(")") then
+        let fn = c.Substring(0, openIdx).Trim()
+        if fn.Equals("selector", System.StringComparison.OrdinalIgnoreCase) then
+            let selectorText = c.Substring(openIdx + 1, c.Length - openIdx - 2).Trim()
+            CssParser.isValidSelectorList selectorText
+        else
+            false
+    else
+        false
+
 /// Evaluate @supports condition: checks if (property: value) pairs reference known CSS properties
 let rec evaluateSupportsCondition (condition: string) : bool =
     let c = condition.Trim()
@@ -1241,9 +1273,11 @@ let rec evaluateSupportsCondition (condition: string) : bool =
     elif c.Contains(") or (") then
         c.Split([| ") or (" |], System.StringSplitOptions.RemoveEmptyEntries)
         |> Array.exists (fun part -> evaluateSupportsCondition (part.Trim().TrimStart('(').TrimEnd(')')))
+    elif evaluateSupportsSelectorFunction c then
+        true
     else
         // Single condition: (property: value) or property: value
-        let inner = c.TrimStart('(').TrimEnd(')')
+        let inner = stripBalancedOuterParens c
         let colonIdx = inner.IndexOf(':')
         if colonIdx > 0 then
             let prop = inner.Substring(0, colonIdx).Trim().ToLowerInvariant()

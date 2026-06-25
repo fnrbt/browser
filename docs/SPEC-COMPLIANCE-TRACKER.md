@@ -43,7 +43,7 @@ Risky refactors are developed on `spec-compliance-experimental` (branched off
 Still on the risky list / incomplete: table layout, RTL/bidi, `@layer` ordering, and the
 remaining layout hooks for quirks mode. WHATWG HTML tree construction itself has landed.
 
-**Regression gate found.** `--test` runs the **sim/layout tests first** (155/155 passing on this
+**Regression gate found.** `--test` runs the **sim/layout tests first** (156/156 passing on this
 branch — my changes cause no layout regressions) and storage (all passing) before the JS-runtime
 tests. The JS-runtime / chrome / dom-fixture failures (~10) are all the in-progress CPS refactor's
 JS-engine issues (Timer/microtask globals, DOM bridge), unrelated to any CSS/layout change here.
@@ -492,8 +492,8 @@ work (per-line/cross-inline bidi, `@layer` nesting/details, quirks-mode layout c
 - [~] `@supports` now value-tests the main feature-query case: `(display: <v>)` checks the value
   against the display values we actually support, so `(display: grid)`/`(flex)`/`(contents)` are
   true but `(display: ruby)` is false. Other properties still pass on the property name (no full
-  value grammar — R2). Still: `selector()`
-  always fails (`:972-1013`).
+  value grammar — R2). `selector(...)` now runs through the real selector-list parser, so supported
+  selectors (including `:has(...)`) match and malformed selector text fails.
 - [~] `@media` — most of the audited "gaps" are correct for a light screen UA: `print`/`speech`
   never match (we are `screen`), `prefers-color-scheme: light` matches (no dark setting), and
   `em`/`rem` resolving against 16px is per-spec (media-query font-size is the initial value).
@@ -641,7 +641,7 @@ work (per-line/cross-inline bidi, `@layer` nesting/details, quirks-mode layout c
   `display:table-row-group` wrapper renders as a real table (visual-verified, was blank).
   `display:table-column`/`table-column-group` now contribute column width hints even without
   `<col>` tags, `display:table-caption` is found by display and positioned above/below the grid,
-  and `display:list-item` generates a marker. Sim 155/155. Still: inline-table inline-level flow,
+  and `display:list-item` generates a marker. Sim 156/156. Still: inline-table inline-level flow,
   caption participating in table width.
 
 ### Med

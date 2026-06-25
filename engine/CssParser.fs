@@ -3252,29 +3252,43 @@ and private parseBlockItems state =
 and private parseSupportsRule state =
     skipWS state
     // Read condition tokens until '{'
-    let mutable condition = ""
-    let mutable conditionFirst = true
+    let tokenText = function
+        | TIdent s -> s
+        | THash h -> "#" + h
+        | TNumber n -> fmtCssNumber n
+        | TDot -> "."
+        | TStar -> "*"
+        | TComma -> ","
+        | TLParen -> "("
+        | TRParen -> ")"
+        | TLBracket -> "["
+        | TRBracket -> "]"
+        | TEquals -> "="
+        | TCaretEquals -> "^="
+        | TDollarEquals -> "$="
+        | TStarEquals -> "*="
+        | TPipeEquals -> "|="
+        | TTildeEquals -> "~="
+        | TColon -> ":"
+        | TDoubleColon -> "::"
+        | TSemi -> ";"
+        | TString s -> "\"" + s + "\""
+        | TGt -> ">"
+        | TPlus -> "+"
+        | TTilde -> "~"
+        | TMinus -> "-"
+        | TSlash -> "/"
+        | TPercent -> "%"
+        | TWhitespace -> " "
+        | TExclamation -> "!"
+        | TAtKeyword s -> "@" + s
+        | _ -> ""
+    let sb = System.Text.StringBuilder()
     while not (cssAtLBrace state) && not (cssAtEof state) do
-        let part =
-            match cssAdvanceToken state with
-            | TIdent s -> s
-            | TNumber n -> string n
-            | TColon -> ":"
-            | TSemi -> ";"
-            | TComma -> ","
-            | TLParen -> "("
-            | TRParen -> ")"
-            | TString s -> s
-            | _ -> ""
-        if part <> "" then
-            if conditionFirst then
-                condition <- part
-                conditionFirst <- false
-            else
-                condition <- condition + " " + part
+        sb.Append(tokenText (cssAdvanceToken state)) |> ignore
     cssExpectLBrace state
     let items = parseBlockItems state
-    SupportsRule { Condition = condition.Trim(); Items = items }
+    SupportsRule { Condition = sb.ToString().Trim(); Items = items }
 
 and private parseFontFaceRule state =
     skipWS state
@@ -3467,6 +3481,19 @@ and private parseStyleSheetItem state =
 /// parseStyleSheetItem appends; callers (parseStyleSheet, parseBlockItems,
 /// parseMediaRule body, etc.) drain after each item.
 and private pendingNestedItems : ResizeArray<StyleSheetItem> = ResizeArray()
+
+let tryParseSelectorList (selectorText: string) : Selector list option =
+    try
+        let state = createTokenState selectorText
+        skipWS state
+        let selectors = parseSelectorList state
+        skipWS state
+        if selectors.IsEmpty || not (cssParserAtEnd state || cssAtEof state) then None else Some selectors
+    with _ ->
+        None
+
+let isValidSelectorList (selectorText: string) : bool =
+    tryParseSelectorList selectorText |> Option.isSome
 
 let parseFirstItemBenchmarkShape (css: string) =
     let state = createTokenState css

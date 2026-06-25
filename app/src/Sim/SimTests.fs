@@ -1329,6 +1329,18 @@ let private testSupportsNotCondition () =
         passed, sprintf "flattenRules count=%d (expect 1)" rules.Length
     )
 
+let private testSupportsSelectorFunction () =
+    test "@supports: selector() uses selector parser" (fun () ->
+        let css = "@supports selector(:has(.child)) { .has { color: red; } } @supports selector(div >) { .bad { color: blue; } } .base { color: black; }"
+        let stylesheet = Browser.CssParser.parse css
+        let rules = Browser.Cascade.flattenRules 1024.0 768.0 stylesheet
+        let selectors =
+            rules
+            |> List.map (fun r -> r.Selectors.Length)
+        let passed = rules.Length = 2 && selectors = [1; 1]
+        passed, sprintf "flattenRules count=%d selectors=%A (expect selector true, invalid selector false, base true)" rules.Length selectors
+    )
+
 let private testFontFaceParsing () =
     test "@font-face: declarations extracted" (fun () ->
         let css = """@font-face { font-family: "MyFont"; src: url(https://example.com/font.woff2); font-weight: bold; font-style: italic; }"""
@@ -3766,6 +3778,7 @@ let runAll () =
     testSupportsRuleParsing()
     testSupportsRuleUnknownProperty()
     testSupportsNotCondition()
+    testSupportsSelectorFunction()
     testFontFaceParsing()
     testFontFaceUrlExtraction()
     testLayerRuleParsing()
