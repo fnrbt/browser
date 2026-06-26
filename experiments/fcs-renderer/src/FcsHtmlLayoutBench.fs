@@ -349,6 +349,38 @@ let private scoreNestedChildGeometryAt parentIndex childIndex (box: IncrementalL
     | 1, 1, _ :: parent :: _ -> scoreChildGeometryAt 1 parent
     | _ -> -1L
 
+let private scoreNestedGrandchildCountAt parentIndex childIndex (box: IncrementalLayout.MLayoutBox) =
+    match parentIndex, childIndex, box.children with
+    | 0, 0, parent :: _ ->
+        match parent.children with
+        | child :: _ -> int64 child.children.Length
+        | _ -> -1L
+    | 0, 1, parent :: _ ->
+        match parent.children with
+        | _ :: child :: _ -> int64 child.children.Length
+        | _ -> -1L
+    | 1, 0, _ :: parent :: _ ->
+        match parent.children with
+        | child :: _ -> int64 child.children.Length
+        | _ -> -1L
+    | 1, 1, _ :: parent :: _ ->
+        match parent.children with
+        | _ :: child :: _ -> int64 child.children.Length
+        | _ -> -1L
+    | _ -> -1L
+
+let private scoreNestedGrandchildGeometryAt parentIndex childIndex grandchildIndex (box: IncrementalLayout.MLayoutBox) =
+    match parentIndex, childIndex, grandchildIndex, box.children with
+    | 1, 0, 0, _ :: parent :: _ ->
+        match parent.children with
+        | child :: _ -> scoreChildGeometryAt 0 child
+        | _ -> -1L
+    | 1, 0, 1, _ :: parent :: _ ->
+        match parent.children with
+        | child :: _ -> scoreChildGeometryAt 1 child
+        | _ -> -1L
+    | _ -> -1L
+
 let private scoreRootBoxChildrenAndStats (box: IncrementalLayout.MLayoutBox) (stats: IncrementalLayout.LayoutStats) =
     int64 box.children.Length * 41L
     + int64 stats.layoutsComputed * 101L
@@ -1543,6 +1575,108 @@ let private runHtmlLayoutFlowSecondChildGrandchildSummary html viewportWidth vie
     scoreNestedChildCountAt 1 layoutBox * 1000000000000L
     + scoreNestedChildGeometryAt 1 0 layoutBox
 
+let private runHtmlLayoutFlowSecondChildFirstGrandchildChildCount html viewportWidth viewportHeight =
+    let parsed = HtmlParser.parse html
+    let factory = MutableDom.createFactory ()
+    let root = MutableDom.fromDomNode factory parsed
+    let stylesheet = CssParser.parse cssFixture
+    let indexed = Cascade.indexStylesheetWithOrigin stylesheet Cascade.documentUaRuleCount
+    let styleCache = Cascade.createStyleCache ()
+    let ctx =
+        {
+            Units.Context.defaults with
+                ViewportWidth = viewportWidth
+                ViewportHeight = viewportHeight
+                ContainingWidth = Some viewportWidth
+                ContainingHeight = Some viewportHeight
+        }
+    let stats = IncrementalLayout.createStats ()
+    let layoutBox, _layoutCache =
+        IncrementalLayout.layoutIncremental
+            root
+            viewportWidth
+            Map.empty
+            stylesheet
+            ctx
+            Map.empty
+            stats
+            None
+            (Some indexed)
+            (Some styleCache)
+            []
+            []
+            []
+            []
+    scoreNestedGrandchildCountAt 1 0 layoutBox
+
+let private runHtmlLayoutFlowSecondChildFirstGrandchildFirstChildGeometry html viewportWidth viewportHeight =
+    let parsed = HtmlParser.parse html
+    let factory = MutableDom.createFactory ()
+    let root = MutableDom.fromDomNode factory parsed
+    let stylesheet = CssParser.parse cssFixture
+    let indexed = Cascade.indexStylesheetWithOrigin stylesheet Cascade.documentUaRuleCount
+    let styleCache = Cascade.createStyleCache ()
+    let ctx =
+        {
+            Units.Context.defaults with
+                ViewportWidth = viewportWidth
+                ViewportHeight = viewportHeight
+                ContainingWidth = Some viewportWidth
+                ContainingHeight = Some viewportHeight
+        }
+    let stats = IncrementalLayout.createStats ()
+    let layoutBox, _layoutCache =
+        IncrementalLayout.layoutIncremental
+            root
+            viewportWidth
+            Map.empty
+            stylesheet
+            ctx
+            Map.empty
+            stats
+            None
+            (Some indexed)
+            (Some styleCache)
+            []
+            []
+            []
+            []
+    scoreNestedGrandchildGeometryAt 1 0 0 layoutBox
+
+let private runHtmlLayoutFlowSecondChildFirstGrandchildSecondChildGeometry html viewportWidth viewportHeight =
+    let parsed = HtmlParser.parse html
+    let factory = MutableDom.createFactory ()
+    let root = MutableDom.fromDomNode factory parsed
+    let stylesheet = CssParser.parse cssFixture
+    let indexed = Cascade.indexStylesheetWithOrigin stylesheet Cascade.documentUaRuleCount
+    let styleCache = Cascade.createStyleCache ()
+    let ctx =
+        {
+            Units.Context.defaults with
+                ViewportWidth = viewportWidth
+                ViewportHeight = viewportHeight
+                ContainingWidth = Some viewportWidth
+                ContainingHeight = Some viewportHeight
+        }
+    let stats = IncrementalLayout.createStats ()
+    let layoutBox, _layoutCache =
+        IncrementalLayout.layoutIncremental
+            root
+            viewportWidth
+            Map.empty
+            stylesheet
+            ctx
+            Map.empty
+            stats
+            None
+            (Some indexed)
+            (Some styleCache)
+            []
+            []
+            []
+            []
+    scoreNestedGrandchildGeometryAt 1 0 1 layoutBox
+
 let private runHtmlLayoutFlowSecondChildSecondGrandchildGeometry html viewportWidth viewportHeight =
     let parsed = HtmlParser.parse html
     let factory = MutableDom.createFactory ()
@@ -2076,6 +2210,24 @@ let htmlLayoutFlowSecondChildGrandchildSummaryBench (iterations: int) =
         let html = if i % 2 = 0 then htmlA else htmlB
         let width = if i % 3 = 0 then 420.0 else 360.0
         runHtmlLayoutFlowSecondChildGrandchildSummary html width 640.0)
+
+let htmlLayoutFlowSecondChildFirstGrandchildChildCountBench (iterations: int) =
+    runBench iterations (fun i ->
+        let html = if i % 2 = 0 then htmlA else htmlB
+        let width = if i % 3 = 0 then 420.0 else 360.0
+        runHtmlLayoutFlowSecondChildFirstGrandchildChildCount html width 640.0)
+
+let htmlLayoutFlowSecondChildFirstGrandchildFirstChildGeometryBench (iterations: int) =
+    runBench iterations (fun i ->
+        let html = if i % 2 = 0 then htmlA else htmlB
+        let width = if i % 3 = 0 then 420.0 else 360.0
+        runHtmlLayoutFlowSecondChildFirstGrandchildFirstChildGeometry html width 640.0)
+
+let htmlLayoutFlowSecondChildFirstGrandchildSecondChildGeometryBench (iterations: int) =
+    runBench iterations (fun i ->
+        let html = if i % 2 = 0 then htmlA else htmlB
+        let width = if i % 3 = 0 then 420.0 else 360.0
+        runHtmlLayoutFlowSecondChildFirstGrandchildSecondChildGeometry html width 640.0)
 
 let htmlLayoutFlowSecondChildSecondGrandchildGeometryBench (iterations: int) =
     runBench iterations (fun i ->

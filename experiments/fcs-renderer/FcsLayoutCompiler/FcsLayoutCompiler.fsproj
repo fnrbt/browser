@@ -28,6 +28,9 @@
     <Compile Include="..\src\FcsOpenTypeCoreBench.fs" />
     <Compile Include="..\src\FcsOpenTypeCharStringBench.fs" />
     <Compile Include="..\src\FcsHtmlTextLayoutBench.fs" />
+    <Compile Include="..\src\FcsDirectDomBench.fs" />
+    <Compile Include="..\src\FcsDirectStyleBench.fs" />
+    <Compile Include="..\src\FcsDirectLayoutBench.fs" />
     <Compile Include="..\src\FcsHtmlLayoutBench.fs" />
     <Compile Include="..\src\FcsSetConstructorBench.fs" />
     <Compile Include="Program.fs" />

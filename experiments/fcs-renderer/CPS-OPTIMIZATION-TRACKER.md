@@ -147,6 +147,48 @@ bug is lower in layout: the second root child's `main` grandchild now has the
 right styled width (`388.0` scaled in the summary), but its height is still
 `0.0` instead of `75.0`.
 
+Latest direct-layout diagnostics narrowed the height bug without the HTML parser
+or stylesheet parser in the entry. The reduced source list still includes
+`ParserCombinators.fs`; omitting it leaves parser helper captures unresolved in
+the closed source bundle. `Array2D.create` and two-dimensional indexing now
+lower as F# data (`cols`, flat F# array), which removes the previous
+`Array2D.create` capture blocker from `CssParser`/SVG-table source. A separate
+compiler bug was also fixed: a local/top-level helper named `append` was being
+treated as unqualified `List.append`, so direct mutable-DOM construction lost
+children. Bare `append` now lowers as list append only when the argument shapes
+prove list semantics; qualified `List.append` remains supported.
+
+Focused direct-DOM/style checks:
+
+| Entry | FCS checksum | managed checksum | status |
+|---|---:|---:|---|
+| `directMutableDomTreeSummaryBench`, 1 iter | 2,002,000,020,222 | 2,002,000,020,222 | match |
+| `directInlineStyleSizeBench`, 1 iter | 100,740,400,000,000,301 | 100,740,400,000,000,301 | match |
+| `directInlineStyleHeightClampBench`, 1 iter | 400,000,400 | 400,000,400 | match |
+
+The remaining direct-layout mismatch is therefore inside the full layout path,
+not direct DOM construction, inline-style cascade, `MaxHeight=None`, or the
+height clamp expression in isolation. The direct layout tree summary moved from
+an empty-child symptom to a real vertical layout mismatch:
+
+| Entry | FCS checksum | managed checksum | status |
+|---|---:|---:|---|
+| `directBlockTreeSummaryBench`, 1 iter | 4,463,450,074,972,126 | 4,467,000,074,979,006 | child boxes present, heights still wrong |
+| `directBlockVerticalMetricsBench`, 1 iter | 260,000 | 1,750,710,970,600 | root/child heights zero; second child y is `26.0` vs `97.0` |
+
+Decoded vertical metrics are packed as root height, first child height, second
+child y, and second child height at one decimal place. Managed is
+`175.0 / 71.0 / 97.0 / 60.0`; FCS is `0.0 / 0.0 / 26.0 / 0.0`. This confirms
+that style and children reach layout, but the full `layoutIncrementalWithBidi`
+path loses child box heights before block-flow accumulation.
+
+The direct-layout compile remains too large for fast iteration. The latest
+direct vertical run compiled `layoutIncrementalWithBidi` with a 166,608-byte
+frame, 144,824 codegen blocks, and 1.54M structured-flatten calls; total compile
+time was about 618s for one iteration, with `Cascade.valueToStyle` still around
+18,318 codegen blocks and 258k-266k flatten calls in the reduced style/layout
+bundles.
+
 Compile time is still dominated by HighLang construction, closure conversion,
 CPS/LowIR lowering, and native codegen. The codegen-scale fix in this checkpoint
 removed repeated label-live-in computation from per-function safepoint analysis

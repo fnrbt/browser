@@ -75,6 +75,7 @@ type ValueShape =
     | LazyValue of ValueShape
     | TupleValue of ValueShape list
     | ArrayValue of ValueShape
+    | Array2DValue of ValueShape
     | JsArrayValue of ValueShape
     | ResizeArrayValue of ValueShape
     | DictionaryValue of ValueShape * ValueShape
@@ -2044,6 +2045,7 @@ let private shapeOfType (types: TypeShapes) typeName =
             ChoiceValue(typeArgs |> List.map (resolve (depth + 1)))
         elif simpleBaseTypeName = "Lazy" then LazyValue(collectionArgShape ())
         elif simpleBaseTypeName = "array" then ArrayValue(collectionArgShape ())
+        elif simpleBaseTypeName = "array2d" || simpleBaseTypeName = "Array2D" then Array2DValue(collectionArgShape ())
         elif simpleBaseTypeName = "seq" || simpleBaseTypeName = "IEnumerable" then ResizeArrayValue(collectionArgShape ())
         elif simpleBaseTypeName = "ResizeArray" || simpleBaseTypeName = "List" then ResizeArrayValue(collectionArgShape ())
         elif simpleBaseTypeName = "Dictionary" then
@@ -2114,6 +2116,7 @@ let private shapeIsGcRoot =
     | LazyValue _
     | TupleValue _
     | ArrayValue _
+    | Array2DValue _
     | JsArrayValue _
     | ResizeArrayValue _
     | DictionaryValue _
@@ -2132,6 +2135,7 @@ let private shapeIsGcRoot =
 let private isFSharpArrayShape =
     function
     | ArrayValue _
+    | Array2DValue _
     | ArrayBackedListValue _ -> true
     | _ -> false
 
@@ -2158,6 +2162,7 @@ let private isListShape =
 let private arrayElementShape =
     function
     | ArrayValue shape
+    | Array2DValue shape
     | JsArrayValue shape
     | ResizeArrayValue shape
     | HashSetValue shape
@@ -2601,6 +2606,8 @@ let rec private mergeValueShape left right =
         LazyValue(mergeValueShape leftElem rightElem)
     | ArrayValue leftElem, ArrayValue rightElem ->
         ArrayValue(mergeValueShape leftElem rightElem)
+    | Array2DValue leftElem, Array2DValue rightElem ->
+        Array2DValue(mergeValueShape leftElem rightElem)
     | JsArrayValue leftElem, JsArrayValue rightElem ->
         JsArrayValue(mergeValueShape leftElem rightElem)
     | ResizeArrayValue leftElem, ResizeArrayValue rightElem ->
@@ -2696,6 +2703,8 @@ let rec private mergeBranchValueShape left right =
         LazyValue(mergeBranchValueShape leftElem rightElem)
     | ArrayValue leftElem, ArrayValue rightElem ->
         ArrayValue(mergeBranchValueShape leftElem rightElem)
+    | Array2DValue leftElem, Array2DValue rightElem ->
+        Array2DValue(mergeBranchValueShape leftElem rightElem)
     | JsArrayValue leftElem, JsArrayValue rightElem ->
         JsArrayValue(mergeBranchValueShape leftElem rightElem)
     | ResizeArrayValue leftElem, ResizeArrayValue rightElem ->
@@ -5229,16 +5238,71 @@ and private lowerArrayOrList env expr =
                     |> List.fold mergeValueShape UnknownValue
                 { Expr = lowerListFromValues lowered; Shape = ListValue elemShape }
 
+and private dotIndexedArgExprs expr fields =
+    let direct = synExprsInField "indexArgs" fields
+    let expanded =
+        match direct with
+        | [single] ->
+            match tupleExprElements single with
+            | [] -> direct
+            | elems -> elems
+        | _ -> direct
+    if expanded.IsEmpty then
+        exprChildFields expr
+        |> List.tryItem 1
+        |> Option.map (snd >> List.singleton)
+        |> Option.defaultValue []
+    else
+        expanded
+
+and private array2DDataExpr elemShape arrayExpr =
+    aggregateSlotLoadExprForShape (ArrayValue elemShape) (fsharpPackedFieldGet arrayExpr 1L)
+
+and private array2DFlatIndex row col arrayExpr =
+    let cols = fsharpPackedFieldGetSmi arrayExpr 0L
+    HL.Op(IAdd W64, [
+        HL.Op(IMul W64, [row; cols])
+        col
+    ])
+
+and private lowerArray2DGet elemShape arrayExpr (row: LoweredExpr) (col: LoweredExpr) =
+    let rowId = freshIdent "array2d_get_row"
+    let colId = freshIdent "array2d_get_col"
+    let rowValue = coerceIntExpr W64 (HL.Var rowId) row.Shape
+    let colValue = coerceIntExpr W64 (HL.Var colId) col.Shape
+    let data = array2DDataExpr elemShape arrayExpr
+    HL.Let(
+        [rowId],
+        row.Expr,
+        HL.Let(
+            [colId],
+            col.Expr,
+            arrayGetForShape (ArrayValue elemShape) data (array2DFlatIndex rowValue colValue arrayExpr)))
+
+and private lowerArray2DSet elemShape arrayExpr (row: LoweredExpr) (col: LoweredExpr) (value: LoweredExpr) =
+    let rowId = freshIdent "array2d_set_row"
+    let colId = freshIdent "array2d_set_col"
+    let rowValue = coerceIntExpr W64 (HL.Var rowId) row.Shape
+    let colValue = coerceIntExpr W64 (HL.Var colId) col.Shape
+    let data = array2DDataExpr elemShape arrayExpr
+    HL.Let(
+        [rowId],
+        row.Expr,
+        HL.Let(
+            [colId],
+            col.Expr,
+            fsharpArraySetValueForShape elemShape data (array2DFlatIndex rowValue colValue arrayExpr) value))
+
 and private lowerDotIndexedGet env expr =
     let _, fields = unionCaseAndFields expr
     let target =
         tryField "objectExpr" fields
         |> Option.orElseWith (fun () -> exprChildFields expr |> List.tryHead |> Option.map snd)
         |> Option.defaultWith (fun () -> failwithf "DotIndexedGet had no object expression; fields=%s" (describeFields fields))
+    let indexArgs = dotIndexedArgExprs expr fields
     let index =
-        synExprsInField "indexArgs" fields
+        indexArgs
         |> List.tryHead
-        |> Option.orElseWith (fun () -> exprChildFields expr |> List.tryItem 1 |> Option.map snd)
         |> Option.defaultWith (fun () -> failwithf "DotIndexedGet had no index expression; fields=%s" (describeFields fields))
     let targetLowered =
         let lowered = lowerExprWithShape env target
@@ -5255,6 +5319,12 @@ and private lowerDotIndexedGet env expr =
         let indexLowered = lowerExprWithShape env index
         let indexed, shape =
             match targetLowered.Shape with
+            | Array2DValue elemShape ->
+                match indexArgs with
+                | [rowExpr; colExpr] ->
+                    lowerArray2DGet elemShape targetLowered.Expr (lowerExprWithShape env rowExpr) (lowerExprWithShape env colExpr), elemShape
+                | _ ->
+                    arrayGetRaw targetLowered.Expr indexLowered.Expr, int32Shape
             | MapValue
             | TypedMapValue _ ->
                 let value = lowerMapFindValue env indexLowered targetLowered
@@ -5298,8 +5368,9 @@ and private lowerDotIndexedSet env expr =
         tryField "objectExpr" fields
         |> Option.orElseWith (fun () -> exprs |> List.tryItem 0)
         |> Option.defaultWith (fun () -> failwithf "DotIndexedSet had no object expression; fields=%s" (describeFields fields))
+    let indexArgs = dotIndexedArgExprs expr fields
     let index =
-        synExprsInField "indexArgs" fields
+        indexArgs
         |> List.tryHead
         |> Option.orElseWith (fun () -> exprs |> List.tryItem 1)
         |> Option.defaultWith (fun () -> failwithf "DotIndexedSet had no index expression; fields=%s" (describeFields fields))
@@ -5319,6 +5390,16 @@ and private lowerDotIndexedSet env expr =
     let indexLowered = lowerExprWithShape env index
     let valueLowered = lowerExprWithShape env valueExpr
     match targetLowered.Shape with
+    | Array2DValue elemShape ->
+        match indexArgs with
+        | [rowExpr; colExpr] ->
+            emitIgnored
+                (lowerArray2DSet elemShape targetLowered.Expr (lowerExprWithShape env rowExpr) (lowerExprWithShape env colExpr) valueLowered)
+                (intLit 0L)
+        | _ ->
+            emitIgnored
+                (arraySetForShape targetLowered.Shape targetLowered.Expr indexLowered.Expr valueLowered)
+                (intLit 0L)
     | DictionaryValue(keyShape, valueShape) ->
         lowerDictionarySetValue keyShape valueShape targetLowered.Expr indexLowered valueLowered
     | _ ->
@@ -6747,9 +6828,8 @@ and private inferExprShape env functionReturnShapes expr =
             tryField "objectExpr" fields
             |> Option.orElseWith (fun () -> exprChildFields expr |> List.tryHead |> Option.map snd)
         let isRangeIndex =
-            synExprsInField "indexArgs" fields
+            dotIndexedArgExprs expr fields
             |> List.tryHead
-            |> Option.orElseWith (fun () -> exprChildFields expr |> List.tryItem 1 |> Option.map snd)
             |> Option.exists (tryIndexRangeBounds env >> Option.isSome)
         match target |> Option.map (inferExprShape env functionReturnShapes), isRangeIndex with
         | Some(ArrayValue elemShape), true
@@ -6761,6 +6841,7 @@ and private inferExprShape env functionReturnShapes expr =
         | Some(DictionaryValue(_, valueShape)), _ -> valueShape
         | Some StringValue, _ -> CharValue
         | Some(ArrayValue elemShape), _
+        | Some(Array2DValue elemShape), _
         | Some(ArrayBackedListValue elemShape), _
         | Some(JsArrayValue elemShape), _
         | Some(ResizeArrayValue elemShape), _
@@ -6969,6 +7050,8 @@ and private inferExprShape env functionReturnShapes expr =
                 match argExprs |> List.filter (unitConst >> not) with
                 | [_lengthExpr; fnExpr] -> ArrayValue(inferAppliedFunctionShape fnExpr [int32Shape])
                 | _ -> ArrayValue UnknownValue
+            | "create", [_; _; valueShape] when funcName = "Array2D.create" || funcName.EndsWith(".Array2D.create", StringComparison.Ordinal) ->
+                Array2DValue valueShape
             | "tryFind", [_; mapShape] when funcName = "Map.tryFind" || funcName.EndsWith(".Map.tryFind", StringComparison.Ordinal) || isMapShape mapShape ->
                 mapTryFindResultShape mapShape
             | "find", [_; mapShape] when funcName = "Map.find" || funcName.EndsWith(".Map.find", StringComparison.Ordinal) || isMapShape mapShape ->
@@ -12950,6 +13033,41 @@ and private lowerArrayCreateValue elemShape (length: LoweredExpr) (value: Lowere
         Shape = ArrayValue resultElemShape
     }
 
+and private lowerArray2DCreateValue elemShape (rows: LoweredExpr) (cols: LoweredExpr) (value: LoweredExpr) =
+    let rowsId = freshIdent "array2d_create_rows"
+    let colsId = freshIdent "array2d_create_cols"
+    let valueId = freshIdent "array2d_create_value"
+    let dataId = freshIdent "array2d_create_data"
+    let rowsValue = coerceIntExpr W64 (HL.Var rowsId) rows.Shape
+    let colsValue = coerceIntExpr W64 (HL.Var colsId) cols.Shape
+    let valueVar = { Expr = HL.Var valueId; Shape = value.Shape }
+    let length = {
+        Expr = HL.Op(IMul W64, [rowsValue; colsValue])
+        Shape = int32Shape
+    }
+    let data = lowerArrayCreateValue elemShape length valueVar
+    let dataElemShape = arrayElementShape data.Shape
+    let colsField = { Expr = colsValue; Shape = int32Shape }
+    {
+        Expr =
+            HL.Let(
+                [rowsId],
+                rows.Expr,
+                HL.Let(
+                    [colsId],
+                    cols.Expr,
+                    HL.Let(
+                        [valueId],
+                        value.Expr,
+                        HL.Let(
+                            [dataId],
+                            data.Expr,
+                            fsharpTupleNewWithMask
+                                [aggregateSlotExpr colsField; aggregateSlotExpr { Expr = HL.Var dataId; Shape = data.Shape }]
+                                [aggregateSlotIsGcRoot colsField.Shape; aggregateSlotIsGcRoot data.Shape]))))
+        Shape = Array2DValue dataElemShape
+    }
+
 and private lowerArrayMapValue env fnExpr (source: LoweredExpr) =
     let sourceId = freshIdent "array_map_source"
     let lenId = freshIdent "array_map_len"
@@ -15352,6 +15470,14 @@ and private lowerApplication env expr =
             match loweredArgs with
             | [length; value] -> lowerArrayCreateValue elemShape length value
             | _ -> failwithf "Array.create expected two arguments, got %d" loweredArgs.Length
+        | name, "create" when name = "Array2D.create" || name.EndsWith(".Array2D.create", StringComparison.Ordinal) || funcIdentTexts = ["Array2D"; "create"] ->
+            let elemShape =
+                funcTypeArgShapes ()
+                |> List.tryHead
+                |> Option.defaultValue UnknownValue
+            match loweredArgs with
+            | [rows; cols; value] -> lowerArray2DCreateValue elemShape rows cols value
+            | _ -> failwithf "Array2D.create expected three arguments, got %d" loweredArgs.Length
         | name, "init" when name = "Array.init" || name.EndsWith(".Array.init", StringComparison.Ordinal) ->
             let elemShape =
                 funcTypeArgShapes ()
@@ -15392,7 +15518,13 @@ and private lowerApplication env expr =
             match loweredArgs with
             | [left; right] -> lowerArrayAppendValue left right
             | _ -> failwithf "Array.append expected two arguments, got %d" loweredArgs.Length
-        | name, "append" when not (Set.contains "append" env.Locals) && isCollectionOp "append" name lastName ->
+        | name, "append" when
+            isQualifiedListCollectionOp "append" name
+            || (not (Set.contains "append" env.Locals)
+                && isCollectionOp "append" name lastName
+                && match loweredArgs with
+                   | [left; right] -> isListShape left.Shape || isListShape right.Shape
+                   | _ -> false) ->
             match loweredArgs with
             | [left; right] -> lowerListAppendValues left right
             | _ -> failwithf "List.append expected two arguments, got %d" loweredArgs.Length
@@ -21139,6 +21271,19 @@ let private benchmarkDotnetLayoutComponent componentName iterations =
         | "html-line-word-positions-weighted2" -> Browser.FcsHtmlTextLayoutBench.htmlLineWordPositionsWeighted2Bench
         | "html-line-word-counts" -> Browser.FcsHtmlTextLayoutBench.htmlLineWordCountsBench
         | "html-line-word-texts" -> Browser.FcsHtmlTextLayoutBench.htmlLineWordTextsBench
+        | "direct-mutable-dom-tree-summary" -> Browser.FcsDirectDomBench.directMutableDomTreeSummaryBench
+        | "direct-mutable-dom-list-length" -> Browser.FcsDirectDomBench.directMutableDomListLengthBench
+        | "direct-mutable-dom-assign-children" -> Browser.FcsDirectDomBench.directMutableDomAssignChildrenBench
+        | "direct-mutable-dom-append-child" -> Browser.FcsDirectDomBench.directMutableDomAppendChildBench
+        | "direct-mutable-dom-append-wrapper" -> Browser.FcsDirectDomBench.directMutableDomAppendWrapperBench
+        | "direct-inline-style-size" -> Browser.FcsDirectStyleBench.directInlineStyleSizeBench
+        | "direct-inline-style-height-clamp" -> Browser.FcsDirectStyleBench.directInlineStyleHeightClampBench
+        | "direct-block-root-geometry" -> Browser.FcsDirectLayoutBench.directBlockRootGeometryBench
+        | "direct-block-root-child-count" -> Browser.FcsDirectLayoutBench.directBlockRootChildCountBench
+        | "direct-block-root-first-child-geometry" -> Browser.FcsDirectLayoutBench.directBlockRootFirstChildGeometryBench
+        | "direct-block-root-second-child-geometry" -> Browser.FcsDirectLayoutBench.directBlockRootSecondChildGeometryBench
+        | "direct-block-tree-summary" -> Browser.FcsDirectLayoutBench.directBlockTreeSummaryBench
+        | "direct-block-vertical-metrics" -> Browser.FcsDirectLayoutBench.directBlockVerticalMetricsBench
         | "html-layout-dom" -> Browser.FcsHtmlLayoutBench.htmlLayoutDomBench
         | "html-layout-dom-root" -> Browser.FcsHtmlLayoutBench.htmlLayoutDomRootBench
         | "html-layout-dom-root-direct" -> Browser.FcsHtmlLayoutBench.htmlLayoutDomRootDirectBench
@@ -21197,6 +21342,9 @@ let private benchmarkDotnetLayoutComponent componentName iterations =
         | "html-layout-flow-second-child-child-count" -> Browser.FcsHtmlLayoutBench.htmlLayoutFlowSecondChildChildCountBench
         | "html-layout-flow-second-child-first-grandchild-geometry" -> Browser.FcsHtmlLayoutBench.htmlLayoutFlowSecondChildFirstGrandchildGeometryBench
         | "html-layout-flow-second-child-grandchild-summary" -> Browser.FcsHtmlLayoutBench.htmlLayoutFlowSecondChildGrandchildSummaryBench
+        | "html-layout-flow-second-child-first-grandchild-child-count" -> Browser.FcsHtmlLayoutBench.htmlLayoutFlowSecondChildFirstGrandchildChildCountBench
+        | "html-layout-flow-second-child-first-grandchild-first-child-geometry" -> Browser.FcsHtmlLayoutBench.htmlLayoutFlowSecondChildFirstGrandchildFirstChildGeometryBench
+        | "html-layout-flow-second-child-first-grandchild-second-child-geometry" -> Browser.FcsHtmlLayoutBench.htmlLayoutFlowSecondChildFirstGrandchildSecondChildGeometryBench
         | "html-layout-flow-second-child-second-grandchild-geometry" -> Browser.FcsHtmlLayoutBench.htmlLayoutFlowSecondChildSecondGrandchildGeometryBench
         | "html-layout-flow-then-abs-geometry-components" -> Browser.FcsHtmlLayoutBench.htmlLayoutFlowThenAbsGeometryComponentsBench
         | "html-layout-viewport-geometry-params" -> Browser.FcsHtmlLayoutBench.htmlLayoutViewportGeometryParamsBench
