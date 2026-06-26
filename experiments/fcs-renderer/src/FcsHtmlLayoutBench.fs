@@ -1032,6 +1032,32 @@ let private mutableDomForIteration iteration =
     let factory = MutableDom.createFactory ()
     MutableDom.fromDomNode factory parsed
 
+let private scoreMutableDomFirstGrandchildDirectChildIdPack (root: MutableDom.DomNode) =
+    match root.children with
+    | _ :: secondRootChild :: _ ->
+        match secondRootChild.children with
+        | firstChild :: _ ->
+            match firstChild.children with
+            | firstGrandchild :: _ ->
+                let childIdAt index =
+                    match index, firstGrandchild.children with
+                    | 0, child :: _ -> int64 child.id
+                    | 1, _ :: child :: _ -> int64 child.id
+                    | 2, _ :: _ :: child :: _ -> int64 child.id
+                    | _ -> 0L
+                int64 firstChild.id * 1000000000000000L
+                + int64 firstGrandchild.id * 1000000000000L
+                + childIdAt 0 * 1000000000L
+                + childIdAt 1 * 1000000L
+                + childIdAt 2 * 1000L
+                + int64 firstGrandchild.children.Length
+            | [] ->
+                0L
+        | [] ->
+            0L
+    | _ ->
+        0L
+
 let private scoreStylesheet iteration =
     let stylesheet = CssParser.parse cssFixture
     int64 stylesheet.Length * 101L + int64 (iteration % 7) * 17L
@@ -1867,6 +1893,48 @@ let private runMLayoutBoxGeometryRecordProbe () =
         }
     scoreRootBoxGeometryComponents box
 
+let private mLayoutBoxLeaf nodeId : IncrementalLayout.MLayoutBox =
+    {
+        nodeId = nodeId
+        tag = "div"
+        text = None
+        attrs = Map.empty
+        computed = Map.empty
+        style = Style.Style.defaults
+        x = 0.0
+        y = 0.0
+        width = 10.0
+        height = 5.0
+        children = []
+        recomputed = true
+    }
+
+let private runMLayoutBoxPositionedChildrenRecordUpdateProbe () =
+    let childList = [mLayoutBoxLeaf 6; mLayoutBoxLeaf 7]
+    let positionedItems = ResizeArray<IncrementalLayout.MLayoutBox>()
+    let mutable y = 3.0
+    for child in childList do
+        let positioned = { child with x = 2.0; y = y }
+        positionedItems.Add(positioned)
+        y <- y + child.height
+    let parent =
+        {
+            mLayoutBoxLeaf 5 with
+                children = positionedItems |> List.ofSeq
+        }
+    match parent.children with
+    | first :: second :: _ ->
+        int64 parent.nodeId * 1000000000000L
+        + int64 first.nodeId * 1000000000L
+        + int64 second.nodeId * 1000000L
+        + scaled first.x * 1000L
+        + scaled second.y
+    | first :: _ ->
+        int64 parent.nodeId * 1000000000000L
+        + int64 first.nodeId * 1000000000L
+    | [] ->
+        0L
+
 let private runHtmlLayoutFirstChildShallow html viewportWidth viewportHeight =
     let parsed = HtmlParser.parse html
     let factory = MutableDom.createFactory ()
@@ -2186,6 +2254,275 @@ let private runHtmlLayoutDepth4FrontierNodeIdPack html viewportWidth viewportHei
             stats
     collectDepthFrontierNodeIdPack 3 layoutBox
 
+let private runHtmlLayoutDepth4FrontierRootChildNodeIdPairPack html viewportWidth viewportHeight =
+    let parsed = HtmlParser.parse html
+    let factory = MutableDom.createFactory ()
+    let root = MutableDom.fromDomNode factory parsed
+    let stylesheet = CssParser.parse cssFixture
+    let ctx =
+        {
+            Units.Context.defaults with
+                ViewportWidth = viewportWidth
+                ViewportHeight = viewportHeight
+                ContainingWidth = Some viewportWidth
+                ContainingHeight = Some viewportHeight
+        }
+    let stats = IncrementalLayout.createStats ()
+    let (layoutBox, _layoutCache, _indexed, _styleCache) =
+        IncrementalLayout.layoutRootOptimized
+            root
+            viewportWidth
+            viewportHeight
+            stylesheet
+            ctx
+            Map.empty
+            stats
+    match layoutBox.children with
+    | first :: second :: _ ->
+        (collectDepthFrontierNodeIdPack 2 first / 1000000L) * 1000000L
+        + (collectDepthFrontierNodeIdPack 2 second / 1000000L)
+    | first :: _ ->
+        (collectDepthFrontierNodeIdPack 2 first / 1000000L) * 1000000L
+    | [] ->
+        0L
+
+let private runHtmlLayoutDepth4FrontierSecondRootChildSplitPack html viewportWidth viewportHeight =
+    let parsed = HtmlParser.parse html
+    let factory = MutableDom.createFactory ()
+    let root = MutableDom.fromDomNode factory parsed
+    let stylesheet = CssParser.parse cssFixture
+    let ctx =
+        {
+            Units.Context.defaults with
+                ViewportWidth = viewportWidth
+                ViewportHeight = viewportHeight
+                ContainingWidth = Some viewportWidth
+                ContainingHeight = Some viewportHeight
+        }
+    let stats = IncrementalLayout.createStats ()
+    let (layoutBox, _layoutCache, _indexed, _styleCache) =
+        IncrementalLayout.layoutRootOptimized
+            root
+            viewportWidth
+            viewportHeight
+            stylesheet
+            ctx
+            Map.empty
+            stats
+    match layoutBox.children with
+    | _ :: second :: _ ->
+        match second.children with
+        | firstChild :: secondChild :: thirdChild :: _ ->
+            (collectDepthFrontierNodeIdPack 1 firstChild / 1000000L) * 1000000000000L
+            + (collectDepthFrontierNodeIdPack 1 secondChild / 1000000L) * 1000000L
+            + (collectDepthFrontierNodeIdPack 1 thirdChild / 1000000L)
+        | firstChild :: secondChild :: _ ->
+            (collectDepthFrontierNodeIdPack 1 firstChild / 1000000L) * 1000000000000L
+            + (collectDepthFrontierNodeIdPack 1 secondChild / 1000000L) * 1000000L
+        | firstChild :: _ ->
+            (collectDepthFrontierNodeIdPack 1 firstChild / 1000000L) * 1000000000000L
+        | [] ->
+            0L
+    | _ ->
+        0L
+
+let private runHtmlLayoutDepth4FrontierSecondRootFirstChildSplitPack html viewportWidth viewportHeight =
+    let parsed = HtmlParser.parse html
+    let factory = MutableDom.createFactory ()
+    let root = MutableDom.fromDomNode factory parsed
+    let stylesheet = CssParser.parse cssFixture
+    let ctx =
+        {
+            Units.Context.defaults with
+                ViewportWidth = viewportWidth
+                ViewportHeight = viewportHeight
+                ContainingWidth = Some viewportWidth
+                ContainingHeight = Some viewportHeight
+        }
+    let stats = IncrementalLayout.createStats ()
+    let (layoutBox, _layoutCache, _indexed, _styleCache) =
+        IncrementalLayout.layoutRootOptimized
+            root
+            viewportWidth
+            viewportHeight
+            stylesheet
+            ctx
+            Map.empty
+            stats
+    match layoutBox.children with
+    | _ :: second :: _ ->
+        match second.children with
+        | firstChild :: _ ->
+            match firstChild.children with
+            | firstGrandchild :: secondGrandchild :: thirdGrandchild :: _ ->
+                (collectDepthFrontierNodeIdPack 0 firstGrandchild / 1000000L) * 1000000000000L
+                + (collectDepthFrontierNodeIdPack 0 secondGrandchild / 1000000L) * 1000000L
+                + (collectDepthFrontierNodeIdPack 0 thirdGrandchild / 1000000L)
+            | firstGrandchild :: secondGrandchild :: _ ->
+                (collectDepthFrontierNodeIdPack 0 firstGrandchild / 1000000L) * 1000000000000L
+                + (collectDepthFrontierNodeIdPack 0 secondGrandchild / 1000000L) * 1000000L
+            | firstGrandchild :: _ ->
+                (collectDepthFrontierNodeIdPack 0 firstGrandchild / 1000000L) * 1000000000000L
+            | [] ->
+                0L
+        | [] ->
+            0L
+    | _ ->
+        0L
+
+let private runHtmlLayoutDepth4FrontierSecondRootFirstChildDirectChildIdPack html viewportWidth viewportHeight =
+    let parsed = HtmlParser.parse html
+    let factory = MutableDom.createFactory ()
+    let root = MutableDom.fromDomNode factory parsed
+    let stylesheet = CssParser.parse cssFixture
+    let ctx =
+        {
+            Units.Context.defaults with
+                ViewportWidth = viewportWidth
+                ViewportHeight = viewportHeight
+                ContainingWidth = Some viewportWidth
+                ContainingHeight = Some viewportHeight
+        }
+    let stats = IncrementalLayout.createStats ()
+    let (layoutBox, _layoutCache, _indexed, _styleCache) =
+        IncrementalLayout.layoutRootOptimized
+            root
+            viewportWidth
+            viewportHeight
+            stylesheet
+            ctx
+            Map.empty
+            stats
+    match layoutBox.children with
+    | _ :: secondRootChild :: _ ->
+        match secondRootChild.children with
+        | firstChild :: _ ->
+            match firstChild.children with
+            | _ :: secondGrandchild :: _ ->
+                let childIdAt index =
+                    match index, secondGrandchild.children with
+                    | 0, child :: _ -> int64 child.nodeId
+                    | 1, _ :: child :: _ -> int64 child.nodeId
+                    | 2, _ :: _ :: child :: _ -> int64 child.nodeId
+                    | _ -> 0L
+                int64 firstChild.nodeId * 1000000000000000L
+                + int64 secondGrandchild.nodeId * 1000000000000L
+                + childIdAt 0 * 1000000000L
+                + childIdAt 1 * 1000000L
+                + childIdAt 2 * 1000L
+                + int64 secondGrandchild.children.Length
+            | _ ->
+                0L
+        | [] ->
+            0L
+    | _ ->
+        0L
+
+let private runHtmlLayoutDepth4FrontierSecondRootFirstChildFirstGrandchildDirectChildIdPack html viewportWidth viewportHeight =
+    let parsed = HtmlParser.parse html
+    let factory = MutableDom.createFactory ()
+    let root = MutableDom.fromDomNode factory parsed
+    let stylesheet = CssParser.parse cssFixture
+    let ctx =
+        {
+            Units.Context.defaults with
+                ViewportWidth = viewportWidth
+                ViewportHeight = viewportHeight
+                ContainingWidth = Some viewportWidth
+                ContainingHeight = Some viewportHeight
+        }
+    let stats = IncrementalLayout.createStats ()
+    let (layoutBox, _layoutCache, _indexed, _styleCache) =
+        IncrementalLayout.layoutRootOptimized
+            root
+            viewportWidth
+            viewportHeight
+            stylesheet
+            ctx
+            Map.empty
+            stats
+    match layoutBox.children with
+    | _ :: secondRootChild :: _ ->
+        match secondRootChild.children with
+        | firstChild :: _ ->
+            match firstChild.children with
+            | firstGrandchild :: _ ->
+                let childIdAt index =
+                    match index, firstGrandchild.children with
+                    | 0, child :: _ -> int64 child.nodeId
+                    | 1, _ :: child :: _ -> int64 child.nodeId
+                    | 2, _ :: _ :: child :: _ -> int64 child.nodeId
+                    | _ -> 0L
+                int64 firstChild.nodeId * 1000000000000000L
+                + int64 firstGrandchild.nodeId * 1000000000000L
+                + childIdAt 0 * 1000000000L
+                + childIdAt 1 * 1000000L
+                + childIdAt 2 * 1000L
+                + int64 firstGrandchild.children.Length
+            | [] ->
+                0L
+        | [] ->
+            0L
+    | _ ->
+        0L
+
+let private runHtmlLayoutFlowSecondRootFirstChildFirstGrandchildDirectChildIdPack html viewportWidth viewportHeight =
+    let parsed = HtmlParser.parse html
+    let factory = MutableDom.createFactory ()
+    let root = MutableDom.fromDomNode factory parsed
+    let stylesheet = CssParser.parse cssFixture
+    let indexed = Cascade.indexStylesheetWithOrigin stylesheet Cascade.documentUaRuleCount
+    let styleCache = Cascade.createStyleCache ()
+    let ctx =
+        {
+            Units.Context.defaults with
+                ViewportWidth = viewportWidth
+                ViewportHeight = viewportHeight
+                ContainingWidth = Some viewportWidth
+                ContainingHeight = Some viewportHeight
+        }
+    let stats = IncrementalLayout.createStats ()
+    let layoutBox, _layoutCache =
+        IncrementalLayout.layoutIncremental
+            root
+            viewportWidth
+            Map.empty
+            stylesheet
+            ctx
+            Map.empty
+            stats
+            None
+            (Some indexed)
+            (Some styleCache)
+            []
+            []
+            []
+            []
+    match layoutBox.children with
+    | _ :: secondRootChild :: _ ->
+        match secondRootChild.children with
+        | firstChild :: _ ->
+            match firstChild.children with
+            | firstGrandchild :: _ ->
+                let childIdAt index =
+                    match index, firstGrandchild.children with
+                    | 0, child :: _ -> int64 child.nodeId
+                    | 1, _ :: child :: _ -> int64 child.nodeId
+                    | 2, _ :: _ :: child :: _ -> int64 child.nodeId
+                    | _ -> 0L
+                int64 firstChild.nodeId * 1000000000000000L
+                + int64 firstGrandchild.nodeId * 1000000000000L
+                + childIdAt 0 * 1000000000L
+                + childIdAt 1 * 1000000L
+                + childIdAt 2 * 1000L
+                + int64 firstGrandchild.children.Length
+            | [] ->
+                0L
+        | [] ->
+            0L
+    | _ ->
+        0L
+
 let private runBench iterations runOne =
     let mutable checksum = 0L
     let mutable i = 0
@@ -2281,6 +2618,9 @@ let htmlLayoutMutableDomCreateElementIdsBench (iterations: int) =
 
 let htmlLayoutMutableDomShapeBench (iterations: int) =
     runBench iterations (fun i -> mutableDomForIteration i |> scoreMutableDomShape)
+
+let htmlLayoutMutableDomFirstGrandchildDirectChildIdPackBench (iterations: int) =
+    runBench iterations (fun i -> mutableDomForIteration i |> scoreMutableDomFirstGrandchildDirectChildIdPack)
 
 let htmlLayoutMutableDomAttrsBench (iterations: int) =
     runBench iterations (fun i -> mutableDomForIteration i |> scoreMutableDomAttrs)
@@ -2505,6 +2845,9 @@ let blockAutoRawWidthProbeBench (iterations: int) =
 let mLayoutBoxGeometryRecordProbeBench (iterations: int) =
     runBench iterations (fun _ -> runMLayoutBoxGeometryRecordProbe ())
 
+let mLayoutBoxPositionedChildrenRecordUpdateProbeBench (iterations: int) =
+    runBench iterations (fun _ -> runMLayoutBoxPositionedChildrenRecordUpdateProbe ())
+
 let htmlLayoutFirstChildShallowBench (iterations: int) =
     runBench iterations (fun i ->
         let html = if i % 2 = 0 then htmlA else htmlB
@@ -2558,6 +2901,42 @@ let htmlLayoutDepth4FrontierNodeIdPackBench (iterations: int) =
         let html = if i % 2 = 0 then htmlA else htmlB
         let width = if i % 3 = 0 then 420.0 else 360.0
         runHtmlLayoutDepth4FrontierNodeIdPack html width 640.0)
+
+let htmlLayoutDepth4FrontierRootChildNodeIdPairPackBench (iterations: int) =
+    runBench iterations (fun i ->
+        let html = if i % 2 = 0 then htmlA else htmlB
+        let width = if i % 3 = 0 then 420.0 else 360.0
+        runHtmlLayoutDepth4FrontierRootChildNodeIdPairPack html width 640.0)
+
+let htmlLayoutDepth4FrontierSecondRootChildSplitPackBench (iterations: int) =
+    runBench iterations (fun i ->
+        let html = if i % 2 = 0 then htmlA else htmlB
+        let width = if i % 3 = 0 then 420.0 else 360.0
+        runHtmlLayoutDepth4FrontierSecondRootChildSplitPack html width 640.0)
+
+let htmlLayoutDepth4FrontierSecondRootFirstChildSplitPackBench (iterations: int) =
+    runBench iterations (fun i ->
+        let html = if i % 2 = 0 then htmlA else htmlB
+        let width = if i % 3 = 0 then 420.0 else 360.0
+        runHtmlLayoutDepth4FrontierSecondRootFirstChildSplitPack html width 640.0)
+
+let htmlLayoutDepth4FrontierSecondRootFirstChildDirectChildIdPackBench (iterations: int) =
+    runBench iterations (fun i ->
+        let html = if i % 2 = 0 then htmlA else htmlB
+        let width = if i % 3 = 0 then 420.0 else 360.0
+        runHtmlLayoutDepth4FrontierSecondRootFirstChildDirectChildIdPack html width 640.0)
+
+let htmlLayoutDepth4FrontierSecondRootFirstChildFirstGrandchildDirectChildIdPackBench (iterations: int) =
+    runBench iterations (fun i ->
+        let html = if i % 2 = 0 then htmlA else htmlB
+        let width = if i % 3 = 0 then 420.0 else 360.0
+        runHtmlLayoutDepth4FrontierSecondRootFirstChildFirstGrandchildDirectChildIdPack html width 640.0)
+
+let htmlLayoutFlowSecondRootFirstChildFirstGrandchildDirectChildIdPackBench (iterations: int) =
+    runBench iterations (fun i ->
+        let html = if i % 2 = 0 then htmlA else htmlB
+        let width = if i % 3 = 0 then 420.0 else 360.0
+        runHtmlLayoutFlowSecondRootFirstChildFirstGrandchildDirectChildIdPack html width 640.0)
 
 let htmlLayoutDepth4Bench (iterations: int) =
     runBench iterations (fun i ->

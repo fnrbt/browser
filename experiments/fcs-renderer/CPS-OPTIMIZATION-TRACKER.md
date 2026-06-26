@@ -91,17 +91,19 @@ callee parameter shape is unknown. Focused probes for `Sides.zero`,
 `BoxModel.defaults.Margin`, `Style.defaults.Margin`, and block auto width now
 match managed checksums (`0`, `0`, `0`, and `4,200`).
 
-The full small layout-tree score remains the next correctness target. It
-compiles and runs under FCS-CPS, but the checksum is still slightly off:
+The full small layout-tree depth-4 score now matches managed .NET. The latest
+run still shows the remaining health problem clearly: correctness is much
+broader, but full layout compile/codegen and runtime are still far behind
+managed .NET.
 
 | Entry | HighLang lower | compile | run | speed | FCS checksum | managed speed | managed checksum |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| `htmlLayoutBench`, 1 iter | 239.513s | 330.284s | 23.271ms | 42.97/s | 306,590 | 252.92/s | 306,658 |
+| `htmlLayoutDepth4Bench`, 1 iter | 236.817s | 335.178s | 26.891ms | 37.19/s | 306,658 | 259.05/s | 306,658 |
 
 The previous depth-2 `997` gap is fixed. The root/direct-child level still
 matches, `htmlLayoutDepth2Bench` now matches managed (`200,178`), and
-`htmlLayoutDepth3Bench` also matches managed (`257,252`). The remaining delta
-first appears at depth 4:
+`htmlLayoutDepth3Bench` also matches managed (`257,252`). The former depth-4
+delta is now fixed:
 
 | Entry | FCS checksum | managed checksum | status |
 |---|---:|---:|---|
@@ -111,9 +113,9 @@ first appears at depth 4:
 | `htmlLayoutOptimizedChildShallowDepthScorePackBench`, 1 iter | 171,048,399,096,052 | 171,048,399,096,052 | match |
 | `htmlLayoutDepth2Bench`, 1 iter | 200,178 | 200,178 | match |
 | `htmlLayoutDepth3Bench`, 1 iter | 257,252 | 257,252 | match |
-| `htmlLayoutDepth4Bench`, 1 iter | 306,590 | 306,658 | remaining 68-point gap |
-| `htmlLayoutDepth4FrontierIdentityPackBench`, 1 iter | node-id sum 28 | node-id sum 32 | remaining gap is `4 * 17` |
-| `htmlLayoutDepth4FrontierNodeIdPackBench`, 1 iter | slot sums `15,13` | slot sums `15,17` | second frontier-child slot is short by 4 |
+| `htmlLayoutDepth4Bench`, 1 iter | 306,658 | 306,658 | match |
+| `htmlLayoutFlowSecondRootFirstChildFirstGrandchildDirectChildIdPackBench`, 1 iter | 4,005,006,007,000,002 | 4,005,006,007,000,002 | match |
+| `mLayoutBoxPositionedChildrenRecordUpdateProbeBench`, 1000 iters | 5,006,007,020,080,000 | 5,006,007,020,080,000 | reduced record-copy regression fixed |
 
 The fixed compiler bug was generic, not layout-specific: top-level/local
 function call-shape inference did not explicitly traverse `IfThenElse` branches,
@@ -124,11 +126,19 @@ dropping `index = 1` to zero. `IfThenElse` traversal is now explicit in
 call-shape and numeric-shape inference, and numeric parameter inference sees
 through integer conversions such as `int64 index`.
 
-The remaining full-layout mismatch is no longer this scorer/index bug. It is
-localized to depth-4 frontier node identity: managed frontier node ids aggregate
-to second-slot sum `17`, while FCS aggregates to `13`. Continue from node-id
-assignment/propagation for the specific depth-4 optimized-layout descendants,
-not from depth-2 scoring or generic list recursion.
+The later depth-4 `4 * 17` gap was another generic compiler bug. The failing
+layout path copied `MLayoutBox` records with `{ child with x = ...; y = ... }`
+inside block positioning. `MLayoutBox.nodeId` is declared as `NodeId`, where
+`NodeId = int`; compact private record storage helpers classified the field by
+the surface type name instead of the resolved alias shape. Unchanged fields in a
+record copy therefore used the generic/root immutable field getter, so the raw
+`7` slot was interpreted as the runtime undefined sentinel and became `3` in
+the copied child. Compact record field storage, raw-copy, set, and load paths
+now resolve declared field shapes before deciding signed/unsigned integer,
+float, and GC-root treatment. The reduced
+`mLayoutBoxPositionedChildrenRecordUpdateProbeBench` guards the exact
+`6,7 -> 6,3` failure, and `--check-fcs-signedness` still covers signed/unsigned
+compact scalar storage.
 
 Geometry diagnostic after the generic raw-float boundary fix under the old
 default-raw path:

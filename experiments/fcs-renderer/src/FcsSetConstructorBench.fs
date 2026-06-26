@@ -832,6 +832,33 @@ let mapChangeUpdateRemoveBench (iterations: int) =
         i <- i + 1
     checksum
 
+type private IntMapRecord = {
+    NodeId: int
+    Score: int
+}
+
+let intMapRecordTryFindBench (iterations: int) =
+    let mutable checksum = 0L
+    let mutable i = 0
+    while i < iterations do
+        let values: Map<int, IntMapRecord> =
+            Map.empty<int, IntMapRecord>
+            |> Map.add 3 { NodeId = 3; Score = i + 30 }
+            |> Map.add 6 { NodeId = 6; Score = i + 60 }
+            |> Map.add 7 { NodeId = 7; Score = i + 70 }
+        let key =
+            if i % 4 = 0 then 7
+            elif i % 4 = 1 then 3
+            elif i % 4 = 2 then 6
+            else 11
+        match Map.tryFind key values with
+        | Some value ->
+            checksum <- checksum + int64 value.NodeId * 1000L + int64 value.Score
+        | None ->
+            checksum <- checksum + 17L + int64 (i % 13)
+        i <- i + 1
+    checksum
+
 let listConcatBench (iterations: int) =
     let mutable checksum = 0L
     let mutable i = 0
@@ -983,6 +1010,77 @@ let listIndexedBench (iterations: int) =
         let values = [ i % 5; i % 7; i % 11 ]
         for index, value in values |> List.indexed do
             checksum <- checksum + int64 ((index + 1) * (value + 3)) + int64 (i % 13)
+        i <- i + 1
+    checksum
+
+type private IndexedRecord = {
+    Id: int
+    Weight: int
+}
+
+let listIndexedRecordBench (iterations: int) =
+    let mutable checksum = 0L
+    let mutable i = 0
+    while i < iterations do
+        let values =
+            if i % 2 = 0 then
+                [
+                    { Id = i + 3; Weight = 5 }
+                    { Id = i + 7; Weight = 11 }
+                    { Id = i + 13; Weight = 17 }
+                ]
+            else
+                [
+                    { Id = i + 19; Weight = 23 }
+                    { Id = i + 29; Weight = 31 }
+                ]
+        for index, value in values |> List.indexed do
+            checksum <- checksum + int64 ((index + 1) * value.Id + value.Weight * 37)
+        i <- i + 1
+    checksum
+
+type private NestedResizeRecord = {
+    NodeId: int
+    Children: NestedResizeRecord list
+}
+
+let resizeArrayNestedRecordListOfSeqBench (iterations: int) =
+    let mutable checksum = 0L
+    let mutable i = 0
+    while i < iterations do
+        let leaf id =
+            { NodeId = id + i % 3; Children = [] }
+        let firstGrandchildChildren = ResizeArray<NestedResizeRecord>()
+        firstGrandchildChildren.Add(leaf 6)
+        firstGrandchildChildren.Add(leaf 7)
+        let firstGrandchild =
+            {
+                NodeId = 5 + i % 3
+                Children = firstGrandchildChildren |> List.ofSeq
+            }
+        let firstChildChildren = ResizeArray<NestedResizeRecord>()
+        firstChildChildren.Add(firstGrandchild)
+        firstChildChildren.Add({ NodeId = 8 + i % 3; Children = [leaf 9; leaf 10] })
+        let firstChild =
+            {
+                NodeId = 4 + i % 3
+                Children = firstChildChildren |> List.ofSeq
+            }
+        match firstChild.Children with
+        | nested :: _ ->
+            match nested.Children with
+            | a :: b :: _ ->
+                checksum <-
+                    checksum
+                    + int64 firstChild.NodeId * 1000000000000000L
+                    + int64 nested.NodeId * 1000000000000L
+                    + int64 a.NodeId * 1000000000L
+                    + int64 b.NodeId * 1000000L
+                    + int64 nested.Children.Length
+            | _ ->
+                checksum <- checksum + 17L
+        | _ ->
+            checksum <- checksum + 31L
         i <- i + 1
     checksum
 

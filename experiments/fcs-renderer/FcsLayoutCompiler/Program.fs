@@ -3055,18 +3055,60 @@ let private compactRecordFieldIndex (record: RecordShape) (field: FieldShape) =
     |> List.findIndex (fun candidate -> candidate.Name = field.Name)
     |> int64
 
-let private compactRecordFieldStoresRaw (record: RecordShape) (field: FieldShape) =
-    isCompactPrivateRecord record.Name && isUnsignedIntType field.TypeName
+let private resolvedFieldShape (types: TypeShapes) (field: FieldShape) =
+    shapeOfDeclaredFieldType types field
 
-let private recordFieldStoredValue (record: RecordShape) (field: FieldShape) (value: LoweredExpr) =
-    if isFloatType field.TypeName then
+let private resolvedFieldIntShape (types: TypeShapes) (field: FieldShape) =
+    match resolvedFieldShape types field with
+    | IntValue(width, sign) -> Some(width, sign)
+    | _ -> None
+
+let private resolvedFieldIsFloat (types: TypeShapes) (field: FieldShape) =
+    match resolvedFieldShape types field with
+    | FloatValue
+    | RawFloat64Value -> true
+    | _ -> false
+
+let private tagIntForHiddenSlot width sign value =
+    let raw = coerceIntExpr W64 value (IntValue(width, sign))
+    HL.Op(IOr W64, [
+        HL.Op(IShl W64, [raw; intLit 3L])
+        intLit Js.IR.Types.Tag.Smi
+    ])
+
+let private untagIntFromHiddenSlot width sign value =
+    let raw =
+        match sign with
+        | Signed -> HL.Op(IShr W64, [value; intLit 3L])
+        | Unsigned -> HL.Op(IShrU W64, [value; intLit 3L])
+    coerceIntExpr width raw (IntValue(width, sign))
+
+let private compactRecordFieldStoresRaw (types: TypeShapes) (record: RecordShape) (field: FieldShape) =
+    isCompactPrivateRecord record.Name
+    && match resolvedFieldIntShape types field with
+       | Some(_, Unsigned) -> true
+       | _ -> false
+
+let private recordFieldStoredValue (types: TypeShapes) (record: RecordShape) (field: FieldShape) (value: LoweredExpr) =
+    if resolvedFieldIsFloat types field then
         match value.Shape with
         | FloatValue -> value.Expr
         | _ -> boxRawFloat64Bits (rawFloat64BitsExprForShape value.Shape value.Expr)
-    elif compactRecordFieldStoresRaw record field then
-        coerceIntExpr W64 value.Expr (IntValue(sourceIntWidth field.TypeName, sourceIntSign field.TypeName))
+    elif compactRecordFieldStoresRaw types record field then
+        match resolvedFieldIntShape types field with
+        | Some(width, sign) -> coerceIntExpr W64 value.Expr (IntValue(width, sign))
+        | None -> value.Expr
     else
-        tagForHiddenSlot field.TypeName value.Expr
+        match resolvedFieldIntShape types field with
+        | Some(width, sign) -> tagIntForHiddenSlot width sign value.Expr
+        | None -> tagForHiddenSlot field.TypeName value.Expr
+
+let private fieldSlotLoadedValueForShape typeName shape value =
+    match shape with
+    | IntValue(width, sign) -> untagIntFromHiddenSlot width sign value
+    | FloatValue
+    | RawFloat64Value -> aggregateSlotLoadExprForShape shape value
+    | _ -> untagFromHiddenSlot typeName value
 
 let private fieldSlotStoredValue typeName (value: LoweredExpr) =
     if isFloatType typeName then
@@ -3082,12 +3124,12 @@ let private fieldSlotLoadedValue typeName shape value =
     else
         untagFromHiddenSlot typeName value
 
-let private recordFieldRawGetWithShape (record: RecordShape) (field: FieldShape) (fieldShape: ValueShape) (value: HL.Expr) =
+let private recordFieldRawGetWithShape (types: TypeShapes) (record: RecordShape) (field: FieldShape) (fieldShape: ValueShape) (value: HL.Expr) =
     if isCompactPrivateRecord record.Name then
         let index = compactRecordFieldIndex record field
-        if compactRecordFieldStoresRaw record field then
+        if compactRecordFieldStoresRaw types record field then
             call "fsharp_private_immutable_field_get" [value; intLit index]
-        elif isIntType field.TypeName then
+        elif resolvedFieldIntShape types field |> Option.isSome then
             if not field.IsMutable then
                 call "fsharp_private_immutable_field_get_smi" [value; intLit index]
             elif useFSharpFastPrivateRecordSmiFields() then
@@ -3109,8 +3151,8 @@ let private recordFieldRawGetWithShape (record: RecordShape) (field: FieldShape)
     else
         hiddenSlotGet value field.Slot
 
-let private recordFieldRawGet (record: RecordShape) (field: FieldShape) (value: HL.Expr) =
-    recordFieldRawGetWithShape record field UnknownValue value
+let private recordFieldRawGet (types: TypeShapes) (record: RecordShape) (field: FieldShape) (value: HL.Expr) =
+    recordFieldRawGetWithShape types record field UnknownValue value
 
 let private substituteGenericFieldType currentTypeArgs typeName =
     match typeName, currentTypeArgs with
@@ -3128,16 +3170,15 @@ let private shapeOfField (types: TypeShapes) currentTypeArgs (field: FieldShape)
 
 let private lowerRecordFieldGet (env: LowerEnv) (receiver: HL.Expr) (record: RecordShape) currentTypeArgs (field: FieldShape) : LoweredExpr * string list =
     let shape, effectiveTypeName, effectiveTypeArgs = shapeOfField env.Types currentTypeArgs field
-    let raw = recordFieldRawGetWithShape record field shape receiver
+    let raw = recordFieldRawGetWithShape env.Types record field shape receiver
     let isUnionValue =
         Map.containsKey effectiveTypeName env.Types.Unions
     if isUnionValue && not (isCompactPrivateRecord record.Name) then
         failwithf "Union-valued field '%s.%s' can only be lowered as a projected match/set in this spike" record.Name field.Name
     let expr =
-        if compactRecordFieldStoresRaw record field then raw
+        if compactRecordFieldStoresRaw env.Types record field then raw
         elif isUnionValue then raw
-        elif isFloatType effectiveTypeName then aggregateSlotLoadExprForShape shape raw
-        else untagFromHiddenSlot effectiveTypeName raw
+        else fieldSlotLoadedValueForShape effectiveTypeName shape raw
     let nextRecordArgs =
         match shape with
         | RecordValue _
@@ -3145,10 +3186,12 @@ let private lowerRecordFieldGet (env: LowerEnv) (receiver: HL.Expr) (record: Rec
         | _ -> []
     ({ Expr = expr; Shape = shape }: LoweredExpr), nextRecordArgs
 
-let private recordFieldSet (record: RecordShape) (field: FieldShape) value tagged =
+let private recordFieldSet (types: TypeShapes) (record: RecordShape) (field: FieldShape) value tagged =
     if isCompactPrivateRecord record.Name then
         let index = compactRecordFieldIndex record field
-        if isIntType field.TypeName then
+        if compactRecordFieldStoresRaw types record field then
+            call "fsharp_private_field_set_unchecked" [value; intLit index; tagged]
+        elif resolvedFieldIntShape types field |> Option.isSome then
             if useFSharpFastPrivateRecordSmiFields() then
                 let builtin =
                     if useFSharpUncheckedPrivateRecordSmiSet() then
@@ -5596,9 +5639,9 @@ and private lowerRecordFieldSetValue env targetExpr (record: RecordShape) (field
         let taggedId = freshIdent "field_value"
         HL.Let(
             [taggedId],
-            recordFieldStoredValue record field value,
+            recordFieldStoredValue env.Types record field value,
             emitIgnored
-                (recordFieldSet record field targetExpr (HL.Var taggedId))
+                (recordFieldSet env.Types record field targetExpr (HL.Var taggedId))
                 (intLit 0L))
 
 and private lowerDotSet env expr =
@@ -9883,7 +9926,7 @@ and private lowerListCons env argExprs =
     | _ ->
         failwithf "op_ColonColon expected two values, got %d" argExprs.Length
 
-and private lowerListRevValue listValue =
+and private lowerListRevValueWithShape elemShape listValue =
     let sourceId = freshIdent "list_rev_source"
     let curId = freshIdent "list_rev_cur"
     let resultId = freshIdent "list_rev_result"
@@ -9901,9 +9944,12 @@ and private lowerListRevValue listValue =
                     HL.whileLoop
                         (listIsConsRaw cur)
                         (HL.Seq(
-                            HL.Set(resultId, listConsRaw (listHeadUnchecked cur) (HL.Var resultId)),
+                            HL.Set(resultId, listConsWithHeadShape (listHeadUnchecked cur) (HL.Var resultId) elemShape),
                             HL.Set(curId, listTailUnchecked cur))),
                     HL.Var resultId))))
+
+and private lowerListRevValue listValue =
+    lowerListRevValueWithShape UnknownValue listValue
 
 and private lowerListAppendValues (left: LoweredExpr) (right: LoweredExpr) =
     let leftId = freshIdent "list_append_left"
@@ -9930,7 +9976,7 @@ and private lowerListAppendValues (left: LoweredExpr) (right: LoweredExpr) =
                     listAppendOperand right,
                     HL.Let(
                         [curId],
-                        lowerListRevValue (HL.Var leftId),
+                        lowerListRevValueWithShape leftElemShape (HL.Var leftId),
                         HL.Let(
                             [resultId],
                             HL.Var rightId,
@@ -9981,7 +10027,7 @@ and private lowerListTakeValue (count: LoweredExpr) (source: LoweredExpr) =
                                             HL.Seq(
                                                 HL.Set(curId, listTailUnchecked cur),
                                                 HL.Set(remainingId, HL.Op(ISub W64, [remaining; intLit 1L]))))),
-                                    lowerListRevValue (HL.Var resultId)))))))
+                                    lowerListRevValueWithShape elemShape (HL.Var resultId)))))))
         Shape = ListValue elemShape
     }
 
@@ -10959,7 +11005,8 @@ and private lowerApplyFunctionExpr env fnExpr (extraArgs: LoweredExpr list) =
         | name, [], [source] when isCollectionOp "distinct" name lastName ->
             lowerDistinctValue source
         | name, [], [source] when isCollectionOp "rev" name lastName ->
-            { Expr = lowerListRevValue (lowerToListValue source); Shape = ListValue(arrayElementShape source.Shape) }
+            let elemShape = arrayElementShape source.Shape
+            { Expr = lowerListRevValueWithShape elemShape (lowerToListValue source); Shape = ListValue elemShape }
         | name, [], [source] when isListCollectionOp "indexed" name lastName || (lastName = "indexed" && isListShape source.Shape) ->
             lowerListIndexedValue source
         | name, [], [source] when isCollectionOp "sort" name lastName && isFSharpArrayShape source.Shape ->
@@ -11279,9 +11326,9 @@ and private lowerListMapValue env fnExpr source =
                                         [mappedId],
                                         mapped.Expr,
                                         HL.Seq(
-                                            HL.Set(resultId, listConsRaw (HL.Var mappedId) (HL.Var resultId)),
+                                            HL.Set(resultId, listConsWithHeadShape (HL.Var mappedId) (HL.Var resultId) mapped.Shape),
                                             HL.Set(curId, listTailUnchecked cur))))),
-                            lowerListRevValue (HL.Var resultId)))))
+                            lowerListRevValueWithShape mapped.Shape (HL.Var resultId)))))
         Shape = ListValue mapped.Shape
     }
 
@@ -11337,7 +11384,7 @@ and private lowerMapMapValue env fnExpr source =
                                         HL.Seq(
                                             HL.Set(resultId, listConsWithHeadShape entry (HL.Var resultId) entryShape),
                                             HL.Set(curId, listTailUnchecked cur))))),
-                            lowerListRevValue (HL.Var resultId)))))
+                            lowerListRevValueWithShape entryShape (HL.Var resultId)))))
         Shape = TypedMapValue(keyShape, mapped.Shape)
     }
 
@@ -11360,7 +11407,7 @@ and private lowerListMapiValue env fnExpr source =
                 [mappedId],
                 mapped.Expr,
                 HL.Seq(
-                    HL.Set(resultId, listConsRaw (HL.Var mappedId) (HL.Var resultId)),
+                    HL.Set(resultId, listConsWithHeadShape (HL.Var mappedId) (HL.Var resultId) mapped.Shape),
                     HL.Seq(
                         HL.Set(indexId, HL.Op(IAdd W64, [HL.Var indexId; intLit 1L])),
                         HL.Set(curId, listTailUnchecked cur)))))
@@ -11380,7 +11427,7 @@ and private lowerListMapiValue env fnExpr source =
                             listNilValue,
                             HL.Seq(
                                 HL.whileLoop (listIsConsRaw cur) loopBody,
-                                lowerListRevValue (HL.Var resultId))))))
+                                lowerListRevValueWithShape mapped.Shape (HL.Var resultId))))))
         Shape = ListValue mapped.Shape
     }
 
@@ -11432,7 +11479,7 @@ and private lowerListIndexedValue source =
                             listNilValue,
                             HL.Seq(
                                 HL.whileLoop (listIsConsRaw cur) loopBody,
-                                lowerListRevValue (HL.Var resultId))))))
+                                lowerListRevValueWithShape pairShape (HL.Var resultId))))))
         Shape = ListValue pairShape
     }
 
@@ -11463,7 +11510,7 @@ and private lowerListMap2Value env fnExpr (left: LoweredExpr) (right: LoweredExp
                     [mappedId],
                     mapped.Expr,
                     HL.Seq(
-                        HL.Set(resultId, listConsRaw (HL.Var mappedId) (HL.Var resultId)),
+                        HL.Set(resultId, listConsWithHeadShape (HL.Var mappedId) (HL.Var resultId) mapped.Shape),
                         HL.Seq(
                             HL.Set(leftCurId, listTailUnchecked leftCur),
                             HL.Set(rightCurId, listTailUnchecked rightCur))))))
@@ -11486,7 +11533,7 @@ and private lowerListMap2Value env fnExpr (left: LoweredExpr) (right: LoweredExp
                                 listNilValue,
                                 HL.Seq(
                                     HL.whileLoop loopCond loopBody,
-                                    lowerListRevValue (HL.Var resultId)))))))
+                                    lowerListRevValueWithShape mapped.Shape (HL.Var resultId)))))))
         Shape = ListValue mapped.Shape
     }
 
@@ -11577,7 +11624,7 @@ and private lowerListCollectValue env fnExpr source =
         HL.whileLoop
             (listIsConsRaw innerCur)
             (HL.Seq(
-                HL.Set(resultId, listConsRaw (listHeadUnchecked innerCur) (HL.Var resultId)),
+                HL.Set(resultId, listConsWithHeadShape (listHeadUnchecked innerCur) (HL.Var resultId) (arrayElementShape mapped.Shape)),
                 HL.Set(innerCurId, listTailUnchecked innerCur)))
     let loopBody =
         HL.Let(
@@ -11605,7 +11652,7 @@ and private lowerListCollectValue env fnExpr source =
                         listNilValue,
                         HL.Seq(
                             HL.whileLoop (listIsConsRaw outerCur) loopBody,
-                            lowerListRevValue (HL.Var resultId)))))
+                            lowerListRevValueWithShape (arrayElementShape mapped.Shape) (HL.Var resultId)))))
         Shape = ListValue(arrayElementShape mapped.Shape)
     }
 
@@ -11649,7 +11696,7 @@ and private lowerListCountByValue env fnExpr source =
             [aggregateSlotExpr keyValue; aggregateSlotExprForShape countShape (intLit 1L)]
             [aggregateSlotIsGcRoot keyShape; false]
     let rebuiltWithUpdated =
-        let prefix = { Expr = lowerListRevValue (HL.Var prefixId); Shape = ListValue entryShape }
+        let prefix = { Expr = lowerListRevValueWithShape entryShape (HL.Var prefixId); Shape = ListValue entryShape }
         let suffix =
             {
                 Expr = listConsWithHeadShape (HL.Var updatedPairId) (listTailUnchecked scan) entryShape
@@ -11760,7 +11807,7 @@ and private lowerListConcatValue source =
                         listNilValue,
                         HL.Seq(
                             HL.whileLoop (listIsConsRaw outerCur) loopBody,
-                            lowerListRevValue (HL.Var resultId)))))
+                            lowerListRevValueWithShape elemShape (HL.Var resultId)))))
         Shape = ListValue elemShape
     }
 
@@ -11953,7 +12000,7 @@ and private lowerArrayFilterToListValue env fnExpr source chooseMode =
                             resultElemShape),
                     intLit 0L))
         else
-            HL.IfRawBool(applied.Expr, HL.Set(resultId, listConsRaw (HL.Var itemId) (HL.Var resultId)), intLit 0L)
+            HL.IfRawBool(applied.Expr, HL.Set(resultId, listConsWithHeadShape (HL.Var itemId) (HL.Var resultId) resultElemShape), intLit 0L)
     let loopBody =
         HL.Let(
             [itemId],
@@ -11977,7 +12024,7 @@ and private lowerArrayFilterToListValue env fnExpr source chooseMode =
                             intLit 0L,
                             HL.Seq(
                                 HL.whileLoop (HL.Op(ICmp(W64, Lt), [i; HL.Var lenId])) loopBody,
-                                lowerListRevValue (HL.Var resultId))))))
+                                lowerListRevValueWithShape resultElemShape (HL.Var resultId))))))
         Shape = ListValue resultElemShape
     }
 
@@ -12012,7 +12059,7 @@ and private lowerListFilterValue env fnExpr source chooseMode =
                             resultElemShape),
                     intLit 0L))
         else
-            HL.IfRawBool(applied.Expr, HL.Set(resultId, listConsRaw (HL.Var itemId) (HL.Var resultId)), intLit 0L)
+            HL.IfRawBool(applied.Expr, HL.Set(resultId, listConsWithHeadShape (HL.Var itemId) (HL.Var resultId) resultElemShape), intLit 0L)
     {
         Expr =
             HL.Let(
@@ -12033,7 +12080,7 @@ and private lowerListFilterValue env fnExpr source chooseMode =
                                     HL.Seq(
                                         keepExpr,
                                         HL.Set(curId, listTailUnchecked cur)))),
-                            lowerListRevValue (HL.Var resultId)))))
+                            lowerListRevValueWithShape resultElemShape (HL.Var resultId)))))
         Shape = ListValue resultElemShape
     }
 
@@ -12078,7 +12125,7 @@ and private lowerListPartitionValue env fnExpr source =
                                                 HL.IfRawBool(applied.Expr, push trueId, push falseId),
                                                 HL.Set(curId, listTailUnchecked cur)))),
                                     fsharpTupleNewWithMask
-                                        [lowerListRevValue (HL.Var trueId); lowerListRevValue (HL.Var falseId)]
+                                        [lowerListRevValueWithShape itemShape (HL.Var trueId); lowerListRevValueWithShape itemShape (HL.Var falseId)]
                                         [true; true]))))))
         Shape = TupleValue [ListValue itemShape; ListValue itemShape]
     }
@@ -12729,7 +12776,7 @@ and private lowerMapRemoveKeyValue (key: LoweredExpr) (source: LoweredExpr) =
     let body =
         HL.Seq(
             HL.whileLoop (listIsConsRaw cur) loopBody,
-            lowerListRevValue (HL.Var resultId))
+            lowerListRevValueWithShape entryShape (HL.Var resultId))
     {
         Expr =
             HL.Let(
@@ -13356,9 +13403,9 @@ and private tryLexerStateFieldsFor env stateShape =
 and private tryLexerStateFieldsForValue env (state: LoweredExpr) =
     tryLexerStateFieldsFor env state.Shape
 
-and private lexerStateInputAndPos stateRecord stateValue inputField posField =
-    let input = recordFieldRawGet stateRecord inputField stateValue
-    let pos = untagFromHiddenSlot "int64" (recordFieldRawGet stateRecord posField stateValue)
+and private lexerStateInputAndPos env stateRecord stateValue inputField posField =
+    let input = recordFieldRawGet env.Types stateRecord inputField stateValue
+    let pos = untagFromHiddenSlot "int64" (recordFieldRawGet env.Types stateRecord posField stateValue)
     input, pos
 
 and private lexerInputLength input =
@@ -13370,7 +13417,7 @@ and private tryLowerLexerAtEnd env stateExpr =
     |> Option.map (fun (stateRecord, inputField, posField) ->
         let stateId = freshIdent "lexer_state"
         let stateValue = HL.Var stateId
-        let input, pos = lexerStateInputAndPos stateRecord stateValue inputField posField
+        let input, pos = lexerStateInputAndPos env stateRecord stateValue inputField posField
         {
             Expr =
                 HL.Let(
@@ -13386,7 +13433,7 @@ and private tryLowerLexerPeek env stateExpr =
     |> Option.map (fun (stateRecord, inputField, posField) ->
         let stateId = freshIdent "lexer_state"
         let stateValue = HL.Var stateId
-        let input, pos = lexerStateInputAndPos stateRecord stateValue inputField posField
+        let input, pos = lexerStateInputAndPos env stateRecord stateValue inputField posField
         {
             Expr =
                 HL.Let(
@@ -13406,7 +13453,7 @@ and private tryLowerLexerAdvance env stateExpr =
         let stateId = freshIdent "lexer_state"
         let charId = freshIdent "lexer_char"
         let stateValue = HL.Var stateId
-        let input, pos = lexerStateInputAndPos stateRecord stateValue inputField posField
+        let input, pos = lexerStateInputAndPos env stateRecord stateValue inputField posField
         let nextPos = tagForHiddenSlot "int64" (HL.Op(IAdd W64, [pos; intLit 1L]))
         {
             Expr =
@@ -13420,14 +13467,14 @@ and private tryLowerLexerAdvance env stateExpr =
                             intLit 0L,
                             call "fsharp_string_char_code_at_unchecked" [input; pos]),
                         emitIgnored
-                            (recordFieldSet stateRecord posField stateValue nextPos)
+                            (recordFieldSet env.Types stateRecord posField stateValue nextPos)
                             (HL.Var charId)))
             Shape = CharValue
         })
 
-and private parserStateTokensAndPos stateRecord stateValue tokensField posField =
-    let tokens = recordFieldRawGet stateRecord tokensField stateValue
-    let pos = untagFromHiddenSlot "int64" (recordFieldRawGet stateRecord posField stateValue)
+and private parserStateTokensAndPos env stateRecord stateValue tokensField posField =
+    let tokens = recordFieldRawGet env.Types stateRecord tokensField stateValue
+    let pos = untagFromHiddenSlot "int64" (recordFieldRawGet env.Types stateRecord posField stateValue)
     tokens, pos
 
 and private parserTokenElementShape env =
@@ -13447,7 +13494,7 @@ and private tryLowerParserAtEnd env stateExpr =
     |> Option.map (fun (stateRecord, tokensField, posField) ->
         let stateId = freshIdent "parser_state"
         let stateValue = HL.Var stateId
-        let tokens, pos = parserStateTokensAndPos stateRecord stateValue tokensField posField
+        let tokens, pos = parserStateTokensAndPos env stateRecord stateValue tokensField posField
         {
             Expr =
                 HL.Let(
@@ -13463,7 +13510,7 @@ and private tryLowerParserPeek env stateExpr =
     |> Option.map (fun (stateRecord, tokensField, posField) ->
         let stateId = freshIdent "parser_state"
         let stateValue = HL.Var stateId
-        let tokens, pos = parserStateTokensAndPos stateRecord stateValue tokensField posField
+        let tokens, pos = parserStateTokensAndPos env stateRecord stateValue tokensField posField
         {
             Expr =
                 HL.Let(
@@ -13483,7 +13530,7 @@ and private tryLowerParserAdvance env stateExpr =
         let stateId = freshIdent "parser_state"
         let tokId = freshIdent "parser_advance_token"
         let stateValue = HL.Var stateId
-        let tokens, pos = parserStateTokensAndPos stateRecord stateValue tokensField posField
+        let tokens, pos = parserStateTokensAndPos env stateRecord stateValue tokensField posField
         let atEnd = HL.Op(ICmp(W64, Ge), [pos; parserTokensLength tokens])
         let nextPos = tagForHiddenSlot "int64" (HL.Op(IAdd W64, [pos; intLit 1L]))
         {
@@ -13498,7 +13545,7 @@ and private tryLowerParserAdvance env stateExpr =
                             [tokId],
                             parserTokensGet env tokens pos,
                             emitIgnored
-                                (recordFieldSet stateRecord posField stateValue nextPos)
+                                (recordFieldSet env.Types stateRecord posField stateValue nextPos)
                                 (lowerOptionSomeValue { Expr = HL.Var tokId; Shape = parserTokenElementShape env }))))
             Shape = OptionValue (parserTokenElementShape env)
         })
@@ -13519,10 +13566,10 @@ and private tryLowerParserTokenPeekOrEofValue env (state: LoweredExpr) =
                     state.Expr,
                     HL.Let(
                         [tokensId],
-                        recordFieldRawGet stateRecord tokensField stateValue,
+                        recordFieldRawGet env.Types stateRecord tokensField stateValue,
                         HL.Let(
                             [posId],
-                            untagFromHiddenSlot "int64" (recordFieldRawGet stateRecord posField stateValue),
+                            untagFromHiddenSlot "int64" (recordFieldRawGet env.Types stateRecord posField stateValue),
                             HL.IfRawBool(
                                 HL.Op(ICmp(W64, Ge), [pos; parserTokensLength tokens]),
                                 eofValue.Expr,
@@ -13553,10 +13600,10 @@ and private tryLowerParserTokenAdvanceOrEofValue env (state: LoweredExpr) =
                     state.Expr,
                     HL.Let(
                         [tokensId],
-                        recordFieldRawGet stateRecord tokensField stateValue,
+                        recordFieldRawGet env.Types stateRecord tokensField stateValue,
                         HL.Let(
                             [posId],
-                            untagFromHiddenSlot "int64" (recordFieldRawGet stateRecord posField stateValue),
+                            untagFromHiddenSlot "int64" (recordFieldRawGet env.Types stateRecord posField stateValue),
                             HL.IfRawBool(
                                 atEnd,
                                 eofValue.Expr,
@@ -13564,7 +13611,7 @@ and private tryLowerParserTokenAdvanceOrEofValue env (state: LoweredExpr) =
                                     [tokId],
                                     parserTokensGet env tokens pos,
                                     emitIgnored
-                                        (recordFieldSet stateRecord posField stateValue nextPos)
+                                        (recordFieldSet env.Types stateRecord posField stateValue nextPos)
                                         (HL.Var tokId))))))
             Shape = eofValue.Shape
         }
@@ -13613,7 +13660,7 @@ and private tryLowerParserWhitespaceSkipBody env (binding: Binding) =
                 HL.Loop(
                     HL.Let(
                         [posId],
-                        untagFromHiddenSlot "int64" (recordFieldRawGet stateRecord posField stateValue),
+                        untagFromHiddenSlot "int64" (recordFieldRawGet env.Types stateRecord posField stateValue),
                         HL.IfRawBool(
                             HL.Op(ICmp(W64, Ge), [pos; len]),
                             HL.Break(0, []),
@@ -13623,7 +13670,7 @@ and private tryLowerParserWhitespaceSkipBody env (binding: Binding) =
                                 HL.IfRawBool(
                                     privateUnionCaseTest tokenUnion whitespaceCase (HL.Var tokId),
                                     HL.Seq(
-                                        recordFieldSet stateRecord posField stateValue nextPos,
+                                        recordFieldSet env.Types stateRecord posField stateValue nextPos,
                                         HL.Continue 0),
                                     HL.Break(0, []))))))
             Some {
@@ -13633,7 +13680,7 @@ and private tryLowerParserWhitespaceSkipBody env (binding: Binding) =
                         state.Expr,
                         HL.Let(
                             [tokensId],
-                            recordFieldRawGet stateRecord tokensField stateValue,
+                            recordFieldRawGet env.Types stateRecord tokensField stateValue,
                             HL.Let(
                                 [lenId],
                                 parserTokensLength tokens,
@@ -13655,7 +13702,7 @@ and private tryLowerParserCheckValues env (state: LoweredExpr) (expected: Lowere
             let stateId = freshIdent "parser_state"
             let expectedId = freshIdent "parser_token"
             let stateValue = HL.Var stateId
-            let tokens, pos = parserStateTokensAndPos stateRecord stateValue tokensField posField
+            let tokens, pos = parserStateTokensAndPos env stateRecord stateValue tokensField posField
             let atEnd = HL.Op(ICmp(W64, Ge), [pos; parserTokensLength tokens])
             let current = parserTokensGet env tokens pos
             let sameKind =
@@ -15170,11 +15217,11 @@ and private tryLowerRecordLikeConstructor env funcName lastName argExprs =
                 |> List.mapi (fun index field ->
                     match loweredArgs |> List.tryItem index with
                     | Some value ->
-                        recordFieldStoredValue record field value
+                        recordFieldStoredValue env.Types record field value
                     | None ->
                         let shape = shapeOfDeclaredFieldType env.Types field
                         let value = { Expr = fsharpAutoPropertyDefaultValue shape; Shape = shape }
-                        recordFieldStoredValue record field value)
+                        recordFieldStoredValue env.Types record field value)
             Some {
                 Expr = fsharpRecordNew env.Types record storedFields
                 Shape = RecordValue record.Name
@@ -16384,7 +16431,9 @@ and private lowerApplication env expr =
             | _ -> failwithf "%s expected one argument, got %d" funcName loweredArgs.Length
         | name, _ when isCollectionOp "rev" name lastName ->
             match loweredArgs with
-            | [value] -> { Expr = lowerListRevValue (lowerToListValue value); Shape = ListValue(arrayElementShape value.Shape) }
+            | [value] ->
+                let elemShape = arrayElementShape value.Shape
+                { Expr = lowerListRevValueWithShape elemShape (lowerToListValue value); Shape = ListValue elemShape }
             | _ -> failwithf "List.rev expected one argument, got %d" loweredArgs.Length
         | name, _ when isListCollectionOp "indexed" name lastName ->
             match loweredArgs with
@@ -17133,9 +17182,9 @@ and private lowerRecordConstructionWithExpected env expectedRecordName expr =
             if isGenericTypeParameterName field.TypeName then
                 aggregateSlotExpr value, aggregateSlotIsGcRoot value.Shape
             else
-                recordFieldStoredValue record field value, fieldSlotStoredIsGcRoot env.Types field.TypeName
+                recordFieldStoredValue env.Types record field value, fieldSlotStoredIsGcRoot env.Types field.TypeName
         let copyField baseExpr field =
-            recordFieldRawGet record field baseExpr, fieldSlotStoredIsGcRoot env.Types field.TypeName
+            recordFieldRawGet env.Types record field baseExpr, fieldSlotStoredIsGcRoot env.Types field.TypeName
         let compactNew (baseValue: HL.Expr option) =
             let storedFields =
                 record.Fields
@@ -17207,7 +17256,7 @@ and private lowerRecordConstructionWithExpected env expectedRecordName expr =
                               hiddenSlotGet baseExpr (DomSchema.unionProjectionFieldSlot record.Name field.Name caseShape.Name i)
                           ] ]
             | None ->
-                [ yield recordFieldSet record field (HL.Var objId) (recordFieldRawGet record field baseExpr) ]
+                [ yield recordFieldSet env.Types record field (HL.Var objId) (recordFieldRawGet env.Types record field baseExpr) ]
         let copySets baseExpr =
             record.Fields
             |> List.collect (lowerFieldCopy baseExpr)
@@ -17274,9 +17323,9 @@ and private lowerLongIdentSet env expr =
             let taggedId = freshIdent "field_value"
             HL.Let(
                 [taggedId],
-                recordFieldStoredValue record field value,
+                recordFieldStoredValue env.Types record field value,
                 emitIgnored
-                    (recordFieldSet record field (HL.Var(sourceIdent targetName)) (HL.Var taggedId))
+                    (recordFieldSet env.Types record field (HL.Var(sourceIdent targetName)) (HL.Var taggedId))
                     (intLit 0L))
         | Some(record, field) ->
             match Map.tryFind field.TypeName env.Types.Unions, tryUnionConstruction env rhs with
@@ -17309,10 +17358,10 @@ and private lowerLongIdentSet env expr =
                 let value = lowerExprWithShape env rhs
                 let taggedId = freshIdent "field_value"
                 let stores =
-                    [ yield recordFieldSet record field (HL.Var(sourceIdent targetName)) (HL.Var taggedId) ]
+                    [ yield recordFieldSet env.Types record field (HL.Var(sourceIdent targetName)) (HL.Var taggedId) ]
                 HL.Let(
                     [taggedId],
-                    recordFieldStoredValue record field value,
+                    recordFieldStoredValue env.Types record field value,
                     List.foldBack emitIgnored stores (intLit 0L))
         | None ->
             if Set.contains baseName env.Locals || Map.containsKey targetName env.Values || Map.containsKey baseName env.Values then
@@ -21433,6 +21482,7 @@ let private benchmarkDotnetLayoutComponent componentName iterations =
         | "html-layout-mutable-dom-factory-next-id" -> Browser.FcsHtmlLayoutBench.htmlLayoutMutableDomFactoryNextIdBench
         | "html-layout-mutable-dom-create-element-ids" -> Browser.FcsHtmlLayoutBench.htmlLayoutMutableDomCreateElementIdsBench
         | "html-layout-mutable-dom-shape" -> Browser.FcsHtmlLayoutBench.htmlLayoutMutableDomShapeBench
+        | "html-layout-mutable-dom-first-grandchild-direct-childid-pack" -> Browser.FcsHtmlLayoutBench.htmlLayoutMutableDomFirstGrandchildDirectChildIdPackBench
         | "html-layout-mutable-dom-attrs" -> Browser.FcsHtmlLayoutBench.htmlLayoutMutableDomAttrsBench
         | "html-layout-mutable-dom-styles" -> Browser.FcsHtmlLayoutBench.htmlLayoutMutableDomStylesBench
         | "html-layout-css" -> Browser.FcsHtmlLayoutBench.htmlLayoutCssBench
@@ -21486,6 +21536,7 @@ let private benchmarkDotnetLayoutComponent componentName iterations =
         | "style-defaults-branch-probe" -> Browser.FcsHtmlLayoutBench.styleDefaultsBranchProbeBench
         | "block-auto-raw-width-probe" -> Browser.FcsHtmlLayoutBench.blockAutoRawWidthProbeBench
         | "mlayoutbox-geometry-record-probe" -> Browser.FcsHtmlLayoutBench.mLayoutBoxGeometryRecordProbeBench
+        | "mlayoutbox-positioned-children-record-update-probe" -> Browser.FcsHtmlLayoutBench.mLayoutBoxPositionedChildrenRecordUpdateProbeBench
         | "html-layout-root-style-parts" -> Browser.FcsHtmlLayoutBench.htmlLayoutRootStylePartsBench
         | "html-layout-root-style-parts-a360" -> Browser.FcsHtmlLayoutBench.htmlLayoutRootStylePartsA360Bench
         | "html-layout-root-style-parts-a420" -> Browser.FcsHtmlLayoutBench.htmlLayoutRootStylePartsA420Bench
@@ -21510,6 +21561,12 @@ let private benchmarkDotnetLayoutComponent componentName iterations =
         | "html-layout-depth3" -> Browser.FcsHtmlLayoutBench.htmlLayoutDepth3Bench
         | "html-layout-depth4-frontier-identity-pack" -> Browser.FcsHtmlLayoutBench.htmlLayoutDepth4FrontierIdentityPackBench
         | "html-layout-depth4-frontier-nodeid-pack" -> Browser.FcsHtmlLayoutBench.htmlLayoutDepth4FrontierNodeIdPackBench
+        | "html-layout-depth4-frontier-root-child-nodeid-pair-pack" -> Browser.FcsHtmlLayoutBench.htmlLayoutDepth4FrontierRootChildNodeIdPairPackBench
+        | "html-layout-depth4-frontier-second-root-child-split-pack" -> Browser.FcsHtmlLayoutBench.htmlLayoutDepth4FrontierSecondRootChildSplitPackBench
+        | "html-layout-depth4-frontier-second-root-first-child-split-pack" -> Browser.FcsHtmlLayoutBench.htmlLayoutDepth4FrontierSecondRootFirstChildSplitPackBench
+        | "html-layout-depth4-frontier-second-root-first-child-direct-childid-pack" -> Browser.FcsHtmlLayoutBench.htmlLayoutDepth4FrontierSecondRootFirstChildDirectChildIdPackBench
+        | "html-layout-depth4-frontier-second-root-first-child-first-grandchild-direct-childid-pack" -> Browser.FcsHtmlLayoutBench.htmlLayoutDepth4FrontierSecondRootFirstChildFirstGrandchildDirectChildIdPackBench
+        | "html-layout-flow-second-root-first-child-first-grandchild-direct-childid-pack" -> Browser.FcsHtmlLayoutBench.htmlLayoutFlowSecondRootFirstChildFirstGrandchildDirectChildIdPackBench
         | "html-layout-depth4" -> Browser.FcsHtmlLayoutBench.htmlLayoutDepth4Bench
         | "html-layout" -> Browser.FcsHtmlLayoutBench.htmlLayoutBench
         | "set-constructor" -> Browser.FcsSetConstructorBench.setConstructorBench
@@ -21555,9 +21612,12 @@ let private benchmarkDotnetLayoutComponent componentName iterations =
         | "floor-float" -> Browser.FcsSetConstructorBench.floorFloatBench
         | "list-fold" -> Browser.FcsSetConstructorBench.listFoldBench
         | "map-fold" -> Browser.FcsSetConstructorBench.mapFoldBench
+        | "int-map-record-tryfind" -> Browser.FcsSetConstructorBench.intMapRecordTryFindBench
         | "option-predicate-unqualified" -> Browser.FcsSetConstructorBench.optionPredicateUnqualifiedBench
         | "list-iteri" -> Browser.FcsSetConstructorBench.listIteriBench
         | "list-indexed" -> Browser.FcsSetConstructorBench.listIndexedBench
+        | "list-indexed-record" -> Browser.FcsSetConstructorBench.listIndexedRecordBench
+        | "resize-array-nested-record-list-ofseq" -> Browser.FcsSetConstructorBench.resizeArrayNestedRecordListOfSeqBench
         | "list-map2" -> Browser.FcsSetConstructorBench.listMap2Bench
         | "collection-minmaxby" -> Browser.FcsSetConstructorBench.collectionMinMaxByBench
         | "option-orelsewith-lazy" -> Browser.FcsSetConstructorBench.optionOrElseWithLazyBench
@@ -23955,7 +24015,7 @@ let private checkPinnedContracts () =
     requirePinnedContract
         (shapeOfType mixedDomTypes "Browser.MutableDom.DomNode" = RecordValue "Browser.MutableDom.DomNode")
         "qualified MutableDom.DomNode shape must not collapse to the shared DOM ABI record"
-    match recordFieldRawGetWithShape mutableDomRecord mutableChildrenField (ListValue (RecordValue "Browser.MutableDom.DomNode")) (HL.Var(sourceIdent "__fcs_mutable_dom_node")) with
+    match recordFieldRawGetWithShape mixedDomTypes mutableDomRecord mutableChildrenField (ListValue (RecordValue "Browser.MutableDom.DomNode")) (HL.Var(sourceIdent "__fcs_mutable_dom_node")) with
     | HL.Builtin(name, _) when name.StartsWith("fsharp_private_", StringComparison.Ordinal) -> ()
     | other ->
         requirePinnedContract
@@ -24055,9 +24115,9 @@ let private checkFcsSignedness () =
             Name = "SignedBits"
             TypeName = "int32"
     }
-    requireFcsSignedness (compactRecordFieldStoresRaw rawRecord uintField) "compact uint32 fields must use raw storage"
-    requireFcsSignedness (not (compactRecordFieldStoresRaw rawRecord intField)) "compact int32 fields must keep signed Smi storage"
-    match recordFieldStoredValue rawRecord uintField unsignedA with
+    requireFcsSignedness (compactRecordFieldStoresRaw emptyTypeShapes rawRecord uintField) "compact uint32 fields must use raw storage"
+    requireFcsSignedness (not (compactRecordFieldStoresRaw emptyTypeShapes rawRecord intField)) "compact int32 fields must keep signed Smi storage"
+    match recordFieldStoredValue emptyTypeShapes rawRecord uintField unsignedA with
     | HL.Op(IAnd W64, [_; HL.Lit(HL.LInt 0xFFFFFFFFL)]) -> ()
     | other -> failwithf "fcs signedness check failed: compact uint32 stored as %A" other
 
