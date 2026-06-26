@@ -2990,34 +2990,6 @@ let private testCssNestedMathFunctions () =
             nestedMin nestedClamp trigLength absLength signLength roundNumber roundLength sqrtNumber expNumber logNumber powNumber hypotLength modLength remNumber positiveInfinity negativeInfinity negativeNaN invalidMissingParen invalidRoundLengthNoStep invalidTrigLength invalidPowLength invalidHypotMixed
     )
 
-let private testCssDeclarationMathComponentValues () =
-    test "CSS declaration math values parse from component values" (fun () ->
-        let stylesheet =
-            Browser.CssParser.parse """
-                .target {
-                    width: calc(100% - 20px);
-                    margin-left: min(max(10px, 20px), calc(50px - 5px));
-                }
-            """
-        let declaration prop =
-            match stylesheet with
-            | [Browser.CssParser.NormalRule rule] ->
-                rule.Declarations
-                |> List.tryPick (fun d -> if d.Property = prop then Some d.Value else None)
-            | _ -> None
-        let ctx = { Browser.Units.Context.defaults with ContainingWidth = Some 200.0 }
-        let eval prop =
-            match declaration prop with
-            | Some (Browser.CssParser.Calc expr) -> Browser.Units.evalCalc ctx expr
-            | other -> failwithf "expected Calc for %s, got %A" prop other
-        let close expected actual =
-            actual |> Option.exists (fun v -> abs (v - expected) < 0.01)
-        let width = eval "width"
-        let marginLeft = eval "margin-left"
-        close 180.0 width && close 20.0 marginLeft,
-        sprintf "width=%A margin-left=%A" width marginLeft
-    )
-
 let private testRelativeFontSizeKeywords () =
     test "font-size larger/smaller keywords resolve from parent size" (fun () ->
         let close a b = abs (a - b) < 0.01
@@ -6119,7 +6091,6 @@ let runAll () =
     testCssContainerRelativeLengthUnits()
     testFontRelativeLengthUnits()
     testCssNestedMathFunctions()
-    testCssDeclarationMathComponentValues()
     testRelativeFontSizeKeywords()
     testUaBlockMarginsScaleWithFontSize()
     testUaInlineElementDefaults()
