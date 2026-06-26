@@ -46,12 +46,13 @@ Functional CPS and join-point research details live in `FUNCTIONAL-CPS-OPTIMIZAT
   stringification.
 - F# typed float lowering distinguishes raw local float64 bits from tagged
   number values. `RawFloat64Value` is a local F# scalar representation;
-  `FloatValue` remains the tagged JS/F# number value. Raw floats may use raw
-  float intrinsics for arithmetic and comparisons, but they must be boxed before
-  storage in F# aggregate slots or JS arrays, unboxed on shaped aggregate reads,
-  and adapted at known direct F# call boundaries when caller and callee
-  parameter shapes differ. `JS_FCS_RAW_FLOAT_INTRINSICS=0` must keep constants
-  and numeric lowering on the tagged path.
+  `FloatValue` remains the tagged JS/F# number value. Tagged lowering is the
+  default; raw float intrinsics are opt-in with
+  `JS_FCS_RAW_FLOAT_INTRINSICS=1`. Raw floats may use raw float intrinsics for
+  arithmetic and comparisons, but they must be boxed before storage in F#
+  aggregate slots or JS arrays, unboxed on shaped aggregate reads, and adapted
+  at known direct F# call boundaries when caller and callee parameter shapes
+  differ.
 - F# string/collection helpers keep F# semantics even when they use temporary
   builder storage internally. `for c in text` binds `CharValue`, `String.Split`
   overloads honor typed char separators/options, and `String.concat` over F#

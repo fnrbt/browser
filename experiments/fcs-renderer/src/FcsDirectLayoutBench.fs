@@ -51,6 +51,70 @@ let private scoreDirectBlockVerticalMetrics (box: IncrementalLayout.MLayoutBox) 
     + scaled secondChild.y * 1000L
     + scaled secondChild.height
 
+let private scoreDirectBlockDiagnosticMetrics (box: IncrementalLayout.MLayoutBox) =
+    let firstChild =
+        match box.children with
+        | child :: _ -> child
+        | [] -> box
+    let secondChild =
+        match box.children with
+        | _ :: child :: _ -> child
+        | _ -> box
+    int64 box.children.Length * 10000000000000000L
+    + int64 firstChild.children.Length * 1000000000000000L
+    + int64 secondChild.children.Length * 100000000000000L
+    + scoreDirectBlockVerticalMetrics box
+
+let private scoreDirectBlockVerticalParityFlags (box: IncrementalLayout.MLayoutBox) =
+    let firstChild =
+        match box.children with
+        | child :: _ -> child
+        | [] -> box
+    let secondChild =
+        match box.children with
+        | _ :: child :: _ -> child
+        | _ -> box
+    let mutable flags = 0L
+    if box.children.Length = 2 then flags <- flags + 1L
+    if firstChild.children.Length = 2 then flags <- flags + 2L
+    if secondChild.children.Length = 2 then flags <- flags + 4L
+    if box.height = 175.0 then flags <- flags + 8L
+    if firstChild.height = 71.0 then flags <- flags + 16L
+    if secondChild.y = 97.0 then flags <- flags + 32L
+    if secondChild.height = 60.0 then flags <- flags + 64L
+    flags
+
+let private scoreDirectBlockDetailedParityFlags (box: IncrementalLayout.MLayoutBox) =
+    let at index items fallback =
+        match index, items with
+        | 0, item :: _ -> item
+        | 1, _ :: item :: _ -> item
+        | _ -> fallback
+    let card = at 0 box.children box
+    let grid = at 1 box.children box
+    let cardA = at 0 card.children card
+    let cardB = at 1 card.children card
+    let gridA = at 0 grid.children grid
+    let gridB = at 1 grid.children grid
+    let hasHeight expected (style: Style.Style) =
+        match style.Height with
+        | Some h -> h = expected
+        | None -> false
+    let mutable flags = scoreDirectBlockVerticalParityFlags box
+    if card.style.Width = Some 180.0 then flags <- flags + 128L
+    if grid.style.Width = Some 260.0 then flags <- flags + 256L
+    if hasHeight 40.0 cardA.style then flags <- flags + 512L
+    if hasHeight 18.0 cardB.style then flags <- flags + 1024L
+    if hasHeight 22.0 gridA.style then flags <- flags + 2048L
+    if hasHeight 22.0 gridB.style then flags <- flags + 4096L
+    if cardA.height = 40.0 then flags <- flags + 8192L
+    if cardB.height = 18.0 then flags <- flags + 16384L
+    if gridA.height = 24.0 then flags <- flags + 32768L
+    if gridB.height = 24.0 then flags <- flags + 65536L
+    if card.height = 71.0 then flags <- flags + 131072L
+    if grid.height = 60.0 then flags <- flags + 262144L
+    flags
+
 let private runBench iterations body =
     let mutable acc = 0L
     for i in 0 .. iterations - 1 do
@@ -109,11 +173,15 @@ let private createDirectBlockTree () =
     |> ignore
     root
 
-let private layoutDirectBlockRoot viewportWidth viewportHeight =
+let private layoutDirectBlockRootWithStyleCache useStyleCache viewportWidth viewportHeight =
     let root = createDirectBlockTree ()
     let stylesheet : CssParser.StyleSheet = []
     let indexed = Cascade.indexStylesheetWithOrigin stylesheet Cascade.documentUaRuleCount
-    let styleCache = Cascade.createStyleCache ()
+    let styleCache =
+        if useStyleCache then
+            Some (Cascade.createStyleCache ())
+        else
+            None
     let ctx =
         {
             Units.Context.defaults with
@@ -134,12 +202,15 @@ let private layoutDirectBlockRoot viewportWidth viewportHeight =
             stats
             None
             (Some indexed)
-            (Some styleCache)
+            styleCache
             []
             []
             []
             []
     layoutBox
+
+let private layoutDirectBlockRoot viewportWidth viewportHeight =
+    layoutDirectBlockRootWithStyleCache true viewportWidth viewportHeight
 
 let directBlockRootGeometryBench (iterations: int) =
     runBench iterations (fun _ ->
@@ -170,3 +241,23 @@ let directBlockVerticalMetricsBench (iterations: int) =
     runBench iterations (fun _ ->
         layoutDirectBlockRoot 420.0 640.0
         |> scoreDirectBlockVerticalMetrics)
+
+let directBlockVerticalMetricsNoStyleCacheBench (iterations: int) =
+    runBench iterations (fun _ ->
+        layoutDirectBlockRootWithStyleCache false 420.0 640.0
+        |> scoreDirectBlockVerticalMetrics)
+
+let directBlockDiagnosticMetricsBench (iterations: int) =
+    runBench iterations (fun _ ->
+        layoutDirectBlockRoot 420.0 640.0
+        |> scoreDirectBlockDiagnosticMetrics)
+
+let directBlockVerticalParityFlagsBench (iterations: int) =
+    runBench iterations (fun _ ->
+        layoutDirectBlockRoot 420.0 640.0
+        |> scoreDirectBlockVerticalParityFlags)
+
+let directBlockDetailedParityFlagsBench (iterations: int) =
+    runBench iterations (fun _ ->
+        layoutDirectBlockRoot 420.0 640.0
+        |> scoreDirectBlockDetailedParityFlags)

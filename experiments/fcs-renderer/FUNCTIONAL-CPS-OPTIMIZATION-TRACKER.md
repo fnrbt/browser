@@ -97,20 +97,24 @@ boundaries are explicit.
 
 The typed raw-float experiment reinforces that recommendation. FCS now has a
 separate `RawFloat64Value` for local typed F# float bits, while `FloatValue`
-continues to mean a tagged JS/F# number value. The optimizer win is not from
+continues to mean a tagged JS/F# number value. Raw float intrinsics are now
+opt-in rather than default because layout-sized code exposed unresolved local
+numeric-shape and branch-result adaptation holes. The optimizer win is not from
 special-casing text-stack helpers; it is from carrying representation evidence
 far enough to lower `+`, `*`, `/`, comparisons, `sqrt`, and unary negation to
 raw float intrinsics, then converting at explicit boundaries. The concrete bugs
 found were boundary bugs: direct F# helper calls needed argument adaptation when
 callee parameter inference chose raw float but the caller held a tagged value,
 generic/unknown F# helper parameters needed raw floats boxed before being stored
-as ordinary values, and F# array stores needed to box raw float values before
-writing root aggregate slots. The layout `Sides.zero`/default-margin regression
-was the generic-boundary version of this: `Sides.uniform 0.0` accepted an
-unknown/generic value parameter, so raw `0.0` bits were stored where later code
-expected boxed F# numbers. Keep this as evidence for richer typed/source
-metadata before whole program rewrites; do not let one HighLang node mean
-different things depending on whether it came from JS or F#.
+as ordinary values, F# array stores needed to box raw float values before
+writing root aggregate slots, and source-closed direct layout still found
+helper/branch shapes that made raw mode corrupt vertical geometry. The layout
+`Sides.zero`/default-margin regression was the generic-boundary version of this:
+`Sides.uniform 0.0` accepted an unknown/generic value parameter, so raw `0.0`
+bits were stored where later code expected boxed F# numbers. Keep this as
+evidence for richer typed/source metadata before whole program rewrites; do not
+let one HighLang node mean different things depending on whether it came from JS
+or F#.
 
 A follow-up semantics cleanup split condition forms explicitly: JS-bool
 branches, raw F#/helper scalar-bool branches, and JS truthiness branches now

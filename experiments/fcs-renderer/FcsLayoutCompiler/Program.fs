@@ -991,8 +991,8 @@ let private useFcsLocalNumericParamShapes () =
 
 let private useFcsRawFloatIntrinsics () =
     match Environment.GetEnvironmentVariable("JS_FCS_RAW_FLOAT_INTRINSICS") with
-    | "0" | "false" | "FALSE" -> false
-    | _ -> true
+    | "1" | "true" | "TRUE" -> true
+    | _ -> false
 
 let private useFcsInlineParserTokenHelpers () =
     match Environment.GetEnvironmentVariable("JS_FCS_INLINE_PARSER_TOKEN_HELPERS") with
@@ -2573,6 +2573,12 @@ let rec private mergeValueShape left right =
         widenIntShape leftWidth leftSign rightWidth rightSign
     | CharValue, IntValue(width, _)
     | IntValue(width, _), CharValue -> IntValue(width, Unsigned)
+    | RawFloat64Value, IntValue _
+    | IntValue _, RawFloat64Value -> RawFloat64Value
+    | RawFloat64Value, FloatValue
+    | FloatValue, RawFloat64Value when useFcsRawFloatIntrinsics() -> RawFloat64Value
+    | FloatValue, IntValue _
+    | IntValue _, FloatValue -> FloatValue
     | RecordValue leftName, RecordValue rightName ->
         tryMergeRecordShapeName leftName rightName
         |> Option.map RecordValue
@@ -2666,6 +2672,12 @@ let rec private mergeBranchValueShape left right =
     | EnumValue leftName, EnumValue rightName when leftName = rightName -> EnumValue leftName
     | IntValue(leftWidth, leftSign), IntValue(rightWidth, rightSign) ->
         widenIntShape leftWidth leftSign rightWidth rightSign
+    | RawFloat64Value, IntValue _
+    | IntValue _, RawFloat64Value -> RawFloat64Value
+    | RawFloat64Value, FloatValue
+    | FloatValue, RawFloat64Value when useFcsRawFloatIntrinsics() -> RawFloat64Value
+    | FloatValue, IntValue _
+    | IntValue _, FloatValue -> FloatValue
     | RecordValue leftName, RecordValue rightName ->
         tryMergeRecordShapeName leftName rightName
         |> Option.map RecordValue
@@ -4535,7 +4547,13 @@ and private lowerExprWithShape (env: LowerEnv) (expr: obj) : LoweredExpr =
                 | Some(_, e) -> lowerExprWithShape env e
                 | None -> { Expr = HL.Lit(HL.LInt 0L); Shape = UnknownValue }
         let thn' = lowerExprWithShape env thn
-        { Expr = HL.IfRawBool(lower cond, thn'.Expr, els.Expr); Shape = mergeBranchValueShape thn'.Shape els.Shape }
+        let inferredShape = inferExprShape env Map.empty expr
+        let shape =
+            mergeBranchValueShape thn'.Shape els.Shape
+            |> mergeBranchValueShape inferredShape
+        let thnExpr = adaptCallArgumentForParamShape shape thn'
+        let elsExpr = adaptCallArgumentForParamShape shape els
+        { Expr = HL.IfRawBool(lower cond, thnExpr, elsExpr); Shape = shape }
     | "While" ->
         let _, fields = unionCaseAndFields expr
         let exprs = exprChildFields expr |> List.map snd
@@ -4557,7 +4575,7 @@ and private lowerExprWithShape (env: LowerEnv) (expr: obj) : LoweredExpr =
     | "IdentSet" ->
         { Expr = lowerIdentSet env expr; Shape = UnknownValue }
     | "Match" ->
-        { Expr = lowerMatch env expr; Shape = inferExprShape env Map.empty expr }
+        lowerMatch env expr
     | _ ->
         let _, fields = unionCaseAndFields expr
         failwithf
@@ -4878,7 +4896,11 @@ and private lowerComputationLetOrUse (env: LowerEnv) (resultExpr: HL.Expr) expr 
         | [] -> lowerComputationBody env resultExpr body
         | b :: rest when not (isFunctionBinding b) ->
             let loweredValue = lowerExprWithShape env b.Body
-            let value = { loweredValue with Shape = mergeBindingReturnShape env.Types b loweredValue.Shape }
+            let inferredShape = inferExprShape env Map.empty b.Body
+            let valueShape =
+                mergeValueShape loweredValue.Shape inferredShape
+                |> mergeBindingReturnShape env.Types b
+            let value = { loweredValue with Shape = valueShape }
             let valueId = freshIdent "comp_let_pattern_value"
             let loweredPattern = lowerPatternAgainst env (HL.Var valueId) value.Shape (parsePattern b.HeadPat)
             let bindings = loweredPattern.Bindings |> List.filter (fun binding -> binding.Name <> "_")
@@ -5073,7 +5095,10 @@ and private lowerComputationBody (env: LowerEnv) (resultExpr: HL.Expr) expr : Lo
             els
             |> Option.map (lowerComputationBody env resultExpr)
             |> Option.defaultValue { Expr = intLit 0L; Shape = UnknownValue }
-        { Expr = HL.IfRawBool(lowerExpr env cond, thn.Expr, els.Expr); Shape = mergeValueShape thn.Shape els.Shape }
+        let shape = mergeValueShape thn.Shape els.Shape
+        let thnExpr = adaptCallArgumentForParamShape shape thn
+        let elsExpr = adaptCallArgumentForParamShape shape els
+        { Expr = HL.IfRawBool(lowerExpr env cond, thnExpr, elsExpr); Shape = shape }
     | "ForEach" ->
         lowerComputationForEach env resultExpr expr
     | "For" ->
@@ -6096,7 +6121,7 @@ and private matchLambdaClauses expr =
     |> Option.defaultWith (fun () -> failwithf "MatchLambda had no clauses; fields=%s" (describeFields fields))
 
 and private lowerMatchLambdaBody env argId argShape expr =
-    lowerUnionMatchValue env (HL.Var argId) argShape (matchLambdaClauses expr)
+    (lowerUnionMatchValue env UnknownValue (HL.Var argId) argShape (matchLambdaClauses expr)).Expr
 
 and private inferMatchLambdaResultShape env functionReturnShapes argShape expr =
     matchLambdaClauses expr
@@ -6187,7 +6212,11 @@ and private lowerLetOrUse env expr =
         | [] -> lowerExprWithShape env body
         | b :: rest when not (isFunctionBinding b) ->
             let loweredValue = lowerExprWithShape env b.Body
-            let value = { loweredValue with Shape = mergeBindingReturnShape env.Types b loweredValue.Shape }
+            let inferredShape = inferExprShape env Map.empty b.Body
+            let valueShape =
+                mergeValueShape loweredValue.Shape inferredShape
+                |> mergeBindingReturnShape env.Types b
+            let value = { loweredValue with Shape = valueShape }
             let valueId = freshIdent "let_pattern_value"
             let loweredPattern = lowerPatternAgainst env (HL.Var valueId) value.Shape (parsePattern b.HeadPat)
             let bindings = loweredPattern.Bindings |> List.filter (fun binding -> binding.Name <> "_")
@@ -7972,6 +8001,8 @@ and private inferLocalNumericParamShapes (env: LowerEnv) (fn: Binding) (seedShap
             if pieces.Length = 0 then funcName else pieces.[pieces.Length - 1]
         let isNumericFloatConstrainedCall name =
             match name with
+            | "op_Equality"
+            | "op_Inequality"
             | "op_Addition"
             | "op_Subtraction"
             | "op_Multiply"
@@ -17919,7 +17950,7 @@ and private tryLowerTryParseMatchValue env matchExpr clauses =
                             HL.IfRawBool(ok, valueOnSuccess, valueOnFailure),
                             body))))
 
-and private lowerUnionMatchValue env matchValue shape clauses =
+and private lowerUnionMatchValue env resultShape matchValue shape clauses =
     let bindPatternValues bindings body =
         List.foldBack (fun binding acc -> HL.Let([sourceIdent binding.Name], binding.Value, acc)) bindings body
     let envWithPatternBindings bindings =
@@ -17930,17 +17961,27 @@ and private lowerUnionMatchValue env matchValue shape clauses =
                     Locals = Set.add binding.Name acc.Locals
                     Values = Map.add binding.Name binding.Shape acc.Values
             })
-    let lowerResult clauseFields envForResult rest =
+    let targetShape branchShape restShape =
+        let merged = mergeBranchValueShape branchShape restShape
+        match resultShape with
+        | UnknownValue -> merged
+        | _ -> mergeBranchValueShape resultShape merged
+    let lowerResult clauseFields envForResult (rest: LoweredExpr) =
         let resultExpr =
             tryField "resultExpr" clauseFields
             |> Option.defaultWith (fun () -> failwith "Match clause had no resultExpr")
-        let result = lowerExpr envForResult resultExpr
+        let result = lowerExprWithShape envForResult resultExpr
+        let shape = targetShape result.Shape rest.Shape
+        let resultExpr = adaptCallArgumentForParamShape shape result
+        let restExpr = adaptCallArgumentForParamShape shape rest
         match tryField "whenExpr" clauseFields |> Option.bind optionValue with
-        | Some guardExpr -> HL.IfRawBool(lowerExpr envForResult guardExpr, result, rest)
-        | None -> result
+        | Some guardExpr ->
+            { Expr = HL.IfRawBool(lowerExpr envForResult guardExpr, resultExpr, restExpr); Shape = shape }
+        | None ->
+            { Expr = resultExpr; Shape = shape }
     let rec build matchValue clauses =
         match clauses with
-        | [] -> intLit 0L
+        | [] -> { Expr = fsharpDefaultValueForShape resultShape; Shape = resultShape }
         | clause :: restClauses ->
             let rest = build matchValue restClauses
             let _, clauseFields = unionCaseAndFields clause
@@ -17952,12 +17993,16 @@ and private lowerUnionMatchValue env matchValue shape clauses =
             let envForResult = envWithPatternBindings bindings
             let branch =
                 lowerResult clauseFields envForResult rest
-                |> bindPatternValues bindings
+            let branch = { branch with Expr = bindPatternValues bindings branch.Expr }
+            let shape = targetShape branch.Shape rest.Shape
+            let branchExpr = adaptCallArgumentForParamShape shape branch
+            let restExpr = adaptCallArgumentForParamShape shape rest
             match loweredPattern.Tests with
-            | [] -> branch
-            | tests -> HL.IfRawBool(lowerPatternTest tests, branch, rest)
+            | [] -> { Expr = branchExpr; Shape = shape }
+            | tests -> { Expr = HL.IfRawBool(lowerPatternTest tests, branchExpr, restExpr); Shape = shape }
     let matchId = freshIdent "match_value"
-    HL.Let([matchId], matchValue, build (HL.Var matchId) clauses)
+    let body = build (HL.Var matchId) clauses
+    { body with Expr = HL.Let([matchId], matchValue, body.Expr) }
 
 and private tryLowerStaticStringPairSetTupleMatch env elemIds (loweredElems: LoweredExpr list) clauses =
     let tryBoolResult clauseFields =
@@ -18413,6 +18458,7 @@ and private bindingHeadIsFunction headPat =
 
 and private lowerMatch env expr =
     let _, fields = unionCaseAndFields expr
+    let resultShape = inferExprShape env Map.empty expr
     let matchExpr =
         tryField "expr" fields
         |> Option.defaultWith (fun () -> failwith "Match had no expr")
@@ -18498,17 +18544,27 @@ and private lowerMatch env expr =
                         Locals = Set.add binding.Name acc.Locals
                         Values = Map.add binding.Name binding.Shape acc.Values
                 })
-        let lowerResult clauseFields envForResult rest =
+        let targetShape branchShape restShape =
+            let merged = mergeBranchValueShape branchShape restShape
+            match resultShape with
+            | UnknownValue -> merged
+            | _ -> mergeBranchValueShape resultShape merged
+        let lowerResult clauseFields envForResult (rest: LoweredExpr) =
             let resultExpr =
                 tryField "resultExpr" clauseFields
                 |> Option.defaultWith (fun () -> failwith "Match clause had no resultExpr")
-            let result = lowerExpr envForResult resultExpr
+            let result = lowerExprWithShape envForResult resultExpr
+            let shape = targetShape result.Shape rest.Shape
+            let resultExpr = adaptCallArgumentForParamShape shape result
+            let restExpr = adaptCallArgumentForParamShape shape rest
             match tryField "whenExpr" clauseFields |> Option.bind optionValue with
-            | Some guardExpr -> HL.IfRawBool(lowerExpr envForResult guardExpr, result, rest)
-            | None -> result
+            | Some guardExpr ->
+                { Expr = HL.IfRawBool(lowerExpr envForResult guardExpr, resultExpr, restExpr); Shape = shape }
+            | None ->
+                { Expr = resultExpr; Shape = shape }
         let rec build clauses =
             match clauses with
-            | [] -> intLit 0L
+            | [] -> { Expr = fsharpDefaultValueForShape resultShape; Shape = resultShape }
             | clause :: rest ->
                 let rest = build rest
                 let _, clauseFields = unionCaseAndFields clause
@@ -18522,37 +18578,44 @@ and private lowerMatch env expr =
                     let envForResult = envWithPatternBindings bindings
                     let branch =
                         lowerResult clauseFields envForResult rest
-                        |> bindPatternValues bindings
+                    let branch = { branch with Expr = bindPatternValues bindings branch.Expr }
+                    let shape = targetShape branch.Shape rest.Shape
+                    let branchExpr = adaptCallArgumentForParamShape shape branch
+                    let restExpr = adaptCallArgumentForParamShape shape rest
                     match loweredPattern.Tests with
-                    | [] -> branch
-                    | tests -> HL.IfRawBool(lowerPatternTest tests, branch, rest)
+                    | [] -> { Expr = branchExpr; Shape = shape }
+                    | tests -> { Expr = HL.IfRawBool(lowerPatternTest tests, branchExpr, restExpr); Shape = shape }
                 | None ->
                     failwithf
                         "Unsupported projected union pattern for '%s.%s': %s"
                         record.Name
                         field.Name
                         (parsedPatternSummary pat)
-        HL.Let(
-            [tagId],
-            hiddenSlotGet
-                (HL.Var(sourceIdent baseName))
-                (DomSchema.unionProjectionTagSlot record.Name field.Name),
-            build clauses)
+        let body = build clauses
+        { body with
+            Expr =
+                HL.Let(
+                    [tagId],
+                    hiddenSlotGet
+                        (HL.Var(sourceIdent baseName))
+                        (DomSchema.unionProjectionTagSlot record.Name field.Name),
+                    body.Expr) }
     | Some _
     | None ->
         match tryLowerDictionaryTryGetMatchValue env matchExpr clauses with
-        | Some lowered -> lowered.Expr
+        | Some lowered -> lowered
         | None ->
             match tryLowerTryParseMatchValue env matchExpr clauses with
-            | Some lowered -> lowered
+            | Some lowered -> { Expr = lowered; Shape = resultShape }
             | None ->
                 match tryLowerTupleMatchValue env matchExpr clauses with
-                | Some lowered -> lowered
+                | Some lowered -> { Expr = lowered; Shape = resultShape }
                 | None ->
                     let loweredMatch = lowerExprWithShape env matchExpr
                     match tryLowerStaticStringStringOptionMatch env loweredMatch clauses with
-                    | Some lowered -> lowered
-                    | None -> lowerUnionMatchValue env loweredMatch.Expr loweredMatch.Shape clauses
+                    | Some lowered -> { Expr = lowered; Shape = resultShape }
+                    | None ->
+                        lowerUnionMatchValue env resultShape loweredMatch.Expr loweredMatch.Shape clauses
 
 and private parseBinding (value: obj) : Binding =
     let _, fields = unionCaseAndFields value
@@ -21284,6 +21347,10 @@ let private benchmarkDotnetLayoutComponent componentName iterations =
         | "direct-block-root-second-child-geometry" -> Browser.FcsDirectLayoutBench.directBlockRootSecondChildGeometryBench
         | "direct-block-tree-summary" -> Browser.FcsDirectLayoutBench.directBlockTreeSummaryBench
         | "direct-block-vertical-metrics" -> Browser.FcsDirectLayoutBench.directBlockVerticalMetricsBench
+        | "direct-block-vertical-metrics-no-style-cache" -> Browser.FcsDirectLayoutBench.directBlockVerticalMetricsNoStyleCacheBench
+        | "direct-block-diagnostic-metrics" -> Browser.FcsDirectLayoutBench.directBlockDiagnosticMetricsBench
+        | "direct-block-vertical-parity-flags" -> Browser.FcsDirectLayoutBench.directBlockVerticalParityFlagsBench
+        | "direct-block-detailed-parity-flags" -> Browser.FcsDirectLayoutBench.directBlockDetailedParityFlagsBench
         | "html-layout-dom" -> Browser.FcsHtmlLayoutBench.htmlLayoutDomBench
         | "html-layout-dom-root" -> Browser.FcsHtmlLayoutBench.htmlLayoutDomRootBench
         | "html-layout-dom-root-direct" -> Browser.FcsHtmlLayoutBench.htmlLayoutDomRootDirectBench
@@ -23994,26 +24061,35 @@ let rec private exprContains predicate expr =
         false
 
 let private checkFcsEquality () =
-    let left =
+    let oldRawEnv = Environment.GetEnvironmentVariable("JS_FCS_RAW_FLOAT_INTRINSICS")
+    let tupleValue shape suffix =
         {
-            Expr = HL.Var(sourceIdent "__fcs_eq_left")
-            Shape = TupleValue [StringValue; RawFloat64Value]
+            Expr = HL.Var(sourceIdent ("__fcs_eq_" + suffix))
+            Shape = TupleValue [StringValue; shape]
         }
-    let right =
-        {
-            Expr = HL.Var(sourceIdent "__fcs_eq_right")
-            Shape = TupleValue [StringValue; RawFloat64Value]
-        }
-    let tupleEq = eqExpr left right
-    requireFcsEquality
-        (match tupleEq with | HL.IfRawBool _ -> true | _ -> false)
-        "tuple equality must lower structurally, not as raw pointer equality"
-    requireFcsEquality
-        (exprContains (function | HL.Builtin("str_eq", _) -> true | _ -> false) tupleEq)
-        "tuple string fields must use string equality"
-    requireFcsEquality
-        (exprContains (function | HL.Intrinsic(FloatCmp, _) -> true | _ -> false) tupleEq)
-        "tuple raw float fields must use raw float comparison"
+    try
+        Environment.SetEnvironmentVariable("JS_FCS_RAW_FLOAT_INTRINSICS", "0")
+        let taggedTupleEq = eqExpr (tupleValue FloatValue "tagged_left") (tupleValue FloatValue "tagged_right")
+        requireFcsEquality
+            (match taggedTupleEq with | HL.IfRawBool _ -> true | _ -> false)
+            "tagged tuple equality must lower structurally, not as raw pointer equality"
+        requireFcsEquality
+            (exprContains (function | HL.Builtin("str_eq", _) -> true | _ -> false) taggedTupleEq)
+            "tagged tuple string fields must use string equality"
+
+        Environment.SetEnvironmentVariable("JS_FCS_RAW_FLOAT_INTRINSICS", "1")
+        let rawTupleEq = eqExpr (tupleValue RawFloat64Value "raw_left") (tupleValue RawFloat64Value "raw_right")
+        requireFcsEquality
+            (match rawTupleEq with | HL.IfRawBool _ -> true | _ -> false)
+            "raw tuple equality must lower structurally, not as raw pointer equality"
+        requireFcsEquality
+            (exprContains (function | HL.Builtin("str_eq", _) -> true | _ -> false) rawTupleEq)
+            "raw tuple string fields must use string equality"
+        requireFcsEquality
+            (exprContains (function | HL.Intrinsic(FloatCmp, _) -> true | _ -> false) rawTupleEq)
+            "tuple raw float fields must use raw float comparison"
+    finally
+        Environment.SetEnvironmentVariable("JS_FCS_RAW_FLOAT_INTRINSICS", oldRawEnv)
 
     printfn "fcs-equality=ok"
     0

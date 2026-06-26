@@ -166,10 +166,11 @@ Focused direct-DOM/style checks:
 | `directInlineStyleSizeBench`, 1 iter | 100,740,400,000,000,301 | 100,740,400,000,000,301 | match |
 | `directInlineStyleHeightClampBench`, 1 iter | 400,000,400 | 400,000,400 | match |
 
-The remaining direct-layout mismatch is therefore inside the full layout path,
-not direct DOM construction, inline-style cascade, `MaxHeight=None`, or the
-height clamp expression in isolation. The direct layout tree summary moved from
-an empty-child symptom to a real vertical layout mismatch:
+The remaining direct-layout mismatch turned out to be tied to the raw-float
+intrinsics experiment, not direct DOM construction, inline-style cascade,
+`MaxHeight=None`, or the height clamp expression in isolation. The old
+default-raw direct layout tree summary moved from an empty-child symptom to a
+real vertical layout mismatch:
 
 | Entry | FCS checksum | managed checksum | status |
 |---|---:|---:|---|
@@ -182,12 +183,25 @@ child y, and second child height at one decimal place. Managed is
 that style and children reach layout, but the full `layoutIncrementalWithBidi`
 path loses child box heights before block-flow accumulation.
 
-The direct-layout compile remains too large for fast iteration. The latest
-direct vertical run compiled `layoutIncrementalWithBidi` with a 166,608-byte
-frame, 144,824 codegen blocks, and 1.54M structured-flatten calls; total compile
-time was about 618s for one iteration, with `Cascade.valueToStyle` still around
-18,318 codegen blocks and 258k-266k flatten calls in the reduced style/layout
-bundles.
+The current default is therefore tagged-float lowering, with raw-float
+intrinsics opt-in via `JS_FCS_RAW_FLOAT_INTRINSICS=1`. Under the default tagged
+path, the reduced direct layout bundle now matches managed .NET for the detailed
+direct-block parity probe:
+
+| Entry | HighLang lower | compile | run | speed | FCS checksum | managed checksum |
+|---|---:|---:|---:|---:|---:|---:|
+| `directBlockDetailedParityFlagsBench`, 1 iter | 158.093s | 273.239s | 10.446ms | 95.73/s | 524,287 | 524,287 |
+
+The default tagged run compiled `layoutIncrementalWithBidi` with a
+113,200-byte frame, 101,691 codegen blocks, and 1.11M structured-flatten calls.
+Total compile time was about 273s for one iteration, with
+`Cascade.valueToStyle` still large at a 36,848-byte frame, 16,026 codegen
+blocks, and 236k flatten calls in this source bundle. The opt-in raw-float path
+still exposes shape inference holes in local helpers and branch results; one
+diagnostic detailed-parity run produced checksum `98,695` instead of `524,287`
+and compiled larger/slower at about 10.03MB/124k labels/702s. Keep raw floats
+as a representation experiment until the remaining local numeric inference and
+branch adaptation bugs are fixed.
 
 Compile time is still dominated by HighLang construction, closure conversion,
 CPS/LowIR lowering, and native codegen. The codegen-scale fix in this checkpoint
@@ -246,8 +260,8 @@ arbitrary ints or JS values as chars, booleans, arrays, or strings.
 
 The current FCS float experiment adds an explicit `RawFloat64Value` shape for
 typed F# float64 bits while keeping `FloatValue` as the tagged JS/F# number
-value. Raw float lowering is default-on and can be disabled with
-`JS_FCS_RAW_FLOAT_INTRINSICS=0`. The important invariant is that raw floats are
+value. Tagged lowering is the default; raw float lowering is opt-in with
+`JS_FCS_RAW_FLOAT_INTRINSICS=1`. The important invariant is that raw floats are
 local typed F# values: they must be boxed when stored in F# aggregate slots or
 JS arrays, unboxed on shaped reads, and adapted at direct F# call boundaries
 when the caller and callee disagree on `RawFloat64Value` versus `FloatValue`.
@@ -261,11 +275,12 @@ stores value-shape-aware.
 
 Focused checks now pass:
 `--check-fcs-float-ops`, `--check-fcs-equality`, `--check-fcs-signedness`, and
-`--check-fcs-lanes`. Text-stack float microprobes have stable checksums with
-raw floats and with `JS_FCS_RAW_FLOAT_INTRINSICS=0`; examples from 100,000-run
-microprobe commands:
+`--check-fcs-lanes`. `--check-fcs-float-ops` explicitly exercises both the
+default tagged path and opt-in raw path. Text-stack float microprobes have
+stable checksums with `JS_FCS_RAW_FLOAT_INTRINSICS=1` and with the default
+tagged path; examples from 100,000-run microprobe commands:
 
-| Probe | Raw elapsed | Tagged opt-out elapsed | checksum |
+| Probe | Raw opt-in elapsed | Tagged default elapsed | checksum |
 |---|---:|---:|---:|
 | `textEngineFloatArrayMaxProbeBench` | 0.421ms | 0.436-0.791ms | 56,056,056 |
 | `textEngineFloatRecordProbeBench` | 0.417-0.460ms | 0.355ms | 56,000,000,000 |
