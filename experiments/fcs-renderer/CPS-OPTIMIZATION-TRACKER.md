@@ -65,6 +65,12 @@ Latest warm-snapshot FCS sample:
 |---|---:|---:|---:|---:|---:|
 | `htmlLayoutShallowPartsBench`, stub font cache, 1 iter | 154.542s | 732.052s | 29.763ms | 33.60/s | 154,000,000,001,092 |
 
+Latest diagnostic rerun after the aggregate-slot root metadata fix:
+
+| Entry | HighLang lower | compile | run | speed | checksum |
+|---|---:|---:|---:|---:|---:|
+| `htmlLayoutShallowPartsBench`, stub font cache, 1 iter | 175.062s | 711.359s | 23.935ms | 41.78/s | 154,000,000,001,092 |
+
 Matching managed row with the real font cache:
 
 | Entry | run | speed | checksum |
@@ -73,7 +79,17 @@ Matching managed row with the real font cache:
 
 Interpretation: the updated layout/text source bundle is now compilable and
 executable under FCS-CPS, but the checksum is not an apples-to-apples compiler
-parity claim until the FCS path uses the same font/text measurement semantics.
+parity claim. FCS still uses `FcsFontCacheStub.fs`, while the managed row uses
+`engine/FontCache.fs`, and the current checksum gap is now known to include an
+open root-geometry problem: the FCS result is missing the `99,800,000,000`
+geometry component present in the managed row. Aggregate slot metadata now treats
+boxed float fields as GC roots, and diagnostics show
+`Browser.IncrementalLayout.MLayoutBox` has typed float fields with rooted stored
+slots. The lowered `scoreRootBoxGeometry` body also projects compact record
+fields 6-9 through `fsharp_private_immutable_field_get`/`to_number` and calls a
+`RawFloat64Value -> int64` `scaled` helper, so the remaining geometry issue is
+likely upstream of the scorer or in runtime float/record-copy behavior.
+
 Compile time is still dominated by HighLang construction, closure conversion,
 CPS/LowIR lowering, and native codegen. The codegen-scale fix in this checkpoint
 removed repeated label-live-in computation from per-function safepoint analysis

@@ -2187,6 +2187,10 @@ let private typeNameIsGcRoot (types: TypeShapes) typeName =
                 true
     resolve 0 typeName
 
+let private fieldSlotStoredIsGcRoot (types: TypeShapes) typeName =
+    if isFloatType typeName then true
+    else typeNameIsGcRoot types typeName
+
 let private fsharpAggregateRootMask (fieldIsRoot: bool list) =
     fieldIsRoot
     |> List.mapi (fun i isRoot -> if isRoot then 1L <<< i else 0L)
@@ -3810,7 +3814,7 @@ let private fsharpRecordNewWithMask (record: RecordShape) elems fieldIsRoot =
 let private fsharpRecordNew (types: TypeShapes) (record: RecordShape) elems =
     let fieldIsRoot =
         record.Fields
-        |> List.map (fun field -> typeNameIsGcRoot types field.TypeName)
+        |> List.map (fun field -> fieldSlotStoredIsGcRoot types field.TypeName)
     fsharpRecordNewWithMask record elems fieldIsRoot
 
 let private fsharpAutoPropertyDefaultValue shape =
@@ -3828,7 +3832,7 @@ let private fsharpAutoPropertyDefaultValue shape =
 
 let private fsharpUnionNew (types: TypeShapes) (unionName: string) (caseShape: UnionCaseShape) elems =
     let fieldIsRoot =
-        false :: (caseShape.Fields |> List.map (fun field -> typeNameIsGcRoot types field.TypeName))
+        false :: (caseShape.Fields |> List.map (fun field -> fieldSlotStoredIsGcRoot types field.TypeName))
     HL.Builtin(fsharpAggregateCtorWithMask (sprintf "fsharp_union_new:%s:%s" unionName caseShape.Name) fieldIsRoot, elems)
 
 let private fsharpOptionUnionName = "__FSharpOption"
@@ -16828,9 +16832,9 @@ and private lowerRecordConstructionWithExpected env expectedRecordName expr =
             if isGenericTypeParameterName field.TypeName then
                 aggregateSlotExpr value, aggregateSlotIsGcRoot value.Shape
             else
-                recordFieldStoredValue record field value, typeNameIsGcRoot env.Types field.TypeName
+                recordFieldStoredValue record field value, fieldSlotStoredIsGcRoot env.Types field.TypeName
         let copyField baseExpr field =
-            recordFieldRawGet record field baseExpr, typeNameIsGcRoot env.Types field.TypeName
+            recordFieldRawGet record field baseExpr, fieldSlotStoredIsGcRoot env.Types field.TypeName
         let compactNew (baseValue: HL.Expr option) =
             let storedFields =
                 record.Fields
@@ -23825,8 +23829,20 @@ let private checkFcsFloatOps () =
                 TypeArgs = []
                 Slot = 0L
                 IsMutable = false
-            }
+        }
         let floatRecord = { Name = "__FcsFloatRecord"; Fields = [floatField] }
+        requireFcsFloat
+            (not (typeNameIsGcRoot emptyTypeShapes "float"))
+            "raw float expressions must not be treated as GC roots"
+        requireFcsFloat
+            (fieldSlotStoredIsGcRoot emptyTypeShapes "float")
+            "boxed float aggregate slots must be treated as GC roots"
+        match fsharpRecordNew emptyTypeShapes floatRecord [HL.Var(sourceIdent "__fcs_boxed_float")] with
+        | HL.Builtin(name, _) when name.EndsWith(":gc=1", StringComparison.Ordinal) -> ()
+        | other ->
+            requireFcsFloat
+                false
+                (sprintf "float record aggregate constructor must publish boxed float slot as a root, got %A" other)
         let floatRecordEnv =
             {
                 Constants = Map.empty
@@ -23948,12 +23964,197 @@ let private dumpBindings paths =
             (String.concat "." binding.ModulePath)
             (binding.OpenedModules |> List.map (String.concat ".") |> String.concat ";"))
 
+let private dumpTypeShapes filter paths =
+    let containsFilter (name: string) =
+        String.IsNullOrWhiteSpace filter
+        || name.IndexOf(filter, StringComparison.OrdinalIgnoreCase) >= 0
+    let parseTree = parseWithFcsMany paths
+    let types = collectTypeShapes parseTree
+    let formatArgs args =
+        match args with
+        | [] -> ""
+        | _ -> "<" + String.concat "," args + ">"
+    let formatField (field: FieldShape) =
+        sprintf
+            "%s:%s%s slot=%d mutable=%b storedRoot=%b"
+            field.Name
+            field.TypeName
+            (formatArgs field.TypeArgs)
+            field.Slot
+            field.IsMutable
+            (fieldSlotStoredIsGcRoot types field.TypeName)
+    types.Records
+    |> Map.toList
+    |> List.sortBy fst
+    |> List.filter (fun (name, record) -> containsFilter name || record.Fields |> List.exists (fun field -> containsFilter field.Name || containsFilter field.TypeName))
+    |> List.iter (fun (name, record) ->
+        printfn
+            "record %s shape=%A fields=[%s]"
+            name
+            (shapeOfType types name)
+            (record.Fields |> List.map formatField |> String.concat "; "))
+    types.Unions
+    |> Map.toList
+    |> List.sortBy fst
+    |> List.filter (fun (name, unionShape) ->
+        containsFilter name
+        || unionShape.Cases
+           |> List.exists (fun caseShape ->
+               containsFilter caseShape.Name
+               || caseShape.Fields |> List.exists (fun field -> containsFilter field.Name || containsFilter field.TypeName)))
+    |> List.iter (fun (name, unionShape) ->
+        let cases =
+            unionShape.Cases
+            |> List.map (fun caseShape ->
+                sprintf
+                    "%s tag=%d fields=[%s]"
+                    caseShape.Name
+                    caseShape.Tag
+                    (caseShape.Fields |> List.map formatField |> String.concat "; "))
+            |> String.concat "; "
+        printfn "union %s shape=%A cases=[%s]" name (shapeOfType types name) cases)
+
+let private dumpFunctionShapes entryName filter paths =
+    let containsFilter (name: string) =
+        String.IsNullOrWhiteSpace filter
+        || name.IndexOf(filter, StringComparison.OrdinalIgnoreCase) >= 0
+    let parseTree = parseWithFcsMany paths
+    let typeShapes = collectTypeShapes parseTree
+    let rawBindings =
+        collectModuleBindings parseTree
+        |> List.map parseTopLevelBinding
+        |> List.map (qualifyBindingTypeNames typeShapes)
+    let declaredFunctionShapes =
+        rawBindings
+        |> List.choose (fun binding ->
+            if binding.IsFunction then
+                match bindingReturnShape typeShapes binding with
+                | UnknownValue -> None
+                | shape -> Some(binding.Name, shape)
+            else
+                None)
+        |> Map.ofList
+    let entryArgShapes =
+        rawBindings
+        |> List.tryFind (fun binding -> binding.Name = entryName || binding.SimpleName = entryName)
+        |> Option.map (fun binding ->
+            binding.Params
+            |> List.mapi (fun i _ -> if i = 0 then int32Shape else UnknownValue))
+        |> Option.defaultValue []
+    let paramShapes, returnShapes =
+        if useFcsTopLevelFunctionShapeInference() then
+            inferTopLevelFunctionParamShapes typeShapes rawBindings entryName entryArgShapes
+        else
+            Map.empty, declaredFunctionShapes
+    rawBindings
+    |> List.filter (fun binding -> binding.IsFunction && (containsFilter binding.Name || containsFilter binding.SimpleName))
+    |> List.iter (fun binding ->
+        let key = binding.Name, binding.Params.Length
+        let inferredParams =
+            Map.tryFind key paramShapes
+            |> Option.defaultValue []
+        let paramSummary =
+            binding.Params
+            |> List.mapi (fun i name ->
+                sprintf "%s:%A" name (inferredParams |> List.tryItem i |> Option.defaultValue UnknownValue))
+            |> String.concat ", "
+        let returnShape =
+            Map.tryFind binding.Name returnShapes
+            |> Option.defaultValue (bindingReturnShape typeShapes binding)
+        printfn
+            "function %s simple=%s params=[%s] return=%A"
+            binding.Name
+            binding.SimpleName
+            paramSummary
+            returnShape)
+
+let private dumpLoweredFunction entryName functionName paths =
+    let parseTree = parseWithFcsMany paths
+    let typeShapes = collectTypeShapes parseTree
+    let rawBindings =
+        collectModuleBindings parseTree
+        |> List.map parseTopLevelBinding
+        |> List.map (qualifyBindingTypeNames typeShapes)
+    let declaredFunctionShapes =
+        rawBindings
+        |> List.choose (fun binding ->
+            if binding.IsFunction then
+                match bindingReturnShape typeShapes binding with
+                | UnknownValue -> None
+                | shape -> Some(binding.Name, shape)
+            else
+                None)
+        |> Map.ofList
+    let entryArgShapes =
+        rawBindings
+        |> List.tryFind (fun binding -> binding.Name = entryName || binding.SimpleName = entryName)
+        |> Option.map (fun binding ->
+            binding.Params
+            |> List.mapi (fun i _ -> if i = 0 then int32Shape else UnknownValue))
+        |> Option.defaultValue []
+    let topLevelParamShapes, topLevelFunctionShapes =
+        if useFcsTopLevelFunctionShapeInference() then
+            inferTopLevelFunctionParamShapes typeShapes rawBindings entryName entryArgShapes
+        else
+            Map.empty, declaredFunctionShapes
+    let binding =
+        rawBindings
+        |> List.tryFind (fun binding -> binding.Name = functionName || binding.SimpleName = functionName)
+        |> Option.defaultWith (fun () -> failwithf "function '%s' not found" functionName)
+    let inferredArgShapes =
+        Map.tryFind (binding.Name, binding.Params.Length) topLevelParamShapes
+        |> Option.defaultValue []
+    let paramValues = bindingParamValuesWithBody typeShapes binding inferredArgShapes
+    let env = {
+        Constants = lowerEnvConstants typeShapes Map.empty
+        TopValues = Map.empty
+        Locals = Set.ofList binding.Params
+        Values =
+            let values = overlayValueShapes topLevelFunctionShapes Map.empty
+            overlayValueShapes values paramValues
+        FunctionParamShapes = topLevelParamShapes
+        NameAliases = topLevelAliasesForBinding rawBindings binding
+        Types = typeShapes
+        ModulePath = binding.ModulePath
+        OpenedModules = binding.OpenedModules
+    }
+    let lowerBindingBody bodyEnv =
+        if binding.IsMatchLambdaFunction then
+            lowerMatchLambdaBindingBody bodyEnv binding
+        else
+            match bindingReturnShape typeShapes binding, caseName binding.Body with
+            | shape, "Record" when Option.isSome (recordShapeNameAndArgs shape) ->
+                let recordName, _ = recordShapeNameAndArgs shape |> Option.get
+                lowerRecordConstructionWithExpected bodyEnv (Some recordName) binding.Body
+            | _ ->
+                lowerExprWithShape bodyEnv binding.Body
+    let lowered =
+        let lowerRaw bodyEnv =
+            tryLowerParserHelperBody bodyEnv binding
+            |> Option.defaultWith (fun () -> lowerBindingBody bodyEnv)
+        if binding.IsFunction then
+            lowerFunctionBindingBodyWithPatterns env binding lowerRaw
+        else
+            lowerRaw env
+    printfn
+        "lowered-function %s simple=%s params=[%s] shape=%A"
+        binding.Name
+        binding.SimpleName
+        (binding.Params
+         |> List.map (fun name -> sprintf "%s:%A" name (Map.tryFind name paramValues |> Option.defaultValue UnknownValue))
+         |> String.concat ", ")
+        lowered.Shape
+    printfn "%s" (HL.prettyPrint lowered.Expr)
+
 let private usage () =
     eprintfn "usage:"
     eprintfn "  FcsLayoutCompiler <input.fs> <output.mc>"
     eprintfn "  FcsLayoutCompiler --scan <input1.fs> [input2.fs ...]"
     eprintfn "  FcsLayoutCompiler --dump-bindings <input1.fs> [input2.fs ...]"
     eprintfn "  FcsLayoutCompiler --dump-shapes <input.fs>"
+    eprintfn "  FcsLayoutCompiler --dump-type-shapes-many <filter> <input1.fs> [input2.fs ...]"
+    eprintfn "  FcsLayoutCompiler --dump-function-shapes-many <entry> <filter> <input1.fs> [input2.fs ...]"
+    eprintfn "  FcsLayoutCompiler --dump-lowered-function-many <entry> <function> <input1.fs> [input2.fs ...]"
     eprintfn "  FcsLayoutCompiler --check-pinned-contracts"
     eprintfn "  FcsLayoutCompiler --check-fcs-signedness"
     eprintfn "  FcsLayoutCompiler --check-fcs-equality"
@@ -23998,6 +24199,23 @@ let main argv =
             0
         | [| "--dump-shapes"; input |] ->
             Dump.print input
+            0
+        | args when args.Length >= 3 && args.[0] = "--dump-type-shapes-many" ->
+            let filter = args.[1]
+            let inputs = args.[2..] |> Array.toList
+            dumpTypeShapes filter inputs
+            0
+        | args when args.Length >= 4 && args.[0] = "--dump-function-shapes-many" ->
+            let entryName = args.[1]
+            let filter = args.[2]
+            let inputs = args.[3..] |> Array.toList
+            dumpFunctionShapes entryName filter inputs
+            0
+        | args when args.Length >= 4 && args.[0] = "--dump-lowered-function-many" ->
+            let entryName = args.[1]
+            let functionName = args.[2]
+            let inputs = args.[3..] |> Array.toList
+            dumpLoweredFunction entryName functionName inputs
             0
         | [| "--check-pinned-contracts" |] ->
             checkPinnedContracts ()
