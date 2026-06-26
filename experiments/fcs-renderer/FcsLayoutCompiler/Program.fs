@@ -13599,6 +13599,7 @@ and private lowerUnaryFloatMathValue name (value: LoweredExpr) =
 and private adaptCallArgumentForParamShape expectedShape (value: LoweredExpr) =
     match expectedShape with
     | RawFloat64Value -> toRawFloat64Value value
+    | UnknownValue when value.Shape = RawFloat64Value -> boxRawFloat64Bits value.Expr
     | FloatValue when value.Shape = RawFloat64Value -> toFloatValue value
     | FloatValue when isFloatShape value.Shape -> toFloatValue value
     | _ -> value.Expr
@@ -21096,6 +21097,20 @@ let private benchmarkDotnetLayoutComponent componentName iterations =
         | "html-layout-root-computed-map" -> Browser.FcsHtmlLayoutBench.htmlLayoutRootComputedMapBench
         | "html-layout-shallow" -> Browser.FcsHtmlLayoutBench.htmlLayoutShallowBench
         | "html-layout-shallow-parts" -> Browser.FcsHtmlLayoutBench.htmlLayoutShallowPartsBench
+        | "html-layout-root-geometry" -> Browser.FcsHtmlLayoutBench.htmlLayoutRootGeometryBench
+        | "html-layout-root-geometry-components" -> Browser.FcsHtmlLayoutBench.htmlLayoutRootGeometryComponentsBench
+        | "html-layout-root-unoptimized-geometry-components" -> Browser.FcsHtmlLayoutBench.htmlLayoutRootUnoptimizedGeometryComponentsBench
+        | "html-layout-flow-geometry-components" -> Browser.FcsHtmlLayoutBench.htmlLayoutFlowGeometryComponentsBench
+        | "html-layout-flow-then-abs-geometry-components" -> Browser.FcsHtmlLayoutBench.htmlLayoutFlowThenAbsGeometryComponentsBench
+        | "html-layout-viewport-geometry-params" -> Browser.FcsHtmlLayoutBench.htmlLayoutViewportGeometryParamsBench
+        | "float-pipeline-minmax-probe" -> Browser.FcsHtmlLayoutBench.floatPipelineMinMaxProbeBench
+        | "block-auto-width-probe" -> Browser.FcsHtmlLayoutBench.blockAutoWidthProbeBench
+        | "style-defaults-margin-probe" -> Browser.FcsHtmlLayoutBench.styleDefaultsMarginProbeBench
+        | "sides-zero-probe" -> Browser.FcsHtmlLayoutBench.sidesZeroProbeBench
+        | "boxmodel-defaults-margin-probe" -> Browser.FcsHtmlLayoutBench.boxModelDefaultsMarginProbeBench
+        | "style-defaults-branch-probe" -> Browser.FcsHtmlLayoutBench.styleDefaultsBranchProbeBench
+        | "block-auto-raw-width-probe" -> Browser.FcsHtmlLayoutBench.blockAutoRawWidthProbeBench
+        | "mlayoutbox-geometry-record-probe" -> Browser.FcsHtmlLayoutBench.mLayoutBoxGeometryRecordProbeBench
         | "html-layout-root-style-parts" -> Browser.FcsHtmlLayoutBench.htmlLayoutRootStylePartsBench
         | "html-layout-root-style-parts-a360" -> Browser.FcsHtmlLayoutBench.htmlLayoutRootStylePartsA360Bench
         | "html-layout-root-style-parts-a420" -> Browser.FcsHtmlLayoutBench.htmlLayoutRootStylePartsA420Bench

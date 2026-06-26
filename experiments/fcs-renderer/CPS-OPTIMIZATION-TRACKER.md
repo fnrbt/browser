@@ -80,15 +80,28 @@ Matching managed row with the real font cache:
 Interpretation: the updated layout/text source bundle is now compilable and
 executable under FCS-CPS, but the checksum is not an apples-to-apples compiler
 parity claim. FCS still uses `FcsFontCacheStub.fs`, while the managed row uses
-`engine/FontCache.fs`, and the current checksum gap is now known to include an
-open root-geometry problem: the FCS result is missing the `99,800,000,000`
-geometry component present in the managed row. Aggregate slot metadata now treats
-boxed float fields as GC roots, and diagnostics show
-`Browser.IncrementalLayout.MLayoutBox` has typed float fields with rooted stored
-slots. The lowered `scoreRootBoxGeometry` body also projects compact record
-fields 6-9 through `fsharp_private_immutable_field_get`/`to_number` and calls a
-`RawFloat64Value -> int64` `scaled` helper, so the remaining geometry issue is
-likely upstream of the scorer or in runtime float/record-copy behavior.
+`engine/FontCache.fs`. The root-geometry part of the gap has now been reduced to
+a generic F# value-boundary bug: raw float bits were passed into an
+`UnknownValue`/generic helper parameter and then stored in aggregate slots that
+expect boxed F# values. `adaptCallArgumentForParamShape` now boxes
+`RawFloat64Value` arguments when the callee parameter shape is unknown. Focused
+probes for `Sides.zero`, `BoxModel.defaults.Margin`, `Style.defaults.Margin`,
+and block auto width now match managed checksums (`0`, `0`, `0`, and `4,200`).
+
+Latest geometry diagnostic after the generic raw-float boundary fix:
+
+| Entry | HighLang lower | compile | run | speed | checksum | managed checksum |
+|---|---:|---:|---:|---:|---:|---:|
+| `htmlLayoutRootGeometryComponentsBench`, 1 iter | 160.517s | 928.813s | 19.368ms | 51.63/s | 4,200,006,400 | 4,200,006,400 |
+| `htmlLayoutFlowGeometryComponentsBench`, 1 iter | 151.404s | 779.275s | 21.081ms | 47.44/s | 4,200,000,000 | 4,200,001,830 |
+
+The remaining focused layout mismatch is now flow height: width is correct, but
+the flow-only geometry row still reports height `0` where managed .NET reports
+`183.0` before the final root viewport-height clamp. There is also a separate
+static-chain/qualified-name lowering bug: some diagnostic code shaped like
+`Style.Style.defaults.BoxModel.Margin` can lower to a bare `Margin`; this is not
+the active layout path, which reads through a local `style.BoxModel.Margin`, but
+it is still compiler debt.
 
 Compile time is still dominated by HighLang construction, closure conversion,
 CPS/LowIR lowering, and native codegen. The codegen-scale fix in this checkpoint

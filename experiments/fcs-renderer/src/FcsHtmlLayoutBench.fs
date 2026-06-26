@@ -317,6 +317,12 @@ let private scoreRootBoxGeometry (box: IncrementalLayout.MLayoutBox) =
     + scaled box.width * 7L
     + scaled box.height * 11L
 
+let private scoreRootBoxGeometryComponents (box: IncrementalLayout.MLayoutBox) =
+    scaled box.x * 1000000000000000L
+    + scaled box.y * 1000000000000L
+    + scaled box.width * 1000000L
+    + scaled box.height
+
 let private scoreRootBoxChildrenAndStats (box: IncrementalLayout.MLayoutBox) (stats: IncrementalLayout.LayoutStats) =
     int64 box.children.Length * 41L
     + int64 stats.layoutsComputed * 101L
@@ -900,6 +906,271 @@ let private runHtmlLayoutShallowParts html viewportWidth viewportHeight =
     let childrenAndStats = scoreRootBoxChildrenAndStats layoutBox stats
     identity * 1000000000000L + geometry * 1000000L + childrenAndStats
 
+let private runHtmlLayoutRootGeometry html viewportWidth viewportHeight =
+    let parsed = HtmlParser.parse html
+    let factory = MutableDom.createFactory ()
+    let root = MutableDom.fromDomNode factory parsed
+    let stylesheet = CssParser.parse cssFixture
+    let ctx =
+        {
+            Units.Context.defaults with
+                ViewportWidth = viewportWidth
+                ViewportHeight = viewportHeight
+                ContainingWidth = Some viewportWidth
+                ContainingHeight = Some viewportHeight
+        }
+    let stats = IncrementalLayout.createStats ()
+    let (layoutBox, _layoutCache, _indexed, _styleCache) =
+        IncrementalLayout.layoutRootOptimized
+            root
+            viewportWidth
+            viewportHeight
+            stylesheet
+            ctx
+            Map.empty
+            stats
+    scoreRootBoxGeometry layoutBox
+
+let private runHtmlLayoutRootGeometryComponents html viewportWidth viewportHeight =
+    let parsed = HtmlParser.parse html
+    let factory = MutableDom.createFactory ()
+    let root = MutableDom.fromDomNode factory parsed
+    let stylesheet = CssParser.parse cssFixture
+    let ctx =
+        {
+            Units.Context.defaults with
+                ViewportWidth = viewportWidth
+                ViewportHeight = viewportHeight
+                ContainingWidth = Some viewportWidth
+                ContainingHeight = Some viewportHeight
+        }
+    let stats = IncrementalLayout.createStats ()
+    let (layoutBox, _layoutCache, _indexed, _styleCache) =
+        IncrementalLayout.layoutRootOptimized
+            root
+            viewportWidth
+            viewportHeight
+            stylesheet
+            ctx
+            Map.empty
+            stats
+    scoreRootBoxGeometryComponents layoutBox
+
+let private runHtmlLayoutRootUnoptimizedGeometryComponents html viewportWidth viewportHeight =
+    let parsed = HtmlParser.parse html
+    let factory = MutableDom.createFactory ()
+    let root = MutableDom.fromDomNode factory parsed
+    let stylesheet = CssParser.parse cssFixture
+    let ctx =
+        {
+            Units.Context.defaults with
+                ViewportWidth = viewportWidth
+                ViewportHeight = viewportHeight
+                ContainingWidth = Some viewportWidth
+                ContainingHeight = Some viewportHeight
+        }
+    let stats = IncrementalLayout.createStats ()
+    let layoutBox, _layoutCache =
+        IncrementalLayout.layoutRoot
+            root
+            viewportWidth
+            viewportHeight
+            stylesheet
+            ctx
+            Map.empty
+            stats
+    scoreRootBoxGeometryComponents layoutBox
+
+let private runHtmlLayoutFlowGeometryComponents html viewportWidth viewportHeight =
+    let parsed = HtmlParser.parse html
+    let factory = MutableDom.createFactory ()
+    let root = MutableDom.fromDomNode factory parsed
+    let stylesheet = CssParser.parse cssFixture
+    let indexed = Cascade.indexStylesheetWithOrigin stylesheet Cascade.documentUaRuleCount
+    let styleCache = Cascade.createStyleCache ()
+    let ctx =
+        {
+            Units.Context.defaults with
+                ViewportWidth = viewportWidth
+                ViewportHeight = viewportHeight
+                ContainingWidth = Some viewportWidth
+                ContainingHeight = Some viewportHeight
+        }
+    let stats = IncrementalLayout.createStats ()
+    let layoutBox, _layoutCache =
+        IncrementalLayout.layoutIncremental
+            root
+            viewportWidth
+            Map.empty
+            stylesheet
+            ctx
+            Map.empty
+            stats
+            None
+            (Some indexed)
+            (Some styleCache)
+            []
+            []
+            []
+            []
+    scoreRootBoxGeometryComponents layoutBox
+
+let private runHtmlLayoutFlowThenAbsGeometryComponents html viewportWidth viewportHeight =
+    let parsed = HtmlParser.parse html
+    let factory = MutableDom.createFactory ()
+    let root = MutableDom.fromDomNode factory parsed
+    let stylesheet = CssParser.parse cssFixture
+    let indexed = Cascade.indexStylesheetWithOrigin stylesheet Cascade.documentUaRuleCount
+    let styleCache = Cascade.createStyleCache ()
+    let ctx =
+        {
+            Units.Context.defaults with
+                ViewportWidth = viewportWidth
+                ViewportHeight = viewportHeight
+                ContainingWidth = Some viewportWidth
+                ContainingHeight = Some viewportHeight
+        }
+    let stats = IncrementalLayout.createStats ()
+    let layoutBox, _layoutCache =
+        IncrementalLayout.layoutIncremental
+            root
+            viewportWidth
+            Map.empty
+            stylesheet
+            ctx
+            Map.empty
+            stats
+            None
+            (Some indexed)
+            (Some styleCache)
+            []
+            []
+            []
+            []
+    let rootContainingBlock = IncrementalLayout.ContainingBlock.viewport viewportWidth viewportHeight
+    let positionedBox = IncrementalLayout.positionAbsoluteElements layoutBox rootContainingBlock 0.0 0.0 viewportWidth viewportHeight
+    let finalBox = { positionedBox with height = max positionedBox.height viewportHeight }
+    scoreRootBoxGeometryComponents finalBox
+
+let private runHtmlLayoutViewportGeometryParams viewportWidth viewportHeight =
+    scaled viewportWidth * 1000000L + scaled viewportHeight
+
+let private runFloatPipelineMinMaxProbe () =
+    let rawWidth = 388.0
+    let maxW = System.Double.MaxValue
+    let minW = 0.0
+    scaled (rawWidth |> min maxW |> max minW)
+
+let private runBlockAutoWidthProbe () =
+    let style = Style.Style.defaults
+    let padding = style.BoxModel.Padding
+    let border = style.BoxModel.Border
+    let borderH = border.Left.Width + border.Right.Width
+    let margin = style.BoxModel.Margin
+    let availWidth = 420.0
+    let contentWidth = 183.0
+    let rawWidth =
+        match style.Width with
+        | Some w ->
+            match style.BoxModel.BoxSizing with
+            | BoxModel.ContentBox -> w + padding.Left + padding.Right + borderH
+            | BoxModel.BorderBox -> w
+        | None ->
+            let shrinkToFitMode = availWidth > 50000.0
+            let isOutOfFlow = style.Position = Style.Absolute || style.Position = Style.Fixed
+            let isFloated = style.Float <> Style.FloatNone
+            match style.WidthKeyword with
+            | Some Style.MaxContent | Some Style.MinContent -> contentWidth
+            | Some Style.FitContent -> min contentWidth availWidth
+            | None ->
+                match style.Display with
+                | Style.Block when not shrinkToFitMode && not isOutOfFlow && not isFloated ->
+                    availWidth - margin.Left - margin.Right
+                | _ -> min contentWidth availWidth
+    let width =
+        let minW =
+            match style.BoxModel.MinWidth with
+            | Some w ->
+                match style.BoxModel.BoxSizing with
+                | BoxModel.ContentBox -> w + padding.Left + padding.Right + borderH
+                | BoxModel.BorderBox -> w
+            | None -> 0.0
+        let maxW =
+            match style.BoxModel.MaxWidth with
+            | Some w ->
+                match style.BoxModel.BoxSizing with
+                | BoxModel.ContentBox -> w + padding.Left + padding.Right + borderH
+                | BoxModel.BorderBox -> w
+            | None -> System.Double.MaxValue
+        rawWidth |> min maxW |> max minW
+    scaled width
+
+let private runStyleDefaultsMarginProbe () =
+    let style = Style.Style.defaults
+    let boxModel = style.BoxModel
+    let margin = boxModel.Margin
+    scaled margin.Top * 1000000000L
+    + scaled margin.Right * 1000000L
+    + scaled margin.Bottom * 1000L
+    + scaled margin.Left
+
+let private scoreSides (sides: BoxModel.Sides<float>) =
+    scaled sides.Top * 1000000000L
+    + scaled sides.Right * 1000000L
+    + scaled sides.Bottom * 1000L
+    + scaled sides.Left
+
+let private runSidesZeroProbe () =
+    let sides = BoxModel.Sides.zero
+    scoreSides sides
+
+let private runBoxModelDefaultsMarginProbe () =
+    let boxModel = BoxModel.BoxModel.defaults
+    let margin = boxModel.Margin
+    scoreSides margin
+
+let private runStyleDefaultsBranchProbe () =
+    let style = Style.Style.defaults
+    (if style.Width.IsNone then 1L else 0L) * 100000L
+    + (if style.WidthKeyword.IsNone then 1L else 0L) * 10000L
+    + (if style.Display = Style.Block then 1L else 0L) * 1000L
+    + (if style.Position = Style.Static then 1L else 0L) * 100L
+    + (if style.Float = Style.FloatNone then 1L else 0L) * 10L
+    + (if style.BoxModel.MaxWidth.IsNone then 1L else 0L)
+
+let private runBlockAutoRawWidthProbe () =
+    let style = Style.Style.defaults
+    let margin = style.BoxModel.Margin
+    let availWidth = 420.0
+    let contentWidth = 183.0
+    let rawWidth =
+        let shrinkToFitMode = availWidth > 50000.0
+        let isOutOfFlow = style.Position = Style.Absolute || style.Position = Style.Fixed
+        let isFloated = style.Float <> Style.FloatNone
+        match style.Display with
+        | Style.Block when not shrinkToFitMode && not isOutOfFlow && not isFloated ->
+            availWidth - margin.Left - margin.Right
+        | _ -> min contentWidth availWidth
+    scaled rawWidth
+
+let private runMLayoutBoxGeometryRecordProbe () =
+    let box: IncrementalLayout.MLayoutBox =
+        {
+            nodeId = 1
+            tag = "main"
+            text = None
+            attrs = Map.empty
+            computed = Map.empty
+            style = Style.Style.defaults
+            x = 0.0
+            y = 0.0
+            width = 420.0
+            height = 640.0
+            children = []
+            recomputed = true
+        }
+    scoreRootBoxGeometryComponents box
+
 let private runHtmlLayoutFirstChildShallow html viewportWidth viewportHeight =
     let parsed = HtmlParser.parse html
     let factory = MutableDom.createFactory ()
@@ -1132,6 +1403,65 @@ let htmlLayoutShallowPartsBench (iterations: int) =
         let html = if i % 2 = 0 then htmlA else htmlB
         let width = if i % 3 = 0 then 420.0 else 360.0
         runHtmlLayoutShallowParts html width 640.0)
+
+let htmlLayoutRootGeometryBench (iterations: int) =
+    runBench iterations (fun i ->
+        let html = if i % 2 = 0 then htmlA else htmlB
+        let width = if i % 3 = 0 then 420.0 else 360.0
+        runHtmlLayoutRootGeometry html width 640.0)
+
+let htmlLayoutRootGeometryComponentsBench (iterations: int) =
+    runBench iterations (fun i ->
+        let html = if i % 2 = 0 then htmlA else htmlB
+        let width = if i % 3 = 0 then 420.0 else 360.0
+        runHtmlLayoutRootGeometryComponents html width 640.0)
+
+let htmlLayoutRootUnoptimizedGeometryComponentsBench (iterations: int) =
+    runBench iterations (fun i ->
+        let html = if i % 2 = 0 then htmlA else htmlB
+        let width = if i % 3 = 0 then 420.0 else 360.0
+        runHtmlLayoutRootUnoptimizedGeometryComponents html width 640.0)
+
+let htmlLayoutFlowGeometryComponentsBench (iterations: int) =
+    runBench iterations (fun i ->
+        let html = if i % 2 = 0 then htmlA else htmlB
+        let width = if i % 3 = 0 then 420.0 else 360.0
+        runHtmlLayoutFlowGeometryComponents html width 640.0)
+
+let htmlLayoutFlowThenAbsGeometryComponentsBench (iterations: int) =
+    runBench iterations (fun i ->
+        let html = if i % 2 = 0 then htmlA else htmlB
+        let width = if i % 3 = 0 then 420.0 else 360.0
+        runHtmlLayoutFlowThenAbsGeometryComponents html width 640.0)
+
+let htmlLayoutViewportGeometryParamsBench (iterations: int) =
+    runBench iterations (fun i ->
+        let width = if i % 3 = 0 then 420.0 else 360.0
+        runHtmlLayoutViewportGeometryParams width 640.0)
+
+let floatPipelineMinMaxProbeBench (iterations: int) =
+    runBench iterations (fun _ -> runFloatPipelineMinMaxProbe ())
+
+let blockAutoWidthProbeBench (iterations: int) =
+    runBench iterations (fun _ -> runBlockAutoWidthProbe ())
+
+let styleDefaultsMarginProbeBench (iterations: int) =
+    runBench iterations (fun _ -> runStyleDefaultsMarginProbe ())
+
+let sidesZeroProbeBench (iterations: int) =
+    runBench iterations (fun _ -> runSidesZeroProbe ())
+
+let boxModelDefaultsMarginProbeBench (iterations: int) =
+    runBench iterations (fun _ -> runBoxModelDefaultsMarginProbe ())
+
+let styleDefaultsBranchProbeBench (iterations: int) =
+    runBench iterations (fun _ -> runStyleDefaultsBranchProbe ())
+
+let blockAutoRawWidthProbeBench (iterations: int) =
+    runBench iterations (fun _ -> runBlockAutoRawWidthProbe ())
+
+let mLayoutBoxGeometryRecordProbeBench (iterations: int) =
+    runBench iterations (fun _ -> runMLayoutBoxGeometryRecordProbe ())
 
 let htmlLayoutFirstChildShallowBench (iterations: int) =
     runBench iterations (fun i ->

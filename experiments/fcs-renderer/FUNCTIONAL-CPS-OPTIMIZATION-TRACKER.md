@@ -103,10 +103,14 @@ far enough to lower `+`, `*`, `/`, comparisons, `sqrt`, and unary negation to
 raw float intrinsics, then converting at explicit boundaries. The concrete bugs
 found were boundary bugs: direct F# helper calls needed argument adaptation when
 callee parameter inference chose raw float but the caller held a tagged value,
-and F# array stores needed to box raw float values before writing root aggregate
-slots. Keep this as evidence for richer typed/source metadata before whole
-program rewrites; do not let one HighLang node mean different things depending
-on whether it came from JS or F#.
+generic/unknown F# helper parameters needed raw floats boxed before being stored
+as ordinary values, and F# array stores needed to box raw float values before
+writing root aggregate slots. The layout `Sides.zero`/default-margin regression
+was the generic-boundary version of this: `Sides.uniform 0.0` accepted an
+unknown/generic value parameter, so raw `0.0` bits were stored where later code
+expected boxed F# numbers. Keep this as evidence for richer typed/source
+metadata before whole program rewrites; do not let one HighLang node mean
+different things depending on whether it came from JS or F#.
 
 A follow-up semantics cleanup split condition forms explicitly: JS-bool
 branches, raw F#/helper scalar-bool branches, and JS truthiness branches now
