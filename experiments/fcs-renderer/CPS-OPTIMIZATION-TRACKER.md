@@ -50,13 +50,36 @@ lowers through F# list length, with `--check-fcs-map-ops` guarding the contract.
 Focused probes split root-only, recursive shape, attrs, and styles; the original
 full mutable DOM row now matches .NET.
 
-`htmlLayoutShallowBench` still does not complete as a runtime row. With a
-480-second timeout it reaches codegen after CPS/lowering, compiles more than 300
-of 382 LowIR functions, then times out in the codegen tail. The current largest
-observed hotspot is `Browser.Cascade.valueToStyle` codegen: about 52.7s,
-29,824-byte frame, 12,640 blocks, and 190,831 structured-flatten calls. Treat
-this as the next compiler code-shape/codegen-scale blocker, not a proven layout
-runtime checksum failure.
+The wider HTML layout/text bundle now compiles and runs through FCS-CPS when
+fed the current source list (`../text/bidi/Bidi.Core.fsproj`, HTML/CSS/layout
+engine files, `TextLayout.fs`, mutable-DOM/font stubs, cascade, incremental
+layout, and `FcsHtmlLayoutBench.fs`). The full
+`htmlLayoutShallowPartsBench 1` run is still a compiler-scale probe, not a
+parity row: FCS uses `FcsFontCacheStub.fs`, while the managed
+`--benchmark-dotnet-layout html-layout-shallow-parts 1` row uses
+`engine/FontCache.fs` through `Engine.fsproj`.
+
+Latest warm-snapshot FCS sample:
+
+| Entry | HighLang lower | compile | run | speed | checksum |
+|---|---:|---:|---:|---:|---:|
+| `htmlLayoutShallowPartsBench`, stub font cache, 1 iter | 154.542s | 732.052s | 29.763ms | 33.60/s | 154,000,000,001,092 |
+
+Matching managed row with the real font cache:
+
+| Entry | run | speed | checksum |
+|---|---:|---:|---:|
+| `html-layout-shallow-parts`, 1 iter | 3.990ms | 250.62/s | 154,099,800,001,092 |
+
+Interpretation: the updated layout/text source bundle is now compilable and
+executable under FCS-CPS, but the checksum is not an apples-to-apples compiler
+parity claim until the FCS path uses the same font/text measurement semantics.
+Compile time is still dominated by HighLang construction, closure conversion,
+CPS/LowIR lowering, and native codegen. The codegen-scale fix in this checkpoint
+removed repeated label-live-in computation from per-function safepoint analysis
+and made the 749-function layout bundle finish codegen; `layoutIncrementalWithBidi`
+still generated a 167,328-byte frame, 144,844 codegen blocks, and 1.58M
+structured-flatten calls, so it remains the next code-shape hotspot.
 
 Status: the current completed parser rows clear the 70% .NET yardstick with
 stable checksums, and CSS parse is semantically correct on the completed

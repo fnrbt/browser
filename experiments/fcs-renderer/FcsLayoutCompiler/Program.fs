@@ -3587,18 +3587,24 @@ let private inferRecordCopyParamShapes (types: TypeShapes) (paramNames: string l
     let mergeShape name shape acc =
         let existing = Map.tryFind name acc |> Option.defaultValue UnknownValue
         Map.add name (mergeValueShape existing shape) acc
-    let childExprs expr =
-        unionCaseAndFields expr
-        |> snd
-        |> List.collect (snd >> immediateSynExprChildren)
-    let rec collect expr acc =
-        match caseName expr with
+    let childExprsFromFields fields =
+        fields |> List.collect (snd >> immediateSynExprChildren)
+    let pushChildren (work: System.Collections.Generic.Stack<obj>) children =
+        for child in List.rev children do
+            work.Push(child)
+
+    let work = System.Collections.Generic.Stack<obj>()
+    work.Push(body)
+    let mutable shapes = Map.empty
+    while work.Count > 0 do
+        let expr = work.Pop()
+        let case, fields = unionCaseAndFields expr
+        match case with
         | "Lambda"
         | "MatchLambda" ->
-            acc
+            ()
         | "Record" ->
-            let _, fields = unionCaseAndFields expr
-            let acc =
+            shapes <-
                 match tryRecordCopyExpr fields |> Option.bind trySingleLocalIdent with
                 | Some copyName when Set.contains copyName paramSet ->
                     try
@@ -3617,19 +3623,19 @@ let private inferRecordCopyParamShapes (types: TypeShapes) (paramNames: string l
                         | Some record ->
                             if traceFcsLocalFunctionShapeInference() then
                                 eprintfn "[fcs-record-copy-shapes] copy=%s record=%s" copyName record.Name
-                            mergeShape copyName (RecordValue record.Name) acc
+                            mergeShape copyName (RecordValue record.Name) shapes
                         | None ->
                             if traceFcsLocalFunctionShapeInference() then
                                 eprintfn "[fcs-record-copy-shapes] copy=%s record=<none>" copyName
-                            acc
+                            shapes
                     with _ ->
-                        acc
+                        shapes
                 | _ ->
-                    acc
-            childExprs expr |> List.fold (fun acc child -> collect child acc) acc
+                    shapes
+            pushChildren work (childExprsFromFields fields)
         | _ ->
-            childExprs expr |> List.fold (fun acc child -> collect child acc) acc
-    collect body Map.empty
+            pushChildren work (childExprsFromFields fields)
+    shapes
 
 let private bindingParamValuesWithBody types binding overrideShapes =
     let baseValues = bindingParamValues types binding overrideShapes
@@ -21231,7 +21237,14 @@ let private benchmarkFcsParserEntry input entryName fixtureName iterations =
     benchmarkFcsParserEntrySources [input] entryName fixtureName iterations
 
 let private benchmarkFcsLayoutEntrySources inputs entryName iterations =
+    let trace = envFlagEnabled "JS_FCS_LAYOUT_BENCH_TRACE"
+    let stageSw = System.Diagnostics.Stopwatch.StartNew()
+    let logStage name =
+        if trace then
+            eprintfn "[fcs-layout-bench] %s at %dms" name stageSw.ElapsedMilliseconds
+    logStage "parse-start"
     let parseTree = parseWithFcsMany inputs
+    logStage "parse-done"
     let sw = System.Diagnostics.Stopwatch.StartNew()
     let hl =
         buildHighLangEntry
@@ -21239,7 +21252,9 @@ let private benchmarkFcsLayoutEntrySources inputs entryName iterations =
             entryName
             [ intLit (int64 iterations) ]
     let lowerMs = sw.ElapsedMilliseconds
+    logStage (sprintf "highlang-done lowerMs=%d" lowerMs)
     let jit = Js.Program.ensureJitInitialized()
+    logStage "jit-init-done"
     let backend = X64Backend() :> IBackend
     let compileSw = System.Diagnostics.Stopwatch.StartNew()
     let addr, wholeProgram =
@@ -21248,9 +21263,11 @@ let private benchmarkFcsLayoutEntrySources inputs entryName iterations =
             Js.Compile.Compile.compileIRToMachineCodeWithOptimizationContract optimizationContract backend jit hl.Main, wholeProgram)
     let func = Marshal.GetDelegateForFunctionPointer<Js.Compile.Compile.CompiledFuncWithHeap>(addr)
     compileSw.Stop()
+    logStage (sprintf "compile-done compileMs=%.3f" compileSw.Elapsed.TotalMilliseconds)
     let runSw = System.Diagnostics.Stopwatch.StartNew()
     let checksum = Js.Compile.Compile.runWithHeapNamed "fcs-layout-entry-benchmark" func
     runSw.Stop()
+    logStage (sprintf "run-done runMs=%.3f" runSw.Elapsed.TotalMilliseconds)
     let runsPerSec =
         if runSw.Elapsed.TotalSeconds <= 0.0 then 0.0
         else float iterations / runSw.Elapsed.TotalSeconds

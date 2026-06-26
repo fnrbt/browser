@@ -4,11 +4,94 @@ module Browser.TextLayout
 open Browser.Style
 
 let private reverseTextElements (text: string) : string =
-    let e = System.Globalization.StringInfo.GetTextElementEnumerator(text)
+    let scalarAt (index: int) =
+        let high = text.[index]
+        if System.Char.IsHighSurrogate high
+           && index + 1 < text.Length
+           && System.Char.IsLowSurrogate text.[index + 1] then
+            0x10000 + (((int high) - 0xD800) <<< 10) + ((int text.[index + 1]) - 0xDC00), index + 2
+        else
+            int high, index + 1
+    let isControlBreak =
+        function
+        | Unicode.GraphemeClusterBreak.CR
+        | Unicode.GraphemeClusterBreak.LF
+        | Unicode.GraphemeClusterBreak.Control -> true
+        | _ -> false
+    let isHangulLead =
+        function
+        | Unicode.GraphemeClusterBreak.L -> true
+        | _ -> false
+    let isHangulVowel =
+        function
+        | Unicode.GraphemeClusterBreak.V
+        | Unicode.GraphemeClusterBreak.LV -> true
+        | _ -> false
+    let isHangulTail =
+        function
+        | Unicode.GraphemeClusterBreak.T -> true
+        | _ -> false
+
+    let starts = ResizeArray<int>()
+    starts.Add(0)
+    let mutable index = 0
+    let mutable previous = None
+    let mutable regionalRun = 0
+    let mutable clusterHasExtendedPictographic = false
+    let mutable zwjAfterExtendedPictographic = false
+    while index < text.Length do
+        let start = index
+        let codePoint, nextIndex = scalarAt index
+        let current = Unicode.Ucd.graphemeClusterBreak codePoint
+        match previous with
+        | None -> ()
+        | Some prev ->
+            let shouldBreak =
+                match prev, current with
+                | Unicode.GraphemeClusterBreak.CR, Unicode.GraphemeClusterBreak.LF -> false
+                | _ when isControlBreak prev || isControlBreak current -> true
+                | _ when isHangulLead prev
+                         && (isHangulLead current || isHangulVowel current) -> false
+                | _ when isHangulVowel prev
+                         && (isHangulVowel current || isHangulTail current) -> false
+                | Unicode.GraphemeClusterBreak.LVT, current when isHangulTail current -> false
+                | _ when current = Unicode.GraphemeClusterBreak.Extend
+                         || current = Unicode.GraphemeClusterBreak.ZWJ
+                         || current = Unicode.GraphemeClusterBreak.SpacingMark -> false
+                | Unicode.GraphemeClusterBreak.Prepend, _ -> false
+                | Unicode.GraphemeClusterBreak.Regional_Indicator, Unicode.GraphemeClusterBreak.Regional_Indicator
+                    when regionalRun % 2 = 1 -> false
+                | Unicode.GraphemeClusterBreak.ZWJ, _ when zwjAfterExtendedPictographic
+                                                          && Unicode.Ucd.isExtendedPictographic codePoint -> false
+                | _ -> true
+            if shouldBreak then
+                starts.Add(start)
+                regionalRun <- 0
+                clusterHasExtendedPictographic <- false
+                zwjAfterExtendedPictographic <- false
+
+        if current = Unicode.GraphemeClusterBreak.Regional_Indicator then
+            regionalRun <- regionalRun + 1
+        elif current <> Unicode.GraphemeClusterBreak.Extend
+             && current <> Unicode.GraphemeClusterBreak.ZWJ then
+            regionalRun <- 0
+
+        if Unicode.Ucd.isExtendedPictographic codePoint then
+            clusterHasExtendedPictographic <- true
+        if current = Unicode.GraphemeClusterBreak.ZWJ then
+            zwjAfterExtendedPictographic <- clusterHasExtendedPictographic
+        elif current <> Unicode.GraphemeClusterBreak.Extend then
+            zwjAfterExtendedPictographic <- false
+
+        previous <- Some current
+        index <- nextIndex
+
     let parts = ResizeArray<string>()
-    while e.MoveNext() do
-        parts.Add(e.GetTextElement())
-    parts |> Seq.rev |> String.concat ""
+    for i = starts.Count - 1 downto 0 do
+        let start = starts.[i]
+        let finish = if i + 1 < starts.Count then starts.[i + 1] else text.Length
+        parts.Add(text.Substring(start, finish - start))
+    parts |> String.concat ""
 
 /// Reorder a logical-order string to visual (display) order using the Unicode
 /// Bidirectional Algorithm (UAX #9, via the Bidi library). Cheap no-op when the
