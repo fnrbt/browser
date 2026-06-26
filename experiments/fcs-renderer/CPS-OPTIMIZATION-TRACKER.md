@@ -90,12 +90,20 @@ expect boxed F# values. `adaptCallArgumentForParamShape` now boxes
 probes for `Sides.zero`, `BoxModel.defaults.Margin`, `Style.defaults.Margin`,
 and block auto width now match managed checksums (`0`, `0`, `0`, and `4,200`).
 
-Latest geometry diagnostic after the generic raw-float boundary fix:
+Geometry diagnostic after the generic raw-float boundary fix under the old
+default-raw path:
 
 | Entry | HighLang lower | compile | run | speed | checksum | managed checksum |
 |---|---:|---:|---:|---:|---:|---:|
 | `htmlLayoutRootGeometryComponentsBench`, 1 iter | 160.517s | 928.813s | 19.368ms | 51.63/s | 4,200,006,400 | 4,200,006,400 |
 | `htmlLayoutFlowGeometryComponentsBench`, 1 iter | 151.404s | 779.275s | 21.081ms | 47.44/s | 4,200,000,000 | 4,200,001,830 |
+
+After making tagged-float lowering the default, the broader flow geometry row
+also matches managed .NET:
+
+| Entry | HighLang lower | compile | run | speed | FCS checksum | managed speed | managed checksum |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `htmlLayoutFlowGeometryComponentsBench`, 1 iter | 221.749s | 330.747s | 20.338ms | 49.17/s | 4,200,001,830 | 280.11/s | 4,200,001,830 |
 
 Under the old default-raw float path, the remaining focused layout mismatch was
 flow height: width was correct, but the flow-only geometry row reported height
