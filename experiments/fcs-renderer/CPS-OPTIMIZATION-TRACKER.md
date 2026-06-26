@@ -55,40 +55,41 @@ fed the current source list (`../text/bidi/Bidi.Core.fsproj`, `DrawOp.fs`,
 `SvgPath.fs`, `Svg.fs`, DOM/mutable-DOM, `ParserCombinators.fs`, HTML/CSS
 parsers, `BoxModel.fs`, `Style.fs`, `Units.fs`, the font-cache stub,
 `MathLayout.fs`, `TextLayout.fs`, cascade, incremental layout, and
-`FcsHtmlLayoutBench.fs`). The full
-`htmlLayoutShallowPartsBench 1` run is still a compiler-scale probe, not a
-parity row: FCS uses `FcsFontCacheStub.fs`, while the managed
-`--benchmark-dotnet-layout html-layout-shallow-parts 1` row uses
-`engine/FontCache.fs` through `Engine.fsproj`.
+`FcsHtmlLayoutBench.fs`). Under the default tagged-float path, the full
+`htmlLayoutShallowPartsBench 1` row now matches the managed
+`--benchmark-dotnet-layout html-layout-shallow-parts 1` checksum on the current
+fixture.
 
-Latest warm-snapshot FCS sample:
+Latest broad FCS sample:
 
 | Entry | HighLang lower | compile | run | speed | checksum |
 |---|---:|---:|---:|---:|---:|
-| `htmlLayoutShallowPartsBench`, stub font cache, 1 iter | 154.542s | 732.052s | 29.763ms | 33.60/s | 154,000,000,001,092 |
+| `htmlLayoutShallowPartsBench`, 1 iter | 225.477s | 358.755s | 27.085ms | 36.92/s | 154,099,800,001,092 |
 
-Latest diagnostic rerun after the aggregate-slot root metadata fix:
+Historical raw-float/stub diagnostic reruns before the tagged default:
 
 | Entry | HighLang lower | compile | run | speed | checksum |
 |---|---:|---:|---:|---:|---:|
 | `htmlLayoutShallowPartsBench`, stub font cache, 1 iter | 175.062s | 711.359s | 23.935ms | 41.78/s | 154,000,000,001,092 |
+| `htmlLayoutShallowPartsBench`, stub font cache, 1 iter | 154.542s | 732.052s | 29.763ms | 33.60/s | 154,000,000,001,092 |
 
-Matching managed row with the real font cache:
+Matching managed row:
 
 | Entry | run | speed | checksum |
 |---|---:|---:|---:|
-| `html-layout-shallow-parts`, 1 iter | 3.990ms | 250.62/s | 154,099,800,001,092 |
+| `html-layout-shallow-parts`, 1 iter | 3.762ms | 265.83/s | 154,099,800,001,092 |
 
 Interpretation: the updated layout/text source bundle is now compilable and
-executable under FCS-CPS, but the checksum is not an apples-to-apples compiler
-parity claim. FCS still uses `FcsFontCacheStub.fs`, while the managed row uses
-`engine/FontCache.fs`. The root-geometry part of the gap has now been reduced to
-a generic F# value-boundary bug: raw float bits were passed into an
-`UnknownValue`/generic helper parameter and then stored in aggregate slots that
-expect boxed F# values. `adaptCallArgumentForParamShape` now boxes
-`RawFloat64Value` arguments when the callee parameter shape is unknown. Focused
-probes for `Sides.zero`, `BoxModel.defaults.Margin`, `Style.defaults.Margin`,
-and block auto width now match managed checksums (`0`, `0`, `0`, and `4,200`).
+executable under FCS-CPS with checksum parity for this broad shallow fixture.
+Runtime is still far behind managed .NET on this row (`36.92/s` vs `265.83/s`),
+and compile time/code size are the real pain points (`358.755s`, 10.52MB,
+125,743 labels). The old root-geometry gap was reduced to a generic F#
+value-boundary bug: raw float bits were passed into an `UnknownValue`/generic
+helper parameter and then stored in aggregate slots that expect boxed F# values.
+`adaptCallArgumentForParamShape` now boxes `RawFloat64Value` arguments when the
+callee parameter shape is unknown. Focused probes for `Sides.zero`,
+`BoxModel.defaults.Margin`, `Style.defaults.Margin`, and block auto width now
+match managed checksums (`0`, `0`, `0`, and `4,200`).
 
 Geometry diagnostic after the generic raw-float boundary fix under the old
 default-raw path:
