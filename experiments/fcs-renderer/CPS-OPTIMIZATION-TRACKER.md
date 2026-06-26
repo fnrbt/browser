@@ -107,6 +107,23 @@ score. The existing second-root-child first-grandchild flow probe matches under
 default tagged floats; the remaining delta is likely in an optimized-layout
 descendant path not covered by the flow-only `layoutIncremental` probes.
 
+Latest optimized-layout diagnostics narrow that further:
+
+| Entry | FCS checksum | managed checksum | status |
+|---|---:|---:|---|
+| `htmlLayoutOptimizedChildDepthDeltaPackBench`, 1 iter | 46,656 | 47,653 | remaining 997-point gap |
+| `htmlLayoutOptimizedSecondChildGrandchildScorePackBench`, 1 iter | 1,046,697,000,000 | 1,046,697,000,000 | match |
+
+The second row decodes as second direct child grandchild count `1`, first
+grandchild depth-0 score `46,697`, and no second grandchild. That means the
+second child's optimized grandchild data itself matches, while the depth-delta
+scorer still exposes the 997-point difference. Focused small FCS probes for
+mutual recursive index increment, two-cons list pattern matching, and a
+three-parameter recursive index loop all match managed .NET, so this is not yet
+evidence of a broad cons-pattern or recursive-call lowering bug. Continue from
+the optimized depth scorer and layoutRootOptimized child path rather than the
+flow-only layoutIncremental probes.
+
 Geometry diagnostic after the generic raw-float boundary fix under the old
 default-raw path:
 

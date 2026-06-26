@@ -21440,11 +21440,16 @@ let private benchmarkDotnetLayoutComponent componentName iterations =
         | "html-layout-main-cascaded-length-presence" -> Browser.FcsHtmlLayoutBench.htmlLayoutMainCascadedLengthPresenceBench
         | "html-layout-first-child-shallow" -> Browser.FcsHtmlLayoutBench.htmlLayoutFirstChildShallowBench
         | "html-layout-direct-children-shallow" -> Browser.FcsHtmlLayoutBench.htmlLayoutDirectChildrenShallowBench
+        | "html-layout-optimized-child-depth-delta-pack" -> Browser.FcsHtmlLayoutBench.htmlLayoutOptimizedChildDepthDeltaPackBench
+        | "html-layout-optimized-second-child-grandchild-score-pack" -> Browser.FcsHtmlLayoutBench.htmlLayoutOptimizedSecondChildGrandchildScorePackBench
         | "html-layout-depth2" -> Browser.FcsHtmlLayoutBench.htmlLayoutDepth2Bench
         | "html-layout-depth4" -> Browser.FcsHtmlLayoutBench.htmlLayoutDepth4Bench
         | "html-layout" -> Browser.FcsHtmlLayoutBench.htmlLayoutBench
         | "set-constructor" -> Browser.FcsSetConstructorBench.setConstructorBench
         | "environment-default" -> Browser.FcsSetConstructorBench.environmentDefaultBench
+        | "mutual-rec-index" -> Browser.FcsSetConstructorBench.mutualRecIndexBench
+        | "two-cons-list-pattern" -> Browser.FcsSetConstructorBench.twoConsListPatternBench
+        | "tri-param-rec-index" -> Browser.FcsSetConstructorBench.triParamRecIndexBench
         | "option-isnone" -> Browser.FcsSetConstructorBench.optionIsNoneBench
         | "option-isnone-chain" -> Browser.FcsSetConstructorBench.optionIsNoneBooleanChainBench
         | "option-isnone-qualified-tuple" -> Browser.FcsSetConstructorBench.optionIsNoneQualifiedTupleBench

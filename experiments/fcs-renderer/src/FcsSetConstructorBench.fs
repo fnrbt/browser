@@ -45,6 +45,73 @@ let environmentDefaultBench (iterations: int) =
         i <- i + 1
     checksum
 
+let rec private mutualRecIndexRoot values =
+    mutualRecIndexLoop 1 values
+
+and private mutualRecIndexLoop index values =
+    match values with
+    | [] -> 0L
+    | value :: rest ->
+        int64 index * 997L + int64 value * 17L + mutualRecIndexLoop (index + 1) rest
+
+let mutualRecIndexBench (iterations: int) =
+    let mutable checksum = 0L
+    let mutable i = 0
+    while i < iterations do
+        let values =
+            if i % 2 = 0 then
+                [3; 5]
+            else
+                [7; 11; 13]
+        checksum <- checksum + mutualRecIndexRoot values
+        i <- i + 1
+    checksum
+
+let twoConsListPatternBench (iterations: int) =
+    let mutable checksum = 0L
+    let mutable i = 0
+    while i < iterations do
+        let values =
+            if i % 3 = 0 then
+                [11]
+            elif i % 3 = 1 then
+                [11; 13]
+            else
+                []
+        checksum <-
+            checksum
+            + match values with
+              | first :: second :: _ -> int64 first * 1000L + int64 second
+              | first :: _ -> int64 first * 1000L - 1L
+              | [] -> -7L
+        i <- i + 1
+    checksum
+
+let rec private triParamRecRoot remaining values =
+    triParamRecLoop remaining 1 values
+
+and private triParamRecLoop remaining index values =
+    match values with
+    | [] -> 0L
+    | value :: rest ->
+        int64 remaining * 31L
+        + int64 index * 997L
+        + int64 value * 17L
+        + triParamRecLoop remaining (index + 1) rest
+
+let triParamRecIndexBench (iterations: int) =
+    let mutable checksum = 0L
+    let mutable i = 0
+    while i < iterations do
+        let values =
+            if i % 2 = 0 then
+                [3; 5]
+            else
+                [7; 11; 13]
+        checksum <- checksum + triParamRecRoot (i % 5) values
+        i <- i + 1
+    checksum
+
 let optionIsNoneBench (iterations: int) =
     let mutable checksum = 0L
     let mutable i = 0
