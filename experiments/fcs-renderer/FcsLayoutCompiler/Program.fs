@@ -13560,6 +13560,73 @@ and private toFloatValue (value: LoweredExpr) =
 and private toRawFloat64Value (value: LoweredExpr) =
     rawFloat64BitsExprForShape value.Shape value.Expr
 
+and private trySinglePrintfConversion (format: string) =
+    let rec findPercent index =
+        if index >= format.Length then
+            None
+        elif format.[index] = '%' then
+            if index + 1 < format.Length && format.[index + 1] = '%' then
+                findPercent (index + 2)
+            else
+                Some index
+        else
+            findPercent (index + 1)
+    match findPercent 0 with
+    | None -> None
+    | Some percentIndex ->
+        let mutable specIndex = percentIndex + 1
+        while specIndex < format.Length
+              && (format.[specIndex] = '-'
+                  || format.[specIndex] = '+'
+                  || format.[specIndex] = '0'
+                  || format.[specIndex] = ' '
+                  || format.[specIndex] = '#'
+                  || System.Char.IsDigit format.[specIndex]
+                  || format.[specIndex] = '.') do
+            specIndex <- specIndex + 1
+        if specIndex >= format.Length then
+            None
+        else
+            let suffixStart = specIndex + 1
+            let suffix = format.Substring(suffixStart)
+            if suffix.Contains("%") then
+                None
+            else
+                Some(format.Substring(0, percentIndex), format.[specIndex], suffix)
+
+and private lowerSimpleSprintf format (value: LoweredExpr) =
+    match trySinglePrintfConversion format with
+    | None -> None
+    | Some(prefix, spec, suffix) ->
+        let formatted =
+            match spec with
+            | 'd'
+            | 'i'
+            | 'u' ->
+                let raw =
+                    match value.Shape with
+                    | IntValue(width, sign) -> coerceIntExpr W64 value.Expr (IntValue(width, sign))
+                    | _ -> taggedNumberToRawInt value
+                Some(call "fsharp_int64_to_string" [raw])
+            | 's' ->
+                Some(fsharpStringOfValue { value with Shape = StringValue })
+            | 'f'
+            | 'g'
+            | 'G'
+            | 'A'
+            | 'O'
+            | 'o' ->
+                Some(fsharpStringOfValue value)
+            | _ ->
+                None
+        formatted
+        |> Option.map (fun valueText ->
+            match prefix, suffix with
+            | "", "" -> valueText
+            | "", _ -> call "str_concat" [valueText; stringLit suffix]
+            | _, "" -> call "str_concat" [stringLit prefix; valueText]
+            | _ -> call "str_concat" [stringLit prefix; call "str_concat" [valueText; stringLit suffix]])
+
 and private lowerMathRoundValue (value: LoweredExpr) =
     let rounded = call "math_round" [toFloatValue value]
     if useFcsRawFloatIntrinsics() then
@@ -15660,6 +15727,10 @@ and private lowerApplication env expr =
             | _ -> failwithf "enum expected one argument, got %d" loweredArgs.Length
         | _, "sprintf" ->
             match loweredArgs with
+            | fmt :: value :: _ ->
+                match tryStringLiteral fmt.Expr |> Option.bind (fun format -> lowerSimpleSprintf format value) with
+                | Some lowered -> { Expr = lowered; Shape = StringValue }
+                | None -> { Expr = fmt.Expr; Shape = StringValue }
             | fmt :: _ -> { Expr = fmt.Expr; Shape = StringValue }
             | [] -> { Expr = stringLit ""; Shape = StringValue }
         | _, "IsHighSurrogate" ->
@@ -21091,8 +21162,24 @@ let private benchmarkDotnetLayoutComponent componentName iterations =
         | "html-layout-mutable-dom-styles" -> Browser.FcsHtmlLayoutBench.htmlLayoutMutableDomStylesBench
         | "html-layout-css" -> Browser.FcsHtmlLayoutBench.htmlLayoutCssBench
         | "html-layout-css-details" -> Browser.FcsHtmlLayoutBench.htmlLayoutCssDetailsBench
+        | "html-layout-double-tryparse-360" -> Browser.FcsHtmlLayoutBench.htmlLayoutDoubleTryParse360Bench
+        | "html-layout-css-parse-value-360px" -> Browser.FcsHtmlLayoutBench.htmlLayoutCssParseValue360PxBench
+        | "html-layout-css-parse-value-1px" -> Browser.FcsHtmlLayoutBench.htmlLayoutCssParseValueOnePxBench
+        | "html-layout-css-parse-value-0" -> Browser.FcsHtmlLayoutBench.htmlLayoutCssParseValueZeroBench
+        | "html-layout-css-parse-value-border" -> Browser.FcsHtmlLayoutBench.htmlLayoutCssParseValueBorderBench
+        | "html-layout-css-tokenize-360px" -> Browser.FcsHtmlLayoutBench.htmlLayoutCssTokenize360PxBench
+        | "html-layout-css-serialize-360px" -> Browser.FcsHtmlLayoutBench.htmlLayoutCssSerialize360PxBench
+        | "html-layout-css-serialize-12px" -> Browser.FcsHtmlLayoutBench.htmlLayoutCssSerialize12PxBench
+        | "html-layout-css-direct-token-360" -> Browser.FcsHtmlLayoutBench.htmlLayoutCssDirectToken360Bench
+        | "html-layout-css-direct-serialized-dimension-360" -> Browser.FcsHtmlLayoutBench.htmlLayoutCssDirectSerializedDimension360Bench
+        | "html-layout-css-direct-parsed-component-360" -> Browser.FcsHtmlLayoutBench.htmlLayoutCssDirectParsedComponent360Bench
         | "html-layout-css-first-selector" -> Browser.FcsHtmlLayoutBench.htmlLayoutCssFirstSelectorBench
         | "html-layout-css-first-declaration-names" -> Browser.FcsHtmlLayoutBench.htmlLayoutCssFirstDeclarationNamesBench
+        | "html-layout-css-first-declaration-value-0" -> Browser.FcsHtmlLayoutBench.htmlLayoutCssFirstDeclarationValue0Bench
+        | "html-layout-css-first-declaration-value-1" -> Browser.FcsHtmlLayoutBench.htmlLayoutCssFirstDeclarationValue1Bench
+        | "html-layout-css-first-declaration-value-2" -> Browser.FcsHtmlLayoutBench.htmlLayoutCssFirstDeclarationValue2Bench
+        | "html-layout-css-first-declaration-value-3" -> Browser.FcsHtmlLayoutBench.htmlLayoutCssFirstDeclarationValue3Bench
+        | "html-layout-css-first-declaration-value-4" -> Browser.FcsHtmlLayoutBench.htmlLayoutCssFirstDeclarationValue4Bench
         | "html-layout-indexed-stylesheet" -> Browser.FcsHtmlLayoutBench.htmlLayoutIndexedStylesheetBench
         | "html-layout-indexed-stylesheet-keys" -> Browser.FcsHtmlLayoutBench.htmlLayoutIndexedStylesheetKeysBench
         | "html-layout-root-element" -> Browser.FcsHtmlLayoutBench.htmlLayoutRootElementBench
@@ -21107,6 +21194,10 @@ let private benchmarkDotnetLayoutComponent componentName iterations =
         | "html-layout-flow-children-summary" -> Browser.FcsHtmlLayoutBench.htmlLayoutFlowChildrenSummaryBench
         | "html-layout-flow-first-child-geometry" -> Browser.FcsHtmlLayoutBench.htmlLayoutFlowFirstChildGeometryBench
         | "html-layout-flow-second-child-geometry" -> Browser.FcsHtmlLayoutBench.htmlLayoutFlowSecondChildGeometryBench
+        | "html-layout-flow-second-child-child-count" -> Browser.FcsHtmlLayoutBench.htmlLayoutFlowSecondChildChildCountBench
+        | "html-layout-flow-second-child-first-grandchild-geometry" -> Browser.FcsHtmlLayoutBench.htmlLayoutFlowSecondChildFirstGrandchildGeometryBench
+        | "html-layout-flow-second-child-grandchild-summary" -> Browser.FcsHtmlLayoutBench.htmlLayoutFlowSecondChildGrandchildSummaryBench
+        | "html-layout-flow-second-child-second-grandchild-geometry" -> Browser.FcsHtmlLayoutBench.htmlLayoutFlowSecondChildSecondGrandchildGeometryBench
         | "html-layout-flow-then-abs-geometry-components" -> Browser.FcsHtmlLayoutBench.htmlLayoutFlowThenAbsGeometryComponentsBench
         | "html-layout-viewport-geometry-params" -> Browser.FcsHtmlLayoutBench.htmlLayoutViewportGeometryParamsBench
         | "float-pipeline-minmax-probe" -> Browser.FcsHtmlLayoutBench.floatPipelineMinMaxProbeBench
@@ -21124,6 +21215,14 @@ let private benchmarkDotnetLayoutComponent componentName iterations =
         | "html-layout-root-style-cache-try-b360" -> Browser.FcsHtmlLayoutBench.htmlLayoutRootStyleCacheTryB360Bench
         | "html-layout-root-style-cache-set-b360" -> Browser.FcsHtmlLayoutBench.htmlLayoutRootStyleCacheSetB360Bench
         | "html-layout-root-style-parts-direct" -> Browser.FcsHtmlLayoutBench.htmlLayoutRootStylePartsDirectBench
+        | "html-layout-main-style-parts" -> Browser.FcsHtmlLayoutBench.htmlLayoutMainStylePartsBench
+        | "html-layout-main-matched-decls" -> Browser.FcsHtmlLayoutBench.htmlLayoutMainMatchedDeclsBench
+        | "html-layout-main-matched-decl-names" -> Browser.FcsHtmlLayoutBench.htmlLayoutMainMatchedDeclNamesBench
+        | "html-layout-main-computed-map" -> Browser.FcsHtmlLayoutBench.htmlLayoutMainComputedMapBench
+        | "html-layout-main-computed-length-parts" -> Browser.FcsHtmlLayoutBench.htmlLayoutMainComputedLengthPartsBench
+        | "html-layout-main-resolved-length-parts" -> Browser.FcsHtmlLayoutBench.htmlLayoutMainResolvedLengthPartsBench
+        | "html-layout-main-cascaded-length-parts" -> Browser.FcsHtmlLayoutBench.htmlLayoutMainCascadedLengthPartsBench
+        | "html-layout-main-cascaded-length-presence" -> Browser.FcsHtmlLayoutBench.htmlLayoutMainCascadedLengthPresenceBench
         | "html-layout" -> Browser.FcsHtmlLayoutBench.htmlLayoutBench
         | "set-constructor" -> Browser.FcsSetConstructorBench.setConstructorBench
         | "environment-default" -> Browser.FcsSetConstructorBench.environmentDefaultBench

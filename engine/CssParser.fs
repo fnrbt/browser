@@ -864,7 +864,7 @@ let rec private nextToken (state: LexerState) =
                         p <- p + 1
                     state.Pos <- p
                     let numStr = input.Substring(numStart, p - numStart)
-                    match System.Double.TryParse(numStr, System.Globalization.CultureInfo.InvariantCulture) with
+                    match System.Double.TryParse(numStr, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture) with
                     | true, n -> TNumber n
                     | false, _ -> TMinus  // Fallback to minus operator
                 elif p < length && (isIdentStart input.[p] || input.[p] = '\\') then
@@ -1342,7 +1342,7 @@ let private roundByte (x: float) : byte =
 let parseAngleDegrees (s: string) : float option =
     let s = s.Trim().ToLowerInvariant()
     let num (str: string) =
-        match System.Double.TryParse(str, System.Globalization.CultureInfo.InvariantCulture) with
+        match System.Double.TryParse(str, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture) with
         | (true, v) -> Some v
         | _ -> None
     if s.EndsWith("grad") then num (s.Substring(0, s.Length - 4)) |> Option.map (fun v -> v * 0.9)
@@ -1356,11 +1356,11 @@ let private parseColorComponent (s: string) (maxVal: float) : byte option =
     let s = s.Trim()
     if s = "none" then Some 0uy  // CSS Color 4 'none' channel renders as 0
     elif s.EndsWith("%") then
-        match System.Double.TryParse(s.Substring(0, s.Length - 1), System.Globalization.CultureInfo.InvariantCulture) with
+        match System.Double.TryParse(s.Substring(0, s.Length - 1), System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture) with
         | (true, pct) -> Some (roundByte (pct / 100.0 * maxVal))
         | _ -> None
     else
-        match System.Double.TryParse(s, System.Globalization.CultureInfo.InvariantCulture) with
+        match System.Double.TryParse(s, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture) with
         | (true, v) -> Some (roundByte v)
         | _ -> None
 
@@ -1369,11 +1369,11 @@ let private parseAlphaComponent (s: string) : byte option =
     let s = s.Trim()
     if s = "none" then Some 0uy
     elif s.EndsWith("%") then
-        match System.Double.TryParse(s.Substring(0, s.Length - 1), System.Globalization.CultureInfo.InvariantCulture) with
+        match System.Double.TryParse(s.Substring(0, s.Length - 1), System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture) with
         | (true, pct) -> Some (roundByte (pct / 100.0 * 255.0))
         | _ -> None
     else
-        match System.Double.TryParse(s, System.Globalization.CultureInfo.InvariantCulture) with
+        match System.Double.TryParse(s, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture) with
         | (true, v) -> Some (roundByte (v * 255.0))
         | _ -> None
 
@@ -1460,7 +1460,7 @@ let private parseHslFunction (inner: string) : (byte * byte * byte * byte) optio
     let parsePercent (s: string) : float option =
         let s = s.Trim()
         let s = if s.EndsWith("%") then s.Substring(0, s.Length - 1) else s
-        match System.Double.TryParse(s, System.Globalization.CultureInfo.InvariantCulture) with
+        match System.Double.TryParse(s, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture) with
         | (true, v) -> Some v
         | _ -> None
 
@@ -1525,7 +1525,7 @@ let private parseHwbFunction (inner: string) : (byte * byte * byte * byte) optio
     let parsePct (s: string) =
         let s = s.Trim()
         let s = if s.EndsWith("%") then s.Substring(0, s.Length - 1) else s
-        match System.Double.TryParse(s, System.Globalization.CultureInfo.InvariantCulture) with
+        match System.Double.TryParse(s, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture) with
         | (true, v) -> Some v
         | _ -> None
     let (colorPart, alphaPart) =
@@ -1567,11 +1567,11 @@ let private parseLabComp (s: string) (pctScale: float) : float option =
     let s = s.Trim()
     if s = "none" then Some 0.0
     elif s.EndsWith("%") then
-        match System.Double.TryParse(s.Substring(0, s.Length - 1), System.Globalization.CultureInfo.InvariantCulture) with
+        match System.Double.TryParse(s.Substring(0, s.Length - 1), System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture) with
         | (true, v) -> Some (v / 100.0 * pctScale)
         | _ -> None
     else
-        match System.Double.TryParse(s, System.Globalization.CultureInfo.InvariantCulture) with
+        match System.Double.TryParse(s, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture) with
         | (true, v) -> Some v
         | _ -> None
 
@@ -1730,7 +1730,7 @@ let private splitColorWeight (part: string) : string * float option =
         | _ -> ()
     if splitAt > 0 && part.EndsWith("%") then
         let pctStr = part.Substring(splitAt + 1).Trim().TrimEnd('%')
-        match System.Double.TryParse(pctStr, System.Globalization.CultureInfo.InvariantCulture) with
+        match System.Double.TryParse(pctStr, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture) with
         | (true, v) -> (part.Substring(0, splitAt).Trim(), Some (v / 100.0))
         | _ -> (part, None)
     else (part, None)
@@ -1875,7 +1875,7 @@ let private splitStopColorPos (part: string) : string * string =
 let private lengthTokenToPx (tok: string) : float option =
     let t = tok.Trim().ToLowerInvariant()
     let tryNum (unit: string) (perUnit: float) =
-        match System.Double.TryParse(t.Substring(0, t.Length - unit.Length), System.Globalization.CultureInfo.InvariantCulture) with
+        match System.Double.TryParse(t.Substring(0, t.Length - unit.Length), System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture) with
         | (true, v) -> Some (v * perUnit)
         | _ -> None
     if t.EndsWith("rem") then tryNum "rem" 16.0
@@ -1906,7 +1906,7 @@ let parseGradientStops (content: string) : GradientStop list =
                         let isAngle = tl.EndsWith("deg") || tl.EndsWith("grad") || tl.EndsWith("rad") || tl.EndsWith("turn")
                         let stop =
                             if tok.EndsWith("%") then
-                                match System.Double.TryParse(tok.TrimEnd('%').Trim(), System.Globalization.CultureInfo.InvariantCulture) with
+                                match System.Double.TryParse(tok.TrimEnd('%').Trim(), System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture) with
                                 | (true, v) -> { Color = color; Position = Some (v / 100.0); PositionPx = None }
                                 | _ -> { Color = color; Position = None; PositionPx = None }
                             elif isAngle then
@@ -1955,7 +1955,7 @@ let private positionKeywordPct (kw: string) : float option =
     | "center" -> Some 50.0
     | "right" | "bottom" -> Some 100.0
     | s when s.EndsWith("%") ->
-        match System.Double.TryParse(s.Substring(0, s.Length - 1), System.Globalization.CultureInfo.InvariantCulture) with
+        match System.Double.TryParse(s.Substring(0, s.Length - 1), System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture) with
         | (true, v) -> Some v
         | _ -> None
     | _ -> None
@@ -2091,7 +2091,7 @@ let parseConicGradient (s: string) (repeating: bool) : GradientValue option =
                 | "center" -> atX <- 50.0
                 | "right" -> atX <- 100.0
                 | _ when xStr.EndsWith("%") ->
-                    match System.Double.TryParse(xStr.Replace("%", ""), System.Globalization.CultureInfo.InvariantCulture) with
+                    match System.Double.TryParse(xStr.Replace("%", ""), System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture) with
                     | (true, v) -> atX <- v
                     | _ -> ()
                 | _ -> ()
@@ -2103,7 +2103,7 @@ let parseConicGradient (s: string) (repeating: bool) : GradientValue option =
                 | "center" -> atY <- 50.0
                 | "bottom" -> atY <- 100.0
                 | _ when yStr.EndsWith("%") ->
-                    match System.Double.TryParse(yStr.Replace("%", ""), System.Globalization.CultureInfo.InvariantCulture) with
+                    match System.Double.TryParse(yStr.Replace("%", ""), System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture) with
                     | (true, v) -> atY <- v
                     | _ -> ()
                 | _ -> ()
@@ -2150,7 +2150,7 @@ let private parseMathExpr (inner: string) : CalcExpr option =
                 while pos < len && System.Char.IsLetter(inner.[pos]) || (pos < len && inner.[pos] = '%') do
                     pos <- pos + 1
                 let unit = if pos > unitStart then inner.Substring(unitStart, pos - unitStart) else ""
-                match System.Double.TryParse(numStr, System.Globalization.CultureInfo.InvariantCulture) with
+                match System.Double.TryParse(numStr, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture) with
                 | (true, num) -> Some (num, unit)
                 | _ -> None
 
@@ -2546,7 +2546,7 @@ let rec parseValue (s: string) : Value =
         if unit.Contains(" ") then
             Keyword s
         else
-            match System.Double.TryParse(numStr, System.Globalization.CultureInfo.InvariantCulture) with
+            match System.Double.TryParse(numStr, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture) with
             | (true, num) -> Length (num, unit)
             | _ -> Keyword s
     else

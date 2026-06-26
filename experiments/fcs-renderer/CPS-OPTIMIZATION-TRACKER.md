@@ -118,6 +118,35 @@ fallback now preserves the full path for non-local unresolved members; the
 layout source list also includes `SvgPath.fs`, `Svg.fs`, and `MathLayout.fs` so
 those calls are defined instead of hidden externals.
 
+Latest CSS/cascade parity checkpoint:
+
+- `sprintf` lowering no longer returns the format literal for simple one-value
+  literal formats. `%d`/`%i`/`%u` lower through the existing integer-to-string
+  path, `%s`/object/float-like single conversions lower through F# string
+  conversion, and literal prefixes/suffixes are concatenated. This fixed CSS
+  component serialization: `CvDimension(360.0,"px")` and tokenized `360px`
+  now serialize to the managed checksum `450` instead of `"%dpx"` (`421`).
+- CSS parser numeric calls now use the explicit invariant-culture
+  `Double.TryParse(string, NumberStyles.Float, CultureInfo.InvariantCulture)`
+  overload in the FCS-exercised paths.
+- Shorthand reset expansion now treats nested shorthand outputs as producing
+  their leaf longhands, so `border` no longer adds bogus per-side `initial`
+  resets after producing `border-width`/`border-style`/`border-color`.
+
+Focused rerun results:
+
+| Entry | FCS checksum | managed checksum | status |
+|---|---:|---:|---|
+| `htmlLayoutCssDetailsBench`, 1 iter | 7,337,075,037 | 7,337,075,037 | match |
+| `htmlLayoutMainCascadedLengthPresenceBench`, 1 iter | 22,008,223 | 22,008,223 | match |
+| `htmlLayoutMainStylePartsBench`, 1 iter | 1,105,600,000,004,560 | 1,105,600,000,004,560 | match |
+| `htmlLayoutFlowSecondChildGrandchildSummaryBench`, 1 iter | 1,000,003,880,000 | 1,000,003,881,750 | remaining height mismatch |
+
+The CSS/cascade value-classification bug is fixed. The next layout correctness
+bug is lower in layout: the second root child's `main` grandchild now has the
+right styled width (`388.0` scaled in the summary), but its height is still
+`0.0` instead of `75.0`.
+
 Compile time is still dominated by HighLang construction, closure conversion,
 CPS/LowIR lowering, and native codegen. The codegen-scale fix in this checkpoint
 removed repeated label-live-in computation from per-function safepoint analysis

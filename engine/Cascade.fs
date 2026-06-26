@@ -3007,7 +3007,13 @@ let expandShorthandWithReset (decl: MatchedDecl) : MatchedDecl list =
     // Only reset when expansion actually produced longhands (not the unparsed
     // `[decl]` fallback, which keeps Property = the shorthand name).
     | Some longhands when expanded |> List.exists (fun d -> d.Property <> decl.Property) ->
-        let produced = expanded |> List.map (fun d -> d.Property) |> Set.ofList
+        let produced =
+            expanded
+            |> List.collect (fun d ->
+                match leafShorthandLonghands d.Property with
+                | Some leaves -> d.Property :: leaves
+                | None -> [d.Property])
+            |> Set.ofList
         let resets =
             longhands
             |> List.filter (fun lh -> not (Set.contains lh produced))
@@ -4007,14 +4013,14 @@ let private parseBackgroundPositionValues (posStr: string) : Style.BackgroundPos
     let parsePct (s: string) =
         let s = s.Trim()
         if s.EndsWith("%") then
-            match System.Double.TryParse(s.Substring(0, s.Length - 1), System.Globalization.CultureInfo.InvariantCulture) with
+            match System.Double.TryParse(s.Substring(0, s.Length - 1), System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture) with
             | (true, v) -> Some v | _ -> None
         else None
     let parsePx (s: string) =
         let s = s.Trim()
         if s = "0" then Some 0.0
         elif s.EndsWith("px") then
-            match System.Double.TryParse(s.Substring(0, s.Length - 2), System.Globalization.CultureInfo.InvariantCulture) with
+            match System.Double.TryParse(s.Substring(0, s.Length - 2), System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture) with
             | (true, v) -> Some v | _ -> None
         else None
     let isXKeyword t = t = "left" || t = "right"
@@ -4418,7 +4424,7 @@ let valueToStyle (ctx: Units.Context) (computed: Map<string, Value>) : Style.Sty
         let s = s.Trim().ToLower()
         if s = "auto" then Some Style.SizeAuto
         elif s.EndsWith("%") then
-            match System.Double.TryParse(s.Substring(0, s.Length - 1), System.Globalization.CultureInfo.InvariantCulture) with
+            match System.Double.TryParse(s.Substring(0, s.Length - 1), System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture) with
             | true, pct -> Some (Style.SizePercent pct)
             | _ -> None
         else
@@ -5662,7 +5668,7 @@ let valueToStyle (ctx: Units.Context) (computed: Map<string, Value>) : Style.Sty
             | Some (Keyword s) ->
                 // Percentage of line-height (rare); resolve against font-size as a fallback.
                 if s.EndsWith("%") then
-                    match System.Double.TryParse(s.Substring(0, s.Length - 1), System.Globalization.CultureInfo.InvariantCulture) with
+                    match System.Double.TryParse(s.Substring(0, s.Length - 1), System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture) with
                     | (true, p) -> Some (Style.VLength (p, "%"))
                     | _ -> None
                 else None
