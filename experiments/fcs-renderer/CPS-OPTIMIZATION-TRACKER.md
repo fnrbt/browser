@@ -73,7 +73,7 @@ Latest broad FCS sample:
 
 | Entry | HighLang lower | compile | run | speed | checksum |
 |---|---:|---:|---:|---:|---:|
-| `htmlLayoutShallowPartsBench`, 1 iter | 225.477s | 358.755s | 27.085ms | 36.92/s | 154,099,800,001,092 |
+| `htmlLayoutShallowPartsBench`, 1 iter | 239.304s | 334.077s | 22.934ms | 43.60/s | 154,099,800,001,092 |
 
 Historical raw-float/stub diagnostic reruns before the tagged default:
 
@@ -86,13 +86,17 @@ Matching managed row:
 
 | Entry | run | speed | checksum |
 |---|---:|---:|---:|
-| `html-layout-shallow-parts`, 1 iter | 3.762ms | 265.83/s | 154,099,800,001,092 |
+| `html-layout-shallow-parts`, 1 iter | 3.758ms | 266.11/s | 154,099,800,001,092 |
 
 Interpretation: the updated layout/text source bundle is now compilable and
 executable under FCS-CPS with checksum parity for this broad shallow fixture.
-Runtime is still far behind managed .NET on this row (`36.92/s` vs `265.83/s`),
-and compile time/code size are the real pain points (`358.755s`, 10.52MB,
-125,743 labels). The old root-geometry gap was reduced to a generic F#
+Runtime is still far behind managed .NET on this row (`43.60/s` vs `266.11/s`),
+and compile time/code size are the real pain points (`334.077s`, 10.38MB,
+121,104 labels). Current codegen inspection still points at the same broad
+shapes: `Browser.IncrementalLayout.layoutIncrementalWithBidi` emits a
+111,968-byte frame, 100,683 blocks, and 1,117,459 `flattenS` calls, while
+`Browser.Cascade.valueToStyle` emits a 37,360-byte frame, 16,026 blocks, and
+263 indirect JS calls. The old root-geometry gap was reduced to a generic F#
 value-boundary bug: raw float bits were passed into an `UnknownValue`/generic
 helper parameter and then stored in aggregate slots that expect boxed F# values.
 `adaptCallArgumentForParamShape` now boxes `RawFloat64Value` arguments when the
@@ -107,7 +111,7 @@ managed .NET.
 
 | Entry | HighLang lower | compile | run | speed | FCS checksum | managed speed | managed checksum |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| `htmlLayoutDepth4Bench`, 1 iter | 236.817s | 335.178s | 26.891ms | 37.19/s | 306,658 | 259.05/s | 306,658 |
+| `htmlLayoutDepth4Bench`, 1 iter | 238.637s | 332.181s | 19.927ms | 50.18/s | 306,658 | 264.70/s | 306,658 |
 
 The previous depth-2 `997` gap is fixed. The root/direct-child level still
 matches, `htmlLayoutDepth2Bench` now matches managed (`200,178`), and
