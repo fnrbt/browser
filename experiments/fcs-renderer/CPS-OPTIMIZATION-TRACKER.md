@@ -10,6 +10,16 @@ representation findings live in `FUNCTIONAL-CPS-OPTIMIZATION-TRACKER.md`.
 
 ## Current Yardstick
 
+Refresh note, 2026-06-26: the CSS parse row below is stale for the current
+tree. A direct component-value math parser experiment was backed out in
+`17f82bd4`, but the current FCS-CPS CSS parser probe still loses the first
+normal declaration per generated rule: `parseCssShapeBench css 1` returns
+`1608` while managed .NET returns `1868`, and `css-small` returns `6` while
+managed returns `7`. The tokenizer remains correct (`22705`), and a small HTML
+parser probe still matches managed (`html-small` checksum `65`). Treat CSS
+declaration parsing as the next correctness blocker before refreshing parser
+performance claims.
+
 Parser rows use real parser entries, stable checksums, and default optimizer
 gates. Rows use 500 sequential iterations when stable; the CSS parse row is
 currently the latest stable 220-iteration CPS sample because the 500-iteration
