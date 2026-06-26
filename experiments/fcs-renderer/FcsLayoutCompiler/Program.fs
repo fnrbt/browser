@@ -7444,6 +7444,24 @@ and private collectLocalFunctionCallObservations env targetNames arities functio
                     |> Option.map (collect clauseEnv)
                     |> Option.defaultValue [])
             direct @ matchExprObs @ clauseObs
+        | "IfThenElse" ->
+            let _, fields = unionCaseAndFields expr
+            let exprs = exprChildFields expr |> List.map snd
+            let cond =
+                tryField "ifExpr" fields
+                |> Option.orElseWith (fun () -> exprs |> List.tryItem 0)
+            let thn =
+                tryField "thenExpr" fields
+                |> Option.orElseWith (fun () -> exprs |> List.tryItem 1)
+            let els =
+                match tryField "elseExpr" fields |> Option.bind tryAsOption with
+                | Some null -> None
+                | Some e -> Some e
+                | None -> exprs |> List.tryItem 2
+            direct
+            @ (cond |> Option.map (collect env) |> Option.defaultValue [])
+            @ (thn |> Option.map (collect env) |> Option.defaultValue [])
+            @ (els |> Option.map (collect env) |> Option.defaultValue [])
         | "LetOrUse" ->
             let _, fields = unionCaseAndFields expr
             let bindings =
@@ -7843,6 +7861,24 @@ and private inferTopLevelFunctionParamShapes (types: TypeShapes) (bindings: Bind
                     |> Option.map (collectCallObservations clauseEnv returnShapes)
                     |> Option.defaultValue [])
             direct @ matchExprObs @ clauseObs
+        | "IfThenElse" ->
+            let _, fields = unionCaseAndFields expr
+            let exprs = exprChildFields expr |> List.map snd
+            let cond =
+                tryField "ifExpr" fields
+                |> Option.orElseWith (fun () -> exprs |> List.tryItem 0)
+            let thn =
+                tryField "thenExpr" fields
+                |> Option.orElseWith (fun () -> exprs |> List.tryItem 1)
+            let els =
+                match tryField "elseExpr" fields |> Option.bind tryAsOption with
+                | Some null -> None
+                | Some e -> Some e
+                | None -> exprs |> List.tryItem 2
+            direct
+            @ (cond |> Option.map (collectCallObservations env returnShapes) |> Option.defaultValue [])
+            @ (thn |> Option.map (collectCallObservations env returnShapes) |> Option.defaultValue [])
+            @ (els |> Option.map (collectCallObservations env returnShapes) |> Option.defaultValue [])
         | "LetOrUse" ->
             let _, fields = unionCaseAndFields expr
             let bindings =
@@ -8065,7 +8101,10 @@ and private inferLocalNumericParamShapes (env: LowerEnv) (fn: Binding) (seedShap
                 numericParamNamesInExpr aliases (firstExprField expr)
             | "App" ->
                 let funcExpr, argExprs = flattenApplication expr
-                if isNumericFloatConstrainedCall (lastName funcExpr) then
+                let name = lastName funcExpr
+                if isNumericFloatConstrainedCall name
+                   || isFloatConversionCall name
+                   || Option.isSome (intConversionShape name) then
                     argExprs
                     |> List.filter (unitConst >> not)
                     |> List.collect (numericParamNamesInExpr aliases)
@@ -8096,11 +8135,17 @@ and private inferLocalNumericParamShapes (env: LowerEnv) (fn: Binding) (seedShap
                         let inferredIntShape = numericIntConstraintShape argShapes
                         (shapes, List.zip args argShapes)
                         ||> List.fold (fun acc (arg, shape) ->
-                            match shape with
-                            | UnknownValue ->
+                            let shouldMark =
+                                match shape with
+                                | UnknownValue -> true
+                                | IntValue _
+                                | CharValue -> true
+                                | _ -> false
+                            if shouldMark then
                                 (acc, numericParamNamesInExpr aliases arg)
                                 ||> List.fold (fun acc name -> markIntParam name inferredIntShape acc)
-                            | _ -> acc)
+                            else
+                                acc)
                     elif isFloatConversionCall (lastName funcExpr) then
                         (shapes, List.zip args argShapes)
                         ||> List.fold (fun acc (arg, shape) ->
@@ -8122,6 +8167,24 @@ and private inferLocalNumericParamShapes (env: LowerEnv) (fn: Binding) (seedShap
                         | None ->
                             shapes
                 args |> List.fold (collect env aliases) shapes'
+            | "IfThenElse" ->
+                let _, fields = unionCaseAndFields expr
+                let exprs = exprChildFields expr |> List.map snd
+                let cond =
+                    tryField "ifExpr" fields
+                    |> Option.orElseWith (fun () -> exprs |> List.tryItem 0)
+                let thn =
+                    tryField "thenExpr" fields
+                    |> Option.orElseWith (fun () -> exprs |> List.tryItem 1)
+                let els =
+                    match tryField "elseExpr" fields |> Option.bind tryAsOption with
+                    | Some null -> None
+                    | Some e -> Some e
+                    | None -> exprs |> List.tryItem 2
+                shapes
+                |> fun acc -> cond |> Option.map (collect env aliases acc) |> Option.defaultValue acc
+                |> fun acc -> thn |> Option.map (collect env aliases acc) |> Option.defaultValue acc
+                |> fun acc -> els |> Option.map (collect env aliases acc) |> Option.defaultValue acc
             | "MatchLambda" ->
                 let argShapeForCurrent shapes =
                     fn.Params
@@ -21442,7 +21505,11 @@ let private benchmarkDotnetLayoutComponent componentName iterations =
         | "html-layout-direct-children-shallow" -> Browser.FcsHtmlLayoutBench.htmlLayoutDirectChildrenShallowBench
         | "html-layout-optimized-child-depth-delta-pack" -> Browser.FcsHtmlLayoutBench.htmlLayoutOptimizedChildDepthDeltaPackBench
         | "html-layout-optimized-second-child-grandchild-score-pack" -> Browser.FcsHtmlLayoutBench.htmlLayoutOptimizedSecondChildGrandchildScorePackBench
+        | "html-layout-optimized-child-shallow-depth-score-pack" -> Browser.FcsHtmlLayoutBench.htmlLayoutOptimizedChildShallowDepthScorePackBench
         | "html-layout-depth2" -> Browser.FcsHtmlLayoutBench.htmlLayoutDepth2Bench
+        | "html-layout-depth3" -> Browser.FcsHtmlLayoutBench.htmlLayoutDepth3Bench
+        | "html-layout-depth4-frontier-identity-pack" -> Browser.FcsHtmlLayoutBench.htmlLayoutDepth4FrontierIdentityPackBench
+        | "html-layout-depth4-frontier-nodeid-pack" -> Browser.FcsHtmlLayoutBench.htmlLayoutDepth4FrontierNodeIdPackBench
         | "html-layout-depth4" -> Browser.FcsHtmlLayoutBench.htmlLayoutDepth4Bench
         | "html-layout" -> Browser.FcsHtmlLayoutBench.htmlLayoutBench
         | "set-constructor" -> Browser.FcsSetConstructorBench.setConstructorBench
@@ -21450,6 +21517,7 @@ let private benchmarkDotnetLayoutComponent componentName iterations =
         | "mutual-rec-index" -> Browser.FcsSetConstructorBench.mutualRecIndexBench
         | "two-cons-list-pattern" -> Browser.FcsSetConstructorBench.twoConsListPatternBench
         | "tri-param-rec-index" -> Browser.FcsSetConstructorBench.triParamRecIndexBench
+        | "recursive-depth-score-pack" -> Browser.FcsSetConstructorBench.recursiveDepthScorePackBench
         | "option-isnone" -> Browser.FcsSetConstructorBench.optionIsNoneBench
         | "option-isnone-chain" -> Browser.FcsSetConstructorBench.optionIsNoneBooleanChainBench
         | "option-isnone-qualified-tuple" -> Browser.FcsSetConstructorBench.optionIsNoneQualifiedTupleBench

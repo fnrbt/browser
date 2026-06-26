@@ -91,38 +91,44 @@ callee parameter shape is unknown. Focused probes for `Sides.zero`,
 `BoxModel.defaults.Margin`, `Style.defaults.Margin`, and block auto width now
 match managed checksums (`0`, `0`, `0`, and `4,200`).
 
-The full small layout-tree score is now the next correctness target. It compiles
-and runs under FCS-CPS, but the checksum is still slightly off:
+The full small layout-tree score remains the next correctness target. It
+compiles and runs under FCS-CPS, but the checksum is still slightly off:
 
 | Entry | HighLang lower | compile | run | speed | FCS checksum | managed speed | managed checksum |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| `htmlLayoutBench`, 1 iter | 225.892s | 335.134s | 32.805ms | 30.48/s | 306,590 | 258.32/s | 306,658 |
+| `htmlLayoutBench`, 1 iter | 239.513s | 330.284s | 23.271ms | 42.97/s | 306,590 | 252.92/s | 306,658 |
 
-Newly registered depth probes narrow this from the root/direct-child level into
-the depth-2 tree score: `htmlLayoutDirectChildrenShallowBench` matches managed
-(`51,561`), while `htmlLayoutDepth2Bench` reports `196,190` vs managed
-`200,178`. That means root and direct-child shallow geometry are correct, but
-some optimized-layout descendant score differs before the full depth-4/tree
-score. The existing second-root-child first-grandchild flow probe matches under
-default tagged floats; the remaining delta is likely in an optimized-layout
-descendant path not covered by the flow-only `layoutIncremental` probes.
-
-Latest optimized-layout diagnostics narrow that further:
+The previous depth-2 `997` gap is fixed. The root/direct-child level still
+matches, `htmlLayoutDepth2Bench` now matches managed (`200,178`), and
+`htmlLayoutDepth3Bench` also matches managed (`257,252`). The remaining delta
+first appears at depth 4:
 
 | Entry | FCS checksum | managed checksum | status |
 |---|---:|---:|---|
-| `htmlLayoutOptimizedChildDepthDeltaPackBench`, 1 iter | 46,656 | 47,653 | remaining 997-point gap |
+| `recursiveDepthScorePackBench`, 10 iters | 3,615,003,615,011,880 | 3,615,003,615,011,880 | reduced scorer regression fixed |
+| `htmlLayoutOptimizedChildDepthDeltaPackBench`, 1 iter | 47,653 | 47,653 | match after numeric/call-shape fix |
 | `htmlLayoutOptimizedSecondChildGrandchildScorePackBench`, 1 iter | 1,046,697,000,000 | 1,046,697,000,000 | match |
+| `htmlLayoutOptimizedChildShallowDepthScorePackBench`, 1 iter | 171,048,399,096,052 | 171,048,399,096,052 | match |
+| `htmlLayoutDepth2Bench`, 1 iter | 200,178 | 200,178 | match |
+| `htmlLayoutDepth3Bench`, 1 iter | 257,252 | 257,252 | match |
+| `htmlLayoutDepth4Bench`, 1 iter | 306,590 | 306,658 | remaining 68-point gap |
+| `htmlLayoutDepth4FrontierIdentityPackBench`, 1 iter | node-id sum 28 | node-id sum 32 | remaining gap is `4 * 17` |
+| `htmlLayoutDepth4FrontierNodeIdPackBench`, 1 iter | slot sums `15,13` | slot sums `15,17` | second frontier-child slot is short by 4 |
 
-The second row decodes as second direct child grandchild count `1`, first
-grandchild depth-0 score `46,697`, and no second grandchild. That means the
-second child's optimized grandchild data itself matches, while the depth-delta
-scorer still exposes the 997-point difference. Focused small FCS probes for
-mutual recursive index increment, two-cons list pattern matching, and a
-three-parameter recursive index loop all match managed .NET, so this is not yet
-evidence of a broad cons-pattern or recursive-call lowering bug. Continue from
-the optimized depth scorer and layoutRootOptimized child path rather than the
-flow-only layoutIncremental probes.
+The fixed compiler bug was generic, not layout-specific: top-level/local
+function call-shape inference did not explicitly traverse `IfThenElse` branches,
+so `scoreDepthChildren` kept `remainingDepth`/`index` as `UnknownValue` when its
+non-recursive caller was hidden in an `if` branch. The caller passed raw F# ints,
+but the callee lowered `int64 index` through the generic tagged-value untag path,
+dropping `index = 1` to zero. `IfThenElse` traversal is now explicit in
+call-shape and numeric-shape inference, and numeric parameter inference sees
+through integer conversions such as `int64 index`.
+
+The remaining full-layout mismatch is no longer this scorer/index bug. It is
+localized to depth-4 frontier node identity: managed frontier node ids aggregate
+to second-slot sum `17`, while FCS aggregates to `13`. Continue from node-id
+assignment/propagation for the specific depth-4 optimized-layout descendants,
+not from depth-2 scoring or generic list recursion.
 
 Geometry diagnostic after the generic raw-float boundary fix under the old
 default-raw path:

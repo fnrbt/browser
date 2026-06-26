@@ -112,6 +112,90 @@ let triParamRecIndexBench (iterations: int) =
         i <- i + 1
     checksum
 
+type private DepthScoreBox =
+    { NodeId: int
+      Tag: string
+      X: int
+      Y: int
+      Width: int
+      Height: int
+      Recomputed: bool
+      Children: DepthScoreBox list }
+
+let private scoreDepthBoxShallow (box: DepthScoreBox) =
+    int64 box.NodeId * 17L
+    + int64 box.Tag.Length * 31L
+    + int64 box.X * 3L
+    + int64 box.Y * 5L
+    + int64 box.Width * 7L
+    + int64 box.Height * 11L
+    + int64 box.Children.Length * 41L
+    + (if box.Recomputed then 13L else 0L)
+
+let rec private scoreDepthBox remainingDepth (box: DepthScoreBox) =
+    int64 box.NodeId * 17L
+    + int64 box.Tag.Length * 31L
+    + int64 box.X * 3L
+    + int64 box.Y * 5L
+    + int64 box.Width * 7L
+    + int64 box.Height * 11L
+    + (if box.Recomputed then 13L else 0L)
+    + if remainingDepth <= 0 then int64 box.Children.Length * 41L else scoreDepthChildren (remainingDepth - 1) 1 box.Children
+
+and private scoreDepthChildren remainingDepth index boxes =
+    match boxes with
+    | [] -> 0L
+    | child :: rest ->
+        int64 index * 997L + scoreDepthBox remainingDepth child + scoreDepthChildren remainingDepth (index + 1) rest
+
+let private depthScoreTree i =
+    let grandchild =
+        { NodeId = 17 + i % 3
+          Tag = "span"
+          X = 3
+          Y = 5
+          Width = 11
+          Height = 13
+          Recomputed = i % 2 = 0
+          Children = [] }
+    let first =
+        { NodeId = 3
+          Tag = "main"
+          X = 1
+          Y = 2
+          Width = 5
+          Height = 7
+          Recomputed = false
+          Children = [] }
+    let second =
+        { NodeId = 5
+          Tag = "div"
+          X = 2
+          Y = 3
+          Width = 7
+          Height = 11
+          Recomputed = true
+          Children = [grandchild] }
+    if i % 2 = 0 then [first; second] else [second; first]
+
+let recursiveDepthScorePackBench (iterations: int) =
+    let mutable checksum = 0L
+    let mutable i = 0
+    while i < iterations do
+        match depthScoreTree i with
+        | first :: second :: _ ->
+            checksum <-
+                checksum
+                + scoreDepthBoxShallow first * 1000000000000L
+                + scoreDepthBoxShallow second * 1000000L
+                + scoreDepthBox 1 second
+        | first :: _ ->
+            checksum <- checksum + scoreDepthBoxShallow first * 1000000000000L - 1L
+        | [] ->
+            checksum <- checksum - 1L
+        i <- i + 1
+    checksum
+
 let optionIsNoneBench (iterations: int) =
     let mutable checksum = 0L
     let mutable i = 0

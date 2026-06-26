@@ -1993,6 +1993,39 @@ let private runHtmlLayoutOptimizedSecondChildGrandchildScorePack html viewportWi
     | _ ->
         -1L
 
+let private runHtmlLayoutOptimizedChildShallowDepthScorePack html viewportWidth viewportHeight =
+    let parsed = HtmlParser.parse html
+    let factory = MutableDom.createFactory ()
+    let root = MutableDom.fromDomNode factory parsed
+    let stylesheet = CssParser.parse cssFixture
+    let ctx =
+        {
+            Units.Context.defaults with
+                ViewportWidth = viewportWidth
+                ViewportHeight = viewportHeight
+                ContainingWidth = Some viewportWidth
+                ContainingHeight = Some viewportHeight
+        }
+    let stats = IncrementalLayout.createStats ()
+    let (layoutBox, _layoutCache, _indexed, _styleCache) =
+        IncrementalLayout.layoutRootOptimized
+            root
+            viewportWidth
+            viewportHeight
+            stylesheet
+            ctx
+            Map.empty
+            stats
+    match layoutBox.children with
+    | first :: second :: _ ->
+        scoreRootBoxShallow first * 1000000000000L
+        + scoreRootBoxShallow second * 1000000L
+        + scoreBoxDepth 1 second
+    | first :: _ ->
+        scoreRootBoxShallow first * 1000000000000L - 1L
+    | [] ->
+        -1L
+
 let private runHtmlLayoutDepth depth html viewportWidth viewportHeight =
     let parsed = HtmlParser.parse html
     let factory = MutableDom.createFactory ()
@@ -2019,6 +2052,139 @@ let private runHtmlLayoutDepth depth html viewportWidth viewportHeight =
     scoreBoxDepth depth layoutBox
     + int64 stats.layoutsComputed * 101L
     + int64 stats.cacheHits * 103L
+
+type private DepthFrontierIdentity =
+    { NodeTotal: int64
+      IndexSum: int64
+      NodeIdSum: int64
+      TagLengthSum: int64
+      ChildCountSum: int64
+      RecomputedCount: int64 }
+
+let private emptyDepthFrontierIdentity =
+    { NodeTotal = 0L
+      IndexSum = 0L
+      NodeIdSum = 0L
+      TagLengthSum = 0L
+      ChildCountSum = 0L
+      RecomputedCount = 0L }
+
+let private addDepthFrontierIdentity left right =
+    { NodeTotal = left.NodeTotal + right.NodeTotal
+      IndexSum = left.IndexSum + right.IndexSum
+      NodeIdSum = left.NodeIdSum + right.NodeIdSum
+      TagLengthSum = left.TagLengthSum + right.TagLengthSum
+      ChildCountSum = left.ChildCountSum + right.ChildCountSum
+      RecomputedCount = left.RecomputedCount + right.RecomputedCount }
+
+let rec private collectDepthFrontierIdentity remainingDepth (box: IncrementalLayout.MLayoutBox) =
+    if remainingDepth <= 0 then
+        collectDepthFrontierChildrenIdentity 1 box.children
+    else
+        collectDepthFrontierDescendantsIdentity (remainingDepth - 1) box.children
+
+and private collectDepthFrontierDescendantsIdentity remainingDepth boxes =
+    match boxes with
+    | [] -> emptyDepthFrontierIdentity
+    | child :: rest ->
+        addDepthFrontierIdentity
+            (collectDepthFrontierIdentity remainingDepth child)
+            (collectDepthFrontierDescendantsIdentity remainingDepth rest)
+
+and private collectDepthFrontierChildrenIdentity index boxes =
+    match boxes with
+    | [] -> emptyDepthFrontierIdentity
+    | child :: rest ->
+        let current =
+            { NodeTotal = 1L
+              IndexSum = int64 index
+              NodeIdSum = int64 child.nodeId
+              TagLengthSum = int64 child.tag.Length
+              ChildCountSum = int64 child.children.Length
+              RecomputedCount = if child.recomputed then 1L else 0L }
+        addDepthFrontierIdentity current (collectDepthFrontierChildrenIdentity (index + 1) rest)
+
+let private packDepthFrontierIdentity summary =
+    summary.NodeTotal * 1000000000000000L
+    + summary.IndexSum * 1000000000000L
+    + summary.NodeIdSum * 1000000000L
+    + summary.TagLengthSum * 1000000L
+    + summary.ChildCountSum * 1000L
+    + summary.RecomputedCount
+
+let private runHtmlLayoutDepth4FrontierIdentityPack html viewportWidth viewportHeight =
+    let parsed = HtmlParser.parse html
+    let factory = MutableDom.createFactory ()
+    let root = MutableDom.fromDomNode factory parsed
+    let stylesheet = CssParser.parse cssFixture
+    let ctx =
+        {
+            Units.Context.defaults with
+                ViewportWidth = viewportWidth
+                ViewportHeight = viewportHeight
+                ContainingWidth = Some viewportWidth
+                ContainingHeight = Some viewportHeight
+        }
+    let stats = IncrementalLayout.createStats ()
+    let (layoutBox, _layoutCache, _indexed, _styleCache) =
+        IncrementalLayout.layoutRootOptimized
+            root
+            viewportWidth
+            viewportHeight
+            stylesheet
+            ctx
+            Map.empty
+            stats
+    collectDepthFrontierIdentity 3 layoutBox |> packDepthFrontierIdentity
+
+let rec private collectDepthFrontierNodeIdPack remainingDepth (box: IncrementalLayout.MLayoutBox) =
+    if remainingDepth <= 0 then
+        collectDepthFrontierChildrenNodeIdPack 0 box.children
+    else
+        collectDepthFrontierDescendantsNodeIdPack (remainingDepth - 1) box.children
+
+and private collectDepthFrontierDescendantsNodeIdPack remainingDepth boxes =
+    match boxes with
+    | [] -> 0L
+    | child :: rest ->
+        collectDepthFrontierNodeIdPack remainingDepth child
+        + collectDepthFrontierDescendantsNodeIdPack remainingDepth rest
+
+and private collectDepthFrontierChildrenNodeIdPack slot boxes =
+    match boxes with
+    | [] -> 0L
+    | child :: rest ->
+        let weight =
+            if slot = 0 then 1000000000L
+            elif slot = 1 then 1000000L
+            elif slot = 2 then 1000L
+            else 1L
+        int64 child.nodeId * weight + collectDepthFrontierChildrenNodeIdPack (slot + 1) rest
+
+let private runHtmlLayoutDepth4FrontierNodeIdPack html viewportWidth viewportHeight =
+    let parsed = HtmlParser.parse html
+    let factory = MutableDom.createFactory ()
+    let root = MutableDom.fromDomNode factory parsed
+    let stylesheet = CssParser.parse cssFixture
+    let ctx =
+        {
+            Units.Context.defaults with
+                ViewportWidth = viewportWidth
+                ViewportHeight = viewportHeight
+                ContainingWidth = Some viewportWidth
+                ContainingHeight = Some viewportHeight
+        }
+    let stats = IncrementalLayout.createStats ()
+    let (layoutBox, _layoutCache, _indexed, _styleCache) =
+        IncrementalLayout.layoutRootOptimized
+            root
+            viewportWidth
+            viewportHeight
+            stylesheet
+            ctx
+            Map.empty
+            stats
+    collectDepthFrontierNodeIdPack 3 layoutBox
 
 let private runBench iterations runOne =
     let mutable checksum = 0L
@@ -2363,11 +2529,35 @@ let htmlLayoutOptimizedSecondChildGrandchildScorePackBench (iterations: int) =
         let width = if i % 3 = 0 then 420.0 else 360.0
         runHtmlLayoutOptimizedSecondChildGrandchildScorePack html width 640.0)
 
+let htmlLayoutOptimizedChildShallowDepthScorePackBench (iterations: int) =
+    runBench iterations (fun i ->
+        let html = if i % 2 = 0 then htmlA else htmlB
+        let width = if i % 3 = 0 then 420.0 else 360.0
+        runHtmlLayoutOptimizedChildShallowDepthScorePack html width 640.0)
+
 let htmlLayoutDepth2Bench (iterations: int) =
     runBench iterations (fun i ->
         let html = if i % 2 = 0 then htmlA else htmlB
         let width = if i % 3 = 0 then 420.0 else 360.0
         runHtmlLayoutDepth 2 html width 640.0)
+
+let htmlLayoutDepth3Bench (iterations: int) =
+    runBench iterations (fun i ->
+        let html = if i % 2 = 0 then htmlA else htmlB
+        let width = if i % 3 = 0 then 420.0 else 360.0
+        runHtmlLayoutDepth 3 html width 640.0)
+
+let htmlLayoutDepth4FrontierIdentityPackBench (iterations: int) =
+    runBench iterations (fun i ->
+        let html = if i % 2 = 0 then htmlA else htmlB
+        let width = if i % 3 = 0 then 420.0 else 360.0
+        runHtmlLayoutDepth4FrontierIdentityPack html width 640.0)
+
+let htmlLayoutDepth4FrontierNodeIdPackBench (iterations: int) =
+    runBench iterations (fun i ->
+        let html = if i % 2 = 0 then htmlA else htmlB
+        let width = if i % 3 = 0 then 420.0 else 360.0
+        runHtmlLayoutDepth4FrontierNodeIdPack html width 640.0)
 
 let htmlLayoutDepth4Bench (iterations: int) =
     runBench iterations (fun i ->
