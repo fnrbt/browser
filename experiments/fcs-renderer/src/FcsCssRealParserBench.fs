@@ -216,6 +216,14 @@ let parseSelectorListAtLBraceBench (input: string) (_inputLength: int) (iteratio
         i <- i + 1
     checksum
 
+let parseAttributeStringSelectorPosBench (input: string) (_inputLength: int) (iterations: int) =
+    let mutable checksum = 0
+    let mutable i = 0
+    while i < iterations do
+        checksum <- checksum + parseAttributeStringSelectorPosBenchmarkShape input
+        i <- i + 1
+    checksum
+
 let parseRuleHeaderBench (input: string) (_inputLength: int) (iterations: int) =
     let mutable checksum = 0
     let mutable i = 0

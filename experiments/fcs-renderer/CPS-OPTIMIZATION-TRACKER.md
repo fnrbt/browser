@@ -10,15 +10,14 @@ representation findings live in `FUNCTIONAL-CPS-OPTIMIZATION-TRACKER.md`.
 
 ## Current Yardstick
 
-Refresh note, 2026-06-26: the CSS parse row below is stale for the current
-tree. A direct component-value math parser experiment was backed out in
-`17f82bd4`, but the current FCS-CPS CSS parser probe still loses the first
-normal declaration per generated rule: `parseCssShapeBench css 1` returns
-`1608` while managed .NET returns `1868`, and `css-small` returns `6` while
-managed returns `7`. The tokenizer remains correct (`22705`), and a small HTML
-parser probe still matches managed (`html-small` checksum `65`). Treat CSS
-declaration parsing as the next correctness blocker before refreshing parser
-performance claims.
+Refresh note, 2026-06-26: the current tree fixes the CSS declaration-loss
+regression recorded in `92fb3757`. The bug was in lambda-lifted direct-call
+padding: missing non-`this` F# unit-pattern arguments were padded with JS
+`undefined` (`3`) instead of raw F# unit (`0`), so an extracted local selector
+helper returned `None` before consuming `[attr="value"]`. The fix is in
+`CoreToCFG` call padding, not in the CSS parser hot path. Current one-iteration
+FCS probes match managed checksums: `css-small` shape `7`, full CSS shape
+`1868`, and full CSS normal declaration count `1042`.
 
 Parser rows use real parser entries, stable checksums, and default optimizer
 gates. Rows use 500 sequential iterations when stable; the CSS parse row is

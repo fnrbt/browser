@@ -3813,6 +3813,12 @@ let parseSelectorListAtLBraceBenchmarkShape (css: string) =
     parseSelectorList state |> ignore
     if cssAtLBrace state then 1 else 0
 
+let parseAttributeStringSelectorPosBenchmarkShape (_css: string) =
+    let state = createTokenState "[data-kind=\"3\"]"
+    expect state TLBracket
+    parseAttributeSelector state |> ignore
+    state.Pos
+
 let parseRuleHeaderBenchmarkShape (css: string) =
     let state = createTokenState css
     skipWS state
