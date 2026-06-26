@@ -21438,6 +21438,10 @@ let private benchmarkDotnetLayoutComponent componentName iterations =
         | "html-layout-main-resolved-length-parts" -> Browser.FcsHtmlLayoutBench.htmlLayoutMainResolvedLengthPartsBench
         | "html-layout-main-cascaded-length-parts" -> Browser.FcsHtmlLayoutBench.htmlLayoutMainCascadedLengthPartsBench
         | "html-layout-main-cascaded-length-presence" -> Browser.FcsHtmlLayoutBench.htmlLayoutMainCascadedLengthPresenceBench
+        | "html-layout-first-child-shallow" -> Browser.FcsHtmlLayoutBench.htmlLayoutFirstChildShallowBench
+        | "html-layout-direct-children-shallow" -> Browser.FcsHtmlLayoutBench.htmlLayoutDirectChildrenShallowBench
+        | "html-layout-depth2" -> Browser.FcsHtmlLayoutBench.htmlLayoutDepth2Bench
+        | "html-layout-depth4" -> Browser.FcsHtmlLayoutBench.htmlLayoutDepth4Bench
         | "html-layout" -> Browser.FcsHtmlLayoutBench.htmlLayoutBench
         | "set-constructor" -> Browser.FcsSetConstructorBench.setConstructorBench
         | "environment-default" -> Browser.FcsSetConstructorBench.environmentDefaultBench

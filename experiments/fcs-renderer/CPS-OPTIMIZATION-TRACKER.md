@@ -91,6 +91,22 @@ callee parameter shape is unknown. Focused probes for `Sides.zero`,
 `BoxModel.defaults.Margin`, `Style.defaults.Margin`, and block auto width now
 match managed checksums (`0`, `0`, `0`, and `4,200`).
 
+The full small layout-tree score is now the next correctness target. It compiles
+and runs under FCS-CPS, but the checksum is still slightly off:
+
+| Entry | HighLang lower | compile | run | speed | FCS checksum | managed speed | managed checksum |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `htmlLayoutBench`, 1 iter | 225.892s | 335.134s | 32.805ms | 30.48/s | 306,590 | 258.32/s | 306,658 |
+
+Newly registered depth probes narrow this from the root/direct-child level into
+the depth-2 tree score: `htmlLayoutDirectChildrenShallowBench` matches managed
+(`51,561`), while `htmlLayoutDepth2Bench` reports `196,190` vs managed
+`200,178`. That means root and direct-child shallow geometry are correct, but
+some optimized-layout descendant score differs before the full depth-4/tree
+score. The existing second-root-child first-grandchild flow probe matches under
+default tagged floats; the remaining delta is likely in an optimized-layout
+descendant path not covered by the flow-only `layoutIncremental` probes.
+
 Geometry diagnostic after the generic raw-float boundary fix under the old
 default-raw path:
 
