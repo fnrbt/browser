@@ -124,9 +124,12 @@ work (per-line/cross-inline bidi, `@layer` nesting/details, quirks-mode layout c
   its form, and the font shorthand `14px/1.5` stays glued (was broken to `14px /  1.5`). Verified on
   a 30-value diff (21 now serialize more faithfully, 0 regressions), 137/137 sim, and a
   transforms/gradients/shadow/font/calc render. Custom properties still preserved verbatim.
-  Remaining (smaller): route the typed `Value`/`calc`/gradient/transform parsers to consume the tree
-  directly instead of re-parsing the serialization; `@media`/`@supports` prelude trees; raw
-  number-text preservation for custom props (numbers currently round-trip through `float`).
+  Whole-value CSS math functions (`calc`, `min`, `max`, `clamp`, `round`, trig/log/etc.) now consume
+  declaration component values directly before falling back to the legacy serialized parser; verified
+  by the `CSS declaration math values parse from component values` sim regression (sim 232/232).
+  Remaining (smaller): route gradient/transform/color-family typed parsers directly over the tree;
+  `@media`/`@supports` prelude trees; raw number-text preservation for custom props (numbers currently
+  round-trip through `float`).
 - [x] **R3 — Cascade origin / layer / explicit-defaulting model.** `inherit/initial/unset/revert`
   resolved; `MatchedDecl.LayerOrder` + §6.1 layer precedence; and the §6.4 sort now applies the
   **origin+importance tiers** (`MatchedDecl.IsUA`: normal author beats normal UA; for `!important`
@@ -192,8 +195,9 @@ work (per-line/cross-inline bidi, `@layer` nesting/details, quirks-mode layout c
 ## Current Highest-Impact Residuals
 
 1. [ ] Finish R1 residual display work: remaining non-display semantic hooks and deeper run-in edge cases.
-2. [ ] Route typed value parsers (`calc`, gradients, transforms, media/supports preludes) directly
-   over the Syntax-3 component-value tree instead of serialized strings.
+2. [~] Route typed value parsers over the Syntax-3 component-value tree instead of serialized strings.
+   Whole-value CSS math declarations are now direct; gradients, transforms, color-family parsers, and
+   media/supports preludes remain.
 3. [ ] Finish table layout residuals: fuller anonymous table-object fixup.
 4. [ ] Finish RTL/bidi beyond the current per-text-node single-line reorder: wrapped-line reorder,
    cross-inline runs, and full `unicode-bidi` isolate/embed/plaintext controls.
@@ -349,8 +353,9 @@ work (per-line/cross-inline bidi, `@layer` nesting/details, quirks-mode layout c
   component-value tree and serialize faithfully enough for existing typed parsers. Numeric-unit
   adjacency is token-based (`30px` stays a dimension; `30 fill` keeps the space), functions keep
   their argument spacing (`translate(-5px,-5px)` no longer grows spaces), and font shorthand
-  slash syntax stays glued. Remaining R2 follow-up is not reconstruction correctness but routing
-  typed parsers directly over the tree instead of the serialized form.
+  slash syntax stays glued. Whole-value CSS math declarations now parse typed `Calc` values directly
+  from component values; remaining R2 follow-up is gradient/transform/color-family parser routing and
+  prelude trees rather than reconstruction correctness.
 - [x] `url()` bad-url + unquoted escapes. **Unquoted URL content is now scanned to the unescaped
   close-paren, CSS escapes are decoded (`url(foo\\(bar\\).png)` keeps the literal parens), and an
   unescaped quote/open-paren/newline yields an empty invalid URL while consuming through the outer
