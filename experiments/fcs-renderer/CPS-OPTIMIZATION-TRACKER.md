@@ -51,9 +51,11 @@ Focused probes split root-only, recursive shape, attrs, and styles; the original
 full mutable DOM row now matches .NET.
 
 The wider HTML layout/text bundle now compiles and runs through FCS-CPS when
-fed the current source list (`../text/bidi/Bidi.Core.fsproj`, HTML/CSS/layout
-engine files, `TextLayout.fs`, mutable-DOM/font stubs, cascade, incremental
-layout, and `FcsHtmlLayoutBench.fs`). The full
+fed the current source list (`../text/bidi/Bidi.Core.fsproj`, `DrawOp.fs`,
+`SvgPath.fs`, `Svg.fs`, DOM/mutable-DOM, `ParserCombinators.fs`, HTML/CSS
+parsers, `BoxModel.fs`, `Style.fs`, `Units.fs`, the font-cache stub,
+`MathLayout.fs`, `TextLayout.fs`, cascade, incremental layout, and
+`FcsHtmlLayoutBench.fs`). The full
 `htmlLayoutShallowPartsBench 1` run is still a compiler-scale probe, not a
 parity row: FCS uses `FcsFontCacheStub.fs`, while the managed
 `--benchmark-dotnet-layout html-layout-shallow-parts 1` row uses
@@ -98,10 +100,23 @@ Latest geometry diagnostic after the generic raw-float boundary fix:
 The remaining focused layout mismatch is now flow height: width is correct, but
 the flow-only geometry row still reports height `0` where managed .NET reports
 `183.0` before the final root viewport-height clamp. There is also a separate
-static-chain/qualified-name lowering bug: some diagnostic code shaped like
-`Style.Style.defaults.BoxModel.Margin` can lower to a bare `Margin`; this is not
-the active layout path, which reads through a local `style.BoxModel.Margin`, but
-it is still compiler debt.
+content-child probe narrows this further. With the source-closed layout bundle,
+`htmlLayoutFlowSecondChildGeometryBench` compiles and runs through FCS-CPS:
+
+| Entry | HighLang lower | compile | run | speed | FCS checksum | managed checksum |
+|---|---:|---:|---:|---:|---:|---:|
+| `htmlLayoutFlowSecondChildGeometryBench`, 1 iter | 245.773s | 720.194s | 23.832ms | 41.96/s | 80,080,004,040,000 | 80,080,004,041,750 |
+
+Decoded at one decimal place, child `x` and `y` match (`8.0`, `8.0`), width is
+within one scaled unit (`404.0` vs managed `404.1`), and height is still `0.0`
+vs managed `75.0`. Before closing the source set, the same probe exposed two
+real compiler/source-list problems: `ParserCombinators.fs` was missing, so
+`ParserState<'T>.Tokens.Length` lowered through a bare `Length`, and unresolved
+qualified non-local members collapsed to their final segment, so
+`Browser.MathLayout.measure` became a bare `measure`. The qualified-name
+fallback now preserves the full path for non-local unresolved members; the
+layout source list also includes `SvgPath.fs`, `Svg.fs`, and `MathLayout.fs` so
+those calls are defined instead of hidden externals.
 
 Compile time is still dominated by HighLang construction, closure conversion,
 CPS/LowIR lowering, and native codegen. The codegen-scale fix in this checkpoint

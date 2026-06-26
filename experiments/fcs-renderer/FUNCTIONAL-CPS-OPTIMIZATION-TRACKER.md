@@ -127,6 +127,15 @@ CPS, Linear CPS, and LowIR primitive nodes expose the same classifier from their
 builtin names and closed primop cases. This is a bridge, not the final metadata
 representation.
 
+The latest layout-source closure pass also fixed a qualified-name fallback that
+collapsed unresolved non-local members to their final segment. That made
+`Browser.MathLayout.measure` appear as a bare local `measure` capture during
+LowIR closure lowering. The fallback now preserves the qualified path for
+non-local unresolved members; callers must still include the real source module
+or define an explicit ABI boundary. This is the same semantic direction as the
+F#/JS split: source names should not silently mean different things depending on
+which partial bundle happened to be compiled.
+
 The first layout-engine slices now compile through FCS entry benchmarks with
 managed .NET parity checks. `BoxModel` helper coverage matches checksum
 `6,323,221,539` at 1,000,000 iterations but is slower than .NET

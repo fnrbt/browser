@@ -4274,9 +4274,11 @@ and private lowerExprWithShape (env: LowerEnv) (expr: obj) : LoweredExpr =
                                     let expr, shape = env.TopValues.[name]
                                     lowerTopValueReference name expr shape
                                 else
-                                    tryLowerKnownFunctionValue env name
+                                    tryLowerKnownFunctionValue env fullName
+                                    |> Option.orElseWith (fun () -> tryLowerKnownFunctionValue env name)
                                     |> Option.defaultWith (fun () ->
-                                        { Expr = HL.Var(sourceIdent name); Shape = Map.tryFind name env.Values |> Option.defaultValue UnknownValue })
+                                        let valueName = if names.Length > 1 then fullName else name
+                                        { Expr = HL.Var(sourceIdent valueName); Shape = Map.tryFind valueName env.Values |> Option.defaultValue (Map.tryFind name env.Values |> Option.defaultValue UnknownValue) })
             else
                 { Expr = HL.Var(sourceIdent name); Shape = Map.tryFind name env.Values |> Option.defaultValue UnknownValue }
         let lowerQualifiedUnionCase () =
@@ -4368,7 +4370,8 @@ and private lowerExprWithShape (env: LowerEnv) (expr: obj) : LoweredExpr =
                                             | baseName :: _ when Set.contains baseName env.Locals ->
                                                 { Expr = HL.JsPropGet(receiver.Expr, prop); Shape = UnknownValue }
                                             | _ ->
-                                                { Expr = HL.Var(sourceIdent name); Shape = Map.tryFind name env.Values |> Option.defaultValue UnknownValue }
+                                                let valueName = qualifiedName prefixAndProp
+                                                { Expr = HL.Var(sourceIdent valueName); Shape = Map.tryFind valueName env.Values |> Option.defaultValue (Map.tryFind name env.Values |> Option.defaultValue UnknownValue) }
                                     | _ ->
                                         lowerFinalNameFallback ()
                                 | _ ->
@@ -21101,6 +21104,9 @@ let private benchmarkDotnetLayoutComponent componentName iterations =
         | "html-layout-root-geometry-components" -> Browser.FcsHtmlLayoutBench.htmlLayoutRootGeometryComponentsBench
         | "html-layout-root-unoptimized-geometry-components" -> Browser.FcsHtmlLayoutBench.htmlLayoutRootUnoptimizedGeometryComponentsBench
         | "html-layout-flow-geometry-components" -> Browser.FcsHtmlLayoutBench.htmlLayoutFlowGeometryComponentsBench
+        | "html-layout-flow-children-summary" -> Browser.FcsHtmlLayoutBench.htmlLayoutFlowChildrenSummaryBench
+        | "html-layout-flow-first-child-geometry" -> Browser.FcsHtmlLayoutBench.htmlLayoutFlowFirstChildGeometryBench
+        | "html-layout-flow-second-child-geometry" -> Browser.FcsHtmlLayoutBench.htmlLayoutFlowSecondChildGeometryBench
         | "html-layout-flow-then-abs-geometry-components" -> Browser.FcsHtmlLayoutBench.htmlLayoutFlowThenAbsGeometryComponentsBench
         | "html-layout-viewport-geometry-params" -> Browser.FcsHtmlLayoutBench.htmlLayoutViewportGeometryParamsBench
         | "float-pipeline-minmax-probe" -> Browser.FcsHtmlLayoutBench.floatPipelineMinMaxProbeBench
