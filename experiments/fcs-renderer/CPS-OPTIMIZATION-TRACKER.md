@@ -97,26 +97,40 @@ Latest geometry diagnostic after the generic raw-float boundary fix:
 | `htmlLayoutRootGeometryComponentsBench`, 1 iter | 160.517s | 928.813s | 19.368ms | 51.63/s | 4,200,006,400 | 4,200,006,400 |
 | `htmlLayoutFlowGeometryComponentsBench`, 1 iter | 151.404s | 779.275s | 21.081ms | 47.44/s | 4,200,000,000 | 4,200,001,830 |
 
-The remaining focused layout mismatch is now flow height: width is correct, but
-the flow-only geometry row still reports height `0` where managed .NET reports
-`183.0` before the final root viewport-height clamp. There is also a separate
-content-child probe narrows this further. With the source-closed layout bundle,
-`htmlLayoutFlowSecondChildGeometryBench` compiles and runs through FCS-CPS:
+Under the old default-raw float path, the remaining focused layout mismatch was
+flow height: width was correct, but the flow-only geometry row reported height
+`0` where managed .NET reported `183.0` before the final root viewport-height
+clamp. A separate content-child probe narrowed this further. With the
+source-closed layout bundle, `htmlLayoutFlowSecondChildGeometryBench` compiled
+and ran through FCS-CPS but still showed the raw-mode height symptom:
 
 | Entry | HighLang lower | compile | run | speed | FCS checksum | managed checksum |
 |---|---:|---:|---:|---:|---:|---:|
 | `htmlLayoutFlowSecondChildGeometryBench`, 1 iter | 245.773s | 720.194s | 23.832ms | 41.96/s | 80,080,004,040,000 | 80,080,004,041,750 |
 
-Decoded at one decimal place, child `x` and `y` match (`8.0`, `8.0`), width is
-within one scaled unit (`404.0` vs managed `404.1`), and height is still `0.0`
-vs managed `75.0`. Before closing the source set, the same probe exposed two
-real compiler/source-list problems: `ParserCombinators.fs` was missing, so
+Decoded at one decimal place, child `x` and `y` matched (`8.0`, `8.0`), width
+was within one scaled unit (`404.0` vs managed `404.1`), and height was still
+`0.0` vs managed `75.0`. Before closing the source set, the same probe exposed
+two real compiler/source-list problems: `ParserCombinators.fs` was missing, so
 `ParserState<'T>.Tokens.Length` lowered through a bare `Length`, and unresolved
 qualified non-local members collapsed to their final segment, so
 `Browser.MathLayout.measure` became a bare `measure`. The qualified-name
 fallback now preserves the full path for non-local unresolved members; the
 layout source list also includes `SvgPath.fs`, `Svg.fs`, and `MathLayout.fs` so
 those calls are defined instead of hidden externals.
+
+After making tagged-float lowering the default, the narrower grandchild summary
+probe matches managed .NET through the current HTML parser -> mutable DOM ->
+CSS/cascade -> layout bundle:
+
+| Entry | HighLang lower | compile | run | speed | FCS checksum | managed speed | managed checksum |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `htmlLayoutFlowSecondChildGrandchildSummaryBench`, 1 iter | 219.752s | 356.813s | 23.120ms | 43.25/s | 1,000,003,881,750 | 239.01/s | 1,000,003,881,750 |
+
+This is a real source-closed compiler parity row for the benchmarked fixture,
+modulo the deterministic `FcsFontCacheStub.fs` boundary in the FCS source list.
+The old raw-mode result is retained as evidence that raw floats still need
+local helper and branch-shape work before becoming a default representation.
 
 Latest CSS/cascade parity checkpoint:
 
@@ -140,12 +154,12 @@ Focused rerun results:
 | `htmlLayoutCssDetailsBench`, 1 iter | 7,337,075,037 | 7,337,075,037 | match |
 | `htmlLayoutMainCascadedLengthPresenceBench`, 1 iter | 22,008,223 | 22,008,223 | match |
 | `htmlLayoutMainStylePartsBench`, 1 iter | 1,105,600,000,004,560 | 1,105,600,000,004,560 | match |
-| `htmlLayoutFlowSecondChildGrandchildSummaryBench`, 1 iter | 1,000,003,880,000 | 1,000,003,881,750 | remaining height mismatch |
+| `htmlLayoutFlowSecondChildGrandchildSummaryBench`, 1 iter | 1,000,003,881,750 | 1,000,003,881,750 | match under default tagged floats |
 
-The CSS/cascade value-classification bug is fixed. The next layout correctness
-bug is lower in layout: the second root child's `main` grandchild now has the
-right styled width (`388.0` scaled in the summary), but its height is still
-`0.0` instead of `75.0`.
+The CSS/cascade value-classification bug is fixed. The old second-root-child
+grandchild height mismatch no longer reproduces under default tagged floats;
+retest broader HTML layout rows before declaring full layout parity because the
+FCS path still uses the deterministic font-cache stub.
 
 Latest direct-layout diagnostics narrowed the height bug without the HTML parser
 or stylesheet parser in the entry. The reduced source list still includes
