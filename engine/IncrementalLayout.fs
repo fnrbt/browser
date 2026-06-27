@@ -317,6 +317,23 @@ let private tableColumnsFromChildOrWrapper (child: MLayoutBox) =
         anonymousTableColumnsFromColumnOnlyWrapper child
         |> Option.defaultValue []
 
+let private tableColumnsFromChildOrDescendantWrapper (child: MLayoutBox) =
+    let rec collect (box: MLayoutBox) =
+        if box.style.Display = DisplayNone || box.tag = "comment" || isWhitespaceOnly box then
+            []
+        else
+            match box.style.Display with
+            | TableColumn
+            | TableColumnGroup -> [box]
+            | TableCell
+            | TableRow
+            | TableRowGroup
+            | TableCaption -> []
+            | _ when isHtmlTableSemanticTag box.tag -> []
+            | _ -> box.children |> List.collect collect
+
+    collect child
+
 let private anonymousTableCaptionsFromCaptionOnlyWrapper (wrapper: MLayoutBox) =
     let rec collect (box: MLayoutBox) =
         if box.style.Display = DisplayNone || box.tag = "comment" || isWhitespaceOnly box then
@@ -1866,16 +1883,48 @@ let rec private layoutIncrementalWithBidi
                         childBoxes |> Seq.toList |> List.collect flattenContentsBox
                 beforeList @ childList @ afterList
 
-            let significantTableColumnChildren =
+            let significantTableInternalChildren =
                 allChildBoxes
                 |> List.filter (fun child ->
                     child.style.Display <> DisplayNone &&
                     child.tag <> "comment" &&
                     not (isWhitespaceOnly child))
-            let isTransparentTableColumnWrapper =
+            let rec isTableInternalChildOrWrapper (child: MLayoutBox) =
+                match child.style.Display with
+                | TableColumn
+                | TableColumnGroup
+                | TableCaption
+                | TableCell
+                | TableRow
+                | TableRowGroup -> true
+                | _ when isHtmlTableSemanticTag child.tag -> false
+                | _ ->
+                    let significantChildren =
+                        child.children
+                        |> List.filter (fun grandchild ->
+                            grandchild.style.Display <> DisplayNone &&
+                            grandchild.tag <> "comment" &&
+                            not (isWhitespaceOnly grandchild))
+                    not significantChildren.IsEmpty &&
+                    (significantChildren |> List.forall isTableInternalChildOrWrapper)
+            let rec hasTableColumnOrCaptionChildOrWrapper (child: MLayoutBox) =
+                match child.style.Display with
+                | TableColumn
+                | TableColumnGroup
+                | TableCaption -> true
+                | TableCell
+                | TableRow
+                | TableRowGroup -> false
+                | _ when isHtmlTableSemanticTag child.tag -> false
+                | _ -> child.children |> List.exists hasTableColumnOrCaptionChildOrWrapper
+            let isTransparentTableInternalWrapper =
                 style.Display <> Contents &&
                 not (isHtmlTableSemanticTag tag) &&
+                tag <> "html" &&
+                tag <> "body" &&
                 (match style.Display with
+                 | Table
+                 | InlineTable
                  | TableColumn
                  | TableColumnGroup
                  | TableCell
@@ -1883,11 +1932,13 @@ let rec private layoutIncrementalWithBidi
                  | TableRowGroup
                  | TableCaption -> false
                  | _ -> true) &&
-                not significantTableColumnChildren.IsEmpty &&
-                (significantTableColumnChildren
-                 |> List.forall (fun child -> not (tableColumnsFromChildOrWrapper child).IsEmpty))
+                not significantTableInternalChildren.IsEmpty &&
+                (significantTableInternalChildren
+                 |> List.exists hasTableColumnOrCaptionChildOrWrapper) &&
+                (significantTableInternalChildren
+                 |> List.forall isTableInternalChildOrWrapper)
 
-            if style.Display = Contents || isTransparentTableColumnWrapper then
+            if style.Display = Contents || isTransparentTableInternalWrapper then
                 if isContainer then
                     containerStack <- savedContainerStack
                 let box = {
@@ -2969,7 +3020,7 @@ let rec private layoutIncrementalWithBidi
                             let hint = (absoluteStyleWidth box, specifiedWidthPercent box)
                             for _ in 1 .. max 1 span do hints.Add(hint)
                         for child in childList do
-                            for column in tableColumnsFromChildOrWrapper child do
+                            for column in tableColumnsFromChildOrDescendantWrapper child do
                                 if isTableColumn column then
                                     addCols (getSpan "span" column) column
                                 elif isTableColumnGroup column then

@@ -122,6 +122,7 @@ Latest broad FCS sample:
 | `htmlLayoutShallowPartsBench`, 1 iter, after wrapped table-column hints | 266.783s | 436.579s | 32.143ms | 31.11/s | 154,099,800,001,092 |
 | `htmlLayoutShallowPartsBench`, 1 iter, after wrapped table-caption fixup | 269.046s | 452.804s | 31.028ms | 32.23/s | 154,099,800,001,092 |
 | `htmlLayoutShallowPartsBench`, 1 iter, after mixed table-caption wrapper fixup | 267.966s | 436.240s | 32.456ms | 30.81/s | 154,099,800,001,092 |
+| `htmlLayoutShallowPartsBench`, 1 iter, after mixed table-column wrapper fixup | 274.913s | 423.492s | 32.180ms | 31.08/s | 154,099,800,001,092 |
 
 Historical raw-float/stub diagnostic reruns before the tagged default:
 
@@ -165,16 +166,19 @@ Matching managed row:
 | `html-layout-shallow-parts`, 1 iter, after wrapped table-column hints | 3.840ms | 260.42/s | 154,099,800,001,092 |
 | `html-layout-shallow-parts`, 1 iter, after wrapped table-caption fixup | 3.829ms | 261.16/s | 154,099,800,001,092 |
 | `html-layout-shallow-parts`, 1 iter, after mixed table-caption wrapper fixup | 4.111ms | 243.27/s | 154,099,800,001,092 |
+| `html-layout-shallow-parts`, 1 iter, after mixed table-column wrapper fixup | 3.826ms | 261.35/s | 154,099,800,001,092 |
 
 Interpretation: the updated layout/text source bundle is now compilable and
 executable under FCS-CPS with checksum parity for this broad shallow fixture.
 Runtime is still far behind managed .NET on this row. The latest anonymous
 table column-hint, table-caption, and text-break checkpoints confirm parity
 still holds after the current spec-compliance batch. The latest mixed-caption
-wrapper checkpoint measured `30.81/s` versus managed `243.27/s`, while the
+wrapper checkpoint measured `30.81/s` versus managed `243.27/s`, and the latest
+mixed-column wrapper checkpoint measured `31.08/s` versus managed `261.35/s`
+(about `11.9%` of managed). The
 earlier scalar-CJK checkpoint measured `125.52/s` versus managed `262.13/s`;
 this fixture's single-run runtime is noisy, but compile time/code size remain
-the real pain points: `10,989,858` bytes, `131,606` labels, and 807 functions
+the real pain points: `11,035,335` bytes, `131,833` labels, and 813 functions
 in the broad entry.
 The CSS math change
 also exposed a real FCS lowering gap: unqualified `asin`/`acos`/`atan` and
