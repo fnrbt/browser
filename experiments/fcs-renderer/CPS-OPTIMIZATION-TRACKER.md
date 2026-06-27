@@ -80,7 +80,11 @@ parsers, `BoxModel.fs`, `Style.fs`, `Units.fs`, the font-cache stub,
 `FcsHtmlLayoutBench.fs`). Under the default tagged-float path, the full
 `htmlLayoutShallowPartsBench 1` row now matches the managed
 `--benchmark-dotnet-layout html-layout-shallow-parts 1` checksum on the current
-fixture.
+fixture. The source boundary matters: the FCS source list uses
+`FcsFontCacheStub.fs`, not `engine/FontCache.fs`. The real font cache currently
+pulls `Renderer.Text` and the renderer/text loading stack into the source
+universe; the shallow layout benchmark intentionally keeps font measurement as a
+deterministic document-world boundary.
 
 Latest broad FCS sample:
 
@@ -111,6 +115,7 @@ Latest broad FCS sample:
 | `htmlLayoutShallowPartsBench`, 1 iter, after adjacent table wrapper fixup | 254.483s | 360.764s | 33.413ms | 29.93/s | 154,099,800,001,092 |
 | `htmlLayoutShallowPartsBench`, 1 iter, after angle-kind CSS math | 260.326s | 420.688s | 17.791ms | 56.21/s | 154,099,800,001,092 |
 | `htmlLayoutShallowPartsBench`, 1 iter, after angle-pair `atan2()` | 260.314s | 426.902s | 29.242ms | 34.20/s | 154,099,800,001,092 |
+| `htmlLayoutShallowPartsBench`, 1 iter, current stub-boundary recheck | 263.155s | 420.195s | 21.466ms | 46.59/s | 154,099,800,001,092 |
 
 Historical raw-float/stub diagnostic reruns before the tagged default:
 
@@ -147,21 +152,22 @@ Matching managed row:
 | `html-layout-shallow-parts`, 1 iter, after adjacent table wrapper fixup | 3.852ms | 259.59/s | 154,099,800,001,092 |
 | `html-layout-shallow-parts`, 1 iter, after angle-kind CSS math | 3.777ms | 264.77/s | 154,099,800,001,092 |
 | `html-layout-shallow-parts`, 1 iter, after angle-pair `atan2()` | 3.984ms | 251.02/s | 154,099,800,001,092 |
+| `html-layout-shallow-parts`, 1 iter, current stub-boundary recheck | 3.955ms | 252.83/s | 154,099,800,001,092 |
 
 Interpretation: the updated layout/text source bundle is now compilable and
 executable under FCS-CPS with checksum parity for this broad shallow fixture.
 Runtime is still far behind managed .NET on this row. The latest
-angle-pair `atan2()` checkpoint confirms parity still holds after the current
-spec-compliance batch (`34.20/s` vs `251.02/s`), but
-compile time/code size remain the real pain points: `10,800,051` bytes,
-`130,565` labels, and 796 functions in the broad entry. The CSS math change
+stub-boundary recheck confirms parity still holds after the current
+spec-compliance batch (`46.59/s` vs `252.83/s`, about 18.4% of managed), but
+compile time/code size remain the real pain points: `10,807,106` bytes,
+`130,615` labels, and 793 functions in the broad entry. The CSS math change
 also exposed a real FCS lowering gap: unqualified `asin`/`acos`/`atan` and
 `atan2` were captured into `<main>` as free variables instead of lowering to
 the existing float math intrinsic/builtin path. `--check-fcs-float-ops` now
 covers raw and tagged inverse trig plus `atan2`. The updated
 `Browser.Units.evalCalcTypedWithPercentageBase` source shape is now a concrete
 compile-health problem of its own: it compiled as a 26,441-block function,
-taking about 35.8s in CPS function lowering and 712ms in linearity on this
+taking about 36.3s in CPS function lowering and 403ms in linearity on this
 row. The previous
 background `@supports` slice made the cost of
 source-closed helper validation visible: the duplicate
