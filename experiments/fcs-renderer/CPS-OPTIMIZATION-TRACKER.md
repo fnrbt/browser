@@ -626,6 +626,13 @@ an OpenType source-name shortcut. The `u32` recognizer also accepts the
 typed-FCS `uint32 data.[i]` clean mask shape (`&&& 0xffffffff`) that appears
 between byte widening and the shifts.
 
+Follow-up correctness fix: fresh `byte[]` single-byte forwarding now preserves
+the physical constructor's `u8` truncation. Literal fields forward as
+`value && 0xff` (`300` becomes `44`, `-1` becomes `255`), while nonliteral
+fields forward only when range facts prove the value is already in `0..255`;
+otherwise the byte read is left materialized. Focused LowIR coverage now checks
+the normalized literal case.
+
 Focused FCS A/B, 20,000,000 iterations, explicit sources
 `../text/opentype/Binary.fs` and
 `experiments/fcs-renderer/src/FcsOpenTypeCoreBench.fs`:

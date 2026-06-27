@@ -390,6 +390,17 @@ let private countFSharpPackedAggregates expr =
             0
     go expr
 
+let private returnsLiteral expected expr =
+    let rec go e =
+        match e with
+        | LetAtom(_, _, body)
+        | LetPrim(_, _, _, body)
+        | LetFSharpPackedAggregate(_, _, _, body) ->
+            go body
+        | Return(Lit actual) -> actual = expected
+        | _ -> false
+    go expr
+
 let private countCaseOn target expr =
     let rec go e =
         match e with
@@ -898,6 +909,27 @@ let private testFSharpByteArrayUncheckedReadFromRangeProof () =
          && countPrim fieldGet optimized = 0
          && countPrim knownLengthGet optimized = 0
          && countPrim uncheckedGet optimized <= 1)
+
+let private testFSharpByteArrayLiteralForwardingNormalizesU8 () =
+    let fieldGet = LowBuiltin "fsharp_byte_array_get_u8_raw"
+    let body =
+        LetFSharpPackedAggregate(
+            0,
+            "fsharp_byte_array_new",
+            [Lit 18L; Lit 300L; Lit -1L],
+            LetPrim(1, fieldGet, [Vreg 0; Lit 1L],
+                LetPrim(2, fieldGet, [Vreg 0; Lit 2L],
+                    LetPrim(3, LowOp(IAdd W64), [Vreg 1; Vreg 2],
+                        Return(Vreg 3)))))
+
+    let optimized, stats = optimize body
+    expect
+        "LowIR normalizes literal F# byte-array forwards to u8"
+        (stats.FSharpAggregateFieldsForwarded = 2L
+         && stats.DeadFSharpAggregatesRemoved = 1L
+         && countPrim fieldGet optimized = 0
+         && countFSharpPackedAggregates optimized = 0
+         && returnsLiteral (44L + 255L) optimized)
 
 let private testFSharpByteArrayBigEndianLaneForwardingFromFreshAggregate () =
     let u16Get = LowBuiltin "fsharp_byte_array_get_u16_be_unchecked"
@@ -1898,6 +1930,7 @@ let runAll () =
       testFSharpArrayKnownLengthReadFromFreshAggregate
       testFSharpArrayUncheckedReadFromRangeProof
       testFSharpByteArrayUncheckedReadFromRangeProof
+      testFSharpByteArrayLiteralForwardingNormalizesU8
       testFSharpByteArrayBigEndianLaneForwardingFromFreshAggregate
       testFSharpByteArrayU16LaneFold
       testFSharpByteArrayU16LaneFoldKeepsLiveIntermediate

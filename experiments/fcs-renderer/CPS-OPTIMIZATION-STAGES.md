@@ -185,6 +185,11 @@ The compiler-side carrier is `Js.IR.Types.ProgramOptimizationContract`. The defa
   reads to a known-length checked builtin, or to an unchecked raw load only when
   width-aware range facts prove the index is in bounds. Do not apply those
   facts to shared arrays, JS arrays, or data crossing pinned ABI boundaries.
+- Fresh F# `byte[]` forwarding must preserve byte-constructor truncation.
+  Literal byte-array elements may forward as `value && 0xff`; nonliteral
+  elements may forward only when range facts prove the stored value is already
+  in `0..255`. Otherwise keep the byte read materialized so codegen performs
+  the same unsigned-byte load as the physical representation.
 - LowIR may fold representation-local SMI untag/sign-clean/retag chains back to
   the original tagged value only when the producer is a known SMI-returning
   builtin and all raw/sign-clean temporaries are dead. This is a backend
