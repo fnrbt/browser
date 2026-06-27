@@ -20678,6 +20678,13 @@ let private printTopCounts title limit (counts: System.Collections.Generic.Dicti
     |> Seq.truncate limit
     |> Seq.iter (fun (name, count) -> printfn "  %s %d" name count)
 
+let private topCountPairs limit (counts: System.Collections.Generic.Dictionary<string, int64>) =
+    counts
+    |> Seq.map (fun kv -> kv.Key, kv.Value)
+    |> Seq.sortByDescending snd
+    |> Seq.truncate limit
+    |> Seq.toList
+
 let private printTopFunctionNodes title limit rows =
     printfn "%s" title
     rows
@@ -20694,25 +20701,64 @@ let private printTopFunctionTraffic title limit rows =
     |> Seq.iter (fun (name, totalBuiltins, aggregateTraffic, nodes) ->
         printfn "  %s aggregate=%d builtins=%d nodes=%d" name aggregateTraffic totalBuiltins nodes)
 
-let private linearFunctionDiagnosticRows (program: Linearity.LProgram) =
-    let row name body =
-        let builtins, _ = countLinearBuiltinsAndCallsExpr body
+let private printFunctionBuiltinDetails title functionLimit builtinLimit callLimit rows =
+    printfn "%s" title
+    rows
+    |> Seq.map (fun (name, builtins: System.Collections.Generic.Dictionary<string, int64>, calls: System.Collections.Generic.Dictionary<string, int64>, nodes) ->
         name,
+        builtins,
+        calls,
         countDictionaryTotal builtins,
         countSelectedDictionaryTotal privateAggregateTrafficNames builtins,
-        countLinearExpr body
+        countDictionaryTotal calls,
+        nodes)
+    |> Seq.filter (fun (_, _, _, totalBuiltins, aggregateTraffic, totalCalls, _) ->
+        totalBuiltins > 0L || aggregateTraffic > 0L || totalCalls > 0L)
+    |> Seq.sortByDescending (fun (_, _, _, totalBuiltins, aggregateTraffic, totalCalls, nodes) ->
+        aggregateTraffic, totalBuiltins, totalCalls, nodes)
+    |> Seq.truncate functionLimit
+    |> Seq.iter (fun (name, builtins, calls, totalBuiltins, aggregateTraffic, totalCalls, nodes) ->
+        printfn
+            "  %s aggregate=%d builtins=%d calls=%d nodes=%d"
+            name
+            aggregateTraffic
+            totalBuiltins
+            totalCalls
+            nodes
+        topCountPairs builtinLimit builtins
+        |> List.iter (fun (builtin, count) -> printfn "    builtin %s %d" builtin count)
+        topCountPairs callLimit calls
+        |> List.iter (fun (call, count) -> printfn "    call %s %d" call count))
+
+let private linearFunctionBuiltinDiagnosticRows (program: Linearity.LProgram) =
+    let row name body =
+        let builtins, calls = countLinearBuiltinsAndCallsExpr body
+        name, builtins, calls, countLinearExpr body
     [ yield! program.Functions |> List.map (fun f -> row (Js.IR.Ident.toLabel f.Name) f.Body)
       yield row "<main>" program.Main ]
 
-let private lowFunctionDiagnosticRows (program: LowIR.Program) =
-    let row name body =
-        let builtins, _ = countLowBuiltinsAndCallsExpr body
+let private summarizeFunctionBuiltinDiagnosticRows rows =
+    rows
+    |> List.map (fun (name, builtins: System.Collections.Generic.Dictionary<string, int64>, _, nodes) ->
         name,
         countDictionaryTotal builtins,
         countSelectedDictionaryTotal privateAggregateTrafficNames builtins,
-        countLowExpr body
+        nodes)
+
+let private linearFunctionDiagnosticRows (program: Linearity.LProgram) =
+    linearFunctionBuiltinDiagnosticRows program
+    |> summarizeFunctionBuiltinDiagnosticRows
+
+let private lowFunctionBuiltinDiagnosticRows (program: LowIR.Program) =
+    let row name body =
+        let builtins, calls = countLowBuiltinsAndCallsExpr body
+        name, builtins, calls, countLowExpr body
     [ yield! program.Functions |> List.map (fun f -> row f.Name f.Body)
       yield row "<main>" program.Main ]
+
+let private lowFunctionDiagnosticRows (program: LowIR.Program) =
+    lowFunctionBuiltinDiagnosticRows program
+    |> summarizeFunctionBuiltinDiagnosticRows
 
 type CpsOptimizationMode = {
     Name: string
@@ -21914,18 +21960,22 @@ let private diagnoseFcsParserEntrySources inputs entryName fixtureName iteration
     printTopCounts "linear-direct-calls" 30 linearCalls
     printTopCounts "low-builtins" 40 lowBuiltins
     printTopCounts "low-direct-calls" 30 lowCalls
-    let linearRows = linearFunctionDiagnosticRows linear
-    let lowRows = lowFunctionDiagnosticRows low
+    let linearDetailRows = linearFunctionBuiltinDiagnosticRows linear
+    let lowDetailRows = lowFunctionBuiltinDiagnosticRows low
+    let linearRows = summarizeFunctionBuiltinDiagnosticRows linearDetailRows
+    let lowRows = summarizeFunctionBuiltinDiagnosticRows lowDetailRows
     printTopFunctionNodes
         "linear-functions-by-nodes"
         20
         (linearRows |> List.map (fun (name, _, _, nodes) -> name, nodes))
     printTopFunctionTraffic "linear-functions-by-private-aggregate-traffic" 20 linearRows
+    printFunctionBuiltinDetails "linear-function-builtin-detail" 10 8 5 linearDetailRows
     printTopFunctionNodes
         "low-functions-by-nodes"
         20
         (lowRows |> List.map (fun (name, _, _, nodes) -> name, nodes))
     printTopFunctionTraffic "low-functions-by-private-aggregate-traffic" 20 lowRows
+    printFunctionBuiltinDetails "low-function-builtin-detail" 10 8 5 lowDetailRows
     0
 
 let private diagnoseFcsLayoutEntrySources inputs entryName iterations =
@@ -21964,18 +22014,22 @@ let private diagnoseFcsLayoutEntrySources inputs entryName iterations =
     printTopCounts "linear-direct-calls" 30 linearCalls
     printTopCounts "low-builtins" 40 lowBuiltins
     printTopCounts "low-direct-calls" 30 lowCalls
-    let linearRows = linearFunctionDiagnosticRows linear
-    let lowRows = lowFunctionDiagnosticRows low
+    let linearDetailRows = linearFunctionBuiltinDiagnosticRows linear
+    let lowDetailRows = lowFunctionBuiltinDiagnosticRows low
+    let linearRows = summarizeFunctionBuiltinDiagnosticRows linearDetailRows
+    let lowRows = summarizeFunctionBuiltinDiagnosticRows lowDetailRows
     printTopFunctionNodes
         "linear-functions-by-nodes"
         20
         (linearRows |> List.map (fun (name, _, _, nodes) -> name, nodes))
     printTopFunctionTraffic "linear-functions-by-private-aggregate-traffic" 20 linearRows
+    printFunctionBuiltinDetails "linear-function-builtin-detail" 10 8 5 linearDetailRows
     printTopFunctionNodes
         "low-functions-by-nodes"
         20
         (lowRows |> List.map (fun (name, _, _, nodes) -> name, nodes))
     printTopFunctionTraffic "low-functions-by-private-aggregate-traffic" 20 lowRows
+    printFunctionBuiltinDetails "low-function-builtin-detail" 10 8 5 lowDetailRows
     0
 
 let private dumpLinearFcsParserEntrySources inputs entryName fixtureName iterations filter =

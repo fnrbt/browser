@@ -138,6 +138,21 @@ concrete. Top LowIR node owners in the same broad run were
 (1,203), `flattenInlineContent` (883), and `expandShorthand` (670). That points
 the next principled optimization at repeated private F# aggregate projection/tag
 traffic in layout/cascade functions, not at source-specific parser shortcuts.
+The diagnostic now prints per-function builtin/call breakdowns for the hot
+traffic owners. In the same broad shallow layout run,
+`layoutIncrementalWithBidi` accounts for 9,634 LowIR builtin uses and 358 direct
+calls; its largest builtins are `fsharp_private_immutable_field_get` (3,642),
+`fsharp_private_immutable_field_get_unchecked` (2,121), `fsharp_float_arith`
+(1,174), `fsharp_private_union_tag` (880), and
+`fsharp_private_immutable_field_get_smi` (260). `valueToStyle` accounts for
+2,964 LowIR builtin uses and 77 direct calls, led by unchecked private field
+gets (1,426), private union tags (843), `str_eq` (244), and
+`fsharp_string_eq_lit` (118). `layoutInlineFormattingContextWithFloatsAndLast`
+is mostly private field gets (965 combined), float arithmetic (622), and union
+tags (457). This makes the next optimization question more specific: it is not
+just "aggregate traffic"; the largest layout owner mixes repeated immutable
+record/DU projection with float-heavy geometry, while cascade style conversion
+is union/tag dispatch plus string matching.
 Rechecking the existing broad linear field-forwarding gate on this layout owner
 diagnostic did not make it a keeper: with `JS_LINEAR_FIELD_FORWARD=1`, LowIR
 nodes moved only from 182,355 to 181,959, linear nodes grew from 241,929 to
