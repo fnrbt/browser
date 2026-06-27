@@ -16,6 +16,11 @@ Functional CPS and join-point research details live in `FUNCTIONAL-CPS-OPTIMIZAT
 - F# lists are nil/cons values, not arrays.
 - F# list indexed access walks cons cells. It is not raw slot/index access on
   the cons representation.
+- F# list-producing collection helpers must preserve list shape even when the
+  element payload shape is incomplete. In particular, `List.choose` over
+  partially-applied or value-bound callbacks still returns a `ListValue`; its
+  `.Length` must lower through F# cons-list length, not generic
+  `runtime_length`.
 - F# maps use map-specific shape and operations, even when a literal private map
   has a compact backing representation. In the current private list-backed map
   representation, `Map.Count` lowers through F# list length; it must not fall

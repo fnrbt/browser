@@ -41,12 +41,25 @@ dominates while the slice still carries cold `Cascade.fs` code.
 | Component | FCS speed | .NET speed | FCS/.NET | checksum |
 |---|---:|---:|---:|---:|
 | `BoxModel` helpers | 2,352,468.47/s | 4,583,846.34/s | 51.3% | 6,323,221,539 |
-| `Units` conversion/calc helpers | 951,843.48/s | 923,287.21/s | 103.1% | 56,045,665,350 |
+| `Units` conversion/calc helpers | 720,020.73/s | 358,538.34/s | 200.8% | 56,045,665,350 |
 | `Cascade.valueToStyle` style conversion | 2,824.30/s | 14,947.68/s | 18.9% | 794,263 |
 | `TextLayout` measured-run layout | 11,674.06/s | 81,766.15/s | 14.3% | 882,432 |
 | HTML parse -> text layout | 20,105.27/s | 31,320.77/s | 64.2% | 420,833,172 |
 | `Text.Engine` range/advance | 11,808,355.12/s | 29,977,636.68/s | 39.4% | 8,501,212,249,955 |
 | `Text.Engine` metrics | 3,884,323.30/s | 14,970,328.81/s | 25.9% | 9,510,002,589,514 |
+
+Units recheck, 2026-06-27: FCS and managed .NET now match the
+1,000,000-iteration checksum `56,045,665,350` after fixing FCS shape inference
+for `List.choose` with partially-applied or value-bound callbacks. The bug was
+not callback execution: direct calls, closure calls in manual loops, and
+explicit-lambda `List.choose` already worked. The inferred result shape for
+`source |> List.choose f` collapsed to `UnknownValue`, so `values.Length` fell
+through to generic `runtime_length`, which only understands JS arrays/strings
+and returned the wrong length for F# cons lists. `choose` inference now returns
+`ListValue` even when the callback payload shape is incomplete, and the
+function-observation pass records the collection element shape for `choose`
+callbacks. Current measured row: FCS `720,020.73/s`, .NET `358,538.34/s`;
+FCS compile `21.228s`, code `206,059` bytes, `1,483` labels.
 
 Latest HTML layout coverage adds parser/CSS/mutable-DOM component probes over
 the wider layout source set. FCS now matches managed .NET checksums for

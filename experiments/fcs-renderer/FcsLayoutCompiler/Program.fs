@@ -7081,6 +7081,10 @@ and private inferExprShape env functionReturnShapes expr =
                     arrayElementShape sourceShape
                 | [fnArg] when isCollectionOp "sortBy" pipeFuncName pipeLastName || isCollectionOp "sortWith" pipeFuncName pipeLastName ->
                     sourceShape
+                | [fnArg] when isCollectionOp "choose" pipeFuncName pipeLastName ->
+                    match inferAppliedFunctionShape fnArg [arrayElementShape sourceShape] with
+                    | OptionValue elemShape -> ListValue elemShape
+                    | _ -> ListValue UnknownValue
                 | [fnArg; stateArg] when isCollectionOp "fold" pipeFuncName pipeLastName ->
                     let stateShape = inferExprShape env functionReturnShapes stateArg
                     inferAppliedFunctionShape fnArg [stateShape; arrayElementShape sourceShape]
@@ -7189,6 +7193,13 @@ and private inferExprShape env functionReturnShapes expr =
             | "maxBy", [_; shape] when isFSharpArrayShape shape || isListShape shape -> arrayElementShape shape
             | "indexed", [shape] when isListShape shape || isListCollectionOp "indexed" funcName lastName ->
                 ListValue(TupleValue [int32Shape; arrayElementShape shape])
+            | "choose", [_; shape] when isCollectionOp "choose" funcName lastName ->
+                match argExprs |> List.filter (unitConst >> not) with
+                | fnExpr :: _ ->
+                    match inferAppliedFunctionShape fnExpr [arrayElementShape shape] with
+                    | OptionValue elemShape -> ListValue elemShape
+                    | _ -> ListValue UnknownValue
+                | _ -> ListValue UnknownValue
             | "sumBy", [_; shape] when isArrayLikeShape shape || isListShape shape ->
                 match argExprs |> List.filter (unitConst >> not) with
                 | fnExpr :: _ -> numericAccumulatorShape (inferAppliedFunctionShape fnExpr [arrayElementShape shape])
@@ -7826,6 +7837,8 @@ and private inferTopLevelFunctionParamShapes (types: TypeShapes) (bindings: Bind
                             observeFunctionValue fnArg [keyShape; valueShape] observations
                         | [fnArg] when isCollectionOp "sumBy" pipeFuncName pipeLastName || isCollectionOp "minBy" pipeFuncName pipeLastName || isCollectionOp "maxBy" pipeFuncName pipeLastName || isCollectionOp "sortBy" pipeFuncName pipeLastName ->
                             observeFunctionValue fnArg [arrayElementShape sourceShape] observations
+                        | [fnArg] when isCollectionOp "choose" pipeFuncName pipeLastName ->
+                            observeFunctionValue fnArg [arrayElementShape sourceShape] observations
                         | [fnArg] when isCollectionOp "sortWith" pipeFuncName pipeLastName ->
                             let elemShape = arrayElementShape sourceShape
                             observeFunctionValue fnArg [elemShape; elemShape] observations
@@ -7858,6 +7871,9 @@ and private inferTopLevelFunctionParamShapes (types: TypeShapes) (bindings: Bind
                     let keyShape, valueShape = mapKeyValueShapes sourceShape
                     observeFunctionValue fnArg [keyShape; valueShape] directObservations
                 | [fnArg; sourceArg] when isCollectionOp "sumBy" funcName lastName || isCollectionOp "minBy" funcName lastName || isCollectionOp "maxBy" funcName lastName || isCollectionOp "sortBy" funcName lastName ->
+                    let sourceShape = inferExprShape env returnShapes sourceArg
+                    observeFunctionValue fnArg [arrayElementShape sourceShape] directObservations
+                | [fnArg; sourceArg] when isCollectionOp "choose" funcName lastName ->
                     let sourceShape = inferExprShape env returnShapes sourceArg
                     observeFunctionValue fnArg [arrayElementShape sourceShape] directObservations
                 | [fnArg; sourceArg] when isCollectionOp "sortWith" funcName lastName ->
@@ -10821,6 +10837,7 @@ and private lowerApplyFunctionExpr env fnExpr (extraArgs: LoweredExpr list) =
         let pieces = funcName.Split('.', StringSplitOptions.RemoveEmptyEntries)
         if pieces.Length = 0 then funcName else pieces.[pieces.Length - 1]
     let canonicalFuncName = resolveFunctionAlias env funcExpr funcName lastName
+    let isInstanceMethodApplication = caseName (stripCallableExprWrapper funcExpr) = "DotGet"
     let fallbackCallShape () =
         match resolveValueShape env canonicalFuncName with
         | UnknownValue ->
@@ -10832,6 +10849,13 @@ and private lowerApplyFunctionExpr env fnExpr (extraArgs: LoweredExpr list) =
                 | shape -> Some shape)
             |> Option.defaultValue UnknownValue
         | shape -> shape
+    let fallbackCallableExpr () =
+        if not isInstanceMethodApplication
+           && canonicalFuncName <> funcName
+           && (Map.containsKey canonicalFuncName env.Values || Map.containsKey canonicalFuncName env.TopValues) then
+            HL.Var(sourceIdent canonicalFuncName)
+        else
+            (lowerExprWithShape env funcExpr).Expr
     let bindLambdaArgs (paramInfos: (ParsedPattern * Js.IR.Ident.Ident * bool * ValueShape) list) (body: HL.Expr) =
         let paramIds = paramInfos |> List.map (fun (_, paramId, _, _) -> paramId)
         if paramIds.Length = extraArgs.Length then
@@ -10884,7 +10908,6 @@ and private lowerApplyFunctionExpr env fnExpr (extraArgs: LoweredExpr list) =
                 paramSummary
                 argSummary
                 funcName
-
     match stripFunctionWrapper funcExpr |> caseName, argExprs, extraArgs with
     | "Lambda", [], _ when not (List.isEmpty extraArgs) ->
         let _, paramInfos, body, bodyShape =
@@ -11309,10 +11332,22 @@ and private lowerApplyFunctionExpr env fnExpr (extraArgs: LoweredExpr list) =
             | "sumBy", [fn; source] when isArrayLikeShape source.Shape || isListShape source.Shape ->
                 lowerCollectionSumByValue env fn source
             | _ ->
-                let func = (lowerExprWithShape env funcExpr).Expr
                 let callShape = fallbackCallShape ()
+                let argIds =
+                    allArgs
+                    |> List.mapi (fun i _ -> freshIdent (sprintf "apply_arg%d" i))
+                let argValues =
+                    (argIds, allArgs)
+                    ||> List.map2 (fun id arg -> { arg with Expr = HL.Var id })
+                let callExpr =
+                    HL.Call(
+                        fallbackCallableExpr(),
+                        adaptCallArgumentsForCallee env funcExpr argValues)
+                let bindings = List.zip argIds allArgs
+                let expr =
+                    List.foldBack (fun (id, arg) acc -> HL.Let([id], arg.Expr, acc)) bindings callExpr
                 {
-                    Expr = HL.Call(func, adaptCallArgumentsForCallee env funcExpr allArgs)
+                    Expr = expr
                     Shape = callShape
                 }
 
@@ -13966,15 +14001,41 @@ and private adaptCallArgumentForParamShape expectedShape (value: LoweredExpr) =
     | FloatValue when isFloatShape value.Shape -> toFloatValue value
     | _ -> value.Expr
 
-and private functionParamShapesForCall env funcExpr argCount =
+and private functionParamShapesForExactCall (env: LowerEnv) funcExpr (argCount: int) : (string * int * ValueShape list) option =
     let funcName = expressionName funcExpr |> Option.defaultValue ""
     let lastName =
         let pieces = funcName.Split('.', StringSplitOptions.RemoveEmptyEntries)
         if pieces.Length = 0 then funcName else pieces.[pieces.Length - 1]
-    [funcName; lastName; resolveAlias env funcName; resolveAlias env lastName]
+    [resolveAlias env funcName; resolveAlias env lastName; funcName; lastName]
     |> List.filter (String.IsNullOrWhiteSpace >> not)
     |> List.distinct
-    |> List.tryPick (fun name -> Map.tryFind (name, argCount) env.FunctionParamShapes)
+    |> List.tryPick (fun name ->
+        Map.tryFind (name, argCount) env.FunctionParamShapes
+        |> Option.map (fun shapes -> name, argCount, shapes))
+
+and private functionParamShapesForCall (env: LowerEnv) funcExpr (argCount: int) : ValueShape list option =
+    functionParamShapesForExactCall env funcExpr argCount
+    |> Option.map (fun (_, _, shapes) -> shapes)
+
+and private functionParamShapesForUnderApplication (env: LowerEnv) funcExpr (argCount: int) : (string * int * ValueShape list) option =
+    let funcName = expressionName funcExpr |> Option.defaultValue ""
+    let lastName =
+        let pieces = funcName.Split('.', StringSplitOptions.RemoveEmptyEntries)
+        if pieces.Length = 0 then funcName else pieces.[pieces.Length - 1]
+    let candidates =
+        [resolveAlias env funcName; resolveAlias env lastName; funcName; lastName]
+        |> List.filter (String.IsNullOrWhiteSpace >> not)
+        |> List.distinct
+        |> Set.ofList
+    env.FunctionParamShapes
+    |> Map.toSeq
+    |> Seq.choose (fun ((name, arity), shapes) ->
+        if arity > argCount && Set.contains name candidates && shapes.Length = arity then
+            Some(name, arity, shapes)
+        else
+            None)
+    |> Seq.sortBy (fun (_, arity, _) -> arity)
+    |> Seq.tryHead
 
 and private adaptCallArgumentsForCallee env funcExpr (values: LoweredExpr list) =
     match functionParamShapesForCall env funcExpr values.Length with
@@ -15544,6 +15605,37 @@ and private lowerApplication env expr =
         else
             (lowerExprWithShape env funcExpr).Expr
 
+    let tryLowerUnderApplication () =
+        match functionParamShapesForUnderApplication env funcExpr loweredArgs.Length with
+        | Some(callName, _arity, paramShapes) when not isInstanceMethodApplication && not (List.isEmpty loweredArgs) ->
+            let capturedShapes = paramShapes |> List.take loweredArgs.Length
+            let restShapes = paramShapes |> List.skip loweredArgs.Length
+            let capturedIds =
+                capturedShapes
+                |> List.mapi (fun i _ -> freshIdent (sprintf "partial_arg%d" i))
+            let restIds =
+                restShapes
+                |> List.mapi (fun i _ -> freshIdent (sprintf "partial_rest%d" i))
+            let capturedBindings =
+                (capturedIds, capturedShapes, loweredArgs)
+                |||> List.map3 (fun id expectedShape arg ->
+                    id, adaptCallArgumentForParamShape expectedShape arg)
+            let capturedValues =
+                (capturedIds, capturedShapes)
+                ||> List.map2 (fun id shape -> { Expr = HL.Var id; Shape = shape })
+            let restValues =
+                (restIds, restShapes)
+                ||> List.map2 (fun id shape -> { Expr = HL.Var id; Shape = shape })
+            let callArgs =
+                (paramShapes, capturedValues @ restValues)
+                ||> List.map2 adaptCallArgumentForParamShape
+            Some {
+                Expr = closureValueWithBindings "partial_fsharp_fn" capturedBindings restIds (HL.Call(HL.Var(sourceIdent callName), callArgs))
+                Shape = UnknownValue
+            }
+        | _ ->
+            None
+
     let result =
         match funcName, lastName with
         | _, "lock" ->
@@ -16986,14 +17078,17 @@ and private lowerApplication env expr =
                     match tryLowerRecordLikeConstructor env canonicalFuncName lastName argExprs with
                     | Some lowered -> lowered
                         | None ->
-                            let callShape = fallbackCallShape ()
-                            {
-                                Expr =
-                                    HL.Call(
-                                        fallbackCallableExpr (),
-                                        adaptCallArgumentsForCalleeWithSourceArgs env funcExpr argExprs loweredArgs)
-                                Shape = callShape
-                            }
+                            match tryLowerUnderApplication () with
+                            | Some lowered -> lowered
+                            | None ->
+                                let callShape = fallbackCallShape ()
+                                {
+                                    Expr =
+                                        HL.Call(
+                                            fallbackCallableExpr (),
+                                            adaptCallArgumentsForCalleeWithSourceArgs env funcExpr argExprs loweredArgs)
+                                    Shape = callShape
+                                }
 
     wrapLambdaBindings result
 
@@ -21412,11 +21507,185 @@ let private unitsChecksum iterations =
         i <- i + 1
     checksum
 
+let private unitsProbeChecksum probeName iterations =
+    let scaled value =
+        int64 (value * 100.0)
+
+    let scoreOption value =
+        match value with
+        | Some px -> scaled px
+        | None -> -97L
+
+    let baseContext () =
+        {
+            Browser.Units.Context.defaults with
+                RootFontSize = 18.0
+                FontSize = 14.0
+                ViewportWidth = 1024.0
+                ViewportHeight = 768.0
+                ChRatio = 0.55
+                ExRatio = 0.48
+        }
+
+    let contextFor iteration =
+        let ctx = baseContext ()
+        if iteration % 3 = 0 then
+            { ctx with ContainingWidth = None; ContainingHeight = None }
+        elif iteration % 3 = 1 then
+            Browser.Units.Context.withContainingWidth (240.0 + float (iteration % 11) * 8.0) ctx
+        else
+            ctx
+            |> Browser.Units.Context.withContainingWidth (320.0 + float (iteration % 17) * 5.0)
+            |> Browser.Units.Context.withContainingHeight (180.0 + float (iteration % 13) * 4.0)
+
+    let calcFor iteration =
+        let baseLen = 5.0 + float (iteration % 9)
+        Browser.CssParser.CalcAdd(
+            Browser.CssParser.CalcLength(baseLen, "em"),
+            Browser.CssParser.CalcClamp(
+                Browser.CssParser.CalcLength(8.0, "px"),
+                Browser.CssParser.CalcSub(Browser.CssParser.CalcLength(50.0, "%"), Browser.CssParser.CalcLength(1.5, "rem")),
+                Browser.CssParser.CalcMax [Browser.CssParser.CalcLength(32.0, "px"); Browser.CssParser.CalcLength(12.0, "vw")]))
+
+    let calcBaseLengthFor iteration =
+        Browser.CssParser.CalcLength(5.0 + float (iteration % 9), "em")
+
+    let calcSubFor _ =
+        Browser.CssParser.CalcSub(Browser.CssParser.CalcLength(50.0, "%"), Browser.CssParser.CalcLength(1.5, "rem"))
+
+    let calcMaxFor _ =
+        Browser.CssParser.CalcMax [Browser.CssParser.CalcLength(32.0, "px"); Browser.CssParser.CalcLength(12.0, "vw")]
+
+    let calcClampFor _ =
+        Browser.CssParser.CalcClamp(
+            Browser.CssParser.CalcLength(8.0, "px"),
+            Browser.CssParser.CalcSub(Browser.CssParser.CalcLength(50.0, "%"), Browser.CssParser.CalcLength(1.5, "rem")),
+            Browser.CssParser.CalcMax [Browser.CssParser.CalcLength(32.0, "px"); Browser.CssParser.CalcLength(12.0, "vw")])
+
+    let probe i =
+        let ctx = contextFor i
+        let scoreTyped value =
+            match value with
+            | Some (px, _) -> scaled px
+            | None -> -97L
+        match probeName with
+        | "length-px" -> scoreOption (Browser.Units.lengthToPixels ctx (5.0 + float (i % 9)) "px")
+        | "length-em" -> scoreOption (Browser.Units.lengthToPixels ctx 2.0 "em")
+        | "length-rem" -> scoreOption (Browser.Units.lengthToPixels ctx 1.25 "rem")
+        | "length-percent" -> scoreOption (Browser.Units.lengthToPixels ctx 50.0 "%")
+        | "length-vw" -> scoreOption (Browser.Units.lengthToPixels ctx 10.0 "vw")
+        | "length-vh" -> scoreOption (Browser.Units.lengthToPixels ctx 10.0 "vh")
+        | "eval-calc" -> scoreOption (Browser.Units.evalCalc ctx (calcFor i))
+        | "eval-calc-base-length" -> scoreOption (Browser.Units.evalCalc ctx (calcBaseLengthFor i))
+        | "eval-calc-sub" -> scoreOption (Browser.Units.evalCalc ctx (calcSubFor i))
+        | "eval-calc-max" -> scoreOption (Browser.Units.evalCalc ctx (calcMaxFor i))
+        | "eval-calc-max-internals" ->
+            let args = [Browser.CssParser.CalcLength(32.0, "px"); Browser.CssParser.CalcLength(12.0, "vw")]
+            let values = args |> List.choose (Browser.Units.evalCalcTyped ctx)
+            let propertyLength = int64 values.Length
+            let sameKind =
+                match values with
+                | (_, k0) :: _ when values |> List.forall (fun (_, k) -> k = k0) -> 1L
+                | _ -> 0L
+            let maxValue =
+                match values with
+                | [] -> -97L
+                | _ -> scaled (values |> List.map fst |> List.max)
+            propertyLength * 100000000L + sameKind * 10000L + maxValue
+        | "eval-calc-max-arg0" -> scoreOption (Browser.Units.evalCalc ctx (Browser.CssParser.CalcLength(32.0, "px")))
+        | "eval-calc-max-arg1" -> scoreOption (Browser.Units.evalCalc ctx (Browser.CssParser.CalcLength(12.0, "vw")))
+        | "choose-const-direct" ->
+            let chooseConst _ctx _expr = Some 1L
+            match chooseConst ctx (Browser.CssParser.CalcLength(32.0, "px")) with
+            | Some value -> value
+            | None -> -97L
+        | "partial-choose-const-length" ->
+            let chooseConst _ctx _expr = Some 1L
+            let args = [Browser.CssParser.CalcLength(32.0, "px"); Browser.CssParser.CalcLength(12.0, "vw")]
+            let values = args |> List.choose (chooseConst ctx)
+            int64 values.Length
+        | "bound-partial-choose-const-length" ->
+            let chooseConst _ctx _expr = Some 1L
+            let f = chooseConst ctx
+            let args = [Browser.CssParser.CalcLength(32.0, "px"); Browser.CssParser.CalcLength(12.0, "vw")]
+            let values = args |> List.choose f
+            int64 values.Length
+        | "bound-partial-choose-const-manual-loop" ->
+            let chooseConst _ctx _expr = Some 1L
+            let f = chooseConst ctx
+            let mutable rest = [Browser.CssParser.CalcLength(32.0, "px"); Browser.CssParser.CalcLength(12.0, "vw")]
+            let mutable count = 0L
+            while not rest.IsEmpty do
+                match f rest.Head with
+                | Some _ -> count <- count + 1L
+                | None -> ()
+                rest <- rest.Tail
+            count
+        | "eval-calc-typed-direct-arg0" ->
+            scoreTyped (Browser.Units.evalCalcTyped ctx (Browser.CssParser.CalcLength(32.0, "px")))
+        | "eval-calc-typed-direct-arg1" ->
+            scoreTyped (Browser.Units.evalCalcTyped ctx (Browser.CssParser.CalcLength(12.0, "vw")))
+        | "eval-calc-typed-partial-arg0" ->
+            let f = Browser.Units.evalCalcTyped ctx
+            scoreTyped (f (Browser.CssParser.CalcLength(32.0, "px")))
+        | "eval-calc-typed-apply-local" ->
+            let apply f value = f value
+            scoreTyped (apply (Browser.Units.evalCalcTyped ctx) (Browser.CssParser.CalcLength(32.0, "px")))
+        | "eval-calc-max-choose-lambda-length" ->
+            let args = [Browser.CssParser.CalcLength(32.0, "px"); Browser.CssParser.CalcLength(12.0, "vw")]
+            let values = args |> List.choose (fun expr -> Browser.Units.evalCalcTyped ctx expr)
+            int64 values.Length
+        | "eval-calc-max-choose-length" ->
+            let args = [Browser.CssParser.CalcLength(32.0, "px"); Browser.CssParser.CalcLength(12.0, "vw")]
+            let values = args |> List.choose (Browser.Units.evalCalcTyped ctx)
+            int64 values.Length
+        | "option-choose-length" ->
+            let values = [Some 1L; Some 2L] |> List.choose id
+            int64 values.Length
+        | "eval-calc-clamp" -> scoreOption (Browser.Units.evalCalc ctx (calcClampFor i))
+        | "resolve-length" -> scaled (Browser.Units.resolveOr ctx (Browser.CssParser.Length(42.0, "px")) -1.0)
+        | "resolve-auto" -> scaled (Browser.Units.resolveOr ctx (Browser.CssParser.Keyword "auto") 7.0)
+        | other -> failwithf "Unknown units probe '%s'" other
+
+    let mutable checksum = 0L
+    let mutable i = 0
+    while i < iterations do
+        checksum <- checksum + probe i
+        i <- i + 1
+    checksum
+
 let private benchmarkDotnetLayoutComponent componentName iterations =
     let run =
         match componentName with
         | "boxmodel" -> boxModelChecksum
         | "units" -> unitsChecksum
+        | "units-length-px" -> unitsProbeChecksum "length-px"
+        | "units-length-em" -> unitsProbeChecksum "length-em"
+        | "units-length-rem" -> unitsProbeChecksum "length-rem"
+        | "units-length-percent" -> unitsProbeChecksum "length-percent"
+        | "units-length-vw" -> unitsProbeChecksum "length-vw"
+        | "units-length-vh" -> unitsProbeChecksum "length-vh"
+        | "units-eval-calc" -> unitsProbeChecksum "eval-calc"
+        | "units-eval-calc-base-length" -> unitsProbeChecksum "eval-calc-base-length"
+        | "units-eval-calc-sub" -> unitsProbeChecksum "eval-calc-sub"
+        | "units-eval-calc-max" -> unitsProbeChecksum "eval-calc-max"
+        | "units-eval-calc-max-internals" -> unitsProbeChecksum "eval-calc-max-internals"
+        | "units-eval-calc-max-arg0" -> unitsProbeChecksum "eval-calc-max-arg0"
+        | "units-eval-calc-max-arg1" -> unitsProbeChecksum "eval-calc-max-arg1"
+        | "units-choose-const-direct" -> unitsProbeChecksum "choose-const-direct"
+        | "units-partial-choose-const-length" -> unitsProbeChecksum "partial-choose-const-length"
+        | "units-bound-partial-choose-const-length" -> unitsProbeChecksum "bound-partial-choose-const-length"
+        | "units-bound-partial-choose-const-manual-loop" -> unitsProbeChecksum "bound-partial-choose-const-manual-loop"
+        | "units-eval-calc-typed-direct-arg0" -> unitsProbeChecksum "eval-calc-typed-direct-arg0"
+        | "units-eval-calc-typed-direct-arg1" -> unitsProbeChecksum "eval-calc-typed-direct-arg1"
+        | "units-eval-calc-typed-partial-arg0" -> unitsProbeChecksum "eval-calc-typed-partial-arg0"
+        | "units-eval-calc-typed-apply-local" -> unitsProbeChecksum "eval-calc-typed-apply-local"
+        | "units-eval-calc-max-choose-lambda-length" -> unitsProbeChecksum "eval-calc-max-choose-lambda-length"
+        | "units-eval-calc-max-choose-length" -> unitsProbeChecksum "eval-calc-max-choose-length"
+        | "units-option-choose-length" -> unitsProbeChecksum "option-choose-length"
+        | "units-eval-calc-clamp" -> unitsProbeChecksum "eval-calc-clamp"
+        | "units-resolve-length" -> unitsProbeChecksum "resolve-length"
+        | "units-resolve-auto" -> unitsProbeChecksum "resolve-auto"
         | "cascade-value-style" -> Browser.FcsCascadeValueStyleBench.cascadeValueStyleBench
         | "cascade-value-style-group" -> Browser.FcsCascadeValueStyleBench.cascadeValueStyleGroupBench
         | "textlayout" -> Browser.FcsTextLayoutBench.textLayoutBench
