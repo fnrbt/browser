@@ -809,8 +809,10 @@ work (per-line/cross-inline bidi, `@layer` nesting/details, deeper quirks-mode e
   synthesizing a phantom anonymous cell; wrapped column hints now size sibling rows correctly.
   Non-semantic wrappers whose significant children are only `display:table-caption` descendants now
   expose the caption to table layout instead of synthesizing a phantom row cell; a wrapped
-  bottom-side caption now contributes to auto table width and paints below the grid. Verified by
-  focused sim coverage (259/259); app and FCS layout compiler builds pass, and the broad
+  bottom-side caption now contributes to auto table width and paints below the grid. Mixed
+  non-semantic wrappers containing both a table-caption descendant and table-row descendants now
+  expose the caption while still contributing the rows. Verified by focused sim coverage (260/260);
+  app and FCS layout compiler builds pass, and the broad
   FCS-CPS shallow layout source bundle still compiles and matches the managed checksum
   (`154099800001092`). Still missing:
   fuller wrapper synthesis for malformed table trees and other full anonymous table-object cases.

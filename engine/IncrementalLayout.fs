@@ -352,6 +352,23 @@ let private tableCaptionsFromChildOrWrapper (child: MLayoutBox) =
         anonymousTableCaptionsFromCaptionOnlyWrapper child
         |> Option.defaultValue []
 
+let private tableCaptionsFromChildOrDescendantWrapper (child: MLayoutBox) =
+    let rec collect (box: MLayoutBox) =
+        if box.style.Display = DisplayNone || box.tag = "comment" || isWhitespaceOnly box then
+            []
+        else
+            match box.style.Display with
+            | TableCaption -> [box]
+            | TableCell
+            | TableRow
+            | TableRowGroup
+            | TableColumn
+            | TableColumnGroup -> []
+            | _ when isHtmlTableSemanticTag box.tag -> []
+            | _ -> box.children |> List.collect collect
+
+    collect child
+
 let private tableColumnWidthHints (columns: MLayoutBox list) =
     let hints = ResizeArray<float option>()
     let tryParseSpan (box: MLayoutBox) =
@@ -3310,7 +3327,7 @@ let rec private layoutIncrementalWithBidi
                         | None -> System.Double.MaxValue
                     let captionBox =
                         childList
-                        |> List.tryPick (fun child -> tableCaptionsFromChildOrWrapper child |> List.tryHead)
+                        |> List.tryPick (fun child -> tableCaptionsFromChildOrDescendantWrapper child |> List.tryHead)
                     let captionWidthContribution =
                         match captionBox with
                         | Some caption ->
