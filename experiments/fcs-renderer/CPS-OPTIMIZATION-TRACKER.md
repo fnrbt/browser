@@ -131,6 +131,14 @@ concrete. Top LowIR node owners in the same broad run were
 (1,203), `flattenInlineContent` (883), and `expandShorthand` (670). That points
 the next principled optimization at repeated private F# aggregate projection/tag
 traffic in layout/cascade functions, not at source-specific parser shortcuts.
+Rechecking the existing broad linear field-forwarding gate on this layout owner
+diagnostic did not make it a keeper: with `JS_LINEAR_FIELD_FORWARD=1`, LowIR
+nodes moved only from 182,355 to 181,959, linear nodes grew from 241,929 to
+242,721, low builtin uses moved from 41,120 to 40,724, and `layoutIncrementalWithBidi`
+aggregate traffic only moved from 7,016 to 6,996. This confirms the old parser
+conclusion for the layout bundle too: keep the broad pass gated and target a
+more specific representation/ownership problem rather than enabling generic
+field forwarding.
 
 The full small layout-tree depth-4 score now matches managed .NET. The latest
 run still shows the remaining health problem clearly: correctness is much
