@@ -124,6 +124,18 @@ a default keeper yet: native compile moved to `280.794s` (`cps=200.022s`,
 `24.95/s`. Treat the two-pass mode as an iteration-speed knob pending repeated
 runtime/code-shape comparison.
 
+Source-DCE timing follow-up, 2026-06-27: `JS_FCS_ENTRY_SOURCE_DCE_TIMING_MS`
+now reports slow source-DCE binding scans without dumping full dependency
+sets. The broad layout source-DCE total is still about `43-45s`. The cost is
+concentrated in a few very large source bodies: `layoutIncrementalWithBidi`
+about `7.1s`, `valueToStyle` about `5.1s`, `expandShorthand` about `2.1s`,
+`matches` about `1.0s`, plus smaller parser/text/math scans. Two attempted
+generic fixes were not keepers and were removed: caching `sourceExprChildren` /
+`sourceDottedPathParts` did not move total DCE time, and replacing recursive
+immutable-set unions with a single mutable accumulator was only noise-level
+better (`43.691s` to `43.161s` in adjacent samples). The next DCE work should
+target the large-body traversal itself, not generic result-set allocation.
+
 Latest HTML layout coverage adds parser/CSS/mutable-DOM component probes over
 the wider layout source set. FCS now matches managed .NET checksums for
 HTML parse discard (`1`), root-case (`307`), full immutable DOM score

@@ -19756,6 +19756,11 @@ let private traceFcsEntrySourceDce () =
     | "1" | "true" | "TRUE" -> true
     | _ -> false
 
+let private fcsEntrySourceDceTimingThresholdMs () =
+    match Int32.TryParse(Environment.GetEnvironmentVariable("JS_FCS_ENTRY_SOURCE_DCE_TIMING_MS")) with
+    | true, n when n >= 0 -> Some n
+    | _ -> None
+
 let private traceFcsEntryTiming () =
     match Environment.GetEnvironmentVariable("JS_FCS_ENTRY_TIMING") with
     | "1" | "true" | "TRUE" -> true
@@ -20085,6 +20090,7 @@ let private pruneSourceBindingsForEntry entryName (bindings: Binding list) =
                 |> List.map (fun binding -> binding.Name, binding)
                 |> Map.ofList
             let depsCache = System.Collections.Generic.Dictionary<string, Set<string>>(StringComparer.Ordinal)
+            let sourceDceTimingThreshold = fcsEntrySourceDceTimingThresholdMs()
             let depsForBinding (binding: Binding) =
                 match depsCache.TryGetValue binding.Name with
                 | true, deps -> deps
@@ -20094,6 +20100,10 @@ let private pruneSourceBindingsForEntry entryName (bindings: Binding list) =
                             "[fcs-entry-timing] source-dce scan name=%s cached=%d"
                             binding.Name
                             depsCache.Count
+                    let sw =
+                        match sourceDceTimingThreshold with
+                        | Some _ -> Some(System.Diagnostics.Stopwatch.StartNew())
+                        | None -> None
                     let refs = sourceValueReferences binding
                     let deps =
                         refs
@@ -20110,6 +20120,17 @@ let private pruneSourceBindingsForEntry entryName (bindings: Binding list) =
                             ])
                         |> Set.ofList
                         |> Set.remove binding.Name
+                    match sw, sourceDceTimingThreshold with
+                    | Some sw, Some threshold ->
+                        sw.Stop()
+                        if sw.ElapsedMilliseconds >= int64 threshold then
+                            eprintfn
+                                "[fcs-source-dce-timing] name=%s ms=%d refs=%d deps=%d"
+                                binding.Name
+                                sw.ElapsedMilliseconds
+                                refs.Count
+                                deps.Count
+                    | _ -> ()
                     if traceFcsEntrySourceDce() && (binding.Name = entryName || not (Set.isEmpty deps)) then
                         eprintfn
                             "[fcs-source-dce] binding=%s refs=[%s] deps=[%s]"
