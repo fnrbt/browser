@@ -2933,7 +2933,13 @@ let rec private layoutIncrementalWithBidi
                             && not (isHtmlTableSemanticTag box.tag)
                             && match box.style.Display with
                                | DisplayNone
+                               | Flex
+                               | InlineFlex
+                               | Grid
+                               | InlineGrid
                                | TableCell
+                               | Table
+                               | InlineTable
                                | TableRow
                                | TableRowGroup
                                | TableColumn
@@ -4014,31 +4020,38 @@ let rec private layoutIncrementalWithBidi
                                             layoutInlineFormattingContextWithLast flatChildren contentWidth pad textAlign textAlignLast
                                         { block with children = mergedItems; height = max block.height mergedHeight }
 
+                        let isCollapsed (box: MLayoutBox) =
+                            box.style.Visibility = Some Browser.Style.VisibilityCollapse
+
+                        let rec hasTableInternalRowContent (box: MLayoutBox) =
+                            box.children
+                            |> List.exists (fun child ->
+                                child.style.Display = TableCell
+                                || child.style.Display = TableRow
+                                || child.style.Display = TableRowGroup
+                                || hasTableInternalRowContent child)
+
+                        let canSynthesizeAnonymousTableWrapper (box: MLayoutBox) =
+                            not (isCollapsed box)
+                            && not (isHtmlTableSemanticTag box.tag)
+                            && match box.style.Display with
+                               | DisplayNone
+                               | Flex
+                               | InlineFlex
+                               | Grid
+                               | InlineGrid
+                               | TableCell
+                               | Table
+                               | InlineTable
+                               | TableRow
+                               | TableRowGroup
+                               | TableColumn
+                               | TableColumnGroup
+                               | TableCaption -> false
+                               | _ -> hasTableInternalRowContent box
+
                         let rowsFromRowGroup (group: MLayoutBox) =
                             let rows = ResizeArray<MLayoutBox>()
-                            let isCollapsed (box: MLayoutBox) =
-                                box.style.Visibility = Some Browser.Style.VisibilityCollapse
-
-                            let rec hasTableInternalRowContent (box: MLayoutBox) =
-                                box.children
-                                |> List.exists (fun child ->
-                                    child.style.Display = TableCell
-                                    || child.style.Display = TableRow
-                                    || child.style.Display = TableRowGroup
-                                    || hasTableInternalRowContent child)
-
-                            let canSynthesizeAnonymousTableWrapper (box: MLayoutBox) =
-                                not (isCollapsed box)
-                                && not (isHtmlTableSemanticTag box.tag)
-                                && match box.style.Display with
-                                   | DisplayNone
-                                   | TableCell
-                                   | TableRow
-                                   | TableRowGroup
-                                   | TableColumn
-                                   | TableColumnGroup
-                                   | TableCaption -> false
-                                   | _ -> hasTableInternalRowContent box
 
                             let rec collectRows (anonymousRowSource: MLayoutBox) (children: MLayoutBox list) =
                                 let directCells = ResizeArray<MLayoutBox>()
@@ -4144,6 +4157,19 @@ let rec private layoutIncrementalWithBidi
                                     flushTableCellRun ()
                                     currentTableRowRun.Add(child)
                                 elif child.style.Display = TableRowGroup then
+                                    let rows = rowsFromRowGroup child
+                                    if rows.IsEmpty then
+                                        flushInlineRun ()
+                                        flushTableCellRun ()
+                                        flushTableRowRun ()
+                                        flushRunInsAsBlocks ()
+                                        groups.Add(Choice2Of4 child)
+                                    else
+                                        flushRunInsAsBlocks ()
+                                        flushInlineRun ()
+                                        flushTableCellRun ()
+                                        for row in rows do currentTableRowRun.Add(row)
+                                elif canSynthesizeAnonymousTableWrapper child then
                                     let rows = rowsFromRowGroup child
                                     if rows.IsEmpty then
                                         flushInlineRun ()

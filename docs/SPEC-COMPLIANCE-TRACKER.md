@@ -798,6 +798,8 @@ work (per-line/cross-inline bidi, `@layer` nesting/details, deeper quirks-mode e
   contain table-internal row content now synthesize the missing wrapper level instead of being
   treated as a single anonymous cell; this is covered for explicit `display:table` collectors and
   block-flow row-group anonymous fixup, and the wrapped rows share column widths with sibling rows.
+  Block-flow ordinary wrappers around table-row descendants now also feed the anonymous row run, so
+  sibling bare rows share columns instead of forming separate anonymous tables.
   Sim coverage now also verifies a non-semantic wrapper containing direct `display:table-cell`
   children forms an anonymous row that shares columns with a sibling explicit row. Adjacent
   cell-only wrappers separated by whitespace now keep contributing to the same anonymous row instead
@@ -813,8 +815,9 @@ work (per-line/cross-inline bidi, `@layer` nesting/details, deeper quirks-mode e
   expose the caption to table layout instead of synthesizing a phantom row cell; a wrapped
   bottom-side caption now contributes to auto table width and paints below the grid. Mixed
   non-semantic wrappers containing both a table-caption descendant and table-row descendants now
-  expose the caption while still contributing the rows. Verified by focused sim coverage (261/261);
-  app and FCS layout compiler builds pass, and the broad
+  expose the caption while still contributing the rows. Verified by focused sim coverage (262/262);
+  app and FCS layout compiler builds pass. The broad benchmark refresh after this row-wrapper
+  follow-up was intentionally skipped while switching to FCS compile-speed work; the previous broad
   FCS-CPS shallow layout source bundle still compiles and matches the managed checksum
   (`154099800001092`). Still missing:
   fuller wrapper synthesis for malformed table trees and other full anonymous table-object cases.
