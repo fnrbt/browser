@@ -86,6 +86,7 @@ Latest broad FCS sample:
 | `htmlLayoutShallowPartsBench`, 1 iter, after border-image source completion | 246.170s | 359.336s | 31.978ms | 31.27/s | 154,099,800,001,092 |
 | `htmlLayoutShallowPartsBench`, 1 iter, after wrapped-table-row fixup | 270.849s | 390.903s | 19.883ms | 50.29/s | 154,099,800,001,092 |
 | `htmlLayoutShallowPartsBench`, 1 iter, after manual soft-hyphen breaks | 248.257s | 358.786s | 28.445ms | 35.15/s | 154,099,800,001,092 |
+| `htmlLayoutShallowPartsBench`, 1 iter, after display-contents flattening | 247.528s | 362.204s | 30.200ms | 33.11/s | 154,099,800,001,092 |
 
 Historical raw-float/stub diagnostic reruns before the tagged default:
 
@@ -110,20 +111,19 @@ Matching managed row:
 | `html-layout-shallow-parts`, 1 iter, after border-image source completion | 3.767ms | 265.45/s | 154,099,800,001,092 |
 | `html-layout-shallow-parts`, 1 iter, after wrapped-table-row fixup | 3.919ms | 255.14/s | 154,099,800,001,092 |
 | `html-layout-shallow-parts`, 1 iter, after manual soft-hyphen breaks | 3.810ms | 262.45/s | 154,099,800,001,092 |
+| `html-layout-shallow-parts`, 1 iter, after display-contents flattening | 3.909ms | 255.85/s | 154,099,800,001,092 |
 
 Interpretation: the updated layout/text source bundle is now compilable and
 executable under FCS-CPS with checksum parity for this broad shallow fixture.
-Runtime is still far behind managed .NET on this row. The latest manual
-soft-hyphen checkpoint confirms parity survived another `TextLayout.fs` /
-`IncrementalLayout.fs` source change (`35.15/s` vs `262.45/s`), but compile
-time/code size remain the real pain points: `10,496,269` bytes and `129,320`
-labels in the broad entry.
-Current codegen inspection still
-points at the same broad shapes:
-`Browser.IncrementalLayout.layoutIncrementalWithBidi` now emits a 111,040-byte
-frame, 101,605 blocks, and 1,083,383 `flattenS` calls, while
-`Browser.Cascade.valueToStyle` still emits a 37,472-byte frame, 16,073 blocks,
-235,638 `flattenS` calls, and 265 indirect JS calls. The old root-geometry gap
+Runtime is still far behind managed .NET on this row. The latest
+display-contents checkpoint confirms parity survived another `Style.fs` /
+`Cascade.fs` / `IncrementalLayout.fs` source change (`33.11/s` vs `255.85/s`),
+but compile time/code size remain the real pain points: `10,558,235` bytes and
+`129,554` labels in the broad entry. Current codegen inspection still points at
+the same broad shapes: `Browser.IncrementalLayout.layoutIncrementalWithBidi`
+now emits a 111,520-byte frame, 101,847 blocks, and 1,091,399 `flattenS` calls,
+while `Browser.Cascade.valueToStyle` emits a 37,536-byte frame, 16,099 blocks,
+234,812 `flattenS` calls, and 265 indirect JS calls. The old root-geometry gap
 was reduced to a generic F# value-boundary bug: raw float bits were passed into
 an `UnknownValue`/generic
 helper parameter and then stored in aggregate slots that expect boxed F# values.

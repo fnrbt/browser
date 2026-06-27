@@ -39,7 +39,8 @@ let private scoreDisplay value =
     | Table -> 31L
     | TableRow -> 37L
     | TableCell -> 41L
-    | DisplayNone -> 43L
+    | Contents -> 43L
+    | DisplayNone -> 47L
 
 let private scoreBorderStyle value =
     match value with

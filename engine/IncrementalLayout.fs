@@ -388,6 +388,8 @@ let rec flattenInlineContent (children: MLayoutBox list) : MLayoutBox list =
                     if i < parts.Length - 1 then
                         result.Add({ child with tag = "br"; text = None; width = 0.0; height = 0.0; children = []; style = { child.style with Display = Inline } })
                 result |> List.ofSeq
+        elif child.style.Display = Style.Contents then
+            flattenInlineContent child.children
         elif child.style.Display = Style.Inline && not child.children.IsEmpty && child.tag <> "br" then
             // If the inline element has box decoration (background, border-radius, non-zero border),
             // keep it as a unit so Paint can render its background/border correctly.
@@ -449,6 +451,7 @@ let private blockifyFlexGridItemStyle (style: Style.Style) : Style.Style =
         | InlineGrid -> Grid
         | InlineTable -> Table
         | RunIn -> Block
+        | Contents -> Contents
         | other -> other
     if display = style.Display then style else { style with Display = display }
 
@@ -1473,7 +1476,11 @@ let rec private layoutIncrementalWithBidi
                 (match style.FlexDirection with Some Column | Some ColumnReverse -> false | _ -> true)
 
             let childAvailWidth =
-                if isFlexRow then
+                if style.Display = Contents then
+                    // display:contents generates no principal box; its own width/padding/border
+                    // do not constrain descendants.
+                    availWidth
+                elif isFlexRow then
                     // Use large value to get intrinsic width, but not infinity
                     100000.0
                 elif style.Float <> FloatNone then
@@ -1516,37 +1523,19 @@ let rec private layoutIncrementalWithBidi
             // percentage-height children (e.g. an object-fit:cover img with height:100% in an
             // aspect-ratio thumbnail) should resolve against it rather than computing to auto.
             let childCtx =
-                match style.Height, style.AspectRatio with
-                | None, Some (rw, rh) when rw > 0.0 && rh > 0.0 ->
-                    { childCtx with ContainingHeight = Some (ownWidth * rh / rw) }
-                | _ -> childCtx
+                if style.Display = Contents then
+                    childCtx
+                else
+                    match style.Height, style.AspectRatio with
+                    | None, Some (rw, rh) when rw > 0.0 && rh > 0.0 ->
+                        { childCtx with ContainingHeight = Some (ownWidth * rh / rw) }
+                    | _ -> childCtx
 
             // Layout children incrementally (each child may hit its own cache)
             let mutable cache = cache
             let childBoxes = ResizeArray<MLayoutBox>()
             let nodeChildren =
-                let raw = MutableDom.effectiveChildren node
-                if not docUsesDisplayContents then raw
-                else
-                    // display:contents — the element generates no box; hoist its children into
-                    // this element's child list so they lay out (and the flex/grid re-layout's
-                    // box<->child index mapping stays 1:1) as if they were direct children.
-                    let isContents (n: MutableDom.DomNode) =
-                        match n.kind with
-                        | MutableDom.ElementNode _ ->
-                            let elem = toCascadeElement includeSelectorDescendants n
-                            let decls =
-                                match indexed with
-                                | Some idx -> Cascade.matchRulesIndexed idx elem None None None ctx.ViewportWidth ctx.ViewportHeight []
-                                | None -> Cascade.matchRules stylesheet elem None None None ctx.ViewportWidth ctx.ViewportHeight
-                            match Cascade.cascade (decls @ Cascade.getInlineStyle elem) |> Map.tryFind "display" with
-                            | Some (Browser.CssParser.Keyword "contents") -> true
-                            | _ -> false
-                        | _ -> false
-                    let rec expand nodes =
-                        nodes |> List.collect (fun n ->
-                            if isContents n then expand (MutableDom.effectiveChildren n) else [n])
-                    expand raw
+                MutableDom.effectiveChildren node
             let totalChildren = nodeChildren.Length
 
             // Shadow DOM CSS isolation: if this node has a shadow root,
@@ -1685,7 +1674,30 @@ let rec private layoutIncrementalWithBidi
             let allChildBoxes =
                 let beforeList = beforeBox |> Option.toList
                 let afterList = afterBox |> Option.toList
-                beforeList @ (childBoxes |> List.ofSeq) @ afterList
+                let childList =
+                    if not docUsesDisplayContents then
+                        childBoxes |> List.ofSeq
+                    else
+                        let rec flattenContentsBox (box: MLayoutBox) =
+                            if box.style.Display = Contents then
+                                box.children |> List.collect flattenContentsBox
+                            else [box]
+                        childBoxes |> Seq.toList |> List.collect flattenContentsBox
+                beforeList @ childList @ afterList
+
+            if style.Display = Contents then
+                if isContainer then
+                    containerStack <- savedContainerStack
+                let box = {
+                    nodeId = node.id; tag = tag; text = None; attrs = attrs
+                    computed = computedMap
+                    style = style; x = 0.0; y = 0.0; width = 0.0; height = 0.0
+                    children = allChildBoxes; recomputed = true
+                }
+                let entry = { box = clearRecomputed box; computedMap = computedMap; availableWidth = availWidth; blockifiedAsItem = blockifyAsFlexGridItem }
+                node.dirty <- false
+                (box, Map.add node.id entry cache)
+            else
 
             // Margin-collapse transfer-out (CSS 2.1 §8.3.1): when a block collapses its top/
             // bottom margin with its first/last in-flow child, the COLLAPSED margin belongs on
@@ -4541,6 +4553,8 @@ let layoutIncremental
     (precedingSiblings: Dom.Element list)
     (followingSiblings: Dom.Element list)
     (ancestorSibCtxs: Cascade.SiblingContext option list) : MLayoutBox * LayoutCache =
+    if siblingCtx.IsNone && ancestors.IsEmpty && precedingSiblings.IsEmpty && followingSiblings.IsEmpty && ancestorSibCtxs.IsEmpty then
+        docUsesDisplayContents <- Cascade.stylesheetUsesDisplayContents stylesheet
     layoutIncrementalWithBidi
         node availWidth parentComputed stylesheet ctx cache stats siblingCtx indexed styleCache
         ancestors precedingSiblings followingSiblings ancestorSibCtxs false None

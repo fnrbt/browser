@@ -46,7 +46,7 @@ Still on the risky list / incomplete: table layout, RTL/bidi, `@layer` ordering,
 quirks-mode layout/paint edge cases. WHATWG HTML tree construction itself has landed, and the
 detected quirks mode is now consumed by root/body percentage-height layout.
 
-**Regression gate found.** `--test` runs the **sim/layout tests first** (240/240 passing on this
+**Regression gate found.** `--test` runs the **sim/layout tests first** (246/246 passing on this
 branch — current layout/spec changes cause no sim regressions) and storage (all passing) before the
 JS-runtime tests. The JS-runtime / chrome / dom-fixture failures are currently in-progress
 thin-DOM / baseline-await / microtask issues, unrelated to CSS/layout changes here. The latest
@@ -111,8 +111,13 @@ work (per-line/cross-inline bidi, `@layer` nesting/details, deeper quirks-mode e
   block/list/flow-root with inline contents is merged into that block's first line instead of
   stacking as a separate block (sim 176/176). Flex/grid-item blockification now happens before
   child layout and is included in the layout-cache key, so inline/inline-flex/inline-grid/
-  inline-table items get the block-level outer display required by Display §2.7. Remaining: any
-  non-display semantic hooks that still need spec review and deeper run-in edge cases.
+  inline-table items get the block-level outer display required by Display §2.7. `display:contents`
+  now has a distinct `Contents` computed value, serializes through computed style, and returns a
+  transparent zero-sized layout wrapper whose children are flattened into the parent's generated box
+  list; inline descendants keep flowing by absolute position, and the contents element's own
+  width/padding/border/background do not paint or constrain descendants. Verified: sim 246/246.
+  Remaining: any non-display semantic hooks that still need spec review and deeper run-in edge
+  cases.
 - [~] **R2 — CSS values now parse into a real CSS Syntax-3 component-value tree.** `ComponentValue`
   (ident / number / `<dimension>` / `<percentage>` / string / hash / comma / delim / whitespace /
   **function** / simple block) + `parseComponentValues` (CSS Syntax §5.4: combines sign+number+unit
@@ -892,16 +897,17 @@ work (per-line/cross-inline bidi, `@layer` nesting/details, deeper quirks-mode e
 ## 11. `display` & formatting contexts (Display-3)
 
 ### High
-- [x] `display:contents`. **(experimental branch)** **Now elides the box: a display:contents
-  element generates no box and its children are hoisted into the parent's child list at the DOM
-  level (in `layoutIncremental`, before the child-layout loop), so they participate directly in the
-  parent's formatting context — and the flex/grid re-layout's box↔child index mapping stays 1:1
-  (the earlier box-level splice broke that and dropped siblings). Gated on `docUsesDisplayContents`
-  (a one-time stylesheet scan via `Cascade.stylesheetUsesDisplayContents`), so pages that never use
-  it pay nothing. Verified headlessly: a `display:contents` wrapper inside a flex row is hoisted so
-  its two children become flex siblings (A G B P in one row), while a control wrapper stays a single
-  flex item with its children stacked. Sim 137/137.** Limitation: inline-only `style="display:contents"`
-  with no CSS rule isn't detected by the gate (rare); contents element's own box-model is dropped.
+- [x] `display:contents`. **(experimental branch)** **Now elides the principal box without raw DOM
+  hoisting: `display:contents` parses through `Style`/`Cascade`, serializes as computed style,
+  preserves inherited style while laying out descendants, and returns a transparent zero-sized
+  wrapper that is flattened into the parent's generated child boxes. The contents element's own
+  width/padding/border/background do not constrain or paint descendants; inline descendants still
+  participate in the parent inline flow when absolute positions are accumulated. Direct
+  `layoutIncremental` root callers initialize the same stylesheet gate as `layoutRoot`, so tests and
+  render paths agree. Verified headlessly: wrapper background/padding is dropped, the child paints at
+  the parent's origin, and nested inline contents flow between sibling text. Sim 246/246.**
+  Limitations: semantic hooks that depend on the element's non-box identity need more review; this
+  is a layout/paint slice, not full accessibility/event retargeting coverage.
 - [x] `display:flow-root` no BFC guarantee. **Added `FlowRoot` Display case; lays out via the
   block-flow default arm and `createsBFC` returns true for it — modern clearfix now works.**
 - [x] `inline-grid` becomes block. **Added an `InlineGrid` display case: it keeps grid inner

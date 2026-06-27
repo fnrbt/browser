@@ -4358,6 +4358,7 @@ let valueToStyle (ctx: Units.Context) (computed: Map<string, Value>) : Style.Sty
         | Some (Keyword "table-caption") -> TableCaption
         | Some (Keyword "list-item") -> ListItem
         | Some (Keyword "run-in") -> RunIn
+        | Some (Keyword "contents") -> Contents
         // Two-value display syntax (<outside> <inside>), CSS Display 3 §2.
         | Some (Keyword "block flow") -> Block
         | Some (Keyword "inline flow") -> Inline
@@ -4385,6 +4386,7 @@ let valueToStyle (ctx: Units.Context) (computed: Map<string, Value>) : Style.Sty
             | InlineGrid -> Grid
             | InlineTable -> Table
             | RunIn -> Block
+            | Contents -> Contents
             | other -> other
         else display
 

@@ -2760,6 +2760,33 @@ let private testRunInMergesIntoFollowingBlock () =
         sprintf "redTop=%d greenSameLine=%d greenNextLine=%d" redTop greenSameLine greenNextLine
     )
 
+let private testDisplayContentsDoesNotGenerateWrapperBox () =
+    test "display:contents does not generate wrapper box" (fun () ->
+        let style =
+            Map.ofList ["display", Browser.CssParser.Keyword "contents"]
+            |> Browser.Cascade.valueToStyle Browser.Units.Context.defaults
+        let html = """<html><head><style>
+            body { margin: 0; background: white; }
+            .contents { display: contents; padding-left: 40px; width: 80px; height: 40px; background: red; }
+            .child { width: 30px; height: 20px; background: green; }
+        </style></head><body><div id="target" class="contents"><div class="child"></div></div></body></html>"""
+        let computed = computeStyleForId html "target"
+        let displayText = getStr computed "display"
+        let fb = renderOnce html 100 50
+        let red = Color.rgba 255uy 0uy 0uy 255uy
+        let green = Color.rgba 0uy 128uy 0uy 255uy
+        let childAtOrigin = countColor fb 0 0 30 20 green 30
+        let wrapperNotPainted = countColor fb 35 0 30 20 red 30
+        let passed =
+            style.Display = Browser.Style.Contents
+            && displayText = "contents"
+            && childAtOrigin > 500
+            && wrapperNotPainted = 0
+        passed,
+        sprintf "style=%A computed=%s childAtOrigin=%d wrapperRed=%d"
+            style.Display displayText childAtOrigin wrapperNotPainted
+    )
+
 let private testDisplayOverridesSemanticListMarker () =
     test "display override on li suppresses list marker" (fun () ->
         let html = """<html><head><style>
@@ -3925,6 +3952,37 @@ let private textBoxes (box: Browser.IncrementalLayout.MLayoutBox) =
         for c in b.children do collect c
     collect box
     found |> Seq.toList
+
+let private testDisplayContentsChildrenParticipateInline () =
+    test "display:contents children participate in parent inline flow" (fun () ->
+        let html = """<html><head><style>
+            body { margin: 0; }
+            .t { font-family: sans-serif; font-size: 20px; line-height: 1; }
+            .contents { display: contents; }
+        </style></head><body><div class="t">A<span class="contents"><span>B</span></span>C</div></body></html>"""
+        let root = layoutFor html 200.0
+        let texts =
+            let found = ResizeArray<string * float * float * float>()
+            let rec collect absX absY (b: Browser.IncrementalLayout.MLayoutBox) =
+                let x = absX + b.x
+                let y = absY + b.y
+                match b.text with
+                | Some t when t <> "" -> found.Add(t, x, y, b.width)
+                | _ -> ()
+                for child in b.children do collect x y child
+            collect 0.0 0.0 root
+            found |> Seq.toList
+        match texts with
+        | (_, ax, ay, aw) :: (_, bx, by, bw) :: (_, cx, cy, _) :: _ ->
+            let sameLine = abs (ay - by) < 1.0 && abs (by - cy) < 1.0
+            let increasing = ax < bx && bx < cx && bx >= ax + aw - 0.5 && cx >= bx + bw - 0.5
+            let passed = sameLine && increasing
+            passed,
+            sprintf "texts=%A positions=%A"
+                (texts |> List.map (fun (t, _, _, _) -> t))
+                (texts |> List.map (fun (_, x, y, _) -> x, y))
+        | _ -> false, sprintf "texts=%A" (texts |> List.map (fun (t, _, _, _) -> t))
+    )
 
 let private testTableCellBaselineVerticalAlign () =
     test "table cells vertical-align baseline aligns text baselines" (fun () ->
@@ -6565,6 +6623,8 @@ let runAll () =
     testInlineGridStaysInlineLevel()
     testRunInDisplayComputed()
     testRunInMergesIntoFollowingBlock()
+    testDisplayContentsDoesNotGenerateWrapperBox()
+    testDisplayContentsChildrenParticipateInline()
     testDisplayOverridesSemanticListMarker()
     testDisplayOverridesTableInternalTagFallback()
     testHtmlParserNullAndDuplicateAttrCase()

@@ -397,7 +397,8 @@ let private displayCode display =
     | Style.Table -> 7L
     | Style.TableRow -> 8L
     | Style.TableCell -> 9L
-    | Style.DisplayNone -> 10L
+    | Style.Contents -> 10L
+    | Style.DisplayNone -> 11L
 
 let private scoreFloatOption value =
     match value with

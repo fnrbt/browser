@@ -342,6 +342,7 @@ let getComputedStyleValue (state: BrowserState) (nodeId: MutableDom.NodeId) (pro
             | Style.ListItem -> Some "list-item"
             | Style.RunIn -> Some "run-in"
             | Style.FlowRoot -> Some "flow-root"
+            | Style.Contents -> Some "contents"
             | Style.DisplayNone -> Some "none"
         | "width" -> Some (sprintf "%.0fpx" box.width)
         | "height" -> Some (sprintf "%.0fpx" box.height)

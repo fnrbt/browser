@@ -6,7 +6,7 @@ open Browser.BoxModel
 
 // FlowRoot is block-level flow layout that establishes an independent block formatting
 // context (display: flow-root); it lays out like Block but always creates a BFC.
-type Display = Block | Inline | InlineBlock | Flex | InlineFlex | Grid | InlineGrid | Table | InlineTable | TableRow | TableCell | TableRowGroup | TableColumn | TableColumnGroup | TableCaption | ListItem | RunIn | FlowRoot | DisplayNone
+type Display = Block | Inline | InlineBlock | Flex | InlineFlex | Grid | InlineGrid | Table | InlineTable | TableRow | TableCell | TableRowGroup | TableColumn | TableColumnGroup | TableCaption | ListItem | RunIn | FlowRoot | Contents | DisplayNone
 type FlexDirection = Row | Column | RowReverse | ColumnReverse
 
 // Flexbox container properties
@@ -704,6 +704,7 @@ module Style =
                     | Some "inline table" -> { style with Display = InlineTable }
                     | Some "table" -> { style with Display = Table }
                     | Some "run-in" -> { style with Display = RunIn }
+                    | Some "contents" -> { style with Display = Contents }
                     | _ -> style
         let style = match get "width" |> Option.bind parseFloat with
                     | Some w -> { style with Width = Some w }
