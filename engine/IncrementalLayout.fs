@@ -2600,14 +2600,27 @@ let rec private layoutIncrementalWithBidi
                     let isCollapsed (b: MLayoutBox) = b.style.Visibility = Some Browser.Style.VisibilityCollapse
                     let rowsWithElements =
                         let allRows = ResizeArray<MLayoutBox option * MLayoutBox list>()
+                        let directCells = ResizeArray<MLayoutBox>()
+                        let flushDirectCells () =
+                            if directCells.Count > 0 then
+                                allRows.Add(None, directCells |> List.ofSeq)
+                                directCells.Clear()
                         for child in childList do
-                            if isTableRow child then
+                            if isTableCell child then
+                                if not (isCollapsed child) then directCells.Add(child)
+                            elif isTableRow child then
+                                flushDirectCells ()
                                 if not (isCollapsed child) then
                                     allRows.Add(Some child, child.children |> List.filter isTableCell)
-                            elif isTableRowGroup child && not (isCollapsed child) then
-                                for grandchild in child.children do
-                                    if isTableRow grandchild && not (isCollapsed grandchild) then
-                                        allRows.Add(Some grandchild, grandchild.children |> List.filter isTableCell)
+                            elif isTableRowGroup child then
+                                flushDirectCells ()
+                                if not (isCollapsed child) then
+                                    for grandchild in child.children do
+                                        if isTableRow grandchild && not (isCollapsed grandchild) then
+                                            allRows.Add(Some grandchild, grandchild.children |> List.filter isTableCell)
+                            else
+                                flushDirectCells ()
+                        flushDirectCells ()
                         if allRows.Count = 0 then
                             [(None, childList |> List.filter isTableCell)]
                         else

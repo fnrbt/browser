@@ -753,8 +753,11 @@ work (per-line/cross-inline bidi, `@layer` nesting/details, deeper quirks-mode e
   anonymous row, consecutive bare `display:table-row` boxes share column widths (sim 175/175), and
   bare `display:table-row-group` wrappers feed their rows into the same anonymous row-run so columns
   are shared across groups. Verified by focused Engine.dll FSI geometry probe; app build passes.
-  Still missing: wrapper synthesis for mixed malformed table trees and other full anonymous
-  table-object cases.
+  Direct table-cell runs inside an explicit `display:table` now also form anonymous rows instead of
+  being dropped when a sibling table-row exists; the table grid shares columns across those anonymous
+  and explicit rows. Verified by focused Engine.dll FSI geometry probe; app build passes. Still
+  missing: fuller wrapper synthesis for malformed table trees and other full anonymous table-object
+  cases.
 - [~] Cell `vertical-align:baseline` now aligns same-row, non-rowspan cell content on the first text
   baseline, growing the row if the shared baseline/descent needs more height; verified by mixed-font
   table-cell regression. **`empty-cells` now honored (experimental): in separate-border mode an empty
