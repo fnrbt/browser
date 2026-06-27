@@ -65,13 +65,16 @@ Compile-speed follow-up, 2026-06-27: the pathological Units compile case was
 not LowIR/codegen. Phase tracing showed
 `Browser.Units.evalCalcTypedWithPercentageBase` spending `12.473s` of
 `13.812s` in SSA construction for a `26,434`-block function. SSA phi placement
-now computes block liveness first and skips dominance-frontier phis for
-variables that are not live-in at the frontier block, instead of creating large
-dead phi cycles and pruning them only after rename. The same focused diagnostic
-now compiles that function in `2.448s`, with SSA down to `1.102s`; generated
-CPS/linear/LowIR node counts were unchanged. The focused `unitsBench 1000`
-FCS/.NET checksum remains `56,013,428`; FCS compile was `9.162s`, run was
-`588,650.81/s`, and managed .NET was `241,318.56/s`.
+now has an opt-in-by-size liveness-pruned path: very large CFGs answer
+"is this variable live into this frontier block?" on demand and skip dead
+dominance-frontier phis before rename, while smaller CFGs keep the older cheap
+placement plus post-rename dead-phi pruning. The size gate matters: applying
+liveness pruning to mid-sized match-heavy functions made `Cascade.valueToStyle`
+and `layoutIncrementalWithBidi` much slower. With the gate, focused
+`unitsBench 1000` still matches .NET checksum `56,013,428`; FCS compile is
+`9.601s`, run is `239,320.33/s`, and managed .NET is `241,615.93/s`.
+Focused `cascadeValueStyleBench 10` also matches checksum `794,263`; FCS
+compile is `54.586s`, run is `1,792.24/s`, and managed .NET is `11,554.02/s`.
 
 Latest HTML layout coverage adds parser/CSS/mutable-DOM component probes over
 the wider layout source set. FCS now matches managed .NET checksums for
@@ -135,6 +138,7 @@ Latest broad FCS sample:
 | `htmlLayoutShallowPartsBench`, 1 iter, after wrapped table-caption fixup | 269.046s | 452.804s | 31.028ms | 32.23/s | 154,099,800,001,092 |
 | `htmlLayoutShallowPartsBench`, 1 iter, after mixed table-caption wrapper fixup | 267.966s | 436.240s | 32.456ms | 30.81/s | 154,099,800,001,092 |
 | `htmlLayoutShallowPartsBench`, 1 iter, after mixed table-column wrapper fixup | 274.913s | 423.492s | 32.180ms | 31.08/s | 154,099,800,001,092 |
+| `htmlLayoutShallowPartsBench`, 1 iter, after SSA liveness-gated phi placement | 276.221s | 425.167s | 17.506ms | 57.12/s | 154,099,800,001,092 |
 
 Historical raw-float/stub diagnostic reruns before the tagged default:
 
@@ -179,6 +183,7 @@ Matching managed row:
 | `html-layout-shallow-parts`, 1 iter, after wrapped table-caption fixup | 3.829ms | 261.16/s | 154,099,800,001,092 |
 | `html-layout-shallow-parts`, 1 iter, after mixed table-caption wrapper fixup | 4.111ms | 243.27/s | 154,099,800,001,092 |
 | `html-layout-shallow-parts`, 1 iter, after mixed table-column wrapper fixup | 3.826ms | 261.35/s | 154,099,800,001,092 |
+| `html-layout-shallow-parts`, 1 iter, after SSA liveness-gated phi placement | 3.843ms | 260.23/s | 154,099,800,001,092 |
 
 Interpretation: the updated layout/text source bundle is now compilable and
 executable under FCS-CPS with checksum parity for this broad shallow fixture.
@@ -187,7 +192,14 @@ table column-hint, table-caption, and text-break checkpoints confirm parity
 still holds after the current spec-compliance batch. The latest mixed-caption
 wrapper checkpoint measured `30.81/s` versus managed `243.27/s`, and the latest
 mixed-column wrapper checkpoint measured `31.08/s` versus managed `261.35/s`
-(about `11.9%` of managed). The
+(about `11.9%` of managed). The latest SSA liveness-gated phi-placement
+checkpoint measured `57.12/s` versus managed `260.23/s` (about `22.0%` of
+managed) with compile timing `cps=203.528s`, `linearity=11.192s`,
+`lower=27.592s`, `codegen=182.836s`, total `425.148s`, code `11,055,618`
+bytes and `131,911` labels. CPS construction for the huge Units function is no
+longer the dominant broad compile outlier, but codegen flattening/emission for
+large functions and the FCS frontend lower time remain major iteration costs.
+The
 earlier scalar-CJK checkpoint measured `125.52/s` versus managed `262.13/s`;
 this fixture's single-run runtime is noisy, but compile time/code size remain
 the real pain points: `11,035,335` bytes, `131,833` labels, and 813 functions

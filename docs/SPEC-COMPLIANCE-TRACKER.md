@@ -816,10 +816,10 @@ work (per-line/cross-inline bidi, `@layer` nesting/details, deeper quirks-mode e
   bottom-side caption now contributes to auto table width and paints below the grid. Mixed
   non-semantic wrappers containing both a table-caption descendant and table-row descendants now
   expose the caption while still contributing the rows. Verified by focused sim coverage (262/262);
-  app and FCS layout compiler builds pass. The broad benchmark refresh after this row-wrapper
-  follow-up was intentionally skipped while switching to FCS compile-speed work; the previous broad
-  FCS-CPS shallow layout source bundle still compiles and matches the managed checksum
-  (`154099800001092`). Still missing:
+  app and FCS layout compiler builds pass. The broad FCS-CPS shallow layout source bundle still
+  compiles and matches the managed checksum (`154099800001092`) after the row-wrapper follow-up and
+  SSA compile-speed fix; latest FCS row is `57.12/s` versus managed .NET `260.23/s` for
+  `htmlLayoutShallowPartsBench` / `html-layout-shallow-parts` at one iteration. Still missing:
   fuller wrapper synthesis for malformed table trees and other full anonymous table-object cases.
 - [~] Cell `vertical-align:baseline` now aligns same-row, non-rowspan cell content on the first text
   baseline, growing the row if the shared baseline/descent needs more height; verified by mixed-font
