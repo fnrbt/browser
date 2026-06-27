@@ -1504,7 +1504,8 @@ let evaluateMediaQuery (query: string) (viewportWidth: float) (viewportHeight: f
 
 let private knownSupportsProperties =
     Set.ofList [
-        "display"; "color"; "background-color"; "background"; "background-image"; "width"; "height"; "margin"; "padding"
+        "display"; "color"; "background-color"; "background"; "background-image"; "background-position"; "background-size"
+        "background-repeat"; "background-origin"; "background-clip"; "background-attachment"; "width"; "height"; "margin"; "padding"
         "font-size"; "font-family"; "font-weight"; "font-style"; "line-height"; "text-align"
         "position"; "top"; "right"; "bottom"; "left"; "z-index"; "overflow"; "scrollbar-gutter"; "opacity"
         "flex"; "flex-direction"; "flex-wrap"; "justify-content"; "align-items"; "align-content"
@@ -1784,6 +1785,70 @@ let private supportsImageValue (value: string) =
     let layers = splitSupportsTopLevelCommas value
     not layers.IsEmpty && layers |> List.forall supportsImageLayerValue
 
+let private supportsBackgroundRepeatValue (value: string) =
+    let supported = Set.ofList ["repeat"; "repeat-x"; "repeat-y"; "no-repeat"; "space"; "round"]
+    let layers = splitSupportsTopLevelCommas value
+    not layers.IsEmpty
+    && layers |> List.forall (fun layer -> Set.contains (layer.Trim()) supported)
+
+let private supportsBackgroundBoxValue (value: string) =
+    let supported = Set.ofList ["border-box"; "padding-box"; "content-box"]
+    let layers = splitSupportsTopLevelCommas value
+    not layers.IsEmpty
+    && layers |> List.forall (fun layer -> Set.contains (layer.Trim()) supported)
+
+let private supportsBackgroundAttachmentValue (value: string) =
+    match value.Trim() with
+    | "scroll" | "fixed" | "local" -> true
+    | _ -> false
+
+let private supportsBackgroundSizeComponent (value: string) =
+    value = "auto" || supportsLengthValue false false value
+
+let private supportsBackgroundSizeLayer (value: string) =
+    let parts = splitTopLevelWhitespace value
+    match parts with
+    | ["cover"] | ["contain"] | ["auto"] -> true
+    | [one] -> supportsBackgroundSizeComponent one
+    | [w; h] -> supportsBackgroundSizeComponent w && supportsBackgroundSizeComponent h
+    | _ -> false
+
+let private supportsBackgroundSizeValue (value: string) =
+    let layers = splitSupportsTopLevelCommas value
+    not layers.IsEmpty && layers |> List.forall supportsBackgroundSizeLayer
+
+let private supportsBackgroundPositionLength (value: string) =
+    supportsLengthValue true false value
+
+let private supportsBackgroundPositionLayer (value: string) =
+    let parts = splitTopLevelWhitespace value
+    let isXKeyword t = t = "left" || t = "right"
+    let isYKeyword t = t = "top" || t = "bottom"
+    let isEdge t = isXKeyword t || isYKeyword t
+    let isCenter t = t = "center"
+    let isXValue t = isXKeyword t || isCenter t || supportsBackgroundPositionLength t
+    let isYValue t = isYKeyword t || isCenter t || supportsBackgroundPositionLength t
+    match parts with
+    | [one] -> isXValue one || isYValue one
+    | [edge; len] when isEdge edge && supportsBackgroundPositionLength len -> true
+    | [a; b] ->
+        (isXValue a && isYValue b)
+        || (isYKeyword a && isXValue b)
+        || (isYValue a && isXKeyword b)
+    | [edge; len; other] when isEdge edge && supportsBackgroundPositionLength len ->
+        if isXKeyword edge then isYValue other else isXValue other
+    | [other; edge; len] when isEdge edge && supportsBackgroundPositionLength len ->
+        if isXKeyword edge then isYValue other else isXValue other
+    | [edge1; len1; edge2; len2] ->
+        supportsBackgroundPositionLength len1
+        && supportsBackgroundPositionLength len2
+        && ((isXKeyword edge1 && isYKeyword edge2) || (isYKeyword edge1 && isXKeyword edge2))
+    | _ -> false
+
+let private supportsBackgroundPositionValue (value: string) =
+    let layers = splitSupportsTopLevelCommas value
+    not layers.IsEmpty && layers |> List.forall supportsBackgroundPositionLayer
+
 let private supportsKnownPropertyValue prop value =
     if supportsCssWideKeyword value then true
     else
@@ -1820,6 +1885,16 @@ let private supportsKnownPropertyValue prop value =
             supportsBorderSideShorthand value
         | "background-image" ->
             supportsImageValue value
+        | "background-position" ->
+            supportsBackgroundPositionValue value
+        | "background-size" ->
+            supportsBackgroundSizeValue value
+        | "background-repeat" ->
+            supportsBackgroundRepeatValue value
+        | "background-origin" | "background-clip" ->
+            supportsBackgroundBoxValue value
+        | "background-attachment" ->
+            supportsBackgroundAttachmentValue value
         | "list-style-image" | "border-image-source" ->
             supportsImageLayerValue value
         | "font-size" -> value = "larger" || value = "smaller" || value = "medium" || supportsLengthValue false false value

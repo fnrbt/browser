@@ -91,6 +91,7 @@ Latest broad FCS sample:
 | `htmlLayoutShallowPartsBench`, 1 iter, after nested empty-block margin collapse | 246.128s | 359.979s | 23.188ms | 43.13/s | 154,099,800,001,092 |
 | `htmlLayoutShallowPartsBench`, 1 iter, after gradient interpolation hints | 249.711s | 355.192s | 24.818ms | 40.29/s | 154,099,800,001,092 |
 | `htmlLayoutShallowPartsBench`, 1 iter, after image @supports validation | 249.001s | 358.940s | 24.075ms | 41.54/s | 154,099,800,001,092 |
+| `htmlLayoutShallowPartsBench`, 1 iter, after background @supports validation | 253.546s | 370.348s | 33.021ms | 30.28/s | 154,099,800,001,092 |
 
 Historical raw-float/stub diagnostic reruns before the tagged default:
 
@@ -120,14 +121,18 @@ Matching managed row:
 | `html-layout-shallow-parts`, 1 iter, after nested empty-block margin collapse | 3.766ms | 265.51/s | 154,099,800,001,092 |
 | `html-layout-shallow-parts`, 1 iter, after gradient interpolation hints | 4.032ms | 248.05/s | 154,099,800,001,092 |
 | `html-layout-shallow-parts`, 1 iter, after image @supports validation | 3.793ms | 263.62/s | 154,099,800,001,092 |
+| `html-layout-shallow-parts`, 1 iter, after background @supports validation | 3.928ms | 254.57/s | 154,099,800,001,092 |
 
 Interpretation: the updated layout/text source bundle is now compilable and
 executable under FCS-CPS with checksum parity for this broad shallow fixture.
-Runtime is still far behind managed .NET on this row. The latest image
+Runtime is still far behind managed .NET on this row. The latest background
 `@supports` validation checkpoint confirms parity survived another
-`Cascade.fs` source change (`41.54/s` vs `263.62/s`), but compile time/code
-size remain the real pain points: `10,583,723` bytes and `129,942` labels in
-the broad entry. Current codegen
+`Cascade.fs` source change (`30.28/s` vs `254.57/s`), but compile time/code
+size remain the real pain points: `10,670,549` bytes and `130,255` labels in
+the broad entry. This slice also made the cost of source-closed helper
+validation visible: the new `Browser.Cascade.supportsBackgroundPositionLayer`
+compiled as its own 826-block FCS function, and the broad entry grew from 783
+to 789 functions. Current codegen
 inspection still points at the same broad shapes:
 `Browser.IncrementalLayout.layoutIncrementalWithBidi` now emits a
 111,648-byte frame, 101,973 blocks, and 1,093,993 `flattenS` calls,

@@ -1568,6 +1568,16 @@ let private testSupportsKnownPropertyValueValidation () =
             @supports (background-image: linear-gradient(red, blue)) { .bggrad { color: red; } }
             @supports (background-image: url("a.png"), linear-gradient(red, blue)) { .bgmix { color: red; } }
             @supports (background-image: banana) { .badimage { color: red; } }
+            @supports (background-position: right 10px bottom 20px) { .bgpos { color: red; } }
+            @supports (background-position: left top banana) { .badbgpos { color: red; } }
+            @supports (background-size: 50% auto, cover) { .bgsize { color: red; } }
+            @supports (background-size: 10px banana) { .badbgsize { color: red; } }
+            @supports (background-repeat: space, round) { .bgrepeat { color: red; } }
+            @supports (background-repeat: repeat no-repeat) { .badbgrepeat { color: red; } }
+            @supports (background-origin: content-box, border-box) { .bgorigin { color: red; } }
+            @supports (background-clip: padding-box, nonsense) { .badbgclip { color: red; } }
+            @supports (background-attachment: fixed) { .bgattach { color: red; } }
+            @supports (background-attachment: fixed, scroll) { .badbgattach { color: red; } }
             @supports (list-style-image: url(marker.png)) { .marker { color: red; } }
             @supports (list-style-image: url(a.png), url(b.png)) { .badmarker { color: red; } }
             @supports (--theme-token: anything here) { .custom { color: red; } }
@@ -1583,7 +1593,9 @@ let private testSupportsKnownPropertyValueValidation () =
             rules
             |> List.collect (fun r -> r.Selectors)
             |> List.map selectorText
-        let expected = [".sticky"; ".clip"; ".minc"; ".okcolor"; ".bggrad"; ".bgmix"; ".marker"; ".custom"; ".base"]
+        let expected =
+            [ ".sticky"; ".clip"; ".minc"; ".okcolor"; ".bggrad"; ".bgmix"; ".bgpos"; ".bgsize"
+              ".bgrepeat"; ".bgorigin"; ".bgattach"; ".marker"; ".custom"; ".base" ]
         selectors = expected,
         sprintf "selectors=%A expected=%A" selectors expected
     )

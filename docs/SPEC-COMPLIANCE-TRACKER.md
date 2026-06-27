@@ -570,7 +570,8 @@ work (per-line/cross-inline bidi, `@layer` nesting/details, deeper quirks-mode e
   (`position`, `overflow`, flex alignment/direction, table/layout visibility, object-fit, etc.),
   colors, lengths, numbers, and integers reject unsupported values. Sim verifies true/false cases
   for `position`, `overflow`, `width`, modern color values, image-valued `background-image` /
-  single-image properties, and custom properties. Common shorthand value lists
+  single-image properties, supported background longhands (`position`/`size`/`repeat`/box keywords/
+  `attachment`), and custom properties. Common shorthand value lists
   (`margin`/`padding`, `border` sides, `border-width/style/color`, `border-radius`, `outline`) now
   decompose through top-level-aware token validation instead of being rejected as scalar values.
   `selector(...)` runs through the real selector-list parser, so supported selectors (including
