@@ -63,7 +63,7 @@ let measureText (style: Style.Style) (text: string) (availWidth: float) : float 
         match whiteSpace with
         | Pre | PreWrap | BreakSpaces -> expandTabs style.TabSize transformedText
         | _ -> transformedText
-    let segments = breakWords layoutText whiteSpace
+    let segments = breakWordsWithBreak layoutText whiteSpace wordBreak
     let measuredSegments = segments |> List.map (measureSegment style)
     let defaultHeight = style.FontSize * (style.LineHeight |> Option.defaultValue 1.15)
     let lines = layoutSegmentsWithBreak measuredSegments availWidth textAlign whiteSpace style.WordSpacing defaultHeight wordBreak overflowWrap (Some style)
@@ -332,6 +332,10 @@ let rec flattenInlineContent (children: MLayoutBox list) : MLayoutBox list =
         elif child.tag = "text" then
             let text = child.text |> Option.defaultValue ""
             let whiteSpace = TextLayout.parseWhiteSpace child.style.WhiteSpace
+            let wordBreak = TextLayout.parseWordBreak child.style.WordBreak
+            let segmentToken tok =
+                TextLayout.breakWordsWithBreak tok TextLayout.Normal wordBreak
+                |> List.map (fun seg -> seg.Text)
             match whiteSpace with
             | TextLayout.Nowrap ->
                 // Collapse whitespace but keep as a single box (no wrapping)
@@ -364,8 +368,9 @@ let rec flattenInlineContent (children: MLayoutBox list) : MLayoutBox list =
                     if hasLeadingSpace then result.Add(spaceSignal child)
                     for i in 0 .. words.Length - 1 do
                         if i > 0 then result.Add(spaceSignal child)
-                        let (mw, mh) = measureText child.style words.[i] 100000.0
-                        result.Add({ child with text = Some words.[i]; width = mw; height = mh })
+                        for part in segmentToken words.[i] do
+                            let (mw, mh) = measureText child.style part 100000.0
+                            result.Add({ child with text = Some part; width = mw; height = mh })
                     if hasTrailingSpace then result.Add(spaceSignal child)
                     result |> List.ofSeq
             | TextLayout.Pre ->
@@ -405,7 +410,11 @@ let rec flattenInlineContent (children: MLayoutBox list) : MLayoutBox list =
                         let tok = line.Substring(start, k - start)
                         let w = if isSp then float tok.Length * spaceAdvance
                                 else fst (measureText child.style tok 100000.0)
-                        result.Add({ child with text = Some tok; width = w; height = lh })
+                        if isSp then
+                            result.Add({ child with text = Some tok; width = w; height = lh })
+                        else
+                            for part in segmentToken tok do
+                                result.Add({ child with text = Some part; width = fst (measureText child.style part 100000.0); height = lh })
                     if i < parts.Length - 1 then
                         result.Add({ child with tag = "br"; text = None; width = 0.0; height = 0.0; children = []; style = { child.style with Display = Inline } })
                 result |> List.ofSeq
@@ -428,8 +437,9 @@ let rec flattenInlineContent (children: MLayoutBox list) : MLayoutBox list =
                             let start = k
                             while k < line.Length && line.[k] <> ' ' do k <- k + 1
                             let tok = line.Substring(start, k - start)
-                            let (mw, _) = measureText child.style tok 100000.0
-                            result.Add({ child with text = Some tok; width = mw; height = lh })
+                            for part in segmentToken tok do
+                                let (mw, _) = measureText child.style part 100000.0
+                                result.Add({ child with text = Some part; width = mw; height = lh })
                     if i < parts.Length - 1 then
                         result.Add({ child with tag = "br"; text = None; width = 0.0; height = 0.0; children = []; style = { child.style with Display = Inline } })
                 result |> List.ofSeq
@@ -448,8 +458,9 @@ let rec flattenInlineContent (children: MLayoutBox list) : MLayoutBox list =
                     let words = parts.[i].Split([|' '; '\t'; '\r'|], System.StringSplitOptions.RemoveEmptyEntries)
                     for j in 0 .. words.Length - 1 do
                         if j > 0 then result.Add({ child with text = Some " "; width = spaceAdvance; height = lh })
-                        let (mw, mh) = measureText child.style words.[j] 100000.0
-                        result.Add({ child with text = Some words.[j]; width = mw; height = mh })
+                        for part in segmentToken words.[j] do
+                            let (mw, mh) = measureText child.style part 100000.0
+                            result.Add({ child with text = Some part; width = mw; height = mh })
                     if i < parts.Length - 1 then
                         result.Add({ child with tag = "br"; text = None; width = 0.0; height = 0.0; children = []; style = { child.style with Display = Inline } })
                 result |> List.ofSeq

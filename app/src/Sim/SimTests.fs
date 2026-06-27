@@ -4468,6 +4468,30 @@ let private testBreakSpacesPreservesAndWrapsSpaces () =
         | _ -> false, "Could not find a/b text boxes"
     )
 
+let private testWordBreakKeepAllSuppressesCjkBreaks () =
+    test "word-break:keep-all suppresses CJK line breaks" (fun () ->
+        let boxesFor wordBreak =
+            let html = sprintf """<html><head><style>
+                body { margin: 0; }
+                .t { width: 32px; font-family: sans-serif; font-size: 20px; line-height: 1; word-break: %s; }
+            </style></head><body><div class="t">漢字漢字漢字</div></body></html>""" wordBreak
+            layoutFor html 160.0
+            |> textBoxes
+            |> List.choose (fun b -> b.text |> Option.map (fun t -> t, b.y))
+        let normal = boxesFor "normal"
+        let keepAll = boxesFor "keep-all"
+        let normalWraps =
+            match normal with
+            | (_, firstY) :: rest -> rest |> List.exists (fun (_, y) -> y > firstY + 10.0)
+            | _ -> false
+        let keepAllUnbroken =
+            match keepAll with
+            | [text, y] -> text = "漢字漢字漢字" && abs y < 1.0
+            | _ -> false
+        normalWraps && keepAllUnbroken,
+        sprintf "normal=%A keepAll=%A" normal keepAll
+    )
+
 let private testSoftHyphenManualBreaksWithVisibleHyphen () =
     test "hyphens:manual breaks at soft hyphen with visible hyphen" (fun () ->
         let shy = string '\u00AD'
@@ -6901,6 +6925,7 @@ let runAll () =
     testPreWrapPreservesBlankLines()
     testTabSizeAffectsPreservedWhitespace()
     testBreakSpacesPreservesAndWrapsSpaces()
+    testWordBreakKeepAllSuppressesCjkBreaks()
     testSoftHyphenManualBreaksWithVisibleHyphen()
     testHyphensNoneSuppressesSoftHyphenBreak()
 

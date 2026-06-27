@@ -1867,7 +1867,7 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
                 match whiteSpace with
                 | TextLayout.Pre | TextLayout.PreWrap | TextLayout.BreakSpaces -> TextLayout.expandTabs style.TabSize transformedText
                 | _ -> transformedText
-            let segments = TextLayout.breakWords layoutText whiteSpace
+            let segments = TextLayout.breakWordsWithBreak layoutText whiteSpace wordBreak
             let measuredSegments = segments |> List.map (TextLayout.measureSegment style)
             let lineHeight = style.LineHeight |> Option.defaultValue 1.15
             let defaultHeight = style.FontSize * lineHeight

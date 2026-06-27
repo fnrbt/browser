@@ -903,8 +903,11 @@ work (per-line/cross-inline bidi, `@layer` nesting/details, deeper quirks-mode e
   and `break-spaces` preserves spaces with per-space wrap opportunities. Manual soft hyphens now
   participate when `hyphens:manual`/`auto` allows them: the control character is hidden in normal
   flow, emits a visible `-` only when the chosen break is taken, and `hyphens:none` suppresses that
-  break opportunity. Verified by sim coverage (244/244). Still: full UAX #14 class table and
-  dictionary-based `hyphens:auto`.
+  break opportunity. `word-break:keep-all` now suppresses the engine's current CJK per-character
+  break segmentation in measurement, inline flattening, and paint wrapping, so normal CJK text can
+  wrap at CJK breakpoints while keep-all stays unbroken. Verified by sim coverage (256/256), and
+  the broad FCS-CPS shallow layout source bundle still compiles and matches the managed checksum.
+  Still: full UAX #14 class table and dictionary-based `hyphens:auto`.
 - [~] `@font-face` `font-weight` RANGE now parsed (`<min> <max>` → `Weight`/`WeightMax`), and a
   variable-font face is registered at the range bounds + the 400/700 stops inside it so
   exact-weight requests hit and the nearest-weight fallback covers the rest. `unicode-range` is now

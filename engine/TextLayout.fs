@@ -236,7 +236,10 @@ let expandTabs (tabSize: int option) (text: string) : string =
                 column <- column + 1
         sb.ToString()
 
-let breakWords (text: string) (whiteSpace: WhiteSpace) : TextSegment list =
+let breakWordsWithBreak (text: string) (whiteSpace: WhiteSpace) (wordBreak: WordBreak) : TextSegment list =
+    let breakWordSegments word =
+        if wordBreak = KeepAll then [word]
+        else breakWithCJK word
     match whiteSpace with
     | Pre ->
         // Preserve all whitespace including newlines - split on newlines, keep spaces
@@ -251,7 +254,7 @@ let breakWords (text: string) (whiteSpace: WhiteSpace) : TextSegment list =
 
     | PreWrap ->
         // Preserve whitespace including newlines, but allow wrapping
-        // Break CJK into individual characters for line breaking
+        // Break CJK into individual characters for line breaking unless word-break:keep-all suppresses it.
         text.Split([|'\n'|])
         |> Array.toList
         |> List.collect (fun line ->
@@ -260,13 +263,13 @@ let breakWords (text: string) (whiteSpace: WhiteSpace) : TextSegment list =
             let wordSegs =
                 words
                 |> List.collect (fun w ->
-                    breakWithCJK w |> List.map (fun seg -> { Text = seg; IsNewline = false }))
+                    breakWordSegments w |> List.map (fun seg -> { Text = seg; IsNewline = false }))
             wordSegs @ [{ Text = ""; IsNewline = true }])
         |> (fun segs -> if segs.Length > 0 then segs |> List.take (segs.Length - 1) else segs)
 
     | PreLine ->
         // Collapse spaces but preserve newlines, allow wrapping
-        // Break CJK into individual characters for line breaking
+        // Break CJK into individual characters for line breaking unless word-break:keep-all suppresses it.
         text.Split([|'\n'|])
         |> Array.toList
         |> List.collect (fun line ->
@@ -274,7 +277,7 @@ let breakWords (text: string) (whiteSpace: WhiteSpace) : TextSegment list =
                 line.Split([|' '; '\t'; '\r'|], System.StringSplitOptions.RemoveEmptyEntries)
                 |> Array.toList
                 |> List.collect (fun w ->
-                    breakWithCJK w |> List.map (fun seg -> { Text = seg; IsNewline = false }))
+                    breakWordSegments w |> List.map (fun seg -> { Text = seg; IsNewline = false }))
             words @ [{ Text = ""; IsNewline = true }])
         |> (fun segs -> if segs.Length > 0 then segs |> List.take (segs.Length - 1) else segs)
 
@@ -293,24 +296,27 @@ let breakWords (text: string) (whiteSpace: WhiteSpace) : TextSegment list =
                     let start = i
                     while i < line.Length && line.[i] <> ' ' do i <- i + 1
                     let chunk = line.Substring(start, i - start)
-                    for part in breakWithCJK chunk do
+                    for part in breakWordSegments chunk do
                         segs.Add({ Text = part; IsNewline = false })
             (segs |> List.ofSeq) @ [{ Text = ""; IsNewline = true }])
         |> (fun segs -> if segs.Length > 0 then segs |> List.take (segs.Length - 1) else segs)
 
     | Normal ->
         // Collapse whitespace, wrap lines
-        // Also break CJK characters into individual segments for proper line breaking
+        // Also break CJK characters into individual segments for proper line breaking unless word-break:keep-all suppresses it.
         text.Split([|' '; '\t'; '\n'; '\r'|], System.StringSplitOptions.RemoveEmptyEntries)
         |> Array.toList
         |> List.collect (fun w ->
-            breakWithCJK w |> List.map (fun seg -> { Text = seg; IsNewline = false }))
+            breakWordSegments w |> List.map (fun seg -> { Text = seg; IsNewline = false }))
 
     | Nowrap ->
         // Collapse whitespace, no wrapping (but still need CJK segments for measurement)
         text.Split([|' '; '\t'; '\n'; '\r'|], System.StringSplitOptions.RemoveEmptyEntries)
         |> Array.toList
         |> List.map (fun w -> { Text = w; IsNewline = false })
+
+let breakWords (text: string) (whiteSpace: WhiteSpace) : TextSegment list =
+    breakWordsWithBreak text whiteSpace WordBreakNormal
 
 /// Measured segment with dimensions
 type MeasuredSegment = {
