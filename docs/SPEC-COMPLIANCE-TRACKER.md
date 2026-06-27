@@ -46,7 +46,7 @@ Still on the risky list / incomplete: table layout, RTL/bidi, `@layer` ordering,
 quirks-mode layout/paint edge cases. WHATWG HTML tree construction itself has landed, and the
 detected quirks mode is now consumed by root/body percentage-height layout.
 
-**Regression gate found.** `--test` runs the **sim/layout tests first** (239/239 passing on this
+**Regression gate found.** `--test` runs the **sim/layout tests first** (240/240 passing on this
 branch — current layout/spec changes cause no sim regressions) and storage (all passing) before the
 JS-runtime tests. The JS-runtime / chrome / dom-fixture failures are currently in-progress
 thin-DOM / baseline-await / microtask issues, unrelated to CSS/layout changes here. The latest
@@ -206,7 +206,7 @@ work (per-line/cross-inline bidi, `@layer` nesting/details, deeper quirks-mode e
 4. [ ] Finish RTL/bidi beyond the current per-text-node single-line reorder: wrapped-line reorder,
    cross-inline runs, and full `unicode-bidi` isolate/embed/plaintext controls.
 5. [ ] Finish text spacing: fuller UAX #14 line breaking and hyphenation.
-6. [ ] Finish cascade/render edge cases: SVG `border-image` sources and full repeating generated-source semantics.
+6. [ ] Finish cascade/render edge cases: full repeating generated-source `border-image` semantics.
 
 ---
 
@@ -941,8 +941,9 @@ work (per-line/cross-inline bidi, `@layer` nesting/details, deeper quirks-mode e
   `border-image-width` and `border-image-outset` now adjust the destination 9-slice area, including
   shorthand extraction and unitless border-width multipliers. CSS gradient sources are now preserved
   as typed `Style.Gradient` data from longhand and shorthand, and Paint emits clipped path-gradient
-  ops through the same 9-slice geometry; verified by sim coverage. Still: SVG sources and full
-  repeating-gradient source semantics.
+  ops through the same 9-slice geometry. SVG sources now load through the existing SVG image
+  pipeline, using the same border-image geometry with clipped destination slices. Both are verified
+  by sim coverage. Still: full repeating-gradient source semantics.
 - [x] `groove/ridge/inset/outset` render as nothing. **Added `Groove/Ridge/Inset/Outset/
   Hidden` to `BorderStyle`; parse them in `parseBorderStyle`; Paint renders 3D bevels via
   per-side light/dark shading (`bevelColor`).** (groove≈inset / ridge≈outset single-tone.)

@@ -1744,6 +1744,23 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
         match style.BorderImageGradient, style.BorderImageSource with
         | Some gradient, _ when hasBorderImageArea ->
             emitGradientBorderImage gradient
+        | None, Some url when hasBorderImageArea && Browser.ImageLoader.isSvgUrl url ->
+            match Browser.ImageLoader.loadSvgContent url with
+            | Ok svgText ->
+                let sourceSize =
+                    Browser.ImageLoader.getImageSizeForLayout url
+                    |> Option.map (fun (w, h) -> float w, float h)
+                paintBorderImage sourceSize (fun _ _ bw bh dx dy dw dh sx sy sw sh ->
+                    let sourceW, sourceH = sourceSize |> Option.defaultValue (bw, bh)
+                    if sourceW > 0.0 && sourceH > 0.0 && sw > 0.0 && sh > 0.0 then
+                        let scaleX = dw / sw
+                        let scaleY = dh / sh
+                        let imageX = dx - sx * scaleX
+                        let imageY = dy - sy * scaleY
+                        ops.Add(SaveClip(dx, dy, dw, dh))
+                        ops.AddRange(renderSvgImage svgText imageX imageY (sourceW * scaleX) (sourceH * scaleY))
+                        ops.Add(RestoreClip))
+            | Error _ -> ()
         | None, Some url when hasBorderImageArea && not (Browser.ImageLoader.isSvgUrl url) ->
             match Browser.ImageLoader.loadImage url with
             | Ok bmp ->

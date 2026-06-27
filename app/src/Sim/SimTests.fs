@@ -5479,6 +5479,42 @@ let private testBorderImageGradientSourcePaintsSlices () =
             gradientOps.Length cornerOk fullAreaGradientOk gradientOps
     )
 
+let private testBorderImageSvgSourcePaintsSlices () =
+    test "border-image SVG source emits clipped slice regions" (fun () ->
+        let svgPath = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "browser-border-image-30x30.svg")
+        System.IO.File.WriteAllText(svgPath, """<svg xmlns="http://www.w3.org/2000/svg" width="30" height="30"><rect width="30" height="30" fill="red"/></svg>""")
+        let html =
+            sprintf """<html><head><style>
+                body { margin: 0; }
+                #target {
+                    width: 100px; height: 50px;
+                    border: 10px solid transparent;
+                    border-image-source: url("%s");
+                    border-image-slice: 10 fill;
+                }
+            </style></head><body><div id="target"></div></body></html>""" svgPath
+        let (ops, _, _) = paintOpsFor html 160.0
+        let clips =
+            ops
+            |> List.choose (function
+                | Browser.DrawOp.SaveClip(x, y, w, h) -> Some (x, y, w, h)
+                | _ -> None)
+        let fillRects =
+            ops
+            |> List.choose (function
+                | Browser.DrawOp.FillRect(x, y, w, h) -> Some (x, y, w, h)
+                | _ -> None)
+        let nearly a b = abs (a - b) < 0.001
+        let topLeftClipOk =
+            clips |> List.exists (fun (x, y, w, h) ->
+                nearly x 0.0 && nearly y 0.0 && nearly w 10.0 && nearly h 10.0)
+        let centerClipOk =
+            clips |> List.exists (fun (x, y, w, h) ->
+                nearly x 10.0 && nearly y 10.0 && nearly w 100.0 && nearly h 50.0)
+        clips.Length >= 9 && topLeftClipOk && centerClipOk && not fillRects.IsEmpty,
+        sprintf "clips=%A fillRects=%A" clips fillRects
+    )
+
 let private testOrderedListPresentationalHints () =
     test "Ordered list presentational hints affect marker text" (fun () ->
         let html = """<html><head><style>
@@ -6524,6 +6560,7 @@ let runAll () =
     testBorderImageRepeatModesTileEdges()
     testBorderImageWidthOutsetAffectsPaintArea()
     testBorderImageGradientSourcePaintsSlices()
+    testBorderImageSvgSourcePaintsSlices()
     testOrderedListPresentationalHints()
 
     printfn ""
