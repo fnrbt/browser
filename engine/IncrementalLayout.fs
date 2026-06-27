@@ -2634,43 +2634,61 @@ let rec private layoutIncrementalWithBidi
                     let isCollapsed (b: MLayoutBox) = b.style.Visibility = Some Browser.Style.VisibilityCollapse
                     let rowsWithElements =
                         let allRows = ResizeArray<MLayoutBox option * MLayoutBox list>()
-                        let directCells = ResizeArray<MLayoutBox>()
-                        let flushDirectCells () =
-                            if directCells.Count > 0 then
-                                allRows.Add(None, directCells |> List.ofSeq)
-                                directCells.Clear()
-                        for child in childList do
-                            if isTableCell child then
-                                if not (isCollapsed child) then directCells.Add(child)
-                            elif isTableRow child then
-                                flushDirectCells ()
-                                if not (isCollapsed child) then
-                                    allRows.Add(Some child, tableRowCellsFromChildren child.children)
-                            elif isTableRowGroup child then
-                                flushDirectCells ()
-                                if not (isCollapsed child) then
-                                    let directGroupCells = ResizeArray<MLayoutBox>()
-                                    let flushDirectGroupCells () =
-                                        if directGroupCells.Count > 0 then
-                                            let cells = directGroupCells |> List.ofSeq
-                                            allRows.Add(Some (anonymousTableRowFromCells child cells), cells)
-                                            directGroupCells.Clear()
-                                    for grandchild in child.children do
-                                        if isTableRow grandchild && not (isCollapsed grandchild) then
-                                            flushDirectGroupCells ()
-                                            allRows.Add(Some grandchild, tableRowCellsFromChildren grandchild.children)
-                                        else
-                                            match anonymousTableCellFromMisparentedChild grandchild with
-                                            | Some cell ->
-                                                if not (isCollapsed cell) then directGroupCells.Add(cell)
-                                            | None -> flushDirectGroupCells ()
-                                    flushDirectGroupCells ()
-                            else
-                                match anonymousTableCellFromMisparentedChild child with
-                                | Some cell ->
-                                    if not (isCollapsed cell) then directCells.Add(cell)
-                                | None -> flushDirectCells ()
-                        flushDirectCells ()
+
+                        let rec hasTableInternalRowContent (box: MLayoutBox) =
+                            box.children
+                            |> List.exists (fun child ->
+                                isTableCell child
+                                || isTableRow child
+                                || isTableRowGroup child
+                                || hasTableInternalRowContent child)
+
+                        let canSynthesizeAnonymousTableWrapper (box: MLayoutBox) =
+                            not (isCollapsed box)
+                            && not (isHtmlTableSemanticTag box.tag)
+                            && match box.style.Display with
+                               | DisplayNone
+                               | TableCell
+                               | TableRow
+                               | TableRowGroup
+                               | TableColumn
+                               | TableColumnGroup
+                               | TableCaption -> false
+                               | _ -> hasTableInternalRowContent box
+
+                        let rec collectRows (anonymousRowSource: MLayoutBox option) (children: MLayoutBox list) =
+                            let directCells = ResizeArray<MLayoutBox>()
+                            let flushDirectCells () =
+                                if directCells.Count > 0 then
+                                    let cells = directCells |> List.ofSeq
+                                    let row =
+                                        anonymousRowSource
+                                        |> Option.map (fun source -> anonymousTableRowFromCells source cells)
+                                    allRows.Add(row, cells)
+                                    directCells.Clear()
+
+                            for child in children do
+                                if isTableCell child then
+                                    if not (isCollapsed child) then directCells.Add(child)
+                                elif isTableRow child then
+                                    flushDirectCells ()
+                                    if not (isCollapsed child) then
+                                        allRows.Add(Some child, tableRowCellsFromChildren child.children)
+                                elif isTableRowGroup child then
+                                    flushDirectCells ()
+                                    if not (isCollapsed child) then
+                                        collectRows (Some child) child.children
+                                elif canSynthesizeAnonymousTableWrapper child then
+                                    flushDirectCells ()
+                                    collectRows (Some child) child.children
+                                else
+                                    match anonymousTableCellFromMisparentedChild child with
+                                    | Some cell ->
+                                        if not (isCollapsed cell) then directCells.Add(cell)
+                                    | None -> flushDirectCells ()
+                            flushDirectCells ()
+
+                        collectRows None childList
                         if allRows.Count = 0 then
                             [(None, childList |> List.choose anonymousTableCellFromMisparentedChild)]
                         else
@@ -3699,23 +3717,54 @@ let rec private layoutIncrementalWithBidi
 
                         let rowsFromRowGroup (group: MLayoutBox) =
                             let rows = ResizeArray<MLayoutBox>()
-                            let directCells = ResizeArray<MLayoutBox>()
                             let isCollapsed (box: MLayoutBox) =
                                 box.style.Visibility = Some Browser.Style.VisibilityCollapse
-                            let flushDirectCells () =
-                                if directCells.Count > 0 then
-                                    rows.Add(anonymousTableRowFromCells group (directCells |> List.ofSeq))
-                                    directCells.Clear()
-                            for child in group.children do
-                                if child.style.Display = TableRow then
-                                    flushDirectCells ()
-                                    if not (isCollapsed child) then rows.Add(child)
-                                else
-                                    match anonymousTableCellFromMisparentedChild child with
-                                    | Some cell ->
-                                        if not (isCollapsed cell) then directCells.Add(cell)
-                                    | None -> flushDirectCells ()
-                            flushDirectCells ()
+
+                            let rec hasTableInternalRowContent (box: MLayoutBox) =
+                                box.children
+                                |> List.exists (fun child ->
+                                    child.style.Display = TableCell
+                                    || child.style.Display = TableRow
+                                    || child.style.Display = TableRowGroup
+                                    || hasTableInternalRowContent child)
+
+                            let canSynthesizeAnonymousTableWrapper (box: MLayoutBox) =
+                                not (isCollapsed box)
+                                && not (isHtmlTableSemanticTag box.tag)
+                                && match box.style.Display with
+                                   | DisplayNone
+                                   | TableCell
+                                   | TableRow
+                                   | TableRowGroup
+                                   | TableColumn
+                                   | TableColumnGroup
+                                   | TableCaption -> false
+                                   | _ -> hasTableInternalRowContent box
+
+                            let rec collectRows (anonymousRowSource: MLayoutBox) (children: MLayoutBox list) =
+                                let directCells = ResizeArray<MLayoutBox>()
+                                let flushDirectCells () =
+                                    if directCells.Count > 0 then
+                                        rows.Add(anonymousTableRowFromCells anonymousRowSource (directCells |> List.ofSeq))
+                                        directCells.Clear()
+                                for child in children do
+                                    if child.style.Display = TableRow then
+                                        flushDirectCells ()
+                                        if not (isCollapsed child) then rows.Add(child)
+                                    elif child.style.Display = TableRowGroup then
+                                        flushDirectCells ()
+                                        if not (isCollapsed child) then collectRows child child.children
+                                    elif canSynthesizeAnonymousTableWrapper child then
+                                        flushDirectCells ()
+                                        collectRows child child.children
+                                    else
+                                        match anonymousTableCellFromMisparentedChild child with
+                                        | Some cell ->
+                                            if not (isCollapsed cell) then directCells.Add(cell)
+                                        | None -> flushDirectCells ()
+                                flushDirectCells ()
+
+                            collectRows group group.children
                             rows |> List.ofSeq
 
                         // Group children into anonymous block boxes for mixed inline/block content:
