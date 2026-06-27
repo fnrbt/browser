@@ -133,9 +133,9 @@ work (per-line/cross-inline bidi, `@layer` nesting/details, deeper quirks-mode e
   currently round-trip through `float`).
 - [x] **R3 — Cascade origin / layer / explicit-defaulting model.** `inherit/initial/unset/revert`
   resolved; `MatchedDecl.LayerOrder` + §6.1 layer precedence; and the §6.4 sort now applies the
-  **origin+importance tiers** (`MatchedDecl.IsUA`: normal author beats normal UA; for `!important`
-  it inverts so UA-important beats author-important) above layers → specificity → order. **Shorthand
-  longhand reset added** (CSS Cascade §7.3): the leaf shorthands that omit components — `font`,
+  **origin+importance tiers** (`MatchedDecl.Origin`: normal UA < user < author; for `!important`
+  it inverts to author < user < UA) above layers → specificity → order. **Shorthand longhand reset
+  added** (CSS Cascade §7.3): the leaf shorthands that omit components — `font`,
   `outline`, `list-style` — now emit `initial` for every longhand the value didn't name
   (`expandShorthandWithReset`), so e.g. `font: 14px serif` clears an earlier `font-weight: bold`.
   The `border`/`border-<side>` shorthand also resets omitted width/style/color to `initial`
@@ -206,7 +206,7 @@ work (per-line/cross-inline bidi, `@layer` nesting/details, deeper quirks-mode e
 4. [ ] Finish RTL/bidi beyond the current per-text-node single-line reorder: wrapped-line reorder,
    cross-inline runs, and full `unicode-bidi` isolate/embed/plaintext controls.
 5. [ ] Finish text spacing: fuller UAX #14 line breaking and hyphenation.
-6. [ ] Finish cascade/render edge cases: user-origin tier and generated/SVG `border-image` sources.
+6. [ ] Finish cascade/render edge cases: generated/SVG `border-image` sources.
 
 ---
 
@@ -550,8 +550,11 @@ work (per-line/cross-inline bidi, `@layer` nesting/details, deeper quirks-mode e
   (block-only regression) all pass; sim coverage also verifies nested `@media`, indexed nested
   `@supports`, explicit qualified names such as `theme.utilities`, and implicit sublayer
   composition from nested layer blocks (`@layer theme { @layer base { ... } }` maps to
-  `theme.base`).** Remaining edge cases are lower-level integration details such as imported layer
-  plumbing and per-origin layer maps once user stylesheets exist.
+  `theme.base`).** Cascade origins now use an explicit `CascadeOrigin` (`UserAgent`/`User`/`Author`)
+  instead of a UA boolean; both direct and indexed matching honor normal order UA < user < author and
+  `!important` inversion author < user < UA. Verified by sim coverage for normal and important
+  user-origin tiers. Remaining edge cases are lower-level integration details such as imported layer
+  plumbing and per-origin layer maps once user stylesheet plumbing exists.
 
 ### Med
 - [~] `@supports` now value-tests common supported properties instead of accepting every known
@@ -588,12 +591,11 @@ work (per-line/cross-inline bidi, `@layer` nesting/details, deeper quirks-mode e
   (`BrowserApp.fs:808,823`).
 
 ### Low
-- [x] Origin tier now in the cascade sort (CSS Cascade §6.4): `MatchedDecl.IsUA` (set from the
-  prepended UA-sheet rule count, `documentUaRuleCount`/`indexStylesheetWithOrigin`); normal
-  author beats normal UA regardless of specificity, and `!important` inverts (UA-important beats
-  author-important). This is covered on both indexed and non-indexed paths: author `a { ... }`
-  beats the more-specific UA `a:link`, bare `<a name>` is no longer link-styled, normal author
-  beats UA, and UA-important beats author-important. Sim 191/191.
+- [x] Origin tier now in the cascade sort (CSS Cascade §6.4): `MatchedDecl.Origin` carries
+  `UserAgent`/`User`/`Author`, using leading UA/user rule counts in both full-scan and indexed
+  matching. Normal order is UA < user < author; `!important` inverts to author < user < UA. This is
+  covered on both indexed and non-indexed paths, including user-origin normal and important tiers,
+  author-vs-UA, UA-important-vs-author-important, and the `a:link` UA regression. Sim 238/238.
 
 ## 7. Block/inline box model, positioning, overflow (`IncrementalLayout.fs`, `BoxModel.fs`)
 

@@ -1282,30 +1282,52 @@ let private testComputedStyleSpecificity () =
     )
 
 let private testCascadeOriginTier () =
-    test "Cascade origin: author normal beats UA normal, UA important beats author important" (fun () ->
+    test "Cascade origin: author/user/UA normal and important tiers" (fun () ->
         let prevUaCount = Browser.Cascade.documentUaRuleCount
+        let prevUserCount = Browser.Cascade.documentUserRuleCount
         try
             let ctx = Browser.Units.Context.defaults
             let elem = Browser.Dom.Element ("div", Browser.Dom.HTML, [("class", "target")], [])
             let uaNormal = Browser.CssParser.parse ".target { color: red; }"
+            let userNormal = Browser.CssParser.parse ".target { color: rgb(0, 128, 0); }"
             let authorNormal = Browser.CssParser.parse "div { color: rgb(0, 0, 255); }"
             Browser.Cascade.documentUaRuleCount <- uaNormal.Length
+            Browser.Cascade.documentUserRuleCount <- userNormal.Length
             let normalStyle, _ =
-                Browser.Cascade.computeElementStyleResolved ctx (uaNormal @ authorNormal) elem Map.empty None None None
+                Browser.Cascade.computeElementStyleResolved ctx (uaNormal @ userNormal @ authorNormal) elem Map.empty None None None
+            let userBeatsUaStyle, _ =
+                Browser.Cascade.computeElementStyleResolved ctx (uaNormal @ userNormal) elem Map.empty None None None
 
             let uaImportant = Browser.CssParser.parse ".target { color: red !important; }"
+            let userImportant = Browser.CssParser.parse ".target { color: rgb(0, 128, 0) !important; }"
             let authorImportant = Browser.CssParser.parse "div { color: rgb(0, 0, 255) !important; }"
             Browser.Cascade.documentUaRuleCount <- uaImportant.Length
+            Browser.Cascade.documentUserRuleCount <- userImportant.Length
             let importantStyle, _ =
-                Browser.Cascade.computeElementStyleResolved ctx (uaImportant @ authorImportant) elem Map.empty None None None
+                Browser.Cascade.computeElementStyleResolved ctx (uaImportant @ userImportant @ authorImportant) elem Map.empty None None None
+            Browser.Cascade.documentUaRuleCount <- 0
+            Browser.Cascade.documentUserRuleCount <- userImportant.Length
+            let userImportantStyle, _ =
+                Browser.Cascade.computeElementStyleResolved ctx (userImportant @ authorImportant) elem Map.empty None None None
+
+            let indexedSheet = uaNormal @ userNormal @ authorNormal
+            let indexed =
+                Browser.Cascade.indexStylesheetWithOrigins indexedSheet uaNormal.Length userNormal.Length
+            let indexedComputed =
+                Browser.Cascade.computeElementStyleIndexed ctx indexed elem Map.empty None None None []
 
             let passed =
                 normalStyle.Color = Browser.DrawOp.Color.rgb 0uy 0uy 255uy
+                && userBeatsUaStyle.Color = Browser.DrawOp.Color.rgb 0uy 128uy 0uy
                 && importantStyle.Color = Browser.DrawOp.Color.rgb 255uy 0uy 0uy
+                && userImportantStyle.Color = Browser.DrawOp.Color.rgb 0uy 128uy 0uy
+                && getStr indexedComputed "color" = "rgb(0, 0, 255)"
             passed,
-            sprintf "normal=%A important=%A" normalStyle.Color importantStyle.Color
+            sprintf "normal=%A userNormal=%A important=%A userImportant=%A indexed=%s"
+                normalStyle.Color userBeatsUaStyle.Color importantStyle.Color userImportantStyle.Color (getStr indexedComputed "color")
         finally
             Browser.Cascade.documentUaRuleCount <- prevUaCount
+            Browser.Cascade.documentUserRuleCount <- prevUserCount
     )
 
 let private testComputedStyleInheritance () =
