@@ -2353,6 +2353,9 @@ let private isUnaryFloatMathName name =
     | "sin" | "Sin"
     | "cos" | "Cos"
     | "tan" | "Tan"
+    | "asin" | "Asin"
+    | "acos" | "Acos"
+    | "atan" | "Atan"
     | "log" | "Log"
     | "log2" | "Log2"
     | "log10" | "Log10"
@@ -2362,6 +2365,17 @@ let private isUnaryFloatMathName name =
 
 let private shouldLowerUnaryFloatMath (env: LowerEnv) funcName canonicalFuncName lastName =
     isUnaryFloatMathName lastName
+    && (not (Set.contains lastName env.Locals)
+        || isQualifiedMathMemberName funcName lastName
+        || isQualifiedMathMemberName canonicalFuncName lastName)
+
+let private isBinaryFloatMathName name =
+    match name with
+    | "atan2" | "Atan2" -> true
+    | _ -> false
+
+let private shouldLowerBinaryFloatMath (env: LowerEnv) funcName canonicalFuncName lastName =
+    isBinaryFloatMathName lastName
     && (not (Set.contains lastName env.Locals)
         || isQualifiedMathMemberName funcName lastName
         || isQualifiedMathMemberName canonicalFuncName lastName)
@@ -10937,6 +10951,10 @@ and private lowerApplyFunctionExpr env fnExpr (extraArgs: LoweredExpr list) =
             lowerMathTruncateValue value
         | mathName, [], [value] when shouldLowerUnaryFloatMath env funcName canonicalFuncName mathName ->
             lowerUnaryFloatMathValue mathName value
+        | mathName, [leftExpr], [right] when shouldLowerBinaryFloatMath env funcName canonicalFuncName mathName ->
+            lowerBinaryFloatMathValue mathName (lowerExprWithShape env leftExpr) right
+        | mathName, [], [left; right] when shouldLowerBinaryFloatMath env funcName canonicalFuncName mathName ->
+            lowerBinaryFloatMathValue mathName left right
         | "min", [leftExpr], [right] ->
             let left = lowerExprWithShape env leftExpr
             numericMinMax (ICmp(W64, Lt)) 0L [left; right]
@@ -11149,6 +11167,8 @@ and private lowerApplyFunctionExpr env fnExpr (extraArgs: LoweredExpr list) =
                 lowerMathTruncateValue value
             | mathName, [value] when shouldLowerUnaryFloatMath env funcName canonicalFuncName mathName ->
                 lowerUnaryFloatMathValue mathName value
+            | mathName, [left; right] when shouldLowerBinaryFloatMath env funcName canonicalFuncName mathName ->
+                lowerBinaryFloatMathValue mathName left right
             | _, [source] when isDictConversion funcName lastName || isDictConversion canonicalFuncName lastName ->
                 { Expr = lowerToArrayValue source; Shape = dictionaryShapeFromEntryCollection source.Shape }
             | "op_Equality", [left; right] -> { Expr = eqExpr left right; Shape = int32Shape }
@@ -13914,6 +13934,9 @@ and private lowerUnaryFloatMathValue name (value: LoweredExpr) =
         | "sin" | "Sin" -> FloatSin, "math_sin"
         | "cos" | "Cos" -> FloatCos, "math_cos"
         | "tan" | "Tan" -> FloatTan, "math_tan"
+        | "asin" | "Asin" -> FloatAsin, "math_asin"
+        | "acos" | "Acos" -> FloatAcos, "math_acos"
+        | "atan" | "Atan" -> FloatAtan, "math_atan"
         | "log" | "Log" -> FloatLog, "math_log"
         | "log2" | "Log2" -> FloatLog2, "math_log2"
         | "log10" | "Log10" -> FloatLog10, "math_log10"
@@ -13924,6 +13947,16 @@ and private lowerUnaryFloatMathValue name (value: LoweredExpr) =
         { Expr = HL.Intrinsic(rawIntrinsic, [toRawFloat64Value value]); Shape = RawFloat64Value }
     else
         { Expr = call builtinName [toFloatValue value]; Shape = FloatValue }
+
+and private lowerBinaryFloatMathValue name (left: LoweredExpr) (right: LoweredExpr) =
+    let rawIntrinsic, builtinName =
+        match name with
+        | "atan2" | "Atan2" -> FloatAtan2, "math_atan2"
+        | _ -> failwithf "Unsupported binary float math function: %s" name
+    if useFcsRawFloatIntrinsics() then
+        { Expr = HL.Intrinsic(rawIntrinsic, [toRawFloat64Value left; toRawFloat64Value right]); Shape = RawFloat64Value }
+    else
+        { Expr = call builtinName [toFloatValue left; toFloatValue right]; Shape = FloatValue }
 
 and private adaptCallArgumentForParamShape expectedShape (value: LoweredExpr) =
     match expectedShape with
@@ -16227,6 +16260,10 @@ and private lowerApplication env expr =
             match loweredArgs with
             | [value] -> lowerUnaryFloatMathValue mathName value
             | _ -> failwithf "%s expected one argument, got %d" mathName loweredArgs.Length
+        | _, mathName when shouldLowerBinaryFloatMath env funcName canonicalFuncName mathName ->
+            match loweredArgs with
+            | [left; right] -> lowerBinaryFloatMathValue mathName left right
+            | _ -> failwithf "%s expected two arguments, got %d" mathName loweredArgs.Length
         | _, "Round" when shouldLowerMathMember env funcName canonicalFuncName lastName ->
             match loweredMethodArgs () with
             | [value] -> lowerMathRoundValue value
@@ -24536,6 +24573,23 @@ let private checkFcsFloatOps () =
             (exprContains (function | HL.Intrinsic(FloatAdd, _) -> true | _ -> false) sum.Expr)
             "raw float addition must use the raw FloatAdd intrinsic"
 
+        for name, expected in [("asin", FloatAsin); ("acos", FloatAcos); ("atan", FloatAtan)] do
+            let lowered = lowerUnaryFloatMathValue name rawValue
+            requireFcsFloat
+                (lowered.Shape = RawFloat64Value)
+                (sprintf "raw float %s must preserve RawFloat64Value shape" name)
+            requireFcsFloat
+                (exprContains (function | HL.Intrinsic(intr, _) when intr = expected -> true | _ -> false) lowered.Expr)
+                (sprintf "raw float %s must use the raw intrinsic" name)
+
+        let rawAtan2 = lowerBinaryFloatMathValue "atan2" rawValue rawValue
+        requireFcsFloat
+            (rawAtan2.Shape = RawFloat64Value)
+            "raw float atan2 must preserve RawFloat64Value shape"
+        requireFcsFloat
+            (exprContains (function | HL.Intrinsic(FloatAtan2, _) -> true | _ -> false) rawAtan2.Expr)
+            "raw float atan2 must use the raw FloatAtan2 intrinsic"
+
         let cmp = numericCompare (ICmp(W64, Eq)) 4L [rawValue; rawValue]
         requireFcsFloat (cmp.Shape = int32Shape) "raw float comparison must produce raw boolean int32 shape"
         requireFcsFloat
@@ -24626,6 +24680,20 @@ let private checkFcsFloatOps () =
              | HL.Builtin("fsharp_float_arith", [HL.Lit(HL.LInt 1L); HL.Lit(HL.LFloat 0.0); _]) -> true
              | _ -> false)
             "raw-float opt-out must use tagged float subtraction"
+        let taggedAcos = lowerUnaryFloatMathValue "acos" taggedValue
+        requireFcsFloat
+            (taggedAcos.Shape = FloatValue)
+            "tagged float acos must preserve FloatValue shape"
+        requireFcsFloat
+            (match taggedAcos.Expr with | HL.Builtin("math_acos", [_]) -> true | _ -> false)
+            "tagged float acos must use math_acos builtin"
+        let taggedAtan2 = lowerBinaryFloatMathValue "atan2" taggedValue taggedValue
+        requireFcsFloat
+            (taggedAtan2.Shape = FloatValue)
+            "tagged float atan2 must preserve FloatValue shape"
+        requireFcsFloat
+            (match taggedAtan2.Expr with | HL.Builtin("math_atan2", [_; _]) -> true | _ -> false)
+            "tagged float atan2 must use math_atan2 builtin"
 
     try
         rawChecks ()

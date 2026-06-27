@@ -25,6 +25,9 @@ type CalcUnaryFunction =
     | CalcSin
     | CalcCos
     | CalcTan
+    | CalcAsin
+    | CalcAcos
+    | CalcAtan
     | CalcSqrt
     | CalcExp
     | CalcLog
@@ -34,6 +37,7 @@ type CalcBinaryFunction =
     | CalcMod
     | CalcRem
     | CalcLogBase
+    | CalcAtan2
 
 type CalcVariadicFunction =
     | CalcHypot
@@ -2368,6 +2372,18 @@ let private parseMathExpr (inner: string) : CalcExpr option =
                     | "tan" ->
                         let args = parseArgList ()
                         if closeParen () && args.Length = 1 then Some (CalcUnary (CalcTan, args.[0])) else None
+                    | "asin" ->
+                        let args = parseArgList ()
+                        if closeParen () && args.Length = 1 then Some (CalcUnary (CalcAsin, args.[0])) else None
+                    | "acos" ->
+                        let args = parseArgList ()
+                        if closeParen () && args.Length = 1 then Some (CalcUnary (CalcAcos, args.[0])) else None
+                    | "atan" ->
+                        let args = parseArgList ()
+                        if closeParen () && args.Length = 1 then Some (CalcUnary (CalcAtan, args.[0])) else None
+                    | "atan2" ->
+                        let args = parseArgList ()
+                        if closeParen () && args.Length = 2 then Some (CalcBinary (CalcAtan2, args.[0], args.[1])) else None
                     | "sqrt" ->
                         let args = parseArgList ()
                         if closeParen () && args.Length = 1 then Some (CalcUnary (CalcSqrt, args.[0])) else None
@@ -2455,6 +2471,10 @@ let private isMathFunctionValue (sLower: string) =
     || sLower.StartsWith("sin(")
     || sLower.StartsWith("cos(")
     || sLower.StartsWith("tan(")
+    || sLower.StartsWith("asin(")
+    || sLower.StartsWith("acos(")
+    || sLower.StartsWith("atan(")
+    || sLower.StartsWith("atan2(")
     || sLower.StartsWith("sqrt(")
     || sLower.StartsWith("exp(")
     || sLower.StartsWith("log(")

@@ -150,115 +150,152 @@ let private roundMultiple strategy value step =
         | RoundDown -> lower
         | RoundToZero -> if value >= 0.0 then lower else upper
 
-let private sameTypedValues (values: (float * bool) list) =
-    match values with
-    | (_, d0) :: _ when values |> List.forall (fun (_, d) -> d = d0) -> Some d0
+type CalcValueKind =
+    | CalcNumberValue
+    | CalcLengthPercentageValue
+    | CalcAngleValue
+
+let private angleToDegrees (v: float) (unit: string) =
+    match unit.ToLowerInvariant() with
+    | "deg" -> Some v
+    | "grad" -> Some (v * 0.9)
+    | "rad" -> Some (v * 180.0 / System.Math.PI)
+    | "turn" -> Some (v * 360.0)
     | _ -> None
 
-let rec evalCalcTypedWithPercentageBase (percentageBase: float option) (ctx: Context) (expr: CalcExpr) : (float * bool) option =
+let private angleDegreesToRadians degrees =
+    degrees * System.Math.PI / 180.0
+
+let private isNumber kind = kind = CalcNumberValue
+let private isLength kind = kind = CalcLengthPercentageValue
+let private isAngle kind = kind = CalcAngleValue
+
+let private sameKindValues (values: (float * CalcValueKind) list) =
+    match values with
+    | (_, k0) :: _ when values |> List.forall (fun (_, k) -> k = k0) -> Some k0
+    | _ -> None
+
+let rec evalCalcTypedWithPercentageBase (percentageBase: float option) (ctx: Context) (expr: CalcExpr) : (float * CalcValueKind) option =
     match expr with
-    | CalcNum n -> Some (n, false)
+    | CalcNum n -> Some (n, CalcNumberValue)
     | CalcLength (v, unit) ->
         match lengthToPixelsWithPercentageBase percentageBase ctx v unit with
-        | Some px -> Some (px, true)
-        | None -> None
+        | Some px -> Some (px, CalcLengthPercentageValue)
+        | None ->
+            match angleToDegrees v unit with
+            | Some degrees -> Some (degrees, CalcAngleValue)
+            | None -> None
     | CalcAdd (left, right) ->
         match evalCalcTypedWithPercentageBase percentageBase ctx left, evalCalcTypedWithPercentageBase percentageBase ctx right with
-        | Some (l, ld), Some (r, rd) when ld = rd -> Some (l + r, ld)
+        | Some (l, lk), Some (r, rk) when lk = rk -> Some (l + r, lk)
         | _ -> None
     | CalcSub (left, right) ->
         match evalCalcTypedWithPercentageBase percentageBase ctx left, evalCalcTypedWithPercentageBase percentageBase ctx right with
-        | Some (l, ld), Some (r, rd) when ld = rd -> Some (l - r, ld)
+        | Some (l, lk), Some (r, rk) when lk = rk -> Some (l - r, lk)
         | _ -> None
     | CalcMul (left, right) ->
         match evalCalcTypedWithPercentageBase percentageBase ctx left, evalCalcTypedWithPercentageBase percentageBase ctx right with
-        | Some (l, false), Some (r, rd) -> Some (l * r, rd)   // number * x
-        | Some (l, ld), Some (r, false) -> Some (l * r, ld)   // x * number
+        | Some (l, CalcNumberValue), Some (r, rk) -> Some (l * r, rk)   // number * x
+        | Some (l, lk), Some (r, CalcNumberValue) -> Some (l * r, lk)   // x * number
         | _ -> None                                           // dimension * dimension invalid
     | CalcDiv (left, right) ->
         match evalCalcTypedWithPercentageBase percentageBase ctx left, evalCalcTypedWithPercentageBase percentageBase ctx right with
-        | Some (l, ld), Some (r, false) when r <> 0.0 -> Some (l / r, ld)  // x / number
+        | Some (l, lk), Some (r, CalcNumberValue) when r <> 0.0 -> Some (l / r, lk)  // x / number
         | _ -> None                                           // / dimension (or /0) invalid
     | CalcMin args ->
         let values = args |> List.choose (evalCalcTypedWithPercentageBase percentageBase ctx)
         match values with
-        | (_, d0) :: _ when values.Length = args.Length && values |> List.forall (fun (_, d) -> d = d0) ->
-            Some (values |> List.map fst |> List.min, d0)
+        | (_, k0) :: _ when values.Length = args.Length && values |> List.forall (fun (_, k) -> k = k0) ->
+            Some (values |> List.map fst |> List.min, k0)
         | _ -> None
     | CalcMax args ->
         let values = args |> List.choose (evalCalcTypedWithPercentageBase percentageBase ctx)
         match values with
-        | (_, d0) :: _ when values.Length = args.Length && values |> List.forall (fun (_, d) -> d = d0) ->
-            Some (values |> List.map fst |> List.max, d0)
+        | (_, k0) :: _ when values.Length = args.Length && values |> List.forall (fun (_, k) -> k = k0) ->
+            Some (values |> List.map fst |> List.max, k0)
         | _ -> None
     | CalcClamp (minExpr, valExpr, maxExpr) ->
         match evalCalcTypedWithPercentageBase percentageBase ctx minExpr, evalCalcTypedWithPercentageBase percentageBase ctx valExpr, evalCalcTypedWithPercentageBase percentageBase ctx maxExpr with
-        | Some (minVal, dmin), Some (value, dval), Some (maxVal, dmax) when dmin = dval && dval = dmax ->
+        | Some (minVal, kmin), Some (value, kval), Some (maxVal, kmax) when kmin = kval && kval = kmax ->
             // clamp(min, val, max) = max(min, min(val, max))
-            Some (max minVal (min value maxVal), dval)
+            Some (max minVal (min value maxVal), kval)
         | _ -> None
     | CalcUnary (func, arg) ->
         match evalCalcTypedWithPercentageBase percentageBase ctx arg with
-        | Some (value, isDimension) ->
+        | Some (value, kind) ->
             match func with
-            | CalcAbs -> Some (abs value, isDimension)
+            | CalcAbs -> Some (abs value, kind)
             | CalcSign ->
-                if System.Double.IsNaN value then Some (System.Double.NaN, false)
-                elif value > 0.0 then Some (1.0, false)
-                elif value < 0.0 then Some (-1.0, false)
-                else Some (0.0, false)
-            | CalcSin when not isDimension -> Some (sin value, false)
-            | CalcCos when not isDimension -> Some (cos value, false)
-            | CalcTan when not isDimension -> Some (tan value, false)
-            | CalcSqrt when not isDimension -> Some (sqrt value, false)
-            | CalcExp when not isDimension -> Some (exp value, false)
-            | CalcLog when not isDimension -> Some (log value, false)
+                if System.Double.IsNaN value then Some (System.Double.NaN, CalcNumberValue)
+                elif value > 0.0 then Some (1.0, CalcNumberValue)
+                elif value < 0.0 then Some (-1.0, CalcNumberValue)
+                else Some (0.0, CalcNumberValue)
+            | CalcSin when isNumber kind -> Some (sin value, CalcNumberValue)
+            | CalcSin when isAngle kind -> Some (sin (angleDegreesToRadians value), CalcNumberValue)
+            | CalcCos when isNumber kind -> Some (cos value, CalcNumberValue)
+            | CalcCos when isAngle kind -> Some (cos (angleDegreesToRadians value), CalcNumberValue)
+            | CalcTan when isNumber kind -> Some (tan value, CalcNumberValue)
+            | CalcTan when isAngle kind -> Some (tan (angleDegreesToRadians value), CalcNumberValue)
+            | CalcAsin when isNumber kind && value >= -1.0 && value <= 1.0 -> Some (asin value * 180.0 / System.Math.PI, CalcAngleValue)
+            | CalcAcos when isNumber kind && value >= -1.0 && value <= 1.0 -> Some (acos value * 180.0 / System.Math.PI, CalcAngleValue)
+            | CalcAtan when isNumber kind -> Some (atan value * 180.0 / System.Math.PI, CalcAngleValue)
+            | CalcSqrt when isNumber kind -> Some (sqrt value, CalcNumberValue)
+            | CalcExp when isNumber kind -> Some (exp value, CalcNumberValue)
+            | CalcLog when isNumber kind -> Some (log value, CalcNumberValue)
             | _ -> None
         | None -> None
     | CalcBinary (func, left, right) ->
         match evalCalcTypedWithPercentageBase percentageBase ctx left, evalCalcTypedWithPercentageBase percentageBase ctx right with
-        | Some (l, false), Some (r, false) ->
+        | Some (l, CalcNumberValue), Some (r, CalcNumberValue) ->
             match func with
-            | CalcPow -> Some (l ** r, false)
-            | CalcLogBase when r > 0.0 && r <> 1.0 -> Some (log l / log r, false)
-            | CalcMod when r <> 0.0 -> Some (l - floor (l / r) * r, false)
-            | CalcRem when r <> 0.0 -> Some (l - truncate (l / r) * r, false)
+            | CalcPow -> Some (l ** r, CalcNumberValue)
+            | CalcLogBase when r > 0.0 && r <> 1.0 -> Some (log l / log r, CalcNumberValue)
+            | CalcMod when r <> 0.0 -> Some (l - floor (l / r) * r, CalcNumberValue)
+            | CalcRem when r <> 0.0 -> Some (l - truncate (l / r) * r, CalcNumberValue)
+            | CalcAtan2 -> Some (atan2 l r * 180.0 / System.Math.PI, CalcAngleValue)
             | _ -> None
-        | Some (l, ld), Some (r, rd) when ld = rd && func = CalcMod && r <> 0.0 ->
-            Some (l - floor (l / r) * r, ld)
-        | Some (l, ld), Some (r, rd) when ld = rd && func = CalcRem && r <> 0.0 ->
-            Some (l - truncate (l / r) * r, ld)
+        | Some (l, lk), Some (r, rk) when lk = rk && func = CalcMod && r <> 0.0 ->
+            Some (l - floor (l / r) * r, lk)
+        | Some (l, lk), Some (r, rk) when lk = rk && func = CalcRem && r <> 0.0 ->
+            Some (l - truncate (l / r) * r, lk)
+        | Some (l, lk), Some (r, rk) when lk = rk && isLength lk && func = CalcAtan2 ->
+            Some (atan2 l r * 180.0 / System.Math.PI, CalcAngleValue)
         | _ -> None
     | CalcVariadic (func, args) ->
         let values = args |> List.choose (evalCalcTypedWithPercentageBase percentageBase ctx)
         match func, values with
         | CalcHypot, _ when values.Length = args.Length ->
-            match sameTypedValues values with
-            | Some isDimension ->
+            match sameKindValues values with
+            | Some kind when kind = CalcNumberValue || kind = CalcLengthPercentageValue ->
                 let sumSquares = values |> List.sumBy (fun (v, _) -> v * v)
-                Some (sqrt sumSquares, isDimension)
+                Some (sqrt sumSquares, kind)
             | None -> None
+            | _ -> None
         | _ -> None
     | CalcRound (strategy, valueExpr, stepExpr) ->
         match evalCalcTypedWithPercentageBase percentageBase ctx valueExpr, stepExpr with
-        | Some (value, false), None ->
-            Some (roundMultiple strategy value 1.0, false)
-        | Some (value, valueDim), Some step ->
+        | Some (value, CalcNumberValue), None ->
+            Some (roundMultiple strategy value 1.0, CalcNumberValue)
+        | Some (value, valueKind), Some step ->
             match evalCalcTypedWithPercentageBase percentageBase ctx step with
-            | Some (stepValue, stepDim) when valueDim = stepDim ->
-                Some (roundMultiple strategy value stepValue, valueDim)
+            | Some (stepValue, stepKind) when valueKind = stepKind ->
+                Some (roundMultiple strategy value stepValue, valueKind)
             | _ -> None
         | _ -> None
 
-let evalCalcTyped (ctx: Context) (expr: CalcExpr) : (float * bool) option =
+let evalCalcTyped (ctx: Context) (expr: CalcExpr) : (float * CalcValueKind) option =
     evalCalcTypedWithPercentageBase ctx.ContainingWidth ctx expr
 
 /// Evaluate a calc() expression AST to pixels (discarding the type tag).
 let evalCalc (ctx: Context) (expr: CalcExpr) : float option =
-    evalCalcTyped ctx expr |> Option.map fst
+    evalCalcTyped ctx expr
+    |> Option.bind (fun (value, kind) ->
+        if kind = CalcAngleValue then None else Some value)
 
 let evalCalcWithPercentageBase (percentageBase: float option) (ctx: Context) (expr: CalcExpr) : float option =
-    evalCalcTypedWithPercentageBase percentageBase ctx expr |> Option.map fst
+    evalCalcTypedWithPercentageBase percentageBase ctx expr
+    |> Option.bind (fun (value, kind) ->
+        if kind = CalcAngleValue then None else Some value)
 
 /// Convert length value to pixels
 let toPixelsWithPercentageBase (percentageBase: float option) (ctx: Context) (value: Value) : float option =

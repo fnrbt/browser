@@ -96,6 +96,7 @@ Latest broad FCS sample:
 | `htmlLayoutShallowPartsBench`, 1 iter, after import-layer metadata | 253.489s | 366.734s | 19.610ms | 50.99/s | 154,099,800,001,092 |
 | `htmlLayoutShallowPartsBench`, 1 iter, after sticky paint clamp/spec checkpoint | 253.596s | 368.793s | 27.388ms | 36.51/s | 154,099,800,001,092 |
 | `htmlLayoutShallowPartsBench`, 1 iter, after adjacent table wrapper fixup | 254.483s | 360.764s | 33.413ms | 29.93/s | 154,099,800,001,092 |
+| `htmlLayoutShallowPartsBench`, 1 iter, after angle-kind CSS math | 260.326s | 420.688s | 17.791ms | 56.21/s | 154,099,800,001,092 |
 
 Historical raw-float/stub diagnostic reruns before the tagged default:
 
@@ -130,14 +131,23 @@ Matching managed row:
 | `html-layout-shallow-parts`, 1 iter, after import-layer metadata | 3.791ms | 263.76/s | 154,099,800,001,092 |
 | `html-layout-shallow-parts`, 1 iter, after sticky paint clamp/spec checkpoint | 3.772ms | 265.12/s | 154,099,800,001,092 |
 | `html-layout-shallow-parts`, 1 iter, after adjacent table wrapper fixup | 3.852ms | 259.59/s | 154,099,800,001,092 |
+| `html-layout-shallow-parts`, 1 iter, after angle-kind CSS math | 3.777ms | 264.77/s | 154,099,800,001,092 |
 
 Interpretation: the updated layout/text source bundle is now compilable and
 executable under FCS-CPS with checksum parity for this broad shallow fixture.
 Runtime is still far behind managed .NET on this row. The latest
-adjacent table-wrapper fixup checkpoint confirms parity still holds after the current
-spec-compliance batch (`29.93/s` vs `259.59/s`), but
-compile time/code size remain the real pain points: `10,675,437` bytes,
-`130,289` labels, and 794 functions in the broad entry. The previous
+angle-kind CSS math checkpoint confirms parity still holds after the current
+spec-compliance batch (`56.21/s` vs `264.77/s`), but
+compile time/code size remain the real pain points: `10,799,763` bytes,
+`130,565` labels, and 796 functions in the broad entry. The CSS math change
+also exposed a real FCS lowering gap: unqualified `asin`/`acos`/`atan` and
+`atan2` were captured into `<main>` as free variables instead of lowering to
+the existing float math intrinsic/builtin path. `--check-fcs-float-ops` now
+covers raw and tagged inverse trig plus `atan2`. The updated
+`Browser.Units.evalCalcTypedWithPercentageBase` source shape is now a concrete
+compile-health problem of its own: it compiled as a 26,429-block function,
+taking about 35.9s in CPS function lowering and 357ms in linearity on this
+row. The previous
 background `@supports` slice made the cost of
 source-closed helper validation visible: the duplicate
 `Browser.Cascade.supportsBackgroundPositionLayer` compiled as its own 826-block
@@ -147,9 +157,9 @@ the import-layer AST/service addition moves the broad entry to 792 functions.
 Current codegen
 inspection still points at the same broad shapes:
 `Browser.IncrementalLayout.layoutIncrementalWithBidi` now emits a
-111,648-byte frame, 101,973 blocks, and 1,093,993 `flattenS` calls,
-while `Browser.Cascade.valueToStyle` emits a 37,536-byte frame, 16,099 blocks,
-234,812 `flattenS` calls, and 265 indirect JS calls. The old root-geometry gap
+111,696-byte frame, 101,973 blocks, and 1,098,479 `flattenS` calls,
+while `Browser.Cascade.valueToStyle` emits a 37,552-byte frame, 16,099 blocks,
+235,404 `flattenS` calls, and 265 indirect JS calls. The old root-geometry gap
 was reduced to a generic F# value-boundary bug: raw float bits were passed into
 an `UnknownValue`/generic
 helper parameter and then stored in aggregate slots that expect boxed F# values.

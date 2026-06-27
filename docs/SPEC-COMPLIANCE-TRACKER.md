@@ -454,8 +454,11 @@ work (per-line/cross-inline bidi, `@layer` nesting/details, deeper quirks-mode e
   and numeric `sqrt()`/`exp()`/`log()`/`pow()` plus typed `hypot()`/`mod()`/`rem()` parse and
   evaluate with dimensional consistency checks. Sim covers top-level and nested use plus invalid
   dimensional trig, missing dimensional round step, dimensional `pow()`, and mixed-type `hypot()`.
-  Still TODO: real font metrics for these units, angle-typed trig, inverse trig/atan2 and some
-  edge-domain details; corner gradients fixed 45°.
+  **Angle-kind calc values now keep angles distinct from lengths: `sin()`/`cos()`/`tan()` accept
+  angles, `asin()`/`acos()`/`atan()` return angles, and `atan2()` accepts same-kind numeric/length
+  pairs and returns an angle without letting direct angles resolve as lengths.** Sim covers inverse
+  trig nesting, angle-returning `atan2()`, and inverse-trig domain rejection. Still TODO: real font
+  metrics for these units and some edge-domain details; corner gradients fixed 45°.
 - [x] **Compliant**: 148 named colors + `transparent`, hex 3/4/6/8, `currentColor`,
   HSL→RGB math, absolute-unit constants.
 

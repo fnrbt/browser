@@ -1673,7 +1673,7 @@ let private supportsLengthValue allowNegative allowUnitless value =
         && ((allowUnitless && unit = "") || unit = "%" || (Units.lengthToPixels Units.Context.defaults n unit |> Option.isSome))
     | CssParser.Calc expr ->
         match Units.evalCalcTyped { Units.Context.defaults with ContainingWidth = Some 100.0; ContainingHeight = Some 100.0 } expr with
-        | Some (_, true) -> true
+        | Some (_, Units.CalcLengthPercentageValue) -> true
         | _ -> false
     | _ -> false
 
@@ -3733,7 +3733,7 @@ let private isRegisteredCustomValueValid (ctx: Units.Context) (syntax: string) (
         | Length (n, unit) -> Units.lengthToPixels ctx n unit |> Option.isSome
         | Calc expr ->
             match Units.evalCalcTyped ctx expr with
-            | Some (_, true) -> true
+            | Some (_, Units.CalcLengthPercentageValue) -> true
             | _ -> false
         | _ -> false
     | "<percentage>" ->
@@ -3745,7 +3745,7 @@ let private isRegisteredCustomValueValid (ctx: Units.Context) (syntax: string) (
         | Length (n, unit) -> unit = "%" || Units.lengthToPixels ctx n unit |> Option.isSome
         | Calc expr ->
             match Units.evalCalcTyped ctx expr with
-            | Some (_, true) -> true
+            | Some (_, Units.CalcLengthPercentageValue) -> true
             | _ -> false
         | _ -> false
     | "<number>" ->
@@ -3757,7 +3757,7 @@ let private isRegisteredCustomValueValid (ctx: Units.Context) (syntax: string) (
             | _ -> false
         | Calc expr ->
             match Units.evalCalcTyped ctx expr with
-            | Some (_, false) -> true
+            | Some (_, Units.CalcNumberValue) -> true
             | _ -> false
         | _ -> false
     | "<integer>" ->

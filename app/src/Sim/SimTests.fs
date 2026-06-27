@@ -3403,6 +3403,7 @@ let private testCssNestedMathFunctions () =
             | Browser.CssParser.Calc _ -> false
             | _ -> true
         let trigLength = eval "calc(100px * sin(pi / 2))"
+        let inverseTrigLength = eval "calc(100px * sin(asin(1)))"
         let absLength = eval "abs(-20px)"
         let signLength = eval "sign(-20px)"
         let roundNumber = eval "round(2.6)"
@@ -3430,6 +3431,18 @@ let private testCssNestedMathFunctions () =
             match Browser.CssParser.parseValue "hypot(3px, 4)" with
             | Browser.CssParser.Calc expr -> Browser.Units.evalCalc ctx expr |> Option.isNone
             | _ -> true
+        let atan2Angle =
+            match Browser.CssParser.parseValue "atan2(1px, 1px)" with
+            | Browser.CssParser.Calc expr -> Browser.Units.evalCalcTyped ctx expr
+            | other -> failwithf "expected Calc for atan2, got %A" other
+        let directAngleNotLength =
+            match Browser.CssParser.parseValue "asin(1)" with
+            | Browser.CssParser.Calc expr -> Browser.Units.evalCalc ctx expr |> Option.isNone
+            | _ -> false
+        let invalidAcosDomain =
+            match Browser.CssParser.parseValue "acos(2)" with
+            | Browser.CssParser.Calc expr -> Browser.Units.evalCalcTyped ctx expr |> Option.isNone
+            | _ -> false
         let positiveInfinity = eval "calc(+infinity)"
         let negativeInfinity = eval "calc(-infinity)"
         let negativeNaN = eval "calc(-nan)"
@@ -3441,6 +3454,7 @@ let private testCssNestedMathFunctions () =
         && closeOpt 25.0 nestedClamp
         && invalidMissingParen
         && closeOpt 100.0 trigLength
+        && closeOpt 100.0 inverseTrigLength
         && closeOpt 20.0 absLength
         && closeOpt -1.0 signLength
         && closeOpt 3.0 roundNumber
@@ -3456,11 +3470,14 @@ let private testCssNestedMathFunctions () =
         && invalidTrigLength
         && invalidPowLength
         && invalidHypotMixed
+        && (atan2Angle |> Option.exists (fun (v, kind) -> kind = Browser.Units.CalcAngleValue && abs (v - 45.0) < 0.01))
+        && directAngleNotLength
+        && invalidAcosDomain
         && isPositiveInfinity positiveInfinity
         && isNegativeInfinity negativeInfinity
         && isNaN negativeNaN,
-        sprintf "nestedMin=%A nestedClamp=%A trigLength=%A absLength=%A signLength=%A roundNumber=%A roundLength=%A sqrt=%A exp=%A log=%A pow=%A hypot=%A mod=%A rem=%A posInf=%A negInf=%A negNaN=%A invalidMissingParen=%b invalidRoundLengthNoStep=%b invalidTrigLength=%b invalidPowLength=%b invalidHypotMixed=%b"
-            nestedMin nestedClamp trigLength absLength signLength roundNumber roundLength sqrtNumber expNumber logNumber powNumber hypotLength modLength remNumber positiveInfinity negativeInfinity negativeNaN invalidMissingParen invalidRoundLengthNoStep invalidTrigLength invalidPowLength invalidHypotMixed
+        sprintf "nestedMin=%A nestedClamp=%A trigLength=%A inverseTrigLength=%A absLength=%A signLength=%A roundNumber=%A roundLength=%A sqrt=%A exp=%A log=%A pow=%A hypot=%A mod=%A rem=%A atan2=%A directAngleNotLength=%b invalidAcosDomain=%b posInf=%A negInf=%A negNaN=%A invalidMissingParen=%b invalidRoundLengthNoStep=%b invalidTrigLength=%b invalidPowLength=%b invalidHypotMixed=%b"
+            nestedMin nestedClamp trigLength inverseTrigLength absLength signLength roundNumber roundLength sqrtNumber expNumber logNumber powNumber hypotLength modLength remNumber atan2Angle directAngleNotLength invalidAcosDomain positiveInfinity negativeInfinity negativeNaN invalidMissingParen invalidRoundLengthNoStep invalidTrigLength invalidPowLength invalidHypotMixed
     )
 
 let private testRelativeFontSizeKeywords () =
