@@ -1504,7 +1504,7 @@ let evaluateMediaQuery (query: string) (viewportWidth: float) (viewportHeight: f
 
 let private knownSupportsProperties =
     Set.ofList [
-        "display"; "color"; "background-color"; "background"; "width"; "height"; "margin"; "padding"
+        "display"; "color"; "background-color"; "background"; "background-image"; "width"; "height"; "margin"; "padding"
         "font-size"; "font-family"; "font-weight"; "font-style"; "line-height"; "text-align"
         "position"; "top"; "right"; "bottom"; "left"; "z-index"; "overflow"; "scrollbar-gutter"; "opacity"
         "flex"; "flex-direction"; "flex-wrap"; "justify-content"; "align-items"; "align-content"
@@ -1519,7 +1519,7 @@ let private knownSupportsProperties =
         "filter"; "backdrop-filter"; "mix-blend-mode"; "visibility"; "cursor"; "pointer-events"
         "white-space"; "word-break"; "overflow-wrap"; "text-overflow"; "text-transform"; "text-decoration"
         "letter-spacing"; "word-spacing"; "box-sizing"; "min-width"; "max-width"; "min-height"; "max-height"
-        "float"; "clear"; "object-fit"; "aspect-ratio"; "outline"; "outline-width"; "outline-style"; "outline-color"; "outline-offset"; "list-style"; "content"
+        "float"; "clear"; "object-fit"; "aspect-ratio"; "outline"; "outline-width"; "outline-style"; "outline-color"; "outline-offset"; "list-style"; "list-style-image"; "content"; "border-image-source"
         "border-collapse"; "table-layout"; "vertical-align"; "column-count"; "column-width"
         "resize"; "user-select"; "will-change"; "backface-visibility"; "color-scheme"; "appearance"
     ]
@@ -1749,6 +1749,41 @@ let private supportsBorderRadiusShorthand (value: string) =
     && slashParts
        |> Array.forall (fun part -> supportsLengthList 1 4 false false false (part.Trim()))
 
+let private splitSupportsTopLevelCommas (value: string) =
+    let parts = ResizeArray<string>()
+    let sb = System.Text.StringBuilder()
+    let mutable depth = 0
+    for ch in value do
+        match ch with
+        | '(' -> depth <- depth + 1; sb.Append(ch) |> ignore
+        | ')' -> depth <- max 0 (depth - 1); sb.Append(ch) |> ignore
+        | ',' when depth = 0 ->
+            parts.Add(sb.ToString().Trim())
+            sb.Clear() |> ignore
+        | _ -> sb.Append(ch) |> ignore
+    let last = sb.ToString().Trim()
+    if last.Length > 0 then parts.Add(last)
+    parts |> Seq.toList
+
+let private supportsUrlFunction (value: string) =
+    let text = value.Trim()
+    let lower = text.ToLowerInvariant()
+    if lower.StartsWith("url(") && text.EndsWith(")") then
+        let inner = text.Substring(4, text.Length - 5).Trim()
+        inner.Length > 0 && inner.IndexOf('(') < 0 && inner.IndexOf(')') < 0
+    else false
+
+let private supportsImageLayerValue (value: string) =
+    let text = value.Trim()
+    let lower = text.ToLowerInvariant()
+    lower = "none" ||
+    supportsUrlFunction text ||
+    (CssParser.parseGradientLayer text |> Option.isSome)
+
+let private supportsImageValue (value: string) =
+    let layers = splitSupportsTopLevelCommas value
+    not layers.IsEmpty && layers |> List.forall supportsImageLayerValue
+
 let private supportsKnownPropertyValue prop value =
     if supportsCssWideKeyword value then true
     else
@@ -1783,6 +1818,10 @@ let private supportsKnownPropertyValue prop value =
             supportsBorderSideShorthand value
         | "outline" ->
             supportsBorderSideShorthand value
+        | "background-image" ->
+            supportsImageValue value
+        | "list-style-image" | "border-image-source" ->
+            supportsImageLayerValue value
         | "font-size" -> value = "larger" || value = "smaller" || value = "medium" || supportsLengthValue false false value
         | "line-height" -> value = "normal" || supportsLengthValue false true value
         | "opacity" | "flex-grow" | "flex-shrink" -> supportsNumberValue false value

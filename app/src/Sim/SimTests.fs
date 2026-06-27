@@ -1565,6 +1565,11 @@ let private testSupportsKnownPropertyValueValidation () =
             @supports (width: banana) { .badwidth { color: red; } }
             @supports (color: oklch(65% 0.2 30)) { .okcolor { color: red; } }
             @supports (color: no-such-color) { .badcolor { color: red; } }
+            @supports (background-image: linear-gradient(red, blue)) { .bggrad { color: red; } }
+            @supports (background-image: url("a.png"), linear-gradient(red, blue)) { .bgmix { color: red; } }
+            @supports (background-image: banana) { .badimage { color: red; } }
+            @supports (list-style-image: url(marker.png)) { .marker { color: red; } }
+            @supports (list-style-image: url(a.png), url(b.png)) { .badmarker { color: red; } }
             @supports (--theme-token: anything here) { .custom { color: red; } }
             .base { color: black; }
         """
@@ -1578,7 +1583,7 @@ let private testSupportsKnownPropertyValueValidation () =
             rules
             |> List.collect (fun r -> r.Selectors)
             |> List.map selectorText
-        let expected = [".sticky"; ".clip"; ".minc"; ".okcolor"; ".custom"; ".base"]
+        let expected = [".sticky"; ".clip"; ".minc"; ".okcolor"; ".bggrad"; ".bgmix"; ".marker"; ".custom"; ".base"]
         selectors = expected,
         sprintf "selectors=%A expected=%A" selectors expected
     )

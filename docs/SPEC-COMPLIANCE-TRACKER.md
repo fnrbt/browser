@@ -569,12 +569,13 @@ work (per-line/cross-inline bidi, `@layer` nesting/details, deeper quirks-mode e
   property name. `display` checks the exact display values we support, and keyword-only properties
   (`position`, `overflow`, flex alignment/direction, table/layout visibility, object-fit, etc.),
   colors, lengths, numbers, and integers reject unsupported values. Sim verifies true/false cases
-  for `position`, `overflow`, `width`, modern color values, and custom properties. Common
-  shorthand value lists (`margin`/`padding`, `border` sides, `border-width/style/color`,
-  `border-radius`, `outline`) now decompose through top-level-aware token validation instead of
-  being rejected as scalar values. `selector(...)` runs through the real selector-list parser, so
-  supported selectors (including `:has(...)`) match and malformed selector text fails. Remaining:
-  full property value grammar coverage (R2).
+  for `position`, `overflow`, `width`, modern color values, image-valued `background-image` /
+  single-image properties, and custom properties. Common shorthand value lists
+  (`margin`/`padding`, `border` sides, `border-width/style/color`, `border-radius`, `outline`) now
+  decompose through top-level-aware token validation instead of being rejected as scalar values.
+  `selector(...)` runs through the real selector-list parser, so supported selectors (including
+  `:has(...)`) match and malformed selector text fails. Remaining: full property value grammar
+  coverage (R2).
 - [x] `@media` — most of the audited "gaps" are correct for a light screen UA: `print`/`speech`
   never match (we are `screen`), `prefers-color-scheme` follows `MediaEnvironment`, and
   `em`/`rem` resolving against 16px is per-spec (media-query font-size is the initial value).
