@@ -61,6 +61,18 @@ function-observation pass records the collection element shape for `choose`
 callbacks. Current measured row: FCS `720,020.73/s`, .NET `358,538.34/s`;
 FCS compile `21.228s`, code `206,059` bytes, `1,483` labels.
 
+Compile-speed follow-up, 2026-06-27: the pathological Units compile case was
+not LowIR/codegen. Phase tracing showed
+`Browser.Units.evalCalcTypedWithPercentageBase` spending `12.473s` of
+`13.812s` in SSA construction for a `26,434`-block function. SSA phi placement
+now computes block liveness first and skips dominance-frontier phis for
+variables that are not live-in at the frontier block, instead of creating large
+dead phi cycles and pruning them only after rename. The same focused diagnostic
+now compiles that function in `2.448s`, with SSA down to `1.102s`; generated
+CPS/linear/LowIR node counts were unchanged. The focused `unitsBench 1000`
+FCS/.NET checksum remains `56,013,428`; FCS compile was `9.162s`, run was
+`588,650.81/s`, and managed .NET was `241,318.56/s`.
+
 Latest HTML layout coverage adds parser/CSS/mutable-DOM component probes over
 the wider layout source set. FCS now matches managed .NET checksums for
 HTML parse discard (`1`), root-case (`307`), full immutable DOM score
