@@ -618,6 +618,7 @@ let private rootUnitsContext viewportWidth viewportHeight : Units.Context =
         ExRatio = 0.5
         CapRatio = 0.7
         IcRatio = 1.0
+        QuirksMode = 0
     }
 
 let private rootStyleInputs html viewportWidth viewportHeight =
