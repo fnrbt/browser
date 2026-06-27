@@ -20495,13 +20495,41 @@ let private incrementCount (counts: System.Collections.Generic.Dictionary<string
     | true, value -> counts.[key] <- value + 1L
     | false, _ -> counts.[key] <- 1L
 
-let private countLinearBuiltinsAndCalls (program: Linearity.LProgram) =
+let private mergeCounts
+    (target: System.Collections.Generic.Dictionary<string, int64>)
+    (source: System.Collections.Generic.Dictionary<string, int64>)
+    =
+    for kv in source do
+        match target.TryGetValue kv.Key with
+        | true, value -> target.[kv.Key] <- value + kv.Value
+        | false, _ -> target.[kv.Key] <- kv.Value
+
+let private countDictionaryTotal (counts: System.Collections.Generic.Dictionary<string, int64>) =
+    counts.Values |> Seq.sum
+
+let private privateAggregateTrafficNames =
+    set [
+        "fsharp_private_immutable_field_get"
+        "fsharp_private_immutable_field_get_unchecked"
+        "fsharp_private_immutable_field_get_raw"
+        "fsharp_private_immutable_field_get_smi"
+        "fsharp_private_field_get_smi"
+        "fsharp_private_field_get_smi_unchecked"
+        "fsharp_compact_field_get_smi"
+        "fsharp_private_union_tag"
+    ]
+
+let private countSelectedDictionaryTotal selected (counts: System.Collections.Generic.Dictionary<string, int64>) =
+    counts
+    |> Seq.sumBy (fun kv ->
+        if Set.contains kv.Key selected then kv.Value else 0L)
+
+let private countLinearBuiltinsAndCallsExpr (expr: Linearity.LExpr) =
     let builtins = System.Collections.Generic.Dictionary<string, int64>()
     let calls = System.Collections.Generic.Dictionary<string, int64>()
     let work = System.Collections.Generic.Stack<Linearity.LExpr>()
     let pushExpr expr = work.Push expr
-    program.Functions |> List.iter (fun f -> pushExpr f.Body)
-    pushExpr program.Main
+    pushExpr expr
     while work.Count > 0 do
         match work.Pop() with
         | Linearity.LLetPrim(_, Linearity.LBuiltin name, _, body) ->
@@ -20555,13 +20583,23 @@ let private countLinearBuiltinsAndCalls (program: Linearity.LProgram) =
             ()
     builtins, calls
 
-let private countLowBuiltinsAndCalls (program: LowIR.Program) =
+let private countLinearBuiltinsAndCalls (program: Linearity.LProgram) =
+    let builtins = System.Collections.Generic.Dictionary<string, int64>()
+    let calls = System.Collections.Generic.Dictionary<string, int64>()
+    let addExpr expr =
+        let exprBuiltins, exprCalls = countLinearBuiltinsAndCallsExpr expr
+        mergeCounts builtins exprBuiltins
+        mergeCounts calls exprCalls
+    program.Functions |> List.iter (fun f -> addExpr f.Body)
+    addExpr program.Main
+    builtins, calls
+
+let private countLowBuiltinsAndCallsExpr (expr: LowIR.Expr) =
     let builtins = System.Collections.Generic.Dictionary<string, int64>()
     let calls = System.Collections.Generic.Dictionary<string, int64>()
     let work = System.Collections.Generic.Stack<LowIR.Expr>()
     let pushExpr expr = work.Push expr
-    program.Functions |> List.iter (fun f -> pushExpr f.Body)
-    pushExpr program.Main
+    pushExpr expr
     while work.Count > 0 do
         match work.Pop() with
         | LowIR.LetPrim(_, LowIR.LowBuiltin name, _, body) ->
@@ -20620,6 +20658,17 @@ let private countLowBuiltinsAndCalls (program: LowIR.Program) =
             ()
     builtins, calls
 
+let private countLowBuiltinsAndCalls (program: LowIR.Program) =
+    let builtins = System.Collections.Generic.Dictionary<string, int64>()
+    let calls = System.Collections.Generic.Dictionary<string, int64>()
+    let addExpr expr =
+        let exprBuiltins, exprCalls = countLowBuiltinsAndCallsExpr expr
+        mergeCounts builtins exprBuiltins
+        mergeCounts calls exprCalls
+    program.Functions |> List.iter (fun f -> addExpr f.Body)
+    addExpr program.Main
+    builtins, calls
+
 let private printTopCounts title limit (counts: System.Collections.Generic.Dictionary<string, int64>) =
     let total = counts.Values |> Seq.sum
     printfn "%s total=%d distinct=%d" title total counts.Count
@@ -20628,6 +20677,42 @@ let private printTopCounts title limit (counts: System.Collections.Generic.Dicti
     |> Seq.sortByDescending snd
     |> Seq.truncate limit
     |> Seq.iter (fun (name, count) -> printfn "  %s %d" name count)
+
+let private printTopFunctionNodes title limit rows =
+    printfn "%s" title
+    rows
+    |> Seq.sortByDescending snd
+    |> Seq.truncate limit
+    |> Seq.iter (fun (name, nodes) -> printfn "  %s nodes=%d" name nodes)
+
+let private printTopFunctionTraffic title limit rows =
+    printfn "%s" title
+    rows
+    |> Seq.filter (fun (_, totalBuiltins, aggregateTraffic, _) -> totalBuiltins > 0L || aggregateTraffic > 0L)
+    |> Seq.sortByDescending (fun (_, totalBuiltins, aggregateTraffic, nodes) -> aggregateTraffic, totalBuiltins, nodes)
+    |> Seq.truncate limit
+    |> Seq.iter (fun (name, totalBuiltins, aggregateTraffic, nodes) ->
+        printfn "  %s aggregate=%d builtins=%d nodes=%d" name aggregateTraffic totalBuiltins nodes)
+
+let private linearFunctionDiagnosticRows (program: Linearity.LProgram) =
+    let row name body =
+        let builtins, _ = countLinearBuiltinsAndCallsExpr body
+        name,
+        countDictionaryTotal builtins,
+        countSelectedDictionaryTotal privateAggregateTrafficNames builtins,
+        countLinearExpr body
+    [ yield! program.Functions |> List.map (fun f -> row (Js.IR.Ident.toLabel f.Name) f.Body)
+      yield row "<main>" program.Main ]
+
+let private lowFunctionDiagnosticRows (program: LowIR.Program) =
+    let row name body =
+        let builtins, _ = countLowBuiltinsAndCallsExpr body
+        name,
+        countDictionaryTotal builtins,
+        countSelectedDictionaryTotal privateAggregateTrafficNames builtins,
+        countLowExpr body
+    [ yield! program.Functions |> List.map (fun f -> row f.Name f.Body)
+      yield row "<main>" program.Main ]
 
 type CpsOptimizationMode = {
     Name: string
@@ -21829,6 +21914,18 @@ let private diagnoseFcsParserEntrySources inputs entryName fixtureName iteration
     printTopCounts "linear-direct-calls" 30 linearCalls
     printTopCounts "low-builtins" 40 lowBuiltins
     printTopCounts "low-direct-calls" 30 lowCalls
+    let linearRows = linearFunctionDiagnosticRows linear
+    let lowRows = lowFunctionDiagnosticRows low
+    printTopFunctionNodes
+        "linear-functions-by-nodes"
+        20
+        (linearRows |> List.map (fun (name, _, _, nodes) -> name, nodes))
+    printTopFunctionTraffic "linear-functions-by-private-aggregate-traffic" 20 linearRows
+    printTopFunctionNodes
+        "low-functions-by-nodes"
+        20
+        (lowRows |> List.map (fun (name, _, _, nodes) -> name, nodes))
+    printTopFunctionTraffic "low-functions-by-private-aggregate-traffic" 20 lowRows
     0
 
 let private diagnoseFcsLayoutEntrySources inputs entryName iterations =
@@ -21867,6 +21964,18 @@ let private diagnoseFcsLayoutEntrySources inputs entryName iterations =
     printTopCounts "linear-direct-calls" 30 linearCalls
     printTopCounts "low-builtins" 40 lowBuiltins
     printTopCounts "low-direct-calls" 30 lowCalls
+    let linearRows = linearFunctionDiagnosticRows linear
+    let lowRows = lowFunctionDiagnosticRows low
+    printTopFunctionNodes
+        "linear-functions-by-nodes"
+        20
+        (linearRows |> List.map (fun (name, _, _, nodes) -> name, nodes))
+    printTopFunctionTraffic "linear-functions-by-private-aggregate-traffic" 20 linearRows
+    printTopFunctionNodes
+        "low-functions-by-nodes"
+        20
+        (lowRows |> List.map (fun (name, _, _, nodes) -> name, nodes))
+    printTopFunctionTraffic "low-functions-by-private-aggregate-traffic" 20 lowRows
     0
 
 let private dumpLinearFcsParserEntrySources inputs entryName fixtureName iterations filter =

@@ -120,6 +120,17 @@ and `_unchecked` together account for 19,515 linear builtin uses,
 `fsharp_private_union_tag` for 4,445, and `fsharp_float_arith` for 3,007.
 Direct-call counts put HTML parser stack helpers, CSS token advancement, and
 inline/layout measurement helpers at the top of the remaining traffic list.
+The function-level diagnostic extension makes the next compiler target more
+concrete. Top LowIR node owners in the same broad run were
+`layoutIncrementalWithBidi` (30,855), `valueToStyle` (12,954), `<main>`
+(11,733), `mInBody` (7,824), `expandShorthand` (3,502),
+`layoutInlineFormattingContextWithFloatsAndLast` (3,450), and `nextToken`
+(3,042). Top private aggregate/tag traffic owners were
+`layoutIncrementalWithBidi` (7,016 aggregate builtin uses), `valueToStyle`
+(2,300), `layoutInlineFormattingContextWithFloatsAndLast` (1,424), `mInBody`
+(1,203), `flattenInlineContent` (883), and `expandShorthand` (670). That points
+the next principled optimization at repeated private F# aggregate projection/tag
+traffic in layout/cascade functions, not at source-specific parser shortcuts.
 
 The full small layout-tree depth-4 score now matches managed .NET. The latest
 run still shows the remaining health problem clearly: correctness is much
