@@ -5445,9 +5445,19 @@ let private testBorderImageGradientSourcePaintsSlices () =
         let gradientOps =
             ops
             |> List.choose (function
-                | Browser.DrawOp.FillPathWithLinearGradient(path, _, x1, y1, x2, y2, stops) ->
-                    Some (path, x1, y1, x2, y2, stops)
+                | Browser.DrawOp.FillPathWithLinearGradient(path, _, x1, y1, x2, y2, stops, repeating) ->
+                    Some (path, x1, y1, x2, y2, stops, repeating)
                 | _ -> None)
+        let repeatingHtml = """<html><head><style>
+            body { margin: 0; }
+            #target {
+                width: 100px; height: 50px;
+                border: 10px solid transparent;
+                border-image-source: repeating-linear-gradient(to right, red 0%, blue 50%);
+                border-image-slice: 10;
+            }
+        </style></head><body><div id="target"></div></body></html>"""
+        let (repeatingOps, _, _) = paintOpsFor repeatingHtml 160.0
         let longhandStyle =
             computeStyleForId html "target"
             |> Browser.Cascade.valueToStyle Browser.Units.Context.defaults
@@ -5467,16 +5477,21 @@ let private testBorderImageGradientSourcePaintsSlices () =
         let slicedOk = gradientOps.Length >= 9
         let cornerOk =
             gradientOps
-            |> List.exists (fun (path, _, _, _, _, _) ->
+            |> List.exists (fun (path, _, _, _, _, _, _) ->
                 path.Contains("M0 0") && path.Contains("H10") && path.Contains("V10"))
         let fullAreaGradientOk =
             gradientOps
-            |> List.exists (fun (_, x1, _, x2, _, stops) ->
-                abs (x2 - x1) > 120.0 && stops.Length = 2)
-        longhandOk && shorthandOk && slicedOk && cornerOk && fullAreaGradientOk,
-        sprintf "longhand=%b shorthand=%b slice=%A gradientOps=%d corner=%b fullArea=%b ops=%A"
+            |> List.exists (fun (_, x1, _, x2, _, stops, repeating) ->
+                abs (x2 - x1) > 120.0 && stops.Length = 2 && not repeating)
+        let repeatingOk =
+            repeatingOps
+            |> List.exists (function
+                | Browser.DrawOp.FillPathWithLinearGradient(_, _, _, _, _, _, _, true) -> true
+                | _ -> false)
+        longhandOk && shorthandOk && slicedOk && cornerOk && fullAreaGradientOk && repeatingOk,
+        sprintf "longhand=%b shorthand=%b slice=%A gradientOps=%d corner=%b fullArea=%b repeating=%b ops=%A"
             longhandOk shorthandStyle.BorderImageGradient.IsSome shorthandStyle.BorderImageSlice
-            gradientOps.Length cornerOk fullAreaGradientOk gradientOps
+            gradientOps.Length cornerOk fullAreaGradientOk repeatingOk gradientOps
     )
 
 let private testBorderImageSvgSourcePaintsSlices () =

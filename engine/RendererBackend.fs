@@ -403,20 +403,23 @@ let rec translate (ops: DrawOp list) : Renderer.Cmd list =
             let segs = parseSvgPath pathData
             emit (Renderer.Cmd.FillPath(segs, R.Solid color, toFillRule fillRule))
 
-        | FillPathWithLinearGradient(pathData, fillRule, x1, y1, x2, y2, stops) ->
+        | FillPathWithLinearGradient(pathData, fillRule, x1, y1, x2, y2, stops, repeating) ->
             let segs = parseSvgPath pathData
-            let paint = R.LinearGradient(R.vec2 x1 y1, R.vec2 x2 y2, toGradientStops stops, R.Pad)
+            let spread = if repeating then R.Repeat else R.Pad
+            let paint = R.LinearGradient(R.vec2 x1 y1, R.vec2 x2 y2, toGradientStops stops, spread)
             emit (Renderer.Cmd.FillPath(segs, paint, toFillRule fillRule))
 
-        | FillPathWithRadialGradient(pathData, fillRule, cx, cy, r, fx, fy, stops) ->
+        | FillPathWithRadialGradient(pathData, fillRule, cx, cy, r, fx, fy, stops, repeating) ->
             let segs = parseSvgPath pathData
-            let paint = R.FocalRadialGradient(R.vec2 cx cy, r * 1.0<R.px>, R.vec2 fx fy, toGradientStops stops, R.Pad)
+            let spread = if repeating then R.Repeat else R.Pad
+            let paint = R.FocalRadialGradient(R.vec2 cx cy, r * 1.0<R.px>, R.vec2 fx fy, toGradientStops stops, spread)
             emit (Renderer.Cmd.FillPath(segs, paint, toFillRule fillRule))
 
-        | FillPathWithConicGradient(pathData, fillRule, fromAngle, cx, cy, stops) ->
+        | FillPathWithConicGradient(pathData, fillRule, fromAngle, cx, cy, stops, repeating) ->
             let segs = parseSvgPath pathData
             let startAngle = (fromAngle - 90.0) * System.Math.PI / 180.0
-            let paint = R.ConicGradient(R.vec2 cx cy, startAngle, toGradientStops stops, R.Pad)
+            let spread = if repeating then R.Repeat else R.Pad
+            let paint = R.ConicGradient(R.vec2 cx cy, startAngle, toGradientStops stops, spread)
             emit (Renderer.Cmd.FillPath(segs, paint, toFillRule fillRule))
 
         | DrawOp.StrokePath pathData ->

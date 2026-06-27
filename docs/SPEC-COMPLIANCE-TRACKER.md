@@ -206,7 +206,6 @@ work (per-line/cross-inline bidi, `@layer` nesting/details, deeper quirks-mode e
 4. [ ] Finish RTL/bidi beyond the current per-text-node single-line reorder: wrapped-line reorder,
    cross-inline runs, and full `unicode-bidi` isolate/embed/plaintext controls.
 5. [ ] Finish text spacing: fuller UAX #14 line breaking and hyphenation.
-6. [ ] Finish cascade/render edge cases: full repeating generated-source `border-image` semantics.
 
 ---
 
@@ -932,7 +931,7 @@ work (per-line/cross-inline bidi, `@layer` nesting/details, deeper quirks-mode e
   lists cycling by layer — verified in-browser (red-on-blue two-layer test) and by sim coverage.
   Mixed url+gradient layer order is now preserved by `BackgroundLayers` and regression-covered.
   Per-layer origin/clip storage is also preserved and paint clips each layer against its own box.**
-- [~] `border-image` now renders — a new `DrawImageRegion` draw op (dst+src rects, already
+- [x] `border-image` now renders — a new `DrawImageRegion` draw op (dst+src rects, already
   supported by the renderer backend) drives a 9-slice paint over the border box from a raster
   `border-image-source`. `border-image-slice` (1-4 numbers/% + `fill`) and the `border-image`
   shorthand are parsed (shorthand expands to longhands; url stripped before the slice/`/` split).
@@ -942,8 +941,9 @@ work (per-line/cross-inline bidi, `@layer` nesting/details, deeper quirks-mode e
   shorthand extraction and unitless border-width multipliers. CSS gradient sources are now preserved
   as typed `Style.Gradient` data from longhand and shorthand, and Paint emits clipped path-gradient
   ops through the same 9-slice geometry. SVG sources now load through the existing SVG image
-  pipeline, using the same border-image geometry with clipped destination slices. Both are verified
-  by sim coverage. Still: full repeating-gradient source semantics.
+  pipeline, using the same border-image geometry with clipped destination slices. Repeating generated
+  gradient sources now carry through to renderer `Repeat` spread for clipped path-gradient ops. These
+  paths are verified by sim coverage.**
 - [x] `groove/ridge/inset/outset` render as nothing. **Added `Groove/Ridge/Inset/Outset/
   Hidden` to `BorderStyle`; parse them in `parseBorderStyle`; Paint renders 3D bevels via
   per-side light/dark shading (`bevelColor`).** (groove≈inset / ridge≈outset single-tone.)

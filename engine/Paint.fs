@@ -1696,7 +1696,7 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
             paintBorderImage None (fun bx by bw bh dx dy dw dh _sx _sy _sw _sh ->
                 let pathData = roundedRectPathData dx dy dw dh 0.0 0.0 0.0 0.0
                 match gradient with
-                | Style.LinearGradient (dir, stops, _repeating) ->
+                | Style.LinearGradient (dir, stops, repeating) ->
                     let angle = angleOfDirection dir
                     let lineLen =
                         let rad = angle * Math.PI / 180.0
@@ -1712,8 +1712,8 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
                                     | _ -> float i / float (max 1 (stops.Length - 1))
                             (pos, stop.Color))
                     let x1, y1, x2, y2 = linearEndpoints bx by bw bh angle
-                    ops.Add(FillPathWithLinearGradient(pathData, DrawOp.NonZero, x1, y1, x2, y2, colorStops))
-                | Style.RadialGradient (_shape, size, position, radiusPx, stops, _repeating) ->
+                    ops.Add(FillPathWithLinearGradient(pathData, DrawOp.NonZero, x1, y1, x2, y2, colorStops, repeating))
+                | Style.RadialGradient (_shape, size, position, radiusPx, stops, repeating) ->
                     let atXpct, atYpct = position |> Option.defaultValue (50.0, 50.0)
                     let cx = bx + bw * atXpct / 100.0
                     let cy = by + bh * atYpct / 100.0
@@ -1736,11 +1736,11 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
                                 let mx = max dl dr
                                 let my = max dt db
                                 sqrt (mx * mx + my * my)
-                    ops.Add(FillPathWithRadialGradient(pathData, DrawOp.NonZero, cx, cy, max 0.0 r, cx, cy, defaultStops stops))
-                | Style.ConicGradient (fromAngle, atX, atY, stops, _repeating) ->
+                    ops.Add(FillPathWithRadialGradient(pathData, DrawOp.NonZero, cx, cy, max 0.0 r, cx, cy, defaultStops stops, repeating))
+                | Style.ConicGradient (fromAngle, atX, atY, stops, repeating) ->
                     let cx = bx + bw * atX / 100.0
                     let cy = by + bh * atY / 100.0
-                    ops.Add(FillPathWithConicGradient(pathData, DrawOp.NonZero, fromAngle, cx, cy, defaultStops stops)))
+                    ops.Add(FillPathWithConicGradient(pathData, DrawOp.NonZero, fromAngle, cx, cy, defaultStops stops, repeating)))
         match style.BorderImageGradient, style.BorderImageSource with
         | Some gradient, _ when hasBorderImageArea ->
             emitGradientBorderImage gradient
@@ -2401,7 +2401,7 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
                                 match units with
                                 | Svg.ObjectBoundingBox -> (x1 * box.width, y1 * box.height, x2 * box.width, y2 * box.height)
                                 | Svg.UserSpaceOnUse -> (x1, y1, x2, y2)
-                            ops.Add(FillPathWithLinearGradient (pathData, fillRule, ax1, ay1, ax2, ay2, drawStops))
+                            ops.Add(FillPathWithLinearGradient (pathData, fillRule, ax1, ay1, ax2, ay2, drawStops, false))
                         | Some (Svg.RadialGradient (cx, cy, r, fx, fy, stops, units)) ->
                             let drawStops = stops |> List.map (fun s ->
                                 let c = if s.Opacity < 1.0 || fillOpacity < 1.0
@@ -2412,7 +2412,7 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
                                 match units with
                                 | Svg.ObjectBoundingBox -> (cx * box.width, cy * box.height, r * (min box.width box.height), fx * box.width, fy * box.height)
                                 | Svg.UserSpaceOnUse -> (cx, cy, r, fx, fy)
-                            ops.Add(FillPathWithRadialGradient (pathData, fillRule, acx, acy, ar, afx, afy, drawStops))
+                            ops.Add(FillPathWithRadialGradient (pathData, fillRule, acx, acy, ar, afx, afy, drawStops, false))
                         | None ->
                             // Not a gradient, check for pattern
                             match svgCtx.Defs.Patterns.TryFind refId, svgCtx.PatternContents.TryFind refId with
