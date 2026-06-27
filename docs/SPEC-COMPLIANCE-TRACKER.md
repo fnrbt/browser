@@ -46,7 +46,7 @@ Still on the risky list / incomplete: table layout, RTL/bidi, `@layer` ordering,
 quirks-mode layout/paint edge cases. WHATWG HTML tree construction itself has landed, and the
 detected quirks mode is now consumed by root/body percentage-height layout.
 
-**Regression gate found.** `--test` runs the **sim/layout tests first** (247/247 passing on this
+**Regression gate found.** `--test` runs the **sim/layout tests first** (248/248 passing on this
 branch — current layout/spec changes cause no sim regressions) and storage (all passing) before the
 JS-runtime tests. The JS-runtime / chrome / dom-fixture failures are currently in-progress
 thin-DOM / baseline-await / microtask issues, unrelated to CSS/layout changes here. The latest
@@ -115,7 +115,7 @@ work (per-line/cross-inline bidi, `@layer` nesting/details, deeper quirks-mode e
   now has a distinct `Contents` computed value, serializes through computed style, and returns a
   transparent zero-sized layout wrapper whose children are flattened into the parent's generated box
   list; inline descendants keep flowing by absolute position, and the contents element's own
-  width/padding/border/background do not paint or constrain descendants. Verified: sim 247/247.
+  width/padding/border/background do not paint or constrain descendants. Verified: sim 248/248.
   Remaining: any non-display semantic hooks that still need spec review and deeper run-in edge
   cases.
 - [~] **R2 — CSS values now parse into a real CSS Syntax-3 component-value tree.** `ComponentValue`
@@ -627,8 +627,10 @@ work (per-line/cross-inline bidi, `@layer` nesting/details, deeper quirks-mode e
   negative child bottom margin shortens the following sibling offset without shortening the
   parent's content height. Empty zero-height blocks with no border/padding/min-height/BFC now
   self-collapse their top/bottom margins and pass the collapsed result through adjacent sibling
-  collapse; sim verifies a `5/30/20/10` sibling chain collapses to a single 30px gap.** Broader
-  nested empty-block parent-through cases still TODO.
+  collapse; sim verifies a `5/30/20/10` sibling chain collapses to a single 30px gap. Nested
+  self-collapsing empty block descendants now count as empty for parent-through collapse; sim
+  verifies a nested `5/30/40/15/20/10` chain collapses to a single 40px gap.** Clearance,
+  out-of-flow, and other edge interactions still need review.
 - [x] Percentage height no longer leaks viewport height through auto-height ancestors — childCtx carries a definite ContainingHeight only when this box has a definite (or aspect-ratio) height; auto → None so `%` height computes to auto (CSS 2.1 §10.5). Visual-verified (leak hugs text; explicit `height:100%` chain still fills; abspos unaffected).
 
 ### Med
@@ -642,7 +644,8 @@ work (per-line/cross-inline bidi, `@layer` nesting/details, deeper quirks-mode e
   collapses. Visual-verified (child `margin-top:60` transfers out past parent `margin-top:10`;
   padded parent correctly does NOT collapse). Negative child bottom margins now transfer out
   correctly. Empty zero-height blocks now self-collapse top/bottom margins and collapse through
-  adjacent siblings; broader nested empty-block parent-through cases still TODO.
+  adjacent siblings; nested self-collapsing descendants now also collapse through their parent.
+  Clearance, out-of-flow, and other edge interactions still need review.
 - [x] `overflow-x`/`overflow-y` "not independent" — **on review this is effectively correct**:
   CSS Overflow 3 makes `visible` compute to `auto` when the other axis is a scrolling value, so
   clipping both is right; there is no case where exactly one axis should clip. `overflow:clip`
@@ -909,7 +912,7 @@ work (per-line/cross-inline bidi, `@layer` nesting/details, deeper quirks-mode e
   participate in the parent inline flow when absolute positions are accumulated. Direct
   `layoutIncremental` root callers initialize the same stylesheet gate as `layoutRoot`, so tests and
   render paths agree. Verified headlessly: wrapper background/padding is dropped, the child paints at
-  the parent's origin, and nested inline contents flow between sibling text. Sim 247/247.**
+  the parent's origin, and nested inline contents flow between sibling text. Sim 248/248.**
   Limitations: semantic hooks that depend on the element's non-box identity need more review; this
   is a layout/paint slice, not full accessibility/event retargeting coverage.
 - [x] `display:flow-root` no BFC guarantee. **Added `FlowRoot` Display case; lays out via the

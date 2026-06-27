@@ -3751,6 +3751,40 @@ let private testEmptyBlockMarginsCollapseThrough () =
         | _ -> false, "missing parent or after layout box"
     )
 
+let private testNestedEmptyBlockMarginsCollapseThroughParent () =
+    test "nested empty block margins collapse through parent" (fun () ->
+        let html = """<html><head><style>
+            body { margin: 0; }
+            #parent { padding-top: 1px; }
+            #before { height: 10px; margin-bottom: 5px; }
+            #empty { margin-top: 30px; margin-bottom: 20px; }
+            #inner { margin-top: 40px; margin-bottom: 15px; }
+            #after { height: 10px; margin-top: 10px; }
+        </style></head><body>
+            <div id="parent"><div id="before"></div><div id="empty"><div id="inner"></div></div><div id="after"></div></div>
+        </body></html>"""
+        let dom = Browser.HtmlParser.parse html
+        let factory = Browser.MutableDom.createFactory()
+        let mutableRoot = Browser.MutableDom.fromDomNode factory dom
+        let styleCss = Browser.IframeLoader.extractStyleText dom |> String.concat "\n"
+        let stylesheet = Browser.CssParser.parse (Browser.UserAgentCss.css + "\n" + styleCss)
+        Browser.Interactive.clearRegistry()
+        Browser.Interactive.registerNode mutableRoot
+        let stats = Browser.IncrementalLayout.createStats()
+        let (layoutBox, _) =
+            Browser.IncrementalLayout.layoutIncremental
+                mutableRoot 120.0 Map.empty stylesheet Browser.Units.Context.defaults Map.empty stats None None None [] [] [] []
+        let rec findById id (box: Browser.IncrementalLayout.MLayoutBox) =
+            if Map.tryFind "id" box.attrs = Some id then Some box
+            else box.children |> List.tryPick (findById id)
+        match findById "after" layoutBox, findById "parent" layoutBox with
+        | Some after, Some parent ->
+            let close a b = abs (a - b) < 0.01
+            let passed = close after.y 51.0 && close parent.height 61.0
+            passed, sprintf "after.y=%.1f parent.height=%.1f" after.y parent.height
+        | _ -> false, "missing parent or after layout box"
+    )
+
 let private testGridTemplateAreasParsing () =
     test "grid-template-areas: parsed into area map" (fun () ->
         let html = """<html><head><style>
@@ -6699,6 +6733,7 @@ let runAll () =
     testStickyElementScrollContainerInsets()
     testNegativeBottomMarginCollapseTransfersOut()
     testEmptyBlockMarginsCollapseThrough()
+    testNestedEmptyBlockMarginsCollapseThroughParent()
     testGridTemplateAreasParsing()
     testGridAreaOnChild()
     testTransform3dParsing()

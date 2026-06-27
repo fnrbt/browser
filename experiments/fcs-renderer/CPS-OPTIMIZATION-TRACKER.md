@@ -88,6 +88,7 @@ Latest broad FCS sample:
 | `htmlLayoutShallowPartsBench`, 1 iter, after manual soft-hyphen breaks | 248.257s | 358.786s | 28.445ms | 35.15/s | 154,099,800,001,092 |
 | `htmlLayoutShallowPartsBench`, 1 iter, after display-contents flattening | 247.528s | 362.204s | 30.200ms | 33.11/s | 154,099,800,001,092 |
 | `htmlLayoutShallowPartsBench`, 1 iter, after empty-block margin collapse | 248.764s | 369.729s | 26.844ms | 37.25/s | 154,099,800,001,092 |
+| `htmlLayoutShallowPartsBench`, 1 iter, after nested empty-block margin collapse | 246.128s | 359.979s | 23.188ms | 43.13/s | 154,099,800,001,092 |
 
 Historical raw-float/stub diagnostic reruns before the tagged default:
 
@@ -114,13 +115,14 @@ Matching managed row:
 | `html-layout-shallow-parts`, 1 iter, after manual soft-hyphen breaks | 3.810ms | 262.45/s | 154,099,800,001,092 |
 | `html-layout-shallow-parts`, 1 iter, after display-contents flattening | 3.909ms | 255.85/s | 154,099,800,001,092 |
 | `html-layout-shallow-parts`, 1 iter, after empty-block margin collapse | 3.788ms | 263.96/s | 154,099,800,001,092 |
+| `html-layout-shallow-parts`, 1 iter, after nested empty-block margin collapse | 3.766ms | 265.51/s | 154,099,800,001,092 |
 
 Interpretation: the updated layout/text source bundle is now compilable and
 executable under FCS-CPS with checksum parity for this broad shallow fixture.
 Runtime is still far behind managed .NET on this row. The latest
-empty-block margin-collapse checkpoint confirms parity survived another
-`IncrementalLayout.fs` source change (`37.25/s` vs `263.96/s`), but compile
-time/code size remain the real pain points: `10,567,224` bytes and `129,813`
+nested empty-block margin-collapse checkpoint confirms parity survived another
+`IncrementalLayout.fs` source change (`43.13/s` vs `265.51/s`), but compile
+time/code size remain the real pain points: `10,567,372` bytes and `129,814`
 labels in the broad entry. Current codegen inspection still points at the same
 broad shapes: `Browser.IncrementalLayout.layoutIncrementalWithBidi` now emits a
 111,648-byte frame, 101,973 blocks, and 1,093,993 `flattenS` calls,

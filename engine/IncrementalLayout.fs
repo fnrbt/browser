@@ -487,13 +487,15 @@ let canCollapseBottomMargin (padding: BoxModel.Sides<float>) (border: BoxModel.S
     not (createsBFC style) &&
     style.Display <> Inline
 
-let canSelfCollapseEmptyBlockMargins (box: MLayoutBox) : bool =
+let rec canSelfCollapseEmptyBlockMargins (box: MLayoutBox) : bool =
     let padding = box.style.BoxModel.Padding
     let border = box.style.BoxModel.Border
+    let childIsEmptyForMarginCollapse child =
+        isWhitespaceOnly child || canSelfCollapseEmptyBlockMargins child
     let empty =
         box.height = 0.0 &&
         box.text.IsNone &&
-        (box.children |> List.forall isWhitespaceOnly)
+        (box.children |> List.forall childIsEmptyForMarginCollapse)
     empty &&
     padding.Top = 0.0 && padding.Bottom = 0.0 &&
     border.Top.Width = 0.0 && border.Bottom.Width = 0.0 &&
