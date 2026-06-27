@@ -820,7 +820,10 @@ work (per-line/cross-inline bidi, `@layer` nesting/details, deeper quirks-mode e
   compiles and matches the managed checksum (`154099800001092`) after the row-wrapper follow-up,
   SSA compile-speed fix, and codegen live-in cache; latest FCS row is `35.19/s` versus managed
   .NET `258.73/s` for
-  `htmlLayoutShallowPartsBench` / `html-layout-shallow-parts` at one iteration. Still missing:
+  `htmlLayoutShallowPartsBench` / `html-layout-shallow-parts` at one iteration. A subsequent
+  timing-only FCS lowering pass showed parse is not the iteration bottleneck (`2.265s` parse);
+  cached top-level alias maps cut HighLang entry construction from `277.230s` to `213.712s`
+  without changing the source boundary. Still missing:
   fuller wrapper synthesis for malformed table trees and other full anonymous table-object cases.
 - [~] Cell `vertical-align:baseline` now aligns same-row, non-rowspan cell content on the first text
   baseline, growing the row if the shared baseline/descent needs more height; verified by mixed-font

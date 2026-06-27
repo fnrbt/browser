@@ -90,6 +90,22 @@ drops to `1.221s` (`2.220s` total including `888ms` body emission). Runtime for
 this focused run was `1,616.21/s`. The broad `htmlLayoutShallowPartsBench` row
 below confirms the same compile-time direction at layout-bundle scale.
 
+HighLang entry compile-speed follow-up, 2026-06-27: broad layout phase timing
+showed that `lowerMs` was not FCS parsing. For
+`htmlLayoutShallowPartsBench 1`, parse was about `2.028s` while HighLang entry
+construction was `277.230s`; the largest measured phases were source-DCE
+`43.776s`, top-level shape inference `124.976s`, binding lowering `44.555s`,
+and module optimization `49.985s`. Top-level alias maps were being rebuilt by
+scanning the whole binding set in repeated per-binding/per-iteration loops.
+Caching aliases for a fixed binding set keeps the same alias contract but cuts
+top-level shape inference to `63.321s` and binding lowering to `38.498s` on the
+same broad source list. The timing-only entry command now reports parse/build
+time directly; after the cache, parse is `2.265s`, HighLang build is
+`213.712s`, total lower timing is `215.978s`, and `mainFreeVars=0`. This is a
+lowering/build timing row only, not a new runtime throughput row. Remaining
+large compile costs are source-DCE (`43.311s`) and HighLang module optimization
+(`54.692s`).
+
 Latest HTML layout coverage adds parser/CSS/mutable-DOM component probes over
 the wider layout source set. FCS now matches managed .NET checksums for
 HTML parse discard (`1`), root-case (`307`), full immutable DOM score
@@ -217,7 +233,9 @@ and `131,911` labels. The previous SSA checkpoint had `codegen=182.836s` and
 total `425.148s`, so label live-in caching removed most of the broad codegen
 compile bottleneck. FCS source lower time (`lowerMs=275.312s`) and CPS
 construction for the layout-sized source bundle are now the dominant iteration
-costs.
+costs. The subsequent alias-cache timing-only run cuts HighLang build time to
+`213.712s`; run a full `--benchmark-fcs-layout-entry-many` sample before adding
+a new throughput row.
 The
 earlier scalar-CJK checkpoint measured `125.52/s` versus managed `262.13/s`;
 this fixture's single-run runtime is noisy, but compile time/code size remain

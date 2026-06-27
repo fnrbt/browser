@@ -1110,6 +1110,17 @@ let private topLevelAliasesForBinding (bindings: Binding list) (binding: Binding
     (qualifiedAliases @ uniqueSimpleAliases @ openedModuleAliases @ sameModuleAliases)
     |> List.fold (fun aliases (key, value) -> addAlias key value aliases) Map.empty
 
+let private cachedTopLevelAliasesForBinding (bindings: Binding list) =
+    let cache = System.Collections.Generic.Dictionary<string, Map<string, string>>(StringComparer.Ordinal)
+    fun (binding: Binding) ->
+        let key = sprintf "%s/%d" binding.Name binding.Params.Length
+        match cache.TryGetValue key with
+        | true, aliases -> aliases
+        | false, _ ->
+            let aliases = topLevelAliasesForBinding bindings binding
+            cache.[key] <- aliases
+            aliases
+
 let private resolveEntryBindingName (bindings: Binding list) entryName =
     bindings
     |> List.tryFind (fun binding -> binding.Name = entryName)
@@ -7694,6 +7705,7 @@ and private inferLocalFunctionGroupShapes (env: LowerEnv) (fnGroup: Binding list
 
 and private inferTopLevelFunctionParamShapes (types: TypeShapes) (bindings: Binding list) entryName entryArgShapes =
     let functions = bindings |> List.filter isFunctionBinding
+    let aliasForBinding = cachedTopLevelAliasesForBinding functions
     let functionKey (fn: Binding) = fn.Name, fn.Params.Length
     let normalizeShapes (fn: Binding) (shapes: ValueShape list) : ValueShape list =
         fn.Params
@@ -7760,7 +7772,7 @@ and private inferTopLevelFunctionParamShapes (types: TypeShapes) (bindings: Bind
                 Values =
                     let valuesWithReturns = overlayValueShapes baseEnv.Values returnShapes
                     overlayValueShapes valuesWithReturns values
-                NameAliases = topLevelAliasesForBinding functions fn
+                NameAliases = aliasForBinding fn
                 ModulePath = fn.ModulePath
                 OpenedModules = fn.OpenedModules
         }
@@ -8027,7 +8039,7 @@ and private inferTopLevelFunctionParamShapes (types: TypeShapes) (bindings: Bind
                 baseEnv with
                     Locals = functionNames
                     Values = overlayValueShapes baseEnv.Values returnShapes
-                    NameAliases = topLevelAliasesForBinding functions fn
+                    NameAliases = aliasForBinding fn
             }
             let numericShapes = inferLocalNumericParamShapes envWithReturns fn seed
             if numericShapes = seed then
@@ -19587,6 +19599,7 @@ let private buildHighLang parseTree =
     let rawBindings = collectModuleBindings parseTree |> List.map parseTopLevelBinding
     let typeShapes = collectTypeShapes parseTree
     let rawBindings = rawBindings |> List.map (qualifyBindingTypeNames typeShapes)
+    let aliasForBinding = cachedTopLevelAliasesForBinding rawBindings
     let declaredFunctionShapes =
         rawBindings
         |> List.choose (fun binding ->
@@ -19614,7 +19627,7 @@ let private buildHighLang parseTree =
             Map.empty, declaredFunctionShapes
 
     for binding in rawBindings do
-        let nameAliases = topLevelAliasesForBinding rawBindings binding
+        let nameAliases = aliasForBinding binding
         let paramValues =
             bindingParamValuesWithBody
                 typeShapes
@@ -20076,7 +20089,7 @@ let private pruneSourceBindingsForEntry entryName (bindings: Binding list) =
                 match depsCache.TryGetValue binding.Name with
                 | true, deps -> deps
                 | false, _ ->
-                    if traceFcsEntryTiming() then
+                    if traceFcsEntrySourceDce() then
                         eprintfn
                             "[fcs-entry-timing] source-dce scan name=%s cached=%d"
                             binding.Name
@@ -20150,6 +20163,7 @@ let private buildHighLangEntry parseTree entryName args =
         timeFcsEntryPhase
             (sprintf "qualify-binding-types entry=%s bindings=%d" entryName rawBindings.Length)
             (fun () -> rawBindings |> List.map (qualifyBindingTypeNames typeShapes))
+    let aliasForBinding = cachedTopLevelAliasesForBinding rawBindings
     let declaredFunctionShapes =
         timeFcsEntryPhase
             (sprintf "declared-function-shapes bindings=%d" rawBindings.Length)
@@ -20198,7 +20212,7 @@ let private buildHighLangEntry parseTree entryName args =
                     Locals = functionNames
                     Values = declaredFunctionShapes
                     FunctionParamShapes = Map.empty
-                    NameAliases = topLevelAliasesForBinding rawBindings binding
+                    NameAliases = aliasForBinding binding
                     Types = typeShapes
                     ModulePath = binding.ModulePath
                     OpenedModules = binding.OpenedModules
@@ -20227,7 +20241,7 @@ let private buildHighLangEntry parseTree entryName args =
             sw.Stop()
             result, sw.ElapsedMilliseconds
         let nameAliases, aliasMs =
-            timed "aliases" (fun () -> topLevelAliasesForBinding rawBindings binding)
+            timed "aliases" (fun () -> aliasForBinding binding)
         let (_, overrideArgShapes, paramValues), paramMs =
             timed "params" (fun () ->
                 let inferredArgShapes =
@@ -20424,11 +20438,12 @@ let private buildSharedDomApiHighLang parseTree =
     let layoutName = resolveEntryBindingName rawBindings "layout"
     let typeShapes = collectTypeShapes parseTree
     let rawBindings = rawBindings |> List.map (qualifyBindingTypeNames typeShapes)
+    let aliasForBinding = cachedTopLevelAliasesForBinding rawBindings
     let mutable constants = sourceTopLevelConstants rawBindings
     let functions = ResizeArray<_>()
 
     for binding in rawBindings do
-        let nameAliases = topLevelAliasesForBinding rawBindings binding
+        let nameAliases = aliasForBinding binding
         let values =
             bindingParamValuesWithBody typeShapes binding []
             |> Map.map (fun p existing ->
@@ -22235,6 +22250,31 @@ let private benchmarkFcsLayoutEntrySources inputs entryName iterations =
         checksum
     0
 
+let private timeFcsLayoutEntryLower inputs entryName iterations =
+    let swTotal = System.Diagnostics.Stopwatch.StartNew()
+    let swParse = System.Diagnostics.Stopwatch.StartNew()
+    let parseTree = parseWithFcsMany inputs
+    swParse.Stop()
+    let swBuild = System.Diagnostics.Stopwatch.StartNew()
+    let hl =
+        buildHighLangEntry
+            parseTree
+            entryName
+            [ intLit (int64 iterations) ]
+    swBuild.Stop()
+    swTotal.Stop()
+    let mainFreeVars = HL.freeVars hl.Main |> Set.count
+    printfn
+        "fcs-layout-entry-lower-timing inputs=%s entry=%s iterations=%d parseMs=%d buildMs=%d totalMs=%d mainFreeVars=%d"
+        (String.concat "," inputs)
+        entryName
+        iterations
+        swParse.ElapsedMilliseconds
+        swBuild.ElapsedMilliseconds
+        swTotal.ElapsedMilliseconds
+        mainFreeVars
+    0
+
 let private diagnoseFcsParserEntrySources inputs entryName fixtureName iterations =
     let fixture = parserFixtureByName fixtureName
     let parseTree = parseWithFcsMany inputs
@@ -23217,11 +23257,12 @@ let private lowerDocumentWorld parseTree =
     let typeShapes =
         timeFcsEntryPhase "document-world collect-type-shapes" (fun () -> collectTypeShapes parseTree)
     let rawBindings = rawBindings |> List.map (qualifyBindingTypeNames typeShapes)
+    let aliasForBinding = cachedTopLevelAliasesForBinding rawBindings
     let mutable constants = sourceTopLevelConstants rawBindings
     let functions = ResizeArray<_>()
 
     for binding in rawBindings do
-        let nameAliases = topLevelAliasesForBinding rawBindings binding
+        let nameAliases = aliasForBinding binding
         let values =
             bindingParamValuesWithBody typeShapes binding []
             |> Map.map (fun p existing ->
@@ -25230,6 +25271,7 @@ let private usage () =
     eprintfn "  FcsLayoutCompiler --benchmark-fcs-parser-entry <input.fs> <entry> <fixture> [iterations]"
     eprintfn "  FcsLayoutCompiler --benchmark-fcs-parser-entry-many <entry> <fixture> <iterations> <input1.fs> [input2.fs ...]"
     eprintfn "  FcsLayoutCompiler --benchmark-fcs-layout-entry-many <entry> <iterations> <input1.fs> [input2.fs ...]"
+    eprintfn "  FcsLayoutCompiler --time-fcs-layout-entry-many <entry> <iterations> <input1.fs> [input2.fs ...]"
     eprintfn "  FcsLayoutCompiler --diagnose-fcs-parser-entry-many <entry> <fixture> <iterations> <input1.fs> [input2.fs ...]"
     eprintfn "  FcsLayoutCompiler --diagnose-fcs-layout-entry-many <entry> <iterations> <input1.fs> [input2.fs ...]"
     eprintfn "  FcsLayoutCompiler --dump-linear-entry-many <entry> <fixture> <iterations> <filter> <input1.fs> [input2.fs ...]"
@@ -25342,6 +25384,11 @@ let main argv =
             let iterations = parseIterations args.[2]
             let inputs = args.[3..] |> Array.toList
             benchmarkFcsLayoutEntrySources inputs entryName iterations
+        | args when args.Length >= 4 && args.[0] = "--time-fcs-layout-entry-many" ->
+            let entryName = args.[1]
+            let iterations = parseIterations args.[2]
+            let inputs = args.[3..] |> Array.toList
+            timeFcsLayoutEntryLower inputs entryName iterations
         | args when args.Length >= 5 && args.[0] = "--diagnose-fcs-parser-entry-many" ->
             let entryName = args.[1]
             let fixtureName = args.[2]
