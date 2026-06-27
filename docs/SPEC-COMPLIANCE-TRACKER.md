@@ -750,9 +750,11 @@ work (per-line/cross-inline bidi, `@layer` nesting/details, deeper quirks-mode e
   resolves its top/left against the neighbour above/left. Verified headlessly (a 6px cell border wins
   every shared edge against 1px neighbours) + sim 137/137, storage 44/44 (`IncrementalLayout.fs`
   Table cell placement).** Consecutive bare `display:table-cell` children in block flow now form one
-  anonymous row, and consecutive bare `display:table-row` boxes share column widths (sim 175/175).
-  Still missing: wrapper synthesis for mixed malformed table trees, row groups, and other full
-  anonymous table-object cases.
+  anonymous row, consecutive bare `display:table-row` boxes share column widths (sim 175/175), and
+  bare `display:table-row-group` wrappers feed their rows into the same anonymous row-run so columns
+  are shared across groups. Verified by focused Engine.dll FSI geometry probe; app build passes.
+  Still missing: wrapper synthesis for mixed malformed table trees and other full anonymous
+  table-object cases.
 - [~] Cell `vertical-align:baseline` now aligns same-row, non-rowspan cell content on the first text
   baseline, growing the row if the shared baseline/descent needs more height; verified by mixed-font
   table-cell regression. **`empty-cells` now honored (experimental): in separate-border mode an empty

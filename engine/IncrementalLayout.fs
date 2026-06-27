@@ -3637,8 +3637,8 @@ let rec private layoutIncrementalWithBidi
                         // Group children into anonymous block boxes for mixed inline/block content:
                         // Consecutive inline children form an anonymous inline formatting context,
                         // consecutive table-cell children form one anonymous table row, consecutive
-                        // table-row children share anonymous table columns, while block children are
-                        // laid out individually.
+                        // table-row/row-group children share anonymous table columns, while block
+                        // children are laid out individually.
                         let groupedChildren =
                             let groups = ResizeArray<Choice<MLayoutBox list, MLayoutBox, MLayoutBox list, MLayoutBox list>>()
                             let currentInlineRun = ResizeArray<MLayoutBox>()
@@ -3679,6 +3679,19 @@ let rec private layoutIncrementalWithBidi
                                     flushInlineRun ()
                                     flushTableCellRun ()
                                     currentTableRowRun.Add(child)
+                                elif child.style.Display = TableRowGroup then
+                                    let rows = child.children |> List.filter (fun row -> row.style.Display = TableRow)
+                                    if rows.IsEmpty then
+                                        flushInlineRun ()
+                                        flushTableCellRun ()
+                                        flushTableRowRun ()
+                                        flushRunInsAsBlocks ()
+                                        groups.Add(Choice2Of4 child)
+                                    else
+                                        flushRunInsAsBlocks ()
+                                        flushInlineRun ()
+                                        flushTableCellRun ()
+                                        for row in rows do currentTableRowRun.Add(row)
                                 elif child.style.Display = RunIn then
                                     flushInlineRun ()
                                     flushTableCellRun ()
