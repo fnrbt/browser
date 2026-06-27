@@ -37,6 +37,9 @@ let setViewportPaintContext scrollX scrollY viewportWidth viewportHeight =
 /// for the nearest scrolling ancestor, used by position:sticky to offset a sticky
 /// box back toward the scrollport edge.
 let private stickyScrollCtx = System.Collections.Generic.Stack<float * float * float * float * float * float>()
+/// Stack of containing block rects for sticky descendants. The paint-time sticky
+/// path keeps layout at the natural position and clamps only the visual translate.
+let private stickyContainingBlockCtx = System.Collections.Generic.Stack<float * float * float * float>()
 
 /// Form values per node (set by InteractiveWindow before painting)
 let mutable formValues: Map<Browser.MutableDom.NodeId, string> = Map.empty
@@ -1064,20 +1067,36 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
     let (x, y) = (baseX, baseY)
 
     // position:sticky — shift the box back toward the scrollport edge as the nearest
-    // scrolling ancestor scrolls. The containing-block clamp is handled by the page-level
-    // fixup; this paint-time path covers element scroll containers.
+    // scrolling ancestor scrolls, then clamp the visual translation inside the sticky
+    // containing block. Layout stays at the natural position.
     let appliedSticky =
         if style.Position = Style.Sticky && stickyScrollCtx.Count > 0 then
             let (sx, sy, portX, portY, portW, portH) = stickyScrollCtx.Peek()
+            let containingBlock =
+                if stickyContainingBlockCtx.Count > 0 then Some (stickyContainingBlockCtx.Peek())
+                else None
             let dx =
                 match style.Left, style.Right with
-                | Some l, _ -> max 0.0 (portX + l - baseX + sx)
-                | None, Some r -> min 0.0 (portX + portW - r - box.width - baseX + sx)
+                | Some l, _ ->
+                    let desired = max 0.0 (portX + l - baseX + sx)
+                    match containingBlock with
+                    | Some (cbX, _, cbW, _) -> min desired (max 0.0 (cbX + cbW - baseX - box.width))
+                    | None -> desired
+                | None, Some r ->
+                    let desired = min 0.0 (portX + portW - r - box.width - baseX + sx)
+                    match containingBlock with
+                    | Some (cbX, _, _, _) -> max desired (min 0.0 (cbX - baseX))
+                    | None -> desired
                 | None, None -> 0.0
             let dy =
                 match style.Top, style.Bottom with
-                | Some t, _ -> max 0.0 (portY + t - baseY + sy)
-                | None, Some b -> min 0.0 (portY + portH - b - box.height - baseY + sy)
+                | Some t, _ ->
+                    let desired = max 0.0 (portY + t - baseY + sy)
+                    match containingBlock with
+                    | Some (_, cbY, _, cbH) -> min desired (max 0.0 (cbY + cbH - baseY - box.height))
+                    | None -> desired
+                | None, Some b ->
+                    min 0.0 (portY + portH - b - box.height - baseY + sy)
                 | None, None -> 0.0
             if abs dx > 0.5 || abs dy > 0.5 then
                 ops.Add(Save)
@@ -3083,12 +3102,16 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
                         current <- markerValue + step
                 values
             else System.Collections.Generic.Dictionary<int, int>()
-        for (idx, child) in ordered do
-            let markerValue =
-                match orderedListChildValues.TryGetValue idx with
-                | true, value -> Some value
-                | false, _ -> None
-            ops.AddRange(paintBoxWithContext childAbsX childAbsY child (Some box.tag) idx markerValue childSvgCtx)
+        stickyContainingBlockCtx.Push((x, y, box.width, box.height))
+        try
+            for (idx, child) in ordered do
+                let markerValue =
+                    match orderedListChildValues.TryGetValue idx with
+                    | true, value -> Some value
+                    | false, _ -> None
+                ops.AddRange(paintBoxWithContext childAbsX childAbsY child (Some box.tag) idx markerValue childSvgCtx)
+        finally
+            stickyContainingBlockCtx.Pop() |> ignore
         ignore childCount
 
     // Draw column rules between multi-column columns
@@ -3233,6 +3256,8 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
 /// (e.g. mikebabb.com's icon-library pattern of a hidden defs SVG plus per-
 /// icon `<svg><use href="#x"/></svg>` blocks).
 let rec paintBox (absX: float) (absY: float) (box: MLayoutBox) : DrawOp list =
+    stickyScrollCtx.Clear()
+    stickyContainingBlockCtx.Clear()
     let docSymbols = collectSymbols box
     let ctx =
         if Map.isEmpty docSymbols then emptySvgCtx

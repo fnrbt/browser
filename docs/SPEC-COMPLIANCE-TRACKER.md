@@ -621,8 +621,11 @@ work (per-line/cross-inline bidi, `@layer` nesting/details, deeper quirks-mode e
   scrolling ancestor scrolls. Verified in-browser (header pinned at top while content scrolls;
   no offset at scroll 0). Element scroll containers now carry the full scrollport rect into paint,
   so sticky `top`/`bottom`/`left`/`right` insets translate against the corresponding scrollport
-  edge; sim verifies all four emitted sticky translations.** TODO: full containing-block clamp for
-  element scroll-container sticky paint.
+  edge; sim verifies all four emitted sticky translations. Element-scroll sticky paint also keeps a
+  containing-block stack and clamps `top`/horizontal sticky translation so the visual move cannot
+  pass the containing-block far/near edge; sim verifies the top-edge clamp while preserving the
+  four-inset behavior.** TODO: bottom-edge containing-block clamp once layout exposes enough
+  collapsed-margin constraint data for a correct paint-time bound.
 - [x] Abspos auto-margin centering (both axes). **(experimental branch)** **CSS 2.1 §10.3.7: when an
   absolutely positioned box has both `left`+`right` (or `top`+`bottom`) plus an explicit width (or
   height), the slack goes to auto margins — both auto centers, one auto absorbs (aligns to the other

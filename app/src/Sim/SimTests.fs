@@ -5469,6 +5469,54 @@ let private testStickyElementScrollContainerInsets () =
             Browser.Paint.setScrollState oldScrollState
     )
 
+let private testStickyElementScrollContainerContainingBlockClamp () =
+    test "position: sticky clamps to containing block edge" (fun () ->
+        let html = """<html><head><style>
+            body { margin: 0; background: white; }
+            #scroll { width: 80px; height: 80px; overflow: scroll; }
+            #inner { width: 80px; height: 100px; }
+            #sticky { position: sticky; top: 5px; width: 20px; height: 20px; margin-top: 60px; background: red; }
+        </style></head><body>
+            <div id="scroll"><div id="inner"><div id="sticky"></div></div></div>
+        </body></html>"""
+        let dom = Browser.HtmlParser.parse html
+        let factory = Browser.MutableDom.createFactory()
+        let mutableRoot = Browser.MutableDom.fromDomNode factory dom
+        let styleCss = Browser.IframeLoader.extractStyleText dom |> String.concat "\n"
+        let stylesheet = Browser.CssParser.parse ("body { font-family: sans-serif; font-size: 16px; color: black; background: white; }\n" + styleCss)
+        Browser.Interactive.clearRegistry()
+        Browser.Interactive.registerNode mutableRoot
+        let stats = Browser.IncrementalLayout.createStats()
+        let (layoutBox, _) =
+            Browser.IncrementalLayout.layoutIncremental
+                mutableRoot 120.0 Map.empty stylesheet Browser.Units.Context.defaults Map.empty stats None None None [] [] [] []
+        let rec findById id (box: Browser.IncrementalLayout.MLayoutBox) =
+            if Map.tryFind "id" box.attrs = Some id then Some box
+            else box.children |> List.tryPick (findById id)
+        match findById "scroll" layoutBox with
+        | None -> false, "missing scroll box"
+        | Some scrollBox ->
+            let scrollState = Map.ofList [ scrollBox.nodeId, (0.0, 145.0) ]
+            let oldScrollState = Browser.Paint.scrollState
+            try
+                Browser.Paint.setScrollState scrollState
+                let ops = Browser.Paint.paint layoutBox
+                let translations =
+                    ops
+                    |> List.choose (function
+                        | Browser.DrawOp.Translate (tx, ty) -> Some (tx, ty)
+                        | _ -> None)
+                let close a b = abs (a - b) < 0.01
+                let hasClampedSticky =
+                    translations |> List.exists (fun (tx, ty) -> close tx 0.0 && close ty 80.0)
+                let hasUnclampedSticky =
+                    translations |> List.exists (fun (tx, ty) -> close tx 0.0 && close ty 90.0)
+                let passed = hasClampedSticky && not hasUnclampedSticky
+                passed, sprintf "scrollState=%A translations=%A" scrollState translations
+            finally
+                Browser.Paint.setScrollState oldScrollState
+    )
+
 let private testTextOverflowEllipsisRequiresClipAndNowrap () =
     test "text-overflow ellipsis requires overflow clip and nowrap" (fun () ->
         let text = "abcdefghijklmnop"
@@ -6880,6 +6928,7 @@ let runAll () =
     testMediaQueryColorSchemePreference()
     testStickyPositionParsed()
     testStickyElementScrollContainerInsets()
+    testStickyElementScrollContainerContainingBlockClamp()
     testNegativeBottomMarginCollapseTransfersOut()
     testEmptyBlockMarginsCollapseThrough()
     testNestedEmptyBlockMarginsCollapseThroughParent()
