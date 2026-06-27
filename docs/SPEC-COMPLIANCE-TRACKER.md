@@ -863,8 +863,11 @@ work (per-line/cross-inline bidi, `@layer` nesting/details, deeper quirks-mode e
   hyphenated words and URLs wrap at sensible points instead of overflowing. Visual-verified
   (a 180px box wraps `https://…/very/long/path` at slashes and `anti-disestablishmentarian`
   at the hyphen); sim 137/137. `tab-size` is now consumed in preserved whitespace layout/paint,
-  and `break-spaces` preserves spaces with per-space wrap opportunities. Still: full UAX #14 class
-  table, `hyphens`.
+  and `break-spaces` preserves spaces with per-space wrap opportunities. Manual soft hyphens now
+  participate when `hyphens:manual`/`auto` allows them: the control character is hidden in normal
+  flow, emits a visible `-` only when the chosen break is taken, and `hyphens:none` suppresses that
+  break opportunity. Verified by sim coverage (244/244). Still: full UAX #14 class table and
+  dictionary-based `hyphens:auto`.
 - [~] `@font-face` `font-weight` RANGE now parsed (`<min> <max>` → `Weight`/`WeightMax`), and a
   variable-font face is registered at the range bounds + the 400/700 stops inside it so
   exact-weight requests hit and the nearest-weight fallback covers the rest. `unicode-range` is now

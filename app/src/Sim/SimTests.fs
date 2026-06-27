@@ -4151,6 +4151,47 @@ let private testBreakSpacesPreservesAndWrapsSpaces () =
         | _ -> false, "Could not find a/b text boxes"
     )
 
+let private testSoftHyphenManualBreaksWithVisibleHyphen () =
+    test "hyphens:manual breaks at soft hyphen with visible hyphen" (fun () ->
+        let shy = string '\u00AD'
+        let html = sprintf """<html><head><style>
+            body { margin: 0; }
+            .t { width: 55px; font-family: sans-serif; font-size: 20px; line-height: 1; hyphens: manual; }
+        </style></head><body><div class="t">anti%sbody</div></body></html>""" shy
+        let root = layoutFor html 140.0
+        let boxes =
+            textBoxes root
+            |> List.choose (fun b -> b.text |> Option.map (fun t -> t, b))
+            |> List.filter (fun (t, _) -> t <> "")
+        let anti = boxes |> List.tryFind (fun (t, _) -> t = "anti")
+        let hyphen = boxes |> List.tryFind (fun (t, _) -> t = "-")
+        let body = boxes |> List.tryFind (fun (t, _) -> t = "body")
+        match anti, hyphen, body with
+        | Some (_, a), Some (_, h), Some (_, b) ->
+            let hyphenAfterAnti = abs (h.y - a.y) < 1.0 && h.x > a.x + a.width - 0.5
+            let bodyNextLine = b.y > a.y + 10.0
+            let passed = hyphenAfterAnti && bodyNextLine
+            passed, sprintf "anti=(%.1f,%.1f %.1f) hyphen=(%.1f,%.1f) body=(%.1f,%.1f)"
+                a.x a.y a.width h.x h.y b.x b.y
+        | _ -> false, sprintf "boxes=%A" (boxes |> List.map fst)
+    )
+
+let private testHyphensNoneSuppressesSoftHyphenBreak () =
+    test "hyphens:none suppresses soft hyphen break" (fun () ->
+        let shy = string '\u00AD'
+        let html = sprintf """<html><head><style>
+            body { margin: 0; }
+            .t { width: 55px; font-family: sans-serif; font-size: 20px; line-height: 1; hyphens: none; }
+        </style></head><body><div class="t">anti%sbody</div></body></html>""" shy
+        let root = layoutFor html 140.0
+        let texts =
+            textBoxes root
+            |> List.choose (fun b -> b.text)
+            |> List.filter (fun t -> t <> "")
+        let passed = texts = ["antibody"]
+        passed, sprintf "texts=%A" texts
+    )
+
 let private testSubgridColumnsInherited () =
     test "subgrid: child inherits parent column widths" (fun () ->
         // Parent: 3 columns (100px, 200px, 100px), child spans all 3 with subgrid
@@ -6446,6 +6487,8 @@ let runAll () =
     testPreWrapPreservesBlankLines()
     testTabSizeAffectsPreservedWhitespace()
     testBreakSpacesPreservesAndWrapsSpaces()
+    testSoftHyphenManualBreaksWithVisibleHyphen()
+    testHyphensNoneSuppressesSoftHyphenBreak()
 
     printfn ""
     printfn "--- Benchmark ---"

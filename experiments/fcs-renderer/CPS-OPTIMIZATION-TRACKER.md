@@ -85,6 +85,7 @@ Latest broad FCS sample:
 | `htmlLayoutShallowPartsBench`, 1 iter, after gradient border-image sources | 242.859s | 365.855s | 21.717ms | 46.05/s | 154,099,800,001,092 |
 | `htmlLayoutShallowPartsBench`, 1 iter, after border-image source completion | 246.170s | 359.336s | 31.978ms | 31.27/s | 154,099,800,001,092 |
 | `htmlLayoutShallowPartsBench`, 1 iter, after wrapped-table-row fixup | 270.849s | 390.903s | 19.883ms | 50.29/s | 154,099,800,001,092 |
+| `htmlLayoutShallowPartsBench`, 1 iter, after manual soft-hyphen breaks | 248.257s | 358.786s | 28.445ms | 35.15/s | 154,099,800,001,092 |
 
 Historical raw-float/stub diagnostic reruns before the tagged default:
 
@@ -108,13 +109,15 @@ Matching managed row:
 | `html-layout-shallow-parts`, 1 iter, after gradient border-image sources | 3.766ms | 265.52/s | 154,099,800,001,092 |
 | `html-layout-shallow-parts`, 1 iter, after border-image source completion | 3.767ms | 265.45/s | 154,099,800,001,092 |
 | `html-layout-shallow-parts`, 1 iter, after wrapped-table-row fixup | 3.919ms | 255.14/s | 154,099,800,001,092 |
+| `html-layout-shallow-parts`, 1 iter, after manual soft-hyphen breaks | 3.810ms | 262.45/s | 154,099,800,001,092 |
 
 Interpretation: the updated layout/text source bundle is now compilable and
 executable under FCS-CPS with checksum parity for this broad shallow fixture.
-Runtime is still far behind managed .NET on this row. The latest wrapped-table-row
-fixup checkpoint confirms parity survived another `IncrementalLayout.fs` source
-change (`50.29/s` vs `255.14/s`), but compile time/code size remain the real pain
-points: `10,459,276` bytes and `128,574` labels in the broad entry.
+Runtime is still far behind managed .NET on this row. The latest manual
+soft-hyphen checkpoint confirms parity survived another `TextLayout.fs` /
+`IncrementalLayout.fs` source change (`35.15/s` vs `262.45/s`), but compile
+time/code size remain the real pain points: `10,496,269` bytes and `129,320`
+labels in the broad entry.
 Current codegen inspection still
 points at the same broad shapes:
 `Browser.IncrementalLayout.layoutIncrementalWithBidi` now emits a 111,040-byte

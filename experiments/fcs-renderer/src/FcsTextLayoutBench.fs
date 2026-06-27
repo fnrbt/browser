@@ -6,7 +6,7 @@ let private scaled value =
     int64 (value * 10.0)
 
 let private seg text width height isNewline : MeasuredSegment =
-    { Text = text; Width = width; Height = height; IsNewline = isNewline }
+    { Text = text; Width = width; Height = height; IsNewline = isNewline; DiscretionaryHyphenAfter = false }
 
 let private scoreWord (index: int) (word: Word) (x: float) =
     int64 index * 101L
@@ -41,6 +41,7 @@ let private scoreMeasuredSegment (index: int) (segment: MeasuredSegment) =
     + scaled segment.Width * 23L
     + scaled segment.Height * 29L
     + (if segment.IsNewline then 31L else 0L)
+    + (if segment.DiscretionaryHyphenAfter then 37L else 0L)
 
 let private scoreMeasuredSegments (segments: MeasuredSegment list) =
     let rec loop index remaining acc =

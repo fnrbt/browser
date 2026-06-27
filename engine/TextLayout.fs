@@ -318,27 +318,36 @@ type MeasuredSegment = {
     Width: float
     Height: float
     IsNewline: bool
+    DiscretionaryHyphenAfter: bool
 }
+
+let private softHyphen = '\u00AD'
+
+let stripSoftHyphens (text: string) : string =
+    if isNull text || text.IndexOf(softHyphen) < 0 then text
+    else text.Replace(string softHyphen, "")
 
 /// Measure base text width (without letter-spacing)
 let private measureBaseWidth (style: Style) (text: string) : float =
-    Browser.FontCache.measureTextForStyle style text
+    Browser.FontCache.measureTextForStyle style (stripSoftHyphens text)
 
 /// Measure word/segment dimensions
 let measureWord (style: Style) (word: string) : Word =
     let baseWidth = measureBaseWidth style word
     let letterSpacing = style.LetterSpacing |> Option.defaultValue 0.0
-    let width = baseWidth + float (max 0 (word.Length - 1)) * letterSpacing
+    let displayText = stripSoftHyphens word
+    let width = baseWidth + float (max 0 (displayText.Length - 1)) * letterSpacing
     let height = style.FontSize * (match style.LineHeight with Some lh -> lh | None -> 1.15)
-    { Text = word; Width = width; Height = height }
+    { Text = displayText; Width = width; Height = height }
 
 /// Measure a text segment
 let measureSegment (style: Style) (segment: TextSegment) : MeasuredSegment =
     let baseWidth = measureBaseWidth style segment.Text
     let letterSpacing = style.LetterSpacing |> Option.defaultValue 0.0
-    let width = baseWidth + float (max 0 (segment.Text.Length - 1)) * letterSpacing
+    let displayText = stripSoftHyphens segment.Text
+    let width = baseWidth + float (max 0 (displayText.Length - 1)) * letterSpacing
     let height = style.FontSize * (match style.LineHeight with Some lh -> lh | None -> 1.15)
-    { Text = segment.Text; Width = width; Height = height; IsNewline = segment.IsNewline }
+    { Text = segment.Text; Width = width; Height = height; IsNewline = segment.IsNewline; DiscretionaryHyphenAfter = false }
 
 let private lineHeightOrDefault (defaultHeight: float) (segments: MeasuredSegment list) =
     match segments with
@@ -391,18 +400,42 @@ let splitAtCharBoundaries (measure: string -> float) (text: string) (maxW: float
         if start < text.Length then chunks.Add(text.Substring(start))
         List.ofSeq chunks
 
-/// Split `text` after each hyphen-minus or solidus — UAX #14 break opportunities — so a long
-/// hyphenated word or URL can wrap under normal `white-space`. The break char stays with the
-/// preceding piece; no trailing empty piece.
-let splitAtBreakOpportunities (text: string) : string list =
+type BreakPiece = {
+    Text: string
+    DiscretionaryHyphenAfter: bool
+}
+
+/// Split `text` after each hyphen-minus or solidus — UAX #14 break opportunities — and after
+/// manual soft hyphens when `hyphens` allows them. Hard break chars stay with the preceding piece;
+/// soft hyphens are hidden unless the breaker actually chooses that break.
+let splitAtBreakOpportunities (hyphens: string option) (text: string) : BreakPiece list =
+    let allowSoftHyphen =
+        match hyphens with
+        | Some "none" -> false
+        | _ -> true
     let pieces = ResizeArray<string>()
+    let discretionary = ResizeArray<bool>()
     let sb = System.Text.StringBuilder()
     for i in 0 .. text.Length - 1 do
-        sb.Append(text.[i]) |> ignore
-        if (text.[i] = '-' || text.[i] = '/') && i < text.Length - 1 then
-            pieces.Add(sb.ToString()); sb.Clear() |> ignore
-    if sb.Length > 0 then pieces.Add(sb.ToString())
-    if pieces.Count <= 1 then [text] else List.ofSeq pieces
+        if text.[i] = softHyphen then
+            if allowSoftHyphen && sb.Length > 0 && i < text.Length - 1 then
+                pieces.Add(sb.ToString())
+                discretionary.Add(true)
+                sb.Clear() |> ignore
+        else
+            sb.Append(text.[i]) |> ignore
+            if (text.[i] = '-' || text.[i] = '/') && i < text.Length - 1 then
+                pieces.Add(sb.ToString())
+                discretionary.Add(false)
+                sb.Clear() |> ignore
+    if sb.Length > 0 then
+        pieces.Add(sb.ToString())
+        discretionary.Add(false)
+    if pieces.Count = 0 then
+        [{ Text = stripSoftHyphens text; DiscretionaryHyphenAfter = false }]
+    else
+        [ for i in 0 .. pieces.Count - 1 ->
+            { Text = stripSoftHyphens pieces.[i]; DiscretionaryHyphenAfter = discretionary.[i] } ]
 
 // ===========================================================================
 // Shared line-breaking core
@@ -434,6 +467,8 @@ type BreakItem<'p> =
       IsBr: bool              // forced line break (<br>)
       BrAscent: float         // ascent reserved for an otherwise-empty <br> line
       BrDefaultHeight: float  // line-height reserved for an otherwise-empty <br> line
+      BreakSuffixWidth: float // discretionary suffix emitted only when a line breaks after this item
+      BreakSuffixPayload: 'p option
       Payload: 'p }
 
 /// One produced line. Items carry their natural x within the line (no alignment
@@ -451,7 +486,8 @@ type BreakLine<'p> =
 let breakItem (width: float) (above: float) (below: float) (payload: 'p) : BreakItem<'p> =
     { Width = width; MarginLeft = 0.0; MarginRight = 0.0; Above = above; Below = below
       StrutAbove = 0.0; StrutBelow = 0.0; LeadingSpace = 0.0; TrailingSpace = 0.0
-      IsSignal = false; IsBr = false; BrAscent = 0.0; BrDefaultHeight = 0.0; Payload = payload }
+      IsSignal = false; IsBr = false; BrAscent = 0.0; BrDefaultHeight = 0.0
+      BreakSuffixWidth = 0.0; BreakSuffixPayload = None; Payload = payload }
 
 /// Greedy break. `widthAt y lineHeight -> (availWidth, leftOffset)` answers the
 /// available band at a vertical position (float-aware for the inline FC, constant
@@ -468,7 +504,15 @@ let breakIntoLines (items: BreakItem<'p> list)
     let mutable lineDescent = 0.0
     let mutable currentY = startY
     let mutable pendingSpace = 0.0
+    let mutable currentBreakSuffix : ('p * float * float) option = None
     let currentLineHeight () = if lineAscent + lineDescent > 0.0 then lineAscent + lineDescent else 20.0
+    let applyBreakSuffix () =
+        match currentBreakSuffix with
+        | Some (payload, width, x) ->
+            currentLine <- (payload, x) :: currentLine
+            currentX <- currentX + width
+            currentBreakSuffix <- None
+        | None -> ()
     let finishLine () =
         if not (List.isEmpty currentLine) || lineAscent + lineDescent > 0.0 then
             let (availW, leftOff) = widthAt currentY (currentLineHeight ())
@@ -481,12 +525,14 @@ let breakIntoLines (items: BreakItem<'p> list)
             currentX <- 0.0
             lineAscent <- 0.0
             lineDescent <- 0.0
+            currentBreakSuffix <- None
     for item in items do
         if item.IsSignal then
             // Whitespace-only run that collapsed to zero width: record the pending
             // space and keep the marker in the line so it survives relayout.
             pendingSpace <- max pendingSpace item.LeadingSpace
             currentLine <- (item.Payload, currentX) :: currentLine
+            currentBreakSuffix <- None
         elif item.IsBr then
             if List.isEmpty currentLine then
                 lineAscent <- max lineAscent item.BrAscent
@@ -498,6 +544,7 @@ let breakIntoLines (items: BreakItem<'p> list)
             let totalChildWidth = item.Width + item.MarginLeft + item.MarginRight + interElementSpace
             let (availW0, _) = widthAt currentY (currentLineHeight ())
             if currentX > 0.0 && currentX + totalChildWidth > availW0 then
+                applyBreakSuffix ()
                 finishLine ()
             // Too wide even for an empty line beside floats: drop below the shortest float.
             let mutable attempts = 0
@@ -514,6 +561,9 @@ let breakIntoLines (items: BreakItem<'p> list)
             lineAscent <- max lineAscent item.StrutAbove
             lineDescent <- max lineDescent item.StrutBelow
             pendingSpace <- item.TrailingSpace
+            currentBreakSuffix <-
+                item.BreakSuffixPayload
+                |> Option.map (fun payload -> (payload, item.BreakSuffixWidth, currentX))
     finishLine ()
     List.ofSeq lines
 
@@ -522,9 +572,11 @@ let private breakWordAtChars (style: Style) (text: string) (maxWidth: float) (le
     if text.Length = 0 then []
     else
         let height = style.FontSize * (match style.LineHeight with Some lh -> lh | None -> 1.15)
-        let measure (s: string) = measureBaseWidth style s + float (max 0 (s.Length - 1)) * letterSpacing
+        let measure (s: string) =
+            let displayText = stripSoftHyphens s
+            measureBaseWidth style displayText + float (max 0 (displayText.Length - 1)) * letterSpacing
         splitAtCharBoundaries measure text maxWidth
-        |> List.map (fun substr -> { Text = substr; Width = measure substr; Height = height; IsNewline = false })
+        |> List.map (fun substr -> { Text = stripSoftHyphens substr; Width = measure substr; Height = height; IsNewline = false; DiscretionaryHyphenAfter = false })
 
 /// Layout segments with word-break and overflow-wrap support
 let layoutSegmentsWithBreak (segments: MeasuredSegment list) (maxWidth: float) (align: TextAlign) (whiteSpace: WhiteSpace) (wordSpacing: float option) (defaultHeight: float) (wordBreak: WordBreak) (overflowWrap: OverflowWrap) (style: Style option) : TextLine list =
@@ -560,7 +612,10 @@ let layoutSegmentsWithBreak (segments: MeasuredSegment list) (maxWidth: float) (
 
     let finalizeLine (words: MeasuredSegment list) (width: float) (height: float) (y: float) (align: TextAlign) (isLastLine: bool) : TextLine =
         let words = List.rev words
-        let filteredWords = words |> List.filter (fun w -> w.Text.Length > 0)
+        let filteredWords =
+            words
+            |> List.map (fun w -> { w with Text = stripSoftHyphens w.Text; DiscretionaryHyphenAfter = false })
+            |> List.filter (fun w -> w.Text.Length > 0)
         let wordCount = filteredWords.Length
 
         // For the last line, use text-align-last if specified
@@ -658,23 +713,44 @@ let layoutSegmentsWithBreak (segments: MeasuredSegment list) (maxWidth: float) (
             acc.Add(List.ofSeq cur)
             List.ofSeq acc
 
-        // Prepare one run's words into break items. Over-wide words are
-        // pre-split at character boundaries (when word-break/overflow-wrap
-        // allows), exactly as the inline FC does, so the two engines agree.
+        let measureSegmentText (s: Style) (text: string) (discretionaryHyphenAfter: bool) =
+            let displayText = stripSoftHyphens text
+            let width = measureBaseWidth s displayText + float (max 0 (displayText.Length - 1)) * letterSpacing
+            let height = s.FontSize * (match s.LineHeight with Some lh -> lh | None -> 1.15)
+            { Text = displayText; Width = width; Height = height; IsNewline = false; DiscretionaryHyphenAfter = discretionaryHyphenAfter }
+
+        let splitAtOpportunitiesForSegment (seg: MeasuredSegment) =
+            match style with
+            | Some s ->
+                let pieces = splitAtBreakOpportunities s.Hyphens seg.Text
+                if pieces.Length = 1 then
+                    let p = pieces.Head
+                    let measured = measureSegmentText s p.Text p.DiscretionaryHyphenAfter
+                    [{ seg with Text = measured.Text; Width = measured.Width; DiscretionaryHyphenAfter = measured.DiscretionaryHyphenAfter }]
+                else
+                    pieces |> List.map (fun p -> measureSegmentText s p.Text p.DiscretionaryHyphenAfter)
+            | None -> [{ seg with Text = stripSoftHyphens seg.Text; DiscretionaryHyphenAfter = false }]
+
+        // Prepare one run's words into break items. Words are first split at real
+        // UAX/manual opportunities, then over-wide pieces are pre-split at character
+        // boundaries when word-break/overflow-wrap allows.
         let buildItemsForRun (run: MeasuredSegment list) : BreakItem<MeasuredSegment> list =
             let items = ResizeArray<BreakItem<MeasuredSegment>>()
             let mutable prevWord : MeasuredSegment option = None
             let explicitSpaces = whiteSpace = BreakSpaces
             for seg in run do
                 if seg.Text.Length = 0 then () else
+                let opportunityParts = splitAtOpportunitiesForSegment seg
                 let parts =
-                    if shouldBreakWords && seg.Width > maxWidth && seg.Text.Length > 1 then
-                        match style with
-                        | Some s ->
-                            let broken = breakWordAtChars s seg.Text maxWidth letterSpacing
-                            if broken.Length <= 1 then [seg] else broken
-                        | None -> [seg]
-                    else [seg]
+                    opportunityParts
+                    |> List.collect (fun part ->
+                        if shouldBreakWords && part.Width > maxWidth && part.Text.Length > 1 then
+                            match style with
+                            | Some s ->
+                                let broken = breakWordAtChars s part.Text maxWidth letterSpacing
+                                if broken.Length <= 1 then [part] else broken
+                            | None -> [part]
+                        else [part])
                 parts |> List.iteri (fun k part ->
                     // Inter-word space: a single space, except suppressed between
                     // two adjacent single CJK characters, and zero between the
@@ -686,12 +762,18 @@ let layoutSegmentsWithBreak (segments: MeasuredSegment list) (maxWidth: float) (
                             match prevWord with
                             | None -> 0.0
                             | Some pw -> if isSingleCJK pw.Text && isSingleCJK part.Text then 0.0 else spaceWidth
+                    let breakSuffix =
+                        match part.DiscretionaryHyphenAfter, style with
+                        | true, Some s -> Some (measureSegmentText s "-" false)
+                        | _ -> None
                     items.Add
                         { Width = part.Width; MarginLeft = 0.0; MarginRight = 0.0
                           Above = part.Height; Below = 0.0
                           StrutAbove = 0.0; StrutBelow = 0.0
                           LeadingSpace = leading; TrailingSpace = 0.0
                           IsSignal = false; IsBr = false; BrAscent = 0.0; BrDefaultHeight = 0.0
+                          BreakSuffixWidth = breakSuffix |> Option.map (fun s -> s.Width) |> Option.defaultValue 0.0
+                          BreakSuffixPayload = breakSuffix
                           Payload = part })
                 prevWord <- List.tryLast parts
             List.ofSeq items
@@ -732,7 +814,7 @@ let layoutSegments (segments: MeasuredSegment list) (maxWidth: float) (align: Te
 /// Layout words into lines with wrapping (legacy interface)
 let layoutWords (words: Word list) (maxWidth: float) (align: TextAlign) (whiteSpace: WhiteSpace) (wordSpacing: float option) : TextLine list =
     // Convert Words to MeasuredSegments
-    let segments = words |> List.map (fun w -> { Text = w.Text; Width = w.Width; Height = w.Height; IsNewline = false })
+    let segments = words |> List.map (fun w -> { Text = w.Text; Width = w.Width; Height = w.Height; IsNewline = false; DiscretionaryHyphenAfter = false })
     let defaultHeight = words |> List.tryHead |> Option.map (fun w -> w.Height) |> Option.defaultValue 16.0
     layoutSegments segments maxWidth align whiteSpace wordSpacing defaultHeight
 

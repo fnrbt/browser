@@ -631,15 +631,27 @@ let private charBreakTextBox (box: MLayoutBox) (maxW: float) : MLayoutBox list =
     | chunks -> chunks |> List.map (fun s -> { box with text = Some s; width = measure s })
 
 /// Split an over-wide text word at UAX #14 break opportunities — after a hyphen-minus or a
-/// solidus (`/`) — so a long hyphenated word or URL wraps at sensible points under normal
-/// `white-space` instead of overflowing. The break char stays with the preceding piece.
+/// solidus (`/`) and after allowed manual soft hyphens — so a long hyphenated word or URL wraps
+/// at sensible points under normal `white-space` instead of overflowing.
 let private breakAtOpportunities (box: MLayoutBox) : MLayoutBox list =
     let text = box.text |> Option.defaultValue ""
     // Shared with the pure-text path (TextLayout.splitAtBreakOpportunities) so UAX #14
-    // hyphen/solidus breaking matches in both line engines.
-    match TextLayout.splitAtBreakOpportunities text with
-    | [_] -> [box]
-    | pieces -> pieces |> List.map (fun s -> { box with text = Some s; width = Browser.FontCache.measureTextForStyle box.style s })
+    // hyphen/solidus/soft-hyphen breaking matches in both line engines.
+    match TextLayout.splitAtBreakOpportunities box.style.Hyphens text with
+    | [piece] when not piece.DiscretionaryHyphenAfter ->
+        [{ box with text = Some piece.Text; width = Browser.FontCache.measureTextForStyle box.style piece.Text }]
+    | pieces ->
+        pieces
+        |> List.map (fun piece ->
+            let attrs =
+                if piece.DiscretionaryHyphenAfter then
+                    box.attrs |> Map.add "__browser-discretionary-hyphen-after" "1"
+                else
+                    box.attrs |> Map.remove "__browser-discretionary-hyphen-after"
+            { box with
+                text = Some piece.Text
+                attrs = attrs
+                width = Browser.FontCache.measureTextForStyle box.style piece.Text })
 
 let buildLineBoxesWithFloatsAndLast
     (children: MLayoutBox list)
@@ -794,9 +806,10 @@ let buildLineBoxesWithFloatsAndLast
                 let signalBox = TextRun (" ", child.style, 0.0, 0.0, childBaseline, child.nodeId)
                 Some { TextLayout.breakItem 0.0 0.0 0.0 signalBox with IsSignal = true; LeadingSpace = leadingSpace }
             else
+                let textContent = child.text |> Option.defaultValue "" |> TextLayout.stripSoftHyphens
                 let inlineBox =
                     if child.tag = "text" then
-                        TextRun (child.text |> Option.defaultValue "", child.style, childWidth, childHeight, childBaseline, child.nodeId)
+                        TextRun (textContent, child.style, childWidth, childHeight, childBaseline, child.nodeId)
                     else
                         InlineElement (child, childBaseline)
                 // Every line box reserves the font "strut". A line whose only content
@@ -808,11 +821,18 @@ let buildLineBoxesWithFloatsAndLast
                         let strutAsc = textBaseline child.style
                         (strutAsc, max 0.0 (strutH - strutAsc))
                     else (0.0, 0.0)
+                let breakSuffix =
+                    if child.tag = "text" && child.attrs |> Map.containsKey "__browser-discretionary-hyphen-after" then
+                        let hyphenWidth = Browser.FontCache.measureTextForStyle child.style "-"
+                        Some (TextRun ("-", child.style, hyphenWidth, childHeight, childBaseline, child.nodeId), hyphenWidth)
+                    else None
                 Some { Width = childWidth; MarginLeft = marginLeft; MarginRight = marginRight
                        Above = childAbove; Below = childBelow
                        StrutAbove = strutAbove; StrutBelow = strutBelow
                        LeadingSpace = leadingSpace; TrailingSpace = trailingSpace
                        IsSignal = false; IsBr = false; BrAscent = 0.0; BrDefaultHeight = 0.0
+                       BreakSuffixWidth = breakSuffix |> Option.map snd |> Option.defaultValue 0.0
+                       BreakSuffixPayload = breakSuffix |> Option.map fst
                        Payload = inlineBox })
 
     // Float-aware available-width band, and drop-below-shortest-float, for the breaker.

@@ -58,12 +58,13 @@ let private syntheticWidth (text: string) =
 
 let private measureTextSegment (segment: TextSegment) : MeasuredSegment =
     if segment.IsNewline then
-        { Text = ""; Width = 0.0; Height = 18.0; IsNewline = true }
+        { Text = ""; Width = 0.0; Height = 18.0; IsNewline = true; DiscretionaryHyphenAfter = false }
     else
         { Text = segment.Text
           Width = syntheticWidth segment.Text
           Height = 18.0 + float (segment.Text.Length % 2)
-          IsNewline = false }
+          IsNewline = false
+          DiscretionaryHyphenAfter = false }
 
 let rec private collectTextSegments node =
     match node with
@@ -357,6 +358,7 @@ let private scoreMeasuredSegment (index: int) (segment: MeasuredSegment) =
     + scaled segment.Width * 23L
     + scaled segment.Height * 29L
     + (if segment.IsNewline then 31L else 0L)
+    + (if segment.DiscretionaryHyphenAfter then 37L else 0L)
 
 let private scoreMeasuredSegments (segments: MeasuredSegment list) =
     let rec loop index remaining acc =
