@@ -487,6 +487,21 @@ let canCollapseBottomMargin (padding: BoxModel.Sides<float>) (border: BoxModel.S
     not (createsBFC style) &&
     style.Display <> Inline
 
+let canSelfCollapseEmptyBlockMargins (box: MLayoutBox) : bool =
+    let padding = box.style.BoxModel.Padding
+    let border = box.style.BoxModel.Border
+    let empty =
+        box.height = 0.0 &&
+        box.text.IsNone &&
+        (box.children |> List.forall isWhitespaceOnly)
+    empty &&
+    padding.Top = 0.0 && padding.Bottom = 0.0 &&
+    border.Top.Width = 0.0 && border.Bottom.Width = 0.0 &&
+    (box.style.Height.IsNone || box.style.Height = Some 0.0) &&
+    (box.style.BoxModel.MinHeight.IsNone || box.style.BoxModel.MinHeight = Some 0.0) &&
+    not (createsBFC box.style) &&
+    box.style.Display <> Inline
+
 /// Check if writing mode is vertical
 let isVerticalWritingMode (style: Style.Style) : bool =
     match style.WritingMode with
@@ -4025,6 +4040,13 @@ let rec private layoutIncrementalWithBidi
                                 // Check if parent can collapse margins with first/last child
                                 let parentCollapsesTop = canCollapseTopMargin padding border style
                                 let parentCollapsesBottom = canCollapseBottomMargin padding border style
+                                let childSelfCollapses = canSelfCollapseEmptyBlockMargins childBox
+                                let childTopMargin =
+                                    if childSelfCollapses then collapseMargins childMargin.Top childMargin.Bottom
+                                    else childMargin.Top
+                                let childBottomMargin =
+                                    if childSelfCollapses then 0.0
+                                    else childMargin.Bottom
 
                                 // Margin collapse (handles negative margins, not just max).
                                 let collapsedMargin =
@@ -4032,12 +4054,12 @@ let rec private layoutIncrementalWithBidi
                                         // The first child's top margin collapses with the parent's
                                         // and transfers OUT onto the parent's own outer top margin,
                                         // so the parent positions by max(own, child) — not 0.
-                                        outerMarginTop <- collapseMargins style.BoxModel.Margin.Top childMargin.Top
+                                        outerMarginTop <- collapseMargins style.BoxModel.Margin.Top childTopMargin
                                         0.0
                                     elif isFirstChild then
-                                        childMargin.Top  // First child but parent has padding/border
+                                        childTopMargin  // First child but parent has padding/border
                                     else
-                                        collapseMargins prevMarginBottom childMargin.Top  // Collapse with previous sibling
+                                        collapseMargins prevMarginBottom childTopMargin  // Collapse with previous sibling
 
                                 // Subtract the previous margin (already added) and add collapsed margin
                                 let effectiveTopMargin =
@@ -4156,8 +4178,13 @@ let rec private layoutIncrementalWithBidi
                                 positionedItems.Add(finalChild)
 
                                 y <- y + finalChild.height
-                                prevMarginBottom <- childMargin.Bottom
-                                y <- y + childMargin.Bottom  // Will be collapsed with next sibling
+                                let pendingBottomMargin =
+                                    if childSelfCollapses then
+                                        if isFirstChild && parentCollapsesTop then childTopMargin
+                                        else collapsedMargin
+                                    else childBottomMargin
+                                prevMarginBottom <- pendingBottomMargin
+                                y <- y + (if childSelfCollapses && not (isFirstChild && parentCollapsesTop) then 0.0 else pendingBottomMargin)
                                 maxWidth <- max maxWidth (childBox.width + childMargin.Left + childMargin.Right)
                                 isFirstChild <- false
 
