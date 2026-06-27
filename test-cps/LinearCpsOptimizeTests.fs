@@ -566,6 +566,31 @@ let private testFreshFSharpArrayProjectionForwards () =
          && countPrim getPrim optimized.Main = 0
          && bindsConstThenHalts 22L optimized.Main)
 
+let private testFreshFSharpArrayKnownLengthProjectionForwards () =
+    let arr = ("arr", 11)
+    let value = ("value", 11)
+    let getPrim = LBuiltin "fsharp_array_get_index_raw_known_length"
+    let program: CPS.CpsProgram =
+        { Functions = []
+          Main =
+            CPS.CpsLetPrim(
+                arr,
+                CPS.CpsBuiltin "fsharp_array_new:gc=0",
+                [CPS.CpsConst 11L; CPS.CpsConst 22L],
+                CPS.CpsLetPrim(
+                    value,
+                    CPS.CpsBuiltin "fsharp_array_get_index_raw_known_length",
+                    [CPS.CpsVar arr; CPS.CpsConst 1L; CPS.CpsConst 2L],
+                    CPS.CpsHalt(CPS.CpsVar value))) }
+    let optimized =
+        withEnv "JS_LINEAR_FSHARP_AGG" "1" (fun () -> linearizeProgram program)
+
+    expect
+        "linear CPS forwards fresh F# known-length array element reads"
+        (countPrim (LBuiltin "fsharp_array_new:gc=0") optimized.Main = 0
+         && countPrim getPrim optimized.Main = 0
+         && bindsConstThenHalts 22L optimized.Main)
+
 let private testFreshFSharpArrayLengthForwards () =
     let arr = ("arr", 8)
     let len = ("len", 8)
@@ -742,6 +767,7 @@ let runAll () =
       testLoopInvariantStringLengthHoist
       testLoopVariantStringLengthNotHoisted
       testFreshFSharpArrayProjectionForwards
+      testFreshFSharpArrayKnownLengthProjectionForwards
       testFreshFSharpArrayLengthForwards
       testFreshFSharpPrivateUncheckedFieldGetForwards
       testFreshFSharpPrivateUnionTagForwards

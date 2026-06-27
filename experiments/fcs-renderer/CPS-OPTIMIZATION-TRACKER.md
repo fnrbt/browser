@@ -658,6 +658,13 @@ lifetime boundaries. When a fresh array length is known but the index range is
 not, LowIR rewrites the read to `fsharp_array_get_index_raw_known_length`; when
 the index range is proven in-bounds, it rewrites to the existing unchecked raw
 read. This does not apply to shared arrays, JS arrays, or pinned ABI data.
+Linear fresh-aggregate projection coverage now also includes
+`fsharp_array_get_index_raw_known_length` when both the index and length are
+literal and the known length matches the fresh constructor slot count. This is a
+contract/coverage fix for the internal known-length read form; current FCS
+frontend lowering does not emit that builtin directly, so it was verified with
+focused linear tests and the FCS layout compiler build rather than treated as a
+broad layout speed claim.
 Focused linear/LowIR tests cover scalar element forwarding, length forwarding,
 known-length checked reads, and range-proven unchecked reads. The direct
 OpenType byte-array probes now hit this generic path; the higher-level reader
