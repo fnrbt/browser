@@ -106,6 +106,24 @@ lowering/build timing row only, not a new runtime throughput row. Remaining
 large compile costs are source-DCE (`43.311s`) and HighLang module optimization
 (`54.692s`).
 
+HighLang optimizer timing follow-up, 2026-06-27: `JS_HL_OPT_TIMING=1` now
+reports fixed-point pass timing, and large `LetRec` nodes report gated subphase
+timing. On the broad layout bundle, equality comparison is not the cost:
+`compareMs` is `0-8ms`. The four default passes all still change the tree, and
+the pass rewrite times were `9.969s`, `13.412s`, `13.400s`, and `16.823s`.
+Within the large top-level `LetRec`, almost all of that is recursive child
+optimization of function bodies (`7.752s`, `10.394s`, `10.587s`, `13.660s`);
+inline candidate collection, call inlining, list-wrapper rewrites, and pruning
+are small by comparison. `JS_HL_OPT_MAX_PASSES` is now an explicit experiment
+knob. With `JS_HL_OPT_MAX_PASSES=2`, the broad checksum still matches
+`154,099,800,001,092`, source lower time drops from `275.312s` to `183.042s`,
+and HighLang module optimization drops from about `53.6s` to `23.6s`. It is not
+a default keeper yet: native compile moved to `280.794s` (`cps=200.022s`,
+`linearity=10.517s`, `lower=29.064s`, `codegen=41.178s`), code remains about
+`11.053MB` / `131,822` labels, and the one-iteration runtime sample was
+`24.95/s`. Treat the two-pass mode as an iteration-speed knob pending repeated
+runtime/code-shape comparison.
+
 Latest HTML layout coverage adds parser/CSS/mutable-DOM component probes over
 the wider layout source set. FCS now matches managed .NET checksums for
 HTML parse discard (`1`), root-case (`307`), full immutable DOM score
@@ -235,9 +253,8 @@ compile bottleneck. FCS source lower time (`lowerMs=275.312s`) and CPS
 construction for the layout-sized source bundle are now the dominant iteration
 costs. The subsequent alias-cache timing-only run cuts HighLang build time to
 `213.712s`; run a full `--benchmark-fcs-layout-entry-many` sample before adding
-a new throughput row.
-The
-earlier scalar-CJK checkpoint measured `125.52/s` versus managed `262.13/s`;
+a new throughput row. The earlier scalar-CJK checkpoint measured `125.52/s`
+versus managed `262.13/s`;
 this fixture's single-run runtime is noisy, but compile time/code size remain
 the real pain points: `11,035,335` bytes, `131,833` labels, and 813 functions
 in the broad entry.
