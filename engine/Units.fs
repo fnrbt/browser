@@ -21,6 +21,8 @@ type Context = {
     ContainingWidth: float option
     /// Parent height (for % in heights)
     ContainingHeight: float option
+    /// HTML document quirks mode: 0 = no-quirks, 1 = quirks, 2 = limited-quirks.
+    QuirksMode: int
     /// Nearest query container inline/width axis in px (for cqw/cqi/cqmin/cqmax)
     QueryContainerWidth: float option
     /// Nearest query container block/height axis in px (for cqh/cqb/cqmin/cqmax)
@@ -49,6 +51,7 @@ module Context =
         ViewportHeight = 600.0
         ContainingWidth = None
         ContainingHeight = None
+        QuirksMode = 0
         QueryContainerWidth = None
         QueryContainerHeight = None
         ChRatio = 0.5   // Typical for proportional fonts

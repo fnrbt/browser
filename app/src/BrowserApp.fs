@@ -162,6 +162,7 @@ module NavigationHistory =
 
 type TabState = {
     mutable DomRoot: Browser.MutableDom.DomNode option
+    mutable QuirksMode: int
     mutable Stylesheet: Browser.CssParser.StyleSheet
     mutable LayoutRoot: Browser.IncrementalLayout.MLayoutBox option
     mutable LayoutCache: Browser.IncrementalLayout.LayoutCache
@@ -196,6 +197,7 @@ type TabState = {
 
 let private createTabState () : TabState = {
     DomRoot = None
+    QuirksMode = 0
     Stylesheet = Browser.StyleService.parseStylesheet ""
     LayoutRoot = None
     LayoutCache = Map.empty
@@ -775,7 +777,7 @@ let private loadContent (state: BrowserState) (baseUrl: string) (html: string) =
         logLoadStage "preparseScripts"
         if System.Environment.GetEnvironmentVariable("JS_BRIDGE_DEBUG") = "1" then
             eprintfn "[js-bridge] scripts found: %d (from %d entries)" scripts.Length scriptEntries.Length
-        let dom = Browser.DomService.parseHtml html
+        let dom, quirksMode = Browser.DomService.parseHtmlWithQuirks html
         let factory = Browser.MutableDomService.createFactory()
         let mutableRoot = Browser.MutableDomService.fromDomNode factory dom
 
@@ -988,6 +990,7 @@ let private loadContent (state: BrowserState) (baseUrl: string) (html: string) =
             queued.Length
 
         tab.DomRoot <- Some mutableRoot
+        tab.QuirksMode <- quirksMode
         tab.Stylesheet <- stylesheet
         BrowserDomBridge.setStyleContext stylesheet (Some mutableRoot)
 
@@ -1449,7 +1452,7 @@ let private updateContent (state: BrowserState) (width: int) (height: int) =
                 match sw with
                 | Some sw -> eprintfn "[browse-timing] updateContent.%s=%dms" stage sw.ElapsedMilliseconds
                 | None -> ()
-            let ctx = Browser.StyleService.defaultsContext
+            let ctx = { Browser.StyleService.defaultsContext with QuirksMode = tab.QuirksMode }
             let stats = Browser.LayoutService.createStats()
             let layoutWidth = float width / state.ZoomLevel
             let now = animClock.Elapsed.TotalMilliseconds
@@ -1526,12 +1529,12 @@ let private updateContent (state: BrowserState) (width: int) (height: int) =
 /// Render simple HTML content to DrawOps, then translate to Cmds (for --render)
 let private renderHtmlContent (html: string) (width: int) (height: int) : Cmd list =
     try
-        let dom = Browser.DomService.parseHtml html
+        let dom, quirksMode = Browser.DomService.parseHtmlWithQuirks html
         let factory = Browser.MutableDomService.createFactory()
         let mutableRoot = Browser.MutableDomService.fromDomNode factory dom
         let styleCss = Browser.ResourceDomService.extractStyleText dom |> String.concat "\n"
         let stylesheet = Browser.StyleService.parseStylesheet (defaultCss + "\n" + styleCss)
-        let ctx = Browser.StyleService.defaultsContext
+        let ctx = { Browser.StyleService.defaultsContext with QuirksMode = quirksMode }
         let stats = Browser.LayoutService.createStats()
         let (layoutBox, _) =
             Browser.LayoutService.layoutRoot

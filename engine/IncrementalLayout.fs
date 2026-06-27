@@ -1266,7 +1266,14 @@ let rec private layoutIncrementalWithBidi
             let c =
                 if style.FontSize = ctx.FontSize && ownLineHeight = ctx.LineHeight then ctx
                 else { ctx with FontSize = style.FontSize; LineHeight = ownLineHeight }
+            let forceQuirksRootBodyHeightBasis =
+                isRoot
+                && ctx.QuirksMode = 1
+                && (match node.kind with | ElementNode (tag, _, _, _) -> tag = "html" | _ -> false)
+                && style.Height.IsNone
             match style.Height with
+            | None when forceQuirksRootBodyHeightBasis ->
+                { c with ContainingHeight = Some ctx.ViewportHeight }
             | Some _ when c.ContainingHeight = style.Height -> c
             | h -> { c with ContainingHeight = h }
 

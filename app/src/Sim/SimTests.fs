@@ -5744,6 +5744,43 @@ let private testAbsoluteBodyPercentHeightUsesViewport () =
         | None -> false, "missing #player layout box"
     )
 
+let private testQuirksBodyPercentHeightUsesViewport () =
+    test "quirks mode lets body percentage height use viewport" (fun () ->
+        let layoutPlayerHeight doctype =
+            let html = doctype + """<html><head><style>
+                body { margin: 0; height: 100%; }
+                #player { height: 100%; width: 10px; }
+            </style></head><body><div id="player"></div></body></html>"""
+            let dom, quirksMode = Browser.HtmlParser.parseDocumentWithQuirks html
+            let factory = Browser.MutableDom.createFactory()
+            let mutableRoot = Browser.MutableDom.fromDomNode factory dom
+            let styleCss = Browser.IframeLoader.extractStyleText dom |> String.concat "\n"
+            let stylesheet = Browser.CssParser.parse styleCss
+            let ctx = { Browser.Units.Context.defaults with QuirksMode = quirksMode }
+            let stats = Browser.IncrementalLayout.createStats()
+            let (box, _) = Browser.IncrementalLayout.layoutRoot mutableRoot 640.0 360.0 stylesheet ctx Map.empty stats
+            let rec findPlayer (b: Browser.IncrementalLayout.MLayoutBox) =
+                if b.attrs.TryFind "id" = Some "player" then Some b
+                else b.children |> List.tryPick findPlayer
+            quirksMode, findPlayer box |> Option.map (fun p -> p.height) |> Option.defaultValue -1.0
+
+        let standardsMode, standardsHeight = layoutPlayerHeight "<!doctype html>"
+        let limitedMode, limitedHeight =
+            layoutPlayerHeight "<!doctype html public \"-//W3C//DTD XHTML 1.0 Frameset//EN\">"
+        let quirksMode, quirksHeight = layoutPlayerHeight "<!doctype foo>"
+        let passed =
+            standardsMode = 0
+            && limitedMode = 2
+            && quirksMode = 1
+            && standardsHeight < 1.0
+            && limitedHeight < 1.0
+            && abs(quirksHeight - 360.0) < 1.0
+        passed,
+        sprintf
+            "modes=(%d,%d,%d) playerHeights=(%.0f,%.0f,%.0f)"
+            standardsMode limitedMode quirksMode standardsHeight limitedHeight quirksHeight
+    )
+
 let private testInsertAdjacentHtmlParsesNodes () =
     test "insertAdjacentHTML: parse HTML into DOM nodes" (fun () ->
         // Test the HTML parsing + insertion logic directly (same approach as the bridge handler)
@@ -6220,6 +6257,7 @@ let runAll () =
     testInterpolateAtTimeMultiProperty()
     testAnimStyleOverridesAffectsLayout()
     testAbsoluteBodyPercentHeightUsesViewport()
+    testQuirksBodyPercentHeightUsesViewport()
 
     printfn ""
     printfn "--- DOM Operations ---"

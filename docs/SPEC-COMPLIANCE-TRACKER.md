@@ -42,15 +42,15 @@ Risky refactors are developed on `spec-compliance-experimental` (branched off
   (`150px/60px` ellipse, `90px/25px` wide corners, `40px` circular control). Borders still
   use the horizontal radius (elliptical border strokes TODO).
 
-Still on the risky list / incomplete: table layout, RTL/bidi, `@layer` ordering, and the
-remaining layout hooks for quirks mode. WHATWG HTML tree construction itself has landed.
+Still on the risky list / incomplete: table layout, RTL/bidi, `@layer` ordering, and deeper
+quirks-mode layout/paint edge cases. WHATWG HTML tree construction itself has landed, and the
+detected quirks mode is now consumed by root/body percentage-height layout.
 
-**Regression gate found.** `--test` runs the **sim/layout tests first** (163/163 passing on this
-branch — my changes cause no layout regressions) and storage (all passing) before the JS-runtime
-tests. The JS-runtime / chrome / dom-fixture failures (~10) are all the in-progress CPS refactor's
-JS-engine issues (Timer/microtask globals, DOM bridge), unrelated to any CSS/layout change here.
-The `Linearity.fs:5657` FailFast is intermittent — re-run `--test` and read the sim summary
-("Results: N/N passed") as the layout-regression gate.
+**Regression gate found.** `--test` runs the **sim/layout tests first** (232/232 passing on this
+branch — current layout/spec changes cause no sim regressions) and storage (all passing) before the
+JS-runtime tests. The JS-runtime / chrome / dom-fixture failures are currently in-progress
+thin-DOM / baseline-await / microtask issues, unrelated to CSS/layout changes here. The current
+full `--test` run later aborts in BaselineV4 lazy await materialization after the sim gate passes.
 
 ## Progress (2026-06-23, branch `spec-compliance-fixes`)
 
@@ -88,7 +88,7 @@ screenshot-verified in the headed browser. The remaining open items are predomin
 layout/paint geometry (`position:sticky` clamp/insets, advanced float interactions, table layout,
 anonymous table boxes), render changes needing storage/type + Paint work (full background shorthand
 layer parsing beyond box keywords, elliptical border strokes), or larger semantic
-work (per-line/cross-inline bidi, `@layer` nesting/details, quirks-mode layout consumption).
+work (per-line/cross-inline bidi, `@layer` nesting/details, deeper quirks-mode edge cases).
 
 ---
 
@@ -158,9 +158,12 @@ work (per-line/cross-inline bidi, `@layer` nesting/details, quirks-mode layout c
   detection verified on 5 cases). Verified more spec-correct than the old builder on a 25-snippet
   A/B diff (adoption agency clones formatting across blocks, implicit `tbody`, `<h2>` closes `<h1>`,
   button scope, head always present), the `<b>a<i>b<u>c</b>d</i>e</u>f` adoption torture test
-  matches html5lib, and a table/adoption/list page renders correctly. 137/137 sim.
-  Follow-up (small): wire the detected quirks mode into layout (currently detected + exposed but not
-  yet consumed); full template-content document fragment + full foreign attribute adjustment.
+  matches html5lib, and a table/adoption/list page renders correctly. The detected quirks mode is
+  now carried through the browser layout context; full quirks mode lets body percentage heights
+  resolve from the viewport when `html` is auto-height, while no-quirks and limited-quirks stay on
+  the standards path. Verified by sim (`quirks mode lets body percentage height use viewport`,
+  232/232 sim). Follow-up: full template-content document fragment + full foreign attribute
+  adjustment, plus deeper quirks layout/paint edge cases.
 - [x] **R5 — Duplicated subsystems (text line-breaking).** UA-default scaling FIXED (headings use
   `em` in the UA sheet). The two parallel line engines are **unified**: there is now ONE greedy
   line-breaker, `TextLayout.breakIntoLines`, parameterized over an opaque payload and two float
@@ -256,8 +259,9 @@ work (per-line/cross-inline bidi, `@layer` nesting/details, quirks-mode layout c
   generate no box and are skipped in inline grouping/flatten, so layout/whitespace is unchanged
   (visual-verified: inline text with interspersed comments stays on one line). DOCTYPE tokens are
   parsed into `TDoctype`, and `parseDocumentWithQuirks` exposes the detected no-quirks/quirks/
-  limited-quirks flag. Sim covers preserved comment nodes plus standards/quirks/limited doctypes
-  (sim 189/189).
+  limited-quirks flag. The browser load/render paths now pass that flag into layout context. Sim
+  covers preserved comment nodes plus standards/quirks/limited doctypes and root/body quirks
+  percentage-height consumption (sim 232/232).
 - [x] Self-closing `/` on non-void HTML elements. **(experimental branch)** **`<div/>…</div>` no
   longer drops its children: the `/` is now honored only for foreign (SVG/MathML) elements and void
   HTML elements; on a non-void HTML element it is ignored (HTML has no self-closing syntax), so the

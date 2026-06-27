@@ -2,6 +2,7 @@ namespace Browser
 
 module DomService =
     let parseHtml = Browser.HtmlParser.parse
+    let parseHtmlWithQuirks = Browser.HtmlParser.parseDocumentWithQuirks
     let serializeNode = Browser.MutableDom.serializeNode
     let serializeInnerHtml = Browser.MutableDom.serializeInnerHTML
     let serializeOuterHtml = Browser.MutableDom.serializeOuterHTML
