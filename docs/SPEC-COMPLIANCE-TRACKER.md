@@ -46,11 +46,11 @@ Still on the risky list / incomplete: table layout, RTL/bidi, `@layer` ordering,
 quirks-mode layout/paint edge cases. WHATWG HTML tree construction itself has landed, and the
 detected quirks mode is now consumed by root/body percentage-height layout.
 
-**Regression gate found.** `--test` runs the **sim/layout tests first** (232/232 passing on this
+**Regression gate found.** `--test` runs the **sim/layout tests first** (235/235 passing on this
 branch — current layout/spec changes cause no sim regressions) and storage (all passing) before the
 JS-runtime tests. The JS-runtime / chrome / dom-fixture failures are currently in-progress
-thin-DOM / baseline-await / microtask issues, unrelated to CSS/layout changes here. The current
-full `--test` run later aborts in BaselineV4 lazy await materialization after the sim gate passes.
+thin-DOM / baseline-await / microtask issues, unrelated to CSS/layout changes here. The latest
+verification run was stopped after the sim gate while entering chrome/runtime tests.
 
 ## Progress (2026-06-23, branch `spec-compliance-fixes`)
 
@@ -755,9 +755,11 @@ work (per-line/cross-inline bidi, `@layer` nesting/details, deeper quirks-mode e
   are shared across groups. Verified by focused Engine.dll FSI geometry probe; app build passes.
   Direct table-cell runs inside an explicit `display:table` now also form anonymous rows instead of
   being dropped when a sibling table-row exists; the table grid shares columns across those anonymous
-  and explicit rows. Verified by focused Engine.dll FSI geometry probe; app build passes. Still
-  missing: fuller wrapper synthesis for malformed table trees and other full anonymous table-object
-  cases.
+  and explicit rows. Direct `display:table-cell` children inside a `display:table-row-group` now
+  synthesize anonymous rows in both the explicit-table collector and the block-flow anonymous wrapper
+  path, so they share column widths with sibling explicit rows. Verified by focused sim coverage
+  (235/235); app and FCS layout compiler builds pass. Still missing: fuller wrapper synthesis for
+  malformed table trees and other full anonymous table-object cases.
 - [~] Cell `vertical-align:baseline` now aligns same-row, non-rowspan cell content on the first text
   baseline, growing the row if the shared baseline/descent needs more height; verified by mixed-font
   table-cell regression. **`empty-cells` now honored (experimental): in separate-border mode an empty

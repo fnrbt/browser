@@ -210,6 +210,15 @@ let isWhitespaceOnly (box: MLayoutBox) : bool =
      | Some t -> t.Trim().Length = 0
      | None -> true)
 
+let private anonymousTableRowFromCells (source: MLayoutBox) (cells: MLayoutBox list) =
+    let rowHeight = cells |> List.map (fun cell -> cell.height) |> List.fold max 0.0
+    let rowWidth = cells |> List.sumBy (fun cell -> cell.width)
+    { source with
+        style = { source.style with Display = TableRow }
+        width = rowWidth
+        height = rowHeight
+        children = cells }
+
 let private isUnicodeBidiOverride (style: Style.Style) =
     match style.UnicodeBidi with
     | Some "bidi-override"
@@ -2591,7 +2600,6 @@ let rec private layoutIncrementalWithBidi
                         box.style.Display = TableColumn
                     let isTableColumnGroup (box: MLayoutBox) =
                         box.style.Display = TableColumnGroup
-
                     // Build grid structure from rows
                     // Flatten through <thead>/<tbody>/<tfoot> row groups to find <tr> elements
                     // Keep row elements for height style access
@@ -2615,9 +2623,21 @@ let rec private layoutIncrementalWithBidi
                             elif isTableRowGroup child then
                                 flushDirectCells ()
                                 if not (isCollapsed child) then
+                                    let directGroupCells = ResizeArray<MLayoutBox>()
+                                    let flushDirectGroupCells () =
+                                        if directGroupCells.Count > 0 then
+                                            let cells = directGroupCells |> List.ofSeq
+                                            allRows.Add(Some (anonymousTableRowFromCells child cells), cells)
+                                            directGroupCells.Clear()
                                     for grandchild in child.children do
-                                        if isTableRow grandchild && not (isCollapsed grandchild) then
+                                        if isTableCell grandchild then
+                                            if not (isCollapsed grandchild) then directGroupCells.Add(grandchild)
+                                        elif isTableRow grandchild && not (isCollapsed grandchild) then
+                                            flushDirectGroupCells ()
                                             allRows.Add(Some grandchild, grandchild.children |> List.filter isTableCell)
+                                        else
+                                            flushDirectGroupCells ()
+                                    flushDirectGroupCells ()
                             else
                                 flushDirectCells ()
                         flushDirectCells ()
@@ -3647,6 +3667,24 @@ let rec private layoutIncrementalWithBidi
                                             layoutInlineFormattingContextWithLast flatChildren contentWidth pad textAlign textAlignLast
                                         { block with children = mergedItems; height = max block.height mergedHeight }
 
+                        let rowsFromRowGroup (group: MLayoutBox) =
+                            let rows = ResizeArray<MLayoutBox>()
+                            let directCells = ResizeArray<MLayoutBox>()
+                            let flushDirectCells () =
+                                if directCells.Count > 0 then
+                                    rows.Add(anonymousTableRowFromCells group (directCells |> List.ofSeq))
+                                    directCells.Clear()
+                            for child in group.children do
+                                if child.style.Display = TableCell then
+                                    directCells.Add(child)
+                                elif child.style.Display = TableRow then
+                                    flushDirectCells ()
+                                    rows.Add(child)
+                                else
+                                    flushDirectCells ()
+                            flushDirectCells ()
+                            rows |> List.ofSeq
+
                         // Group children into anonymous block boxes for mixed inline/block content:
                         // Consecutive inline children form an anonymous inline formatting context,
                         // consecutive table-cell children form one anonymous table row, consecutive
@@ -3693,7 +3731,7 @@ let rec private layoutIncrementalWithBidi
                                     flushTableCellRun ()
                                     currentTableRowRun.Add(child)
                                 elif child.style.Display = TableRowGroup then
-                                    let rows = child.children |> List.filter (fun row -> row.style.Display = TableRow)
+                                    let rows = rowsFromRowGroup child
                                     if rows.IsEmpty then
                                         flushInlineRun ()
                                         flushTableCellRun ()

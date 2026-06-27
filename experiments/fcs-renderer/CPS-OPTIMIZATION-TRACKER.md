@@ -73,6 +73,7 @@ Latest broad FCS sample:
 
 | Entry | HighLang lower | compile | run | speed | checksum |
 |---|---:|---:|---:|---:|---:|
+| `htmlLayoutShallowPartsBench`, 1 iter, after row-group direct-cell fix | 241.360s | 331.145s | 22.816ms | 43.83/s | 154,099,800,001,092 |
 | `htmlLayoutShallowPartsBench`, 1 iter, after quirks/table sync | 236.001s | 335.159s | 26.948ms | 37.11/s | 154,099,800,001,092 |
 | `htmlLayoutShallowPartsBench`, 1 iter, current source/snapshot-refresh check | 250.308s | 337.677s | 31.226ms | 32.02/s | 154,099,800,001,092 |
 | `htmlLayoutShallowPartsBench`, 1 iter, private FCS aggregate projection variants | 239.497s | 329.355s | 23.090ms | 43.31/s | 154,099,800,001,092 |
@@ -89,24 +90,25 @@ Matching managed row:
 
 | Entry | run | speed | checksum |
 |---|---:|---:|---:|
+| `html-layout-shallow-parts`, 1 iter, after row-group direct-cell fix | 3.788ms | 264.03/s | 154,099,800,001,092 |
 | `html-layout-shallow-parts`, 1 iter, after quirks/table sync | 3.755ms | 266.31/s | 154,099,800,001,092 |
 | `html-layout-shallow-parts`, 1 iter, current source | 4.176ms | 239.43/s | 154,099,800,001,092 |
 | `html-layout-shallow-parts`, 1 iter | 3.758ms | 266.11/s | 154,099,800,001,092 |
 
 Interpretation: the updated layout/text source bundle is now compilable and
 executable under FCS-CPS with checksum parity for this broad shallow fixture.
-Runtime is still far behind managed .NET on this row (`37.11/s` vs `266.31/s`),
-and compile time/code size are the real pain points. The latest quirks/table
-sync check confirms parity survived the layout-source changes, but runtime
-remains in the same slow band and generated code stayed huge: `10,344,094`
-bytes and `122,183` labels in the broad entry. Current codegen inspection still
+Runtime is still far behind managed .NET on this row (`43.83/s` vs `264.03/s`),
+and compile time/code size are the real pain points. The latest row-group
+direct-cell fix confirms parity survived the layout-source changes, but runtime
+remains in the same slow band and generated code stayed huge: `10,385,253`
+bytes and `123,958` labels in the broad entry. Current codegen inspection still
 points at the same broad shapes:
-`Browser.IncrementalLayout.layoutIncrementalWithBidi` now emits a 112,176-byte
-frame, 102,515 blocks, and 1,099,731 `flattenS` calls, while
+`Browser.IncrementalLayout.layoutIncrementalWithBidi` now emits a 112,112-byte
+frame, 102,477 blocks, and 1,101,613 `flattenS` calls, while
 `Browser.Cascade.valueToStyle` still emits a 37,360-byte frame, 16,046 blocks,
 232,919 `flattenS` calls, and 263 indirect JS calls. The old root-geometry gap
-was reduced to a generic F#
-value-boundary bug: raw float bits were passed into an `UnknownValue`/generic
+was reduced to a generic F# value-boundary bug: raw float bits were passed into
+an `UnknownValue`/generic
 helper parameter and then stored in aggregate slots that expect boxed F# values.
 `adaptCallArgumentForParamShape` now boxes `RawFloat64Value` arguments when the
 callee parameter shape is unknown. Focused probes for `Sides.zero`,
