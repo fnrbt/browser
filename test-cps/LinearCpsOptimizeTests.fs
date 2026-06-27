@@ -591,6 +591,58 @@ let private testFreshFSharpArrayLengthForwards () =
          && countPrim lenPrim optimized.Main = 0
          && bindsConstThenHalts 17L optimized.Main)
 
+let private testFreshFSharpPrivateUncheckedFieldGetForwards () =
+    let tuple = ("tuple", 9)
+    let value = ("value", 9)
+    let ctorPrim = LBuiltin "fsharp_tuple_new:gc=0"
+    let getPrim = LBuiltin "fsharp_private_immutable_field_get_unchecked"
+    let program: CPS.CpsProgram =
+        { Functions = []
+          Main =
+            CPS.CpsLetPrim(
+                tuple,
+                CPS.CpsBuiltin "fsharp_tuple_new:gc=0",
+                [CPS.CpsConst 11L; CPS.CpsConst 22L],
+                CPS.CpsLetPrim(
+                    value,
+                    CPS.CpsBuiltin "fsharp_private_immutable_field_get_unchecked",
+                    [CPS.CpsVar tuple; CPS.CpsConst 1L],
+                    CPS.CpsHalt(CPS.CpsVar value))) }
+    let optimized =
+        withEnv "JS_LINEAR_FSHARP_AGG" "1" (fun () -> linearizeProgram program)
+
+    expect
+        "linear CPS forwards fresh F# unchecked private field reads"
+        (countPrim ctorPrim optimized.Main = 0
+         && countPrim getPrim optimized.Main = 0
+         && bindsConstThenHalts 22L optimized.Main)
+
+let private testFreshFSharpPrivateUnionTagForwards () =
+    let union = ("union", 10)
+    let tag = ("tag", 10)
+    let ctorPrim = LBuiltin "fsharp_union_new:Test.Union:Case:gc=0"
+    let tagPrim = LBuiltin "fsharp_private_union_tag"
+    let program: CPS.CpsProgram =
+        { Functions = []
+          Main =
+            CPS.CpsLetPrim(
+                union,
+                CPS.CpsBuiltin "fsharp_union_new:Test.Union:Case:gc=0",
+                [CPS.CpsConst 33L; CPS.CpsConst 44L],
+                CPS.CpsLetPrim(
+                    tag,
+                    CPS.CpsBuiltin "fsharp_private_union_tag",
+                    [CPS.CpsVar union],
+                    CPS.CpsHalt(CPS.CpsVar tag))) }
+    let optimized =
+        withEnv "JS_LINEAR_FSHARP_AGG" "1" (fun () -> linearizeProgram program)
+
+    expect
+        "linear CPS forwards fresh F# private union tag reads"
+        (countPrim ctorPrim optimized.Main = 0
+         && countPrim tagPrim optimized.Main = 0
+         && bindsConstThenHalts 33L optimized.Main)
+
 let private testLoopInvariantStringLengthHoist () =
     let k = ("K", 5)
     let text = ("text", 5)
@@ -691,5 +743,7 @@ let runAll () =
       testLoopVariantStringLengthNotHoisted
       testFreshFSharpArrayProjectionForwards
       testFreshFSharpArrayLengthForwards
+      testFreshFSharpPrivateUncheckedFieldGetForwards
+      testFreshFSharpPrivateUnionTagForwards
       testFieldForwardingPreservesFactsAcrossUncheckedStringRead ]
     |> List.sumBy (fun test -> test())

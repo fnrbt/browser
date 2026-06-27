@@ -73,6 +73,7 @@ Latest broad FCS sample:
 
 | Entry | HighLang lower | compile | run | speed | checksum |
 |---|---:|---:|---:|---:|---:|
+| `htmlLayoutShallowPartsBench`, 1 iter, private FCS aggregate projection variants | 239.497s | 329.355s | 23.090ms | 43.31/s | 154,099,800,001,092 |
 | `htmlLayoutShallowPartsBench`, 1 iter | 239.304s | 334.077s | 22.934ms | 43.60/s | 154,099,800,001,092 |
 
 Historical raw-float/stub diagnostic reruns before the tagged default:
@@ -90,13 +91,17 @@ Matching managed row:
 
 Interpretation: the updated layout/text source bundle is now compilable and
 executable under FCS-CPS with checksum parity for this broad shallow fixture.
-Runtime is still far behind managed .NET on this row (`43.60/s` vs `266.11/s`),
-and compile time/code size are the real pain points (`334.077s`, 10.38MB,
-121,104 labels). Current codegen inspection still points at the same broad
-shapes: `Browser.IncrementalLayout.layoutIncrementalWithBidi` emits a
-111,968-byte frame, 100,683 blocks, and 1,117,459 `flattenS` calls, while
-`Browser.Cascade.valueToStyle` emits a 37,360-byte frame, 16,026 blocks, and
-263 indirect JS calls. The old root-geometry gap was reduced to a generic F#
+Runtime is still far behind managed .NET on this row (`43.31/s` vs `266.11/s`),
+and compile time/code size are the real pain points. The latest private
+aggregate projection variant fix keeps checksum parity but is a code-shape
+cleanup, not a runtime breakthrough: compile moved from `334.077s` to
+`329.355s`, code size from 10.38MB to 10.27MB, and labels from 121,104 to
+121,024, while runtime stayed in the same band (`43.31/s`). Current codegen
+inspection still points at the same broad shapes:
+`Browser.IncrementalLayout.layoutIncrementalWithBidi` now emits a 110,576-byte
+frame, 100,059 blocks, and 1,071,379 `flattenS` calls, while
+`Browser.Cascade.valueToStyle` still emits a 37,360-byte frame, 16,026 blocks,
+and 263 indirect JS calls. The old root-geometry gap was reduced to a generic F#
 value-boundary bug: raw float bits were passed into an `UnknownValue`/generic
 helper parameter and then stored in aggregate slots that expect boxed F# values.
 `adaptCallArgumentForParamShape` now boxes `RawFloat64Value` arguments when the
@@ -112,21 +117,23 @@ can overflow the normal stack on layout-sized code during inspection, while the
 production benchmark path above remains the authoritative optimized/runtime
 check. The latest broad `htmlLayoutShallowPartsBench 1` diagnostic over the same
 source list completed with 744 functions, 167,324 CPS nodes, 17,447 CPS
-continuations, 241,929 linear nodes, and 182,355 LowIR nodes. CPS construction
-took 32.709s in that run; `layoutIncrementalWithBidi` was the largest single
-CPS function at 9.780s and 12,539 blocks. Broad builtin traffic is dominated by
-private F# aggregate reads and union tests: `fsharp_private_immutable_field_get`
-and `_unchecked` together account for 19,515 linear builtin uses,
-`fsharp_private_union_tag` for 4,445, and `fsharp_float_arith` for 3,007.
+continuations, 241,739 linear nodes, and 182,155 LowIR nodes after recognizing
+FCS-emitted private unchecked/raw field gets and private union tags in linear
+fresh-aggregate scalar replacement. CPS construction took 30.565s in that run;
+`layoutIncrementalWithBidi` was the largest single CPS function at 9.068s and
+12,539 blocks. Broad builtin traffic is still dominated by private F# aggregate
+reads and union tests: `fsharp_private_immutable_field_get` and `_unchecked`
+together account for 19,445 linear builtin uses, `fsharp_private_union_tag` for
+4,321, and `fsharp_float_arith` for 3,007.
 Direct-call counts put HTML parser stack helpers, CSS token advancement, and
 inline/layout measurement helpers at the top of the remaining traffic list.
 The function-level diagnostic extension makes the next compiler target more
 concrete. Top LowIR node owners in the same broad run were
-`layoutIncrementalWithBidi` (30,855), `valueToStyle` (12,954), `<main>`
+`layoutIncrementalWithBidi` (30,753), `valueToStyle` (12,954), `<main>`
 (11,733), `mInBody` (7,824), `expandShorthand` (3,502),
 `layoutInlineFormattingContextWithFloatsAndLast` (3,450), and `nextToken`
 (3,042). Top private aggregate/tag traffic owners were
-`layoutIncrementalWithBidi` (7,016 aggregate builtin uses), `valueToStyle`
+`layoutIncrementalWithBidi` (6,914 aggregate builtin uses), `valueToStyle`
 (2,300), `layoutInlineFormattingContextWithFloatsAndLast` (1,424), `mInBody`
 (1,203), `flattenInlineContent` (883), and `expandShorthand` (670). That points
 the next principled optimization at repeated private F# aggregate projection/tag
