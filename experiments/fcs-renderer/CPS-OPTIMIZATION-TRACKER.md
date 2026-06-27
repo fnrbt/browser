@@ -87,9 +87,8 @@ label definition. The focused `cascadeValueStyleBench 10` row still matches
 checksum `794,263`; compile time drops from `60.089s` to `30.278s`, codegen
 drops from `33.666s` to `3.600s`, and the hot `valueToStyle` live-in phase
 drops to `1.221s` (`2.220s` total including `888ms` body emission). Runtime for
-this focused run was `1,616.21/s`. This is a focused compile-speed checkpoint;
-the broad `htmlLayoutShallowPartsBench` row below has not yet been rerun after
-the codegen live-in cache.
+this focused run was `1,616.21/s`. The broad `htmlLayoutShallowPartsBench` row
+below confirms the same compile-time direction at layout-bundle scale.
 
 Latest HTML layout coverage adds parser/CSS/mutable-DOM component probes over
 the wider layout source set. FCS now matches managed .NET checksums for
@@ -154,6 +153,7 @@ Latest broad FCS sample:
 | `htmlLayoutShallowPartsBench`, 1 iter, after mixed table-caption wrapper fixup | 267.966s | 436.240s | 32.456ms | 30.81/s | 154,099,800,001,092 |
 | `htmlLayoutShallowPartsBench`, 1 iter, after mixed table-column wrapper fixup | 274.913s | 423.492s | 32.180ms | 31.08/s | 154,099,800,001,092 |
 | `htmlLayoutShallowPartsBench`, 1 iter, after SSA liveness-gated phi placement | 276.221s | 425.167s | 17.506ms | 57.12/s | 154,099,800,001,092 |
+| `htmlLayoutShallowPartsBench`, 1 iter, after codegen live-in cache | 275.312s | 269.374s | 28.418ms | 35.19/s | 154,099,800,001,092 |
 
 Historical raw-float/stub diagnostic reruns before the tagged default:
 
@@ -199,6 +199,7 @@ Matching managed row:
 | `html-layout-shallow-parts`, 1 iter, after mixed table-caption wrapper fixup | 4.111ms | 243.27/s | 154,099,800,001,092 |
 | `html-layout-shallow-parts`, 1 iter, after mixed table-column wrapper fixup | 3.826ms | 261.35/s | 154,099,800,001,092 |
 | `html-layout-shallow-parts`, 1 iter, after SSA liveness-gated phi placement | 3.843ms | 260.23/s | 154,099,800,001,092 |
+| `html-layout-shallow-parts`, 1 iter, after codegen live-in cache | 3.865ms | 258.73/s | 154,099,800,001,092 |
 
 Interpretation: the updated layout/text source bundle is now compilable and
 executable under FCS-CPS with checksum parity for this broad shallow fixture.
@@ -207,13 +208,16 @@ table column-hint, table-caption, and text-break checkpoints confirm parity
 still holds after the current spec-compliance batch. The latest mixed-caption
 wrapper checkpoint measured `30.81/s` versus managed `243.27/s`, and the latest
 mixed-column wrapper checkpoint measured `31.08/s` versus managed `261.35/s`
-(about `11.9%` of managed). The latest SSA liveness-gated phi-placement
-checkpoint measured `57.12/s` versus managed `260.23/s` (about `22.0%` of
-managed) with compile timing `cps=203.528s`, `linearity=11.192s`,
-`lower=27.592s`, `codegen=182.836s`, total `425.148s`, code `11,055,618`
-bytes and `131,911` labels. CPS construction for the huge Units function is no
-longer the dominant broad compile outlier, but codegen flattening/emission for
-large functions and the FCS frontend lower time remain major iteration costs.
+(about `11.9%` of managed). The latest codegen live-in cache checkpoint measured
+`35.19/s` versus managed `258.73/s` (about `13.6%` of managed). The one-iteration
+runtime sample is noisy and slower than the previous SSA checkpoint, but compile
+time is materially better: timing is `cps=194.705s`, `linearity=10.599s`,
+`lower=26.504s`, `codegen=37.550s`, total `269.358s`, code `11,055,618` bytes
+and `131,911` labels. The previous SSA checkpoint had `codegen=182.836s` and
+total `425.148s`, so label live-in caching removed most of the broad codegen
+compile bottleneck. FCS source lower time (`lowerMs=275.312s`) and CPS
+construction for the layout-sized source bundle are now the dominant iteration
+costs.
 The
 earlier scalar-CJK checkpoint measured `125.52/s` versus managed `262.13/s`;
 this fixture's single-run runtime is noisy, but compile time/code size remain

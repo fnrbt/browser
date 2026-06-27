@@ -817,8 +817,9 @@ work (per-line/cross-inline bidi, `@layer` nesting/details, deeper quirks-mode e
   non-semantic wrappers containing both a table-caption descendant and table-row descendants now
   expose the caption while still contributing the rows. Verified by focused sim coverage (262/262);
   app and FCS layout compiler builds pass. The broad FCS-CPS shallow layout source bundle still
-  compiles and matches the managed checksum (`154099800001092`) after the row-wrapper follow-up and
-  SSA compile-speed fix; latest FCS row is `57.12/s` versus managed .NET `260.23/s` for
+  compiles and matches the managed checksum (`154099800001092`) after the row-wrapper follow-up,
+  SSA compile-speed fix, and codegen live-in cache; latest FCS row is `35.19/s` versus managed
+  .NET `258.73/s` for
   `htmlLayoutShallowPartsBench` / `html-layout-shallow-parts` at one iteration. Still missing:
   fuller wrapper synthesis for malformed table trees and other full anonymous table-object cases.
 - [~] Cell `vertical-align:baseline` now aligns same-row, non-rowspan cell content on the first text
