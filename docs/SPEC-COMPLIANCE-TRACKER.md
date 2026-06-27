@@ -455,7 +455,7 @@ work (per-line/cross-inline bidi, `@layer` nesting/details, deeper quirks-mode e
   evaluate with dimensional consistency checks. Sim covers top-level and nested use plus invalid
   dimensional trig, missing dimensional round step, dimensional `pow()`, and mixed-type `hypot()`.
   **Angle-kind calc values now keep angles distinct from lengths: `sin()`/`cos()`/`tan()` accept
-  angles, `asin()`/`acos()`/`atan()` return angles, and `atan2()` accepts same-kind numeric/length
+  angles, `asin()`/`acos()`/`atan()` return angles, and `atan2()` accepts same-kind numeric/length/angle
   pairs and returns an angle without letting direct angles resolve as lengths.** Sim covers inverse
   trig nesting, angle-returning `atan2()`, and inverse-trig domain rejection. Still TODO: real font
   metrics for these units and some edge-domain details; corner gradients fixed 45°.

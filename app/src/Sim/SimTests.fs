@@ -3435,6 +3435,10 @@ let private testCssNestedMathFunctions () =
             match Browser.CssParser.parseValue "atan2(1px, 1px)" with
             | Browser.CssParser.Calc expr -> Browser.Units.evalCalcTyped ctx expr
             | other -> failwithf "expected Calc for atan2, got %A" other
+        let atan2AnglePair =
+            match Browser.CssParser.parseValue "atan2(1deg, 1deg)" with
+            | Browser.CssParser.Calc expr -> Browser.Units.evalCalcTyped ctx expr
+            | other -> failwithf "expected Calc for atan2 angle pair, got %A" other
         let directAngleNotLength =
             match Browser.CssParser.parseValue "asin(1)" with
             | Browser.CssParser.Calc expr -> Browser.Units.evalCalc ctx expr |> Option.isNone
@@ -3471,13 +3475,14 @@ let private testCssNestedMathFunctions () =
         && invalidPowLength
         && invalidHypotMixed
         && (atan2Angle |> Option.exists (fun (v, kind) -> kind = Browser.Units.CalcAngleValue && abs (v - 45.0) < 0.01))
+        && (atan2AnglePair |> Option.exists (fun (v, kind) -> kind = Browser.Units.CalcAngleValue && abs (v - 45.0) < 0.01))
         && directAngleNotLength
         && invalidAcosDomain
         && isPositiveInfinity positiveInfinity
         && isNegativeInfinity negativeInfinity
         && isNaN negativeNaN,
-        sprintf "nestedMin=%A nestedClamp=%A trigLength=%A inverseTrigLength=%A absLength=%A signLength=%A roundNumber=%A roundLength=%A sqrt=%A exp=%A log=%A pow=%A hypot=%A mod=%A rem=%A atan2=%A directAngleNotLength=%b invalidAcosDomain=%b posInf=%A negInf=%A negNaN=%A invalidMissingParen=%b invalidRoundLengthNoStep=%b invalidTrigLength=%b invalidPowLength=%b invalidHypotMixed=%b"
-            nestedMin nestedClamp trigLength inverseTrigLength absLength signLength roundNumber roundLength sqrtNumber expNumber logNumber powNumber hypotLength modLength remNumber atan2Angle directAngleNotLength invalidAcosDomain positiveInfinity negativeInfinity negativeNaN invalidMissingParen invalidRoundLengthNoStep invalidTrigLength invalidPowLength invalidHypotMixed
+        sprintf "nestedMin=%A nestedClamp=%A trigLength=%A inverseTrigLength=%A absLength=%A signLength=%A roundNumber=%A roundLength=%A sqrt=%A exp=%A log=%A pow=%A hypot=%A mod=%A rem=%A atan2=%A atan2AnglePair=%A directAngleNotLength=%b invalidAcosDomain=%b posInf=%A negInf=%A negNaN=%A invalidMissingParen=%b invalidRoundLengthNoStep=%b invalidTrigLength=%b invalidPowLength=%b invalidHypotMixed=%b"
+            nestedMin nestedClamp trigLength inverseTrigLength absLength signLength roundNumber roundLength sqrtNumber expNumber logNumber powNumber hypotLength modLength remNumber atan2Angle atan2AnglePair directAngleNotLength invalidAcosDomain positiveInfinity negativeInfinity negativeNaN invalidMissingParen invalidRoundLengthNoStep invalidTrigLength invalidPowLength invalidHypotMixed
     )
 
 let private testRelativeFontSizeKeywords () =

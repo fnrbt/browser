@@ -258,7 +258,7 @@ let rec evalCalcTypedWithPercentageBase (percentageBase: float option) (ctx: Con
             Some (l - floor (l / r) * r, lk)
         | Some (l, lk), Some (r, rk) when lk = rk && func = CalcRem && r <> 0.0 ->
             Some (l - truncate (l / r) * r, lk)
-        | Some (l, lk), Some (r, rk) when lk = rk && isLength lk && func = CalcAtan2 ->
+        | Some (l, lk), Some (r, rk) when lk = rk && (isLength lk || isAngle lk) && func = CalcAtan2 ->
             Some (atan2 l r * 180.0 / System.Math.PI, CalcAngleValue)
         | _ -> None
     | CalcVariadic (func, args) ->
