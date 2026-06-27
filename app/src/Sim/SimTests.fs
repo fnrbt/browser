@@ -1570,6 +1570,7 @@ let private testSupportsKnownPropertyValueValidation () =
             @supports (background-image: banana) { .badimage { color: red; } }
             @supports (background-position: right 10px bottom 20px) { .bgpos { color: red; } }
             @supports (background-position: left top banana) { .badbgpos { color: red; } }
+            @supports (background-position: 1em 2em) { .badbgposem { color: red; } }
             @supports (background-size: 50% auto, cover) { .bgsize { color: red; } }
             @supports (background-size: 10px banana) { .badbgsize { color: red; } }
             @supports (background-repeat: space, round) { .bgrepeat { color: red; } }

@@ -92,6 +92,7 @@ Latest broad FCS sample:
 | `htmlLayoutShallowPartsBench`, 1 iter, after gradient interpolation hints | 249.711s | 355.192s | 24.818ms | 40.29/s | 154,099,800,001,092 |
 | `htmlLayoutShallowPartsBench`, 1 iter, after image @supports validation | 249.001s | 358.940s | 24.075ms | 41.54/s | 154,099,800,001,092 |
 | `htmlLayoutShallowPartsBench`, 1 iter, after background @supports validation | 253.546s | 370.348s | 33.021ms | 30.28/s | 154,099,800,001,092 |
+| `htmlLayoutShallowPartsBench`, 1 iter, after background-position parser reuse | 253.632s | 367.872s | 24.179ms | 41.36/s | 154,099,800,001,092 |
 
 Historical raw-float/stub diagnostic reruns before the tagged default:
 
@@ -122,17 +123,20 @@ Matching managed row:
 | `html-layout-shallow-parts`, 1 iter, after gradient interpolation hints | 4.032ms | 248.05/s | 154,099,800,001,092 |
 | `html-layout-shallow-parts`, 1 iter, after image @supports validation | 3.793ms | 263.62/s | 154,099,800,001,092 |
 | `html-layout-shallow-parts`, 1 iter, after background @supports validation | 3.928ms | 254.57/s | 154,099,800,001,092 |
+| `html-layout-shallow-parts`, 1 iter, after background-position parser reuse | 3.757ms | 266.13/s | 154,099,800,001,092 |
 
 Interpretation: the updated layout/text source bundle is now compilable and
 executable under FCS-CPS with checksum parity for this broad shallow fixture.
-Runtime is still far behind managed .NET on this row. The latest background
-`@supports` validation checkpoint confirms parity survived another
-`Cascade.fs` source change (`30.28/s` vs `254.57/s`), but compile time/code
-size remain the real pain points: `10,670,549` bytes and `130,255` labels in
-the broad entry. This slice also made the cost of source-closed helper
-validation visible: the new `Browser.Cascade.supportsBackgroundPositionLayer`
-compiled as its own 826-block FCS function, and the broad entry grew from 783
-to 789 functions. Current codegen
+Runtime is still far behind managed .NET on this row. The latest
+background-position parser reuse checkpoint confirms parity survived another
+`Cascade.fs` source change (`41.36/s` vs `266.13/s`), but compile time/code
+size remain the real pain points: `10,608,436` bytes and `130,010` labels in
+the broad entry. The previous background `@supports` slice made the cost of
+source-closed helper validation visible: the duplicate
+`Browser.Cascade.supportsBackgroundPositionLayer` compiled as its own 826-block
+FCS function. Reusing the renderer's `parseBackgroundPositionValues` removes
+that duplicate hot function and recovers the one-iteration runtime sample while
+still leaving the broad entry at 789 functions. Current codegen
 inspection still points at the same broad shapes:
 `Browser.IncrementalLayout.layoutIncrementalWithBidi` now emits a
 111,648-byte frame, 101,973 blocks, and 1,093,993 `flattenS` calls,
