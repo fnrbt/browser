@@ -94,6 +94,7 @@ Latest broad FCS sample:
 | `htmlLayoutShallowPartsBench`, 1 iter, after background @supports validation | 253.546s | 370.348s | 33.021ms | 30.28/s | 154,099,800,001,092 |
 | `htmlLayoutShallowPartsBench`, 1 iter, after background-position parser reuse | 253.632s | 367.872s | 24.179ms | 41.36/s | 154,099,800,001,092 |
 | `htmlLayoutShallowPartsBench`, 1 iter, after import-layer metadata | 253.489s | 366.734s | 19.610ms | 50.99/s | 154,099,800,001,092 |
+| `htmlLayoutShallowPartsBench`, 1 iter, after sticky paint clamp/spec checkpoint | 253.596s | 368.793s | 27.388ms | 36.51/s | 154,099,800,001,092 |
 
 Historical raw-float/stub diagnostic reruns before the tagged default:
 
@@ -126,12 +127,13 @@ Matching managed row:
 | `html-layout-shallow-parts`, 1 iter, after background @supports validation | 3.928ms | 254.57/s | 154,099,800,001,092 |
 | `html-layout-shallow-parts`, 1 iter, after background-position parser reuse | 3.757ms | 266.13/s | 154,099,800,001,092 |
 | `html-layout-shallow-parts`, 1 iter, after import-layer metadata | 3.791ms | 263.76/s | 154,099,800,001,092 |
+| `html-layout-shallow-parts`, 1 iter, after sticky paint clamp/spec checkpoint | 3.772ms | 265.12/s | 154,099,800,001,092 |
 
 Interpretation: the updated layout/text source bundle is now compilable and
 executable under FCS-CPS with checksum parity for this broad shallow fixture.
 Runtime is still far behind managed .NET on this row. The latest
-import-layer metadata checkpoint confirms parity survived another
-`CssParser.fs`/import-plumbing source change (`50.99/s` vs `263.76/s`), but
+sticky paint/spec checkpoint confirms parity still holds after the current
+spec-compliance batch (`36.51/s` vs `265.12/s`), but
 compile time/code size remain the real pain points: `10,616,699` bytes,
 `130,152` labels, and 792 functions in the broad entry. The previous
 background `@supports` slice made the cost of
