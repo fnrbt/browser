@@ -73,6 +73,7 @@ Latest broad FCS sample:
 
 | Entry | HighLang lower | compile | run | speed | checksum |
 |---|---:|---:|---:|---:|---:|
+| `htmlLayoutShallowPartsBench`, 1 iter, after table-row anonymous-cell fix | 239.043s | 324.936s | 32.687ms | 30.59/s | 154,099,800,001,092 |
 | `htmlLayoutShallowPartsBench`, 1 iter, after row-group direct-cell fix | 241.360s | 331.145s | 22.816ms | 43.83/s | 154,099,800,001,092 |
 | `htmlLayoutShallowPartsBench`, 1 iter, after quirks/table sync | 236.001s | 335.159s | 26.948ms | 37.11/s | 154,099,800,001,092 |
 | `htmlLayoutShallowPartsBench`, 1 iter, current source/snapshot-refresh check | 250.308s | 337.677s | 31.226ms | 32.02/s | 154,099,800,001,092 |
@@ -90,6 +91,7 @@ Matching managed row:
 
 | Entry | run | speed | checksum |
 |---|---:|---:|---:|
+| `html-layout-shallow-parts`, 1 iter, after table-row anonymous-cell fix | 3.764ms | 265.70/s | 154,099,800,001,092 |
 | `html-layout-shallow-parts`, 1 iter, after row-group direct-cell fix | 3.788ms | 264.03/s | 154,099,800,001,092 |
 | `html-layout-shallow-parts`, 1 iter, after quirks/table sync | 3.755ms | 266.31/s | 154,099,800,001,092 |
 | `html-layout-shallow-parts`, 1 iter, current source | 4.176ms | 239.43/s | 154,099,800,001,092 |
@@ -97,14 +99,14 @@ Matching managed row:
 
 Interpretation: the updated layout/text source bundle is now compilable and
 executable under FCS-CPS with checksum parity for this broad shallow fixture.
-Runtime is still far behind managed .NET on this row (`43.83/s` vs `264.03/s`),
-and compile time/code size are the real pain points. The latest row-group
-direct-cell fix confirms parity survived the layout-source changes, but runtime
-remains in the same slow band and generated code stayed huge: `10,385,253`
-bytes and `123,958` labels in the broad entry. Current codegen inspection still
+Runtime is still far behind managed .NET on this row (`30.59/s` vs `265.70/s`),
+and compile time/code size are the real pain points. The latest table-row
+anonymous-cell fix confirms parity survived another layout-source change, but
+runtime remains noisy and slow while generated code stayed huge: `10,387,477`
+bytes and `125,563` labels in the broad entry. Current codegen inspection still
 points at the same broad shapes:
-`Browser.IncrementalLayout.layoutIncrementalWithBidi` now emits a 112,112-byte
-frame, 102,477 blocks, and 1,101,613 `flattenS` calls, while
+`Browser.IncrementalLayout.layoutIncrementalWithBidi` now emits a 111,680-byte
+frame, 102,205 blocks, and 1,095,299 `flattenS` calls, while
 `Browser.Cascade.valueToStyle` still emits a 37,360-byte frame, 16,046 blocks,
 232,919 `flattenS` calls, and 263 indirect JS calls. The old root-geometry gap
 was reduced to a generic F# value-boundary bug: raw float bits were passed into

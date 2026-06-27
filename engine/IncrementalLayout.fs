@@ -219,6 +219,16 @@ let private anonymousTableRowFromCells (source: MLayoutBox) (cells: MLayoutBox l
         height = rowHeight
         children = cells }
 
+let private tableRowCellsFromChildren (children: MLayoutBox list) =
+    children
+    |> List.choose (fun child ->
+        if child.style.Display = DisplayNone || child.tag = "comment" || isWhitespaceOnly child then
+            None
+        elif child.style.Display = TableCell then
+            Some child
+        else
+            Some { child with style = { child.style with Display = TableCell } })
+
 let private isUnicodeBidiOverride (style: Style.Style) =
     match style.UnicodeBidi with
     | Some "bidi-override"
@@ -2619,7 +2629,7 @@ let rec private layoutIncrementalWithBidi
                             elif isTableRow child then
                                 flushDirectCells ()
                                 if not (isCollapsed child) then
-                                    allRows.Add(Some child, child.children |> List.filter isTableCell)
+                                    allRows.Add(Some child, tableRowCellsFromChildren child.children)
                             elif isTableRowGroup child then
                                 flushDirectCells ()
                                 if not (isCollapsed child) then
@@ -2634,7 +2644,7 @@ let rec private layoutIncrementalWithBidi
                                             if not (isCollapsed grandchild) then directGroupCells.Add(grandchild)
                                         elif isTableRow grandchild && not (isCollapsed grandchild) then
                                             flushDirectGroupCells ()
-                                            allRows.Add(Some grandchild, grandchild.children |> List.filter isTableCell)
+                                            allRows.Add(Some grandchild, tableRowCellsFromChildren grandchild.children)
                                         else
                                             flushDirectGroupCells ()
                                     flushDirectGroupCells ()
@@ -3354,7 +3364,7 @@ let rec private layoutIncrementalWithBidi
                 | TableRow ->
                     // Table rows just contain their children horizontally
                     // The parent table handles actual positioning
-                    let childList = allChildBoxes
+                    let childList = tableRowCellsFromChildren allChildBoxes
                     let mutable x = 0.0
                     let maxHeight = childList |> List.map (fun c -> c.height) |> List.fold max 0.0
                     let positionedItems =

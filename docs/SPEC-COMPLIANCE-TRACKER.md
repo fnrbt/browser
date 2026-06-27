@@ -46,7 +46,7 @@ Still on the risky list / incomplete: table layout, RTL/bidi, `@layer` ordering,
 quirks-mode layout/paint edge cases. WHATWG HTML tree construction itself has landed, and the
 detected quirks mode is now consumed by root/body percentage-height layout.
 
-**Regression gate found.** `--test` runs the **sim/layout tests first** (235/235 passing on this
+**Regression gate found.** `--test` runs the **sim/layout tests first** (236/236 passing on this
 branch — current layout/spec changes cause no sim regressions) and storage (all passing) before the
 JS-runtime tests. The JS-runtime / chrome / dom-fixture failures are currently in-progress
 thin-DOM / baseline-await / microtask issues, unrelated to CSS/layout changes here. The latest
@@ -757,9 +757,11 @@ work (per-line/cross-inline bidi, `@layer` nesting/details, deeper quirks-mode e
   being dropped when a sibling table-row exists; the table grid shares columns across those anonymous
   and explicit rows. Direct `display:table-cell` children inside a `display:table-row-group` now
   synthesize anonymous rows in both the explicit-table collector and the block-flow anonymous wrapper
-  path, so they share column widths with sibling explicit rows. Verified by focused sim coverage
-  (235/235); app and FCS layout compiler builds pass. Still missing: fuller wrapper synthesis for
-  malformed table trees and other full anonymous table-object cases.
+  path, so they share column widths with sibling explicit rows. Ordinary visible non-cell children of
+  a `display:table-row` now synthesize anonymous table-cell layout boxes instead of being filtered out
+  by the explicit table collector; they share the same column grid as sibling explicit cells. Verified
+  by focused sim coverage (236/236); app and FCS layout compiler builds pass. Still missing: fuller
+  wrapper synthesis for malformed table trees and other full anonymous table-object cases.
 - [~] Cell `vertical-align:baseline` now aligns same-row, non-rowspan cell content on the first text
   baseline, growing the row if the shared baseline/descent needs more height; verified by mixed-font
   table-cell regression. **`empty-cells` now honored (experimental): in separate-border mode an empty
