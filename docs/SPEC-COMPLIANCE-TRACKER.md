@@ -905,7 +905,9 @@ work (per-line/cross-inline bidi, `@layer` nesting/details, deeper quirks-mode e
   flow, emits a visible `-` only when the chosen break is taken, and `hyphens:none` suppresses that
   break opportunity. `word-break:keep-all` now suppresses the engine's current CJK per-character
   break segmentation in measurement, inline flattening, and paint wrapping, so normal CJK text can
-  wrap at CJK breakpoints while keep-all stays unbroken. Verified by sim coverage (256/256), and
+  wrap at CJK breakpoints while keep-all stays unbroken. The CJK splitter is now Unicode-scalar
+  aware, so supplementary CJK ideographs (Extensions B-H / compatibility supplement) are not trapped
+  in ordinary word chunks or split into surrogate halves. Verified by sim coverage (257/257), and
   the broad FCS-CPS shallow layout source bundle still compiles and matches the managed checksum.
   Still: full UAX #14 class table and dictionary-based `hyphens:auto`.
 - [~] `@font-face` `font-weight` RANGE now parsed (`<min> <max>` → `Weight`/`WeightMax`), and a

@@ -165,15 +165,27 @@ let applyTextTransform (text: string) (transform: Style.TextTransform) : string 
                 if System.Char.IsLetter ch then atBoundary <- false
         sb.ToString()
 
-/// Check if a character is CJK (Chinese, Japanese, Korean) and can be a line break point
-let private isCJK (c: char) : bool =
-    let code = int c
+let private scalarAt (text: string) (index: int) : int * int =
+    let high = text.[index]
+    if System.Char.IsHighSurrogate high
+       && index + 1 < text.Length
+       && System.Char.IsLowSurrogate text.[index + 1] then
+        0x10000 + (((int high) - 0xD800) <<< 10) + ((int text.[index + 1]) - 0xDC00), index + 2
+    else
+        int high, index + 1
+
+/// Check if a Unicode scalar is CJK (Chinese, Japanese, Korean) and can be a line break point.
+let private isCJKScalar (code: int) : bool =
     // CJK Unified Ideographs
     (code >= 0x4E00 && code <= 0x9FFF) ||
     // CJK Extension A
     (code >= 0x3400 && code <= 0x4DBF) ||
+    // CJK Extensions B through H
+    (code >= 0x20000 && code <= 0x3134F) ||
     // CJK Compatibility Ideographs
     (code >= 0xF900 && code <= 0xFAFF) ||
+    // CJK Compatibility Ideographs Supplement
+    (code >= 0x2F800 && code <= 0x2FA1F) ||
     // Hiragana
     (code >= 0x3040 && code <= 0x309F) ||
     // Katakana
@@ -187,22 +199,30 @@ let private isCJK (c: char) : bool =
     // Fullwidth Forms
     (code >= 0xFF00 && code <= 0xFFEF)
 
-/// Break text into segments, treating each CJK character as its own segment
+/// Check if a character is CJK (Chinese, Japanese, Korean) and can be a line break point.
+let private isCJK (c: char) : bool =
+    isCJKScalar (int c)
+
+/// Break text into segments, treating each CJK scalar as its own segment.
 let private breakWithCJK (text: string) : string list =
     if text.Length = 0 then []
     else
         let result = ResizeArray<string>()
         let current = System.Text.StringBuilder()
-        for c in text do
-            if isCJK c then
+        let mutable i = 0
+        while i < text.Length do
+            let code, next = scalarAt text i
+            let scalarText = text.Substring(i, next - i)
+            if isCJKScalar code then
                 // Flush any accumulated non-CJK text
                 if current.Length > 0 then
                     result.Add(current.ToString())
                     current.Clear() |> ignore
-                // Add CJK character as its own segment
-                result.Add(string c)
+                // Add CJK scalar as its own segment
+                result.Add(scalarText)
             else
-                current.Append(c) |> ignore
+                current.Append(scalarText) |> ignore
+            i <- next
         // Flush remaining
         if current.Length > 0 then
             result.Add(current.ToString())

@@ -4492,6 +4492,20 @@ let private testWordBreakKeepAllSuppressesCjkBreaks () =
         sprintf "normal=%A keepAll=%A" normal keepAll
     )
 
+let private testSupplementaryCjkSegmentsForLineBreaks () =
+    test "supplementary CJK scalars create line-break segments" (fun () ->
+        let extB = System.Char.ConvertFromUtf32(0x20000)
+        let text = extB + "a" + extB
+        let normal =
+            Browser.TextLayout.breakWordsWithBreak text Browser.TextLayout.Normal Browser.TextLayout.WordBreakNormal
+            |> List.map (fun seg -> seg.Text)
+        let keepAll =
+            Browser.TextLayout.breakWordsWithBreak text Browser.TextLayout.Normal Browser.TextLayout.KeepAll
+            |> List.map (fun seg -> seg.Text)
+        normal = [extB; "a"; extB] && keepAll = [text],
+        sprintf "normal=%A keepAll=%A" normal keepAll
+    )
+
 let private testSoftHyphenManualBreaksWithVisibleHyphen () =
     test "hyphens:manual breaks at soft hyphen with visible hyphen" (fun () ->
         let shy = string '\u00AD'
@@ -6926,6 +6940,7 @@ let runAll () =
     testTabSizeAffectsPreservedWhitespace()
     testBreakSpacesPreservesAndWrapsSpaces()
     testWordBreakKeepAllSuppressesCjkBreaks()
+    testSupplementaryCjkSegmentsForLineBreaks()
     testSoftHyphenManualBreaksWithVisibleHyphen()
     testHyphensNoneSuppressesSoftHyphenBreak()
 

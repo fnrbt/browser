@@ -118,6 +118,7 @@ Latest broad FCS sample:
 | `htmlLayoutShallowPartsBench`, 1 iter, current stub-boundary recheck | 263.155s | 420.195s | 21.466ms | 46.59/s | 154,099,800,001,092 |
 | `htmlLayoutShallowPartsBench`, 1 iter, after anonymous table column hints | 264.671s | 438.341s | 24.832ms | 40.27/s | 154,099,800,001,092 |
 | `htmlLayoutShallowPartsBench`, 1 iter, after keep-all CJK break suppression | 263.489s | 424.003s | 18.678ms | 53.54/s | 154,099,800,001,092 |
+| `htmlLayoutShallowPartsBench`, 1 iter, after scalar CJK segmentation | 265.513s | 425.811s | 7.967ms | 125.52/s | 154,099,800,001,092 |
 
 Historical raw-float/stub diagnostic reruns before the tagged default:
 
@@ -157,15 +158,17 @@ Matching managed row:
 | `html-layout-shallow-parts`, 1 iter, current stub-boundary recheck | 3.955ms | 252.83/s | 154,099,800,001,092 |
 | `html-layout-shallow-parts`, 1 iter, after anonymous table column hints | 4.409ms | 226.80/s | 154,099,800,001,092 |
 | `html-layout-shallow-parts`, 1 iter, after keep-all CJK break suppression | 3.971ms | 251.81/s | 154,099,800,001,092 |
+| `html-layout-shallow-parts`, 1 iter, after scalar CJK segmentation | 3.815ms | 262.13/s | 154,099,800,001,092 |
 
 Interpretation: the updated layout/text source bundle is now compilable and
 executable under FCS-CPS with checksum parity for this broad shallow fixture.
 Runtime is still far behind managed .NET on this row. The latest anonymous
-table column-hint and keep-all text-break checkpoints confirm parity still
-holds after the current spec-compliance batch. The latest row is `53.54/s`
-versus managed `251.81/s` (about 21.3% of managed), but compile time/code size
-remain the real pain points: `10,854,418` bytes, `131,115` labels, and 799
-functions in the broad entry. The CSS math change
+table column-hint and text-break checkpoints confirm parity still holds after
+the current spec-compliance batch. The latest one-iteration scalar-CJK sample
+measured `125.52/s` versus managed `262.13/s`, but this fixture's single-run
+runtime is noisy; compile time/code size remain the real pain points:
+`10,855,495` bytes, `131,121` labels, and 801 functions in the broad entry.
+The CSS math change
 also exposed a real FCS lowering gap: unqualified `asin`/`acos`/`atan` and
 `atan2` were captured into `<main>` as free variables instead of lowering to
 the existing float math intrinsic/builtin path. `--check-fcs-float-ops` now
