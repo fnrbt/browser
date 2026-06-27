@@ -73,6 +73,7 @@ Latest broad FCS sample:
 
 | Entry | HighLang lower | compile | run | speed | checksum |
 |---|---:|---:|---:|---:|---:|
+| `htmlLayoutShallowPartsBench`, 1 iter, current source/snapshot-refresh check | 250.308s | 337.677s | 31.226ms | 32.02/s | 154,099,800,001,092 |
 | `htmlLayoutShallowPartsBench`, 1 iter, private FCS aggregate projection variants | 239.497s | 329.355s | 23.090ms | 43.31/s | 154,099,800,001,092 |
 | `htmlLayoutShallowPartsBench`, 1 iter | 239.304s | 334.077s | 22.934ms | 43.60/s | 154,099,800,001,092 |
 
@@ -87,6 +88,7 @@ Matching managed row:
 
 | Entry | run | speed | checksum |
 |---|---:|---:|---:|
+| `html-layout-shallow-parts`, 1 iter, current source | 4.176ms | 239.43/s | 154,099,800,001,092 |
 | `html-layout-shallow-parts`, 1 iter | 3.758ms | 266.11/s | 154,099,800,001,092 |
 
 Interpretation: the updated layout/text source bundle is now compilable and
@@ -108,6 +110,15 @@ helper parameter and then stored in aggregate slots that expect boxed F# values.
 callee parameter shape is unknown. Focused probes for `Sides.zero`,
 `BoxModel.defaults.Margin`, `Style.defaults.Margin`, and block auto width now
 match managed checksums (`0`, `0`, `0`, and `4,200`).
+
+A narrow codegen experiment changed `jitFlattenS` from recursive `Seq`
+traversal to an explicit stack. It passed the full CPS/codegen test suite, but
+was not kept: on the same broad layout row it did not reduce code size, labels,
+or hot-function `flattenS` counts, and measured codegen moved from 160.125s to
+165.955s (`layoutIncrementalWithBidi` 5.350s to 5.559s,
+`valueToStyle` 1.376s to 1.477s). The useful conclusion is that the million-plus
+`flattenS` calls are a symptom of oversized LowIR/codegen shape; changing only
+the traversal mechanism is not the next keeper.
 
 A layout-entry diagnostic command now gives pre-codegen broad source counts
 without relying on the full machine-code benchmark path:
