@@ -281,6 +281,35 @@ let private anonymousTableCellsFromCellOnlyWrapper (wrapper: MLayoutBox) =
 
     collect wrapper
 
+let private tableColumnWidthHints (columns: MLayoutBox list) =
+    let hints = ResizeArray<float option>()
+    let tryParseSpan (box: MLayoutBox) =
+        box.attrs
+        |> Map.tryFind "span"
+        |> Option.bind (fun s ->
+            match System.Int32.TryParse s with
+            | true, n -> Some n
+            | _ -> None)
+        |> Option.defaultValue 1
+        |> max 1
+    let addCols span (box: MLayoutBox) =
+        for _ in 1 .. span do hints.Add(box.style.Width)
+    for column in columns do
+        match column.style.Display with
+        | TableColumn ->
+            addCols (tryParseSpan column) column
+        | TableColumnGroup ->
+            let childColumns =
+                column.children
+                |> List.filter (fun child -> child.style.Display = TableColumn)
+            if childColumns.IsEmpty then
+                addCols (tryParseSpan column) column
+            else
+                for childColumn in childColumns do
+                    addCols (tryParseSpan childColumn) childColumn
+        | _ -> ()
+    hints |> List.ofSeq
+
 let private isUnicodeBidiOverride (style: Style.Style) =
     match style.UnicodeBidi with
     | Some "bidi-override"
@@ -3872,8 +3901,9 @@ let rec private layoutIncrementalWithBidi
                         // table-row/row-group children share anonymous table columns, while block
                         // children are laid out individually.
                         let groupedChildren =
-                            let groups = ResizeArray<Choice<MLayoutBox list, MLayoutBox, MLayoutBox list, MLayoutBox list>>()
+                            let groups = ResizeArray<Choice<MLayoutBox list, MLayoutBox, MLayoutBox list * MLayoutBox list, MLayoutBox list * MLayoutBox list>>()
                             let currentInlineRun = ResizeArray<MLayoutBox>()
+                            let currentTableColumnRun = ResizeArray<MLayoutBox>()
                             let currentTableCellRun = ResizeArray<MLayoutBox>()
                             let currentTableRowRun = ResizeArray<MLayoutBox>()
                             let pendingRunIns = ResizeArray<MLayoutBox>()
@@ -3883,12 +3913,21 @@ let rec private layoutIncrementalWithBidi
                                     currentInlineRun.Clear()
                             let flushTableCellRun () =
                                 if currentTableCellRun.Count > 0 then
-                                    groups.Add(Choice3Of4 (currentTableCellRun |> List.ofSeq))
+                                    groups.Add(Choice3Of4 (currentTableCellRun |> List.ofSeq, currentTableColumnRun |> List.ofSeq))
                                     currentTableCellRun.Clear()
+                                    currentTableColumnRun.Clear()
                             let flushTableRowRun () =
                                 if currentTableRowRun.Count > 0 then
-                                    groups.Add(Choice4Of4 (currentTableRowRun |> List.ofSeq))
+                                    groups.Add(Choice4Of4 (currentTableRowRun |> List.ofSeq, currentTableColumnRun |> List.ofSeq))
                                     currentTableRowRun.Clear()
+                                    currentTableColumnRun.Clear()
+                                elif currentTableColumnRun.Count > 0 then
+                                    currentTableColumnRun.Clear()
+                            let flushTableRowRunPreservingColumnHints () =
+                                if currentTableRowRun.Count > 0 then
+                                    groups.Add(Choice4Of4 (currentTableRowRun |> List.ofSeq, currentTableColumnRun |> List.ofSeq))
+                                    currentTableRowRun.Clear()
+                                    currentTableColumnRun.Clear()
                             let flushRunInsAsBlocks () =
                                 if pendingRunIns.Count > 0 then
                                     for runIn in pendingRunIns do groups.Add(Choice2Of4 runIn)
@@ -3901,10 +3940,15 @@ let rec private layoutIncrementalWithBidi
                                 elif isWhitespaceOnly child then
                                     // Keep whitespace in inline runs (might be inter-element space)
                                     if currentInlineRun.Count > 0 then currentInlineRun.Add(child)
+                                elif child.style.Display = TableColumn || child.style.Display = TableColumnGroup then
+                                    flushRunInsAsBlocks ()
+                                    flushInlineRun ()
+                                    flushTableCellRun ()
+                                    currentTableColumnRun.Add(child)
                                 elif child.style.Display = TableCell then
                                     flushRunInsAsBlocks ()
                                     flushInlineRun ()
-                                    flushTableRowRun ()
+                                    flushTableRowRunPreservingColumnHints ()
                                     currentTableCellRun.Add(child)
                                 elif child.style.Display = TableRow && style.Display <> TableRowGroup then
                                     flushRunInsAsBlocks ()
@@ -3971,34 +4015,50 @@ let rec private layoutIncrementalWithBidi
                             maxWidth <- max maxWidth anonWidth
                             isFirstChild <- false
                             groupIdx <- groupIdx + 1
-                          | Choice3Of4 tableCells ->
+                          | Choice3Of4 (tableCells, tableColumns) ->
                             // CSS Tables anonymous object fixup, narrow block-flow slice:
                             // consecutive table-cell boxes without an explicit table/table-row
                             // parent generate an anonymous row instead of stacking vertically.
+                            let columnHints = tableColumnWidthHints tableColumns
                             let rowY = y
                             let mutable rowX = inset.Left
                             let mutable rowHeight = 0.0
                             let mutable rowWidth = 0.0
-                            for cell in tableCells do
-                                let positioned = { cell with x = rowX; y = rowY }
+                            for cellIndex, cell in tableCells |> List.indexed do
+                                let columnHint =
+                                    if cellIndex < columnHints.Length then columnHints.[cellIndex]
+                                    else None
+                                let cellWidth =
+                                    columnHint
+                                    |> Option.defaultValue cell.width
+                                    |> max cell.width
+                                let positioned = { cell with x = rowX; y = rowY; width = cellWidth }
                                 positionedItems.Add(positioned)
-                                rowX <- rowX + cell.width
-                                rowWidth <- rowWidth + cell.width
+                                rowX <- rowX + cellWidth
+                                rowWidth <- rowWidth + cellWidth
                                 rowHeight <- max rowHeight cell.height
                             y <- y + rowHeight
                             maxWidth <- max maxWidth rowWidth
                             prevMarginBottom <- 0.0
                             isFirstChild <- false
                             groupIdx <- groupIdx + 1
-                          | Choice4Of4 tableRows ->
+                          | Choice4Of4 (tableRows, tableColumns) ->
                             // CSS Tables anonymous object fixup, narrow block-flow slice:
                             // consecutive table-row boxes without an explicit table parent share
                             // column widths instead of laying out each row independently.
+                            let columnHints = tableColumnWidthHints tableColumns
                             let numCols =
-                                tableRows
-                                |> List.map (fun row -> row.children.Length)
-                                |> List.fold max 0
+                                max
+                                    (tableRows
+                                     |> List.map (fun row -> row.children.Length)
+                                     |> List.fold max 0)
+                                    columnHints.Length
                             let columnWidths = Array.zeroCreate numCols
+                            columnHints
+                            |> List.iteri (fun i hint ->
+                                match hint with
+                                | Some w -> columnWidths.[i] <- max columnWidths.[i] w
+                                | None -> ())
                             for row in tableRows do
                                 row.children
                                 |> List.iteri (fun i cell -> columnWidths.[i] <- max columnWidths.[i] cell.width)

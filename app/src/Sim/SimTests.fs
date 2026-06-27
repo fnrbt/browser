@@ -2447,6 +2447,34 @@ let private testAnonymousTableRowsShareColumnWidths () =
         sprintf "blueFirstCol=%d blueExpanded=%d yellowAligned=%d yellowTooEarly=%d" blueFirstCol blueExpanded yellowAligned yellowTooEarly
     )
 
+let private testAnonymousTableColumnHintsSizeRows () =
+    test "anonymous table column hints size rows" (fun () ->
+        let html = """<html><head><style>
+            body { margin: 0; background: white; }
+            .c1 { display: table-column; width: 150px; }
+            .c2 { display: table-column; width: 50px; }
+            .row { display: table-row; }
+            .cell { display: table-cell; height: 30px; padding: 0; }
+            .red { background: red; }
+            .green { background: green; }
+        </style></head><body>
+            <div class="c1"></div>
+            <div class="c2"></div>
+            <div class="row">
+                <div class="cell red"></div>
+                <div class="cell green"></div>
+            </div>
+        </body></html>"""
+        let fb = renderOnce html 220 50
+        let red = Color.rgba 255uy 0uy 0uy 255uy
+        let green = Color.rgba 0uy 128uy 0uy 255uy
+        let redWide = countColor fb 10 5 130 20 red 30
+        let greenLate = countColor fb 160 5 35 20 green 30
+        let greenEarly = countColor fb 110 5 25 20 green 30
+        let passed = redWide > 1000 && greenLate > 300 && greenEarly = 0
+        passed, sprintf "redWide=%d greenLate=%d greenEarly=%d" redWide greenLate greenEarly
+    )
+
 let private testAnonymousTableRowGroupsShareColumnWidths () =
     test "anonymous table row groups share column widths" (fun () ->
         let html = """<html><head><style>
@@ -6940,6 +6968,7 @@ let runAll () =
     testTableColspanContributesToMinContentWidths()
     testAnonymousTableCellsFormRow()
     testAnonymousTableRowsShareColumnWidths()
+    testAnonymousTableColumnHintsSizeRows()
     testAnonymousTableRowGroupsShareColumnWidths()
     testTableRowGroupDirectCellsFormAnonymousRow()
     testTableRowOrdinaryChildrenFormAnonymousCells()

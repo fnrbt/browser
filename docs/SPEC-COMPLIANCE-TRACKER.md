@@ -802,8 +802,11 @@ work (per-line/cross-inline bidi, `@layer` nesting/details, deeper quirks-mode e
   children forms an anonymous row that shares columns with a sibling explicit row. Adjacent
   cell-only wrappers separated by whitespace now keep contributing to the same anonymous row instead
   of forcing one row per wrapper; sim verifies same-row green placement plus shared columns with the
-  explicit row below. Verified by focused sim coverage (254/254); app and FCS layout compiler builds
-  pass. Still missing:
+  explicit row below. Anonymous missing-table wrappers now also carry adjacent
+  `display:table-column`/`table-column-group` width hints into the generated row grid instead of
+  dropping them outside explicit tables. Verified by focused sim coverage (255/255); app and FCS
+  layout compiler builds pass, and the broad FCS-CPS shallow layout source bundle still compiles and
+  matches the managed checksum. Still missing:
   fuller wrapper synthesis for malformed table trees and other full anonymous table-object cases.
 - [~] Cell `vertical-align:baseline` now aligns same-row, non-rowspan cell content on the first text
   baseline, growing the row if the shared baseline/descent needs more height; verified by mixed-font
