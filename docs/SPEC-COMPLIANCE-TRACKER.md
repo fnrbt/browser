@@ -558,11 +558,16 @@ work (per-line/cross-inline bidi, `@layer` nesting/details, deeper quirks-mode e
   (block-only regression) all pass; sim coverage also verifies nested `@media`, indexed nested
   `@supports`, explicit qualified names such as `theme.utilities`, and implicit sublayer
   composition from nested layer blocks (`@layer theme { @layer base { ... } }` maps to
-  `theme.base`).** Cascade origins now use an explicit `CascadeOrigin` (`UserAgent`/`User`/`Author`)
+  `theme.base`). Imported layer plumbing now preserves `@import ... layer` metadata as typed
+  `ImportLayer` AST state, inlines URL and string-form imports with `@layer`/`@media` wrappers, and
+  replaces AST `ImportRule`s in source position so imported rules participate in the declared layer
+  order instead of being prepended unlayered. Sim coverage verifies parser metadata for
+  `@import url("theme.css") layer(theme.base) screen` and an inlined imported `base` layer losing to
+  a later `utilities` layer.** Cascade origins now use an explicit `CascadeOrigin` (`UserAgent`/`User`/`Author`)
   instead of a UA boolean; both direct and indexed matching honor normal order UA < user < author and
   `!important` inversion author < user < UA. Verified by sim coverage for normal and important
-  user-origin tiers. Remaining edge cases are lower-level integration details such as imported layer
-  plumbing and per-origin layer maps once user stylesheet plumbing exists.
+  user-origin tiers. Remaining edge cases are lower-level integration details such as per-origin layer
+  maps once user stylesheet plumbing exists.
 
 ### Med
 - [~] `@supports` now value-tests common supported properties instead of accepting every known

@@ -187,8 +187,13 @@ type FontFaceRule = {
     Declarations: Declaration list
 }
 
+type ImportLayer =
+    | AnonymousImportLayer
+    | NamedImportLayer of string
+
 type ImportRule = {
     Url: string
+    Layer: ImportLayer option
     MediaQuery: string option
 }
 
@@ -3522,6 +3527,64 @@ and private parsePropertyRule state =
         let rule: PropertyRule = { Name = ""; Declarations = [] }
         rule
 
+and private importPreludeTokenText = function
+    | TIdent s -> s
+    | THash (h, _) -> "#" + h
+    | TNumber n -> fmtCssNumber n
+    | TDot -> "."
+    | TStar -> "*"
+    | TComma -> ","
+    | TLParen -> "("
+    | TRParen -> ")"
+    | TLBracket -> "["
+    | TRBracket -> "]"
+    | TEquals -> "="
+    | TCaretEquals -> "^="
+    | TDollarEquals -> "$="
+    | TStarEquals -> "*="
+    | TPipeEquals -> "|="
+    | TTildeEquals -> "~="
+    | TColon -> ":"
+    | TDoubleColon -> "::"
+    | TString s -> "\"" + s + "\""
+    | TGt -> ">"
+    | TPlus -> "+"
+    | TTilde -> "~"
+    | TMinus -> "-"
+    | TSlash -> "/"
+    | TPercent -> "%"
+    | TWhitespace -> " "
+    | TExclamation -> "!"
+    | TDelim d -> d
+    | _ -> ""
+
+and private parseImportLayerClause state =
+    skipWS state
+    match cssPeekToken state with
+    | TIdent ident when ident = "layer" ->
+        cssAdvanceToken state |> ignore
+        skipWS state
+        match cssPeekToken state with
+        | TLParen ->
+            cssAdvanceToken state |> ignore
+            let sb = System.Text.StringBuilder()
+            while not (cssAtRParen state) && not (cssAtSemi state) && not (cssAtEof state) do
+                sb.Append(importPreludeTokenText (cssAdvanceToken state)) |> ignore
+            if cssAtRParen state then cssAdvanceToken state |> ignore
+            let name = sb.ToString().Trim()
+            if name = "" then Some AnonymousImportLayer else Some (NamedImportLayer name)
+        | _ ->
+            Some AnonymousImportLayer
+    | _ -> None
+
+and private parseImportMediaQuery state =
+    skipWS state
+    let sb = System.Text.StringBuilder()
+    while not (cssAtSemi state) && not (cssAtEof state) do
+        sb.Append(importPreludeTokenText (cssAdvanceToken state)) |> ignore
+    let media = sb.ToString().Trim()
+    if media = "" then None else Some media
+
 and private parseLayerRule state =
     skipWS state
     // Parse the (possibly comma-separated) layer name list. A block form
@@ -3705,15 +3768,11 @@ and private parseStyleSheetItem state =
             url <- inner.Trim('"').Trim('\'')
             cssAdvanceToken state |> ignore
         | _ -> ()
-        // Collect optional media query tokens until semicolon
-        let mutable media = ""
-        while not (cssAtSemi state) && not (cssAtEof state) do
-            match cssAdvanceToken state with
-            | TIdent s -> media <- if media = "" then s else media + " " + s
-            | _ -> ()
+        let importLayer = parseImportLayerClause state
+        let mediaQuery = parseImportMediaQuery state
         if cssAtSemi state then cssAdvanceToken state |> ignore
         if url <> "" then
-            Some (ImportRule { Url = url; MediaQuery = if media = "" then None else Some media })
+            Some (ImportRule { Url = url; Layer = importLayer; MediaQuery = mediaQuery })
         else
             None
     | TAtKeyword name ->

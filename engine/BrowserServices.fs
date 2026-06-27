@@ -50,21 +50,51 @@ module PageResourceService =
                     let resolved = Browser.UrlResolver.resolve cssBaseUrl url
                     sprintf "url(\"%s\")" resolved)
 
+    let parseImportPrelude (prelude: string) : Browser.CssParser.ImportLayer option * string option =
+        let text = prelude.Trim()
+        if text = "" then
+            None, None
+        else
+            let layerRe = System.Text.RegularExpressions.Regex("""^\s*layer(?=\s|\(|$)\s*(?:\(\s*([^)]+?)\s*\))?\s*(.*)$""")
+            let m = layerRe.Match(text)
+            let layer, media =
+                if m.Success then
+                    let name = m.Groups.[1].Value.Trim()
+                    let layer =
+                        if name = "" then Browser.CssParser.AnonymousImportLayer
+                        else Browser.CssParser.NamedImportLayer name
+                    Some layer, m.Groups.[2].Value.Trim()
+                else
+                    None, text
+            layer, if media = "" then None else Some media
+
+    let wrapImportedCss (layer: Browser.CssParser.ImportLayer option) (mediaQuery: string option) (css: string) : string =
+        let layered =
+            match layer with
+            | Some (Browser.CssParser.NamedImportLayer name) -> sprintf "@layer %s {\n%s\n}" name css
+            | Some Browser.CssParser.AnonymousImportLayer -> sprintf "@layer {\n%s\n}" css
+            | None -> css
+        match mediaQuery with
+        | Some media when media.Trim() <> "" -> sprintf "@media %s {\n%s\n}" (media.Trim()) layered
+        | _ -> layered
+
     let inlineCssImports (fetchString: string -> string) (cssText: string) (baseUrl: string) : string =
         let rec resolveImports (text: string) (currentBaseUrl: string) (depth: int) =
             if depth > 3 then text
             else
-                let importRe = System.Text.RegularExpressions.Regex("""@import\s+url\(\s*["']?([^"')]+)["']?\s*\)\s*([^;]*);""")
+                let importRe = System.Text.RegularExpressions.Regex("""@import\s+(?:url\(\s*["']?([^"')]+)["']?\s*\)|["']([^"']+)["'])\s*([^;]*);""")
                 let mutable result = text
                 let mutable m = importRe.Match(result)
                 while m.Success do
-                    let url = m.Groups.[1].Value.Trim()
+                    let url =
+                        let urlValue = m.Groups.[1].Value.Trim()
+                        if urlValue <> "" then urlValue else m.Groups.[2].Value.Trim()
                     // CSS Cascade §3.1: an @import with a media query applies the
                     // imported sheet only when the query matches. Wrap the inlined
                     // CSS in @media <query> { … } and let the existing media-rule
                     // evaluation gate it (so `print`, `(prefers-color-scheme: dark)`,
                     // width conditions, etc. are all honored rather than always-on).
-                    let mediaQuery = m.Groups.[2].Value.Trim()
+                    let importLayer, mediaQuery = parseImportPrelude m.Groups.[3].Value
                     let imported =
                         let resolvedUrl =
                             if Browser.UrlResolver.isAbsoluteUrl url then url
@@ -74,8 +104,8 @@ module PageResourceService =
                                 let css = fetchString resolvedUrl
                                 resolveImports css resolvedUrl (depth + 1)
                             with _ -> ""
-                        if css = "" || mediaQuery = "" then css
-                        else sprintf "@media %s {\n%s\n}" mediaQuery css
+                        if css = "" then css
+                        else wrapImportedCss importLayer mediaQuery css
                     result <- result.Substring(0, m.Index) + imported + result.Substring(m.Index + m.Length)
                     m <- importRe.Match(result, m.Index + imported.Length)
                 result
@@ -435,6 +465,7 @@ module StyleService =
     let valueToStyle = Browser.Cascade.valueToStyle
     let evaluateMediaQuery = Browser.Cascade.evaluateMediaQuery
     let extractImports = Browser.Cascade.extractImports
+    let extractImportRules = Browser.Cascade.extractImportRules
     let extractFontFaces = Browser.Cascade.extractFontFaces
     let extractFontUrl = Browser.Cascade.extractFontUrl
     let extractKeyframes = Browser.Cascade.extractKeyframes

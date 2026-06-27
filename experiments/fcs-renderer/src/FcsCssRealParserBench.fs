@@ -570,6 +570,12 @@ let private optionStringLength (value: string option) =
     | Some text -> text.Length
     | None -> 0
 
+let private importLayerLength (value: ImportLayer option) =
+    match value with
+    | Some (NamedImportLayer name) -> name.Length
+    | Some AnonymousImportLayer -> 1
+    | None -> 0
+
 let private countKeyframe (frame: Keyframe) =
     countList frame.Selectors + countList frame.Declarations
 
@@ -594,7 +600,7 @@ and private countCssItem (item: StyleSheetItem) =
     | FontFaceRule rule ->
         1 + countList rule.Declarations
     | ImportRule rule ->
-        1 + rule.Url.Length + optionStringLength rule.MediaQuery
+        1 + rule.Url.Length + importLayerLength rule.Layer + optionStringLength rule.MediaQuery
     | SupportsRule rule ->
         1 + rule.Condition.Length + countCssItems rule.Items
     | PageRule rule ->

@@ -810,26 +810,44 @@ let private loadContent (state: BrowserState) (baseUrl: string) (html: string) =
                 |> Array.toList
 
         let resolveStylesheetImports stylesheet =
-            let imports = Browser.StyleService.extractImports stylesheet
+            let wrapImportedItems (importRule: Browser.CssParser.ImportRule) (items: Browser.CssParser.StyleSheetItem list) =
+                let layered =
+                    match importRule.Layer with
+                    | Some (Browser.CssParser.NamedImportLayer name) ->
+                        [ Browser.CssParser.LayerRule { Name = Some name; Items = items } ]
+                    | Some Browser.CssParser.AnonymousImportLayer ->
+                        [ Browser.CssParser.LayerRule { Name = None; Items = items } ]
+                    | None ->
+                        items
+                match importRule.MediaQuery with
+                | Some media when media.Trim() <> "" ->
+                    [ Browser.CssParser.MediaRule { Query = media.Trim(); Items = layered } ]
+                | _ ->
+                    layered
+
+            let rec resolveItems depth items =
+                if depth > 3 then items
+                else
+                    items
+                    |> List.collect (function
+                        | Browser.CssParser.ImportRule importRule ->
+                            let resolved =
+                                if Browser.UrlService.isAbsoluteUrl importRule.Url then importRule.Url
+                                else Browser.UrlService.resolve baseUrl importRule.Url
+                            try
+                                let importedCss = Browser.NetworkService.fetchString resolved
+                                let importedCss = Browser.PageResourceService.resolveCssUrls resolved importedCss
+                                Browser.StyleService.parseStylesheet importedCss
+                                |> resolveItems (depth + 1)
+                                |> wrapImportedItems importRule
+                            with ex ->
+                                eprintfn "[css] Failed to fetch import %s: %s" resolved ex.Message
+                                []
+                        | item -> [ item ])
+
+            let imports = Browser.StyleService.extractImportRules stylesheet
             if imports.IsEmpty then stylesheet
-            else
-                let fetchImport (url, _mediaQuery) =
-                    let resolved =
-                        if Browser.UrlService.isAbsoluteUrl url then url
-                        else Browser.UrlService.resolve baseUrl url
-                    try
-                        let importedCss = Browser.NetworkService.fetchString resolved
-                        let importedCss = Browser.PageResourceService.resolveCssUrls resolved importedCss
-                        Browser.StyleService.parseStylesheet importedCss
-                    with ex ->
-                        eprintfn "[css] Failed to fetch import %s: %s" resolved ex.Message
-                        []
-                let importedRules =
-                    runParallel imports fetchImport []
-                    |> List.collect id
-                // @import rules should come before other rules (per CSS spec)
-                let nonImportRules = stylesheet |> List.filter (function Browser.CssParser.ImportRule _ -> false | _ -> true)
-                importedRules @ nonImportRules
+            else resolveItems 0 stylesheet
 
         // External CSS from <link rel="stylesheet">
         let linkedHrefs = Browser.ResourceDomService.extractLinkedStylesheets dom

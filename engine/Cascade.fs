@@ -478,6 +478,13 @@ let extractImports (stylesheet: CssParser.StyleSheet) : (string * string option)
         | CssParser.ImportRule ir -> Some (ir.Url, ir.MediaQuery)
         | _ -> None)
 
+/// Extract full @import rules from stylesheet (in source order).
+let extractImportRules (stylesheet: CssParser.StyleSheet) : CssParser.ImportRule list =
+    stylesheet
+    |> List.choose (function
+        | CssParser.ImportRule ir -> Some ir
+        | _ -> None)
+
 /// Extract @keyframes rules into a lookup map: name -> sorted (percentage, declarations) list.
 /// Recurses into nested at-rules (@media/@supports/@layer/@container/@scope) so that
 /// keyframes declared inside e.g. an @supports block (common for scroll-driven

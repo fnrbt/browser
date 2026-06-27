@@ -5015,6 +5015,55 @@ let private testImportRuleNotBlocking () =
         passed, sprintf "imports=%d rules=%d (expect 1, 2)" imports.Length rules.Length
     )
 
+let private testImportLayerMetadataParsing () =
+    test "@import: layer and media metadata parsed" (fun () ->
+        let css = """@import url("theme.css") layer(theme.base) screen; .a { color: red; }"""
+        let stylesheet = Browser.CssParser.parse css
+        let imports = Browser.Cascade.extractImportRules stylesheet
+        let layerName =
+            match imports with
+            | [ importRule ] ->
+                match importRule.Layer with
+                | Some (Browser.CssParser.NamedImportLayer name) -> name
+                | Some Browser.CssParser.AnonymousImportLayer -> "<anonymous>"
+                | None -> "<none>"
+            | _ -> "<missing>"
+        let media =
+            match imports with
+            | [ importRule ] -> importRule.MediaQuery |> Option.defaultValue "<none>"
+            | _ -> "<missing>"
+        let passed = imports.Length = 1 && layerName = "theme.base" && media = "screen"
+        passed, sprintf "imports=%d layer=%s media=%s" imports.Length layerName media
+    )
+
+let private testImportLayerInliningCascadeOrder () =
+    test "@import: inlined layer keeps cascade order" (fun () ->
+        let css = """
+            @layer base, utilities;
+            @import url("base.css") layer(base);
+            @layer utilities { #target { color: blue; } }
+        """
+        let inlined =
+            Browser.PageResourceService.inlineCssImports
+                (fun _ -> "#target { color: red; }")
+                css
+                "https://example.com/styles/root.css"
+        let stylesheet = Browser.CssParser.parse inlined
+        let elem = Browser.Dom.Element("div", Browser.Dom.HTML, ["id", "target"], [])
+        let computed =
+            Browser.Cascade.computeElementStyle
+                Browser.Units.Context.defaults
+                stylesheet
+                elem
+                Map.empty
+                None
+                None
+                None
+        let color = getStr computed "color"
+        let passed = color = "rgb(0, 0, 255)"
+        passed, sprintf "color=%s inlined=%s" color (inlined.Replace("\n", " "))
+    )
+
 // =============================================================================
 // Multi-Column Layout
 // =============================================================================
@@ -6842,6 +6891,8 @@ let runAll () =
     testImportRuleParsing()
     testImportRuleStringForm()
     testImportRuleNotBlocking()
+    testImportLayerMetadataParsing()
+    testImportLayerInliningCascadeOrder()
 
     printfn ""
     printfn "--- Multi-Column Layout ---"

@@ -80,19 +80,21 @@ let private toLocalPath (url: string) : string =
         | -1 -> url
         | i -> url.Substring(0, i)
 
-/// Resolve @import url("...") directives by fetching and inlining the imported CSS.
-/// Skips imports with media queries (other than default/light).  Max 3 levels.
+/// Resolve @import directives by fetching and inlining the imported CSS.
+/// Media queries and import layers are preserved as wrapper rules. Max 3 levels.
 let rec private resolveImports (cssText: string) (baseUrl: string) (depth: int) : string =
     if depth > 3 then cssText
     else
-        let importRe = System.Text.RegularExpressions.Regex("""@import\s+url\(\s*["']?([^"')]+)["']?\s*\)\s*([^;]*);""")
+        let importRe = System.Text.RegularExpressions.Regex("""@import\s+(?:url\(\s*["']?([^"')]+)["']?\s*\)|["']([^"']+)["'])\s*([^;]*);""")
         let mutable result = cssText
         let mutable m = importRe.Match(result)
         while m.Success do
-            let url = m.Groups.[1].Value.Trim()
+            let url =
+                let urlValue = m.Groups.[1].Value.Trim()
+                if urlValue <> "" then urlValue else m.Groups.[2].Value.Trim()
             // @import media query: wrap the inlined sheet in @media <query> {…}
             // so the existing media-rule evaluation gates it (CSS Cascade §3.1).
-            let mediaQuery = m.Groups.[2].Value.Trim()
+            let importLayer, mediaQuery = Browser.PageResourceService.parseImportPrelude m.Groups.[3].Value
             let imported =
                 let resolvedUrl =
                     if Browser.UrlService.isAbsoluteUrl url then url
@@ -102,8 +104,8 @@ let rec private resolveImports (cssText: string) (baseUrl: string) (depth: int) 
                         let css = Browser.NetworkService.fetchString resolvedUrl
                         resolveImports css resolvedUrl (depth + 1)
                     with _ -> ""
-                if css = "" || mediaQuery = "" then css
-                else sprintf "@media %s {\n%s\n}" mediaQuery css
+                if css = "" then css
+                else Browser.PageResourceService.wrapImportedCss importLayer mediaQuery css
             result <- result.Substring(0, m.Index) + imported + result.Substring(m.Index + m.Length)
             m <- importRe.Match(result, m.Index + imported.Length)
         result

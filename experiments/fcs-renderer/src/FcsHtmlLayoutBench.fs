@@ -1098,6 +1098,12 @@ and private scoreStringOption (value: string option) =
     | Some text -> 163L + scoreString text
     | None -> 0L
 
+and private scoreImportLayer (value: CssParser.ImportLayer option) =
+    match value with
+    | Some (CssParser.NamedImportLayer name) -> 167L + scoreString name
+    | Some CssParser.AnonymousImportLayer -> 173L
+    | None -> 0L
+
 let rec private scoreSelectorList index selectors =
     match selectors with
     | [] -> 0L
@@ -1141,7 +1147,8 @@ let rec private scoreStylesheetDetailsList index items =
             | CssParser.LayerStatement names -> 237L + scoreStringList 1 names
             | CssParser.KeyframesRule rule -> 239L + scoreString rule.Name
             | CssParser.FontFaceRule rule -> 241L + int64 rule.Declarations.Length
-            | CssParser.ImportRule rule -> 251L + scoreString rule.Url
+            | CssParser.ImportRule rule ->
+                251L + scoreString rule.Url + scoreImportLayer rule.Layer + scoreStringOption rule.MediaQuery
             | CssParser.PageRule rule -> 257L + scoreStringOption rule.Selector
             | CssParser.PropertyRule rule -> 263L + scoreString rule.Name
             | CssParser.ScopeRule rule ->

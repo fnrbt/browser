@@ -21075,6 +21075,12 @@ let rec private countManagedDomNodes node =
     | Browser.Dom.Comment text ->
         1 + text.Length
 
+let private countManagedImportLayer value =
+    match value with
+    | Some (Browser.CssParser.NamedImportLayer name) -> name.Length
+    | Some Browser.CssParser.AnonymousImportLayer -> 1
+    | None -> 0
+
 let rec private countManagedCssItem item =
     match item with
     | Browser.CssParser.NormalRule rule ->
@@ -21086,7 +21092,7 @@ let rec private countManagedCssItem item =
     | Browser.CssParser.FontFaceRule rule ->
         1 + rule.Declarations.Length
     | Browser.CssParser.ImportRule rule ->
-        1 + rule.Url.Length + (rule.MediaQuery |> Option.map _.Length |> Option.defaultValue 0)
+        1 + rule.Url.Length + countManagedImportLayer rule.Layer + (rule.MediaQuery |> Option.map _.Length |> Option.defaultValue 0)
     | Browser.CssParser.SupportsRule rule ->
         1 + rule.Condition.Length + (rule.Items |> List.sumBy countManagedCssItem)
     | Browser.CssParser.PageRule rule ->
