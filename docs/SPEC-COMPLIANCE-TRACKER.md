@@ -792,7 +792,9 @@ work (per-line/cross-inline bidi, `@layer` nesting/details, deeper quirks-mode e
   contain table-internal row content now synthesize the missing wrapper level instead of being
   treated as a single anonymous cell; this is covered for explicit `display:table` collectors and
   block-flow row-group anonymous fixup, and the wrapped rows share column widths with sibling rows.
-  Verified by focused sim coverage (242/242); app and FCS layout compiler builds pass. Still missing:
+  Sim coverage now also verifies a non-semantic wrapper containing direct `display:table-cell`
+  children forms an anonymous row that shares columns with a sibling explicit row. Verified by
+  focused sim coverage (252/252); app and FCS layout compiler builds pass. Still missing:
   fuller wrapper synthesis for malformed table trees and other full anonymous table-object cases.
 - [~] Cell `vertical-align:baseline` now aligns same-row, non-rowspan cell content on the first text
   baseline, growing the row if the shared baseline/descent needs more height; verified by mixed-font
