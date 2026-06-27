@@ -229,14 +229,21 @@ let private tableRowCellsFromChildren (children: MLayoutBox list) =
         else
             Some { child with style = { child.style with Display = TableCell } })
 
-let private anonymousTableCellFromDirectTableChild (child: MLayoutBox) =
+let private isHtmlTableSemanticTag tag =
+    match tag with
+    | "table" | "thead" | "tbody" | "tfoot" | "tr" | "td" | "th" | "col" | "colgroup" | "caption" -> true
+    | _ -> false
+
+let private anonymousTableCellFromMisparentedChild (child: MLayoutBox) =
     if child.style.Display = DisplayNone || child.tag = "comment" || isWhitespaceOnly child then
         None
     else
         match child.style.Display with
         | TableCell -> Some child
         | TableRow | TableRowGroup | TableColumn | TableColumnGroup | TableCaption -> None
-        | _ -> Some { child with style = { child.style with Display = TableCell } }
+        | _ ->
+            if isHtmlTableSemanticTag child.tag then None
+            else Some { child with style = { child.style with Display = TableCell } }
 
 let private isUnicodeBidiOverride (style: Style.Style) =
     match style.UnicodeBidi with
@@ -2649,22 +2656,23 @@ let rec private layoutIncrementalWithBidi
                                             allRows.Add(Some (anonymousTableRowFromCells child cells), cells)
                                             directGroupCells.Clear()
                                     for grandchild in child.children do
-                                        if isTableCell grandchild then
-                                            if not (isCollapsed grandchild) then directGroupCells.Add(grandchild)
-                                        elif isTableRow grandchild && not (isCollapsed grandchild) then
+                                        if isTableRow grandchild && not (isCollapsed grandchild) then
                                             flushDirectGroupCells ()
                                             allRows.Add(Some grandchild, tableRowCellsFromChildren grandchild.children)
                                         else
-                                            flushDirectGroupCells ()
+                                            match anonymousTableCellFromMisparentedChild grandchild with
+                                            | Some cell ->
+                                                if not (isCollapsed cell) then directGroupCells.Add(cell)
+                                            | None -> flushDirectGroupCells ()
                                     flushDirectGroupCells ()
                             else
-                                match anonymousTableCellFromDirectTableChild child with
+                                match anonymousTableCellFromMisparentedChild child with
                                 | Some cell ->
                                     if not (isCollapsed cell) then directCells.Add(cell)
                                 | None -> flushDirectCells ()
                         flushDirectCells ()
                         if allRows.Count = 0 then
-                            [(None, childList |> List.choose anonymousTableCellFromDirectTableChild)]
+                            [(None, childList |> List.choose anonymousTableCellFromMisparentedChild)]
                         else
                             allRows |> List.ofSeq
 
@@ -3692,18 +3700,21 @@ let rec private layoutIncrementalWithBidi
                         let rowsFromRowGroup (group: MLayoutBox) =
                             let rows = ResizeArray<MLayoutBox>()
                             let directCells = ResizeArray<MLayoutBox>()
+                            let isCollapsed (box: MLayoutBox) =
+                                box.style.Visibility = Some Browser.Style.VisibilityCollapse
                             let flushDirectCells () =
                                 if directCells.Count > 0 then
                                     rows.Add(anonymousTableRowFromCells group (directCells |> List.ofSeq))
                                     directCells.Clear()
                             for child in group.children do
-                                if child.style.Display = TableCell then
-                                    directCells.Add(child)
-                                elif child.style.Display = TableRow then
+                                if child.style.Display = TableRow then
                                     flushDirectCells ()
-                                    rows.Add(child)
+                                    if not (isCollapsed child) then rows.Add(child)
                                 else
-                                    flushDirectCells ()
+                                    match anonymousTableCellFromMisparentedChild child with
+                                    | Some cell ->
+                                        if not (isCollapsed cell) then directCells.Add(cell)
+                                    | None -> flushDirectCells ()
                             flushDirectCells ()
                             rows |> List.ofSeq
 

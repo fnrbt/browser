@@ -46,7 +46,7 @@ Still on the risky list / incomplete: table layout, RTL/bidi, `@layer` ordering,
 quirks-mode layout/paint edge cases. WHATWG HTML tree construction itself has landed, and the
 detected quirks mode is now consumed by root/body percentage-height layout.
 
-**Regression gate found.** `--test` runs the **sim/layout tests first** (237/237 passing on this
+**Regression gate found.** `--test` runs the **sim/layout tests first** (238/238 passing on this
 branch — current layout/spec changes cause no sim regressions) and storage (all passing) before the
 JS-runtime tests. The JS-runtime / chrome / dom-fixture failures are currently in-progress
 thin-DOM / baseline-await / microtask issues, unrelated to CSS/layout changes here. The latest
@@ -762,7 +762,10 @@ work (per-line/cross-inline bidi, `@layer` nesting/details, deeper quirks-mode e
   by the explicit table collector; they share the same column grid as sibling explicit cells. Ordinary
   visible children directly under `display:table` now synthesize anonymous table-cell layout boxes and
   feed the existing direct-cell anonymous row path, so they share columns with sibling explicit rows.
-  Verified by focused sim coverage (237/237); app and FCS layout compiler builds pass. Still missing: fuller
+  Ordinary visible children directly under `display:table-row-group` now do the same in both the
+  explicit-table collector and block-flow anonymous-wrapper path, while semantic table tags with
+  overridden computed display are not re-forced by tag name. Verified by focused sim coverage
+  (238/238); app and FCS layout compiler builds pass. Still missing: fuller
   wrapper synthesis for malformed table trees and other full anonymous table-object cases.
 - [~] Cell `vertical-align:baseline` now aligns same-row, non-rowspan cell content on the first text
   baseline, growing the row if the shared baseline/descent needs more height; verified by mixed-font
