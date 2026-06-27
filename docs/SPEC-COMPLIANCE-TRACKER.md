@@ -804,9 +804,12 @@ work (per-line/cross-inline bidi, `@layer` nesting/details, deeper quirks-mode e
   of forcing one row per wrapper; sim verifies same-row green placement plus shared columns with the
   explicit row below. Anonymous missing-table wrappers now also carry adjacent
   `display:table-column`/`table-column-group` width hints into the generated row grid instead of
-  dropping them outside explicit tables. Verified by focused sim coverage (255/255); app and FCS
-  layout compiler builds pass, and the broad FCS-CPS shallow layout source bundle still compiles and
-  matches the managed checksum. Still missing:
+  dropping them outside explicit tables. Non-semantic wrappers whose significant children are only
+  table-column/table-column-group descendants are transparent to column-hint collection instead of
+  synthesizing a phantom anonymous cell; wrapped column hints now size sibling rows correctly.
+  Verified by focused sim coverage (258/258); app and FCS layout compiler builds pass, and the broad
+  FCS-CPS shallow layout source bundle still compiles and matches the managed checksum
+  (`154099800001092`). Still missing:
   fuller wrapper synthesis for malformed table trees and other full anonymous table-object cases.
 - [~] Cell `vertical-align:baseline` now aligns same-row, non-rowspan cell content on the first text
   baseline, growing the row if the shared baseline/descent needs more height; verified by mixed-font

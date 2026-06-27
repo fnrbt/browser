@@ -119,6 +119,7 @@ Latest broad FCS sample:
 | `htmlLayoutShallowPartsBench`, 1 iter, after anonymous table column hints | 264.671s | 438.341s | 24.832ms | 40.27/s | 154,099,800,001,092 |
 | `htmlLayoutShallowPartsBench`, 1 iter, after keep-all CJK break suppression | 263.489s | 424.003s | 18.678ms | 53.54/s | 154,099,800,001,092 |
 | `htmlLayoutShallowPartsBench`, 1 iter, after scalar CJK segmentation | 265.513s | 425.811s | 7.967ms | 125.52/s | 154,099,800,001,092 |
+| `htmlLayoutShallowPartsBench`, 1 iter, after wrapped table-column hints | 266.783s | 436.579s | 32.143ms | 31.11/s | 154,099,800,001,092 |
 
 Historical raw-float/stub diagnostic reruns before the tagged default:
 
@@ -159,40 +160,43 @@ Matching managed row:
 | `html-layout-shallow-parts`, 1 iter, after anonymous table column hints | 4.409ms | 226.80/s | 154,099,800,001,092 |
 | `html-layout-shallow-parts`, 1 iter, after keep-all CJK break suppression | 3.971ms | 251.81/s | 154,099,800,001,092 |
 | `html-layout-shallow-parts`, 1 iter, after scalar CJK segmentation | 3.815ms | 262.13/s | 154,099,800,001,092 |
+| `html-layout-shallow-parts`, 1 iter, after wrapped table-column hints | 3.840ms | 260.42/s | 154,099,800,001,092 |
 
 Interpretation: the updated layout/text source bundle is now compilable and
 executable under FCS-CPS with checksum parity for this broad shallow fixture.
 Runtime is still far behind managed .NET on this row. The latest anonymous
 table column-hint and text-break checkpoints confirm parity still holds after
-the current spec-compliance batch. The latest one-iteration scalar-CJK sample
-measured `125.52/s` versus managed `262.13/s`, but this fixture's single-run
-runtime is noisy; compile time/code size remain the real pain points:
-`10,855,495` bytes, `131,121` labels, and 801 functions in the broad entry.
+the current spec-compliance batch. The latest wrapped-column checkpoint
+measured `31.11/s` versus managed `260.42/s`, while the previous scalar-CJK
+checkpoint measured `125.52/s` versus managed `262.13/s`; this fixture's
+single-run runtime is noisy, but compile time/code size remain the real pain
+points: `10,914,828` bytes, `131,502` labels, and 803 functions in the broad
+entry.
 The CSS math change
 also exposed a real FCS lowering gap: unqualified `asin`/`acos`/`atan` and
 `atan2` were captured into `<main>` as free variables instead of lowering to
 the existing float math intrinsic/builtin path. `--check-fcs-float-ops` now
 covers raw and tagged inverse trig plus `atan2`. The table column-hint update
 also shows how small source-level spec work can still move the large layout
-function: `Browser.IncrementalLayout.layoutIncrementalWithBidi` grew to a
-113,136-byte frame, 102,683 codegen blocks, and 1,115,053 `flattenS` calls on
+function: `Browser.IncrementalLayout.layoutIncrementalWithBidi` now emits a
+114,496-byte frame, 103,827 codegen blocks, and 1,131,193 `flattenS` calls on
 this row. The updated
 `Browser.Units.evalCalcTypedWithPercentageBase` source shape is now a concrete
-compile-health problem of its own: it compiled as a 26,441-block function,
-taking about 37.1s in CPS function lowering and 415ms in linearity on this
+compile-health problem of its own: it compiled as a 26,434-block function,
+taking about 36.0s in CPS function lowering and 657ms in linearity on this
 row. The previous
 background `@supports` slice made the cost of
 source-closed helper validation visible: the duplicate
 `Browser.Cascade.supportsBackgroundPositionLayer` compiled as its own 826-block
 FCS function. Reusing the renderer's `parseBackgroundPositionValues` removes
-that duplicate hot function and recovers the one-iteration runtime sample while
-the import-layer AST/service addition moves the broad entry to 792 functions.
+that duplicate hot function and recovered that checkpoint's one-iteration
+runtime sample.
 Current codegen
 inspection still points at the same broad shapes:
 `Browser.IncrementalLayout.layoutIncrementalWithBidi` now emits a
-113,136-byte frame, 102,683 blocks, and 1,115,053 `flattenS` calls,
-while `Browser.Cascade.valueToStyle` emits a 37,648-byte frame, 16,137 blocks,
-239,430 `flattenS` calls, and 265 indirect JS calls. The old root-geometry gap
+114,496-byte frame, 103,827 blocks, and 1,131,193 `flattenS` calls,
+while `Browser.Cascade.valueToStyle` emits a 37,664-byte frame, 16,137 blocks,
+238,864 `flattenS` calls, and 265 indirect JS calls. The old root-geometry gap
 was reduced to a generic F# value-boundary bug: raw float bits were passed into
 an `UnknownValue`/generic
 helper parameter and then stored in aggregate slots that expect boxed F# values.

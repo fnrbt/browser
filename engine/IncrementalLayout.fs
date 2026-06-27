@@ -281,6 +281,42 @@ let private anonymousTableCellsFromCellOnlyWrapper (wrapper: MLayoutBox) =
 
     collect wrapper
 
+let private anonymousTableColumnsFromColumnOnlyWrapper (wrapper: MLayoutBox) =
+    let rec collect (box: MLayoutBox) =
+        if box.style.Display = DisplayNone || box.tag = "comment" || isWhitespaceOnly box then
+            Some []
+        else
+            match box.style.Display with
+            | TableColumn
+            | TableColumnGroup -> Some [box]
+            | TableCell
+            | TableRow
+            | TableRowGroup
+            | TableCaption -> None
+            | _ when isHtmlTableSemanticTag box.tag -> None
+            | _ ->
+                match box.children with
+                | [] -> None
+                | children ->
+                    let collected = ResizeArray<MLayoutBox>()
+                    let mutable ok = true
+                    for child in children do
+                        match collect child with
+                        | Some columns ->
+                            for column in columns do collected.Add(column)
+                        | None -> ok <- false
+                    if ok && collected.Count > 0 then Some (collected |> List.ofSeq) else None
+
+    collect wrapper
+
+let private tableColumnsFromChildOrWrapper (child: MLayoutBox) =
+    match child.style.Display with
+    | TableColumn
+    | TableColumnGroup -> [child]
+    | _ ->
+        anonymousTableColumnsFromColumnOnlyWrapper child
+        |> Option.defaultValue []
+
 let private tableColumnWidthHints (columns: MLayoutBox list) =
     let hints = ResizeArray<float option>()
     let tryParseSpan (box: MLayoutBox) =
@@ -1778,7 +1814,28 @@ let rec private layoutIncrementalWithBidi
                         childBoxes |> Seq.toList |> List.collect flattenContentsBox
                 beforeList @ childList @ afterList
 
-            if style.Display = Contents then
+            let significantTableColumnChildren =
+                allChildBoxes
+                |> List.filter (fun child ->
+                    child.style.Display <> DisplayNone &&
+                    child.tag <> "comment" &&
+                    not (isWhitespaceOnly child))
+            let isTransparentTableColumnWrapper =
+                style.Display <> Contents &&
+                not (isHtmlTableSemanticTag tag) &&
+                (match style.Display with
+                 | TableColumn
+                 | TableColumnGroup
+                 | TableCell
+                 | TableRow
+                 | TableRowGroup
+                 | TableCaption -> false
+                 | _ -> true) &&
+                not significantTableColumnChildren.IsEmpty &&
+                (significantTableColumnChildren
+                 |> List.forall (fun child -> not (tableColumnsFromChildOrWrapper child).IsEmpty))
+
+            if style.Display = Contents || isTransparentTableColumnWrapper then
                 if isContainer then
                     containerStack <- savedContainerStack
                 let box = {
@@ -2805,6 +2862,8 @@ let rec private layoutIncrementalWithBidi
                                     flushDirectCells ()
                                     if not (isCollapsed child) then
                                         collectRows (Some child) child.children
+                                elif not (tableColumnsFromChildOrWrapper child).IsEmpty then
+                                    flushDirectCells ()
                                 elif canSynthesizeAnonymousTableWrapper child then
                                     match anonymousTableCellsFromCellOnlyWrapper child with
                                     | Some cells when not cells.IsEmpty ->
@@ -2856,12 +2915,13 @@ let rec private layoutIncrementalWithBidi
                             let hint = (absoluteStyleWidth box, specifiedWidthPercent box)
                             for _ in 1 .. max 1 span do hints.Add(hint)
                         for child in childList do
-                            if isTableColumn child then
-                                addCols (getSpan "span" child) child
-                            elif isTableColumnGroup child then
-                                let cols = child.children |> List.filter isTableColumn
-                                if cols.IsEmpty then addCols (getSpan "span" child) child
-                                else for c in cols do addCols (getSpan "span" c) c
+                            for column in tableColumnsFromChildOrWrapper child do
+                                if isTableColumn column then
+                                    addCols (getSpan "span" column) column
+                                elif isTableColumnGroup column then
+                                    let cols = column.children |> List.filter isTableColumn
+                                    if cols.IsEmpty then addCols (getSpan "span" column) column
+                                    else for c in cols do addCols (getSpan "span" c) c
                         hints
                     let colWidthAt col = if col >= 0 && col < colWidthHints.Count then fst colWidthHints.[col] else None
                     let colWidthPercentAt col = if col >= 0 && col < colWidthHints.Count then snd colWidthHints.[col] else None
@@ -3888,6 +3948,8 @@ let rec private layoutIncrementalWithBidi
                                     elif child.style.Display = TableRowGroup then
                                         flushDirectCells ()
                                         if not (isCollapsed child) then collectRows child child.children
+                                    elif not (tableColumnsFromChildOrWrapper child).IsEmpty then
+                                        flushDirectCells ()
                                     elif canSynthesizeAnonymousTableWrapper child then
                                         match anonymousTableCellsFromCellOnlyWrapper child with
                                         | Some cells when not cells.IsEmpty ->
@@ -3956,6 +4018,12 @@ let rec private layoutIncrementalWithBidi
                                     flushInlineRun ()
                                     flushTableCellRun ()
                                     currentTableColumnRun.Add(child)
+                                elif not (tableColumnsFromChildOrWrapper child).IsEmpty then
+                                    flushRunInsAsBlocks ()
+                                    flushInlineRun ()
+                                    flushTableCellRun ()
+                                    for column in tableColumnsFromChildOrWrapper child do
+                                        currentTableColumnRun.Add(column)
                                 elif child.style.Display = TableCell then
                                     flushRunInsAsBlocks ()
                                     flushInlineRun ()
