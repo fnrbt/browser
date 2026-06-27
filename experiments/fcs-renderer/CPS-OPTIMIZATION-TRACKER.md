@@ -76,6 +76,21 @@ and `layoutIncrementalWithBidi` much slower. With the gate, focused
 Focused `cascadeValueStyleBench 10` also matches checksum `794,263`; FCS
 compile is `54.586s`, run is `1,792.24/s`, and managed .NET is `11,554.02/s`.
 
+Codegen compile-speed follow-up, 2026-06-27: focused phase tracing showed the
+next iteration bottleneck was repeated label live-in analysis, not machine-code
+emission. Before the fix, `Browser.Cascade.valueToStyle` spent `31.365s` of
+`32.213s` in `computeLabelLiveIns`; the function body emission itself was only
+`737ms`. `computeLabelLiveIns` now reuses one reference-keyed free-variable
+cache per fixed-point iteration and precomputes label parameter sets, preserving
+the same label equations while avoiding repeated full subtree walks for every
+label definition. The focused `cascadeValueStyleBench 10` row still matches
+checksum `794,263`; compile time drops from `60.089s` to `30.278s`, codegen
+drops from `33.666s` to `3.600s`, and the hot `valueToStyle` live-in phase
+drops to `1.221s` (`2.220s` total including `888ms` body emission). Runtime for
+this focused run was `1,616.21/s`. This is a focused compile-speed checkpoint;
+the broad `htmlLayoutShallowPartsBench` row below has not yet been rerun after
+the codegen live-in cache.
+
 Latest HTML layout coverage adds parser/CSS/mutable-DOM component probes over
 the wider layout source set. FCS now matches managed .NET checksums for
 HTML parse discard (`1`), root-case (`307`), full immutable DOM score
