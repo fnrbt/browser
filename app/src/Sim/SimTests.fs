@@ -2465,6 +2465,41 @@ let private testTableRowOrdinaryChildrenFormAnonymousCells () =
             redTop greenTop blueSecondRowExpanded yellowAligned
     )
 
+let private testTableDirectOrdinaryChildrenFormAnonymousCells () =
+    test "table direct ordinary children form anonymous cells" (fun () ->
+        let html = """<html><head><style>
+            body { margin: 0; background: white; }
+            .table { display: table; border-spacing: 0; }
+            .row { display: table-row; }
+            .cell { display: table-cell; height: 20px; padding: 0; }
+            .box { height: 20px; padding: 0; }
+            .wide { width: 80px; }
+            .narrow { width: 20px; }
+            .red { background: red; }
+            .green { background: green; }
+            .blue { background: blue; }
+            .yellow { background: yellow; }
+        </style></head><body>
+            <div class="table">
+                <div class="box wide red"></div><div class="box narrow green"></div>
+                <div class="row"><div class="cell narrow blue"></div><div class="cell wide yellow"></div></div>
+            </div>
+        </body></html>"""
+        let fb = renderOnce html 130 60
+        let red = Color.rgba 255uy 0uy 0uy 255uy
+        let green = Color.rgba 0uy 128uy 0uy 255uy
+        let blue = Color.rgba 0uy 0uy 255uy 255uy
+        let yellow = Color.rgba 255uy 255uy 0uy 255uy
+        let redTop = countColor fb 5 5 30 10 red 30
+        let greenTop = countColor fb 85 5 20 10 green 30
+        let blueSecondRowExpanded = countColor fb 35 25 30 10 blue 30
+        let yellowAligned = countColor fb 85 25 30 10 yellow 30
+        let passed = redTop > 250 && greenTop > 120 && blueSecondRowExpanded > 250 && yellowAligned > 250
+        passed,
+        sprintf "redTop=%d greenTop=%d blueSecondRowExpanded=%d yellowAligned=%d"
+            redTop greenTop blueSecondRowExpanded yellowAligned
+    )
+
 let private testMixedTableDirectCellsFormAnonymousRows () =
     test "mixed table direct cells form anonymous rows" (fun () ->
         let html = """<html><head><style>
@@ -6242,6 +6277,7 @@ let runAll () =
     testAnonymousTableRowGroupsShareColumnWidths()
     testTableRowGroupDirectCellsFormAnonymousRow()
     testTableRowOrdinaryChildrenFormAnonymousCells()
+    testTableDirectOrdinaryChildrenFormAnonymousCells()
     testMixedTableDirectCellsFormAnonymousRows()
     testInlineTableStaysInlineLevel()
     testInlineGridStaysInlineLevel()

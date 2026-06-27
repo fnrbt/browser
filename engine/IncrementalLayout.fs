@@ -229,6 +229,15 @@ let private tableRowCellsFromChildren (children: MLayoutBox list) =
         else
             Some { child with style = { child.style with Display = TableCell } })
 
+let private anonymousTableCellFromDirectTableChild (child: MLayoutBox) =
+    if child.style.Display = DisplayNone || child.tag = "comment" || isWhitespaceOnly child then
+        None
+    else
+        match child.style.Display with
+        | TableCell -> Some child
+        | TableRow | TableRowGroup | TableColumn | TableColumnGroup | TableCaption -> None
+        | _ -> Some { child with style = { child.style with Display = TableCell } }
+
 let private isUnicodeBidiOverride (style: Style.Style) =
     match style.UnicodeBidi with
     | Some "bidi-override"
@@ -2649,10 +2658,13 @@ let rec private layoutIncrementalWithBidi
                                             flushDirectGroupCells ()
                                     flushDirectGroupCells ()
                             else
-                                flushDirectCells ()
+                                match anonymousTableCellFromDirectTableChild child with
+                                | Some cell ->
+                                    if not (isCollapsed cell) then directCells.Add(cell)
+                                | None -> flushDirectCells ()
                         flushDirectCells ()
                         if allRows.Count = 0 then
-                            [(None, childList |> List.filter isTableCell)]
+                            [(None, childList |> List.choose anonymousTableCellFromDirectTableChild)]
                         else
                             allRows |> List.ofSeq
 
