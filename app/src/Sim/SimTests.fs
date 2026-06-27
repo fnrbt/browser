@@ -2694,6 +2694,50 @@ let private testTableOrdinaryWrapperCellsFormAnonymousRow () =
             redTop greenTop blueSecondRowExpanded yellowAligned yellowTooEarly
     )
 
+let private testAdjacentTableCellWrappersShareAnonymousRow () =
+    test "adjacent table cell wrappers share anonymous row" (fun () ->
+        let html = """<html><head><style>
+            body { margin: 0; background: white; }
+            .table { display: table; border-spacing: 0; }
+            .wrap { display: block; }
+            .row { display: table-row; }
+            .cell { display: table-cell; height: 20px; padding: 0; }
+            .wide { width: 80px; }
+            .narrow { width: 20px; }
+            .red { background: red; }
+            .green { background: green; }
+            .blue { background: blue; }
+            .yellow { background: yellow; }
+        </style></head><body>
+            <div class="table">
+                <div class="wrap"><div class="cell wide red"></div></div>
+                <div class="wrap"><div class="cell narrow green"></div></div>
+                <div class="row"><div class="cell narrow blue"></div><div class="cell wide yellow"></div></div>
+            </div>
+        </body></html>"""
+        let fb = renderOnce html 130 60
+        let red = Color.rgba 255uy 0uy 0uy 255uy
+        let green = Color.rgba 0uy 128uy 0uy 255uy
+        let blue = Color.rgba 0uy 0uy 255uy 255uy
+        let yellow = Color.rgba 255uy 255uy 0uy 255uy
+        let redTop = countColor fb 5 5 30 10 red 30
+        let greenSameRow = countColor fb 85 5 20 10 green 30
+        let greenNextRow = countColor fb 5 25 15 10 green 30
+        let blueSecondRowExpanded = countColor fb 35 25 30 10 blue 30
+        let yellowAligned = countColor fb 85 25 30 10 yellow 30
+        let yellowTooEarly = countColor fb 25 25 30 10 yellow 30
+        let passed =
+            redTop > 250 &&
+            greenSameRow > 120 &&
+            greenNextRow = 0 &&
+            blueSecondRowExpanded > 250 &&
+            yellowAligned > 250 &&
+            yellowTooEarly = 0
+        passed,
+        sprintf "redTop=%d greenSameRow=%d greenNextRow=%d blueSecondRowExpanded=%d yellowAligned=%d yellowTooEarly=%d"
+            redTop greenSameRow greenNextRow blueSecondRowExpanded yellowAligned yellowTooEarly
+    )
+
 let private testAnonymousRowGroupWrapperRowsShareColumns () =
     test "anonymous row group wrapper rows share columns" (fun () ->
         let html = """<html><head><style>
@@ -6881,6 +6925,7 @@ let runAll () =
     testTableRowGroupOrdinaryChildrenFormAnonymousRow()
     testTableOrdinaryWrapperRowsShareColumns()
     testTableOrdinaryWrapperCellsFormAnonymousRow()
+    testAdjacentTableCellWrappersShareAnonymousRow()
     testAnonymousRowGroupWrapperRowsShareColumns()
     testMixedTableDirectCellsFormAnonymousRows()
     testInlineTableStaysInlineLevel()

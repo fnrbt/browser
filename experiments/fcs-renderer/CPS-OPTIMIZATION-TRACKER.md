@@ -95,6 +95,7 @@ Latest broad FCS sample:
 | `htmlLayoutShallowPartsBench`, 1 iter, after background-position parser reuse | 253.632s | 367.872s | 24.179ms | 41.36/s | 154,099,800,001,092 |
 | `htmlLayoutShallowPartsBench`, 1 iter, after import-layer metadata | 253.489s | 366.734s | 19.610ms | 50.99/s | 154,099,800,001,092 |
 | `htmlLayoutShallowPartsBench`, 1 iter, after sticky paint clamp/spec checkpoint | 253.596s | 368.793s | 27.388ms | 36.51/s | 154,099,800,001,092 |
+| `htmlLayoutShallowPartsBench`, 1 iter, after adjacent table wrapper fixup | 254.483s | 360.764s | 33.413ms | 29.93/s | 154,099,800,001,092 |
 
 Historical raw-float/stub diagnostic reruns before the tagged default:
 
@@ -128,14 +129,15 @@ Matching managed row:
 | `html-layout-shallow-parts`, 1 iter, after background-position parser reuse | 3.757ms | 266.13/s | 154,099,800,001,092 |
 | `html-layout-shallow-parts`, 1 iter, after import-layer metadata | 3.791ms | 263.76/s | 154,099,800,001,092 |
 | `html-layout-shallow-parts`, 1 iter, after sticky paint clamp/spec checkpoint | 3.772ms | 265.12/s | 154,099,800,001,092 |
+| `html-layout-shallow-parts`, 1 iter, after adjacent table wrapper fixup | 3.852ms | 259.59/s | 154,099,800,001,092 |
 
 Interpretation: the updated layout/text source bundle is now compilable and
 executable under FCS-CPS with checksum parity for this broad shallow fixture.
 Runtime is still far behind managed .NET on this row. The latest
-sticky paint/spec checkpoint confirms parity still holds after the current
-spec-compliance batch (`36.51/s` vs `265.12/s`), but
-compile time/code size remain the real pain points: `10,616,699` bytes,
-`130,152` labels, and 792 functions in the broad entry. The previous
+adjacent table-wrapper fixup checkpoint confirms parity still holds after the current
+spec-compliance batch (`29.93/s` vs `259.59/s`), but
+compile time/code size remain the real pain points: `10,675,437` bytes,
+`130,289` labels, and 794 functions in the broad entry. The previous
 background `@supports` slice made the cost of
 source-closed helper validation visible: the duplicate
 `Browser.Cascade.supportsBackgroundPositionLayer` compiled as its own 826-block

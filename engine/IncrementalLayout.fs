@@ -245,6 +245,42 @@ let private anonymousTableCellFromMisparentedChild (child: MLayoutBox) =
             if isHtmlTableSemanticTag child.tag then None
             else Some { child with style = { child.style with Display = TableCell } }
 
+let private anonymousTableCellsFromCellOnlyWrapper (wrapper: MLayoutBox) =
+    let rec containsRowLike (box: MLayoutBox) =
+        box.children
+        |> List.exists (fun child ->
+            child.style.Display = TableRow
+            || child.style.Display = TableRowGroup
+            || containsRowLike child)
+
+    let rec collect (box: MLayoutBox) =
+        if box.style.Display = DisplayNone || box.tag = "comment" || isWhitespaceOnly box then
+            Some []
+        else
+            match box.style.Display with
+            | TableCell -> Some [box]
+            | TableRow
+            | TableRowGroup
+            | TableColumn
+            | TableColumnGroup
+            | TableCaption -> None
+            | _ when isHtmlTableSemanticTag box.tag -> None
+            | _ when containsRowLike box -> None
+            | _ ->
+                match box.children with
+                | [] -> anonymousTableCellFromMisparentedChild box |> Option.map List.singleton
+                | children ->
+                    let collected = ResizeArray<MLayoutBox>()
+                    let mutable ok = true
+                    for child in children do
+                        match collect child with
+                        | Some cells ->
+                            for cell in cells do collected.Add(cell)
+                        | None -> ok <- false
+                    if ok then Some (collected |> List.ofSeq) else None
+
+    collect wrapper
+
 let private isUnicodeBidiOverride (style: Style.Style) =
     match style.UnicodeBidi with
     | Some "bidi-override"
@@ -2717,7 +2753,9 @@ let rec private layoutIncrementalWithBidi
                                     directCells.Clear()
 
                             for child in children do
-                                if isTableCell child then
+                                if child.style.Display = DisplayNone || child.tag = "comment" || isWhitespaceOnly child then
+                                    ()
+                                elif isTableCell child then
                                     if not (isCollapsed child) then directCells.Add(child)
                                 elif isTableRow child then
                                     flushDirectCells ()
@@ -2728,8 +2766,13 @@ let rec private layoutIncrementalWithBidi
                                     if not (isCollapsed child) then
                                         collectRows (Some child) child.children
                                 elif canSynthesizeAnonymousTableWrapper child then
-                                    flushDirectCells ()
-                                    collectRows (Some child) child.children
+                                    match anonymousTableCellsFromCellOnlyWrapper child with
+                                    | Some cells when not cells.IsEmpty ->
+                                        for cell in cells do
+                                            if not (isCollapsed cell) then directCells.Add(cell)
+                                    | _ ->
+                                        flushDirectCells ()
+                                        collectRows (Some child) child.children
                                 else
                                     match anonymousTableCellFromMisparentedChild child with
                                     | Some cell ->
@@ -3797,15 +3840,22 @@ let rec private layoutIncrementalWithBidi
                                         rows.Add(anonymousTableRowFromCells anonymousRowSource (directCells |> List.ofSeq))
                                         directCells.Clear()
                                 for child in children do
-                                    if child.style.Display = TableRow then
+                                    if child.style.Display = DisplayNone || child.tag = "comment" || isWhitespaceOnly child then
+                                        ()
+                                    elif child.style.Display = TableRow then
                                         flushDirectCells ()
                                         if not (isCollapsed child) then rows.Add(child)
                                     elif child.style.Display = TableRowGroup then
                                         flushDirectCells ()
                                         if not (isCollapsed child) then collectRows child child.children
                                     elif canSynthesizeAnonymousTableWrapper child then
-                                        flushDirectCells ()
-                                        collectRows child child.children
+                                        match anonymousTableCellsFromCellOnlyWrapper child with
+                                        | Some cells when not cells.IsEmpty ->
+                                            for cell in cells do
+                                                if not (isCollapsed cell) then directCells.Add(cell)
+                                        | _ ->
+                                            flushDirectCells ()
+                                            collectRows child child.children
                                     else
                                         match anonymousTableCellFromMisparentedChild child with
                                         | Some cell ->
