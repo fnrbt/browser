@@ -7,8 +7,9 @@ module Browser.CssParser
 
 // Position is a fraction (0..1) parsed from a percentage stop; PositionPx is a
 // length stop (px, resolved against the gradient line at paint time). At most one
-// is Some; both None means auto-distribute.
-type GradientStop = { Color: byte * byte * byte * byte; Position: float option; PositionPx: float option }
+// is Some; both None means auto-distribute. InterpolationHint is a bare
+// percentage color hint following this stop, e.g. `red 0%, 25%, blue 100%`.
+type GradientStop = { Color: byte * byte * byte * byte; Position: float option; PositionPx: float option; InterpolationHint: float option }
 type GradientValue =
     | LinearGradientValue of angle: float * stops: GradientStop list * repeating: bool
     // isCircle; atX/atY are position percentages; sizeKeyword is the ending-shape
@@ -1883,10 +1884,19 @@ let private lengthTokenToPx (tok: string) : float option =
     elif t.EndsWith("px") then tryNum "px" 1.0
     else None
 
+let private percentTokenToFraction (tok: string) : float option =
+    let t = tok.Trim()
+    if t.EndsWith("%") then
+        match System.Double.TryParse(t.TrimEnd('%').Trim(), System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture) with
+        | (true, v) -> Some (v / 100.0)
+        | _ -> None
+    else None
+
 let parseGradientStops (content: string) : GradientStop list =
     let parts = splitTopLevelCommas content
-    let mutable stops = []
+    let stops = ResizeArray<GradientStop>()
     for part in parts do
+        let trimmed = part.Trim()
         let (colorStr, posStr) = splitStopColorPos part
         if colorStr.Length > 0 then
             match parseColorValue colorStr with
@@ -1899,28 +1909,32 @@ let parseGradientStops (content: string) : GradientStop list =
                 let posTokens =
                     posStr.Split([| ' '; '\t' |], System.StringSplitOptions.RemoveEmptyEntries)
                 if posTokens.Length = 0 then
-                    stops <- { Color = color; Position = None; PositionPx = None } :: stops
+                    stops.Add({ Color = color; Position = None; PositionPx = None; InterpolationHint = None })
                 else
                     for tok in posTokens do
                         let tl = tok.Trim().ToLowerInvariant()
                         let isAngle = tl.EndsWith("deg") || tl.EndsWith("grad") || tl.EndsWith("rad") || tl.EndsWith("turn")
                         let stop =
-                            if tok.EndsWith("%") then
-                                match System.Double.TryParse(tok.TrimEnd('%').Trim(), System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture) with
-                                | (true, v) -> { Color = color; Position = Some (v / 100.0); PositionPx = None }
-                                | _ -> { Color = color; Position = None; PositionPx = None }
-                            elif isAngle then
-                                // Conic-gradient angular stop: a fraction of a full 360° turn.
-                                match parseAngleDegrees tok with
-                                | Some d -> { Color = color; Position = Some (d / 360.0); PositionPx = None }
-                                | None -> { Color = color; Position = None; PositionPx = None }
-                            else
-                                match lengthTokenToPx tok with
-                                | Some px -> { Color = color; Position = None; PositionPx = Some px }
-                                | None -> { Color = color; Position = None; PositionPx = None }
-                        stops <- stop :: stops
-            | None -> ()
-    List.rev stops
+                            match percentTokenToFraction tok with
+                            | Some f -> { Color = color; Position = Some f; PositionPx = None; InterpolationHint = None }
+                            | None ->
+                                if isAngle then
+                                    // Conic-gradient angular stop: a fraction of a full 360° turn.
+                                    match parseAngleDegrees tok with
+                                    | Some d -> { Color = color; Position = Some (d / 360.0); PositionPx = None; InterpolationHint = None }
+                                    | None -> { Color = color; Position = None; PositionPx = None; InterpolationHint = None }
+                                else
+                                    match lengthTokenToPx tok with
+                                    | Some px -> { Color = color; Position = None; PositionPx = Some px; InterpolationHint = None }
+                                    | None -> { Color = color; Position = None; PositionPx = None; InterpolationHint = None }
+                        stops.Add(stop)
+            | None ->
+                match percentTokenToFraction trimmed with
+                | Some hint when stops.Count > 0 ->
+                    let prev = stops.[stops.Count - 1]
+                    stops.[stops.Count - 1] <- { prev with InterpolationHint = Some hint }
+                | _ -> ()
+    stops |> Seq.toList
 
 /// Parse a linear-gradient() or repeating-linear-gradient() value
 let parseLinearGradient (s: string) (repeating: bool) : GradientValue option =
@@ -2034,7 +2048,8 @@ let parseRadialGradient (s: string) (repeating: bool) : GradientValue option =
                     | Some px -> Some (px / r)
                     | None -> basePos
                 let color = if i < stopArr.Length then stopArr.[i].Color else (0uy,0uy,0uy,0uy)
-                { Color = color; Position = pos; PositionPx = None })
+                let hint = if i < stopArr.Length then stopArr.[i].InterpolationHint else None
+                { Color = color; Position = pos; PositionPx = None; InterpolationHint = hint })
         | _ -> stops
 
     if stops.Length >= 2 then
@@ -3960,7 +3975,7 @@ let parseColorValueBenchmarkShape (_css: string) =
 
 let addGradientStopRecordBenchmarkShape (_css: string) =
     let stops = ResizeArray()
-    stops.Add({ Color = (255uy, 0uy, 0uy, 255uy); Position = None; PositionPx = None })
+    stops.Add({ Color = (255uy, 0uy, 0uy, 255uy); Position = None; PositionPx = None; InterpolationHint = None })
     stops.Count
 
 let parseGradientStopColorCountBenchmarkShape (_css: string) =

@@ -4549,7 +4549,7 @@ let valueToStyle (ctx: Units.Context) (computed: Map<string, Value>) : Style.Sty
         BackgroundLayers =
             let convertStop (s: GradientStop) : Style.GradientColorStop =
                 let (r, g, b, a) = s.Color
-                { Color = DrawOp.Color.rgba r g b a; Position = s.Position; PositionPx = s.PositionPx }
+                { Color = DrawOp.Color.rgba r g b a; Position = s.Position; PositionPx = s.PositionPx; InterpolationHint = s.InterpolationHint }
             let sizeOfKeyword = function
                 | "closest-side" -> Style.ClosestSide
                 | "closest-corner" -> Style.ClosestCorner
@@ -4593,7 +4593,7 @@ let valueToStyle (ctx: Units.Context) (computed: Map<string, Value>) : Style.Sty
         BorderImageGradient =
             let convertStop (s: GradientStop) : Style.GradientColorStop =
                 let (r, g, b, a) = s.Color
-                { Color = DrawOp.Color.rgba r g b a; Position = s.Position; PositionPx = s.PositionPx }
+                { Color = DrawOp.Color.rgba r g b a; Position = s.Position; PositionPx = s.PositionPx; InterpolationHint = s.InterpolationHint }
             let sizeOfKeyword = function
                 | "closest-side" -> Style.ClosestSide
                 | "closest-corner" -> Style.ClosestCorner
@@ -4712,7 +4712,7 @@ let valueToStyle (ctx: Units.Context) (computed: Map<string, Value>) : Style.Sty
             // Convert a CssParser gradient layer to a Style gradient.
             let convertStop (s: GradientStop) : Style.GradientColorStop =
                 let (r, g, b, a) = s.Color
-                { Color = DrawOp.Color.rgba r g b a; Position = s.Position; PositionPx = s.PositionPx }
+                { Color = DrawOp.Color.rgba r g b a; Position = s.Position; PositionPx = s.PositionPx; InterpolationHint = s.InterpolationHint }
             let sizeOfKeyword = function
                 | "closest-side" -> Style.ClosestSide
                 | "closest-corner" -> Style.ClosestCorner

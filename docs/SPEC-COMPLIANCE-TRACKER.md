@@ -46,7 +46,7 @@ Still on the risky list / incomplete: table layout, RTL/bidi, `@layer` ordering,
 quirks-mode layout/paint edge cases. WHATWG HTML tree construction itself has landed, and the
 detected quirks mode is now consumed by root/body percentage-height layout.
 
-**Regression gate found.** `--test` runs the **sim/layout tests first** (248/248 passing on this
+**Regression gate found.** `--test` runs the **sim/layout tests first** (249/249 passing on this
 branch — current layout/spec changes cause no sim regressions) and storage (all passing) before the
 JS-runtime tests. The JS-runtime / chrome / dom-fixture failures are currently in-progress
 thin-DOM / baseline-await / microtask issues, unrelated to CSS/layout changes here. The latest
@@ -115,7 +115,7 @@ work (per-line/cross-inline bidi, `@layer` nesting/details, deeper quirks-mode e
   now has a distinct `Contents` computed value, serializes through computed style, and returns a
   transparent zero-sized layout wrapper whose children are flattened into the parent's generated box
   list; inline descendants keep flowing by absolute position, and the contents element's own
-  width/padding/border/background do not paint or constrain descendants. Verified: sim 248/248.
+  width/padding/border/background do not paint or constrain descendants. Verified: sim 249/249.
   Remaining: any non-display semantic hooks that still need spec review and deeper run-in edge
   cases.
 - [~] **R2 — CSS values now parse into a real CSS Syntax-3 component-value tree.** `ComponentValue`
@@ -437,7 +437,11 @@ work (per-line/cross-inline bidi, `@layer` nesting/details, deeper quirks-mode e
   conic `from`, and transforms/filters (`rotate`/`rotateZ`/`skew`/`hue-rotate`) through it.**
 - [~] Gradient length-positioned stops now carried (`GradientStop.PositionPx`) and resolved
   against the gradient line at paint (linear), or against the radius (radial, already);
-  double-position stops (`red 0% 50%`) expand to two stops. Visual-verified. Conic angular stops (`90deg`) now map to a fraction of 360°. Still TODO: interpolation hints (bare-percentage midpoint).
+  double-position stops (`red 0% 50%`) expand to two stops. Visual-verified. Conic angular stops
+  (`90deg`) now map to a fraction of 360°. Bare-percentage interpolation hints now attach to the
+  preceding color stop and paint as an inserted midpoint color stop (for example
+  `red 0%, 25%, blue 100%` emits a purple stop at 25%). Sim verifies cascade preservation and paint
+  command emission. Still TODO: richer color-interpolation-space handling for hinted segments.
 
 ### Low
 - [~] 8-bit channels truncate not round (`byte 127.5`→127) **fixed (round-half-away +
@@ -912,7 +916,7 @@ work (per-line/cross-inline bidi, `@layer` nesting/details, deeper quirks-mode e
   participate in the parent inline flow when absolute positions are accumulated. Direct
   `layoutIncremental` root callers initialize the same stylesheet gate as `layoutRoot`, so tests and
   render paths agree. Verified headlessly: wrapper background/padding is dropped, the child paints at
-  the parent's origin, and nested inline contents flow between sibling text. Sim 248/248.**
+  the parent's origin, and nested inline contents flow between sibling text. Sim 249/249.**
   Limitations: semantic hooks that depend on the element's non-box identity need more review; this
   is a layout/paint slice, not full accessibility/event retargeting coverage.
 - [x] `display:flow-root` no BFC guarantee. **Added `FlowRoot` Display case; lays out via the

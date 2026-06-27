@@ -187,6 +187,7 @@ type GradientColorStop = {
     Color: Color
     Position: float option    // 0.0 to 1.0, None means auto
     PositionPx: float option  // length stop, resolved against the gradient line at paint
+    InterpolationHint: float option  // bare percentage midpoint after this stop
 }
 
 type GradientDirection =

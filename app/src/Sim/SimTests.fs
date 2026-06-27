@@ -1970,6 +1970,48 @@ let private testBackgroundShorthandMultiLayerBoxes () =
             style.BackgroundOrigins style.BackgroundClips contentRed paddingBlue paddingRed
     )
 
+let private testGradientBarePercentageHint () =
+    test "gradient bare percentage hint creates midpoint stop" (fun () ->
+        let html = """<html><head><style>
+            body { margin: 0; }
+            #target { width: 100px; height: 20px; background-image: linear-gradient(to right, red 0%, 25%, blue 100%); }
+        </style></head><body><div id="target"></div></body></html>"""
+        let style =
+            computeStyleForId html "target"
+            |> Browser.Cascade.valueToStyle Browser.Units.Context.defaults
+        let hintPreserved =
+            match style.BackgroundGradients with
+            | Browser.Style.LinearGradient (_, first :: _second :: [], _) :: _ ->
+                match first.InterpolationHint with
+                | Some h -> abs (h - 0.25) < 0.001
+                | None -> false
+            | _ -> false
+
+        let dom = Browser.HtmlParser.parse html
+        let factory = Browser.MutableDom.createFactory()
+        let mutableRoot = Browser.MutableDom.fromDomNode factory dom
+        let styleCss = Browser.IframeLoader.extractStyleText dom |> String.concat "\n"
+        let stylesheet = Browser.CssParser.parse (Browser.UserAgentCss.css + "\n" + styleCss)
+        Browser.Interactive.clearRegistry()
+        Browser.Interactive.registerNode mutableRoot
+        let stats = Browser.IncrementalLayout.createStats()
+        let (layoutBox, _) =
+            Browser.IncrementalLayout.layoutIncremental
+                mutableRoot 120.0 Map.empty stylesheet Browser.Units.Context.defaults Map.empty stats None None None [] [] [] []
+        let ops = Browser.Paint.paint layoutBox
+        let midpointEmitted =
+            ops
+            |> List.exists (function
+                | Browser.DrawOp.FillLinearGradient (_, _, _, _, _, stops, _, _) ->
+                    stops
+                    |> List.exists (fun (pos, color) ->
+                        abs (pos - 0.25) < 0.001 &&
+                        color = Browser.DrawOp.Color.rgba 128uy 0uy 128uy 255uy)
+                | _ -> false)
+        let passed = hintPreserved && midpointEmitted
+        passed, sprintf "hintPreserved=%b midpointEmitted=%b" hintPreserved midpointEmitted
+    )
+
 let private testBackgroundMixedUrlGradientLayerOrder () =
     test "background mixed url/gradient layers keep source order" (fun () ->
         let oldSyncMode = Browser.ImageLoader.syncMode
@@ -6664,6 +6706,7 @@ let runAll () =
     testBackgroundShorthandContentBoxClip()
     testBackgroundShorthandMultiLayerLists()
     testBackgroundShorthandMultiLayerBoxes()
+    testGradientBarePercentageHint()
     testBackgroundMixedUrlGradientLayerOrder()
     testBackgroundPositionEdgeOffsets()
     testBackgroundSizePercentResolvesAgainstOrigin()

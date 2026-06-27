@@ -63,6 +63,43 @@ let private traceImagePaintEnabled () =
 let private traceImageContainerPaintEnabled () =
     System.Environment.GetEnvironmentVariable("BROWSER_TRACE_IMAGE_CONTAINER_PAINT") = "1"
 
+let private averageByte (a: byte) (b: byte) =
+    byte ((int a + int b + 1) / 2)
+
+let private midpointColor (a: Color) (b: Color) =
+    Color.rgba
+        (averageByte a.R b.R)
+        (averageByte a.G b.G)
+        (averageByte a.B b.B)
+        (averageByte a.A b.A)
+
+let private resolveGradientColorStops (lineLength: float option) (stops: Browser.Style.GradientColorStop list) =
+    let count = stops.Length
+    let resolved =
+        stops
+        |> List.mapi (fun i stop ->
+            let pos =
+                match stop.Position with
+                | Some f -> f
+                | None ->
+                    match stop.PositionPx, lineLength with
+                    | Some px, Some len when len > 0.0 -> px / len
+                    | _ -> float i / float (max 1 (count - 1))
+            (pos, stop.Color, stop.InterpolationHint))
+    let expanded = ResizeArray<float * Color>()
+    for i in 0 .. resolved.Length - 1 do
+        let (pos, color, hint) = resolved.[i]
+        expanded.Add(pos, color)
+        match hint with
+        | Some h when i + 1 < resolved.Length ->
+            let (nextPos, nextColor, _) = resolved.[i + 1]
+            let lo = min pos nextPos
+            let hi = max pos nextPos
+            if h > lo && h < hi then
+                expanded.Add(h, midpointColor color nextColor)
+        | _ -> ()
+    expanded |> Seq.toList
+
 let private trimTraceUrl (url: string) =
     if System.String.IsNullOrEmpty(url) || url.Length <= 140 then url
     else url.Substring(0, 137) + "..."
@@ -1280,15 +1317,7 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
                 let lineLen =
                     let rad = angle * System.Math.PI / 180.0
                     abs (box.width * sin rad) + abs (bgH * cos rad)
-                let colorStops = stops |> List.mapi (fun i stop ->
-                    let pos =
-                        match stop.Position with
-                        | Some f -> f
-                        | None ->
-                            match stop.PositionPx with
-                            | Some px when lineLen > 0.0 -> px / lineLen
-                            | _ -> float i / float (max 1 (stops.Length - 1))
-                    (pos, stop.Color))
+                let colorStops = resolveGradientColorStops (Some lineLen) stops
                 ops.Add(FillLinearGradient(x, bgY, box.width, bgH, angle, colorStops, bgRadius, repeating))
             | Style.RadialGradient (_shape, size, position, radiusPx, stops, repeating) ->
                 let (atXpct, atYpct) = position |> Option.defaultValue (50.0, 50.0)
@@ -1314,14 +1343,10 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
                             let mx = max dl dr
                             let my = max dt db
                             sqrt (mx * mx + my * my)
-                let colorStops = stops |> List.mapi (fun i stop ->
-                    let pos = stop.Position |> Option.defaultValue (float i / float (max 1 (stops.Length - 1)))
-                    (pos, stop.Color))
+                let colorStops = resolveGradientColorStops None stops
                 ops.Add(FillRadialGradient(x, bgY, box.width, bgH, cx, cy, max 0.0 r, colorStops, bgRadius, repeating))
             | Style.ConicGradient (fromAngle, atX, atY, stops, repeating) ->
-                let colorStops = stops |> List.mapi (fun i stop ->
-                    let pos = stop.Position |> Option.defaultValue (float i / float (max 1 (stops.Length - 1)))
-                    (pos, stop.Color))
+                let colorStops = resolveGradientColorStops None stops
                 ops.Add(FillConicGradient(x, bgY, box.width, bgH, fromAngle, atX, atY, colorStops, bgRadius, repeating))
         let withBackgroundLayerClip layerIdx paintLayer =
             let didClip = saveBackgroundLayerClip (layerClipFor layerIdx) ops x bgY box.width bgH style
@@ -1689,10 +1714,6 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
                 let cy = y + h / 2.0
                 let diagonal = sqrt (w * w + h * h) / 2.0
                 (cx - diagonal * cos radians, cy - diagonal * sin radians, cx + diagonal * cos radians, cy + diagonal * sin radians)
-            let defaultStops (stops: Style.GradientColorStop list) =
-                stops |> List.mapi (fun i stop ->
-                    let pos = stop.Position |> Option.defaultValue (float i / float (max 1 (stops.Length - 1)))
-                    (pos, stop.Color))
             paintBorderImage None (fun bx by bw bh dx dy dw dh _sx _sy _sw _sh ->
                 let pathData = roundedRectPathData dx dy dw dh 0.0 0.0 0.0 0.0
                 match gradient with
@@ -1701,16 +1722,7 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
                     let lineLen =
                         let rad = angle * Math.PI / 180.0
                         abs (bw * sin rad) + abs (bh * cos rad)
-                    let colorStops =
-                        stops |> List.mapi (fun i stop ->
-                            let pos =
-                                match stop.Position with
-                                | Some f -> f
-                                | None ->
-                                    match stop.PositionPx with
-                                    | Some px when lineLen > 0.0 -> px / lineLen
-                                    | _ -> float i / float (max 1 (stops.Length - 1))
-                            (pos, stop.Color))
+                    let colorStops = resolveGradientColorStops (Some lineLen) stops
                     let x1, y1, x2, y2 = linearEndpoints bx by bw bh angle
                     ops.Add(FillPathWithLinearGradient(pathData, DrawOp.NonZero, x1, y1, x2, y2, colorStops, repeating))
                 | Style.RadialGradient (_shape, size, position, radiusPx, stops, repeating) ->
@@ -1736,11 +1748,11 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
                                 let mx = max dl dr
                                 let my = max dt db
                                 sqrt (mx * mx + my * my)
-                    ops.Add(FillPathWithRadialGradient(pathData, DrawOp.NonZero, cx, cy, max 0.0 r, cx, cy, defaultStops stops, repeating))
+                    ops.Add(FillPathWithRadialGradient(pathData, DrawOp.NonZero, cx, cy, max 0.0 r, cx, cy, resolveGradientColorStops None stops, repeating))
                 | Style.ConicGradient (fromAngle, atX, atY, stops, repeating) ->
                     let cx = bx + bw * atX / 100.0
                     let cy = by + bh * atY / 100.0
-                    ops.Add(FillPathWithConicGradient(pathData, DrawOp.NonZero, fromAngle, cx, cy, defaultStops stops, repeating)))
+                    ops.Add(FillPathWithConicGradient(pathData, DrawOp.NonZero, fromAngle, cx, cy, resolveGradientColorStops None stops, repeating)))
         match style.BorderImageGradient, style.BorderImageSource with
         | Some gradient, _ when hasBorderImageArea ->
             emitGradientBorderImage gradient
