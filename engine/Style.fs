@@ -307,9 +307,10 @@ type Style = {
     BackgroundImage: string option       // first (top) raster layer, back-compat
     BackgroundImages: string list        // all raster image layers, source order (first paints on top)
     BackgroundLayers: BackgroundLayer list // all url/gradient layers, source order (first paints on top)
-    // border-image (Backgrounds §6): source url, slice/width/outset specs, and repeat — kept as raw strings
-    // and resolved at paint (9-slice). None source ⇒ no border image.
+    // border-image (Backgrounds §6): URL or gradient source plus slice/width/outset/repeat
+    // resolved at paint (9-slice). None source ⇒ no border image.
     BorderImageSource: string option
+    BorderImageGradient: Gradient option
     BorderImageSlice: string option
     BorderImageWidth: string option
     BorderImageOutset: string option
@@ -537,6 +538,7 @@ module Style =
         BackgroundColor = None
         BackgroundImage = None
         BorderImageSource = None
+        BorderImageGradient = None
         BorderImageSlice = None
         BorderImageWidth = None
         BorderImageOutset = None

@@ -74,6 +74,7 @@ type DrawOp =
     | FillPath of pathData: string * fillRule: FillRule  // SVG path d attribute
     | FillPathWithLinearGradient of pathData: string * fillRule: FillRule * x1: float * y1: float * x2: float * y2: float * stops: (float * Color) list
     | FillPathWithRadialGradient of pathData: string * fillRule: FillRule * cx: float * cy: float * r: float * fx: float * fy: float * stops: (float * Color) list
+    | FillPathWithConicGradient of pathData: string * fillRule: FillRule * fromAngle: float * cx: float * cy: float * stops: (float * Color) list
     | StrokePath of pathData: string
     | FillText of text: string * x: float * y: float
     | DrawGlyphs of glyphIds: uint16[] * positions: (float * float)[] * fontFamilies: string list * fontSize: float * fontWeight: int * italic: bool * fallbackText: string

@@ -413,6 +413,12 @@ let rec translate (ops: DrawOp list) : Renderer.Cmd list =
             let paint = R.FocalRadialGradient(R.vec2 cx cy, r * 1.0<R.px>, R.vec2 fx fy, toGradientStops stops, R.Pad)
             emit (Renderer.Cmd.FillPath(segs, paint, toFillRule fillRule))
 
+        | FillPathWithConicGradient(pathData, fillRule, fromAngle, cx, cy, stops) ->
+            let segs = parseSvgPath pathData
+            let startAngle = (fromAngle - 90.0) * System.Math.PI / 180.0
+            let paint = R.ConicGradient(R.vec2 cx cy, startAngle, toGradientStops stops, R.Pad)
+            emit (Renderer.Cmd.FillPath(segs, paint, toFillRule fillRule))
+
         | DrawOp.StrokePath pathData ->
             let segs = parseSvgPath pathData
             emit (Renderer.Cmd.StrokePath(segs, makeStrokeStyle state))

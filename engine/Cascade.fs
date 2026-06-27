@@ -2274,9 +2274,44 @@ let expandShorthand (decl: MatchedDecl) : MatchedDecl list =
         match decl.Value with
         | Keyword s ->
             let urlM = System.Text.RegularExpressions.Regex.Match(s, "url\\(\\s*[\"']?([^\"')]+)[\"']?\\s*\\)")
-            let noUrl = System.Text.RegularExpressions.Regex.Replace(s, @"url\([^)]*\)", " ")
-            let slashParts = noUrl.Split([| '/' |], System.StringSplitOptions.None)
-            let cleaned = if slashParts.Length > 0 then slashParts.[0] else noUrl
+            let gradientFunction =
+                let text = s.Trim()
+                let lower = text.ToLowerInvariant()
+                let prefixes =
+                    [ "repeating-linear-gradient("
+                      "linear-gradient("
+                      "repeating-radial-gradient("
+                      "radial-gradient("
+                      "repeating-conic-gradient("
+                      "conic-gradient(" ]
+                let starts =
+                    prefixes
+                    |> List.choose (fun prefix ->
+                        let i = lower.IndexOf(prefix, System.StringComparison.Ordinal)
+                        if i >= 0 then Some i else None)
+                match starts with
+                | [] -> None
+                | _ ->
+                    let start = starts |> List.min
+                    let mutable depth = 0
+                    let mutable closeIdx = -1
+                    let mutable i = start
+                    while i < text.Length && closeIdx < 0 do
+                        if text.[i] = '(' then depth <- depth + 1
+                        elif text.[i] = ')' then
+                            depth <- depth - 1
+                            if depth = 0 then closeIdx <- i
+                        i <- i + 1
+                    if closeIdx >= start then Some (start, closeIdx, text.Substring(start, closeIdx - start + 1)) else None
+            let withoutGradient =
+                match gradientFunction with
+                | Some (start, closeIdx, _) ->
+                    let text = s.Trim()
+                    text.Remove(start, closeIdx - start + 1).Insert(start, " ")
+                | None -> s
+            let noSource = System.Text.RegularExpressions.Regex.Replace(withoutGradient, @"url\([^)]*\)", " ")
+            let slashParts = noSource.Split([| '/' |], System.StringSplitOptions.None)
+            let cleaned = if slashParts.Length > 0 then slashParts.[0] else noSource
             let stripRepeatModes (part: string) =
                 let modes = set ["stretch"; "repeat"; "round"; "space"]
                 part.Split([| ' '; '\t'; '\r'; '\n' |], System.StringSplitOptions.RemoveEmptyEntries)
@@ -2297,13 +2332,17 @@ let expandShorthand (decl: MatchedDecl) : MatchedDecl list =
                     if text = "" then None else Some text
                 else None
             let repeatStr =
-                let noUrlForRepeat = System.Text.RegularExpressions.Regex.Replace(s, @"url\([^)]*\)", " ")
                 let modes =
-                    noUrlForRepeat.Split([| ' '; '/'; ',' |], System.StringSplitOptions.RemoveEmptyEntries)
+                    noSource.Split([| ' '; '/'; ',' |], System.StringSplitOptions.RemoveEmptyEntries)
                     |> Array.filter (fun t -> t = "stretch" || t = "repeat" || t = "round" || t = "space")
                     |> Array.truncate 2
                 if modes.Length = 0 then None else Some (String.concat " " modes)
-            [ if urlM.Success then yield { decl with Property = "border-image-source"; Value = Keyword (sprintf "url(\"%s\")" urlM.Groups.[1].Value) }
+            [ if urlM.Success then
+                  yield { decl with Property = "border-image-source"; Value = Keyword (sprintf "url(\"%s\")" urlM.Groups.[1].Value) }
+              else
+                  match gradientFunction with
+                  | Some (_, _, gradient) -> yield { decl with Property = "border-image-source"; Value = Keyword gradient }
+                  | None -> ()
               if sliceStr <> "" then yield { decl with Property = "border-image-slice"; Value = Keyword sliceStr }
               match widthStr with Some w -> yield { decl with Property = "border-image-width"; Value = Keyword w } | None -> ()
               match outsetStr with Some o -> yield { decl with Property = "border-image-outset"; Value = Keyword o } | None -> ()
@@ -4549,6 +4588,64 @@ let valueToStyle (ctx: Units.Context) (computed: Map<string, Value>) : Style.Sty
             // `border-image-source` longhand, else the url in the `border-image` shorthand.
             let urlOf v = match v with Some (Keyword s) when s.Contains("url(") -> extractAllUrls s |> List.tryHead | _ -> None
             match urlOf (get "border-image-source") with Some u -> Some u | None -> urlOf (get "border-image")
+        BorderImageGradient =
+            let convertStop (s: GradientStop) : Style.GradientColorStop =
+                let (r, g, b, a) = s.Color
+                { Color = DrawOp.Color.rgba r g b a; Position = s.Position; PositionPx = s.PositionPx }
+            let sizeOfKeyword = function
+                | "closest-side" -> Style.ClosestSide
+                | "closest-corner" -> Style.ClosestCorner
+                | "farthest-side" -> Style.FarthestSide
+                | _ -> Style.FarthestCorner
+            let convertGradientLayer (g: GradientValue) : Style.Gradient =
+                match g with
+                | LinearGradientValue (angle, stops, repeating) ->
+                    Style.LinearGradient (Style.Angle angle, stops |> List.map convertStop, repeating)
+                | RadialGradientValue (isCircle, atX, atY, sizeKw, radiusPx, stops, repeating) ->
+                    let shape : Style.RadialShape = if isCircle then Style.RadialShape.Circle else Style.RadialShape.Ellipse
+                    Style.RadialGradient (shape, sizeOfKeyword sizeKw, Some (atX, atY), radiusPx, stops |> List.map convertStop, repeating)
+                | ConicGradientValue (fromAngle, atX, atY, stops, repeating) ->
+                    Style.ConicGradient (fromAngle, atX, atY, stops |> List.map convertStop, repeating)
+            let extractGradientFunction (s: string) =
+                let text = s.Trim()
+                let lower = text.ToLowerInvariant()
+                let prefixes =
+                    [ "repeating-linear-gradient("
+                      "linear-gradient("
+                      "repeating-radial-gradient("
+                      "radial-gradient("
+                      "repeating-conic-gradient("
+                      "conic-gradient(" ]
+                let starts =
+                    prefixes
+                    |> List.choose (fun prefix ->
+                        let i = lower.IndexOf(prefix, System.StringComparison.Ordinal)
+                        if i >= 0 then Some i else None)
+                match starts with
+                | [] -> None
+                | _ ->
+                    let start = starts |> List.min
+                    let mutable depth = 0
+                    let mutable closeIdx = -1
+                    let mutable i = start
+                    while i < text.Length && closeIdx < 0 do
+                        if text.[i] = '(' then depth <- depth + 1
+                        elif text.[i] = ')' then
+                            depth <- depth - 1
+                            if depth = 0 then closeIdx <- i
+                        i <- i + 1
+                    if closeIdx >= start then Some (text.Substring(start, closeIdx - start + 1)) else None
+            let gradientOf v =
+                match v with
+                | Some (Gradient g) -> Some (convertGradientLayer g)
+                | Some (Keyword s) ->
+                    extractGradientFunction s
+                    |> Option.bind CssParser.parseGradientLayer
+                    |> Option.map convertGradientLayer
+                | _ -> None
+            match gradientOf (get "border-image-source") with
+            | Some g -> Some g
+            | None -> gradientOf (get "border-image")
         BorderImageSlice =
             // The slice run = number/% tokens (+ optional `fill`) before any `/`.
             let asStr v = match v with Some (Keyword s) -> Some s | Some (Length (n, u)) -> Some (sprintf "%g%s" n u) | _ -> None

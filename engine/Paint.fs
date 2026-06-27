@@ -1494,18 +1494,57 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
 
         // border-image (CSS Backgrounds §6) — a 9-slice image painted over the border box,
         // replacing the normal border. Drawn after the plain border so it covers it.
-        // Raster sources only.
-        match style.BorderImageSource with
-        | Some url when not (Browser.ImageLoader.isSvgUrl url) && (bT > 0.0 || bR > 0.0 || bB > 0.0 || bL > 0.0) ->
-            match Browser.ImageLoader.loadImage url with
-            | Ok bmp ->
-                let iw = float bmp.W
-                let ih = float bmp.H
-                if iw > 0.0 && ih > 0.0 then
-                    // Parse border-image-slice into per-side image-pixel insets (+ fill flag).
+        let hasBorderImageArea = bT > 0.0 || bR > 0.0 || bB > 0.0 || bL > 0.0
+        let paintBorderImage sourceSize emitRegion =
+            if hasBorderImageArea then
+                let sideTokens (spec: string option) (defaults: string * string * string * string) =
+                    match spec with
+                    | Some raw ->
+                        let parts =
+                            raw.Split([| ' '; '\t'; '\r'; '\n' |], StringSplitOptions.RemoveEmptyEntries)
+                            |> Array.filter (fun p -> p <> "fill")
+                        match parts with
+                        | [| a |] -> (a, a, a, a)
+                        | [| a; b |] -> (a, b, a, b)
+                        | [| a; b; c |] -> (a, b, c, b)
+                        | [| a; b; c; d |] -> (a, b, c, d)
+                        | _ -> defaults
+                    | None -> defaults
+                let parseNumber (text: string) =
+                    match Double.TryParse(text, Globalization.NumberStyles.Float, Globalization.CultureInfo.InvariantCulture) with
+                    | true, v -> Some v
+                    | _ -> None
+                let parsePx (text: string) =
+                    let t = text.Trim().ToLowerInvariant()
+                    if t.EndsWith("px") then parseNumber (t.Substring(0, t.Length - 2))
+                    else None
+                let parsePercent (text: string) basis =
+                    let t = text.Trim().ToLowerInvariant()
+                    if t.EndsWith("%") then
+                        parseNumber (t.Substring(0, t.Length - 1)) |> Option.map (fun v -> v / 100.0 * basis)
+                    else None
+                let borderImageOutset (token: string) borderWidth =
+                    let t = token.Trim().ToLowerInvariant()
+                    match parsePx t with
+                    | Some px -> max 0.0 px
+                    | None ->
+                        match parseNumber t with
+                        | Some n -> max 0.0 (n * borderWidth)
+                        | None -> 0.0
+                let outTSpec, outRSpec, outBSpec, outLSpec =
+                    sideTokens style.BorderImageOutset ("0", "0", "0", "0")
+                let outT = borderImageOutset outTSpec bT
+                let outR = borderImageOutset outRSpec bR
+                let outB = borderImageOutset outBSpec bB
+                let outL = borderImageOutset outLSpec bL
+                let bx, by, bw, bh = x - outL, bgY - outT, box.width + outL + outR, bgH + outT + outB
+                let iw, ih =
+                    match sourceSize with
+                    | Some (sw, sh) -> sw, sh
+                    | None -> bw, bh
+                if iw > 0.0 && ih > 0.0 && bw > 0.0 && bh > 0.0 then
                     let sliceSpec = style.BorderImageSlice |> Option.defaultValue "100%"
                     let fill = sliceSpec.Contains("fill")
-                    // Pull number(%) tokens by regex so a glued "30fill" still yields 30.
                     let nums =
                         System.Text.RegularExpressions.Regex.Matches(sliceSpec, @"\d+\.?\d*%?")
                         |> Seq.cast<System.Text.RegularExpressions.Match> |> Seq.map (fun m -> m.Value) |> Seq.toArray
@@ -1515,8 +1554,7 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
                             | true, v -> v / 100.0 * dim | _ -> dim
                         else
                             match System.Double.TryParse(tok, System.Globalization.CultureInfo.InvariantCulture) with
-                            | true, v -> v | _ -> dim  // unitless = image pixels
-                    // 1-4 value box pattern (top, right, bottom, left).
+                            | true, v -> v | _ -> dim
                     let (st, sr, sb, sl) =
                         match nums with
                         | [| a |] -> (sidePx a ih, sidePx a iw, sidePx a ih, sidePx a iw)
@@ -1524,52 +1562,10 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
                         | [| a; b; c |] -> (sidePx a ih, sidePx b iw, sidePx c ih, sidePx b iw)
                         | [| a; b; c; d |] -> (sidePx a ih, sidePx b iw, sidePx c ih, sidePx d iw)
                         | _ -> (ih, iw, ih, iw)
-                    // Clamp slices so opposite slices don't exceed the image.
                     let st = min st ih
-                    let sb = min sb (ih - 0.0)
+                    let sb = min sb ih
                     let sl = min sl iw
                     let sr = min sr iw
-                    let sideTokens (spec: string option) (defaults: string * string * string * string) =
-                        match spec with
-                        | Some raw ->
-                            let parts =
-                                raw.Split([| ' '; '\t'; '\r'; '\n' |], StringSplitOptions.RemoveEmptyEntries)
-                                |> Array.filter (fun p -> p <> "fill")
-                            match parts with
-                            | [| a |] -> (a, a, a, a)
-                            | [| a; b |] -> (a, b, a, b)
-                            | [| a; b; c |] -> (a, b, c, b)
-                            | [| a; b; c; d |] -> (a, b, c, d)
-                            | _ -> defaults
-                        | None -> defaults
-                    let parseNumber (text: string) =
-                        match Double.TryParse(text, Globalization.NumberStyles.Float, Globalization.CultureInfo.InvariantCulture) with
-                        | true, v -> Some v
-                        | _ -> None
-                    let parsePx (text: string) =
-                        let t = text.Trim().ToLowerInvariant()
-                        if t.EndsWith("px") then parseNumber (t.Substring(0, t.Length - 2))
-                        else None
-                    let parsePercent (text: string) basis =
-                        let t = text.Trim().ToLowerInvariant()
-                        if t.EndsWith("%") then
-                            parseNumber (t.Substring(0, t.Length - 1)) |> Option.map (fun v -> v / 100.0 * basis)
-                        else None
-                    let borderImageOutset (token: string) borderWidth =
-                        let t = token.Trim().ToLowerInvariant()
-                        match parsePx t with
-                        | Some px -> max 0.0 px
-                        | None ->
-                            match parseNumber t with
-                            | Some n -> max 0.0 (n * borderWidth)
-                            | None -> 0.0
-                    let outTSpec, outRSpec, outBSpec, outLSpec =
-                        sideTokens style.BorderImageOutset ("0", "0", "0", "0")
-                    let outT = borderImageOutset outTSpec bT
-                    let outR = borderImageOutset outRSpec bR
-                    let outB = borderImageOutset outBSpec bB
-                    let outL = borderImageOutset outLSpec bL
-                    let bx, by, bw, bh = x - outL, bgY - outT, box.width + outL + outR, bgH + outT + outB
                     let borderImageWidth (token: string) borderWidth slicePx percentBasis =
                         let t = token.Trim().ToLowerInvariant()
                         if t = "auto" then max 0.0 slicePx
@@ -1597,14 +1593,13 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
                         else a, b
                     let biL, biR = scalePair biL0 biR0 bw
                     let biT, biB = scalePair biT0 biB0 bh
-                    // Source/dest middle spans.
                     let smw = max 0.0 (iw - sl - sr)
                     let smh = max 0.0 (ih - st - sb)
                     let dmw = max 0.0 (bw - biL - biR)
                     let dmh = max 0.0 (bh - biT - biB)
                     let region dx dy dw dh sxx syy sww shh =
                         if dw > 0.0 && dh > 0.0 && sww > 0.0 && shh > 0.0 then
-                            ops.Add(DrawImageRegion(dx, dy, dw, dh, sxx, syy, sww, shh, bmp))
+                            emitRegion bx by bw bh dx dy dw dh sxx syy sww shh
                     let repeatH, repeatV =
                         match style.BorderImageRepeat with
                         | Some raw ->
@@ -1668,18 +1663,92 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
                                     for i in 0 .. n - 1 do
                                         region dx (dy + gap + float i * (sh + gap)) dw sh sx sy sw sh
                             | _ -> stretch ()
-                    // Corners
                     region bx by biL biT 0.0 0.0 sl st
                     region (bx + bw - biR) by biR biT (iw - sr) 0.0 sr st
                     region bx (by + bh - biB) biL biB 0.0 (ih - sb) sl sb
                     region (bx + bw - biR) (by + bh - biB) biR biB (iw - sr) (ih - sb) sr sb
-                    // Edges
                     tileHorizontal repeatH (bx + biL) by dmw biT sl 0.0 smw st
                     tileHorizontal repeatH (bx + biL) (by + bh - biB) dmw biB sl (ih - sb) smw sb
                     tileVertical repeatV bx (by + biT) biL dmh 0.0 st sl smh
                     tileVertical repeatV (bx + bw - biR) (by + biT) biR dmh (iw - sr) st sr smh
-                    // Center (only when `fill`)
                     if fill then region (bx + biL) (by + biT) dmw dmh sl st smw smh
+        let emitGradientBorderImage gradient =
+            let angleOfDirection = function
+                | Style.ToTop -> 0.0
+                | Style.ToBottom -> 180.0
+                | Style.ToLeft -> 270.0
+                | Style.ToRight -> 90.0
+                | Style.ToTopLeft -> 315.0
+                | Style.ToTopRight -> 45.0
+                | Style.ToBottomLeft -> 225.0
+                | Style.ToBottomRight -> 135.0
+                | Style.Angle deg -> deg
+            let linearEndpoints x y w h angle =
+                let radians = (angle - 90.0) * Math.PI / 180.0
+                let cx = x + w / 2.0
+                let cy = y + h / 2.0
+                let diagonal = sqrt (w * w + h * h) / 2.0
+                (cx - diagonal * cos radians, cy - diagonal * sin radians, cx + diagonal * cos radians, cy + diagonal * sin radians)
+            let defaultStops (stops: Style.GradientColorStop list) =
+                stops |> List.mapi (fun i stop ->
+                    let pos = stop.Position |> Option.defaultValue (float i / float (max 1 (stops.Length - 1)))
+                    (pos, stop.Color))
+            paintBorderImage None (fun bx by bw bh dx dy dw dh _sx _sy _sw _sh ->
+                let pathData = roundedRectPathData dx dy dw dh 0.0 0.0 0.0 0.0
+                match gradient with
+                | Style.LinearGradient (dir, stops, _repeating) ->
+                    let angle = angleOfDirection dir
+                    let lineLen =
+                        let rad = angle * Math.PI / 180.0
+                        abs (bw * sin rad) + abs (bh * cos rad)
+                    let colorStops =
+                        stops |> List.mapi (fun i stop ->
+                            let pos =
+                                match stop.Position with
+                                | Some f -> f
+                                | None ->
+                                    match stop.PositionPx with
+                                    | Some px when lineLen > 0.0 -> px / lineLen
+                                    | _ -> float i / float (max 1 (stops.Length - 1))
+                            (pos, stop.Color))
+                    let x1, y1, x2, y2 = linearEndpoints bx by bw bh angle
+                    ops.Add(FillPathWithLinearGradient(pathData, DrawOp.NonZero, x1, y1, x2, y2, colorStops))
+                | Style.RadialGradient (_shape, size, position, radiusPx, stops, _repeating) ->
+                    let atXpct, atYpct = position |> Option.defaultValue (50.0, 50.0)
+                    let cx = bx + bw * atXpct / 100.0
+                    let cy = by + bh * atYpct / 100.0
+                    let r =
+                        match radiusPx with
+                        | Some rp -> rp
+                        | None ->
+                            let dl = abs (cx - bx)
+                            let dr = abs ((bx + bw) - cx)
+                            let dt = abs (cy - by)
+                            let db = abs ((by + bh) - cy)
+                            match size with
+                            | Style.ClosestSide -> List.min [dl; dr; dt; db]
+                            | Style.FarthestSide -> List.max [dl; dr; dt; db]
+                            | Style.ClosestCorner ->
+                                let mx = min dl dr
+                                let my = min dt db
+                                sqrt (mx * mx + my * my)
+                            | Style.FarthestCorner ->
+                                let mx = max dl dr
+                                let my = max dt db
+                                sqrt (mx * mx + my * my)
+                    ops.Add(FillPathWithRadialGradient(pathData, DrawOp.NonZero, cx, cy, max 0.0 r, cx, cy, defaultStops stops))
+                | Style.ConicGradient (fromAngle, atX, atY, stops, _repeating) ->
+                    let cx = bx + bw * atX / 100.0
+                    let cy = by + bh * atY / 100.0
+                    ops.Add(FillPathWithConicGradient(pathData, DrawOp.NonZero, fromAngle, cx, cy, defaultStops stops)))
+        match style.BorderImageGradient, style.BorderImageSource with
+        | Some gradient, _ when hasBorderImageArea ->
+            emitGradientBorderImage gradient
+        | None, Some url when hasBorderImageArea && not (Browser.ImageLoader.isSvgUrl url) ->
+            match Browser.ImageLoader.loadImage url with
+            | Ok bmp ->
+                paintBorderImage (Some (float bmp.W, float bmp.H)) (fun _ _ _ _ dx dy dw dh sx sy sw sh ->
+                    ops.Add(DrawImageRegion(dx, dy, dw, dh, sx, sy, sw, sh, bmp)))
             | Error _ -> ()
         | _ -> ()
 
