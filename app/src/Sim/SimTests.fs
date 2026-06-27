@@ -2344,6 +2344,32 @@ let private testTableCaptionWidthParticipatesInAutoTableWidth () =
         sprintf "captionLeft=%d captionRight=%d cellStretched=%d" captionLeft captionRight cellStretched
     )
 
+let private testWrappedTableCaptionParticipatesInAutoTableWidth () =
+    test "wrapped table caption participates in auto table width" (fun () ->
+        let html = """<html><head><style>
+            body { margin: 0; background: white; }
+            .table { display: table; border-spacing: 0; table-layout: auto; margin: 0; }
+            .wrap { display: block; }
+            .caption { display: table-caption; caption-side: bottom; width: 160px; height: 20px; padding: 0; background: blue; color: transparent; }
+            .row { display: table-row; }
+            .cell { display: table-cell; width: 40px; height: 20px; padding: 0; background: red; }
+        </style></head><body>
+            <div class="table">
+                <div class="wrap"><div class="caption">caption</div></div>
+                <div class="row"><div class="cell"></div></div>
+            </div>
+        </body></html>"""
+        let fb = renderOnce html 220 60
+        let blue = Color.rgba 0uy 0uy 255uy 255uy
+        let red = Color.rgba 255uy 0uy 0uy 255uy
+        let redTop = countColor fb 115 5 40 10 red 30
+        let blueBottom = countColor fb 115 25 40 10 blue 30
+        let blueTop = countColor fb 5 5 30 10 blue 30
+        let passed = redTop > 300 && blueBottom > 300 && blueTop = 0
+        passed,
+        sprintf "redTop=%d blueBottom=%d blueTop=%d" redTop blueBottom blueTop
+    )
+
 let private testTableRowspanDistributesHeightAcrossRows () =
     test "table rowspan distributes height across rows" (fun () ->
         let html = """<html><head><style>
@@ -7034,6 +7060,7 @@ let runAll () =
     testTablePercentCellWidthsUseTableWidth()
     testTablePercentColumnWidthsUseTableWidth()
     testTableCaptionWidthParticipatesInAutoTableWidth()
+    testWrappedTableCaptionParticipatesInAutoTableWidth()
     testTableCellBaselineVerticalAlign()
     testTableRowspanDistributesHeightAcrossRows()
     testTableColspanContributesToMinContentWidths()

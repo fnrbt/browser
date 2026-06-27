@@ -317,6 +317,41 @@ let private tableColumnsFromChildOrWrapper (child: MLayoutBox) =
         anonymousTableColumnsFromColumnOnlyWrapper child
         |> Option.defaultValue []
 
+let private anonymousTableCaptionsFromCaptionOnlyWrapper (wrapper: MLayoutBox) =
+    let rec collect (box: MLayoutBox) =
+        if box.style.Display = DisplayNone || box.tag = "comment" || isWhitespaceOnly box then
+            Some []
+        else
+            match box.style.Display with
+            | TableCaption -> Some [box]
+            | TableCell
+            | TableRow
+            | TableRowGroup
+            | TableColumn
+            | TableColumnGroup -> None
+            | _ when isHtmlTableSemanticTag box.tag -> None
+            | _ ->
+                match box.children with
+                | [] -> None
+                | children ->
+                    let collected = ResizeArray<MLayoutBox>()
+                    let mutable ok = true
+                    for child in children do
+                        match collect child with
+                        | Some captions ->
+                            for caption in captions do collected.Add(caption)
+                        | None -> ok <- false
+                    if ok && collected.Count > 0 then Some (collected |> List.ofSeq) else None
+
+    collect wrapper
+
+let private tableCaptionsFromChildOrWrapper (child: MLayoutBox) =
+    match child.style.Display with
+    | TableCaption -> [child]
+    | _ ->
+        anonymousTableCaptionsFromCaptionOnlyWrapper child
+        |> Option.defaultValue []
+
 let private tableColumnWidthHints (columns: MLayoutBox list) =
     let hints = ResizeArray<float option>()
     let tryParseSpan (box: MLayoutBox) =
@@ -2862,6 +2897,8 @@ let rec private layoutIncrementalWithBidi
                                     flushDirectCells ()
                                     if not (isCollapsed child) then
                                         collectRows (Some child) child.children
+                                elif not (tableCaptionsFromChildOrWrapper child).IsEmpty then
+                                    flushDirectCells ()
                                 elif not (tableColumnsFromChildOrWrapper child).IsEmpty then
                                     flushDirectCells ()
                                 elif canSynthesizeAnonymousTableWrapper child then
@@ -3271,7 +3308,9 @@ let rec private layoutIncrementalWithBidi
                         match style.BoxModel.MaxWidth with
                         | Some mw -> mw
                         | None -> System.Double.MaxValue
-                    let captionBox = childList |> List.tryFind (fun c -> c.style.Display = TableCaption)
+                    let captionBox =
+                        childList
+                        |> List.tryPick (fun child -> tableCaptionsFromChildOrWrapper child |> List.tryHead)
                     let captionWidthContribution =
                         match captionBox with
                         | Some caption ->
@@ -3948,6 +3987,8 @@ let rec private layoutIncrementalWithBidi
                                     elif child.style.Display = TableRowGroup then
                                         flushDirectCells ()
                                         if not (isCollapsed child) then collectRows child child.children
+                                    elif not (tableCaptionsFromChildOrWrapper child).IsEmpty then
+                                        flushDirectCells ()
                                     elif not (tableColumnsFromChildOrWrapper child).IsEmpty then
                                         flushDirectCells ()
                                     elif canSynthesizeAnonymousTableWrapper child then
