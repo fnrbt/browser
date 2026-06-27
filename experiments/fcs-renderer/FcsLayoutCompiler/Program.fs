@@ -20405,7 +20405,9 @@ let private countLinearExpr (expr: Linearity.LExpr) =
         | Linearity.LLetAwait(_, _, _, _, body)
         | Linearity.LCall(_, _, _, body)
         | Linearity.LCallIndirect(_, _, _, body)
-        | Linearity.LClosureCall(_, _, _, body) ->
+        | Linearity.LClosureCall(_, _, _, body)
+        | Linearity.LPushCatch(_, body)
+        | Linearity.LPopCatch body ->
             work.Push body
         | Linearity.LIfJsBool(_, thn, els)
         | Linearity.LIfRawBool(_, thn, els) ->
@@ -20528,7 +20530,9 @@ let private countLinearBuiltinsAndCalls (program: Linearity.LProgram) =
         | Linearity.LLetICGet(_, _, _, _, body)
         | Linearity.LLetAwait(_, _, _, _, body)
         | Linearity.LCallIndirect(_, _, _, body)
-        | Linearity.LClosureCall(_, _, _, body) ->
+        | Linearity.LClosureCall(_, _, _, body)
+        | Linearity.LPushCatch(_, body)
+        | Linearity.LPopCatch body ->
             pushExpr body
         | Linearity.LCall(_, func, _, body) ->
             incrementCount calls (Js.IR.Ident.toLabel func)
@@ -20694,6 +20698,34 @@ let private withFcsWholeProgramGate f =
     try
         Environment.SetEnvironmentVariable(name, if enabled then "1" else "0")
         f enabled
+    finally
+        Environment.SetEnvironmentVariable(name, oldValue)
+
+let private runOnFcsDiagnosticStack name (work: unit -> 'T) : 'T =
+    let mutable result = Unchecked.defaultof<'T>
+    let mutable error: System.Runtime.ExceptionServices.ExceptionDispatchInfo = null
+    let thread =
+        System.Threading.Thread(
+            System.Threading.ThreadStart(fun () ->
+                try
+                    result <- work()
+                with ex ->
+                    error <- System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture ex),
+            1024 * 1024 * 1024)
+    thread.IsBackground <- true
+    thread.Name <- sprintf "fcs-diagnostic-%s" name
+    thread.Start()
+    thread.Join()
+    if not (isNull error) then
+        error.Throw()
+    result
+
+let private withLowIROptimizationDisabled (work: unit -> 'T) : 'T =
+    let name = "JS_LOWIR_OPTIMIZE"
+    let oldValue = Environment.GetEnvironmentVariable name
+    try
+        Environment.SetEnvironmentVariable(name, "0")
+        work()
     finally
         Environment.SetEnvironmentVariable(name, oldValue)
 
@@ -21784,6 +21816,44 @@ let private diagnoseFcsParserEntrySources inputs entryName fixtureName iteration
     printfn
         "fcs-parser-entry-diagnostics fixture=%s inputs=%s entry=%s wholeProgram=%b iterations=%d cpsNodes=%d cpsConts=%d linearNodes=%d lowNodes=%d functions=%d"
         fixtureName
+        (String.concat "," inputs)
+        entryName
+        wholeProgram
+        iterations
+        cpsMetrics.Nodes
+        cpsMetrics.Continuations
+        (countLinearProgram linear)
+        (countLowProgram low)
+        low.Functions.Length
+    printTopCounts "linear-builtins" 40 linearBuiltins
+    printTopCounts "linear-direct-calls" 30 linearCalls
+    printTopCounts "low-builtins" 40 lowBuiltins
+    printTopCounts "low-direct-calls" 30 lowCalls
+    0
+
+let private diagnoseFcsLayoutEntrySources inputs entryName iterations =
+    let parseTree = parseWithFcsMany inputs
+    let hl =
+        buildHighLangEntry
+            parseTree
+            entryName
+            [ intLit (int64 iterations) ]
+    let (cfg, cps, cpsMetrics, linear, low), wholeProgram =
+        runOnFcsDiagnosticStack "layout" (fun () ->
+            withFcsWholeProgramGate (fun wholeProgram ->
+                let optimizationContract = fcsOptimizationContract wholeProgram
+                let cfg = Pipeline.compileToCfg hl
+                let cps = Pipeline.compileCfg cfg
+                let cpsMetrics = CpsOptimize.measureProgram cps
+                let linear = Linearity.linearizeProgramWithOptimizationContract optimizationContract cps
+                let low =
+                    withLowIROptimizationDisabled (fun () ->
+                        LowerToLowIR.lowerProgramWithOptimizationContract optimizationContract linear true false)
+                (cfg, cps, cpsMetrics, linear, low), wholeProgram))
+    let linearBuiltins, linearCalls = countLinearBuiltinsAndCalls linear
+    let lowBuiltins, lowCalls = countLowBuiltinsAndCalls low
+    printfn
+        "fcs-layout-entry-diagnostics inputs=%s entry=%s wholeProgram=%b iterations=%d lowirOptimized=false cpsNodes=%d cpsConts=%d linearNodes=%d lowNodes=%d functions=%d"
         (String.concat "," inputs)
         entryName
         wholeProgram
@@ -24655,6 +24725,7 @@ let private usage () =
     eprintfn "  FcsLayoutCompiler --benchmark-fcs-parser-entry-many <entry> <fixture> <iterations> <input1.fs> [input2.fs ...]"
     eprintfn "  FcsLayoutCompiler --benchmark-fcs-layout-entry-many <entry> <iterations> <input1.fs> [input2.fs ...]"
     eprintfn "  FcsLayoutCompiler --diagnose-fcs-parser-entry-many <entry> <fixture> <iterations> <input1.fs> [input2.fs ...]"
+    eprintfn "  FcsLayoutCompiler --diagnose-fcs-layout-entry-many <entry> <iterations> <input1.fs> [input2.fs ...]"
     eprintfn "  FcsLayoutCompiler --dump-linear-entry-many <entry> <fixture> <iterations> <filter> <input1.fs> [input2.fs ...]"
     eprintfn "  FcsLayoutCompiler --dump-low-entry-many <entry> <fixture> <iterations> <filter> <input1.fs> [input2.fs ...]"
     eprintfn "  FcsLayoutCompiler --dump-linear-layout-entry-many <entry> <iterations> <filter> <input1.fs> [input2.fs ...]"
@@ -24771,6 +24842,11 @@ let main argv =
             let iterations = parseIterations args.[3]
             let inputs = args.[4..] |> Array.toList
             diagnoseFcsParserEntrySources inputs entryName fixtureName iterations
+        | args when args.Length >= 4 && args.[0] = "--diagnose-fcs-layout-entry-many" ->
+            let entryName = args.[1]
+            let iterations = parseIterations args.[2]
+            let inputs = args.[3..] |> Array.toList
+            diagnoseFcsLayoutEntrySources inputs entryName iterations
         | args when args.Length >= 6 && args.[0] = "--dump-linear-entry-many" ->
             let entryName = args.[1]
             let fixtureName = args.[2]

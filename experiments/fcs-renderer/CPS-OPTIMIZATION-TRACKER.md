@@ -104,6 +104,23 @@ callee parameter shape is unknown. Focused probes for `Sides.zero`,
 `BoxModel.defaults.Margin`, `Style.defaults.Margin`, and block auto width now
 match managed checksums (`0`, `0`, `0`, and `4,200`).
 
+A layout-entry diagnostic command now gives pre-codegen broad source counts
+without relying on the full machine-code benchmark path:
+`--diagnose-fcs-layout-entry-many <entry> <iterations> <input1.fs> ...`.
+The diagnostic deliberately reports `lowirOptimized=false`; recursive LowIR CSE
+can overflow the normal stack on layout-sized code during inspection, while the
+production benchmark path above remains the authoritative optimized/runtime
+check. The latest broad `htmlLayoutShallowPartsBench 1` diagnostic over the same
+source list completed with 744 functions, 167,324 CPS nodes, 17,447 CPS
+continuations, 241,929 linear nodes, and 182,355 LowIR nodes. CPS construction
+took 32.709s in that run; `layoutIncrementalWithBidi` was the largest single
+CPS function at 9.780s and 12,539 blocks. Broad builtin traffic is dominated by
+private F# aggregate reads and union tests: `fsharp_private_immutable_field_get`
+and `_unchecked` together account for 19,515 linear builtin uses,
+`fsharp_private_union_tag` for 4,445, and `fsharp_float_arith` for 3,007.
+Direct-call counts put HTML parser stack helpers, CSS token advancement, and
+inline/layout measurement helpers at the top of the remaining traffic list.
+
 The full small layout-tree depth-4 score now matches managed .NET. The latest
 run still shows the remaining health problem clearly: correctness is much
 broader, but full layout compile/codegen and runtime are still far behind
