@@ -151,6 +151,24 @@ that mode measured `source-dce=48.088s`, top-level shape inference `0ms`,
 lowering `62.149s`, module optimization `55.998s`, total build `182.087s`, and
 `mainFreeVars=0`.
 
+Compile-speed iteration follow-up, 2026-06-28: `JS_FCS_FAST_ITERATION=1` now
+also caps HighLang module optimization at two passes unless
+`JS_HL_OPT_MAX_PASSES` is set explicitly. This is an iteration-speed behavior,
+not a claim that two passes are the optimized-code default. On the current
+layout bundle, fast lower-only timing measured parse `1.989s`, source-DCE
+`43.170s`, binding lowering `42.213s`, module optimization `52.936s`, total
+`153.693s`, and `mainFreeVars=0`. With the fast-mode two-pass cap active by
+default, the same row measured parse `1.993s`, source-DCE `43.646s`, binding
+lowering `42.751s`, module optimization `23.312s`, total `125.477s`, and
+`mainFreeVars=0`. The remaining compile-speed costs are now source-DCE and
+binding lowering, both roughly forty-plus seconds on this bundle.
+
+The matching full one-iteration benchmark, after rebuilding a stale runtime
+snapshot, produced checksum `154,099,800,001,092`: `lowerMs=123.023s`,
+`compileMs=281.066s`, `elapsedMs=34.493`, and `28.99/s`. The runtime checksum
+matches the current broad layout yardstick; runtime speed is still intentionally
+not optimized by this fast-iteration mode.
+
 Lexical source-DCE experiment, 2026-06-27: a source-range lexical dependency
 scanner was tried and removed. It scanned source text for identifier/dotted-name
 references and fell back to the AST scan when a binding produced no lexical
