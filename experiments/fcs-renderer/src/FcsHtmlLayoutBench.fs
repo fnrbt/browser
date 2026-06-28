@@ -264,6 +264,86 @@ and private scoreMutableDomStylesChildren nodes =
     | [] -> 0L
     | node :: rest -> scoreMutableDomStyles node + scoreMutableDomStylesChildren rest
 
+let private scoreMutableQueryFirst selectorWeight selector root =
+    match Query.querySelector root selector with
+    | Some node -> selectorWeight + int64 node.id * 31L
+    | None -> selectorWeight
+
+let private scoreMutableQueryAll selectorWeight selector root =
+    let nodes = Query.querySelectorAll root selector
+    selectorWeight
+    + int64 nodes.Length * 37L
+    + (nodes |> List.fold (fun acc node -> acc * 17L + int64 node.id) 0L)
+
+let private scoreMutableQueryTags selectorWeight tag root =
+    let nodes = Query.getElementsByTagName root tag
+    selectorWeight
+    + int64 nodes.Length * 41L
+    + (nodes |> List.fold (fun acc node -> acc + int64 node.id * 43L) 0L)
+
+let private scoreMutableQueryClasses selectorWeight className root =
+    let nodes = Query.getElementsByClassName root className
+    selectorWeight
+    + int64 nodes.Length * 47L
+    + (nodes |> List.fold (fun acc node -> acc + int64 node.id * 53L) 0L)
+
+let private scoreMutableDomQuery (root: MutableDom.DomNode) =
+    scoreMutableQueryFirst 101L "#app" root
+    + scoreMutableQueryFirst 103L "main.page > section.card" root
+    + scoreMutableQueryFirst 107L "section.card div.thumb[style]" root
+    + scoreMutableQueryAll 109L ".tile" root
+    + scoreMutableQueryAll 113L "section.grid > div.wide" root
+    + scoreMutableQueryAll 127L "section.card div + div" root
+    + scoreMutableQueryAll 131L "main :nth-child(2)" root
+    + scoreMutableQueryTags 137L "div" root
+    + scoreMutableQueryClasses 139L "wide" root
+    + match Query.querySelector root ".tile" with
+      | Some node ->
+          if Query.matches node "div.tile" then 149L else 151L
+      | None -> 157L
+
+let private scoreMutableDomQueryFirstOnly (root: MutableDom.DomNode) =
+    scoreMutableQueryFirst 101L "#app" root
+    + scoreMutableQueryFirst 103L "main.page > section.card" root
+    + scoreMutableQueryFirst 107L "section.card div.thumb[style]" root
+
+let private scoreMutableDomQueryAllOnly (root: MutableDom.DomNode) =
+    scoreMutableQueryAll 109L ".tile" root
+    + scoreMutableQueryAll 113L "section.grid > div.wide" root
+    + scoreMutableQueryAll 127L "section.card div + div" root
+    + scoreMutableQueryAll 131L "main :nth-child(2)" root
+
+let private scoreMutableDomQueryAllTileOnly (root: MutableDom.DomNode) =
+    scoreMutableQueryAll 109L ".tile" root
+
+let private scoreMutableDomQueryAllTileCountOnly (root: MutableDom.DomNode) =
+    Query.querySelectorAll root ".tile" |> List.length |> int64
+
+let private scoreMutableDomQueryAllTileIdSumOnly (root: MutableDom.DomNode) =
+    Query.querySelectorAll root ".tile" |> List.fold (fun acc node -> acc + int64 node.id) 0L
+
+let private scoreMutableDomQueryAllTileIdFoldOnly (root: MutableDom.DomNode) =
+    Query.querySelectorAll root ".tile" |> List.fold (fun acc node -> acc * 17L + int64 node.id) 0L
+
+let private scoreMutableDomQueryAllGridWideOnly (root: MutableDom.DomNode) =
+    scoreMutableQueryAll 113L "section.grid > div.wide" root
+
+let private scoreMutableDomQueryAllAdjacentOnly (root: MutableDom.DomNode) =
+    scoreMutableQueryAll 127L "section.card div + div" root
+
+let private scoreMutableDomQueryAllNthOnly (root: MutableDom.DomNode) =
+    scoreMutableQueryAll 131L "main :nth-child(2)" root
+
+let private scoreMutableDomQueryTagsOnly (root: MutableDom.DomNode) =
+    scoreMutableQueryTags 137L "div" root
+    + scoreMutableQueryClasses 139L "wide" root
+
+let private scoreMutableDomQueryMatchesOnly (root: MutableDom.DomNode) =
+    match Query.querySelector root ".tile" with
+    | Some node ->
+        int64 node.id * 167L + if Query.matches node "div.tile" then 149L else 151L
+    | None -> 157L
+
 let rec private scoreBox (box: IncrementalLayout.MLayoutBox) =
     int64 box.nodeId * 17L
     + int64 box.tag.Length * 31L
@@ -475,6 +555,23 @@ let private scoreDirectParsedComponent360 () =
     |> CssParser.parseComponentValues
     |> CssParser.serializeComponentValues
     |> scoreString
+
+let private scoreDirectParsedComponentValue360 () =
+    [CssParser.TNumber 360.0; CssParser.TIdent "px"]
+    |> CssParser.parseComponentValues
+    |> CssParser.parseValueFromComponents
+    |> scoreCssValue
+
+let private scoreDirectParsedComponentValueCalc () =
+    [ CssParser.CvFunction(
+          "calc",
+          [ CssParser.CvPercentage 100.0
+            CssParser.CvWhitespace
+            CssParser.CvDelim "-"
+            CssParser.CvWhitespace
+            CssParser.CvDimension(20.0, "px") ]) ]
+    |> CssParser.parseValueFromComponents
+    |> scoreCssValue
 
 let private scoreSpecificity (a, b, c, d) =
     int64 a * 3L + int64 b * 5L + int64 c * 7L + int64 d * 11L
@@ -1239,11 +1336,10 @@ let private scoreCssFirstDeclarationValueAt declIndex iteration =
             0L
     baseScore + int64 (iteration % 7) * 1319L
 
-let private runHtmlLayout html viewportWidth viewportHeight =
+let private runHtmlLayoutWithStylesheet stylesheet html viewportWidth viewportHeight =
     let parsed = HtmlParser.parse html
     let factory = MutableDom.createFactory ()
     let root = MutableDom.fromDomNode factory parsed
-    let stylesheet = CssParser.parse cssFixture
     let ctx =
         {
             Units.Context.defaults with
@@ -1265,6 +1361,12 @@ let private runHtmlLayout html viewportWidth viewportHeight =
     scoreBox layoutBox
     + int64 stats.layoutsComputed * 101L
     + int64 stats.cacheHits * 103L
+
+let private runHtmlLayout html viewportWidth viewportHeight =
+    runHtmlLayoutWithStylesheet (CssParser.parse cssFixture) html viewportWidth viewportHeight
+
+let private runHtmlLayoutWithUa html viewportWidth viewportHeight =
+    runHtmlLayoutWithStylesheet (CssParser.parse (UserAgentCss.css + "\n" + cssFixture)) html viewportWidth viewportHeight
 
 let private runHtmlLayoutShallow html viewportWidth viewportHeight =
     let parsed = HtmlParser.parse html
@@ -2664,6 +2766,42 @@ let htmlLayoutMutableDomAttrsBench (iterations: int) =
 let htmlLayoutMutableDomStylesBench (iterations: int) =
     runBench iterations (fun i -> mutableDomForIteration i |> scoreMutableDomStyles)
 
+let htmlLayoutQueryBench (iterations: int) =
+    runBench iterations (fun i -> mutableDomForIteration i |> scoreMutableDomQuery)
+
+let htmlLayoutQueryFirstBench (iterations: int) =
+    runBench iterations (fun i -> mutableDomForIteration i |> scoreMutableDomQueryFirstOnly)
+
+let htmlLayoutQueryAllBench (iterations: int) =
+    runBench iterations (fun i -> mutableDomForIteration i |> scoreMutableDomQueryAllOnly)
+
+let htmlLayoutQueryAllTileBench (iterations: int) =
+    runBench iterations (fun i -> mutableDomForIteration i |> scoreMutableDomQueryAllTileOnly)
+
+let htmlLayoutQueryAllTileCountBench (iterations: int) =
+    runBench iterations (fun i -> mutableDomForIteration i |> scoreMutableDomQueryAllTileCountOnly)
+
+let htmlLayoutQueryAllTileIdSumBench (iterations: int) =
+    runBench iterations (fun i -> mutableDomForIteration i |> scoreMutableDomQueryAllTileIdSumOnly)
+
+let htmlLayoutQueryAllTileIdFoldBench (iterations: int) =
+    runBench iterations (fun i -> mutableDomForIteration i |> scoreMutableDomQueryAllTileIdFoldOnly)
+
+let htmlLayoutQueryAllGridWideBench (iterations: int) =
+    runBench iterations (fun i -> mutableDomForIteration i |> scoreMutableDomQueryAllGridWideOnly)
+
+let htmlLayoutQueryAllAdjacentBench (iterations: int) =
+    runBench iterations (fun i -> mutableDomForIteration i |> scoreMutableDomQueryAllAdjacentOnly)
+
+let htmlLayoutQueryAllNthBench (iterations: int) =
+    runBench iterations (fun i -> mutableDomForIteration i |> scoreMutableDomQueryAllNthOnly)
+
+let htmlLayoutQueryTagsBench (iterations: int) =
+    runBench iterations (fun i -> mutableDomForIteration i |> scoreMutableDomQueryTagsOnly)
+
+let htmlLayoutQueryMatchesBench (iterations: int) =
+    runBench iterations (fun i -> mutableDomForIteration i |> scoreMutableDomQueryMatchesOnly)
+
 let htmlLayoutCssBench (iterations: int) =
     runBench iterations scoreStylesheet
 
@@ -2688,6 +2826,9 @@ let htmlLayoutCssParseValueZeroBench (iterations: int) =
 let htmlLayoutCssParseValueBorderBench (iterations: int) =
     runBench iterations (fun _ -> CssParser.parseValue "1px solid #ddd" |> scoreCssValue)
 
+let htmlLayoutCssParseValueCalcBench (iterations: int) =
+    runBench iterations (fun _ -> CssParser.parseValue "calc(100% - 20px)" |> scoreCssValue)
+
 let htmlLayoutCssTokenize360PxBench (iterations: int) =
     runBench iterations (fun _ -> scoreTokenize "360px")
 
@@ -2705,6 +2846,12 @@ let htmlLayoutCssDirectSerializedDimension360Bench (iterations: int) =
 
 let htmlLayoutCssDirectParsedComponent360Bench (iterations: int) =
     runBench iterations (fun _ -> scoreDirectParsedComponent360 ())
+
+let htmlLayoutCssDirectParsedComponentValue360Bench (iterations: int) =
+    runBench iterations (fun _ -> scoreDirectParsedComponentValue360 ())
+
+let htmlLayoutCssDirectParsedComponentValueCalcBench (iterations: int) =
+    runBench iterations (fun _ -> scoreDirectParsedComponentValueCalc ())
 
 let htmlLayoutCssFirstSelectorBench (iterations: int) =
     runBench iterations scoreCssFirstSelector
@@ -3101,3 +3248,9 @@ let htmlLayoutBench (iterations: int) =
         let html = if i % 2 = 0 then htmlA else htmlB
         let width = if i % 3 = 0 then 420.0 else 360.0
         runHtmlLayout html width 640.0)
+
+let htmlLayoutWithUaBench (iterations: int) =
+    runBench iterations (fun i ->
+        let html = if i % 2 = 0 then htmlA else htmlB
+        let width = if i % 3 = 0 then 420.0 else 360.0
+        runHtmlLayoutWithUa html width 640.0)

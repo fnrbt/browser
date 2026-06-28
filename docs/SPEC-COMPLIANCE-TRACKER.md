@@ -130,13 +130,16 @@ work (per-line/cross-inline bidi, `@layer` nesting/details, deeper quirks-mode e
   its form, and the font shorthand `14px/1.5` stays glued (was broken to `14px /  1.5`). Verified on
   a 30-value diff (21 now serialize more faithfully, 0 regressions), 137/137 sim, and a
   transforms/gradients/shadow/font/calc render. Custom properties still preserved verbatim.
-  A direct simple-`calc(...)` declaration route was prototyped, but is not live: it exposed an FCS-CPS
-  parser-source regression where the `css-small` first-declaration probe returned property length `0`
-  and full CSS parse lost one declaration per generated rule (`1608` vs managed `1868`). Keep the
-  direct typed parser routing blocked until the FCS-friendly source shape/compiler issue is fixed.
-  Remaining (smaller): route typed `calc`/gradient/transform/color-family parsers directly over the
-  tree; `@media`/`@supports` prelude trees; raw number-text preservation for custom props (numbers
-  currently round-trip through `float`).
+  Simple typed declaration values now route directly from the component-value tree for single
+  dimensions, numbers, percentages, hashes, named colors, `currentColor`, and simple
+  `calc()` expressions, falling back to faithful serialization for richer composite values.
+  Verified against FCS-CPS on
+  `htmlLayoutCssFirstDeclarationValue0Bench 10000` (`34314292086`, matching .NET) and the focused
+  direct component-value benches (`198290000` for `360px`, `710000` for simple `calc()`, matching
+  .NET).
+  Remaining (smaller): route richer math functions, gradient/transform/color-family parsers
+  directly over the tree; `@media`/`@supports` prelude trees; raw number-text preservation for
+  custom props (numbers currently round-trip through `float`).
 - [x] **R3 — Cascade origin / layer / explicit-defaulting model.** `inherit/initial/unset/revert`
   resolved; `MatchedDecl.LayerOrder` + §6.1 layer precedence; and the §6.4 sort now applies the
   **origin+importance tiers** (`MatchedDecl.Origin`: normal UA < user < author; for `!important`
@@ -205,8 +208,8 @@ work (per-line/cross-inline bidi, `@layer` nesting/details, deeper quirks-mode e
 ## Current Highest-Impact Residuals
 
 1. [ ] Finish R1 residual display work: remaining non-display semantic hooks and deeper run-in edge cases.
-2. [ ] Route typed value parsers over the Syntax-3 component-value tree instead of serialized strings.
-   A simple `calc(...)` direct route is blocked on FCS-CPS parser-source parity; richer math functions,
+2. [~] Route typed value parsers over the Syntax-3 component-value tree instead of serialized strings.
+   Simple numeric/color values and simple `calc(...)` now route directly; richer math functions,
    gradients, transforms, color-family parsers, and media/supports preludes remain.
 3. [ ] Finish table layout residuals: fuller anonymous table-object fixup.
 4. [ ] Finish RTL/bidi beyond the current per-text-node single-line reorder: wrapped-line reorder,
@@ -364,8 +367,8 @@ work (per-line/cross-inline bidi, `@layer` nesting/details, deeper quirks-mode e
   adjacency is token-based (`30px` stays a dimension; `30 fill` keeps the space), functions keep
   their argument spacing (`translate(-5px,-5px)` no longer grows spaces), and font shorthand
   slash syntax stays glued. Direct typed parser routing remains an R2 follow-up rather than
-  reconstruction correctness; the first simple-`calc(...)` attempt is held until the FCS-CPS
-  parser-source parity issue is fixed.
+  reconstruction correctness; simple `calc(...)` direct routing is now green in the FCS-CPS
+  component parser path.
 - [x] `url()` bad-url + unquoted escapes. **Unquoted URL content is now scanned to the unescaped
   close-paren, CSS escapes are decoded (`url(foo\\(bar\\).png)` keeps the literal parens), and an
   unescaped quote/open-paren/newline yields an empty invalid URL while consuming through the outer

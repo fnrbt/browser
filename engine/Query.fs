@@ -503,7 +503,7 @@ let private isElement (node: DomNode) =
     | ElementNode _ -> true
     | _ -> false
 
-let private collectPreOrder (predicate: DomNode -> bool) (root: DomNode) =
+let private collectPreOrder (predicate: DomNode -> bool) (root: DomNode) : DomNode list =
     let rec collect acc (node: DomNode) =
         let acc = if predicate node then node :: acc else acc
         node.children |> List.fold collect acc

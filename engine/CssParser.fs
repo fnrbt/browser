@@ -2484,10 +2484,319 @@ let private isMathFunctionValue (sLower: string) =
     || sLower.StartsWith("hypot(")
     || sLower.StartsWith("round(")
 
+let private simpleCalcOperandFromComponent value =
+    match value with
+    | CvNumber n -> Some (CalcNum n)
+    | CvDimension (n, unit) -> Some (CalcLength (n, unit))
+    | CvPercentage n -> Some (CalcLength (n, "%"))
+    | CvIdent name ->
+        match name.ToLowerInvariant() with
+        | "pi" -> Some (CalcNum System.Math.PI)
+        | "e" -> Some (CalcNum System.Math.E)
+        | "infinity" -> Some (CalcNum System.Double.PositiveInfinity)
+        | "nan" -> Some (CalcNum System.Double.NaN)
+        | _ -> None
+    | _ -> None
+
+let private tryParseSimpleCalcComponents (name: string) (args: ComponentValue list) =
+    if name.ToLowerInvariant() <> "calc" then
+        None
+    else
+        let mutable first = CvWhitespace
+        let mutable second = CvWhitespace
+        let mutable third = CvWhitespace
+        let mutable count = 0
+        let mutable rest = args
+        let mutable scanning = true
+        while scanning do
+            match rest with
+            | [] ->
+                scanning <- false
+            | value :: tail ->
+                rest <- tail
+                match value with
+                | CvWhitespace -> ()
+                | _ ->
+                    count <- count + 1
+                    if count = 1 then first <- value
+                    elif count = 2 then second <- value
+                    elif count = 3 then third <- value
+        if count = 1 then
+            simpleCalcOperandFromComponent first
+        elif count = 2 then
+            match first with
+            | CvDelim "-" ->
+                match simpleCalcOperandFromComponent second with
+                | Some (CalcNum n) -> Some (CalcNum (-n))
+                | Some (CalcLength (n, unit)) -> Some (CalcLength (-n, unit))
+                | Some expr -> Some (CalcMul (CalcNum -1.0, expr))
+                | None -> None
+            | _ ->
+                None
+        elif count = 3 then
+            match simpleCalcOperandFromComponent first, simpleCalcOperandFromComponent third with
+            | Some left, Some right ->
+                match second with
+                | CvDelim "+" -> Some (CalcAdd (left, right))
+                | CvDelim "-" -> Some (CalcSub (left, right))
+                | CvDelim "*" -> Some (CalcMul (left, right))
+                | CvDelim "/" -> Some (CalcDiv (left, right))
+                | _ -> None
+            | _ ->
+                None
+        else
+            None
+
+let rec private parseMathFunctionComponents (name: string) (args: ComponentValue list) : CalcExpr option =
+    let normalizedName = name.ToLowerInvariant()
+    let isMathName name =
+        name = "calc" || name = "min" || name = "max" || name = "clamp"
+        || name = "abs" || name = "sign" || name = "sin" || name = "cos"
+        || name = "tan" || name = "asin" || name = "acos" || name = "atan"
+        || name = "atan2" || name = "sqrt" || name = "exp" || name = "log"
+        || name = "pow" || name = "mod" || name = "rem" || name = "hypot"
+        || name = "round"
+    match tryParseSimpleCalcComponents name args with
+    | Some expr -> Some expr
+    | None ->
+      if not (isMathName normalizedName) then
+        None
+      else
+        let tokens =
+            args
+            |> List.filter (function CvWhitespace -> false | _ -> true)
+            |> List.toArray
+        let mutable pos = 0
+        let len = tokens.Length
+        let peekComponent () =
+            if pos < len then Some tokens.[pos] else None
+        let consumeComponent () =
+            let value = tokens.[pos]
+            pos <- pos + 1
+            value
+        let numericConstant = function
+            | "pi" -> Some System.Math.PI
+            | "e" -> Some System.Math.E
+            | "infinity" -> Some System.Double.PositiveInfinity
+            | "nan" -> Some System.Double.NaN
+            | _ -> None
+        let negateCalc expr =
+            match expr with
+            | CalcNum n -> CalcNum (-n)
+            | CalcLength (n, unit) -> CalcLength (-n, unit)
+            | other -> CalcMul (CalcNum -1.0, other)
+        let rec parseExpr () : CalcExpr option =
+            match parseTerm () with
+            | None -> None
+            | Some left ->
+                let rec loop acc =
+                    match peekComponent () with
+                    | Some (CvDelim "+") ->
+                        consumeComponent () |> ignore
+                        match parseTerm () with
+                        | Some right -> loop (CalcAdd (acc, right))
+                        | None -> Some acc
+                    | Some (CvDelim "-") ->
+                        consumeComponent () |> ignore
+                        match parseTerm () with
+                        | Some right -> loop (CalcSub (acc, right))
+                        | None -> Some acc
+                    | _ -> Some acc
+                loop left
+        and parseTerm () : CalcExpr option =
+            match parseFactor () with
+            | None -> None
+            | Some left ->
+                let rec loop acc =
+                    match peekComponent () with
+                    | Some (CvDelim "*") ->
+                        consumeComponent () |> ignore
+                        match parseFactor () with
+                        | Some right -> loop (CalcMul (acc, right))
+                        | None -> Some acc
+                    | Some (CvDelim "/") ->
+                        consumeComponent () |> ignore
+                        match parseFactor () with
+                        | Some right -> loop (CalcDiv (acc, right))
+                        | None -> Some acc
+                    | _ -> Some acc
+                loop left
+        and parseArgList () : CalcExpr list option =
+            let values = ResizeArray<CalcExpr>()
+            let mutable cont = true
+            let mutable ok = true
+            while cont && ok && pos < len do
+                match parseExpr () with
+                | Some expr ->
+                    values.Add expr
+                    match peekComponent () with
+                    | Some CvComma ->
+                        consumeComponent () |> ignore
+                    | _ ->
+                        cont <- false
+                | None ->
+                    ok <- false
+            if ok then Some (List.ofSeq values) else None
+        and parseRoundStrategy () =
+            match peekComponent () with
+            | Some (CvIdent strategy) ->
+                let savedPos = pos
+                match strategy.ToLowerInvariant() with
+                | "nearest" ->
+                    consumeComponent () |> ignore
+                    match peekComponent () with
+                    | Some CvComma -> consumeComponent () |> ignore; Some RoundNearest
+                    | _ -> pos <- savedPos; None
+                | "up" ->
+                    consumeComponent () |> ignore
+                    match peekComponent () with
+                    | Some CvComma -> consumeComponent () |> ignore; Some RoundUp
+                    | _ -> pos <- savedPos; None
+                | "down" ->
+                    consumeComponent () |> ignore
+                    match peekComponent () with
+                    | Some CvComma -> consumeComponent () |> ignore; Some RoundDown
+                    | _ -> pos <- savedPos; None
+                | "to-zero" ->
+                    consumeComponent () |> ignore
+                    match peekComponent () with
+                    | Some CvComma -> consumeComponent () |> ignore; Some RoundToZero
+                    | _ -> pos <- savedPos; None
+                | _ -> None
+            | _ -> None
+        and parseRoundFunction () =
+            let strategy = parseRoundStrategy () |> Option.defaultValue RoundNearest
+            match parseExpr () with
+            | None -> None
+            | Some value ->
+                let step =
+                    match peekComponent () with
+                    | Some CvComma ->
+                        consumeComponent () |> ignore
+                        parseExpr ()
+                    | _ -> None
+                if pos = len then Some (CalcRound (strategy, value, step)) else None
+        and parseFactor () : CalcExpr option =
+            match peekComponent () with
+            | None -> None
+            | Some (CvDelim "+") ->
+                consumeComponent () |> ignore
+                parseFactor ()
+            | Some (CvDelim "-") ->
+                consumeComponent () |> ignore
+                parseFactor () |> Option.map negateCalc
+            | Some (CvNumber n) ->
+                consumeComponent () |> ignore
+                Some (CalcNum n)
+            | Some (CvDimension (n, unit)) ->
+                consumeComponent () |> ignore
+                Some (CalcLength (n, unit))
+            | Some (CvPercentage n) ->
+                consumeComponent () |> ignore
+                Some (CalcLength (n, "%"))
+            | Some (CvIdent ident) ->
+                let lower = ident.ToLowerInvariant()
+                match numericConstant lower with
+                | Some value ->
+                    consumeComponent () |> ignore
+                    Some (CalcNum value)
+                | None -> None
+            | Some (CvBlock ("(", inner)) ->
+                consumeComponent () |> ignore
+                parseMathFunctionComponents "calc" inner
+            | Some (CvFunction (funcName, inner)) ->
+                consumeComponent () |> ignore
+                parseMathFunctionComponents funcName inner
+            | _ ->
+                None
+        let buildFunction funcName =
+            match funcName with
+            | "calc" ->
+                match parseExpr () with
+                | Some expr when pos = len -> Some expr
+                | _ -> None
+            | "min" ->
+                parseArgList ()
+                |> Option.bind (fun values -> if pos = len && not values.IsEmpty then Some (CalcMin values) else None)
+            | "max" ->
+                parseArgList ()
+                |> Option.bind (fun values -> if pos = len && not values.IsEmpty then Some (CalcMax values) else None)
+            | "clamp" ->
+                parseArgList ()
+                |> Option.bind (function
+                    | [minValue; value; maxValue] when pos = len -> Some (CalcClamp (minValue, value, maxValue))
+                    | _ -> None)
+            | "abs" ->
+                parseArgList ()
+                |> Option.bind (function [arg] when pos = len -> Some (CalcUnary (CalcAbs, arg)) | _ -> None)
+            | "sign" ->
+                parseArgList ()
+                |> Option.bind (function [arg] when pos = len -> Some (CalcUnary (CalcSign, arg)) | _ -> None)
+            | "sin" ->
+                parseArgList ()
+                |> Option.bind (function [arg] when pos = len -> Some (CalcUnary (CalcSin, arg)) | _ -> None)
+            | "cos" ->
+                parseArgList ()
+                |> Option.bind (function [arg] when pos = len -> Some (CalcUnary (CalcCos, arg)) | _ -> None)
+            | "tan" ->
+                parseArgList ()
+                |> Option.bind (function [arg] when pos = len -> Some (CalcUnary (CalcTan, arg)) | _ -> None)
+            | "asin" ->
+                parseArgList ()
+                |> Option.bind (function [arg] when pos = len -> Some (CalcUnary (CalcAsin, arg)) | _ -> None)
+            | "acos" ->
+                parseArgList ()
+                |> Option.bind (function [arg] when pos = len -> Some (CalcUnary (CalcAcos, arg)) | _ -> None)
+            | "atan" ->
+                parseArgList ()
+                |> Option.bind (function [arg] when pos = len -> Some (CalcUnary (CalcAtan, arg)) | _ -> None)
+            | "atan2" ->
+                parseArgList ()
+                |> Option.bind (function [left; right] when pos = len -> Some (CalcBinary (CalcAtan2, left, right)) | _ -> None)
+            | "sqrt" ->
+                parseArgList ()
+                |> Option.bind (function [arg] when pos = len -> Some (CalcUnary (CalcSqrt, arg)) | _ -> None)
+            | "exp" ->
+                parseArgList ()
+                |> Option.bind (function [arg] when pos = len -> Some (CalcUnary (CalcExp, arg)) | _ -> None)
+            | "log" ->
+                parseArgList ()
+                |> Option.bind (function
+                    | [arg] when pos = len -> Some (CalcUnary (CalcLog, arg))
+                    | [value; base'] when pos = len -> Some (CalcBinary (CalcLogBase, value, base'))
+                    | _ -> None)
+            | "pow" ->
+                parseArgList ()
+                |> Option.bind (function [left; right] when pos = len -> Some (CalcBinary (CalcPow, left, right)) | _ -> None)
+            | "mod" ->
+                parseArgList ()
+                |> Option.bind (function [left; right] when pos = len -> Some (CalcBinary (CalcMod, left, right)) | _ -> None)
+            | "rem" ->
+                parseArgList ()
+                |> Option.bind (function [left; right] when pos = len -> Some (CalcBinary (CalcRem, left, right)) | _ -> None)
+            | "hypot" ->
+                parseArgList ()
+                |> Option.bind (fun values -> if pos = len && not values.IsEmpty then Some (CalcVariadic (CalcHypot, values)) else None)
+            | "round" ->
+                parseRoundFunction ()
+            | _ ->
+                None
+        buildFunction normalizedName
+
 let private parseMathFunctionValue (s: string) (sLower: string) =
-    if sLower.StartsWith("calc(") && s.EndsWith(")") then parseCalc s
-    elif s.EndsWith(")") && isMathFunctionValue sLower then parseMathExpr (s.Trim())
-    else None
+    if s.EndsWith(")") && isMathFunctionValue sLower then
+        match parseComponentValues (tokenize s) with
+        | [CvFunction (name, args)] ->
+            match parseMathFunctionComponents name args with
+            | Some expr -> Some expr
+            | None ->
+                if sLower.StartsWith("calc(") then parseCalc s
+                else parseMathExpr (s.Trim())
+        | _ ->
+            if sLower.StartsWith("calc(") then parseCalc s
+            else parseMathExpr (s.Trim())
+    else
+        None
 
 /// True if a value token is one of the CSS gradient functions.
 let isGradientFn (p: string) : bool =
@@ -2598,6 +2907,79 @@ let rec parseValue (s: string) : Value =
             match Map.tryFind sLower namedColors with
             | Some (r, g, b, a) -> Color (r, g, b, a)
             | None -> Keyword s
+
+let private trimComponentWhitespace (values: ComponentValue list) =
+    let mutable resultRev = []
+    let mutable pendingWhitespace = 0
+    let mutable seenValue = false
+    let mutable rest = values
+    let mutable scanning = true
+    while scanning do
+        match rest with
+        | [] ->
+            scanning <- false
+        | value :: tail ->
+            rest <- tail
+            match value with
+            | CvWhitespace ->
+                if seenValue then
+                    pendingWhitespace <- pendingWhitespace + 1
+            | _ ->
+                if seenValue then
+                    let mutable i = 0
+                    while i < pendingWhitespace do
+                        resultRev <- CvWhitespace :: resultRev
+                        i <- i + 1
+                pendingWhitespace <- 0
+                seenValue <- true
+                resultRev <- value :: resultRev
+    let mutable trimmed = []
+    let mutable reverseRest = resultRev
+    let mutable reversing = true
+    while reversing do
+        match reverseRest with
+        | [] ->
+            reversing <- false
+        | value :: tail ->
+            reverseRest <- tail
+            trimmed <- value :: trimmed
+    trimmed
+
+let private tryParseValueComponents (values: ComponentValue list) : Value option =
+    match trimComponentWhitespace values with
+    | [CvFunction (name, args)] ->
+        parseMathFunctionComponents name args
+        |> Option.map Calc
+    | [CvDimension (num, unit)] ->
+        Some (Length (num, unit))
+    | [CvNumber num] ->
+        Some (Length (num, ""))
+    | [CvPercentage num] ->
+        Some (Length (num, "%"))
+    | [CvDelim "-"; CvDimension (num, unit)] ->
+        Some (Length (-num, unit))
+    | [CvDelim "-"; CvNumber num] ->
+        Some (Length (-num, ""))
+    | [CvDelim "-"; CvPercentage num] ->
+        Some (Length (-num, "%"))
+    | [CvHash hex] ->
+        parseColorValue ("#" + hex)
+        |> Option.map (fun (r, g, b, a) -> Color (r, g, b, a))
+    | [CvIdent name] ->
+        let lower = name.ToLowerInvariant()
+        if lower = "currentcolor" then
+            Some CurrentColor
+        else
+            match Map.tryFind lower namedColors with
+            | Some (r, g, b, a) -> Some (Color (r, g, b, a))
+            | None -> Some (Keyword name)
+    | _ ->
+        None
+
+let parseValueFromComponents (values: ComponentValue list) : Value =
+    match tryParseValueComponents values with
+    | Some value -> value
+    | None -> parseValue ((serializeComponentValues values).Trim())
 
 /// Parse an attribute selector: [attr], [attr=value], [attr^=value], etc.
 let rec private parseAttributeSelector state : (string * AttributeOp * (string * bool) option) =
@@ -3117,7 +3499,8 @@ and private parseDeclaration state =
         // Build the CSS Syntax-3 component-value tree and serialize it faithfully — this
         // preserves the author's whitespace and signed dimensions instead of the old
         // heuristic restringify (which produced `translate(-5px,  -5px)` and broke `14px/1.5`).
-        let valueStr = (serializeComponentValues (parseComponentValues (List.ofSeq cleanTokens))).Trim()
+        let componentValues = parseComponentValues (List.ofSeq cleanTokens)
+        let valueStr = (serializeComponentValues componentValues).Trim()
         cssMatchSemi state |> ignore
         // Custom properties (CSS Variables): names are case-SENSITIVE (--Foo ≠ --foo) and the
         // value is an arbitrary token stream preserved verbatim (not parsed/typed/lowercased) —
@@ -3126,7 +3509,7 @@ and private parseDeclaration state =
         if prop.StartsWith("--") then
             { Property = prop; Value = Keyword (valueStr.Trim()); Important = important }
         else
-            { Property = prop.ToLowerInvariant(); Value = parseValue valueStr; Important = important }
+            { Property = prop.ToLowerInvariant(); Value = parseValueFromComponents componentValues; Important = important }
     | _ ->
         // Skip unknown token in declaration block (error recovery)
         while not (cssAtSemi state) && not (cssAtRBrace state) && not (cssAtEof state) do
@@ -3362,7 +3745,6 @@ and private serializeSelector (sel: Selector) : string =
         | Attribute (name, _, _) -> "[" + name + "]"  // simplified
         | WithAttribute (inner, name, _, _) -> go inner + "[" + name + "]"
         | WithPseudoElement (inner, _) -> go inner  // skip pseudo-element for & substitution
-        | _ -> ""
     go sel
 
 and private serializePseudoClass pc =
