@@ -922,6 +922,33 @@ let private scoreMainCascadedLengthPresence
         + bit 5 "border-top-style"
     | None -> -1L
 
+let private runHtmlLayoutMainCompactLengthPack html viewportWidth viewportHeight =
+    let root, stylesheet, ctx = rootStyleInputs html viewportWidth viewportHeight
+    match tryFindMutableTag "main" root with
+    | Some main ->
+        let indexed = Cascade.indexStylesheet stylesheet
+        let decls =
+            Cascade.matchRulesIndexed
+                indexed
+                (shallowElementFromMutable main)
+                (Some main.interactiveState)
+                None
+                None
+                ctx.ViewportWidth
+                ctx.ViewportHeight
+                []
+        let cascaded = Cascade.cascade decls
+        let lengthPart key =
+            match Map.tryFind key cascaded with
+            | Some (CssParser.Length (amount, _)) -> scaled amount
+            | _ -> -1L
+        int64 decls.Length * 1000000000000000L
+        + int64 cascaded.Count * 1000000000000L
+        + lengthPart "width" * 100000000L
+        + lengthPart "padding-top" * 10000L
+        + lengthPart "padding-right"
+    | None -> -1L
+
 let private scoreRootCascadeStyleCacheTryOnly
     (root: MutableDom.DomNode)
     (stylesheet: CssParser.StyleSheet)
@@ -2983,6 +3010,16 @@ let htmlLayoutCaseBPackBench (iterations: int) =
     runBench iterations (fun _ ->
         runHtmlLayout htmlB 360.0 640.0 * 1000000L
         + runHtmlLayout htmlB 420.0 640.0)
+
+let htmlLayoutCaseBDepthPackBench (iterations: int) =
+    runBench iterations (fun _ ->
+        let depth2 = runHtmlLayoutDepth 2 htmlB 360.0 640.0
+        let depth3 = runHtmlLayoutDepth 3 htmlB 360.0 640.0
+        let depth4 = runHtmlLayoutDepth 4 htmlB 360.0 640.0
+        depth2 * 1000000000000L + depth3 * 1000000L + depth4)
+
+let htmlLayoutCaseBMainCompactLengthPackBench (iterations: int) =
+    runBench iterations (fun _ -> runHtmlLayoutMainCompactLengthPack htmlB 360.0 640.0)
 
 let htmlLayoutRootStylePartsBench (iterations: int) =
     runBench iterations (fun i ->

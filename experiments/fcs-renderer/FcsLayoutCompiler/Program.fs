@@ -22114,6 +22114,8 @@ let private benchmarkDotnetLayoutComponent componentName iterations =
         | "html-layout-case-b360" -> Browser.FcsHtmlLayoutBench.htmlLayoutCaseB360Bench
         | "html-layout-case-b420" -> Browser.FcsHtmlLayoutBench.htmlLayoutCaseB420Bench
         | "html-layout-case-b-pack" -> Browser.FcsHtmlLayoutBench.htmlLayoutCaseBPackBench
+        | "html-layout-case-b-depth-pack" -> Browser.FcsHtmlLayoutBench.htmlLayoutCaseBDepthPackBench
+        | "html-layout-case-b-main-compact-length-pack" -> Browser.FcsHtmlLayoutBench.htmlLayoutCaseBMainCompactLengthPackBench
         | "html-layout" -> Browser.FcsHtmlLayoutBench.htmlLayoutBench
         | "set-constructor" -> Browser.FcsSetConstructorBench.setConstructorBench
         | "environment-default" -> Browser.FcsSetConstructorBench.environmentDefaultBench

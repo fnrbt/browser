@@ -2084,6 +2084,40 @@ Interpretation: keep the purity metadata fix, keep field forwarding gated, and
 make future linear aggregate/field forwarding cooperate with LowIR SMI
 read-modify-write folding instead of obscuring it.
 
+### HTML Layout Fixture B Cascade Parity
+
+Status: fixed; keep the focused diagnostics while layout is still moving.
+
+Fixture B regressed because FCS matched the `.compact` rule but the cascade
+selected the earlier `main` width/padding values. The compact diagnostic showed
+.NET and FCS both matching seven declarations, while FCS produced
+`width=360.0` and `padding=12.0/12.0` instead of .NET's `width=300.0` and
+`padding=8.0/8.0`. `Cascade.cascade` now folds directly to the best declaration
+per property using explicit integer precedence comparison instead of sorting the
+whole expanded declaration list and keeping the last write. This is both less
+work and avoids relying on backend behavior for `List.sortWith` in the cascade
+hot path.
+
+Verification:
+
+| Check | .NET | FCS after fix |
+|---|---:|---:|
+| `html-layout-case-b-main-compact-length-pack` | `7,022,300,000,800,080` | `7,022,300,000,800,080` |
+| `html-layout-case-b-depth-pack` | `190,199,248,894,313,263` | `190,199,248,894,313,263` |
+| `html-layout-case-b-pack` | `313,263,321,663` | `313,263,321,663` |
+
+The previous FCS B-pack checksum was `320,423,328,823`; the `+7160` per-width
+delta came from the compact override being lost. Full-slice compile speed is
+unchanged in kind: the final B-pack validation measured `compileMs=249.214s`,
+with `closureConvert=74.736s` and total CPS `172.500s`.
+
+Compile-speed note: a broad attempt to memoize the remaining closure-conversion
+term analyses was tested and removed. It preserved the bad checksum but
+regressed full B-pack compile time from roughly `246s` to `282s`
+(`closureConvert=112.827s`), so future compile-speed work should target the
+specific residual-probe/rewrite duplication or make closure timing less noisy
+before changing more analysis caches.
+
 ## Parked
 
 | Topic | Resume when |

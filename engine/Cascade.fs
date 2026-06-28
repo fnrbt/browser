@@ -3276,47 +3276,70 @@ let expandShorthandWithReset (decl: MatchedDecl) : MatchedDecl list =
         expanded @ resets
     | _ -> expanded
 
-/// Apply cascade: !important wins, then specificity, then source order
+let private compareInt left right =
+    if left < right then -1
+    elif left > right then 1
+    else 0
+
+let private originRank (d: MatchedDecl) =
+    // CSS Cascade §6.4: origin+importance is a coarser tier than layers/specificity.
+    // Normal: UA < user < author. !important inverts: author < user < UA.
+    match d.Important, d.Origin with
+    | false, UserAgent -> 0
+    | false, User -> 1
+    | false, Author -> 2
+    | true, Author -> 0
+    | true, User -> 1
+    | true, UserAgent -> 2
+
+let private layerRank (d: MatchedDecl) =
+    // CSS Cascade §6.1: within the same importance, cascade layers outrank
+    // specificity. For normal decls a later layer wins and unlayered
+    // (LayerOrder = -1) beats every layer; for !important the layer order is
+    // inverted (earlier layer wins, unlayered !important loses to layered).
+    if d.Important then
+        if d.LayerOrder < 0 then System.Int32.MinValue else -d.LayerOrder
+    else
+        if d.LayerOrder < 0 then System.Int32.MaxValue else d.LayerOrder
+
+let private compareSpecificityExplicit (left: Specificity) (right: Specificity) =
+    let (la, lb, lc, ld) = left
+    let (ra, rb, rc, rd) = right
+    let a = compareInt la ra
+    if a <> 0 then a
+    else
+        let b = compareInt lb rb
+        if b <> 0 then b
+        else
+            let c = compareInt lc rc
+            if c <> 0 then c
+            else compareInt ld rd
+
+let private compareCascadeDecl (left: MatchedDecl) (right: MatchedDecl) =
+    let imp = compareInt (if left.Important then 1 else 0) (if right.Important then 1 else 0)
+    if imp <> 0 then imp
+    else
+        let origin = compareInt (originRank left) (originRank right)
+        if origin <> 0 then origin
+        else
+            let layer = compareInt (layerRank left) (layerRank right)
+            if layer <> 0 then layer
+            else
+                let spec = compareSpecificityExplicit left.Specificity right.Specificity
+                if spec <> 0 then spec
+                else compareInt left.Order right.Order
+
+/// Apply cascade: !important wins, then origin/layer, specificity, and source order.
 let cascade (decls: MatchedDecl list) : Map<string, Value> =
     decls
     |> List.collect expandShorthandWithReset  // Expand shorthands first (+ reset omitted longhands)
     |> List.collect expandShorthand  // Expand again for nested shorthands (border -> border-width -> border-top-width)
-    |> List.sortWith (fun a b ->
-        // !important declarations always beat non-important
-        let impCmp = compare (if a.Important then 1 else 0) (if b.Important then 1 else 0)
-        if impCmp <> 0 then impCmp
-        else
-        // CSS Cascade §6.4: origin+importance is a coarser tier than layers/specificity.
-        // Normal: UA < user < author. !important inverts: author < user < UA.
-        let originRank (d: MatchedDecl) =
-            match d.Important, d.Origin with
-            | false, UserAgent -> 0
-            | false, User -> 1
-            | false, Author -> 2
-            | true, Author -> 0
-            | true, User -> 1
-            | true, UserAgent -> 2
-        let oCmp = compare (originRank a) (originRank b)
-        if oCmp <> 0 then oCmp
-        else
-            // CSS Cascade §6.1: within the same importance, cascade layers outrank
-            // specificity. For normal decls a later layer wins and unlayered
-            // (LayerOrder = -1) beats every layer; for !important the layer order is
-            // inverted (earlier layer wins, unlayered !important loses to layered).
-            // Sort is ascending and the fold keeps the last write, so higher rank wins.
-            let rank (d: MatchedDecl) =
-                if d.Important then
-                    if d.LayerOrder < 0 then System.Int32.MinValue else -d.LayerOrder
-                else
-                    if d.LayerOrder < 0 then System.Int32.MaxValue else d.LayerOrder
-            let lrCmp = compare (rank a) (rank b)
-            if lrCmp <> 0 then lrCmp
-            else
-                let specCmp = Specificity.compare a.Specificity b.Specificity
-                if specCmp <> 0 then specCmp
-                else compare a.Order b.Order)
-    |> List.fold (fun map decl ->
-        Map.add decl.Property decl.Value map) Map.empty
+    |> List.fold (fun winners decl ->
+        match Map.tryFind decl.Property winners with
+        | Some current when compareCascadeDecl current decl > 0 -> winners
+        | _ -> Map.add decl.Property decl winners)
+        Map.empty
+    |> Map.map (fun _ decl -> decl.Value)
 
 /// Properties that inherit from parent
 let inheritedProperties = Set.ofList [
