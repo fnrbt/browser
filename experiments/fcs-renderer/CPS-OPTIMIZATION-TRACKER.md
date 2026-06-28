@@ -2130,6 +2130,30 @@ tested and removed because it moved `rwClosure` the wrong way
 compile-speed pass should focus on the closure body rewrite algorithm itself,
 not more term-analysis caches or env-extract trimming.
 
+Closure rewrite follow-up: the next timing split showed the expensive
+`rwClosure` pass was not the emergent-box second rewrite. On the B-pack layout
+slice, `rwClosureFirst=75.530s`, `rwClosureScan=0.569s`,
+`rwClosureSecond=0ms`, and `rwClosureSecondPasses=0`; per-function rewrite
+timing then narrowed almost all of that to
+`Browser.IncrementalLayout.layoutIncrementalWithBidi` (`73.950s` for a
+34,270-node body). The culprit was the generic `TSeqTerm` boxing recovery path:
+when a later sibling introduced a box, it rewrote the entire sequence chain
+with the final boxed context. It now rewrites only the prefix before the last
+new box introduction; later siblings are already rewritten under the
+progressively updated context, and the box-introducing sibling performs its own
+boxing.
+
+Validation on `htmlLayoutCaseBPackBench 1` with stale snapshot loading kept the
+checksum at `313,263,321,663` and moved the same broad-source compile sample
+from `compileMs=276.959s`, `cps=187.220s`, `closureConvert=80.399s` to
+`compileMs=206.548s`, `cps=125.072s`, `closureConvert=20.811s`. The hot
+`layoutIncrementalWithBidi` closure rewrite dropped to `14.124s`. For compiler
+iteration, use the narrow build pair `dotnet build compiler/Compiler.fsproj
+--no-restore` followed by `dotnet build
+experiments/fcs-renderer/FcsLayoutCompiler/FcsLayoutCompiler.fsproj
+--no-restore --no-dependencies`; the second command avoids rebuilding project
+references while refreshing the benchmark executable output.
+
 ## Parked
 
 | Topic | Resume when |
