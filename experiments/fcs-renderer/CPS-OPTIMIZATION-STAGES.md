@@ -341,6 +341,9 @@ The compiler-side carrier is `Js.IR.Types.ProgramOptimizationContract`. The defa
   calls should be addressed by representation/liveness/codegen work, not
   source-helper cloning.
 - Do not enable broad FCS local-function shape inference from syntax alone.
+- Do not disable typed top-level/local function shape evidence as a compile-speed
+  shortcut. FCS integer parameters and collection elements otherwise fall back to
+  JS tagged-number untagging and corrupt raw F# integer semantics.
 - Do not treat builtin metadata as ownership metadata; pure/no-GC/read-only facts are not permission to privatize an ABI.
 - LowIR/codegen may fold exact private-F# SMI field update chains behind the
   unchecked private-field builtins. Do not apply that shortcut to JS objects,

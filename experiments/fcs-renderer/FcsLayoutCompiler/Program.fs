@@ -965,20 +965,14 @@ let private useFcsFastIterationMode () =
     | _ -> false
 
 let private useFcsLocalFunctionShapeInference () =
-    if useFcsFastIterationMode() then
-        false
-    else
-        match Environment.GetEnvironmentVariable("JS_FCS_LOCAL_FUNCTION_SHAPES") with
-        | "0" | "false" | "FALSE" -> false
-        | _ -> true
+    match Environment.GetEnvironmentVariable("JS_FCS_LOCAL_FUNCTION_SHAPES") with
+    | "0" | "false" | "FALSE" -> false
+    | _ -> true
 
 let private useFcsTopLevelFunctionShapeInference () =
-    if useFcsFastIterationMode() then
-        false
-    else
-        match Environment.GetEnvironmentVariable("JS_FCS_TOP_FUNCTION_SHAPES") with
-        | "0" | "false" | "FALSE" -> false
-        | _ -> true
+    match Environment.GetEnvironmentVariable("JS_FCS_TOP_FUNCTION_SHAPES") with
+    | "0" | "false" | "FALSE" -> false
+    | _ -> true
 
 let private traceFcsLocalFunctionShapeInference () =
     match Environment.GetEnvironmentVariable("JS_FCS_LOCAL_FUNCTION_SHAPES_TRACE") with
@@ -22093,6 +22087,7 @@ let private benchmarkDotnetLayoutComponent componentName iterations =
         | "html-layout-depth4-frontier-second-root-first-child-first-grandchild-direct-childid-pack" -> Browser.FcsHtmlLayoutBench.htmlLayoutDepth4FrontierSecondRootFirstChildFirstGrandchildDirectChildIdPackBench
         | "html-layout-flow-second-root-first-child-first-grandchild-direct-childid-pack" -> Browser.FcsHtmlLayoutBench.htmlLayoutFlowSecondRootFirstChildFirstGrandchildDirectChildIdPackBench
         | "html-layout-depth4" -> Browser.FcsHtmlLayoutBench.htmlLayoutDepth4Bench
+        | "html-layout-depth-pack" -> Browser.FcsHtmlLayoutBench.htmlLayoutDepthPackBench
         | "html-layout" -> Browser.FcsHtmlLayoutBench.htmlLayoutBench
         | "set-constructor" -> Browser.FcsSetConstructorBench.setConstructorBench
         | "environment-default" -> Browser.FcsSetConstructorBench.environmentDefaultBench

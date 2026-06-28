@@ -210,6 +210,25 @@ the lower-only row to parse `1.964s`, source-DCE `43.765s`, binding lowering
 `154,099,800,001,092`: `lowerMs=100.968s`, `compileMs=265.291s`,
 `elapsedMs=31.301`, and `31.95/s`.
 
+Correction, 2026-06-28: disabling top-level/local function shape inference was
+not a correctness-preserving fast-iteration shortcut. The full
+`htmlLayoutBench` path regressed to checksum `293,697` instead of the .NET
+yardstick `306,658`; a packed depth diagnostic returned
+`196190250273293697` instead of `200178257252306658`. A tiny
+`FcsSetConstructorBench` repro showed the same bug: recursive helper parameters
+lost F# integer shape, so `int64 index` and `int64 value` lowered through the
+JS-tagged-number untag path (`IShr 3`) even though the F# list stored raw ints.
+Fast iteration now keeps both top-level and local function shape inference
+enabled; the safe speed knob added here is explicit stale runtime snapshot
+loading via `JS_SNAPSHOT_ALLOW_STALE=1`. That flag is intentionally noisy and
+only for controlled compiler/FCS iteration. With it, stale-snapshot startup on a
+layout compile dropped from about `245s` to about `0.7-0.8s`. After restoring
+function shapes, the small repros match (`mutualRecIndex=3127`,
+`triParamRecIndex=3127`, `recursiveDepthScorePack=300000423002059`) and the
+full layout depth pack matches .NET at `200178257252306658`. Current packed
+layout timing with semantic shapes restored and stale snapshot loading was
+`lowerMs=164.150s`, `compileMs=271.278s`, `elapsedMs=31.682`, and `31.56/s`.
+
 Lexical source-DCE experiment, 2026-06-27: a source-range lexical dependency
 scanner was tried and removed. It scanned source text for identifier/dotted-name
 references and fell back to the AST scan when a binding produced no lexical

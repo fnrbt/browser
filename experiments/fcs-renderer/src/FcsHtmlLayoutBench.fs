@@ -2953,6 +2953,15 @@ let htmlLayoutDepth4Bench (iterations: int) =
         let width = if i % 3 = 0 then 420.0 else 360.0
         runHtmlLayoutDepth 4 html width 640.0)
 
+let htmlLayoutDepthPackBench (iterations: int) =
+    runBench iterations (fun i ->
+        let html = if i % 2 = 0 then htmlA else htmlB
+        let width = if i % 3 = 0 then 420.0 else 360.0
+        let depth2 = runHtmlLayoutDepth 2 html width 640.0
+        let depth3 = runHtmlLayoutDepth 3 html width 640.0
+        let depth4 = runHtmlLayoutDepth 4 html width 640.0
+        depth2 * 1000000000000L + depth3 * 1000000L + depth4)
+
 let htmlLayoutCaseA360Bench (iterations: int) =
     runBench iterations (fun _ -> runHtmlLayout htmlA 360.0 640.0)
 
