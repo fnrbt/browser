@@ -38,9 +38,10 @@ Risky refactors are developed on `spec-compliance-experimental` (branched off
   non-wrapping content; min-content approximated as max-content (no unconstrained relayout yet).
 - **Elliptical `border-radius`** — the `<h> / <v>` syntax now sets per-corner vertical radii
   (`Border*RadiusY`); the overflow clip and background fill render elliptical corners via a
-  new `roundedRectPathDataXY` + `FillPath` (no backend change). Verified in-browser
-  (`150px/60px` ellipse, `90px/25px` wide corners, `40px` circular control). Borders still
-  use the horizontal radius (elliptical border strokes TODO).
+  new `roundedRectPathDataXY` + `FillPath` (no backend change). Borders and outlines now use
+  `StrokePath` rounded-rect arcs for per-corner/elliptical radii instead of collapsing to circular
+  `StrokeRoundRect`. Verified in-browser (`150px/60px` ellipse, `90px/25px` wide corners,
+  `40px` circular control) and by sim coverage for elliptical border/outline stroke paths.
 
 Still on the risky list / incomplete: table layout, RTL/bidi, `@layer` ordering, and deeper
 quirks-mode layout/paint edge cases. WHATWG HTML tree construction itself has landed, and the
