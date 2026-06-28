@@ -136,6 +136,31 @@ immutable-set unions with a single mutable accumulator was only noise-level
 better (`43.691s` to `43.161s` in adjacent samples). The next DCE work should
 target the large-body traversal itself, not generic result-set allocation.
 
+Compile-speed iteration follow-up, 2026-06-27: broad lower-only timing still
+has several independent costs. A default-safe row with full top-level shape
+inference measured parse `1.845s`, source-DCE `43.430s`, top-level shape
+inference `62.867s`, binding lowering `38.874s`, module optimization
+`53.883s`, and total HighLang build `212.762s`. Disabling top-level function
+shape inference matched the broad checksum (`154,099,800,001,092`) but is not a
+default keeper: the lower-only build dropped to `151.846s`, while the full
+one-iteration benchmark moved to `lowerMs=155.233s`, `compileMs=296.450s`,
+`28.94/s`, with the same checksum. `JS_FCS_FAST_ITERATION=1` now names that
+mode explicitly for compiler-iteration runs; it skips top-level function shape
+inference but keeps the safe AST source-DCE path. A same-shape noisy rerun with
+that mode measured `source-dce=48.088s`, top-level shape inference `0ms`,
+lowering `62.149s`, module optimization `55.998s`, total build `182.087s`, and
+`mainFreeVars=0`.
+
+Lexical source-DCE experiment, 2026-06-27: a source-range lexical dependency
+scanner was tried and removed. It scanned source text for identifier/dotted-name
+references and fell back to the AST scan when a binding produced no lexical
+dependency edges. It cut the broad source-DCE phase to about `3.1s`, but it was
+not safe: the broad lower row ended with free variables `decodeEntities`,
+`lexAtEnd`, `nextToken`, `rawTextElements`, `rcdataElements`, and
+`readRawUntilClose`. The failure mode is partial FCS range/dependency coverage,
+so do not restore this as a correctness or benchmark path without a stronger
+range contract and `mainFreeVars=0` validation.
+
 Latest HTML layout coverage adds parser/CSS/mutable-DOM component probes over
 the wider layout source set. FCS now matches managed .NET checksums for
 HTML parse discard (`1`), root-case (`307`), full immutable DOM score

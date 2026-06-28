@@ -959,15 +959,23 @@ let private useFcsSccFunctionGroups () =
     | "1" | "true" | "TRUE" -> true
     | _ -> false
 
+let private useFcsFastIterationMode () =
+    match Environment.GetEnvironmentVariable("JS_FCS_FAST_ITERATION") with
+    | "1" | "true" | "TRUE" -> true
+    | _ -> false
+
 let private useFcsLocalFunctionShapeInference () =
     match Environment.GetEnvironmentVariable("JS_FCS_LOCAL_FUNCTION_SHAPES") with
     | "0" | "false" | "FALSE" -> false
     | _ -> true
 
 let private useFcsTopLevelFunctionShapeInference () =
-    match Environment.GetEnvironmentVariable("JS_FCS_TOP_FUNCTION_SHAPES") with
-    | "0" | "false" | "FALSE" -> false
-    | _ -> true
+    if useFcsFastIterationMode() then
+        false
+    else
+        match Environment.GetEnvironmentVariable("JS_FCS_TOP_FUNCTION_SHAPES") with
+        | "0" | "false" | "FALSE" -> false
+        | _ -> true
 
 let private traceFcsLocalFunctionShapeInference () =
     match Environment.GetEnvironmentVariable("JS_FCS_LOCAL_FUNCTION_SHAPES_TRACE") with
@@ -22284,7 +22292,15 @@ let private timeFcsLayoutEntryLower inputs entryName iterations =
             [ intLit (int64 iterations) ]
     swBuild.Stop()
     swTotal.Stop()
-    let mainFreeVars = HL.freeVars hl.Main |> Set.count
+    let mainFreeVarNames =
+        HL.freeVars hl.Main
+        |> Set.map Js.IR.Ident.name
+    let mainFreeVars = mainFreeVarNames.Count
+    if mainFreeVars <> 0 then
+        eprintfn
+            "[fcs-entry-free-vars] entry=%s names=[%s]"
+            entryName
+            (mainFreeVarNames |> Set.toList |> String.concat ",")
     printfn
         "fcs-layout-entry-lower-timing inputs=%s entry=%s iterations=%d parseMs=%d buildMs=%d totalMs=%d mainFreeVars=%d"
         (String.concat "," inputs)
