@@ -2508,6 +2508,25 @@ the remaining free vars are again only the real host/runtime boundary surface:
 `System.Diagnostics.Process.Start`, `System.Diagnostics.ProcessStartInfo`,
 `System.IO.File.Exists`, and `p.StandardOutput.ReadToEnd`.
 
+Follow-up on compile-speed mechanics: the application lowerer now avoids
+reflection-heavy repeated appending/traversal for common typed `SynExpr` forms.
+Application flattening uses an accumulator, expression-name extraction and
+wrapper/dot-get checks use typed `SynExpr` cases before falling back to the old
+generic reflection path, method argument normalization is lazy, and function
+alias resolution reuses the already-computed callable path unless the callable
+name is unknown. This is compiler plumbing, not a source or benchmark-specific
+lowering rule. A gated `JS_FCS_LOWER_PROFILE=1` lower-expression profiler was
+added to expose self/inclusive lowering costs without affecting default runs.
+The wide `htmlLayoutWithUaBench` lower-only sample improved from the prior
+`lower-bindings=60.799s`, `totalMs=117.528s` checkpoint to
+`parseMs=5.166s`, `buildMs=93.171s`, `totalMs=98.337s`,
+`lower-bindings=48.942s`, `optimize-module=9.166s`, `mainFreeVars=7`. The
+remaining top self-time buckets are now the large application dispatch chain,
+`LetOrUse`, and `Match` lowering. Checksum spot checks stayed stable:
+`htmlLayoutCssDirectParsedComponentValueCalcBench 10000` remained `710000`
+and `htmlLayoutCssFirstDeclarationValue0Bench 10000` remained
+`34314292086`.
+
 ## Parked
 
 | Topic | Resume when |

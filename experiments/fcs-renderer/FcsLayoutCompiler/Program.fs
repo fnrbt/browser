@@ -622,13 +622,14 @@ let private tryIdentText (value: obj) =
         else
             Some(prop.GetValue(value) :?> string)
 
+let private splitIdentPath (text: string) =
+    if text.IndexOf('.') < 0 then
+        [text]
+    else
+        text.Split('.', StringSplitOptions.RemoveEmptyEntries)
+        |> Array.toList
+
 let private collectIdentTexts (value: obj) =
-    let splitIdentText (text: string) =
-        if text.IndexOf('.') < 0 then
-            [text]
-        else
-            text.Split('.', StringSplitOptions.RemoveEmptyEntries)
-            |> Array.toList
     let rec loop value =
         if isNull value || isPrimitiveLike value then
             []
@@ -639,7 +640,7 @@ let private collectIdentTexts (value: obj) =
                     ConditionalWeakTable<obj, StringListCache>.CreateValueCallback(fun value ->
                         let texts =
                             match tryIdentText value with
-                            | Some text -> splitIdentText text
+                            | Some text -> splitIdentPath text
                             | None -> childrenOf value |> List.collect loop
                         { CachedTexts = texts }))
             cached.CachedTexts
@@ -1289,7 +1290,7 @@ let private resolveFunctionAlias (env: LowerEnv) funcExpr fallbackFullName fallb
         fallbackLastName
     else
         let fromPath =
-            collectIdentTexts funcExpr
+            (if fallbackFullName = "<unknown>" then collectIdentTexts funcExpr else splitIdentPath fallbackFullName)
             |> function
                | [] -> None
                | names ->
@@ -4529,12 +4530,96 @@ let private isHtmlDecodeCall fullName lastName =
         || fullName = "System.Net.WebUtility.HtmlDecode"
         || fullName.EndsWith(".WebUtility.HtmlDecode", StringComparison.Ordinal))
 
+type private LowerExprProfileStat = {
+    mutable Count: int
+    mutable SelfTicks: int64
+    mutable InclusiveTicks: int64
+}
+
+let private lowerExprProfileEnabled =
+    lazy (
+        match Environment.GetEnvironmentVariable("JS_FCS_LOWER_PROFILE") with
+        | "1" | "true" | "TRUE" -> true
+        | _ -> false)
+
+let private lowerExprProfileStats =
+    System.Collections.Generic.Dictionary<string, LowerExprProfileStat>(StringComparer.Ordinal)
+
+let mutable private lowerExprProfileStack: int64 list = []
+
+let private isLowerExprProfileEnabled () =
+    lowerExprProfileEnabled.Value
+
+let private resetFcsLowerExprProfile () =
+    if isLowerExprProfileEnabled() then
+        lowerExprProfileStats.Clear()
+        lowerExprProfileStack <- []
+
+let private recordFcsLowerExprProfile caseName selfTicks inclusiveTicks =
+    if isLowerExprProfileEnabled() then
+        let stat =
+            match lowerExprProfileStats.TryGetValue caseName with
+            | true, stat -> stat
+            | false, _ ->
+                let stat = { Count = 0; SelfTicks = 0L; InclusiveTicks = 0L }
+                lowerExprProfileStats.[caseName] <- stat
+                stat
+        stat.Count <- stat.Count + 1
+        stat.SelfTicks <- stat.SelfTicks + selfTicks
+        stat.InclusiveTicks <- stat.InclusiveTicks + inclusiveTicks
+
+let private profileFcsLowerExprCase caseName f =
+    if not (isLowerExprProfileEnabled()) then
+        f()
+    else
+        let sw = System.Diagnostics.Stopwatch.StartNew()
+        lowerExprProfileStack <- 0L :: lowerExprProfileStack
+        let finish () =
+            sw.Stop()
+            match lowerExprProfileStack with
+            | childTicks :: rest ->
+                lowerExprProfileStack <- rest
+                match lowerExprProfileStack with
+                | parentChildTicks :: parentRest ->
+                    lowerExprProfileStack <- (parentChildTicks + sw.ElapsedTicks) :: parentRest
+                | [] -> ()
+                let selfTicks = max 0L (sw.ElapsedTicks - childTicks)
+                recordFcsLowerExprProfile caseName selfTicks sw.ElapsedTicks
+            | [] -> ()
+        try
+            let result = f()
+            finish()
+            result
+        with
+        | _ ->
+            finish()
+            reraise()
+
+let private printFcsLowerExprProfile () =
+    if isLowerExprProfileEnabled() then
+        let tickMs ticks =
+            float ticks * 1000.0 / float System.Diagnostics.Stopwatch.Frequency
+        lowerExprProfileStats
+        |> Seq.map (fun kvp -> kvp.Key, kvp.Value)
+        |> Seq.sortByDescending (fun (_, stat) -> stat.SelfTicks)
+        |> Seq.truncate 40
+        |> Seq.iter (fun (caseName, stat) ->
+            eprintfn
+                "[fcs-lower-profile] case=%s count=%d selfMs=%.3f inclusiveMs=%.3f"
+                caseName
+                stat.Count
+                (tickMs stat.SelfTicks)
+                (tickMs stat.InclusiveTicks))
+
 let rec private lowerExpr (env: LowerEnv) (expr: obj) : HL.Expr =
     (lowerExprWithShape env expr).Expr
 
 and private lowerExprWithShape (env: LowerEnv) (expr: obj) : LoweredExpr =
-    let lower = lowerExpr env
     let cname = caseName expr
+    profileFcsLowerExprCase cname (fun () -> lowerExprWithShapeCore env expr cname)
+
+and private lowerExprWithShapeCore (env: LowerEnv) (expr: obj) cname : LoweredExpr =
+    let lower = lowerExpr env
     match cname with
     | "Const" ->
         let _, fields = unionCaseAndFields expr
@@ -5429,7 +5514,9 @@ and private lowerComputationLetOrUse (env: LowerEnv) (resultExpr: HL.Expr) expr 
             match exprChildFields expr |> List.rev with
             | (_, v) :: _ -> v
             | [] -> failwithf "LetOrUse had no body expression; fields=%s" (describeFields fields))
-    let parsedBindings = bindings |> List.map (parseBinding >> qualifyBindingTypeNamesForEnv env)
+    let parsedBindings =
+        profileFcsLowerExprCase "Let.parse-bindings" (fun () ->
+            bindings |> List.map (parseBinding >> qualifyBindingTypeNamesForEnv env))
     let bindPatternValues bindings body =
         List.foldBack (fun binding acc -> HL.Let([sourceIdent binding.Name], binding.Value, acc)) bindings body
     let envWithPatternBindings env bindings =
@@ -5446,14 +5533,15 @@ and private lowerComputationLetOrUse (env: LowerEnv) (resultExpr: HL.Expr) expr 
         | b :: rest when not (isFunctionBinding b) ->
             let loweredValue = lowerExprWithShape env b.Body
             let valueShape =
-                let declaredOrLowered = mergeBindingReturnShape env.Types b loweredValue.Shape
-                match declaredOrLowered with
-                | UnknownValue ->
-                    inferExprShape env Map.empty b.Body
-                    |> mergeValueShape loweredValue.Shape
-                    |> mergeBindingReturnShape env.Types b
-                | _ ->
-                    declaredOrLowered
+                profileFcsLowerExprCase "Let.value-shape" (fun () ->
+                    let declaredOrLowered = mergeBindingReturnShape env.Types b loweredValue.Shape
+                    match declaredOrLowered with
+                    | UnknownValue ->
+                        inferExprShape env Map.empty b.Body
+                        |> mergeValueShape loweredValue.Shape
+                        |> mergeBindingReturnShape env.Types b
+                    | _ ->
+                        declaredOrLowered)
             let value = { loweredValue with Shape = valueShape }
             let valueId = freshIdent "comp_let_pattern_value"
             let loweredPattern = lowerPatternAgainst env (HL.Var valueId) value.Shape (parsePattern b.HeadPat)
@@ -5473,10 +5561,11 @@ and private lowerComputationLetOrUse (env: LowerEnv) (resultExpr: HL.Expr) expr 
             let fnNames = fnGroup |> List.map _.Name |> Set.ofList
             let envWithFunctionNames = { env with Locals = Set.union env.Locals fnNames }
             let inferredParamShapes, inferredReturnShapes =
-                if useFcsLocalFunctionShapeInference() then
-                    inferLocalFunctionGroupShapes envWithFunctionNames fnGroup rest body
-                else
-                    Map.empty, Map.empty
+                profileFcsLowerExprCase "Let.local-shape-inference" (fun () ->
+                    if useFcsLocalFunctionShapeInference() then
+                        inferLocalFunctionGroupShapes envWithFunctionNames fnGroup rest body
+                    else
+                        Map.empty, Map.empty)
             let annotatedReturnShapes =
                 fnGroup
                 |> List.choose (fun fn ->
@@ -5492,18 +5581,19 @@ and private lowerComputationLetOrUse (env: LowerEnv) (resultExpr: HL.Expr) expr 
                     | UnknownValue -> Map.remove name acc
                     | merged -> Map.add name merged acc)
             let inferredParamShapes =
-                (inferredParamShapes, fnGroup)
-                ||> List.fold (fun acc fn ->
-                    let seed =
-                        Map.tryFind fn.Name acc
-                        |> Option.defaultValue
-                            (fn.ParamTypeNames
-                             |> List.map (fun typeName -> shapeOfParam env.Types typeName))
-                    let numericShapes = inferLocalNumericParamShapes envWithFunctionNames fn seed
-                    if numericShapes = seed then
-                        acc
-                    else
-                        Map.add fn.Name numericShapes acc)
+                profileFcsLowerExprCase "Let.local-numeric-shapes" (fun () ->
+                    (inferredParamShapes, fnGroup)
+                    ||> List.fold (fun acc fn ->
+                        let seed =
+                            Map.tryFind fn.Name acc
+                            |> Option.defaultValue
+                                (fn.ParamTypeNames
+                                 |> List.map (fun typeName -> shapeOfParam env.Types typeName))
+                        let numericShapes = inferLocalNumericParamShapes envWithFunctionNames fn seed
+                        if numericShapes = seed then
+                            acc
+                        else
+                            Map.add fn.Name numericShapes acc))
             let envWithFunctions =
                 let values =
                     if useFcsLocalFunctionReturnShapeInference() || not (Map.isEmpty annotatedReturnShapes) then
@@ -6850,43 +6940,44 @@ and private lowerLetOrUse env expr =
                     else
                         Map.add fn.Name numericShapes acc)
             let functionReturnShapes =
-                if useFcsLocalFunctionReturnShapeInference() then
-                    let numericReturnShapes =
-                        fnGroup
-                        |> List.choose (fun fn ->
-                            let paramSet = Set.ofList fn.Params
-                            let paramValues =
-                                bindingParamValuesWithBody
-                                    env.Types
-                                    fn
-                                    (Map.tryFind fn.Name inferredParamShapes |> Option.defaultValue [])
-                            let fnEnv =
-                                {
-                                    envWithFunctionNames with
-                                        Locals = Set.union envWithFunctionNames.Locals paramSet
-                                        Values =
-                                            env.Values
-                                            |> overlayValueShapes functionReturnShapes
-                                            |> fun values -> overlayValueShapes values paramValues
-                                }
-                                |> fun fnEnv -> envWithBindingParamPatterns fnEnv fn
-                            let inferred =
-                                if fn.IsMatchLambdaFunction then
-                                    inferMatchLambdaBindingResultShape fnEnv functionReturnShapes fn
-                                else
-                                    inferExprShape fnEnv functionReturnShapes fn.Body
-                            let shape =
-                                match inferred with
-                                | UnknownValue when fn.IsMatchLambdaFunction -> UnknownValue
-                                | UnknownValue -> UnknownValue
-                                | shape -> shape
-                            match shape with
-                            | UnknownValue -> None
-                            | shape -> Some(fn.Name, shape))
-                        |> Map.ofList
-                    mergeReturnShapes functionReturnShapes numericReturnShapes
-                else
-                    functionReturnShapes
+                profileFcsLowerExprCase "Let.local-return-shapes" (fun () ->
+                    if useFcsLocalFunctionReturnShapeInference() then
+                        let numericReturnShapes =
+                            fnGroup
+                            |> List.choose (fun fn ->
+                                let paramSet = Set.ofList fn.Params
+                                let paramValues =
+                                    bindingParamValuesWithBody
+                                        env.Types
+                                        fn
+                                        (Map.tryFind fn.Name inferredParamShapes |> Option.defaultValue [])
+                                let fnEnv =
+                                    {
+                                        envWithFunctionNames with
+                                            Locals = Set.union envWithFunctionNames.Locals paramSet
+                                            Values =
+                                                env.Values
+                                                |> overlayValueShapes functionReturnShapes
+                                                |> fun values -> overlayValueShapes values paramValues
+                                    }
+                                    |> fun fnEnv -> envWithBindingParamPatterns fnEnv fn
+                                let inferred =
+                                    if fn.IsMatchLambdaFunction then
+                                        inferMatchLambdaBindingResultShape fnEnv functionReturnShapes fn
+                                    else
+                                        inferExprShape fnEnv functionReturnShapes fn.Body
+                                let shape =
+                                    match inferred with
+                                    | UnknownValue when fn.IsMatchLambdaFunction -> UnknownValue
+                                    | UnknownValue -> UnknownValue
+                                    | shape -> shape
+                                match shape with
+                                | UnknownValue -> None
+                                | shape -> Some(fn.Name, shape))
+                            |> Map.ofList
+                        mergeReturnShapes functionReturnShapes numericReturnShapes
+                    else
+                        functionReturnShapes)
             if traceFcsLocalFunctionShapeInference() then
                 let paramSummary =
                     inferredParamShapes
@@ -6942,71 +7033,115 @@ and private lowerLetOrUse env expr =
                         env.Values
                 { envWithRenamedFunctionNames with Values = values }
             let loweredFunctions =
-                fnPairs
-                |> List.map (fun (originalFn, fn) ->
-                    let paramSet = Set.ofList fn.Params
-                    let paramValues =
-                        bindingParamValuesWithBody
-                            env.Types
-                            originalFn
-                            (Map.tryFind originalFn.Name inferredParamShapes |> Option.defaultValue [])
-                    let fnEnv = {
-                        envWithFunctions with
-                            Locals = Set.union envWithFunctions.Locals paramSet
-                            Values = Map.fold (fun acc k v -> Map.add k v acc) envWithFunctions.Values paramValues
-                    }
-                    let loweredBody =
-                        lowerFunctionBindingBodyWithPatterns
-                            fnEnv
-                            fn
-                            (fun bodyEnv ->
-                                if fn.IsMatchLambdaFunction then
-                                    lowerMatchLambdaBindingBody bodyEnv fn
-                                else
-                                    tryLowerParserHelperBody bodyEnv fn
-                                    |> Option.defaultWith (fun () -> lowerExprWithShape bodyEnv fn.Body))
-                    sourceIdent fn.Name,
-                    fn.Params |> List.map sourceIdent,
-                    None,
-                    loweredBody.Expr)
+                profileFcsLowerExprCase "Let.lower-functions" (fun () ->
+                    fnPairs
+                    |> List.map (fun (originalFn, fn) ->
+                        let paramSet = Set.ofList fn.Params
+                        let paramValues =
+                            bindingParamValuesWithBody
+                                env.Types
+                                originalFn
+                                (Map.tryFind originalFn.Name inferredParamShapes |> Option.defaultValue [])
+                        let fnEnv = {
+                            envWithFunctions with
+                                Locals = Set.union envWithFunctions.Locals paramSet
+                                Values = Map.fold (fun acc k v -> Map.add k v acc) envWithFunctions.Values paramValues
+                        }
+                        let loweredBody =
+                            lowerFunctionBindingBodyWithPatterns
+                                fnEnv
+                                fn
+                                (fun bodyEnv ->
+                                    if fn.IsMatchLambdaFunction then
+                                        lowerMatchLambdaBindingBody bodyEnv fn
+                                    else
+                                        tryLowerParserHelperBody bodyEnv fn
+                                        |> Option.defaultWith (fun () -> lowerExprWithShape bodyEnv fn.Body))
+                        sourceIdent fn.Name,
+                        fn.Params |> List.map sourceIdent,
+                        None,
+                        loweredBody.Expr))
             let loweredRest = lowerBindings envWithFunctions rest
             { loweredRest with Expr = HL.LetRec(loweredFunctions, loweredRest.Expr) }
     lowerBindings env parsedBindings
 
-and private flattenApplication expr =
-    match caseName expr with
-    | "Paren"
-    | "Typed" -> flattenApplication (firstExprField expr)
-    | "App" ->
-        let _, fields = unionCaseAndFields expr
-        let exprs = exprChildFields expr |> List.map snd
-        let funcExpr =
-            tryField "funcExpr" fields
-            |> Option.defaultWith (fun () ->
-                if exprs.Length >= 2 then exprs.[exprs.Length - 2] else failwith "App had no funcExpr")
-        let argExpr =
-            tryField "argExpr" fields
-            |> Option.defaultWith (fun () ->
-                if exprs.Length >= 1 then exprs.[exprs.Length - 1] else failwith "App had no argExpr")
-        let f, args = flattenApplication funcExpr
-        f, args @ [argExpr]
-    | _ -> expr, []
-
-and private expressionName expr =
-    let rec go expr =
-        match caseName expr with
-        | "Paren"
-        | "Typed" -> go (firstExprField expr)
-        | "TypeApp" ->
-            let _, fields = unionCaseAndFields expr
-            tryField "expr" fields
-            |> Option.orElseWith (fun () -> exprChildFields expr |> List.tryHead |> Option.map snd)
-            |> Option.bind go
+and private flattenApplication (expr: obj) : obj * obj list =
+    let rec go (argsRev: obj list) (expr: obj) =
+        match expr with
+        | :? SynExpr as synExpr ->
+            match synExpr with
+            | SynExpr.Paren(expr = inner)
+            | SynExpr.Typed(expr = inner) ->
+                go argsRev inner
+            | SynExpr.App(funcExpr = funcExpr; argExpr = argExpr) ->
+                go ((argExpr :> obj) :: argsRev) funcExpr
+            | _ ->
+                expr, argsRev
         | _ ->
-            collectIdentTexts expr
-            |> function
-               | [] -> None
-               | names -> Some(String.concat "." names)
+            match caseName expr with
+            | "Paren"
+            | "Typed" -> go argsRev (firstExprField expr)
+            | "App" ->
+                let _, fields = unionCaseAndFields expr
+                let exprs = exprChildFields expr |> List.map snd
+                let funcExpr =
+                    tryField "funcExpr" fields
+                    |> Option.defaultWith (fun () ->
+                        if exprs.Length >= 2 then exprs.[exprs.Length - 2] else failwith "App had no funcExpr")
+                let argExpr =
+                    tryField "argExpr" fields
+                    |> Option.defaultWith (fun () ->
+                        if exprs.Length >= 1 then exprs.[exprs.Length - 1] else failwith "App had no argExpr")
+                go (argExpr :: argsRev) funcExpr
+            | _ -> expr, argsRev
+    go [] expr
+
+and private expressionName (expr: obj) =
+    let longIdentTexts (SynLongIdent(id = ids)) =
+        ids |> List.map (fun ident -> ident.idText)
+    let rec go (expr: obj) =
+        match expr with
+        | :? SynExpr as synExpr ->
+            match synExpr with
+            | SynExpr.Paren(expr = inner)
+            | SynExpr.Typed(expr = inner)
+            | SynExpr.TypeApp(expr = inner) ->
+                go inner
+            | SynExpr.Ident ident ->
+                Some ident.idText
+            | SynExpr.LongIdent(longDotId = longDotId) ->
+                longIdentTexts longDotId
+                |> function
+                   | [] -> None
+                   | names -> Some(String.concat "." names)
+            | SynExpr.DotGet(expr = target; longDotId = longDotId) ->
+                let prop =
+                    longIdentTexts longDotId
+                    |> String.concat "."
+                match go target, prop with
+                | Some targetName, "" -> Some targetName
+                | Some targetName, prop -> Some(targetName + "." + prop)
+                | None, "" -> None
+                | None, prop -> Some prop
+            | _ ->
+                collectIdentTexts expr
+                |> function
+                   | [] -> None
+                   | names -> Some(String.concat "." names)
+        | _ ->
+            match caseName expr with
+            | "Paren"
+            | "Typed" -> go (firstExprField expr)
+            | "TypeApp" ->
+                let _, fields = unionCaseAndFields expr
+                tryField "expr" fields
+                |> Option.orElseWith (fun () -> exprChildFields expr |> List.tryHead |> Option.map snd)
+                |> Option.bind go
+            | _ ->
+                collectIdentTexts expr
+                |> function
+                   | [] -> None
+                   | names -> Some(String.concat "." names)
     go expr
 
 and private inferPatternEnv env shape pat =
@@ -11555,7 +11690,7 @@ and private lowerApplyFunctionExpr env fnExpr (extraArgs: LoweredExpr list) =
         let pieces = funcName.Split('.', StringSplitOptions.RemoveEmptyEntries)
         if pieces.Length = 0 then funcName else pieces.[pieces.Length - 1]
     let canonicalFuncName = resolveFunctionAlias env funcExpr funcName lastName
-    let isInstanceMethodApplication = caseName (stripCallableExprWrapper funcExpr) = "DotGet"
+    let isInstanceMethodApplication = isCallableDotGet funcExpr
     let resolvesToLocalFunctionValue () =
         if isInstanceMethodApplication then
             false
@@ -12642,11 +12777,20 @@ and private lowerListConcatValue source =
         Shape = ListValue elemShape
     }
 
-and private stripSynExprWrapper expr =
-    match caseName expr with
-    | "Paren"
-    | "Typed" -> stripSynExprWrapper (firstExprField expr)
-    | _ -> expr
+and private stripSynExprWrapper (expr: obj) =
+    match expr with
+    | :? SynExpr as synExpr ->
+        match synExpr with
+        | SynExpr.Paren(expr = inner)
+        | SynExpr.Typed(expr = inner) ->
+            stripSynExprWrapper inner
+        | _ ->
+            expr
+    | _ ->
+        match caseName expr with
+        | "Paren"
+        | "Typed" -> stripSynExprWrapper (firstExprField expr)
+        | _ -> expr
 
 and private lambdaParamNamesAndBody expr =
     let expr = stripSynExprWrapper expr
@@ -15717,19 +15861,39 @@ and private tryLowerUnicodeUcdCall funcName canonicalFuncName funcIdentTexts las
     | "simpleTitlecase" when isMember "simpleTitlecase" -> oneArgInt "fcs_ucd_simple_titlecase"
     | _ -> None
 
-and private stripCallableExprWrapper expr =
-    match caseName expr with
-    | "Paren"
-    | "Typed" ->
-        stripCallableExprWrapper (firstExprField expr)
-    | "TypeApp" ->
-        let _, fields = unionCaseAndFields expr
-        tryField "expr" fields
-        |> Option.orElseWith (fun () -> exprChildFields expr |> List.tryHead |> Option.map snd)
-        |> Option.map stripCallableExprWrapper
-        |> Option.defaultValue expr
+and private stripCallableExprWrapper (expr: obj) =
+    match expr with
+    | :? SynExpr as synExpr ->
+        match synExpr with
+        | SynExpr.Paren(expr = inner)
+        | SynExpr.Typed(expr = inner)
+        | SynExpr.TypeApp(expr = inner) ->
+            stripCallableExprWrapper inner
+        | _ ->
+            expr
     | _ ->
-        expr
+        match caseName expr with
+        | "Paren"
+        | "Typed" ->
+            stripCallableExprWrapper (firstExprField expr)
+        | "TypeApp" ->
+            let _, fields = unionCaseAndFields expr
+            tryField "expr" fields
+            |> Option.orElseWith (fun () -> exprChildFields expr |> List.tryHead |> Option.map snd)
+            |> Option.map stripCallableExprWrapper
+            |> Option.defaultValue expr
+        | _ ->
+            expr
+
+and private isCallableDotGet (expr: obj) =
+    let stripped = stripCallableExprWrapper expr
+    match stripped with
+    | :? SynExpr as synExpr ->
+        match synExpr with
+        | SynExpr.DotGet _ -> true
+        | _ -> false
+    | _ ->
+        caseName stripped = "DotGet"
 
 and private tryLowerInstanceMethod env funcExpr methodName argExprs =
     let funcExpr = stripCallableExprWrapper funcExpr
@@ -16273,19 +16437,31 @@ and private tryLowerRecordLikeConstructor env funcName lastName argExprs =
             }
 
 and private lowerApplication env expr =
-    let funcExpr, argExprs = flattenApplication expr
+    let funcExpr, argExprs =
+        profileFcsLowerExprCase "App.flatten" (fun () -> flattenApplication expr)
     let rec stripValueWrapper argExpr =
         match caseName argExpr with
         | "Paren"
         | "Typed" -> stripValueWrapper (firstExprField argExpr)
         | _ -> argExpr
-    let funcName = expressionName funcExpr |> Option.defaultValue "<unknown>"
-    let funcIdentTexts = collectIdentTexts funcExpr
+    let funcName =
+        profileFcsLowerExprCase "App.expressionName" (fun () ->
+            expressionName funcExpr |> Option.defaultValue "<unknown>")
+    let funcIdentTexts =
+        lazy (
+            if funcName = "<unknown>" then
+                profileFcsLowerExprCase "App.collectIdentTexts" (fun () -> collectIdentTexts funcExpr)
+            else
+                splitIdentPath funcName)
     let lastName =
         let pieces = funcName.Split('.', StringSplitOptions.RemoveEmptyEntries)
         if pieces.Length = 0 then funcName else pieces.[pieces.Length - 1]
-    let isInstanceMethodApplication = caseName (stripCallableExprWrapper funcExpr) = "DotGet"
-    let canonicalFuncName = resolveFunctionAlias env funcExpr funcName lastName
+    let isInstanceMethodApplication =
+        profileFcsLowerExprCase "App.instance-test" (fun () ->
+            isCallableDotGet funcExpr)
+    let canonicalFuncName =
+        profileFcsLowerExprCase "App.resolve-alias" (fun () ->
+            resolveFunctionAlias env funcExpr funcName lastName)
     let resolvesToLocalFunctionValue () =
         if isInstanceMethodApplication then
             false
@@ -16313,46 +16489,50 @@ and private lowerApplication env expr =
         | shape -> shape
     let effectiveArgExprs = argExprs |> List.filter (unitConst >> not)
     let methodArgExprs =
-        methodArgumentExprs argExprs
-        |> List.filter (unitConst >> not)
+        lazy (
+            methodArgumentExprs argExprs
+            |> List.filter (unitConst >> not))
     let sameSourceExprList (left: obj list) (right: obj list) =
         left.Length = right.Length
         && List.forall2 (fun l r -> System.Object.ReferenceEquals(l, r)) left right
     let emptyLambdaBindings : (Js.IR.Ident.Ident * Js.IR.Ident.Ident list * Js.IR.Ident.Ident option * HL.Expr) list = []
     let lambdaBindings, loweredArgs =
-        if lastName = "op_PipeRight" || lastName = "op_PipeLeft" || lastName = "lock" then
-            emptyLambdaBindings, []
-        else
-            let expectedArgShapes =
-                functionParamShapesForCall env funcExpr effectiveArgExprs.Length
-                |> Option.defaultValue []
-            ((emptyLambdaBindings, []), effectiveArgExprs |> List.mapi (fun i argExpr -> i, argExpr))
-            ||> List.fold (fun (bindings, loweredArgs) (argIndex, argExpr) ->
-                if unitConst argExpr then
-                    bindings, loweredArgs
-                else
-                    match stripValueWrapper argExpr |> caseName with
-                    | "Lambda" ->
-                        let expectedShape =
-                            expectedArgShapes
-                            |> List.tryItem argIndex
-                            |> Option.defaultValue UnknownValue
-                        let paramShapes, expectedReturnShape =
-                            match expectedShape with
-                            | FunctionValue(paramShapes, returnShape) -> paramShapes, returnShape
-                            | _ -> [], UnknownValue
-                        let fnId, paramInfos, body, bodyShape =
-                            lowerLambdaFunctionWithParamShapesAndBodyShape env "lambda_arg" paramShapes (stripValueWrapper argExpr)
-                        let paramIds = paramInfos |> List.map (fun (_, paramId, _, _) -> paramId)
-                        let returnShape = mergeValueShape expectedReturnShape bodyShape
-                        bindings @ [(fnId, paramIds, None, body)],
-                        loweredArgs @ [{ Expr = HL.Var fnId; Shape = FunctionValue(paramShapes, returnShape) }]
-                    | "MatchLambda" ->
-                        let fnId, paramIds, body = lowerMatchLambdaFunction env "match_lambda_arg" (stripValueWrapper argExpr)
-                        bindings @ [(fnId, paramIds, None, body)],
-                        loweredArgs @ [{ Expr = HL.Var fnId; Shape = UnknownValue }]
-                    | _ ->
-                        bindings, loweredArgs @ [lowerExprWithShape env argExpr])
+        profileFcsLowerExprCase "App.lower-args" (fun () ->
+            if lastName = "op_PipeRight" || lastName = "op_PipeLeft" || lastName = "lock" then
+                emptyLambdaBindings, []
+            else
+                let expectedArgShapes =
+                    functionParamShapesForCall env funcExpr effectiveArgExprs.Length
+                    |> Option.defaultValue []
+                let bindingsRev, argsRev =
+                    (([], []), effectiveArgExprs |> List.mapi (fun i argExpr -> i, argExpr))
+                    ||> List.fold (fun (bindingsRev, argsRev) (argIndex, argExpr) ->
+                        if unitConst argExpr then
+                            bindingsRev, argsRev
+                        else
+                            match stripValueWrapper argExpr |> caseName with
+                            | "Lambda" ->
+                                let expectedShape =
+                                    expectedArgShapes
+                                    |> List.tryItem argIndex
+                                    |> Option.defaultValue UnknownValue
+                                let paramShapes, expectedReturnShape =
+                                    match expectedShape with
+                                    | FunctionValue(paramShapes, returnShape) -> paramShapes, returnShape
+                                    | _ -> [], UnknownValue
+                                let fnId, paramInfos, body, bodyShape =
+                                    lowerLambdaFunctionWithParamShapesAndBodyShape env "lambda_arg" paramShapes (stripValueWrapper argExpr)
+                                let paramIds = paramInfos |> List.map (fun (_, paramId, _, _) -> paramId)
+                                let returnShape = mergeValueShape expectedReturnShape bodyShape
+                                (fnId, paramIds, None, body) :: bindingsRev,
+                                { Expr = HL.Var fnId; Shape = FunctionValue(paramShapes, returnShape) } :: argsRev
+                            | "MatchLambda" ->
+                                let fnId, paramIds, body = lowerMatchLambdaFunction env "match_lambda_arg" (stripValueWrapper argExpr)
+                                (fnId, paramIds, None, body) :: bindingsRev,
+                                { Expr = HL.Var fnId; Shape = UnknownValue } :: argsRev
+                            | _ ->
+                                bindingsRev, lowerExprWithShape env argExpr :: argsRev)
+                List.rev bindingsRev, List.rev argsRev)
     let args = loweredArgs |> List.map _.Expr
     let mutable loweredMethodArgsCache = None
     let loweredMethodArgs () =
@@ -16360,11 +16540,13 @@ and private lowerApplication env expr =
         | Some values -> values
         | None ->
             let values =
-                if sameSourceExprList methodArgExprs effectiveArgExprs
-                   && methodArgExprs.Length = loweredArgs.Length then
-                    loweredArgs
-                else
-                    methodArgExprs |> List.map (lowerExprWithShape env)
+                profileFcsLowerExprCase "App.method-args" (fun () ->
+                    let methodArgExprs = methodArgExprs.Value
+                    if sameSourceExprList methodArgExprs effectiveArgExprs
+                       && methodArgExprs.Length = loweredArgs.Length then
+                        loweredArgs
+                    else
+                        methodArgExprs |> List.map (lowerExprWithShape env))
             loweredMethodArgsCache <- Some values
             values
     let isStringJoinArgList (joinArgs: LoweredExpr list) =
@@ -16387,7 +16569,8 @@ and private lowerApplication env expr =
         match sourceClassConstructorCache with
         | Some value -> value
         | None ->
-            let value = sourceClassConstructor ()
+            let value =
+                profileFcsLowerExprCase "App.source-class-constructor" sourceClassConstructor
             sourceClassConstructorCache <- Some value
             value
     let mayBeSourceClassConstructor =
@@ -16540,7 +16723,7 @@ and private lowerApplication env expr =
         || funcName.EndsWith(".ParserCombinators." + memberName, StringComparison.Ordinal)
         || ((isCssParserSource () || isHtmlParserSource ()) && funcName = memberName && argExprs.Length = 1)
 
-    let qualifiedFuncPath = lazy (qualifiedName funcIdentTexts)
+    let qualifiedFuncPath = lazy (qualifiedName funcIdentTexts.Value)
     let isRegexMatchesCall () =
         let path = qualifiedFuncPath.Value
         lastName = "Matches"
@@ -16672,6 +16855,7 @@ and private lowerApplication env expr =
             | None -> false
 
     let result =
+        profileFcsLowerExprCase "App.dispatch" (fun () ->
         match funcName, lastName with
         | _ when resolvesToLocalFunctionValue () ->
             let callShape = fallbackCallShape ()
@@ -16782,7 +16966,7 @@ and private lowerApplication env expr =
             match loweredArgs with
             | [length] -> { Expr = fsharpFixedArrayAlloc elemShape length.Expr; Shape = ArrayValue elemShape }
             | _ -> failwithf "Array.zeroCreate expected one argument, got %d" loweredArgs.Length
-        | name, "create" when name = "Array.create" || name.EndsWith(".Array.create", StringComparison.Ordinal) || funcIdentTexts = ["Array"; "create"] ->
+        | name, "create" when name = "Array.create" || name.EndsWith(".Array.create", StringComparison.Ordinal) || funcIdentTexts.Value = ["Array"; "create"] ->
             let elemShape =
                 funcTypeArgShapes ()
                 |> List.tryHead
@@ -16790,7 +16974,7 @@ and private lowerApplication env expr =
             match loweredArgs with
             | [length; value] -> lowerArrayCreateValue elemShape length value
             | _ -> failwithf "Array.create expected two arguments, got %d" loweredArgs.Length
-        | name, "create" when name = "Array2D.create" || name.EndsWith(".Array2D.create", StringComparison.Ordinal) || funcIdentTexts = ["Array2D"; "create"] ->
+        | name, "create" when name = "Array2D.create" || name.EndsWith(".Array2D.create", StringComparison.Ordinal) || funcIdentTexts.Value = ["Array2D"; "create"] ->
             let elemShape =
                 funcTypeArgShapes ()
                 |> List.tryHead
@@ -16929,7 +17113,7 @@ and private lowerApplication env expr =
             match eqArgs with
             | [left; right] ->
                 { Expr = eqExpr { left with Shape = StringValue } { right with Shape = StringValue }; Shape = int32Shape }
-            | [left; right; _comparison] when (methodArgExprs |> List.tryItem 2 |> Option.exists isOrdinalIgnoreCaseArg) ->
+            | [left; right; _comparison] when (methodArgExprs.Value |> List.tryItem 2 |> Option.exists isOrdinalIgnoreCaseArg) ->
                 let leftLower = call "method_str_toLowerCase" [left.Expr]
                 let rightLower = call "method_str_toLowerCase" [right.Expr]
                 {
@@ -18187,7 +18371,7 @@ and private lowerApplication env expr =
         | _, "op_LeftShift" -> integerShift (IShl W64)
         | _, "op_RightShift" -> integerShift (IShr W64)
         | _ ->
-            match tryLowerUnicodeUcdCall funcName canonicalFuncName funcIdentTexts lastName loweredArgs with
+            match tryLowerUnicodeUcdCall funcName canonicalFuncName funcIdentTexts.Value lastName loweredArgs with
             | Some lowered -> lowered
             | None ->
                 match tryLowerInstanceMethod env funcExpr lastName argExprs with
@@ -18206,7 +18390,7 @@ and private lowerApplication env expr =
                                             fallbackCallableExpr (),
                                             adaptCallArgumentsForCalleeWithSourceArgs env funcExpr argExprs loweredArgs)
                                     Shape = callShape
-                                }
+                                })
 
     wrapLambdaBindings result
 
@@ -21814,6 +21998,7 @@ let private buildHighLangEntry parseTree entryName args =
                     inferTopLevelFunctionParamShapes typeShapes rawBindings entryName argShapes
                 else
                     declaredParamShapes, declaredFunctionShapes)
+    resetFcsLowerExprProfile()
     timeFcsEntryPhase
         (sprintf "lower-bindings entry=%s bindings=%d" entryName rawBindings.Length)
         (fun () ->
@@ -21930,6 +22115,7 @@ let private buildHighLangEntry parseTree entryName args =
                 optimizeMs
                 shapeMs
                 bindingSw.ElapsedMilliseconds)
+    printFcsLowerExprProfile()
 
     if not (functions |> Seq.exists (fun (name, _, _, _) -> Js.IR.Ident.name name = entryName)) then
         failwithf "No top-level %s function was lowered" entryName
