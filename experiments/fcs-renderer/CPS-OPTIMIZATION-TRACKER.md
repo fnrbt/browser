@@ -233,6 +233,20 @@ yardstick too: .NET `306658` at `254.89/s`; FCS-CPS fast iteration with explicit
 stale snapshot loading `306658`, `lowerMs=163.426s`, `compileMs=275.216s`,
 `elapsedMs=25.079`, and `39.87/s`.
 
+Shape-inference speed follow-up, same day: top-level shape inference was
+profiled rather than bypassed. On `htmlLayoutBench`, source-DCE was about
+`44s`, top-level shape inference `64.8s`, binding lowering `26.7s`, and module
+optimization `19.2s`. The fixed-point loop was doing a redundant
+`numeric-before-returns` pass at the start of iterations 2-4 immediately after
+the previous iteration's `numeric-after-observations` had already closed the
+same parameter map against the same return-shape map. Removing that repeat kept
+the small raw-F# integer regressions correct (`mutualRecIndex=3127`,
+`triParamRecIndex=3127`, `recursiveDepthScorePack=300000423002059`) and cut
+top-level shape inference to `57.2s`, with lower-only
+`htmlLayoutBench totalMs=161856`. Full `htmlLayoutBench` still matched checksum
+`306658`; the full compile sample was noisy (`lowerMs=161.950s`,
+`compileMs=297.476s`, `elapsedMs=30.361`, `32.94/s`).
+
 Lexical source-DCE experiment, 2026-06-27: a source-range lexical dependency
 scanner was tried and removed. It scanned source text for identifier/dotted-name
 references and fell back to the AST scan when a binding produced no lexical

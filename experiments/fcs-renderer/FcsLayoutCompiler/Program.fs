@@ -8054,18 +8054,37 @@ and private inferTopLevelFunctionParamShapes (types: TypeShapes) (bindings: Bind
                 acc
             else
                 Map.add key numericShapes acc)
-    let rec iterate count paramShapes returnShapes =
+    let rec iterate count numericClosed paramShapes returnShapes =
         if count = 0 then
             paramShapes, returnShapes
         else
-            let paramShapesWithNumeric = inferNumericParamShapes returnShapes paramShapes
-            let returnShapes' = inferReturns paramShapesWithNumeric returnShapes
+            let timedShapeStep label f =
+                let traceTiming =
+                    match Environment.GetEnvironmentVariable("JS_FCS_ENTRY_TIMING") with
+                    | "1" | "true" | "TRUE" -> true
+                    | _ -> false
+                if traceTiming then
+                    let sw = System.Diagnostics.Stopwatch.StartNew()
+                    let result = f()
+                    sw.Stop()
+                    eprintfn "[fcs-top-shape-timing] iter=%d %s ms=%d" (5 - count) label sw.ElapsedMilliseconds
+                    result
+                else
+                    f()
+            let paramShapesWithNumeric =
+                if numericClosed then
+                    paramShapes
+                else
+                    timedShapeStep "numeric-before-returns" (fun () -> inferNumericParamShapes returnShapes paramShapes)
+            let returnShapes' =
+                timedShapeStep "infer-returns" (fun () -> inferReturns paramShapesWithNumeric returnShapes)
             let observations =
-                functions
-                |> List.collect (fun fn ->
-                    let fnEnv = bindFunctionParams returnShapes' paramShapesWithNumeric fn
-                    collectCallObservations fnEnv returnShapes' fn.Body)
-                |> List.fold (fun acc (key, shapes) -> mergeParamShape key shapes acc) Map.empty
+                timedShapeStep "collect-observations" (fun () ->
+                    functions
+                    |> List.collect (fun fn ->
+                        let fnEnv = bindFunctionParams returnShapes' paramShapesWithNumeric fn
+                        collectCallObservations fnEnv returnShapes' fn.Body)
+                    |> List.fold (fun acc (key, shapes) -> mergeParamShape key shapes acc) Map.empty)
             let observedParamShapes =
                 (paramShapesWithNumeric, observations)
                 ||> Map.fold (fun acc key observed ->
@@ -8074,12 +8093,13 @@ and private inferTopLevelFunctionParamShapes (types: TypeShapes) (bindings: Bind
                         Map.add key (mergeShapeLists existing observed) acc
                     | _ ->
                         acc)
-            let paramShapes' = inferNumericParamShapes returnShapes' observedParamShapes
+            let paramShapes' =
+                timedShapeStep "numeric-after-observations" (fun () -> inferNumericParamShapes returnShapes' observedParamShapes)
             if paramShapes' = paramShapes && returnShapes' = returnShapes then
                 paramShapes', returnShapes'
             else
-                iterate (count - 1) paramShapes' returnShapes'
-    iterate 4 initialParamShapes declaredReturnShapes
+                iterate (count - 1) true paramShapes' returnShapes'
+    iterate 4 false initialParamShapes declaredReturnShapes
 
 and private inferLocalNumericParamShapes (env: LowerEnv) (fn: Binding) (seedShapes: ValueShape list) =
     if not (useFcsLocalNumericParamShapes()) then
