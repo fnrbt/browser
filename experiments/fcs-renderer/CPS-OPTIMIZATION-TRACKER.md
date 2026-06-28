@@ -201,6 +201,15 @@ The post-change fast-mode lower-only verification, with no explicit
 `44.361s`, binding lowering `38.402s`, module optimization `23.305s`, total
 `121.800s`, and `mainFreeVars=0`.
 
+Follow-up, same day: fast iteration now also skips the per-binding
+`HighLangOptimize.optimizeExpr` cleanup during FCS binding lowering. Module
+optimization still runs afterward, capped at two passes by fast mode. This moves
+the lower-only row to parse `1.964s`, source-DCE `43.765s`, binding lowering
+`25.937s`, module optimization `18.259s`, total `103.356s`, with
+`mainFreeVars=0`. The full one-iteration benchmark kept the checksum
+`154,099,800,001,092`: `lowerMs=100.968s`, `compileMs=265.291s`,
+`elapsedMs=31.301`, and `31.95/s`.
+
 Lexical source-DCE experiment, 2026-06-27: a source-range lexical dependency
 scanner was tried and removed. It scanned source text for identifier/dotted-name
 references and fell back to the AST scan when a binding produced no lexical

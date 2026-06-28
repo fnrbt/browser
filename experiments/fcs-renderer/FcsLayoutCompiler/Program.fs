@@ -3906,7 +3906,10 @@ let private tryHlIntLit =
     | _ -> None
 
 let private optimizeFcsLoweredHighLang expr =
-    HighLangOptimize.optimizeExpr expr
+    if useFcsFastIterationMode() then
+        expr
+    else
+        HighLangOptimize.optimizeExpr expr
 
 let private fsharpRecordNewWithMask (record: RecordShape) elems fieldIsRoot =
     HL.Builtin(fsharpAggregateCtorWithMask (sprintf "fsharp_record_new:%s" record.Name) fieldIsRoot, elems)
