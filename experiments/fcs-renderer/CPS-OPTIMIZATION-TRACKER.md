@@ -169,6 +169,38 @@ snapshot, produced checksum `154,099,800,001,092`: `lowerMs=123.023s`,
 matches the current broad layout yardstick; runtime speed is still intentionally
 not optimized by this fast-iteration mode.
 
+Compile-speed iteration follow-up, 2026-06-28: source-DCE was profiled on the
+current broad layout bundle before changing the next fast-mode knob. The slowest
+scan, `Browser.IncrementalLayout.layoutIncrementalWithBidi`, spent about
+`7.18s` and was dominated by ordinary `Ident`/`LongIdent`/`App` traversal; its
+generic child-discovery fallbacks were mostly `IfThenElse`, record fields,
+`Sequential`, tuples, and indexed expressions. An explicit-child rewrite removed
+those generic fallbacks but did not improve timing (`layoutIncrementalWithBidi`
+about `7.28s`, source-DCE total about `43.75s`) and changed non-live reference
+counts, so it was removed. Disabling source-DCE entirely is not a valid
+fast-iteration shortcut for this source universe: it tries to lower all `1,252`
+bindings and fails quickly on cold unsupported code (`abs expected one argument,
+got 2`).
+
+The next useful knob was local function shape inference during binding lowering.
+Binding-level timing showed the remaining lower cost is concentrated in a few
+large functions: `layoutIncrementalWithBidi` about `10.51s`,
+`valueToStyle` about `5.77s`, and `expandShorthand` about `2.18s`, with
+substantial `paramMs`/local-shape work in those bodies. Setting
+`JS_FCS_LOCAL_FUNCTION_SHAPES=0` under fast iteration kept `mainFreeVars=0` and
+cut the lower-only row to parse `1.986s`, source-DCE `44.313s`, binding lowering
+`37.969s`, module optimization `22.449s`, total `120.228s`. The full
+one-iteration benchmark with that knob produced the same checksum
+`154,099,800,001,092`: `lowerMs=118.146s`, `compileMs=279.642s`,
+`elapsedMs=25.371`, and `39.41/s`. `JS_FCS_FAST_ITERATION=1` now disables local
+function shape inference as well as top-level shape inference and caps HighLang
+module optimization at two passes.
+
+The post-change fast-mode lower-only verification, with no explicit
+`JS_FCS_LOCAL_FUNCTION_SHAPES` override, measured parse `2.024s`, source-DCE
+`44.361s`, binding lowering `38.402s`, module optimization `23.305s`, total
+`121.800s`, and `mainFreeVars=0`.
+
 Lexical source-DCE experiment, 2026-06-27: a source-range lexical dependency
 scanner was tried and removed. It scanned source text for identifier/dotted-name
 references and fell back to the AST scan when a binding produced no lexical

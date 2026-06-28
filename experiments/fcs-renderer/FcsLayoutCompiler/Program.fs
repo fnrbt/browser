@@ -965,9 +965,12 @@ let private useFcsFastIterationMode () =
     | _ -> false
 
 let private useFcsLocalFunctionShapeInference () =
-    match Environment.GetEnvironmentVariable("JS_FCS_LOCAL_FUNCTION_SHAPES") with
-    | "0" | "false" | "FALSE" -> false
-    | _ -> true
+    if useFcsFastIterationMode() then
+        false
+    else
+        match Environment.GetEnvironmentVariable("JS_FCS_LOCAL_FUNCTION_SHAPES") with
+        | "0" | "false" | "FALSE" -> false
+        | _ -> true
 
 let private useFcsTopLevelFunctionShapeInference () =
     if useFcsFastIterationMode() then
