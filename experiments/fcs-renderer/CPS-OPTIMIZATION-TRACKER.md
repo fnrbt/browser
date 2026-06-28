@@ -2154,6 +2154,320 @@ experiments/fcs-renderer/FcsLayoutCompiler/FcsLayoutCompiler.fsproj
 --no-restore --no-dependencies`; the second command avoids rebuilding project
 references while refreshing the benchmark executable output.
 
+Current broad `htmlLayoutBench` recheck after the closure rewrite fix: the
+first-iteration managed checksum is still `306,658`, and FCS-CPS matches it.
+Do not compare that directly against the 1,000-iteration checksum: this bench
+alternates fixtures and widths by iteration, so the longer managed row
+(`308,566,100` over 1,000 iterations, `655.96/s`) is a mixed-fixture sum. The
+matching one-iteration rows are:
+
+| Runtime | checksum | run | speed |
+|---|---:|---:|---:|
+| .NET `html-layout 1` | `306,658` | `3.851ms` | `259.69/s` |
+| FCS-CPS `htmlLayoutBench 1` | `306,658` | `16.810ms` | `59.49/s` |
+
+The FCS compile row for that broad entry was `lowerMs=209.066s`,
+`compileMs=210.327s`, with `cps=126.876s`, `linearity=10.776s`,
+`lower=30.354s`, `codegen=42.303s`, code size `11,059,643`, and `131,902`
+labels. Closure conversion stayed fixed on the broader entry too:
+`closureConvert=20.559s`, top closure group `17.107s`, and the hot
+`layoutIncrementalWithBidi` rewrite `14.016s`.
+
+Compile-speed follow-up: `JS_FCS_FAST_ITERATION=1` now also caps FCS top-level
+and local shape fixed-point inference at two iterations (`JS_FCS_TOP_SHAPE_MAX_ITERS`
+and `JS_FCS_LOCAL_SHAPE_MAX_ITERS` can override that). This is deliberately an
+iteration mode, not a semantic shortcut: the broad `htmlLayoutBench 1` checksum
+still matched `306,658`, while lower-only time dropped from `211.531s` to
+`138.229s`. The full compile/run row with stale snapshot loading was
+`lowerMs=135.363s`, `compileMs=197.025s`, `cps=117.118s`,
+`linearity=10.150s`, `lower=28.961s`, `codegen=40.781s`, code size
+`11,057,176`, `131,813` labels, and runtime `16.941ms` (`59.03/s`). The
+remaining lower-only profile under fast mode was still dominated by source-DCE
+(`43.968s`), top-level shape inference (`34.255s`), lower-bindings
+(`26.243s`), and module optimization (`19.125s`).
+
+An accumulator rewrite of `sourceValueReferences` preserved the same broad
+checksum and code size but only nudged fast lower-only source-DCE from
+`43.968s` to `43.479s` (`total=139.023s`), so the real source-DCE cost is still
+reflection/source-tree scanning rather than immutable `Set.union` churn.
+
+Current post-rewrite verification: default `htmlLayoutBench 1` still matches
+checksum `306,658`; the sampled full compile/run was `lowerMs=209.413s`,
+`compileMs=218.165s`, `cps=128.735s`, `linearity=11.150s`,
+`lower=31.986s`, `codegen=46.276s`, code size `11,059,643`, `131,902`
+labels, and runtime `22.433ms`. The fresh managed rows were
+`html-layout 1` = `4.006ms` / `249.64/s` / `306,658`,
+`html-layout 1000` = `666.92/s` / `308,566,100`, and
+`html-layout-case-b-pack 1000` = `307.45/s` / `313,263,321,663,000`.
+
+Coverage increment: `htmlLayoutWithUaBench` adds `engine/UserAgentCss.fs` to the
+FCS layout source slice and parses `UserAgentCss.css + cssFixture` before the
+same HTML parse → mutable DOM → `layoutRootOptimized` path. Managed
+`html-layout-with-ua 1` was `5.316ms` / `188.10/s` / checksum `304,093`; the
+managed 1,000-iteration mixed-fixture row was `366.67/s` /
+`306,001,100`. FCS-CPS fast iteration with `engine/UserAgentCss.fs` in the
+source list matched checksum `304,093` with `lowerMs=138.627s`,
+`compileMs=198.580s`, `cps=117.864s`, `linearity=10.226s`,
+`lower=29.110s`, `codegen=41.363s`, code size `11,057,605`, `131,698`
+labels, and runtime sample `33.486ms` (`29.86/s`).
+
+Query parity follow-up: the broad query rows regressed because instance
+`string.Equals` calls were not handled by FCS instance-method lowering.
+`tag.Equals(tagName, StringComparison.OrdinalIgnoreCase)` in
+`Query.matchesSimpleSelector` lowered to a method-value F# closure call and its
+boxed result was consumed as a raw bool; `querySelectorAll root "main"` therefore
+accepted every mutable DOM node. Instance `Equals` now lowers like the static
+`String.Equals` path, including the ordinal-ignore-case branch through
+`method_str_toLowerCase` + `str_eq`.
+
+Reduced repro over `engine/{Dom,MutableDom,ParserCombinators,HtmlParser,Query}.fs`
+plus `.tmp/fcs-html-query-split-repro.fs`: managed
+`queryNthCountEntry 2` / `queryNthScoreEntry 2` were `2` / `344`. Before the fix
+FCS produced `21` / `2,409,742,710,168`; after the fix it produced `2` / `344`.
+The parser-shape probe still returns `Simple(Element "main")` for
+`main :nth-child(2)` because the current query tokenizer drops bare digits;
+that source-level spec issue is separate from the compiler parity bug.
+
+Official broad-source recheck after rebuilding the harness:
+
+| Entry | FCS checksum | Managed checksum | lowerMs | compileMs | runtime |
+|---|---:|---:|---:|---:|---:|
+| `htmlLayoutQueryAllNthBench 1` | `172` | `172` | `32.013s` | `13.080s` | `78.968ms` |
+| `htmlLayoutQueryAllBench 1` | `849` | `849` | `32.005s` | `13.465s` | `86.244ms` |
+| `htmlLayoutQueryBench 1` | `4,167` | `4,167` | `34.984s` | `14.107s` | `61.955ms` |
+
+Iteration note: for these broad rows, the limiting cost is entry-specific
+`buildHighLangEntry` work (`source-dce`, shape collection/inference, lowering,
+module optimization), not FCS parsing. A benchmark mode that merely reuses the
+parse tree would not remove the ~32-35s `lowerMs`; useful speed work needs to
+cache or restructure entry-specific HighLang construction, or continue using
+reduced repro sources until the next broad parity check is necessary.
+
+Compile-speed checkpoint: the broad source-DCE pass was the first iteration
+blocker on the full layout source slice. The source dependency scanner now has a
+typed `SynExpr` fast path for common expression cases and avoids the worst
+generic union-reflection path; broad `htmlLayoutBench 1` source-DCE dropped from
+~45-54s to ~9.9s, with the hot
+`Browser.IncrementalLayout.layoutIncrementalWithBidi` source scan dropping from
+~6.8-7.2s to ~1.6s. Query parity still matches managed:
+`htmlLayoutQueryBench 1` checksum `4,167`, with current sample
+`lowerMs=14.105s`, `compileMs=11.099s`, runtime `69.764ms`.
+
+Correctness checkpoint: the remaining raw `List.collect` capture in the broad
+layout entry came from `Browser.Cascade.cascade`, where
+`decls |> List.collect expandShorthandWithReset |> List.collect expandShorthand`
+fell through to a generic `FSharpCall`. The lowering now treats named top-level
+functions found in the inferred function-shape map as callable arguments, while
+still keeping the guard that prevents local functions named `collect` from being
+misclassified as `List.collect`. Targeted `cascade` lowering now emits explicit
+list-collect loops instead of `fsharp_call(List.collect)`.
+
+Remaining broad-layout status: after the `List.collect` fix the broad
+`htmlLayoutBench 1` compile passed the previous LowIR closure-capture failure
+and reached codegen (`compile-ir total ~= 200s`, code size ~11.5MB, ~126.9k
+labels in the sampled run). The compiled benchmark did not return after several
+minutes and was interrupted, so broad runtime/checksum needs a smaller repro or
+timeout investigation before recording a fresh parity row. The new dominant
+compile costs are top-level shape inference (~58s), CPS (~117s), and codegen
+(~42s) on the broad layout slice.
+
+Project-wide query recheck after the engine source graph grew: using
+`engine/Engine.fsproj` exposed two additional F# semantic gaps before runtime:
+`Result<_,_>` patterns/construction (`Ok`/`Error`) and primitive `int32`
+conversion. Both now lower through the ordinary F# value-shape path rather than
+escaping as generic variables. The same reduced query slice
+(`Dom.fs`, `MutableDom.fs`, `ParserCombinators.fs`, `HtmlParser.fs`, `Query.fs`,
+`FcsHtmlLayoutBench.fs`) still matches checksum `4,167`; current sample:
+`lowerMs=11.580s`, `compileMs=10.509s`, runtime `86.078ms`.
+
+Project-wide query runtime fix: the fatal CLR/native stack overflow was caused
+by type-shape contamination from project sources pruned by entry source-DCE.
+`collectTypeShapes` still scanned the whole parse tree, so adding unrelated
+`js/Lang/Ast.fs` could publish simple type/union-case names into the layout
+entry's F# type environment even though no JS AST bindings were live. Entry
+builds now collect type shapes only from modules that still have kept bindings
+or are opened by those bindings. Full diagnostics can still use the unfiltered
+type-shape dump.
+
+Validated rows after the filter:
+
+| Source set | checksum | lowerMs | compileMs | runtime |
+|---|---:|---:|---:|---:|
+| explicit engine slice | `4,167` | `16.658s` | `11.937s` | `98.129ms` |
+| `js/Js.fsproj` + explicit engine slice | `4,167` | `35.796s` | `14.987s` | `63.406ms` |
+| `engine/Engine.fsproj` + `FcsHtmlLayoutBench.fs` | `4,167` | `51.477s` | `16.772s` | `64.894ms` |
+
+The project-file path is now correct but still slow to lower because the parse
+tree and source-DCE scan include many non-live project-reference sources. The
+next compile-speed work should keep reducing entry build cost; the plain
+`dotnet build FcsLayoutCompiler --no-restore --no-dependencies` edit cycle is
+also still about `36s`, so use `FCS_FAST_SKIP_BUILD=1
+experiments/fcs-renderer/fcs-fast-run.sh ...` for benchmark reruns after a
+successful rebuild.
+
+Compile-speed project-input follow-up: `.fsproj` expansion now defaults to the
+project's own `Compile` items and no longer recursively inlines
+`ProjectReference` sources. That matches how referenced assemblies work in the
+managed build and avoids dragging unrelated JS/compiler/text modules through
+entry source-DCE. The old broad behavior is still available for explicit
+experiments with `JS_FCS_EXPAND_PROJECT_REFERENCES=1`, or by passing additional
+projects/sources directly.
+
+Validated row after the default change:
+
+| Source set | checksum | lowerMs | compileMs | runtime |
+|---|---:|---:|---:|---:|
+| `engine/Engine.fsproj` + `FcsHtmlLayoutBench.fs` | `4,167` | `17.127s` | `11.399s` | `62.164ms` |
+
+The previous same-command row was `lowerMs=51.477s`, so this removes about
+`34s` of avoidable iteration cost for engine-project query probes without
+changing the checksum.
+
+Lower-only timing for the same default project-input path is now
+`parseMs=2.799s`, `buildMs=17.392s`, `totalMs=20.191s`,
+`mainFreeVars=0`. The up-to-date `fcs-fast-run.sh` assembly refresh path is
+not the main limiter (`dotnet build js/Js.fsproj --no-restore` was about
+`1.63s` in the sampled no-op run); editing the monolithic
+`FcsLayoutCompiler/Program.fs` still forces the expensive harness rebuild
+(`36.91s` in this checkpoint).
+
+Compile-speed collector follow-up: multi-file FCS parses now reuse one
+`FSharpChecker`, and entry binding collection has a typed `ParsedInput` /
+`SynModuleDecl` path with the old reflective walker kept as fallback. This
+mainly helps project-file inputs where the collector must visit many compile
+items. The `engine/Engine.fsproj + FcsHtmlLayoutBench.fs` query-first lower-only
+row moved from `parseMs=2.789s`, `buildMs=16.996s`, `totalMs=19.786s` to
+`parseMs=3.254s`, `buildMs=13.686s`, `totalMs=16.940s`; `collect-bindings`
+dropped from `7.975s` to `4.511s`. Runtime parity still matched .NET for
+`htmlLayoutQueryFirstBench 1` (`776`). The smaller explicit CSS source slice
+does not benefit materially, so remaining iteration cost is still source-DCE
+and top-level shape inference over the kept bindings, not FCS file parsing.
+
+CSS component-value routing checkpoint: declaration parsing now tries a direct
+typed route from `ComponentValue list` before falling back to faithful
+serialization plus `parseValue`. The direct route is intentionally narrow:
+single dimensions, numbers, percentages, hashes, named colors, `currentColor`,
+negative numeric/dimension token pairs, and simple `calc()` expressions over
+one operand, unary minus, or one binary operator. Composite/richer values still
+use the existing serialized parser path.
+
+Validation:
+
+| Entry | Runtime | iterations | checksum | elapsed/speed |
+|---|---|---:|---:|---:|
+| `html-layout-css-parse-value-360px` | .NET | `1,000,000` | `19,829,000,000` | `745.894ms`, `1.34M/s` |
+| `html-layout-css-direct-parsed-component-value-360` | .NET | `1,000,000` | `19,829,000,000` | `334.191ms`, `2.99M/s` |
+| `htmlLayoutCssDirectParsedComponentValue360Bench` | FCS-CPS | `100,000` | `1,982,900,000` | `173.865ms`, `575.16k/s` |
+| `html-layout-css-parse-value-calc` | .NET | `100,000` | `7,100,000` | `341.556ms`, `292.78k/s` |
+| `htmlLayoutCssParseValueCalcBench` | FCS-CPS | `100,000` | `7,100,000` | `430.541ms`, `232.27k/s` |
+| `html-layout-css-direct-parsed-component-value-calc` | .NET | `100,000` | `7,100,000` | `53.962ms`, `1.85M/s` |
+| `htmlLayoutCssDirectParsedComponentValueCalcBench` | FCS-CPS | `100,000` | `7,100,000` | `64.013ms`, `1.56M/s` |
+| `htmlLayoutCssFirstDeclarationValue0Bench` | .NET | `10,000` | `34,314,292,086` | `904.769ms`, `11.05k/s` |
+| `htmlLayoutCssFirstDeclarationValue0Bench` | FCS-CPS | `10,000` | `34,314,292,086` | `1,131.660ms`, `8.84k/s` |
+
+The calc route initially returned checksum `0` under FCS-CPS because
+`trimComponentWhitespace` used `List.rev`; that lowered through an array path
+(`arr_len_smi`) even though the value was an F# list, corrupting the singleton
+`CvFunction` list before parser dispatch. The helper now trims with an explicit
+list scan and manual reverse. The serialized/string `parseValue` math route now
+also tokenizes to the component-value tree and calls the same component math
+parser before falling back to the legacy string parser. That removes the
+separate string-calc parity failure while keeping richer fallback behavior for
+cases the component parser does not yet cover.
+
+FCS source-list note: declaration/style parser probes need
+`engine/ParserCombinators.fs` alongside `engine/CssParser.fs`. Omitting it
+leaves `check`/`create`/`expect` as unresolved top-level captures and produces a
+misleading closure-lowering failure; the project-file input path includes it.
+
+Broad HTML layout compile-speed checkpoint: `fcs-fast-run.sh` now leaves
+`JS_FCS_FAST_ITERATION=1`, and top-level shape inference defaults off in that
+mode unless `JS_FCS_TOP_FUNCTION_SHAPES=1` is explicitly set for optimizing
+runtime/perf measurements. On `htmlLayoutWithUaBench 1` over `engine/Engine.fsproj`
+plus `FcsHtmlLayoutBench.fs`, this removed the previous ~47s top-level shape
+phase from the normal debug loop. The Unicode enum pattern blocker is also gone:
+external `Unicode` enums are reflected into `TypeShapes`, and `Unicode.Ucd.*`
+intrinsics now report enum return shapes such as
+`EnumValue("Unicode.GraphemeClusterBreak")` instead of generic int shapes.
+
+Current broad lower timing after those fixes is still too high for comfortable
+iteration: `parseMs=2.693s`, `buildMs=82.376s`, `totalMs=85.069s`,
+`lower-bindings=41.477s`, `optimize-module=17.412s`. A guard skips record-copy
+parameter inference when all parameter shapes are already known, cutting the
+same lower timing from about `90.447s` total / `45.836s` lower-bindings. The
+actual benchmark path is not usable yet as a tight loop: with a 180s timeout it
+reached CPS/codegen but timed out after `highlang-done lowerMs=87.487s`,
+`cps-precfg total=24.602s` (`closureConvert=18.701s`), and
+`cps-pipeline total=38.136s` before later backend stages completed. Remaining
+free vars in the lowered entry are `Bidi.Algorithm.*`, `Bidi.Types.*`,
+`Renderer.Text.*`, `List.singleton`, `List.tryFindBack`, `Set.add`, and a few
+`System.Diagnostics` / `System.IO` process/file APIs.
+
+Follow-up: fast iteration now defaults HighLang optimization to one pass
+(`JS_HL_OPT_MAX_PASSES=2` opts back into the old fast-mode depth, and non-fast
+mode still defaults higher). On the same broad UA lower, one pass moved
+`optimize-module` from about `18.5s` to `6.9s` and lower-only time from
+`92.520s` to `76.500s` in the measured run. With `../text/bidi/Bidi.Core.fsproj`
+included explicitly, `Bidi.*` disappeared from the free-var list; the current
+row is `parseMs=2.868s`, `buildMs=78.133s`, `totalMs=81.002s`,
+`lower-bindings=45.719s`, `optimize-module=7.120s`. Pulling the fuller
+renderer/text source stack
+(`Unicode.Core`, `Bidi.Core`, `OpenType.Core`, `Shaper.Core`, `Text.Engine`,
+`Renderer`) now lowers past the previous `Renderer.Text` free vars too. It
+exposed one real compiler heuristic bug, fixed by requiring `DotSet` record
+field lowering to prove the selected record actually has the assigned field
+before using record-field slots. The full source-stack lower then finished
+with `parseMs=3.638s`, `buildMs=123.946s`, `totalMs=127.585s`; remaining free
+vars were host/BCL plus small helpers. The small F# helper surface has since
+been reduced without source-shape special-cases: `List.singleton` lowers to a
+one-element F# list, `List.tryFindBack` scans the list and keeps the last
+matching option, `Array.averageBy` reuses collection `sumBy` plus typed float
+division, `op_LogicalNot` aliases to the raw bool `not` lowering, and
+bare/typed `Array.empty` now lowers to zero-length F# arrays through the
+static/path/value forms. Follow-up reductions removed the remaining small F#
+helpers: `Set.add` is a list-backed functional set insert, `HashCode.Combine`
+lowers to a deterministic integer combiner for internal cache keys, and
+`invalidArg` lowers to a HighLang throw. Current full source-stack lower after
+the compile-speed cleanup is `parseMs=4.243s`, `buildMs=113.427s`,
+`totalMs=117.671s`, `mainFreeVars=11`; phase timing is still dominated by
+`lower-bindings=62.958s`, with `source-dce=12.057s`,
+`collect-bindings=6.773s`, and `optimize-module=9.669s`. The kept changes are
+general compiler work: source-reference candidate lists are memoized without
+changing their contents, entry/whole-module lowerers reuse the folded
+environment constant map instead of rebuilding enum constants for every
+binding, eager shape inference is skipped when `if`/value binding lowering
+already produced a non-unknown shape, and filtered SynExpr child fields are
+cached instead of recomputed through reflective union-field scans. Failed A/B
+tests: removing dotted-prefix source-DCE candidates was invalid and dropped
+reachable web-font/SVG/cache bindings; disabling local function shape inference
+did not improve the full stack; making match result shape fully lazy made the
+full lower slower; caching parsed patterns reduced `lower-bindings` slightly
+but increased source-DCE/total time (`totalMs=119.949s`), so it was removed.
+Follow-up after the `OpenType.Binary.W` coverage pass: the full source-stack
+lowering still takes about the same time, but the writer no longer escapes as a
+free variable. Current sample:
+`parseMs=4.100s`, `buildMs=113.092s`, `totalMs=117.192s`,
+`lower-bindings=63.813s`, `optimize-module=9.501s`, `mainFreeVars=10`.
+Remaining free vars are boundary/runtime items:
+`CompressionMode.Decompress`, `Encoding.ASCII.GetString`, `File.ReadAllBytes`,
+`GZipStream`, `ConcurrentDictionary`, `System.Diagnostics.Process*`,
+`System.IO.File.Exists`, `monoFontCache.GetOrAdd`, and
+`p.StandardOutput.ReadToEnd`.
+
+Follow-up: the temporary `OpenType.Binary.W` bridge has been removed rather
+than kept as a benchmark-shaped shortcut. HighLang now collects source-defined
+F# object-model metadata, lowers simple primary constructors into class values,
+stores constructor parameters plus private fields as instance slots, binds those
+slots for member-body reads/writes through `LocalValues`/`LocalStores`, handles
+explicit receivers such as `this.u32()`, accepts nullary lambdas, and repacks
+expanded method arguments when the member definition has a tuple parameter
+pattern. Source-class collection uses a typed `ParsedInput`/`SynModuleDecl`
+path, cutting the accidental reflective class scan from `154.469s` to
+sub-second samples (`0.441-0.669s`). Current full source-stack lower without
+any writer-specific shape or method cases: `parseMs=4.644s`,
+`buildMs=116.063s`, `totalMs=120.707s`, `mainFreeVars=10`; remaining free vars
+are the same host/BCL/runtime boundary items listed above.
+
 ## Parked
 
 | Topic | Resume when |
