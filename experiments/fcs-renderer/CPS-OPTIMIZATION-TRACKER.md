@@ -2118,6 +2118,18 @@ regressed full B-pack compile time from roughly `246s` to `282s`
 specific residual-probe/rewrite duplication or make closure timing less noisy
 before changing more analysis caches.
 
+Follow-up: `TRACE_CC_TIMING=1` now prints thresholded `[cc-timing]` summaries
+without enabling the per-phase `[cc-progress]` stream; use
+`TRACE_CC_PROGRESS=1` when the noisy phase trace is actually needed. On the
+full B-pack layout slice the top-level closure group measured
+`total=72.515s`, `funs=447`, `closure=65`, `caps=100`, with
+`rwClosure=70.931s`; free-var, escape, nested-reference, and residual-probe
+time were all small by comparison. A selective-env-extract experiment was also
+tested and removed because it moved `rwClosure` the wrong way
+(`72.774s`) and raised aggregate closure conversion to `75.768s`. The next
+compile-speed pass should focus on the closure body rewrite algorithm itself,
+not more term-analysis caches or env-extract trimming.
+
 ## Parked
 
 | Topic | Resume when |
