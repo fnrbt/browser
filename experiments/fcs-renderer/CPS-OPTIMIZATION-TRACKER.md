@@ -670,6 +670,26 @@ and compiled larger/slower at about 10.03MB/124k labels/702s. Keep raw floats
 as a representation experiment until the remaining local numeric inference and
 branch adaptation bugs are fixed.
 
+Latest full-layout compile-speed checkpoint:
+
+| Entry | HighLang lower | compile | run | speed | checksum |
+|---|---:|---:|---:|---:|---:|
+| `htmlLayoutCaseAPackBench`, 1 iter | 158.956s | 246.548s | 39.977ms | 25.01/s | 298,258,306,658 |
+
+This entry packs case A at 360px and 420px; managed packs to the same
+`298,258,306,658`, so the closure-conversion change did not move semantics.
+The compile-speed baseline for the same source slice was roughly
+`lowerMs=162.407s`, `compileMs=274.087s`, `cps=199.160s`, with
+`closureConvert=100.369s`. Caching the pure `definedVarsTerm` and
+`freeVarsTerm` closure-conversion analyses by Core term identity cut the latest
+run to `compileMs=246.548s`, `cps=170.764s`, and `closureConvert=73.911s`.
+A broader attempt to cache mutation/escaping/function-address scans regressed
+closure conversion to `112.727s`, so it was removed; those scans likely need a
+different representation or combined walk instead of independent memo tables.
+The remaining iteration bottlenecks are still FCS-to-HighLang lowering at about
+159s, the 814-function CPS readoff at about 41.5s, and native codegen at about
+38.2s.
+
 Compile time is still dominated by HighLang construction, closure conversion,
 CPS/LowIR lowering, and native codegen. The codegen-scale fix in this checkpoint
 removed repeated label-live-in computation from per-function safepoint analysis

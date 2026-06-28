@@ -2965,8 +2965,24 @@ let htmlLayoutDepthPackBench (iterations: int) =
 let htmlLayoutCaseA360Bench (iterations: int) =
     runBench iterations (fun _ -> runHtmlLayout htmlA 360.0 640.0)
 
+let htmlLayoutCaseA420Bench (iterations: int) =
+    runBench iterations (fun _ -> runHtmlLayout htmlA 420.0 640.0)
+
+let htmlLayoutCaseAPackBench (iterations: int) =
+    runBench iterations (fun _ ->
+        runHtmlLayout htmlA 360.0 640.0 * 1000000L
+        + runHtmlLayout htmlA 420.0 640.0)
+
 let htmlLayoutCaseB360Bench (iterations: int) =
     runBench iterations (fun _ -> runHtmlLayout htmlB 360.0 640.0)
+
+let htmlLayoutCaseB420Bench (iterations: int) =
+    runBench iterations (fun _ -> runHtmlLayout htmlB 420.0 640.0)
+
+let htmlLayoutCaseBPackBench (iterations: int) =
+    runBench iterations (fun _ ->
+        runHtmlLayout htmlB 360.0 640.0 * 1000000L
+        + runHtmlLayout htmlB 420.0 640.0)
 
 let htmlLayoutRootStylePartsBench (iterations: int) =
     runBench iterations (fun i ->

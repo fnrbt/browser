@@ -22108,6 +22108,12 @@ let private benchmarkDotnetLayoutComponent componentName iterations =
         | "html-layout-flow-second-root-first-child-first-grandchild-direct-childid-pack" -> Browser.FcsHtmlLayoutBench.htmlLayoutFlowSecondRootFirstChildFirstGrandchildDirectChildIdPackBench
         | "html-layout-depth4" -> Browser.FcsHtmlLayoutBench.htmlLayoutDepth4Bench
         | "html-layout-depth-pack" -> Browser.FcsHtmlLayoutBench.htmlLayoutDepthPackBench
+        | "html-layout-case-a360" -> Browser.FcsHtmlLayoutBench.htmlLayoutCaseA360Bench
+        | "html-layout-case-a420" -> Browser.FcsHtmlLayoutBench.htmlLayoutCaseA420Bench
+        | "html-layout-case-a-pack" -> Browser.FcsHtmlLayoutBench.htmlLayoutCaseAPackBench
+        | "html-layout-case-b360" -> Browser.FcsHtmlLayoutBench.htmlLayoutCaseB360Bench
+        | "html-layout-case-b420" -> Browser.FcsHtmlLayoutBench.htmlLayoutCaseB420Bench
+        | "html-layout-case-b-pack" -> Browser.FcsHtmlLayoutBench.htmlLayoutCaseBPackBench
         | "html-layout" -> Browser.FcsHtmlLayoutBench.htmlLayoutBench
         | "set-constructor" -> Browser.FcsSetConstructorBench.setConstructorBench
         | "environment-default" -> Browser.FcsSetConstructorBench.environmentDefaultBench
