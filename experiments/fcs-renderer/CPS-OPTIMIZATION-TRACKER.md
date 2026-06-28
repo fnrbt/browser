@@ -228,6 +228,10 @@ function shapes, the small repros match (`mutualRecIndex=3127`,
 full layout depth pack matches .NET at `200178257252306658`. Current packed
 layout timing with semantic shapes restored and stale snapshot loading was
 `lowerMs=164.150s`, `compileMs=271.278s`, `elapsedMs=31.682`, and `31.56/s`.
+The actual full `htmlLayoutBench` entry now matches the current managed
+yardstick too: .NET `306658` at `254.89/s`; FCS-CPS fast iteration with explicit
+stale snapshot loading `306658`, `lowerMs=163.426s`, `compileMs=275.216s`,
+`elapsedMs=25.079`, and `39.87/s`.
 
 Lexical source-DCE experiment, 2026-06-27: a source-range lexical dependency
 scanner was tried and removed. It scanned source text for identifier/dotted-name
