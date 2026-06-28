@@ -2232,7 +2232,7 @@ let private shapeOfType (types: TypeShapes) typeName =
         elif simpleBaseTypeName = "array2d" || simpleBaseTypeName = "Array2D" then Array2DValue(collectionArgShape ())
         elif simpleBaseTypeName = "seq" || simpleBaseTypeName = "IEnumerable" then ResizeArrayValue(collectionArgShape ())
         elif simpleBaseTypeName = "ResizeArray" || simpleBaseTypeName = "List" then ResizeArrayValue(collectionArgShape ())
-        elif simpleBaseTypeName = "Dictionary" then
+        elif simpleBaseTypeName = "Dictionary" || simpleBaseTypeName = "ConcurrentDictionary" then
             match typeArgs with
             | keyType :: valueType :: _ -> DictionaryValue(resolve (depth + 1) keyType, resolve (depth + 1) valueType)
             | _ -> DictionaryValue(UnknownValue, UnknownValue)
@@ -4392,6 +4392,16 @@ let private isEnvironmentGetEnvironmentVariable (fullName: string) lastName =
         || fullName = "System.Environment.GetEnvironmentVariable"
         || fullName.EndsWith(".Environment.GetEnvironmentVariable", StringComparison.Ordinal)
         || fullName = "GetEnvironmentVariable")
+
+let private isEncodingAsciiGetStringCall (fullName: string) lastName =
+    lastName = "GetString"
+    && (fullName = "Encoding.ASCII.GetString"
+        || fullName = "Text.Encoding.ASCII.GetString"
+        || fullName = "System.Text.Encoding.ASCII.GetString"
+        || fullName = "ASCII.GetString"
+        || fullName.EndsWith(".Encoding.ASCII.GetString", StringComparison.Ordinal)
+        || fullName.EndsWith(".Text.Encoding.ASCII.GetString", StringComparison.Ordinal)
+        || fullName.EndsWith(".System.Text.Encoding.ASCII.GetString", StringComparison.Ordinal))
 
 let private isStopwatchCall methodName (fullName: string) lastName =
     lastName = methodName
@@ -10424,6 +10434,54 @@ and private lowerCharArrayToStringValue (value: LoweredExpr) =
                             appendChar,
                         HL.Var resultId)))))
 
+and private lowerAsciiGetStringValue (source: LoweredExpr) (start: LoweredExpr) (count: LoweredExpr) =
+    let sourceId = freshIdent "ascii_get_string_source"
+    let startId = freshIdent "ascii_get_string_start"
+    let countId = freshIdent "ascii_get_string_count"
+    let iId = freshIdent "ascii_get_string_i"
+    let resultId = freshIdent "ascii_get_string_result"
+    let sourceValue = HL.Var sourceId
+    let startValue = HL.Var startId
+    let countValue = HL.Var countId
+    let i = HL.Var iId
+    let byteValue =
+        arrayGetForShape
+            source.Shape
+            sourceValue
+            (HL.Op(IAdd W64, [startValue; i]))
+    let charCode =
+        HL.IfRawBool(
+            HL.Op(ICmp(W64, Le), [byteValue; intLit 0x7FL]),
+            byteValue,
+            intLit 63L)
+    HL.Let(
+        [sourceId],
+        source.Expr,
+        HL.Let(
+            [startId],
+            coerceIntExpr W64 start.Expr start.Shape,
+            HL.Let(
+                [countId],
+                coerceIntExpr W64 count.Expr count.Shape,
+                HL.Let(
+                    [resultId],
+                    stringLit "",
+                    HL.Let(
+                        [iId],
+                        intLit 0L,
+                        HL.Seq(
+                            HL.whileLoop
+                                (HL.Op(ICmp(W64, Lt), [i; countValue]))
+                                (HL.Seq(
+                                    HL.Set(
+                                        resultId,
+                                        call "str_concat" [
+                                            HL.Var resultId
+                                            call "str_fromCharCode" [dwTaggedInt charCode]
+                                        ]),
+                                    HL.Set(iId, HL.Op(IAdd W64, [i; intLit 1L])))),
+                            HL.Var resultId))))))
+
 and private lowerToArrayValue (value: LoweredExpr) =
     match value.Shape with
     | ArrayValue _ -> value.Expr
@@ -13915,6 +13973,42 @@ and private lowerDictionarySetValue keyShape valueShape dictExpr (key: LoweredEx
                 value.Expr,
                 emitIgnored (arrayPush (HL.Var dictId) entry) (intLit 0L))))
 
+and private lowerDictionaryGetOrAddValue env keyShape valueShape dictExpr (key: LoweredExpr) valueFactoryExpr =
+    let dictId = freshIdent "dict_get_or_add_source"
+    let keyId = freshIdent "dict_get_or_add_key"
+    let foundId = freshIdent "dict_get_or_add_found"
+    let valueId = freshIdent "dict_get_or_add_value"
+    let keyValue = { key with Expr = HL.Var keyId }
+    let found = lowerDictionaryTryGetValue keyShape valueShape (HL.Var dictId) keyValue
+    let computed = lowerApplyFunctionExpr env valueFactoryExpr [keyValue]
+    let existingValue =
+        aggregateSlotLoadExprForShape valueShape (fsharpPackedFieldGet (HL.Var foundId) 1L)
+    let computedValue = { computed with Expr = HL.Var valueId }
+    let addAndReturn =
+        HL.Let(
+            [valueId],
+            computed.Expr,
+            emitIgnored
+                (lowerDictionarySetValue keyShape valueShape (HL.Var dictId) keyValue computedValue)
+                (HL.Var valueId))
+    {
+        Expr =
+            HL.Let(
+                [dictId],
+                dictExpr,
+                HL.Let(
+                    [keyId],
+                    key.Expr,
+                    HL.Let(
+                        [foundId],
+                        found.Expr,
+                        HL.IfRawBool(
+                            fsharpPackedFieldGet (HL.Var foundId) 0L,
+                            existingValue,
+                            addAndReturn))))
+        Shape = valueShape
+    }
+
 and private lowerHashSetAdd elemShape setExpr (item: LoweredExpr) =
     let setId = freshIdent "hashset_add_source"
     let itemId = freshIdent "hashset_add_item"
@@ -15786,6 +15880,11 @@ and private tryLowerInstanceMethod env funcExpr methodName argExprs =
             | Some lowered -> Some lowered
             | None ->
                 match methodName, loweredArgs with
+                | "GetOrAdd", [key; _valueFactory] ->
+                    match receiver.Shape, rawMethodArgs with
+                    | DictionaryValue(keyShape, valueShape), [_; valueFactoryExpr] ->
+                        Some(lowerDictionaryGetOrAddValue env keyShape valueShape receiver.Expr key valueFactoryExpr)
+                    | _ -> None
                 | "TryGetValue", [key] ->
                     if traceFcsDictionaryLowering() then
                         eprintfn "[fcs-dict] TryGetValue receiver=%A key=%A" receiver.Shape key.Shape
@@ -16203,12 +16302,18 @@ and private lowerApplication env expr =
                 | shape -> Some shape)
             |> Option.defaultValue UnknownValue
         | shape -> shape
+    let effectiveArgExprs = argExprs |> List.filter (unitConst >> not)
+    let methodArgExprs =
+        methodArgumentExprs argExprs
+        |> List.filter (unitConst >> not)
+    let sameSourceExprList (left: obj list) (right: obj list) =
+        left.Length = right.Length
+        && List.forall2 (fun l r -> System.Object.ReferenceEquals(l, r)) left right
     let emptyLambdaBindings : (Js.IR.Ident.Ident * Js.IR.Ident.Ident list * Js.IR.Ident.Ident option * HL.Expr) list = []
     let lambdaBindings, loweredArgs =
         if lastName = "op_PipeRight" || lastName = "op_PipeLeft" || lastName = "lock" then
             emptyLambdaBindings, []
         else
-            let effectiveArgExprs = argExprs |> List.filter (unitConst >> not)
             let expectedArgShapes =
                 functionParamShapesForCall env funcExpr effectiveArgExprs.Length
                 |> Option.defaultValue []
@@ -16240,10 +16345,19 @@ and private lowerApplication env expr =
                     | _ ->
                         bindings, loweredArgs @ [lowerExprWithShape env argExpr])
     let args = loweredArgs |> List.map _.Expr
+    let mutable loweredMethodArgsCache = None
     let loweredMethodArgs () =
-        methodArgumentExprs argExprs
-        |> List.filter (unitConst >> not)
-        |> List.map (lowerExprWithShape env)
+        match loweredMethodArgsCache with
+        | Some values -> values
+        | None ->
+            let values =
+                if sameSourceExprList methodArgExprs effectiveArgExprs
+                   && methodArgExprs.Length = loweredArgs.Length then
+                    loweredArgs
+                else
+                    methodArgExprs |> List.map (lowerExprWithShape env)
+            loweredMethodArgsCache <- Some values
+            values
     let isStringJoinArgList (joinArgs: LoweredExpr list) =
         match joinArgs with
         | [sep; valuesArg] -> sep.Shape = StringValue && arrayElementShape valuesArg.Shape = StringValue
@@ -16258,12 +16372,20 @@ and private lowerApplication env expr =
             |> List.distinct
             |> List.tryPick (fun candidate -> tryFindSourceClass env candidate lastName)
             |> Option.map (fun classShape ->
-                let ctorArgs =
-                    methodArgumentExprs argExprs
-                    |> List.filter (unitConst >> not)
-                    |> List.map (lowerExprWithShape env)
-                lowerSourceClassConstructor env classShape ctorArgs)
-    let sourceClassConstructorValue = sourceClassConstructor ()
+                lowerSourceClassConstructor env classShape (loweredMethodArgs ()))
+    let mutable sourceClassConstructorCache : LoweredExpr option option = None
+    let sourceClassConstructorValue () =
+        match sourceClassConstructorCache with
+        | Some value -> value
+        | None ->
+            let value = sourceClassConstructor ()
+            sourceClassConstructorCache <- Some value
+            value
+    let mayBeSourceClassConstructor =
+        not isInstanceMethodApplication
+        && (Map.containsKey lastName env.Classes
+            || Map.containsKey funcName env.Classes
+            || Map.containsKey canonicalFuncName env.Classes)
 
     let integerBinary op =
         match loweredArgs with
@@ -16396,21 +16518,22 @@ and private lowerApplication env expr =
             HL.Op(IAdd W64, [value; intLit 32L]),
             value)
 
-    let isCssParserSource =
+    let isCssParserSource () =
         Map.containsKey "TWhitespace" env.Types.UnionCases
         && Map.containsKey "TAtKeyword" env.Types.UnionCases
 
-    let isHtmlParserSource =
+    let isHtmlParserSource () =
         Map.containsKey "TOpenTag" env.Types.UnionCases
         || Map.containsKey "TCloseTag" env.Types.UnionCases
 
     let isParserHelperCall memberName =
         funcName = "ParserCombinators." + memberName
         || funcName.EndsWith(".ParserCombinators." + memberName, StringComparison.Ordinal)
-        || ((isCssParserSource || isHtmlParserSource) && funcName = memberName && argExprs.Length = 1)
+        || ((isCssParserSource () || isHtmlParserSource ()) && funcName = memberName && argExprs.Length = 1)
 
-    let isRegexMatchesCall =
-        let path = qualifiedName funcIdentTexts
+    let qualifiedFuncPath = lazy (qualifiedName funcIdentTexts)
+    let isRegexMatchesCall () =
+        let path = qualifiedFuncPath.Value
         lastName = "Matches"
         && (path = "System.Text.RegularExpressions.Regex.Matches"
             || path.EndsWith(".System.Text.RegularExpressions.Regex.Matches", StringComparison.Ordinal)
@@ -16418,8 +16541,8 @@ and private lowerApplication env expr =
             || canonicalFuncName = "System.Text.RegularExpressions.Regex.Matches"
             || canonicalFuncName.EndsWith(".System.Text.RegularExpressions.Regex.Matches", StringComparison.Ordinal)
             || canonicalFuncName.EndsWith(".Regex.Matches", StringComparison.Ordinal))
-    let isRegexMatchCall =
-        let path = qualifiedName funcIdentTexts
+    let isRegexMatchCall () =
+        let path = qualifiedFuncPath.Value
         lastName = "Match"
         && (path = "System.Text.RegularExpressions.Regex.Match"
             || path.EndsWith(".System.Text.RegularExpressions.Regex.Match", StringComparison.Ordinal)
@@ -16428,8 +16551,8 @@ and private lowerApplication env expr =
             || canonicalFuncName.EndsWith(".System.Text.RegularExpressions.Regex.Match", StringComparison.Ordinal)
             || canonicalFuncName.EndsWith(".Regex.Match", StringComparison.Ordinal)
             || (funcName = "Match" && not (Set.contains "Match" env.Locals)))
-    let isRegexIsMatchCall =
-        let path = qualifiedName funcIdentTexts
+    let isRegexIsMatchCall () =
+        let path = qualifiedFuncPath.Value
         lastName = "IsMatch"
         && (path = "System.Text.RegularExpressions.Regex.IsMatch"
             || path.EndsWith(".System.Text.RegularExpressions.Regex.IsMatch", StringComparison.Ordinal)
@@ -16438,8 +16561,8 @@ and private lowerApplication env expr =
             || canonicalFuncName.EndsWith(".System.Text.RegularExpressions.Regex.IsMatch", StringComparison.Ordinal)
             || canonicalFuncName.EndsWith(".Regex.IsMatch", StringComparison.Ordinal)
             || (funcName = "IsMatch" && not (Set.contains "IsMatch" env.Locals)))
-    let isRegexReplaceCall =
-        let path = qualifiedName funcIdentTexts
+    let isRegexReplaceCall () =
+        let path = qualifiedFuncPath.Value
         lastName = "Replace"
         && (path = "System.Text.RegularExpressions.Regex.Replace"
             || path.EndsWith(".System.Text.RegularExpressions.Regex.Replace", StringComparison.Ordinal)
@@ -16447,8 +16570,8 @@ and private lowerApplication env expr =
             || canonicalFuncName = "System.Text.RegularExpressions.Regex.Replace"
             || canonicalFuncName.EndsWith(".System.Text.RegularExpressions.Regex.Replace", StringComparison.Ordinal)
             || canonicalFuncName.EndsWith(".Regex.Replace", StringComparison.Ordinal))
-    let isRegexEscapeCall =
-        let path = qualifiedName funcIdentTexts
+    let isRegexEscapeCall () =
+        let path = qualifiedFuncPath.Value
         lastName = "Escape"
         && (path = "System.Text.RegularExpressions.Regex.Escape"
             || path.EndsWith(".System.Text.RegularExpressions.Regex.Escape", StringComparison.Ordinal)
@@ -16458,7 +16581,7 @@ and private lowerApplication env expr =
             || canonicalFuncName.EndsWith(".Regex.Escape", StringComparison.Ordinal)
             || (funcName = "Escape" && not (Set.contains "Escape" env.Locals)))
     let isFloatStaticPredicate predicateName =
-        let path = qualifiedName funcIdentTexts
+        let path = qualifiedFuncPath.Value
         lastName = predicateName
         && (path = "System.Double." + predicateName
             || path = "System.Single." + predicateName
@@ -16573,35 +16696,35 @@ and private lowerApplication env expr =
             match loweredArgs with
             | [value] -> { value with Shape = UnknownValue }
             | _ -> failwithf "box expected one argument, got %d" loweredArgs.Length
-        | _, "Matches" when isRegexMatchesCall ->
-            match methodArgumentExprs argExprs |> List.filter (unitConst >> not) |> List.map (lowerExprWithShape env) with
+        | _, "Matches" when isRegexMatchesCall () ->
+            match loweredMethodArgs () with
             | [input; pattern] -> lowerRegexMatchesValue input pattern
             | args -> failwithf "Regex.Matches expected two arguments, got %d" args.Length
-        | _, "Match" when isRegexMatchCall ->
-            match methodArgumentExprs argExprs |> List.filter (unitConst >> not) |> List.map (lowerExprWithShape env) with
+        | _, "Match" when isRegexMatchCall () ->
+            match loweredMethodArgs () with
             | [input; pattern] -> lowerRegexMatchValue input pattern
             | [input; pattern; _options] -> lowerRegexMatchValue input pattern
             | args -> failwithf "Regex.Match expected two or three arguments, got %d" args.Length
-        | _, "IsMatch" when isRegexIsMatchCall ->
-            match methodArgumentExprs argExprs |> List.filter (unitConst >> not) |> List.map (lowerExprWithShape env) with
+        | _, "IsMatch" when isRegexIsMatchCall () ->
+            match loweredMethodArgs () with
             | [input; pattern] -> lowerRegexIsMatchValue input pattern
             | [input; pattern; _options] -> lowerRegexIsMatchValue input pattern
             | args -> failwithf "Regex.IsMatch expected two or three arguments, got %d" args.Length
-        | _, "Replace" when isRegexReplaceCall ->
-            match methodArgumentExprs argExprs |> List.filter (unitConst >> not) |> List.map (lowerExprWithShape env) with
+        | _, "Replace" when isRegexReplaceCall () ->
+            match loweredMethodArgs () with
             | [input; pattern; replacement] -> lowerRegexReplaceValue input pattern replacement
             | args -> failwithf "Regex.Replace expected three arguments, got %d" args.Length
-        | _, "Escape" when isRegexEscapeCall ->
-            match methodArgumentExprs argExprs |> List.filter (unitConst >> not) |> List.map (lowerExprWithShape env) with
+        | _, "Escape" when isRegexEscapeCall () ->
+            match loweredMethodArgs () with
             | [input] -> lowerRegexEscapeValue { input with Shape = StringValue }
             | args -> failwithf "Regex.Escape expected one argument, got %d" args.Length
         | _, "obj" ->
             match args with
             | [] -> { Expr = HL.JsNewObject []; Shape = UnknownValue }
             | _ -> failwithf "obj expected no arguments, got %d" args.Length
-        | _ when Option.isSome sourceClassConstructorValue ->
-            sourceClassConstructorValue.Value
-        | _, "Dictionary" ->
+        | _ when mayBeSourceClassConstructor && Option.isSome (sourceClassConstructorValue ()) ->
+            (sourceClassConstructorValue ()).Value
+        | _, ("Dictionary" | "ConcurrentDictionary") ->
             let keyShape, valueShape =
                 match funcTypeArgShapes () with
                 | keyShape :: valueShape :: _ -> keyShape, valueShape
@@ -16753,6 +16876,14 @@ and private lowerApplication env expr =
             match loweredArgs with
             | [_] -> { Expr = dwJsNullLit; Shape = StringValue }
             | _ -> failwithf "Environment.GetEnvironmentVariable expected one argument, got %d" loweredArgs.Length
+        | name, _ when isEncodingAsciiGetStringCall name lastName || isEncodingAsciiGetStringCall canonicalFuncName lastName ->
+            match loweredMethodArgs () with
+            | [source; start; count] ->
+                { Expr = lowerAsciiGetStringValue source start count; Shape = StringValue }
+            | [source] when arrayElementShape source.Shape = IntValue(W8, Unsigned) ->
+                let length = { Expr = arrayLengthForShape source.Shape source.Expr; Shape = int32Shape }
+                { Expr = lowerAsciiGetStringValue source { Expr = intLit 0L; Shape = int32Shape } length; Shape = StringValue }
+            | args -> failwithf "Encoding.ASCII.GetString expected one or three arguments, got %d" args.Length
         | name, _ when isStopwatchCall "GetTimestamp" name lastName ->
             match loweredArgs with
             | [] -> { Expr = intLit 0L; Shape = int64Shape }
@@ -16789,7 +16920,7 @@ and private lowerApplication env expr =
             match eqArgs with
             | [left; right] ->
                 { Expr = eqExpr { left with Shape = StringValue } { right with Shape = StringValue }; Shape = int32Shape }
-            | [left; right; _comparison] when (methodArgumentExprs argExprs |> List.tryItem 2 |> Option.exists isOrdinalIgnoreCaseArg) ->
+            | [left; right; _comparison] when (methodArgExprs |> List.tryItem 2 |> Option.exists isOrdinalIgnoreCaseArg) ->
                 let leftLower = call "method_str_toLowerCase" [left.Expr]
                 let rightLower = call "method_str_toLowerCase" [right.Expr]
                 {
@@ -16888,39 +17019,39 @@ and private lowerApplication env expr =
             match args with
             | [value] -> charPredicateBuiltin "fsharp_char_is_hex_digit_ascii" value
             | _ -> failwithf "isHexDigit expected one argument, got %d" args.Length
-        | _, "isIdentStart" when useFcsInlineCharPredicates() && isCssParserSource ->
+        | _, "isIdentStart" when useFcsInlineCharPredicates() && isCssParserSource () ->
             match args with
             | [value] -> { Expr = orMany [charLetter value; charEq value 45L; charEq value 95L]; Shape = int32Shape }
             | _ -> failwithf "isIdentStart expected one argument, got %d" args.Length
-        | _, "isIdentStart" when useFcsCharPredicateBuiltins() && isCssParserSource ->
+        | _, "isIdentStart" when useFcsCharPredicateBuiltins() && isCssParserSource () ->
             match args with
             | [value] -> charPredicateBuiltin "fsharp_char_is_css_ident_start_ascii" value
             | _ -> failwithf "isIdentStart expected one argument, got %d" args.Length
-        | _, "isIdentStart" when useFcsInlineCharPredicates() && isHtmlParserSource ->
+        | _, "isIdentStart" when useFcsInlineCharPredicates() && isHtmlParserSource () ->
             match args with
             | [value] -> { Expr = charLetter value; Shape = int32Shape }
             | _ -> failwithf "isIdentStart expected one argument, got %d" args.Length
-        | _, "isIdentStart" when useFcsCharPredicateBuiltins() && isHtmlParserSource ->
+        | _, "isIdentStart" when useFcsCharPredicateBuiltins() && isHtmlParserSource () ->
             match args with
             | [value] -> charPredicateBuiltin "fsharp_char_is_html_ident_start_ascii" value
             | _ -> failwithf "isIdentStart expected one argument, got %d" args.Length
-        | _, "isIdentChar" when useFcsInlineCharPredicates() && isCssParserSource ->
+        | _, "isIdentChar" when useFcsInlineCharPredicates() && isCssParserSource () ->
             match args with
             | [value] -> { Expr = orMany [charLetterOrDigit value; charEq value 45L; charEq value 95L]; Shape = int32Shape }
             | _ -> failwithf "isIdentChar expected one argument, got %d" args.Length
-        | _, "isIdentChar" when useFcsCharPredicateBuiltins() && isCssParserSource ->
+        | _, "isIdentChar" when useFcsCharPredicateBuiltins() && isCssParserSource () ->
             match args with
             | [value] -> charPredicateBuiltin "fsharp_char_is_css_ident_char_ascii" value
             | _ -> failwithf "isIdentChar expected one argument, got %d" args.Length
-        | _, "isIdentChar" when useFcsInlineCharPredicates() && isHtmlParserSource ->
+        | _, "isIdentChar" when useFcsInlineCharPredicates() && isHtmlParserSource () ->
             match args with
             | [value] -> { Expr = orMany [charLetterOrDigit value; charEq value 45L; charEq value 58L; charEq value 95L]; Shape = int32Shape }
             | _ -> failwithf "isIdentChar expected one argument, got %d" args.Length
-        | _, "isIdentChar" when useFcsCharPredicateBuiltins() && isHtmlParserSource ->
+        | _, "isIdentChar" when useFcsCharPredicateBuiltins() && isHtmlParserSource () ->
             match args with
             | [value] -> charPredicateBuiltin "fsharp_char_is_html_ident_char_ascii" value
             | _ -> failwithf "isIdentChar expected one argument, got %d" args.Length
-        | _, "isAttrNameChar" when useFcsInlineCharPredicates() && isHtmlParserSource ->
+        | _, "isAttrNameChar" when useFcsInlineCharPredicates() && isHtmlParserSource () ->
             match args with
             | [value] ->
                 {
@@ -16937,7 +17068,7 @@ and private lowerApplication env expr =
                     Shape = int32Shape
                 }
             | _ -> failwithf "isAttrNameChar expected one argument, got %d" args.Length
-        | _, "isAttrNameChar" when useFcsCharPredicateBuiltins() && isHtmlParserSource ->
+        | _, "isAttrNameChar" when useFcsCharPredicateBuiltins() && isHtmlParserSource () ->
             match args with
             | [value] -> charPredicateBuiltin "fsharp_char_is_html_attr_name_ascii" value
             | _ -> failwithf "isAttrNameChar expected one argument, got %d" args.Length

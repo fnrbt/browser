@@ -2468,6 +2468,28 @@ any writer-specific shape or method cases: `parseMs=4.644s`,
 `buildMs=116.063s`, `totalMs=120.707s`, `mainFreeVars=10`; remaining free vars
 are the same host/BCL/runtime boundary items listed above.
 
+Follow-up: the remaining non-boundary items were removed without benchmark
+shortcuts. `ConcurrentDictionary<K,V>` now shares the general dictionary shape
+and constructor path, with `GetOrAdd` lowered as a normal lookup / factory /
+insert sequence over the existing dictionary representation. `Encoding.ASCII`
+`GetString(byte[])` and `GetString(byte[], int, int)` lower through the general
+F# `byte[]` load path and preserve .NET ASCII replacement behavior for bytes
+above `0x7f`; this is not a hand-shaped OpenType/Pcf tag special case. The full
+source-stack lower now reports `mainFreeVars=7`; remaining free vars are the
+real host/runtime boundary surface: `CompressionMode.Decompress`,
+`File.ReadAllBytes`, `GZipStream`, `System.Diagnostics.Process.Start`,
+`System.Diagnostics.ProcessStartInfo`, `System.IO.File.Exists`, and
+`p.StandardOutput.ReadToEnd`. Compile-speed cleanup also made application
+classification lazier: normalized method arguments are cached per application,
+regex/static path classification computes the qualified path only on matching
+guards, and source-class constructor lookup first checks cheap class-name keys.
+Latest lower-only timing after these changes is `parseMs=4.317s`,
+`buildMs=112.359s`, `totalMs=116.676s`; a phase-timed sample put
+`lower-bindings=61.326s`.
+The full entry is still not runnable until file/process/gzip are modeled as an
+explicit host boundary or moved out of the compiled slice; do not replace those
+with fake empty-file/process results.
+
 ## Parked
 
 | Topic | Resume when |
