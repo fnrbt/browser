@@ -2490,6 +2490,24 @@ The full entry is still not runnable until file/process/gzip are modeled as an
 explicit host boundary or moved out of the compiled slice; do not replace those
 with fake empty-file/process results.
 
+Follow-up on compile-iteration health: local function return-shape inference no
+longer falls back to fully lowering a local function body just to discover its
+shape. Unknown stays unknown in that analysis; the real lowering pass still
+lowers the body once. This removed an analysis/lowering phase coupling rather
+than adding a benchmark-shaped shortcut. Exposing that coupling also found a
+general dispatch bug around `truncate`: qualified `List.truncate`/`Seq.truncate`
+partial applications now use collection semantics in the apply path, while
+unqualified numeric `truncate` remains numeric. Targeted dump of
+`Browser.Cascade.matches` now shows the previous `fsharp_call(List.truncate)`
+sites as list-take loops. Final wide lower sample:
+`parseMs=3.932s`, `buildMs=113.595s`, `totalMs=117.528s`,
+`lower-bindings=60.799s`, `source-dce=13.519s`, `optimize-module=9.685s`,
+`mainFreeVars=7`. Overall wall time is noise-level versus the prior row, but
+the remaining free vars are again only the real host/runtime boundary surface:
+`CompressionMode.Decompress`, `File.ReadAllBytes`, `GZipStream`,
+`System.Diagnostics.Process.Start`, `System.Diagnostics.ProcessStartInfo`,
+`System.IO.File.Exists`, and `p.StandardOutput.ReadToEnd`.
+
 ## Parked
 
 | Topic | Resume when |

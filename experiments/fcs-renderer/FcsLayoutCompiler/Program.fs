@@ -4345,6 +4345,11 @@ let private isQualifiedListCollectionOp opName fullName =
     fullName = "List." + opName
     || fullName.EndsWith(".List." + opName, StringComparison.Ordinal)
 
+let private isQualifiedListOrSeqCollectionOp opName fullName =
+    isQualifiedListCollectionOp opName fullName
+    || fullName = "Seq." + opName
+    || fullName.EndsWith(".Seq." + opName, StringComparison.Ordinal)
+
 let private isMapOp opName fullName lastName =
     fullName = "Map." + opName
     || fullName.EndsWith(".Map." + opName, StringComparison.Ordinal)
@@ -6873,7 +6878,7 @@ and private lowerLetOrUse env expr =
                             let shape =
                                 match inferred with
                                 | UnknownValue when fn.IsMatchLambdaFunction -> UnknownValue
-                                | UnknownValue -> (lowerExprWithShape fnEnv fn.Body).Shape
+                                | UnknownValue -> UnknownValue
                                 | shape -> shape
                             match shape with
                             | UnknownValue -> None
@@ -11744,7 +11749,9 @@ and private lowerApplyFunctionExpr env fnExpr (extraArgs: LoweredExpr list) =
             lowerMathRoundValue value
         | "round", [], [value] ->
             lowerMathRoundValue value
-        | "truncate", [], [value] ->
+        | "truncate", [countExpr], [source] when isQualifiedListOrSeqCollectionOp "truncate" funcName || isQualifiedListOrSeqCollectionOp "truncate" canonicalFuncName || isListShape source.Shape ->
+            lowerListTakeValue (lowerExprWithShape env countExpr) source
+        | "truncate", [], [value] when not (isQualifiedListOrSeqCollectionOp "truncate" funcName || isQualifiedListOrSeqCollectionOp "truncate" canonicalFuncName) ->
             lowerMathTruncateValue value
         | "Combine", [], args when isHashCodeCombineCall funcName lastName || isHashCodeCombineCall canonicalFuncName lastName ->
             lowerHashCodeCombineValue args
@@ -11871,7 +11878,7 @@ and private lowerApplyFunctionExpr env fnExpr (extraArgs: LoweredExpr list) =
             lowerListTakeValue (lowerExprWithShape env countExpr) source
         | name, [countExpr], [source] when (name = "Array.truncate" || name.EndsWith(".Array.truncate", StringComparison.Ordinal) || (lastName = "truncate" && isFSharpArrayShape source.Shape)) ->
             lowerArrayTruncateValue (lowerExprWithShape env countExpr) source
-        | name, [countExpr], [source] when isQualifiedListCollectionOp "truncate" name || (lastName = "truncate" && isListShape source.Shape) ->
+        | name, [countExpr], [source] when isQualifiedListOrSeqCollectionOp "truncate" name || (lastName = "truncate" && isListShape source.Shape) ->
             lowerListTakeValue (lowerExprWithShape env countExpr) source
         | name, [countExpr], [source] when isCollectionOp "skip" name lastName ->
             lowerListSkipValue (lowerExprWithShape env countExpr) source
@@ -11970,7 +11977,9 @@ and private lowerApplyFunctionExpr env fnExpr (extraArgs: LoweredExpr list) =
                 lowerMathRoundValue value
             | "round", [value] ->
                 lowerMathRoundValue value
-            | "truncate", [value] ->
+            | "truncate", [count; source] when isQualifiedListOrSeqCollectionOp "truncate" funcName || isQualifiedListOrSeqCollectionOp "truncate" canonicalFuncName || isListShape source.Shape ->
+                lowerListTakeValue count source
+            | "truncate", [value] when not (isQualifiedListOrSeqCollectionOp "truncate" funcName || isQualifiedListOrSeqCollectionOp "truncate" canonicalFuncName) ->
                 lowerMathTruncateValue value
             | mathName, [value] when shouldLowerUnaryFloatMath env funcName canonicalFuncName mathName ->
                 lowerUnaryFloatMathValue mathName value
@@ -17440,6 +17449,16 @@ and private lowerApplication env expr =
             match loweredArgs with
             | [value] -> lowerMathRoundValue value
             | _ -> failwithf "round expected one argument, got %d" loweredArgs.Length
+        | name, _ when isQualifiedListOrSeqCollectionOp "truncate" name || (lastName = "truncate" && loweredArgs.Length = 2 && isListShape loweredArgs.[1].Shape) ->
+            match loweredArgs with
+            | [count; source] -> lowerListTakeValue count source
+            | [count] when isQualifiedListOrSeqCollectionOp "truncate" name ->
+                let countId = freshIdent "partial_list_truncate_count"
+                let listId = freshIdent "partial_list_truncate"
+                let source = { Expr = HL.Var listId; Shape = ListValue UnknownValue }
+                let countValue = { count with Expr = HL.Var countId }
+                { Expr = closureValueWithBindings "partial_list_truncate_fn" [countId, count.Expr] [listId] (lowerListTakeValue countValue source).Expr; Shape = UnknownValue }
+            | _ -> failwithf "List.truncate expected one or two arguments, got %d" loweredArgs.Length
         | _, "truncate" ->
             match loweredArgs with
             | [value] -> lowerMathTruncateValue value
@@ -17713,10 +17732,10 @@ and private lowerApplication env expr =
                 let countValue = { count with Expr = HL.Var countId }
                 { Expr = closureValueWithBindings "partial_list_take_fn" [countId, count.Expr] [listId] (lowerListTakeValue countValue source).Expr; Shape = UnknownValue }
             | _ -> failwithf "List.take expected one or two arguments, got %d" loweredArgs.Length
-        | name, _ when isQualifiedListCollectionOp "truncate" name || (lastName = "truncate" && loweredArgs.Length = 2 && isListShape loweredArgs.[1].Shape) ->
+        | name, _ when isQualifiedListOrSeqCollectionOp "truncate" name || (lastName = "truncate" && loweredArgs.Length = 2 && isListShape loweredArgs.[1].Shape) ->
             match loweredArgs with
             | [count; source] -> lowerListTakeValue count source
-            | [count] when isQualifiedListCollectionOp "truncate" name ->
+            | [count] when isQualifiedListOrSeqCollectionOp "truncate" name ->
                 let countId = freshIdent "partial_list_truncate_count"
                 let listId = freshIdent "partial_list_truncate"
                 let source = { Expr = HL.Var listId; Shape = ListValue UnknownValue }
