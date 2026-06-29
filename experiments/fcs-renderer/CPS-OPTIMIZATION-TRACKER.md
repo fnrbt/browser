@@ -2527,6 +2527,29 @@ remaining top self-time buckets are now the large application dispatch chain,
 and `htmlLayoutCssFirstDeclarationValue0Bench 10000` remained
 `34314292086`.
 
+Follow-up on the text/layout boundary: layout-time text measurement now goes
+through `Browser.TextMetrics`, a deterministic resource-free implementation
+that does not touch `engine/FontCache.fs`, `Renderer.Text`, OpenType, gzip, file
+I/O, or `fc-match`. `MathLayout` also stopped shaping glyphs during layout; it
+emits backend-neutral `SetFont`/`FillText` draw ops and leaves real glyph
+shaping to paint/rendering. This is an engine boundary cleanup, not a benchmark
+stub: the compiled document/layout slice should not synchronously load fonts or
+spawn host processes. The final wide lower-only sample over
+`htmlLayoutWithUaBench 1` with the full engine/text/renderer source list is
+`parseMs=4.156s`, `buildMs=63.727s`, `totalMs=67.884s`,
+`lower-bindings=30.528s`, `optimize-module=7.116s`, kept source bindings
+`643/3250`, reachable functions `549`, and `mainFreeVars=0`. This is the first
+wide `htmlLayoutWithUaBench` lower sample in this series with no unmanaged host
+free vars.
+
+Runtime caveat: generated execution for the same broad entry still does not
+return promptly. Both dynamic-provider and direct `TextMetrics` variants reached
+heap initialization and then consumed minutes of CPU for a single iteration
+before being interrupted, so the current reliable measurement here is
+compile/reachability only. The matching .NET one-iteration yardstick was
+`5.157ms` with checksum `304093`; do not report an FCS throughput number for the
+wide entry until the generated-runtime issue is isolated on a smaller repro.
+
 ## Parked
 
 | Topic | Resume when |

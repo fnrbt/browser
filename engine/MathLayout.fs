@@ -204,21 +204,15 @@ let private makeStyle (ctx: MathContext) : Browser.Style.Style =
 
 let private measureText (ctx: MathContext) (text: string) : float =
     let style = makeStyle ctx
-    Browser.FontCache.measureTextForStyle style text
+    Browser.TextMetrics.measureTextForStyle style text
 
-let private textMetrics (ctx: MathContext) : Browser.FontCache.ScaledMetrics =
+let private textMetrics (ctx: MathContext) : Browser.TextMetrics.ScaledMetrics =
     let style = makeStyle ctx
-    Browser.FontCache.metricsForStyle style
+    Browser.TextMetrics.metricsForStyle style
 
-let private shapeText (ctx: MathContext) (text: string) (x: float) (y: float) : DrawOp list =
-#if !FABLE_COMPILER
-    match Browser.FontCache.shapeForRendering ctx.Families ctx.FontSize ctx.Weight ctx.Italic text x y with
-    | Some run ->
-        [ DrawGlyphs(run.GlyphIds, run.Positions, [run.UsedFontFamily], ctx.FontSize, ctx.Weight, ctx.Italic, text) ]
-    | None ->
-#endif
-        [ SetFont(ctx.Families, ctx.FontSize, ctx.Weight, ctx.Italic)
-          FillText(text, x, y) ]
+let private textOps (ctx: MathContext) (text: string) (x: float) (y: float) : DrawOp list =
+    [ SetFont(ctx.Families, ctx.FontSize, ctx.Weight, ctx.Italic)
+      FillText(text, x, y) ]
 
 /// Create a MathBox from text content.
 let private textBox (ctx: MathContext) (text: string) : MathBox =
@@ -231,7 +225,7 @@ let private textBox (ctx: MathContext) (text: string) : MathBox =
         let descent = abs m.Descender
         let ops =
             [ SetFillColor ctx.Color ]
-            @ shapeText ctx text 0.0 0.0
+            @ textOps ctx text 0.0 0.0
         { Width = w; Ascent = ascent; Descent = descent; Ops = ops }
 
 /// Empty box (for missing children, etc.)
@@ -930,12 +924,21 @@ and private layoutElement (node: DomNode) (ctx: MathContext) : MathBox =
 // ── Context builder ────────────────────────────────────────────────────
 
 let private ctxFromStyle (style: Browser.Style.Style) : MathContext =
+    let weight =
+        match style.FontWeight with
+        | Browser.Style.Normal -> 400
+        | Browser.Style.Bold -> 700
+        | Browser.Style.Weight w -> w
+    let italic =
+        match style.FontStyle with
+        | Browser.Style.Italic | Browser.Style.Oblique -> true
+        | Browser.Style.NormalStyle -> false
     let ctx = {
         FontSize = style.FontSize
         Color = style.Color
         Families = if style.FontFamily.IsEmpty then ["serif"] else style.FontFamily
-        Weight = Browser.FontCache.styleWeight style.FontWeight
-        Italic = Browser.FontCache.styleItalic style.FontStyle
+        Weight = weight
+        Italic = italic
         DisplayStyle = false
     }
     ctx

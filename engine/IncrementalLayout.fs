@@ -72,7 +72,7 @@ let measureText (style: Style.Style) (text: string) (availWidth: float) : float 
     (width, height)
 
 let private inlineSpaceAdvance (style: Style.Style) : float =
-    let measured = Browser.FontCache.measureTextForStyle style " "
+    let measured = Browser.TextMetrics.measureTextForStyle style " "
     let baseAdvance = if measured > 0.0 then measured else style.FontSize * 0.25
     baseAdvance + (style.WordSpacing |> Option.defaultValue 0.0)
 
@@ -503,7 +503,7 @@ let rec flattenInlineContent (children: MLayoutBox list) : MLayoutBox list =
                 let parts = (TextLayout.expandTabs child.style.TabSize text).Split('\n')
                 let result = ResizeArray<MLayoutBox>()
                 let lh = child.style.FontSize * (child.style.LineHeight |> Option.defaultValue 1.15)
-                let baseSpace = max 0.0 (Browser.FontCache.measureTextForStyle child.style "x x" - Browser.FontCache.measureTextForStyle child.style "xx")
+                let baseSpace = max 0.0 (Browser.TextMetrics.measureTextForStyle child.style "x x" - Browser.TextMetrics.measureTextForStyle child.style "xx")
                 let spaceAdvance = baseSpace + (child.style.WordSpacing |> Option.defaultValue 0.0)
                 for i in 0 .. parts.Length - 1 do
                     let line = parts.[i]
@@ -529,7 +529,7 @@ let rec flattenInlineContent (children: MLayoutBox list) : MLayoutBox list =
                 let parts = (TextLayout.expandTabs child.style.TabSize text).Split('\n')
                 let result = ResizeArray<MLayoutBox>()
                 let lh = child.style.FontSize * (child.style.LineHeight |> Option.defaultValue 1.15)
-                let baseSpace = max 0.0 (Browser.FontCache.measureTextForStyle child.style "x x" - Browser.FontCache.measureTextForStyle child.style "xx")
+                let baseSpace = max 0.0 (Browser.TextMetrics.measureTextForStyle child.style "x x" - Browser.TextMetrics.measureTextForStyle child.style "xx")
                 let spaceAdvance = baseSpace + (child.style.WordSpacing |> Option.defaultValue 0.0)
                 for i in 0 .. parts.Length - 1 do
                     let line = parts.[i]
@@ -557,7 +557,7 @@ let rec flattenInlineContent (children: MLayoutBox list) : MLayoutBox list =
                 let parts = text.Split('\n')
                 let result = ResizeArray<MLayoutBox>()
                 let lh = child.style.FontSize * (child.style.LineHeight |> Option.defaultValue 1.15)
-                let baseSpace = max 0.0 (Browser.FontCache.measureTextForStyle child.style "x x" - Browser.FontCache.measureTextForStyle child.style "xx")
+                let baseSpace = max 0.0 (Browser.TextMetrics.measureTextForStyle child.style "x x" - Browser.TextMetrics.measureTextForStyle child.style "xx")
                 let spaceAdvance = baseSpace + (child.style.WordSpacing |> Option.defaultValue 0.0)
                 for i in 0 .. parts.Length - 1 do
                     let words = parts.[i].Split([|' '; '\t'; '\r'|], System.StringSplitOptions.RemoveEmptyEntries)
@@ -765,7 +765,7 @@ let createPseudoElementBox (pseudoStyle: Style.Style) (text: string) (availWidth
 /// half a leading below the top — matching Paint's text baseline. Half-leading is
 /// negative when the font is taller than the line height.
 let textBaseline (style: Style.Style) : float =
-    let metrics = Browser.FontCache.metricsForStyle style
+    let metrics = Browser.TextMetrics.metricsForStyle style
     let fontHeight = metrics.Ascender + abs metrics.Descender
     let lineHeight = style.FontSize * (style.LineHeight |> Option.defaultValue 1.15)
     metrics.Ascender + (lineHeight - fontHeight) / 2.0
@@ -785,7 +785,7 @@ let rec minContentInlineSize (b: MLayoutBox) : float =
         match b.text with
         | Some text ->
             let words = text.Split([| ' '; '\t'; '\n'; '\r' |], System.StringSplitOptions.RemoveEmptyEntries)
-            words |> Array.fold (fun acc w -> max acc (Browser.FontCache.measureTextForStyle b.style w)) 0.0
+            words |> Array.fold (fun acc w -> max acc (Browser.TextMetrics.measureTextForStyle b.style w)) 0.0
         | None -> 0.0
     elif isReplacedTag b.tag then b.width
     else
@@ -824,7 +824,7 @@ type LineBoxWithPosition = {
 /// (CSS Text §6 forbids breaking before the first char). No-op for ≤1-char text.
 let private charBreakTextBox (box: MLayoutBox) (maxW: float) : MLayoutBox list =
     let text = box.text |> Option.defaultValue ""
-    let measure (s: string) = Browser.FontCache.measureTextForStyle box.style s
+    let measure (s: string) = Browser.TextMetrics.measureTextForStyle box.style s
     // Shared with the pure-text path (TextLayout.splitAtCharBoundaries) so break-all behaves
     // identically in both line engines.
     match TextLayout.splitAtCharBoundaries measure text maxW with
@@ -840,7 +840,7 @@ let private breakAtOpportunities (box: MLayoutBox) : MLayoutBox list =
     // hyphen/solidus/soft-hyphen breaking matches in both line engines.
     match TextLayout.splitAtBreakOpportunities box.style.Hyphens text with
     | [piece] when not piece.DiscretionaryHyphenAfter ->
-        [{ box with text = Some piece.Text; width = Browser.FontCache.measureTextForStyle box.style piece.Text }]
+        [{ box with text = Some piece.Text; width = Browser.TextMetrics.measureTextForStyle box.style piece.Text }]
     | pieces ->
         pieces
         |> List.map (fun piece ->
@@ -852,7 +852,7 @@ let private breakAtOpportunities (box: MLayoutBox) : MLayoutBox list =
             { box with
                 text = Some piece.Text
                 attrs = attrs
-                width = Browser.FontCache.measureTextForStyle box.style piece.Text })
+                width = Browser.TextMetrics.measureTextForStyle box.style piece.Text })
 
 let buildLineBoxesWithFloatsAndLast
     (children: MLayoutBox list)
@@ -1024,7 +1024,7 @@ let buildLineBoxesWithFloatsAndLast
                     else (0.0, 0.0)
                 let breakSuffix =
                     if child.tag = "text" && child.attrs |> Map.containsKey "__browser-discretionary-hyphen-after" then
-                        let hyphenWidth = Browser.FontCache.measureTextForStyle child.style "-"
+                        let hyphenWidth = Browser.TextMetrics.measureTextForStyle child.style "-"
                         Some (TextRun ("-", child.style, hyphenWidth, childHeight, childBaseline, child.nodeId), hyphenWidth)
                     else None
                 Some { Width = childWidth; MarginLeft = marginLeft; MarginRight = marginRight
@@ -4560,7 +4560,7 @@ let rec private layoutIncrementalWithBidi
                             16.0 + padding.Left + padding.Right + borderH
                         elif inputType = "submit" || inputType = "button" || inputType = "reset" then
                             let label = attrs.TryFind "value" |> Option.defaultValue (if inputType = "reset" then "Reset" elif inputType = "submit" then "Submit" else "")
-                            let textW = Browser.FontCache.measureTextForStyle style label
+                            let textW = Browser.TextMetrics.measureTextForStyle style label
                             textW + 16.0 + padding.Left + padding.Right + borderH
                         else
                             // Default intrinsic width for text/password/etc: ~173px
@@ -4583,7 +4583,7 @@ let rec private layoutIncrementalWithBidi
                         | BorderBox -> w
                     | None ->
                         let cols = attrs.TryFind "cols" |> Option.bind (fun s -> try Some (float s) with _ -> None) |> Option.defaultValue 20.0
-                        let charW = Browser.FontCache.measureTextForStyle style "m"
+                        let charW = Browser.TextMetrics.measureTextForStyle style "m"
                         cols * charW + padding.Left + padding.Right + borderH
                 elif tag = "select" then
                     match style.Width with

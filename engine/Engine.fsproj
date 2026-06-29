@@ -20,6 +20,7 @@
     <Compile Include="Query.fs" />
     <Compile Include="BoxModel.fs" />
     <Compile Include="Style.fs" />
+    <Compile Include="TextMetrics.fs" />
     <Compile Include="Transition.fs" />
     <Compile Include="Units.fs" />
     <Compile Include="Cascade.fs" />

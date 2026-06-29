@@ -355,7 +355,7 @@ let stripSoftHyphens (text: string) : string =
 
 /// Measure base text width (without letter-spacing)
 let private measureBaseWidth (style: Style) (text: string) : float =
-    Browser.FontCache.measureTextForStyle style (stripSoftHyphens text)
+    Browser.TextMetrics.measureTextForStyle style (stripSoftHyphens text)
 
 /// Measure word/segment dimensions
 let measureWord (style: Style) (word: string) : Word =
@@ -609,7 +609,7 @@ let layoutSegmentsWithBreak (segments: MeasuredSegment list) (maxWidth: float) (
     let baseSpaceWidth =
         match style with
         | Some s ->
-            let measured = Browser.FontCache.measureTextForStyle s " "
+            let measured = Browser.TextMetrics.measureTextForStyle s " "
             if measured > 0.0 then measured else s.FontSize * 0.25
         | None ->
             segments |> List.tryHead |> Option.map (fun s -> if s.Width > 0.0 then s.Width * 0.3 else 5.0) |> Option.defaultValue 5.0
@@ -619,7 +619,7 @@ let layoutSegmentsWithBreak (segments: MeasuredSegment list) (maxWidth: float) (
     let charWidth =
         match style with
         | Some s ->
-            let sampleWidth = Browser.FontCache.measureTextForStyle s "x"
+            let sampleWidth = Browser.TextMetrics.measureTextForStyle s "x"
             if sampleWidth > 0.0 then sampleWidth else s.FontSize * 0.6
         | None -> 9.6
     let letterSpacing = style |> Option.bind (fun s -> s.LetterSpacing) |> Option.defaultValue 0.0
