@@ -5,6 +5,7 @@ open Js.IR.Linearity
 open Js.IR.Types
 
 module CPS = Js.IR.CpsConvert
+module HL = Js.IR.HighLang
 
 let private withEnv name value f =
     let old = System.Environment.GetEnvironmentVariable name
@@ -21,6 +22,44 @@ let private expect label condition =
     else
         printfn "  FAIL: %s" label
         1
+
+let private cpsBuiltin domain name =
+    CPS.CpsSemanticBuiltin(HL.semanticBuiltinRef domain name)
+
+let private fsharpCpsBuiltin name =
+    cpsBuiltin HL.FSharpSemantics name
+
+let private testCpsBuiltinRejectedBeforeLinearization () =
+    let rejectsLegacy =
+        try
+            linearizePrim (CPS.CpsBuiltin "method_str_slice") |> ignore
+            false
+        with _ ->
+            true
+    let explicitPrim = linearizePrim (cpsBuiltin HL.JavaScriptSemantics "method_str_slice")
+    expect
+        "linear CPS rejects legacy CPS builtins and accepts explicit semantic primitives"
+        (rejectsLegacy
+         && (match explicitPrim with
+             | LSemanticBuiltin({ Domain = HL.JavaScriptSemantics; Name = "method_str_slice" }) ->
+                 true
+             | _ ->
+                 false))
+
+let private testCpsSemanticBuiltinMismatchRejectedBeforeLinearization () =
+    let mismatchRejected =
+        try
+            linearizePrim (CPS.CpsSemanticBuiltin({ Domain = HL.JavaScriptSemantics; Name = "fsharp_array_len_smi" })) |> ignore
+            false
+        with _ ->
+            true
+    let validPreserved =
+        match linearizePrim (CPS.CpsSemanticBuiltin({ Domain = HL.FSharpSemantics; Name = "fsharp_array_len_smi" })) with
+        | LSemanticBuiltin({ Domain = HL.FSharpSemantics; Name = "fsharp_array_len_smi" }) -> true
+        | _ -> false
+    expect
+        "linear CPS rejects mismatched semantic builtin domains before linearization"
+        (mismatchRejected && validPreserved)
 
 let rec private countContDef target expr =
     match expr with
@@ -52,7 +91,11 @@ let rec private countContDef target expr =
     | LLetAwait(_, _, _, _, body)
     | LCall(_, _, _, body)
     | LCallIndirect(_, _, _, body)
-    | LClosureCall(_, _, _, body) ->
+    | LJsCall(_, _, _, body)
+    | LJsCallIndirect(_, _, _, body)
+    | LJsClosureCall(_, _, _, body)
+    | LInternalClosureCall(_, _, _, body)
+    | LFSharpClosureCall(_, _, _, body) ->
         countContDef target body
     | LIfJsBool(_, thn, els)
     | LIfRawBool(_, thn, els) ->
@@ -99,7 +142,11 @@ let rec private countAppCont target expr =
     | LLetAwait(_, _, _, _, body)
     | LCall(_, _, _, body)
     | LCallIndirect(_, _, _, body)
-    | LClosureCall(_, _, _, body) ->
+    | LJsCall(_, _, _, body)
+    | LJsCallIndirect(_, _, _, body)
+    | LJsClosureCall(_, _, _, body)
+    | LInternalClosureCall(_, _, _, body)
+    | LFSharpClosureCall(_, _, _, body) ->
         countAppCont target body
     | LIfJsBool(_, thn, els)
     | LIfRawBool(_, thn, els) ->
@@ -144,7 +191,11 @@ let rec private countDrop target expr =
     | LLetAwait(_, _, _, _, body)
     | LCall(_, _, _, body)
     | LCallIndirect(_, _, _, body)
-    | LClosureCall(_, _, _, body) ->
+    | LJsCall(_, _, _, body)
+    | LJsCallIndirect(_, _, _, body)
+    | LJsClosureCall(_, _, _, body)
+    | LInternalClosureCall(_, _, _, body)
+    | LFSharpClosureCall(_, _, _, body) ->
         countDrop target body
     | LIfJsBool(_, thn, els)
     | LIfRawBool(_, thn, els) ->
@@ -159,10 +210,15 @@ let rec private countDrop target expr =
     | LHalt _ ->
         0
 
+let private samePrimForTest target prim =
+    match lprimBuiltinName target, lprimBuiltinName prim with
+    | Some targetName, Some primName -> targetName = primName
+    | _ -> prim = target
+
 let rec private countPrim target expr =
     match expr with
     | LLetPrim(_, prim, _, body) ->
-        (if prim = target then 1 else 0) + countPrim target body
+        (if samePrimForTest target prim then 1 else 0) + countPrim target body
     | LLetCont(_, _, _, contBody, body) ->
         countPrim target contBody + countPrim target body
     | LLetVal(_, _, body)
@@ -190,7 +246,11 @@ let rec private countPrim target expr =
     | LLetAwait(_, _, _, _, body)
     | LCall(_, _, _, body)
     | LCallIndirect(_, _, _, body)
-    | LClosureCall(_, _, _, body) ->
+    | LJsCall(_, _, _, body)
+    | LJsCallIndirect(_, _, _, body)
+    | LJsClosureCall(_, _, _, body)
+    | LInternalClosureCall(_, _, _, body)
+    | LFSharpClosureCall(_, _, _, body) ->
         countPrim target body
     | LIfJsBool(_, thn, els)
     | LIfRawBool(_, thn, els) ->
@@ -248,7 +308,11 @@ let rec private tryFindContParams target expr =
     | LLetAwait(_, _, _, _, body)
     | LCall(_, _, _, body)
     | LCallIndirect(_, _, _, body)
-    | LClosureCall(_, _, _, body) ->
+    | LJsCall(_, _, _, body)
+    | LJsCallIndirect(_, _, _, body)
+    | LJsClosureCall(_, _, _, body)
+    | LInternalClosureCall(_, _, _, body)
+    | LFSharpClosureCall(_, _, _, body) ->
         tryFindContParams target body
     | LIfJsBool(_, thn, els)
     | LIfRawBool(_, thn, els) ->
@@ -491,8 +555,12 @@ let private testPredicateCompareDoesNotCrossEffectfulPrim () =
         withEnv "JS_LINEAR_PRED_BRANCH" "1" (fun () -> optimizeLinearPredicateBranchesWithStats program)
     let keptShape =
         match optimized.Main with
-        | LLetPrim(cond, prim, _, LLetPrim(effectVar, LBuiltin "store_exn_value", _, LIfRawBool(LVar condUse, _, _))) ->
-            cond = c && condUse = c && prim = cmp && effectVar = effect
+        | LLetPrim(cond, prim, _, LLetPrim(effectVar, effectPrim, _, LIfRawBool(LVar condUse, _, _))) ->
+            cond = c
+            && condUse = c
+            && prim = cmp
+            && effectVar = effect
+            && lprimBuiltinName effectPrim = Some "store_exn_value"
         | _ ->
             false
 
@@ -519,15 +587,15 @@ let private testFieldForwardingPreservesFactsAcrossUncheckedStringRead () =
                     CPS.CpsConst 200L,
                     CPS.CpsLetPrim(
                         first,
-                        CPS.CpsBuiltin "fsharp_private_field_get_smi_unchecked",
+                        fsharpCpsBuiltin "fsharp_private_field_get_smi_unchecked",
                         [CPS.CpsVar obj; CPS.CpsConst 1L],
                         CPS.CpsLetPrim(
                             len,
-                            CPS.CpsBuiltin "fsharp_string_length_unchecked_value",
+                            fsharpCpsBuiltin "fsharp_string_length_unchecked_value",
                             [CPS.CpsVar text],
                             CPS.CpsLetPrim(
                                 second,
-                                CPS.CpsBuiltin "fsharp_private_field_get_smi_unchecked",
+                                fsharpCpsBuiltin "fsharp_private_field_get_smi_unchecked",
                                 [CPS.CpsVar obj; CPS.CpsConst 1L],
                                 CPS.CpsLetPrim(
                                     sum,
@@ -550,11 +618,11 @@ let private testFreshFSharpArrayProjectionForwards () =
           Main =
             CPS.CpsLetPrim(
                 arr,
-                CPS.CpsBuiltin "fsharp_array_new:gc=0",
+                fsharpCpsBuiltin "fsharp_array_new:gc=0",
                 [CPS.CpsConst 11L; CPS.CpsConst 22L],
                 CPS.CpsLetPrim(
                     value,
-                    CPS.CpsBuiltin "fsharp_array_get_index",
+                    fsharpCpsBuiltin "fsharp_array_get_index",
                     [CPS.CpsVar arr; CPS.CpsConst 1L],
                     CPS.CpsHalt(CPS.CpsVar value))) }
     let optimized =
@@ -575,11 +643,11 @@ let private testFreshFSharpArrayKnownLengthProjectionForwards () =
           Main =
             CPS.CpsLetPrim(
                 arr,
-                CPS.CpsBuiltin "fsharp_array_new:gc=0",
+                fsharpCpsBuiltin "fsharp_array_new:gc=0",
                 [CPS.CpsConst 11L; CPS.CpsConst 22L],
                 CPS.CpsLetPrim(
                     value,
-                    CPS.CpsBuiltin "fsharp_array_get_index_raw_known_length",
+                    fsharpCpsBuiltin "fsharp_array_get_index_raw_known_length",
                     [CPS.CpsVar arr; CPS.CpsConst 1L; CPS.CpsConst 2L],
                     CPS.CpsHalt(CPS.CpsVar value))) }
     let optimized =
@@ -600,11 +668,11 @@ let private testFreshFSharpArrayLengthForwards () =
           Main =
             CPS.CpsLetPrim(
                 arr,
-                CPS.CpsBuiltin "fsharp_array_new:gc=0",
+                fsharpCpsBuiltin "fsharp_array_new:gc=0",
                 [CPS.CpsConst 11L; CPS.CpsConst 22L],
                 CPS.CpsLetPrim(
                     len,
-                    CPS.CpsBuiltin "fsharp_array_len_smi",
+                    fsharpCpsBuiltin "fsharp_array_len_smi",
                     [CPS.CpsVar arr],
                     CPS.CpsHalt(CPS.CpsVar len))) }
     let optimized =
@@ -626,11 +694,11 @@ let private testFreshFSharpPrivateUncheckedFieldGetForwards () =
           Main =
             CPS.CpsLetPrim(
                 tuple,
-                CPS.CpsBuiltin "fsharp_tuple_new:gc=0",
+                fsharpCpsBuiltin "fsharp_tuple_new:gc=0",
                 [CPS.CpsConst 11L; CPS.CpsConst 22L],
                 CPS.CpsLetPrim(
                     value,
-                    CPS.CpsBuiltin "fsharp_private_immutable_field_get_unchecked",
+                    fsharpCpsBuiltin "fsharp_private_immutable_field_get_unchecked",
                     [CPS.CpsVar tuple; CPS.CpsConst 1L],
                     CPS.CpsHalt(CPS.CpsVar value))) }
     let optimized =
@@ -652,11 +720,11 @@ let private testFreshFSharpPrivateUnionTagForwards () =
           Main =
             CPS.CpsLetPrim(
                 union,
-                CPS.CpsBuiltin "fsharp_union_new:Test.Union:Case:gc=0",
+                fsharpCpsBuiltin "fsharp_union_new:Test.Union:Case:gc=0",
                 [CPS.CpsConst 33L; CPS.CpsConst 44L],
                 CPS.CpsLetPrim(
                     tag,
-                    CPS.CpsBuiltin "fsharp_private_union_tag",
+                    fsharpCpsBuiltin "fsharp_private_union_tag",
                     [CPS.CpsVar union],
                     CPS.CpsHalt(CPS.CpsVar tag))) }
     let optimized =
@@ -702,9 +770,10 @@ let private testLoopInvariantStringLengthHoist () =
 
     let hoisted =
         match optimized.Main with
-        | LLetPrim(len', LBuiltin "fsharp_string_length_unchecked_value", [LVar text'],
+        | LLetPrim(len', lenPrim, [LVar text'],
             LLetCont(k', [i'], OneShot, contBody, LAppCont(kCall, [LConst 0L]))) ->
             len' = len
+            && lprimBuiltinName lenPrim = Some "fsharp_string_length_unchecked_value"
             && k' = k
             && i' = i
             && kCall = k
@@ -754,7 +823,9 @@ let private testLoopVariantStringLengthNotHoisted () =
 
 let runAll () =
     printfn "  Linear CPS Optimize Tests"
-    [ testContinuationEtaForwarding
+    [ testCpsBuiltinRejectedBeforeLinearization
+      testCpsSemanticBuiltinMismatchRejectedBeforeLinearization
+      testContinuationEtaForwarding
       testContinuationEtaForwardingThroughAlias
       testCatchHandlerContinuationsArePreserved
       testAddressTakenContinuationIsPreserved

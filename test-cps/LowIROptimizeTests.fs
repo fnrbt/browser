@@ -6,6 +6,10 @@ open Js.IR.Types
 
 module L = Js.IR.Linearity
 module Lower = Js.IR.LowerToLowIR
+module HL = Js.IR.HighLang
+
+let private lFSharpBuiltin name =
+    L.LSemanticBuiltin(HL.semanticBuiltinRef HL.FSharpSemantics name)
 
 let private withEnv name value f =
     let old = System.Environment.GetEnvironmentVariable name
@@ -23,11 +27,16 @@ let private expect label condition =
         printfn "  FAIL: %s" label
         1
 
+let private samePrimForTest expected actual =
+    match primopBuiltinName expected, primopBuiltinName actual with
+    | Some expectedName, Some actualName -> expectedName = actualName
+    | _ -> expected = actual
+
 let private countPrim prim expr =
     let rec go e =
         match e with
         | LetPrim(_, prim', _, body) ->
-            (if prim' = prim then 1 else 0) + go body
+            (if samePrimForTest prim prim' then 1 else 0) + go body
         | LetAtom(_, _, body)
         | LetLoad(_, _, _, body)
         | Store(_, _, _, body)
@@ -522,6 +531,56 @@ let private optimize body =
         let optimized, stats = optimizeProgramWithStats program
         optimized.Main, stats)
 
+let private testLowBuiltinRewriteUsesExplicitFSharpReplacementDomain () =
+    let original = LowSemanticBuiltin({ Domain = Js.IR.HighLang.FSharpSemantics; Name = "fsharp_array_get_index_raw" })
+    let rewritten = lowBuiltinLike original "fsharp_array_get_index_raw_unchecked"
+    expect
+        "LowIR F# builtin rewrites create explicit F# semantic replacements"
+        (primopBuiltinName rewritten = Some "fsharp_array_get_index_raw_unchecked"
+         && primopSemanticDomain rewritten = Js.IR.HighLang.FSharpSemantics)
+
+let private testLowIRRejectsSemanticBuiltinDomainMismatchBeforeNormalization () =
+    let body =
+        LetPrim(
+            1,
+            LowSemanticBuiltin({ Domain = Js.IR.HighLang.JavaScriptSemantics; Name = "fsharp_array_len_smi" }),
+            [Vreg 0],
+            Return(Vreg 1))
+    let valid =
+        LetPrim(
+            1,
+            LowSemanticBuiltin({ Domain = Js.IR.HighLang.FSharpSemantics; Name = "fsharp_array_len_smi" }),
+            [Vreg 0],
+            Return(Vreg 1))
+    let mismatchRejected =
+        try
+            normalizeSemanticBuiltins body |> ignore
+            false
+        with _ ->
+            true
+    let validNormalized =
+        match normalizeSemanticBuiltins valid with
+        | LetPrim(_, LowBuiltin "fsharp_array_len_smi", _, _) -> true
+        | _ -> false
+    expect
+        "LowIR rejects mismatched semantic builtin domains before codegen normalization"
+        (mismatchRejected && validNormalized)
+
+let private testLinearSemanticBuiltinMismatchRejectedBeforeLowIR () =
+    let mismatchRejected =
+        try
+            Lower.lowerPrim (L.LSemanticBuiltin({ Domain = HL.JavaScriptSemantics; Name = "fsharp_array_len_smi" })) |> ignore
+            false
+        with _ ->
+            true
+    let validLowered =
+        match Lower.lowerPrim (L.LSemanticBuiltin({ Domain = HL.FSharpSemantics; Name = "fsharp_array_len_smi" })) with
+        | LowSemanticBuiltin({ Domain = HL.FSharpSemantics; Name = "fsharp_array_len_smi" }) -> true
+        | _ -> false
+    expect
+        "LowIR lowering rejects mismatched linear semantic builtin domains"
+        (mismatchRejected && validLowered)
+
 let private wholeProgramContract pinnedFunctions pinnedRuntime =
     { ProgramOptimizationContract.openWorld with
         WholeProgram = true
@@ -613,18 +672,18 @@ let private testLinearCseUncheckedStringChar () =
                     L.LConst 0L,
                     L.LLetPrim(
                         first,
-                        L.LBuiltin "fsharp_string_char_code_at_unchecked",
+                        lFSharpBuiltin "fsharp_string_char_code_at_unchecked",
                         [L.LVar text; L.LVar index],
                         L.LLetPrim(
                             isWs,
-                            L.LBuiltin "fsharp_char_is_whitespace_ascii",
+                            lFSharpBuiltin "fsharp_char_is_whitespace_ascii",
                             [L.LVar first],
                             L.LIfRawBool(
                                 L.LVar isWs,
                                 L.LHalt(L.LVar first),
                                 L.LLetPrim(
                                     second,
-                                    L.LBuiltin "fsharp_string_char_code_at_unchecked",
+                                    lFSharpBuiltin "fsharp_string_char_code_at_unchecked",
                                     [L.LVar text; L.LVar index],
                                     L.LHalt(L.LVar second))))))) }
 
@@ -1043,7 +1102,7 @@ let private testFSharpByteArrayU32LaneFoldFullUintMask () =
     let u32Get = LowBuiltin "fsharp_byte_array_get_u32_be_unchecked"
     let optimized, stats = optimize (byteArrayU32LaneBodyWithMask 0xFFFFFFFFL (Return(Vreg 18)))
     expect
-        "LowIR folds FCS uint32 byte-array lane assembly with full unsigned-clean masks"
+        "LowIR folds F# uint32 byte-array lane assembly with full unsigned-clean masks"
         (stats.ByteArrayLaneReadsFolded = 1L
          && countPrim u8Get optimized = 0
          && countPrim u32Get optimized = 1
@@ -1915,7 +1974,10 @@ let runAll () =
     printfn "=========================================="
     printfn "  LowIR Optimize Tests"
     printfn "=========================================="
-    [ testPurePrimitiveCse
+    [ testLowBuiltinRewriteUsesExplicitFSharpReplacementDomain
+      testLowIRRejectsSemanticBuiltinDomainMismatchBeforeNormalization
+      testLinearSemanticBuiltinMismatchRejectedBeforeLowIR
+      testPurePrimitiveCse
       testEffectBoundary
       testImmutableFieldAndLengthValueNumbering
       testImmutableReadValueNumberingStopsAtEffectBoundary

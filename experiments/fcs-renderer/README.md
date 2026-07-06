@@ -1,9 +1,9 @@
-# FCS HighLang Renderer Experiment
+# CPS HighLang Renderer Experiment
 
-This branch keeps FCS out of the browser/runtime path.
+This branch keeps CPS out of the browser/runtime path.
 
-- `FcsLayoutCompiler` is an offline compiler. It parses normal F# source with FCS, lowers the currently supported syntax into HighLang, runs HighLang optimization plus the existing CPS/LowIR/codegen pipeline, and writes a machine-code artifact.
-- `LayoutRunner` is a runtime-side loader. It has no FCS package dependency. It maps the temporary display-list page, loads the artifact bytes into the existing JIT allocator, calls the compiled `render` entrypoint, writes an SVG from the display list, and also submits the display list through `../renderer`'s raster backend as a PPM framebuffer.
+- `FSharpLayoutCompiler` is an offline compiler. It parses normal F# source, lowers the currently supported syntax into HighLang, runs HighLang optimization plus the existing CPS/LowIR/codegen pipeline, and writes a machine-code artifact.
+- `LayoutRunner` is a runtime-side loader. It has no CPS package dependency. It maps the temporary display-list page, loads the artifact bytes into the existing JIT allocator, calls the compiled `render` entrypoint, writes an SVG from the display list, and also submits the display list through `../renderer`'s raster backend as a PPM framebuffer.
 
 There is no DOM command ring and no fixed shared-DOM arena in this experiment. The intended path is a single JS heap object graph that compiled F# and JS both operate on directly. Public DOM/Web API behavior stays on normal JS properties/prototypes; F# representation details use hidden slots on the same objects.
 
@@ -21,18 +21,18 @@ fragment that treats the same pointer as the F# representation view:
 - HighLang writes normal JS-visible layout properties with `obj_set_by_val`.
 - JS later reads identity and public properties from the same object.
 
-This is not yet FCS-lowered real layout code, but it exercises the key no-wrapper
+This is not yet CPS-lowered real layout code, but it exercises the key no-wrapper
 representation shape against the actual JS heap and builtin registry.
 
 Current artifact/display ABI:
 
-- Artifact magic: `FCSRND3\0`
+- Artifact magic: `CPSRND3\0`
 - Header: `displayBase:int64`, `displayBytes:int64`, `codeLength:int64`
 - Code payload: raw native bytes for the generated `render` program entry
 - Display op size: 64 bytes
 - Rect op slots: `kind, x, y, w, h, r, g, b`
 
-`src/DemoLayout.fs` exercises FCS parsing, HighLang/CPS/codegen, and display-list output. It intentionally does not model DOM data. The real work is compiling the existing engine files and lowering their F# records/DUs/options/lists onto the shared JS heap shape.
+`src/DemoLayout.fs` exercises F# parsing, HighLang/CPS/codegen, and display-list output. It intentionally does not model DOM data. The real work is compiling the existing engine files and lowering their F# records/DUs/options/lists onto the shared JS heap shape.
 
 `src/SharedDomLowering.fs` is the first normal-F# shared-heap lowering smoke. It
 uses a mutable `DomNode` record with a `NodeKind` DU field:
@@ -60,7 +60,7 @@ representation instead of hand-written HighLang doing it.
   the same object. Those methods read the hidden representation slots directly;
   there is no public `layoutWidth`/`layoutHeight` mirror in this smoke.
 
-`FcsLayoutCompiler/DomSchema.fs` owns the experiment's shared slot/name
+`FSharpLayoutCompiler/DomSchema.fs` owns the experiment's shared slot/name
 descriptor. JS-visible DOM methods are installed as function objects backed by
 runtime/compiler-owned code; JS source does not receive hidden-slot ids or call
 hidden-slot builtins directly.
@@ -106,10 +106,10 @@ hidden-slot builtins directly.
   present but currently reads back `undefined`, so this smoke uses the parsed
   script node's `textContent` as the script queue source.
 
-The compiler also has a scan mode that reports which FCS syntax cases the real engine uses:
+The compiler also has a scan mode that reports which CPS syntax cases the real engine uses:
 
 ```bash
-dotnet run --project experiments/fcs-renderer/FcsLayoutCompiler/FcsLayoutCompiler.fsproj -- \
+dotnet run --project experiments/fcs-renderer/FSharpLayoutCompiler/FSharpLayoutCompiler.fsproj -- \
   --scan \
   engine/MutableDom.fs \
   engine/Style.fs \
@@ -121,7 +121,7 @@ dotnet run --project experiments/fcs-renderer/FcsLayoutCompiler/FcsLayoutCompile
 Example:
 
 ```bash
-dotnet run --project experiments/fcs-renderer/FcsLayoutCompiler/FcsLayoutCompiler.fsproj -- \
+dotnet run --project experiments/fcs-renderer/FSharpLayoutCompiler/FSharpLayoutCompiler.fsproj -- \
   experiments/fcs-renderer/src/DemoLayout.fs \
   experiments/fcs-renderer/out/smoke-layout.mc
 
@@ -132,68 +132,68 @@ dotnet run --project experiments/fcs-renderer/LayoutRunner/LayoutRunner.fsproj -
 dotnet run --project experiments/fcs-renderer/LayoutRunner/LayoutRunner.fsproj -- \
   --dual-rep
 
-dotnet run --project experiments/fcs-renderer/FcsLayoutCompiler/FcsLayoutCompiler.fsproj -- \
+dotnet run --project experiments/fcs-renderer/FSharpLayoutCompiler/FSharpLayoutCompiler.fsproj -- \
   --run-shared-dom \
   experiments/fcs-renderer/src/SharedDomLowering.fs
 
-dotnet run --project experiments/fcs-renderer/FcsLayoutCompiler/FcsLayoutCompiler.fsproj -- \
+dotnet run --project experiments/fcs-renderer/FSharpLayoutCompiler/FSharpLayoutCompiler.fsproj -- \
   --run-shared-dom-api \
   experiments/fcs-renderer/src/SharedDomApiLayout.fs
 
-dotnet run --project experiments/fcs-renderer/FcsLayoutCompiler/FcsLayoutCompiler.fsproj -- \
+dotnet run --project experiments/fcs-renderer/FSharpLayoutCompiler/FSharpLayoutCompiler.fsproj -- \
   --run-document-world \
   experiments/fcs-renderer/src/DocumentWorldLayout.fs \
   experiments/fcs-renderer/out/document-world.svg
 
-dotnet run --project experiments/fcs-renderer/FcsLayoutCompiler/FcsLayoutCompiler.fsproj -- \
+dotnet run --project experiments/fcs-renderer/FSharpLayoutCompiler/FSharpLayoutCompiler.fsproj -- \
   --run-document-world-trace \
   experiments/fcs-renderer/src/DocumentWorldLayout.fs \
   experiments/fcs-renderer/out/document-world-trace.svg
 
-dotnet run --project experiments/fcs-renderer/FcsLayoutCompiler/FcsLayoutCompiler.fsproj -- \
+dotnet run --project experiments/fcs-renderer/FSharpLayoutCompiler/FSharpLayoutCompiler.fsproj -- \
   --run-document-world-css-trace \
   experiments/fcs-renderer/src/DocumentWorldLayout.fs \
   experiments/fcs-renderer/out/document-world-css-trace.svg
 
-dotnet run --project experiments/fcs-renderer/FcsLayoutCompiler/FcsLayoutCompiler.fsproj -- \
+dotnet run --project experiments/fcs-renderer/FSharpLayoutCompiler/FSharpLayoutCompiler.fsproj -- \
   --benchmark-render \
   experiments/fcs-renderer/src/CpsOptimizationBench.fs \
   3
 
-dotnet run --project experiments/fcs-renderer/FcsLayoutCompiler/FcsLayoutCompiler.fsproj -- \
+dotnet run --project experiments/fcs-renderer/FSharpLayoutCompiler/FSharpLayoutCompiler.fsproj -- \
   --benchmark-render \
   experiments/fcs-renderer/src/CpsOptimizationBigBench.fs \
   3
 
-dotnet run --project experiments/fcs-renderer/FcsLayoutCompiler/FcsLayoutCompiler.fsproj -- \
+dotnet run --project experiments/fcs-renderer/FSharpLayoutCompiler/FSharpLayoutCompiler.fsproj -- \
   --benchmark-render \
-  experiments/fcs-renderer/src/FcsHtmlParserBench.fs \
+  experiments/fcs-renderer/src/FSharpHtmlParserBench.fs \
   3
 
-dotnet run --project experiments/fcs-renderer/FcsLayoutCompiler/FcsLayoutCompiler.fsproj -- \
-  --benchmark-fcs-runtime \
-  experiments/fcs-renderer/src/FcsHtmlParserRuntimeBench.fs \
+dotnet run --project experiments/fcs-renderer/FSharpLayoutCompiler/FSharpLayoutCompiler.fsproj -- \
+  --benchmark-fsharp-runtime \
+  experiments/fcs-renderer/src/FSharpHtmlParserRuntimeBench.fs \
   1000
 
-dotnet run --project experiments/fcs-renderer/FcsLayoutCompiler/FcsLayoutCompiler.fsproj -- \
+dotnet run --project experiments/fcs-renderer/FSharpLayoutCompiler/FSharpLayoutCompiler.fsproj -- \
   --benchmark-document-world \
   experiments/fcs-renderer/src/DocumentWorldLayout.fs \
   3
 
-dotnet run --project experiments/fcs-renderer/FcsLayoutCompiler/FcsLayoutCompiler.fsproj -- \
+dotnet run --project experiments/fcs-renderer/FSharpLayoutCompiler/FSharpLayoutCompiler.fsproj -- \
   --benchmark-dotnet-parsers \
   100
 
-dotnet run --project experiments/fcs-renderer/FcsLayoutCompiler/FcsLayoutCompiler.fsproj -- \
+dotnet run --project experiments/fcs-renderer/FSharpLayoutCompiler/FSharpLayoutCompiler.fsproj -- \
   --scan \
   engine/Dom.fs \
   engine/ParserCombinators.fs \
   engine/HtmlParser.fs \
   engine/CssParser.fs
 
-dotnet run --project experiments/fcs-renderer/FcsLayoutCompiler/FcsLayoutCompiler.fsproj -- \
+dotnet run --project experiments/fcs-renderer/FSharpLayoutCompiler/FSharpLayoutCompiler.fsproj -- \
   --dump-hl \
-  experiments/fcs-renderer/src/FcsHtmlParserBench.fs
+  experiments/fcs-renderer/src/FSharpHtmlParserBench.fs
 ```
 
 CPS optimization measurements and follow-up work are tracked in
@@ -202,10 +202,10 @@ individual pass rows, `structural`, `cps-all`, `lowir-inline`,
 `lowir-cleanup`, and `all` so pass interactions stay visible. `lowir-inline`
 is an unsafe opt-in experiment; it is not part of `all`.
 
-`src/FcsHtmlParserBench.fs` remains a parser-shaped compile/size benchmark.
-The real parser runtime yardsticks are now `src/FcsHtmlRealParserBench.fs` and
-`src/FcsCssRealParserBench.fs`: they compile the managed parser sources through
-FCS to CPS and compare token counts / recursive DOM-CSS shape checksums against
+`src/FSharpHtmlParserBench.fs` remains a parser-shaped compile/size benchmark.
+The real parser runtime yardsticks are now `src/FSharpHtmlRealParserBench.fs` and
+`src/FSharpCssRealParserBench.fs`: they compile the managed parser sources through
+CPS to CPS and compare token counts / recursive DOM-CSS shape checksums against
 `--benchmark-dotnet-parsers`. HTML real-parser CPS entries should include
 `engine/Dom.fs`, `engine/ParserCombinators.fs`, and then `engine/HtmlParser.fs`
 so DOM union cases and parser state helpers are available. CSS real-parser CPS
@@ -213,9 +213,9 @@ entries should include `engine/ParserCombinators.fs` before
 `engine/CssParser.fs` so parser state helpers are compiled instead of becoming
 free variables.
 
-`src/FcsHtmlParserRuntimeBench.fs`, `src/FcsCssParserRuntimeBench.fs`,
-`src/FcsHtmlParserFlatRuntimeBench.fs`, and
-`src/FcsCssParserFlatRuntimeBench.fs` are still useful scanner microbenchmarks.
+`src/FSharpHtmlParserRuntimeBench.fs`, `src/FSharpCssParserRuntimeBench.fs`,
+`src/FSharpHtmlParserFlatRuntimeBench.fs`, and
+`src/FSharpCssParserFlatRuntimeBench.fs` are still useful scanner microbenchmarks.
 The real parser rows are now the primary yardstick. CPS matches the managed
 parser checksums on the full HTML/CSS fixtures. HTML real-parser CPS entries
 must include `engine/Dom.fs`, `engine/ParserCombinators.fs`, and

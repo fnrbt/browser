@@ -2309,6 +2309,22 @@ let private collectLayeredIndexedDecls
             collectItems origin indexedItem.ItemIndex None None 0 [indexedItem.Item] |> ignore)
     results |> Seq.toList
 
+let collectLayeredIndexedDeclsForDiagnostics
+    (viewportWidth: float)
+    (viewportHeight: float)
+    (collectRuleDecls: CascadeOrigin -> int -> CssParser.Rule -> MatchedDecl list)
+    (indexedItems: IndexedStyleSheetItem list)
+    : MatchedDecl list =
+    collectLayeredIndexedDecls
+        viewportWidth
+        viewportHeight
+        100000
+        1000
+        0
+        0
+        collectRuleDecls
+        indexedItems
+
 /// Match indexed stylesheet rules against element (optimized version)
 let matchRulesIndexed (indexed: IndexedStylesheet) (elem: Element) (interactiveState: MutableDom.InteractiveState option) (siblingCtx: SiblingContext option) (matchCtx: MatchContext option) (viewportWidth: float) (viewportHeight: float) (containers: ContainerInfo list) : MatchedDecl list =
     let itemOrderStride = 100000
@@ -4063,7 +4079,10 @@ let rec private tryResolveVar (computed: Map<string, Value>) (seen: Set<string>)
         // when only light-dark() is present (e.g. --background:light-dark(...)
         // has no var() but must resolve to the scheme-appropriate branch).
         let substituted = substituteVars computed s
-        tryResolveVar computed seen (CssParser.parseValue substituted)
+        if substituted = s then
+            Some (Keyword s)
+        else
+            tryResolveVar computed seen (CssParser.parseValue substituted)
     | other -> Some other
 
 let resolveVar (computed: Map<string, Value>) (v: Value) : Value =

@@ -6,6 +6,8 @@ open Js.IR.CFG
 open Js.IR.Dominators
 open Js.IR.SSA
 
+module HL = Js.IR.HighLang
+
 let private coreBlock id stmts term =
     { CoreBlock.Id = id; Stmts = stmts; Term = term }
 
@@ -22,6 +24,18 @@ let private block id (ssa: SSACFG) =
 
 let private hasPhiFor originalVar block =
     block.Phis |> List.exists (fun phi -> phi.Var = originalVar)
+
+let private blockHasSemanticBuiltin domain name block =
+    block.Stmts
+    |> List.exists (function
+        | SSemanticBuiltin(_, { Domain = domain'; Name = name' }, _) -> domain' = domain && name' = name
+        | _ -> false)
+
+let private blockHasLegacyBuiltin name block =
+    block.Stmts
+    |> List.exists (function
+        | SBuiltin(_, name', _) -> name' = name
+        | _ -> false)
 
 let private expect label condition =
     if condition then
@@ -65,11 +79,45 @@ let private testLiveLoopCarriedPhi () =
     let header = block 1 ssa
     expect "live loop-carried mutable phi is kept" (hasPhiFor x header)
 
+let private testCfgAndSsaRejectLegacyBuiltins () =
+    let result = src "result"
+    let input = src "input"
+    let name = "method_str_slice"
+    let cfgRejectsLegacy =
+        try
+            construct
+                (src "ssa_builtin_reject")
+                [input]
+                0
+                [
+                    coreBlock 0 [SBuiltin(result, name, [AVar input; AInt 0L; AInt 1L])] (THalt(AVar result))
+                ]
+            |> ignore
+            false
+        with _ ->
+            true
+    let explicit =
+        construct
+            (src "ssa_builtin_explicit")
+            [input]
+            0
+            [
+                coreBlock 0 [SSemanticBuiltin(result, { Domain = HL.JavaScriptSemantics; Name = name }, [AVar input; AInt 0L; AInt 1L])] (THalt(AVar result))
+            ]
+
+    let entry = block 0 explicit
+    expect
+        "CFG/SSA reject legacy CFG builtins and preserve explicit semantic builtin domains"
+        (cfgRejectsLegacy
+         && blockHasSemanticBuiltin HL.JavaScriptSemantics name entry
+         && not (blockHasLegacyBuiltin name entry))
+
 let runAll () =
     printfn ""
     printfn "=========================================="
     printfn "  SSA Dead Phi Tests"
     printfn "=========================================="
     [ testDeadLoopLocalPhi
-      testLiveLoopCarriedPhi ]
+      testLiveLoopCarriedPhi
+      testCfgAndSsaRejectLegacyBuiltins ]
     |> List.sumBy (fun test -> test ())

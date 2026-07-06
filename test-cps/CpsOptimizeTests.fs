@@ -2,6 +2,7 @@ module TestCps.CpsOptimizeTests
 
 open Js.IR.CpsConvert
 open Js.IR.CpsOptimize
+open Js.IR.Ident
 open Js.IR.Types
 
 let private expect label condition =
@@ -74,11 +75,50 @@ let private testConstantRawBoolIfFoldsOnlyCanonicalLiterals () =
          && rawTrueStats.BranchesFolded = 1L
          && nonCanonicalStats.BranchesFolded = 0L)
 
+let private testCleanupCollapsesAliasChains () =
+    let y = src "y"
+    let x = src "x"
+    let z = src "z"
+    let optimized, stats =
+        optimizeMain (
+            CpsLetVal(
+                x,
+                CpsVar y,
+                CpsLetVal(
+                    z,
+                    CpsVar x,
+                    CpsHalt(CpsVar z))))
+
+    expect
+        "CPS cleanup collapses alias chains in one pass"
+        (optimized = CpsHalt(CpsVar y)
+         && stats.LetBindingsRemoved = 2L)
+
+let private testCleanupRespectsBinderShadowing () =
+    let y = src "y"
+    let x = src "x"
+    let optimized, stats =
+        optimizeMain (
+            CpsLetVal(
+                x,
+                CpsVar y,
+                CpsLetVal(
+                    x,
+                    CpsConst 7L,
+                    CpsHalt(CpsVar x))))
+
+    expect
+        "CPS cleanup respects binder shadowing"
+        (optimized = CpsLetVal(x, CpsConst 7L, CpsHalt(CpsVar x))
+         && stats.LetBindingsRemoved = 1L)
+
 let runAll () =
     printfn ""
     printfn "=========================================="
     printfn "  CPS Optimize Tests"
     printfn "=========================================="
     [ testConstantIfFoldsOnlyJsBoolLiterals
-      testConstantRawBoolIfFoldsOnlyCanonicalLiterals ]
+      testConstantRawBoolIfFoldsOnlyCanonicalLiterals
+      testCleanupCollapsesAliasChains
+      testCleanupRespectsBinderShadowing ]
     |> List.sumBy (fun test -> test ())

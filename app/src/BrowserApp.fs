@@ -3186,7 +3186,6 @@ let run (argv: string array) =
         if baselineV4Mode then
             for name, value in
                 [ "JS_BASELINE_V4", "1"
-                  "JS_BASELINE_USE_JSIR", "1"
                   "JS_BASELINE_V4_FAIL_UNSUPPORTED", "1"
                   "JS_RUNTEST_RESET_WORLD", "1" ] do
                 Environment.SetEnvironmentVariable(name, value)

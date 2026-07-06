@@ -55,7 +55,7 @@ The existing layout path uses F# options, lists, arrays, maps, dictionaries, and
 
 ## Compiler Requirements
 
-The FCS-to-HighLang frontend needs to lower normal F#, not a special subset written for the experiment. Initial required surface:
+The CPS-to-HighLang frontend needs to lower normal F#, not a special subset written for the experiment. Initial required surface:
 
 - record declarations, construction, field get/set, copy/update
 - DU declarations, construction, pattern matching
@@ -95,12 +95,12 @@ Observed checks:
 
 This proves the one-pointer/no-wrapper smoke shape works for ordinary object
 identity, F# hidden metadata, and JS-visible mutations. It does not yet lower
-real F# records/DUs from FCS or run real layout against the browser document.
+real F# records/DUs from CPS or run real layout against the browser document.
 
 ## Current Compiler-Owned Lowering Smoke
 
-`FcsLayoutCompiler --run-shared-dom experiments/fcs-renderer/src/SharedDomLowering.fs`
-now parses normal F# record/DU syntax through FCS and lowers it into the same
+`FSharpLayoutCompiler --run-shared-dom experiments/fcs-renderer/src/SharedDomLowering.fs`
+now parses normal F# record/DU syntax through CPS and lowers it into the same
 hidden-slot representation:
 
 - `DomNode` record construction allocates one ordinary JS object with
@@ -128,7 +128,7 @@ union-valued record fields.
 
 ## Current JS-Created DOM Object Smoke
 
-`FcsLayoutCompiler --run-shared-dom-api experiments/fcs-renderer/src/SharedDomApiLayout.fs`
+`FSharpLayoutCompiler --run-shared-dom-api experiments/fcs-renderer/src/SharedDomApiLayout.fs`
 now runs the shape closest to the target browser boundary:
 
 - JS creates `globalThis.__domRoot` as an ordinary DOM/API object and keeps
@@ -162,7 +162,7 @@ of hand-building one object in the harness.
 
 ## Current Document-World Prototype Smoke
 
-`FcsLayoutCompiler --run-document-world experiments/fcs-renderer/src/DocumentWorldLayout.fs`
+`FSharpLayoutCompiler --run-document-world experiments/fcs-renderer/src/DocumentWorldLayout.fs`
 now runs a wider end-to-end prototype for the proposed browser boundary:
 
 - The harness installs `Window`, `Document`, `Node`, `Element`, and `Text`
@@ -214,11 +214,11 @@ prototypes are installed by the smoke harness rather than baked into a base heap
 image, scripts and microtasks are still driven by the harness before layout, the
 deterministic input/fetch hooks are counters rather than real scheduler rings,
 the renderer leg is not yet wired into the real browser app/window loop, and the
-real engine files still require much broader FCS lowering.
+real engine files still require much broader F# lowering.
 
 ## Trace-Backed Document Vertical
 
-`FcsLayoutCompiler --run-document-world-trace experiments/fcs-renderer/src/DocumentWorldLayout.fs`
+`FSharpLayoutCompiler --run-document-world-trace experiments/fcs-renderer/src/DocumentWorldLayout.fs`
 extends the same prototype with a deterministic main-resource fetch trace:
 
 - The harness stores fixture HTML in two immutable host byte segments and gives
@@ -240,7 +240,7 @@ HTML parser, scheduler ring, streaming fetch body, or browser window render loop
 
 ## Document-World HTML/CSS Parser Prototype
 
-`FcsLayoutCompiler --run-document-world-css-trace experiments/fcs-renderer/src/DocumentWorldLayout.fs`
+`FSharpLayoutCompiler --run-document-world-css-trace experiments/fcs-renderer/src/DocumentWorldLayout.fs`
 keeps JS compilation managed but moves the toy HTML/CSS parsing step into
 compiled document-world F#:
 

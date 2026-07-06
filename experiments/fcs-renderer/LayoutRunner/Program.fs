@@ -19,7 +19,7 @@ type LayoutArtifact = {
 }
 
 module Artifact =
-    let magic = [| byte 'F'; byte 'C'; byte 'S'; byte 'R'; byte 'N'; byte 'D'; byte '3'; 0uy |]
+    let magic = [| byte 'F'; byte 'S'; byte 'H'; byte 'R'; byte 'N'; byte 'D'; byte '3'; 0uy |]
 
     let read path =
         use fs = File.OpenRead(path)
@@ -72,7 +72,11 @@ module DualRep =
         HL.Lit(HL.LString value)
 
     let private call name args =
-        HL.Builtin(name, args)
+        match HL.builtinSemanticDomain name with
+        | domain when domain = HL.UnknownSemantics ->
+            failwithf "LayoutRunner helper '%s' has no semantic-domain classification" name
+        | domain ->
+            HL.SemanticBuiltin(HL.semanticBuiltinRef domain name, args)
 
     let private bind name value body =
         HL.Let([id name], value, body)

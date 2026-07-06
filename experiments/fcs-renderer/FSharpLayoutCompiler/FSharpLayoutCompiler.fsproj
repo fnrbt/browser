@@ -1,0 +1,39 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <DisableImplicitFSharpCoreReference>true</DisableImplicitFSharpCoreReference>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\..\..\compiler\Compiler.fsproj" />
+    <ProjectReference Include="..\..\..\engine\Engine.fsproj" />
+    <ProjectReference Include="..\..\..\js\Js.fsproj" />
+    <ProjectReference Include="..\..\..\..\renderer\Renderer.fsproj" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <PackageReference Include="FSharp.Compiler.Service" Version="43.12.204" />
+    <PackageReference Include="FSharp.Core" Version="10.1.204" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <Compile Include="DomSchema.fs" />
+    <Compile Include="..\src\FSharpCascadeValueStyleBench.fs" />
+    <Compile Include="..\src\FSharpTextLayoutBench.fs" />
+    <Compile Include="..\src\FSharpTextEngineBench.fs" />
+    <Compile Include="..\src\FSharpBidiLooseBench.fs" />
+    <Compile Include="..\src\FSharpShaperLooseBench.fs" />
+    <Compile Include="..\src\FSharpOpenTypeCoreBench.fs" />
+    <Compile Include="..\src\FSharpOpenTypeCharStringBench.fs" />
+    <Compile Include="..\src\FSharpHtmlTextLayoutBench.fs" />
+    <Compile Include="..\src\FSharpDirectDomBench.fs" />
+    <Compile Include="..\src\FSharpDirectStyleBench.fs" />
+    <Compile Include="..\src\FSharpDirectLayoutBench.fs" />
+    <Compile Include="..\src\FSharpHtmlLayoutBench.fs" />
+    <Compile Include="..\src\FSharpSetConstructorBench.fs" />
+    <Compile Include="Program.fs" />
+  </ItemGroup>
+
+</Project>

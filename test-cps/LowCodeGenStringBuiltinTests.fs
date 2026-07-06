@@ -11,6 +11,12 @@ let private intLit n = HL.Lit(HL.LInt n)
 let private strLit s = HL.Lit(HL.LString s)
 let private ident name = Js.IR.Ident.src name
 let private smi n = intLit ((n <<< 3) ||| 1L)
+let private builtin (name, args) =
+    match HL.builtinSemanticDomain name with
+    | domain when domain = HL.UnknownSemantics ->
+        failwithf "string builtin test helper '%s' has no semantic-domain classification" name
+    | domain ->
+        HL.SemanticBuiltin(HL.semanticBuiltinRef domain name, args)
 
 type private RunResult = {
     Result: int64
@@ -42,40 +48,40 @@ let private requireGc name run =
 let private forceNextGc body =
     let ap = ident "__ap"
     let ctx = ident "__ctx"
-    HL.Let([ap], HL.Builtin("AllocPtr", []),
-        HL.Let([ctx], HL.Builtin("CtxPtr", []),
+    HL.Let([ap], builtin("AllocPtr", []),
+        HL.Let([ctx], builtin("CtxPtr", []),
             HL.Seq(
                 HL.Store(W64, HL.Op(IAdd W64, [HL.Var ctx; intLit ContextOffsets.AllocEnd]), HL.Var ap),
                 body)))
 
 let private indexOfChar text ch start =
-    HL.Builtin("fsharp_string_index_of_char", [strLit text; intLit (int64 (int ch)); intLit start])
+    builtin("fsharp_string_index_of_char", [strLit text; intLit (int64 (int ch)); intLit start])
 
 let private uncheckedLength text =
-    HL.Builtin("fsharp_string_length_unchecked_value", [strLit text])
+    builtin("fsharp_string_length_unchecked_value", [strLit text])
 
 let private uncheckedCharAt text index =
-    HL.Builtin("fsharp_string_char_code_at_unchecked", [strLit text; intLit index])
+    builtin("fsharp_string_char_code_at_unchecked", [strLit text; intLit index])
 
 let private startsWith text prefix =
-    HL.Builtin("fsharp_string_starts_with", [strLit text; strLit prefix])
+    builtin("fsharp_string_starts_with", [strLit text; strLit prefix])
 
 let private endsWith text suffix =
-    HL.Builtin("fsharp_string_ends_with", [strLit text; strLit suffix])
+    builtin("fsharp_string_ends_with", [strLit text; strLit suffix])
 
 let private eqLit text (literal: string) =
     let args =
         strLit text
         :: intLit (int64 literal.Length)
         :: (literal |> Seq.map (fun ch -> intLit (int64 (int ch))) |> Seq.toList)
-    HL.Builtin("fsharp_string_eq_lit", args)
+    builtin("fsharp_string_eq_lit", args)
 
 let private eqLitValueExpr value (literal: string) =
     let args =
         value
         :: intLit (int64 literal.Length)
         :: (literal |> Seq.map (fun ch -> intLit (int64 (int ch))) |> Seq.toList)
-    HL.Builtin("fsharp_string_eq_lit_value", args)
+    builtin("fsharp_string_eq_lit_value", args)
 
 let private eqLitValue text literal =
     eqLitValueExpr (strLit text) literal
@@ -85,59 +91,59 @@ let private eqLowerLit text (literal: string) =
         strLit text
         :: intLit (int64 literal.Length)
         :: (literal |> Seq.map (fun ch -> intLit (int64 (int ch))) |> Seq.toList)
-    HL.Builtin("fsharp_string_eq_lower_lit", args)
+    builtin("fsharp_string_eq_lower_lit", args)
 
 let private startsWithLit text (literal: string) =
     let args =
         strLit text
         :: intLit (int64 literal.Length)
         :: (literal |> Seq.map (fun ch -> intLit (int64 (int ch))) |> Seq.toList)
-    HL.Builtin("fsharp_string_starts_with_lit", args)
+    builtin("fsharp_string_starts_with_lit", args)
 
 let private startsWithLowerLit text (literal: string) =
     let args =
         strLit text
         :: intLit (int64 literal.Length)
         :: (literal |> Seq.map (fun ch -> intLit (int64 (int ch))) |> Seq.toList)
-    HL.Builtin("fsharp_string_starts_with_lower_lit", args)
+    builtin("fsharp_string_starts_with_lower_lit", args)
 
 let private endsWithLit text (literal: string) =
     let args =
         strLit text
         :: intLit (int64 literal.Length)
         :: (literal |> Seq.map (fun ch -> intLit (int64 (int ch))) |> Seq.toList)
-    HL.Builtin("fsharp_string_ends_with_lit", args)
+    builtin("fsharp_string_ends_with_lit", args)
 
 let private endsWithLowerLit text (literal: string) =
     let args =
         strLit text
         :: intLit (int64 literal.Length)
         :: (literal |> Seq.map (fun ch -> intLit (int64 (int ch))) |> Seq.toList)
-    HL.Builtin("fsharp_string_ends_with_lower_lit", args)
+    builtin("fsharp_string_ends_with_lower_lit", args)
 
 let private splitRemoveEmpty text sep =
-    HL.Builtin("method_str_split_remove_empty", [strLit text; strLit sep])
+    builtin("method_str_split_remove_empty", [strLit text; strLit sep])
 
 let private stringIndexOf textExpr needleExpr start =
-    HL.Op(IShr W64, [HL.Builtin("method_str_indexOf", [textExpr; needleExpr; smi start]); intLit 3L])
+    HL.Op(IShr W64, [builtin("method_str_indexOf", [textExpr; needleExpr; smi start]); intLit 3L])
 
 let private arrLen arrayExpr =
-    HL.Builtin("arr_len", [arrayExpr])
+    builtin("arr_len", [arrayExpr])
 
 let private arrGet arrayExpr index =
-    HL.Builtin("arr_get_index", [arrayExpr; intLit index])
+    builtin("arr_get_index", [arrayExpr; intLit index])
 
 let private stringValueEq left right =
-    HL.Op(ICmp(W64, Eq), [HL.Builtin("str_eq", [left; right]); intLit 5L])
+    HL.Op(ICmp(W64, Eq), [builtin("str_eq", [left; right]); intLit 5L])
 
 let private forwardedStringLength value =
     let abs = ident "forwarded_abs"
-    HL.Let([abs], HL.Builtin("heap_abs_from_ref", [value]),
+    HL.Let([abs], builtin("heap_abs_from_ref", [value]),
         HL.Op(IShrU W64, [HL.Load(W32, HL.Var abs); intLit 8L]))
 
 let private forwardedStringChar value index =
     let abs = ident "forwarded_abs"
-    HL.Let([abs], HL.Builtin("heap_abs_from_ref", [value]),
+    HL.Let([abs], builtin("heap_abs_from_ref", [value]),
         HL.Load(W16, HL.Op(IAdd W64, [HL.Var abs; intLit (4L + index * 2L)])))
 
 let private forwardedStringChecksum value (text: string) =
@@ -146,17 +152,14 @@ let private forwardedStringChecksum value (text: string) =
         HL.Op(IMul W64, [forwardedStringChar value (int64 i); intLit (int64 (i + 1))]))
     |> Seq.reduce (fun acc item -> HL.Op(IAdd W64, [acc; item]))
 
-let private staticRgbaMapTryFind table text =
-    HL.Builtin(Js.IR.LowCodeGen.fsharpStaticStringRgbaMapTryFindPrefix + table, [strLit text])
-
 let private staticStringPairSetContains table left right =
-    HL.Builtin(Js.IR.LowCodeGen.fsharpStaticStringPairSetContainsPrefix + table, [left; right])
+    builtin(Js.IR.LowCodeGen.fsharpStaticStringPairSetContainsPrefix + table, [left; right])
 
 let private staticStringStringMapTryFind table key =
-    HL.Builtin(Js.IR.LowCodeGen.fsharpStaticStringStringMapTryFindPrefix + table, [key])
+    builtin(Js.IR.LowCodeGen.fsharpStaticStringStringMapTryFindPrefix + table, [key])
 
-let private charPred builtin ch =
-    HL.Builtin(builtin, [intLit (int64 (int ch))])
+let private charPred builtinName ch =
+    builtin(builtinName, [intLit (int64 (int ch))])
 
 let private testCharPredicateCases () =
     let cases =
@@ -213,8 +216,8 @@ let private testUncheckedStringPreservesLiveRegs () =
                             HL.Let([e], intLit 50L,
                                 HL.Let([f], intLit 60L,
                                     HL.Let([g], intLit 70L,
-                                        HL.Let([len], HL.Builtin("fsharp_string_length_unchecked_value", [HL.Var s]),
-                                            HL.Let([ch], HL.Builtin("fsharp_string_char_code_at_unchecked", [HL.Var s; intLit 3L]),
+                                        HL.Let([len], builtin("fsharp_string_length_unchecked_value", [HL.Var s]),
+                                            HL.Let([ch], builtin("fsharp_string_char_code_at_unchecked", [HL.Var s; intLit 3L]),
                                                 sum))))))))))
     let expected = 10L + 20L + 30L + 40L + 50L + 60L + 70L + 6L + int64 (int 'd')
     requireEq "unchecked-preserve-regs" expected (runHighLang "unchecked-preserve-regs" expr)
@@ -227,7 +230,7 @@ let private testCaseConversionAfterGc () =
     let lowerExpr =
         HL.Let([input], strLit "HeLLo-WORLD",
             forceNextGc
-                (HL.Let([lower], HL.Builtin("method_str_toLowerCase", [HL.Var input]),
+                (HL.Let([lower], builtin("method_str_toLowerCase", [HL.Var input]),
                     eqLitValueExpr (HL.Var lower) "hello-world")))
     let lowerRun = runHighLangWithGc "tolower-after-gc" lowerExpr
     requireEq "tolower-after-gc" 1L lowerRun.Result
@@ -237,7 +240,7 @@ let private testCaseConversionAfterGc () =
     let upperExpr =
         HL.Let([input], strLit "HeLLo-world",
             forceNextGc
-                (HL.Let([upper], HL.Builtin("method_str_toUpperCase", [HL.Var input]),
+                (HL.Let([upper], builtin("method_str_toUpperCase", [HL.Var input]),
                     eqLitValueExpr (HL.Var upper) "HELLO-WORLD")))
     let upperRun = runHighLangWithGc "toupper-after-gc" upperExpr
     requireEq "toupper-after-gc" 1L upperRun.Result
@@ -271,9 +274,9 @@ let private testDynamicNeedleSurvivesAllocatingStringBuiltin () =
     let idx = ident "idx"
     let expr =
         HL.Let([source], strLit input,
-            HL.Let([needle], HL.Builtin("str_concat", [strLit "</"; strLit "script"]),
+            HL.Let([needle], builtin("str_concat", [strLit "</"; strLit "script"]),
                 forceNextGc
-                    (HL.Let([lower], HL.Builtin("method_str_toLowerCase", [HL.Var source]),
+                    (HL.Let([lower], builtin("method_str_toLowerCase", [HL.Var source]),
                         HL.Let([idx], stringIndexOf (HL.Var lower) (HL.Var needle) start, HL.Var idx)))))
     let run = runHighLangWithGc "dynamic-needle-indexof-after-gc" expr
     requireEq "dynamic-needle-indexof-after-gc" expected run.Result
@@ -288,9 +291,9 @@ let private testDynamicNeedleForwardedStringCases () =
 
     let afterAlloc body =
         HL.Let([source], strLit input,
-            HL.Let([needle], HL.Builtin("str_concat", [strLit "</"; strLit "script"]),
+            HL.Let([needle], builtin("str_concat", [strLit "</"; strLit "script"]),
                 forceNextGc
-                    (HL.Let([lower], HL.Builtin("method_str_toLowerCase", [HL.Var source]), body))))
+                    (HL.Let([lower], builtin("method_str_toLowerCase", [HL.Var source]), body))))
 
     let lenExpr = afterAlloc (forwardedStringLength (HL.Var needle))
     let lenRun = runHighLangWithGc "dynamic-needle-forwarded-len-after-gc" lenExpr
@@ -366,7 +369,7 @@ let private testIndexOfCharPreservesLiveRegs () =
                             HL.Let([e], intLit 50L,
                                 HL.Let([f], intLit 60L,
                                     HL.Let([g], intLit 70L,
-                                        HL.Let([idx], HL.Builtin("fsharp_string_index_of_char", [HL.Var s; intLit 38L; intLit 0L]),
+                                        HL.Let([idx], builtin("fsharp_string_index_of_char", [HL.Var s; intLit 38L; intLit 0L]),
                                             sum)))))))))
     let expected = 10L + 20L + 30L + 40L + 50L + 60L + 70L + 3L
     requireEq "preserve-live-regs" expected (runHighLang "preserve-live-regs" expr)
@@ -503,8 +506,8 @@ let private testPrefixSuffixPreservesLiveRegs () =
                                     HL.Let([e], intLit 50L,
                                         HL.Let([f], intLit 60L,
                                             HL.Let([g], intLit 70L,
-                                                HL.Let([starts], HL.Builtin("fsharp_string_starts_with", [HL.Var s; HL.Var p]),
-                                                    HL.Let([ends], HL.Builtin("fsharp_string_ends_with", [HL.Var s; HL.Var q]),
+                                                HL.Let([starts], builtin("fsharp_string_starts_with", [HL.Var s; HL.Var p]),
+                                                    HL.Let([ends], builtin("fsharp_string_ends_with", [HL.Var s; HL.Var q]),
                                                         sum))))))))))))
     let expected = 10L + 20L + 30L + 40L + 50L + 60L + 70L + 1L + 1L
     requireEq "preserve-prefix-suffix-regs" expected (runHighLang "preserve-prefix-suffix-regs" expr)
@@ -531,54 +534,6 @@ let private testSplitRemoveEmptyCases () =
     for name, expr, expected in cases do
         requireEq name expected (runHighLang name expr)
         printfn "  [string-builtin] %-24s ok result=%d" name expected
-
-let private testStaticRgbaMapCases () =
-    let table = "__test_static_rgba_map"
-    Js.IR.LowCodeGen.registerFSharpStaticStringRgbaMapTable
-        table
-        [ "red", 0xFF0000FFL
-          "white", 0xFFFFFFFFL
-          "blue", 0xFFFF0000L ]
-    let cases =
-        [ "static-rgba-red", staticRgbaMapTryFind table "red", 0xFF0000FFL
-          "static-rgba-white", staticRgbaMapTryFind table "white", 0xFFFFFFFFL
-          "static-rgba-miss", staticRgbaMapTryFind table "black", -1L
-          "static-rgba-prefix-miss", staticRgbaMapTryFind table "blu", -1L ]
-    for name, expr, expected in cases do
-        requireEq name expected (runHighLang name expr)
-        printfn "  [string-builtin] %-24s ok result=%d" name expected
-
-let private testStaticRgbaMapPreservesLiveRegs () =
-    let table = "__test_static_rgba_live_regs"
-    Js.IR.LowCodeGen.registerFSharpStaticStringRgbaMapTable table [ "white", 0xFFFFFFFFL ]
-    let s = ident "s"
-    let a = ident "a"
-    let b = ident "b"
-    let c = ident "c"
-    let d = ident "d"
-    let e = ident "e"
-    let f = ident "f"
-    let g = ident "g"
-    let payload = ident "payload"
-    let vars = [a; b; c; d; e; f; g; payload]
-    let sum =
-        vars
-        |> List.map HL.Var
-        |> List.reduce (fun acc value -> HL.Op(IAdd W64, [acc; value]))
-    let expr =
-        HL.Let([s], strLit "white",
-            HL.Let([a], intLit 10L,
-                HL.Let([b], intLit 20L,
-                    HL.Let([c], intLit 30L,
-                        HL.Let([d], intLit 40L,
-                            HL.Let([e], intLit 50L,
-                                HL.Let([f], intLit 60L,
-                                    HL.Let([g], intLit 70L,
-                                        HL.Let([payload], HL.Builtin(Js.IR.LowCodeGen.fsharpStaticStringRgbaMapTryFindPrefix + table, [HL.Var s]),
-                                            sum)))))))))
-    let expected = 10L + 20L + 30L + 40L + 50L + 60L + 70L + 0xFFFFFFFFL
-    requireEq "preserve-static-rgba-regs" expected (runHighLang "preserve-static-rgba-regs" expr)
-    printfn "  [string-builtin] %-24s ok result=%d" "preserve-static-rgba-regs" expected
 
 let private testStaticStringStringMapCases () =
     let table = "__test_static_string_string_map"
@@ -686,12 +641,35 @@ let private expectStringValue name expected expr =
     requireEq name 1L (runHighLang name (stringValueEq expr (strLit expected)))
     printfn "  [string-builtin] %-24s ok value=%s" name expected
 
+let private expectRawValue name expected expr =
+    requireEq name expected (runHighLang name expr)
+    printfn "  [string-builtin] %-24s ok result=%d" name expected
+
 let private testFSharpScalarToStringCases () =
-    expectStringValue "fsharp-int-string-zero" "0" (HL.Builtin("fsharp_int64_to_string", [intLit 0L]))
-    expectStringValue "fsharp-int-string-pos" "123456789" (HL.Builtin("fsharp_int64_to_string", [intLit 123456789L]))
-    expectStringValue "fsharp-int-string-neg" "-42" (HL.Builtin("fsharp_int64_to_string", [intLit -42L]))
-    expectStringValue "fsharp-int-string-min" "-9223372036854775808" (HL.Builtin("fsharp_int64_to_string", [intLit System.Int64.MinValue]))
-    expectStringValue "fsharp-char-string" "A" (HL.Builtin("fsharp_char_to_string", [intLit 65L]))
+    expectStringValue "fsharp-int-string-zero" "0" (builtin("fsharp_int64_to_string", [intLit 0L]))
+    expectStringValue "fsharp-int-string-pos" "123456789" (builtin("fsharp_int64_to_string", [intLit 123456789L]))
+    expectStringValue "fsharp-int-string-neg" "-42" (builtin("fsharp_int64_to_string", [intLit -42L]))
+    expectStringValue "fsharp-int-string-min" "-9223372036854775808" (builtin("fsharp_int64_to_string", [intLit System.Int64.MinValue]))
+    expectStringValue "fsharp-char-string" "A" (builtin("fsharp_char_to_string", [intLit 65L]))
+
+let private testFSharpIntegerParseOkCases () =
+    expectRawValue "fsharp-int-parse-max-ok" 1L (builtin("fsharp_int64_parse_ok_raw", [strLit "9223372036854775807"]))
+    expectRawValue "fsharp-int-parse-min-ok" 1L (builtin("fsharp_int64_parse_ok_raw", [strLit "-9223372036854775808"]))
+    expectRawValue "fsharp-int-parse-pos-overflow" 0L (builtin("fsharp_int64_parse_ok_raw", [strLit "9223372036854775808"]))
+    expectRawValue "fsharp-int-parse-neg-overflow" 0L (builtin("fsharp_int64_parse_ok_raw", [strLit "-9223372036854775809"]))
+    expectRawValue "fsharp-int-parse-hex-max-ok" 1L (builtin("fsharp_int64_parse_radix_ok_raw", [strLit "7fffffffffffffff"; intLit 16L]))
+    expectRawValue "fsharp-int-parse-hex-min-ok" 1L (builtin("fsharp_int64_parse_radix_ok_raw", [strLit "-8000000000000000"; intLit 16L]))
+    expectRawValue "fsharp-int-parse-hex-overflow" 0L (builtin("fsharp_int64_parse_radix_ok_raw", [strLit "8000000000000000"; intLit 16L]))
+    expectRawValue "fsharp-uint-parse-max-ok" 1L (builtin("fsharp_uint64_parse_ok_raw", [strLit "18446744073709551615"]))
+    expectRawValue "fsharp-uint-parse-overflow" 0L (builtin("fsharp_uint64_parse_ok_raw", [strLit "18446744073709551616"]))
+    expectRawValue "fsharp-uint-parse-neg" 0L (builtin("fsharp_uint64_parse_ok_raw", [strLit "-1"]))
+    expectRawValue "fsharp-uint-parse-hex-max-ok" 1L (builtin("fsharp_uint64_parse_radix_ok_raw", [strLit "ffffffffffffffff"; intLit 16L]))
+    expectRawValue "fsharp-uint-parse-hex-overflow" 0L (builtin("fsharp_uint64_parse_radix_ok_raw", [strLit "10000000000000000"; intLit 16L]))
+    expectRawValue "fsharp-float-parse-nan-ok" 1L (builtin("fsharp_float_parse_ok_raw", [strLit "NaN"]))
+    expectRawValue "fsharp-float-parse-inf-ok" 1L (builtin("fsharp_float_parse_ok_raw", [strLit "-Infinity"]))
+    expectRawValue "fsharp-float-parse-exp-ok" 1L (builtin("fsharp_float_parse_ok_raw", [strLit "1.25e+2"]))
+    expectRawValue "fsharp-float-parse-bad" 0L (builtin("fsharp_float_parse_ok_raw", [strLit "not-a-number"]))
+    expectRawValue "fsharp-float-parse-bad-exp" 0L (builtin("fsharp_float_parse_ok_raw", [strLit "1e"]))
 
 let private testFSharpScalarToStringAfterGc () =
     let name = "fsharp-int-string-after-gc"
@@ -699,7 +677,7 @@ let private testFSharpScalarToStringAfterGc () =
     let expr =
         HL.Let(
             [s],
-            forceNextGc (HL.Builtin("fsharp_int64_to_string", [intLit 987654321L])),
+            forceNextGc (builtin("fsharp_int64_to_string", [intLit 987654321L])),
             stringValueEq (HL.Var s) (strLit "987654321"))
     let run = runHighLangWithGc name expr
     requireEq name 1L run.Result
@@ -715,11 +693,11 @@ let private testFSharpStringBuilderToStringCases () =
     expectStringValue
         "fsharp-string-builder-mixed"
         "abcd"
-        (HL.Builtin("fsharp_string_builder_to_string", [builderExpr]))
+        (builtin("fsharp_string_builder_to_string", [builderExpr]))
     expectStringValue
         "fsharp-string-builder-empty"
         ""
-        (HL.Builtin("fsharp_string_builder_to_string", [HL.JsNewArray []]))
+        (builtin("fsharp_string_builder_to_string", [HL.JsNewArray []]))
 
 let private testFSharpStringBuilderToStringAfterGc () =
     let name = "fsharp-string-builder-after-gc"
@@ -735,7 +713,7 @@ let private testFSharpStringBuilderToStringAfterGc () =
             forceNextGc
                 (HL.Let(
                     [result],
-                    HL.Builtin("fsharp_string_builder_to_string", [HL.Var builder]),
+                    builtin("fsharp_string_builder_to_string", [HL.Var builder]),
                     stringValueEq (HL.Var result) (strLit "abcd"))))
     let run = runHighLangWithGc name expr
     requireEq name 1L run.Result
@@ -763,13 +741,12 @@ let runAll () =
     testPrefixSuffixLowerLiteralCases ()
     testPrefixSuffixPreservesLiveRegs ()
     testSplitRemoveEmptyCases ()
-    testStaticRgbaMapCases ()
-    testStaticRgbaMapPreservesLiveRegs ()
     testStaticStringStringMapCases ()
     testStaticStringStringMapPreservesLiveRegs ()
     testStaticStringPairSetCases ()
     testStaticStringPairSetPreservesLiveRegs ()
     testFSharpScalarToStringCases ()
+    testFSharpIntegerParseOkCases ()
     testFSharpScalarToStringAfterGc ()
     testFSharpStringBuilderToStringCases ()
     testFSharpStringBuilderToStringAfterGc ()

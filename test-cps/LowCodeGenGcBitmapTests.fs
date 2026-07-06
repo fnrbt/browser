@@ -363,6 +363,14 @@ let private testAllocPtrPrimitiveSafepointRoots () =
                         Return(Vreg 2))))
     requireAllocRootSets name [Set.empty; Set.singleton 0] main
 
+let private testFSharpAggregatePayloadSafepointRoots () =
+    let name = "fsharp-aggregate-payload-safepoint-roots"
+    let main =
+        LetJsNewArray(0, [Lit (smi 111L)],
+            LetFSharpPackedAggregate(1, "fsharp_union_new:test:Case:gc=2", [Lit (smi 7L); Vreg 0],
+                Return(Vreg 1)))
+    requireAllocRootSets name [Set.empty; Set.singleton 0] main
+
 let private testInlineBuiltinDoesNotShiftCallSafepointRoots () =
     let name = "inline-builtin-call-root-order"
     let main =
@@ -700,6 +708,7 @@ let runAll () =
         testBranchSafepointRootAnalysisOrder ()
         testMultiLabelSafepointRootAnalysisOrder ()
         testAllocPtrPrimitiveSafepointRoots ()
+        testFSharpAggregatePayloadSafepointRoots ()
         testInlineBuiltinDoesNotShiftCallSafepointRoots ()
         testAllocPtrPrimitiveUsesBitmapFrame ()
         testDirectCallRootFrame ()

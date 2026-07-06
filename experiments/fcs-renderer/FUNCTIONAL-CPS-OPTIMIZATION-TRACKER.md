@@ -38,11 +38,11 @@ block graph with an explicit label ABI to prune.
 
 The CPS `CpsLetRec` contification pass existed in the build but was not wired
 into the pipeline. After fixing its alpha-renamer and adding an opt-in gate, the
-parser traces show zero effect: current FCS local functions have already been
+parser traces show zero effect: current CPS local functions have already been
 extracted/lambda-lifted or CFG-lowered before this CPS pass can see them.
 
 Generated-code inspection continues to matter. The current corrected parser
-rows show the FCS semantic split is still the main live issue. CSS parse now
+rows show the F#/JS semantic split is still the main live issue. CSS parse now
 has the right checksum at 1/20/100 iterations (`1,868` per parse; `100.13/s`
 on the 100-iteration sample), after a typed lexer-char lowering fix stopped
 `@media` from becoming `"medi"`. The 500-iteration CSS parse row currently
@@ -75,7 +75,7 @@ folding and bool label-param splitting still using `lit <> 0`; those now fold
 or route only the canonical literal set for the branch node (`0`/`1` for raw
 bool branches, `false = 4`/`true = 5` for normalized JS-bool branches). The
 latest generated-code inspection found an
-FCS coverage bug in CSS color parsing: typed `char` values from `string.[i]`
+F# coverage bug in CSS color parsing: typed `char` values from `string.[i]`
 were being routed through numeric string conversion, and
 `Convert.ToByte(str, 16)` was not expanding tupled method arguments. That fix
 introduced `CharValue` and radix lowering, shrinking CSS while keeping checksums
@@ -83,11 +83,11 @@ stable. HTML parse/tokenize also kept stable checksums but sampled slower, so
 the current stop point is a correctness/code-shape checkpoint, not a claimed
 functional-CPS throughput win.
 
-The latest FCS cleanup moved more parser semantics out of JS-shaped
+The latest CPS cleanup moved more parser semantics out of JS-shaped
 conveniences: typed scalar string conversion now uses F# int/char string
 builtins, lexer helpers preserve `CharValue` for local `peek`/`advance`
 patterns, F# record update copies known record fields instead of guessing JS
-objects, FCS local functions lower through named closure values instead of raw
+objects, CPS local functions lower through named closure values instead of raw
 `HL.Lambda`, and targeted library coverage now includes `Option.defaultValue`,
 `Array.tryHead`, `List.mapi`, `List.collect`, `ResizeArray.Clear`, and ordinal
 ignore-case `IndexOf`. These are source semantic fixes that feed the existing
@@ -95,7 +95,7 @@ CPS/LowIR path; they do not change the recommendation to keep serious local
 optimization in linear CPS/LowIR/codegen until private data and pinned
 boundaries are explicit.
 
-The typed raw-float experiment reinforces that recommendation. FCS now has a
+The typed raw-float experiment reinforces that recommendation. CPS now has a
 separate `RawFloat64Value` for local typed F# float bits, while `FloatValue`
 continues to mean a tagged JS/F# number value. Raw float intrinsics are now
 opt-in rather than default because layout-sized code exposed unresolved local
@@ -140,20 +140,20 @@ or define an explicit ABI boundary. This is the same semantic direction as the
 F#/JS split: source names should not silently mean different things depending on
 which partial bundle happened to be compiled.
 
-The first layout-engine slices now compile through FCS entry benchmarks with
+The first layout-engine slices now compile through F# entry benchmarks with
 managed .NET parity checks. `BoxModel` helper coverage matches checksum
 `6,323,221,539` at 1,000,000 iterations but is slower than .NET
 (`2,352,468/s` vs `4,583,846/s`). `Units` conversion/calc coverage matches
 checksum `56,045,665,350` and is slightly faster than .NET in this microbench
-(`951,843/s` vs `923,287/s`). Getting `Units` through FCS required typed
+(`951,843/s` vs `923,287/s`). Getting `Units` through CPS required typed
 generic `option`/`list` element shapes, float-aware `List.min`/`List.max`,
 declared return-shape seeding for recursive typed top-level helpers, and
 narrow explicit W32 integer support. Signed/unsigned integer semantics are
 still not split beyond the existing signed lowering.
 
 `Cascade.valueToStyle` is now the first wider style-conversion slice through the
-same FCS/CPS path. The current 10-iteration probe matches .NET checksum
-`794,263`, with FCS at `2,824.30/s` versus .NET at `14,947.68/s`. This is a
+same F# CPS path. The current 10-iteration probe matches .NET checksum
+`794,263`, with CPS at `2,824.30/s` versus .NET at `14,947.68/s`. This is a
 coverage/correctness checkpoint, not a performance win. The port exposed two
 semantic-shape issues that are good guidance for the F#/JS split: typed F#
 `TrimStart(char)`/`TrimEnd(char)` must not route through JS whitespace trim, and
@@ -164,7 +164,7 @@ still emits cold-path undefined warnings for regex/list/qualified-union code
 next layout chunks should keep generated-code inspection in the loop.
 
 `TextLayout` is now a measured-run layout slice through the same path. The
-combined 10-iteration probe matches .NET checksum `882,432`; FCS runtime is
+combined 10-iteration probe matches .NET checksum `882,432`; CPS runtime is
 `11,674/s` versus .NET `81,766/s`, so this is coverage and benchmark surface,
 not a speed result. The parity work reinforced the same semantic direction:
 string enumeration must be typed as `CharValue`, F# `String.Split(char[],
@@ -176,15 +176,15 @@ segment, break-word, case, and legacy-line probes match managed checksums.
 The next combined slice runs hardcoded HTML through `HtmlParser.parse`, DOM text
 segment collection, synthetic text measurement, and `TextLayout.layoutSegmentsWithBreak`.
 `htmlTextLayoutBench` now matches .NET for 1/2/5/10/1000 iterations; the
-1,000-iteration checksum is `420,833,172`, with FCS at `20,105/s` versus .NET
+1,000-iteration checksum is `420,833,172`, with CPS at `20,105/s` versus .NET
 at `31,321/s` on this checkpoint. The important bug was semantic, not layout:
 `Some name = stopTag` in `HtmlParser.parseChildrenNs` exposed weak option
-equality/shape preservation, so FCS ignored matching close tags and nested later
+equality/shape preservation, so CPS ignored matching close tags and nested later
 siblings under the first heading. Ordered segment/newline probes now catch this;
 option construction preserves `OptionValue` shape and option equality compares
 `Some` payloads.
 
-The first `../text` engine slices can now be consumed in place. FCS input
+The first `../text` engine slices can now be consumed in place. CPS input
 expansion understands explicit `.fsproj` `ProjectReference`/`Compile` items, so
 `../text/engine/Text.Engine.fsproj` can feed an entry benchmark without copying
 sources into the browser tree. The current expansion is intentionally simple
@@ -267,9 +267,9 @@ expensive.
 | Inline LowIR primitives can silently clobber allocatable homes. | `MemCopy` loaded the destination into `RDI` before reading source/length operands; `RDI`/`RSI` are allocatable homes. Dynamic `str_concat("</", "script")` became `"</"` and HTML skipped `</body></html>`. | A primitive lowering is a mini calling convention. Fixed machine registers cannot be used as scratch before all operands have been staged away from allocatable homes, unless RA/codegen knows about the clobber. | Fixed for `MemCopy` by staging operands through non-allocatable scratches first. Audit other fixed-register primitives such as `div`/`idiv`, call shuffles, and string/memory helpers. |
 | Literal call values and literal call targets were conflated. | Registered builtin and JS-call argument paths used `loadCallTargetTo`, so parser substring arguments such as `9` and `17` emitted 10-byte `movabs` address-slot patch sites. | A literal executable address may need a patchable target slot; an ordinary argument value should be loaded as a value. Treating all literals as targets bloats code and obscures ABI intent. | Fixed by adding `loadCallValueTo` for arguments/`this` and keeping `loadCallTargetTo` for true indirect call targets. |
 | Local RA register reuse can expose hidden codegen clobbers. | CSS media query accumulation compiled to `"screen"` only before the `MemCopy` fix: `parseCssFirstMediaQueryLengthBench` returned `6` with register reuse, but `33` with `JS_CODEGEN_LOCAL_RA=0`, `JS_CODEGEN_LOCAL_RA_RELEASE=0`, or `JS_CODEGEN_LOCAL_RA_REG_REUSE=0`. | The confirmed bug was not local RA itself; register reuse kept later operands in `RDI`/`RSI`, making the inline primitive clobber visible. Treat local RA failures as a prompt to audit fixed-register lowerings and lifetime facts. | Local RA register reuse is default-on again after the `MemCopy` fix; keep `JS_CODEGEN_LOCAL_RA_REG_REUSE=0` as a diagnostic opt-out and add focused clobber/liveness tests for future primitives. |
-| Pure builtin metadata missed unchecked F# string helpers. | Linear purity/fact-preservation lists included checked `fsharp_string_length_value`/`fsharp_string_char_code_at` but not FCS-emitted unchecked `fsharp_string_length_unchecked_value`/`fsharp_string_char_code_at_unchecked`. | Optimizers saw no-GC/no-effect string reads as possible fact killers, which makes linear field/aggregate cleanup unnecessarily fragile in parser loops. | Fixed in linear metadata with a regression test. The broader field-forwarding pass remains gated because it currently blocks better LowIR SMI update folds. |
-| FCS list indexed access was raw aggregate indexing. | `lowerDotIndexedGet` sent every non-string `x.[i]` through `arrayGetRaw`; for a cons list, `xs.[1]` read the tail slot instead of the second element. | This was a semantic bug, not an optimization issue. F# list indexing must traverse cons cells. | Fixed for `ListValue`; smoke coverage now includes literal-list indexing and `Array.toList` indexing. |
-| Collection value shapes were too coarse. | `OptionValue`, `ArrayValue`, `ArrayBackedListValue`, and `ListValue` now carry element shape from typed FCS sources; `Units.evalCalc` depends on `float option` and `float list` staying typed through recursive calls and `List.min`/`List.max`. | The previous scalar tags made indexed/list elements look like compatibility ints and misled method, arithmetic, and record/DU lowering. Remaining debt is in fallback paths and less-typed `MapValue`/`ResizeArray` traffic. | Keep propagating typed element shapes, remove compatibility int fallbacks when coverage permits, and type dynamic-vector/map paths behind F# semantics. |
+| Pure builtin metadata missed unchecked F# string helpers. | Linear purity/fact-preservation lists included checked `fsharp_string_length_value`/`fsharp_string_char_code_at` but not CPS-emitted unchecked `fsharp_string_length_unchecked_value`/`fsharp_string_char_code_at_unchecked`. | Optimizers saw no-GC/no-effect string reads as possible fact killers, which makes linear field/aggregate cleanup unnecessarily fragile in parser loops. | Fixed in linear metadata with a regression test. The broader field-forwarding pass remains gated because it currently blocks better LowIR SMI update folds. |
+| CPS list indexed access was raw aggregate indexing. | `lowerDotIndexedGet` sent every non-string `x.[i]` through `arrayGetRaw`; for a cons list, `xs.[1]` read the tail slot instead of the second element. | This was a semantic bug, not an optimization issue. F# list indexing must traverse cons cells. | Fixed for `ListValue`; smoke coverage now includes literal-list indexing and `Array.toList` indexing. |
+| Collection value shapes were too coarse. | `OptionValue`, `ArrayValue`, `ArrayBackedListValue`, and `ListValue` now carry element shape from typed F# sources; `Units.evalCalc` depends on `float option` and `float list` staying typed through recursive calls and `List.min`/`List.max`. | The previous scalar tags made indexed/list elements look like compatibility ints and misled method, arithmetic, and record/DU lowering. Remaining debt is in fallback paths and less-typed `MapValue`/`ResizeArray` traffic. | Keep propagating typed element shapes, remove compatibility int fallbacks when coverage permits, and type dynamic-vector/map paths behind F# semantics. |
 | `ArrayBackedListValue` is a transient proof, not a list representation. | `Array.toList` may temporarily avoid materialization for length/item-style consumers. | It is only valid when F# list identity, cons/tail structure, and sharing are unobserved. It must not become the general representation of lists. | Keep conversions explicit; materialize nil/cons when a consumer observes list structure. |
 | String value representation is too implicit at builtin boundaries. | `Str.open_` in QuoteLang lowering is effectively offset plus heap base; typed F# string methods rely on callers providing a real string value. A trial `ToLower() = literal` fast path passed isolated primitive tests but changed full CSS parser checksum when inlined; the branchless inline form still produced checksum 922/1000 at 500 full parses. Separately, dynamic string concat after GC exposed the fixed-register `MemCopy` clobber until operand staging was fixed. | String method semantics, forwarding behavior, and builtin ABI facts are not explicit enough in the IR. A pure/no-GC/read-only string helper is not automatically safe as a hot call or codegen special case. | Keep source-shaped string rewrites opt-in only. Add full parser checksum tests before defaulting string fast paths; audit precompiled builtin call ABI/stack behavior and make forwarding/clobber contracts explicit in codegen helpers. |
 
@@ -287,7 +287,7 @@ expensive.
 | Static constructor/projection reduction | Yes for private F# records/DUs/tuples with normal F# observable values. | Only for JS object/array literals when JS semantics allow. | Linear CPS, with representation facts. | Partly existing for F# aggregate fast paths; must not use JS arrays for F# data. |
 | Contification of local functions | Yes for local/private functions whose return continuation is unique. | Only local/non-escaping JS functions; not open-world public calls. | Before CoreToCFG extraction or in a block/join normalizer. | Opt-in `JS_CPS_CONTIFY=1` now exists and has focused tests, but parser A/B is a no-op at current CPS stage. |
 | Arity raising / tuple argument flattening | Yes for private functions and private tuples with F# representation proof. | Rare; JS call arity/arguments are observable. | Linear CPS or whole-program contract. | Research only. Needs pinned-boundary checks. |
-| Join-point case/context sharing | Yes; avoids duplicating work around pattern matches and `if`. | Yes. | FCS/HighLang CPS conversion and CPS optimizer. | Likely partly present; inspect parser `if`/match shapes before changing. |
+| Join-point case/context sharing | Yes; avoids duplicating work around pattern matches and `if`. | Yes. | CPS/HighLang CPS conversion and CPS optimizer. | Likely partly present; inspect parser `if`/match shapes before changing. |
 | Let-floating/code motion of pure bindings | Yes with effect/lifetime proof; CPS evaluation order makes this harder. | Limited by JS effects and observable coercions. | Linear CPS block graph. | Research only; use after predicate-branch fix. |
 | Loop-invariant pure scalar hoisting | Yes for typed pure reads such as string length when loop params are not used. | Yes for pure JS scalar reads with exact semantics. | Linear CPS block graph. | Narrow `JS_LINEAR_LOOP_INVARIANT_HOIST=1` exists and found HTML opportunities, but parser A/B is neutral/negative, so it stays opt-in. |
 
@@ -453,7 +453,7 @@ Parser A/B, 500 iterations:
 | HTML `parseHtmlShapeBench` | on | 5,438 -> 5,438 | 1,733 -> 1,733 | 66,706 | 318 | 578.37/s | 5,209,500 |
 
 Interpretation: correct to keep as an opt-in research harness, but not a current
-parser optimization. The pass is too late for the hot FCS local functions:
+parser optimization. The pass is too late for the hot CPS local functions:
 CoreToCFG has already extracted/lambda-lifted them, and the old inline-dispatch
 path is forcibly disabled because of previous renaming bugs. The useful next
 move is not to make this pass more aggressive at CPS; it is to represent
@@ -469,7 +469,7 @@ that structure.
 | CSS `parseCssShapeBench` | 117.99/s | 198.48/s | 59.4% | 138.94/s |
 | HTML `parseHtmlShapeBench` | 582.66/s | 1,168.55/s | 49.9% | 817.99/s |
 
-After fixing FCS list indexing and rerunning the .NET yardstick in the same
+After fixing CPS list indexing and rerunning the .NET yardstick in the same
 session:
 
 | Entry | CPS default | .NET | CPS/.NET | 70% target |
@@ -567,7 +567,7 @@ aggregate field/header cleanup, compact push-built GC bitmap frames, and
 root-frame pop/alignment-pad instruction selection, allocation slow-path live
 caller-save pruning, shared GC helper RBX preservation, and HighLang/CPS/LowIR
 truthiness boundary guards, direct F# string-literal predicate branches, and
-typed FCS char/radix conversion lowering:
+typed CPS char/radix conversion lowering:
 
 | Entry | CPS default | .NET | CPS/.NET | 70% target |
 |---|---:|---:|---:|---:|
@@ -575,7 +575,7 @@ typed FCS char/radix conversion lowering:
 | HTML `parseHtmlShapeBench` | 1,110.09/s | 1,295.16/s | 85.7% | 906.61/s |
 | HTML `tokenizeHtmlBench` | 2,102.21/s | 2,931.62/s | 71.7% | 2,052.13/s |
 
-The latest gains are still backend/LowIR/codegen/FCS coverage fixes, not
+The latest gains are still backend/LowIR/codegen/F# coverage fixes, not
 evidence that functional CPS cleanup is done. HTML tokenize is close enough to
 the 70% line that the next checkpoint should remeasure before interpreting
 throughput movement.
@@ -642,4 +642,4 @@ aggregate field reads, and string length/char builtins in loops.
    from semantics work until linear ownership/liveness metadata is explicit.
 5. Inspect repeated F# aggregate and string builtins in the hot parser loops.
    Keep proven forwarding/CSE in linear CPS or LowIR; avoid source-shaped parser
-   rewrites unless FCS has exact typed/source evidence.
+   rewrites unless CPS has exact typed/source evidence.

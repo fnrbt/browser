@@ -51,7 +51,11 @@ let rec private countContDef target expr =
     | CpsAppCont _
     | CpsAppFun _
     | CpsAppFunIndirect _
-    | CpsAppClosure _
+    | CpsAppJsFun _
+    | CpsAppJsFunIndirect _
+        | CpsAppJsClosure _
+        | CpsAppInternalClosure _
+    | CpsAppFSharpClosure _
     | CpsThrow _
     | CpsRethrow _
     | CpsHalt _ ->
@@ -96,7 +100,11 @@ let rec private countAppCont target expr =
         countAppCont target body + (funs |> List.sumBy (fun f -> countAppCont target f.Body))
     | CpsAppFun _
     | CpsAppFunIndirect _
-    | CpsAppClosure _
+    | CpsAppJsFun _
+    | CpsAppJsFunIndirect _
+        | CpsAppJsClosure _
+        | CpsAppInternalClosure _
+    | CpsAppFSharpClosure _
     | CpsThrow _
     | CpsRethrow _
     | CpsHalt _ ->
@@ -140,7 +148,11 @@ let rec private countAppFun target expr =
     | CpsLetRec(funs, body) ->
         countAppFun target body + (funs |> List.sumBy (fun f -> countAppFun target f.Body))
     | CpsAppFunIndirect _
-    | CpsAppClosure _
+    | CpsAppJsFun _
+    | CpsAppJsFunIndirect _
+        | CpsAppJsClosure _
+        | CpsAppInternalClosure _
+    | CpsAppFSharpClosure _
     | CpsAppCont _
     | CpsThrow _
     | CpsRethrow _
@@ -186,7 +198,11 @@ let rec private countLetRecFun target expr =
         + (catchAll |> Option.map (countLetRecFun target) |> Option.defaultValue 0)
     | CpsAppFun _
     | CpsAppFunIndirect _
-    | CpsAppClosure _
+    | CpsAppJsFun _
+    | CpsAppJsFunIndirect _
+        | CpsAppJsClosure _
+        | CpsAppInternalClosure _
+    | CpsAppFSharpClosure _
     | CpsAppCont _
     | CpsThrow _
     | CpsRethrow _

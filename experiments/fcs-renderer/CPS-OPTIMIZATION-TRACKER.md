@@ -16,8 +16,928 @@ padding: missing non-`this` F# unit-pattern arguments were padded with JS
 `undefined` (`3`) instead of raw F# unit (`0`), so an extracted local selector
 helper returned `None` before consuming `[attr="value"]`. The fix is in
 `CoreToCFG` call padding, not in the CSS parser hot path. Current one-iteration
-FCS probes match managed checksums: `css-small` shape `7`, full CSS shape
+F#-compiled probes match managed checksums: `css-small` shape `7`, full CSS shape
 `1868`, and full CSS normal declaration count `1042`.
+
+Correctness follow-up, 2026-06-29: radial/conic component-value CSS coverage
+exposed several general F# lowering bugs rather than parser-specific issues.
+The fixes deliberately avoid source-name or benchmark special cases: collection
+conversion detection no longer lets bare `ofList` mean `Array.ofList`;
+`Map.map`/`Map.fold` recognition no longer treats any bare `map`/`fold` as map
+semantics unless the source is map-shaped; function application treats
+`TypeApp` wrappers as transparent; and `Array.toList` now produces a real F#
+cons list instead of an incomplete `ArrayBackedListValue` view whose consumers
+did not all implement list semantics. A generic top-level
+`Map<string, byte*byte*byte*byte>` probe and a generic `array |> Array.toList`
+pipe probe were added to lock this down. The old RGBA-specific literal string
+map backend hook was removed; literal string map lookup now stays on the
+generic generated comparison path. Focused F# checks now match .NET:
+`stringByteTupleMapTryFindBench 12` = `69851211`,
+`arrayToListPipeBench 10` = `10240`,
+`htmlLayoutCssDirectParsedComponentValueRadialGradientBench 10000` =
+`522332825290000`, and radial+conic combined =
+`5441348615120000`. Compile cost is still visible: the generated
+`namedColors` literal-map helper alone often costs about 0.5s in CPS and should
+be replaced by a principled constant-data representation, not a color-shaped
+special case.
+
+Semantic-boundary follow-up, 2026-06-30: typed F# scalar integer comparisons now
+enter HighLang as explicit `FSharpOp(FSharpIntCompare(width, unsigned, cmp))`
+nodes instead of immediately becoming generic `ICmp`/`ICmpU` machine ops at the
+frontend boundary. This is a first step, not the final architecture: `HLToCore`
+still expands the node to Core today, and the frontend still has some legacy
+name-based mapping that should be replaced with typed operation identity from
+the F# source/type layer. The invariant is now clear: no compiler pass should
+make a node mean one thing when it came from JavaScript and another when it came
+from F#; source-language semantics need explicit IR nodes or metadata. Focused
+check: `--check-fsharp-signedness` passes, and
+`localQualifiedMaxFoldBench 10` matches managed .NET checksum `102633`
+(`lowerMs=1278`, `compileMs=43.661`, run `0.449ms` after a stale-snapshot
+runtime rebuild).
+
+HighLang builtin-semantics follow-up, 2026-07-04: the legacy
+`HighLang.Builtin` node has been removed. HighLang builtin-like operations now
+enter through `SemanticBuiltin(domain, operation, args, resultShape)`, so a raw
+name can no longer mean different things for F#, JavaScript, runtime, or
+machine semantics inside shared HighLang cleanup. The test-only legacy builtin
+normalizer/classifier was removed with the node; lower IR legacy builtin nodes
+remain only as staged cleanup/boundary-rejection coverage. Verification:
+`dotnet build test-cps/Test.fsproj --no-restore -v:minimal`,
+`dotnet build experiments/fcs-renderer/FSharpLayoutCompiler/FSharpLayoutCompiler.fsproj -v:minimal`,
+`dotnet run --no-build --project test-cps/Test.fsproj`, and F# boundary checks
+`--check-fsharp-frontend-boundary`, `--check-fsharp-condition-semantics`,
+`--check-fsharp-member-calls`, and `--check-fsharp-collection-dispatch`.
+
+Scalar-operator identity follow-up, 2026-06-30: the comparison path now uses
+the same FSharp.Core operator gate as `min`/`max`/`compare`, including canonical
+local/value shadow checks, before producing `FSharpIntCompare`. This closes the
+specific cheat where a same-named local `op_LessThan` could mean scalar compare
+solely because its final identifier matched the compiler-generated operator
+name. New focused check: `--check-fsharp-scalar-operators` verifies real `<`
+lowers to `FSharpIntCompare` while a local `op_LessThan` stays an ordinary F#
+call. Existing `--check-fsharp-signedness` still passes, and
+`localQualifiedMaxFoldBench 10` still matches managed checksum `102633`
+(`lowerMs=1089`, `compileMs=282.041`, `18,853.70/s`) with a restored runtime
+snapshot.
+
+Integer arithmetic semantic-node follow-up, 2026-06-30: F# integer binary
+arithmetic now enters HighLang as
+`FSharpOp(FSharpIntBinary(width, unsigned, op))`, using a closed F# integer
+binary-op enum instead of embedding raw machine `Op` variants. `HLToCore` still
+expands this to `IAdd`/`IDiv`/`IDivU` and so on, but the semantic boundary is no
+longer lost at HighLang. Arithmetic operator dispatch now also uses the
+resolved FSharp.Core operator gate; a local `op_Addition` is no longer enough to
+trigger numeric lowering. `--check-fsharp-scalar-operators` now covers real and
+shadowed `<` and `+`; `--check-fsharp-signedness` asserts unsigned
+division/remainder and large-address addition through `FSharpIntBinary`. The
+`localQualifiedMaxFoldBench 10` parity smoke still matches managed checksum
+`102633` (`lowerMs=1085`, `compileMs=37.265`, `20,995.17/s`) after a
+stale-snapshot runtime rebuild.
+
+Bitwise/shift semantic-node follow-up, 2026-06-30: F# bitwise operators and
+integer shifts now use the same `FSharpIntBinary` node family and the same
+resolved FSharp.Core operator gate. `op_BitwiseAnd`, `op_BitwiseOr`,
+`op_ExclusiveOr`, `op_LeftShift`, and `op_RightShift` final names are no longer
+enough proof by themselves; shadowing by a local value keeps the expression as
+an ordinary F# call. `--check-fsharp-scalar-operators` now covers real and
+shadowed `&&&` and `<<<` in addition to `<` and `+`.
+
+Pipe-operator identity follow-up, 2026-06-30: pipe lowering, pipe return-shape
+inference, and piped collection function observation now use the same
+shadow-aware FSharp.Core operator identity gate as scalar operators. Bare or
+local-shadowed `op_PipeRight`, `op_PipeLeft`, `op_PipeRight2`, and
+`op_PipeLeft2` no longer get treated as pipe syntax solely because the final
+identifier matches. `--check-fsharp-scalar-operators` now covers real `|>`,
+`<|`, `||>`, and `<||` forms plus local shadowed `op_Pipe*` calls. Verification:
+build, `--check-fsharp-scalar-operators`, `--check-fsharp-collection-dispatch`,
+`--check-fsharp-char-predicates`, `--check-fsharp-member-calls`,
+`--check-fsharp-native-abi`, `--check-fsharp-lanes`, and
+`arrayToListPipeBench 10` checksum `10240`.
+
+Default-of identity follow-up, 2026-06-30: TypeApp and application lowering for
+`defaultof` now require resolved FSharp.Core/Unchecked identity instead of
+accepting arbitrary `.Unchecked.defaultof` suffixes or the raw bare name after it
+has resolved to a local binding. A top-level local `defaultof<'T>` and nested
+`Local.Unchecked.defaultof<'T>` now remain ordinary F# references/calls, while
+real `defaultof<int>` and `Unchecked.defaultof<int>` still lower to typed default
+values. Verification: build, `--check-fsharp-scalar-operators`,
+`--check-fsharp-member-calls`, `--check-fsharp-collection-dispatch`,
+`--check-fsharp-char-predicates`, `--check-fsharp-native-abi`,
+`--check-fsharp-lanes`, `.Unchecked.defaultof` suffix scan, and
+`defaultOfBench 10` checksum `469`.
+
+Core helper identity follow-up, 2026-06-30: direct and piped lowering for
+`box`, `seq`, and `Seq.cast` no longer dispatches from the final identifier
+alone. `box` and `seq` now require resolved FSharp.Core operator identity, while
+`cast` requires exact `Seq.cast` / canonical `SeqModule.Cast`. Local functions
+named `box`, `seq`, or `cast` remain ordinary F# calls/references, including
+when they appear under a shadowed pipe operator. Verification: build,
+`--check-fsharp-scalar-operators`, `--check-fsharp-member-calls`,
+`--check-fsharp-collection-dispatch`, `--check-fsharp-char-predicates`,
+`--check-fsharp-native-abi`, `--check-fsharp-lanes`, core-helper final-name
+scan, and `boxOptionCastBench 10` checksum `310`.
+
+Lock helper identity follow-up, 2026-06-30: `lock` argument lowering and direct
+application lowering now use the same resolved FSharp.Core operator identity
+gate as other core helpers instead of dispatching from the final name alone. The
+member-call regression defines a local `lock` and verifies that it remains an
+ordinary F# call, including its lambda argument; the positive path is still the
+resolved FSharp.Core helper identity. Verification: build,
+`--check-fsharp-member-calls`, `--check-fsharp-scalar-operators`,
+`--check-fsharp-collection-dispatch`, `--check-fsharp-char-predicates`,
+`--check-fsharp-union-constructors`, and the text engine mini smoke checksum
+`0`.
+
+Enum helper identity follow-up, 2026-06-30: direct lowering for the FSharp.Core
+`enum` conversion now requires resolved FSharp.Core operator identity instead of
+accepting any final-name `enum` call. The member-call regression defines a local
+`enum` and verifies it remains an ordinary F# call; the positive path is still
+the resolved FSharp.Core helper identity. Verification: build,
+`--check-fsharp-member-calls`, `--check-fsharp-scalar-operators`,
+`--check-fsharp-collection-dispatch`, `--check-fsharp-char-predicates`,
+`--check-fsharp-union-constructors`, and the text engine mini smoke checksum
+`0`.
+
+Print/failure helper identity follow-up, 2026-06-30: the direct no-op lowering
+for `printfn`, `eprintfn`, `failwith`, and `failwithf` now requires resolved
+FSharp.Core helper identity instead of accepting those final names for arbitrary
+source functions. The member-call regression defines local shadows for all four
+names and verifies they remain ordinary F# calls. Verification: build,
+`--check-fsharp-member-calls`, `--check-fsharp-scalar-operators`,
+`--check-fsharp-collection-dispatch`, `--check-fsharp-char-predicates`,
+`--check-fsharp-union-constructors`, and the text engine mini smoke checksum
+`0`.
+
+Sprintf helper identity follow-up, 2026-06-30: the direct simple-literal
+`sprintf` lowering now requires resolved FSharp.Core helper identity instead of
+accepting any final-name `sprintf` call. The member-call regression defines a
+local `sprintf` and verifies it remains an ordinary F# call; the positive path
+continues to use the existing literal-format lowering for real FSharp.Core
+`sprintf`. Verification: build, `--check-fsharp-member-calls`,
+`--check-fsharp-scalar-operators`, `--check-fsharp-collection-dispatch`,
+`--check-fsharp-char-predicates`, `--check-fsharp-union-constructors`, and the
+text engine mini smoke checksum `0`.
+
+Parser helper `check` identity follow-up, 2026-06-30: `check` now uses the same
+exact `ParserCombinators.*` / `Browser.ParserCombinators.*` gate as `atEnd`,
+`peek`, and `advance` instead of dispatching from the final name alone. The
+char/parser-helper regression covers `Local.ParserCombinators.check` as an
+ordinary F# call alongside the existing local parser helper shadows.
+Verification: build, `--check-fsharp-char-predicates`,
+`--check-fsharp-member-calls`, `--check-fsharp-scalar-operators`,
+`--check-fsharp-collection-dispatch`, `--check-fsharp-union-constructors`, and
+the text engine mini smoke checksum `0`.
+
+List operator identity follow-up, 2026-06-30: direct lowering for
+compiler-named `op_ColonColon` and `op_Append` now requires resolved
+FSharp.Core operator identity instead of accepting those final names for
+arbitrary source functions. The scalar-operator regression defines local
+shadows for both names and verifies they remain ordinary F# calls.
+Verification: build, `--check-fsharp-scalar-operators`,
+`--check-fsharp-member-calls`, `--check-fsharp-collection-dispatch`,
+`--check-fsharp-char-predicates`, `--check-fsharp-union-constructors`, and the
+text engine mini smoke checksum `0`.
+
+Float-math identity follow-up, 2026-06-30: bare `sin`, `cos`, `tan`, `asin`,
+`acos`, `atan`, `atan2`, `log`, `log10`, and `exp` now lower only through the
+resolved FSharp.Core helper gate, while `System.Math` forms such as `Log2` and
+`Cbrt` lower only through the exact static-library gate. This removes the old
+"known final name and not locally bound" fallback; in particular, bare `log2`
+and `cbrt` are not FSharp.Core functions and no longer inherit math semantics
+by name. The scalar-operator regression covers real FSharp.Core `sin`/`atan2`,
+real qualified `System.Math.Log2`/`Cbrt`, and local shadows for `sin`,
+`atan2`, `log2`, and `cbrt`. Verification: build,
+`--check-fsharp-scalar-operators`, `--check-fsharp-float-ops`,
+`--check-fsharp-member-calls`, `--check-fsharp-collection-dispatch`,
+`--check-fsharp-char-predicates`, `--check-fsharp-union-constructors`, and the
+text engine mini smoke checksum `0`.
+
+List/Seq module identity follow-up, 2026-06-30: direct `List.*`/`Seq.*`
+lowering paths no longer call raw qualified-name predicates. Return-shape
+inference, extra-argument lowering, direct application lowering, and partial
+application now use a shared shadow-aware `List`/`Seq` module gate. The old dead
+bare-final-name helper was removed at the same time. The collection-dispatch
+regression now defines exact local modules named `List` and `Seq` and verifies
+their `append`, `concat`, `truncate`, `collect`, `indexed`, `partition`, and
+`tryItem` calls remain ordinary F# calls instead of private collection
+semantics. Verification: build, `--check-fsharp-collection-dispatch`,
+`--check-fsharp-scalar-operators`, `--check-fsharp-member-calls`,
+`--check-fsharp-char-predicates`, `--check-fsharp-union-constructors`, and the
+text engine mini smoke checksum `0`.
+
+Bare collection-name follow-up, 2026-06-30: the generic collection-operation
+gate no longer accepts a bare final name such as `map`, `collect`, `concat`,
+`min`, `max`, or `sum` as FSharp.Core collection identity. Collection lowering
+now requires `List`/`Array`/`Seq` module identity or another explicit operator
+gate; opened local modules named `List` or `Seq` therefore remain ordinary F#
+calls even when the syntax is bare after `open`. The collection-dispatch
+regression covers opened local `List.concat`, `List.truncate`, `List.collect`,
+`Seq.concat`, and `Seq.truncate` and verifies they do not acquire private
+collection shapes. Verification: build, `--check-fsharp-collection-dispatch`,
+`--check-fsharp-scalar-operators`, `--check-fsharp-member-calls`,
+`--check-fsharp-char-predicates`, `--check-fsharp-union-constructors`, and the
+text engine mini smoke checksum `0`.
+
+F#/JS sequential-shape follow-up, 2026-06-30: FSharp.Core collection lowering no
+longer reuses the broad JS/runtime `isArrayLikeShape` predicate. A separate
+`isFSharpSequentialShape` predicate now covers typed F# arrays and current
+F# dynamic-vector collection debt, while explicitly excluding `JsArrayValue`.
+This prevents `sum`, `sumBy`, `averageBy`, and collection `filter` from using a
+JS array shape as proof of FSharp.Core collection semantics. The
+collection-dispatch regression directly asserts that `ArrayValue` and
+`ResizeArrayValue` count as F# sequential shapes but `JsArrayValue` does not.
+Verification: build, `--check-fsharp-collection-dispatch`,
+`--check-fsharp-scalar-operators`, `--check-fsharp-member-calls`,
+`--check-fsharp-char-predicates`, `--check-fsharp-union-constructors`, and the
+text engine mini smoke checksum `0`.
+
+Numeric parse identity follow-up, 2026-06-30: `TryParse` and `Parse` lowering no
+longer classifies numeric semantics from final member name plus `Double`/`Single`
+substring tests. Return-shape inference, direct application lowering, and the
+TryParse match fast path now require exact supported BCL identities such as
+`System.Int32.TryParse`, `System.Double.TryParse`, `System.Int32.Parse`, and
+`System.Double.Parse`, carrying an explicit integer/float parse kind. The same
+regression exposed a broader alias bug: top-level alias construction and
+qualified shadow detection no longer treat arbitrary suffixes of local bindings
+as visible names. `System.Int32.TryParse` no longer resolves to
+`Local.System.Int32.TryParse`, while `Local.System.Int32.TryParse` remains
+addressable by its real local path. Verification: build,
+`--check-fsharp-member-calls`, `--check-fsharp-scalar-operators`,
+`--check-fsharp-collection-dispatch`, `--check-fsharp-char-predicates`,
+`--check-fsharp-native-abi`, `--check-fsharp-lanes`, alias/shadow/parse scan,
+and `htmlLayoutDoubleTryParse360Bench 10` checksum `46000`.
+
+Naming follow-up, 2026-06-30: current semantic self-checks now use F# names
+instead of parser-service/tool names: `--check-fsharp-signedness`,
+`--check-fsharp-equality`, `--check-fsharp-map-ops`,
+`--check-fsharp-float-ops`, `--check-fsharp-lanes`,
+`--check-fsharp-member-calls`, `--check-fsharp-union-constructors`,
+`--check-fsharp-collection-dispatch`, and
+`--check-fsharp-scalar-operators`. Follow-up renamed internal compiler
+helper/profiler names, benchmark source modules/files, generated Unicode
+builtins, DOM bridge symbols, and frontend environment variables to
+`FSharp`/`fsharp_*`/`JS_FSHARP_*`. The harness is now
+`FSharpLayoutCompiler`, and the old `--*-fcs-*` CLI spellings were removed
+rather than kept as compatibility aliases. `textEngineUnicodePublicApiProbeBench
+3` through `--benchmark-fsharp-layout-entry-many` still matches the managed
+checksum `-1976603854685247008`. The remaining old-acronym text in active paths
+is the experiment directory name, not the semantic IR contract.
+
+Char-predicate boundary follow-up, 2026-06-30: parser-local lowercase helpers
+such as `isDigit`, `isHexDigit`, `isIdentStart`, `isIdentChar`, and
+`isAttrNameChar` no longer lower by final name or parser source-shape evidence
+by default. The old benchmark experiment path has since been removed rather
+than retained as an env-gated alternate semantics. Qualified static
+`System.Char` predicates still lower through the existing typed member gate. New
+focused check:
+`--check-fsharp-char-predicates` verifies a local parser-shaped `isDigit` and
+`isIdentStart` remain ordinary F# calls while `System.Char.IsDigit` still uses
+the F# char builtin path. Small tokenizer smokes still match managed checksums:
+HTML small tokenize `31`, CSS small tokenize `88`.
+
+Alias/invalidArg boundary follow-up, 2026-06-30: function alias resolution no
+longer lets a local final-name binding capture explicitly qualified calls. The
+old resolver returned the local `lastName` before considering whether the
+source path was qualified, so a local `invalidArg` could steal
+`Microsoft.FSharp.Core.Operators.invalidArg`. Qualified paths now resolve only
+through qualified suffixes, while bare calls still use the local shadowing rule.
+`invalidArg` lowering also uses the FSharp.Core function gate instead of a
+direct `not Locals.Contains` test. `--check-fsharp-member-calls` now covers a
+local `invalidArg` ordinary call and a qualified FSharp.Core `invalidArg` throw;
+`--check-fsharp-scalar-operators`, `--check-fsharp-collection-dispatch`, and a
+CSS tokenizer smoke checksum `22705` still pass.
+
+Naming cleanup addendum, 2026-06-30: active F# compiler source no longer embeds
+the old compiler-service-style name in artifact magic bytes or default
+document-world SVG output paths. The writer and `LayoutRunner` reader now share
+the `FSHRND3` artifact tag. Focused grep over `FSharpLayoutCompiler`,
+`LayoutRunner`, runtime, and benchmark source is clean for old source-level
+`Fcs`/`FCS`/`fcs` spellings, aside from the existing directory name outside the
+semantic source contract.
+
+Array-create identity follow-up, 2026-06-30: `Array.create` and
+`Array2D.create` lowering no longer accepts syntactic `funcIdentTexts =
+["Array"; "create"]` / `["Array2D"; "create"]` evidence. The lowering and
+Array2D return-shape inference now use a qualified/canonical F# array-module
+gate, and local modules named `Array` or `Array2D` with a `create` function stay
+ordinary F# calls. `--check-fsharp-collection-dispatch` now covers those local
+module shadows plus real `Array.create` and `Array2D.create`; member, scalar,
+and char-predicate checks still pass, and the CSS tokenizer smoke still matches
+checksum `22705`.
+
+KeyValue pattern boundary follow-up, 2026-06-30: pattern parsing now preserves
+`KeyValue` as a source union pattern instead of rewriting it to a tuple during
+parse. Pattern-env inference and pattern lowering only use the standard
+`KeyValue` tuple behavior when no known source union case matches the pattern,
+so a user-defined union case named `KeyValue` keeps source union tag semantics.
+`--check-fsharp-union-constructors` now covers both construction and matching
+for a shadow `KeyValue` union case; collection dispatch still passes, so the
+standard active-pattern path remains available.
+
+String-module identity follow-up, 2026-06-30: `String.concat` and
+`String.filter` no longer lower through direct name predicates. They now use an
+explicit FSharp.Core string-module gate, and the shared F# library-function gate
+rejects qualified local shadows as well as bare local shadows. The collection
+dispatch regression now includes a local module literally named `String` whose
+`concat`/`filter` functions stay ordinary F# calls, while real FSharp.Core
+`String.concat`/`String.filter` still lower to string operations. Verification:
+`--check-fsharp-collection-dispatch`, `--check-fsharp-member-calls`,
+`--check-fsharp-scalar-operators`, `--check-fsharp-union-constructors`, and
+`--check-fsharp-char-predicates`.
+
+Collection-empty identity follow-up, 2026-06-30: `Array.empty`, `List.empty`,
+`Seq.empty`, and `Map.empty` TypeApp lowering now goes through a shadow-aware
+FSharp.Core collection-empty gate instead of direct name recognition. TypeApp
+also rejects current-module value shadows before considering the library gate.
+The fallback path-value lowerer now tries source aliases before built-in path
+constants, so a local `Map.empty` value is not reclassified as the private map
+empty value after TypeApp declines the library path. Focused regressions cover
+both `Local.Array/List/Seq/Map.empty` and exact local modules named
+`Array`/`List`/`Seq`/`Map`; source constant folding is accepted only when the
+result remains outside the private collection shapes. Verification:
+`--check-fsharp-collection-dispatch`, `--check-fsharp-scalar-operators`,
+`--check-fsharp-member-calls`, `--check-fsharp-union-constructors`,
+`--check-fsharp-char-predicates`, and the text engine mini smoke checksum `0`.
+
+Static helper identity follow-up, 2026-06-30: `HashCode.Combine` no longer
+lowers through direct qualified-name predicates in either application lowerer.
+It now uses a shared static-library gate that rejects source shadows before
+accepting the BCL helper path. The member-call regression now includes a local
+module literally named `HashCode` whose `Combine` function remains an ordinary
+F# call, while `System.HashCode.Combine` still lowers to the hash-combine
+helper. Verification: `--check-fsharp-member-calls`,
+`--check-fsharp-collection-dispatch`, `--check-fsharp-scalar-operators`,
+`--check-fsharp-union-constructors`, `--check-fsharp-char-predicates`, and the
+text engine mini smoke checksum `0`.
+
+BCL static helper identity follow-up, 2026-06-30:
+`Environment.GetEnvironmentVariable`, `Stopwatch.GetTimestamp`,
+`Stopwatch.StartNew`, `Encoding.ASCII.GetString`, and `WebUtility.HtmlDecode`
+now use the same shadow-aware static-library gate instead of direct predicate
+matches. `HtmlDecode` return-shape inference also uses that gate, so a local
+HTML decode helper does not inherit BCL string semantics by name alone. The
+member-call regression now covers exact local modules named `Environment`,
+`Diagnostics.Stopwatch`, `System.Text.Encoding.ASCII`, and `Net.WebUtility`;
+those calls remain ordinary F# calls while the real BCL helpers still lower
+through their typed paths. Verification: `--check-fsharp-member-calls`,
+`--check-fsharp-collection-dispatch`, `--check-fsharp-scalar-operators`,
+`--check-fsharp-union-constructors`, `--check-fsharp-char-predicates`, and the
+text engine mini smoke checksum `0`.
+
+String instance-member identity follow-up, 2026-06-30: return-shape inference
+and instance method lowering no longer assign string semantics from final member
+names alone for `StartsWith`, `EndsWith`, `Contains`, `Substring`, `IndexOf`,
+`Trim`, case conversion, `Replace`, `Split`, `Equals`, or `Append`. These paths
+now require a `StringValue` receiver, except collection/indexable receiver
+shapes keep their existing collection `Contains`/`IndexOf` behavior and
+`StringBuilder.Append` remains tied to `StringBuilderValue`. The member-call
+regression now includes a local `LocalStringish` type with same-named members;
+those calls remain ordinary F# member calls and do not emit string or array
+builtins, while real `text.StartsWith` still lowers through the string member
+path. Verification: build, `--check-fsharp-member-calls`,
+`--check-fsharp-collection-dispatch`, `--check-fsharp-scalar-operators`,
+`--check-fsharp-union-constructors`, `--check-fsharp-char-predicates`, and the
+text engine mini smoke checksum `0`.
+
+String static helper identity follow-up, 2026-06-30: `System.String.Join` and
+`System.String.Equals` lowering now goes through the shared shadow-aware
+static-library gate instead of direct predicate checks at the lowering site. The
+member-call regression now covers both `Local.String.Join/Equals` and
+`Local.System.String.Join/Equals` shadows, which remain ordinary F# calls, while
+qualified `System.String.Join` still lowers through string concatenation and
+qualified `System.String.Equals` still lowers to raw boolean equality.
+Verification: build, `--check-fsharp-member-calls`,
+`--check-fsharp-collection-dispatch`, `--check-fsharp-scalar-operators`,
+`--check-fsharp-union-constructors`, `--check-fsharp-char-predicates`, and the
+text engine mini smoke checksum `0`.
+
+Char static helper identity follow-up, 2026-06-30: `System.Char` predicates,
+case conversion helpers, and `ConvertFromUtf32` now lower through the shared
+shadow-aware static-library gate instead of bespoke qualified-name checks.
+Return-shape inference for char case conversion and `ConvertFromUtf32` uses the
+same gate. Existing regressions cover local `Local.System.Char.ToUpper`,
+`ToUpperInvariant`, `ToLower`, `ToLowerInvariant`, `ConvertFromUtf32`, and
+`IsDigit` shadows as ordinary F# calls, while qualified `System.Char` helpers
+still lower through typed char semantics. Verification: build,
+`--check-fsharp-char-predicates`, `--check-fsharp-member-calls`,
+`--check-fsharp-collection-dispatch`, `--check-fsharp-scalar-operators`,
+`--check-fsharp-union-constructors`, and the text engine mini smoke checksum
+`0`.
+
+Object/Math static helper identity follow-up, 2026-06-30:
+`System.Object.ReferenceEquals` and `System.Math.Round` now lower through the
+shared shadow-aware static-library gate instead of bespoke qualified-name
+checks. Existing member-call regressions cover local `Local.System.Object` and
+`Local.System.Math` shadows as ordinary F# calls, while the qualified BCL calls
+still lower through pointer equality and round semantics. Verification: build,
+`--check-fsharp-member-calls`, `--check-fsharp-collection-dispatch`,
+`--check-fsharp-scalar-operators`, `--check-fsharp-char-predicates`,
+`--check-fsharp-union-constructors`, and the text engine mini smoke checksum
+`0`. Note: this deliberately leaves bare/FSharp.Core unary float functions such
+as `sin`/`cos` for a separate source-identity pass.
+
+String null-check identity follow-up, 2026-06-30:
+`System.String.IsNullOrEmpty` and `System.String.IsNullOrWhiteSpace` now use the
+shared shadow-aware static-library gate in return-shape inference, direct
+application lowering, and known-function-value closure creation. Existing
+member-call regressions cover `Local.System.String.IsNullOrEmpty` and
+`Local.System.String.IsNullOrWhiteSpace` shadows as ordinary F# calls, while the
+qualified BCL calls still lower through typed string null/whitespace semantics.
+Verification: build, `--check-fsharp-member-calls`,
+`--check-fsharp-collection-dispatch`, `--check-fsharp-scalar-operators`,
+`--check-fsharp-char-predicates`, `--check-fsharp-union-constructors`, and the
+text engine mini smoke checksum `0`.
+
+Scalar function identity follow-up, 2026-06-30: FSharp.Core scalar conversion
+and math helpers no longer lower from final-name matches alone. Return-shape
+inference and both application lowerers now gate `int`/`int32`, `int64`,
+unsigned integer conversions, `byte`, `char`, `float`/`double`/`single`,
+`string`, `abs`, `sqrt`, `round`, `floor`, and `ceil` through the same
+shadow-aware FSharp.Core function identity check used by `id`/`ignore`/`fst`/
+`snd`. The scalar regression now defines local functions with those names and
+verifies they remain ordinary F# calls, while real FSharp.Core calls still lower
+to typed scalar shapes. Verification: `--check-fsharp-scalar-operators`,
+`--check-fsharp-member-calls`, `--check-fsharp-collection-dispatch`,
+`--check-fsharp-char-predicates`, and CSS tokenizer checksum `22705`.
+
+Map.map identity follow-up, 2026-06-30: `Map.map` was the remaining Map
+operation with direct `isMapOp "map"` checks in return-shape inference,
+function-argument observation, and both application lowerers. Those sites now
+use the same shadow-aware `shouldLowerFSharpMapOp`/`shouldInferMapOp` gate as
+`Map.tryFind`, `Map.find`, `Map.add`, and friends. The collection-dispatch
+regression now defines a local `map` over `Map<string,int>` and verifies it
+stays an ordinary F# call, while real `Map.map` still lowers to the private map
+representation. Verification: `--check-fsharp-collection-dispatch`,
+`--check-fsharp-scalar-operators`, `--check-fsharp-member-calls`,
+`--check-fsharp-char-predicates`, and CSS tokenizer checksum `22705`.
+
+Map.isEmpty identity follow-up, 2026-06-30: `Map.isEmpty` no longer uses direct
+`isMapOp "isEmpty"` checks in the application lowerers. The map path now goes
+through `shouldLowerMapOp "isEmpty"` everywhere, so a local `isEmpty` function
+over `Map<string,int>` remains ordinary F# code while qualified `Map.isEmpty`
+still lowers to the private map/list emptiness test. Verification:
+`--check-fsharp-collection-dispatch`, `--check-fsharp-scalar-operators`,
+`--check-fsharp-member-calls`, `--check-fsharp-char-predicates`, and CSS
+tokenizer checksum `22705`.
+
+Map.fold identity follow-up, 2026-06-30: the remaining direct
+`isMapOp "fold"` checks in the application lowerers now go through
+`shouldLowerMapOp "fold"`, matching the shadow-aware map gate used by the other
+Map operations. The collection-dispatch regression now defines a local `fold`
+over `Map<string,int>` and verifies it stays an ordinary F# call, while
+qualified `Map.fold` still lowers to an integer accumulator result. Verification:
+`--check-fsharp-collection-dispatch`, `--check-fsharp-scalar-operators`,
+`--check-fsharp-member-calls`, `--check-fsharp-char-predicates`, and CSS
+tokenizer checksum `22705`.
+
+Collection min/max/sum identity follow-up, 2026-06-30: collection `min`,
+`max`, `sum`, `sumBy`, and related return-shape inference no longer use
+list/array-shaped operands as enough proof that a bare final identifier is a
+collection operation. Return-shape inference, fallback application lowering, and
+the second application lowerer now require resolved collection identity before
+using list/array min/max/sum semantics; scalar FSharp.Core `min`/`max` remains
+on the scalar operator path. The collection-dispatch regression now covers local
+`min`, `max`, `sum`, and `sumBy` functions over list-shaped arguments plus
+qualified `List.*` and `Array.*` positives. Verification:
+`--check-fsharp-collection-dispatch`, `--check-fsharp-scalar-operators`,
+`--check-fsharp-member-calls`, `--check-fsharp-char-predicates`, and CSS
+tokenizer checksum `22705`.
+
+Static helper identity follow-up, 2026-06-30: static .NET/helper lowering no
+longer accepts bare final identifiers as proof of library semantics.
+`System.Char.*`, `Regex.Match`, `Regex.IsMatch`, `Regex.Escape`,
+`System.Math.Round`, `Double.IsNaN`, `Double.IsInfinity`,
+`System.Object.ReferenceEquals`, `Array.blit`, and `System.Array.Copy` require
+qualified or canonical static-member identity. Local functions named `Match`,
+`IsMatch`, `Escape`, `blit`, `Copy`, `Round`, `IsNaN`, `IsInfinity`, or
+`ReferenceEquals` now remain ordinary F# calls. `--check-fsharp-member-calls`
+covers those local shadows and still verifies qualified regex, math/object,
+float, and array-copy calls take the semantic lowering paths.
+
+Static member identity addendum, 2026-06-30: `System.Char.*`,
+`System.Math.*`, and `System.Object.ReferenceEquals` dispatch no longer accepts
+arbitrary suffix paths such as `Local.System.Char.IsDigit`,
+`Local.System.Math.Round`, or `Local.System.Object.ReferenceEquals`. The gate is
+now exact public BCL identity only (`System.*`, plus the short aliases already
+produced by the F# frontend). `Char.IsHighSurrogate` and `Char.IsLowSurrogate`
+also moved off final-name-only dispatch and now use the same static-char gate.
+`--check-fsharp-member-calls` covers nested `Local.System.Math/Object` shadows;
+`--check-fsharp-char-predicates` covers nested `Local.System.Char` shadows and
+qualified `System.Char` positives. Verification: build,
+`--check-fsharp-member-calls`, `--check-fsharp-char-predicates`,
+`--check-fsharp-native-abi`, `--check-fsharp-lanes`,
+`--check-fsharp-scalar-operators`, and `--check-fsharp-collection-dispatch`.
+
+FSharp.Core module identity addendum, 2026-06-30: collection/string/option
+module gates no longer accept arbitrary suffix paths such as
+`Local.ListModule.Map`, `Local.ArrayModule.OfList`, `Local.MapModule.Find`,
+`Local.SetModule.Contains`, `Local.OptionModule.DefaultValue`, or
+`Local.StringModule.Concat`. Public aliases such as `List.map` / `Map.find`
+remain valid, and canonical FSharp.Core identities are exact
+`Microsoft.FSharp.Collections.*Module.<Member>` or
+`Microsoft.FSharp.Core.*Module.<Member>` names. The same cleanup removed the
+arbitrary `.Operators.<op>` suffix fallback for scalar FSharp.Core functions and
+operators. `--check-fsharp-collection-dispatch` now includes fake
+`Local.*Module.*` shadows with uppercase member names to exercise the old suffix
+shape directly. Verification: build, `--check-fsharp-collection-dispatch`,
+`--check-fsharp-scalar-operators`, `--check-fsharp-member-calls`,
+`--check-fsharp-char-predicates`, `--check-fsharp-native-abi`,
+`--check-fsharp-lanes`, and a one-iteration `tokenizeCssBench` F# CPS smoke
+over `engine/Engine.fsproj` plus `FSharpCssRealParserBench.fs`.
+
+Float predicate identity addendum, 2026-06-30: `Double.IsNaN`,
+`Single.IsNaN`, `Double.IsInfinity`, and `Single.IsInfinity` no longer accept
+arbitrary suffix paths such as `Local.System.Double.IsNaN` or
+`Local.System.Single.IsInfinity`. The predicate gate now uses the shared
+shadow-aware static-library check and accepts exact public BCL identities only
+(`System.Double.*`, `System.Single.*`, and the short `Double.*` / `Single.*`
+aliases produced by the F# frontend). The member-call regression covers nested
+`Local.System.Double` / `Local.System.Single` shadows plus real `System.Double`
+positives. Verification: build, `--check-fsharp-member-calls`,
+`--check-fsharp-scalar-operators`, `--check-fsharp-char-predicates`,
+`--check-fsharp-union-constructors`, `--check-fsharp-collection-dispatch`, and
+the text engine mini smoke checksum `0`.
+
+Parser helper identity addendum, 2026-06-30: the implementation now matches the
+previously documented invariant for parser helper lowering. `atEnd`, `peek`,
+and `advance` lower through parser-combinator helper semantics only for exact
+`ParserCombinators.<member>` or `Browser.ParserCombinators.<member>` identities;
+arbitrary suffix paths such as `Local.ParserCombinators.atEnd` no longer match.
+`--check-fsharp-char-predicates` now covers local `Local.ParserCombinators`
+shadows for all three helpers, and a real `tokenizeCssBench` F# CPS smoke over
+`engine/Engine.fsproj` plus `FSharpCssRealParserBench.fs` still compiles and
+runs. Verification: build, `--check-fsharp-char-predicates`,
+`--check-fsharp-member-calls`, `--check-fsharp-scalar-operators`,
+`--check-fsharp-collection-dispatch`, `--check-fsharp-native-abi`, and
+`--check-fsharp-lanes`.
+
+Unicode UCD identity addendum, 2026-06-30: Unicode database helper lowering now
+requires exact `Unicode.Ucd.<member>` identity. Local shadows such as
+`Local.Unicode.Ucd.canonicalCombiningClass` and
+`Local.Unicode.Ucd.canonicalCompose` stay ordinary F# calls instead of becoming
+runtime UCD builtins. `--check-fsharp-unicode-ucd` covers both scalar and
+`ValueOption` returns through `canonicalCombiningClass` and `canonicalCompose`;
+`textEngineUnicodePublicApiProbeBench` still matches managed .NET checksum
+`-1976603854685247008`. Verification: build,
+`--check-fsharp-unicode-ucd`, `--check-fsharp-member-calls`,
+`--check-fsharp-char-predicates`, `--check-fsharp-scalar-operators`,
+`--check-fsharp-collection-dispatch`, `--check-fsharp-native-abi`,
+`--check-fsharp-lanes`, Unicode suffix scan, and old compiler-name source scan.
+
+Set operator identity follow-up, 2026-06-30: `Set.union` dispatch no longer
+uses a bare final-name `union` fallback. It lowers through the private set/list
+representation only when the raw or canonical callable name is qualified as F#
+Set union (`Set.union` or `SetModule.Union`). `--check-fsharp-collection-dispatch`
+now covers both sides: a local function named `union` over list-shaped
+arguments must not become list append, while qualified `Set.union` still lowers
+through the set/list union path. The central generated-local prefix used by the
+F# lowering harness was also changed from `__fcs_*` to `__fsharp_*`; current
+source identifiers use F# naming rather than parser-service/tool naming.
+
+Set module identity addendum, 2026-06-30: Set operation dispatch now uses a
+shared `isSetOp`/`shouldLowerFSharpSetOp` gate for `Set.add`, `Set.union`, and
+`Set.contains`. The gate no longer treats arbitrary source paths ending in
+`.Set.<op>` as F# Set semantics; exact source `Set.<op>` and canonical
+`SetModule.<Op>` remain accepted. This prevents user modules such as
+`Local.Set.contains` from being lowered as private list-backed Set operations.
+The collection-dispatch regression now covers `Local.Set.contains`,
+`Local.Set.add`, and `Local.Set.union` local shadows plus real `Set.contains`,
+`Set.add`, and `Set.union`. Verification: `--check-fsharp-collection-dispatch`,
+`--check-fsharp-scalar-operators`, `--check-fsharp-member-calls`,
+`--check-fsharp-char-predicates`, and CSS tokenizer checksum `22705`.
+
+Map module identity addendum, 2026-06-30: Map operation dispatch now mirrors the
+Set rule. `isMapOp` no longer treats arbitrary source paths ending in
+`.Map.<op>` as F# Map semantics; exact source `Map.<op>` and canonical
+`MapModule.<Op>` remain accepted. The collection-dispatch regression now covers
+`Local.Map.tryFind`, `Local.Map.find`, `Local.Map.containsKey`,
+`Local.Map.remove`, `Local.Map.add`, `Local.Map.change`, `Local.Map.map`,
+`Local.Map.isEmpty`, and `Local.Map.fold` local shadows, while the existing real
+`Map.*` positives still lower through private map semantics. Verification:
+`--check-fsharp-collection-dispatch`, `--check-fsharp-scalar-operators`,
+`--check-fsharp-member-calls`, `--check-fsharp-char-predicates`, and CSS
+tokenizer checksum `22705`.
+
+Map/Set conversion identity addendum, 2026-06-30: `Map.ofList`,
+`Set.ofList`, and typed `Map.empty` no longer accept arbitrary source paths
+ending in `.Map.ofList`, `.Set.ofList`, or `.Map.empty` as proof of F# library
+semantics. Exact public aliases (`Map.ofList`, `Set.ofList`, `Map.empty`) and
+canonical module names such as `MapModule.OfList`/`SetModule.OfList` remain the
+accepted boundary. The collection-dispatch regression now covers
+`Local.Map.ofList`, `Local.Map.empty<string,int>`, and `Local.Set.ofList` local
+shadow modules in addition to the previous operation shadows. Verification:
+`dotnet build experiments/fcs-renderer/FSharpLayoutCompiler/FSharpLayoutCompiler.fsproj --no-restore`,
+`--check-fsharp-collection-dispatch`, `--check-fsharp-scalar-operators`,
+`--check-fsharp-member-calls`, `--check-fsharp-char-predicates`, and CSS
+tokenizer checksum `22705`.
+
+Empty collection identity addendum, 2026-06-30: typed `Array.empty`,
+`List.empty`, and `Seq.empty` no longer accept arbitrary source paths ending in
+`.Array.empty`, `.List.empty`, or `.Seq.empty` as F# collection semantics.
+`TypeApp` lowering and the zero-argument `Array.empty` application path now use
+one exact FSharp.Core empty-value predicate: public aliases, exact
+`Microsoft.FSharp.Collections.*.empty`, and exact `*Module.Empty` names are
+accepted; local module paths such as `Local.Array.empty`, `Local.List.empty`,
+and `Local.Seq.empty` stay ordinary references. The collection-dispatch
+regression covers those three local shadows plus real `Array.empty<int>`,
+`List.empty<int>`, and `Seq.empty<int>`. Verification:
+`dotnet build experiments/fcs-renderer/FSharpLayoutCompiler/FSharpLayoutCompiler.fsproj --no-restore --no-dependencies`,
+`--check-fsharp-collection-dispatch`, `--check-fsharp-scalar-operators`,
+`--check-fsharp-member-calls`, `--check-fsharp-char-predicates`, and CSS
+tokenizer checksum `22705`.
+
+Array.zeroCreate identity addendum, 2026-06-30: `Array.zeroCreate` no longer
+uses a direct `.Array.zeroCreate` suffix check in application lowering. It now
+goes through the same F# array-module identity gate as `Array.create`, accepting
+the exact public alias and canonical `ArrayModule.ZeroCreate` spelling while
+leaving local module paths such as `Array.zeroCreate` in a user-defined module
+as ordinary F# calls. The collection-dispatch regression covers local
+`Array.zeroCreate<int>` shadowing and real `Array.zeroCreate<int> 3`.
+Verification:
+`dotnet build experiments/fcs-renderer/FSharpLayoutCompiler/FSharpLayoutCompiler.fsproj --no-restore --no-dependencies`,
+`--check-fsharp-collection-dispatch`, `--check-fsharp-scalar-operators`,
+`--check-fsharp-member-calls`, `--check-fsharp-char-predicates`, and CSS
+tokenizer checksum `22705`.
+
+Array.init identity addendum, 2026-06-30: `Array.init` no longer uses direct
+`.Array.init` suffix checks in either return-shape inference or application
+lowering. Both sites now go through the F# array-module identity gate, so local
+modules named `Array` with an `init` function stay ordinary F# calls while exact
+`Array.init` and canonical `ArrayModule.Init` keep array initialization
+semantics. The collection-dispatch regression covers local `Array.init<int>` and
+real `Array.init 3 (fun value -> value + 1)`. Verification:
+`dotnet build experiments/fcs-renderer/FSharpLayoutCompiler/FSharpLayoutCompiler.fsproj --no-restore --no-dependencies`,
+`--check-fsharp-collection-dispatch`, `--check-fsharp-scalar-operators`,
+`--check-fsharp-member-calls`, `--check-fsharp-char-predicates`, and CSS
+tokenizer checksum `22705`.
+
+Array.copy identity addendum, 2026-06-30: `Array.copy` no longer uses a direct
+`.Array.copy` suffix check in application lowering. It now goes through the F#
+array-module identity gate, so a local module named `Array` with a `copy`
+function stays an ordinary F# call while exact `Array.copy` and canonical
+`ArrayModule.Copy` keep array-copy semantics. The collection-dispatch regression
+covers local `Array.copy` shadowing and real `Array.copy` over an `int array`.
+Verification:
+`dotnet build experiments/fcs-renderer/FSharpLayoutCompiler/FSharpLayoutCompiler.fsproj --no-restore --no-dependencies`,
+`--check-fsharp-collection-dispatch`, `--check-fsharp-scalar-operators`,
+`--check-fsharp-member-calls`, `--check-fsharp-char-predicates`, and CSS
+tokenizer checksum `22705`.
+
+Array.append identity addendum, 2026-06-30: `Array.append` no longer uses a
+direct `.Array.append` suffix check in application lowering. It now goes
+through the F# array-module identity gate, so a local module named `Array` with
+an `append` function stays an ordinary F# call while exact `Array.append` and
+canonical `ArrayModule.Append` keep array append semantics. The
+collection-dispatch regression covers local `Array.append` shadowing and real
+`Array.append` over two `int array` inputs. Verification:
+`dotnet build experiments/fcs-renderer/FSharpLayoutCompiler/FSharpLayoutCompiler.fsproj --no-restore --no-dependencies`,
+`--check-fsharp-collection-dispatch`, `--check-fsharp-scalar-operators`,
+`--check-fsharp-member-calls`, `--check-fsharp-char-predicates`, and CSS
+tokenizer checksum `22705`.
+
+Array.sub identity addendum, 2026-06-30: `Array.sub` no longer uses a direct
+`.Array.sub` suffix check in application lowering. It now goes through the F#
+array-module identity gate, so a local module named `Array` with a `sub`
+function stays an ordinary F# call while exact `Array.sub` and canonical
+`ArrayModule.Sub` keep array slicing semantics. The collection-dispatch
+regression covers local `Array.sub` shadowing and real `Array.sub` over an
+`int array`. Verification:
+`dotnet build experiments/fcs-renderer/FSharpLayoutCompiler/FSharpLayoutCompiler.fsproj --no-restore --no-dependencies`,
+`--check-fsharp-collection-dispatch`, `--check-fsharp-scalar-operators`,
+`--check-fsharp-member-calls`, `--check-fsharp-char-predicates`, and CSS
+tokenizer checksum `22705`.
+
+List.singleton identity addendum, 2026-06-30: `List.singleton` no longer uses
+direct `.List.singleton` suffix checks in the fallback or normal application
+lowerers. Both sites now use a narrow F# list-module identity gate accepting
+exact `List.singleton` and canonical `ListModule.Singleton`, while local module
+paths such as `Local.List.singleton` remain ordinary F# calls. The
+collection-dispatch regression covers direct and piped local shadows plus direct
+and piped real `List.singleton` calls. Verification:
+`dotnet build experiments/fcs-renderer/FSharpLayoutCompiler/FSharpLayoutCompiler.fsproj --no-restore --no-dependencies`,
+`--check-fsharp-collection-dispatch`, `--check-fsharp-scalar-operators`,
+`--check-fsharp-member-calls`, `--check-fsharp-char-predicates`, and CSS
+tokenizer checksum `22705`.
+
+Collection module identity addendum, 2026-06-30: the shared `List`/`Array`/`Seq`
+collection-operation predicates no longer accept arbitrary source paths ending
+in `.List.<op>`, `.Array.<op>`, or `.Seq.<op>` as F# library proof. Collection
+lowering now accepts exact public aliases such as `List.map`/`Array.map`/`Seq.map`
+and canonical module names such as `ListModule.Map`, `ArrayModule.Map`, and
+`SeqModule.Map`; user modules such as `Local.List.concat` and `Local.Seq.truncate`
+stay ordinary F# calls. The direct `Array.concat` lowering sites now use the
+same shadow-aware array-module identity gate, `Seq.toArray` conversion no
+longer accepts arbitrary `.Seq.toArray` suffixes, and collection `contains`
+selects list lowering from list shape or exact/canonical `List.contains`
+identity rather than `.List.contains` suffixes. The collection-dispatch
+regression now covers `Array.concat`, `Local.List.concat`,
+`Local.List.truncate`, `Local.List.collect`, `Local.Seq.concat`,
+`Local.Seq.truncate`, and `Local.Seq.toArray` local module shadows.
+Verification:
+`dotnet build experiments/fcs-renderer/FSharpLayoutCompiler/FSharpLayoutCompiler.fsproj --no-restore --no-dependencies`,
+`--check-fsharp-collection-dispatch`, `--check-fsharp-scalar-operators`,
+`--check-fsharp-member-calls`, `--check-fsharp-char-predicates`, and CSS
+tokenizer checksum `22705`.
+
+Option module identity addendum, 2026-06-30: `Option.*` dispatch no longer
+accepts arbitrary source paths ending in `.Option.<op>` as F# library semantics.
+`Option.map`, `Option.bind`, `Option.defaultValue`, and the other currently
+lowered option helpers now require exact public `Option.<op>` aliases or
+canonical `OptionModule.<Op>` identities. The collection-dispatch regression
+keeps the existing bare local option-function shadows and adds nested
+`Local.Option.map`, `Local.Option.defaultValue`, `Local.Option.isSome`, and
+`Local.Option.toList` shadows, all of which must remain ordinary F# calls while
+qualified real `Option.*` calls still lower to typed option/list/scalar shapes.
+Verification:
+`dotnet build experiments/fcs-renderer/FSharpLayoutCompiler/FSharpLayoutCompiler.fsproj --no-restore --no-dependencies`,
+`--check-fsharp-collection-dispatch`, `--check-fsharp-scalar-operators`,
+`--check-fsharp-member-calls`, `--check-fsharp-char-predicates`, and CSS
+tokenizer checksum `22705`.
+
+String.concat identity addendum, 2026-06-30: `String.concat` no longer accepts
+arbitrary source paths ending in `.String.concat` as F# string-concat semantics.
+The gate now accepts exact public `String.concat` or canonical
+`StringModule.Concat` identity. The collection-dispatch regression keeps the
+bare local `concat` shadow and adds a nested `Local.String.concat` shadow, both
+of which must remain ordinary F# calls while real `String.concat` still lowers
+to a string result. Verification:
+`dotnet build experiments/fcs-renderer/FSharpLayoutCompiler/FSharpLayoutCompiler.fsproj --no-restore --no-dependencies`,
+`--check-fsharp-collection-dispatch`, `--check-fsharp-scalar-operators`,
+`--check-fsharp-member-calls`, `--check-fsharp-char-predicates`, and CSS
+tokenizer checksum `22705`.
+
+Static helper identity addendum, 2026-06-30: environment, stopwatch, and
+hash-combine helper lowering no longer accepts arbitrary source paths ending in
+`.Environment.GetEnvironmentVariable`, `.Stopwatch.GetTimestamp`,
+`.Stopwatch.StartNew`, or `.HashCode.Combine`. The accepted identities are exact
+public/BCL forms such as `Environment.GetEnvironmentVariable`,
+`System.Diagnostics.Stopwatch.GetTimestamp`, and `System.HashCode.Combine`.
+`--check-fsharp-member-calls` now covers nested local module shadows
+`Local.Environment.GetEnvironmentVariable`, `Local.Diagnostics.Stopwatch.*`, and
+`Local.HashCode.Combine`, while qualified real calls still take the static helper
+lowering paths. Verification:
+`dotnet build experiments/fcs-renderer/FSharpLayoutCompiler/FSharpLayoutCompiler.fsproj --no-restore --no-dependencies`,
+`--check-fsharp-member-calls`, `--check-fsharp-collection-dispatch`,
+`--check-fsharp-scalar-operators`, `--check-fsharp-char-predicates`, and CSS
+tokenizer checksum `22705`.
+
+Array static identity addendum, 2026-06-30: `Array.blit` and `System.Array.Copy`
+lowering no longer accepts arbitrary source paths ending in `.Array.blit`,
+`.Array.Copy`, or `.System.Array.Copy`. `Array.blit` accepts exact public
+`Array.blit` or canonical `ArrayModule.Blit`; `Array.Copy` accepts exact
+`Array.Copy`/`System.Array.Copy`, and both now go through the shadow-aware
+library gate before emitting the blit lowering. `--check-fsharp-member-calls`
+now covers nested `Local.Array.blit` and `Local.Array.Copy` shadows in addition
+to bare local shadows and qualified real calls. Verification:
+`dotnet build experiments/fcs-renderer/FSharpLayoutCompiler/FSharpLayoutCompiler.fsproj --no-restore --no-dependencies`,
+`--check-fsharp-member-calls`, `--check-fsharp-collection-dispatch`,
+`--check-fsharp-scalar-operators`, `--check-fsharp-char-predicates`, and CSS
+tokenizer checksum `22705`.
+
+String static identity addendum, 2026-06-30: `String.Join` and `String.Equals`
+lowering no longer accepts arbitrary source paths ending in `.String.Join`,
+`.System.String.Join`, `.String.Equals`, or `.System.String.Equals`. These
+static helper paths now require exact `String.*` or `System.String.*` identities.
+`--check-fsharp-member-calls` now covers nested `Local.String.Join` and
+`Local.String.Equals` shadows plus real `System.String.Join` and
+`System.String.Equals` positives. The fixture's dummy attribute-operator union
+case was renamed away from `Equals` so this check tests string identity rather
+than the unrelated same-final-name union ambiguity. Verification:
+`dotnet build experiments/fcs-renderer/FSharpLayoutCompiler/FSharpLayoutCompiler.fsproj --no-restore --no-dependencies`,
+`--check-fsharp-member-calls`, `--check-fsharp-collection-dispatch`,
+`--check-fsharp-scalar-operators`, `--check-fsharp-char-predicates`, and CSS
+tokenizer checksum `22705`.
+
+String constructor identity addendum, 2026-06-30: `System.String(...)` lowering
+no longer accepts arbitrary source paths ending in `.System.String`, and bare
+`String(...)` no longer lowers through BCL string semantics when the F# source
+defines a local type named `String`. The member-call regression now covers both
+a top-level local `String` record constructor and nested
+`Local.System.String(...)`, while real `System.String(char[])` still produces an
+F# string value. Verification: build, `--check-fsharp-member-calls`,
+`--check-fsharp-scalar-operators`, `--check-fsharp-char-predicates`,
+`--check-fsharp-collection-dispatch`, `--check-fsharp-native-abi`,
+`--check-fsharp-lanes`, and `.System.String` suffix scan.
+
+Static helper and parser-library addendum, 2026-06-30: regex, ASCII decode, and
+HTML decode lowering no longer accepts arbitrary suffix paths such as
+`.Regex.IsMatch`, `.WebUtility.HtmlDecode`, or `.Encoding.ASCII.GetString`.
+Regex lowering now uses the shared shadow-aware static-library gate and accepts
+exact `System.Text.RegularExpressions.Regex.*` identities only; ASCII decode is
+gated to exact `System.Text.Encoding.ASCII.GetString`, and HTML decode to exact
+`System.Net.WebUtility.HtmlDecode`. The member-call check now covers nested
+local shadows for `Local.Text.RegularExpressions.Regex.*`, same-path local
+`System.Text.RegularExpressions.Regex.*` shadows,
+`Local.Text.Encoding.ASCII.GetString`, and `Local.Net.WebUtility.HtmlDecode`,
+plus fully qualified real positives. The parser smoke then exposed two missing
+typed library lowerings and one scalar precedence bug: bare FSharp.Core
+`min`/`max` now wins over collection `min`/`max`; `Set.exists`/`Set.forall`
+lower through the set/list traversal representation; and `String.filter`
+lowers as a typed string traversal instead of leaking `String.filter` as a
+closure capture. Verification:
+`dotnet build experiments/fcs-renderer/FSharpLayoutCompiler/FSharpLayoutCompiler.fsproj --no-restore --no-dependencies`,
+`--check-fsharp-member-calls`, `--check-fsharp-collection-dispatch`,
+`--check-fsharp-scalar-operators`, `--check-fsharp-char-predicates`, CSS
+tokenizer checksum `22705`, and HTML `parseHtmlShapeBench` checksum `10419`.
+
+Native ABI addendum, 2026-06-30: the document-world/native helper lowering no
+longer accepts arbitrary paths ending in `Native.*` or bare helper names such as
+`store64` / `dwIndexOf`. The ABI gate now requires exact `Native.<helper>`
+identity for memory lanes, display-buffer stores, and document-world string/node
+helpers. `--check-fsharp-native-abi` covers real `Native.store64` and
+`Native.dwIndexOf` positives plus bare and `Local.Native.*` shadows. The
+document-world display reader is now bounded by the allocated display-buffer
+byte count, so a bad layout result reports a normal smoke failure rather than
+crashing the host with an out-of-range `Marshal.ReadInt64`. Current executable
+trace status after the guard: `--run-document-world-trace
+experiments/fcs-renderer/src/DocumentWorldLayout.fs` reaches JS/F# execution but
+fails semantically with `layoutResult=7001`, `cleanTickResult=7001`, and
+`jsVerify=0x1`; lower-level dumps still show `writeSlot` lowering to `storeW64`,
+`findBetween` lowering through `method_str_indexOf` / substring, and
+`parseDocument` lowering document-world node creation and `str_eq` directly.
+Verification for this addendum: build, `--check-fsharp-native-abi`,
+`--check-fsharp-lanes`, `--check-fsharp-member-calls`, and the bounded
+document-world trace failure described above.
+
+Collection conversion identity follow-up, 2026-06-30: `Map.ofList` and
+`Set.ofList` no longer accept a bare final identifier `ofList` as enough proof
+for map/set semantics. Qualified/canonical library names still lower through
+the private representation, including `MapModule.OfList` and `SetModule.OfList`;
+local functions named `ofList` stay ordinary F# calls. The
+`--check-fsharp-collection-dispatch` regression now covers local `ofList`
+shadowing and qualified `Map.ofList`, and `stringByteTupleMapTryFindBench 12`
+still matches checksum `69851211`.
+
+Array/list/seq conversion identity follow-up, 2026-06-30: `toArray`, `toList`,
+`ofArray`, `ofSeq`, and `toSeq` no longer lower by bare final identifier. The
+conversion gates now require qualified or canonical F# library identity for
+`List.toArray`/`Array.ofList`, `Seq.toArray`, `Array.toList`/`List.ofArray`/
+`List.ofSeq`/`Seq.toList`, and sequence identity conversions. The applied
+function path had a separate bug for piped forms: in `array |> Array.toList`,
+the guard was checking the tuple-bound final name (`toList`) instead of the full
+callable (`Array.toList`), leaving `fsharp_call(Array.toList)` to reach LowIR as
+a free variable. That path now uses the resolved full/canonical callable name
+and the fallback applied-argument branch has the same conversion cases.
+`--check-fsharp-collection-dispatch` now shadows all five local names and checks
+qualified `List.toArray`, `Array.toList`, and `Array.toSeq`. Verification:
+managed `array-to-list-pipe 10` checksum `10240`; compiled
+`arrayToListPipeBench 10` checksum `10240`.
+
+Option operator identity follow-up, 2026-06-30: option module operations no
+longer use option-shaped operands as proof that a bare final identifier is an
+`Option.*` function. Shape inference, local function-call observation, partial
+application lowering, and direct application lowering now use a shared
+qualified/canonical option identity gate for `Option.get`, `Option.map`,
+`Option.bind`, `Option.defaultValue`, `Option.defaultWith`, `Option.orElse`,
+`Option.orElseWith`, `Option.isSome`, `Option.isNone`, `Option.flatten`, and
+`Option.toList`. Local functions with those names over `option` values remain
+ordinary F# calls. `--check-fsharp-collection-dispatch` covers local shadows and
+qualified real `Option.*` calls.
+
+Map/set operator identity follow-up, 2026-06-30: map/set module operations no
+longer use private representation shape as proof that a bare final identifier is
+`Map.*` or `Set.add`. The old `isMapOpForShape` helper was removed; map
+dispatch now checks qualified/canonical `Map.*` identity directly, and `Set.add`
+uses an explicit `Set.add` / `SetModule.Add` predicate. This affects return
+shape inference, local function-call observation, partial application lowering,
+and direct application lowering. `--check-fsharp-collection-dispatch` now covers
+local `tryFind`/`find`/`containsKey`/`remove`/`add`/`change` calls over map-shaped
+arguments, a local `add` over the list-backed set representation, and qualified
+real `Map.*` / `Set.add` calls.
+
+List indexed identity follow-up, 2026-06-30: `List.indexed` no longer lowers
+from a bare final identifier plus list-shaped source. Return-shape inference and
+both lowering tables now require qualified or canonical `List.indexed` identity.
+`--check-fsharp-collection-dispatch` covers a local `indexed` function over a
+list-shaped argument and a qualified `List.indexed` call that still produces a
+list of index/value pairs.
+
+Truncate identity follow-up, 2026-06-30: two-argument collection `truncate`
+lowering no longer uses list/array-shaped operands as proof that a bare final
+identifier is `List.truncate`, `Seq.truncate`, or `Array.truncate`. List/seq
+and array truncation now require qualified or canonical collection identity,
+while one-argument bare `truncate` remains the numeric conversion form. The
+direct numeric `truncate` dispatch was narrowed to arity one so local
+two-argument functions named `truncate` fall through as ordinary F# calls.
+`--check-fsharp-collection-dispatch` covers local list and array `truncate`
+functions plus qualified `List.truncate` and `Array.truncate`.
+
+List partition/tryItem identity follow-up, 2026-06-30: list-specific lowering
+for `partition` and `tryItem` no longer accepts bare final identifiers. Both the
+direct and partial application tables now require qualified or canonical
+`List.partition` / `List.tryItem` identity before using the private list
+lowerings. `--check-fsharp-collection-dispatch` covers local list-shaped
+`partition` and `tryItem` functions plus qualified `List.partition` and
+`List.tryItem`.
+
+Concat identity follow-up, 2026-06-30: `concat` no longer chooses between
+`Array.concat`, list/seq concat, and `String.concat` from bare final identifier
+plus argument shape. Array concat now requires qualified/canonical
+`Array.concat`, list/seq concat requires qualified/canonical `List.concat` or
+`Seq.concat`, and string concat requires qualified/canonical `String.concat`.
+`--check-fsharp-collection-dispatch` covers local `concat` functions over
+list-shaped, array-shaped, and string/list arguments, plus qualified
+`List.concat`, `Array.concat`, and `String.concat`.
 
 Parser rows use real parser entries, stable checksums, and default optimizer
 gates. Rows use 500 sequential iterations when stable; the CSS parse row is
@@ -32,13 +952,13 @@ throughput.
 | HTML `parseHtmlShapeBench` | 53,542 | 288 | 576.23/s | 611.15/s | 94.3% | 427.81/s | 5,209,500 |
 | HTML `tokenizeHtmlBench` | 30,862 | 183 | 941.25/s | 1,139.29/s | 82.6% | 797.50/s | 1,806,000 |
 
-Early layout-slice rows compare managed .NET checksums against FCS entry
+Early layout-slice rows compare managed .NET checksums against F# entry
 compilation. These are component coverage probes, not the full layout/render
 pipeline yet. The first two rows use 1,000,000 iterations; the wider
 `Cascade.valueToStyle` row uses 10 iterations because native compile/lower time
 dominates while the slice still carries cold `Cascade.fs` code.
 
-| Component | FCS speed | .NET speed | FCS/.NET | checksum |
+| Component | compiled speed | .NET speed | compiled/.NET | checksum |
 |---|---:|---:|---:|---:|
 | `BoxModel` helpers | 2,352,468.47/s | 4,583,846.34/s | 51.3% | 6,323,221,539 |
 | `Units` conversion/calc helpers | 720,020.73/s | 358,538.34/s | 200.8% | 56,045,665,350 |
@@ -48,8 +968,8 @@ dominates while the slice still carries cold `Cascade.fs` code.
 | `Text.Engine` range/advance | 11,808,355.12/s | 29,977,636.68/s | 39.4% | 8,501,212,249,955 |
 | `Text.Engine` metrics | 3,884,323.30/s | 14,970,328.81/s | 25.9% | 9,510,002,589,514 |
 
-Units recheck, 2026-06-27: FCS and managed .NET now match the
-1,000,000-iteration checksum `56,045,665,350` after fixing FCS shape inference
+Units recheck, 2026-06-27: CPS and managed .NET now match the
+1,000,000-iteration checksum `56,045,665,350` after fixing CPS shape inference
 for `List.choose` with partially-applied or value-bound callbacks. The bug was
 not callback execution: direct calls, closure calls in manual loops, and
 explicit-lambda `List.choose` already worked. The inferred result shape for
@@ -58,8 +978,8 @@ through to generic `runtime_length`, which only understands JS arrays/strings
 and returned the wrong length for F# cons lists. `choose` inference now returns
 `ListValue` even when the callback payload shape is incomplete, and the
 function-observation pass records the collection element shape for `choose`
-callbacks. Current measured row: FCS `720,020.73/s`, .NET `358,538.34/s`;
-FCS compile `21.228s`, code `206,059` bytes, `1,483` labels.
+callbacks. Current measured row: CPS `720,020.73/s`, .NET `358,538.34/s`;
+F# compile `21.228s`, code `206,059` bytes, `1,483` labels.
 
 Compile-speed follow-up, 2026-06-27: the pathological Units compile case was
 not LowIR/codegen. Phase tracing showed
@@ -71,9 +991,9 @@ dominance-frontier phis before rename, while smaller CFGs keep the older cheap
 placement plus post-rename dead-phi pruning. The size gate matters: applying
 liveness pruning to mid-sized match-heavy functions made `Cascade.valueToStyle`
 and `layoutIncrementalWithBidi` much slower. With the gate, focused
-`unitsBench 1000` still matches .NET checksum `56,013,428`; FCS compile is
+`unitsBench 1000` still matches .NET checksum `56,013,428`; F# compile is
 `9.601s`, run is `239,320.33/s`, and managed .NET is `241,615.93/s`.
-Focused `cascadeValueStyleBench 10` also matches checksum `794,263`; FCS
+Focused `cascadeValueStyleBench 10` also matches checksum `794,263`; CPS
 compile is `54.586s`, run is `1,792.24/s`, and managed .NET is `11,554.02/s`.
 
 Codegen compile-speed follow-up, 2026-06-27: focused phase tracing showed the
@@ -91,7 +1011,7 @@ this focused run was `1,616.21/s`. The broad `htmlLayoutShallowPartsBench` row
 below confirms the same compile-time direction at layout-bundle scale.
 
 HighLang entry compile-speed follow-up, 2026-06-27: broad layout phase timing
-showed that `lowerMs` was not FCS parsing. For
+showed that `lowerMs` was not F# parsing. For
 `htmlLayoutShallowPartsBench 1`, parse was about `2.028s` while HighLang entry
 construction was `277.230s`; the largest measured phases were source-DCE
 `43.776s`, top-level shape inference `124.976s`, binding lowering `44.555s`,
@@ -124,7 +1044,7 @@ a default keeper yet: native compile moved to `280.794s` (`cps=200.022s`,
 `24.95/s`. Treat the two-pass mode as an iteration-speed knob pending repeated
 runtime/code-shape comparison.
 
-Source-DCE timing follow-up, 2026-06-27: `JS_FCS_ENTRY_SOURCE_DCE_TIMING_MS`
+Source-DCE timing follow-up, 2026-06-27: `JS_FSHARP_ENTRY_SOURCE_DCE_TIMING_MS`
 now reports slow source-DCE binding scans without dumping full dependency
 sets. The broad layout source-DCE total is still about `43-45s`. The cost is
 concentrated in a few very large source bodies: `layoutIncrementalWithBidi`
@@ -144,14 +1064,14 @@ inference `62.867s`, binding lowering `38.874s`, module optimization
 shape inference matched the broad checksum (`154,099,800,001,092`) but is not a
 default keeper: the lower-only build dropped to `151.846s`, while the full
 one-iteration benchmark moved to `lowerMs=155.233s`, `compileMs=296.450s`,
-`28.94/s`, with the same checksum. `JS_FCS_FAST_ITERATION=1` now names that
+`28.94/s`, with the same checksum. `JS_FSHARP_FAST_ITERATION=1` now names that
 mode explicitly for compiler-iteration runs; it skips top-level function shape
 inference but keeps the safe AST source-DCE path. A same-shape noisy rerun with
 that mode measured `source-dce=48.088s`, top-level shape inference `0ms`,
 lowering `62.149s`, module optimization `55.998s`, total build `182.087s`, and
 `mainFreeVars=0`.
 
-Compile-speed iteration follow-up, 2026-06-28: `JS_FCS_FAST_ITERATION=1` now
+Compile-speed iteration follow-up, 2026-06-28: `JS_FSHARP_FAST_ITERATION=1` now
 also caps HighLang module optimization at two passes unless
 `JS_HL_OPT_MAX_PASSES` is set explicitly. This is an iteration-speed behavior,
 not a claim that two passes are the optimized-code default. On the current
@@ -187,22 +1107,22 @@ Binding-level timing showed the remaining lower cost is concentrated in a few
 large functions: `layoutIncrementalWithBidi` about `10.51s`,
 `valueToStyle` about `5.77s`, and `expandShorthand` about `2.18s`, with
 substantial `paramMs`/local-shape work in those bodies. Setting
-`JS_FCS_LOCAL_FUNCTION_SHAPES=0` under fast iteration kept `mainFreeVars=0` and
+`JS_FSHARP_LOCAL_FUNCTION_SHAPES=0` under fast iteration kept `mainFreeVars=0` and
 cut the lower-only row to parse `1.986s`, source-DCE `44.313s`, binding lowering
 `37.969s`, module optimization `22.449s`, total `120.228s`. The full
 one-iteration benchmark with that knob produced the same checksum
 `154,099,800,001,092`: `lowerMs=118.146s`, `compileMs=279.642s`,
-`elapsedMs=25.371`, and `39.41/s`. `JS_FCS_FAST_ITERATION=1` now disables local
+`elapsedMs=25.371`, and `39.41/s`. `JS_FSHARP_FAST_ITERATION=1` now disables local
 function shape inference as well as top-level shape inference and caps HighLang
 module optimization at two passes.
 
 The post-change fast-mode lower-only verification, with no explicit
-`JS_FCS_LOCAL_FUNCTION_SHAPES` override, measured parse `2.024s`, source-DCE
+`JS_FSHARP_LOCAL_FUNCTION_SHAPES` override, measured parse `2.024s`, source-DCE
 `44.361s`, binding lowering `38.402s`, module optimization `23.305s`, total
 `121.800s`, and `mainFreeVars=0`.
 
 Follow-up, same day: fast iteration now also skips the per-binding
-`HighLangOptimize.optimizeExpr` cleanup during FCS binding lowering. Module
+`HighLangOptimize.optimizeExpr` cleanup during CPS binding lowering. Module
 optimization still runs afterward, capped at two passes by fast mode. This moves
 the lower-only row to parse `1.964s`, source-DCE `43.765s`, binding lowering
 `25.937s`, module optimization `18.259s`, total `103.356s`, with
@@ -215,13 +1135,13 @@ not a correctness-preserving fast-iteration shortcut. The full
 `htmlLayoutBench` path regressed to checksum `293,697` instead of the .NET
 yardstick `306,658`; a packed depth diagnostic returned
 `196190250273293697` instead of `200178257252306658`. A tiny
-`FcsSetConstructorBench` repro showed the same bug: recursive helper parameters
+`FSharpSetConstructorBench` repro showed the same bug: recursive helper parameters
 lost F# integer shape, so `int64 index` and `int64 value` lowered through the
 JS-tagged-number untag path (`IShr 3`) even though the F# list stored raw ints.
 Fast iteration now keeps both top-level and local function shape inference
 enabled; the safe speed knob added here is explicit stale runtime snapshot
 loading via `JS_SNAPSHOT_ALLOW_STALE=1`. That flag is intentionally noisy and
-only for controlled compiler/FCS iteration. With it, stale-snapshot startup on a
+only for controlled compiler/CPS iteration. With it, stale-snapshot startup on a
 layout compile dropped from about `245s` to about `0.7-0.8s`. After restoring
 function shapes, the small repros match (`mutualRecIndex=3127`,
 `triParamRecIndex=3127`, `recursiveDepthScorePack=300000423002059`) and the
@@ -229,7 +1149,7 @@ full layout depth pack matches .NET at `200178257252306658`. Current packed
 layout timing with semantic shapes restored and stale snapshot loading was
 `lowerMs=164.150s`, `compileMs=271.278s`, `elapsedMs=31.682`, and `31.56/s`.
 The actual full `htmlLayoutBench` entry now matches the current managed
-yardstick too: .NET `306658` at `254.89/s`; FCS-CPS fast iteration with explicit
+yardstick too: .NET `306658` at `254.89/s`; F# CPS fast iteration with explicit
 stale snapshot loading `306658`, `lowerMs=163.426s`, `compileMs=275.216s`,
 `elapsedMs=25.079`, and `39.87/s`.
 
@@ -247,42 +1167,154 @@ top-level shape inference to `57.2s`, with lower-only
 `306658`; the full compile sample was noisy (`lowerMs=161.950s`,
 `compileMs=297.476s`, `elapsedMs=30.361`, `32.94/s`).
 
+Member-call correctness follow-up, 2026-06-29: a regression in the
+`matchRulesIndexed`-reachable HTML/CSS slice made `parseValue "360px"` return
+`Keyword "360px"` instead of `Length(360,"px")`. The root cause was not the CSS
+parser: F# source was represented in the initial syntax tree with `sLower.StartsWith("calc(")` as a
+`LongIdent`, and the application dispatcher only classified syntactic `DotGet`
+as an instance method. Once `Browser.Query.AttrOperator.StartsWith` became
+reachable, bare union-case fallback captured the final identifier
+`StartsWith`, lowering every string-prefix test in `isMathFunctionValue` to the
+union literal `25`. The fix classifies callable paths whose base is a local
+value as instance/member access before local-function, union-case, or static
+value fallback. `--check-fsharp-member-calls` now guards the minimal shape: a local
+string receiver calling `.StartsWith` must lower to a string predicate even when
+a same-named union case is in scope. Focused verification after the fix:
+`htmlLayoutCssParseValue360PxBench 1` checksum `19829` (`1537.52/s` in the
+sample; .NET `html-layout-css-parse-value-360px 100000` checksum
+`1,982,900,000`, `755,406.82/s`) and the original
+`htmlLayoutMainSecondDeclAfterMatchClosureAlloc1Bench 1` checksum `19829`
+(`lowerMs=28.126s`, `compileMs=15.086s`, `855.58/s`).
+
+Collection-dispatch correctness follow-up, 2026-06-29: the broad
+`htmlLayoutWithUaBench` lower with `../text/bidi/Bidi.Core.fsproj` included
+still leaked `List.collect` as the only free var. The escaping source was an
+ordinary local-recursive callback passed to qualified `List.collect` in
+`Browser.IncrementalLayout.layoutIncrementalWithBidi`; this was another dispatch
+ordering/name-normalization bug, not a layout special case. In the
+`lowerApplyFunctionExpr` path, callable `LongIdent` forms could arrive with an
+unknown expression name, and calls whose callback/source were already in
+`extraArgs` skipped the existing `List.collect fn` + piped-source intrinsic
+case. The fix makes qualified `List`/`Array`/`Seq`/`Map`/`Option` operators win
+over generic function-value fallback, derives the callable path from syntax
+identifiers when needed, and adds a collection loop variant for already-lowered
+function values. `--check-fsharp-collection-dispatch` guards the local-recursive
+callback case and asserts `List.collect` does not survive as a free call. Broad
+lower timing after the fix:
+`parseMs=3.017s`, `buildMs=88.702s`, `totalMs=91.719s`, `mainFreeVars=0`.
+This is a correctness/reachability row only; compile speed remains dominated by
+entry build/lowering.
+
+Union-constructor correctness follow-up, 2026-06-29: widening CSS number tokens
+to carry both numeric value and raw source text exposed a general F# lowering
+hole. Source of the form `Case (returnsTuple())`, where `Case` has multiple DU
+fields and `returnsTuple()` returns the matching tuple, was treated as an
+ordinary call to a captured value named after the union case. The fix keeps
+application dispatch order intact (member calls and record-like constructors
+still win), then lowers non-nullary DU cases before fallback calls. Constructor
+argument resolution now treats a single tuple-valued argument as matching a
+multi-field case, binds the tuple once, and projects fields using the tuple's
+typed element shapes before storing them in the F# union layout. Focused
+verification: `htmlLayoutCssDirectRawNumberPreservationBench 10000` matched .NET
+checksum `24910000` under F# CPS, while existing component-value benches stayed
+stable (`198290000` for `360px`, `710000` for simple `calc()`), and
+`--check-fsharp-union-constructors`, `--check-fsharp-member-calls`, and
+`--check-fsharp-collection-dispatch` pass.
+
+Component-value gradient follow-up, 2026-06-29: simple
+`linear-gradient()` / `repeating-linear-gradient()` values now have a direct
+Syntax-3 component-tree route for named/hex color stops plus percentage and
+px/em/rem stop positions. Richer colors and radial/conic gradients still fall
+back to the existing string parsers. The first wide lower caught an F# source
+shape issue in this new code: `{ stop with Color = color }` lost record-shape
+evidence when `stop` came from an option payload. The source now constructs the
+`GradientStop` record explicitly instead of depending on record-update inference.
+Verification: managed
+`html-layout-css-direct-parsed-component-value-linear-gradient 10000` returned
+checksum `590000`; F# CPS
+`htmlLayoutCssDirectParsedComponentValueLinearGradientBench 10000` matched
+`590000` (`lowerMs=10.740s`, `compileMs=3.427s`, `388,521.52/s`). The broad
+Bidi-inclusive `htmlLayoutWithUaBench` lower-only row still closes:
+`parseMs=3.482s`, `buildMs=76.350s`, `totalMs=79.832s`, `mainFreeVars=0`.
+
+Type-shape collection speed follow-up, 2026-06-29: phase timing then showed
+`collect-type-shapes` was the largest remaining entry-build cost
+(`43-50s` in adjacent samples). The expensive part was not F# parsing or type
+definition parsing; `collectTypeShapesForBindings` still scanned every kept
+binding body with `collectIdentTexts` to guess referenced modules. That was
+replaced with cheap scope evidence: kept binding modules, opened modules, and
+qualified type annotations. The type-shape collector also now has a typed
+`ParsedInput` / `SynModuleDecl.Types` traversal and keeps the old reflective
+walk only as fallback. On the same Bidi-inclusive `htmlLayoutWithUaBench`
+lower-only command, `collect-type-shapes` dropped under a second. Final
+current-code sample: `collect-type-shapes=0.657s`, `parseMs=3.043s`,
+`buildMs=67.769s`, `totalMs=70.813s`, with `mainFreeVars=0`. Remaining large
+phases are top-level shape inference (`23.544s`, mostly first-pass observation
+collection), lower-bindings (`15.487s`), source-DCE (`8.447s`), and module
+optimization (`7.508s`). `JS_FSHARP_TOP_SHAPE_OBS_TIMING_MS` now reports slow
+per-binding top-level observation scans; the current broad profile points at
+`layoutIncrementalWithBidi` as the largest single observation walk, with
+`Cascade.expandShorthand` and `Cascade.matches` also visible. A scoped
+`inferExprShape` cache for observation scans was tried and removed because it
+did not materially reduce the phase.
+Executable spot check after the change: `htmlLayoutQueryFirstBench 1` still
+returned checksum `776` (`lowerMs=10.819s`, `compileMs=10.983s`); managed
+`html-layout-query-first 100000` returned checksum `77,600,000` at `33,881.74/s`.
+
+Compile-speed investigation follow-up, same day: after the type-shape fix,
+several top-level observation collection rewrites were tried and removed because
+they were neutral or slower on the Bidi-inclusive `htmlLayoutWithUaBench`
+lower-only command. The removed experiments were an accumulator-based
+observation walker, a typed `SynExpr` traversal fast path for the observation
+walker, and annotation/name prefilters for observable targets. The cleaned broad
+sample returned to `parseMs=2.905s`, `buildMs=68.250s`, `totalMs=71.155s`,
+`mainFreeVars=0`; the remaining large phases were top-level shape inference
+`23.632s`, lower-bindings `15.718s`, source-DCE `8.636s`, and optimize-module
+`7.381s`. A lower-profile sample still showed app dispatch as the largest
+lowering self-cost (`App.dispatch` about `4.7s` under profiling). The only kept
+change from this pass is a general callable-member classifier tightening:
+non-`DotGet` instance-call recovery now inspects qualified `LongIdent` callable
+paths only, instead of recursively collecting identifier text for every
+application. This preserves the `--check-fsharp-member-calls` regression while
+avoiding a broad scan on ordinary bare calls; it is not benchmark-specific and
+does not alter JS/F# semantics.
+
 Lexical source-DCE experiment, 2026-06-27: a source-range lexical dependency
 scanner was tried and removed. It scanned source text for identifier/dotted-name
 references and fell back to the AST scan when a binding produced no lexical
 dependency edges. It cut the broad source-DCE phase to about `3.1s`, but it was
 not safe: the broad lower row ended with free variables `decodeEntities`,
 `lexAtEnd`, `nextToken`, `rawTextElements`, `rcdataElements`, and
-`readRawUntilClose`. The failure mode is partial FCS range/dependency coverage,
+`readRawUntilClose`. The failure mode is partial CPS range/dependency coverage,
 so do not restore this as a correctness or benchmark path without a stronger
 range contract and `mainFreeVars=0` validation.
 
 Latest HTML layout coverage adds parser/CSS/mutable-DOM component probes over
-the wider layout source set. FCS now matches managed .NET checksums for
+the wider layout source set. CPS now matches managed .NET checksums for
 HTML parse discard (`1`), root-case (`307`), full immutable DOM score
 (`31,230`), CSS parse (`909`), and mutable DOM conversion (`33,474`). The
 mutable DOM mismatch was a compiler lowering bug: `Map.tryFind` over
 `Map.ofList` worked, but `Map.Count` fell through to generic runtime length and
 returned zero for the private list-backed map representation. `Map.Count` now
-lowers through F# list length, with `--check-fcs-map-ops` guarding the contract.
+lowers through F# list length, with `--check-fsharp-map-ops` guarding the contract.
 Focused probes split root-only, recursive shape, attrs, and styles; the original
 full mutable DOM row now matches .NET.
 
-The wider HTML layout/text bundle now compiles and runs through FCS-CPS when
+The wider HTML layout/text bundle now compiles and runs through F# CPS when
 fed the current source list (`../text/bidi/Bidi.Core.fsproj`, `DrawOp.fs`,
 `SvgPath.fs`, `Svg.fs`, DOM/mutable-DOM, `ParserCombinators.fs`, HTML/CSS
 parsers, `BoxModel.fs`, `Style.fs`, `Units.fs`, the font-cache stub,
 `MathLayout.fs`, `TextLayout.fs`, cascade, incremental layout, and
-`FcsHtmlLayoutBench.fs`). Under the default tagged-float path, the full
+`FSharpHtmlLayoutBench.fs`). Under the default tagged-float path, the full
 `htmlLayoutShallowPartsBench 1` row now matches the managed
 `--benchmark-dotnet-layout html-layout-shallow-parts 1` checksum on the current
-fixture. The source boundary matters: the FCS source list uses
-`FcsFontCacheStub.fs`, not `engine/FontCache.fs`. The real font cache currently
+fixture. The source boundary matters: the F# source list uses
+`FSharpFontCacheStub.fs`, not `engine/FontCache.fs`. The real font cache currently
 pulls `Renderer.Text` and the renderer/text loading stack into the source
 universe; the shallow layout benchmark intentionally keeps font measurement as a
 deterministic document-world boundary.
 
-Latest broad FCS sample:
+Latest broad CPS sample:
 
 | Entry | HighLang lower | compile | run | speed | checksum |
 |---|---:|---:|---:|---:|---:|
@@ -293,7 +1325,7 @@ Latest broad FCS sample:
 | `htmlLayoutShallowPartsBench`, 1 iter, after row-group direct-cell fix | 241.360s | 331.145s | 22.816ms | 43.83/s | 154,099,800,001,092 |
 | `htmlLayoutShallowPartsBench`, 1 iter, after quirks/table sync | 236.001s | 335.159s | 26.948ms | 37.11/s | 154,099,800,001,092 |
 | `htmlLayoutShallowPartsBench`, 1 iter, current source/snapshot-refresh check | 250.308s | 337.677s | 31.226ms | 32.02/s | 154,099,800,001,092 |
-| `htmlLayoutShallowPartsBench`, 1 iter, private FCS aggregate projection variants | 239.497s | 329.355s | 23.090ms | 43.31/s | 154,099,800,001,092 |
+| `htmlLayoutShallowPartsBench`, 1 iter, private CPS aggregate projection variants | 239.497s | 329.355s | 23.090ms | 43.31/s | 154,099,800,001,092 |
 | `htmlLayoutShallowPartsBench`, 1 iter | 239.304s | 334.077s | 22.934ms | 43.60/s | 154,099,800,001,092 |
 | `htmlLayoutShallowPartsBench`, 1 iter, after gradient border-image sources | 242.859s | 365.855s | 21.717ms | 46.05/s | 154,099,800,001,092 |
 | `htmlLayoutShallowPartsBench`, 1 iter, after border-image source completion | 246.170s | 359.336s | 31.978ms | 31.27/s | 154,099,800,001,092 |
@@ -369,7 +1401,7 @@ Matching managed row:
 | `html-layout-shallow-parts`, 1 iter, after codegen live-in cache | 3.865ms | 258.73/s | 154,099,800,001,092 |
 
 Interpretation: the updated layout/text source bundle is now compilable and
-executable under FCS-CPS with checksum parity for this broad shallow fixture.
+executable under F# CPS with checksum parity for this broad shallow fixture.
 Runtime is still far behind managed .NET on this row. The latest anonymous
 table column-hint, table-caption, and text-break checkpoints confirm parity
 still holds after the current spec-compliance batch. The latest mixed-caption
@@ -382,19 +1414,19 @@ time is materially better: timing is `cps=194.705s`, `linearity=10.599s`,
 `lower=26.504s`, `codegen=37.550s`, total `269.358s`, code `11,055,618` bytes
 and `131,911` labels. The previous SSA checkpoint had `codegen=182.836s` and
 total `425.148s`, so label live-in caching removed most of the broad codegen
-compile bottleneck. FCS source lower time (`lowerMs=275.312s`) and CPS
+compile bottleneck. F# source lower time (`lowerMs=275.312s`) and CPS
 construction for the layout-sized source bundle are now the dominant iteration
 costs. The subsequent alias-cache timing-only run cuts HighLang build time to
-`213.712s`; run a full `--benchmark-fcs-layout-entry-many` sample before adding
+`213.712s`; run a full `--benchmark-fsharp-layout-entry-many` sample before adding
 a new throughput row. The earlier scalar-CJK checkpoint measured `125.52/s`
 versus managed `262.13/s`;
 this fixture's single-run runtime is noisy, but compile time/code size remain
 the real pain points: `11,035,335` bytes, `131,833` labels, and 813 functions
 in the broad entry.
 The CSS math change
-also exposed a real FCS lowering gap: unqualified `asin`/`acos`/`atan` and
+also exposed a real F# lowering gap: unqualified `asin`/`acos`/`atan` and
 `atan2` were captured into `<main>` as free variables instead of lowering to
-the existing float math intrinsic/builtin path. `--check-fcs-float-ops` now
+the existing float math intrinsic/builtin path. `--check-fsharp-float-ops` now
 covers raw and tagged inverse trig plus `atan2`. The table anonymous-fixup
 updates also show how small source-level spec work can still move the large
 layout function: `Browser.IncrementalLayout.layoutIncrementalWithBidi` now emits a
@@ -407,7 +1439,7 @@ row. The previous
 background `@supports` slice made the cost of
 source-closed helper validation visible: the duplicate
 `Browser.Cascade.supportsBackgroundPositionLayer` compiled as its own 826-block
-FCS function. Reusing the renderer's `parseBackgroundPositionValues` removes
+F# function. Reusing the renderer's `parseBackgroundPositionValues` removes
 that duplicate hot function and recovered that checkpoint's one-iteration
 runtime sample.
 Current codegen
@@ -435,14 +1467,14 @@ the traversal mechanism is not the next keeper.
 
 A layout-entry diagnostic command now gives pre-codegen broad source counts
 without relying on the full machine-code benchmark path:
-`--diagnose-fcs-layout-entry-many <entry> <iterations> <input1.fs> ...`.
+`--diagnose-fsharp-layout-entry-many <entry> <iterations> <input1.fs> ...`.
 The diagnostic deliberately reports `lowirOptimized=false`; recursive LowIR CSE
 can overflow the normal stack on layout-sized code during inspection, while the
 production benchmark path above remains the authoritative optimized/runtime
 check. The latest broad `htmlLayoutShallowPartsBench 1` diagnostic over the same
 source list completed with 744 functions, 167,324 CPS nodes, 17,447 CPS
 continuations, 241,739 linear nodes, and 182,155 LowIR nodes after recognizing
-FCS-emitted private unchecked/raw field gets and private union tags in linear
+CPS-emitted private unchecked/raw field gets and private union tags in linear
 fresh-aggregate scalar replacement. CPS construction took 30.565s in that run;
 `layoutIncrementalWithBidi` was the largest single CPS function at 9.068s and
 12,539 blocks. Broad builtin traffic is still dominated by private F# aggregate
@@ -491,7 +1523,7 @@ run still shows the remaining health problem clearly: correctness is much
 broader, but full layout compile/codegen and runtime are still far behind
 managed .NET.
 
-| Entry | HighLang lower | compile | run | speed | FCS checksum | managed speed | managed checksum |
+| Entry | HighLang lower | compile | run | speed | compiled checksum | managed speed | managed checksum |
 |---|---:|---:|---:|---:|---:|---:|---:|
 | `htmlLayoutDepth4Bench`, 1 iter | 238.637s | 332.181s | 19.927ms | 50.18/s | 306,658 | 264.70/s | 306,658 |
 
@@ -500,7 +1532,7 @@ matches, `htmlLayoutDepth2Bench` now matches managed (`200,178`), and
 `htmlLayoutDepth3Bench` also matches managed (`257,252`). The former depth-4
 delta is now fixed:
 
-| Entry | FCS checksum | managed checksum | status |
+| Entry | compiled checksum | managed checksum | status |
 |---|---:|---:|---|
 | `recursiveDepthScorePackBench`, 10 iters | 3,615,003,615,011,880 | 3,615,003,615,011,880 | reduced scorer regression fixed |
 | `htmlLayoutOptimizedChildDepthDeltaPackBench`, 1 iter | 47,653 | 47,653 | match after numeric/call-shape fix |
@@ -532,7 +1564,7 @@ the copied child. Compact record field storage, raw-copy, set, and load paths
 now resolve declared field shapes before deciding signed/unsigned integer,
 float, and GC-root treatment. The reduced
 `mLayoutBoxPositionedChildrenRecordUpdateProbeBench` guards the exact
-`6,7 -> 6,3` failure, and `--check-fcs-signedness` still covers signed/unsigned
+`6,7 -> 6,3` failure, and `--check-fsharp-signedness` still covers signed/unsigned
 compact scalar storage.
 
 Geometry diagnostic after the generic raw-float boundary fix under the old
@@ -546,7 +1578,7 @@ default-raw path:
 After making tagged-float lowering the default, the broader flow geometry row
 also matches managed .NET:
 
-| Entry | HighLang lower | compile | run | speed | FCS checksum | managed speed | managed checksum |
+| Entry | HighLang lower | compile | run | speed | compiled checksum | managed speed | managed checksum |
 |---|---:|---:|---:|---:|---:|---:|---:|
 | `htmlLayoutFlowGeometryComponentsBench`, 1 iter | 221.749s | 330.747s | 20.338ms | 49.17/s | 4,200,001,830 | 280.11/s | 4,200,001,830 |
 
@@ -555,9 +1587,9 @@ flow height: width was correct, but the flow-only geometry row reported height
 `0` where managed .NET reported `183.0` before the final root viewport-height
 clamp. A separate content-child probe narrowed this further. With the
 source-closed layout bundle, `htmlLayoutFlowSecondChildGeometryBench` compiled
-and ran through FCS-CPS but still showed the raw-mode height symptom:
+and ran through F# CPS but still showed the raw-mode height symptom:
 
-| Entry | HighLang lower | compile | run | speed | FCS checksum | managed checksum |
+| Entry | HighLang lower | compile | run | speed | compiled checksum | managed checksum |
 |---|---:|---:|---:|---:|---:|---:|
 | `htmlLayoutFlowSecondChildGeometryBench`, 1 iter | 245.773s | 720.194s | 23.832ms | 41.96/s | 80,080,004,040,000 | 80,080,004,041,750 |
 
@@ -576,12 +1608,12 @@ After making tagged-float lowering the default, the narrower grandchild summary
 probe matches managed .NET through the current HTML parser -> mutable DOM ->
 CSS/cascade -> layout bundle:
 
-| Entry | HighLang lower | compile | run | speed | FCS checksum | managed speed | managed checksum |
+| Entry | HighLang lower | compile | run | speed | compiled checksum | managed speed | managed checksum |
 |---|---:|---:|---:|---:|---:|---:|---:|
 | `htmlLayoutFlowSecondChildGrandchildSummaryBench`, 1 iter | 219.752s | 356.813s | 23.120ms | 43.25/s | 1,000,003,881,750 | 239.01/s | 1,000,003,881,750 |
 
 This is a real source-closed compiler parity row for the benchmarked fixture,
-modulo the deterministic `FcsFontCacheStub.fs` boundary in the FCS source list.
+modulo the deterministic `FSharpFontCacheStub.fs` boundary in the F# source list.
 The old raw-mode result is retained as evidence that raw floats still need
 local helper and branch-shape work before becoming a default representation.
 
@@ -595,14 +1627,14 @@ Latest CSS/cascade parity checkpoint:
   now serialize to the managed checksum `450` instead of `"%dpx"` (`421`).
 - CSS parser numeric calls now use the explicit invariant-culture
   `Double.TryParse(string, NumberStyles.Float, CultureInfo.InvariantCulture)`
-  overload in the FCS-exercised paths.
+  overload in the CPS-exercised paths.
 - Shorthand reset expansion now treats nested shorthand outputs as producing
   their leaf longhands, so `border` no longer adds bogus per-side `initial`
   resets after producing `border-width`/`border-style`/`border-color`.
 
 Focused rerun results:
 
-| Entry | FCS checksum | managed checksum | status |
+| Entry | compiled checksum | managed checksum | status |
 |---|---:|---:|---|
 | `htmlLayoutCssDetailsBench`, 1 iter | 7,337,075,037 | 7,337,075,037 | match |
 | `htmlLayoutMainCascadedLengthPresenceBench`, 1 iter | 22,008,223 | 22,008,223 | match |
@@ -612,7 +1644,7 @@ Focused rerun results:
 The CSS/cascade value-classification bug is fixed. The old second-root-child
 grandchild height mismatch no longer reproduces under default tagged floats;
 retest broader HTML layout rows before declaring full layout parity because the
-FCS path still uses the deterministic font-cache stub.
+compiled path still uses the deterministic font-cache stub.
 
 Latest direct-layout diagnostics narrowed the height bug without the HTML parser
 or stylesheet parser in the entry. The reduced source list still includes
@@ -627,7 +1659,7 @@ prove list semantics; qualified `List.append` remains supported.
 
 Focused direct-DOM/style checks:
 
-| Entry | FCS checksum | managed checksum | status |
+| Entry | compiled checksum | managed checksum | status |
 |---|---:|---:|---|
 | `directMutableDomTreeSummaryBench`, 1 iter | 2,002,000,020,222 | 2,002,000,020,222 | match |
 | `directInlineStyleSizeBench`, 1 iter | 100,740,400,000,000,301 | 100,740,400,000,000,301 | match |
@@ -639,23 +1671,23 @@ intrinsics experiment, not direct DOM construction, inline-style cascade,
 default-raw direct layout tree summary moved from an empty-child symptom to a
 real vertical layout mismatch:
 
-| Entry | FCS checksum | managed checksum | status |
+| Entry | compiled checksum | managed checksum | status |
 |---|---:|---:|---|
 | `directBlockTreeSummaryBench`, 1 iter | 4,463,450,074,972,126 | 4,467,000,074,979,006 | child boxes present, heights still wrong |
 | `directBlockVerticalMetricsBench`, 1 iter | 260,000 | 1,750,710,970,600 | root/child heights zero; second child y is `26.0` vs `97.0` |
 
 Decoded vertical metrics are packed as root height, first child height, second
 child y, and second child height at one decimal place. Managed is
-`175.0 / 71.0 / 97.0 / 60.0`; FCS is `0.0 / 0.0 / 26.0 / 0.0`. This confirms
+`175.0 / 71.0 / 97.0 / 60.0`; CPS is `0.0 / 0.0 / 26.0 / 0.0`. This confirms
 that style and children reach layout, but the full `layoutIncrementalWithBidi`
 path loses child box heights before block-flow accumulation.
 
 The current default is therefore tagged-float lowering, with raw-float
-intrinsics opt-in via `JS_FCS_RAW_FLOAT_INTRINSICS=1`. Under the default tagged
+intrinsics opt-in via `JS_FSHARP_RAW_FLOAT_INTRINSICS=1`. Under the default tagged
 path, the reduced direct layout bundle now matches managed .NET for the detailed
 direct-block parity probe:
 
-| Entry | HighLang lower | compile | run | speed | FCS checksum | managed checksum |
+| Entry | HighLang lower | compile | run | speed | compiled checksum | managed checksum |
 |---|---:|---:|---:|---:|---:|---:|
 | `directBlockDetailedParityFlagsBench`, 1 iter | 158.093s | 273.239s | 10.446ms | 95.73/s | 524,287 | 524,287 |
 
@@ -686,7 +1718,7 @@ run to `compileMs=246.548s`, `cps=170.764s`, and `closureConvert=73.911s`.
 A broader attempt to cache mutation/escaping/function-address scans regressed
 closure conversion to `112.727s`, so it was removed; those scans likely need a
 different representation or combined walk instead of independent memo tables.
-The remaining iteration bottlenecks are still FCS-to-HighLang lowering at about
+The remaining iteration bottlenecks are still F#-to-HighLang lowering at about
 159s, the 814-function CPS readoff at about 41.5s, and native codegen at about
 38.2s.
 
@@ -707,7 +1739,7 @@ shapes and lowering scalar `string`/`.ToString()` through F# string builtins
 instead of JS array join.
 The remaining CSS parse blocker is runtime pressure: `parseCssShapeBench css
 500` compiles and then exits `139`. Code shape is still not "done": CSS is
-large enough to justify continued FCS semantic separation, linear CPS, LowIR,
+large enough to justify continued F#/JS semantic separation, linear CPS, LowIR,
 label, stack-map, and disassembly inspection before chasing small runtime
 deltas. The latest default row includes
 conservative direct-call return-root inference, live caller-save pruning,
@@ -717,7 +1749,7 @@ branch lowering, per-function exception-chain slot pruning, LowIR literal atom
 forwarding, raw private union-tag codegen, direct-call register arguments,
 compact GC stack-map/root-frame metadata materialization, exact call root frames,
 F# aggregate allocation as a non-JS LowIR node, JS Array ABI `len/get/push`
-fast paths, FCS `StringBuilder` shape with tagged-char buffer join, unchecked
+fast paths, F# `StringBuilder` shape with tagged-char buffer join, unchecked
 private list projections only after source/loop cons proof, fresh heap-ref
 `HeapStore` guard elision, a shared allocation GC trampoline helper,
 literal call-value loads that avoid address-slot patches,
@@ -729,13 +1761,13 @@ materialization, fresh F# packed-aggregate field forwarding, compact F# packed
 aggregate header/root-mask stores, compact push-built exact GC bitmap frames,
 direct root-frame previous-pointer loads, push-based stack alignment padding,
 allocation slow-path live caller-save pruning, shared GC helper RBX
-preservation, local RA stack-slot/register reuse, explicit FCS `int`/`int32`
+preservation, local RA stack-slot/register reuse, explicit CPS `int`/`int32`
 W32 shapes with W64 sign-extension at tagged/64-bit boundaries, signed W32
 `idiv`/`irem` codegen, typed generic `option`/`list`/array element-shape
 propagation, and top-level declared return-shape seeding for recursive typed
 helpers. The tested linear
 loop-invariant string-length hoist stays opt-in because parser A/B did not show
-code-size or throughput value. The latest checkpoint also includes typed FCS
+code-size or throughput value. The latest checkpoint also includes typed F#
 `CharValue` lowering, tupled `Convert.ToByte(string, radix)` method-argument
 expansion, F# scalar string builtins, lexer `peek`/`advance` char preservation,
 F# record update lowering, named-closure lowering instead of raw `HL.Lambda`,
@@ -745,10 +1777,10 @@ arbitrary ints or JS values as chars, booleans, arrays, or strings.
 
 ### Typed Raw Float Checkpoint
 
-The current FCS float experiment adds an explicit `RawFloat64Value` shape for
+The current CPS float experiment adds an explicit `RawFloat64Value` shape for
 typed F# float64 bits while keeping `FloatValue` as the tagged JS/F# number
 value. Tagged lowering is the default; raw float lowering is opt-in with
-`JS_FCS_RAW_FLOAT_INTRINSICS=1`. The important invariant is that raw floats are
+`JS_FSHARP_RAW_FLOAT_INTRINSICS=1`. The important invariant is that raw floats are
 local typed F# values: they must be boxed when stored in F# aggregate slots or
 JS arrays, unboxed on shaped reads, and adapted at direct F# call boundaries
 when the caller and callee disagree on `RawFloat64Value` versus `FloatValue`.
@@ -761,10 +1793,10 @@ shapes in `LowerEnv`, adapts known direct-call arguments, and makes F# array
 stores value-shape-aware.
 
 Focused checks now pass:
-`--check-fcs-float-ops`, `--check-fcs-equality`, `--check-fcs-signedness`, and
-`--check-fcs-lanes`. `--check-fcs-float-ops` explicitly exercises both the
+`--check-fsharp-float-ops`, `--check-fsharp-equality`, `--check-fsharp-signedness`, and
+`--check-fsharp-lanes`. `--check-fsharp-float-ops` explicitly exercises both the
 default tagged path and opt-in raw path. Text-stack float microprobes have
-stable checksums with `JS_FCS_RAW_FLOAT_INTRINSICS=1` and with the default
+stable checksums with `JS_FSHARP_RAW_FLOAT_INTRINSICS=1` and with the default
 tagged path; examples from 100,000-run microprobe commands:
 
 | Probe | Raw opt-in elapsed | Tagged default elapsed | checksum |
@@ -776,7 +1808,7 @@ tagged path; examples from 100,000-run microprobe commands:
 
 These are tiny code-shape probes, not representative text-layout throughput.
 Use them to guard representation boundaries while moving larger text/layout
-components into FCS-CPS.
+components into F# CPS.
 
 ### Immutable Field/Length Value Numbering Checkpoint
 
@@ -797,7 +1829,7 @@ contract: repeated `fsharp_private_immutable_field_get_unchecked` and
 inside one effect segment, and they are not value-numbered across an effectful
 private field store.
 
-Small FCS text-stack measurements with the explicit source list from the text
+Small CPS text-stack measurements with the explicit source list from the text
 matrix:
 
 | Probe | Default CSE | `JS_LOWIR_OPT_CSE=0` | checksum |
@@ -810,21 +1842,21 @@ blocked by an unrelated lowering bug where `GetExecutingAssembly` is captured
 into `<main>` without a binding. Do not read the microprobe wins as whole-stack
 throughput until that path is fixed and remeasured.
 
-The `Cascade.valueToStyle` slice now compiles and executes through FCS/CPS with
+The `Cascade.valueToStyle` slice now compiles and executes through F# CPS with
 managed checksum parity for the 10-iteration benchmark. The parity work found
 two concrete F#/JS semantic-shape bugs: `string.TrimStart('#')` was previously
 lowered as JavaScript whitespace `trimStart()`, so hex colors kept their `#`
 and failed length dispatch; and a local `let f x = function ...` helper lowered
 as a one-argument function returning a match lambda while call sites passed two
 arguments, making border side colors fall back to `currentColor`. The current
-checkpoint fixes typed char trim overload lowering in FCS and makes
+checkpoint fixes typed char trim overload lowering in CPS and makes
 `parseColorWithCurrent` an explicit two-argument helper. A tuple-parameter
 source-shape cleanup for `Specificity.add` removed the generated `b1/b2/c1/...`
 undefined warnings. Remaining cold warnings in this wide slice are `Groups`,
 `Matches`, `Style`, `cast`, `contains`, `empty`, and `tryPick`, from
 regex/list/qualified-union paths outside the hot benchmark coverage.
 
-The `TextLayout` slice now compiles and executes through FCS/CPS with managed
+The `TextLayout` slice now compiles and executes through F# CPS with managed
 checksum parity for the 10-iteration combined probe and focused transform,
 segment, break-word, case, and legacy-line probes. This is a measured-run layout
 slice with a deterministic `FontCache` stub, not the real text shaper boundary.
@@ -840,12 +1872,12 @@ The combined `htmlTextLayoutBench` slice now runs hardcoded HTML through
 and `TextLayout.layoutSegmentsWithBreak`. It matches .NET at 1/2/5/10/1000
 iterations; the 1,000-iteration checksum is `420,833,172`. The parity bug was
 above layout: unordered segment checksums hid delayed block newlines. Ordered
-segment/newline probes showed FCS was effectively ignoring matching close tags
+segment/newline probes showed CPS was effectively ignoring matching close tags
 around `Some name = stopTag`. The parser now uses an explicit option match at
 that site, option construction preserves `OptionValue` shape, and option
 equality compares `Some` payloads.
 
-The first `../text` stack slices now stay in place and enter FCS through source
+The first `../text` stack slices now stay in place and enter CPS through source
 inputs or `../text/engine/Text.Engine.fsproj`. The project-file path expands
 explicit `ProjectReference` and `Compile` items, then source-level entry DCE
 keeps the current `Text.Engine` probes down to the requested reachable bindings.
@@ -872,7 +1904,7 @@ raw ints, tagged F# float helper calls, and `number_to_int_raw`.
 
 - F# arrays, lists, tuples, records, DUs, options, and maps are normal F# data.
   Do not lower them to JS arrays or DOM hidden-slot objects.
-- `ResizeArray<T>`/builder lowering is still representation debt: current FCS
+- `ResizeArray<T>`/builder lowering is still representation debt: current CPS
   lowering uses a private JS-array-backed vector path. Do not confuse that with
   F# `T[]` or list representation, and do not expose JS array semantics through
   normal F# data.
@@ -882,7 +1914,7 @@ raw ints, tagged F# float helper calls, and `number_to_int_raw`.
   stay off until an explicit `ProgramOptimizationContract` marks private data
   and pinned boundaries.
 - Serious local optimization belongs in linear CPS, LowIR, and codegen unless
-  FCS has exact typed/source evidence.
+  CPS has exact typed/source evidence.
 
 ## Keep Tracking
 
@@ -893,10 +1925,10 @@ raw ints, tagged F# float helper calls, and `number_to_int_raw`.
 | Functional CPS/join-point shape | Linear CPS | Predicate branches and one-shot joins are normalized before LowIR instead of recovered from nested expression shape. Current linear predicate-sinking, continuation-parameter-pruning, and loop-invariant-string-length experiments stay opt-in after mixed/no-op A/B results. |
 | Private F# aggregate/state scalar replacement | Linear CPS | Parser/layout records and DUs lose redundant alloc/store/load traffic with ownership/effect proof. |
 | Private collection producer/consumer fusion | Linear CPS, runtime helpers | Short-lived builders, `ResizeArray`, `Seq.toArray`, and arrays lose unobserved copies without changing F# semantics. |
-| Collection element shapes | FCS lowering | `OptionValue`, `ArrayValue`, and `ListValue` now carry element shape for typed FCS sources. Remove remaining compatibility fallbacks and type `MapValue`/`ResizeArray` paths more precisely. |
+| Collection element shapes | F# lowering | `OptionValue`, `ArrayValue`, and `ListValue` now carry element shape for typed F# sources. Remove remaining compatibility fallbacks and type `MapValue`/`ResizeArray` paths more precisely. |
 | CSS parse heap/GC pressure | Runtime, Linear CPS, LowIR | `parseCssShapeBench css 500` completes compilation instead of semantic failure, then exits `139`; 1/20/100 checksums are correct. |
 | Exact GC root publication | LowIR, codegen | May-GC paths use compact stack maps and publish only live GC values. |
-| FCS coverage blockers | FCS lowering | Parser/layout source compiles without benchmark-specific rewrites. |
+| F# coverage blockers | F# lowering | Parser/layout source compiles without benchmark-specific rewrites. |
 
 ### Local RA Register Reuse and `MemCopy` Clobber
 
@@ -918,7 +1950,7 @@ shape from `934,000` to `920,500` over 500 parses. Bisection on
 | `JS_CODEGEN_LOCAL_RA_STACK_REUSE=0` | 6 |
 | `JS_CODEGEN_LOCAL_RA_COPY_COALESCE=0` | 6 |
 | `JS_LOWIR_OPTIMIZE=0` | 6 |
-| `JS_FCS_INLINE_PARSER_TOKEN_HELPERS=0` | 6 |
+| `JS_FSHARP_INLINE_PARSER_TOKEN_HELPERS=0` | 6 |
 
 That bisection implicated register reuse because it kept later `MemCopy`
 operands in `RDI`/`RSI`. The actual bug was the inline `MemCopy` lowering:
@@ -935,17 +1967,17 @@ CSS `934,000`, HTML parse `5,209,500`, HTML tokenize `1,806,000`.
 ### OpenType/Text Source Shortcuts Removed
 
 Status: named OpenType/Unicode/Shaper lowering has been removed from
-`FcsLayoutCompiler`.
+`FSharpLayoutCompiler`.
 
 The previous reader/writer bridge made `OpenType.Binary.R` and
 `OpenType.Binary.W` special compiler values, with bespoke lowering for methods
 such as `u16`, `tag`, `bytes`, `reserve16`, and `patch32`. That let benchmarks
-run before FCS class/member bodies were compiled, but it hid real frontend work
+run before F# class/member bodies were compiled, but it hid real frontend work
 and made OpenType source semantics mean something different from ordinary F#.
 The same cleanup removed named `Unicode.Ucd.*`, `Unicode.TrieReader.*`, and
 `Shaper.Unicode.Scripts.*` source-body/return-shape substitutions. Runtime
-`fcs_ucd_*` builtins may still be useful behind an explicit ABI boundary, but
-FCS source names are no longer silently remapped to them.
+`fsharp_ucd_*` builtins may still be useful behind an explicit ABI boundary, but
+F# source names are no longer silently remapped to them.
 
 The remaining valid optimization surface is generic: typed `byte[]` storage,
 width-aware integer lowering, source-proven range facts, string construction,
@@ -958,7 +1990,7 @@ through hidden compiler substitutions.
 
 Focused direct `byte[]` probes after the generic LowIR cleanup:
 
-| Probe | Iterations | FCS | .NET | FCS/.NET | checksum |
+| Probe | Iterations | CPS | .NET | compiled/.NET | checksum |
 |---|---:|---:|---:|---:|---:|
 | direct byte array index/sum | 50,000,000 | 645.87M/s | 490.04M/s | 131.8% | 3,750,005,931,250,000 |
 | direct byte array u16 assembly | 50,000,000 | 410.71M/s | 343.20M/s | 119.7% | 6,251,576,950,000,000 |
@@ -982,7 +2014,7 @@ F# `byte[]` reads into generic big-endian `u16` and `u32` lane reads when the
 array is the same, the indices are consecutive, and the byte/shift/or/index
 temporaries are dead. This is a typed lane rule over unchecked byte reads, not
 an OpenType source-name shortcut. The `u32` recognizer also accepts the
-typed-FCS `uint32 data.[i]` clean mask shape (`&&& 0xffffffff`) that appears
+typed-CPS `uint32 data.[i]` clean mask shape (`&&& 0xffffffff`) that appears
 between byte widening and the shifts.
 
 Follow-up correctness fix: fresh `byte[]` single-byte forwarding now preserves
@@ -992,9 +2024,9 @@ fields forward only when range facts prove the value is already in `0..255`;
 otherwise the byte read is left materialized. Focused LowIR coverage now checks
 the normalized literal case.
 
-Focused FCS A/B, 20,000,000 iterations, explicit sources
+Focused CPS A/B, 20,000,000 iterations, explicit sources
 `../text/opentype/Binary.fs` and
-`experiments/fcs-renderer/src/FcsOpenTypeCoreBench.fs`:
+`experiments/fcs-renderer/src/FSharpOpenTypeCoreBench.fs`:
 
 | Probe | Default | `JS_LOWIR_OPT_BYTE_ARRAY_LANES=0` | checksum |
 |---|---:|---:|---:|
@@ -1002,10 +2034,10 @@ Focused FCS A/B, 20,000,000 iterations, explicit sources
 | `openTypeByteArrayU32Bench` | 84.178 ms / 237.59M/s | 191.034 ms / 104.69M/s | 4,296,336,960,000,000 |
 
 `--dump-low-layout-entry-many openTypeByteArrayU32Bench ...` confirms the real
-FCS-lowered source now contains one `fsharp_byte_array_get_u32_be_unchecked`
+CPS-lowered source now contains one `fsharp_byte_array_get_u32_be_unchecked`
 instead of four `u8_unchecked` reads and three shifts/ors. Focused LowIR tests
-cover `u16`, `u32`, the FCS full uint32 clean-mask shape, live-intermediate
-rejection, and opt-out behavior. `--check-fcs-lanes` passes. The higher-level
+cover `u16`, `u32`, the F# full uint32 clean-mask shape, live-intermediate
+rejection, and opt-out behavior. `--check-fsharp-lanes` passes. The higher-level
 `OpenType.Binary.R` class reader entry is not a valid current measurement path
 because both project-reference and explicit-source runs fail during lowering
 with `Variable 'R' used but not defined in func '<main>'`.
@@ -1027,9 +2059,9 @@ read. This does not apply to shared arrays, JS arrays, or pinned ABI data.
 Linear fresh-aggregate projection coverage now also includes
 `fsharp_array_get_index_raw_known_length` when both the index and length are
 literal and the known length matches the fresh constructor slot count. This is a
-contract/coverage fix for the internal known-length read form; current FCS
+contract/coverage fix for the internal known-length read form; current CPS
 frontend lowering does not emit that builtin directly, so it was verified with
-focused linear tests and the FCS layout compiler build rather than treated as a
+focused linear tests and the CPS layout compiler build rather than treated as a
 broad layout speed claim.
 Focused linear/LowIR tests cover scalar element forwarding, length forwarding,
 known-length checked reads, and range-proven unchecked reads. The direct
@@ -1044,7 +2076,7 @@ default: set `JS_CODEGEN_DIRECT_COMPARE_BRANCH_W32=1` to test it. Sequential
 W32 direct branch on measured `1642.204 ms / 3,044,688.54/s`, while W32 direct
 branch off measured `1635.240 ms / 3,057,655.15/s`, with checksum
 `137521952500000` in both runs. The correctness path is covered by signed and
-unsigned W32 branch tests plus the FCS signedness self-check.
+unsigned W32 branch tests plus the CPS signedness self-check.
 
 ### `MemCopy` Operand Staging
 
@@ -1423,13 +2455,14 @@ JS-bool branching with tagged JS `false`.
 
 Follow-up checkpoint: the branch contract is now explicit in the IR instead of
 implicit in comments and fold guards. `HL.IfJsBool` carries values already
-normalized to the JS boolean representation, `HL.IfRawBool` carries typed
-F#/helper scalar booleans, and `HL.IfJsTruthy` marks JavaScript truthiness. The
+normalized to the JS boolean representation, `HL.IfFSharpBool` carries F#
+source booleans, `HL.IfRawBool` carries helper/machine scalar booleans, and
+`HL.IfJsTruthy` marks JavaScript truthiness. The
 split is preserved through Core, CFG, CPS, Linear CPS, LowIR, and codegen as
 `*JsBool`/`CaseJsBool` and `*RawBool`/`CaseRawBool` branch nodes, while JS
 truthiness lowers through explicit `js_not(js_not value)` normalization.
-QuoteLang/FCS raw helper branches and `HighLang.whileLoop` now emit the
-raw-bool form. New
+QuoteLang/CPS raw helper branches emit the raw-bool form; HighLang loop helper
+construction now uses only the explicit domain-specific helpers. New
 regressions cover HighLang, CPS, LowIR, linear-helper traversals, and the
 LowerToLowIR raw branch crash found by the GC/string tests. Full
 `dotnet run --no-build --project test-cps/Test.fsproj` passed.
@@ -1438,7 +2471,7 @@ Follow-up checkpoint: HighLang now exposes semantic-domain classification for
 source-neutral, F#, JavaScript, shared ABI, runtime, and machine operations.
 The same classifier is queryable from CPS, Linear CPS, and LowIR primitive
 nodes via builtin names and closed JS/machine primops. This is not a full
-pipeline fork and it does not replace direct metadata yet, but it gives FCS
+pipeline fork and it does not replace direct metadata yet, but it gives CPS
 lowering and future optimizers a tested boundary for spotting accidental JS
 property/array/truthiness semantics in F#-owned code. New regression coverage
 checks HighLang node/builtin classification, F#-owned semantic validation
@@ -1459,18 +2492,18 @@ predicate branch row: CSS `314,333 / 1,981 / 372.76/s`, HTML parse
 stable checksums. Treat the throughput movement as sample noise; the keep is
 semantic correctness.
 
-### FCS Char Shape and `Convert.ToByte` Radix Lowering
+### F# Char Shape and `Convert.ToByte` Radix Lowering
 
-Status: default-on FCS coverage/correctness fix; CSS code-shape keeper.
+Status: default-on F# coverage/correctness fix; CSS code-shape keeper.
 
 Generated-code inspection of `parseColorValue` showed that `string hex.[i]`
 was being lowered as an int-to-string conversion through a one-element JS array
-and `join`. The same path also exposed incomplete FCS method-argument lowering:
+and `join`. The same path also exposed incomplete F# method-argument lowering:
 `Convert.ToByte(str, 16)` kept the tupled `(str, radix)` value instead of
 expanding the method arguments and performing a radix conversion. That was an
-FCS coverage bug, not a parser-source optimization opportunity.
+F# coverage bug, not a parser-source optimization opportunity.
 
-FCS lowering now keeps `char` values as `CharValue`, treats string indexing as
+F# lowering now keeps `char` values as `CharValue`, treats string indexing as
 `CharValue`, converts only typed chars through `str_fromCharCode`, and expands
 tupled method arguments for known `Convert` methods. `Convert.ToByte(value,
 radix)` lowers through the radix parse helper. Generic `IntValue` still uses
@@ -1532,7 +2565,7 @@ heap-ref `HeapStore` guard elision:
 | `JS_CODEGEN_LIVE_CALLER_SAVES=0` | 413,680 / 2,176 / 339.11/s | Keep live caller-save pruning on; it saves about 8 KB and speed. |
 | `JS_CODEGEN_DIRECT_CALL_REG_ARGS=0` | 407,244 / 2,176 / 344.85/s | Keep direct-call register args on; modest byte/speed win. |
 | `JS_CODEGEN_CALL_ROOT_FRAMES=0` | 389,408 / 2,176 / 352.08/s | Diagnostic only. Exact call root frames cost about 16 KB but are correctness machinery. |
-| `JS_FCS_INLINE_PARSER_TOKEN_HELPERS=1` | 438,273 / 2,201 / 355.96/s | Not a keeper; it clones parser helper shape and adds about 32 KB. |
+| `JS_FSHARP_INLINE_PARSER_TOKEN_HELPERS=1` | 438,273 / 2,201 / 355.96/s | Not a keeper; it clones parser helper shape and adds about 32 KB. |
 | `JS_LINEAR_FIELD_FORWARD=1` | 405,890 / 2,176 / 339.70/s | Not a keeper as implemented; it forwards too little and slows parser samples. |
 
 Interpretation: the next root-frame win needs to reduce bitmap-frame
@@ -1966,8 +2999,8 @@ it reproduces.
 
 ### `ToLower() = literal` String Fast Path
 
-Status: not a default keeper. The older FCS equality rewrite is opt-in only via
-`JS_FCS_STRING_EQ_LOWER_LIT_BUILTIN=1`; the newer HighLang literal-test rewrite
+Status: not a default keeper. The older CPS equality rewrite is opt-in only via
+`JS_FSHARP_STRING_EQ_LOWER_LIT_BUILTIN=1`; the newer HighLang literal-test rewrite
 is opt-in only via `JS_HL_LOWERCASE_LITERAL_TESTS=1`.
 
 The source-proven idea was to replace `x.ToLower() = "url"` with a
@@ -2063,7 +3096,7 @@ arguments from `LetAtom ... Goto` chains is already at diminishing returns.
 Status: keep gated. The metadata fix is correct, but the current field-forward
 combination is not a default keeper.
 
-FCS hot loops emit unchecked string length/char helpers. Linear purity metadata
+CPS hot loops emit unchecked string length/char helpers. Linear purity metadata
 already treated the checked string helpers as pure, but omitted
 `fsharp_string_length_unchecked_value` and
 `fsharp_string_char_code_at_unchecked`. That was an optimizer metadata bug:
@@ -2088,9 +3121,9 @@ read-modify-write folding instead of obscuring it.
 
 Status: fixed; keep the focused diagnostics while layout is still moving.
 
-Fixture B regressed because FCS matched the `.compact` rule but the cascade
+Fixture B regressed because CPS matched the `.compact` rule but the cascade
 selected the earlier `main` width/padding values. The compact diagnostic showed
-.NET and FCS both matching seven declarations, while FCS produced
+.NET and CPS both matching seven declarations, while CPS produced
 `width=360.0` and `padding=12.0/12.0` instead of .NET's `width=300.0` and
 `padding=8.0/8.0`. `Cascade.cascade` now folds directly to the best declaration
 per property using explicit integer precedence comparison instead of sorting the
@@ -2100,13 +3133,13 @@ hot path.
 
 Verification:
 
-| Check | .NET | FCS after fix |
+| Check | .NET | CPS after fix |
 |---|---:|---:|
 | `html-layout-case-b-main-compact-length-pack` | `7,022,300,000,800,080` | `7,022,300,000,800,080` |
 | `html-layout-case-b-depth-pack` | `190,199,248,894,313,263` | `190,199,248,894,313,263` |
 | `html-layout-case-b-pack` | `313,263,321,663` | `313,263,321,663` |
 
-The previous FCS B-pack checksum was `320,423,328,823`; the `+7160` per-width
+The previous CPS B-pack checksum was `320,423,328,823`; the `+7160` per-width
 delta came from the compact override being lost. Full-slice compile speed is
 unchanged in kind: the final B-pack validation measured `compileMs=249.214s`,
 with `closureConvert=74.736s` and total CPS `172.500s`.
@@ -2150,12 +3183,12 @@ from `compileMs=276.959s`, `cps=187.220s`, `closureConvert=80.399s` to
 `layoutIncrementalWithBidi` closure rewrite dropped to `14.124s`. For compiler
 iteration, use the narrow build pair `dotnet build compiler/Compiler.fsproj
 --no-restore` followed by `dotnet build
-experiments/fcs-renderer/FcsLayoutCompiler/FcsLayoutCompiler.fsproj
+experiments/fcs-renderer/FSharpLayoutCompiler/FSharpLayoutCompiler.fsproj
 --no-restore --no-dependencies`; the second command avoids rebuilding project
 references while refreshing the benchmark executable output.
 
 Current broad `htmlLayoutBench` recheck after the closure rewrite fix: the
-first-iteration managed checksum is still `306,658`, and FCS-CPS matches it.
+first-iteration managed checksum is still `306,658`, and F# CPS matches it.
 Do not compare that directly against the 1,000-iteration checksum: this bench
 alternates fixtures and widths by iteration, so the longer managed row
 (`308,566,100` over 1,000 iterations, `655.96/s`) is a mixed-fixture sum. The
@@ -2164,18 +3197,18 @@ matching one-iteration rows are:
 | Runtime | checksum | run | speed |
 |---|---:|---:|---:|
 | .NET `html-layout 1` | `306,658` | `3.851ms` | `259.69/s` |
-| FCS-CPS `htmlLayoutBench 1` | `306,658` | `16.810ms` | `59.49/s` |
+| F# CPS `htmlLayoutBench 1` | `306,658` | `16.810ms` | `59.49/s` |
 
-The FCS compile row for that broad entry was `lowerMs=209.066s`,
+The F# compile row for that broad entry was `lowerMs=209.066s`,
 `compileMs=210.327s`, with `cps=126.876s`, `linearity=10.776s`,
 `lower=30.354s`, `codegen=42.303s`, code size `11,059,643`, and `131,902`
 labels. Closure conversion stayed fixed on the broader entry too:
 `closureConvert=20.559s`, top closure group `17.107s`, and the hot
 `layoutIncrementalWithBidi` rewrite `14.016s`.
 
-Compile-speed follow-up: `JS_FCS_FAST_ITERATION=1` now also caps FCS top-level
-and local shape fixed-point inference at two iterations (`JS_FCS_TOP_SHAPE_MAX_ITERS`
-and `JS_FCS_LOCAL_SHAPE_MAX_ITERS` can override that). This is deliberately an
+Compile-speed follow-up: `JS_FSHARP_FAST_ITERATION=1` now also caps CPS top-level
+and local shape fixed-point inference at two iterations (`JS_FSHARP_TOP_SHAPE_MAX_ITERS`
+and `JS_FSHARP_LOCAL_SHAPE_MAX_ITERS` can override that). This is deliberately an
 iteration mode, not a semantic shortcut: the broad `htmlLayoutBench 1` checksum
 still matched `306,658`, while lower-only time dropped from `211.531s` to
 `138.229s`. The full compile/run row with stale snapshot loading was
@@ -2201,18 +3234,18 @@ labels, and runtime `22.433ms`. The fresh managed rows were
 `html-layout-case-b-pack 1000` = `307.45/s` / `313,263,321,663,000`.
 
 Coverage increment: `htmlLayoutWithUaBench` adds `engine/UserAgentCss.fs` to the
-FCS layout source slice and parses `UserAgentCss.css + cssFixture` before the
+CPS layout source slice and parses `UserAgentCss.css + cssFixture` before the
 same HTML parse → mutable DOM → `layoutRootOptimized` path. Managed
 `html-layout-with-ua 1` was `5.316ms` / `188.10/s` / checksum `304,093`; the
 managed 1,000-iteration mixed-fixture row was `366.67/s` /
-`306,001,100`. FCS-CPS fast iteration with `engine/UserAgentCss.fs` in the
+`306,001,100`. F# CPS fast iteration with `engine/UserAgentCss.fs` in the
 source list matched checksum `304,093` with `lowerMs=138.627s`,
 `compileMs=198.580s`, `cps=117.864s`, `linearity=10.226s`,
 `lower=29.110s`, `codegen=41.363s`, code size `11,057,605`, `131,698`
 labels, and runtime sample `33.486ms` (`29.86/s`).
 
 Query parity follow-up: the broad query rows regressed because instance
-`string.Equals` calls were not handled by FCS instance-method lowering.
+`string.Equals` calls were not handled by CPS instance-method lowering.
 `tag.Equals(tagName, StringComparison.OrdinalIgnoreCase)` in
 `Query.matchesSimpleSelector` lowered to a method-value F# closure call and its
 boxed result was consumed as a raw bool; `querySelectorAll root "main"` therefore
@@ -2223,14 +3256,14 @@ accepted every mutable DOM node. Instance `Equals` now lowers like the static
 Reduced repro over `engine/{Dom,MutableDom,ParserCombinators,HtmlParser,Query}.fs`
 plus `.tmp/fcs-html-query-split-repro.fs`: managed
 `queryNthCountEntry 2` / `queryNthScoreEntry 2` were `2` / `344`. Before the fix
-FCS produced `21` / `2,409,742,710,168`; after the fix it produced `2` / `344`.
+CPS produced `21` / `2,409,742,710,168`; after the fix it produced `2` / `344`.
 The parser-shape probe still returns `Simple(Element "main")` for
 `main :nth-child(2)` because the current query tokenizer drops bare digits;
 that source-level spec issue is separate from the compiler parity bug.
 
 Official broad-source recheck after rebuilding the harness:
 
-| Entry | FCS checksum | Managed checksum | lowerMs | compileMs | runtime |
+| Entry | compiled checksum | Managed checksum | lowerMs | compileMs | runtime |
 |---|---:|---:|---:|---:|---:|
 | `htmlLayoutQueryAllNthBench 1` | `172` | `172` | `32.013s` | `13.080s` | `78.968ms` |
 | `htmlLayoutQueryAllBench 1` | `849` | `849` | `32.005s` | `13.465s` | `86.244ms` |
@@ -2238,7 +3271,7 @@ Official broad-source recheck after rebuilding the harness:
 
 Iteration note: for these broad rows, the limiting cost is entry-specific
 `buildHighLangEntry` work (`source-dce`, shape collection/inference, lowering,
-module optimization), not FCS parsing. A benchmark mode that merely reuses the
+module optimization), not F# parsing. A benchmark mode that merely reuses the
 parse tree would not remove the ~32-35s `lowerMs`; useful speed work needs to
 cache or restructure entry-specific HighLang construction, or continue using
 reduced repro sources until the next broad parity check is necessary.
@@ -2277,7 +3310,7 @@ Project-wide query recheck after the engine source graph grew: using
 conversion. Both now lower through the ordinary F# value-shape path rather than
 escaping as generic variables. The same reduced query slice
 (`Dom.fs`, `MutableDom.fs`, `ParserCombinators.fs`, `HtmlParser.fs`, `Query.fs`,
-`FcsHtmlLayoutBench.fs`) still matches checksum `4,167`; current sample:
+`FSharpHtmlLayoutBench.fs`) still matches checksum `4,167`; current sample:
 `lowerMs=11.580s`, `compileMs=10.509s`, runtime `86.078ms`.
 
 Project-wide query runtime fix: the fatal CLR/native stack overflow was caused
@@ -2295,14 +3328,14 @@ Validated rows after the filter:
 |---|---:|---:|---:|---:|
 | explicit engine slice | `4,167` | `16.658s` | `11.937s` | `98.129ms` |
 | `js/Js.fsproj` + explicit engine slice | `4,167` | `35.796s` | `14.987s` | `63.406ms` |
-| `engine/Engine.fsproj` + `FcsHtmlLayoutBench.fs` | `4,167` | `51.477s` | `16.772s` | `64.894ms` |
+| `engine/Engine.fsproj` + `FSharpHtmlLayoutBench.fs` | `4,167` | `51.477s` | `16.772s` | `64.894ms` |
 
 The project-file path is now correct but still slow to lower because the parse
 tree and source-DCE scan include many non-live project-reference sources. The
 next compile-speed work should keep reducing entry build cost; the plain
-`dotnet build FcsLayoutCompiler --no-restore --no-dependencies` edit cycle is
-also still about `36s`, so use `FCS_FAST_SKIP_BUILD=1
-experiments/fcs-renderer/fcs-fast-run.sh ...` for benchmark reruns after a
+`dotnet build FSharpLayoutCompiler --no-restore --no-dependencies` edit cycle is
+also still about `36s`, so use `FSHARP_FAST_SKIP_BUILD=1
+experiments/fcs-renderer/fsharp-fast-run.sh ...` for benchmark reruns after a
 successful rebuild.
 
 Compile-speed project-input follow-up: `.fsproj` expansion now defaults to the
@@ -2310,14 +3343,14 @@ project's own `Compile` items and no longer recursively inlines
 `ProjectReference` sources. That matches how referenced assemblies work in the
 managed build and avoids dragging unrelated JS/compiler/text modules through
 entry source-DCE. The old broad behavior is still available for explicit
-experiments with `JS_FCS_EXPAND_PROJECT_REFERENCES=1`, or by passing additional
+experiments with `JS_FSHARP_EXPAND_PROJECT_REFERENCES=1`, or by passing additional
 projects/sources directly.
 
 Validated row after the default change:
 
 | Source set | checksum | lowerMs | compileMs | runtime |
 |---|---:|---:|---:|---:|
-| `engine/Engine.fsproj` + `FcsHtmlLayoutBench.fs` | `4,167` | `17.127s` | `11.399s` | `62.164ms` |
+| `engine/Engine.fsproj` + `FSharpHtmlLayoutBench.fs` | `4,167` | `17.127s` | `11.399s` | `62.164ms` |
 
 The previous same-command row was `lowerMs=51.477s`, so this removes about
 `34s` of avoidable iteration cost for engine-project query probes without
@@ -2325,23 +3358,23 @@ changing the checksum.
 
 Lower-only timing for the same default project-input path is now
 `parseMs=2.799s`, `buildMs=17.392s`, `totalMs=20.191s`,
-`mainFreeVars=0`. The up-to-date `fcs-fast-run.sh` assembly refresh path is
+`mainFreeVars=0`. The up-to-date `fsharp-fast-run.sh` assembly refresh path is
 not the main limiter (`dotnet build js/Js.fsproj --no-restore` was about
 `1.63s` in the sampled no-op run); editing the monolithic
-`FcsLayoutCompiler/Program.fs` still forces the expensive harness rebuild
+`FSharpLayoutCompiler/Program.fs` still forces the expensive harness rebuild
 (`36.91s` in this checkpoint).
 
-Compile-speed collector follow-up: multi-file FCS parses now reuse one
+Compile-speed collector follow-up: multi-file CPS parses now reuse one
 `FSharpChecker`, and entry binding collection has a typed `ParsedInput` /
 `SynModuleDecl` path with the old reflective walker kept as fallback. This
 mainly helps project-file inputs where the collector must visit many compile
-items. The `engine/Engine.fsproj + FcsHtmlLayoutBench.fs` query-first lower-only
+items. The `engine/Engine.fsproj + FSharpHtmlLayoutBench.fs` query-first lower-only
 row moved from `parseMs=2.789s`, `buildMs=16.996s`, `totalMs=19.786s` to
 `parseMs=3.254s`, `buildMs=13.686s`, `totalMs=16.940s`; `collect-bindings`
 dropped from `7.975s` to `4.511s`. Runtime parity still matched .NET for
 `htmlLayoutQueryFirstBench 1` (`776`). The smaller explicit CSS source slice
 does not benefit materially, so remaining iteration cost is still source-DCE
-and top-level shape inference over the kept bindings, not FCS file parsing.
+and top-level shape inference over the kept bindings, not CPS file parsing.
 
 CSS component-value routing checkpoint: declaration parsing now tries a direct
 typed route from `ComponentValue list` before falling back to faithful
@@ -2351,21 +3384,35 @@ negative numeric/dimension token pairs, and simple `calc()` expressions over
 one operand, unary minus, or one binary operator. Composite/richer values still
 use the existing serialized parser path.
 
+Follow-up, 2026-06-29: the same component-tree route now also covers common
+CSS color functions and simple linear gradients without serializing to a string
+first. This is parser generalization, not benchmark lowering: `rgb()` /
+`rgba()` accept modern space/slash and legacy comma forms, `hsl()` / `hsla()`
+share the same argument splitter, and simple `linear-gradient()` /
+`repeating-linear-gradient()` values consume comma-separated component stops
+with named/hash colors plus percentage or px/em/rem stop positions. Richer
+radial/conic gradients, transforms, and Color 4 functions still fall back to the
+serialized parser path.
+
 Validation:
 
 | Entry | Runtime | iterations | checksum | elapsed/speed |
 |---|---|---:|---:|---:|
 | `html-layout-css-parse-value-360px` | .NET | `1,000,000` | `19,829,000,000` | `745.894ms`, `1.34M/s` |
 | `html-layout-css-direct-parsed-component-value-360` | .NET | `1,000,000` | `19,829,000,000` | `334.191ms`, `2.99M/s` |
-| `htmlLayoutCssDirectParsedComponentValue360Bench` | FCS-CPS | `100,000` | `1,982,900,000` | `173.865ms`, `575.16k/s` |
+| `htmlLayoutCssDirectParsedComponentValue360Bench` | F# CPS | `100,000` | `1,982,900,000` | `173.865ms`, `575.16k/s` |
 | `html-layout-css-parse-value-calc` | .NET | `100,000` | `7,100,000` | `341.556ms`, `292.78k/s` |
-| `htmlLayoutCssParseValueCalcBench` | FCS-CPS | `100,000` | `7,100,000` | `430.541ms`, `232.27k/s` |
+| `htmlLayoutCssParseValueCalcBench` | F# CPS | `100,000` | `7,100,000` | `430.541ms`, `232.27k/s` |
 | `html-layout-css-direct-parsed-component-value-calc` | .NET | `100,000` | `7,100,000` | `53.962ms`, `1.85M/s` |
-| `htmlLayoutCssDirectParsedComponentValueCalcBench` | FCS-CPS | `100,000` | `7,100,000` | `64.013ms`, `1.56M/s` |
+| `htmlLayoutCssDirectParsedComponentValueCalcBench` | F# CPS | `100,000` | `7,100,000` | `64.013ms`, `1.56M/s` |
+| `html-layout-css-direct-parsed-component-value-linear-gradient` | .NET | `10,000` | `590,000` | checksum parity spot check |
+| `htmlLayoutCssDirectParsedComponentValueLinearGradientBench` | F# CPS | `10,000` | `590,000` | `388.52k/s` |
+| `html-layout-css-direct-parsed-component-value-color-functions` | .NET | `10,000` | `1,784,480,000` | `121.904ms`, `82.03k/s` |
+| `htmlLayoutCssDirectParsedComponentValueColorFunctionsBench` | F# CPS | `10,000` | `1,784,480,000` | `75.795ms`, `131.93k/s` |
 | `htmlLayoutCssFirstDeclarationValue0Bench` | .NET | `10,000` | `34,314,292,086` | `904.769ms`, `11.05k/s` |
-| `htmlLayoutCssFirstDeclarationValue0Bench` | FCS-CPS | `10,000` | `34,314,292,086` | `1,131.660ms`, `8.84k/s` |
+| `htmlLayoutCssFirstDeclarationValue0Bench` | F# CPS | `10,000` | `34,314,292,086` | `1,131.660ms`, `8.84k/s` |
 
-The calc route initially returned checksum `0` under FCS-CPS because
+The calc route initially returned checksum `0` under F# CPS because
 `trimComponentWhitespace` used `List.rev`; that lowered through an array path
 (`arr_len_smi`) even though the value was an F# list, corrupting the singleton
 `CvFunction` list before parser dispatch. The helper now trims with an explicit
@@ -2375,16 +3422,16 @@ parser before falling back to the legacy string parser. That removes the
 separate string-calc parity failure while keeping richer fallback behavior for
 cases the component parser does not yet cover.
 
-FCS source-list note: declaration/style parser probes need
+F# source-list note: declaration/style parser probes need
 `engine/ParserCombinators.fs` alongside `engine/CssParser.fs`. Omitting it
 leaves `check`/`create`/`expect` as unresolved top-level captures and produces a
 misleading closure-lowering failure; the project-file input path includes it.
 
-Broad HTML layout compile-speed checkpoint: `fcs-fast-run.sh` now leaves
-`JS_FCS_FAST_ITERATION=1`, and top-level shape inference defaults off in that
-mode unless `JS_FCS_TOP_FUNCTION_SHAPES=1` is explicitly set for optimizing
+Broad HTML layout compile-speed checkpoint: `fsharp-fast-run.sh` now leaves
+`JS_FSHARP_FAST_ITERATION=1`, and top-level shape inference defaults off in that
+mode unless `JS_FSHARP_TOP_FUNCTION_SHAPES=1` is explicitly set for optimizing
 runtime/perf measurements. On `htmlLayoutWithUaBench 1` over `engine/Engine.fsproj`
-plus `FcsHtmlLayoutBench.fs`, this removed the previous ~47s top-level shape
+plus `FSharpHtmlLayoutBench.fs`, this removed the previous ~47s top-level shape
 phase from the normal debug loop. The Unicode enum pattern blocker is also gone:
 external `Unicode` enums are reflected into `TypeShapes`, and `Unicode.Ucd.*`
 intrinsics now report enum return shapes such as
@@ -2515,7 +3562,7 @@ wrapper/dot-get checks use typed `SynExpr` cases before falling back to the old
 generic reflection path, method argument normalization is lazy, and function
 alias resolution reuses the already-computed callable path unless the callable
 name is unknown. This is compiler plumbing, not a source or benchmark-specific
-lowering rule. A gated `JS_FCS_LOWER_PROFILE=1` lower-expression profiler was
+lowering rule. A gated `JS_FSHARP_LOWER_PROFILE=1` lower-expression profiler was
 added to expose self/inclusive lowering costs without affecting default runs.
 The wide `htmlLayoutWithUaBench` lower-only sample improved from the prior
 `lower-bindings=60.799s`, `totalMs=117.528s` checkpoint to
@@ -2542,13 +3589,1120 @@ spawn host processes. The final wide lower-only sample over
 wide `htmlLayoutWithUaBench` lower sample in this series with no unmanaged host
 free vars.
 
-Runtime caveat: generated execution for the same broad entry still does not
-return promptly. Both dynamic-provider and direct `TextMetrics` variants reached
-heap initialization and then consumed minutes of CPU for a single iteration
-before being interrupted, so the current reliable measurement here is
-compile/reachability only. The matching .NET one-iteration yardstick was
-`5.157ms` with checksum `304093`; do not report an FCS throughput number for the
-wide entry until the generated-runtime issue is isolated on a smaller repro.
+Runtime follow-up, 2026-06-29: the broad `htmlLayoutWithUaBench` entry now
+returns through generated F# CPS code with the current deterministic
+`Browser.TextMetrics` layout boundary. With the full text/layout source list
+(`Unicode.Core`, `Bidi.Core`, `OpenType.Core`, `Shaper.Core`, `Text.Engine`, the
+engine common layout files, `FSharpFontCacheStub.fs`, and `FSharpHtmlLayoutBench.fs`),
+the lower-only row is `parseMs=3.113s`, `buildMs=69.297s`, `totalMs=72.410s`,
+`mainFreeVars=0`. The corresponding runtime benchmark compiles 844 functions,
+emits `12,053,224` bytes / `276,359` labels, and returns checksum `304093` with
+`lowerMs=71.549s`, `compileMs=174.473s`, `elapsedMs=10.742`, `93.10/s`.
+
+The older "full engine/text/renderer source list" wording was also rechecked
+with `../renderer/Renderer.fsproj` explicitly present. Source-DCE parses more
+input (`2690` bindings in this invocation) but still keeps the same layout slice
+(`640` bindings, `548` reachable functions), and lower-only reports
+`parseMs=4.284s`, `buildMs=82.825s`, `totalMs=87.110s`, `mainFreeVars=0`. The
+renderer-inclusive runtime benchmark emits the same code size and labels,
+returns checksum `304093`, and measures `lowerMs=71.470s`,
+`compileMs=172.700s`, `elapsedMs=12.635`, `79.15/s`.
+
+The current managed .NET yardstick for the same one-iteration component is
+`5.112ms`, `195.62/s`, checksum `304093`. That puts the CPS runtime at about
+`47.6%` of .NET for the layout/text boundary source list and about `40.5%` of
+.NET with renderer sources present in the input universe. Compile time remains
+the larger iteration bottleneck: CPS/codegen for the broad entry still spends
+most of its time in `layoutIncrementalWithBidi`, `evalCalcTypedWithPercentageBase`,
+`HtmlParser.mInBody`, and `Cascade.valueToStyle`; `layoutIncrementalWithBidi`
+alone codegens with a `114,912`-byte frame and `178,197` LowIR blocks.
+
+Current broad lower recheck after the component-value parser cleanup:
+`htmlLayoutWithUaBench 1` over the explicit text/layout source list reports
+`parseMs=3.152s`, `buildMs=66.138s`, `totalMs=69.291s`, `mainFreeVars=0`.
+The measured large early phases were source-DCE `8.452s`, top-level shape
+inference `24.594s`, lower-bindings `13.152s`, and module optimization
+`7.015s`. The largest observed top-level shape scan was still
+`layoutIncrementalWithBidi`, so the remaining iteration-speed work should focus
+on general source/reference and shape-observation mechanics rather than adding
+value-parser-specific compiler rules.
+
+Compile-speed follow-up: the top-level call-observation walker now accumulates
+observations into a mutable buffer instead of building recursive `@` chains, and
+has a typed `App` traversal so it does not rediscover application children
+through reflective field scans after already flattening the application. It also
+limits observed target signatures to functions whose parameter shapes still
+contain unknowns; this changes observation volume, not the language semantics.
+The wide `htmlLayoutWithUaBench 1` lower sample stayed closed with
+`mainFreeVars=0`: `parseMs=2.969s`, `buildMs=66.660s`, `totalMs=69.630s`.
+Within that, top-level shape inference moved to `21.599s` and first-pass
+`collect-observations` to `15.622s` (`layoutIncrementalWithBidi` observation
+sample `5.075s`, `8` observations). The total lower row is effectively flat
+because later lower-binding/module timings are noisy, but the observation walk
+is smaller. A broader identifier-set prefilter was tried and removed: it cut
+observation traversal but precomputing body identifier sets pushed top-level
+shape inference to `46.850s` and total lower to `93.268s`.
+
+Runtime recheck for the same source list still matches managed .NET checksum
+`304093`. Managed .NET `html-layout-with-ua 1` measured `5.341ms`,
+`187.21/s`; F# CPS measured checksum `304093`, `lowerMs=74.247s`,
+`compileMs=158.074s`, `elapsedMs=11.946`, `83.71/s`, about `44.7%` of .NET.
+Backend compile remains dominated by the same large owners:
+`layoutIncrementalWithBidi`, `evalCalcTypedWithPercentageBase`, `mInBody`, and
+`valueToStyle`.
+
+Backend compile-speed follow-up: a symbolic label-live-in equation experiment
+was tried and removed. It was general, but its per-reference kill sets were too
+allocation-heavy: on `HtmlParser.mInBody` the phase trace regressed live-in time
+from about `1.7s` to about `3.7s`. The kept change is narrower and semantic-free:
+`jitFlattenS` now tail-iterates right-nested `Seq` chains instead of recursively
+walking the right spine, matching the existing structured lowerer shape. The
+same `htmlLayoutWithUaBench 1` trace stayed checksum-stable at `304093`; backend
+codegen moved from `36.599s` in the comparable pre-change trace to `34.385s`
+(`compile=31.136s`, `emit=3.249s`). Hot owners remained the same:
+`layoutIncrementalWithBidi` body `5.049s`, live-ins `5.027s`;
+`valueToStyle` body `1.389s`, live-ins `1.994s`; `mInBody` body `0.721s`,
+live-ins `1.111s`. End-to-end CPS runtime for this one-iteration row measured
+`compileMs=166.669s`, `elapsedMs=10.570`, `94.61/s`, checksum `304093`; the
+compile total is noisy because CPS dominated that sample (`102.210s`), so treat
+the codegen subtotal as the useful signal.
+
+CPS compile-speed follow-up: the broad `htmlLayoutWithUaBench 1` trace showed
+that closure conversion was not spending time in repeated second rewrites:
+`rwClosureSecondPasses=0`, with the large cost in first-pass closure body
+rewrite plus CFG/SSA and CPS optimization. A general closure-conversion
+lookup-cache experiment over identifier maps was tried and removed because it
+regressed the same row (`layoutIncrementalWithBidi` rewrite about `11.984s` to
+`13.016s`, broad closure conversion about `15.211s` to `16.640s`), so the hot
+cost is not plain `Map.tryFind`.
+
+The kept change is a source-independent CPS optimizer convergence policy.
+Before this, the optimizer used the full six-iteration cap whenever any pass
+changed even a single cleanup/prune node. The broad optimizer trace was:
+iteration 1 removed most of the program bloat (`752,681` to roughly `236k`
+nodes), iteration 2 still had real continuation forwarding/inline progress,
+iteration 3 still had `128` single-use inlines, but iteration 4 only removed
+`1` parameter, `2` args, and `1` primitive. The optimizer now continues after
+an iteration only if continuation topology changed, or if residual cleanup/prune
+progress reaches `JS_CPS_OPT_MIN_ITERATION_PROGRESS` (default `32`). On the same
+row it stopped after iteration 4 with `residualProgress=4`, producing
+`236,371` CPS nodes / `21,094` continuations versus the previous six-iteration
+trace's `236,364` / `21,093`. Code size and labels stayed identical
+(`12,180,899` bytes, `281,334` labels), checksum stayed `304093`, and the
+traced compile row moved from `compileMs=162.498s` to `157.889s`
+(`cps=90.793s`, `linearity=9.355s`, `lower=19.957s`, `codegen=37.762s`).
+Runtime measured `11.333ms`, `88.24/s` in that noisy one-iteration sample.
+
+Verification for the CPS optimizer policy: `dotnet build
+experiments/fcs-renderer/FSharpLayoutCompiler/FSharpLayoutCompiler.fsproj
+--no-restore` passed with the existing warning set, and `dotnet build
+test-cps/Test.fsproj --no-restore` passed. A follow-up full
+`dotnet run --no-build --project test-cps/Test.fsproj` now passes as well. The
+two failures seen during the first pass were fixed in general compiler paths:
+the raw private-union-tag backend lowering is again selected only under the
+existing `JS_CODEGEN_RAW_PRIVATE_UNION_TAG` flag, with the structured
+forwarding-aware fallback preserved for the disabled case; and safe literal
+`LowOp` fold results now enter the same literal-forwarding table as literal
+`LetAtom` bindings, so later safe ops can consume them without reconstructing
+intermediate bindings. Neither fix is benchmark- or source-name-specific.
+
+Fresh broad recheck after rebuilding the layout compiler harness with those
+fixes: `htmlLayoutWithUaBench 1` over the explicit engine/text source list still
+returns checksum `304093`. The trace again stopped CPS optimization after
+iteration 4 on residual cleanup progress, with `236,371` nodes / `21,094`
+continuations. The row measured `lowerMs=67.693s`, `compileMs=157.675s`,
+`cps=90.925s`, `linearity=11.894s`, `lower=18.722s`, `codegen=36.112s`, and
+emitted `12,000,306` bytes / `247,678` labels. The one-iteration runtime sample
+was worse and should be treated as noisy (`elapsedMs=23.051`, `43.38/s`);
+checksum stability and compile-phase shape are the useful signals from this
+sample.
+
+CPS cleanup traversal follow-up: iteration-1 cleanup was still a glaring
+compile-time cost because every removable alias `let` called `substituteExpr`
+over the whole remaining body. On the broad row, that meant tens of thousands of
+full-body walks (`78,369` alias lets removed in iteration 1). Cleanup now carries
+a scoped alias environment through one traversal, with ordinary binders,
+continuation parameters, catch parameters, and function parameters still
+shadowing aliases. This is the same source-independent cleanup rewrite, not a
+layout/text special case. Verification: `dotnet build test-cps/Test.fsproj
+--no-restore` passed, full `dotnet run --no-build --project
+test-cps/Test.fsproj` passed, and `dotnet build
+experiments/fcs-renderer/FSharpLayoutCompiler/FSharpLayoutCompiler.fsproj
+--no-restore` passed. `test-cps/CpsOptimizeTests.fs` now includes focused
+coverage for alias-chain collapse and binder shadowing in cleanup.
+
+Broad `htmlLayoutWithUaBench 1` after the cleanup rewrite stayed checksum-stable
+at `304093` and still stopped after optimizer iteration 4 with the same final
+`236,371` CPS nodes / `21,094` continuations and the same emitted
+`12,000,306` bytes / `247,678` labels. The important timing change was
+iteration-1 cleanup: `19.118s` before this rewrite, `0.835s` after it, while
+removing the same `78,369` lets. End-to-end compile for the traced row moved
+from `compileMs=157.675s` to `134.697s`; CPS moved from `90.925s` to `71.254s`.
+The full phase row was `lowerMs=69.554s`, `linearity=9.276s`, `lower=19.038s`,
+`codegen=35.107s`, `elapsedMs=11.039`, `90.59/s`.
+
+Broad layout correctness checkpoint, 2026-06-29: the current engine/layout
+source slice exposed more general F#/JS semantic-boundary bugs, all fixed without
+source-shaped compiler special cases. Scalar `min`/`max`/`compare` lowering now
+requires a bare/FSharp.Core operator name, so qualified/local functions such as
+`Specificity.max` remain ordinary function calls. F# tuple comparison now lowers
+lexicographically and is covered by a generic local-qualified `max` fold probe.
+Map dispatch no longer treats `ListValue(TupleValue [_; _])` as a map shape;
+`Map.ofList` still produces an explicit map shape, but a list of pairs no longer
+drives Map semantics. Finally, static `List.toArray` recognition no longer
+steals instance calls like `buf.ToArray()`, so `ResizeArray.ToArray()` reaches
+the instance-method lowering path.
+
+Focused probes after those fixes: `localQualifiedMaxFoldBench 10` matched .NET
+checksum `102633`; `resizeArrayToArrayBench 10` matched .NET checksum `2210`;
+`stringByteTupleMapTryFindBench 12` stayed `69851211`; and
+`arrayToListPipeBench 10` stayed `10240`. A broad
+`htmlLayoutWithUaBench 1` run over `engine/Engine.fsproj`,
+`../text/bidi/Bidi.Core.fsproj`, and `FSharpHtmlLayoutBench.fs` now compiles and
+returns checksum `304093`. The sample measured `lowerMs=64.205s`,
+`compileMs=139.104s`, `elapsedMs=13.640`, `73.31/s`, emitted `12,192,976` bytes /
+`249,085` labels, and compiled 871 functions. The .NET one-iteration yardstick
+for the same checksum was previously about `185-195/s`, so this sample is roughly
+`38-40%` of .NET runtime while compile time remains the dominant iteration
+problem.
+
+Compile-speed measurement, not a keeper: `JS_CPS_OPTIMIZE=0` preserved the
+`304093` checksum, but made the same broad row much worse. Compile time rose to
+`266.360s`, emitted code grew to `15,327,508` bytes / `272,796` labels, LowIR
+blocks grew from about `620k` to `742k`, and the no-opt generated code still ran
+around `40/s` in the traced sample. The default CPS cleanup is therefore not
+just diagnostic overhead; it materially reduces downstream lowering/codegen
+work. The next compile-speed target should stay structural: closure conversion
+(`~15s` in this slice), SSA construction for giant functions, and LowIR/codegen
+block/`flattenS` churn.
+
+Closure-conversion timing with `TRACE_CC_TIMING=1` narrowed the pre-CFG cost:
+the 493-function top group spent about `14.5s` in closure conversion, with
+`rwClosure=12.7s`; `layoutIncrementalWithBidi` alone spent about `11.6s`
+rewriting a `34,288`-node body with `118` captures and `7` boxed vars. A
+speculative known-box single-pass rewrite was measured and removed because the
+hot functions contain nested `TLetRec` and correctly stayed on the full rewrite
+path. The real fix is to make nested closure/boxing propagation cheaper, not to
+special-case the layout source.
+
+F# library lowering now has a shared shadow-aware gate for bare names. Qualified
+library calls still lower by resolved F# identity, and unqualified F# library
+calls such as `set`, `dict`, or collection operators still lower when unshadowed,
+but local/value bindings with the same bare name win. This removed final-token
+conversion checks such as `lastName = "dict"`/`"set"` and routed conversion
+shape inference, option final-name fallbacks, collection lowering, and function
+shape observations through the same policy. `--check-fsharp-collection-dispatch`
+now covers local `set`/`dict` shadows plus unshadowed top-level `set`/`dict`;
+`--check-fsharp-scalar-operators`, `--check-fsharp-map-ops`, and
+`--check-fsharp-char-predicates` still pass.
+
+FSharp.Core helper lowering now uses the same shadow-aware identity rule for
+`id`, `ignore`, `fst`, `snd`, `not`, and `op_LogicalNot`. These helpers no
+longer lower solely because the final identifier matches a known core helper:
+real FSharp.Core calls still erase/project/boolean-test as before, while local
+functions named `id`, `ignore`, `fst`, or `snd` stay ordinary F# calls. The
+expanded `--check-fsharp-scalar-operators` covers both real helper lowering and
+local shadowing; `--check-fsharp-collection-dispatch` and
+`--check-fsharp-map-ops` still pass.
+
+Map/Set shape-driven member lowering is now consistent across the direct and
+main application paths. The direct path no longer treats a map-shaped source as
+enough proof for bare `tryFind`, `find`, `containsKey`, `remove`, `add`, or
+`change`, and no longer treats a list-shaped source as enough proof for bare
+`add` as `Set.add`; those shape fallbacks now use the same shadow-aware bare-name
+gate as the main application table. `--check-fsharp-collection-dispatch` covers
+local shadows for all six map-shaped calls, while `--check-fsharp-map-ops` and
+`--check-fsharp-scalar-operators` still pass.
+
+Parser helper dispatch no longer uses parser-source shape as semantic evidence.
+`ParserCombinators.atEnd`/`peek`/`advance` lowering now requires the raw or
+canonical callable name to resolve to `ParserCombinators.*`; a local `atEnd` in
+a parser-shaped source remains an ordinary F# call. The parser-char source-shape
+fast paths have since been removed. `--check-fsharp-char-predicates` covers the
+local `atEnd` case, and a one-iteration CSS tokenizer smoke still compiles and
+runs: `tokenizeCssBench css 1` over `ParserCombinators.fs`, `CssParser.fs`, and
+`FSharpCssRealParserBench.fs` returned checksum `22705`.
+
+Static helper lowering for environment/time/string helpers now also requires
+qualified or canonical identity. Bare `GetEnvironmentVariable`, `GetTimestamp`,
+`StartNew`, and `Join` no longer trigger `System.Environment`,
+`System.Diagnostics.Stopwatch`, or `System.String.Join` semantics just because
+their final identifier matches. `--check-fsharp-member-calls` now covers local
+same-named functions for those helpers plus a qualified `System.String.Join`
+case; `--check-fsharp-char-predicates` and `--check-fsharp-scalar-operators`
+still pass.
+
+`System.Convert.To*` lowering now follows the same exact-identity rule. Return
+shape inference, local numeric parameter inference, partial application, and
+main application lowering all classify only `Convert.To*` or
+`System.Convert.To*`; local `Local.System.Convert.ToInt32`/`ToByte`/etc. remain
+ordinary F# calls. `--check-fsharp-member-calls` covers local shadows and real
+`System.Convert` members for signed, unsigned, and float conversions. A
+representative `htmlLayoutDoubleTryParse360Bench 10` run over
+`engine/Engine.fsproj` plus `FSharpHtmlLayoutBench.fs` still matches checksum
+`46000`. The direct color-shape benchmark is still blocked by an unrelated
+closure/free-variable lowering failure for `CssParser.parseColorValueBenchmarkShape`.
+
+Static `System.String` null checks and static `System.Char` case/UTF-32 helpers
+now use exact BCL identity as well. `String.IsNullOrEmpty`,
+`String.IsNullOrWhiteSpace`, `Char.ToUpper*`, `Char.ToLower*`, and
+`Char.ConvertFromUtf32` no longer lower by final identifier alone; local
+`Local.System.String` and `Local.System.Char` shadows stay ordinary F# calls.
+The `Char.ToUpper`/`ToLower` static path now returns a typed `CharValue` from a
+coerced char code instead of falling through to string-case conversion when the
+argument shape is unknown. `--check-fsharp-member-calls` covers local shadows and
+real BCL calls for all of these helpers. A one-iteration HTML tokenizer run over
+`engine/Dom.fs`, `engine/ParserCombinators.fs`, `engine/HtmlParser.fs`, and
+`FSharpHtmlRealParserBench.fs` still compiles and returns checksum `3613`.
+
+FSharp.Core helper lowering for `hash`, `isNull`, and
+`LanguagePrimitives.PhysicalHash` no longer uses bare final-name dispatch.
+`hash` and `isNull` now require resolved FSharp.Core operator identity, while
+`PhysicalHash` requires `LanguagePrimitives.PhysicalHash` or
+`Microsoft.FSharp.Core.LanguagePrimitives.PhysicalHash`. The scalar regression
+suite covers local shadows for bare `hash`, `isNull`, bare `PhysicalHash`, and a
+local `Local.LanguagePrimitives.PhysicalHash`, plus real core helper lowering.
+A one-iteration text-engine unicode mini-conformance run over
+`../text/engine/Text.Engine.fsproj` and `FSharpTextEngineBench.fs` still compiles
+and returns checksum `0`.
+
+BCL collection constructor lowering no longer dispatches on final identifier
+alone. `Dictionary`, `ConcurrentDictionary`, `HashSet`, `Stack`, `List`, and
+`ResizeArray` constructors now require exact public BCL identity, with bare names
+allowed only when no F# source type shadows that name. Type-shape inference was
+tightened at the same boundary: bare F# `List<'T>` remains an F# list shape,
+`ResizeArray<'T>` and `System.Collections.Generic.List<'T>` remain mutable
+resize-array shapes, and source-defined `List`/`Dictionary`/etc. records no
+longer inherit private BCL collection shapes. `--check-fsharp-collection-dispatch`
+covers local bare and `Local.System.Collections.*` shadows plus real BCL
+constructors. Adjacent `--check-fsharp-member-calls`,
+`--check-fsharp-scalar-operators`, and `--check-fsharp-char-predicates` still
+pass; `textEngineUnicodeMiniConformanceFailuresBench` over
+`FSharpTextEngineBench.fs` returns checksum `0` at 2,129.93/s in a one-iteration
+smoke.
+
+`System.Text.StringBuilder` and BCL stream constructor lowering now use the same
+exact-identity rule. A local source type named `StringBuilder`, including
+`Local.Text.StringBuilder`, no longer gets private string-builder semantics from
+the final identifier alone; qualified `System.Text.StringBuilder()` still lowers
+to `StringBuilderValue` and the existing `Append`/`ToString` lowering.
+`MemoryStream`, `DeflateStream`, and `BrotliStream` constructor lowering now
+requires `IO.*`/`System.IO.*` or `IO.Compression.*`/`System.IO.Compression.*`
+identity, so local source classes with those final names stay source classes.
+Type-shape inference for the same BCL types was tightened to exact BCL paths or
+unshadowed short names instead of unconditional simple-name matches.
+`lowerNewObject` now dispatches through the typed target shape rather than
+repeating final-name constructor cases. `--check-fsharp-member-calls` covers
+local string-builder/stream shadows, real constructor lowering, and real
+append/to-string lowering. Adjacent `--check-fsharp-collection-dispatch`,
+`--check-fsharp-scalar-operators`, and `--check-fsharp-char-predicates` still
+pass; the text unicode mini-conformance failure smoke over
+`FSharpTextEngineBench.fs` returns checksum `0` at 3,466.20/s.
+
+F# option/value-option constructor lowering is now guarded by source union-case
+identity. Source unions with cases named `Some`, `None`, `ValueSome`, or
+`ValueNone` no longer get stolen by private option/value-option semantics in
+expression lowering, pattern lowering, or pattern environment inference. Nullary
+source union cases still use the compact immediate-tag representation when that
+optimization is enabled, but they keep `UnionValue` shape instead of private
+option shape. Binding lowering now threads declared source-union return shape
+through expected-shape lowering in all current lower-function paths, which fixes
+annotated nullary constructors such as `let f () : ShadowOption = None`.
+`--check-fsharp-union-constructors` covers shadowed option/value-option names
+and real option/value-option positives. Verification: build,
+`--check-fsharp-union-constructors`, `--check-fsharp-member-calls`,
+`--check-fsharp-collection-dispatch`, `--check-fsharp-scalar-operators`,
+`--check-fsharp-char-predicates`, old-name source scan, option constructor and
+pattern guard scans, and `textEngineUnicodeMiniConformanceFailuresBench` checksum
+`0` at 2,175.33/s in a one-iteration smoke.
+
+Scalar operator boundary follow-up, 2026-06-30: the remaining final-name-only
+scalar/operator lowering holes are now behind FSharp.Core operator/function
+identity gates. `truncate`, `op_Exponentiation`, `op_UnaryNegation`,
+`op_Equality`, `op_Inequality`, `op_BooleanAnd`, `op_BooleanOr`,
+`op_ComposeRight`, and `op_ComposeLeft` no longer get private math/operator
+semantics solely because a source binding has that final name. The same gates
+now cover return-shape inference, float constraint inference, direct
+application lowering, extra-argument application lowering, and the normal
+application lowering path. `--check-fsharp-scalar-operators` now includes local
+shadows for all of those names plus a real FSharp.Core `truncate` positive.
+Verification: build, `--check-fsharp-scalar-operators`,
+`--check-fsharp-member-calls`, `--check-fsharp-collection-dispatch`,
+`--check-fsharp-char-predicates`, `--check-fsharp-union-constructors`,
+old-name source scan, scalar-operator guard scan, whitespace scan, and
+`textEngineUnicodeMiniConformanceFailuresBench` checksum `0` at 1,495.89/s in a
+one-iteration smoke.
+
+Scalar operator boundary addendum, 2026-06-30: the extra-argument fallback path
+and partial equality/inequality closure path now use the same FSharp.Core
+operator identity gates. The earlier pass fixed the primary application arms,
+but fallback lowering still had raw `op_Equality`, `op_Inequality`, and
+`op_Exponentiation` final-name branches, and partial equality/inequality could
+still synthesize private comparison closures from a local same-named function.
+`--check-fsharp-scalar-operators` now includes local partial-shadow cases for
+`op_Equality` and `op_Inequality`; the scalar fallback guard scan is clean.
+Verification: build, `--check-fsharp-scalar-operators`,
+`--check-fsharp-member-calls`, `--check-fsharp-collection-dispatch`,
+`--check-fsharp-char-predicates`, `--check-fsharp-union-constructors`,
+old-name source scan, scalar fallback guard scan, whitespace scan, and
+`textEngineUnicodeMiniConformanceFailuresBench` checksum `0` at 2,868.62/s in a
+one-iteration smoke.
+
+Option.get fallback boundary follow-up, 2026-06-30: extra-argument and
+all-argument fallback lowering no longer has raw `Option.get` branches. Both now
+route through `shouldLowerFSharpOptionGet`, which preserves the legacy real
+`Option.get` expression spelling while requiring FSharp.Core `OptionModule.Get`
+identity or the normal shadow-aware option-operation gate. The collection
+dispatch regression now includes a local `Local.Option.get` shadow alongside the
+existing real `Option.get` positive. Verification: build,
+`--check-fsharp-collection-dispatch`, `--check-fsharp-member-calls`,
+`--check-fsharp-scalar-operators`, `--check-fsharp-char-predicates`,
+`--check-fsharp-union-constructors`, option-get guard scan, old-name source
+scan, whitespace scan, and `textEngineUnicodeMiniConformanceFailuresBench`
+checksum `0` at 1,928.27/s in a one-iteration smoke.
+
+Choice-case boundary follow-up, 2026-06-30: private FSharp.Core Choice lowering
+now goes through `tryPrivateChoiceCaseInfo`, which refuses `ChoiceNOfM`
+semantics when a source union case with the same simple name is known. This
+covers return-shape inference, extra-argument application lowering, normal
+application lowering, pattern environment inference, and pattern lowering.
+`--check-fsharp-union-constructors` now includes a source union with
+`Choice1Of2`/`Choice2Of2` cases plus real `Choice<int,int>` positives, verifying
+source shadows keep `UnionValue`/source tags while real Choice cases still use
+`ChoiceValue`. Verification: build, `--check-fsharp-union-constructors`,
+`--check-fsharp-member-calls`, `--check-fsharp-collection-dispatch`,
+`--check-fsharp-scalar-operators`, `--check-fsharp-char-predicates`,
+choice private guard scan, old-name source scan, whitespace scan, and
+`textEngineUnicodeMiniConformanceFailuresBench` checksum `0` at 2,619.86/s in a
+one-iteration smoke.
+
+Result-case boundary follow-up, 2026-06-30: source unions with cases named `Ok`
+or `Error` can now coexist with real annotated `Result<'ok,'err>` constructors
+and matches. Binding bodies with declared `ResultValue` return shape now route
+through expected-shape lowering, so `let f () : Result<int,string> = Ok 1`
+still lowers through private FSharp.Core Result semantics even when a source
+union in the same module also defines `Ok`. Result pattern lowering now uses a
+typed private-result guard: `ResultValue` scrutinees take private Result tags,
+while source-union scrutinees keep source union tags.
+`--check-fsharp-union-constructors` now covers source `Ok`/`Error` shadows plus real `Result`
+positives in the same source file. Verification: build,
+`--check-fsharp-union-constructors`, `--check-fsharp-member-calls`,
+`--check-fsharp-collection-dispatch`, `--check-fsharp-scalar-operators`,
+`--check-fsharp-char-predicates`, result pattern guard scan, old-name source
+scan, whitespace scan, and `textEngineUnicodeMiniConformanceFailuresBench`
+checksum `0` at 2,611.65/s in a one-iteration smoke.
+
+Bare conversion identity follow-up, 2026-06-30: the `set` and `dict` conversion
+predicates now keep exact bare-name support for the real FSharp.Core top-level
+functions while requiring the `ofList` member name for qualified `Set.ofList` /
+`SetModule.OfList` forms. The collection dispatch regression now separates real
+top-level `set`/`dict` positives from opened-local `set`/`dict` shadows so the
+shadow scan cannot poison the real built-in environment. Verification: build and
+`--check-fsharp-collection-dispatch`.
+
+HighLang semantic-node verification follow-up, 2026-06-30: the CPS test suite
+now explicitly checks that `FSharpCall` and `FSharpOp` remain F# semantic nodes
+through HighLang optimization instead of being treated as JS calls or generic
+machine ops. The stale RGBA-specific static-string map tests were removed after
+the backend moved to the generalized string/string and pair-set static lookup
+helpers; this restored the core CPS test project as a usable verification gate.
+Verification: `dotnet build test-cps/Test.fsproj`,
+`dotnet run --no-build --project test-cps/Test.fsproj`, F# compiler build,
+`--check-fsharp-collection-dispatch`, `--check-fsharp-scalar-operators`,
+`--check-fsharp-member-calls`, old-name source scan, and whitespace scan.
+
+Resolved F# callee follow-up, 2026-06-30: F# call lowering now constructs a
+`ResolvedFSharpCallee` record carrying the source name, canonical alias target,
+last name, and shadowing decision once, then routes scalar/core call lowering
+through that explicit callee classification. The old tuple-shaped compatibility
+predicates remain for unmigrated shape-inference and collection/BCL paths, but
+the main scalar lowering path no longer re-derives source-vs-library meaning
+from separate `funcName`/`canonicalFuncName`/`lastName` arguments at each match
+arm. Build hygiene also improved: linear-IR benchmark counters now include
+F# closure-call nodes, managed CSS benchmark scoring covers layer statements,
+and managed style/text/layout benchmark score tables cover the newly added
+display, border, overflow, and whitespace cases. Verification: clean F#
+compiler build, `dotnet build test-cps/Test.fsproj`,
+`dotnet run --no-build --project test-cps/Test.fsproj`,
+`--check-fsharp-scalar-operators`, `--check-fsharp-collection-dispatch`,
+`--check-fsharp-member-calls`, old-name source scan, and whitespace scan.
+
+Resolved F# callee shape-observation follow-up, 2026-06-30: the explicit
+callee record now covers the array/list/seq/array2D/option/map/set/string,
+static-library, collection-empty, core, scalar, and pipe helper families instead
+of only the scalar/core path. Expression return-shape inference and both
+local-function call-observation passes now resolve the callee once and pass that
+classification through pipe/map/collection decisions, so a source call and an
+opened library helper no longer get reinterpreted from loose
+`funcName`/`canonicalFuncName`/`lastName` triples at each inspection point.
+Tuple-shaped compatibility wrappers remained for direct application lowering,
+some BCL/native/parser helper paths, and collection/string application cases;
+those were the next cleanup target after this checkpoint. Verification: F#
+compiler build, `dotnet build test-cps/Test.fsproj`,
+`dotnet run --no-build --project test-cps/Test.fsproj`,
+`--check-fsharp-scalar-operators`, `--check-fsharp-collection-dispatch`,
+`--check-fsharp-member-calls`, and active-source old-name scan.
+
+Explicit HighLang call-semantics follow-up, 2026-07-04: the generic
+`HighLang.Call` node was removed. HighLang now has only explicit
+`RuntimeCall`, `JsCall`, `FSharpCall`, and `WasmCall` call forms, so no shared
+pass can reinterpret an unqualified call differently depending on whether it
+originated in JS or F#. The old semantic-validation warning for generic calls
+and the migration-only rejection tests were removed; tests now cover the real
+boundaries: legacy `Builtin` rejection, explicit semantic builtin preservation,
+and source-specific call validation. JS diagnostics and F# layout compiler
+walkers were updated to recurse through explicit call forms only. Verification:
+`dotnet build test-cps/Test.fsproj --no-restore -v:minimal`, symbol scan for
+removed generic-call names, full `dotnet run --no-build --project
+test-cps/Test.fsproj`, F# layout compiler build,
+`--check-fsharp-frontend-boundary`, `--check-fsharp-condition-semantics`,
+`--check-fsharp-member-calls`, and `--check-fsharp-collection-dispatch`.
+
+Resolved F# callee application-lowering follow-up, 2026-06-30: both application
+lowering paths now create a resolved callee once and use it for pipe, core,
+library, static-library, array/list/seq/array2D, option, map, set, string, and
+collection-empty predicates. The fallback code still keeps the canonical name as
+derived data for local-function and shape lookup, but library semantics are no
+longer recomputed from loose name triples inside direct application match arms.
+Remaining tuple-shaped call classifiers are now narrower: float math, numeric
+parse/convert, BCL/native constructors, collection-empty shape lookup, and type
+name shape lookup; these were the next cleanup targets after this checkpoint.
+Verification: F# compiler build,
+`dotnet build test-cps/Test.fsproj`,
+`dotnet run --no-build --project test-cps/Test.fsproj`,
+`--check-fsharp-scalar-operators`, `--check-fsharp-collection-dispatch`,
+`--check-fsharp-member-calls`, active-source old-name scan, whitespace scan, and
+tracked diff whitespace check.
+
+Resolved F# callee wrapper-removal follow-up, 2026-06-30: float math,
+LanguagePrimitives, defaultof, numeric Parse/TryParse, System.Convert, BCL
+string/collection/StringBuilder/stream constructors, typed empty/default
+TypeApps, parser TryParse helpers, known static function probes, and the late
+scalar/operator fallback now consume `ResolvedFSharpCallee` directly. The old
+tuple-shaped compatibility helper API was removed, and the guard scan for
+`shouldLowerFSharp...` / `tryClassify...` tuple wrappers is now clean. The
+remaining name-pair consumers are non-F#-library boundaries: alias resolution
+itself, fallback local-call shape lookup, native ABI probes, and source
+record/union constructor lookup. Verification: F# compiler build,
+`dotnet build test-cps/Test.fsproj`,
+`dotnet run --no-build --project test-cps/Test.fsproj`,
+`--check-fsharp-scalar-operators`, `--check-fsharp-collection-dispatch`,
+`--check-fsharp-member-calls`, `--check-fsharp-char-predicates`,
+`--check-fsharp-union-constructors`, tuple-wrapper guard scan, active-source
+old-name scan, whitespace scan, and tracked diff whitespace check.
+
+Resolved native ABI callee follow-up, 2026-06-30: Native/document-world ABI
+dispatch now has its own `ResolvedNativeAbiCallee` and
+`shouldLowerResolvedNativeAbiCall` predicate instead of repeating
+source-name-or-canonical-name checks in every lowering arm. This keeps the ABI
+boundary separate from F# library identity while preserving the existing shadow
+rule: real `Native.*` calls lower through explicit ABI/document-world helpers,
+while local `Local.Native.*` and bare same-name functions remain ordinary source
+calls. Verification: F# compiler build,
+`--check-fsharp-native-abi`, `--check-fsharp-scalar-operators`,
+`--check-fsharp-collection-dispatch`, `--check-fsharp-member-calls`,
+`dotnet build test-cps/Test.fsproj`,
+`dotnet run --no-build --project test-cps/Test.fsproj`, active-source old-name
+scan, whitespace scan, and tracked diff whitespace check.
+
+Resolved Unicode UCD callee follow-up, 2026-06-30: Unicode UCD builtin lowering
+now has its own `ResolvedUnicodeUcdCallee` carrying source, canonical, syntactic,
+and last-name evidence. `tryLowerUnicodeUcdCall` consumes that boundary record
+instead of rebuilding `[source; canonical; syntactic]` name lists internally.
+This preserves the existing identity rule: real `Unicode.Ucd.*` functions lower
+to UCD builtins, while local `Local.Unicode.Ucd.*` shadows remain ordinary
+source calls. Verification: F# compiler build, `--check-fsharp-unicode-ucd`,
+`--check-fsharp-member-calls`, `--check-fsharp-scalar-operators`,
+`--check-fsharp-native-abi`, `dotnet build test-cps/Test.fsproj`,
+`dotnet run --no-build --project test-cps/Test.fsproj`, active-source old-name
+scan, whitespace scan, and tracked diff whitespace check.
+
+Resolved List.contains follow-up, 2026-06-30: the remaining collection contains
+lowering arms now consume the existing resolved F# list-module predicate instead
+of directly checking source and canonical names for `List.contains`. This keeps
+list-module identity at the explicit `ResolvedFSharpCallee` boundary and avoids
+one more lowering-site rule where the same syntax could mean different things
+depending on language origin. Verification: F# compiler build,
+`--check-fsharp-collection-dispatch`, `--check-fsharp-member-calls`, targeted
+raw-list-name scan, active-source old-name scan, whitespace scan, and tracked
+diff whitespace check.
+
+Resolved parser/TryParse callee follow-up, 2026-07-01: numeric `TryParse`
+tuple-match lowering and parser helper lowering now consume `ResolvedFSharpCallee`
+directly. Parser helper dispatch uses an explicit resolved predicate for
+`ParserCombinators.*` / `Browser.ParserCombinators.*` identities instead of
+inline source/canonical name checks in the application lowering arm. This keeps
+the local-shadow rule centralized: real parser helpers lower through the typed
+helper path, while `Local.ParserCombinators.*` remains an ordinary F# call.
+Verification: F# compiler build, `--check-fsharp-member-calls`,
+`--check-fsharp-char-predicates`, `--check-fsharp-scalar-operators`, targeted
+parser/TryParse raw-name scan, active-source old-name scan, whitespace scan, and
+tracked diff whitespace check.
+
+Resolved callee ownership tightening, 2026-07-04: application fallback no longer
+reclassifies Unicode UCD calls by appending fresh syntactic/callable candidate
+names to an already-resolved callee. `resolveApplicationFSharpCallee` is the
+single point that combines source, canonical, raw syntactic, alias, and callable
+identity evidence; lowering consumes the resulting `SemanticFacts` only. The
+parser-helper regression also now distinguishes shape metadata from source
+ownership: shape-only `Values` entries do not shadow opened
+`Browser.ParserCombinators.*` semantics, while entries marked through
+`SourceValueNames` do. Verification: F# layout compiler build,
+`--check-fsharp-unicode-ucd`, `--check-fsharp-native-abi`,
+`--check-fsharp-member-calls`, `--check-fsharp-collection-dispatch`,
+`--check-fsharp-char-predicates`, `--check-fsharp-frontend-boundary`,
+`--check-fsharp-condition-semantics`, `--check-fsharp-scalar-operators`, and
+`dotnet build test-cps/Test.fsproj --no-restore -v:minimal`.
+
+Resolved source-constructor follow-up, 2026-07-01: record-like and source-class
+constructor lookup now share an explicit resolved source-constructor candidate
+helper over `ResolvedFSharpCallee` instead of assembling source/canonical/last
+name lists at the lowering sites. The helper is type-annotated as
+`ResolvedFSharpCallee` so it cannot be inferred as another boundary record with
+similar field names. Verification: F# compiler build,
+`--check-fsharp-member-calls`, `--check-fsharp-union-constructors`,
+`--check-fsharp-collection-dispatch`, targeted constructor raw-name scan,
+active-source old-name scan, whitespace scan, and tracked diff whitespace check.
+
+Resolved source-union constructor follow-up, 2026-07-04: application lowering no
+longer falls back from a failed resolved-callee source-union check to
+`hasSourceUnionCase env lastName` plus arity. Source union constructor detection
+now goes through `tryResolvedSourceUnionCaseRequest`, which returns both the
+matched request name and the simple case name. That keeps qualified constructor
+evidence alive through arity selection while preventing ordinary same-final-name
+calls from becoming constructors after the resolved callee boundary. Verification:
+F# layout compiler build, `--check-fsharp-union-constructors`,
+`--check-fsharp-member-calls`, `--check-fsharp-collection-dispatch`,
+`--check-fsharp-scalar-operators`, `--check-fsharp-char-predicates`,
+`--check-fsharp-frontend-boundary`, `--check-fsharp-condition-semantics`, and
+`dotnet build test-cps/Test.fsproj --no-restore -v:minimal`.
+
+Resolved qualified-library-operator follow-up, 2026-07-01: local-function
+fallback classification now uses `isResolvedQualifiedFSharpLibraryOperator`
+instead of separately checking source and canonical names with the raw
+qualified-library predicate. Both direct and normal application lowering now
+ask the explicit `ResolvedFSharpCallee` boundary whether a callee is a resolved
+F# library operator before deciding that a same-shaped binding should not be
+treated as a local function value. Verification: F# compiler build,
+`--check-fsharp-member-calls`, `--check-fsharp-scalar-operators`,
+`--check-fsharp-collection-dispatch`, targeted raw qualified-library scan,
+active-source old-name scan, whitespace scan, and tracked diff whitespace check.
+
+Parser char-predicate experiment removal, 2026-07-01: the old
+`BENCHMARK_EXPERIMENT_FSHARP_PARSER_CHAR_PREDICATES` lowering path was removed.
+Bare parser-local helpers such as `isWhitespace`, `isDigit`, `isHexDigit`,
+`isIdentStart`, `isIdentChar`, and `isAttrNameChar` now have no alternate
+compiler semantics, even under an env var. The typed `System.Char`/`Char`
+predicate gate remains the semantic path for character predicates. Verification:
+F# compiler build, `--check-fsharp-char-predicates`,
+`--check-fsharp-member-calls`, `--check-fsharp-scalar-operators`, parser-char
+experiment scan, active-source old-name scan, whitespace scan, and tracked diff
+whitespace check.
+
+Parser token-helper experiment removal, 2026-07-01: the old
+`JS_FSHARP_INLINE_PARSER_TOKEN_HELPERS` path was removed from compiler source.
+Application lowering no longer recognizes `cssPeekToken`/`htmlPeekToken` or
+`cssAdvanceToken`/`htmlAdvanceToken` by source name, and binding-body lowering
+no longer rewrites parser helpers named `cssPeekToken`, `htmlPeekToken`,
+`cssAdvanceToken`, `htmlAdvanceToken`, or `skipWS`. The intermediate no-op
+parser helper hook was removed from binding lowering as dead plumbing. Parser
+helper optimization now remains limited to the explicit resolved
+`ParserCombinators.*` boundary; repeated token-helper traffic should be handled
+by generic representation, liveness, or codegen improvements. Verification:
+F# compiler build, `--check-fsharp-char-predicates`,
+`--check-fsharp-member-calls`, `--check-fsharp-collection-dispatch`,
+parser-token hook scan, active-source old-name scan, whitespace scan, and
+tracked diff whitespace check.
+
+Resolved private union constructor follow-up, 2026-07-01: private
+option/value-option, result, and choice constructor lowering now goes through
+resolved-callee predicates instead of repeating raw final-name/source-union
+checks at application and return-shape inference sites. The source-union shadow
+rule is unchanged: source unions with cases named `Some`, `None`, `ValueSome`,
+`ValueNone`, `Ok`, `Error`, or `ChoiceNOfM` still take source union semantics,
+while real FSharp.Core private cases keep their compact typed representations.
+Verification: F# compiler build, `--check-fsharp-union-constructors`,
+`--check-fsharp-member-calls`, `--check-fsharp-collection-dispatch`, targeted
+private-union raw-check scan, active-source old-name scan, whitespace scan, and
+tracked diff whitespace check.
+
+Private union pattern-boundary follow-up, 2026-07-01: option/value-option and
+choice pattern lowering now use shared private-pattern predicates instead of
+duplicating raw case-name/source-union checks in both pattern environment
+inference and pattern lowering. Result patterns already used a shared predicate
+and continue to share the same source-union shadow rule. Verification: F#
+compiler build, `--check-fsharp-union-constructors`,
+`--check-fsharp-member-calls`, `--check-fsharp-collection-dispatch`, targeted
+private-pattern raw-check scan, active-source old-name scan, whitespace scan,
+and tracked diff whitespace check.
+
+Source union constructor boundary follow-up, 2026-07-01: source union
+construction lowering now routes through an explicit resolved source-union
+helper instead of application paths reading `env.Types.UnionCases` directly.
+Private option/result/choice recognition stays separate, and source union case
+resolution still uses the existing constructor candidate logic. Verification:
+F# compiler build, `--check-fsharp-union-constructors`,
+`--check-fsharp-collection-dispatch`, source-union raw-map scan, active-source
+old-name scan, whitespace scan, and tracked diff whitespace check.
+
+Regression-lowering context follow-up, 2026-07-01: `lowerFunctionForEntry`
+now reuses a parsed/type-shaped lowering context within the current compiler
+process instead of reparsing and rebuilding source/type/alias context for every
+entry inspected by semantic regression checks. The member-call regression now
+runs with collected source classes in its helper environment, which exposed and
+fixed a real constructor-boundary bug: qualified source constructor lookup no
+longer falls back to the final simple name. A local `MemoryStream(value:int)`
+class therefore no longer steals `System.IO.MemoryStream()`, and record/class
+source constructor lookup uses the same qualified-source rule. Verification:
+F# compiler build, timed `--check-fsharp-member-calls` at `0:42.71`,
+`--check-fsharp-union-constructors`, `--check-fsharp-collection-dispatch`,
+`--check-fsharp-scalar-operators`, active-source old-name scan, source
+constructor lookup scan, whitespace scan, and tracked diff whitespace check.
+
+Top-level shape-inference source-class follow-up, 2026-07-01: top-level
+function shape inference and function-shape diagnostics now receive the same
+source class table as normal lowering. This removes another classless source
+environment; only enum/constant/float synthetic helper environments still use
+`Classes = Map.empty`. The member-call regression continues to exercise local
+source classes that shadow BCL constructor names while qualified `System.*`
+constructors keep BCL semantics. Verification: F# compiler build, timed
+`--check-fsharp-member-calls` at `0:34.16`,
+`--check-fsharp-union-constructors`, `--check-fsharp-collection-dispatch`,
+classless-environment scan, active-source old-name scan, whitespace scan, and
+tracked diff whitespace check.
+
+Nullary source-union constructor follow-up, 2026-07-01: the zero-argument
+source-union construction fallback no longer checks `env.Types.Unions`
+directly from the application pattern name. It now uses the same resolved
+source-constructor candidate boundary as records and source classes, and emits
+the resolved union shape name instead of the syntactic final identifier. This
+keeps qualified source syntax from acquiring semantics from an unrelated simple
+union name. Verification: F# compiler build,
+`--check-fsharp-union-constructors`, timed `--check-fsharp-member-calls` at
+`0:35.58`, `--check-fsharp-collection-dispatch`, source-constructor raw-map
+scan, active-source old-name scan, whitespace scan, and tracked diff whitespace
+check.
+
+Typed source-property boundary follow-up, 2026-07-01: annotated source-class
+parameters now use source-class shapes in the same parameter-shape helpers used
+by top-level lowering, local function inference, source-class constructors, and
+source-class members. This fixed a real semantic leak where `value:
+LocalStringish` could be typed enough for method calls but still have
+same-named properties like `.Length` and `.Count` stolen by generic collection
+length lowering. The name-based DotGet path and the qualified-name member path
+now share explicit receiver-shape predicates: `.Length`, `.Count`, and
+`.IsEmpty` require string/array/list/map/dictionary/set/stack/resize-array
+shapes; `.IsSome` and `.IsNone` require option/value-option shapes; `.Value`
+requires lazy/option/value-option shapes. Other source-class properties fall
+through to source-class member/property lowering instead of changing meaning by
+property name alone. Verification: F# compiler build, minimal
+`LocalStringish.Length` lowered dump, timed `--check-fsharp-member-calls` at
+`0:36.90`, `--check-fsharp-collection-dispatch`,
+`--check-fsharp-scalar-operators`, and `--check-fsharp-union-constructors`.
+
+Scoped source-class type annotation follow-up, 2026-07-01: declared return
+shapes, merged binding return shapes, typed expressions, downcasts, type
+applications, and `new` target shapes now use the same source-class-aware type
+shaper as parameters. This closes the next shape-loss path where a function
+returning `LocalStringish : LocalStringish` could leave the caller without
+source-class receiver evidence before a same-named property like `.Length`.
+The member-call regression now includes returned-source-class receivers for
+`StartsWith`, `Length`, and `Count`; the minimal returned `LocalStringish.Length`
+dump lowers through the source-class property body. Verification: F# compiler
+build, minimal returned-source-property lowered dump, timed
+`--check-fsharp-member-calls` at `0:41.18`,
+`--check-fsharp-collection-dispatch`, `--check-fsharp-scalar-operators`, and
+`--check-fsharp-union-constructors`.
+
+Array-backed instance method boundary follow-up, 2026-07-01: instance `Add`
+and `Clear` no longer acquire JS-array semantics from method names alone.
+`Add` keeps dictionary/hash-set/resize-array/stack lowering and only falls back
+to array push for explicit `JsArrayValue` or `ArrayBackedListValue` receivers.
+`Clear` now requires an explicit array-backed mutable receiver shape before
+emitting `method_arr_splice`; unknown receivers stay ordinary member calls. The
+member-call regression now covers unknown `value.Add(1)` and `value.Clear()`,
+and the minimal dump shows `fsharp_call(value.Add)` / `fsharp_call(value.Clear)`
+instead of array builtins. Verification: F# compiler build, minimal
+unknown-receiver lowered dump, timed `--check-fsharp-member-calls` at `0:40.10`,
+`--check-fsharp-collection-dispatch`, `--check-fsharp-scalar-operators`, and
+`--check-fsharp-union-constructors`.
+
+Enum instance method boundary follow-up, 2026-07-01: `HasFlag` now requires an
+`EnumValue` receiver before lowering to an integer bit test. Unknown receivers
+no longer acquire enum semantics from the method name and remain ordinary member
+calls. The member-call regression includes both a real flagged source enum and
+an unknown `value.HasFlag(1)` receiver; the minimal dump shows
+`ICmp(IAnd(value, flag), flag)` for the enum case and
+`fsharp_call(value.HasFlag)` for the unknown case. Verification: F# compiler
+build, minimal HasFlag lowered dump, timed `--check-fsharp-member-calls` at
+`0:41.39`, `--check-fsharp-collection-dispatch`,
+`--check-fsharp-scalar-operators`, and `--check-fsharp-union-constructors`.
+
+Object `ToString` receiver boundary follow-up, 2026-07-01: instance `ToString`
+no longer lowers unknown receivers through generic F# string conversion by name
+alone. Known typed F# receivers still lower through typed string conversion,
+strings/builders keep their dedicated paths, and unknown receivers remain
+ordinary member calls. The
+member-call regression now covers unknown `value.ToString()` and typed
+`int.ToString()`. The minimal dump shows `fsharp_call(value.ToString)` for the
+unknown case and `fsharp_int64_to_string(...)` for typed `int`. Verification:
+F# compiler build, minimal ToString lowered dump, timed
+`--check-fsharp-member-calls` at `0:42.63`,
+`--check-fsharp-collection-dispatch`, `--check-fsharp-scalar-operators`, and
+`--check-fsharp-union-constructors`.
+
+F# array-backed `ToString` correction, 2026-07-04: F# arrays/lists no longer
+pretend `.ToString()` is JS `method_arr_join`. Those receivers now remain
+ordinary member calls until the compiler/runtime has real .NET array/list
+`ToString` support; typed scalar `int`/`char`, `string`, and `StringBuilder`
+paths still use explicit F# string conversion semantics. Verification: F#
+compiler build, `test-cps`, `--check-fsharp-member-calls`, and
+`--check-fsharp-collection-dispatch`.
+
+F# string concat join cleanup, 2026-07-04: the last `String.concat` fallback to
+JS `method_arr_join` was removed. Proven F# list/array/resize-array string
+collections now use the typed traversal path only; if the semantic gate admits a
+shape without a typed traversal, lowering fails visibly instead of silently
+switching to JS array semantics. `System.String.Join` and `String.concat`
+regressions now both assert that lowered code does not contain `method_arr_join`.
+Verification: F# compiler build, `test-cps`, `--check-fsharp-member-calls`, and
+`--check-fsharp-collection-dispatch`.
+
+Source constants in shape inference follow-up, 2026-07-04: top-level function
+shape inference now receives the source top-level constant map separately from
+semantic constants, matching the main lowering environment. Source constants
+therefore remain source values during analysis even when their qualified path
+looks like a framework enum/static value such as
+`System.StringComparison.OrdinalIgnoreCase`. The function-shape diagnostic path
+also stopped seeding the first entry parameter as `int32`; diagnostics now use
+the same unseeded inference default as entry lowering unless source annotations
+provide stronger evidence. Verification: F# compiler build,
+`--check-fsharp-member-calls`, `--check-fsharp-condition-semantics`,
+`--check-fsharp-frontend-boundary`, `--check-fsharp-scalar-operators`,
+`--check-fsharp-semantic-boundary-entry-many textEngineMetricsBench
+experiments/fcs-renderer/src/FSharpTextEngineBench.fs`, and
+`--check-fsharp-semantic-boundary-entry-many scoreDirectParsedComponentValueCalc
+experiments/fcs-renderer/src/FSharpHtmlLayoutBench.fs`.
+
+Exact source-storage fallback follow-up, 2026-07-04: shared reference lowering
+now checks exact source-owned storage (`LocalValues`, `TopValues`, and
+`SourceConstants`) before consulting F# semantic constant metadata. This fixes
+the next boundary leak where a source constant or aliased source value with a
+framework-looking path could still be stolen by external enum/static metadata
+inside `tryLowerResolvedReference` or `lowerAliasedReference`. The broader
+`Values` shape map remains below semantic fallback because it still mixes source
+and reflected semantic shape evidence; splitting that map is still future
+cleanup. Verification: F# compiler build, `--check-fsharp-member-calls`,
+`--check-fsharp-scalar-operators`, `--check-fsharp-frontend-boundary`,
+`--check-fsharp-condition-semantics`, `--check-fsharp-collection-dispatch`,
+`--check-fsharp-semantic-boundary-entry-many textEngineMetricsBench
+experiments/fcs-renderer/src/FSharpTextEngineBench.fs`, and
+`--check-fsharp-semantic-boundary-entry-many scoreDirectParsedComponentValueCalc
+experiments/fcs-renderer/src/FSharpHtmlLayoutBench.fs`.
+
+Source-owned value-shape split follow-up, 2026-07-04: `LowerEnv.Values` is no
+longer used as source ownership proof by value/callable resolution or by
+receiver/member classification rules that require a source-owned target. The
+new `SourceValueNames` set carries which `Values` entries are source bindings,
+while reflected member shapes remain plain shape evidence. Top-level lowering,
+entry lowering, document-world lowering, and top-level shape inference seed
+`SourceValueNames` from source bindings and parameter values; synthetic
+regression envs now mark source-owned shadow values explicitly. Callable shape
+resolution, record field lookup, record-path fallback lowering,
+instance-member receiver tests, and `LongIdentSet` property-set gates now use
+exact source storage or `SourceValueNames` instead of trusting raw `Values`.
+Local-function fallback classification in both expected-shape application
+lowering and normal application lowering now uses source-callable shape lookup
+instead of raw `Values`, so reflected function shapes do not make a call look
+like a source local function. Unknown local `HL.Var` shape refinement before
+typed property/member lowering now uses the same source-owned helper instead of
+raw `Values`, so reflected receiver shapes cannot activate F# typed member
+semantics. The same source-owned receiver refinement now also gates expected
+argument-shape inference for instance calls and unresolved instance-method
+lowering. Bare fallback path lowering still emits unresolved `HL.Var` nodes,
+but now annotates them with concrete shapes only from source-owned values; a
+shape-only `Values` entry no longer makes `shapeOnlyString.Length` look like a
+typed string property. Alias fallback now follows the same rule: a shape-only
+alias target still produces an unresolved variable, but without a concrete
+shape from raw `Values`. `LongIdent` shape inference now also applies this
+boundary to final-name fallback: `missing.Length` no longer infers from a
+shape-only `Length` entry in `Values`, while an explicitly source-owned
+`Length` entry still carries its shape. Bare nonlocal identifier shape
+inference now follows the same rule: `ghost` no longer gets `StringValue` from
+a shape-only `ghost` entry, while a source-owned `ghost` still carries its
+shape. Source locals now also shadow same-name zero-field source union cases
+during shape inference; a visible source union case `ghost` still infers its
+union shape when unshadowed, but a local `ghost: string` remains `StringValue`.
+Application lowering now applies the same source-callable shadow rule before
+standalone source-union construction fallback: a local function named `Pair`
+inside a module that also has a union case `Pair` remains an int-returning
+source call instead of becoming `Token.Pair`. Application result-shape inference
+uses the same boundary for function-shape fallback: `ghost 1` no longer gets a
+return shape from a shape-only
+`ghost: FunctionValue` entry, while a source-owned `ghost` still carries its
+return shape. The late
+qualified-function fallback used by source-callable recovery also enumerates
+only exact/source-owned value names before accepting a `FunctionValue`, so
+reflected function shapes no longer manufacture source callables. The
+member-call regression now covers both shape-only and source-owned record-path
+metadata: a shape-only
+`ghost: UniqueRecord` entry cannot lower `ghost.OnlyOne`, while a source-owned
+entry can, and shape-only `shapeOnlyString: string` metadata cannot refine an
+unknown local var shape or annotate a bare fallback path, alias fallback value,
+bare identifier inference, qualified final-name inference, or application
+result shape; it also covers local-over-union shape shadowing for identifiers
+and callables. This lets a shape-only `Values` entry for
+`System.StringComparison.OrdinalIgnoreCase` keep semantic enum lowering, while a
+source-owned entry with the same name still shadows the enum. Verification: F#
+compiler build,
+`--check-fsharp-member-calls`, `--check-fsharp-frontend-boundary`,
+`--check-fsharp-scalar-operators`, `--check-fsharp-collection-dispatch`,
+`--check-fsharp-condition-semantics`,
+`--check-fsharp-semantic-boundary-entry-many textEngineMetricsBench
+experiments/fcs-renderer/src/FSharpTextEngineBench.fs`,
+`--check-fsharp-semantic-boundary-entry-many scoreDirectParsedComponentValueCalc
+experiments/fcs-renderer/src/FSharpHtmlLayoutBench.fs`, and
+`--check-fsharp-semantic-boundary-entry-many directBlockRootGeometryBench
+experiments/fcs-renderer/src/FSharpDirectLayoutBench.fs`.
+
+HighLang condition construction got the same cleanup pass: the old compatibility
+`whileLoop` and imperative-style `While` helpers were removed from
+`compiler/IR/HighLang.fs`. Shared/generated HighLang now has to call the
+domain-specific helpers (`rawBoolWhileLoop`, `fsharpBoolWhileLoop`,
+`jsBoolValueWhileLoop`, or `jsTruthyWhileLoop`) so loop construction cannot hide
+whether the branch expects raw scalar bools, F# bools, tagged JS bool values, or
+JS truthiness.
+
+The legacy builtin migration normalizer was also removed from
+`compiler/IR/HighLang.fs`. Existing regression tests still build legacy
+`HL.Builtin` fixtures, but the conversion to explicit `SemanticBuiltin` refs now
+lives in `test-cps/HighLangOptimizeTests.fs` as a private test-only helper. The
+shared IR module no longer exposes a production API that can turn string
+builtin names into semantic domains after the fact.
+
+Resolved source-union constructor inference follow-up, 2026-07-04: local-use
+shape inference now consumes the same resolved `(requestName, caseName)` pair as
+application lowering. It no longer resolves the callee semantically and then
+asks `resolveUnionCaseForArgExprs` to rediscover the union from raw `funcName`
+plus final case name. The union-constructor regression now has two qualified
+source unions that both expose `Item`; `QualifiedA.Item` and `QualifiedB.Item`
+must infer and construct their own union types instead of falling through,
+choosing the wrong duplicate case, or collapsing the result shape to
+`UnknownValue`. The follow-up also fixed relative qualified return annotations:
+`QualifiedA.Duplicate` inside module `FSharpUnionConstructorRegression` now
+resolves before the unqualified `Duplicate` alias. If a path still produces a
+F# aggregate constructor semantic builtin with unknown local shape, the frontend
+recovers `RecordValue`/`UnionValue` from the explicit builtin metadata.
+Verification: F# compiler build and `--check-fsharp-union-constructors`.
+
+Application callee classification follow-up, 2026-07-04: application lowering no
+longer recomputes source-callable shadowing from fresh `funcName`/`lastName`
+candidate lists. The resolver owns that decision and exposes it through
+`ResolvedFSharpCallee.Resolution`; dispatch now uses a single
+`resolvedFSharpCalleeIsSourceBinding` predicate before consuming semantic
+intrinsic facts. This keeps intrinsic handling on resolved metadata instead of
+late syntactic-name checks. Verification: F# compiler build,
+`--check-fsharp-member-calls`, `--check-fsharp-union-constructors`, and
+`--check-fsharp-frontend-boundary`.
+
+Type-application semantic classification follow-up, 2026-07-04:
+`TypeApp` lowering and shape inference now use
+`ResolvedFSharpCallee.Resolution` directly for generic semantic values such as
+`Array.empty<int>`, `List.empty<int>`, `Seq.empty<int>`, and `defaultof<int>`.
+The old local `typeAppHasSourceBinding`/`typeAppHasSourceValueBinding` scans
+rebuilt source-shadowing answers from candidate names after callee resolution.
+Collection-empty regression coverage now also asserts that semantic collection
+empties are not source bindings and that source-binding callees suppress the
+semantic fact path. Verification: F# compiler build,
+`--check-fsharp-collection-dispatch`, `--check-fsharp-scalar-operators`, and
+`--check-fsharp-frontend-boundary`.
+
+External enum/source-union precedence follow-up, 2026-07-04: qualified external
+enum resolution no longer asks whether any source union anywhere has the same
+simple case name. That global simple-name scan could make an unrelated source
+DU case named `OrdinalIgnoreCase` suppress
+`System.StringComparison.OrdinalIgnoreCase`. The resolver now suppresses
+external enum metadata only when the requested qualified path itself denotes a
+source union case in the current type environment; exact source constants and
+source enums still win before semantic enum metadata. Verification: F# compiler
+build, `--check-fsharp-member-calls`, `--check-fsharp-union-constructors`, and
+`--check-fsharp-collection-dispatch`.
+
+Application callee-resolution follow-up, 2026-07-04: application shape
+inference, local/top-level call-shape observation, expected-shape application
+lowering, source-union constructor probing, and normal application lowering now
+share `resolveApplicationFSharpCalleeFromExpr` instead of reconstructing
+`funcName`/`lastName`/alias evidence independently. The focused regression
+forces a `"<unknown>"` expression-name path for
+`System.String.IsNullOrEmpty "x"` and verifies that the AST-qualified callee
+still carries the typed BCL semantic fact and that return-shape inference uses
+the same application resolver. While tightening this, the old globally unique
+suffix aliases were removed from per-binding source alias maps: a nested
+`Shadow.Some` binding must not become a bare-visible `Some` outside `Shadow`
+just because no other source binding has that suffix. Same-module, opened
+module, explicit, and relative qualified aliases remain. Verification: F#
+compiler build, `--check-fsharp-member-calls`,
+`--check-fsharp-union-constructors`, `--check-fsharp-collection-dispatch`,
+`--check-fsharp-scalar-operators`, `--check-fsharp-frontend-boundary`,
+`--check-fsharp-condition-semantics`, `--check-fsharp-unicode-ucd`,
+`--check-fsharp-native-abi`, and `test-cps`.
+
+The normal application lowering path also stopped rebuilding a private
+`semanticFacts`/`hasSemanticFact` mini-API. It now calls the same
+`shouldLowerResolved...` and `tryResolved...` helpers used by shape inference
+and expected-shape lowering, so source-binding suppression and semantic
+classification stay behind one resolved-callee API instead of being hand-coded
+inside dispatch.
+
+Static value-reference follow-up, 2026-07-04: F# value references now resolve
+to a `ResolvedFSharpValueReference` record carrying the requested name,
+canonical name, optional source owner, optional semantic name, and typed
+semantic facts. The old `normalizeFSharpValueReference` union remains as a
+compatibility wrapper, but semantic consumers now read facts from the resolved
+record so same-spelling source values make framework enum/static-value facts
+inert. Regression coverage asserts that an exact source
+`System.StringComparison.OrdinalIgnoreCase` owns the reference with no active
+semantic enum facts, while an unowned shape-only value entry still resolves to
+the typed `System.StringComparison` enum fact. Verification: F# compiler build,
+`--check-fsharp-member-calls`, `--check-fsharp-union-constructors`,
+`--check-fsharp-collection-dispatch`, `--check-fsharp-frontend-boundary`,
+`--check-fsharp-condition-semantics`, and `test-cps`.
+
+HighLang condition-boundary follow-up, 2026-07-04: added a regression that
+`HL.IfFSharpBool` remains an explicit F# condition in HighLang, then lowers to
+`Core.TIfRawBool` only at the HighLang-to-Core boundary. This documents the
+current representation contract: F# source booleans are still visible before
+Core, and the raw `0`/`1` branch interpretation starts at Core rather than being
+silently shared with JS truthiness or tagged JS bools. Verification: F# compiler
+build and `test-cps`.
+
+Static value-reference consumer follow-up, 2026-07-04: framework static values,
+float constants, integer constants, and external enum cases now have
+record-consuming helpers over `ResolvedFSharpValueReference`; the older
+string-taking helpers just resolve the reference and delegate. The central
+resolved-reference fallback resolves once, checks source-owned storage/shape
+first, and refuses typed semantic facts when the resolved reference is
+source-owned. This removes another local "name means framework value" decision
+from identifier/path lowering while preserving the existing compatibility entry
+points. Verification: F# compiler build, `--check-fsharp-member-calls`,
+`--check-fsharp-union-constructors`, `--check-fsharp-frontend-boundary`, and
+`--check-fsharp-condition-semantics`.
+
+Function-param shape lookup follow-up, 2026-07-04: call argument adaptation and
+under-application closure generation no longer activate `FunctionParamShapes`
+from ad hoc `expressionName`/last-name candidate lists. They now resolve the
+application callee and require `SourceBindingCallee` before using source
+function parameter-shape metadata. The member-call regression includes a parsed
+`System.Math.Round` application with a poisoned local `Round` alias/param-shape
+entry and asserts that the local metadata does not leak into the explicit
+framework call. Verification: F# compiler build and `--check-fsharp-member-calls`.
+
+Resolved source-callable shape follow-up, 2026-07-04: application return-shape
+lookup, fallback call-shape lookup, function-value parameter-shape probing, and
+`FunctionParamShapes` lookup now share `resolvedSourceCallableCandidateNames`.
+That helper returns candidates only for `SourceBindingCallee`; semantic
+framework callables expose no source-callable names to shape lookup. This
+removes another copy of post-resolution `expressionName`/last-name candidate
+construction. Regression coverage asserts that a source-owned
+`System.String.IsNullOrEmpty` exposes source candidates, while the semantic BCL
+callable exposes none. Verification: F# compiler build,
+`--check-fsharp-member-calls`, and `--check-fsharp-frontend-boundary`.
+
+Function shape-observation follow-up, 2026-07-04: recursive/local and
+top-level function parameter inference now also use resolved source-callable
+metadata before recording direct or higher-order call observations. The old path
+observed calls by final `lastName`; now source-owned `ghost 1` still records an
+argument shape, while semantic `System.String.IsNullOrEmpty "x"` does not record
+a fake local/top-level `IsNullOrEmpty` observation. Verification: F# compiler
+build and `--check-fsharp-member-calls`.
+
+Collection callable-argument follow-up, 2026-07-04: the remaining collection
+callable-argument probes now go through resolved source-callable callee
+metadata instead of rebuilding local `expressionName`/last-name candidate lists.
+The shared helper keeps lambda syntax callable by construction, treats
+source-owned function metadata as callable, and makes function-param metadata an
+explicit opt-in for the expected-shape path. Semantic BCL callables no longer
+become higher-order source functions by final-name collision. Verification:
+F# compiler build, `--check-fsharp-member-calls`,
+`--check-fsharp-frontend-boundary`, `--check-fsharp-union-constructors`,
+`--check-fsharp-condition-semantics`, and `test-cps`.
+
+Applied-function shape inference follow-up, 2026-07-04: higher-order collection
+and pipeline shape inference now also consumes `resolvedSourceCallableCandidateNames`
+instead of rebuilding source candidates from `expressionName`, `fnLastName`, and
+current-module guesses. A new regression keeps `List.sumBy ghost [1]` working
+when `ghost` is source-owned, while a deliberately poisoned
+`System.String.IsNullOrEmpty` function-return map no longer shapes
+`List.sumBy System.String.IsNullOrEmpty ["x"]`. Verification: F# compiler
+build, `--check-fsharp-member-calls`, `--check-fsharp-frontend-boundary`,
+`--check-fsharp-union-constructors`, `--check-fsharp-condition-semantics`, and
+`test-cps`.
+
+Fallback callable predicate follow-up, 2026-07-04: expected-shape and normal
+application fallback dispatch now use a shared
+`resolvedSourceCallableHasFunctionValue` helper instead of probing
+`resolveSourceCallableValueShape env funcName/lastName` directly. The expected
+shape path keeps its explicit bare-local callable exception, but same-spelling
+semantic and shape-only callables no longer become fallback F# function values
+after callee resolution. Verification: F# compiler build,
+`--check-fsharp-member-calls`, `--check-fsharp-frontend-boundary`,
+`--check-fsharp-union-constructors`, `--check-fsharp-condition-semantics`, and
+`test-cps`.
+
+Application shape final-fallback follow-up, 2026-07-04: the last
+`inferExprShape` application fallback no longer probes `functionReturnShapes` or
+source-owned `Values` by `lastName` after resolved source/semantic dispatch has
+failed. Source-owned function applications still infer through
+`directReturnShape` and resolved source-callable candidates; an explicit
+unknown `System.NotReal.Semantic "x"` call with poisoned `Semantic` and
+`System.NotReal.Semantic` return-shape metadata now remains `UnknownValue`.
+Verification: F# compiler build and `--check-fsharp-member-calls`.
+
+Local numeric parameter inference follow-up, 2026-07-04: the local numeric
+shape pass now resolves each application once with the shared application callee
+resolver and classifies arithmetic/comparison/conversion constraints from the
+resolved callee. It no longer recomputes `expressionName`/`lastName` for every
+numeric predicate. A regression with a source-owned local `max` binding confirms
+`max value 1.0` does not infer `value` as float through the semantic core
+`max`. Verification: F# compiler build and `--check-fsharp-member-calls`.
+
+TypeApp and F# resize-array intrinsic follow-up, 2026-07-04: TypeApp lowering
+and shape inference for `Array.empty`, `List.empty`, `Seq.empty`, `Map.empty`,
+and `defaultof` now use the shared application callee resolver instead of local
+`innerName`/final-name probes. F# string split, `StringBuilder.Append`, and
+typed resize-array/stack/hash-set writes now emit F# semantic resize-array
+intrinsics; `fsharp_resize_array_splice` was added as a normal F# intrinsic
+alias for clear/remove-style operations so F# lowering no longer leaks
+`method_arr_push`, `arr_set`, `method_arr_splice`, `arr_len_smi`, or
+`runtime_length` into the F# semantic boundary for the CSS parser color path.
+Verification: F# compiler build, `test-cps`, `--check-fsharp-member-calls`,
+`--check-fsharp-collection-dispatch`, `--check-fsharp-frontend-boundary`,
+`--check-fsharp-union-constructors`, `--check-fsharp-condition-semantics`,
+`--check-fsharp-semantic-boundary-entry-many textEngineMetricsBench
+experiments/fcs-renderer/src/FSharpTextEngineBench.fs`,
+`--check-fsharp-semantic-boundary-entry-many directBlockRootGeometryBench
+experiments/fcs-renderer/src/FSharpDirectLayoutBench.fs`, and
+`--check-fsharp-semantic-boundary-entry-many scoreDirectParsedComponentValueCalc
+engine/ParserCombinators.fs engine/CssParser.fs
+experiments/fcs-renderer/src/FSharpHtmlLayoutBench.fs`.
+
+F# resize-array IndexOf follow-up, 2026-07-04: typed F# array-backed `IndexOf`
+now emits `fsharp_resize_array_index_of` / `fsharp_resize_array_index_of_from`
+wrappers instead of leaking JS `method_arr_indexOf` through HighLang. This keeps
+the current JS-array-backed runtime implementation as an alias while preserving
+F# collection semantics in the compiler IR. Verification: F# compiler build,
+`--check-fsharp-member-calls`, `--check-fsharp-collection-dispatch`, and
+`--check-fsharp-semantic-boundary-entry-many parseHtmlShapeBench engine/Dom.fs
+engine/ParserCombinators.fs engine/HtmlParser.fs
+experiments/fcs-renderer/src/FSharpHtmlRealParserBench.fs`.
+
+F# array-backed pop follow-up, 2026-07-04: `Stack.Pop` and other typed F#
+array-backed collection pops now emit `fsharp_array_backed_pop` instead of
+falling through to JS `method_arr_pop`. The helper is a normal F# semantic
+intrinsic with a JS runtime alias, so the backend can keep the current array
+implementation without letting HighLang conflate F# stack semantics with JS
+array semantics. Verification: F# compiler build, `test-cps`,
+`--check-fsharp-member-calls`, and `--check-fsharp-collection-dispatch`.
 
 ## Parked
 
@@ -2573,17 +4727,17 @@ Verification before default-enabling risky optimizer work:
 ```bash
 dotnet build test-cps/Test.fsproj --no-restore
 dotnet run --no-build --project test-cps/Test.fsproj
-dotnet build experiments/fcs-renderer/FcsLayoutCompiler/FcsLayoutCompiler.fsproj --no-restore
-dotnet run --no-build --project experiments/fcs-renderer/FcsLayoutCompiler/FcsLayoutCompiler.fsproj -- --check-pinned-contracts
+dotnet build experiments/fcs-renderer/FSharpLayoutCompiler/FSharpLayoutCompiler.fsproj --no-restore
+dotnet run --no-build --project experiments/fcs-renderer/FSharpLayoutCompiler/FSharpLayoutCompiler.fsproj -- --check-pinned-contracts
 ```
 
-Refresh parser rows by running `--benchmark-fcs-parser-entry-many` for
+Refresh parser rows by running `--benchmark-fsharp-parser-entry-many` for
 `parseCssShapeBench css 100` while the CSS 500 crash is still open,
 `tokenizeCssBench css 500` over `engine/ParserCombinators.fs`,
-`engine/CssParser.fs`, and `experiments/fcs-renderer/src/FcsCssRealParserBench.fs`;
+`engine/CssParser.fs`, and `experiments/fcs-renderer/src/FSharpCssRealParserBench.fs`;
 `parseHtmlShapeBench html 500` and `tokenizeHtmlBench html 500` over
 `engine/Dom.fs`, `engine/ParserCombinators.fs`, `engine/HtmlParser.fs`, and
-`experiments/fcs-renderer/src/FcsHtmlRealParserBench.fs`; and
+`experiments/fcs-renderer/src/FSharpHtmlRealParserBench.fs`; and
 `--benchmark-dotnet-parsers 500` for the managed yardstick. Use
 `JS_COMPILE_IR_TIMING=1`, `JS_LOWIR_OPT_TRACE=1`, and a fresh
 `JS_DUMP_IR_CODE_PREFIX` when inspecting code shape.

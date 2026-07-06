@@ -9,6 +9,9 @@ open Js.Runtime.Context
 module L = Js.IR.Linearity
 module Lower = Js.IR.LowerToLowIR
 
+let private lFSharpBuiltin name =
+    L.LSemanticBuiltin(Js.IR.HighLang.semanticBuiltinRef Js.IR.HighLang.FSharpSemantics name)
+
 type private RunResult = {
     Result: int64
     GcDelta: int64
@@ -113,7 +116,7 @@ let private testFSharpConstructorLowersToDedicatedLowIRNode () =
               L.Main =
                 L.LLetPrim(
                     x,
-                    L.LBuiltin "fsharp_tuple_new",
+                    lFSharpBuiltin "fsharp_tuple_new",
                     [L.LConst(smi 11L); L.LConst(smi 22L)],
                     L.LHalt(L.LVar x)) }
             true
@@ -136,7 +139,7 @@ let private testFSharpArrayConstructorLowersToDedicatedLowIRNode () =
               L.Main =
                 L.LLetPrim(
                     x,
-                    L.LBuiltin "fsharp_array_new:gc=0",
+                    lFSharpBuiltin "fsharp_array_new:gc=0",
                     [L.LConst(smi 11L); L.LConst(smi 22L)],
                     L.LHalt(L.LVar x)) }
             true

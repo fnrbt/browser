@@ -1,9 +1,9 @@
-# Real Layout FCS Scan
+# Real Layout CPS Scan
 
 Command:
 
 ```bash
-dotnet run --project experiments/fcs-renderer/FcsLayoutCompiler/FcsLayoutCompiler.fsproj -- \
+dotnet run --project experiments/fcs-renderer/FSharpLayoutCompiler/FSharpLayoutCompiler.fsproj -- \
   --scan \
   engine/MutableDom.fs \
   engine/Style.fs \

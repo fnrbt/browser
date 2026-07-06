@@ -124,6 +124,9 @@ work (per-line/cross-inline bidi, `@layer` nesting/details, deeper quirks-mode e
   **function** / simple block) + `parseComponentValues` (CSS Syntax §5.4: combines sign+number+unit
   into a dimension by token *adjacency*, number+`%` into a percentage, ident+`(` into a function,
   recursing into blocks) + `serializeComponentValues` (faithful, preserves the author's whitespace).
+  Number, dimension, and percentage component values now carry both numeric value and original
+  source spelling, so faithful serialization no longer normalizes forms such as
+  `+001.2300e+2px`, `.500%`, or `-0.0` inside custom-property/fallback component trees.
   `parseDeclaration` now builds the tree and serializes it, **replacing the lossy heuristic
   restringify** (`parseValueTokens` + the unit whitelist are deleted). This kills the spurious
   spacing — `translate(-5px,-5px)` no longer becomes `translate(-5px,  -5px)`, `rgb(255,0,0)` keeps
@@ -132,14 +135,26 @@ work (per-line/cross-inline bidi, `@layer` nesting/details, deeper quirks-mode e
   transforms/gradients/shadow/font/calc render. Custom properties still preserved verbatim.
   Simple typed declaration values now route directly from the component-value tree for single
   dimensions, numbers, percentages, hashes, named colors, `currentColor`, and simple
-  `calc()` expressions, falling back to faithful serialization for richer composite values.
+  `calc()` expressions. Simple `linear-gradient()` / `repeating-linear-gradient()` values now
+  also route directly for named/hex color stops with percentage or px/em/rem positions, falling
+  back to faithful serialization for richer composite values. Common `rgb()` / `rgba()` /
+  `hsl()` / `hsla()` color functions also route over the component tree for modern space/slash
+  and legacy comma forms.
+  Radial and conic gradients now also route over the component-value tree, including radial
+  position/size clauses and conic `from`/`at` clauses with typed stops.
   Verified against FCS-CPS on
   `htmlLayoutCssFirstDeclarationValue0Bench 10000` (`34314292086`, matching .NET) and the focused
-  direct component-value benches (`198290000` for `360px`, `710000` for simple `calc()`, matching
-  .NET).
-  Remaining (smaller): route richer math functions, gradient/transform/color-family parsers
-  directly over the tree; `@media`/`@supports` prelude trees; raw number-text preservation for
-  custom props (numbers currently round-trip through `float`).
+  direct component-value benches (`198290000` for `360px`, `710000` for simple `calc()`,
+  `590000` for simple `linear-gradient()`, and `1784480000` for common color functions,
+  matching .NET). Focused radial/conic component-value coverage also matches .NET:
+  `htmlLayoutCssDirectParsedComponentValueRadialGradientBench 10000`
+  (`522332825290000`), `htmlLayoutCssDirectParsedComponentValueConicGradientBench 10000`
+  (`774870027850000`), and combined radial+conic (`5441348615120000`).
+  Raw number spelling is covered by
+  `htmlLayoutCssDirectRawNumberPreservationBench 10000` (`24910000`, matching .NET and FCS-CPS).
+  Remaining (smaller): route transforms, richer color-family parsers (`hwb`, Lab/LCH/OKLab/OKLCH,
+  `color()`, `color-mix()`), and the remaining value grammars directly over the tree;
+  `@media`/`@supports` prelude trees.
 - [x] **R3 — Cascade origin / layer / explicit-defaulting model.** `inherit/initial/unset/revert`
   resolved; `MatchedDecl.LayerOrder` + §6.1 layer precedence; and the §6.4 sort now applies the
   **origin+importance tiers** (`MatchedDecl.Origin`: normal UA < user < author; for `!important`
@@ -209,8 +224,9 @@ work (per-line/cross-inline bidi, `@layer` nesting/details, deeper quirks-mode e
 
 1. [ ] Finish R1 residual display work: remaining non-display semantic hooks and deeper run-in edge cases.
 2. [~] Route typed value parsers over the Syntax-3 component-value tree instead of serialized strings.
-   Simple numeric/color values and simple `calc(...)` now route directly; richer math functions,
-   gradients, transforms, color-family parsers, and media/supports preludes remain.
+   Simple numeric/color values, common rgb/hsl functions, simple `calc(...)`, and simple
+   linear/radial/conic gradients now route directly; transforms, richer color-family parsers,
+   and media/supports preludes remain.
 3. [ ] Finish table layout residuals: fuller anonymous table-object fixup.
 4. [ ] Finish RTL/bidi beyond the current per-text-node single-line reorder: wrapped-line reorder,
    cross-inline runs, and full `unicode-bidi` isolate/embed/plaintext controls.

@@ -7,7 +7,7 @@ both languages mutate the same DOM objects, and layout emits a display list.
 Status: the expanded prototype command exists and passes:
 
 ```bash
-dotnet run --project experiments/fcs-renderer/FcsLayoutCompiler/FcsLayoutCompiler.fsproj -- \
+dotnet run --project experiments/fcs-renderer/FSharpLayoutCompiler/FSharpLayoutCompiler.fsproj -- \
   --run-document-world \
   experiments/fcs-renderer/src/DocumentWorldLayout.fs \
   experiments/fcs-renderer/out/document-world.svg
@@ -21,7 +21,7 @@ layout mutation, dirty clean-tick behavior, display-list output, and
 deterministic input/fetch hook counters drained by the compiled F# tick. The
 remaining phase work is moving the prototype surface into a base heap image,
 moving script/microtask draining into the compiled F# document tick, replacing
-fake hook counters with real scheduler rings, and expanding FCS lowering enough
+fake hook counters with real scheduler rings, and expanding F# lowering enough
 for the real engine files.
 
 ## Phase Outcome
@@ -52,7 +52,7 @@ provides host resources and scheduling.
 
    Create a small shared descriptor for `DomNode`, `NodeKind`, children,
    parent, text, layout box fields, dirty flags, and public DOM API names.
-   The FCS lowerer and DOM API installation code must use the same descriptor.
+   The CPS lowerer and DOM API installation code must use the same descriptor.
    The current descriptor covers the smoke's child/parent/text/dirty/layout
    slots, public DOM names, prototype globals, and deterministic hook globals.
    It still needs the real document-world schema and a stable versioned
@@ -155,7 +155,7 @@ provides host resources and scheduling.
 - JS mutating DOM before layout changes what F# layout reads.
 - F# layout dirtying layout state changes what JS API methods read afterward.
 - The command emits a visible display-list/SVG smoke output.
-- FCS is used only by the offline compiler path. The runtime path loads heap
+- CPS is used only by the offline compiler path. The runtime path loads heap
   images and machine code.
 
 ## Non-Goals For This Phase

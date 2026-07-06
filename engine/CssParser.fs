@@ -484,7 +484,7 @@ let namedColors = Map.ofList [
 type Token =
     | TIdent of string
     | THash of string * idType: bool
-    | TNumber of float
+    | TNumber of value: float * raw: string
     | TDot
     | TStar
     | TComma
@@ -635,8 +635,8 @@ let private readNumber (state: LexerState) =
     state.Pos <- pos
     let numStr = input.Substring(start, pos - start)
     match System.Double.TryParse(numStr, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture) with
-    | true, n -> n
-    | false, _ -> 0.0
+    | true, n -> n, numStr
+    | false, _ -> 0.0, numStr
 
 let private readString (state: LexerState) quote =
     let input = state.Input
@@ -875,7 +875,7 @@ let rec private nextToken (state: LexerState) =
                     state.Pos <- p
                     let numStr = input.Substring(numStart, p - numStart)
                     match System.Double.TryParse(numStr, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture) with
-                    | true, n -> TNumber n
+                    | true, n -> TNumber(n, numStr)
                     | false, _ -> TMinus  // Fallback to minus operator
                 elif p < length && (isIdentStart input.[p] || input.[p] = '\\') then
                     // Vendor-prefixed identifier or `-translate-y-\[...\]`: defer to
@@ -1082,7 +1082,7 @@ let private cssTokenEquals left right =
     match left, right with
     | TIdent a, TIdent b -> a = b
     | THash (a, ai), THash (b, bi) -> a = b && ai = bi
-    | TNumber a, TNumber b -> a = b
+    | TNumber (av, ar), TNumber (bv, br) -> av = bv && ar = br
     | TDot, TDot
     | TStar, TStar
     | TComma, TComma
@@ -1246,9 +1246,9 @@ let private skipWS (state: ParserState<Token>) =
 
 type ComponentValue =
     | CvIdent of string
-    | CvNumber of float
-    | CvDimension of float * string          // value, unit (e.g. 5,"px")
-    | CvPercentage of float
+    | CvNumber of value: float * raw: string
+    | CvDimension of value: float * raw: string * unit: string
+    | CvPercentage of value: float * raw: string
     | CvString of string
     | CvHash of string
     | CvComma
@@ -1288,16 +1288,16 @@ let parseComponentValues (tokens: Token list) : ComponentValue list =
                 | TLBracket -> let (inner, ni) = consume (i + 1) (Some TRBracket) in out.Add (CvBlock ("[", inner)); i <- ni
                 | TLBrace -> let (inner, ni) = consume (i + 1) (Some TRBrace) in out.Add (CvBlock ("{", inner)); i <- ni
                 | TRParen | TRBracket | TRBrace -> i <- i + 1   // unmatched closer: drop (error recovery)
-                | TNumber num ->
+                | TNumber (num, raw) ->
                     // A number immediately followed (no whitespace token) by an ident is a
                     // <dimension>; by '%' is a <percentage>; otherwise a bare <number>.
                     if i + 1 < n && (match arr.[i + 1] with TIdent _ -> true | _ -> false) then
                         let unit = match arr.[i + 1] with TIdent u -> u | _ -> ""
-                        out.Add (CvDimension (num, unit)); i <- i + 2
+                        out.Add (CvDimension (num, raw, unit)); i <- i + 2
                     elif i + 1 < n && arr.[i + 1] = TPercent then
-                        out.Add (CvPercentage num); i <- i + 2
+                        out.Add (CvPercentage (num, raw)); i <- i + 2
                     else
-                        out.Add (CvNumber num); i <- i + 1
+                        out.Add (CvNumber (num, raw)); i <- i + 1
                 | TIdent name ->
                     // An ident immediately followed by '(' is a function.
                     if i + 1 < n && arr.[i + 1] = TLParen then
@@ -1329,9 +1329,9 @@ let rec serializeComponentValues (cvs: ComponentValue list) : string =
     for cv in cvs do
         match cv with
         | CvIdent s -> sb.Append s |> ignore
-        | CvNumber num -> sb.Append (fmtCssNumber num) |> ignore
-        | CvDimension (num, unit) -> sb.Append (fmtCssNumber num) |> ignore; sb.Append unit |> ignore
-        | CvPercentage num -> sb.Append (fmtCssNumber num) |> ignore; sb.Append '%' |> ignore
+        | CvNumber (_, raw) -> sb.Append raw |> ignore
+        | CvDimension (_, raw, unit) -> sb.Append raw |> ignore; sb.Append unit |> ignore
+        | CvPercentage (_, raw) -> sb.Append raw |> ignore; sb.Append '%' |> ignore
         | CvString s -> sb.Append '"' |> ignore; sb.Append s |> ignore; sb.Append '"' |> ignore
         | CvHash s -> sb.Append '#' |> ignore; sb.Append s |> ignore
         | CvComma -> sb.Append ',' |> ignore
@@ -1845,7 +1845,8 @@ let private splitTopLevelCommas (s: string) =
     let parts = ResizeArray<string>()
     let mutable depth = 0
     let mutable start = 0
-    for i in 0 .. s.Length - 1 do
+    let mutable i = 0
+    while i < s.Length do
         match s.[i] with
         | '(' -> depth <- depth + 1
         | ')' -> depth <- max 0 (depth - 1)
@@ -1853,6 +1854,7 @@ let private splitTopLevelCommas (s: string) =
             parts.Add(s.Substring(start, i - start).Trim())
             start <- i + 1
         | _ -> ()
+        i <- i + 1
     parts.Add(s.Substring(start).Trim())
     parts |> Seq.toArray
 
@@ -2486,9 +2488,9 @@ let private isMathFunctionValue (sLower: string) =
 
 let private simpleCalcOperandFromComponent value =
     match value with
-    | CvNumber n -> Some (CalcNum n)
-    | CvDimension (n, unit) -> Some (CalcLength (n, unit))
-    | CvPercentage n -> Some (CalcLength (n, "%"))
+    | CvNumber (n, _) -> Some (CalcNum n)
+    | CvDimension (n, _, unit) -> Some (CalcLength (n, unit))
+    | CvPercentage (n, _) -> Some (CalcLength (n, "%"))
     | CvIdent name ->
         match name.ToLowerInvariant() with
         | "pi" -> Some (CalcNum System.Math.PI)
@@ -2685,13 +2687,13 @@ let rec private parseMathFunctionComponents (name: string) (args: ComponentValue
             | Some (CvDelim "-") ->
                 consumeComponent () |> ignore
                 parseFactor () |> Option.map negateCalc
-            | Some (CvNumber n) ->
+            | Some (CvNumber (n, _)) ->
                 consumeComponent () |> ignore
                 Some (CalcNum n)
-            | Some (CvDimension (n, unit)) ->
+            | Some (CvDimension (n, _, unit)) ->
                 consumeComponent () |> ignore
                 Some (CalcLength (n, unit))
-            | Some (CvPercentage n) ->
+            | Some (CvPercentage (n, _)) ->
                 consumeComponent () |> ignore
                 Some (CalcLength (n, "%"))
             | Some (CvIdent ident) ->
@@ -2858,6 +2860,10 @@ let rec parseValue (s: string) : Value =
         match parseMathFunctionValue s sLower with
         | Some expr -> Calc expr
         | None -> Keyword s
+    elif isGradientFn s then
+        match parseGradientLayer s with
+        | Some gradient -> Gradient gradient
+        | None -> Keyword s
     elif isGradientFn (splitTopLevelCommas s |> Array.tryHead |> Option.defaultValue "") then
         // One or more comma-separated gradient layers (e.g. a layered background).
         let parts = splitTopLevelCommas s
@@ -2945,36 +2951,531 @@ let private trimComponentWhitespace (values: ComponentValue list) =
             trimmed <- value :: trimmed
     trimmed
 
-let private tryParseValueComponents (values: ComponentValue list) : Value option =
-    match trimComponentWhitespace values with
-    | [CvFunction (name, args)] ->
-        parseMathFunctionComponents name args
-        |> Option.map Calc
-    | [CvDimension (num, unit)] ->
-        Some (Length (num, unit))
-    | [CvNumber num] ->
-        Some (Length (num, ""))
-    | [CvPercentage num] ->
-        Some (Length (num, "%"))
-    | [CvDelim "-"; CvDimension (num, unit)] ->
-        Some (Length (-num, unit))
-    | [CvDelim "-"; CvNumber num] ->
-        Some (Length (-num, ""))
-    | [CvDelim "-"; CvPercentage num] ->
-        Some (Length (-num, "%"))
-    | [CvHash hex] ->
-        parseColorValue ("#" + hex)
-        |> Option.map (fun (r, g, b, a) -> Color (r, g, b, a))
-    | [CvIdent name] ->
-        let lower = name.ToLowerInvariant()
-        if lower = "currentcolor" then
-            Some CurrentColor
-        else
-            match Map.tryFind lower namedColors with
-            | Some (r, g, b, a) -> Some (Color (r, g, b, a))
-            | None -> Some (Keyword name)
+let private splitComponentValuesOnCommas (values: ComponentValue list) =
+    let parts = ResizeArray<ComponentValue list>()
+    let mutable currentRev = []
+    for value in values do
+        match value with
+        | CvComma ->
+            parts.Add(List.rev currentRev)
+            currentRev <- []
+        | _ ->
+            currentRev <- value :: currentRev
+    parts.Add(List.rev currentRev)
+    parts |> Seq.toList
+
+let private nonWhitespaceComponents values =
+    values |> List.filter (function CvWhitespace -> false | _ -> true)
+
+let private splitComponentValuesOnDelim delim (values: ComponentValue list) =
+    let parts = ResizeArray<ComponentValue list>()
+    let mutable currentRev = []
+    for value in values do
+        match value with
+        | CvDelim d when d = delim ->
+            parts.Add(List.rev currentRev)
+            currentRev <- []
+        | _ ->
+            currentRev <- value :: currentRev
+    parts.Add(List.rev currentRev)
+    parts |> Seq.toList
+
+let private colorComponentByteFromComponent maxVal value =
+    match value with
+    | CvIdent name when name.ToLowerInvariant() = "none" ->
+        Some 0uy
+    | CvNumber (n, _) ->
+        Some (roundByte n)
+    | CvPercentage (pct, _) ->
+        Some (roundByte (pct / 100.0 * maxVal))
     | _ ->
         None
+
+let private alphaByteFromComponent value =
+    match value with
+    | CvIdent name when name.ToLowerInvariant() = "none" ->
+        Some 0uy
+    | CvNumber (n, _) ->
+        Some (roundByte (n * 255.0))
+    | CvPercentage (pct, _) ->
+        Some (roundByte (pct / 100.0 * 255.0))
+    | _ ->
+        None
+
+let private percentFromComponent value =
+    match value with
+    | CvIdent name when name.ToLowerInvariant() = "none" ->
+        Some 0.0
+    | CvNumber (n, _) ->
+        Some n
+    | CvPercentage (pct, _) ->
+        Some pct
+    | _ ->
+        None
+
+let private angleDegreesFromComponent value =
+    match value with
+    | CvIdent name when name.ToLowerInvariant() = "none" ->
+        Some 0.0
+    | CvNumber (n, _) ->
+        Some n
+    | CvDimension (n, _, unit) ->
+        match unit.ToLowerInvariant() with
+        | "deg" -> Some n
+        | "grad" -> Some (n * 0.9)
+        | "turn" -> Some (n * 360.0)
+        | "rad" -> Some (n * 180.0 / System.Math.PI)
+        | _ -> None
+    | _ ->
+        None
+
+let private functionColorArgs args =
+    let commaParts =
+        splitComponentValuesOnCommas args
+        |> List.map nonWhitespaceComponents
+    if commaParts.Length > 1 then
+        match commaParts with
+        | [r; g; b] -> Some(r, g, b, None)
+        | [r; g; b; a] -> Some(r, g, b, Some a)
+        | _ -> None
+    else
+        match splitComponentValuesOnDelim "/" args |> List.map nonWhitespaceComponents with
+        | [colorParts] ->
+            match colorParts with
+            | [r; g; b] -> Some([r], [g], [b], None)
+            | [r; g; b; a] -> Some([r], [g], [b], Some [a])
+            | _ -> None
+        | [colorParts; alphaParts] ->
+            match colorParts, alphaParts with
+            | [r; g; b], [a] -> Some([r], [g], [b], Some [a])
+            | _ -> None
+        | _ ->
+            None
+
+let private singletonComponent values =
+    match values with
+    | [value] -> Some value
+    | _ -> None
+
+let private tryRgbColorFromComponents args =
+    match functionColorArgs args with
+    | Some(rPart, gPart, bPart, alphaPart) ->
+        match singletonComponent rPart, singletonComponent gPart, singletonComponent bPart with
+        | Some rValue, Some gValue, Some bValue ->
+            match colorComponentByteFromComponent 255.0 rValue,
+                  colorComponentByteFromComponent 255.0 gValue,
+                  colorComponentByteFromComponent 255.0 bValue with
+            | Some r, Some g, Some b ->
+                let a =
+                    match alphaPart |> Option.bind singletonComponent |> Option.bind alphaByteFromComponent with
+                    | Some alpha -> alpha
+                    | None -> 255uy
+                Some(r, g, b, a)
+            | _ -> None
+        | _ -> None
+    | None ->
+        None
+
+let private tryHslColorFromComponents args =
+    match functionColorArgs args with
+    | Some(hPart, sPart, lPart, alphaPart) ->
+        match singletonComponent hPart, singletonComponent sPart, singletonComponent lPart with
+        | Some hValue, Some sValue, Some lValue ->
+            match angleDegreesFromComponent hValue, percentFromComponent sValue, percentFromComponent lValue with
+            | Some h, Some s, Some l ->
+                let r, g, b = hslToRgb h s l
+                let a =
+                    match alphaPart |> Option.bind singletonComponent |> Option.bind alphaByteFromComponent with
+                    | Some alpha -> alpha
+                    | None -> 255uy
+                Some(r, g, b, a)
+            | _ -> None
+        | _ -> None
+    | None ->
+        None
+
+let rec private tryColorFromComponentValues values =
+    match nonWhitespaceComponents values with
+    | [CvIdent name] ->
+        parseColorValue name
+    | [CvHash hex] ->
+        parseColorValue ("#" + hex)
+    | [CvFunction (name, args)] ->
+        match name.ToLowerInvariant() with
+        | "rgb" | "rgba" -> tryRgbColorFromComponents args
+        | "hsl" | "hsla" -> tryHslColorFromComponents args
+        | _ -> None
+    | _ ->
+        None
+
+let private tryAngleFromComponentValues values =
+    match nonWhitespaceComponents values with
+    | [CvNumber (value, _)] ->
+        Some value
+    | [CvDimension (value, _, unit)] ->
+        match unit.ToLowerInvariant() with
+        | "deg" -> Some value
+        | "grad" -> Some (value * 0.9)
+        | "turn" -> Some (value * 360.0)
+        | "rad" -> Some (value * 180.0 / System.Math.PI)
+        | _ -> None
+    | _ ->
+        None
+
+let private tryLinearDirectionFromComponents values =
+    match tryAngleFromComponentValues values with
+    | Some angle ->
+        Some angle
+    | None ->
+        let words =
+            nonWhitespaceComponents values
+            |> List.choose (function CvIdent word -> Some (word.ToLowerInvariant()) | _ -> None)
+        match words with
+        | ["to"; "top"] -> Some 0.0
+        | ["to"; "right"] -> Some 90.0
+        | ["to"; "bottom"] -> Some 180.0
+        | ["to"; "left"] -> Some 270.0
+        | ["to"; "top"; "right"] | ["to"; "right"; "top"] -> Some 45.0
+        | ["to"; "bottom"; "right"] | ["to"; "right"; "bottom"] -> Some 135.0
+        | ["to"; "bottom"; "left"] | ["to"; "left"; "bottom"] -> Some 225.0
+        | ["to"; "top"; "left"] | ["to"; "left"; "top"] -> Some 315.0
+        | _ -> None
+
+let private lengthPxFromComponent value =
+    match value with
+    | CvDimension (n, _, unit) ->
+        match unit.ToLowerInvariant() with
+        | "px" -> Some n
+        | "em" | "rem" -> Some (n * 16.0)
+        | _ -> None
+    | _ ->
+        None
+
+let private tryGradientStopPositionFromComponent allowAngle value =
+    match value with
+    | CvPercentage (pct, _) ->
+        Some (Some (pct / 100.0), None)
+    | _ ->
+        match lengthPxFromComponent value with
+        | Some px ->
+            Some (None, Some px)
+        | None when allowAngle ->
+            tryAngleFromComponentValues [value]
+            |> Option.map (fun angle -> (Some (angle / 360.0), None))
+        | None ->
+            None
+
+let private tryGradientStopsFromComponents allowAngle (parts: ComponentValue list list) =
+    let stops = ResizeArray<GradientStop>()
+    let mutable ok = true
+    let addColorStop color position =
+        match position with
+        | Some (position, positionPx) ->
+            stops.Add({ Color = color; Position = position; PositionPx = positionPx; InterpolationHint = None })
+        | None ->
+            stops.Add({ Color = color; Position = None; PositionPx = None; InterpolationHint = None })
+    for part in parts do
+        if ok then
+            let values = nonWhitespaceComponents part
+            match values with
+            | [] ->
+                ok <- false
+            | [hintValue] when stops.Count > 0 ->
+                match tryGradientStopPositionFromComponent allowAngle hintValue with
+                | Some (Some hint, None) ->
+                    let prev = stops.[stops.Count - 1]
+                    stops.[stops.Count - 1] <- { prev with InterpolationHint = Some hint }
+                | _ ->
+                    ok <- false
+            | colorValue :: positionValues ->
+                match tryColorFromComponentValues [colorValue] with
+                | Some color ->
+                    if List.isEmpty positionValues then
+                        addColorStop color None
+                    else
+                        for positionValue in positionValues do
+                            match tryGradientStopPositionFromComponent allowAngle positionValue with
+                            | Some position -> addColorStop color (Some position)
+                            | None -> ok <- false
+                | None ->
+                    ok <- false
+    if ok && stops.Count >= 2 then Some (stops |> Seq.toList) else None
+
+let private tryLinearGradientStopsFromComponents parts =
+    tryGradientStopsFromComponents false parts
+
+let private tryLinearGradientFromComponents (name: string) (args: ComponentValue list) =
+    let lowerName = name.ToLowerInvariant()
+    let repeating =
+        lowerName = "repeating-linear-gradient"
+    if lowerName <> "linear-gradient" && not repeating then
+        None
+    else
+        let parts =
+            splitComponentValuesOnCommas args
+            |> List.map trimComponentWhitespace
+        match parts with
+        | [] ->
+            None
+        | first :: rest ->
+            let angle, stopParts =
+                match tryLinearDirectionFromComponents first with
+                | Some direction -> direction, rest
+                | None -> 180.0, parts
+            match tryLinearGradientStopsFromComponents stopParts with
+            | Some stops -> Some (LinearGradientValue(angle, stops, repeating))
+            | None -> None
+
+let private componentPartStartsWithColor part =
+    match nonWhitespaceComponents part with
+    | colorValue :: _ ->
+        tryColorFromComponentValues [colorValue] |> Option.isSome
+    | [] ->
+        false
+
+let private positionPctFromComponent value =
+    match value with
+    | CvIdent name ->
+        match name.ToLowerInvariant() with
+        | "left" | "top" -> Some 0.0
+        | "center" -> Some 50.0
+        | "right" | "bottom" -> Some 100.0
+        | _ -> None
+    | CvPercentage (pct, _) ->
+        Some pct
+    | _ ->
+        None
+
+let private splitComponentsAtIdent (ident: string) (values: ComponentValue list) =
+    let target = ident.ToLowerInvariant()
+    let rec loop revBefore rest =
+        match rest with
+        | [] -> List.rev revBefore, []
+        | CvIdent name :: tail when name.ToLowerInvariant() = target ->
+            List.rev revBefore, tail
+        | value :: tail ->
+            loop (value :: revBefore) tail
+    loop [] values
+
+let private tryRadialGradientFromComponents (name: string) (args: ComponentValue list) =
+    let lowerName = name.ToLowerInvariant()
+    let repeating =
+        lowerName = "repeating-radial-gradient"
+    if lowerName <> "radial-gradient" && not repeating then
+        None
+    else
+        let parts =
+            splitComponentValuesOnCommas args
+            |> List.map trimComponentWhitespace
+        match parts with
+        | [] ->
+            None
+        | first :: rest ->
+            let configPart, stopParts =
+                if componentPartStartsWithColor first then
+                    None, parts
+                else
+                    Some first, rest
+
+            let mutable isCircle = false
+            let mutable atX = 50.0
+            let mutable atY = 50.0
+            let mutable sizeKeyword = "farthest-corner"
+            let mutable explicitRadiusPx = None
+            let mutable ok = true
+
+            match configPart with
+            | None ->
+                ()
+            | Some config ->
+                let beforeAt, afterAt =
+                    splitComponentsAtIdent "at" (nonWhitespaceComponents config)
+                for value in beforeAt do
+                    match value with
+                    | CvIdent word ->
+                        match word.ToLowerInvariant() with
+                        | "circle" -> isCircle <- true
+                        | "ellipse" -> ()
+                        | "closest-side" | "closest-corner" | "farthest-side" | "farthest-corner" as size ->
+                            sizeKeyword <- size
+                        | _ ->
+                            ok <- false
+                    | _ ->
+                        match lengthPxFromComponent value with
+                        | Some px -> explicitRadiusPx <- Some px
+                        | None -> ok <- false
+                match afterAt with
+                | [] ->
+                    ()
+                | xValue :: tail ->
+                    match positionPctFromComponent xValue with
+                    | Some x -> atX <- x
+                    | None -> ok <- false
+                    match tail with
+                    | yValue :: _ ->
+                        match positionPctFromComponent yValue with
+                        | Some y -> atY <- y
+                        | None -> ok <- false
+                    | [] ->
+                        ()
+
+            if not ok then
+                None
+            else
+                match tryGradientStopsFromComponents false stopParts with
+                | None ->
+                    None
+                | Some stops ->
+                    let radiusPx =
+                        match explicitRadiusPx with
+                        | Some _ -> explicitRadiusPx
+                        | None ->
+                            stops
+                            |> List.choose (fun stop -> stop.PositionPx)
+                            |> function
+                               | [] -> None
+                               | values -> Some (List.max values)
+                    let stops =
+                        match radiusPx, explicitRadiusPx with
+                        | Some radius, None when radius > 0.0 ->
+                            stops
+                            |> List.map (fun stop ->
+                                match stop.PositionPx with
+                                | Some px -> { stop with Position = Some (px / radius); PositionPx = None }
+                                | None -> stop)
+                        | _ ->
+                            stops
+                    Some (RadialGradientValue(isCircle, atX, atY, sizeKeyword, radiusPx, stops, repeating))
+
+let private tryConicGradientFromComponents (name: string) (args: ComponentValue list) =
+    let lowerName = name.ToLowerInvariant()
+    let repeating =
+        lowerName = "repeating-conic-gradient"
+    if lowerName <> "conic-gradient" && not repeating then
+        None
+    else
+        let parts =
+            splitComponentValuesOnCommas args
+            |> List.map trimComponentWhitespace
+        match parts with
+        | [] ->
+            None
+        | first :: rest ->
+            let firstTokens = nonWhitespaceComponents first
+            let firstHasConfig =
+                firstTokens
+                |> List.exists (function
+                    | CvIdent word ->
+                        let lower = word.ToLowerInvariant()
+                        lower = "from" || lower = "at"
+                    | _ -> false)
+            let configPart, stopParts =
+                if firstHasConfig && not (componentPartStartsWithColor first) then
+                    Some first, rest
+                else
+                    None, parts
+
+            let mutable fromAngle = 0.0
+            let mutable atX = 50.0
+            let mutable atY = 50.0
+            let mutable ok = true
+
+            match configPart with
+            | None ->
+                ()
+            | Some config ->
+                let tokens = nonWhitespaceComponents config |> List.toArray
+                let mutable i = 0
+                while ok && i < tokens.Length do
+                    match tokens.[i] with
+                    | CvIdent word when word.ToLowerInvariant() = "from" && i + 1 < tokens.Length ->
+                        match tryAngleFromComponentValues [tokens.[i + 1]] with
+                        | Some angle ->
+                            fromAngle <- angle
+                            i <- i + 2
+                        | None ->
+                            ok <- false
+                    | CvIdent word when word.ToLowerInvariant() = "at" ->
+                        if i + 1 < tokens.Length then
+                            match positionPctFromComponent tokens.[i + 1] with
+                            | Some x -> atX <- x
+                            | None -> ok <- false
+                        if ok && i + 2 < tokens.Length then
+                            match positionPctFromComponent tokens.[i + 2] with
+                            | Some y -> atY <- y
+                            | None -> ok <- false
+                        i <- tokens.Length
+                    | _ ->
+                        ok <- false
+
+            if not ok then
+                None
+            else
+                match tryGradientStopsFromComponents true stopParts with
+                | Some stops -> Some (ConicGradientValue(fromAngle, atX, atY, stops, repeating))
+                | None -> None
+
+let private tryGradientValueComponents (values: ComponentValue list) =
+    let parseLayer part =
+        match trimComponentWhitespace part with
+        | [CvFunction (name, args)] ->
+            match tryLinearGradientFromComponents name args with
+            | Some gradient -> Some gradient
+            | None ->
+                match tryRadialGradientFromComponents name args with
+                | Some gradient -> Some gradient
+                | None -> tryConicGradientFromComponents name args
+        | _ ->
+            None
+    let parts = splitComponentValuesOnCommas values
+    let layers = parts |> List.choose parseLayer
+    if layers.Length = parts.Length then
+        match layers with
+        | [] -> None
+        | [single] -> Some (Gradient single)
+        | many -> Some (Gradients many)
+    else
+        None
+
+let private tryParseValueComponents (values: ComponentValue list) : Value option =
+    let values = trimComponentWhitespace values
+    match tryGradientValueComponents values with
+    | Some value ->
+        Some value
+    | None ->
+        match values with
+        | [CvFunction (name, args)] ->
+            match tryColorFromComponentValues values with
+            | Some (r, g, b, a) ->
+                Some (Color (r, g, b, a))
+            | None ->
+                parseMathFunctionComponents name args
+                |> Option.map Calc
+        | [CvDimension (num, _, unit)] ->
+            Some (Length (num, unit))
+        | [CvNumber (num, _)] ->
+            Some (Length (num, ""))
+        | [CvPercentage (num, _)] ->
+            Some (Length (num, "%"))
+        | [CvDelim "-"; CvDimension (num, _, unit)] ->
+            Some (Length (-num, unit))
+        | [CvDelim "-"; CvNumber (num, _)] ->
+            Some (Length (-num, ""))
+        | [CvDelim "-"; CvPercentage (num, _)] ->
+            Some (Length (-num, "%"))
+        | [CvHash hex] ->
+            parseColorValue ("#" + hex)
+            |> Option.map (fun (r, g, b, a) -> Color (r, g, b, a))
+        | [CvIdent name] ->
+            let lower = name.ToLowerInvariant()
+            if lower = "currentcolor" then
+                Some CurrentColor
+            else
+                match Map.tryFind lower namedColors with
+                | Some (r, g, b, a) -> Some (Color (r, g, b, a))
+                | None -> Some (Keyword name)
+        | _ ->
+            None
 
 let parseValueFromComponents (values: ComponentValue list) : Value =
     match tryParseValueComponents values with
@@ -3201,7 +3702,7 @@ and private parseNthPseudoClass state name =
             |> List.rev
             |> List.choose (function
                 | TIdent s -> Some s
-                | TNumber n -> Some (string (int n))
+                | TNumber (n, _) -> Some (string (int n))
                 | TPlus -> Some "+"   // keep An+B signs (e.g. 2n + 1, -n+3)
                 | TMinus -> Some "-"
                 | _ -> None)
@@ -3218,7 +3719,7 @@ and private parseNthPseudoClass state name =
 and private selectorTokenText = function
     | TIdent s -> s
     | THash (s, _) -> "#" + s
-    | TNumber n -> n.ToString(System.Globalization.CultureInfo.InvariantCulture)
+    | TNumber (_, raw) -> raw
     | TDot -> "."
     | TStar -> "*"
     | TComma -> ","
@@ -3572,7 +4073,7 @@ and private parseRuleBodyWithNesting state : Declaration list * StyleSheetItem l
                 qTokens |> List.rev
                 |> List.choose (function
                     | TIdent s -> Some s
-                    | TNumber n -> Some (string n)
+                    | TNumber (_, raw) -> Some raw
                     | TColon -> Some ":"
                     | TLParen -> Some "("
                     | TRParen -> Some ")"
@@ -3803,7 +4304,7 @@ and private parseMediaRule state =
         let part =
             match cssAdvanceToken state with
             | TIdent s -> s
-            | TNumber n -> string n
+            | TNumber (_, raw) -> raw
             | TColon -> ":"
             | THash (h, _) -> "#" + h
             | TString s -> s
@@ -3868,7 +4369,7 @@ and private parseSupportsRule state =
     let tokenText = function
         | TIdent s -> s
         | THash (h, _) -> "#" + h
-        | TNumber n -> fmtCssNumber n
+        | TNumber (_, raw) -> raw
         | TDot -> "."
         | TStar -> "*"
         | TComma -> ","
@@ -3932,7 +4433,7 @@ and private parsePropertyRule state =
 and private importPreludeTokenText = function
     | TIdent s -> s
     | THash (h, _) -> "#" + h
-    | TNumber n -> fmtCssNumber n
+    | TNumber (_, raw) -> raw
     | TDot -> "."
     | TStar -> "*"
     | TComma -> ","
@@ -4063,7 +4564,7 @@ and private parseContainerRule state =
         let part =
             match cssAdvanceToken state with
             | TIdent s -> s
-            | TNumber n -> string n
+            | TNumber (_, raw) -> raw
             | TColon -> ":"
             | TGt -> ">"  // bare `>` in a container range, e.g. (width > 400px)
             | TLParen -> "("
@@ -4102,7 +4603,7 @@ and private parseKeyframesRule state =
             | TIdent "to" ->
                 cssAdvanceToken state |> ignore
                 selectors <- To :: selectors
-            | TNumber n ->
+            | TNumber (n, _) ->
                 cssAdvanceToken state |> ignore
                 cssMatchTok state TPercent |> ignore
                 selectors <- Percentage n :: selectors
@@ -4469,6 +4970,41 @@ let parseLinearGradientBenchmarkShape (_css: string) =
 
 let parseLinearGradientValueBenchmarkShape (_css: string) =
     match parseValue "linear-gradient(to right, red 0%, blue 100%)" with
+    | Gradient _ -> 1
+    | Keyword _ -> 2
+    | _ -> 3
+
+let splitRadialGradientPartsBenchmarkShape (_css: string) =
+    let parts = splitTopLevelCommas "radial-gradient(circle at 25% 75%, red 0%, blue 100%)"
+    parts.Length
+
+let parseRadialGradientBenchmarkShape (_css: string) =
+    match parseRadialGradient "radial-gradient(circle at 25% 75%, red 0%, blue 100%)" false with
+    | Some _ -> 1
+    | None -> 0
+
+let parseRadialGradientStatusBenchmarkShape (_css: string) =
+    let s = "radial-gradient(circle at 25% 75%, red 0%, blue 100%)"
+    let prefix = "radial-gradient("
+    let inner = s.Substring(prefix.Length, s.Length - prefix.Length - 1).Trim()
+    let parts = splitTopLevelCommas inner |> Array.toList
+    match parts with
+    | [] ->
+        1
+    | first :: rest ->
+        let firstWord =
+            first.Split(' ')
+            |> Array.filter (fun word -> word.Length > 0)
+            |> Array.tryHead
+            |> Option.defaultValue ""
+        let firstIsColor = parseColorValue firstWord |> Option.isSome
+        let stopParts =
+            if firstIsColor then parts else rest
+        let stops = parseGradientStops (String.concat ", " stopParts)
+        stops.Length * 100 + stopParts.Length * 10 + (if firstIsColor then 1 else 0)
+
+let parseRadialGradientValueBenchmarkShape (_css: string) =
+    match parseValue "radial-gradient(circle at 25% 75%, red 0%, blue 100%)" with
     | Gradient _ -> 1
     | Keyword _ -> 2
     | _ -> 3

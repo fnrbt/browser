@@ -10,7 +10,7 @@ Functional CPS and join-point research details live in `FUNCTIONAL-CPS-OPTIMIZAT
 - `JsNewArray` is only for JavaScript array semantics.
 - F# `T[]` is a fixed-length F# array/vector, not a resizable JS array.
 - F# `ResizeArray<T>` is a dynamic vector object/builder, not an F# array and
-  not a list. Current FCS lowering still uses a private JS-array-backed vector
+  not a list. Current F# lowering still uses a private JS-array-backed vector
   path for `ResizeArray` as temporary implementation debt; do not expose that as
   JS semantics or use it as proof for fixed F# arrays/lists.
 - F# lists are nil/cons values, not arrays.
@@ -53,7 +53,7 @@ Functional CPS and join-point research details live in `FUNCTIONAL-CPS-OPTIMIZAT
   number values. `RawFloat64Value` is a local F# scalar representation;
   `FloatValue` remains the tagged JS/F# number value. Tagged lowering is the
   default; raw float intrinsics are opt-in with
-  `JS_FCS_RAW_FLOAT_INTRINSICS=1`. Raw floats may use raw float intrinsics for
+  `JS_FSHARP_RAW_FLOAT_INTRINSICS=1`. Raw floats may use raw float intrinsics for
   arithmetic and comparisons, but they must be boxed before storage in F#
   aggregate slots or JS arrays, unboxed on shaped aggregate reads, and adapted
   at known direct F# call boundaries when caller and callee parameter shapes
@@ -62,9 +62,9 @@ Functional CPS and join-point research details live in `FUNCTIONAL-CPS-OPTIMIZAT
   builder storage internally. `for c in text` binds `CharValue`, `String.Split`
   overloads honor typed char separators/options, and `String.concat` over F#
   arrays/lists must not route through JS `Array.join`.
-- FCS-local closures must reach HighLang as named closure values, currently
+- F#-lowered local closures must reach HighLang as named closure values, currently
   through `HL.LetRec` plus closure creation. Do not emit raw `HL.Lambda` from
-  FCS lowering unless the downstream HighLang/CFG path has an explicit lambda
+  F# lowering unless the downstream HighLang/CFG path has an explicit lambda
   contract for it.
 - Current remaining debt: a dedicated `ResizeArray` physical layout. Its private
   builder path currently maps through JS array ABI helpers such as
@@ -77,16 +77,40 @@ Functional CPS and join-point research details live in `FUNCTIONAL-CPS-OPTIMIZAT
   F# data representation choice.
 - HighLang condition nodes carry language/representation intent. `HL.IfJsBool`
   branches on values already normalized to the JS boolean representation;
-  `HL.IfRawBool` is for typed F#/helper scalar booleans; `HL.IfJsTruthy` is for
-  JavaScript truthiness and must lower through explicit JS truthiness helpers.
-  The split is preserved through Core, CFG, CPS, Linear CPS, LowIR, and codegen
-  as `*JsBool`/`CaseJsBool` and `*RawBool`/`CaseRawBool` nodes.
+  `HL.IfFSharpBool` is for F# source booleans; `HL.IfRawBool` is for
+  helper/machine scalar booleans; `HL.IfJsTruthy` is for JavaScript truthiness
+  and must lower through explicit JS truthiness helpers. F# bool conditions may
+  collapse to raw `0`/`1` branches only at the HighLang-to-Core boundary, where
+  the representation contract is explicit. After that boundary, the split is
+  preserved through CFG, CPS, Linear CPS, LowIR, and codegen as
+  `*JsBool`/`CaseJsBool` and `*RawBool`/`CaseRawBool` nodes.
 - HighLang semantic-domain classification is now explicit for source-neutral,
   F#, JavaScript, shared ABI, runtime, and machine operations. CPS, Linear CPS,
   and LowIR primitive nodes expose the same classifier from their string builtin
   names and closed JS/machine primops. This is the current bridge while builtin
   metadata remains name-based; passes must still treat explicit JS structural
   nodes and JS-classified builtins as JavaScript semantics.
+- HighLang has no generic string-classified `Builtin` node. Builtin-like
+  operations that enter HighLang must use `SemanticBuiltin` with an explicit
+  semantic domain, operation name, and known/unknown result shape. Lower IR
+  legacy builtin nodes may still exist while their boundaries are cleaned up,
+  but HighLang frontends must not depend on a later pass guessing semantics from
+  a raw builtin string.
+- HighLang call sites must carry their ABI/source semantics explicitly as
+  `RuntimeCall`, `JsCall`, `FSharpCall`, or `WasmCall`. There is no generic
+  `HighLang.Call` node for a later pass to reinterpret; frontends must choose
+  the call form before entering shared HighLang optimization.
+- F# scalar predicates, integer arithmetic, bitwise operations, and shifts must enter HighLang as F#
+  semantic operations, not as source/library-shape-specific rewrites to generic
+  machine ops. `FSharpOp` currently carries typed integer comparisons and
+  integer binary arithmetic with width and signedness. Core expansion is still
+  a bridge, but the contract is that later optimization sees the
+  source-language operation explicitly instead of inferring it from final
+  identifier names or benchmark source layout.
+- F# scalar operator recognition must reject both raw and canonical local/value
+  bindings before producing `FSharpOp`. A bare final name such as
+  `op_LessThan`, `op_Addition`, `op_BitwiseAnd`, or `op_LeftShift` is not enough evidence: if the resolved
+  identity is a local function or other value, it remains an ordinary F# call.
 
 ## Pinned Contracts
 
@@ -97,7 +121,7 @@ Whole-program optimization may rewrite only data and calls private to the compil
 | Shared DOM/F# heap records | `DomNode`, shared hidden-slot field numbers, object/prototype identity | Do not reorder, retag, compact, remove, or privatize. |
 | Shared globals/prototypes | `document`, `window`, `__domRoot`, document-world prototypes | Treat as public roots. Do not DCE, rename, fold, or privatize through global reachability. |
 | Registered builtins/runtime entries | Builtin names, arities, effect metadata, managed callback addresses, snapshot registry entries | Use metadata for CSE/DCE/safepoints, but do not rewrite the ABI as private code. |
-| Runtime callbacks/exported interop values | DOM methods/properties, FCS exports, managed callbacks, public trampolines | Treat as escaping ABI boundaries; convert private data before crossing. |
+| Runtime callbacks/exported interop values | DOM methods/properties, CPS exports, managed callbacks, public trampolines | Treat as escaping ABI boundaries; convert private data before crossing. |
 | Private F# layout/parser data | Parser/layout records, DUs, tuples, options, arrays, cons lists, builders not reachable from pinned contracts | Eligible for scalar replacement, layout specialization, allocation sinking, and private representation changes. |
 
 Pinned reachability is transitive. If private data is stored into a shared DOM object/global, passed to a registered builtin without stronger metadata, captured by a callback, or returned through a public interop entry, it becomes shared from that point unless the pass inserts an explicit conversion.
@@ -108,7 +132,7 @@ The compiler-side carrier is `Js.IR.Types.ProgramOptimizationContract`. The defa
 
 | Stage | Use for | Avoid |
 |---|---|---|
-| FCS to HighLang | Preserve source type/representation intent; emit F#-named operations; preserve top-level sharing; recognize narrow source-proven static data or exact helper patterns. | Guessing representation from names, changing F# semantics, broad source inlining, or treating generic collections as static tables. |
+| F# to HighLang | Preserve source type/representation intent; emit F#-named operations; preserve top-level sharing; recognize narrow source-proven static data or exact helper patterns. | Guessing representation from names, changing F# semantics, broad source inlining, or treating generic collections as static tables. |
 | HighLang cleanup | Small semantic-preserving cleanup of lowering scaffolding and pure arithmetic identities. | Serious scalar replacement, CSE, allocation sinking, representation recovery, or broad helper inlining. |
 | SSA / CPS read-off | Phi minimality and dead-phi pruning before phis become continuation parameters. | Treating SSA phi cycles as meaningful continuation ABI. |
 | CPS optimizer | Pre-linearity administrative continuation cleanup, safe continuation forwarding/inlining, narrow parameter pruning, branch cleanup. | Optimizations that need linear order, allocation/use segments, backend register/copy facts, a real block/join graph, or local-function structure already erased by CoreToCFG extraction. |
@@ -121,30 +145,35 @@ The compiler-side carrier is `Js.IR.Types.ProgramOptimizationContract`. The defa
 
 - Keep serious local data optimization in linear CPS unless an earlier stage has unique typed source evidence.
 - Keep pass-specific lowering cleanups narrow and gated until measured on both CSS and HTML.
-- FCS-local scalar replacement may run before generic HighLang only when the
+- F# local scalar replacement may run before generic HighLang only when the
   source shape is exact and private. For example, a fresh OpenType reader tuple
   can be replaced by scalar `data/base/pos` locals only if all uses are private
   field reads or position updates and the value is not captured or escaped.
-- Do not rely on late `CpsLetRec` contification for current FCS parser local
+- Do not rely on late `CpsLetRec` contification for current F# parser local
   helpers. Preserve local function/join structure before CoreToCFG extraction
   or convert it into an explicit block/join graph.
 - Keep static literal data lowering source-proven and semantic: backend helpers may use compact tables, but user-visible results must be normal F# values.
-- Keep FCS numeric/string/char fast paths typed. Generic JS operations remain JS semantics.
+- Keep F# numeric/string/char fast paths typed. Generic JS operations remain JS semantics.
 - Keep `.fsproj` input expansion as source-order plumbing, not a semantic
   lowering pass. It may follow explicit project references and compile items,
   but it is not full MSBuild evaluation and should not be used as proof that all
   referenced code is reachable or private.
-- Do not use source-library or project-name substitutions to make FCS text stack
+- Do not use source-library or project-name substitutions to make F# text stack
   benchmarks pass. OpenType, Unicode, Shaper, Text.Engine, and layout source
   names must not mean different compiler semantics than ordinary F# source. If a
   source-specific probe is temporarily needed, name it
   `BENCHMARK_EXPERIMENT_*`, make it default-off, document the exact question and
   removal condition, and exclude it from yardstick rows until it has either been
   removed or converted into a generic typed/source-proof rule.
-- Runtime Unicode/UCD helpers such as `fcs_ucd_*` are allowed only behind an
-  explicit ABI boundary. FCS source names such as `Unicode.Ucd.*` must not be
+- Parser-local lowercase char predicate rewrites such as `isDigit`,
+  `isIdentStart`, `isIdentChar`, and `isAttrNameChar` are not F# language
+  semantics and must not lower by final name or parser source shape. Qualified
+  `System.Char`/`Char` predicates must use the typed member/operator gate
+  instead.
+- Runtime Unicode/UCD helpers such as `fsharp_ucd_*` are allowed only behind an
+  explicit ABI boundary. F# source names such as `Unicode.Ucd.*` must not be
   silently rewritten to those helpers.
-- Keep `CharValue` distinct from `IntValue` in FCS lowering. String indexing
+- Keep `CharValue` distinct from `IntValue` in F# lowering. String indexing
   yields a typed char; only typed chars may use `str_fromCharCode` for
   char-to-string conversion. Do not treat arbitrary ints, Smis, or JS values as
   chars.
@@ -159,13 +188,209 @@ The compiler-side carrier is `Js.IR.Types.ProgramOptimizationContract`. The defa
 - Keep F# scalar string conversion out of JS array helper conveniences. A
   one-element `JsNewArray` plus `method_arr_join` may produce a string-looking
   result, but it encodes JS array semantics and loses the F# scalar conversion
-  contract needed by parser/color code.
+  contract needed by parser/color code. F# array/list `ToString()` must also
+  not lower to JS `method_arr_join`; leave it as an ordinary member call until
+  real .NET array/list `ToString` semantics exist. `String.concat` and
+  `System.String.Join` over proven F# string collections must use the typed F#
+  traversal path, not JS `Array.join`.
 - Lower F# record updates through source-proven record-field copies and updates.
   If the record type or field set is not known, leave the case unsupported
   rather than guessing a JS object shape.
 - Tupled arguments for known .NET methods such as `Convert.ToByte(value, radix)`
-  must be expanded before method-specific lowering. This is a typed FCS method
+  must be expanded before method-specific lowering. This is a typed F# method
   rule, not a generic tuple rewrite or JS coercion rule.
+- Source member-call syntax must win over same-named union cases, enum cases,
+  static values, or local function fallbacks. In F# syntax, calls such as
+  `receiver.StartsWith(arg)` may arrive as a callable `LongIdent`; if the base
+  identifier is a local value, classify it as an instance/member call before
+  considering bare final-name resolution. Otherwise ordinary F# member calls can
+  silently become unrelated union literals when a wider source set makes a case
+  with the same name reachable. This recovery is a callable-path rule: do not
+  scan arbitrary application subtrees looking for identifiers when the callable
+  is not syntactically `DotGet` or qualified `LongIdent`.
+- Source constants and semantic constants are distinct namespaces in lowering
+  and shape inference. A source top-level constant whose qualified path happens
+  to look like `System.*`, `Microsoft.*`, `Array.*`, or another protected
+  semantic path must remain a source value when it is visible in the current
+  source scope; framework enum/static semantics require explicit semantic
+  metadata resolution after source lookup has failed. Exact source-owned storage
+  maps (`LocalValues`, `TopValues`, and `SourceConstants`) win before semantic
+  fallback. The broader `Values` shape map is shape evidence only; source
+  ownership in that map is carried separately by `SourceValueNames`, so reflected
+  member shapes can support type/return inference without shadowing semantic
+  metadata as if they were source bindings. Any lowering rule that needs proof
+  of a source-owned receiver or callable, including record field lookup and
+  record-path fallback lowering, local-function fallback classification, or
+  property set classification, must consult exact source storage or
+  `SourceValueNames` rather than raw `Values`. Refinement of unknown local
+  `HL.Var` shapes before typed member/property lowering, instance-method
+  lowering, or expected argument-shape inference follows the same rule:
+  shape-only `Values` metadata is not receiver ownership proof. Bare fallback
+  path and alias fallback lowering may still emit an unresolved `HL.Var`, but
+  they must not attach a concrete shape from raw `Values` unless the name is
+  source-owned. Shape inference for bare nonlocal identifiers and qualified
+  `LongIdent` fallbacks follows the same rule: an unresolved identifier or
+  dotted expression must not infer from raw `Values` unless the relevant name is
+  source-owned. Application result-shape inference may use local
+  `functionReturnShapes`, but any fallback into `Values` must also require
+  source ownership. Source-local identifiers and source callables shadow visible
+  source union cases during shape inference and application lowering; union case
+  inference/construction must not run before lexical local/source-callable
+  lookup for the same identifier.
+- Qualified external enum values are not suppressed by unrelated source union
+  cases that happen to share the same final case name. Source enum metadata and
+  exact source value storage still win first, and an exact qualified source union
+  case path still wins over external enum metadata; do not use global simple
+  union-case names as negative evidence for `System.*` enum values.
+- F# library/helper lowering consumes resolved callee semantic facts. Candidate
+  source names, canonical aliases, syntactic paths, opened-module paths, and
+  source-owned shadowing are resolved before application lowering; lowering arms
+  must not rebuild or mutate semantic facts from fresh name lists. Shape-only
+  `Values` metadata is not a source binding for this purpose either: tests or
+  probes that model source-owned shadowing must populate exact source ownership
+  carriers such as `SourceValueNames`, `LocalValues`, or `TopValues`. Source
+  union constructor inference and lowering carry the matched request name
+  alongside the simple case name; they must not rediscover the target union from
+  the final identifier after callee resolution.
+- Application lowering must use the resolved callee's `Resolution` to decide
+  whether a call is a source binding or a semantic library/helper call. Do not
+  recompute source-callable shadowing inside application dispatch from
+  `funcName`/`lastName` candidate lists; that answer belongs to callee
+  resolution, before intrinsic facts are consumed.
+- Application shape inference, local/top-level call-shape observation,
+  expected-shape application lowering, union-constructor probing, and normal
+  application lowering must all use the same resolved application callee path.
+  Do not let one stage see extra AST/callable aliases while another stage sees
+  only `expressionName` and a final identifier.
+- Applied-function shape inference for higher-order collection/pipeline
+  operators uses resolved source-callable candidates only. It may use
+  source-owned function return metadata for a named argument, but must not
+  consume `functionReturnShapes`, `Values`, or aliases for a semantic callable
+  just because the framework/helper path shares an exact or final name.
+- Once a call has a `ResolvedFSharpCallee`, intrinsic/helper dispatch should go
+  through the shared resolved-callee predicates and classifiers. Do not rebuild
+  local semantic-fact probes inside application lowering; source-binding
+  suppression belongs to the resolved-callee helper layer.
+- Function parameter-shape metadata is source-callable metadata. Exact-call
+  argument adaptation and under-application closure generation must first
+  resolve the application callee and require `SourceBindingCallee`; a final
+  syntactic name or same-suffix alias is not enough to activate
+  `FunctionParamShapes`.
+- Application return-shape and fallback call-shape lookup use the same resolved
+  source-callable candidate set. Do not build separate
+  `expressionName`/last-name/source-alias lists after callee resolution for
+  `functionReturnShapes`, `Values`, or `FunctionValue` return shapes, and do
+  not keep a final fallback that probes only `lastName` after all resolved
+  semantic/source checks have failed.
+- Fallback-call dispatch may ask whether a resolved source callable has
+  `FunctionValue` metadata, but it must ask through resolved source-callable
+  candidates. It must not probe `funcName` or `lastName` directly after callee
+  resolution; exact framework/helper names and final-name collisions remain
+  semantic unless the resolved callee is a source binding.
+- Local and top-level function parameter/return-shape inference follow the same
+  boundary. Direct recursive-call observations and higher-order observations
+  through collection combinators may record argument shapes only for resolved
+  source-callable targets; a semantic library/helper call with the same final
+  name as a source function must not feed shape inference.
+- Local numeric parameter inference follows the same call-resolution rule when
+  it looks for arithmetic, comparison, float-conversion, or integer-conversion
+  constraints. Resolve the application callee once and consume typed semantic
+  facts from that result; source-owned bindings such as a local `max` must not
+  become numeric operators because their spelling matches a core helper.
+- Collection callable-argument detection follows the same resolved-callee
+  boundary. Lambda syntax is callable by construction; named arguments must
+  resolve to source-callable function metadata before collection dispatch treats
+  them as higher-order source functions. Semantic framework/helper callables do
+  not become source callables because their final identifier matches local
+  metadata.
+- Static F# value references follow the same rule. Resolve source ownership,
+  canonical name, semantic name, and typed semantic facts into a single value
+  reference record before consuming constants, framework enum cases, or static
+  framework values. Consumers should take that resolved value-reference record
+  as their input; string-based helper entry points are compatibility wrappers
+  only. A source-owned value reference must make same-spelling semantic facts
+  inert.
+- Source alias maps must represent F# lexical visibility. Same-module, opened
+  module, and explicit/relative qualified aliases are valid; a globally unique
+  suffix such as bare `Some` must not make a nested
+  `Outer.Shadow.Some` source binding visible outside `Shadow`.
+- F# type-application lowering and shape inference follow the same rule. Generic
+  values such as `Array.empty<int>`, `List.empty<int>`, and `defaultof<int>`
+  may lower through semantic collection/default rules only when their resolved
+  callee is not a source binding; `TypeApp` must not run a separate
+  source-shadow scan from the final name.
+- Relative qualified F# type annotations such as `Nested.Type` are resolved
+  against the current/opened source modules before falling back to an
+  unqualified simple type alias. Duplicate simple type names must not collapse
+  annotated return shapes to the last collected type.
+- F# aggregate constructor builtins (`fsharp_record_new:*`,
+  `fsharp_union_new:*`) are explicit F# semantic operations. If a frontend path
+  has already emitted one and the local `LoweredExpr` shape is still unknown,
+  recover the result aggregate shape from that semantic builtin metadata rather
+  than from source syntax.
+- F# collection and string-builder helpers must keep F# semantic names through
+  HighLang even when the current runtime implementation aliases them to JS array
+  helpers. `fsharp_resize_array_push`, `fsharp_resize_array_set`,
+  `fsharp_resize_array_splice`, `fsharp_resize_array_index_of`, and
+  `fsharp_resize_array_index_of_from` are F# intrinsics. Shared array-backed
+  collection operations such as `Stack.Pop` must use F# semantic wrappers such
+  as `fsharp_array_backed_pop`; F# lowering must not emit `method_arr_push`,
+  `method_arr_pop`, `arr_set`, `method_arr_splice`, `method_arr_indexOf`,
+  `arr_len_smi`, or `runtime_length` directly for typed F#
+  resize-array/stack/string-split/string-builder operations.
+- HighLang condition semantics must remain explicit at construction time.
+  Generated/shared HighLang code must choose `rawBoolWhileLoop`,
+  `fsharpBoolWhileLoop`, `jsBoolValueWhileLoop`, or `jsTruthyWhileLoop`; the old
+  implicit `whileLoop`/`While` aliases are gone because they hid whether a loop
+  condition was a raw scalar bool, an F# bool, a tagged JS bool, or a JS
+  truthiness value.
+- Legacy string-classified HighLang builtins are boundary regression fixtures,
+  not a migration path inside the IR module. Production HighLang construction
+  must use semantic helper constructors (`fsharpBuiltin`,
+  `javaScriptFrontendBuiltin`, `runtimeBuiltin`, etc.) or typed semantic nodes;
+  any conversion from `HL.Builtin` to `HL.SemanticBuiltin` belongs in tests or
+  one-shot external migration tooling, not `compiler/IR/HighLang.fs`.
+- Qualified F# library operators must win over generic function-value fallback.
+  `List.collect f xs`, including piped or partially-applied forms where `f` is
+  already a lowered local recursive function value, must lower through list
+  collection semantics and must not survive as `fsharp_call(List.collect)`.
+  Bare local functions with collection-like names still shadow the library
+  operator; the rule is for qualified `List`/`Array`/`Seq`/`Map`/`Option`
+  operator syntax.
+- Set operators need the same resolved-identity treatment. `Set.union` may
+  lower through the private set/list representation only when the callable is
+  qualified or canonicalized to F# Set semantics. A local function named
+  `union`, even if it takes list-shaped values, remains an ordinary F# call.
+- Collection conversion names need resolved identity too. `Map.ofList` and
+  `Set.ofList` may lower through private map/set representations only from
+  qualified or canonical F# library calls; a local `ofList` function must not
+  acquire map or set semantics from its final identifier.
+- Array/list/seq conversion names follow the same rule. `List.toArray`,
+  `Array.ofList`, `Seq.toArray`, `Array.toList`, `List.ofArray`, `List.ofSeq`,
+  `Seq.toList`, `Array.toSeq`, `Seq.ofArray`, and `Seq.ofList` may use private
+  F# collection representations only when the callable is qualified or
+  canonicalized to those F# library identities. Local functions named
+  `toArray`, `toList`, `ofArray`, `ofSeq`, or `toSeq` must stay ordinary F#
+  calls even when their argument shapes look collection-like. Piped or
+  partially-applied conversion forms must use the same resolved callable
+  identity, not the bare final identifier.
+- Non-nullary F# DU constructors must lower as constructors before generic
+  fallback calls once member/record-call forms are ruled out. A single
+  tuple-valued argument whose element count matches the case field count is the
+  normal tupled-constructor form and must be split through typed tuple
+  projections, not captured as a free value named after the union case.
+- Source DU constructor lowering must consume resolved callee evidence. The
+  resolver may prove that a callable denotes a visible source union case using
+  source/canonical/raw syntactic/opened-module evidence, but application
+  lowering must not rediscover constructors from `lastName` plus arity. Keep the
+  matched request name alongside the simple case name so qualified constructors
+  keep their qualifier through overload/arity selection.
+- Entry type-shape collection must be driven by lexical/module scope evidence,
+  not by scanning arbitrary binding bodies for every identifier. Kept binding
+  modules, opened modules, and qualified type annotations are valid type-shape
+  reachability inputs; expression-body identifiers belong to value dependency
+  analysis and must not reintroduce broad type-shape contamination or compile
+  cost.
 - Keep pure/no-GC builtin metadata complete at every optimizer stage that uses
   it. Checked and unchecked F# string length/char helpers have the same
   no-effect fact; missing the unchecked variants silently blocks later cleanup.
@@ -332,17 +557,16 @@ The compiler-side carrier is `Js.IR.Types.ProgramOptimizationContract`. The defa
 - Do not route list head/tail, array indexing, or generic collection access through packed aggregate field shortcuts without a dedicated F# representation pass.
 - Do not treat `ArrayValue`, `ArrayBackedListValue`, or `ListValue` as proof
   of element type. The current scalar `ValueShape` does not carry element shape,
-  so collection indexing needs typed FCS evidence before returning anything
+  so collection indexing needs typed F# evidence before returning anything
   more specific than a compatibility fallback.
-- Do not inline parser/token/char helpers broadly when it clones control and field traffic into many call sites.
-- Keep parser-token helper lowering opt-in. The current
-  `JS_FCS_INLINE_PARSER_TOKEN_HELPERS=1` experiment grows CSS by about 32 KB
-  with no useful throughput gain, so repeated `cssAdvanceToken`/`htmlAdvanceToken`
-  calls should be addressed by representation/liveness/codegen work, not
-  source-helper cloning.
-- Do not enable broad FCS local-function shape inference from syntax alone.
+- Do not inline parser/token/char helpers broadly when it clones control and
+  field traffic into many call sites. Parser-token helper lowering by source
+  names such as `cssAdvanceToken`/`htmlAdvanceToken` has been removed; repeated
+  token-helper traffic should be addressed by representation/liveness/codegen
+  work, not source-helper cloning.
+- Do not enable broad F# local-function shape inference from syntax alone.
 - Do not disable typed top-level/local function shape evidence as a compile-speed
-  shortcut. FCS integer parameters and collection elements otherwise fall back to
+  shortcut. F# integer parameters and collection elements otherwise fall back to
   JS tagged-number untagging and corrupt raw F# integer semantics.
 - Do not treat builtin metadata as ownership metadata; pure/no-GC/read-only facts are not permission to privatize an ABI.
 - LowIR/codegen may fold exact private-F# SMI field update chains behind the
