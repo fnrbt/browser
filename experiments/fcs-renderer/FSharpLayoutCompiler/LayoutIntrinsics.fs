@@ -576,10 +576,31 @@ let useFSharpPrivateUnionCaseTests = LayoutEmit.useFSharpPrivateUnionCaseTests
 
 let useFSharpFastListFields = LayoutEmit.useFSharpFastListFields
 
+/// Keep float values in RAW 64-bit bits instead of boxing them on the heap. DEFAULT ON.
+///
+/// This is the representation lever, and it is the one that actually moves a row: boxmodel goes
+/// 26.6% -> 49.6% of .NET on the legacy front-end and 27.5% -> 48.3% on the typed one (best-of-3,
+/// 1,000,000 iterations, checksum 6323221539 == .NET on all four legs). Real types were NOT the
+/// lever -- typed/legacy is 1.03x boxed and 0.97x raw. Representation is.
+///
+/// It was previously default-off because raw float bits could leak into an aggregate slot without
+/// being boxed, which is a WRONG GC MASK -- the collector would trace a float payload as a
+/// pointer. That is now structurally handled: `aggregateSlotIsGcRoot` reports RawFloat64Value as
+/// a root precisely BECAUSE `aggregateSlotExprForShape` boxes it on the way into a slot, and the
+/// slot-bits/value distinction (listHeadSlotForShape vs listHeadValueForShape,
+/// listConsSlotBitsWithHeadShape) stops a slot-to-slot copy from boxing an already-boxed
+/// reference. One derivation, in LayoutEmit, for both front-ends.
+///
+/// Evidence for the flip: a 70-row three-way sweep (managed/legacy/typed) run with the flag off
+/// and on changes exactly ONE row's outcome, and it changes it from RED to GREEN -- `floor-float`
+/// was a typed silent miscompile (1427595 vs .NET 570795) that raw floats FIX. Zero rows regress
+/// on either front-end. 14/14 --check-fsharp-* suites pass.
+///
+/// Set JS_FSHARP_RAW_FLOAT_INTRINSICS=0 to fall back to boxed floats.
 let useFSharpRawFloatIntrinsics () =
     match Environment.GetEnvironmentVariable("JS_FSHARP_RAW_FLOAT_INTRINSICS") with
-    | "1" | "true" | "TRUE" -> true
-    | _ -> false
+    | "0" | "false" | "FALSE" -> false
+    | _ -> true
 
 let useFSharpCharPredicateBuiltins () =
     match Environment.GetEnvironmentVariable("JS_FSHARP_CHAR_PREDICATE_BUILTINS") with

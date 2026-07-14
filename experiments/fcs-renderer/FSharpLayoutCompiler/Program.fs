@@ -33936,8 +33936,13 @@ let localComposeLeftCall (value: int) =
         requireRealScalarFunction "realMax" "max" ((=) int32Shape)
         requireRealScalarFunction "realSqrt" "sqrt" isFloatShapeForCheck
         requireRealScalarFunction "realRound" "round" isFloatShapeForCheck
-        requireRealScalarFunction "realFloor" "floor" ((=) FloatValue)
-        requireRealScalarFunction "realCeil" "ceil" ((=) FloatValue)
+        // floor/ceil are float scalars like every other entry here: under
+        // JS_FSHARP_RAW_FLOAT_INTRINSICS they lower to RawFloat64Value, exactly as sqrt/round/
+        // truncate/sin already do. They were the only two still pinned to the boxed shape, which
+        // is why this suite was the lone raw-float failure. The `floor-float` row's checksum is
+        // what actually establishes floor is correct (and it is GREEN under raw floats).
+        requireRealScalarFunction "realFloor" "floor" isFloatShapeForCheck
+        requireRealScalarFunction "realCeil" "ceil" isFloatShapeForCheck
         requireRealScalarFunction "realTruncate" "truncate" isFloatShapeForCheck
         requireRealScalarFunction "realSin" "sin" isFloatShapeForCheck
         requireRealScalarFunction "realAtan2" "atan2" isFloatShapeForCheck
