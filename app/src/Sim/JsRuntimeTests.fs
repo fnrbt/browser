@@ -2029,45 +2029,49 @@ let private testJsIrAwaitMetadataMatchesByFunctionIdentity () =
         let sitesByFunction = Js.Compile.JsIRFrameState.collectAwaitSites jsir
         let sites =
             sitesByFunction
-            |> Seq.collect (fun kv -> kv.Value |> List.map (fun site -> site.SiteId, site.FunctionName, site.Safepoint.Pending))
-            |> Seq.sortBy (fun (siteId, _, _) -> siteId)
+            |> Seq.collect (fun kv -> kv.Value)
+            |> Seq.sortBy (fun site -> site.SiteId)
             |> Seq.toList
-        let scopeSites =
+        // Every safepoint is attributed to the JsIR FuncId that actually owns it.
+        let scopeOwners =
             scopes
             |> List.collect (fun scope ->
-                scope.AwaitSafepoints
-                |> List.choose (fun sp -> sp.SiteId |> Option.map (fun siteId -> siteId, scope.DebugName, sp.Pending)))
+                scope.AwaitSafepoints |> List.map (fun sp -> sp.SiteId, Some scope.FuncId, sp.Pending))
             |> List.sortBy (fun (siteId, _, _) -> siteId)
-        let outOfOrderScope =
-            scopes
-            |> List.tryFind (fun scope -> scope.DebugName <> "optionalCallAwait" && not scope.AwaitSafepoints.IsEmpty)
-        match outOfOrderScope, Map.tryFind "optionalCallAwait" sitesByFunction with
-        | Some anonScope, Some [outerSite] when sites.Length = scopeSites.Length && sites = scopeSites ->
-            Js.IR.FrameState.seedFunctionFrameMetadataScopes scopes
-            Js.IR.FrameState.enterFunctionFrameMetadataScope anonScope.DebugName true
-            let anonTaken = Js.IR.FrameState.tryTakeAwaitSafepoint()
-            Js.IR.FrameState.enterFunctionFrameMetadataScope "optionalCallAwait" true
-            let outerTaken = Js.IR.FrameState.tryTakeAwaitSafepoint()
-            Js.IR.FrameState.clearSeededMetadata()
-            let anonExpected = anonScope.AwaitSafepoints |> List.tryHead |> Option.bind (fun sp -> sp.SiteId)
-            let outerExpected = Some outerSite.SiteId
-            let anonActual = anonTaken |> Option.bind (fun sp -> sp.SiteId)
-            let outerActual = outerTaken |> Option.bind (fun sp -> sp.SiteId)
-            if anonActual = anonExpected && outerActual = outerExpected then
-                results <- results @ [{ Name = name; Passed = true; Message = "" }]
-                printfn "PASS"
-            else
-                let message = sprintf "expected anon=%A outer=%A, got anon=%A outer=%A" anonExpected outerExpected anonActual outerActual
-                results <- results @ [{ Name = name; Passed = false; Message = message }]
-                printfn "FAIL: %s" message
-        | _ ->
-            Js.IR.FrameState.clearSeededMetadata()
+        let expectedOwners =
+            sites |> List.map (fun site -> site.SiteId, site.FunctionOrdinal, site.Safepoint.Pending)
+        Js.IR.FrameState.seedFunctionFrameMetadataScopes scopes
+        // Lookup is by site id, so each site resolves to its own frame regardless of
+        // which scope is current and of any walk/emission order.
+        let resolved =
+            sites
+            |> List.map (fun site ->
+                Js.IR.FrameState.enterFunctionFrameMetadataScope [site.SiteId]
+                Js.IR.FrameState.tryAwaitSafepointForSite site.SiteId
+                |> Option.map (fun sp -> sp.SiteId, sp.Pending))
+        let expectedResolved = sites |> List.map (fun site -> Some(site.SiteId, site.Safepoint.Pending))
+        // A single emitted body may never carry sites of two different JsIR functions.
+        let siteOfEachFunction =
+            sites
+            |> List.groupBy (fun site -> site.FunctionOrdinal)
+            |> List.map (fun (_, group) -> (List.head group).SiteId)
+        let crossFunctionRejected =
+            match siteOfEachFunction with
+            | a :: b :: _ ->
+                try
+                    Js.IR.FrameState.enterFunctionFrameMetadataScope [a; b]
+                    false
+                with _ -> true
+            | _ -> false
+        Js.IR.FrameState.clearSeededMetadata()
+        if scopeOwners = expectedOwners && resolved = expectedResolved && crossFunctionRejected then
+            results <- results @ [{ Name = name; Passed = true; Message = "" }]
+            printfn "PASS"
+        else
             let message =
                 sprintf
-                    "unexpected sites=%A scopeSites=%A scopes=%A"
-                    sites
-                    scopeSites
-                    (scopes |> List.map (fun s -> s.DebugName, s.AwaitSafepoints.Length))
+                    "owners=%A expected=%A resolved=%A expectedResolved=%A crossFunctionRejected=%b"
+                    scopeOwners expectedOwners resolved expectedResolved crossFunctionRejected
             results <- results @ [{ Name = name; Passed = false; Message = message }]
             printfn "FAIL: %s" message
     with ex ->
