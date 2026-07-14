@@ -2559,6 +2559,7 @@ let private testInternalClosureCallUsesDirectAbiUnderJsConvention () =
                Params = [env; arg]
                HasThisParam = false
                HasEnvParam = true
+               IsJsEntry = false
                Body = L.LHalt(L.LVar arg) }]
           Main =
             L.LLetMakeClosure(
