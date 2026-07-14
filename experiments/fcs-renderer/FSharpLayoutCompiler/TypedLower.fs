@@ -459,12 +459,31 @@ and private lowerCall env (e: FSharpExpr) (objOpt: FSharpExpr option) (mfv: FSha
 // GC-root-coverage bugs). shapeOfFSharpType above now yields exactly the field shapes needed
 // to DERIVE the mask, so this is a mechanical next step - but it must be derived, not guessed.
 //
-// Doing it properly also wants the ~150 private emission helpers (fsharpRecordNew,
-// fsharpUnionNew, fsharpPackedFieldGet, compactUnionTag, ...) to be shared rather than
-// re-derived. They currently live in Program.fs, which compiles AFTER this file, so reuse
-// needs those helpers extracted into a shared module first - the same move LayoutShapes.fs
-// already made for ValueShape/IntSign. Re-deriving them here instead would reintroduce
-// exactly the drift this migration exists to remove.
+// The shared emitters now exist (LayoutEmit.fs), so wiring these up needs no new conventions.
+// Everything below is confirmed against the legacy front-end:
+//
+//   record new   LayoutEmit.fsharpRecordNewNamed name elems fieldIsRoot
+//                  elems in DECLARATION order; fieldIsRoot = fields |> map (shapeOfFSharpType
+//                  >> aggregateSlotIsGcRoot)
+//   record get   LayoutEmit.hiddenSlotGet recv (DomSchema.recordFieldSlot name fieldName)
+//   union new    LayoutEmit.fsharpUnionNewNamed union case (intLit (smi tag) :: elems) fieldIsRoot
+//                  (the helper prepends the tag slot's never-root flag itself)
+//   union tag    LayoutEmit.hiddenSlotGet recv (DomSchema.unionTagSlot union)
+//   union field  LayoutEmit.hiddenSlotGet recv (DomSchema.unionFieldSlot union case fieldName)
+//   tuple new    LayoutEmit.fsharpTupleNewWithMask elems fieldIsRoot
+//   tuple get    LayoutEmit.fsharpPackedFieldGetUnchecked recv index   (0-based INDEX, not a slot)
+//   array new    LayoutEmit.fsharpArrayNewWithMask elems fieldIsRoot
+//
+// CAREFUL - slots are NOT field indices. They are stable FNV hashes of
+// (kind, typeName, fieldName) computed by DomSchema, which is already a shared module.
+// Tuples are the exception: they are index-addressed (packed), not slot-addressed.
+//
+// CAREFUL - the F# list type is NOT lowered as a generic union. `x :: xs` and `[]` are
+// special-cased to fsharp_list_cons / the empty-list representation, and are read back with
+// the fsharp_list_head / fsharp_list_tail builtins. A NewUnionCase on
+// Microsoft.FSharp.Collections.FSharpList`1 must be routed there, not through
+// fsharpUnionNewNamed. Same for option, which has its own __FSharpOption representation with
+// an immediate-nullary fast path (useFSharpImmediateNullaryUnions).
 // ---------------------------------------------------------------------------
 
 /// Entry point used by Program.fs when JS_FSHARP_TYPED_FRONTEND=1.
