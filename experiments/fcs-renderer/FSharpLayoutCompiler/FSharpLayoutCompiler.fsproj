@@ -33,7 +33,9 @@
     <Compile Include="..\src\FSharpDirectLayoutBench.fs" />
     <Compile Include="..\src\FSharpHtmlLayoutBench.fs" />
     <Compile Include="..\src\FSharpSetConstructorBench.fs" />
+    <Compile Include="LayoutShapes.fs" />
     <Compile Include="TypedFrontend.fs" />
+    <Compile Include="TypedLower.fs" />
     <Compile Include="Program.fs" />
   </ItemGroup>
 

@@ -17,6 +17,7 @@ open Js.Asm.BackendInterface
 open Js.IR
 open Js.IR.Types
 open Js.IR.SemanticDomains
+open FSharpLayoutCompiler.LayoutShapes
 
 module HL = Js.IR.HighLang
 
@@ -54,52 +55,8 @@ type TypeShapes = {
     TypeAliases: Map<string, string>
 }
 
-type IntSign =
-    | Signed
-    | Unsigned
-
-type ValueShape =
-    | UnknownValue
-    | RecordValue of string
-    | GenericRecordValue of string * string list
-    | AnonRecordValue of (string * ValueShape) list
-    | UnionValue of string
-    | EnumValue of string
-    | IntValue of Width * IntSign
-    | CharValue
-    // Tagged JS/F# number value. Raw F# float64 bits use RawFloat64Value.
-    | FloatValue
-    | RawFloat64Value
-    | StringValue
-    | OptionValue of ValueShape
-    | ValueOptionValue of ValueShape
-    | ResultValue of ValueShape * ValueShape
-    | ChoiceValue of ValueShape list
-    | LazyValue of ValueShape
-    | TupleValue of ValueShape list
-    | ArrayValue of ValueShape
-    | Array2DValue of ValueShape
-    | JsArrayValue of ValueShape
-    | ResizeArrayValue of ValueShape
-    | DictionaryValue of ValueShape * ValueShape
-    | HashSetValue of ValueShape
-    | StackValue of ValueShape
-    | StringBuilderValue
-    | AssemblyValue
-    | MemoryStreamValue
-    | CompressionStreamValue
-    | ResourceStreamValue
-    | ClassValue of string * ValueShape list
-    | ArrayBackedListValue of ValueShape
-    | ListValue of ValueShape
-    | MapValue
-    | TypedMapValue of ValueShape * ValueShape
-    | StaticStringMapValue of helperName:string * valueShape:ValueShape
-    | FunctionValue of ValueShape list * ValueShape
-    | RegexMatchCollectionValue
-    | RegexGroupCollectionValue
-    | RegexMatchValue
-    | RegexGroupValue
+// IntSign and ValueShape now live in LayoutShapes.fs (moved verbatim) so that the
+// typed front-end, which is compiled before this file, can produce the same shapes.
 
 let rec private flattenCurriedFunctionShape =
     function
@@ -27862,6 +27819,9 @@ let private expandFSharpInputPaths paths =
 
 let private parseFSharpMany paths =
     let paths = expandFSharpInputPaths paths
+    // Record the corpus so the typed front-end can re-check exactly these inputs.
+    TypedLower.setSourcePaths paths
+    TypedLower.rawFloatEnabled <- useFSharpRawFloatIntrinsics
     match paths with
     | [path] -> parseFSharp path
     | _ ->
@@ -28996,6 +28956,14 @@ let private pruneSourceBindingsForEntry entryName (bindings: Binding list) =
             kept
 
 let private buildHighLangEntry parseTree entryName args =
+    if TypedLower.isEnabled () then
+        // Typed FCS front-end (JS_FSHARP_TYPED_FRONTEND=1). Same module post-processing as
+        // the legacy path, so only the lowering differs.
+        let module': HL.Module = { Main = TypedLower.buildEntryMain entryName args }
+        let module' = HighLangOptimize.optimizeModule module'
+        requireFSharpHighLangModule (sprintf "entry:%s" entryName) module'
+    else
+
     let parsedBindings =
         timeFSharpEntryPhase
             "collect-bindings"
