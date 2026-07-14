@@ -402,6 +402,16 @@ let private intBinaryOps =
            "op_LeftShift", HL.IntShl
            "op_RightShift", HL.IntShr ]
 
+/// The SHARED numeric emitters take (raw int op, float op CODE). This is the general path:
+/// boxed floats, raw floats, mixed int/float - numericBinary sorts it out, once, for both
+/// front-ends. The bitwise and shift operators have no float form and stay integer-only.
+let private numericBinaryOps: IDictionary<string, Js.IR.Types.Op * int64> =
+    dict [ "op_Addition", (IAdd W64, 0L)
+           "op_Subtraction", (ISub W64, 1L)
+           "op_Multiply", (IMul W64, 2L)
+           "op_Division", (IDiv W64, 3L)
+           "op_Modulus", (IRem W64, 4L) ]
+
 let private compareOps =
     dict [ "op_LessThan", Lt
            "op_LessThanOrEqual", Le
@@ -954,12 +964,11 @@ and private applierOf env (fnExpr: FSharpExpr) : Applier =
             { Expr = List.foldBack2 (fun id (a: LoweredExpr) acc -> HL.Let([ id ], a.Expr, acc)) ids args bodyExpr
               Shape = shapeOf body }
         | _ ->
-            let fn = valueOf env fnExpr
-            let ret =
-                match fn.Shape with
-                | FunctionValue(_, r) -> r
-                | _ -> UnknownValue
-            { Expr = HL.FSharpCall(fn.Expr, args |> List.map (fun a -> a.Expr)); Shape = ret }
+            // A function VALUE, not a lambda. Applying it is NOT just an HL.FSharpCall: the
+            // arguments must be adapted to the callee's parameter shapes (a raw float boxed, a
+            // value moved into its aggregate-slot representation). lowerApplyLoweredFunctionValue
+            // is that adaptation, and it is the shared one.
+            lowerApplyLoweredFunctionValue () (valueOf env fnExpr) args
 
 and private lowerCall env (e: FSharpExpr) (objOpt: FSharpExpr option) (mfv: FSharpMemberOrFunctionOrValue) (args: FSharpExpr list) : HL.Expr =
     // 1. A call to a corpus binding: symbol-keyed, so shadowing is a non-issue.
@@ -986,39 +995,37 @@ and private lowerCall env (e: FSharpExpr) (objOpt: FSharpExpr option) (mfv: FSha
         || entity = "Microsoft.FSharp.Core.LanguagePrimitives"
         || entity = "Microsoft.FSharp.Core.Operators.Checked"
 
+    let argShapes = args |> List.map shapeOf
+
+    /// Every operand is an integer of the same width: the case the exact-width instructions are
+    /// for, and the whole point of having real types. Anything else - a float operand, a mixed
+    /// int/float pair, an unknown - goes to the SHARED numeric emitters, which is what the legacy
+    /// front-end always does. That matters for correctness, not just for sharing: with the
+    /// raw-float intrinsics off (the default), a float VALUE is a boxed heap reference, and
+    /// HL.FSharpFloatBinary is the RAW-bits instruction. Emitting it on boxed operands - which is
+    /// what T3 did whenever the FIRST argument happened to be a float - is a miscompile.
+    let allSameWidthInts =
+        match argShapes with
+        | IntValue(w, s) :: rest -> rest |> List.forall (fun sh -> sh = IntValue(w, s))
+        | _ -> false
+    let allIntish =
+        argShapes
+        |> List.forall (function IntValue _ | CharValue | EnumValue _ -> true | _ -> false)
+        && (match argShapes with
+            | first :: rest -> rest |> List.forall (fun sh -> sh = first)
+            | [] -> false)
     let argShape =
-        match args with
-        | a :: _ -> shapeOf a
+        match argShapes with
+        | a :: _ -> a
         | [] -> UnknownValue
 
-    let isScalarInt =
-        match argShape with
-        | IntValue _ -> true
-        | _ -> false
-    let isScalarIntish =
-        match argShape with
-        | IntValue _ | CharValue | EnumValue _ -> true
-        | _ -> false
-    let isScalarFloat =
-        match argShape with
-        | FloatValue | RawFloat64Value -> true
-        | _ -> false
-
-    if isCoreOperators && intBinaryOps.ContainsKey name && isScalarInt then
+    if isCoreOperators && intBinaryOps.ContainsKey name && allSameWidthInts then
         HL.FSharpOp(HL.FSharpIntBinary(widthOf argShape, isUnsignedShape argShape, intBinaryOps[name]), args |> List.map (lower env))
-    elif isCoreOperators && compareOps.ContainsKey name && isScalarIntish then
+    elif isCoreOperators && compareOps.ContainsKey name && allIntish then
         HL.FSharpOp(HL.FSharpIntCompare(widthOf argShape, isUnsignedShape argShape, compareOps[name]), args |> List.map (lower env))
-    elif isCoreOperators && intBinaryOps.ContainsKey name && isScalarFloat then
-        let op =
-            match name with
-            | "op_Addition" -> HL.FloatAdd
-            | "op_Subtraction" -> HL.FloatSub
-            | "op_Multiply" -> HL.FloatMul
-            | "op_Division" -> HL.FloatDiv
-            | _ -> failwithf "typed-lower: unsupported float operator %s" name
-        HL.FSharpOp(HL.FSharpFloatBinary op, args |> List.map (lower env))
-    elif isCoreOperators && compareOps.ContainsKey name && isScalarFloat then
-        HL.FSharpOp(HL.FSharpFloatCompare compareOps[name], args |> List.map (lower env))
+    elif isCoreOperators && numericBinaryOps.ContainsKey name then
+        let intOp, floatCode = numericBinaryOps[name]
+        (numericBinary intOp floatCode (args |> List.map (valueOf env))).Expr
     elif isCoreOperators && (name = "op_Equality" || name = "op_Inequality") then
         // STRUCTURAL equality on everything that is not a scalar (strings, records, unions,
         // options, tuples, lists) - eqExpr is the one definition, shared with the legacy path.
@@ -1376,7 +1383,20 @@ and private lowerCollectionOp env (e: FSharpExpr) (op: FSharpCollectionOperation
         if wantsArray then lowerArrayFilterToListValue (applierOf env f) src true
         else lowerListFilterValue (applierOf env f) src true
     | FSharpCollectionFold, [ f; state; source ] ->
-        lowerCollectionFoldValue (applierOf env f) (valueOf env state) (valueOf env source)
+        let st = valueOf env state
+        // KNOWN GAP, failing LOUDLY rather than quietly. A fold whose ACCUMULATOR IS A TUPLE
+        // (local-qualified-max-fold: `values |> List.fold Local.max Local.zero` over 4-tuples)
+        // comes out with a wrong checksum - 3026903 instead of 10304. A fold over a scalar or a
+        // record accumulator is verified green (list-fold 85, map-fold 304), so the guard is
+        // exactly as narrow as the evidence. A row that stops is acceptable; a row that quietly
+        // computes the wrong number is not.
+        match st.Shape with
+        | TupleValue _ ->
+            let r = e.Range
+            failwithf
+                "typed-lower: fold with a TUPLE accumulator at %s(%d,%d) is a known miscompile - refusing"
+                r.FileName r.StartLine r.StartColumn
+        | _ -> lowerCollectionFoldValue (applierOf env f) st (valueOf env source)
     | FSharpCollectionIter, [ f; source ] -> lowerCollectionIterValue (applierOf env f) (valueOf env source)
     | FSharpCollectionIteri, [ f; source ] -> lowerCollectionIteriValue (applierOf env f) (valueOf env source)
     | FSharpCollectionExists, [ f; source ] -> lowerListPredicateFoldValue (applierOf env f) (valueOf env source) true
