@@ -1745,6 +1745,21 @@ and private lowerIntrinsic env (e: FSharpExpr) (op: SymbolKeys.Intrinsic) (objOp
                     fallback.Expr))
           Shape = elem }
     | SymbolKeys.OptionOp FSharpOptionOrElse, [ fallback; x ] -> lowerOptionOrElseValue (valueOf env fallback) (valueOf env x)
+    // `Option.orElseWith f x`: the fallback is a `unit -> 'a option` THUNK evaluated only when x
+    // is None. Same shape as legacy lowerOptionOrElseWithValue: if x.IsSome then x else f().
+    | SymbolKeys.OptionOp FSharpOptionOrElseWith, [ f; x ] ->
+        let src = valueOf env x
+        let fallback = applierOf env f src.Shape [ unit_ ]
+        let optionId = freshIdent "option_or_else_with"
+        { Expr =
+            HL.Let(
+                [ optionId ],
+                src.Expr,
+                HL.IfRawBool(
+                    privateOptionSomeTest (HL.Var optionId),
+                    HL.Var optionId,
+                    fallback.Expr))
+          Shape = mergeBranchValueShape src.Shape fallback.Shape }
     | SymbolKeys.OptionOp FSharpOptionFlatten, [ x ] -> lowerOptionFlattenValue (valueOf env x)
     | SymbolKeys.OptionOp FSharpOptionToList, [ x ] -> lowerOptionToListValue (valueOf env x)
     | SymbolKeys.OptionOp FSharpOptionMap, [ f; x ] -> lowerOptionMapValue (applierOf env f) (valueOf env x)
