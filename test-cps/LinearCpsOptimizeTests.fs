@@ -3,6 +3,7 @@ module TestCps.LinearCpsOptimizeTests
 open Js.IR.Ident
 open Js.IR.Linearity
 open Js.IR.Types
+open Js.IR.SemanticDomains
 
 module CPS = Js.IR.CpsConvert
 module HL = Js.IR.HighLang
@@ -27,7 +28,7 @@ let private cpsBuiltin domain name =
     CPS.CpsSemanticBuiltin(HL.semanticBuiltinRef domain name)
 
 let private fsharpCpsBuiltin name =
-    cpsBuiltin HL.FSharpSemantics name
+    cpsBuiltin FSharpSemantics name
 
 let private testCpsBuiltinRejectedBeforeLinearization () =
     let rejectsLegacy =
@@ -36,12 +37,12 @@ let private testCpsBuiltinRejectedBeforeLinearization () =
             false
         with _ ->
             true
-    let explicitPrim = linearizePrim (cpsBuiltin HL.JavaScriptSemantics "method_str_slice")
+    let explicitPrim = linearizePrim (cpsBuiltin JavaScriptSemantics "method_str_slice")
     expect
         "linear CPS rejects legacy CPS builtins and accepts explicit semantic primitives"
         (rejectsLegacy
          && (match explicitPrim with
-             | LSemanticBuiltin({ Domain = HL.JavaScriptSemantics; Name = "method_str_slice" }) ->
+             | LSemanticBuiltin({ Domain = JavaScriptSemantics; Name = "method_str_slice" }) ->
                  true
              | _ ->
                  false))
@@ -49,13 +50,13 @@ let private testCpsBuiltinRejectedBeforeLinearization () =
 let private testCpsSemanticBuiltinMismatchRejectedBeforeLinearization () =
     let mismatchRejected =
         try
-            linearizePrim (CPS.CpsSemanticBuiltin({ Domain = HL.JavaScriptSemantics; Name = "fsharp_array_len_smi" })) |> ignore
+            linearizePrim (CPS.CpsSemanticBuiltin({ Domain = JavaScriptSemantics; Name = "fsharp_array_len_smi" })) |> ignore
             false
         with _ ->
             true
     let validPreserved =
-        match linearizePrim (CPS.CpsSemanticBuiltin({ Domain = HL.FSharpSemantics; Name = "fsharp_array_len_smi" })) with
-        | LSemanticBuiltin({ Domain = HL.FSharpSemantics; Name = "fsharp_array_len_smi" }) -> true
+        match linearizePrim (CPS.CpsSemanticBuiltin({ Domain = FSharpSemantics; Name = "fsharp_array_len_smi" })) with
+        | LSemanticBuiltin({ Domain = FSharpSemantics; Name = "fsharp_array_len_smi" }) -> true
         | _ -> false
     expect
         "linear CPS rejects mismatched semantic builtin domains before linearization"

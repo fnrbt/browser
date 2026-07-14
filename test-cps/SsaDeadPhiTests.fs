@@ -5,6 +5,7 @@ open Js.IR.Ident
 open Js.IR.CFG
 open Js.IR.Dominators
 open Js.IR.SSA
+open Js.IR.SemanticDomains
 
 module HL = Js.IR.HighLang
 
@@ -102,14 +103,14 @@ let private testCfgAndSsaRejectLegacyBuiltins () =
             [input]
             0
             [
-                coreBlock 0 [SSemanticBuiltin(result, { Domain = HL.JavaScriptSemantics; Name = name }, [AVar input; AInt 0L; AInt 1L])] (THalt(AVar result))
+                coreBlock 0 [SSemanticBuiltin(result, { Domain = JavaScriptSemantics; Name = name }, [AVar input; AInt 0L; AInt 1L])] (THalt(AVar result))
             ]
 
     let entry = block 0 explicit
     expect
         "CFG/SSA reject legacy CFG builtins and preserve explicit semantic builtin domains"
         (cfgRejectsLegacy
-         && blockHasSemanticBuiltin HL.JavaScriptSemantics name entry
+         && blockHasSemanticBuiltin JavaScriptSemantics name entry
          && not (blockHasLegacyBuiltin name entry))
 
 let runAll () =

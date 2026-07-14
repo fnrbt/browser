@@ -4,6 +4,7 @@ open System
 open Js.IR
 open Js.IR.Types
 open Js.IR.Ident
+open Js.IR.SemanticDomains
 
 module HL = Js.IR.HighLang
 module C = Js.IR.Core
@@ -151,7 +152,7 @@ let private testLowercaseLiteralTestRewrite () =
             [lower],
             semantic domain lowerBuiltin [semantic domain trimBuiltin [HL.Var input]],
             HL.IfRawBool(
-                semantic HL.FSharpSemantics "fsharp_string_starts_with_lit" (literalStringArgs (HL.Var lower) "rgb("),
+                semantic FSharpSemantics "fsharp_string_starts_with_lit" (literalStringArgs (HL.Var lower) "rgb("),
                 intLit 1L,
                 intLit 0L))
 
@@ -159,13 +160,13 @@ let private testLowercaseLiteralTestRewrite () =
     System.Environment.SetEnvironmentVariable("JS_HL_LOWERCASE_LITERAL_TESTS", "1")
     let optimizedJs =
         try
-            HighLangOptimize.optimizeExpr (makeExpr HL.JavaScriptSemantics "method_str_toLowerCase" "method_str_trim")
+            HighLangOptimize.optimizeExpr (makeExpr JavaScriptSemantics "method_str_toLowerCase" "method_str_trim")
         finally
             System.Environment.SetEnvironmentVariable("JS_HL_LOWERCASE_LITERAL_TESTS", oldGate)
     System.Environment.SetEnvironmentVariable("JS_HL_LOWERCASE_LITERAL_TESTS", "1")
     let optimizedFSharp =
         try
-            HighLangOptimize.optimizeExpr (makeExpr HL.FSharpSemantics "fsharp_string_to_lower" "fsharp_string_trim")
+            HighLangOptimize.optimizeExpr (makeExpr FSharpSemantics "fsharp_string_to_lower" "fsharp_string_trim")
         finally
             System.Environment.SetEnvironmentVariable("JS_HL_LOWERCASE_LITERAL_TESTS", oldGate)
     expect
@@ -323,9 +324,9 @@ let private testWhileHelpersRequireExplicitConditionSemantics () =
     let jsTruthyBranch =
         match coreJsTruthy.Main with
         | C.TLoop(C.TSeq(_, C.TIfJsBool(_, _, _))) ->
-            coreTermContainsSemanticBuiltin HL.JavaScriptSemantics "js_not" coreJsTruthy.Main
+            coreTermContainsSemanticBuiltin JavaScriptSemantics "js_not" coreJsTruthy.Main
         | C.TLoop(C.TIfJsBool(_, _, _)) ->
-            coreTermContainsSemanticBuiltin HL.JavaScriptSemantics "js_not" coreJsTruthy.Main
+            coreTermContainsSemanticBuiltin JavaScriptSemantics "js_not" coreJsTruthy.Main
         | _ -> false
     let rawBranch =
         match coreRaw.Main with
@@ -337,7 +338,7 @@ let private testWhileHelpersRequireExplicitConditionSemantics () =
         HL.validateSemantics HL.javaScriptSemanticValidationOptions fsharpLoop
         |> List.exists (fun warning ->
             warning.Kind = HL.DisallowedSemanticDomain
-            && warning.Domain = Some HL.FSharpSemantics
+            && warning.Domain = Some FSharpSemantics
             && warning.Node = "IfFSharpBool")
     expect
         "while helpers require explicit condition semantics"
@@ -397,8 +398,8 @@ let private testSemanticDomainClassifierKeepsLanguageBoundariesVisible () =
             true
     expect
         "HighLang semantic classifier distinguishes JS, F#, shared ABI, and machine ops"
-        (HL.exprNodeSemanticDomain (HL.JsArrayGet(HL.Var obj, intLit 0L)) = HL.JavaScriptSemantics
-         && HL.exprNodeSemanticDomain (HL.JsCall(HL.Var (src "helper"), [])) = HL.JavaScriptSemantics
+        (HL.exprNodeSemanticDomain (HL.JsArrayGet(HL.Var obj, intLit 0L)) = JavaScriptSemantics
+         && HL.exprNodeSemanticDomain (HL.JsCall(HL.Var (src "helper"), [])) = JavaScriptSemantics
          && Js.IR.BuiltinMetadata.semanticDomain "method_str_slice" = Js.IR.SemanticDomains.JavaScriptSemantics
          && Js.IR.BuiltinMetadata.semanticDomain "method_str_notARealHelper" = Js.IR.SemanticDomains.UnknownSemantics
          && Js.IR.BuiltinMetadata.semanticDomain "arr_not_a_real_helper" = Js.IR.SemanticDomains.UnknownSemantics
@@ -548,41 +549,41 @@ let private testSemanticDomainClassifierKeepsLanguageBoundariesVisible () =
          && Js.IR.BuiltinMetadata.resultRootKind "dom_node_id" = Js.IR.BuiltinMetadata.ResultRootUnknown
          && Js.IR.BuiltinMetadata.resultRootKind "fsharp_static_string_pair_set_contains:html" = Js.IR.BuiltinMetadata.ResultIsNonRoot
          && Js.IR.BuiltinMetadata.resultRootKind "fsharp_static_string_string_map_tryfind:entities" = Js.IR.BuiltinMetadata.ResultRootUnknown
-         && HL.builtinSemanticDomain "method_str_slice" = HL.JavaScriptSemantics
-         && HL.builtinSemanticDomain "math_floor" = HL.JavaScriptSemantics
-         && HL.builtinSemanticDomain "fsharp_float_floor" = HL.FSharpSemantics
-         && HL.builtinSemanticDomain "number_to_int_raw" = HL.JavaScriptSemantics
-         && HL.builtinSemanticDomain "fsharp_float_to_int_raw" = HL.FSharpSemantics
-         && HL.builtinSemanticDomain "fsharp_float_box_raw" = HL.FSharpSemantics
-         && HL.builtinSemanticDomain "fsharp_float_from_value_raw" = HL.FSharpSemantics
-         && HL.builtinSemanticDomain "fsharp_float_parse_ok_raw" = HL.FSharpSemantics
-         && HL.builtinSemanticDomain "fsharp_float_to_string" = HL.FSharpSemantics
-         && HL.builtinSemanticDomain "fsharp_int64_parse_raw" = HL.FSharpSemantics
-         && HL.builtinSemanticDomain "fsharp_int64_parse_radix_raw" = HL.FSharpSemantics
-         && HL.builtinSemanticDomain "fsharp_int64_parse_ok_raw" = HL.FSharpSemantics
-         && HL.builtinSemanticDomain "fsharp_int64_parse_radix_ok_raw" = HL.FSharpSemantics
-         && HL.builtinSemanticDomain "fsharp_uint64_parse_ok_raw" = HL.FSharpSemantics
-         && HL.builtinSemanticDomain "fsharp_uint64_parse_radix_ok_raw" = HL.FSharpSemantics
-         && HL.builtinSemanticDomain "fsharp_array_new:gc=1" = HL.FSharpSemantics
-         && HL.builtinSemanticDomain "fsharp_array_backed_pop" = HL.FSharpSemantics
-         && HL.builtinSemanticDomain "fsharp_resize_array_push" = HL.FSharpSemantics
-         && HL.builtinSemanticDomain "fsharp_resize_array_index_of" = HL.FSharpSemantics
-         && HL.builtinSemanticDomain "fsharp_resize_array_index_of_from" = HL.FSharpSemantics
-         && HL.builtinSemanticDomain "fsharp_resize_array_splice" = HL.FSharpSemantics
-         && HL.builtinSemanticDomain "fsharp_future_helper" = HL.FSharpSemantics
-         && HL.builtinSemanticDomain "fsharp_not_registered_helper" = HL.UnknownSemantics
-         && HL.builtinSemanticDomain "NewRecord" = HL.SourceNeutralSemantics
-         && HL.exprNodeSemanticDomain (HL.sourceNeutralBuiltin "NewRecord" []) = HL.SourceNeutralSemantics
-         && HL.builtinSemanticDomain "fsharp_dom_get_text_content" = HL.SharedAbiSemantics
-         && HL.builtinSemanticDomain "unknown_scalar_helper" = HL.UnknownSemantics
-         && HL.builtinSemanticDomain "hidden_slot_get" = HL.SharedAbiSemantics
-         && HL.builtinSemanticDomain "regex_compile" = HL.JavaScriptSemantics
-         && HL.builtinSemanticDomain "regex_match_all" = HL.JavaScriptSemantics
-         && HL.builtinSemanticDomain "symbol_alloc" = HL.JavaScriptSemantics
-         && HL.builtinSemanticDomain "invoke_accessor_getter" = HL.JavaScriptSemantics
-         && HL.builtinSemanticDomain "objDefineOwnPropertyByNameFlags" = HL.JavaScriptSemantics
-         && HL.builtinSemanticDomain "AllocPtr" = HL.RuntimeSemantics
-         && HL.builtinSemanticDomain "runtime_scratch_root0" = HL.RuntimeSemantics
+         && HL.builtinSemanticDomain "method_str_slice" = JavaScriptSemantics
+         && HL.builtinSemanticDomain "math_floor" = JavaScriptSemantics
+         && HL.builtinSemanticDomain "fsharp_float_floor" = FSharpSemantics
+         && HL.builtinSemanticDomain "number_to_int_raw" = JavaScriptSemantics
+         && HL.builtinSemanticDomain "fsharp_float_to_int_raw" = FSharpSemantics
+         && HL.builtinSemanticDomain "fsharp_float_box_raw" = FSharpSemantics
+         && HL.builtinSemanticDomain "fsharp_float_from_value_raw" = FSharpSemantics
+         && HL.builtinSemanticDomain "fsharp_float_parse_ok_raw" = FSharpSemantics
+         && HL.builtinSemanticDomain "fsharp_float_to_string" = FSharpSemantics
+         && HL.builtinSemanticDomain "fsharp_int64_parse_raw" = FSharpSemantics
+         && HL.builtinSemanticDomain "fsharp_int64_parse_radix_raw" = FSharpSemantics
+         && HL.builtinSemanticDomain "fsharp_int64_parse_ok_raw" = FSharpSemantics
+         && HL.builtinSemanticDomain "fsharp_int64_parse_radix_ok_raw" = FSharpSemantics
+         && HL.builtinSemanticDomain "fsharp_uint64_parse_ok_raw" = FSharpSemantics
+         && HL.builtinSemanticDomain "fsharp_uint64_parse_radix_ok_raw" = FSharpSemantics
+         && HL.builtinSemanticDomain "fsharp_array_new:gc=1" = FSharpSemantics
+         && HL.builtinSemanticDomain "fsharp_array_backed_pop" = FSharpSemantics
+         && HL.builtinSemanticDomain "fsharp_resize_array_push" = FSharpSemantics
+         && HL.builtinSemanticDomain "fsharp_resize_array_index_of" = FSharpSemantics
+         && HL.builtinSemanticDomain "fsharp_resize_array_index_of_from" = FSharpSemantics
+         && HL.builtinSemanticDomain "fsharp_resize_array_splice" = FSharpSemantics
+         && HL.builtinSemanticDomain "fsharp_future_helper" = FSharpSemantics
+         && HL.builtinSemanticDomain "fsharp_not_registered_helper" = UnknownSemantics
+         && HL.builtinSemanticDomain "NewRecord" = SourceNeutralSemantics
+         && HL.exprNodeSemanticDomain (HL.sourceNeutralBuiltin "NewRecord" []) = SourceNeutralSemantics
+         && HL.builtinSemanticDomain "fsharp_dom_get_text_content" = SharedAbiSemantics
+         && HL.builtinSemanticDomain "unknown_scalar_helper" = UnknownSemantics
+         && HL.builtinSemanticDomain "hidden_slot_get" = SharedAbiSemantics
+         && HL.builtinSemanticDomain "regex_compile" = JavaScriptSemantics
+         && HL.builtinSemanticDomain "regex_match_all" = JavaScriptSemantics
+         && HL.builtinSemanticDomain "symbol_alloc" = JavaScriptSemantics
+         && HL.builtinSemanticDomain "invoke_accessor_getter" = JavaScriptSemantics
+         && HL.builtinSemanticDomain "objDefineOwnPropertyByNameFlags" = JavaScriptSemantics
+         && HL.builtinSemanticDomain "AllocPtr" = RuntimeSemantics
+         && HL.builtinSemanticDomain "runtime_scratch_root0" = RuntimeSemantics
          && throws (fun () -> HL.fsharpBuiltin "not_name_classified" [])
          && throws (fun () -> HL.javaScriptBuiltin "fsharp_not_registered_helper" [])
          && throws (fun () -> HL.fsharpBuiltin "NewRecord" [])
@@ -591,29 +592,29 @@ let private testSemanticDomainClassifierKeepsLanguageBoundariesVisible () =
          && throws (fun () -> HL.runtimeBuiltin "unknown_runtime_helper" [])
          && throws (fun () -> HL.sharedAbiBuiltin "AllocPtr" [])
          && throws (fun () -> HL.runtimeBuiltin "hidden_slot_get" [])
-         && HL.exprNodeSemanticDomain (HL.sharedAbiBuiltin "hidden_slot_get" [intLit 0L; intLit 0L]) = HL.SharedAbiSemantics
-             && HL.exprNodeSemanticDomain (HL.runtimeBuiltin "runtime_scratch_root0" []) = HL.RuntimeSemantics
-             && HL.exprNodeSemanticDomain (HL.FSharpCall(HL.Var (src "helper"), [])) = HL.FSharpSemantics
-             && HL.exprNodeSemanticDomain (HL.FSharpOp(HL.FSharpIntCompare(W32, false, Eq), [intLit 0L; intLit 1L])) = HL.FSharpSemantics
-             && HL.exprNodeSemanticDomain (HL.FSharpOp(HL.FSharpIntUnary(W32, false, HL.IntNeg), [intLit 0L])) = HL.FSharpSemantics
-             && HL.exprNodeSemanticDomain (HL.FSharpOp(HL.FSharpIntUnary(W32, false, HL.IntAbs), [intLit 0L])) = HL.FSharpSemantics
-             && HL.exprNodeSemanticDomain (HL.FSharpOp(HL.FSharpIntMinMax(W32, false, HL.IntMin), [intLit 0L; intLit 1L])) = HL.FSharpSemantics
-             && HL.exprNodeSemanticDomain (HL.FSharpOp(HL.FSharpBoolUnary HL.BoolNot, [intLit 0L])) = HL.FSharpSemantics
-             && HL.exprNodeSemanticDomain (HL.FSharpOp(HL.FSharpIntToFloat64(W32, false), [intLit 0L])) = HL.FSharpSemantics
-             && HL.exprNodeSemanticDomain (HL.FSharpOp(HL.FSharpFloatUnary HL.FloatNeg, [intLit 0L])) = HL.FSharpSemantics
-             && HL.exprNodeSemanticDomain (HL.FSharpOp(HL.FSharpFloatBinary HL.FloatAdd, [intLit 0L; intLit 1L])) = HL.FSharpSemantics
-             && HL.exprNodeSemanticDomain (HL.FSharpOp(HL.FSharpFloatCompare Eq, [intLit 0L; intLit 1L])) = HL.FSharpSemantics
-             && HL.exprNodeSemanticDomain (HL.FSharpOp(HL.FSharpFloatPredicate HL.FloatIsInfinity, [intLit 0L])) = HL.FSharpSemantics
-             && HL.exprNodeSemanticDomain (HL.FSharpOp(HL.FSharpFloatToInt64, [intLit 0L])) = HL.FSharpSemantics
-             && HL.exprNodeSemanticDomain (HL.FSharpOp(HL.FSharpFloatUnaryMath HL.FloatMathAcos, [intLit 0L])) = HL.FSharpSemantics
-             && HL.exprNodeSemanticDomain (HL.FSharpOp(HL.FSharpFloatUnaryMath HL.FloatMathRound, [intLit 0L])) = HL.FSharpSemantics
-             && HL.exprNodeSemanticDomain (HL.FSharpOp(HL.FSharpFloatUnaryMath HL.FloatMathAbs, [intLit 0L])) = HL.FSharpSemantics
-             && HL.exprNodeSemanticDomain (HL.FSharpOp(HL.FSharpFloatBinaryMath HL.FloatMathAtan2, [intLit 0L; intLit 1L])) = HL.FSharpSemantics
-             && HL.exprNodeSemanticDomain (HL.FSharpOp(HL.FSharpFloatBinaryMath HL.FloatMathPow, [intLit 0L; intLit 1L])) = HL.FSharpSemantics
-             && Set.contains HL.JavaScriptSemantics domains
-         && Set.contains HL.FSharpSemantics domains
-         && Set.contains HL.SharedAbiSemantics domains
-             && Set.contains HL.MachineSemantics domains)
+         && HL.exprNodeSemanticDomain (HL.sharedAbiBuiltin "hidden_slot_get" [intLit 0L; intLit 0L]) = SharedAbiSemantics
+             && HL.exprNodeSemanticDomain (HL.runtimeBuiltin "runtime_scratch_root0" []) = RuntimeSemantics
+             && HL.exprNodeSemanticDomain (HL.FSharpCall(HL.Var (src "helper"), [])) = FSharpSemantics
+             && HL.exprNodeSemanticDomain (HL.FSharpOp(HL.FSharpIntCompare(W32, false, Eq), [intLit 0L; intLit 1L])) = FSharpSemantics
+             && HL.exprNodeSemanticDomain (HL.FSharpOp(HL.FSharpIntUnary(W32, false, HL.IntNeg), [intLit 0L])) = FSharpSemantics
+             && HL.exprNodeSemanticDomain (HL.FSharpOp(HL.FSharpIntUnary(W32, false, HL.IntAbs), [intLit 0L])) = FSharpSemantics
+             && HL.exprNodeSemanticDomain (HL.FSharpOp(HL.FSharpIntMinMax(W32, false, HL.IntMin), [intLit 0L; intLit 1L])) = FSharpSemantics
+             && HL.exprNodeSemanticDomain (HL.FSharpOp(HL.FSharpBoolUnary HL.BoolNot, [intLit 0L])) = FSharpSemantics
+             && HL.exprNodeSemanticDomain (HL.FSharpOp(HL.FSharpIntToFloat64(W32, false), [intLit 0L])) = FSharpSemantics
+             && HL.exprNodeSemanticDomain (HL.FSharpOp(HL.FSharpFloatUnary HL.FloatNeg, [intLit 0L])) = FSharpSemantics
+             && HL.exprNodeSemanticDomain (HL.FSharpOp(HL.FSharpFloatBinary HL.FloatAdd, [intLit 0L; intLit 1L])) = FSharpSemantics
+             && HL.exprNodeSemanticDomain (HL.FSharpOp(HL.FSharpFloatCompare Eq, [intLit 0L; intLit 1L])) = FSharpSemantics
+             && HL.exprNodeSemanticDomain (HL.FSharpOp(HL.FSharpFloatPredicate HL.FloatIsInfinity, [intLit 0L])) = FSharpSemantics
+             && HL.exprNodeSemanticDomain (HL.FSharpOp(HL.FSharpFloatToInt64, [intLit 0L])) = FSharpSemantics
+             && HL.exprNodeSemanticDomain (HL.FSharpOp(HL.FSharpFloatUnaryMath HL.FloatMathAcos, [intLit 0L])) = FSharpSemantics
+             && HL.exprNodeSemanticDomain (HL.FSharpOp(HL.FSharpFloatUnaryMath HL.FloatMathRound, [intLit 0L])) = FSharpSemantics
+             && HL.exprNodeSemanticDomain (HL.FSharpOp(HL.FSharpFloatUnaryMath HL.FloatMathAbs, [intLit 0L])) = FSharpSemantics
+             && HL.exprNodeSemanticDomain (HL.FSharpOp(HL.FSharpFloatBinaryMath HL.FloatMathAtan2, [intLit 0L; intLit 1L])) = FSharpSemantics
+             && HL.exprNodeSemanticDomain (HL.FSharpOp(HL.FSharpFloatBinaryMath HL.FloatMathPow, [intLit 0L; intLit 1L])) = FSharpSemantics
+             && Set.contains JavaScriptSemantics domains
+         && Set.contains FSharpSemantics domains
+         && Set.contains SharedAbiSemantics domains
+             && Set.contains MachineSemantics domains)
 
 let private testJavaScriptFrontendBuiltinRejectsWrongOrUnknownDomains () =
     let throws f =
@@ -630,8 +631,8 @@ let private testJavaScriptFrontendBuiltinRejectsWrongOrUnknownDomains () =
         throws (fun () -> HL.javaScriptFrontendBuiltin "unknown_scalar_helper" [])
     expect
         "JS frontend builtin constructor preserves explicit domains and rejects source/unknown helpers"
-        (HL.exprNodeSemanticDomain jsHelper = HL.JavaScriptSemantics
-         && HL.exprNodeSemanticDomain sharedHelper = HL.SharedAbiSemantics
+        (HL.exprNodeSemanticDomain jsHelper = JavaScriptSemantics
+         && HL.exprNodeSemanticDomain sharedHelper = SharedAbiSemantics
          && sourceHelperRejected
          && unknownHelperRejected)
 
@@ -651,9 +652,9 @@ let private testFSharpFrontendBuiltinRejectsWrongOrUnknownDomains () =
         throws (fun () -> HL.fsharpFrontendBuiltin "unknown_scalar_helper" [])
     expect
         "F# frontend builtin constructor preserves explicit domains and rejects JS/unknown helpers"
-        (HL.exprNodeSemanticDomain sourceHelper = HL.FSharpSemantics
-         && HL.exprNodeSemanticDomain sharedHelper = HL.SharedAbiSemantics
-         && HL.exprNodeSemanticDomain runtimeHelper = HL.RuntimeSemantics
+        (HL.exprNodeSemanticDomain sourceHelper = FSharpSemantics
+         && HL.exprNodeSemanticDomain sharedHelper = SharedAbiSemantics
+         && HL.exprNodeSemanticDomain runtimeHelper = RuntimeSemantics
          && javaScriptHelperRejected
          && unknownHelperRejected)
 
@@ -664,11 +665,11 @@ let private testFSharpSemanticOpsSurviveHighLangOptimization () =
         HL.Seq(
             HL.FSharpCall(
                 HL.Var helper,
-                [HL.SemanticBuiltin({ Domain = HL.FSharpSemantics; Name = "fsharp_array_len_smi" }, [HL.Var arg])]),
+                [HL.SemanticBuiltin({ Domain = FSharpSemantics; Name = "fsharp_array_len_smi" }, [HL.Var arg])]),
             HL.FSharpOp(HL.FSharpIntCompare(W32, false, Lt), [intLit 1L; intLit 2L]))
     let optimized = HighLangOptimize.optimizeExpr expr
     match optimized with
-    | HL.Seq(HL.FSharpCall(HL.Var helper', [HL.SemanticBuiltin({ Domain = HL.FSharpSemantics; Name = "fsharp_array_len_smi" }, [HL.Var arg'])]), HL.FSharpOp(HL.FSharpIntCompare(W32, false, Lt), [HL.Lit(HL.LInt 1L); HL.Lit(HL.LInt 2L)])) ->
+    | HL.Seq(HL.FSharpCall(HL.Var helper', [HL.SemanticBuiltin({ Domain = FSharpSemantics; Name = "fsharp_array_len_smi" }, [HL.Var arg'])]), HL.FSharpOp(HL.FSharpIntCompare(W32, false, Lt), [HL.Lit(HL.LInt 1L); HL.Lit(HL.LInt 2L)])) ->
         expect
             "F# semantic call/op nodes survive HighLang optimization with explicit semantic builtin children"
             (helper' = helper && arg' = arg)
@@ -680,7 +681,7 @@ let private testFSharpSemanticOpsSurviveHighLangOptimization () =
 let private testSemanticValidationRejectsBuiltinDomainMismatch () =
     let arr = src "arr"
     let mismatched =
-        HL.SemanticBuiltin({ Domain = HL.JavaScriptSemantics; Name = "fsharp_array_len_smi" }, [HL.Var arr])
+        HL.SemanticBuiltin({ Domain = JavaScriptSemantics; Name = "fsharp_array_len_smi" }, [HL.Var arr])
     let correct =
         HL.fsharpBuiltin "fsharp_array_len_smi" [HL.Var arr]
     let mismatchWarnings =
@@ -691,7 +692,7 @@ let private testSemanticValidationRejectsBuiltinDomainMismatch () =
         mismatchWarnings
         |> List.exists (fun warning ->
             warning.Kind = HL.BuiltinSemanticDomainMismatch
-            && warning.Domain = Some HL.JavaScriptSemantics)
+            && warning.Domain = Some JavaScriptSemantics)
     let requireFails =
         try
             HL.requireSemantics HL.strictFSharpSemanticValidationOptions "builtin-domain-mismatch-test" mismatched |> ignore
@@ -712,10 +713,10 @@ let private testHighLangOptimizationRejectsSemanticBuiltinDomainMismatch () =
             HighLangOptimize.optimizeExpr
                 (HL.Let(
                     [lower],
-                    HL.SemanticBuiltin({ Domain = HL.JavaScriptSemantics; Name = "method_str_toLowerCase" }, [HL.Var input]),
+                    HL.SemanticBuiltin({ Domain = JavaScriptSemantics; Name = "method_str_toLowerCase" }, [HL.Var input]),
                     HL.IfRawBool(
                         HL.SemanticBuiltin(
-                            { Domain = HL.JavaScriptSemantics; Name = "fsharp_string_starts_with_lit" },
+                            { Domain = JavaScriptSemantics; Name = "fsharp_string_starts_with_lit" },
                             literalStringArgs (HL.Var lower) "rgb("),
                         intLit 1L,
                         intLit 0L)))
@@ -728,10 +729,10 @@ let private testHighLangOptimizationRejectsSemanticBuiltinDomainMismatch () =
             HighLangOptimize.optimizeExpr
                 (HL.Let(
                     [lower],
-                    HL.SemanticBuiltin({ Domain = HL.JavaScriptSemantics; Name = "method_str_toLowerCase" }, [HL.Var input]),
+                    HL.SemanticBuiltin({ Domain = JavaScriptSemantics; Name = "method_str_toLowerCase" }, [HL.Var input]),
                     HL.IfRawBool(
                         HL.SemanticBuiltin(
-                            { Domain = HL.FSharpSemantics; Name = "fsharp_string_starts_with_lit" },
+                            { Domain = FSharpSemantics; Name = "fsharp_string_starts_with_lit" },
                             literalStringArgs (HL.Var lower) "rgb("),
                         intLit 1L,
                         intLit 0L)))
@@ -740,9 +741,9 @@ let private testHighLangOptimizationRejectsSemanticBuiltinDomainMismatch () =
     match optimized with
     | HL.Let(
         [lower'],
-        HL.SemanticBuiltin({ Domain = HL.JavaScriptSemantics; Name = "method_str_toLowerCase" }, [HL.Var input']),
+        HL.SemanticBuiltin({ Domain = JavaScriptSemantics; Name = "method_str_toLowerCase" }, [HL.Var input']),
         HL.IfRawBool(
-            HL.SemanticBuiltin({ Domain = HL.FSharpSemantics; Name = "fsharp_string_starts_with_lit" }, HL.Var lower'' :: _),
+            HL.SemanticBuiltin({ Domain = FSharpSemantics; Name = "fsharp_string_starts_with_lit" }, HL.Var lower'' :: _),
             _,
             _)) ->
         expect
@@ -763,10 +764,10 @@ let private testOptimizerCreatedBuiltinsCarryExplicitSemanticDomains () =
             HighLangOptimize.optimizeExpr
                 (HL.Let(
                     [lower],
-                    HL.SemanticBuiltin({ Domain = HL.JavaScriptSemantics; Name = "method_str_toLowerCase" }, [HL.Var input]),
+                    HL.SemanticBuiltin({ Domain = JavaScriptSemantics; Name = "method_str_toLowerCase" }, [HL.Var input]),
                     HL.IfRawBool(
                         HL.SemanticBuiltin(
-                            { Domain = HL.FSharpSemantics; Name = "fsharp_string_starts_with_lit" },
+                            { Domain = FSharpSemantics; Name = "fsharp_string_starts_with_lit" },
                             literalStringArgs (HL.Var lower) "rgb("),
                         intLit 1L,
                         intLit 0L)))
@@ -775,9 +776,9 @@ let private testOptimizerCreatedBuiltinsCarryExplicitSemanticDomains () =
     match optimized with
     | HL.Let(
         [lower'],
-        HL.SemanticBuiltin({ Domain = HL.JavaScriptSemantics; Name = "method_str_toLowerCase" }, [HL.Var input']),
+        HL.SemanticBuiltin({ Domain = JavaScriptSemantics; Name = "method_str_toLowerCase" }, [HL.Var input']),
         HL.IfRawBool(
-            HL.SemanticBuiltin({ Domain = HL.FSharpSemantics; Name = "fsharp_string_starts_with_lit" }, HL.Var lower'' :: _),
+            HL.SemanticBuiltin({ Domain = FSharpSemantics; Name = "fsharp_string_starts_with_lit" }, HL.Var lower'' :: _),
             _,
             _)) ->
         expect
@@ -794,18 +795,18 @@ let private testRuntimeBuiltinRewritePreservesSemanticDomains () =
     let sourceName = "fsharp_array_len_smi"
     let expr =
         HL.Seq(
-            HL.SemanticBuiltin({ Domain = HL.RuntimeSemantics; Name = runtimeName }, [HL.Var arg]),
+            HL.SemanticBuiltin({ Domain = RuntimeSemantics; Name = runtimeName }, [HL.Var arg]),
             HL.Seq(
-                HL.SemanticBuiltin({ Domain = HL.FSharpSemantics; Name = runtimeName }, [HL.Var arg]),
-                HL.SemanticBuiltin({ Domain = HL.FSharpSemantics; Name = sourceName }, [HL.Var arg])))
+                HL.SemanticBuiltin({ Domain = FSharpSemantics; Name = runtimeName }, [HL.Var arg]),
+                HL.SemanticBuiltin({ Domain = FSharpSemantics; Name = sourceName }, [HL.Var arg])))
     let rewritten =
         Js.Runtime.BuiltinRegistry.rewriteBuiltinCallsPublic (Set.singleton runtimeName) expr
     match rewritten with
     | HL.Seq(
         HL.RuntimeCall(HL.Var callee, [HL.Var runtimeArg]),
         HL.Seq(
-            HL.SemanticBuiltin({ Domain = HL.FSharpSemantics; Name = sameName' }, [HL.Var sameNameArg]),
-            HL.SemanticBuiltin({ Domain = HL.FSharpSemantics; Name = sourceName' }, [HL.Var explicitArg]))) ->
+            HL.SemanticBuiltin({ Domain = FSharpSemantics; Name = sameName' }, [HL.Var sameNameArg]),
+            HL.SemanticBuiltin({ Domain = FSharpSemantics; Name = sourceName' }, [HL.Var explicitArg]))) ->
         expect
             "runtime builtin rewrite preserves non-runtime semantic domains"
             (callee = gen runtimeName
@@ -826,10 +827,10 @@ let private testBatchBuiltinRewriteUsesExplicitRuntimeLinkBoundary () =
     let sourceName = "fsharp_array_len_smi"
     let expr =
         HL.Seq(
-            HL.SemanticBuiltin({ Domain = HL.RuntimeSemantics; Name = helperName }, [HL.Var arg]),
+            HL.SemanticBuiltin({ Domain = RuntimeSemantics; Name = helperName }, [HL.Var arg]),
             HL.Seq(
-                HL.SemanticBuiltin({ Domain = HL.JavaScriptSemantics; Name = jsHelperName }, [HL.Var arg]),
-                HL.SemanticBuiltin({ Domain = HL.FSharpSemantics; Name = sourceName }, [HL.Var arg])))
+                HL.SemanticBuiltin({ Domain = JavaScriptSemantics; Name = jsHelperName }, [HL.Var arg]),
+                HL.SemanticBuiltin({ Domain = FSharpSemantics; Name = sourceName }, [HL.Var arg])))
     let rewritten =
         Js.Runtime.BuiltinRegistry.rewriteBatchBuiltinReferencesPublic (Set.ofList [helperName; jsHelperName]) expr
     match rewritten with
@@ -837,7 +838,7 @@ let private testBatchBuiltinRewriteUsesExplicitRuntimeLinkBoundary () =
         HL.RuntimeCall(HL.Var runtimeCallee, [HL.Var runtimeArg]),
         HL.Seq(
             HL.RuntimeCall(HL.Var jsCallee, [HL.Var jsArg]),
-            HL.SemanticBuiltin({ Domain = HL.FSharpSemantics; Name = sourceName' }, [HL.Var sourceArg]))) ->
+            HL.SemanticBuiltin({ Domain = FSharpSemantics; Name = sourceName' }, [HL.Var sourceArg]))) ->
         expect
             "batch builtin rewrite links sibling definitions without becoming general semantic lowering"
             (runtimeCallee = gen helperName
@@ -2162,12 +2163,12 @@ let private testHighLangToCoreRejectsUnknownSemanticBuiltinAtBoundary () =
     let input = src "input"
     let explicit =
         { HL.Module.Main =
-            HL.SemanticBuiltin({ Domain = HL.JavaScriptSemantics; Name = name }, [HL.Var input; intLit 0L; intLit 1L]) }
+            HL.SemanticBuiltin({ Domain = JavaScriptSemantics; Name = name }, [HL.Var input; intLit 0L; intLit 1L]) }
     let rejectsUnknownSemanticBuiltin =
         try
             Js.IR.HLToCore.convert
                 { HL.Module.Main =
-                    HL.SemanticBuiltin({ Domain = HL.UnknownSemantics; Name = "unknown_helper" }, [HL.Var input]) }
+                    HL.SemanticBuiltin({ Domain = UnknownSemantics; Name = "unknown_helper" }, [HL.Var input]) }
             |> ignore
             false
         with _ ->
@@ -2176,7 +2177,7 @@ let private testHighLangToCoreRejectsUnknownSemanticBuiltinAtBoundary () =
     expect
         "HighLang-to-Core rejects unknown semantic builtins and accepts explicit semantic builtins"
         (rejectsUnknownSemanticBuiltin
-         && coreTermHasSemanticBuiltin HL.JavaScriptSemantics name core.Main
+         && coreTermHasSemanticBuiltin JavaScriptSemantics name core.Main
          && not (coreTermHasLegacyBuiltin name core.Main))
 
 let private testCoreUniquifyRejectsLegacyBuiltinsAtBoundary () =
@@ -2199,13 +2200,13 @@ let private testCoreUniquifyRejectsLegacyBuiltinsAtBoundary () =
             C.TSeq(
                 [ C.SLet(
                     result,
-                    C.ESemanticBuiltin({ Domain = HL.JavaScriptSemantics; Name = name }, [C.EVar input; C.ELit 0L; C.ELit 1L])) ],
+                    C.ESemanticBuiltin({ Domain = JavaScriptSemantics; Name = name }, [C.EVar input; C.ELit 0L; C.ELit 1L])) ],
                 C.THalt(C.EVar result)) }
     let uniquified = Js.IR.CoreUniquify.convert explicit
     expect
         "Core uniquify rejects legacy builtins and preserves explicit semantic builtin domains"
         (rejectsLegacy
-         && coreTermHasSemanticBuiltin HL.JavaScriptSemantics name uniquified.Main
+         && coreTermHasSemanticBuiltin JavaScriptSemantics name uniquified.Main
          && not (coreTermHasLegacyBuiltin name uniquified.Main))
 
 let private testClosureConvertRejectsLegacyCoreBuiltinsAtBoundary () =
@@ -2228,13 +2229,13 @@ let private testClosureConvertRejectsLegacyCoreBuiltinsAtBoundary () =
             C.TSeq(
                 [ C.SLet(
                     result,
-                    C.ESemanticBuiltin({ Domain = HL.JavaScriptSemantics; Name = name }, [C.EVar input; C.ELit 0L; C.ELit 1L])) ],
+                    C.ESemanticBuiltin({ Domain = JavaScriptSemantics; Name = name }, [C.EVar input; C.ELit 0L; C.ELit 1L])) ],
                 C.THalt(C.EVar result)) }
     let converted = Js.IR.ClosureConvert.convert explicit
     expect
         "closure conversion rejects legacy Core builtins and preserves explicit semantic builtin domains"
         (rejectsLegacy
-         && coreTermHasSemanticBuiltin HL.JavaScriptSemantics name converted.Main
+         && coreTermHasSemanticBuiltin JavaScriptSemantics name converted.Main
          && not (coreTermHasLegacyBuiltin name converted.Main))
 
 let private testCoreToCfgRejectsLegacyBuiltinsAtBoundary () =
@@ -2250,18 +2251,18 @@ let private testCoreToCfgRejectsLegacyBuiltinsAtBoundary () =
             true
     let explicit =
         { C.Module.Main =
-            C.THalt(C.ESemanticBuiltin({ Domain = HL.JavaScriptSemantics; Name = name }, [C.EString "abcdef"; C.ELit 1L; C.ELit 3L])) }
+            C.THalt(C.ESemanticBuiltin({ Domain = JavaScriptSemantics; Name = name }, [C.EString "abcdef"; C.ELit 1L; C.ELit 3L])) }
     let cfg = Js.IR.CoreToCFG.convert explicit
     expect
         "Core-to-CFG rejects legacy builtins and accepts explicit semantic builtins"
         (rejectsLegacy
-         && cfgHasSemanticBuiltin HL.JavaScriptSemantics name cfg
+         && cfgHasSemanticBuiltin JavaScriptSemantics name cfg
          && not (cfgHasLegacyBuiltin name cfg))
 
 let private testCoreToCfgRejectsSemanticBuiltinDomainMismatch () =
     let core =
         { C.Module.Main =
-            C.THalt(C.ESemanticBuiltin({ Domain = HL.JavaScriptSemantics; Name = "fsharp_array_len_smi" }, [C.EVar(src "arr")])) }
+            C.THalt(C.ESemanticBuiltin({ Domain = JavaScriptSemantics; Name = "fsharp_array_len_smi" }, [C.EVar(src "arr")])) }
     let mismatchRejected =
         try
             Js.IR.CoreToCFG.convert core |> ignore
@@ -2270,7 +2271,7 @@ let private testCoreToCfgRejectsSemanticBuiltinDomainMismatch () =
             true
     let valid =
         { C.Module.Main =
-            C.THalt(C.ESemanticBuiltin({ Domain = HL.FSharpSemantics; Name = "fsharp_array_len_smi" }, [C.EVar(src "arr")])) }
+            C.THalt(C.ESemanticBuiltin({ Domain = FSharpSemantics; Name = "fsharp_array_len_smi" }, [C.EVar(src "arr")])) }
     let validAccepted =
         try
             Js.IR.CoreToCFG.convert valid |> ignore
@@ -2300,7 +2301,7 @@ let private testCfgToCpsRejectsLegacyBuiltinsAtBoundary () =
             true
     let explicitBlock : Cfg.CoreBlock =
         { Id = 0
-          Stmts = [Cfg.SSemanticBuiltin(result, { Domain = HL.JavaScriptSemantics; Name = name }, [Cfg.AString "abcdef"; Cfg.AInt 1L; Cfg.AInt 3L])]
+          Stmts = [Cfg.SSemanticBuiltin(result, { Domain = JavaScriptSemantics; Name = name }, [Cfg.AString "abcdef"; Cfg.AInt 1L; Cfg.AInt 3L])]
           Term = Cfg.THalt(Cfg.AVar result) }
     let explicitCfg : Cfg.CoreModule =
         { Functions = []
@@ -2310,7 +2311,7 @@ let private testCfgToCpsRejectsLegacyBuiltinsAtBoundary () =
     expect
         "CFG-to-CPS rejects legacy builtins and accepts explicit semantic builtins"
         (legacyCps
-         && cpsHasSemanticBuiltin HL.JavaScriptSemantics name cps.Main
+         && cpsHasSemanticBuiltin JavaScriptSemantics name cps.Main
          && not (cpsHasLegacyBuiltin name cps.Main))
 
 let private testCfgToCpsRejectsSemanticBuiltinDomainMismatch () =
@@ -2324,9 +2325,9 @@ let private testCfgToCpsRejectsSemanticBuiltinDomainMismatch () =
           Cfg.MainBlocks = [block]
           Cfg.MainEntry = 0 }
     let mismatch =
-        Cfg.SSemanticBuiltin(result, { Domain = HL.JavaScriptSemantics; Name = "fsharp_array_len_smi" }, [Cfg.AVar(src "arr")])
+        Cfg.SSemanticBuiltin(result, { Domain = JavaScriptSemantics; Name = "fsharp_array_len_smi" }, [Cfg.AVar(src "arr")])
     let valid =
-        Cfg.SSemanticBuiltin(result, { Domain = HL.FSharpSemantics; Name = "fsharp_array_len_smi" }, [Cfg.AVar(src "arr")])
+        Cfg.SSemanticBuiltin(result, { Domain = FSharpSemantics; Name = "fsharp_array_len_smi" }, [Cfg.AVar(src "arr")])
     let mismatchRejected =
         try
             Js.IR.Pipeline.compileCfg (cfgWith mismatch) |> ignore
@@ -2365,7 +2366,7 @@ let private testCpsToLinearRejectsLegacyBuiltinsAtBoundary () =
           Main =
             CPS.CpsLetPrim(
                 result,
-                CPS.CpsSemanticBuiltin({ Domain = HL.JavaScriptSemantics; Name = name }),
+                CPS.CpsSemanticBuiltin({ Domain = JavaScriptSemantics; Name = name }),
                 [CPS.CpsConst 1L],
                 CPS.CpsHalt(CPS.CpsVar result)) }
     let linear = Js.IR.Linearity.linearizeProgram explicitCps
@@ -2374,7 +2375,7 @@ let private testCpsToLinearRejectsLegacyBuiltinsAtBoundary () =
         (rejectsLegacy
          && match linear.Main with
             | L.LLetPrim(_, L.LSemanticBuiltin({ Domain = domain; Name = name' }), _, _) ->
-                domain = HL.JavaScriptSemantics && name' = name
+                domain = JavaScriptSemantics && name' = name
             | _ -> false)
 
 let private testLinearToLowRejectsLegacyBuiltinsAtBoundary () =
@@ -2399,18 +2400,18 @@ let private testLinearToLowRejectsLegacyBuiltinsAtBoundary () =
           Main =
             L.LLetPrim(
                 result,
-                L.LSemanticBuiltin(HL.semanticBuiltinRef HL.FSharpSemantics name),
+                L.LSemanticBuiltin(HL.semanticBuiltinRef FSharpSemantics name),
                 [L.LConst 1L],
                 L.LHalt(L.LVar result)) }
     let low = Js.IR.LowerToLowIR.lowerProgram explicitLinear false false
     expect
         "Linear-to-Low rejects legacy builtins and accepts explicit semantic builtins"
         (rejectsLegacy
-         && lowProgramHasSemanticBuiltin HL.FSharpSemantics name low)
+         && lowProgramHasSemanticBuiltin FSharpSemantics name low)
 
 let private testSemanticBuiltinDomainSurvivesToLinearCps () =
     let name = "fsharp_array_len_smi"
-    let domain = HL.FSharpSemantics
+    let domain = FSharpSemantics
     let expr =
         HL.SemanticBuiltin({ Domain = domain; Name = name }, [intLit 1L])
     let m = { HL.Module.Main = expr }
@@ -2462,17 +2463,17 @@ let private testWasmCallHasExplicitSemanticsAndLowersToCoreCall () =
         HL.validateSemantics HL.strictFSharpSemanticValidationOptions optimized
         |> List.exists (fun warning ->
             warning.Kind = HL.DisallowedSemanticDomain
-            && warning.Domain = Some HL.WasmSemantics)
+            && warning.Domain = Some WasmSemantics)
     let jsRejects =
         HL.validateSemantics HL.javaScriptSemanticValidationOptions optimized
         |> List.exists (fun warning ->
             warning.Kind = HL.DisallowedSemanticDomain
-            && warning.Domain = Some HL.WasmSemantics)
+            && warning.Domain = Some WasmSemantics)
     let core =
         Js.IR.HLToCore.convert { HL.Module.Main = optimized }
     expect
         "WASM call stays explicit in HighLang and lowers to a plain Core call"
-        (HL.collectSemanticDomains optimized |> Set.contains HL.WasmSemantics
+        (HL.collectSemanticDomains optimized |> Set.contains WasmSemantics
          && fsharpRejects
          && jsRejects
          && coreTermHasDirectCoreCall helper core.Main
@@ -2505,9 +2506,9 @@ let private testWasmSemanticValidationRejectsForeignFrontendNodes () =
     expect
         "WASM semantic validation accepts only WASM/raw machine frontend nodes"
         (List.isEmpty validWarnings
-         && rejects HL.DisallowedSemanticDomain HL.JavaScriptSemantics jsNode
-         && rejects HL.DisallowedSemanticDomain HL.FSharpSemantics fsharpNode
-         && rejects HL.DisallowedSemanticDomain HL.RuntimeSemantics runtimeNode)
+         && rejects HL.DisallowedSemanticDomain JavaScriptSemantics jsNode
+         && rejects HL.DisallowedSemanticDomain FSharpSemantics fsharpNode
+         && rejects HL.DisallowedSemanticDomain RuntimeSemantics runtimeNode)
 
 let private testComputedJsCallDoesNotBecomeRawDirectCall () =
     let obj = src "obj"
@@ -2632,7 +2633,7 @@ let private testFSharpSemanticValidationFlagsJsStructuralAndJsBoolIf () =
         warnings
         |> List.exists (fun warning ->
             warning.Kind = HL.DisallowedSemanticDomain
-            && warning.Domain = Some HL.JavaScriptSemantics)
+            && warning.Domain = Some JavaScriptSemantics)
     let hasJsBoolIfWarning =
         warnings
         |> List.exists (fun warning ->
@@ -2706,12 +2707,12 @@ let private testFSharpBoolConditionSemanticsAreExplicit () =
         jsWarnings
         |> List.exists (fun warning ->
             warning.Kind = HL.DisallowedSemanticDomain
-            && warning.Domain = Some HL.FSharpSemantics
+            && warning.Domain = Some FSharpSemantics
             && warning.Node = "IfFSharpBool")
     expect
         "F# bool condition is explicit F# semantics and survives HighLang optimization"
         (HL.conditionSemantics optimized = Some HL.FSharpBoolCondition
-         && HL.exprNodeSemanticDomain optimized = HL.FSharpSemantics
+         && HL.exprNodeSemanticDomain optimized = FSharpSemantics
          && List.isEmpty fsharpWarnings
          && jsRejects)
 
@@ -2738,7 +2739,7 @@ let private testFSharpBoolConditionLowersToRawCoreBoundary () =
     expect
         "F# bool condition lowers to raw Core branch only at HighLang-to-Core boundary"
         (HL.conditionSemantics optimized = Some HL.FSharpBoolCondition
-         && HL.exprNodeSemanticDomain optimized = HL.FSharpSemantics
+         && HL.exprNodeSemanticDomain optimized = FSharpSemantics
          && lowersToRawCoreBranch
          && doesNotBecomeJsBoolBranch)
 
@@ -2753,13 +2754,13 @@ let private testJsTruthyConditionNormalizesBeforeCoreJsBoolBranch () =
     let hasJsBoolBranchWithExplicitToBoolean =
         match core.Main with
         | C.TIfJsBool(C.ESemanticBuiltin({ Domain = domain; Name = "js_not" }, [C.ESemanticBuiltin({ Domain = innerDomain; Name = "js_not" }, _)]), _, _) ->
-            domain = HL.JavaScriptSemantics && innerDomain = HL.JavaScriptSemantics
+            domain = JavaScriptSemantics && innerDomain = JavaScriptSemantics
         | _ ->
             false
     expect
         "JS truthy condition normalizes to explicit JS bool before Core branch"
         (hasJsBoolBranchWithExplicitToBoolean
-         && coreTermHasSemanticBuiltin HL.JavaScriptSemantics "js_not" core.Main)
+         && coreTermHasSemanticBuiltin JavaScriptSemantics "js_not" core.Main)
 
 let private testFSharpBoolUnarySemanticsLowerAtCoreBoundary () =
     let expr =
@@ -2775,13 +2776,13 @@ let private testFSharpBoolUnarySemanticsLowerAtCoreBoundary () =
         jsWarnings
         |> List.exists (fun warning ->
             warning.Kind = HL.DisallowedSemanticDomain
-            && warning.Domain = Some HL.FSharpSemantics
+            && warning.Domain = Some FSharpSemantics
             && warning.Node.StartsWith("FSharpOp", StringComparison.Ordinal))
     let core =
         Js.IR.HLToCore.convert { HL.Module.Main = optimized }
     expect
         "F# bool unary op remains F# semantics until HighLang-to-Core lowering"
-        (HL.exprNodeSemanticDomain optimized = HL.FSharpSemantics
+        (HL.exprNodeSemanticDomain optimized = FSharpSemantics
          && List.isEmpty fsharpWarnings
          && jsRejects
          && coreTermHasPrim (ICmp(W64, Eq)) core.Main)
@@ -2805,7 +2806,7 @@ let private testFSharpIntUnarySemanticsLowerAtCoreBoundary () =
         jsWarnings negOptimized @ jsWarnings absOptimized
         |> List.exists (fun warning ->
             warning.Kind = HL.DisallowedSemanticDomain
-            && warning.Domain = Some HL.FSharpSemantics
+            && warning.Domain = Some FSharpSemantics
             && warning.Node.StartsWith("FSharpOp", StringComparison.Ordinal))
     let negCore =
         Js.IR.HLToCore.convert { HL.Module.Main = negOptimized }
@@ -2813,8 +2814,8 @@ let private testFSharpIntUnarySemanticsLowerAtCoreBoundary () =
         Js.IR.HLToCore.convert { HL.Module.Main = absOptimized }
     expect
         "F# int unary op remains F# semantics until HighLang-to-Core lowering"
-        (HL.exprNodeSemanticDomain negOptimized = HL.FSharpSemantics
-         && HL.exprNodeSemanticDomain absOptimized = HL.FSharpSemantics
+        (HL.exprNodeSemanticDomain negOptimized = FSharpSemantics
+         && HL.exprNodeSemanticDomain absOptimized = FSharpSemantics
          && List.isEmpty (fsharpWarnings negOptimized)
          && List.isEmpty (fsharpWarnings absOptimized)
          && jsRejects
@@ -2842,7 +2843,7 @@ let private testFSharpIntMinMaxSemanticsLowerAtCoreBoundary () =
         jsWarnings signedMinOptimized @ jsWarnings unsignedMaxOptimized
         |> List.exists (fun warning ->
             warning.Kind = HL.DisallowedSemanticDomain
-            && warning.Domain = Some HL.FSharpSemantics
+            && warning.Domain = Some FSharpSemantics
             && warning.Node.StartsWith("FSharpOp", StringComparison.Ordinal))
     let signedCore =
         Js.IR.HLToCore.convert { HL.Module.Main = signedMinOptimized }
@@ -2850,8 +2851,8 @@ let private testFSharpIntMinMaxSemanticsLowerAtCoreBoundary () =
         Js.IR.HLToCore.convert { HL.Module.Main = unsignedMaxOptimized }
     expect
         "F# int min/max op remains F# semantics until HighLang-to-Core lowering"
-        (HL.exprNodeSemanticDomain signedMinOptimized = HL.FSharpSemantics
-         && HL.exprNodeSemanticDomain unsignedMaxOptimized = HL.FSharpSemantics
+        (HL.exprNodeSemanticDomain signedMinOptimized = FSharpSemantics
+         && HL.exprNodeSemanticDomain unsignedMaxOptimized = FSharpSemantics
          && List.isEmpty (fsharpWarnings signedMinOptimized)
          && List.isEmpty (fsharpWarnings unsignedMaxOptimized)
          && jsRejects
@@ -2877,17 +2878,17 @@ let private testFSharpFieldAccessSemanticsAreExplicit () =
         jsWarnings
         |> List.exists (fun warning ->
             warning.Kind = HL.DisallowedSemanticDomain
-            && warning.Domain = Some HL.FSharpSemantics
+            && warning.Domain = Some FSharpSemantics
             && warning.Node.StartsWith("FSharpFieldGet", StringComparison.Ordinal))
     let core =
         Js.IR.HLToCore.convert { HL.Module.Main = optimized }
     expect
         "F# field access is explicit F# semantics and lowers to an F# semantic builtin"
-        (HL.exprNodeSemanticDomain optimized = HL.FSharpSemantics
+        (HL.exprNodeSemanticDomain optimized = FSharpSemantics
          && List.isEmpty fsharpWarnings
          && jsRejects
          && coreTermHasSemanticBuiltin
-                HL.FSharpSemantics
+                FSharpSemantics
                 "fsharp_private_immutable_field_get_unchecked"
                 core.Main)
 
@@ -2905,13 +2906,13 @@ let private testFSharpFloatUnarySemanticsLowerAtCoreBoundary () =
         jsWarnings
         |> List.exists (fun warning ->
             warning.Kind = HL.DisallowedSemanticDomain
-            && warning.Domain = Some HL.FSharpSemantics
+            && warning.Domain = Some FSharpSemantics
             && warning.Node.StartsWith("FSharpOp", StringComparison.Ordinal))
     let core =
         Js.IR.HLToCore.convert { HL.Module.Main = optimized }
     expect
         "F# float unary op remains F# semantics until HighLang-to-Core lowering"
-        (HL.exprNodeSemanticDomain optimized = HL.FSharpSemantics
+        (HL.exprNodeSemanticDomain optimized = FSharpSemantics
          && List.isEmpty fsharpWarnings
          && jsRejects
          && coreTermHasPrim (IXor W64) core.Main)
@@ -2930,13 +2931,13 @@ let private testFSharpFloatBinarySemanticsLowerAtCoreBoundary () =
         jsWarnings
         |> List.exists (fun warning ->
             warning.Kind = HL.DisallowedSemanticDomain
-            && warning.Domain = Some HL.FSharpSemantics
+            && warning.Domain = Some FSharpSemantics
             && warning.Node.StartsWith("FSharpOp", StringComparison.Ordinal))
     let core =
         Js.IR.HLToCore.convert { HL.Module.Main = optimized }
     expect
         "F# float binary op remains F# semantics until HighLang-to-Core lowering"
-        (HL.exprNodeSemanticDomain optimized = HL.FSharpSemantics
+        (HL.exprNodeSemanticDomain optimized = FSharpSemantics
          && List.isEmpty fsharpWarnings
          && jsRejects
          && coreTermHasIntrinsic FloatMul core.Main)
@@ -2955,13 +2956,13 @@ let private testFSharpIntToFloatSemanticsLowerAtCoreBoundary () =
         jsWarnings
         |> List.exists (fun warning ->
             warning.Kind = HL.DisallowedSemanticDomain
-            && warning.Domain = Some HL.FSharpSemantics
+            && warning.Domain = Some FSharpSemantics
             && warning.Node.StartsWith("FSharpOp", StringComparison.Ordinal))
     let core =
         Js.IR.HLToCore.convert { HL.Module.Main = optimized }
     expect
         "F# int-to-float conversion remains F# semantics until HighLang-to-Core lowering"
-        (HL.exprNodeSemanticDomain optimized = HL.FSharpSemantics
+        (HL.exprNodeSemanticDomain optimized = FSharpSemantics
          && List.isEmpty fsharpWarnings
          && jsRejects
          && coreTermHasIntrinsic FloatFromInt core.Main)
@@ -2980,13 +2981,13 @@ let private testFSharpFloatCompareSemanticsLowerAtCoreBoundary () =
         jsWarnings
         |> List.exists (fun warning ->
             warning.Kind = HL.DisallowedSemanticDomain
-            && warning.Domain = Some HL.FSharpSemantics
+            && warning.Domain = Some FSharpSemantics
             && warning.Node.StartsWith("FSharpOp", StringComparison.Ordinal))
     let core =
         Js.IR.HLToCore.convert { HL.Module.Main = optimized }
     expect
         "F# float compare op remains F# semantics until HighLang-to-Core lowering"
-        (HL.exprNodeSemanticDomain optimized = HL.FSharpSemantics
+        (HL.exprNodeSemanticDomain optimized = FSharpSemantics
          && List.isEmpty fsharpWarnings
          && jsRejects
          && coreTermHasIntrinsic FloatCmp core.Main)
@@ -3010,13 +3011,13 @@ let private testFSharpFloatPredicateSemanticsLowerAtCoreBoundary () =
         jsWarnings
         |> List.exists (fun warning ->
             warning.Kind = HL.DisallowedSemanticDomain
-            && warning.Domain = Some HL.FSharpSemantics
+            && warning.Domain = Some FSharpSemantics
             && warning.Node.StartsWith("FSharpOp", StringComparison.Ordinal))
     let core =
         Js.IR.HLToCore.convert { HL.Module.Main = optimized }
     expect
         "F# float predicates remain F# semantics until HighLang-to-Core lowering"
-        (HL.collectSemanticDomains optimized |> Set.contains HL.FSharpSemantics
+        (HL.collectSemanticDomains optimized |> Set.contains FSharpSemantics
          && List.isEmpty fsharpWarnings
          && jsRejects
          && coreTermHasPrim (IAnd W64) core.Main
@@ -3038,13 +3039,13 @@ let private testFSharpFloatToIntSemanticsLowerAtCoreBoundary () =
         jsWarnings
         |> List.exists (fun warning ->
             warning.Kind = HL.DisallowedSemanticDomain
-            && warning.Domain = Some HL.FSharpSemantics
+            && warning.Domain = Some FSharpSemantics
             && warning.Node.StartsWith("FSharpOp", StringComparison.Ordinal))
     let core =
         Js.IR.HLToCore.convert { HL.Module.Main = optimized }
     expect
         "F# float-to-int conversion remains F# semantics until HighLang-to-Core lowering"
-        (HL.exprNodeSemanticDomain optimized = HL.FSharpSemantics
+        (HL.exprNodeSemanticDomain optimized = FSharpSemantics
          && List.isEmpty fsharpWarnings
          && jsRejects
          && coreTermHasIntrinsic FloatToInt core.Main)
@@ -3097,13 +3098,13 @@ let private testFSharpFloatMathSemanticsLowerAtCoreBoundary () =
         jsWarnings
         |> List.exists (fun warning ->
             warning.Kind = HL.DisallowedSemanticDomain
-            && warning.Domain = Some HL.FSharpSemantics
+            && warning.Domain = Some FSharpSemantics
             && warning.Node.StartsWith("FSharpOp", StringComparison.Ordinal))
     let core =
         Js.IR.HLToCore.convert { HL.Module.Main = optimized }
     expect
         "F# float math ops remain F# semantics until HighLang-to-Core lowering"
-        (HL.collectSemanticDomains optimized |> Set.contains HL.FSharpSemantics
+        (HL.collectSemanticDomains optimized |> Set.contains FSharpSemantics
          && List.isEmpty fsharpWarnings
          && jsRejects
          && coreTermHasIntrinsic FloatAcos core.Main
@@ -3133,7 +3134,7 @@ let private testJavaScriptSemanticValidationFlagsFSharpNodes () =
         warnings
         |> List.exists (fun warning ->
             warning.Kind = HL.DisallowedSemanticDomain
-            && warning.Domain = Some HL.FSharpSemantics)
+            && warning.Domain = Some FSharpSemantics)
     let hasJsBoolIfWarning =
         warnings
         |> List.exists (fun warning ->
@@ -3176,13 +3177,13 @@ let private testJavaScriptSemanticValidationFlagsRuntimeCall () =
 let private testSemanticDomainClassifierCarriesThroughLowerPrimops () =
     expect
         "semantic classifier is available on CPS, linear CPS, and LowIR primops"
-        (CpsConvert.cpsPrimSemanticDomain (CpsConvert.CpsSemanticBuiltin(HL.semanticBuiltinRef HL.JavaScriptSemantics "method_str_slice")) = HL.JavaScriptSemantics
-         && CpsConvert.cpsPrimSemanticDomain (CpsConvert.CpsJsOp JsAdd) = HL.JavaScriptSemantics
-         && Linearity.lprimSemanticDomain (Linearity.LSemanticBuiltin(HL.semanticBuiltinRef HL.FSharpSemantics "fsharp_array_len_smi")) = HL.FSharpSemantics
-         && Linearity.lprimSemanticDomain (Linearity.LOp(IAdd W64)) = HL.MachineSemantics
-         && LowIR.primopSemanticDomain (LowIR.LowSemanticBuiltin(HL.semanticBuiltinRef HL.SharedAbiSemantics "hidden_slot_get")) = HL.SharedAbiSemantics
-         && LowIR.primopSemanticDomain (LowIR.LowBuiltin "hidden_slot_get") = HL.UnknownSemantics
-         && LowIR.primopSemanticDomain (LowIR.LowJsOp JsStrictEq) = HL.JavaScriptSemantics)
+        (CpsConvert.cpsPrimSemanticDomain (CpsConvert.CpsSemanticBuiltin(HL.semanticBuiltinRef JavaScriptSemantics "method_str_slice")) = JavaScriptSemantics
+         && CpsConvert.cpsPrimSemanticDomain (CpsConvert.CpsJsOp JsAdd) = JavaScriptSemantics
+         && Linearity.lprimSemanticDomain (Linearity.LSemanticBuiltin(HL.semanticBuiltinRef FSharpSemantics "fsharp_array_len_smi")) = FSharpSemantics
+         && Linearity.lprimSemanticDomain (Linearity.LOp(IAdd W64)) = MachineSemantics
+         && LowIR.primopSemanticDomain (LowIR.LowSemanticBuiltin(HL.semanticBuiltinRef SharedAbiSemantics "hidden_slot_get")) = SharedAbiSemantics
+         && LowIR.primopSemanticDomain (LowIR.LowBuiltin "hidden_slot_get") = UnknownSemantics
+         && LowIR.primopSemanticDomain (LowIR.LowJsOp JsStrictEq) = JavaScriptSemantics)
 
 let runAll () =
     printfn ""

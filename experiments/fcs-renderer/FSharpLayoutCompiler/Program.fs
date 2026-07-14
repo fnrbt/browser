@@ -16,6 +16,7 @@ open Js.Asm.Backend
 open Js.Asm.BackendInterface
 open Js.IR
 open Js.IR.Types
+open Js.IR.SemanticDomains
 
 module HL = Js.IR.HighLang
 
@@ -1113,9 +1114,9 @@ let private builtinRef = function
     | HL.SemanticBuiltin(builtin, _) ->
         Some builtin
     | HL.FSharpFieldGet(op, _, _) ->
-        Some(HL.semanticBuiltinRef HL.FSharpSemantics (HL.fsharpFieldGetBuiltinName op))
+        Some(HL.semanticBuiltinRef FSharpSemantics (HL.fsharpFieldGetBuiltinName op))
     | HL.FSharpFieldSet(op, _, _, _) ->
-        Some(HL.semanticBuiltinRef HL.FSharpSemantics (HL.fsharpFieldSetBuiltinName op))
+        Some(HL.semanticBuiltinRef FSharpSemantics (HL.fsharpFieldSetBuiltinName op))
     | _ -> None
 
 let private builtinName expr =
@@ -1132,7 +1133,7 @@ let private builtinRefAndArgs = function
 
 let private fsharpBuiltinRefAndArgs expr =
     match builtinRefAndArgs expr with
-    | Some({ Domain = HL.FSharpSemantics } as builtin, args) -> Some(builtin, args)
+    | Some({ Domain = FSharpSemantics } as builtin, args) -> Some(builtin, args)
     | _ -> None
 
 let private tryFSharpAggregateConstructorResultShape expr =
@@ -1185,27 +1186,27 @@ let private checkFSharpFrontendBoundary () =
     let sharedObjectHelper = sharedObjectAllocDefault ()
 
     requireFSharpFrontendBoundary
-        (HL.exprNodeSemanticDomain sourceHelper = HL.FSharpSemantics)
+        (HL.exprNodeSemanticDomain sourceHelper = FSharpSemantics)
         "local F# helper constructor must stamp F# semantics"
     requireFSharpFrontendBoundary
-        (HL.exprNodeSemanticDomain sharedHelper = HL.SharedAbiSemantics)
+        (HL.exprNodeSemanticDomain sharedHelper = SharedAbiSemantics)
         "local shared ABI helper constructor must stamp shared ABI semantics"
     requireFSharpFrontendBoundary
-        (HL.exprNodeSemanticDomain sharedObjectHelper = HL.SharedAbiSemantics)
+        (HL.exprNodeSemanticDomain sharedObjectHelper = SharedAbiSemantics)
         "shared object allocation helper constructor must stamp shared ABI semantics"
     requireFSharpFrontendBoundary
-        (HL.exprNodeSemanticDomain runtimeHelper = HL.RuntimeSemantics)
+        (HL.exprNodeSemanticDomain runtimeHelper = RuntimeSemantics)
         "local runtime helper constructor must stamp runtime semantics"
     requireFSharpFrontendBoundary
-        (HL.exprNodeSemanticDomain jsInteropHelper = HL.JavaScriptSemantics)
+        (HL.exprNodeSemanticDomain jsInteropHelper = JavaScriptSemantics)
         "local JS interop helper constructor must stamp JavaScript semantics"
 
     requireFSharpFrontendBoundary
         (match sourceHelper, sharedHelper, runtimeHelper, jsInteropHelper with
-         | HL.SemanticBuiltin({ Domain = HL.FSharpSemantics; Name = "fsharp_array_len_smi" }, _),
-           HL.SemanticBuiltin({ Domain = HL.SharedAbiSemantics; Name = "hidden_slot_get" }, _),
-           HL.SemanticBuiltin({ Domain = HL.RuntimeSemantics; Name = "heap_abs_from_ref" }, _),
-           HL.SemanticBuiltin({ Domain = HL.JavaScriptSemantics; Name = "regex_compile" }, _) -> true
+         | HL.SemanticBuiltin({ Domain = FSharpSemantics; Name = "fsharp_array_len_smi" }, _),
+           HL.SemanticBuiltin({ Domain = SharedAbiSemantics; Name = "hidden_slot_get" }, _),
+           HL.SemanticBuiltin({ Domain = RuntimeSemantics; Name = "heap_abs_from_ref" }, _),
+           HL.SemanticBuiltin({ Domain = JavaScriptSemantics; Name = "regex_compile" }, _) -> true
          | _ -> false)
         "frontend helper constructors must emit explicit SemanticBuiltin nodes"
 
@@ -1232,7 +1233,7 @@ let private checkFSharpFrontendBoundary () =
         (jsInteropWarnings
          |> List.exists (fun warning ->
              warning.Kind = HL.DisallowedSemanticDomain
-             && warning.Domain = Some HL.JavaScriptSemantics))
+             && warning.Domain = Some JavaScriptSemantics))
         "JS interop helpers must stay visible as crossing the strict F# semantic boundary"
 
     requireFSharpFrontendBoundary
@@ -1369,7 +1370,7 @@ let private asciiLowerString (literalText: string) =
 
 let private tryStringToLowerInput (expr: HL.Expr) =
     let isFSharpLowercaseBuiltin (builtin: HL.SemanticBuiltinRef) =
-        builtin.Domain = HL.FSharpSemantics
+        builtin.Domain = FSharpSemantics
         && BuiltinMetadata.tryFSharpStringCaseConversionBuiltinName builtin.Name = Some BuiltinMetadata.StringToLower
 
     match expr with
@@ -28440,7 +28441,7 @@ let rec private isDroppableUnusedTopValue expr =
     | HL.Op(_, args)
     | HL.Intrinsic(_, args) ->
         args |> List.forall isDroppableUnusedTopValue
-    | HL.SemanticBuiltin({ Domain = HL.FSharpSemantics; Name = name }, args) when isPureFSharpAggregateBuiltinName name ->
+    | HL.SemanticBuiltin({ Domain = FSharpSemantics; Name = name }, args) when isPureFSharpAggregateBuiltinName name ->
         args |> List.forall isDroppableUnusedTopValue
     | HL.LetRec(_, HL.Var _) ->
         true
@@ -34280,7 +34281,7 @@ let private checkFSharpFloatOps () =
             (fieldSlotStoredIsGcRoot emptyTypeShapes "float")
             "boxed float aggregate slots must be treated as GC roots"
         match fsharpRecordNew emptyTypeShapes floatRecord [HL.Var(sourceIdent "__fsharp_boxed_float")] with
-        | HL.SemanticBuiltin({ Domain = HL.FSharpSemantics; Name = name }, _) when name.EndsWith(":gc=1", StringComparison.Ordinal) -> ()
+        | HL.SemanticBuiltin({ Domain = FSharpSemantics; Name = name }, _) when name.EndsWith(":gc=1", StringComparison.Ordinal) -> ()
         | other ->
             requireFSharpFloat
                 false
@@ -34374,7 +34375,7 @@ let private checkFSharpFloatOps () =
         requireFSharpFloat (taggedNegated.Shape = FloatValue) "raw-float opt-out must preserve tagged FloatValue shape"
         requireFSharpFloat
             (match taggedNegated.Expr with
-             | HL.SemanticBuiltin({ Domain = HL.FSharpSemantics; Name = "fsharp_float_arith" }, [HL.Lit(HL.LInt 1L); HL.Lit(HL.LFloat 0.0); _]) -> true
+             | HL.SemanticBuiltin({ Domain = FSharpSemantics; Name = "fsharp_float_arith" }, [HL.Lit(HL.LInt 1L); HL.Lit(HL.LFloat 0.0); _]) -> true
              | _ -> false)
             "raw-float opt-out must use tagged float subtraction"
         let taggedAcos = lowerUnaryFloatMathValue HL.FloatMathAcos taggedValue
@@ -34382,14 +34383,14 @@ let private checkFSharpFloatOps () =
             (taggedAcos.Shape = FloatValue)
             "tagged float acos must preserve FloatValue shape"
         requireFSharpFloat
-            (match taggedAcos.Expr with | HL.SemanticBuiltin({ Domain = HL.FSharpSemantics; Name = "fsharp_float_acos" }, [_]) -> true | _ -> false)
+            (match taggedAcos.Expr with | HL.SemanticBuiltin({ Domain = FSharpSemantics; Name = "fsharp_float_acos" }, [_]) -> true | _ -> false)
             "tagged float acos must use F# semantic float acos builtin"
         let taggedRound = lowerMathRoundValue taggedValue
         requireFSharpFloat
             (taggedRound.Shape = FloatValue)
             "tagged float round must preserve FloatValue shape"
         requireFSharpFloat
-            (match taggedRound.Expr with | HL.SemanticBuiltin({ Domain = HL.FSharpSemantics; Name = "fsharp_float_round" }, [_]) -> true | _ -> false)
+            (match taggedRound.Expr with | HL.SemanticBuiltin({ Domain = FSharpSemantics; Name = "fsharp_float_round" }, [_]) -> true | _ -> false)
             "tagged float round must use F# semantic float round builtin"
         let taggedToInt = taggedNumberToRawInt taggedValue
         requireFSharpFloat
@@ -34403,7 +34404,7 @@ let private checkFSharpFloatOps () =
             (taggedAtan2.Shape = FloatValue)
             "tagged float atan2 must preserve FloatValue shape"
         requireFSharpFloat
-            (match taggedAtan2.Expr with | HL.SemanticBuiltin({ Domain = HL.FSharpSemantics; Name = "fsharp_float_atan2" }, [_; _]) -> true | _ -> false)
+            (match taggedAtan2.Expr with | HL.SemanticBuiltin({ Domain = FSharpSemantics; Name = "fsharp_float_atan2" }, [_; _]) -> true | _ -> false)
             "tagged float atan2 must use F# semantic float atan2 builtin"
 
     try

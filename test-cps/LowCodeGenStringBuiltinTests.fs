@@ -4,6 +4,7 @@ open System.Runtime.InteropServices
 open Js.Asm.Backend
 open Js.Asm.BackendInterface
 open Js.IR.Types
+open Js.IR.SemanticDomains
 open Js.Runtime.Context
 module HL = Js.IR.HighLang
 
@@ -13,7 +14,7 @@ let private ident name = Js.IR.Ident.src name
 let private smi n = intLit ((n <<< 3) ||| 1L)
 let private builtin (name, args) =
     match HL.builtinSemanticDomain name with
-    | domain when domain = HL.UnknownSemantics ->
+    | domain when domain = UnknownSemantics ->
         failwithf "string builtin test helper '%s' has no semantic-domain classification" name
     | domain ->
         HL.SemanticBuiltin(HL.semanticBuiltinRef domain name, args)

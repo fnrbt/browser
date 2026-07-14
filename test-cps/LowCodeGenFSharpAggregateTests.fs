@@ -4,13 +4,14 @@ open Js.Asm.Backend
 open Js.Asm.BackendInterface
 open Js.IR.LowIR
 open Js.IR.Types
+open Js.IR.SemanticDomains
 open Js.Runtime.Context
 
 module L = Js.IR.Linearity
 module Lower = Js.IR.LowerToLowIR
 
 let private lFSharpBuiltin name =
-    L.LSemanticBuiltin(Js.IR.HighLang.semanticBuiltinRef Js.IR.HighLang.FSharpSemantics name)
+    L.LSemanticBuiltin(Js.IR.HighLang.semanticBuiltinRef FSharpSemantics name)
 
 type private RunResult = {
     Result: int64

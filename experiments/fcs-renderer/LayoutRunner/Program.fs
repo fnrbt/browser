@@ -10,6 +10,7 @@ open Js.Asm.BackendInterface
 open Js.Asm.Jit
 open Js.IR
 open Js.IR.Types
+open Js.IR.SemanticDomains
 module HL = Js.IR.HighLang
 
 type LayoutArtifact = {
@@ -73,7 +74,7 @@ module DualRep =
 
     let private call name args =
         match HL.builtinSemanticDomain name with
-        | domain when domain = HL.UnknownSemantics ->
+        | domain when domain = UnknownSemantics ->
             failwithf "LayoutRunner helper '%s' has no semantic-domain classification" name
         | domain ->
             HL.SemanticBuiltin(HL.semanticBuiltinRef domain name, args)

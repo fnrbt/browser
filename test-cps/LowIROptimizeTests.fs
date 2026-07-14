@@ -3,13 +3,14 @@ module TestCps.LowIROptimizeTests
 open Js.IR.LowIR
 open Js.IR.LowIROptimize
 open Js.IR.Types
+open Js.IR.SemanticDomains
 
 module L = Js.IR.Linearity
 module Lower = Js.IR.LowerToLowIR
 module HL = Js.IR.HighLang
 
 let private lFSharpBuiltin name =
-    L.LSemanticBuiltin(HL.semanticBuiltinRef HL.FSharpSemantics name)
+    L.LSemanticBuiltin(HL.semanticBuiltinRef FSharpSemantics name)
 
 let private withEnv name value f =
     let old = System.Environment.GetEnvironmentVariable name
@@ -532,24 +533,24 @@ let private optimize body =
         optimized.Main, stats)
 
 let private testLowBuiltinRewriteUsesExplicitFSharpReplacementDomain () =
-    let original = LowSemanticBuiltin({ Domain = Js.IR.HighLang.FSharpSemantics; Name = "fsharp_array_get_index_raw" })
+    let original = LowSemanticBuiltin({ Domain = FSharpSemantics; Name = "fsharp_array_get_index_raw" })
     let rewritten = lowBuiltinLike original "fsharp_array_get_index_raw_unchecked"
     expect
         "LowIR F# builtin rewrites create explicit F# semantic replacements"
         (primopBuiltinName rewritten = Some "fsharp_array_get_index_raw_unchecked"
-         && primopSemanticDomain rewritten = Js.IR.HighLang.FSharpSemantics)
+         && primopSemanticDomain rewritten = FSharpSemantics)
 
 let private testLowIRRejectsSemanticBuiltinDomainMismatchBeforeNormalization () =
     let body =
         LetPrim(
             1,
-            LowSemanticBuiltin({ Domain = Js.IR.HighLang.JavaScriptSemantics; Name = "fsharp_array_len_smi" }),
+            LowSemanticBuiltin({ Domain = JavaScriptSemantics; Name = "fsharp_array_len_smi" }),
             [Vreg 0],
             Return(Vreg 1))
     let valid =
         LetPrim(
             1,
-            LowSemanticBuiltin({ Domain = Js.IR.HighLang.FSharpSemantics; Name = "fsharp_array_len_smi" }),
+            LowSemanticBuiltin({ Domain = FSharpSemantics; Name = "fsharp_array_len_smi" }),
             [Vreg 0],
             Return(Vreg 1))
     let mismatchRejected =
@@ -569,13 +570,13 @@ let private testLowIRRejectsSemanticBuiltinDomainMismatchBeforeNormalization () 
 let private testLinearSemanticBuiltinMismatchRejectedBeforeLowIR () =
     let mismatchRejected =
         try
-            Lower.lowerPrim (L.LSemanticBuiltin({ Domain = HL.JavaScriptSemantics; Name = "fsharp_array_len_smi" })) |> ignore
+            Lower.lowerPrim (L.LSemanticBuiltin({ Domain = JavaScriptSemantics; Name = "fsharp_array_len_smi" })) |> ignore
             false
         with _ ->
             true
     let validLowered =
-        match Lower.lowerPrim (L.LSemanticBuiltin({ Domain = HL.FSharpSemantics; Name = "fsharp_array_len_smi" })) with
-        | LowSemanticBuiltin({ Domain = HL.FSharpSemantics; Name = "fsharp_array_len_smi" }) -> true
+        match Lower.lowerPrim (L.LSemanticBuiltin({ Domain = FSharpSemantics; Name = "fsharp_array_len_smi" })) with
+        | LowSemanticBuiltin({ Domain = FSharpSemantics; Name = "fsharp_array_len_smi" }) -> true
         | _ -> false
     expect
         "LowIR lowering rejects mismatched linear semantic builtin domains"
