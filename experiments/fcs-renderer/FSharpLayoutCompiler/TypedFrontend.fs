@@ -101,8 +101,9 @@ module IdentityLog =
 // T1: typed check layer
 // ---------------------------------------------------------------------------
 
-/// PLATFORM assemblies: things the corpus BINDS AGAINST but never DEFINES, so referencing them
-/// cannot shadow anything we are compiling from source.
+/// PLATFORM assemblies for a corpus of BARE .fs FILES (no .fsproj on the command line): things
+/// such a corpus binds against but never defines, so referencing them cannot shadow anything we
+/// are compiling from source.
 ///
 /// The legacy front-end never type-checks, so it simply ignores a type it cannot see
 /// (`engine/DrawOp.fs` says `type ImageBitmap = Renderer.Types.Framebuffer`). The typed one must
@@ -110,6 +111,10 @@ module IdentityLog =
 /// reference list. It is deliberately NOT a wildcard over the harness's output directory:
 /// referencing Engine.dll while compiling engine/*.fs from source would give every corpus type
 /// two definitions. Anything missing shows up as a LOUD type error naming the type.
+///
+/// When the corpus IS backed by projects, this list is not used at all: the reference closure is
+/// derived from the projects themselves (ProjectResolve.corpusReferences), which is both exact
+/// and self-maintaining.
 let private platformAssemblyNames = [ "Renderer.dll" ]
 
 let private platformAssemblyReferences () =
@@ -119,9 +124,24 @@ let private platformAssemblyReferences () =
         let path = Path.Combine(baseDir, name)
         if File.Exists path then Some("-r:" + path) else None)
 
+let private isReferenceOption (o: string) =
+    o.StartsWith("-r:", StringComparison.Ordinal)
+    || o.StartsWith("--reference:", StringComparison.Ordinal)
+
 /// Build project options from the same inputs the existing harness takes.
-/// Script resolution gives us the framework/FSharp.Core reference set; we then
-/// override the source list with the (already expanded) corpus, in order.
+///
+/// Reference resolution has two modes, chosen by what is actually on the command line:
+///
+///   * A corpus backed by one or more .fsproj: the references are the union of those projects'
+///     MSBuild-resolved closures, minus the output assembly of every project we compile from
+///     source (ProjectResolve.corpusReferences). That closure already contains the framework ref
+///     pack, FSharp.Core and every package, so it REPLACES the script-derived reference set
+///     rather than being appended to it - two FSharp.Core paths on one command line is its own
+///     failure mode. Non-reference flags from script resolution (target profile, langversion,
+///     --noframework) are kept.
+///
+///   * A corpus of bare .fs files: script resolution supplies the framework set, plus the
+///     platform assemblies above.
 let private projectOptionsFor (checker: FSharpChecker) (paths: string list) =
     let paths = paths |> List.map Path.GetFullPath
     match paths with
@@ -141,10 +161,23 @@ let private projectOptionsFor (checker: FSharpChecker) (paths: string list) =
             Path.GetDirectoryName first
             |> Option.ofObj
             |> Option.defaultValue "."
+        let otherOptions =
+            if ProjectResolve.hasInputProjects () then
+                let flags = opts.OtherOptions |> Array.filter (isReferenceOption >> not)
+                let flags =
+                    if flags |> Array.exists (fun o -> o = "--noframework") then flags
+                    else Array.append flags [| "--noframework" |]
+                let refs =
+                    ProjectResolve.corpusReferences ()
+                    |> List.map (fun r -> "-r:" + r)
+                    |> Array.ofList
+                Array.append flags refs
+            else
+                Array.append opts.OtherOptions (Array.ofList (platformAssemblyReferences ()))
         { opts with
             ProjectFileName = Path.Combine(projectDir, "TypedFrontend.fsproj")
             SourceFiles = Array.ofList paths
-            OtherOptions = Array.append opts.OtherOptions (Array.ofList (platformAssemblyReferences ()))
+            OtherOptions = otherOptions
             UseScriptResolutionRules = false
             IsIncompleteTypeCheckEnvironment = false }
 
@@ -158,8 +191,14 @@ let parseAndCheckFSharpMany (paths: string list) =
         |> Array.filter (fun d -> d.Severity = FSharpDiagnosticSeverity.Error)
     if errors.Length > 0 then
         eprintfn "[typed-frontend] %d type error(s):" errors.Length
-        for d in errors |> Array.truncate 60 do
+        let shown = 60
+        for d in errors |> Array.truncate shown do
             eprintfn "  %s(%d,%d): FS%04d: %s" d.FileName d.StartLine d.StartColumn d.ErrorNumber d.Message
+        if errors.Length > shown then
+            eprintfn "  ... %d more (set JS_FSHARP_TYPED_ALL_DIAGNOSTICS=1 for all)" (errors.Length - shown)
+            if Environment.GetEnvironmentVariable "JS_FSHARP_TYPED_ALL_DIAGNOSTICS" = "1" then
+                for d in errors |> Array.skip shown do
+                    eprintfn "  %s(%d,%d): FS%04d: %s" d.FileName d.StartLine d.StartColumn d.ErrorNumber d.Message
         failwithf "typed-frontend: type check failed with %d error(s)" errors.Length
     results
 

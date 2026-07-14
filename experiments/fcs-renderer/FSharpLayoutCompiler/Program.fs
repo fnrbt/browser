@@ -18959,21 +18959,24 @@ let private expandFSharpInputPaths paths =
                 Path.GetDirectoryName fullProjectPath
                 |> Option.ofObj
                 |> Option.defaultValue "."
-            let doc = XDocument.Load fullProjectPath
-            let elements localName =
-                doc.Descendants()
-                |> Seq.filter (fun element -> element.Name.LocalName = localName)
             if expandProjectReferences then
+                let doc = XDocument.Load fullProjectPath
+                let elements localName =
+                    doc.Descendants()
+                    |> Seq.filter (fun element -> element.Name.LocalName = localName)
                 for projectRef in elements "ProjectReference" do
                     match attr "Include" projectRef with
                     | Some includePath when not (String.IsNullOrWhiteSpace includePath) ->
                         expandProject (Path.Combine(projectDir, msbuildPath includePath))
                     | _ -> ()
-            for compile in elements "Compile" do
-                match attr "Include" compile with
-                | Some includePath when not (String.IsNullOrWhiteSpace includePath) ->
-                    addSource (Path.Combine(projectDir, msbuildPath includePath))
-                | _ -> ()
+            // The compile list comes from MSBuild, not from scraping <Compile> descendants:
+            // conditional ItemGroups (net10.0-windows, FABLE_COMPILER) mean the XML lists files
+            // the real build does not compile. Resolving also captures the reference closure the
+            // typed front-end needs; see ProjectResolve.
+            let resolved = ProjectResolve.resolve fullProjectPath
+            ProjectResolve.recordInputProject resolved
+            for source in resolved.Sources do
+                addSource source
     paths |> List.iter expandPath
     expanded |> Seq.toList
 
