@@ -107,7 +107,6 @@ let private testStrictBaselineV4 (name: string) (code: string) (expected: string
     let keys =
         [| "JS_MANAGED_BOUNDARY_STRICT"
            "JS_BASELINE_V4"
-           "JS_BASELINE_USE_JSIR"
            "JS_BASELINE_V4_FAIL_UNSUPPORTED" |]
     let saved = keys |> Array.map (fun k -> k, System.Environment.GetEnvironmentVariable k)
     let prevBaseline = Js.Compile.Compile.useBaselineJIT
@@ -115,7 +114,6 @@ let private testStrictBaselineV4 (name: string) (code: string) (expected: string
         try
             System.Environment.SetEnvironmentVariable("JS_MANAGED_BOUNDARY_STRICT", "1")
             System.Environment.SetEnvironmentVariable("JS_BASELINE_V4", "1")
-            System.Environment.SetEnvironmentVariable("JS_BASELINE_USE_JSIR", "1")
             System.Environment.SetEnvironmentVariable("JS_BASELINE_V4_FAIL_UNSUPPORTED", "1")
             Js.Compile.Compile.useBaselineJIT <- true
             Js.Program.resetEngineForTesting()
@@ -141,7 +139,6 @@ let private testStrictBaselineV4StackCache (name: string) (code: string) (expect
     let keys =
         [| "JS_MANAGED_BOUNDARY_STRICT"
            "JS_BASELINE_V4"
-           "JS_BASELINE_USE_JSIR"
            "JS_BASELINE_V4_FAIL_UNSUPPORTED"
            "JS_BASELINE_V4_STACK_CACHE" |]
     let saved = keys |> Array.map (fun k -> k, System.Environment.GetEnvironmentVariable k)
@@ -150,7 +147,6 @@ let private testStrictBaselineV4StackCache (name: string) (code: string) (expect
         try
             System.Environment.SetEnvironmentVariable("JS_MANAGED_BOUNDARY_STRICT", "1")
             System.Environment.SetEnvironmentVariable("JS_BASELINE_V4", "1")
-            System.Environment.SetEnvironmentVariable("JS_BASELINE_USE_JSIR", "1")
             System.Environment.SetEnvironmentVariable("JS_BASELINE_V4_FAIL_UNSUPPORTED", "1")
             System.Environment.SetEnvironmentVariable("JS_BASELINE_V4_STACK_CACHE", "1")
             Js.Compile.Compile.useBaselineJIT <- true
@@ -178,7 +174,6 @@ let private testStrictBaselineV4RestoresActiveFunctionDiagnostic () =
     let keys =
         [| "JS_MANAGED_BOUNDARY_STRICT"
            "JS_BASELINE_V4"
-           "JS_BASELINE_USE_JSIR"
            "JS_BASELINE_V4_FAIL_UNSUPPORTED" |]
     let saved = keys |> Array.map (fun k -> k, System.Environment.GetEnvironmentVariable k)
     let prevBaseline = Js.Compile.Compile.useBaselineJIT
@@ -186,7 +181,6 @@ let private testStrictBaselineV4RestoresActiveFunctionDiagnostic () =
         try
             System.Environment.SetEnvironmentVariable("JS_MANAGED_BOUNDARY_STRICT", "1")
             System.Environment.SetEnvironmentVariable("JS_BASELINE_V4", "1")
-            System.Environment.SetEnvironmentVariable("JS_BASELINE_USE_JSIR", "1")
             System.Environment.SetEnvironmentVariable("JS_BASELINE_V4_FAIL_UNSUPPORTED", "1")
             Js.Compile.Compile.useBaselineJIT <- true
             Js.Program.resetEngineForTesting()
@@ -222,7 +216,6 @@ let private testStrictBaselineV4PerfMaxCore
     let keys =
         [| "JS_MANAGED_BOUNDARY_STRICT"
            "JS_BASELINE_V4"
-           "JS_BASELINE_USE_JSIR"
            "JS_BASELINE_V4_FAIL_UNSUPPORTED"
            "JS_BASELINE_V4_MONOIC"
            "JS_BASELINE_V4_GLOBAL_IC" |]
@@ -233,7 +226,6 @@ let private testStrictBaselineV4PerfMaxCore
         try
             System.Environment.SetEnvironmentVariable("JS_MANAGED_BOUNDARY_STRICT", "1")
             System.Environment.SetEnvironmentVariable("JS_BASELINE_V4", "1")
-            System.Environment.SetEnvironmentVariable("JS_BASELINE_USE_JSIR", "1")
             System.Environment.SetEnvironmentVariable("JS_BASELINE_V4_FAIL_UNSUPPORTED", "1")
             System.Environment.SetEnvironmentVariable("JS_BASELINE_V4_MONOIC", null)
             System.Environment.SetEnvironmentVariable("JS_BASELINE_V4_GLOBAL_IC", null)
@@ -292,7 +284,6 @@ let private testStrictBaselineV4GlobalAfterRun (name: string) (code: string) (gl
     let keys =
         [| "JS_MANAGED_BOUNDARY_STRICT"
            "JS_BASELINE_V4"
-           "JS_BASELINE_USE_JSIR"
            "JS_BASELINE_V4_FAIL_UNSUPPORTED" |]
     let saved = keys |> Array.map (fun k -> k, System.Environment.GetEnvironmentVariable k)
     let prevBaseline = Js.Compile.Compile.useBaselineJIT
@@ -300,7 +291,6 @@ let private testStrictBaselineV4GlobalAfterRun (name: string) (code: string) (gl
         try
             System.Environment.SetEnvironmentVariable("JS_MANAGED_BOUNDARY_STRICT", "1")
             System.Environment.SetEnvironmentVariable("JS_BASELINE_V4", "1")
-            System.Environment.SetEnvironmentVariable("JS_BASELINE_USE_JSIR", "1")
             System.Environment.SetEnvironmentVariable("JS_BASELINE_V4_FAIL_UNSUPPORTED", "1")
             Js.Compile.Compile.useBaselineJIT <- true
             Js.Program.resetEngineForTesting()
@@ -327,7 +317,6 @@ let private testStrictBaselineV4DeferredBodiesCore (forceLazyCallbackGc: bool) (
     let keys =
         [| "JS_MANAGED_BOUNDARY_STRICT"
            "JS_BASELINE_V4"
-           "JS_BASELINE_USE_JSIR"
            "JS_BASELINE_V4_FAIL_UNSUPPORTED"
            "JS_BASELINE_V4_DEFER_BODIES"
            "JS_BASELINE_V4_DEFER_BODY_THRESHOLD"
@@ -340,7 +329,6 @@ let private testStrictBaselineV4DeferredBodiesCore (forceLazyCallbackGc: bool) (
         try
             System.Environment.SetEnvironmentVariable("JS_MANAGED_BOUNDARY_STRICT", "1")
             System.Environment.SetEnvironmentVariable("JS_BASELINE_V4", "1")
-            System.Environment.SetEnvironmentVariable("JS_BASELINE_USE_JSIR", "1")
             System.Environment.SetEnvironmentVariable("JS_BASELINE_V4_FAIL_UNSUPPORTED", "1")
             System.Environment.SetEnvironmentVariable("JS_BASELINE_V4_DEFER_BODIES", "1")
             System.Environment.SetEnvironmentVariable("JS_BASELINE_V4_DEFER_BODY_THRESHOLD", null)
@@ -378,14 +366,12 @@ let private testStrictBaselineV4BoundInvokerRefreshesAcrossReset () =
             let keys =
                 [| "JS_MANAGED_BOUNDARY_STRICT"
                    "JS_BASELINE_V4"
-                   "JS_BASELINE_USE_JSIR"
                    "JS_BASELINE_V4_FAIL_UNSUPPORTED" |]
             let saved = keys |> Array.map (fun k -> k, System.Environment.GetEnvironmentVariable k)
             let prevBaseline = Js.Compile.Compile.useBaselineJIT
             try
                 System.Environment.SetEnvironmentVariable("JS_MANAGED_BOUNDARY_STRICT", "1")
                 System.Environment.SetEnvironmentVariable("JS_BASELINE_V4", "1")
-                System.Environment.SetEnvironmentVariable("JS_BASELINE_USE_JSIR", "1")
                 System.Environment.SetEnvironmentVariable("JS_BASELINE_V4_FAIL_UNSUPPORTED", "1")
                 Js.Compile.Compile.useBaselineJIT <- true
                 Js.Program.resetEngineForTesting()
@@ -684,7 +670,6 @@ let private testStrictBaselineV4PreventDefaultBuiltin () =
     let keys =
         [| "JS_MANAGED_BOUNDARY_STRICT"
            "JS_BASELINE_V4"
-           "JS_BASELINE_USE_JSIR"
            "JS_BASELINE_V4_FAIL_UNSUPPORTED" |]
     let saved = keys |> Array.map (fun k -> k, System.Environment.GetEnvironmentVariable k)
     let prevBaseline = Js.Compile.Compile.useBaselineJIT
@@ -692,7 +677,6 @@ let private testStrictBaselineV4PreventDefaultBuiltin () =
         try
             System.Environment.SetEnvironmentVariable("JS_MANAGED_BOUNDARY_STRICT", "1")
             System.Environment.SetEnvironmentVariable("JS_BASELINE_V4", "1")
-            System.Environment.SetEnvironmentVariable("JS_BASELINE_USE_JSIR", "1")
             System.Environment.SetEnvironmentVariable("JS_BASELINE_V4_FAIL_UNSUPPORTED", "1")
             Js.Compile.Compile.useBaselineJIT <- true
             Js.Program.resetEngineForTesting()
@@ -2083,7 +2067,6 @@ let private testJsIrNonScopingSeqKeepsClassDesugarInFunctionScope () =
 let private withBaselineAwaitOsrEnv (forceDefer: bool) (work: unit -> string) =
     let envKeys =
         [ "JS_BASELINE_V4"
-          "JS_BASELINE_USE_JSIR"
           "JS_BASELINE_V4_FAIL_UNSUPPORTED"
           "JS_BASELINE_AWAIT_OSR_SCAFFOLD"
           "JS_BASELINE_OSR_PROMISE_RESUME_SCAFFOLD"
@@ -2094,7 +2077,6 @@ let private withBaselineAwaitOsrEnv (forceDefer: bool) (work: unit -> string) =
     let prevBaseline = Js.Compile.Compile.useBaselineJIT
     try
         System.Environment.SetEnvironmentVariable("JS_BASELINE_V4", "1")
-        System.Environment.SetEnvironmentVariable("JS_BASELINE_USE_JSIR", "1")
         System.Environment.SetEnvironmentVariable("JS_BASELINE_V4_FAIL_UNSUPPORTED", "1")
         System.Environment.SetEnvironmentVariable("JS_BASELINE_AWAIT_OSR_SCAFFOLD", "1")
         System.Environment.SetEnvironmentVariable("JS_BASELINE_OSR_PROMISE_RESUME_SCAFFOLD", "1")
@@ -4473,7 +4455,6 @@ let runAwaitOsrScaffoldOnly () =
         [| "JS_BASELINE_AWAIT_OSR_SCAFFOLD"
            "JS_BASELINE_OSR_PROMISE_RESUME_SCAFFOLD"
            "JS_BASELINE_V4"
-           "JS_BASELINE_USE_JSIR"
            "JS_BASELINE_V4_FAIL_UNSUPPORTED" |]
     let saved = keys |> Array.map (fun k -> k, System.Environment.GetEnvironmentVariable k)
     let prevBaseline = Js.Compile.Compile.useBaselineJIT
@@ -4481,7 +4462,6 @@ let runAwaitOsrScaffoldOnly () =
         System.Environment.SetEnvironmentVariable("JS_BASELINE_AWAIT_OSR_SCAFFOLD", "1")
         System.Environment.SetEnvironmentVariable("JS_BASELINE_OSR_PROMISE_RESUME_SCAFFOLD", "1")
         System.Environment.SetEnvironmentVariable("JS_BASELINE_V4", "1")
-        System.Environment.SetEnvironmentVariable("JS_BASELINE_USE_JSIR", "1")
         System.Environment.SetEnvironmentVariable("JS_BASELINE_V4_FAIL_UNSUPPORTED", "1")
         Js.Compile.Compile.useBaselineJIT <- true
         Js.Program.resetEngineForTesting()
