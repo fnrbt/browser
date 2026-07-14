@@ -4498,6 +4498,37 @@ let runAwaitOsrScaffoldOnly () =
             "var rejectP; var p = new Promise(function(resolve,reject){ rejectP = reject; }); function add(a,b){ return a+b; } async function f(){ try { return add(1, await p); } catch(e) { return e + 3; } } f().then(function(v){ globalThis.__osr_rejected_call_arg = v; }); rejectP(4);"
             "__osr_rejected_call_arg"
             "7"
+        // A `try` entered *after* a suspension point: the resume continuation carries the
+        // push_catch, so its handler must survive slicing. Every case below used to fail to
+        // compile with "push_catch references unknown handler continuation".
+        testGlobalAfterRun "async try entered after an await catches a rejected inner await"
+            "var r1; var p1 = new Promise(function(resolve){ r1 = resolve; }); var rej; var p2 = new Promise(function(resolve,reject){ rej = reject; }); async function f(){ var y = await p1; try { await p2; return 'no'; } catch(e) { return 'c' + y + e; } } f().then(function(v){ globalThis.__osr_try_after_await = v; }); r1(1); rej(2);"
+            "__osr_try_after_await"
+            "c12"
+        testGlobalAfterRun "async try entered after an await catches a synchronous throw"
+            "var r1; var p1 = new Promise(function(resolve){ r1 = resolve; }); async function f(){ var y = await p1; try { throw 4; } catch(e) { return e + y; } } f().then(function(v){ globalThis.__osr_sync_throw_after_await = v; }); r1(3);"
+            "__osr_sync_throw_after_await"
+            "7"
+        testGlobalAfterRun "async throw after an inner await is caught by its enclosing try"
+            "var r1; var p1 = new Promise(function(resolve){ r1 = resolve; }); var r2; var p2 = new Promise(function(resolve){ r2 = resolve; }); async function f(){ var y = await p1; try { var t = await p2; throw t + 1; } catch(e) { return e + y; } } f().then(function(v){ globalThis.__osr_throw_after_inner_await = v; }); r1(1); r2(5);"
+            "__osr_throw_after_inner_await"
+            "7"
+        testGlobalAfterRun "async try after an await falls through to the code after the catch"
+            "var r1; var p1 = new Promise(function(resolve){ r1 = resolve; }); var rej; var p2 = new Promise(function(resolve,reject){ rej = reject; }); async function f(){ var y = await p1; var out = 0; try { await p2; } catch(e) { out = e + y; } return out + 1; } f().then(function(v){ globalThis.__osr_try_after_await_tail = v; }); r1(1); rej(5);"
+            "__osr_try_after_await_tail"
+            "7"
+        testGlobalAfterRun "async await inside the catch block of a try entered after an await"
+            "var r1; var p1 = new Promise(function(resolve){ r1 = resolve; }); var r2; var p2 = new Promise(function(resolve){ r2 = resolve; }); async function f(){ var y = await p1; try { throw 2; } catch(e) { var v = await p2; return v + e + y; } } f().then(function(v){ globalThis.__osr_await_in_catch = v; }); r1(1); r2(4);"
+            "__osr_await_in_catch"
+            "7"
+        testGlobalAfterRun "async nested try after an await routes the rethrow to the outer catch"
+            "var r1; var p1 = new Promise(function(resolve){ r1 = resolve; }); var rej; var p2 = new Promise(function(resolve,reject){ rej = reject; }); async function f(){ var y = await p1; try { try { await p2; } catch(e) { throw e + y; } } catch(e2) { return e2 + 1; } } f().then(function(v){ globalThis.__osr_nested_try_rethrow = v; }); r1(1); rej(5);"
+            "__osr_nested_try_rethrow"
+            "7"
+        testGlobalAfterRun "async nested try blocks each containing an await"
+            "var r1; var p1 = new Promise(function(resolve){ r1 = resolve; }); var rej; var p2 = new Promise(function(resolve,reject){ rej = reject; }); async function f(){ var out = 0; try { var y = await p1; try { await p2; } catch(e) { out = e + y; } throw out; } catch(e) { return e + 1; } } f().then(function(v){ globalThis.__osr_nested_try_each_await = v; }); r1(1); rej(5);"
+            "__osr_nested_try_each_await"
+            "7"
     finally
         for (key, value) in saved do
             System.Environment.SetEnvironmentVariable(key, value)
