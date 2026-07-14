@@ -20,6 +20,7 @@ open FSharp.Compiler.Symbols.FSharpExprPatterns
 open Js.IR
 open Js.IR.Types
 open FSharpLayoutCompiler.LayoutShapes
+open FSharpLayoutCompiler.LayoutEmit
 
 module HL = Js.IR.HighLang
 
@@ -219,9 +220,9 @@ let private unsupported (what: string) (e: FSharpExpr) : HL.Expr =
 // --- HL emission helpers, matching the legacy front-end's conventions exactly -------------
 // (Program.fs: intLit :1034, stringLit :1043, fsharpBoolIf/fsharpBoolWhile :1037-1041)
 
-let private intLit (v: int64) = HL.Lit(HL.LInt v)
-let private stringLit (s: string) = HL.Lit(HL.LString s)
 /// bool and unit are 32-bit ints in this lattice; unit lowers to 0 (Program.fs:4060).
+/// intLit / stringLit / the aggregate ctors / the GC-root-mask derivation all come from the
+/// SHARED LayoutEmit module, so the two front-ends cannot drift apart on them.
 let private unitLit = HL.Lit(HL.LInt 0L)
 let private fsharpBoolIf cond thn els = HL.IfFSharpBool(cond, thn, els)
 let private fsharpBoolWhile cond body =

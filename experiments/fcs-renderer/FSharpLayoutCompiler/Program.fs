@@ -18,6 +18,7 @@ open Js.IR
 open Js.IR.Types
 open Js.IR.SemanticDomains
 open FSharpLayoutCompiler.LayoutShapes
+open FSharpLayoutCompiler.LayoutEmit
 
 module HL = Js.IR.HighLang
 
@@ -1028,11 +1029,6 @@ let private externalAssemblyTypeShapes =
 
 let private emptyTypeShapes = externalAssemblyTypeShapes
 
-let private smi (value: int64) =
-    (value <<< 3) ||| Js.IR.Types.Tag.Smi
-
-let private intLit value =
-    HL.Lit(HL.LInt value)
 
 let private fsharpBoolIf cond thn els =
     HL.IfFSharpBool(cond, thn, els)
@@ -1040,32 +1036,10 @@ let private fsharpBoolIf cond thn els =
 let private fsharpBoolWhile cond body =
     HL.Loop(fsharpBoolIf cond (HL.Seq(body, HL.Continue 0)) (HL.Break(0, [])))
 
-let private stringLit value =
-    HL.Lit(HL.LString value)
-
-let private call name args =
-    HL.fsharpFrontendBuiltin name args
-
-let private fsharpBuiltin name args =
-    HL.fsharpBuiltin name args
-
-let private javaScriptInteropBuiltin name args =
-    HL.javaScriptFrontendBuiltin name args
-
-let private sharedAbiBuiltin name args =
-    HL.sharedAbiBuiltin name args
-
-let private runtimeBuiltin name args =
-    HL.runtimeBuiltin name args
 
 let private sharedObjectAllocDefault () =
     sharedAbiBuiltin "obj_alloc_default" [intLit 0L]
 
-let private fsharpFieldGet op receiver index =
-    HL.fsharpFieldGet op receiver (intLit index)
-
-let private fsharpFieldSet op receiver index value =
-    HL.fsharpFieldSet op receiver (intLit index) value
 
 let private builtinRef = function
     | HL.SemanticBuiltin(builtin, _) ->
@@ -1502,14 +1476,6 @@ let private useFSharpCharPredicateBuiltins () =
     | "0" | "false" | "FALSE" -> false
     | _ -> true
 
-let mutable private hiddenSlotICNextIndex = -1L
-
-let private hiddenSlotGet obj slot =
-    hiddenSlotICNextIndex <- hiddenSlotICNextIndex + 1L
-    if hiddenSlotICNextIndex < 65536L then
-        sharedAbiBuiltin "hidden_slot_get_ic" [obj; intLit slot; intLit hiddenSlotICNextIndex]
-    else
-        sharedAbiBuiltin "hidden_slot_get" [obj; intLit slot]
 
 let private tupleItem index (value: obj) =
     if isNull value then None
@@ -3612,48 +3578,6 @@ let private recordShapeNameAndArgs =
     | GenericRecordValue(recordName, typeArgs) -> Some(recordName, typeArgs)
     | _ -> None
 
-let private shapeIsGcRoot =
-    function
-    | IntValue _
-    | EnumValue _
-    | CharValue
-    | RawFloat64Value -> false
-    | UnknownValue
-    | FloatValue
-    | StringValue
-    | RecordValue _
-    | GenericRecordValue _
-    | AnonRecordValue _
-    | UnionValue _
-    | OptionValue _
-    | ValueOptionValue _
-    | ResultValue _
-    | ChoiceValue _
-    | LazyValue _
-    | TupleValue _
-    | ArrayValue _
-    | Array2DValue _
-    | JsArrayValue _
-    | ResizeArrayValue _
-    | DictionaryValue _
-    | HashSetValue _
-    | StackValue _
-    | StringBuilderValue
-    | AssemblyValue
-    | MemoryStreamValue
-    | CompressionStreamValue
-    | ResourceStreamValue
-    | ClassValue _
-    | ArrayBackedListValue _
-    | ListValue _
-    | MapValue
-    | TypedMapValue _
-    | StaticStringMapValue _
-    | FunctionValue _
-    | RegexMatchCollectionValue
-    | RegexGroupCollectionValue
-    | RegexMatchValue
-    | RegexGroupValue -> true
 
 let private isFSharpArrayShape =
     function
@@ -3822,13 +3746,6 @@ let private fieldSlotStoredIsGcRoot (types: TypeShapes) typeName =
     if isFloatType typeName then true
     else typeNameIsGcRoot types typeName
 
-let private fsharpAggregateRootMask (fieldIsRoot: bool list) =
-    fieldIsRoot
-    |> List.mapi (fun i isRoot -> if isRoot then 1L <<< i else 0L)
-    |> List.fold (|||) 0L
-
-let private fsharpAggregateCtorWithMask ctorName fieldIsRoot =
-    sprintf "%s:gc=%X" ctorName (fsharpAggregateRootMask fieldIsRoot)
 
 let private tagForHiddenSlot typeName value =
     let simple = simpleTypeName typeName
@@ -4115,10 +4032,6 @@ let private rawFloat64BitsExprForShape shape expr =
     | EnumValue _ -> HL.FSharpOp(HL.FSharpIntToFloat64(W32, false), [coerceIntExpr W64 expr shape])
     | _ -> fsharpValueToRawFloat64BitsExpr expr
 
-let private aggregateSlotIsGcRoot shape =
-    match shape with
-    | RawFloat64Value -> true
-    | _ -> shapeIsGcRoot shape
 
 let private aggregateSlotExprForShape shape expr =
     match shape with
@@ -5839,20 +5752,10 @@ let private fsharpFixedArrayAlloc elemShape lengthExpr =
 let private fsharpResizeArrayNew () =
     fsharpBuiltin "fsharp_resize_array_new" []
 
-let private fsharpTupleNewWithMask elems fieldIsRoot =
-    fsharpBuiltin (fsharpAggregateCtorWithMask "fsharp_tuple_new" fieldIsRoot) elems
-
-let private fsharpTupleNew elems =
-    fsharpTupleNewWithMask elems (List.replicate elems.Length true)
 
 let private fsharpUcdResourceStreamNew () =
     fsharpTupleNewWithMask [intLit 0L] [false]
 
-let private fsharpListConsWithMask head tail headIsRoot =
-    fsharpBuiltin (fsharpAggregateCtorWithMask "fsharp_list_cons" [headIsRoot; true]) [head; tail]
-
-let private fsharpListCons head tail =
-    fsharpListConsWithMask head tail true
 
 let private isFsharpTupleCtorName name =
     name = "fsharp_tuple_new" || name.StartsWith("fsharp_tuple_new:", StringComparison.Ordinal)
@@ -5875,7 +5778,8 @@ let private optimizeFSharpLoweredHighLang expr =
         HighLangOptimize.optimizeExpr expr
 
 let private fsharpRecordNewWithMask (record: RecordShape) elems fieldIsRoot =
-    fsharpBuiltin (fsharpAggregateCtorWithMask (sprintf "fsharp_record_new:%s" record.Name) fieldIsRoot) elems
+    // Shared ctor: name + GC root mask are formatted in exactly one place (LayoutEmit).
+    fsharpRecordNewNamed record.Name elems fieldIsRoot
 
 let private fsharpRecordNew (types: TypeShapes) (record: RecordShape) elems =
     let fieldIsRoot =
@@ -5897,9 +5801,10 @@ let private fsharpAutoPropertyDefaultValue shape =
         fsharpDefaultValueForShape shape
 
 let private fsharpUnionNew (types: TypeShapes) (unionName: string) (caseShape: UnionCaseShape) elems =
+    // fsharpUnionNewNamed prepends the tag slot's own (never-root) flag.
     let fieldIsRoot =
-        false :: (caseShape.Fields |> List.map (fun field -> fieldSlotStoredIsGcRoot types field.TypeName))
-    fsharpBuiltin (fsharpAggregateCtorWithMask (sprintf "fsharp_union_new:%s:%s" unionName caseShape.Name) fieldIsRoot) elems
+        caseShape.Fields |> List.map (fun field -> fieldSlotStoredIsGcRoot types field.TypeName)
+    fsharpUnionNewNamed unionName caseShape.Name elems fieldIsRoot
 
 let private fsharpOptionUnionName = "__FSharpOption"
 let private fsharpOptionTagSlot = DomSchema.unionTagSlot fsharpOptionUnionName
