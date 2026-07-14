@@ -99,6 +99,78 @@ unoptimized contents; our own CPS pipeline does the optimizing.
   typed, the box/unbox boundary is computed from declarations, not guessed — raw float can
   default on.
 
+## ⚠ MEASURED 2026-07-14: the perf thesis is FALSE. Types buy correctness, not speed.
+
+The plan below was written on the thesis that *the layout/text rows are slow because the
+front-end loses types*. **That is false**, and it was measured on the first real row brought up
+under both front-ends.
+
+`boxmodel`, 1,000,000 iterations, best-of-3, **all three checksums identical (6323221539)**:
+
+| | tagged float (default) | raw float (`JS_FSHARP_RAW_FLOAT_INTRINSICS=1`) |
+|---|---|---|
+| .NET managed | **8,060,479/s** | — |
+| legacy-compiled | 2,216,753/s (**27.5%**) | 3,977,511/s (**49.3%**) |
+| typed-compiled | 2,319,958/s (**28.8%**) | 3,832,394/s (**47.5%**) |
+| **typed / legacy** | **1.05×** | **0.96×** |
+
+Flat: +5% on the default path, −4% with raw floats. Both front-ends reach the *same shared
+emitters* and emit essentially the same code, so exact shapes change almost nothing at the
+instruction level.
+
+**What actually moves the row is REPRESENTATION: raw floats are worth 1.8×, on BOTH legs.**
+
+So the correct model is:
+
+> **Real types are what make the representation levers SAFE to pull — they are not themselves a
+> lever.**
+
+That is not a consolation prize; it is load-bearing. Bringing up `boxmodel` under the typed
+front-end surfaced, in the *generic* `max` used by a fold, a `NewTuple` allocated with the
+all-roots GC mask `0xF` over slots holding **raw small integers** — the collector was being told
+to trace `1, 3, 4` as pointers. Cause: a generic body's types are type *variables*, so every
+shape was `UnknownValue`, whose GC-root bit is set. (The legacy front-end never hit it only
+because its call-site shape-observation fixpoint *accidentally* monomorphises.) Pulling the
+raw-float / typed-field-layout levers without real types is how you get exactly that class of
+delayed heap corruption.
+
+### What this means for the remaining plan
+- **T7 (representation) is the whole perf story**, not the tail of it. Raw-float default-on,
+  typed field layouts, `[<Struct>]` records, element-typed arrays. Raw float alone takes boxmodel
+  27.5% → 49.3%; the 70% target needs the rest.
+- **T1–T6 are justified by correctness, not speed.** And that case is strong (see below).
+- Do NOT expect the typed front-end to move a row's throughput on its own. Measure every
+  representation change; do not assume.
+
+## Correctness: this is where the typed tree pays
+
+Bugs found only because the typed front-end forced the issue — several are silent-wrong-answer
+or heap-corruption class:
+- The generic-`max` all-roots GC mask over raw ints (above).
+- **FCS interleaves bindings *between* the lambdas of a curried chain**, and tuple-typed
+  parameters are compiled **flattened** (`max: Score -> Score -> Score` over
+  `Score = int*int*int*int` has **eight** parameters). Both lambda-peelers stopped at the first
+  non-`Lambda`, so a two-parameter folder became a one-parameter closure — then got applied to
+  two arguments. An arity mismatch in HL is not an error, it is a wrong number.
+- **A property access is not a function call.** FCS gives `value.IsNone` as
+  `Application(Call(get_IsNone,[value]),[unit])`; we lowered the property and then *called the
+  resulting bool*. Affects every instance property in the corpus.
+- **FCS symbol identity does not round-trip through a Dictionary for a module-level value** —
+  `Equals` says yes, `GetHashCode` disagrees. It happens to work for functions, which is why
+  T3/T4 never saw it. Key top-level tables by *declaration site*.
+- The typed checker **needs the real assembly references** (`engine/DrawOp.fs` says
+  `type ImageBitmap = Renderer.Types.Framebuffer`). Reference them explicitly — a wildcard over
+  the output directory gives every corpus type a second definition.
+
+And three **legacy** bugs it flushed out, which the checksum tracker never caught:
+- **Record-by-field-name inference ignored lexical scope**: `Browser.DrawOp.Color` and
+  `Renderer.Types.Color` are both `{R;G;B;A}`, so an identical record *in a different repository*
+  silently killed the boxmodel row. Neither is ambiguous in F# — only one is in scope.
+- **A nested module did not inherit the file's `open`s**, and `open global.Unicode` surfaces its
+  qualifier as the escaped ident `` `global` ``, so the opened path never matched any module.
+- **The call emitter minted an HL `Var` from a shape-map key**, which may be a call-site alias
+  rather than a binding → a dangling variable.
+
 ## Sequenced steps (each independently landable, each checksum-gated)
 
 The oracle already exists and is exactly right: `check-fsharp-text-matrix.sh` runs each row
