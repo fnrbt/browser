@@ -7228,7 +7228,7 @@ and private lowerComputationForEach (env: LowerEnv) (resultExpr: HL.Expr) expr :
         | ListValue elemShape ->
             let curId = freshIdent "comp_list_cur"
             let cur = HL.Var curId
-            let body = bindAndLower (listHeadUnchecked cur) elemShape
+            let body = bindAndLower (listHeadValueForShape elemShape cur) elemShape
             {
                 Expr =
                     HL.Let(
@@ -7790,7 +7790,7 @@ and private lowerDotIndexedGet env expr =
             | StringValue ->
                 fsharpStringCharCodeAtValue targetLowered.Expr indexLowered.Expr, CharValue
             | ListValue elemShape ->
-                lowerListItemValue targetLowered.Expr indexLowered.Expr, elemShape
+                lowerListItemValue elemShape targetLowered.Expr indexLowered.Expr, elemShape
             | ArrayValue elemShape
             | ArrayBackedListValue elemShape ->
                 arrayGetForShape targetLowered.Shape targetLowered.Expr indexLowered.Expr, elemShape
@@ -8166,7 +8166,7 @@ and private lowerForEach env expr =
                     HL.rawBoolWhileLoop
                         (listIsConsRaw cur)
                         (HL.Seq(
-                            HL.Let([itemId], listHeadUnchecked cur, bindAndLower (HL.Var itemId) elemShape),
+                            HL.Let([itemId], listHeadValueForShape elemShape cur, bindAndLower (HL.Var itemId) elemShape),
                             HL.Set(curId, listTailUnchecked cur)))))
         | MapValue
         | TypedMapValue _ ->
@@ -8184,7 +8184,7 @@ and private lowerForEach env expr =
                     HL.rawBoolWhileLoop
                         (listIsConsRaw cur)
                         (HL.Seq(
-                            HL.Let([itemId], listHeadUnchecked cur, bindAndLower (HL.Var itemId) elemShape),
+                            HL.Let([itemId], listHeadValueForShape elemShape cur, bindAndLower (HL.Var itemId) elemShape),
                             HL.Set(curId, listTailUnchecked cur)))))
         | StringValue ->
             let charAt =
@@ -12746,12 +12746,12 @@ and private lowerListCollectAppliedValue env fn (source: LoweredExpr) =
         HL.rawBoolWhileLoop
             (listIsConsRaw innerCur)
             (HL.Seq(
-                HL.Set(resultId, listConsWithHeadShape (listHeadUnchecked innerCur) (HL.Var resultId) (arrayElementShape mapped.Shape)),
+                HL.Set(resultId, listConsSlotBitsWithHeadShape (listHeadSlotForShape (arrayElementShape mapped.Shape) innerCur) (HL.Var resultId) (arrayElementShape mapped.Shape)),
                 HL.Set(innerCurId, listTailUnchecked innerCur)))
     let loopBody =
         HL.Let(
             [itemId],
-            listHeadUnchecked outerCur,
+            listHeadValueForShape (arrayElementShape source.Shape) outerCur,
             HL.Let(
                 [mappedId],
                 mapped.Expr,
@@ -17518,7 +17518,7 @@ and private lowerListPatternAgainst env source elemShape pat =
         }
     | PatListCons(headPat, tailPat) ->
         let head =
-            lowerPatternAgainst env (listHeadUnchecked source) elemShape headPat
+            lowerPatternAgainst env (listHeadValueForShape elemShape source) elemShape headPat
         let tail =
             lowerListPatternAgainst env (listTailUnchecked source) elemShape tailPat
         {

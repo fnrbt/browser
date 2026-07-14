@@ -2651,7 +2651,7 @@ and tryLowerTypedFSharpPropertyGet (receiver: LoweredExpr) prop =
     | "IsNone" when isFSharpOptionStatePropertyShape receiver.Shape ->
         Some { Expr = privateOptionNoneTest receiver.Expr; Shape = int32Shape }
     | "Head" when isListShape receiver.Shape ->
-        Some { Expr = listHeadRaw receiver.Expr; Shape = arrayElementShape receiver.Shape }
+        Some { Expr = listHeadRawValueForShape (arrayElementShape receiver.Shape) receiver.Expr; Shape = arrayElementShape receiver.Shape }
     | "Tail" when isListShape receiver.Shape ->
         Some { Expr = listTailRaw receiver.Expr; Shape = receiver.Shape }
     | "Value" ->
@@ -3094,7 +3094,7 @@ and lowerListTryHeadValue (source: LoweredExpr) =
                 HL.IfRawBool(
                     listIsConsRaw sourceValue,
                     lowerOptionSomeValue {
-                        Expr = aggregateSlotLoadExprForShape elemShape (listHeadUnchecked sourceValue)
+                        Expr = listHeadValueForShape elemShape sourceValue
                         Shape = elemShape
                     },
                     lowerOptionNone ()))
@@ -3132,7 +3132,7 @@ and lowerListTryLastValue (source: LoweredExpr) =
                                 HL.rawBoolWhileLoop
                                     (listIsConsRaw cur)
                                     (HL.Seq(
-                                        HL.Set(itemId, listHeadUnchecked cur),
+                                        HL.Set(itemId, listHeadValueForShape elemShape cur),
                                         HL.Seq(
                                             HL.Set(resultId, lowerOptionSomeValue itemValue),
                                             HL.Set(curId, listTailUnchecked cur)))),
@@ -3543,11 +3543,29 @@ and listConsRaw head tail =
 and listConsWithHeadShape head tail headShape =
     LayoutEmit.listConsWithHeadShape head tail headShape
 
+/// Cons from head SLOT BITS copied verbatim out of another cell (no re-conversion).
+and listConsSlotBitsWithHeadShape headSlotBits tail headShape =
+    LayoutEmit.listConsSlotBitsWithHeadShape headSlotBits tail headShape
+
 and listHeadRaw listValue =
     if useFSharpFastListFields() then
         call "fsharp_list_head" [listValue]
     else
         arrayGetRaw listValue (intLit 0L)
+
+/// `listHeadRaw`, but with the getter picked from the head slot's root-ness (see
+/// LayoutEmit.listHeadSlotForShape). A raw slot must never be read through a getter that
+/// interprets the payload as a tagged value.
+and listHeadRawForShape headShape listValue =
+    if aggregateSlotIsGcRoot headShape then listHeadRaw listValue
+    else LayoutEmit.listHeadSlotForShape headShape listValue
+
+/// `listHeadRawForShape` as a VALUE: slot read + slot->value conversion. Anything that consumes
+/// the head as a value (an option payload, a lambda argument, a comparison) needs this form, not
+/// the raw slot bits -- with raw floats on, the slot holds a BOXED reference and the value is the
+/// unboxed bits.
+and listHeadRawValueForShape headShape listValue =
+    aggregateSlotLoadExprForShape headShape (listHeadRawForShape headShape listValue)
 
 and listTailRaw listValue =
     if useFSharpFastListFields() then
@@ -3558,10 +3576,19 @@ and listTailRaw listValue =
 and listHeadUnchecked listValue =
     LayoutEmit.listHeadUnchecked listValue
 
+/// Head SLOT BITS for a known element shape. See LayoutEmit.listHeadSlotForShape: the getter is
+/// picked from the same root-ness bit that built the cons cell's GC mask.
+and listHeadSlotForShape headShape listValue =
+    LayoutEmit.listHeadSlotForShape headShape listValue
+
+/// Head VALUE for a known element shape (slot read + slot->value conversion).
+and listHeadValueForShape headShape listValue =
+    LayoutEmit.listHeadValueForShape headShape listValue
+
 and listTailUnchecked listValue =
     LayoutEmit.listTailUnchecked listValue
 
-and lowerListItemValue listValue indexValue =
+and lowerListItemValue elemShape listValue indexValue =
     let sourceId = freshIdent "list_item_source"
     let curId = freshIdent "list_item_cur"
     let indexId = freshIdent "list_item_index"
@@ -3573,7 +3600,7 @@ and lowerListItemValue listValue indexValue =
     let fromSource =
         match indexValue with
         | HL.Lit(HL.LInt index) when index >= 0L ->
-            listHeadRaw (tailAt index (HL.Var sourceId))
+            listHeadRawValueForShape elemShape (tailAt index (HL.Var sourceId))
         | _ ->
             let cur = HL.Var curId
             let index = HL.Var indexId
@@ -3589,7 +3616,7 @@ and lowerListItemValue listValue indexValue =
                             (HL.Seq(
                                 HL.Set(curId, listTailRaw cur),
                                 HL.Set(indexId, HL.Op(ISub W64, [index; intLit 1L])))),
-                        listHeadRaw cur)))
+                        listHeadRawValueForShape elemShape cur)))
     HL.Let([sourceId], listValue, fromSource)
 
 and lowerListTryItemValue indexValue (source: LoweredExpr) =
@@ -3624,7 +3651,7 @@ and lowerListTryItemValue indexValue (source: LoweredExpr) =
                                     HL.Op(ICmp(W64, Eq), [index; intLit 0L])
                                     listIsConsRaw cur
                                 ]),
-                                lowerOptionSomeValue { Expr = listHeadRaw cur; Shape = elemShape },
+                                lowerOptionSomeValue { Expr = listHeadRawValueForShape elemShape cur; Shape = elemShape },
                                 lowerOptionNone ())))))
         Shape = OptionValue elemShape
     }
@@ -3673,7 +3700,7 @@ and lowerListToArrayValue elemShape listValue =
                                 (listIsConsRaw cur)
                                 (HL.Seq(
                                     emitIgnored
-                                        (fsharpArraySetRawForShape elemShape (HL.Var resultId) (HL.Var iId) (listHeadUnchecked cur))
+                                        (fsharpArraySetRawForShape elemShape (HL.Var resultId) (HL.Var iId) (listHeadValueForShape elemShape cur))
                                         (HL.Set(iId, HL.Op(IAdd W64, [HL.Var iId; intLit 1L]))),
                                     HL.Set(curId, listTailUnchecked cur))),
                             HL.Var resultId))))))
@@ -4286,7 +4313,7 @@ and tryLowerCollectionTryLastValue (source: LoweredExpr) =
 and tryLowerCollectionHeadValue (source: LoweredExpr) =
     match source.Shape with
     | _ when isListShape source.Shape ->
-        Some { Expr = listHeadRaw source.Expr; Shape = arrayElementShape source.Shape }
+        Some { Expr = listHeadRawValueForShape (arrayElementShape source.Shape) source.Expr; Shape = arrayElementShape source.Shape }
     | StringValue ->
         Some { Expr = lowerStringHeadValue source; Shape = CharValue }
     | _ when isFSharpSequentialShape source.Shape ->
@@ -4738,7 +4765,7 @@ and lowerListRevValueWithShape elemShape listValue =
                     HL.rawBoolWhileLoop
                         (listIsConsRaw cur)
                         (HL.Seq(
-                            HL.Set(resultId, listConsWithHeadShape (listHeadUnchecked cur) (HL.Var resultId) elemShape),
+                            HL.Set(resultId, listConsSlotBitsWithHeadShape (listHeadSlotForShape elemShape cur) (HL.Var resultId) elemShape),
                             HL.Set(curId, listTailUnchecked cur))),
                     HL.Var resultId))))
 
@@ -4785,7 +4812,7 @@ and lowerListAppendValues (left: LoweredExpr) (right: LoweredExpr) =
                                 HL.rawBoolWhileLoop
                                     (listIsConsRaw cur)
                                     (HL.Seq(
-                                        HL.Set(resultId, listConsWithHeadShape (listHeadUnchecked cur) (HL.Var resultId) leftElemShape),
+                                        HL.Set(resultId, listConsSlotBitsWithHeadShape (listHeadSlotForShape leftElemShape cur) (HL.Var resultId) leftElemShape),
                                         HL.Set(curId, listTailUnchecked cur))),
                                 HL.Var resultId)))))
         Shape = ListValue elemShape
@@ -4829,7 +4856,7 @@ and lowerListTakeValue (count: LoweredExpr) (source: LoweredExpr) =
                                             listIsConsRaw cur
                                         ]))
                                         (HL.Seq(
-                                            HL.Set(resultId, listConsWithHeadShape (listHeadUnchecked cur) (HL.Var resultId) elemShape),
+                                            HL.Set(resultId, listConsSlotBitsWithHeadShape (listHeadSlotForShape elemShape cur) (HL.Var resultId) elemShape),
                                             HL.Seq(
                                                 HL.Set(curId, listTailUnchecked cur),
                                                 HL.Set(remainingId, HL.Op(ISub W64, [remaining; intLit 1L]))))),
@@ -4985,7 +5012,7 @@ and lowerStringConcatValue (sep: LoweredExpr) (source: LoweredExpr) =
                         (HL.rawBoolWhileLoop
                             (listIsConsRaw cur)
                             (HL.Seq(
-                                appendPart (listHeadUnchecked cur),
+                                appendPart (listHeadValueForShape elemShape cur),
                                 HL.Set(curId, listTailUnchecked cur))))))
         | ArrayValue _
         | JsArrayValue _
@@ -5557,7 +5584,7 @@ and lowerListIndexedValue (source: LoweredExpr) =
     let loopBody =
         HL.Let(
             [itemId],
-            listHeadUnchecked cur,
+            listHeadValueForShape elemShape cur,
             HL.Let(
                 [pairId],
                 pairExpr,
@@ -5604,13 +5631,13 @@ and lowerListConcatValue (source: LoweredExpr) =
         HL.rawBoolWhileLoop
             (listIsConsRaw innerCur)
             (HL.Seq(
-                HL.Set(resultId, listConsWithHeadShape (listHeadUnchecked innerCur) (HL.Var resultId) elemShape),
+                HL.Set(resultId, listConsSlotBitsWithHeadShape (listHeadSlotForShape elemShape innerCur) (HL.Var resultId) elemShape),
                 HL.Set(innerCurId, listTailUnchecked innerCur)))
     let loopBody =
         HL.Seq(
             HL.Let(
                 [innerCurId],
-                listHeadUnchecked outerCur,
+                listHeadValueForShape innerShape outerCur,
                 innerLoop),
             HL.Set(outerCurId, listTailUnchecked outerCur))
     {
@@ -5959,7 +5986,7 @@ and lowerListContainsValue (item: LoweredExpr) (source: LoweredExpr) =
                                     HL.rawBoolWhileLoop
                                         (HL.Op(IAnd W64, [listIsConsRaw cur; HL.Op(ICmp(W64, Eq), [HL.Var resultId; intLit 0L])]))
                                         (HL.Seq(
-                                            HL.Set(valueId, listHeadUnchecked cur),
+                                            HL.Set(valueId, listHeadValueForShape item.Shape cur),
                                             HL.Seq(
                                                 HL.IfRawBool(eqExpr { Expr = HL.Var valueId; Shape = item.Shape } itemValue, HL.Set(resultId, intLit 1L), intLit 0L),
                                                 HL.Set(curId, listTailUnchecked cur)))),
@@ -6529,6 +6556,37 @@ and fsharpFloatCompareOpForCode floatCmp =
     | 5L -> Some Ne
     | _ -> None
 
+/// The float-compare CODE that denotes the same predicate as the integer compare OP.
+///
+/// The numeric emitters take the predicate twice, once in each encoding (`intCmp` for the
+/// integer leg, `floatCmp` for the float leg), and NOTHING made them agree. A `(Lt, Le)` pair
+/// type-checks, compiles, and is correct on every integer key -- but on a float key it turns
+/// `minBy` from "first minimum wins" (F# semantics) into "last minimum wins". That is a silent
+/// wrong answer that only shows up on a tie. Derive the pair from one predicate; never hand-pair.
+and floatCompareCodeForIntCmp intCmp =
+    match intCmp with
+    | ICmp(_, Lt) -> 0L
+    | ICmp(_, Le) -> 1L
+    | ICmp(_, Gt) -> 2L
+    | ICmp(_, Ge) -> 3L
+    | ICmp(_, Eq) -> 4L
+    | ICmp(_, Ne) -> 5L
+    | _ -> failwithf "floatCompareCodeForIntCmp: not an integer comparison op: %A" intCmp
+
+/// Refuse a predicate pair whose two encodings disagree. Callers that still pass both must pass
+/// the SAME predicate: a mismatch is a miscompile, so fail loudly rather than emit a wrong answer.
+and checkNumericComparePair (site: string) intCmp floatCmp =
+    let expected = floatCompareCodeForIntCmp intCmp
+    if expected <> floatCmp then
+        failwithf
+            "%s: integer/float comparison predicates disagree - intCmp=%A implies floatCmp=%d but got %d (%A). \
+             A mismatched pair silently changes tie-breaking (e.g. minBy would return the LAST minimum)."
+            site
+            intCmp
+            expected
+            floatCmp
+            (fsharpFloatCompareOpForCode floatCmp)
+
 and lowerFloatIsNaNValue value =
     { Expr = HL.FSharpOp(HL.FSharpFloatPredicate HL.FloatIsNaN, [toRawFloat64Value value]); Shape = int32Shape }
 
@@ -6675,6 +6733,7 @@ and tryTupleCompare3Way (left: LoweredExpr) (right: LoweredExpr) : LoweredExpr o
         None
 
 and numericCompare intCmp floatCmp (values: LoweredExpr list) : LoweredExpr =
+    checkNumericComparePair "numericCompare" intCmp floatCmp
     match values with
     | [a; b] ->
         match tryTupleCompare3Way a b with
@@ -6733,6 +6792,7 @@ and numericCompare3Way (values: LoweredExpr list) : LoweredExpr =
     | _ -> failwithf "compare expected two arguments, got %d" values.Length
 
 and numericMinMax intCmp floatCmp (values: LoweredExpr list) : LoweredExpr =
+    checkNumericComparePair "numericMinMax" intCmp floatCmp
     match values with
     | [a; b] when useFSharpRawFloatIntrinsics() && anyFloatShape values ->
         let aId = freshIdent "raw_float_minmax_a"
@@ -6893,7 +6953,7 @@ and lowerListSumValue (source: LoweredExpr) =
     let sum = numericBinary (IAdd W64) 0L [current; item]
     let loopBody =
         HL.Seq(
-            HL.Set(itemId, aggregateSlotLoadExprForShape elemShape (listHeadUnchecked cur)),
+            HL.Set(itemId, listHeadValueForShape elemShape cur),
             HL.Seq(
                 HL.Set(resultId, sum.Expr),
                 HL.Set(curId, listTailUnchecked cur)))
@@ -6994,7 +7054,7 @@ and lowerListMinMaxValue intCmp floatCmp (source: LoweredExpr) =
             HL.Seq(HL.Set(resultId, HL.Var itemId), HL.Set(initializedId, intLit 1L)))
     let loopBody =
         HL.Seq(
-            HL.Set(itemId, listHeadUnchecked cur),
+            HL.Set(itemId, listHeadValueForShape elemShape cur),
             HL.Seq(updateResult, HL.Set(curId, listTailUnchecked cur)))
     {
         Expr =
@@ -7784,7 +7844,7 @@ and lowerListMapValueWithResultShape (apply: Applier) resultElemShape (source: L
                                 (listIsConsRaw cur)
                                 (HL.Let(
                                     [itemId],
-                                    listHeadUnchecked cur,
+                                    listHeadValueForShape (arrayElementShape source.Shape) cur,
                                     HL.Let(
                                         [mappedId],
                                         mapped.Expr,
@@ -7865,7 +7925,7 @@ and lowerListMapiValueWithResultShape (apply: Applier) resultElemShape (source: 
     let loopBody =
         HL.Let(
             [itemId],
-            listHeadUnchecked cur,
+            listHeadValueForShape (arrayElementShape source.Shape) cur,
             HL.Let(
                 [mappedId],
                 mapped.Expr,
@@ -7913,10 +7973,10 @@ and lowerListMap2Value (apply: Applier) (left: LoweredExpr) (right: LoweredExpr)
     let loopBody =
         HL.Let(
             [leftItemId],
-            listHeadUnchecked leftCur,
+            listHeadValueForShape (arrayElementShape left.Shape) leftCur,
             HL.Let(
                 [rightItemId],
-                listHeadUnchecked rightCur,
+                listHeadValueForShape (arrayElementShape right.Shape) rightCur,
                 HL.Let(
                     [mappedId],
                     mapped.Expr,
@@ -7958,7 +8018,7 @@ and lowerCollectionIterValue (apply: Applier) (source: LoweredExpr) =
     let loopBody =
         HL.Let(
             [itemId],
-            listHeadUnchecked cur,
+            listHeadValueForShape (arrayElementShape source.Shape) cur,
             emitIgnored
                 applied.Expr
                 (HL.Set(curId, listTailUnchecked cur)))
@@ -7988,7 +8048,7 @@ and lowerCollectionIteriValue (apply: Applier) (source: LoweredExpr) =
     let loopBody =
         HL.Let(
             [itemId],
-            listHeadUnchecked cur,
+            listHeadValueForShape (arrayElementShape source.Shape) cur,
             emitIgnored
                 applied.Expr
                 (HL.Seq(
@@ -8026,12 +8086,12 @@ and lowerListCollectValue (apply: Applier) (source: LoweredExpr) =
         HL.rawBoolWhileLoop
             (listIsConsRaw innerCur)
             (HL.Seq(
-                HL.Set(resultId, listConsWithHeadShape (listHeadUnchecked innerCur) (HL.Var resultId) (arrayElementShape mapped.Shape)),
+                HL.Set(resultId, listConsSlotBitsWithHeadShape (listHeadSlotForShape (arrayElementShape mapped.Shape) innerCur) (HL.Var resultId) (arrayElementShape mapped.Shape)),
                 HL.Set(innerCurId, listTailUnchecked innerCur)))
     let loopBody =
         HL.Let(
             [itemId],
-            listHeadUnchecked outerCur,
+            listHeadValueForShape (arrayElementShape source.Shape) outerCur,
             HL.Let(
                 [mappedId],
                 mapped.Expr,
@@ -8128,7 +8188,7 @@ and lowerListCountByValue (apply: Applier) (source: LoweredExpr) =
             HL.Set(curId, listTailUnchecked cur))
     let outerLoopBody =
         HL.Seq(
-            HL.Set(itemId, listHeadUnchecked cur),
+            HL.Set(itemId, listHeadValueForShape (arrayElementShape source.Shape) cur),
             HL.Let(
                 [keyId],
                 key.Expr,
@@ -8313,7 +8373,7 @@ and lowerListFilterValue (apply: Applier) (source: LoweredExpr) chooseMode =
                                 (listIsConsRaw cur)
                                 (HL.Let(
                                     [itemId],
-                                    listHeadUnchecked cur,
+                                    listHeadValueForShape (arrayElementShape source.Shape) cur,
                                     HL.Seq(
                                         keepExpr,
                                         HL.Set(curId, listTailUnchecked cur)))),
@@ -8354,7 +8414,7 @@ and lowerListPartitionValue (apply: Applier) (source: LoweredExpr) =
                                     HL.rawBoolWhileLoop
                                         (listIsConsRaw cur)
                                         (HL.Seq(
-                                            HL.Set(itemId, listHeadUnchecked cur),
+                                            HL.Set(itemId, listHeadValueForShape itemShape cur),
                                             HL.Seq(
                                                 HL.IfRawBool(applied.Expr, push trueId, push falseId),
                                                 HL.Set(curId, listTailUnchecked cur)))),
@@ -8401,7 +8461,7 @@ and lowerListPredicateFoldValue (apply: Applier) (source: LoweredExpr) wantExist
                                 HL.rawBoolWhileLoop
                                     loopCond
                                     (HL.Seq(
-                                        HL.Set(itemId, listHeadUnchecked cur),
+                                        HL.Set(itemId, listHeadValueForShape (arrayElementShape source.Shape) cur),
                                         HL.Seq(
                                             updateResult,
                                             HL.Set(curId, listTailUnchecked cur)))),
@@ -8437,7 +8497,7 @@ and lowerCollectionFoldValue (apply: Applier) (state: LoweredExpr) (source: Lowe
                                 HL.rawBoolWhileLoop
                                     (listIsConsRaw cur)
                                     (HL.Seq(
-                                        HL.Set(itemId, listHeadUnchecked cur),
+                                        HL.Set(itemId, listHeadValueForShape (arrayElementShape source.Shape) cur),
                                         HL.Seq(
                                             HL.Set(accId, applied.Expr),
                                             HL.Set(curId, listTailUnchecked cur)))),
@@ -8526,7 +8586,7 @@ and lowerListFindValue (apply: Applier) (source: LoweredExpr) tryFind =
                                     HL.rawBoolWhileLoop
                                         (HL.Op(IAnd W64, [listIsConsRaw cur; HL.Op(ICmp(W64, Eq), [HL.Var foundId; intLit 0L])]))
                                         (HL.Seq(
-                                            HL.Set(itemId, listHeadUnchecked cur),
+                                            HL.Set(itemId, listHeadValueForShape (arrayElementShape source.Shape) cur),
                                             HL.Seq(
                                                 HL.IfRawBool(
                                                     applied.Expr,
@@ -8563,7 +8623,7 @@ and lowerListTryFindBackValue (apply: Applier) (source: LoweredExpr) =
                                 HL.rawBoolWhileLoop
                                     (listIsConsRaw cur)
                                     (HL.Seq(
-                                        HL.Set(itemId, listHeadUnchecked cur),
+                                        HL.Set(itemId, listHeadValueForShape (arrayElementShape source.Shape) cur),
                                         HL.Seq(
                                             HL.IfRawBool(
                                                 applied.Expr,
@@ -8609,7 +8669,7 @@ and lowerListTryFindIndexValue (apply: Applier) (source: LoweredExpr) =
                                         HL.rawBoolWhileLoop
                                             (HL.Op(IAnd W64, [listIsConsRaw cur; HL.Op(ICmp(W64, Eq), [HL.Var foundId; intLit 0L])]))
                                             (HL.Seq(
-                                                HL.Set(itemId, listHeadUnchecked cur),
+                                                HL.Set(itemId, listHeadValueForShape (arrayElementShape source.Shape) cur),
                                                 HL.Seq(
                                                     HL.IfRawBool(
                                                         applied.Expr,
@@ -8660,7 +8720,7 @@ and lowerListTryPickValue (apply: Applier) (source: LoweredExpr) =
                                     HL.rawBoolWhileLoop
                                         (HL.Op(IAnd W64, [listIsConsRaw cur; HL.Op(ICmp(W64, Eq), [HL.Var foundId; intLit 0L])]))
                                         (HL.Seq(
-                                            HL.Set(itemId, listHeadUnchecked cur),
+                                            HL.Set(itemId, listHeadValueForShape (arrayElementShape source.Shape) cur),
                                             HL.Seq(
                                                 HL.Let(
                                                     [pickedId],
@@ -8702,7 +8762,7 @@ and lowerListSkipWhileValue (apply: Applier) (source: LoweredExpr) =
                                 HL.rawBoolWhileLoop
                                     (HL.Op(IAnd W64, [listIsConsRaw cur; HL.Var skippingId]))
                                     (HL.Seq(
-                                        HL.Set(itemId, listHeadUnchecked cur),
+                                        HL.Set(itemId, listHeadValueForShape (arrayElementShape source.Shape) cur),
                                         HL.IfRawBool(
                                             applied.Expr,
                                             HL.Set(curId, listTailUnchecked cur),
@@ -8925,7 +8985,7 @@ and lowerListSumByValue (apply: Applier) (source: LoweredExpr) =
     let sum = numericBinary (IAdd W64) 0L [current; selectedValue]
     let loopBody =
         HL.Seq(
-            HL.Set(itemId, listHeadUnchecked cur),
+            HL.Set(itemId, listHeadValueForShape elemShape cur),
             HL.Seq(
                 HL.Set(valueId, selected.Expr),
                 HL.Seq(
@@ -9044,7 +9104,7 @@ and lowerListMinMaxByValue (apply: Applier) intCmp floatCmp (source: LoweredExpr
             HL.Seq(replaceCandidate, HL.Set(initializedId, intLit 1L)))
     let loopBody =
         HL.Seq(
-            HL.Set(itemId, listHeadUnchecked cur),
+            HL.Set(itemId, listHeadValueForShape elemShape cur),
             HL.Seq(
                 HL.Set(keyId, key.Expr),
                 HL.Seq(updateResult, HL.Set(curId, listTailUnchecked cur))))

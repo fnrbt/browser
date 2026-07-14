@@ -300,10 +300,51 @@ let compactUnionField value index = fsharpPackedFieldGet value (int64 index + 1L
 /// The empty list is the immediate 0, not a heap cell.
 let listNilValue = intLit 0L
 
+/// Cons from a head VALUE: applies the store-side slot conversion, and derives the mask bit from
+/// the same shape. This is the form to use everywhere a real value is being pushed onto a list.
 let listConsWithHeadShape head tail headShape =
     fsharpListConsWithMask (aggregateSlotExprForShape headShape head) tail (aggregateSlotIsGcRoot headShape)
 
-let listHeadUnchecked listValue = call "fsharp_list_head" [ listValue ]
+/// Cons from head SLOT BITS that are ALREADY in slot representation -- e.g. bits read straight out
+/// of another cons cell by `listHeadSlotForShape` and copied across without ever being inspected
+/// (List.rev, @, List.concat...). The store-side conversion MUST NOT be applied a second time:
+/// `aggregateSlotExprForShape RawFloat64Value` BOXES, so re-applying it would box an already-boxed
+/// reference and hand back a "float" whose payload is a pointer. Root-ness still comes from the
+/// one derivation, so the mask stays correct.
+let listConsSlotBitsWithHeadShape headSlotBits tail headShape =
+    fsharpListConsWithMask headSlotBits tail (aggregateSlotIsGcRoot headShape)
+
+/// READ THE HEAD SLOT. The head slot's REPRESENTATION is chosen by `aggregateSlotIsGcRoot
+/// headShape` -- the same derivation that builds the cons cell's GC mask -- so the read must be
+/// chosen from that same bit, or the two silently drift apart:
+///
+///   root slot (heap reference)  -> `fsharp_list_head`. It validates the cell and chases
+///       forwarding pointers on the LOADED VALUE, which a moved heap reference needs.
+///
+///   raw slot (int / char / enum) -> a plain packed load. `fsharp_list_head` MUST NOT be used
+///       here: it interprets the loaded payload as a tagged JS value, so
+///         * a raw payload of exactly 7 aliases `HeapTagI64.Forwarded` and is reported as an
+///           invalid cell -- the getter then hands back its sentinel, 3; and
+///         * a raw payload that is a nonzero multiple of 8 looks like an aligned heap pointer
+///           and gets DEREFERENCED (heapBase + payload) to test for forwarding.
+///       `[7]` read back as `3` is exactly the bug this pairing fixes.
+///
+/// `fsharp_private_immutable_field_get_unchecked` still chases forwarding on the CONS CELL
+/// itself; it only omits the value-side interpretation, which is what a raw slot requires.
+/// It is the same primitive record/tuple/union fields already use for their raw slots.
+let listHeadSlotForShape headShape listValue =
+    if aggregateSlotIsGcRoot headShape then call "fsharp_list_head" [ listValue ]
+    else fsharpPackedFieldGetUnchecked listValue 0L
+
+/// Head slot -> value, for a known element shape. Pairs `listHeadSlotForShape` (which picks the
+/// getter) with `aggregateSlotLoadExprForShape` (which undoes the store-side conversion).
+let listHeadValueForShape headShape listValue =
+    aggregateSlotLoadExprForShape headShape (listHeadSlotForShape headShape listValue)
+
+/// Shape-unknown head read. `UnknownValue` is a GC root, so this is the checked getter --
+/// i.e. exactly `listHeadSlotForShape UnknownValue`.
+let listHeadUnchecked listValue = listHeadSlotForShape UnknownValue listValue
+
 let listTailUnchecked listValue = call "fsharp_list_tail" [ listValue ]
 let listIsEmptyRaw listValue = HL.Op(ICmp(W64, Eq), [ listValue; listNilValue ])
 let listIsConsRaw listValue = HL.Op(ICmp(W64, Ne), [ listValue; listNilValue ])

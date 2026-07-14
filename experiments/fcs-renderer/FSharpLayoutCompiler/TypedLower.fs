@@ -1020,7 +1020,7 @@ and private lowerUnionCaseGet env (e: FSharpExpr) (target: FSharpExpr) (ty: FSha
     let elemTyOf i =
         ty.GenericArguments |> Seq.tryItem i |> Option.map shapeOfFSharpType |> Option.defaultValue UnknownValue
     match entityName ent, field.Name with
-    | ListEntity, "Head" -> aggregateSlotLoadExprForShape (elemTyOf 0) (listHeadUnchecked value)
+    | ListEntity, "Head" -> listHeadValueForShape (elemTyOf 0) value
     | ListEntity, "Tail" -> listTailUnchecked value
     | ListEntity, name -> unsupported (sprintf "F# list field '%s'" name) e
     | (OptionEntity | ValueOptionEntity), _ ->
@@ -1552,7 +1552,7 @@ and private lowerIntrinsic env (e: FSharpExpr) (op: SymbolKeys.Intrinsic) (objOp
 
     | SymbolKeys.ListItem, [ index; source ] ->
         let src = valueOf env source
-        { Expr = lowerListItemValue src.Expr (idx (valueOf env index)); Shape = arrayElementShape src.Shape }
+        { Expr = lowerListItemValue (arrayElementShape src.Shape) src.Expr (idx (valueOf env index)); Shape = arrayElementShape src.Shape }
     | SymbolKeys.ListTryItem, [ index; source ] -> lowerListTryItemValue (idx (valueOf env index)) (valueOf env source)
     | SymbolKeys.ListTail, [ source ] ->
         let src = valueOf env source
@@ -1615,7 +1615,7 @@ and private lowerCollectionOp env (e: FSharpExpr) (op: FSharpCollectionOperation
     | FSharpCollectionMax, [ source ] ->
         expect (tryLowerCollectionMinMaxValue (ICmp(W64, Gt)) 2L (valueOf env source)) "max"
     | FSharpCollectionMin, [ source ] ->
-        expect (tryLowerCollectionMinMaxValue (ICmp(W64, Lt)) 1L (valueOf env source)) "min"
+        expect (tryLowerCollectionMinMaxValue (ICmp(W64, Lt)) (floatCompareCodeForIntCmp (ICmp(W64, Lt))) (valueOf env source)) "min"
     | FSharpCollectionTake, [ count; source ] ->
         let c = valueOf env count
         let src = valueOf env source
@@ -1671,8 +1671,8 @@ and private lowerCollectionOp env (e: FSharpExpr) (op: FSharpCollectionOperation
     | FSharpCollectionMinBy, [ f; source ] ->
         let src = valueOf env source
         match src.Shape with
-        | ListValue _ -> lowerListMinMaxByValue (applierOf env f) (ICmp(W64, Lt)) 1L src
-        | _ -> lowerIndexedCollectionMinMaxByValue (applierOf env f) (ICmp(W64, Lt)) 1L src
+        | ListValue _ -> lowerListMinMaxByValue (applierOf env f) (ICmp(W64, Lt)) (floatCompareCodeForIntCmp (ICmp(W64, Lt))) src
+        | _ -> lowerIndexedCollectionMinMaxByValue (applierOf env f) (ICmp(W64, Lt)) (floatCompareCodeForIntCmp (ICmp(W64, Lt))) src
     | FSharpCollectionMaxBy, [ f; source ] ->
         let src = valueOf env source
         match src.Shape with
