@@ -1576,6 +1576,26 @@ and private lowerIntrinsic env (e: FSharpExpr) (op: SymbolKeys.Intrinsic) (objOp
 
     | SymbolKeys.OpIdentity, [ x ] -> valueOf env x
     | SymbolKeys.OpIgnore, [ x ] -> { Expr = HL.Seq((valueOf env x).Expr, unitLit); Shape = int32Shape }
+    // `box x`: at our tagged representation an already-boxed/tagged value IS an obj, so the value's
+    // HL expression is unchanged and only its static shape widens to obj. This mirrors the legacy
+    // front-end's box (Program.fs: `{ value with Shape = UnknownValue }`) exactly.
+    | SymbolKeys.OpBox, [ x ] -> { valueOf env x with Shape = UnknownValue }
+    // `Unchecked.defaultof<'T>`: the zero of the RESULT type's shape. Same table as the legacy
+    // fsharpDefaultValueForShape: 0 for scalars, raw/boxed 0.0 for floats, and the tagged JS null
+    // (dwJsNullLit, NOT 0) for references - because `isNull` below compares against exactly that.
+    | SymbolKeys.OpDefaultOf, [] ->
+        let zero =
+            match resultShape with
+            | IntValue _
+            | CharValue
+            | EnumValue _ -> intLit 0L
+            | RawFloat64Value -> rawFloat64BitsLit 0.0
+            | FloatValue -> HL.Lit(HL.LFloat 0.0)
+            | _ -> dwJsNullLit
+        { Expr = zero; Shape = resultShape }
+    // `isNull x`: compare against the tagged JS null, exactly as the legacy FSharpCoreIsNull does.
+    | SymbolKeys.OpIsNull, [ x ] ->
+        { Expr = HL.Op(ICmp(W64, Eq), [ (valueOf env x).Expr; dwJsNullLit ]); Shape = int32Shape }
     | SymbolKeys.OpNot, [ x ] ->
         let v = valueOf env x
         { Expr = HL.Op(ICmp(W64, Eq), [ v.Expr; intLit 0L ]); Shape = int32Shape }

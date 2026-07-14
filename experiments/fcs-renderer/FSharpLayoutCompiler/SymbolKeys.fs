@@ -45,6 +45,9 @@ type Intrinsic =
     | OpSnd
     | OpIgnore
     | OpIdentity
+    | OpBox                          // box: identity at our tagged representation, result shape obj
+    | OpDefaultOf                    // Unchecked.defaultof<'T>: the zero of the RESULT type's shape
+    | OpIsNull                       // isNull x: compare against the tagged JS null
     | OpAppend                       // (@) on lists
     | OpGenericCompare
     | OpGenericMax
@@ -112,6 +115,7 @@ type Intrinsic =
 
 let [<Literal>] private Operators = "Microsoft.FSharp.Core.Operators"
 let [<Literal>] private OperatorsChecked = "Microsoft.FSharp.Core.Operators.Checked"
+let [<Literal>] private OperatorsUnchecked = "Microsoft.FSharp.Core.Operators.Unchecked"
 let [<Literal>] private ExtraTopLevel = "Microsoft.FSharp.Core.ExtraTopLevelOperators"
 let [<Literal>] private IntrinsicFunctions = "Microsoft.FSharp.Core.LanguagePrimitives.IntrinsicFunctions"
 let [<Literal>] private OperatorIntrinsics = "Microsoft.FSharp.Core.Operators.OperatorIntrinsics"
@@ -214,6 +218,8 @@ let private operatorOps : (string * Intrinsic) list =
       "Snd", OpSnd
       "Ignore", OpIgnore
       "Identity", OpIdentity
+      "Box", OpBox
+      "IsNull", OpIsNull
       "op_Append", OpAppend
       "Compare", OpGenericCompare
       "Max", OpGenericMax
@@ -313,6 +319,9 @@ let private table : Dictionary<struct (string * string), Intrinsic> =
 
     add StringModuleName "Concat" (StringModuleOp FSharpStringConcat)
     add StringModuleName "Filter" (StringModuleOp FSharpStringFilter)
+
+    // `Unchecked.defaultof<'T>` resolves to Operators.Unchecked, a different entity from Operators.
+    add OperatorsUnchecked "DefaultOf" OpDefaultOf
 
     add ExtraTopLevel "CreateSet" CreateSet
 
