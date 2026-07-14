@@ -1187,7 +1187,7 @@ let private rawFloat64BitsLit value =
     intLit (BitConverter.DoubleToInt64Bits value)
 
 let private boxRawFloat64Bits expr =
-    fsharpBuiltin "fsharp_float_box_raw" [expr]
+    LayoutEmit.boxRawFloat64Bits expr
 
 let private tryStringLiteral (expr: HL.Expr) =
     match expr with
@@ -1214,20 +1214,15 @@ let private useFSharpUncheckedStringBuiltins () =
         | "0" | "false" | "FALSE" -> false
         | _ -> true
 
-let private fsharpStringScalarBoundsMode () =
-    if useFSharpUncheckedStringBuiltins() then
-        BuiltinMetadata.StringUncheckedBounds
-    else
-        BuiltinMetadata.StringCheckedBounds
+let private fsharpStringScalarBoundsMode = LayoutEmit.fsharpStringScalarBoundsMode
 
-let private fsharpStringLengthBuiltinName () =
-    BuiltinMetadata.fSharpStringLengthBuiltinName (fsharpStringScalarBoundsMode())
+let private fsharpStringLengthBuiltinName = LayoutEmit.fsharpStringLengthBuiltinName
 
 let private fsharpStringCharCodeAtBuiltinName () =
     BuiltinMetadata.fSharpStringCharCodeAtBuiltinName (fsharpStringScalarBoundsMode())
 
 let private fsharpStringLengthValue value =
-    call (fsharpStringLengthBuiltinName()) [value]
+    LayoutEmit.fsharpStringLengthValue value
 
 let private fsharpStringCharCodeAtValue source index =
     call (fsharpStringCharCodeAtBuiltinName()) [source; index]
@@ -1369,45 +1364,21 @@ let private useFSharpTryParseMatchFastPath () =
     | "0" | "false" | "FALSE" -> false
     | _ -> true
 
-let private useFSharpFastPackedFieldBuiltins () =
-    match Environment.GetEnvironmentVariable("JS_FSHARP_FAST_PACKED_FIELDS") with
-    | "0" | "false" | "FALSE" -> false
-    | _ -> true
-
-let private useFSharpImmediateNullaryUnions () =
-    match Environment.GetEnvironmentVariable("JS_FSHARP_IMMEDIATE_NULLARY_UNIONS") with
-    | "0" | "false" | "FALSE" -> false
-    | _ -> true
-
-let private useFSharpFastPrivateRecordSmiFields () =
-    match Environment.GetEnvironmentVariable("JS_FSHARP_FAST_PRIVATE_RECORD_SMI_FIELDS") with
-    | "0" | "false" | "FALSE" -> false
-    | _ -> true
-
-let private useFSharpUncheckedPrivateRecordSmiSet () =
-    match Environment.GetEnvironmentVariable("JS_FSHARP_UNCHECKED_PRIVATE_RECORD_SMI_SET") with
-    | "0" | "false" | "FALSE" -> false
-    | _ -> true
-
-let private useFSharpUncheckedPrivateRecordSmiGet () =
-    match Environment.GetEnvironmentVariable("JS_FSHARP_UNCHECKED_PRIVATE_RECORD_SMI_GET") with
-    | "0" | "false" | "FALSE" -> false
-    | _ -> true
-
-let private useFSharpPrivateUnionCaseTests () =
-    match Environment.GetEnvironmentVariable("JS_FSHARP_PRIVATE_UNION_CASE_TESTS") with
-    | "0" | "false" | "FALSE" -> false
-    | _ -> true
+// The packed-field / union-representation flags live in LayoutEmit so both front-ends select
+// the same instruction family.
+let private useFSharpFastPackedFieldBuiltins = LayoutEmit.useFSharpFastPackedFieldBuiltins
+let private useFSharpImmediateNullaryUnions = LayoutEmit.useFSharpImmediateNullaryUnions
+let private useFSharpFastPrivateRecordSmiFields = LayoutEmit.useFSharpFastPrivateRecordSmiFields
+let private useFSharpUncheckedPrivateRecordSmiSet = LayoutEmit.useFSharpUncheckedPrivateRecordSmiSet
+let private useFSharpUncheckedPrivateRecordSmiGet = LayoutEmit.useFSharpUncheckedPrivateRecordSmiGet
+let private useFSharpPrivateUnionCaseTests = LayoutEmit.useFSharpPrivateUnionCaseTests
 
 let private useFSharpFastPrivateImmutableStringFields () =
     match Environment.GetEnvironmentVariable("JS_FSHARP_FAST_PRIVATE_IMMUTABLE_STRING_FIELDS") with
     | "1" | "true" | "TRUE" -> true
     | _ -> false
 
-let private useFSharpFastListFields () =
-    match Environment.GetEnvironmentVariable("JS_FSHARP_FAST_LIST_FIELDS") with
-    | "0" | "false" | "FALSE" -> false
-    | _ -> true
+let private useFSharpFastListFields = LayoutEmit.useFSharpFastListFields
 
 let private useFSharpSccFunctionGroups () =
     match Environment.GetEnvironmentVariable("JS_FSHARP_SCC_FUNCTION_GROUPS") with
@@ -3165,23 +3136,12 @@ let private intShapeSign =
 let private isIntShape shape =
     intShapeWidth shape |> Option.isSome
 
-let private signExtend32 expr =
-    HL.Op(IShr W64, [HL.Op(IShl W64, [expr; intLit 32L]); intLit 32L])
-
-let private signExtend16 expr =
-    HL.Op(IShr W64, [HL.Op(IShl W64, [expr; intLit 48L]); intLit 48L])
-
-let private signExtend8 expr =
-    HL.Op(IShr W64, [HL.Op(IShl W64, [expr; intLit 56L]); intLit 56L])
-
-let private zeroExtend32 expr =
-    HL.Op(IAnd W64, [expr; intLit 0xFFFFFFFFL])
-
-let private zeroExtend16 expr =
-    HL.Op(IAnd W64, [expr; intLit 0xFFFFL])
-
-let private zeroExtend8 expr =
-    HL.Op(IAnd W64, [expr; intLit 0xFFL])
+let private signExtend32 = LayoutEmit.signExtend32
+let private signExtend16 = LayoutEmit.signExtend16
+let private signExtend8 = LayoutEmit.signExtend8
+let private zeroExtend32 = LayoutEmit.zeroExtend32
+let private zeroExtend16 = LayoutEmit.zeroExtend16
+let private zeroExtend8 = LayoutEmit.zeroExtend8
 
 type IntLane =
     | I8
@@ -3223,30 +3183,13 @@ let private storeIntWidth width addr value =
     HL.Store(width, addr, value)
 
 let private coerceIntExpr targetWidth (value: HL.Expr) shape =
-    match targetWidth, shape with
-    | W64, IntValue(W32, Signed) -> signExtend32 value
-    | W64, IntValue(W32, Unsigned) -> zeroExtend32 value
-    | _ -> value
+    LayoutEmit.coerceIntExpr targetWidth value shape
 
 let private fsharpIntToRawFloat64BitsExpr width sign expr =
-    HL.FSharpOp(HL.FSharpIntToFloat64(width, sign = Unsigned), [coerceIntExpr W64 expr (IntValue(width, sign))])
+    LayoutEmit.fsharpIntToRawFloat64BitsExpr width sign expr
 
 let private convertIntegerRawToShape targetShape raw =
-    match targetShape with
-    | IntValue(W8, Unsigned) ->
-        HL.Op(IAnd W64, [raw; intLit 0xFFL])
-    | IntValue(W8, Signed) ->
-        signExtend8 raw
-    | IntValue(W16, Unsigned) ->
-        HL.Op(IAnd W64, [raw; intLit 0xFFFFL])
-    | IntValue(W16, Signed) ->
-        signExtend16 raw
-    | IntValue(W32, Unsigned) ->
-        zeroExtend32 raw
-    | IntValue(W32, Signed) ->
-        signExtend32 raw
-    | _ ->
-        raw
+    LayoutEmit.convertIntegerRawToShape targetShape raw
 
 let private rawBoolAnd left right =
     HL.Op(IAnd W64, [left; right])
@@ -3984,7 +3927,7 @@ let private freshIdent prefix =
     sourceIdent (sprintf "__fsharp_%s_%d" prefix freshCounter)
 
 let private fsharpValueToRawFloat64BitsExpr value =
-    fsharpBuiltin "fsharp_float_from_value_raw" [value]
+    LayoutEmit.fsharpValueToRawFloat64BitsExpr value
 
 let private fsharpFloatParseOkRawExpr value =
     fsharpBuiltin "fsharp_float_parse_ok_raw" [value]
@@ -4024,27 +3967,16 @@ let private unitConst expr =
     && (unionCaseAndFields expr |> snd |> List.head |> snd |> caseName) = "Unit"
 
 let private rawFloat64BitsExprForShape shape expr =
-    match shape with
-    | RawFloat64Value -> expr
-    | FloatValue -> fsharpBuiltin "fsharp_float_unbox_raw" [expr]
-    | IntValue(width, sign) -> fsharpIntToRawFloat64BitsExpr width sign expr
-    | CharValue -> HL.FSharpOp(HL.FSharpIntToFloat64(W16, true), [coerceIntExpr W64 expr CharValue])
-    | EnumValue _ -> HL.FSharpOp(HL.FSharpIntToFloat64(W32, false), [coerceIntExpr W64 expr shape])
-    | _ -> fsharpValueToRawFloat64BitsExpr expr
-
+    LayoutEmit.rawFloat64BitsExprForShape shape expr
 
 let private aggregateSlotExprForShape shape expr =
-    match shape with
-    | RawFloat64Value -> boxRawFloat64Bits expr
-    | _ -> expr
+    LayoutEmit.aggregateSlotExprForShape shape expr
 
 let private aggregateSlotExpr (value: LoweredExpr) =
     aggregateSlotExprForShape value.Shape value.Expr
 
 let private aggregateSlotLoadExprForShape shape expr =
-    match shape with
-    | RawFloat64Value -> fsharpBuiltin "fsharp_float_unbox_raw" [expr]
-    | _ -> expr
+    LayoutEmit.aggregateSlotLoadExprForShape shape expr
 
 let private lowerTopValueReference name _expr shape =
     { Expr = HL.Var(sourceIdent name); Shape = shape }
@@ -4865,18 +4797,10 @@ let private resolvedFieldIsFloat (types: TypeShapes) (field: FieldShape) =
     | _ -> false
 
 let private tagIntForHiddenSlot width sign value =
-    let raw = coerceIntExpr W64 value (IntValue(width, sign))
-    HL.Op(IOr W64, [
-        HL.Op(IShl W64, [raw; intLit 3L])
-        intLit Js.IR.Types.Tag.Smi
-    ])
+    LayoutEmit.tagIntForHiddenSlot width sign value
 
 let private untagIntFromHiddenSlot width sign value =
-    let raw =
-        match sign with
-        | Signed -> HL.Op(IShr W64, [value; intLit 3L])
-        | Unsigned -> HL.Op(IShrU W64, [value; intLit 3L])
-    coerceIntExpr width raw (IntValue(width, sign))
+    LayoutEmit.untagIntFromHiddenSlot width sign value
 
 let private compactRecordFieldStoresRaw (types: TypeShapes) (record: RecordShape) (field: FieldShape) =
     isCompactPrivateRecord record.Name
@@ -14230,7 +14154,7 @@ and private fsharpByteArrayLengthRaw arrayExpr =
     untagFromHiddenSlot "int64" (call "fsharp_byte_array_len_smi" [arrayExpr])
 
 and private arrayGetRaw arrayExpr indexExpr =
-    javaScriptInteropBuiltin "arr_get_index" [arrayExpr; indexExpr]
+    LayoutEmit.arrayGetRaw arrayExpr indexExpr
 
 and private fsharpResizeArrayGetRaw arrayExpr indexExpr =
     call "fsharp_resize_array_get_index" [arrayExpr; indexExpr]
@@ -14408,25 +14332,16 @@ and private lowerListTryLastValue (source: LoweredExpr) =
     }
 
 and private fsharpPackedFieldGet value index =
-    if useFSharpFastPackedFieldBuiltins() then
-        fsharpFieldGet HL.FSharpPrivateImmutableFieldGetUnchecked value index
-    else
-        arrayGetRaw value (intLit index)
+    LayoutEmit.fsharpPackedFieldGet value index
 
 and private fsharpPackedFieldGetSmi value index =
-    if useFSharpFastPackedFieldBuiltins() then
-        fsharpFieldGet HL.FSharpPrivateImmutableFieldGetSmi value index
-    else
-        arrayGetRaw value (intLit index)
+    LayoutEmit.fsharpPackedFieldGetSmi value index
 
 and private fsharpPackedFieldSet value index storedValue =
-    if useFSharpFastPackedFieldBuiltins() then
-        fsharpFieldSet HL.FSharpPrivateFieldSetUnchecked value index storedValue
-    else
-        arraySetRaw value (intLit index) storedValue
+    LayoutEmit.fsharpPackedFieldSet value index storedValue
 
 and private arraySetRaw arrayExpr indexExpr valueExpr =
-    javaScriptInteropBuiltin "arr_set" [arrayExpr; tagForHiddenSlot "int64" indexExpr; valueExpr]
+    LayoutEmit.arraySetRaw arrayExpr indexExpr valueExpr
 
 and private fsharpResizeArraySetRaw arrayExpr indexExpr valueExpr =
     call "fsharp_resize_array_set" [arrayExpr; tagForHiddenSlot "int64" indexExpr; valueExpr]
@@ -14544,15 +14459,10 @@ and private isCompactPrivateUnion unionName =
     true
 
 and private compactUnionTag value =
-    if useFSharpFastPackedFieldBuiltins() then
-        call "fsharp_private_union_tag" [value]
-    elif useFSharpImmediateNullaryUnions() then
-        call "fsharp_union_tag" [value]
-    else
-        fsharpPackedFieldGetSmi value 0L
+    LayoutEmit.compactUnionTag value
 
 and private compactUnionField value index =
-    fsharpPackedFieldGet value (int64 index + 1L)
+    LayoutEmit.compactUnionField value index
 
 and private unionTagValue unionName (unionShape: UnionShape) value =
     if isCompactPrivateUnion unionName then
@@ -14816,16 +14726,13 @@ and private expandTupledArgs expectedCount argExprs =
     | _ -> argExprs
 
 and private listNilValue =
-    intLit 0L
+    LayoutEmit.listNilValue
 
 and private listConsRaw head tail =
     fsharpListCons head tail
 
 and private listConsWithHeadShape head tail headShape =
-    fsharpListConsWithMask
-        (aggregateSlotExprForShape headShape head)
-        tail
-        (aggregateSlotIsGcRoot headShape)
+    LayoutEmit.listConsWithHeadShape head tail headShape
 
 and private listHeadRaw listValue =
     if useFSharpFastListFields() then
@@ -14840,10 +14747,10 @@ and private listTailRaw listValue =
         arrayGetRaw listValue (intLit 1L)
 
 and private listHeadUnchecked listValue =
-    call "fsharp_list_head" [listValue]
+    LayoutEmit.listHeadUnchecked listValue
 
 and private listTailUnchecked listValue =
-    call "fsharp_list_tail" [listValue]
+    LayoutEmit.listTailUnchecked listValue
 
 and private lowerListItemValue listValue indexValue =
     let sourceId = freshIdent "list_item_source"
@@ -14919,35 +14826,16 @@ and private tryLowerListTryItemValue indexValue (source: LoweredExpr) =
     | None -> None
 
 and private listIsEmptyRaw listValue =
-    HL.Op(ICmp(W64, Eq), [listValue; listNilValue])
+    LayoutEmit.listIsEmptyRaw listValue
 
 and private listIsConsRaw listValue =
-    HL.Op(ICmp(W64, Ne), [listValue; listNilValue])
+    LayoutEmit.listIsConsRaw listValue
 
 and private lowerListFromValues (values: LoweredExpr list) =
     List.foldBack (fun head tail -> listConsWithHeadShape head.Expr tail head.Shape) values listNilValue
 
 and private lowerListLengthValue listValue =
-    let sourceId = freshIdent "list_len_source"
-    let curId = freshIdent "list_len_cur"
-    let lenId = freshIdent "list_len"
-    let cur = HL.Var curId
-    HL.Let(
-        [sourceId],
-        listValue,
-        HL.Let(
-            [curId],
-            HL.Var sourceId,
-            HL.Let(
-                [lenId],
-                intLit 0L,
-                HL.Seq(
-                    HL.rawBoolWhileLoop
-                        (listIsConsRaw cur)
-                        (HL.Seq(
-                            HL.Set(lenId, HL.Op(IAdd W64, [HL.Var lenId; intLit 1L])),
-                            HL.Set(curId, listTailUnchecked cur))),
-                    HL.Var lenId))))
+    LayoutEmit.lowerListLengthValue listValue
 
 and private lowerListToArrayValue elemShape listValue =
     let sourceId = freshIdent "list_to_array_source"

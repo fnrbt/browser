@@ -196,13 +196,130 @@ let private freshIdent (prefix: string) : Ident.Ident =
     freshCounter <- freshCounter + 1
     Js.IR.Ident.src (sprintf "__typed_%s_%d" prefix freshCounter)
 
-/// FSharpMemberOrFunctionOrValue has reference identity per binding occurrence, so we key the
-/// environment on the SYMBOL rather than on its name. That is the whole point of the
-/// migration: two different `x`es are two different symbols, so no shadow gates are needed.
+/// We key the environment on the SYMBOL rather than on its name. That is the whole point of
+/// the migration: two different `x`es are two different symbols, so no shadow gates are needed.
+///
+/// CAREFUL: symbol identity is NOT reference identity. FCS mints a fresh
+/// FSharpMemberOrFunctionOrValue wrapper on every access, so the `i` in `let mutable i = 0`
+/// and the `i` in `while i < n` are two different OBJECTS for the same binding. FCS defines
+/// Equals/GetHashCode as "effectively the same symbol" (it compares the underlying Val by
+/// reference), which still distinguishes two same-named locals in different scopes - so this
+/// is symbol identity, just not object identity.
+let private symbolIdentity = HashIdentity.Structural<FSharpMemberOrFunctionOrValue>
+
 type private Env =
     { Vars: Dictionary<FSharpMemberOrFunctionOrValue, Ident.Ident>
       /// Top-level corpus bindings, by symbol.
-      Tops: Dictionary<FSharpMemberOrFunctionOrValue, Ident.Ident> }
+      Tops: Dictionary<FSharpMemberOrFunctionOrValue, Ident.Ident>
+      /// The enclosing DecisionTree's targets. T3 inlines a target at every
+      /// DecisionTreeSuccess (duplicating it); sharing them as join points is T5.
+      mutable Targets: (FSharpMemberOrFunctionOrValue list * FSharpExpr) list }
+
+// ---------------------------------------------------------------------------
+// Entities, generic instantiation, and the SOURCE-level scalar classification
+//
+// The union-payload representation is keyed on the SOURCE type (legacy `tagForHiddenSlot`
+// uses `isIntType typeName`, whose set contains sbyte..uint64 but NOT bool and NOT char), so
+// `bool`/`char` union fields are stored raw while `int` fields are SMI-tagged. Record fields,
+// by contrast, are keyed on the SHAPE, where bool IS IntValue(W32, Signed) and therefore IS
+// tagged. Both are internally symmetric; we mirror each exactly.
+// ---------------------------------------------------------------------------
+
+let private entityName (ent: FSharpEntity) =
+    try ent.FullName
+    with _ -> ent.CompiledName
+
+/// The type arguments of an instantiated record/union type, paired with the entity's
+/// generic parameters, so a declared field type can be instantiated at the use site.
+let private genericInstantiation (ty: FSharpType) =
+    if not ty.HasTypeDefinition then
+        []
+    else
+        let ps = ty.TypeDefinition.GenericParameters |> List.ofSeq
+        let args = ty.GenericArguments |> List.ofSeq
+        if ps.Length = args.Length && not ps.IsEmpty then List.zip ps args else []
+
+let private instantiatedFieldType (ownerTy: FSharpType) (fieldTy: FSharpType) =
+    match genericInstantiation ownerTy with
+    | [] -> fieldTy
+    | inst -> fieldTy.Instantiate inst
+
+/// True iff the SOURCE type is one of F#'s integer types (bool and char are not).
+let private sourceIntShapeOfType (ty: FSharpType) =
+    let ty = ty.StripAbbreviations()
+    if ty.IsGenericParameter || not ty.HasTypeDefinition then
+        None
+    else
+        let name =
+            try ty.TypeDefinition.FullName
+            with _ -> ty.TypeDefinition.CompiledName
+        match intShapeOf name with
+        | Some(IntValue(w, s)) -> Some(w, s)
+        | _ -> None
+
+let private isSourceFloatType (ty: FSharpType) =
+    let ty = ty.StripAbbreviations()
+    if ty.IsGenericParameter || not ty.HasTypeDefinition then
+        false
+    else
+        match (try ty.TypeDefinition.FullName with _ -> "") with
+        | "System.Double" | "System.Single" -> true
+        | _ -> false
+
+/// Value -> union case slot. Mirrors the legacy `fieldSlotStoredValue`.
+let private unionSlotStoredValue (fieldTy: FSharpType) (valueShape: ValueShape) (valueExpr: HL.Expr) =
+    if isSourceFloatType fieldTy then
+        match valueShape with
+        | FloatValue -> valueExpr
+        | _ -> boxRawFloat64Bits (rawFloat64BitsExprForShape valueShape valueExpr)
+    else
+        match sourceIntShapeOfType fieldTy with
+        | Some(w, s) -> tagIntForHiddenSlot w s valueExpr
+        | None -> valueExpr
+
+/// Union case slot -> value. The inverse of unionSlotStoredValue.
+let private unionSlotLoadedValue (fieldTy: FSharpType) (fieldShape: ValueShape) (raw: HL.Expr) =
+    if isSourceFloatType fieldTy then
+        aggregateSlotLoadExprForShape fieldShape raw
+    else
+        match sourceIntShapeOfType fieldTy with
+        | Some(w, s) -> untagIntFromHiddenSlot w s raw
+        | None -> raw
+
+// F# `list` and `option` are NOT generic unions: they have dedicated representations
+// (fsharp_list_cons / __FSharpOption with an immediate-nullary fast path), and their payload
+// slots use the RAW-int aggregate convention (aggregateSlotExprForShape) because that is what
+// the runtime builtins (fsharp_list_head, ...) already assume.
+let [<Literal>] private ListEntity = "Microsoft.FSharp.Collections.FSharpList`1"
+let [<Literal>] private OptionEntity = "Microsoft.FSharp.Core.FSharpOption`1"
+let [<Literal>] private ValueOptionEntity = "Microsoft.FSharp.Core.FSharpValueOption`1"
+let [<Literal>] private ResultEntity = "Microsoft.FSharp.Core.FSharpResult`2"
+
+let private fsharpOptionUnionName = "__FSharpOption"
+let private fsharpResultUnionName = "__FSharpResult"
+
+let private lowerOptionNone () =
+    if useFSharpImmediateNullaryUnions () then
+        intLit (smi 0L)
+    else
+        fsharpBuiltin (fsharpAggregateCtorWithMask (sprintf "fsharp_union_new:%s:None" fsharpOptionUnionName) [ false ]) [ intLit (smi 0L) ]
+
+let private lowerOptionSome (valueShape: ValueShape) (valueExpr: HL.Expr) =
+    fsharpBuiltin
+        (fsharpAggregateCtorWithMask
+            (sprintf "fsharp_union_new:%s:Some" fsharpOptionUnionName)
+            [ false; aggregateSlotIsGcRoot valueShape ])
+        [ intLit (smi 1L); aggregateSlotExprForShape valueShape valueExpr ]
+
+let private lowerResultCase (caseName: string) (tag: int64) (valueShape: ValueShape) (valueExpr: HL.Expr) =
+    fsharpBuiltin
+        (fsharpAggregateCtorWithMask
+            (sprintf "fsharp_union_new:%s:%s" fsharpResultUnionName caseName)
+            [ false; aggregateSlotIsGcRoot valueShape ])
+        [ intLit (smi tag); aggregateSlotExprForShape valueShape valueExpr ]
+
+let private rawEq left right = HL.Op(ICmp(W64, Eq), [ left; right ])
+let private rawNe left right = HL.Op(ICmp(W64, Ne), [ left; right ])
 
 // ---------------------------------------------------------------------------
 // Lowering
@@ -262,6 +379,44 @@ let private compareOps =
            "op_Equality", Eq
            "op_Inequality", Ne ]
 
+/// Scalar conversions, again keyed by the FSharp.Core symbol. `float`/`int64`/... have no
+/// corpus body, so they belong with the primitives rather than with the T4 intrinsic table.
+/// The float target is resolved lazily because it depends on the raw-float flag.
+let private scalarConversions: IDictionary<string, unit -> ValueShape> =
+    dict [ "ToSByte", (fun () -> IntValue(W8, Signed))
+           "ToByte", (fun () -> IntValue(W8, Unsigned))
+           "ToInt16", (fun () -> IntValue(W16, Signed))
+           "ToUInt16", (fun () -> IntValue(W16, Unsigned))
+           "ToInt", (fun () -> IntValue(W32, Signed))
+           "ToInt32", (fun () -> IntValue(W32, Signed))
+           "ToUInt32", (fun () -> IntValue(W32, Unsigned))
+           "ToInt64", (fun () -> IntValue(W64, Signed))
+           "ToUInt64", (fun () -> IntValue(W64, Unsigned))
+           "ToChar", (fun () -> CharValue)
+           "ToDouble", (fun () -> floatShape ())
+           "ToSingle", (fun () -> floatShape ()) ]
+
+/// Convert a scalar between shapes. Ints are widened to W64 first and then narrowed into the
+/// target's representation, so the source's sign decides the widening.
+let private convertScalar (fromShape: ValueShape) (target: unit -> ValueShape) (expr: HL.Expr) : HL.Expr =
+    let toShape = target ()
+    match fromShape, toShape with
+    | a, b when a = b -> expr
+    | (IntValue _ | CharValue | EnumValue _), (IntValue _) ->
+        convertIntegerRawToShape toShape (coerceIntExpr W64 expr fromShape)
+    | (IntValue _ | CharValue | EnumValue _), CharValue ->
+        convertIntegerRawToShape (IntValue(W16, Unsigned)) (coerceIntExpr W64 expr fromShape)
+    | (IntValue _ | CharValue | EnumValue _), RawFloat64Value ->
+        rawFloat64BitsExprForShape fromShape expr
+    | (IntValue _ | CharValue | EnumValue _), FloatValue ->
+        boxRawFloat64Bits (rawFloat64BitsExprForShape fromShape expr)
+    | (FloatValue | RawFloat64Value), IntValue _ ->
+        let bits = rawFloat64BitsExprForShape fromShape expr
+        convertIntegerRawToShape toShape (HL.FSharpOp(HL.FSharpFloatToInt64, [ bits ]))
+    | (FloatValue | RawFloat64Value), RawFloat64Value -> rawFloat64BitsExprForShape fromShape expr
+    | (FloatValue | RawFloat64Value), FloatValue -> boxRawFloat64Bits (rawFloat64BitsExprForShape fromShape expr)
+    | _ -> failwithf "typed-lower: unsupported scalar conversion %A -> %A" fromShape toShape
+
 // ---------------------------------------------------------------------------
 // Expression lowering
 //
@@ -295,13 +450,16 @@ let rec private lower (env: Env) (expr: FSharpExpr) : HL.Expr =
     | IfThenElse(cond, thn, els) ->
         fsharpBoolIf (lower env cond) (lower env thn) (lower env els)
 
-    | Lambda(arg, body) ->
+    | Lambda _ ->
         // The legacy front-end emits a lambda as a single-binding LetRec projected out as a
         // Var (Program.fs lowerLambda), not as a bare HL.Lambda. Match that exactly.
-        let id = freshIdent arg.CompiledName
-        env.Vars[arg] <- id
-        let fnId = freshIdent "lambda"
-        HL.LetRec([ (fnId, [ id ], None, lower env body) ], HL.Var fnId)
+        // The whole curried chain becomes ONE n-ary HL function, so its arity lines up with
+        // the (fully applied) call sites. Partial application is not lowered in T3.
+        match peelLambdas env e with
+        | None -> unsupported "lambda" e
+        | Some(paramIds, body) ->
+            let fnId = freshIdent "lambda"
+            HL.LetRec([ (fnId, paramIds, None, body) ], HL.Var fnId)
 
     | Application(f, _, args) ->
         HL.FSharpCall(lower env f, args |> List.map (lower env))
@@ -323,17 +481,315 @@ let rec private lower (env: Env) (expr: FSharpExpr) : HL.Expr =
         // dynamically-typed target the runtime resolves the operation anyway.
         lowerCall env e objOpt mfv args
 
-    | NewRecord _ | FSharpFieldGet _ | FSharpFieldSet _ | NewUnionCase _ | UnionCaseGet _
-    | UnionCaseTest _ | UnionCaseTag _ | UnionCaseSet _ | NewTuple _ | TupleGet _
-    | DecisionTree _ | DecisionTreeSuccess _ ->
-        // See the AGGREGATES note at the bottom of this file. Records, unions and tuples are
-        // all built by GC-root-MASKED semantic constructors
-        // (fsharp_record_new:<Name>:gc=<mask> / fsharp_union_new:<U>:<C>:gc=<mask> /
-        //  fsharp_tuple_new:gc=<mask>), and the mask is derived per field from its shape.
-        // Failing loudly is correct: a wrong root mask is heap corruption, not a wrong answer.
-        unsupported (sprintf "aggregate/decision node %s (needs GC-root-mask'd ctor; see AGGREGATES note)" (nodeKindName e)) e
+    // --- aggregates ---------------------------------------------------------------------
+    // Every one of these allocates through a GC-root-MASKED constructor, and the mask is
+    // DERIVED from each slot's ValueShape via LayoutEmit.aggregateSlotIsGcRoot. A wrong mask
+    // is not a wrong answer - it is heap corruption that surfaces much later.
+
+    | NewRecord(ty, args) -> lowerNewRecord env e ty args
+    | FSharpFieldGet(objOpt, ty, field) -> lowerFieldGet env e objOpt ty field
+    | FSharpFieldSet(objOpt, ty, field, value) -> lowerFieldSet env e objOpt ty field value
+    | NewUnionCase(ty, case, args) -> lowerNewUnionCase env e ty case args
+    | UnionCaseTest(target, ty, case) -> lowerUnionCaseTest env e target ty case
+    | UnionCaseGet(target, ty, case, field) -> lowerUnionCaseGet env e target ty case field
+    | UnionCaseTag(target, ty) -> lowerUnionCaseTag env e target ty
+
+    | NewTuple(ty, args) ->
+        let elemShapes = ty.GenericArguments |> Seq.map shapeOfFSharpType |> List.ofSeq
+        if elemShapes.Length <> args.Length then
+            unsupported (sprintf "tuple arity %d vs %d element types" args.Length elemShapes.Length) e
+        else
+        let elems =
+            List.map2 (fun shape arg -> aggregateSlotExprForShape shape (lower env arg)) elemShapes args
+        fsharpTupleNewWithMask elems (elemShapes |> List.map aggregateSlotIsGcRoot)
+
+    | TupleGet(ty, index, target) ->
+        let elemShapes = ty.GenericArguments |> Seq.map shapeOfFSharpType |> List.ofSeq
+        match List.tryItem index elemShapes with
+        | None -> unsupported (sprintf "tuple element %d out of range" index) e
+        | Some elemShape ->
+            aggregateSlotLoadExprForShape elemShape (fsharpPackedFieldGetUnchecked (lower env target) (int64 index))
+
+    | NewArray(elemTy, args) ->
+        let elemShape = shapeOfFSharpType elemTy
+        let elems = args |> List.map (lower env)
+        match elemShape with
+        | IntValue(W8, Unsigned) ->
+            // Byte arrays have their own (unmasked, never-root) packed representation.
+            fsharpBuiltin "fsharp_byte_array_new" (elems |> List.map (fun x -> zeroExtend8 (coerceIntExpr W64 x elemShape)))
+        | _ ->
+            fsharpArrayNewWithMask
+                (elems |> List.map (aggregateSlotExprForShape elemShape))
+                (List.replicate elems.Length (aggregateSlotIsGcRoot elemShape))
+
+    // --- binding / control flow ----------------------------------------------------------
+
+    | LetRec(bindings, body) ->
+        // Bind every name FIRST so the group can be mutually recursive, then lower the bodies.
+        let ids =
+            bindings
+            |> List.map (fun (v, _, _) ->
+                let id = freshIdent v.CompiledName
+                env.Vars[v] <- id
+                id)
+        let fns =
+            List.map2
+                (fun id (v: FSharpMemberOrFunctionOrValue, rhs, _) ->
+                    match peelLambdas env (stripDebugPoints rhs) with
+                    | Some(paramIds, bodyExpr) -> id, paramIds, None, bodyExpr
+                    | None ->
+                        unsupported (sprintf "recursive binding '%s' is not a function" v.CompiledName) e
+                        |> ignore
+                        id, [], None, unitLit)
+                ids
+                bindings
+        HL.LetRec(fns, lower env body)
+
+    | FastIntegerForLoop(start, limit, consumer, isUp, _, _) ->
+        match stripDebugPoints consumer with
+        | Lambda(loopVar, loopBody) ->
+            let iId = freshIdent loopVar.CompiledName
+            env.Vars[loopVar] <- iId
+            let limId = freshIdent "for_limit"
+            let i = HL.Var iId
+            // `for i = a to b` evaluates the limit exactly once, and the bound is inclusive.
+            let cmp =
+                HL.FSharpOp(
+                    HL.FSharpIntCompare(W32, false, (if isUp then Le else Ge)),
+                    [ i; HL.Var limId ])
+            let step =
+                HL.FSharpOp(
+                    HL.FSharpIntBinary(W32, false, (if isUp then HL.IntAdd else HL.IntSub)),
+                    [ i; intLit 1L ])
+            HL.Let(
+                [ iId ],
+                lower env start,
+                HL.Let(
+                    [ limId ],
+                    lower env limit,
+                    HL.Loop(
+                        fsharpBoolIf
+                            cmp
+                            (HL.Seq(lower env loopBody, HL.Seq(HL.Set(iId, step), HL.Continue 0)))
+                            (HL.Break(0, [])))))
+        | _ -> unsupported "for-loop consumer is not a lambda" e
+
+    // --- decision trees (NAIVE: targets are duplicated at every success; T5 shares them) ---
+
+    | DecisionTree(decision, targets) ->
+        let saved = env.Targets
+        env.Targets <- targets
+        let result = lower env decision
+        env.Targets <- saved
+        result
+
+    | DecisionTreeSuccess(index, targetArgs) ->
+        match List.tryItem index env.Targets with
+        | None -> unsupported (sprintf "decision-tree target %d out of range" index) e
+        | Some(targetVars, targetBody) ->
+            // Lower the args in the OUTER scope, then bind them, then re-lower the target body.
+            // Re-lowering is what makes this naive: a shared target is emitted once per success.
+            let loweredArgs = targetArgs |> List.map (lower env)
+            if targetVars.Length <> loweredArgs.Length then
+                unsupported
+                    (sprintf "decision-tree target %d expects %d bindings, got %d" index targetVars.Length loweredArgs.Length)
+                    e
+            else
+            let ids =
+                targetVars
+                |> List.map (fun v ->
+                    let id = freshIdent v.CompiledName
+                    env.Vars[v] <- id
+                    id)
+            let body = lower env targetBody
+            List.foldBack2 (fun id arg acc -> HL.Let([ id ], arg, acc)) ids loweredArgs body
 
     | _ -> unsupported (nodeKindName e) e
+
+/// Peel a curried lambda chain into (paramIdents, loweredBody).
+/// The `unit` parameter of `fun () -> ...` is KEPT: the call site passes a unit literal, so
+/// dropping it here would silently desynchronise the arity.
+and private peelLambdas (env: Env) (expr: FSharpExpr) : (Ident.Ident list * HL.Expr) option =
+    let rec peel acc e =
+        match stripDebugPoints e with
+        | Lambda(p, body) ->
+            let id = freshIdent p.CompiledName
+            env.Vars[p] <- id
+            peel (acc @ [ id ]) body
+        | body -> Some(acc, lower env body)
+    match stripDebugPoints expr with
+    | Lambda _ -> peel [] expr
+    | _ -> None
+
+// ---------------------------------------------------------------------------
+// Records. Every ordinary F# record is a COMPACT record: index-addressed packed slots in
+// declaration order. Only the shared DomNode uses the hidden-slot object model.
+// ---------------------------------------------------------------------------
+
+and private recordFieldsOf (e: FSharpExpr) (ty: FSharpType) =
+    if not ty.HasTypeDefinition then
+        unsupported "record type has no definition" e |> ignore
+    let ent = ty.TypeDefinition
+    if DomSchema.SharedContract.isSharedRecordType ent.CompiledName then
+        unsupported (sprintf "shared DOM record '%s' (hidden-slot model, not in T3)" ent.CompiledName) e |> ignore
+    ent,
+    (ent.FSharpFields
+     |> Seq.mapi (fun i f -> i, f, shapeOfFSharpType (instantiatedFieldType ty f.FieldType))
+     |> List.ofSeq)
+
+and private lowerNewRecord env (e: FSharpExpr) (ty: FSharpType) (args: FSharpExpr list) =
+    let ent, fields = recordFieldsOf e ty
+    if fields.Length <> args.Length then
+        unsupported (sprintf "record '%s' has %d fields but %d args" (entityName ent) fields.Length args.Length) e
+    else
+    let elems =
+        List.map2
+            (fun (_, _, fieldShape) (arg: FSharpExpr) ->
+                let argShape = shapeOfFSharpType (stripDebugPoints arg).Type
+                compactRecordFieldStoredValue fieldShape argShape (lower env arg))
+            fields
+            args
+    // THE MASK: derived, never guessed.
+    fsharpRecordNewNamed (entityName ent) elems (fields |> List.map (fun (_, _, s) -> aggregateSlotIsGcRoot s))
+
+and private lowerFieldGet env (e: FSharpExpr) (objOpt: FSharpExpr option) (ty: FSharpType) (field: FSharpField) =
+    match objOpt with
+    | None -> unsupported (sprintf "static field get '%s'" field.Name) e
+    | Some target ->
+        let _, fields = recordFieldsOf e ty
+        match fields |> List.tryFind (fun (_, f, _) -> f.Name = field.Name) with
+        | None -> unsupported (sprintf "unknown record field '%s'" field.Name) e
+        | Some(index, f, fieldShape) ->
+            compactRecordFieldGet fieldShape f.IsMutable (lower env target) (int64 index)
+
+and private lowerFieldSet env (e: FSharpExpr) (objOpt: FSharpExpr option) (ty: FSharpType) (field: FSharpField) (value: FSharpExpr) =
+    match objOpt with
+    | None -> unsupported (sprintf "static field set '%s'" field.Name) e
+    | Some target ->
+        let _, fields = recordFieldsOf e ty
+        match fields |> List.tryFind (fun (_, f, _) -> f.Name = field.Name) with
+        | None -> unsupported (sprintf "unknown record field '%s'" field.Name) e
+        | Some(index, _, fieldShape) ->
+            let valueShape = shapeOfFSharpType (stripDebugPoints value).Type
+            let stored = compactRecordFieldStoredValue fieldShape valueShape (lower env value)
+            HL.Seq(compactRecordFieldSet fieldShape (lower env target) (int64 index) stored, unitLit)
+
+// ---------------------------------------------------------------------------
+// Unions. Slot 0 is ALWAYS the tag and is never a root; case field i lives at slot i+1.
+// list / option / result have dedicated representations and are routed away from the
+// generic union path.
+// ---------------------------------------------------------------------------
+
+and private unionEntityOf (e: FSharpExpr) (ty: FSharpType) =
+    if not ty.HasTypeDefinition then
+        unsupported "union type has no definition" e |> ignore
+    ty.TypeDefinition
+
+and private unionCaseTag (ent: FSharpEntity) (case: FSharpUnionCase) =
+    ent.UnionCases
+    |> Seq.tryFindIndex (fun c -> c.Name = case.Name)
+    |> Option.map int64
+    |> Option.defaultWith (fun () -> failwithf "typed-lower: union case '%s' not found in '%s'" case.Name (entityName ent))
+
+and private lowerNewUnionCase env (e: FSharpExpr) (ty: FSharpType) (case: FSharpUnionCase) (args: FSharpExpr list) =
+    let ent = unionEntityOf e ty
+    let elemTyOf i =
+        ty.GenericArguments |> Seq.tryItem i |> Option.map shapeOfFSharpType |> Option.defaultValue UnknownValue
+    match entityName ent, case.Name, args with
+    // F# list: `x :: xs` and `[]` are NOT generic union cases.
+    // (`::` reports Name = "op_ColonColon" here, not "Cons".)
+    | ListEntity, ("Cons" | "op_ColonColon"), [ head; tail ] ->
+        listConsWithHeadShape (lower env head) (lower env tail) (elemTyOf 0)
+    | ListEntity, ("Empty" | "op_Nil"), [] -> listNilValue
+    | ListEntity, name, _ -> unsupported (sprintf "F# list case '%s'" name) e
+
+    // F# option: __FSharpOption, with an immediate-nullary fast path for None.
+    | (OptionEntity | ValueOptionEntity), "None", []
+    | (OptionEntity | ValueOptionEntity), "ValueNone", [] -> lowerOptionNone ()
+    | (OptionEntity | ValueOptionEntity), "Some", [ value ]
+    | (OptionEntity | ValueOptionEntity), "ValueSome", [ value ] ->
+        lowerOptionSome (elemTyOf 0) (lower env value)
+    | (OptionEntity | ValueOptionEntity), name, _ -> unsupported (sprintf "F# option case '%s'" name) e
+
+    | ResultEntity, "Ok", [ value ] -> lowerResultCase "Ok" 0L (elemTyOf 0) (lower env value)
+    | ResultEntity, "Error", [ value ] -> lowerResultCase "Error" 1L (elemTyOf 1) (lower env value)
+    | ResultEntity, name, _ -> unsupported (sprintf "F# result case '%s'" name) e
+
+    | _ ->
+        let tag = unionCaseTag ent case
+        let caseFields = case.Fields |> List.ofSeq
+        if caseFields.Length <> args.Length then
+            unsupported (sprintf "union case '%s' has %d fields but %d args" case.Name caseFields.Length args.Length) e
+        else
+        if caseFields.IsEmpty && useFSharpImmediateNullaryUnions () then
+            intLit (smi tag)
+        else
+            let fieldTys = caseFields |> List.map (fun f -> instantiatedFieldType ty f.FieldType)
+            let elems =
+                List.map2
+                    (fun (fieldTy: FSharpType) (arg: FSharpExpr) ->
+                        let argShape = shapeOfFSharpType (stripDebugPoints arg).Type
+                        unionSlotStoredValue fieldTy argShape (lower env arg))
+                    fieldTys
+                    args
+            fsharpUnionNewNamed
+                (entityName ent)
+                case.Name
+                (intLit (smi tag) :: elems)
+                (fieldTys |> List.map (shapeOfFSharpType >> aggregateSlotIsGcRoot))
+
+and private lowerUnionCaseTest env (e: FSharpExpr) (target: FSharpExpr) (ty: FSharpType) (case: FSharpUnionCase) =
+    let ent = unionEntityOf e ty
+    let value = lower env target
+    match entityName ent, case.Name with
+    // The empty list is the immediate 0; a cons cell is a heap reference.
+    | ListEntity, ("Empty" | "op_Nil") -> rawEq value listNilValue
+    | ListEntity, ("Cons" | "op_ColonColon") -> rawNe value listNilValue
+    | (OptionEntity | ValueOptionEntity), ("None" | "ValueNone") ->
+        if useFSharpPrivateUnionCaseTests () && useFSharpImmediateNullaryUnions () then
+            rawEq value (intLit (smi 0L))
+        else
+            rawEq (compactUnionTag value) (intLit (smi 0L))
+    | (OptionEntity | ValueOptionEntity), ("Some" | "ValueSome") ->
+        rawEq (compactUnionTag value) (intLit (smi 1L))
+    | ResultEntity, "Ok" -> rawEq (compactUnionTag value) (intLit (smi 0L))
+    | ResultEntity, "Error" -> rawEq (compactUnionTag value) (intLit (smi 1L))
+    | _ ->
+        let tag = unionCaseTag ent case
+        if useFSharpPrivateUnionCaseTests ()
+           && Seq.isEmpty case.Fields
+           && useFSharpImmediateNullaryUnions () then
+            // A nullary case IS the immediate smi, so no tag load is needed.
+            rawEq value (intLit (smi tag))
+        else
+            rawEq (compactUnionTag value) (intLit (smi tag))
+
+and private lowerUnionCaseGet env (e: FSharpExpr) (target: FSharpExpr) (ty: FSharpType) (case: FSharpUnionCase) (field: FSharpField) =
+    let ent = unionEntityOf e ty
+    let value = lower env target
+    let elemTyOf i =
+        ty.GenericArguments |> Seq.tryItem i |> Option.map shapeOfFSharpType |> Option.defaultValue UnknownValue
+    match entityName ent, field.Name with
+    | ListEntity, "Head" -> aggregateSlotLoadExprForShape (elemTyOf 0) (listHeadUnchecked value)
+    | ListEntity, "Tail" -> listTailUnchecked value
+    | ListEntity, name -> unsupported (sprintf "F# list field '%s'" name) e
+    | (OptionEntity | ValueOptionEntity), _ ->
+        aggregateSlotLoadExprForShape (elemTyOf 0) (compactUnionField value 0)
+    | ResultEntity, _ ->
+        let payload = if case.Name = "Error" then elemTyOf 1 else elemTyOf 0
+        aggregateSlotLoadExprForShape payload (compactUnionField value 0)
+    | _ ->
+        let caseFields = case.Fields |> List.ofSeq
+        match caseFields |> List.tryFindIndex (fun f -> f.Name = field.Name) with
+        | None -> unsupported (sprintf "unknown union field '%s.%s'" case.Name field.Name) e
+        | Some index ->
+            let fieldTy = instantiatedFieldType ty caseFields[index].FieldType
+            unionSlotLoadedValue fieldTy (shapeOfFSharpType fieldTy) (compactUnionField value index)
+
+and private lowerUnionCaseTag env (e: FSharpExpr) (target: FSharpExpr) (ty: FSharpType) =
+    let _ = unionEntityOf e ty
+    // The stored tag is SMI-tagged; the node's type is a plain int.
+    untagIntFromHiddenSlot W32 Signed (compactUnionTag (lower env target))
 
 and private nodeKindName (e: FSharpExpr) =
     match e with
@@ -426,71 +882,100 @@ and private lowerCall env (e: FSharpExpr) (objOpt: FSharpExpr option) (mfv: FSha
         HL.FSharpOp(HL.FSharpFloatBinary op, loweredArgs)
     elif isCoreOperators && compareOps.ContainsKey name && (match argShape with FloatValue | RawFloat64Value -> true | _ -> false) then
         HL.FSharpOp(HL.FSharpFloatCompare compareOps[name], loweredArgs)
+    elif isCoreOperators && scalarConversions.ContainsKey name then
+        // Scalar conversions (`int64 x`, `float x`, ...) belong with the primitives above:
+        // like the operators they are FSharp.Core symbols with no corpus body to call.
+        match loweredArgs with
+        | [ arg ] -> convertScalar argShape scalarConversions[name] arg
+        | _ -> unsupported (sprintf "conversion '%s' expects one argument" name) e
     else
+
+    // 3. The first two entries of the T4 symbol table: `.Length`, dispatched on the RECEIVER's
+    // checker-resolved shape rather than on the member's name. Both route into emitters that
+    // now live in the shared LayoutEmit, so there is one definition, not a copy.
+    let receiverShape =
+        objOpt |> Option.map (fun o -> shapeOfFSharpType (stripDebugPoints o).Type)
+
+    match name, receiverShape, objOpt |> Option.map (lower env) with
+    | "get_Length", Some StringValue, Some recv -> fsharpStringLengthValue recv
+    | "get_Length", Some(ListValue _), Some recv -> lowerListLengthValue recv
+    | _ ->
         // 3. Everything else - FSharp.Core collections, BCL, printf, ... - is a T4 job:
         // one (entityFullName, compiledName) -> operation table routing into the existing
         // intrinsic emitters. Until then, fail loudly rather than miscompile.
         unsupported (sprintf "call to '%s.%s' (symbol-keyed intrinsics are T4)" entity name) e
 
 // ---------------------------------------------------------------------------
-// AGGREGATES - why they are not lowered in T3, and exactly what the next step needs
+// AGGREGATES - the conventions the code above implements, confirmed against the legacy
+// front-end. (This supersedes an earlier note that claimed records/unions are hidden-slot
+// addressed. They are NOT: `isCompactPrivateRecord r = not (SharedContract.isSharedRecordType r)`
+// and `sharedRecordTypes = { DomNode }`, and `isCompactPrivateUnion _ = true`. So EVERY
+// ordinary record and EVERY ordinary DU is a COMPACT, INDEX-addressed packed aggregate.
+// Hidden slots are only for the one shared DOM record.)
 //
-// Records, unions, tuples and lists are NOT plain allocations. The legacy front-end emits
-// GC-root-MASKED semantic constructors, where the name carries a per-field bitmask telling
-// the collector which slots to trace:
+// Allocation always goes through a GC-root-MASKED constructor. Bit i of the mask tells the
+// collector to trace slot i; a wrong mask is not a wrong answer, it is heap corruption that
+// surfaces much later. The mask is DERIVED, once, in LayoutEmit:
+//     shapeIsGcRoot -> aggregateSlotIsGcRoot -> fsharpAggregateRootMask -> ...CtorWithMask
 //
-//   fsharpAggregateCtorWithMask ctorName fieldIsRoot
-//       = sprintf "%s:gc=%X" ctorName (fsharpAggregateRootMask fieldIsRoot)   (Program.fs:5837)
+//   record : fsharp_record_new:<Name>:gc=<mask>   elems (declaration order)
+//   union  : fsharp_union_new:<U>:<C>:gc=<mask>   (smi tag :: fields); slot 0 is the tag and
+//            is NEVER a root; case field i lives at packed slot i+1
+//   tuple  : fsharp_tuple_new:gc=<mask>           elems
+//   list   : fsharp_list_cons:gc=<mask>           [head; tail]; nil is the immediate 0
+//   array  : fsharp_array_new:gc=<mask>           elems (byte arrays have their own ctor)
 //
-//   record : fsharp_record_new:<RecordName>:gc=<mask>   elems              (Program.fs:5880)
-//            fieldIsRoot = fields |> map (fieldSlotStoredIsGcRoot types field.TypeName)
-//   union  : fsharp_union_new:<Union>:<Case>:gc=<mask>  (tag :: fields)    (Program.fs:5899)
-//            slot 0 is ALWAYS the tag; case field i lives at packed slot i+1.
-//   tuple  : fsharp_tuple_new:gc=<mask>                 elems              (Program.fs:5845)
-//   list   : fsharp_list_cons:gc=<mask>                 [head; tail]       (Program.fs:5852)
+// SLOT REPRESENTATION is per-family, and the store/load halves must agree:
+//   record field  int -> SMI-tagged (unsigned -> raw), float -> boxed, ref -> as-is
+//                 (keyed on the SHAPE, so `bool` is IntValue and IS tagged)
+//   union field   int -> SMI-tagged, float -> boxed, ref -> as-is
+//                 (keyed on the SOURCE TYPE, whose int set excludes bool/char, so those
+//                  stay raw - see unionSlotStoredValue)
+//   tuple/list/option/result   int -> RAW, raw-float -> boxed
+//                 (aggregateSlotExprForShape: this is what fsharp_list_head and the existing
+//                  intrinsic emitters already assume, so it is not ours to change)
 //
-// Field reads are HL.FSharpFieldGet(op, receiver, intLit slot) with a 0-based declaration-
-// order slot, and the OP itself varies with mutability / smi-ness / feature flags
-// (Program.fs:5009-5032). Union case tests are raw machine compares,
-// HL.Op(ICmp(W64, Eq), [tag; intLit (smi caseTag)]) - IfRawBool territory, NOT IfFSharpBool.
+// F# `list` and `option` are NOT generic unions - `x :: xs` / `[]` / `Some` / `None` have
+// dedicated representations (with an immediate-nullary fast path), and NewUnionCase on those
+// entities is routed away from fsharpUnionNewNamed.
 //
-// The root mask is a function of each field's ValueShape, and getting it wrong is not a
-// wrong answer - it is heap corruption that surfaces much later (see this repo's history of
-// GC-root-coverage bugs). shapeOfFSharpType above now yields exactly the field shapes needed
-// to DERIVE the mask, so this is a mechanical next step - but it must be derived, not guessed.
-//
-// The shared emitters now exist (LayoutEmit.fs), so wiring these up needs no new conventions.
-// Everything below is confirmed against the legacy front-end:
-//
-//   record new   LayoutEmit.fsharpRecordNewNamed name elems fieldIsRoot
-//                  elems in DECLARATION order; fieldIsRoot = fields |> map (shapeOfFSharpType
-//                  >> aggregateSlotIsGcRoot)
-//   record get   LayoutEmit.hiddenSlotGet recv (DomSchema.recordFieldSlot name fieldName)
-//   union new    LayoutEmit.fsharpUnionNewNamed union case (intLit (smi tag) :: elems) fieldIsRoot
-//                  (the helper prepends the tag slot's never-root flag itself)
-//   union tag    LayoutEmit.hiddenSlotGet recv (DomSchema.unionTagSlot union)
-//   union field  LayoutEmit.hiddenSlotGet recv (DomSchema.unionFieldSlot union case fieldName)
-//   tuple new    LayoutEmit.fsharpTupleNewWithMask elems fieldIsRoot
-//   tuple get    LayoutEmit.fsharpPackedFieldGetUnchecked recv index   (0-based INDEX, not a slot)
-//   array new    LayoutEmit.fsharpArrayNewWithMask elems fieldIsRoot
-//
-// CAREFUL - slots are NOT field indices. They are stable FNV hashes of
-// (kind, typeName, fieldName) computed by DomSchema, which is already a shared module.
-// Tuples are the exception: they are index-addressed (packed), not slot-addressed.
-//
-// CAREFUL - the F# list type is NOT lowered as a generic union. `x :: xs` and `[]` are
-// special-cased to fsharp_list_cons / the empty-list representation, and are read back with
-// the fsharp_list_head / fsharp_list_tail builtins. A NewUnionCase on
-// Microsoft.FSharp.Collections.FSharpList`1 must be routed there, not through
-// fsharpUnionNewNamed. Same for option, which has its own __FSharpOption representation with
-// an immediate-nullary fast path (useFSharpImmediateNullaryUnions).
+// Still naive here, by design (T5): DecisionTree lowers to nested if-chains with the target
+// duplicated at every DecisionTreeSuccess.
 // ---------------------------------------------------------------------------
+
+// ---------------------------------------------------------------------------
+// Entry assembly
+//
+// Two jobs the legacy front-end also does, and which the typed front-end must not skip:
+//
+//  1. SOURCE DCE. Only the bindings reachable from the entry are lowered. Without this the
+//     whole compilation unit has to lower, so one unimplemented node anywhere in the file
+//     fails a row that never touches it.
+//  2. TOP-LEVEL VALUES vs FUNCTIONS. A `let xs = set [...]` is a value: it is evaluated ONCE
+//     and Let-bound, not turned into a nullary function. Functions that read a top value must
+//     therefore be bound after it, so the function group is split in two around the values.
+// ---------------------------------------------------------------------------
+
+/// Every top-level symbol referenced (as a value or as a call target) anywhere under `expr`.
+let private referencedTops (tops: HashSet<FSharpMemberOrFunctionOrValue>) (expr: FSharpExpr) =
+    let found = HashSet<FSharpMemberOrFunctionOrValue>(symbolIdentity)
+    let rec walk (e: FSharpExpr) =
+        match e with
+        | Value v when tops.Contains v -> found.Add v |> ignore
+        | Call(_, mfv, _, _, _) when tops.Contains mfv -> found.Add mfv |> ignore
+        | CallWithWitnesses(_, mfv, _, _, _, _) when tops.Contains mfv -> found.Add mfv |> ignore
+        | _ -> ()
+        for sub in e.ImmediateSubExpressions do
+            walk sub
+    walk expr
+    found
 
 /// Entry point used by Program.fs when JS_FSHARP_TYPED_FRONTEND=1.
 let buildEntryMain (entryName: string) (args: HL.Expr list) : HL.Expr =
     let results = TypedFrontend.parseAndCheckFSharpMany (getSourcePaths ())
-    let env = { Vars = Dictionary<_, _>(HashIdentity.Reference)
-                Tops = Dictionary<_, _>(HashIdentity.Reference) }
+    let env = { Vars = Dictionary<_, _>(symbolIdentity)
+                Tops = Dictionary<_, _>(symbolIdentity)
+                Targets = [] }
 
     // Collect every top-level binding by SYMBOL.
     let tops = ResizeArray<FSharpMemberOrFunctionOrValue * FSharpMemberOrFunctionOrValue list list * FSharpExpr>()
@@ -515,19 +1000,90 @@ let buildEntryMain (entryName: string) (args: HL.Expr list) : HL.Expr =
     match entry with
     | None -> failwithf "typed-lower: no top-level binding named '%s' in the typed corpus" entryName
     | Some(entryMfv, _, _) ->
-        // LetRec over every top-level binding, then call the entry.
-        let bindings =
-            tops
-            |> Seq.map (fun (mfv, ps, body) ->
-                let ident = env.Tops[mfv]
-                let paramIds =
-                    ps
-                    |> List.collect id
-                    |> List.filter (fun p -> not (shapeOfFSharpType p.FullType = int32Shape && p.CompiledName = "unitVar0"))
-                    |> List.map (fun p ->
-                        let id = freshIdent p.CompiledName
-                        env.Vars[p] <- id
-                        id)
-                ident, paramIds, None, lower env body)
-            |> List.ofSeq
-        HL.LetRec(bindings, HL.FSharpCall(HL.Var env.Tops[entryMfv], args))
+
+    let topSymbols = HashSet<FSharpMemberOrFunctionOrValue>(symbolIdentity)
+    for (mfv, _, _) in tops do topSymbols.Add mfv |> ignore
+
+    let deps = Dictionary<FSharpMemberOrFunctionOrValue, HashSet<_>>(symbolIdentity)
+    for (mfv, _, body) in tops do
+        deps[mfv] <- referencedTops topSymbols body
+
+    // 1. DCE: close over the entry's dependencies.
+    let live = HashSet<FSharpMemberOrFunctionOrValue>(symbolIdentity)
+    let rec visit mfv =
+        if live.Add mfv then
+            match deps.TryGetValue mfv with
+            | true, ds -> for d in ds do visit d
+            | _ -> ()
+    visit entryMfv
+
+    let liveTops =
+        tops
+        |> Seq.filter (fun (mfv, _, _) -> live.Contains mfv)
+        |> List.ofSeq
+
+    // 2. Split into values (curried params empty) and functions.
+    let isValueBinding (_, ps: FSharpMemberOrFunctionOrValue list list, _) =
+        ps |> List.collect id |> List.isEmpty
+    let valueBindings, functionBindings = liveTops |> List.partition isValueBinding
+    let valueSymbols = HashSet<_>(symbolIdentity)
+    for (mfv, _, _) in valueBindings do valueSymbols.Add mfv |> ignore
+
+    // Functions that (transitively) read a top-level value must be bound AFTER the values.
+    let late = HashSet<FSharpMemberOrFunctionOrValue>(symbolIdentity)
+    for (mfv, _, _) in functionBindings do
+        if deps[mfv] |> Seq.exists valueSymbols.Contains then late.Add mfv |> ignore
+    let mutable changed = true
+    while changed do
+        changed <- false
+        for (mfv, _, _) in functionBindings do
+            if not (late.Contains mfv) && (deps[mfv] |> Seq.exists late.Contains) then
+                late.Add mfv |> ignore
+                changed <- true
+    let lateFunctions, earlyFunctions =
+        functionBindings |> List.partition (fun (mfv, _, _) -> late.Contains mfv)
+
+    // A top-level value that needs a late function would be a cycle through the value layer.
+    for (mfv, _, _) in valueBindings do
+        if deps[mfv] |> Seq.exists late.Contains then
+            failwithf
+                "typed-lower: top-level value '%s' depends on a function that reads a top-level value (cycle)"
+                mfv.FullName
+
+    // Top-level values in dependency order among themselves.
+    let orderedValues =
+        let emitted = HashSet<_>(symbolIdentity)
+        let ordered = ResizeArray<_>()
+        let rec emit (mfv, ps, body) =
+            if emitted.Add mfv then
+                for d in deps[mfv] do
+                    if valueSymbols.Contains d then
+                        match valueBindings |> List.tryFind (fun (m, _, _) -> m = d) with
+                        | Some b -> emit b
+                        | None -> ()
+                ordered.Add(mfv, ps, body)
+        for b in valueBindings do emit b
+        List.ofSeq ordered
+
+    let lowerFunction (mfv: FSharpMemberOrFunctionOrValue, ps: FSharpMemberOrFunctionOrValue list list, body) =
+        let ident = env.Tops[mfv]
+        // Curried groups are flattened; the `unit` parameter is kept (the call site passes a
+        // unit literal, so dropping it would desynchronise the arity).
+        let paramIds =
+            ps
+            |> List.collect id
+            |> List.map (fun p ->
+                let id = freshIdent p.CompiledName
+                env.Vars[p] <- id
+                id)
+        ident, paramIds, None, lower env body
+
+    // LetRec(early) [ Let(values) [ LetRec(late) [ entry args ] ] ]
+    let earlyFns = earlyFunctions |> List.map lowerFunction
+    let valueLets = orderedValues |> List.map (fun (mfv, _, body) -> env.Tops[mfv], lower env body)
+    let lateFns = lateFunctions |> List.map lowerFunction
+
+    let call = HL.FSharpCall(HL.Var env.Tops[entryMfv], args)
+    let withLate = if lateFns.IsEmpty then call else HL.LetRec(lateFns, call)
+    let withValues = List.foldBack (fun (id, v) acc -> HL.Let([ id ], v, acc)) valueLets withLate
+    if earlyFns.IsEmpty then withValues else HL.LetRec(earlyFns, withValues)
