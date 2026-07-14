@@ -298,7 +298,32 @@ F# thread: P1 → P2 → P3 → P4∥P5 → P6, running against the simplified s
   THEN: delete JsToHL (fallback punch list is EMPTY — zero "[jsir] fallback" across app
   suite + browse) + its inline IC seeding (HlIcSeed supersedes) + JS_FORCE_JSTOHL becomes
   meaningless. Also restore fast-path ICGet (JS_JIT_IC_CONSERVATIVE follow-up).
-- [ ] A1/A3/A4 OSR contract
+- [x] A1/A3 OSR contract — DONE 2026-07-14 (commit c84173bc). Contract:
+  `docs/OSR-CANONICAL-CONTRACT.md`. JsIR now carries identity: `FuncDef.FuncId` +
+  a siteId on `EAwait`/`EYield`/`EYieldStar`, stamped in JsAstToJsIR (the single
+  construction point), deterministic + dense. `JsIRFrameState` derives ONE canonical
+  `Map<SiteId, AwaitSite>`; BaselineV4 registers the OSR point with the siteId it
+  already had in hand; the CPS tier looks up the same id. Frame slot order is JsIR
+  declaration order. A lookup miss is a hard failure, not a silent wrong safepoint.
+  DELETED (0 refs remain): tryTakeCanonicalAwaitSite + jsirFrameSafepointCursor;
+  awaitResumeDescriptorCursor + awaitResumeDescriptorsByFunction;
+  buildCanonicalFunctionInfoMap/NameMap + the HashIdentity.Reference dictionaries;
+  exprContainsAwaitOrdinal/stmtContainsAwaitOrdinal/sliceSequencePrefixAtAwaitOrdinal
+  + all ordinal threading; sortedSnapshotLocalNames/sortedSnapshotCaptureNames
+  (alphabetical frame matching); emitBuildAwaitOsrSnapshot; seedJsIrFrameSafepoints.
+  Net -322 lines (+627/-949) across 7 files.
+  ⚠ BASELINE CORRECTION: `--jsruntime-test` is **28 FAIL**, not the 11-12 recorded
+  above. Measured on HEAD independently (stash/rebuild/run) — also 28, with an
+  IDENTICAL failure name set. The 11-12 figure is stale; use 28.
+  Gates: js+app build 0 err; test-cps 155/155; --sim-jsruntime-test 355/383 (exact);
+  browse lobste.rs renders (visually verified).
+  AwaitSite.Ordinal survives as a pure diagnostic (app tests assert on the
+  per-function sequence number); nothing correlates tiers with it any more.
+- [ ] A4 descriptor collapse (unblocked by A1/A3): resume continuation =
+  compile(JsIR, entry=SiteId). Compile.fs ~3729-4900 (~1170 lines) should shrink to a
+  small function. Also removes the safepoint-shape/singleton fallbacks in the
+  `descriptorInfos` filter (~Compile.fs:4700), which today paper over the CPS tier
+  failing to tag its resume info with any site id at all.
 - [ ] B2 call/branch kind fields
 - [ ] B3 LExpr elimination
 - [ ] B4 typed Builtin
