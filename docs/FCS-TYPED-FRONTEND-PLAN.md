@@ -138,6 +138,35 @@ delayed heap corruption.
 - **T7 (representation) is the whole perf story**, not the tail of it. Raw-float default-on,
   typed field layouts, `[<Struct>]` records, element-typed arrays. Raw float alone takes boxmodel
   27.5% → 49.3%; the 70% target needs the rest.
+- **UPDATE 2026-07-14: boxmodel reached ~96% of .NET.** The lever after raw-float was NOT a
+  representation change at all — it was inlining the `fsharp_float_unbox_raw` builtin in codegen.
+  It was registered with plain `define`, defaulted to `MaySafepoint`, and so every unbox (20 per
+  boxmodel iteration) was wrapped in a sync-allocPtr + 7 caller-saved pushes + a GC root frame —
+  ~127 ns, which was the entire remaining gap. Inlined as a load (`LowCodeGen.fs`, commit
+  `e225749d`); 20 calls/iter → 0; 50.8% → 92.6%, later ~96% three-way. GC-safe because the
+  inlined sequence only loads/computes (cannot collect), and the builtin was added to
+  `lowBuiltinIsInlineOnlyCodegen` so its now-absent call-safepoint no longer shifts later root
+  sets by one. So: after the obvious representation levers, PROFILE — the next win may be a
+  call-overhead / safepoint-bookkeeping problem, not a layout one.
+- **The typed leg now type-checks the real engine corpus** (166 errors → 0, commit `14c3cb8d`).
+  References are resolved via `dotnet msbuild -t:ResolveReferences` (the evaluated compile list +
+  resolved reference closure), NOT a raw-XML `.fsproj` scrape (which ignores MSBuild `Condition`s
+  and cannot know the reference closure) and NOT a wildcard over the output dir (which
+  double-defines every corpus type). This is the prerequisite for inline-f64 slots (below).
+- **The 70-row three-way sweep is committed** as `experiments/fcs-renderer/sweep.sh` +
+  `sweep-rows.tsv` (self-verifying against `Program.fs`), exiting non-zero on any *wrong answer*
+  (loud failures are tolerated). It was previously nowhere in the tree — the project's main
+  correctness gate lived in agents' heads, and two agents in a row guessed the row→sources recipe
+  wrong. This is now the gate.
+- **Next perf lever — inline-f64 record slots — is unblocked but typed-only.** Aggregate slots
+  are 32-bit (`LowCodeGen.fs`, `movMemDisp32Reg32`), so a raw f64 needs two consecutive slots.
+  boxmodel's hot floats live in the *generic* `Sides<'T>`, instantiated as both `Sides<float>`
+  (4 floats → 8 slots) and `Sides<Border>` (4 refs → 4 slots) — so the slot index of every field
+  after a float depends on the instantiation, and a lost instantiation is a *wrong slot* (another
+  field's bits, or half an f64 read as a pointer), not a wrong shape. Needs: two-slot lo/hi layout
+  in LayoutEmit (which today boxes `RawFloat64Value`); a per-monomorphization field→offset map;
+  the GC mask contributing two NON-root slots (LayoutEmit owns it — never hand-roll); and codegen
+  emitting two 32-bit stores per inline-f64 field.
 - **T1–T6 are justified by correctness, not speed.** And that case is strong (see below).
 - Do NOT expect the typed front-end to move a row's throughput on its own. Measure every
   representation change; do not assume.
