@@ -482,6 +482,17 @@ let private unsupported (what: string) (e: FSharpExpr) : HL.Expr =
     let r = e.Range
     failwithf "typed-lower: unsupported %s at %s(%d,%d)" what r.FileName r.StartLine r.StartColumn
 
+/// Is this expression the `unit` literal? (FCS hands it over as a null Const of type unit.)
+let private isUnitExpr (e: FSharpExpr) =
+    let ty = (stripDebugPoints e).Type.StripAbbreviations()
+    ty.HasTypeDefinition
+    && (try ty.TypeDefinition.FullName = "Microsoft.FSharp.Core.Unit" with _ -> false)
+
+/// Is this symbol a property GETTER? Asked of the checker, never of the name.
+let private isPropertyGetter (mfv: FSharpMemberOrFunctionOrValue) =
+    try mfv.IsPropertyGetterMethod
+    with _ -> false
+
 // --- HL emission helpers, matching the legacy front-end's conventions exactly -------------
 // (Program.fs: intLit :1034, stringLit :1043, fsharpBoolIf/fsharpBoolWhile :1037-1041)
 
@@ -652,7 +663,18 @@ let rec private lower (env: Env) (expr: FSharpExpr) : HL.Expr =
             HL.LetRec([ (fnId, paramIds, None, body) ], HL.Var fnId)
 
     | Application(f, _, args) ->
-        HL.FSharpCall(lower env f, args |> List.map (lower env))
+        // FCS models an instance PROPERTY access as a Call to the getter wrapped in an
+        // Application to a unit literal: `value.IsNone` is
+        //     Application(Call(get_IsNone, [value]), [unit])
+        // The Call has already produced the bool, so applying it emits an HL.FSharpCall on a
+        // BOOL - which is not an error, it is a wrong answer (optionIsNoneBench came out 3864
+        // instead of 12543, and `.Value`/`.IsSome`/every other property went the same way).
+        //
+        // The idiom is recognised by the SYMBOL - `mfv` is a property getter - not by the shape:
+        // the Call node's own type here is `unit`, which is exactly as useless as it sounds.
+        match stripDebugPoints f, args with
+        | Call(_, mfv, _, _, _), [ unitArg ] when isPropertyGetter mfv && isUnitExpr unitArg -> lower env f
+        | _ -> HL.FSharpCall(lower env f, args |> List.map (lower env))
 
     | ValueSet(v, value) ->
         match env.Vars.TryGetValue v with
