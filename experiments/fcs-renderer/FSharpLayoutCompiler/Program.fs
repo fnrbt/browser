@@ -7850,7 +7850,7 @@ let private emptyFSharpLowerEnv = {
 let private fsharpCallableSemanticFacts lastName names =
     fsharpCallableSemanticCandidates emptyFSharpLowerEnv lastName names
 
-let private classifyFSharpCallableReference (env: LowerEnv) (funcName: string) (canonicalFuncName: string) (additionalNames: string list) (lastName: string) =
+let private classifyFSharpCallableReferenceCore (env: LowerEnv) (funcName: string) (canonicalFuncName: string) (additionalNames: string list) (lastName: string) =
     let candidateNames =
         [ yield funcName
           yield canonicalFuncName
@@ -7905,6 +7905,15 @@ let private classifyFSharpCallableReference (env: LowerEnv) (funcName: string) (
                 UnresolvedCallee, Set.empty
             else
                 SemanticCallee, semanticFacts
+
+/// Logging shim over the classifier. The verdict is unchanged; when the identity
+/// log is enabled we additionally record range -> Resolution so it can be diffed
+/// against the checker's resolved symbol for the same call site.
+let private classifyFSharpCallableReference (env: LowerEnv) (funcName: string) (canonicalFuncName: string) (additionalNames: string list) (lastName: string) =
+    let resolution, semanticFacts =
+        classifyFSharpCallableReferenceCore env funcName canonicalFuncName additionalNames lastName
+    TypedFrontend.IdentityLog.record funcName lastName (string resolution) (Set.count semanticFacts)
+    resolution, semanticFacts
 
 let private resolvedFSharpCalleeWithAdditionalNames env funcName canonicalFuncName additionalNames lastName =
     let resolution, semanticFacts =
@@ -8992,6 +9001,8 @@ and private lowerExprWithBindingExpectedShape (env: LowerEnv) (binding: Binding)
     lowerExprWithExpectedShape env (bindingReturnShapeInScope env.Types env.Classes binding) expr
 
 and private lowerExprWithShapeCore (env: LowerEnv) (expr: obj) cname : LoweredExpr =
+    // Inert unless the identity log is enabled (JS_FSHARP_IDENTITY_LOG / --identity-diff).
+    TypedFrontend.IdentityLog.noteExpr expr
     let lower = lowerExpr env
     match cname with
     | "Const" ->
@@ -43625,6 +43636,30 @@ let main argv =
             let iterations = parseIterations args.[3]
             let inputs = args.[4..] |> Array.toList
             benchmarkFSharpParserEntrySources inputs entryName fixtureName iterations
+        | args when args.Length >= 2 && args.[0] = "--typed-node-census" ->
+            let inputs = args.[1..] |> Array.toList
+            TypedFrontend.runNodeCensus (expandFSharpInputPaths inputs)
+            0
+        | args when args.Length >= 3 && args.[0] = "--dump-typed-tree" ->
+            let entryName = args.[1]
+            let inputs = args.[2..] |> Array.toList
+            TypedFrontend.dumpTypedTree entryName (expandFSharpInputPaths inputs)
+            0
+        | args when args.Length >= 3 && args.[0] = "--identity-diff" ->
+            let entryName = args.[1]
+            let inputs = args.[2..] |> Array.toList
+            // Run the legacy name-based front-end with the identity hook armed.
+            TypedFrontend.IdentityLog.enable ()
+            let parseTree = parseFSharpMany inputs
+            (try
+                buildHighLangEntry parseTree entryName [ intLit 1L ] |> ignore
+             with ex ->
+                eprintfn "[identity-diff] legacy lowering failed; diffing the partial log: %s" ex.Message)
+            let legacy = TypedFrontend.IdentityLog.snapshot ()
+            // Ground truth from the checker over the same corpus.
+            let typed = TypedFrontend.typedCallIdentities (expandFSharpInputPaths inputs)
+            TypedFrontend.reportIdentityDiff legacy typed
+            0
         | args when args.Length >= 4 && args.[0] = "--benchmark-fsharp-layout-entry-many" ->
             let entryName = args.[1]
             let iterations = parseIterations args.[2]
