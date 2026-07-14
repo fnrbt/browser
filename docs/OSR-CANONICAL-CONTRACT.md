@@ -90,6 +90,31 @@ Once a safepoint has a stable name, the resume continuation for site *S* is
 - Ids are dense and deterministic: recompiling the same AST yields the same ids.
 - No compiler code branches on a variable/function *name* to decide frame layout.
 
+## Status — the contract now holds end-to-end (2026-07-14)
+
+| Item | Commit | Net lines |
+|---|---|---:|
+| A1/A3 — stamp identity at construction; one frame layout keyed by SiteId | `c84173bc` | −322 |
+| A4 — collapse the resume-descriptor machinery; delete its fallbacks | `466715bc` | −410 |
+| A5 — thread the siteId to the CPS frame boundary; delete the queue layer | `b7267afa` | −159 |
+
+The chain is now: `JsIR EAwait(siteId, _)` → `HL.Await(_, {SiteId})` → `Core.TAwait` →
+`CfgIR.SAwait` → the CPS frame-metadata scope, keyed by `(FuncId, SiteId)`. Nothing
+between those points re-derives identity. A missing or ambiguous id is a hard
+`failwithf`, never a fallback.
+
+**Latent bugs this surfaced and killed** (each was invisible while identity was
+reconstructed):
+- The await-descriptor path *prunes* JsIR, so the `HashIdentity.Reference` function
+  table silently degraded to `Ordinal = -1` on exactly the path that used it.
+- `functionCaptureShellsFromPrefix` and `JsIRFrameState.collectChildFunctions` were two
+  copies of one walk that **disagreed** — the former walked a method call's receiver
+  twice (`this` aliases it), emitting duplicate closure shells.
+- `EYield` sites also produce safepoints, so the old pop-order queue let an **await
+  consume a yield's descriptor** in a function containing both.
+- `descriptorJsIrForAwaitSite` silently fell back to **recompiling the whole program**
+  on a safepoint-map miss.
+
 ## Gates
 
 - `test-cps` 0 FAIL.
