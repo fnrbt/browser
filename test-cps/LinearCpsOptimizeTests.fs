@@ -74,8 +74,6 @@ let rec private countPrim target expr =
     | LLetCont(_, _, _, contBody, body) ->
         countPrim target contBody + countPrim target body
     | LLetVal(_, _, body)
-    | LLetDup(_, _, _, body)
-    | LDrop(_, body)
     | LLetLoad(_, _, _, body)
     | LStore(_, _, _, body)
     | LLetAllocBox(_, _, body)
@@ -253,6 +251,123 @@ let private testFreshFSharpPrivateUnionTagForwards () =
          && countPrim tagPrim optimized.Main = 0
          && bindsConstThenHalts 33L optimized.Main)
 
+/// A name may now appear at any number of use sites, so the aggregate scan must
+/// keep recognising an aggregate after it has already been read through. Two
+/// reads of distinct slots must both forward, and the constructor must still go.
+let private testFreshFSharpAggregateReadTwiceForwardsBothSlots () =
+    let arr = ("arr", 12)
+    let first = ("first", 12)
+    let second = ("second", 12)
+    let sum = ("sum", 12)
+    let getPrim = LBuiltin "fsharp_array_get_index"
+    let program: CPS.CpsProgram =
+        { Functions = []
+          Main =
+            CPS.CpsLetPrim(
+                arr,
+                fsharpCpsBuiltin "fsharp_array_new:gc=0",
+                [CPS.CpsConst 11L; CPS.CpsConst 22L],
+                CPS.CpsLetPrim(
+                    first,
+                    fsharpCpsBuiltin "fsharp_array_get_index",
+                    [CPS.CpsVar arr; CPS.CpsConst 0L],
+                    CPS.CpsLetPrim(
+                        second,
+                        fsharpCpsBuiltin "fsharp_array_get_index",
+                        [CPS.CpsVar arr; CPS.CpsConst 1L],
+                        CPS.CpsLetPrim(
+                            sum,
+                            CPS.CpsOp(IAdd W64),
+                            [CPS.CpsVar first; CPS.CpsVar second],
+                            CPS.CpsHalt(CPS.CpsVar sum))))) }
+    let optimized =
+        withEnv "JS_LINEAR_FSHARP_AGG" "1" (fun () -> linearizeProgram program)
+
+    expect
+        "linear CPS forwards both reads when one fresh F# aggregate is read twice"
+        (countPrim (LBuiltin "fsharp_array_new:gc=0") optimized.Main = 0
+         && countPrim getPrim optimized.Main = 0)
+
+/// The same aggregate read through an alias binding: the alias and the original
+/// name both refer to it, and neither is retired by being used.
+let private testFreshFSharpAggregateReadThroughAliasAndOriginal () =
+    let arr = ("arr", 13)
+    let alias = ("alias", 13)
+    let first = ("first", 13)
+    let second = ("second", 13)
+    let sum = ("sum", 13)
+    let getPrim = LBuiltin "fsharp_array_get_index"
+    let program: CPS.CpsProgram =
+        { Functions = []
+          Main =
+            CPS.CpsLetPrim(
+                arr,
+                fsharpCpsBuiltin "fsharp_array_new:gc=0",
+                [CPS.CpsConst 11L; CPS.CpsConst 22L],
+                CPS.CpsLetVal(
+                    alias,
+                    CPS.CpsVar arr,
+                    CPS.CpsLetPrim(
+                        first,
+                        fsharpCpsBuiltin "fsharp_array_get_index",
+                        [CPS.CpsVar alias; CPS.CpsConst 0L],
+                        CPS.CpsLetPrim(
+                            second,
+                            fsharpCpsBuiltin "fsharp_array_get_index",
+                            [CPS.CpsVar arr; CPS.CpsConst 1L],
+                            CPS.CpsLetPrim(
+                                sum,
+                                CPS.CpsOp(IAdd W64),
+                                [CPS.CpsVar first; CPS.CpsVar second],
+                                CPS.CpsHalt(CPS.CpsVar sum)))))) }
+    let optimized =
+        withEnv "JS_LINEAR_FSHARP_AGG" "1" (fun () -> linearizeProgram program)
+
+    expect
+        "linear CPS forwards fresh F# aggregate reads through both an alias and the original"
+        (countPrim (LBuiltin "fsharp_array_new:gc=0") optimized.Main = 0
+         && countPrim getPrim optimized.Main = 0)
+
+/// Reading the same variable-backed slot twice is not substitutable, so the
+/// aggregate must be left alone rather than partially rewritten.
+let private testFreshFSharpAggregateRepeatedVarSlotIsNotForwarded () =
+    let elem = ("elem", 14)
+    let arr = ("arr", 14)
+    let first = ("first", 14)
+    let second = ("second", 14)
+    let sum = ("sum", 14)
+    let ctorPrim = LBuiltin "fsharp_array_new:gc=0"
+    let program: CPS.CpsProgram =
+        { Functions = []
+          Main =
+            CPS.CpsLetPrim(
+                elem,
+                fsharpCpsBuiltin "fsharp_array_len_smi",
+                [CPS.CpsConst 5L],
+                CPS.CpsLetPrim(
+                    arr,
+                    fsharpCpsBuiltin "fsharp_array_new:gc=0",
+                    [CPS.CpsVar elem; CPS.CpsConst 22L],
+                    CPS.CpsLetPrim(
+                        first,
+                        fsharpCpsBuiltin "fsharp_array_get_index",
+                        [CPS.CpsVar arr; CPS.CpsConst 0L],
+                        CPS.CpsLetPrim(
+                            second,
+                            fsharpCpsBuiltin "fsharp_array_get_index",
+                            [CPS.CpsVar arr; CPS.CpsConst 0L],
+                            CPS.CpsLetPrim(
+                                sum,
+                                CPS.CpsOp(IAdd W64),
+                                [CPS.CpsVar first; CPS.CpsVar second],
+                                CPS.CpsHalt(CPS.CpsVar sum)))))) }
+    let optimized =
+        withEnv "JS_LINEAR_FSHARP_AGG" "1" (fun () -> linearizeProgram program)
+
+    expect
+        "linear CPS leaves a fresh F# aggregate alone when one variable slot is read twice"
+        (countPrim ctorPrim optimized.Main = 1)
+
 let runAll () =
     printfn "  Linear CPS Optimize Tests"
     [ testCpsBuiltinRejectedBeforeLinearization
@@ -261,5 +376,8 @@ let runAll () =
       testFreshFSharpArrayKnownLengthProjectionForwards
       testFreshFSharpArrayLengthForwards
       testFreshFSharpPrivateUncheckedFieldGetForwards
-      testFreshFSharpPrivateUnionTagForwards ]
+      testFreshFSharpPrivateUnionTagForwards
+      testFreshFSharpAggregateReadTwiceForwardsBothSlots
+      testFreshFSharpAggregateReadThroughAliasAndOriginal
+      testFreshFSharpAggregateRepeatedVarSlotIsNotForwarded ]
     |> List.sumBy (fun test -> test())

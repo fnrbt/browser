@@ -29427,8 +29427,6 @@ let private countLinearExpr (expr: Linearity.LExpr) =
             work.Push contBody
         | Linearity.LLetVal(_, _, body)
         | Linearity.LLetPrim(_, _, _, body)
-        | Linearity.LLetDup(_, _, _, body)
-        | Linearity.LDrop(_, body)
         | Linearity.LLetLoad(_, _, _, body)
         | Linearity.LStore(_, _, _, body)
         | Linearity.LLetAllocBox(_, _, body)
@@ -29585,8 +29583,6 @@ let private countLinearBuiltinsAndCallsExpr (expr: Linearity.LExpr) =
             pushExpr body
         | Linearity.LLetPrim(_, _, _, body)
         | Linearity.LLetVal(_, _, body)
-        | Linearity.LLetDup(_, _, _, body)
-        | Linearity.LDrop(_, body)
         | Linearity.LLetLoad(_, _, _, body)
         | Linearity.LStore(_, _, _, body)
         | Linearity.LLetAllocBox(_, _, body)

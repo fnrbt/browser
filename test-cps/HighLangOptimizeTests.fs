@@ -1287,8 +1287,6 @@ let rec private linearHasSemanticBuiltin domain name expr =
         (domain' = domain && name' = name) || linearHasSemanticBuiltin domain name body
     | L.LLetVal(_, _, body)
     | L.LLetPrim(_, _, _, body)
-    | L.LLetDup(_, _, _, body)
-    | L.LDrop(_, body)
     | L.LLetLoad(_, _, _, body)
     | L.LStore(_, _, _, body)
     | L.LLetAllocBox(_, _, body)
@@ -1922,8 +1920,6 @@ let rec private linearHasDirectJsCall func expr =
         func' = func || linearHasDirectJsCall func body
     | L.LLetVal(_, _, body)
     | L.LLetPrim(_, _, _, body)
-    | L.LLetDup(_, _, _, body)
-    | L.LDrop(_, body)
     | L.LLetLoad(_, _, _, body)
     | L.LStore(_, _, _, body)
     | L.LLetAllocBox(_, _, body)
@@ -1969,8 +1965,6 @@ let rec private linearHasJsClosureCall expr =
     | L.LJsClosureCall _ -> true
     | L.LLetVal(_, _, body)
     | L.LLetPrim(_, _, _, body)
-    | L.LLetDup(_, _, _, body)
-    | L.LDrop(_, body)
     | L.LLetLoad(_, _, _, body)
     | L.LStore(_, _, _, body)
     | L.LLetAllocBox(_, _, body)

@@ -721,8 +721,6 @@ let rec private linearityExprExists predicate expr =
     match expr with
     | Linearity.LLetVal(_, _, body)
     | Linearity.LLetPrim(_, _, _, body)
-    | Linearity.LLetDup(_, _, _, body)
-    | Linearity.LDrop(_, body)
     | Linearity.LLetLoad(_, _, _, body)
     | Linearity.LStore(_, _, _, body)
     | Linearity.LLetAllocBox(_, _, body)
@@ -752,88 +750,8 @@ let rec private linearityExprExists predicate expr =
         || (catchAll |> Option.exists (linearityExprExists predicate))
     | Linearity.LAppCont _ | Linearity.LThrow _ | Linearity.LRethrow _ | Linearity.LHalt _ -> false
 
-let private linearityContainsDrop id expr =
-    linearityExprExists (function Linearity.LDrop(v, _) when v = id -> true | _ -> false) expr
-
 let private linearityContainsBuiltin name expr =
     linearityExprExists (function Linearity.LLetPrim(_, Linearity.BuiltinName n, _, _) when n = name -> true | _ -> false) expr
-
-let private testLinearityDropSubstitution () =
-    let name = "rejected OSR substitutes dropped cont param"
-    printf "  %-50s " name
-    System.Console.Out.Flush()
-    try
-        let target = Id.gen "osrTarget"
-        let rejected = Id.gen "osrRejected"
-        let exnParam = Id.gen "osrExn"
-        let droppedParam = Id.gen "osrDropped"
-        let awaitVar = Id.gen "osrAwait"
-        let asyncPromise = Id.gen "osrAsyncPromise"
-        let resumeCont = Id.gen "osrResumeCont"
-        let outcomeTag = Id.gen "osrOutcomeTag"
-        let resumeValue = Id.gen "osrResumeValue"
-        let targetBody =
-            Linearity.LLetCont(
-                rejected,
-                [exnParam; droppedParam],
-                Linearity.OneShot,
-                Linearity.LDrop(droppedParam, Linearity.LHalt(Linearity.LVar exnParam)),
-                Linearity.LLetAwait(awaitVar, Linearity.LConst 3L, asyncPromise, resumeCont, Linearity.LHalt(Linearity.LVar awaitVar)))
-        let prog = {
-            Linearity.Functions = []
-            Linearity.Main = Linearity.LLetCont(target, [], Linearity.AwaitResume, targetBody, Linearity.LHalt(Linearity.LConst 3L))
-        }
-        let rewritten =
-            Linearity.makeAwaitResumeOsrProgram {
-                ContName = target
-                OutcomeTagParam = outcomeTag
-                RejectedOutcomeTagBits = 5L
-                ResumeValueParam = resumeValue
-                ThrowMarkerBits = 7L
-                RejectedContName = Some rejected
-            } prog
-        let rec rejectedBranchHasStaleDrop = function
-            | Linearity.LIfJsBool(_, thn, els) | Linearity.LIfRawBool(_, thn, els) -> linearityContainsDrop droppedParam thn || rejectedBranchHasStaleDrop els
-            | Linearity.LLetVal(_, _, body)
-            | Linearity.LLetPrim(_, _, _, body)
-            | Linearity.LLetDup(_, _, _, body)
-            | Linearity.LDrop(_, body)
-            | Linearity.LLetLoad(_, _, _, body)
-            | Linearity.LStore(_, _, _, body)
-            | Linearity.LLetAllocBox(_, _, body)
-            | Linearity.LLetLoadBox(_, _, body)
-            | Linearity.LStoreBox(_, _, body)
-            | Linearity.LLetMakeClosure(_, _, _, body)
-            | Linearity.LLetEnvGet(_, _, _, body)
-            | Linearity.LLetJsPropGet(_, _, _, body)
-            | Linearity.LJsPropSet(_, _, _, body)
-            | Linearity.LLetJsPropGetDyn(_, _, _, body)
-            | Linearity.LJsPropSetDyn(_, _, _, body)
-            | Linearity.LLetJsArrayGet(_, _, _, body)
-            | Linearity.LJsArraySet(_, _, _, body)
-            | Linearity.LLetJsNewArray(_, _, body)
-            | Linearity.LLetJsNewObject(_, _, body)
-            | Linearity.LLetFuncAddr(_, _, body)
-            | Linearity.LLetICGet(_, _, _, _, body)
-            | Linearity.LLetAwait(_, _, _, _, body)
-            | Linearity.LCall(_, _, _, body)
-            | Linearity.LCallIndirect(_, _, _, body)
-            | Linearity.LJsClosureCall(_, _, _, body) | Linearity.LInternalClosureCall(_, _, _, body) | Linearity.LFSharpClosureCall(_, _, _, body) -> rejectedBranchHasStaleDrop body
-            | Linearity.LLetCont(_, _, _, contBody, body) -> rejectedBranchHasStaleDrop contBody || rejectedBranchHasStaleDrop body
-            | Linearity.LTry(body, catches, catchAll) ->
-                rejectedBranchHasStaleDrop body
-                || (catches |> List.exists (fun (_, _, h) -> rejectedBranchHasStaleDrop h))
-                || (catchAll |> Option.exists rejectedBranchHasStaleDrop)
-            | Linearity.LAppCont _ | Linearity.LThrow _ | Linearity.LRethrow _ | Linearity.LHalt _ -> false
-        if rejectedBranchHasStaleDrop rewritten.Main then
-            results <- results @ [{ Name = name; Passed = false; Message = "rejected branch still drops substituted continuation parameter" }]
-            printfn "FAIL: rejected branch still drops substituted continuation parameter"
-        else
-            results <- results @ [{ Name = name; Passed = true; Message = "" }]
-            printfn "PASS"
-    with ex ->
-        results <- results @ [{ Name = name; Passed = false; Message = ex.Message }]
-        printfn "ERROR: %s" ex.Message
 
 let private testLinearityRejectedResumeUsesExplicitExceptionValue () =
     let name = "rejected await OSR uses explicit exception value"
@@ -976,9 +894,7 @@ let private testLinearityAwaitResumeCapturesVisibleAsyncRejectByOrigin () =
                 captures |> List.exists (function Linearity.LVar id -> id = asyncReject | _ -> false)
             | Linearity.LLetVal(_, _, body)
             | Linearity.LLetPrim(_, _, _, body)
-            | Linearity.LLetDup(_, _, _, body)
-            | Linearity.LDrop(_, body)
-            | Linearity.LLetLoad(_, _, _, body)
+                            | Linearity.LLetLoad(_, _, _, body)
             | Linearity.LStore(_, _, _, body)
             | Linearity.LLetAllocBox(_, _, body)
             | Linearity.LLetLoadBox(_, _, body)
@@ -1094,9 +1010,7 @@ let private testLinearityAwaitResumeSynthesizesEnvForRequiredCapture () =
                 walk body
             | Linearity.LLetVal(_, _, body)
             | Linearity.LLetPrim(_, _, _, body)
-            | Linearity.LLetDup(_, _, _, body)
-            | Linearity.LDrop(_, body)
-            | Linearity.LLetLoad(_, _, _, body)
+                            | Linearity.LLetLoad(_, _, _, body)
             | Linearity.LStore(_, _, _, body)
             | Linearity.LLetAllocBox(_, _, body)
             | Linearity.LLetLoadBox(_, _, body)
@@ -1221,9 +1135,7 @@ let private testLinearityAwaitResumePropagatesRequiredCaptureThroughEscapingBoun
                 walk inLoop body
             | Linearity.LLetVal(_, _, body)
             | Linearity.LLetPrim(_, _, _, body)
-            | Linearity.LLetDup(_, _, _, body)
-            | Linearity.LDrop(_, body)
-            | Linearity.LLetLoad(_, _, _, body)
+                            | Linearity.LLetLoad(_, _, _, body)
             | Linearity.LStore(_, _, _, body)
             | Linearity.LLetAllocBox(_, _, body)
             | Linearity.LLetLoadBox(_, _, body)
@@ -1406,9 +1318,7 @@ let private testLinearityAwaitResumePayloadlessThrowRejectsOriginalValue () =
                 | _ -> continueWith body
             | Linearity.LLetVal(_, _, body)
             | Linearity.LLetPrim(_, _, _, body)
-            | Linearity.LLetDup(_, _, _, body)
-            | Linearity.LDrop(_, body)
-            | Linearity.LLetLoad(_, _, _, body)
+                            | Linearity.LLetLoad(_, _, _, body)
             | Linearity.LStore(_, _, _, body)
             | Linearity.LLetAllocBox(_, _, body)
             | Linearity.LLetLoadBox(_, _, body)
@@ -1508,9 +1418,7 @@ let private testLinearityAwaitResumeBranchesFreshenContinuationBodies () =
                 name :: (collectContNames contBody @ collectContNames body)
             | Linearity.LLetVal(_, _, body)
             | Linearity.LLetPrim(_, _, _, body)
-            | Linearity.LLetDup(_, _, _, body)
-            | Linearity.LDrop(_, body)
-            | Linearity.LLetLoad(_, _, _, body)
+                            | Linearity.LLetLoad(_, _, _, body)
             | Linearity.LStore(_, _, _, body)
             | Linearity.LLetAllocBox(_, _, body)
             | Linearity.LLetLoadBox(_, _, body)
@@ -1658,7 +1566,7 @@ let private testLinearityPreservesMatchedCatchPop () =
                             popTmp,
                             Linearity.LBuiltin "pop_catch",
                             [],
-                            Linearity.LDrop(popTmp, Linearity.LHalt(Linearity.LVar awaitVar))))))
+                            Linearity.LHalt(Linearity.LVar awaitVar)))))
         let prog = {
             Linearity.Functions = []
             Linearity.Main = Linearity.LLetCont(target, [], Linearity.AwaitResume, targetBody, Linearity.LHalt(Linearity.LConst 3L))
@@ -1707,7 +1615,7 @@ let private testLinearityDropsStaleCatchPop () =
                     popTmp,
                     Linearity.LBuiltin "pop_catch",
                     [],
-                    Linearity.LDrop(popTmp, Linearity.LHalt(Linearity.LVar awaitVar))))
+                    Linearity.LHalt(Linearity.LVar awaitVar)))
         let prog = {
             Linearity.Functions = []
             Linearity.Main = Linearity.LLetCont(target, [], Linearity.AwaitResume, targetBody, Linearity.LHalt(Linearity.LConst 3L))
@@ -1741,9 +1649,7 @@ let private testLinearityAwaitResumeOutcomeParamAbi () =
                 | Linearity.LLetCont(n, pars, Linearity.AwaitResume, _, _) when n = target -> Some pars
                 | Linearity.LLetVal(_, _, body)
                 | Linearity.LLetPrim(_, _, _, body)
-                | Linearity.LLetDup(_, _, _, body)
-                | Linearity.LDrop(_, body)
-                | Linearity.LLetLoad(_, _, _, body)
+                                        | Linearity.LLetLoad(_, _, _, body)
                 | Linearity.LStore(_, _, _, body)
                 | Linearity.LLetAllocBox(_, _, body)
                 | Linearity.LLetLoadBox(_, _, body)
@@ -2691,7 +2597,6 @@ let private testMicrotaskThrowAfterTopLevelReturnUsesFreshEntryFrame () =
         "caught"
 
 let private runBaselineOsrLinearityPrelude () =
-    testLinearityDropSubstitution ()
     testLinearityRejectedResumeUsesExplicitExceptionValue ()
     testLinearityAwaitResumeClosureCallsUseFnApply ()
     testLinearityAwaitResumeCapturesVisibleAsyncRejectByOrigin ()
