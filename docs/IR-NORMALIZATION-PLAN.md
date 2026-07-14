@@ -331,7 +331,29 @@ F# thread: P1 → P2 → P3 → P4∥P5 → P6, running against the simplified s
   `descriptorInfos` filter (~Compile.fs:4700), which today paper over the CPS tier
   failing to tag its resume info with any site id at all.
 - [ ] B2 call/branch kind fields
-- [ ] B3 LExpr elimination
+- [~] B3 LExpr elimination — INVESTIGATED 2026-07-14. The plan text above is WRONG on two counts:
+  1. **"Dup/Drop as CPS annotations or emitted in LowerToLowIR" is a mis-model.** `LLetDup`/`LDrop`
+     are consumed by NOTHING. LowerToLowIR *erases* them (`LDrop` → nothing, LowerToLowIR.fs:797-798;
+     `LLetDup` → vreg aliasing, :785-796). They do NOT feed GC root bitmaps — stack maps are built in
+     LowCodeGen from per-vreg classification (`classifyPrimResultStatic`, :1700-1717) + liveness
+     (`buildGcStackMap`, :1320-1366). There is nothing to relocate: the correct move is to DELETE them.
+     The "linearity" that names the file is vestigial — erased at lowering, invisible to the GC,
+     required by no downstream analysis. Its only value is an incidental use-count consistency check.
+  2. **The line accounting is mis-attributed.** The file is 6,255 lines and its real body is ~2,140
+     lines of **await-resume/OSR machinery** (production; rebuilt by A4/A5). The "third optimizer" is
+     ~2,580 lines, of which ~1,420 are **default-OFF research passes** that the FCS tracker itself
+     records as neutral-or-negative (`optimizeLinearCompactFieldForwarding` — a documented LOSS;
+     `optimizeLinearPredicateBranches`; `optimizeLinearLoopInvariantHoists`; `inlineLinearFunctions`).
+     Only `optimizeLinearFSharpAggregates` (~690, default-ON, F# aggregate SROA) is load-bearing.
+  PLAN: shrink in place (steps 1-3): delete the flag-dead passes; A/B then retire the L-level cont
+  shrink (CpsOptimize already runs the same passes default-ON *before* linearize); delete dup/drop.
+  ~2,200-2,600 lines, near-zero risk, and the "third optimizer" disappears as a concept — which is
+  B3's actual stated goal (two optimizers: CpsOptimize + LowIROptimize).
+  VETOED FOR NOW: full LExpr elimination. The load-bearing await machinery is the most origin-sensitive
+  code in the backend and was rewritten TODAY (A4/A5); porting it to CpsExpr immediately risks the
+  documented delayed-heap-corruption class. Also it can't be a pure rename — the microtask rewrites
+  match let-style call shapes that don't exist in terminal-call CPS. Revisit after B2, once the
+  await-OSR contract has been stable for a while.
 - [ ] B4 typed Builtin
 - [ ] B5 LowCodeGen convergence
 - [x] A6 tier-up — RESOLVED 2026-07-14 as **do not build**; dead vocabulary deleted instead.
