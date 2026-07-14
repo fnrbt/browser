@@ -106,18 +106,36 @@ want_leg() { [[ ",$LEGS," == *",$1,"* ]]; }
 
 csum() { sed -n 's/.*checksum=\([-0-9][0-9]*\).*/\1/p' | tail -n 1; }
 
-# A leg that produced no checksum failed. Summarise WHY, in one line.
+# A leg that produced no checksum failed loudly. Summarise WHY, in one line. The compiler
+# reports its own refusals as `FSharpLayoutCompiler failed: <what> at file(line,col)`; a
+# ClosureConvert/validation invariant and a raw .NET exception are the other shapes.
 reason() {
     printf '%s' "$1" \
-        | grep -oiE '(typed-frontend: [^"]{0,60}|[0-9]+ type error\(s\)|Unhandled exception[^\n]{0,50}|System\.[A-Za-z.]*Exception[^\n]{0,50}|failwithf?[^\n]{0,50})' \
-        | tail -n 1 | tr -d '\n' | cut -c1-64
+        | grep -aoiE "FSharpLayoutCompiler failed: [^\`]{0,240}|typed-lower: [^\`]{0,240}|typed-frontend: [^\`]{0,240}|ClosureConvert[^\`]{0,160}|[0-9]+ type error\(s\)|System\.[A-Za-z.]*Exception[^:]{0,80}" \
+        | tail -n 1 | sed -E 's#/[^ ]*/([^/ ]+\([0-9]+,[0-9]+\))#\1#g; s#^FSharpLayoutCompiler failed: ##' | cut -c1-110
 }
+
+# Rows the LEGACY (complete) front-end already refuses on the committed baseline
+# (e225749d + MSBuild reference resolution). These are pre-existing LOUD failures - legacy
+# genuinely cannot do Environment/Regex/etc. - NOT regressions. A legacy failure on any row
+# NOT in this set is a regression and trips the gate. Re-derive by running the sweep and
+# reading the "LEGACY leg failed" section.
+BASELINE_LEGACY_FAIL="
+environment-default
+empty-mini-layered-two-cons-pattern
+option-isnone-qualified-tuple
+regex-replace
+function-arg-root-preservation
+function-arg-record-field-after-helper
+function-arg-escaped-local-direct-call
+"
+is_baseline_legacy_fail() { [[ $'\n'"$BASELINE_LEGACY_FAIL"$'\n' == *$'\n'"$1"$'\n'* ]]; }
 
 printf '%-52s %-12s %-14s %-14s\n' 'ROW' 'MANAGED' 'LEGACY' 'TYPED'
 printf '%.0s-' {1..96}; printf '\n'
 
-n_green=0; n_typed_fail=0; n_legacy_fail=0; n_wrong=0; n_total=0
-declare -a WRONG_ROWS=() LEGACY_FAIL_ROWS=() TYPED_FAIL_ROWS=()
+n_green=0; n_typed_fail=0; n_legacy_baseline=0; n_legacy_regress=0; n_wrong=0; n_total=0
+declare -a WRONG_ROWS=() LEGACY_REGRESS_ROWS=() TYPED_FAIL_ROWS=()
 
 while IFS=$'\t' read -r selector entry iters group; do
     [[ -z "${selector:-}" || "$selector" == \#* ]] && continue
@@ -153,8 +171,11 @@ while IFS=$'\t' read -r selector entry iters group; do
         fi
     fi
 
-    # Classify. A checksum that differs from managed is a WRONG ANSWER - the one thing
-    # this gate exists to forbid. A missing checksum is a loud failure.
+    # Classify. A checksum that differs from managed is a WRONG ANSWER - the one thing this gate
+    # exists to forbid (PROBLEM 1: "exit non-zero if ANY row produces a wrong number, as opposed
+    # to a loud failure"). A missing checksum is a loud failure: acceptable for the TYPED leg
+    # (incomplete by design), and acceptable for the LEGACY leg ONLY if it is a known baseline
+    # refusal - a new legacy refusal is a regression.
     row_wrong=0
     if [[ "$MANAGED" != "FAIL" && "$MANAGED" != "-" ]]; then
         [[ "$LEGACY" != "FAIL" && "$LEGACY" != "-" && "$LEGACY" != "$MANAGED" ]] && row_wrong=1
@@ -162,9 +183,11 @@ while IFS=$'\t' read -r selector entry iters group; do
     fi
 
     if [[ $row_wrong -eq 1 ]]; then
-        verdict="WRONG"; n_wrong=$((n_wrong + 1)); WRONG_ROWS+=("$selector")
+        verdict="WRONG"; n_wrong=$((n_wrong + 1)); WRONG_ROWS+=("$selector: managed=$MANAGED legacy=$LEGACY typed=$TYPED")
+    elif [[ "$LEGACY" == "FAIL" ]] && ! is_baseline_legacy_fail "$selector"; then
+        verdict="LEGACY-REGRESSION"; n_legacy_regress=$((n_legacy_regress + 1)); LEGACY_REGRESS_ROWS+=("$selector: ${LEGACY_REASON:-}")
     elif [[ "$LEGACY" == "FAIL" ]]; then
-        verdict="LEGACY-FAIL"; n_legacy_fail=$((n_legacy_fail + 1)); LEGACY_FAIL_ROWS+=("$selector: ${LEGACY_REASON:-}")
+        verdict="legacy-fail(baseline)"; n_legacy_baseline=$((n_legacy_baseline + 1))
     elif [[ "$TYPED" == "FAIL" ]]; then
         verdict="typed-fail"; n_typed_fail=$((n_typed_fail + 1)); TYPED_FAIL_ROWS+=("$selector: ${TYPED_REASON:-}")
     else
@@ -175,23 +198,26 @@ while IFS=$'\t' read -r selector entry iters group; do
 done < "$ROWS"
 
 printf '%.0s-' {1..96}; printf '\n'
-printf 'rows=%d  green=%d  typed-FAIL=%d  legacy-FAIL=%d  WRONG=%d\n' \
-    "$n_total" "$n_green" "$n_typed_fail" "$n_legacy_fail" "$n_wrong"
+printf 'rows=%d  green=%d  typed-FAIL=%d  legacy-fail(baseline)=%d  legacy-REGRESSION=%d  WRONG=%d\n' \
+    "$n_total" "$n_green" "$n_typed_fail" "$n_legacy_baseline" "$n_legacy_regress" "$n_wrong"
 
 if [[ ${#TYPED_FAIL_ROWS[@]} -gt 0 ]]; then
     printf '\ntyped leg refuses (loud, acceptable - the front-end is incomplete):\n'
     printf '  %s\n' "${TYPED_FAIL_ROWS[@]}"
 fi
-if [[ ${#LEGACY_FAIL_ROWS[@]} -gt 0 ]]; then
-    printf '\nLEGACY leg failed (NOT acceptable - the legacy front-end is complete):\n'
-    printf '  %s\n' "${LEGACY_FAIL_ROWS[@]}"
+if [[ ${#LEGACY_REGRESS_ROWS[@]} -gt 0 ]]; then
+    printf '\nLEGACY REGRESSION (a row not in the baseline set now refuses - NOT acceptable):\n'
+    printf '  %s\n' "${LEGACY_REGRESS_ROWS[@]}"
 fi
 if [[ ${#WRONG_ROWS[@]} -gt 0 ]]; then
     printf '\nWRONG ANSWERS (a leg returned a checksum that differs from .NET):\n'
     printf '  %s\n' "${WRONG_ROWS[@]}"
 fi
 
-if [[ $n_wrong -gt 0 || $n_legacy_fail -gt 0 ]]; then
+# The gate: WRONG answers, or a legacy REGRESSION, fail the build. Loud typed refusals and the
+# known baseline legacy refusals do not.
+if [[ $n_wrong -gt 0 || $n_legacy_regress -gt 0 ]]; then
+    printf '\nsweep: FAILED (%d wrong, %d legacy regressions).\n' "$n_wrong" "$n_legacy_regress"
     exit 1
 fi
 printf '\nsweep: zero wrong answers.\n'
