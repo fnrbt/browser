@@ -74,6 +74,11 @@ let mutable rawFloatEnabled: unit -> bool = fun () -> false
 let private floatShape () =
     if rawFloatEnabled () then RawFloat64Value else FloatValue
 
+/// A float literal, in whichever representation the raw-float switch selects. Mirrors the legacy
+/// front-end's `lowerResolvedFSharpFloatConstant`.
+let private floatLit (value: float) =
+    if rawFloatEnabled () then rawFloat64BitsLit value else HL.Lit(HL.LFloat value)
+
 let rec shapeOfFSharpType (ty: FSharpType) : ValueShape =
     let ty = ty.StripAbbreviations()
 
@@ -212,14 +217,69 @@ let private freshIdent (prefix: string) : Ident.Ident =
 /// is symbol identity, just not object identity.
 let private symbolIdentity = HashIdentity.Structural<FSharpMemberOrFunctionOrValue>
 
+/// The identity of a TOP-LEVEL binding.
+///
+/// Symbol identity is what this whole front-end is built on, but FCS's structural
+/// equality/hashing on `FSharpMemberOrFunctionOrValue` does NOT round-trip through a Dictionary
+/// for a module-level VALUE: a use of `Border.none` fails to find the declaration of
+/// `Border.none` that was put in the map moments earlier (Equals says yes, GetHashCode disagrees).
+/// It happens to work for functions, which is why it went unnoticed.
+///
+/// The DECLARATION SITE is a stable identity that does round-trip, and it is still symbol
+/// identity rather than a name: two shadowing bindings are declared in different places. Locals
+/// keep the structural symbol identity - they are keyed off the very objects the tree hands us
+/// and they work.
+type private TopKey = string * int * int * string
+
+let private topKey (mfv: FSharpMemberOrFunctionOrValue) : TopKey =
+    // Not every symbol HAS a declaration site: FSharp.Core's operators, compiler-generated
+    // members and BCL members all throw here. None of them is a corpus top-level binding, so a
+    // sentinel that can never collide with a real declaration is exactly right - they simply miss
+    // the tables and fall through to the symbol table / primitive path.
+    let file, line, col =
+        try
+            let r = mfv.DeclarationLocation
+            r.FileName, r.StartLine, r.StartColumn
+        with _ ->
+            "<no-declaration>", 0, 0
+    let name =
+        try mfv.FullName
+        with _ -> mfv.CompiledName
+    file, line, col, name
+
+/// One MONOMORPHIC instance of a top-level corpus function: the symbol plus the type arguments
+/// it is instantiated at. See the MONOMORPHISATION note below for why this has to exist.
+type private Specialization =
+    { Key: TopKey
+      Mfv: FSharpMemberOrFunctionOrValue
+      /// Curried parameter groups, as FCS declares them. NB FCS FLATTENS a tuple-typed top-level
+      /// parameter into one parameter per element, and the call sites agree with it, so
+      /// `max: Score -> Score -> Score` over `Score = int*int*int*int` arrives here as EIGHT
+      /// parameters and the body reconstructs the two tuples.
+      Params: FSharpMemberOrFunctionOrValue list list
+      Body: FSharpExpr
+      /// The instantiation this specialization is lowered under: generic parameter -> concrete
+      /// type. Empty for a non-generic function, which is the overwhelming majority.
+      Inst: (FSharpGenericParameter * FSharpType) list
+      Ident: Ident.Ident }
+
 type private Env =
     { Vars: Dictionary<FSharpMemberOrFunctionOrValue, Ident.Ident>
-      /// Top-level corpus bindings, by symbol.
-      Tops: Dictionary<FSharpMemberOrFunctionOrValue, Ident.Ident>
-      /// Which of those are top-level VALUES rather than functions. A reference to one arrives
-      /// as a zero-argument Call (`voidTags` is `Call(None, voidTags, [], [], [])`, not a Value),
-      /// and emitting that as an HL.FSharpCall would call a cons list as if it were a function.
-      TopValues: HashSet<FSharpMemberOrFunctionOrValue>
+      /// Top-level corpus VALUES (no parameters). A value cannot be generic (the F# value
+      /// restriction), so it needs no specialization. A reference to one arrives as a
+      /// zero-argument Call (`voidTags` is `Call(None, voidTags, [], [], [])`, not a Value), and
+      /// emitting that as an HL.FSharpCall would call a cons list as if it were a function.
+      TopValues: Dictionary<TopKey, Ident.Ident>
+      /// Top-level corpus FUNCTIONS. The declaration, not yet specialized.
+      TopFunctions: Dictionary<TopKey, FSharpMemberOrFunctionOrValue list list * FSharpExpr>
+      /// The specializations minted so far, keyed by (binding, instantiation key).
+      Specializations: Dictionary<TopKey * string, Specialization>
+      /// The ones still to be lowered.
+      Pending: Queue<Specialization>
+      /// THE CURRENT INSTANTIATION. Every type read off the checker is instantiated through this
+      /// before its shape is taken; that is what turns a generic body's `UnknownValue`s into
+      /// exact shapes.
+      mutable TypeInst: (FSharpGenericParameter * FSharpType) list
       /// `let f = <lambda>` bindings, with the identifier reserved for f.
       ///
       /// FCS introduces these on its own: `xs |> List.iteri (fun i x -> ...)` arrives as
@@ -234,6 +294,63 @@ type private Env =
       /// The enclosing DecisionTree's targets. T3 inlines a target at every
       /// DecisionTreeSuccess (duplicating it); sharing them as join points is T5.
       mutable Targets: (FSharpMemberOrFunctionOrValue list * FSharpExpr) list }
+
+// ---------------------------------------------------------------------------
+// MONOMORPHISATION. Why a generic corpus function CANNOT be lowered once.
+//
+// This runtime's value representation is chosen PER SHAPE, and the two halves of every
+// aggregate slot (store and load) must agree on it. In a GENERIC function body the checker's
+// types are type VARIABLES, so `shapeOfFSharpType` can only say `UnknownValue` - and
+// `shapeIsGcRoot UnknownValue = true`, i.e. "this slot holds a traceable heap reference".
+//
+// That is a LIE for an `int`. `let max left right = let (a1,b1,c1,d1) = left in ... (a1,b1,c1,d1)`
+// is inferred generic (`'a*'b*'c*'d -> ...`), so its NewTuple was emitted with the all-roots mask
+// 0xF while the slots actually held RAW small integers. The collector then traced 1, 3, 4 as
+// pointers. That is the whole `local-qualified-max-fold` miscompile: 3026903 instead of 10304 -
+// not a wrong fold, a corrupted heap. The legacy front-end never hits it because its call-site
+// shape OBSERVATION fixpoint accidentally monomorphises: it sees `max` called with int tuples and
+// records int shapes for the parameters.
+//
+// So: every call to a corpus function is keyed by (symbol, instantiated type arguments), and the
+// body is lowered once per distinct instantiation with `Env.TypeInst` set, which makes every
+// `FSharpType` in that body concrete. Instantiations are composed on the way in (`instantiate`
+// below), so a generic function calling another generic function specializes correctly.
+//
+// A type argument that is STILL a type variable after substitution means we are lowering a
+// generic body that nobody instantiated - impossible from a reachable entry point, and a silent
+// heap-corrupter if we guessed. It fails LOUDLY.
+// ---------------------------------------------------------------------------
+
+/// Apply the current instantiation to a type read off the checker.
+let private instantiate (env: Env) (ty: FSharpType) =
+    if List.isEmpty env.TypeInst then ty else ty.Instantiate env.TypeInst
+
+/// A structural key for a fully-instantiated type. Two instantiations with the same key compile
+/// to the same code, so they share a specialization. It is NOT the ValueShape: `bool` and `int`
+/// have the same shape but a DIFFERENT union-slot representation (the union slot is keyed on the
+/// SOURCE type, whose integer set excludes bool and char), so they must not be merged.
+let rec private typeKey (ty: FSharpType) : string =
+    let ty = ty.StripAbbreviations()
+    if ty.IsGenericParameter then
+        "'" + ty.GenericParameter.Name
+    elif ty.IsFunctionType then
+        "(" + (ty.GenericArguments |> Seq.map typeKey |> String.concat "->") + ")"
+    elif ty.IsTupleType || ty.IsStructTupleType then
+        "(" + (ty.GenericArguments |> Seq.map typeKey |> String.concat "*") + ")"
+    elif ty.IsAnonRecordType then
+        "{"
+        + (Seq.zip ty.AnonRecordTypeDetails.SortedFieldNames (ty.GenericArguments |> Seq.map typeKey)
+           |> Seq.map (fun (n, k) -> n + ":" + k)
+           |> String.concat ";")
+        + "}"
+    elif ty.HasTypeDefinition then
+        let name =
+            try ty.TypeDefinition.FullName
+            with _ -> ty.TypeDefinition.CompiledName
+        if Seq.isEmpty ty.GenericArguments then name
+        else name + "<" + (ty.GenericArguments |> Seq.map typeKey |> String.concat ",") + ">"
+    else
+        "?"
 
 // ---------------------------------------------------------------------------
 // Entities, generic instantiation, and the SOURCE-level scalar classification
@@ -470,7 +587,7 @@ let private convertScalar (fromShape: ValueShape) (target: unit -> ValueShape) (
 let rec private lower (env: Env) (expr: FSharpExpr) : HL.Expr =
     let e = stripDebugPoints expr
     match e with
-    | Const(value, ty) -> lowerConst value ty e
+    | Const(value, ty) -> lowerConst env value ty e
 
     | Value v ->
         match env.Vars.TryGetValue v with
@@ -482,9 +599,17 @@ let rec private lower (env: Env) (expr: FSharpExpr) : HL.Expr =
                 env.LambdaUsedAsValue.Add v |> ignore
                 HL.Var id
             | _ ->
-                match env.Tops.TryGetValue v with
+                match env.TopValues.TryGetValue(topKey v) with
                 | true, id -> HL.Var id
-                | _ -> unsupported (sprintf "unbound value '%s'" v.FullName) e
+                | _ ->
+                    // A top-level FUNCTION used as a first-class value carries no type arguments
+                    // here, so there is nothing to specialize it at. FCS eta-expands such uses
+                    // into a Lambda whose body is a Call (which DOES carry them), so reaching
+                    // this is a genuine gap, not a shape we can guess.
+                    if env.TopFunctions.ContainsKey(topKey v) then
+                        unsupported (sprintf "top-level function '%s' used as a value" v.FullName) e
+                    else
+                        unsupported (sprintf "unbound value '%s'" v.FullName) e
 
     // A let-bound LAMBDA is remembered, not emitted (see Env.Lambdas). It is inlined at every
     // higher-order intrinsic site, and a binding is only materialised if the body uses it as a
@@ -494,6 +619,8 @@ let rec private lower (env: Env) (expr: FSharpExpr) : HL.Expr =
         let lambda = stripWrappers bind
         let id = freshIdent v.CompiledName
         env.Lambdas[v] <- (lambda, id)
+        // The mark is per-lowering: the same body is lowered once per specialization.
+        env.LambdaUsedAsValue.Remove v |> ignore
         let loweredBody = lower env body
         if env.LambdaUsedAsValue.Contains v then
             match peelLambdas env lambda with
@@ -549,16 +676,18 @@ let rec private lower (env: Env) (expr: FSharpExpr) : HL.Expr =
     // DERIVED from each slot's ValueShape via LayoutEmit.aggregateSlotIsGcRoot. A wrong mask
     // is not a wrong answer - it is heap corruption that surfaces much later.
 
-    | NewRecord(ty, args) -> lowerNewRecord env e ty args
-    | FSharpFieldGet(objOpt, ty, field) -> lowerFieldGet env e objOpt ty field
-    | FSharpFieldSet(objOpt, ty, field, value) -> lowerFieldSet env e objOpt ty field value
-    | NewUnionCase(ty, case, args) -> lowerNewUnionCase env e ty case args
-    | UnionCaseTest(target, ty, case) -> lowerUnionCaseTest env e target ty case
-    | UnionCaseGet(target, ty, case, field) -> lowerUnionCaseGet env e target ty case field
-    | UnionCaseTag(target, ty) -> lowerUnionCaseTag env e target ty
+    // The owning type is instantiated ONCE here, so every field type derived from it below is
+    // concrete even inside a generic function body.
+    | NewRecord(ty, args) -> lowerNewRecord env e (instantiate env ty) args
+    | FSharpFieldGet(objOpt, ty, field) -> lowerFieldGet env e objOpt (instantiate env ty) field
+    | FSharpFieldSet(objOpt, ty, field, value) -> lowerFieldSet env e objOpt (instantiate env ty) field value
+    | NewUnionCase(ty, case, args) -> lowerNewUnionCase env e (instantiate env ty) case args
+    | UnionCaseTest(target, ty, case) -> lowerUnionCaseTest env e target (instantiate env ty) case
+    | UnionCaseGet(target, ty, case, field) -> lowerUnionCaseGet env e target (instantiate env ty) case field
+    | UnionCaseTag(target, ty) -> lowerUnionCaseTag env e target (instantiate env ty)
 
     | NewTuple(ty, args) ->
-        let elemShapes = ty.GenericArguments |> Seq.map shapeOfFSharpType |> List.ofSeq
+        let elemShapes = (instantiate env ty).GenericArguments |> Seq.map shapeOfFSharpType |> List.ofSeq
         if elemShapes.Length <> args.Length then
             unsupported (sprintf "tuple arity %d vs %d element types" args.Length elemShapes.Length) e
         else
@@ -567,14 +696,14 @@ let rec private lower (env: Env) (expr: FSharpExpr) : HL.Expr =
         fsharpTupleNewWithMask elems (elemShapes |> List.map aggregateSlotIsGcRoot)
 
     | TupleGet(ty, index, target) ->
-        let elemShapes = ty.GenericArguments |> Seq.map shapeOfFSharpType |> List.ofSeq
+        let elemShapes = (instantiate env ty).GenericArguments |> Seq.map shapeOfFSharpType |> List.ofSeq
         match List.tryItem index elemShapes with
         | None -> unsupported (sprintf "tuple element %d out of range" index) e
         | Some elemShape ->
             aggregateSlotLoadExprForShape elemShape (fsharpPackedFieldGetUnchecked (lower env target) (int64 index))
 
     | NewArray(elemTy, args) ->
-        let elemShape = shapeOfFSharpType elemTy
+        let elemShape = shapeOfIn env elemTy
         let elems = args |> List.map (lower env)
         match elemShape with
         | IntValue(W8, Unsigned) ->
@@ -669,19 +798,55 @@ let rec private lower (env: Env) (expr: FSharpExpr) : HL.Expr =
 
     | _ -> unsupported (nodeKindName e) e
 
-/// Peel a curried lambda chain into (paramIdents, loweredBody).
+/// Is there another Lambda further down the curried chain, reachable through the bindings FCS
+/// interleaves between the lambdas?
+///
+/// It DOES interleave them. A curried function whose parameters are tuple-typed is compiled with
+/// those tuples FLATTENED, and the eta-expansion FCS hands us rebuilds each one immediately after
+/// its lambda:
+///
+///     fun tupledArg ->                       // the accumulator
+///         let arg00 = tupledArg.Item1
+///         ...
+///         fun tupledArg ->                   // the element
+///             let arg10 = tupledArg.Item1
+///             ...
+///             max arg00 ... arg13
+///
+/// A peel that stops at the first non-Lambda therefore sees a ONE-parameter function where the
+/// source has two - and then the fold applies it to two arguments. That is the second half of the
+/// `local-qualified-max-fold` miscompile, and it is silent: an arity mismatch in HL is not an
+/// error, it is a wrong answer.
+and private hasFurtherLambda (e: FSharpExpr) =
+    match stripDebugPoints e with
+    | Lambda _ -> true
+    | Let(_, body) -> hasFurtherLambda body
+    | _ -> false
+
+/// Peel a curried lambda chain into (paramIdents, loweredBody), seeing through the interleaved
+/// bindings described above. A binding that sits between two parameters is re-emitted INSIDE the
+/// body: the whole chain becomes one n-ary function, so it is only ever entered fully applied and
+/// the binding is evaluated exactly once per call, which is what the source says.
+///
 /// The `unit` parameter of `fun () -> ...` is KEPT: the call site passes a unit literal, so
 /// dropping it here would silently desynchronise the arity.
 and private peelLambdas (env: Env) (expr: FSharpExpr) : (Ident.Ident list * HL.Expr) option =
-    let rec peel acc e =
+    let rec peel (paramIds: Ident.Ident list) (lets: (Ident.Ident * HL.Expr) list) e =
         match stripDebugPoints e with
         | Lambda(p, body) ->
             let id = freshIdent p.CompiledName
             env.Vars[p] <- id
-            peel (acc @ [ id ]) body
-        | body -> Some(acc, lower env body)
+            peel (paramIds @ [ id ]) lets body
+        | Let((v, bind, _), body) when hasFurtherLambda body ->
+            let bound = lower env bind
+            let id = freshIdent v.CompiledName
+            env.Vars[v] <- id
+            peel paramIds (lets @ [ (id, bound) ]) body
+        | body ->
+            let loweredBody = lower env body
+            Some(paramIds, List.foldBack (fun (id, value) acc -> HL.Let([ id ], value, acc)) lets loweredBody)
     match stripDebugPoints expr with
-    | Lambda _ -> peel [] expr
+    | Lambda _ -> peel [] [] expr
     | _ -> None
 
 // ---------------------------------------------------------------------------
@@ -708,7 +873,7 @@ and private lowerNewRecord env (e: FSharpExpr) (ty: FSharpType) (args: FSharpExp
     let elems =
         List.map2
             (fun (_, _, fieldShape) (arg: FSharpExpr) ->
-                let argShape = shapeOfFSharpType (stripDebugPoints arg).Type
+                let argShape = shapeOf env arg
                 compactRecordFieldStoredValue fieldShape argShape (lower env arg))
             fields
             args
@@ -733,7 +898,7 @@ and private lowerFieldSet env (e: FSharpExpr) (objOpt: FSharpExpr option) (ty: F
         match fields |> List.tryFind (fun (_, f, _) -> f.Name = field.Name) with
         | None -> unsupported (sprintf "unknown record field '%s'" field.Name) e
         | Some(index, _, fieldShape) ->
-            let valueShape = shapeOfFSharpType (stripDebugPoints value).Type
+            let valueShape = shapeOf env value
             let stored = compactRecordFieldStoredValue fieldShape valueShape (lower env value)
             HL.Seq(compactRecordFieldSet fieldShape (lower env target) (int64 index) stored, unitLit)
 
@@ -791,7 +956,7 @@ and private lowerNewUnionCase env (e: FSharpExpr) (ty: FSharpType) (case: FSharp
             let elems =
                 List.map2
                     (fun (fieldTy: FSharpType) (arg: FSharpExpr) ->
-                        let argShape = shapeOfFSharpType (stripDebugPoints arg).Type
+                        let argShape = shapeOf env arg
                         unionSlotStoredValue fieldTy argShape (lower env arg))
                     fieldTys
                     args
@@ -901,7 +1066,7 @@ and private nodeKindName (e: FSharpExpr) =
     | Const _ -> "Const"
     | _ -> "unknown-node"
 
-and private lowerConst (value: obj) (ty: FSharpType) (e: FSharpExpr) : HL.Expr =
+and private lowerConst env (value: obj) (ty: FSharpType) (e: FSharpExpr) : HL.Expr =
     match value with
     | null -> unitLit
     | :? bool as b -> intLit (if b then 1L else 0L)
@@ -915,22 +1080,29 @@ and private lowerConst (value: obj) (ty: FSharpType) (e: FSharpExpr) : HL.Expr =
     | :? uint64 as v -> intLit (int64 v)
     | :? char as v -> intLit (int64 v)
     | :? string as v -> stringLit v
-    | :? double as v -> HL.Lit(HL.LFloat v)
-    | :? single as v -> HL.Lit(HL.LFloat(double v))
+    // A float LITERAL has to be in the same representation as every other float. With the
+    // raw-float intrinsics on, that is RAW BITS - `HL.Lit(HL.LFloat v)` is the boxed heap value,
+    // and feeding it to a raw-bits instruction is a miscompile (boxmodel came out 24000000
+    // instead of 6323221539). The legacy front-end has always keyed this off the flag
+    // (lowerResolvedFSharpFloatConstant); this is the same decision, in the same place.
+    | :? double as v -> floatLit v
+    | :? single as v -> floatLit (double v)
     | _ ->
         // unit arrives as a null/Unit const; anything else is a genuine gap
-        if (shapeOfFSharpType ty) = int32Shape then unitLit
+        if (shapeOfIn env ty) = int32Shape then unitLit
         else unsupported (sprintf "constant of type %O" (value.GetType())) e
 
 /// An expression's shape. Wrappers that do not change the VALUE REPRESENTATION are stripped
 /// first: `lower` strips them too, so taking the type off the unstripped node would describe a
 /// value nobody emitted (`set [...]` coerces its list argument to `seq`, and reading the shape
 /// off the Coerce would claim a resize-array where a cons list was emitted).
-and private shapeOf (e: FSharpExpr) = shapeOfFSharpType (stripWrappers e).Type
+and private shapeOfIn (env: Env) (ty: FSharpType) = shapeOfFSharpType (instantiate env ty)
+
+and private shapeOf (env: Env) (e: FSharpExpr) = shapeOfIn env (stripWrappers e).Type
 
 /// An already-lowered value: HL expression + the checker's shape for it. This is the currency of
 /// every emitter in LayoutIntrinsics, and the typed front-end can mint it exactly.
-and private valueOf env (e: FSharpExpr) : LoweredExpr = { Expr = lower env e; Shape = shapeOf e }
+and private valueOf env (e: FSharpExpr) : LoweredExpr = { Expr = lower env e; Shape = shapeOf env e }
 
 /// The Applier for a function ARGUMENT of a higher-order intrinsic (List.map's `f`).
 ///
@@ -948,38 +1120,105 @@ and private applierOf env (fnExpr: FSharpExpr) : Applier =
                 | true, (lambda, _) -> lambda
                 | _ -> fnExpr
             | _ -> fnExpr
-        let rec peel acc e =
-            match stripWrappers e with
-            | Lambda(p, body) -> peel (p :: acc) body
-            | body -> List.rev acc, body
-        match peel [] fnExpr with
-        | ps, body when not ps.IsEmpty && ps.Length = args.Length ->
-            let ids =
-                ps
-                |> List.map (fun p ->
-                    let id = freshIdent p.CompiledName
-                    env.Vars[p] <- id
-                    id)
+        // Consume exactly `args.Length` parameters, stepping over the bindings FCS interleaves
+        // between the lambdas of a curried, tuple-parameter function (see `hasFurtherLambda`).
+        // Each step becomes a Let, in source order, so the inlined body is
+        //     let acc = <arg0> in let arg00 = acc.Item1 in ... let elem = <arg1> in ... body
+        // which is exactly what applying the chain to both arguments means.
+        let rec peel (steps: (Ident.Ident * HL.Expr) list) (remaining: LoweredExpr list) e =
+            match stripWrappers e, remaining with
+            | Lambda(p, body), (arg: LoweredExpr) :: rest ->
+                let id = freshIdent p.CompiledName
+                env.Vars[p] <- id
+                peel (steps @ [ (id, arg.Expr) ]) rest body
+            | Let((v, bind, _), body), (_ :: _) ->
+                let bound = lower env bind
+                let id = freshIdent v.CompiledName
+                env.Vars[v] <- id
+                peel (steps @ [ (id, bound) ]) remaining body
+            // Under-applied: still a lambda with no argument left for it. That is a partial
+            // application, not something this inliner can flatten - hand it to the function-value
+            // path instead of quietly dropping a parameter.
+            | Lambda _, [] -> None
+            | body, [] -> Some(steps, body)
+            | _, _ -> None
+        match (if args.IsEmpty then None else peel [] args fnExpr) with
+        | Some(steps, body) ->
             let bodyExpr = lower env body
-            { Expr = List.foldBack2 (fun id (a: LoweredExpr) acc -> HL.Let([ id ], a.Expr, acc)) ids args bodyExpr
-              Shape = shapeOf body }
-        | _ ->
+            { Expr = List.foldBack (fun (id, value) acc -> HL.Let([ id ], value, acc)) steps bodyExpr
+              Shape = shapeOf env body }
+        | None ->
             // A function VALUE, not a lambda. Applying it is NOT just an HL.FSharpCall: the
             // arguments must be adapted to the callee's parameter shapes (a raw float boxed, a
             // value moved into its aggregate-slot representation). lowerApplyLoweredFunctionValue
             // is that adaptation, and it is the shared one.
             lowerApplyLoweredFunctionValue () (valueOf env fnExpr) args
 
+/// The identifier of the specialization of `mfv` at `typeArgs`, minting (and queueing) it if this
+/// instantiation has not been seen. `typeArgs` are the call site's, so they are instantiated
+/// through the CALLER's substitution first - that is what composes correctly when a generic
+/// function calls another generic function.
+and private specializationIdent env (e: FSharpExpr) (mfv: FSharpMemberOrFunctionOrValue) (typeArgs: FSharpType list) =
+    let key0 = topKey mfv
+    let ps, body = env.TopFunctions[key0]
+    let genericParams = mfv.GenericParameters |> List.ofSeq
+    let concreteArgs = typeArgs |> List.map (instantiate env)
+
+    if genericParams.Length <> concreteArgs.Length then
+        failwithf
+            "typed-lower: '%s' has %d generic parameters but the call site supplies %d type arguments at %s(%d,%d)"
+            mfv.FullName genericParams.Length concreteArgs.Length
+            e.Range.FileName e.Range.StartLine e.Range.StartColumn
+
+    for ty in concreteArgs do
+        if (ty.StripAbbreviations()).IsGenericParameter then
+            // Lowering a generic body at a type variable would put UnknownValue in aggregate
+            // slots, whose GC-root bit is set - i.e. raw ints traced as pointers. Never guess.
+            failwithf
+                "typed-lower: call to '%s' at %s(%d,%d) is still generic after substitution (type argument '%s') - cannot monomorphise"
+                mfv.FullName e.Range.FileName e.Range.StartLine e.Range.StartColumn
+                (ty.Format FSharpDisplayContext.Empty)
+
+    let inst = List.zip genericParams concreteArgs
+    let key = concreteArgs |> List.map typeKey |> String.concat ","
+    match env.Specializations.TryGetValue((key0, key)) with
+    | true, spec -> spec.Ident
+    | _ ->
+        let suffix =
+            if key = "" then ""
+            else sprintf "__%08X" (uint32 (key.GetHashCode()))
+        let spec =
+            { Key = key0
+              Mfv = mfv
+              Params = ps
+              Body = body
+              Inst = inst
+              Ident = Js.IR.Ident.src (mfv.FullName.Replace(".", "_") + suffix) }
+        env.Specializations[(key0, key)] <- spec
+        env.Pending.Enqueue spec
+        if Environment.GetEnvironmentVariable "JS_FSHARP_TYPED_TRACE_SPECS" = "1" then
+            eprintfn "[typed-spec] %s <%s>" mfv.FullName key
+        spec.Ident
+
 and private lowerCall env (e: FSharpExpr) (objOpt: FSharpExpr option) (mfv: FSharpMemberOrFunctionOrValue) (args: FSharpExpr list) : HL.Expr =
     // 1. A call to a corpus binding: symbol-keyed, so shadowing is a non-issue.
-    match env.Tops.TryGetValue mfv with
-    | true, id when env.TopValues.Contains mfv && args.IsEmpty && objOpt.IsNone ->
+    match env.TopValues.TryGetValue(topKey mfv) with
+    | true, id when args.IsEmpty && objOpt.IsNone ->
         // A top-level VALUE, not a function: it is Let-bound once, so read it.
         HL.Var id
-    | true, id ->
+    | _ ->
+
+    if env.TopFunctions.ContainsKey(topKey mfv) then
+        // A corpus function: resolve (or mint) its specialization at THIS instantiation.
+        let typeArgs =
+            match stripDebugPoints e with
+            | Call(_, _, typeArgs1, typeArgs2, _) -> typeArgs1 @ typeArgs2
+            | CallWithWitnesses(_, _, typeArgs1, typeArgs2, _, _) -> typeArgs1 @ typeArgs2
+            | _ -> []
+        let id = specializationIdent env e mfv typeArgs
         let recv = objOpt |> Option.map (lower env) |> Option.toList
         HL.FSharpCall(HL.Var id, recv @ (args |> List.map (lower env)))
-    | _ ->
+    else
 
     // 2. A primitive operator from FSharp.Core.
     let entity =
@@ -995,7 +1234,7 @@ and private lowerCall env (e: FSharpExpr) (objOpt: FSharpExpr option) (mfv: FSha
         || entity = "Microsoft.FSharp.Core.LanguagePrimitives"
         || entity = "Microsoft.FSharp.Core.Operators.Checked"
 
-    let argShapes = args |> List.map shapeOf
+    let argShapes = args |> List.map (shapeOf env)
 
     /// Every operand is an integer of the same width: the case the exact-width instructions are
     /// for, and the whole point of having real types. Anything else - a float operand, a mixed
@@ -1083,7 +1322,7 @@ and private lowerIntrinsic env (e: FSharpExpr) (op: SymbolKeys.Intrinsic) (objOp
             "typed-lower: %s for %A with %d args at %s(%d,%d)"
             what op args.Length e.Range.FileName e.Range.StartLine e.Range.StartColumn
     let unit_ = { Expr = unitLit; Shape = int32Shape }
-    let resultShape = shapeOfFSharpType e.Type
+    let resultShape = shapeOfIn env e.Type
     let idx (v: LoweredExpr) = coerceIntExpr W64 v.Expr v.Shape
 
     match op, args with
@@ -1383,20 +1622,12 @@ and private lowerCollectionOp env (e: FSharpExpr) (op: FSharpCollectionOperation
         if wantsArray then lowerArrayFilterToListValue (applierOf env f) src true
         else lowerListFilterValue (applierOf env f) src true
     | FSharpCollectionFold, [ f; state; source ] ->
-        let st = valueOf env state
-        // KNOWN GAP, failing LOUDLY rather than quietly. A fold whose ACCUMULATOR IS A TUPLE
-        // (local-qualified-max-fold: `values |> List.fold Local.max Local.zero` over 4-tuples)
-        // comes out with a wrong checksum - 3026903 instead of 10304. A fold over a scalar or a
-        // record accumulator is verified green (list-fold 85, map-fold 304), so the guard is
-        // exactly as narrow as the evidence. A row that stops is acceptable; a row that quietly
-        // computes the wrong number is not.
-        match st.Shape with
-        | TupleValue _ ->
-            let r = e.Range
-            failwithf
-                "typed-lower: fold with a TUPLE accumulator at %s(%d,%d) is a known miscompile - refusing"
-                r.FileName r.StartLine r.StartColumn
-        | _ -> lowerCollectionFoldValue (applierOf env f) st (valueOf env source)
+        // The tuple-accumulator fold (local-qualified-max-fold) used to REFUSE here: it produced
+        // 3026903 instead of 10304. The fold was never the problem - the folder `Local.max` is
+        // inferred GENERIC, and a generic body's shapes are UnknownValue, whose GC-root bit is
+        // set, so the tuple it rebuilds was allocated with an all-roots mask over raw ints.
+        // Monomorphisation (see the note on Env) fixes it at the root, so the guard is gone.
+        lowerCollectionFoldValue (applierOf env f) (valueOf env state) (valueOf env source)
     | FSharpCollectionIter, [ f; source ] -> lowerCollectionIterValue (applierOf env f) (valueOf env source)
     | FSharpCollectionIteri, [ f; source ] -> lowerCollectionIteriValue (applierOf env f) (valueOf env source)
     | FSharpCollectionExists, [ f; source ] -> lowerListPredicateFoldValue (applierOf env f) (valueOf env source) true
@@ -1479,14 +1710,17 @@ and private lowerCollectionOp env (e: FSharpExpr) (op: FSharpCollectionOperation
 //     therefore be bound after it, so the function group is split in two around the values.
 // ---------------------------------------------------------------------------
 
-/// Every top-level symbol referenced (as a value or as a call target) anywhere under `expr`.
-let private referencedTops (tops: HashSet<FSharpMemberOrFunctionOrValue>) (expr: FSharpExpr) =
-    let found = HashSet<FSharpMemberOrFunctionOrValue>(symbolIdentity)
+/// Every top-level binding referenced (as a value or as a call target) anywhere under `expr`.
+let private referencedTops (tops: HashSet<TopKey>) (expr: FSharpExpr) =
+    let found = HashSet<TopKey>()
+    let note (mfv: FSharpMemberOrFunctionOrValue) =
+        let key = topKey mfv
+        if tops.Contains key then found.Add key |> ignore
     let rec walk (e: FSharpExpr) =
         match e with
-        | Value v when tops.Contains v -> found.Add v |> ignore
-        | Call(_, mfv, _, _, _) when tops.Contains mfv -> found.Add mfv |> ignore
-        | CallWithWitnesses(_, mfv, _, _, _, _) when tops.Contains mfv -> found.Add mfv |> ignore
+        | Value v -> note v
+        | Call(_, mfv, _, _, _) -> note mfv
+        | CallWithWitnesses(_, mfv, _, _, _, _) -> note mfv
         | _ -> ()
         for sub in e.ImmediateSubExpressions do
             walk sub
@@ -1497,8 +1731,11 @@ let private referencedTops (tops: HashSet<FSharpMemberOrFunctionOrValue>) (expr:
 let buildEntryMain (entryName: string) (args: HL.Expr list) : HL.Expr =
     let results = TypedFrontend.parseAndCheckFSharpMany (getSourcePaths ())
     let env = { Vars = Dictionary<_, _>(symbolIdentity)
-                Tops = Dictionary<_, _>(symbolIdentity)
-                TopValues = HashSet<_>(symbolIdentity)
+                TopValues = Dictionary<_, _>(HashIdentity.Structural)
+                TopFunctions = Dictionary<_, _>(HashIdentity.Structural)
+                Specializations = Dictionary<_, _>(HashIdentity.Structural)
+                Pending = Queue<_>()
+                TypeInst = []
                 Lambdas = Dictionary<_, _>(symbolIdentity)
                 LambdaUsedAsValue = HashSet<_>(symbolIdentity)
                 Targets = [] }
@@ -1510,7 +1747,6 @@ let buildEntryMain (entryName: string) (args: HL.Expr list) : HL.Expr =
         | FSharpImplementationFileDeclaration.Entity(_, subs) -> for s in subs do collect s
         | FSharpImplementationFileDeclaration.MemberOrFunctionOrValue(mfv, ps, body) ->
             if not mfv.IsCompilerGenerated then
-                env.Tops[mfv] <- Js.IR.Ident.src (mfv.FullName.Replace(".", "_"))
                 tops.Add(mfv, ps, body)
         | FSharpImplementationFileDeclaration.InitAction _ -> ()
 
@@ -1525,93 +1761,116 @@ let buildEntryMain (entryName: string) (args: HL.Expr list) : HL.Expr =
 
     match entry with
     | None -> failwithf "typed-lower: no top-level binding named '%s' in the typed corpus" entryName
-    | Some(entryMfv, _, _) ->
+    | Some(entryMfv, entryParams, _) ->
 
-    let topSymbols = HashSet<FSharpMemberOrFunctionOrValue>(symbolIdentity)
-    for (mfv, _, _) in tops do topSymbols.Add mfv |> ignore
+    if entryParams |> List.collect id |> List.isEmpty then
+        failwithf "typed-lower: entry '%s' is a value, not a function" entryName
 
-    let deps = Dictionary<FSharpMemberOrFunctionOrValue, HashSet<_>>(symbolIdentity)
-    for (mfv, _, body) in tops do
-        deps[mfv] <- referencedTops topSymbols body
-
-    // 1. DCE: close over the entry's dependencies.
-    let live = HashSet<FSharpMemberOrFunctionOrValue>(symbolIdentity)
-    let rec visit mfv =
-        if live.Add mfv then
-            match deps.TryGetValue mfv with
-            | true, ds -> for d in ds do visit d
-            | _ -> ()
-    visit entryMfv
-
-    let liveTops =
-        tops
-        |> Seq.filter (fun (mfv, _, _) -> live.Contains mfv)
-        |> List.ofSeq
-
-    // 2. Split into values (curried params empty) and functions.
+    // A VALUE has no parameters. It cannot be generic (the F# value restriction), so it is
+    // Let-bound once, not specialized.
     let isValueBinding (_, ps: FSharpMemberOrFunctionOrValue list list, _) =
         ps |> List.collect id |> List.isEmpty
-    let valueBindings, functionBindings = liveTops |> List.partition isValueBinding
-    let valueSymbols = HashSet<_>(symbolIdentity)
+    let valueBindings, functionBindings = tops |> List.ofSeq |> List.partition isValueBinding
     for (mfv, _, _) in valueBindings do
-        valueSymbols.Add mfv |> ignore
-        env.TopValues.Add mfv |> ignore
+        env.TopValues[topKey mfv] <- Js.IR.Ident.src (mfv.FullName.Replace(".", "_"))
+    for (mfv, ps, body) in functionBindings do
+        env.TopFunctions[topKey mfv] <- (ps, body)
+
+    // The dependency graph, at SYMBOL level. It is used for two things that do not care about
+    // instantiations: which top-level VALUES are live, in what order they must be evaluated, and
+    // which functions must be bound AFTER the values because they read one.
+    let topSymbols = HashSet<TopKey>()
+    for (mfv, _, _) in tops do topSymbols.Add(topKey mfv) |> ignore
+
+    let deps = Dictionary<TopKey, HashSet<TopKey>>()
+    for (mfv, _, body) in tops do
+        deps[topKey mfv] <- referencedTops topSymbols body
+
+    let live = HashSet<TopKey>()
+    let rec visit key =
+        if live.Add key then
+            match deps.TryGetValue key with
+            | true, ds -> for d in ds do visit d
+            | _ -> ()
+    visit (topKey entryMfv)
+
+    let liveValues = valueBindings |> List.filter (fun (mfv, _, _) -> live.Contains(topKey mfv))
+    let valueSymbols = HashSet<TopKey>()
+    for (mfv, _, _) in liveValues do
+        valueSymbols.Add(topKey mfv) |> ignore
 
     // Functions that (transitively) read a top-level value must be bound AFTER the values.
-    let late = HashSet<FSharpMemberOrFunctionOrValue>(symbolIdentity)
+    let late = HashSet<TopKey>()
     for (mfv, _, _) in functionBindings do
-        if deps[mfv] |> Seq.exists valueSymbols.Contains then late.Add mfv |> ignore
+        let key = topKey mfv
+        if live.Contains key && (deps[key] |> Seq.exists valueSymbols.Contains) then
+            late.Add key |> ignore
     let mutable changed = true
     while changed do
         changed <- false
         for (mfv, _, _) in functionBindings do
-            if not (late.Contains mfv) && (deps[mfv] |> Seq.exists late.Contains) then
-                late.Add mfv |> ignore
+            let key = topKey mfv
+            if live.Contains key && not (late.Contains key) && (deps[key] |> Seq.exists late.Contains) then
+                late.Add key |> ignore
                 changed <- true
-    let lateFunctions, earlyFunctions =
-        functionBindings |> List.partition (fun (mfv, _, _) -> late.Contains mfv)
 
     // A top-level value that needs a late function would be a cycle through the value layer.
-    for (mfv, _, _) in valueBindings do
-        if deps[mfv] |> Seq.exists late.Contains then
+    for (mfv, _, _) in liveValues do
+        if deps[topKey mfv] |> Seq.exists late.Contains then
             failwithf
                 "typed-lower: top-level value '%s' depends on a function that reads a top-level value (cycle)"
                 mfv.FullName
 
     // Top-level values in dependency order among themselves.
     let orderedValues =
-        let emitted = HashSet<_>(symbolIdentity)
+        let emitted = HashSet<TopKey>()
         let ordered = ResizeArray<_>()
-        let rec emit (mfv, ps, body) =
-            if emitted.Add mfv then
-                for d in deps[mfv] do
+        let rec emit (mfv: FSharpMemberOrFunctionOrValue, ps, body) =
+            if emitted.Add(topKey mfv) then
+                for d in deps[topKey mfv] do
                     if valueSymbols.Contains d then
-                        match valueBindings |> List.tryFind (fun (m, _, _) -> m = d) with
+                        match liveValues |> List.tryFind (fun (m, _, _) -> topKey m = d) with
                         | Some b -> emit b
                         | None -> ()
                 ordered.Add(mfv, ps, body)
-        for b in valueBindings do emit b
+        for b in liveValues do emit b
         List.ofSeq ordered
 
-    let lowerFunction (mfv: FSharpMemberOrFunctionOrValue, ps: FSharpMemberOrFunctionOrValue list list, body) =
-        let ident = env.Tops[mfv]
+    // The values are lowered under the empty instantiation (they are monomorphic by
+    // construction). Lowering them may reach generic functions, which queues specializations.
+    env.TypeInst <- []
+    let valueLets =
+        orderedValues
+        |> List.map (fun (mfv, _, body) -> env.TopValues[topKey mfv], lower env body)
+
+    // Seed the worklist with the entry, then drain it. DCE is now a CONSEQUENCE of the worklist:
+    // a function that is never called at any instantiation is never lowered.
+    let entryIdent = specializationIdent env (let (_, _, b) = entry.Value in b) entryMfv []
+
+    let loweredFns = ResizeArray<Specialization * (Ident.Ident * Ident.Ident list * 'a option * HL.Expr)>()
+    while env.Pending.Count > 0 do
+        let spec = env.Pending.Dequeue()
+        env.TypeInst <- spec.Inst
         // Curried groups are flattened; the `unit` parameter is kept (the call site passes a
         // unit literal, so dropping it would desynchronise the arity).
         let paramIds =
-            ps
+            spec.Params
             |> List.collect id
             |> List.map (fun p ->
                 let id = freshIdent p.CompiledName
                 env.Vars[p] <- id
                 id)
-        ident, paramIds, None, lower env body
+        let body = lower env spec.Body
+        loweredFns.Add(spec, (spec.Ident, paramIds, None, body))
+    env.TypeInst <- []
+
+    let earlyFns =
+        loweredFns |> Seq.filter (fun (spec, _) -> not (late.Contains spec.Key)) |> Seq.map snd |> List.ofSeq
+    let lateFns =
+        loweredFns |> Seq.filter (fun (spec, _) -> late.Contains spec.Key) |> Seq.map snd |> List.ofSeq
 
     // LetRec(early) [ Let(values) [ LetRec(late) [ entry args ] ] ]
-    let earlyFns = earlyFunctions |> List.map lowerFunction
-    let valueLets = orderedValues |> List.map (fun (mfv, _, body) -> env.Tops[mfv], lower env body)
-    let lateFns = lateFunctions |> List.map lowerFunction
-
-    let call = HL.FSharpCall(HL.Var env.Tops[entryMfv], args)
+    let call = HL.FSharpCall(HL.Var entryIdent, args)
     let withLate = if lateFns.IsEmpty then call else HL.LetRec(lateFns, call)
     let withValues = List.foldBack (fun (id, v) acc -> HL.Let([ id ], v, acc)) valueLets withLate
     if earlyFns.IsEmpty then withValues else HL.LetRec(earlyFns, withValues)

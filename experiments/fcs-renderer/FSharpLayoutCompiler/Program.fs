@@ -1028,6 +1028,37 @@ let private cachedTopLevelAliasesForBinding (bindings: Binding list) =
                 |> List.map (fun other -> other.SimpleName, other.Name)
             modulePath, aliases)
         |> Map.ofList
+    // `open M` also brings the modules NESTED IN M into scope, so a binding in `M.N` is visible
+    // as `N.x` - which is exactly how engine/BoxModel.fs (`open Browser.DrawOp`) writes
+    // `Color.black` for `Browser.DrawOp.Color.black`, and how the boxmodel bench writes
+    // `BoxModel.borderWidth` for `Browser.BoxModel.BoxModel.borderWidth`. Keyed by the OPENED
+    // module path, the value is (relative-dotted-key, fully-qualified-name) for every binding
+    // underneath it.
+    //
+    // These are the WEAKEST aliases in the map (see the fold below) and any AMBIGUOUS key is
+    // dropped outright: the corpus has several same-named nested modules (`Ucd`, `Types`, ...)
+    // under different roots, and an alias that picks the wrong one silently retargets a call.
+    // No alias is strictly better than a wrong alias.
+    let nestedAliasesByOpenedModule =
+        bindings
+        |> List.collect (fun other ->
+            let depth = other.ModulePath.Length
+            [ for prefixLength in 1 .. depth - 1 do
+                let prefix = other.ModulePath |> List.take prefixLength
+                let suffix = other.ModulePath |> List.skip prefixLength
+                yield prefix, (qualifiedName (suffix @ [ other.SimpleName ]), other.Name) ])
+        |> List.groupBy fst
+        |> List.map (fun (prefix, entries) ->
+            let unambiguous =
+                entries
+                |> List.map snd
+                |> List.groupBy fst
+                |> List.choose (fun (key, targets) ->
+                    match targets |> List.map snd |> List.distinct with
+                    | [ target ] -> Some(key, target)
+                    | _ -> None)
+            prefix, unambiguous)
+        |> Map.ofList
     let cache = System.Collections.Generic.Dictionary<string, Map<string, string>>(StringComparer.Ordinal)
     fun (binding: Binding) ->
         let key = sprintf "%s/%d" binding.Name binding.Params.Length
@@ -1035,6 +1066,13 @@ let private cachedTopLevelAliasesForBinding (bindings: Binding list) =
         | true, aliases -> aliases
         | false, _ ->
             let aliases =
+                let nestedOpenedAliases =
+                    binding.OpenedModules
+                    |> List.collect (fun openedModule ->
+                        openedModulePathCandidates binding.ModulePath openedModule
+                        |> List.collect (fun openedModulePath ->
+                            Map.tryFind openedModulePath nestedAliasesByOpenedModule
+                            |> Option.defaultValue []))
                 let openedModuleAliases =
                     binding.OpenedModules
                     |> List.collect (fun openedModule ->
@@ -1050,8 +1088,18 @@ let private cachedTopLevelAliasesForBinding (bindings: Binding list) =
                     |> List.collect (fun other ->
                         visibleQualifiedAliasKeys binding.ModulePath other
                         |> List.map (fun key -> key, other.Name))
+                // Precedence, weakest first: nested-through-open < fully-qualified (globalAliases)
+                // < relative/sibling < directly-opened < same-module. The nested ones go UNDER
+                // globalAliases because a relative key like `Ucd.x` can also be somebody's
+                // fully-qualified name, and the fully-qualified reading must win.
+                let baseAliases =
+                    nestedOpenedAliases
+                    |> List.fold (fun aliases (key, value) -> addAlias key value aliases) Map.empty
+                let baseAliases =
+                    (baseAliases, globalAliases)
+                    ||> Map.fold (fun aliases key value -> addAlias key value aliases)
                 (relativeQualifiedAliases @ openedModuleAliases @ sameModuleAliases)
-                |> List.fold (fun aliases (key, value) -> addAlias key value aliases) globalAliases
+                |> List.fold (fun aliases (key, value) -> addAlias key value aliases) baseAliases
             cache.[key] <- aliases
             aliases
 
@@ -2073,9 +2121,13 @@ let private collectTypeShapesFiltered moduleAllowed parseTree =
     let cleanModulePath names =
         names
         |> List.filter (fun name ->
-            not (String.IsNullOrWhiteSpace name)
-            && name <> "global"
-            && name <> "module")
+            // `open global.Unicode` surfaces the qualifier as the ESCAPED ident "`global`",
+            // backticks and all, so an unescaped comparison never matched it and the opened
+            // path came out as ["`global`"; "Unicode"] - which matches no module anywhere.
+            let bare = (name: string).Trim('`')
+            not (String.IsNullOrWhiteSpace bare)
+            && bare <> "global"
+            && bare <> "module")
 
     let tryCollectTypedTypeShapes parseTree =
         let rec collectTree found types tree =
@@ -3490,21 +3542,72 @@ let private recordFieldSetContains fieldNames (record: RecordShape) =
     let actual = record.Fields |> List.map _.Name |> Set.ofList
     Set.isSubset wanted actual
 
-let private findRecordForFields (types: TypeShapes) fieldNames =
+let private recordsMatchingFieldsExactly (types: TypeShapes) fieldNames =
     allRecordShapes types
     |> List.choose (fun record ->
         if recordFieldSetMatchesExactly fieldNames record then Some record else None)
-    |> function
-       | [record] -> Some record
-       | _ -> None
 
-let private findRecordContainingFields (types: TypeShapes) fieldNames =
+let private recordsContainingFields (types: TypeShapes) fieldNames =
     allRecordShapes types
     |> List.choose (fun record ->
         if recordFieldSetContains fieldNames record then Some record else None)
-    |> function
-       | [record] -> Some record
-       | _ -> None
+
+let private exactlyOneRecord =
+    function
+    | [ record ] -> Some record
+    | _ -> None
+
+let private findRecordForFields (types: TypeShapes) fieldNames =
+    recordsMatchingFieldsExactly types fieldNames |> exactlyOneRecord
+
+let private findRecordContainingFields (types: TypeShapes) fieldNames =
+    recordsContainingFields types fieldNames |> exactlyOneRecord
+
+/// LEXICAL SCOPE, applied to record inference.
+///
+/// Choosing a record type from its FIELD NAMES alone is ambiguous whenever two records share a
+/// field set, and the corpus has several such pairs:
+///   * `Browser.DrawOp.Color` and `Renderer.Types.Color` are both `{R;G;B;A}` (the second lives in
+///     a DIFFERENT repository and is only visible because the harness references Renderer.dll);
+///   * `Shaper.OpenType.GSUB.Types.SubstLookupRecord` and the GPOS `PosLookupRecord` are both
+///     `{SequenceIndex; LookupListIndex}`.
+/// Neither pair is ambiguous IN F#: only one of each is in scope at the site that writes the
+/// record literal. So the disambiguator is the same one the language uses - the record's module
+/// must be the current module, an ancestor of it, or something brought in by an `open`. If the
+/// scope rule leaves nothing, the candidates all keep their say (and an ambiguity still fails
+/// loudly, which is the point).
+let private recordDeclaringModulePath (record: RecordShape) =
+    let parts = splitIdentPath (stripGenericAritySuffix record.Name)
+    if parts.Length <= 1 then [] else parts |> List.take (parts.Length - 1)
+
+let private isRecordInLexicalScope (env: LowerEnv) (record: RecordShape) =
+    let modulePath = recordDeclaringModulePath record
+    List.isEmpty modulePath
+    // The current module and every ANCESTOR of it. (Note the direction: the record's module must
+    // be a PREFIX of ours. A module NESTED under ours does not count - F# would make you qualify
+    // it, and being lax here is exactly what re-admits `Shaper.OpenType.GPOS.Types` at a site
+    // whose only Shaper-rooted open is the bare `open Shaper`.)
+    || listStartsWith modulePath env.ModulePath
+    // ...and anything brought in by a DIRECT `open` of the declaring module itself.
+    || (env.OpenedModules
+        |> List.exists (fun openedModule ->
+            openedModulePathCandidates env.ModulePath openedModule
+            |> List.exists (fun openedPath -> openedPath = modulePath)))
+
+let private preferInScopeRecords (env: LowerEnv) (records: RecordShape list) =
+    match records |> List.filter (isRecordInLexicalScope env) with
+    | [] -> records
+    | inScope -> inScope
+
+let private findRecordForFieldsInScope (env: LowerEnv) fieldNames =
+    recordsMatchingFieldsExactly env.Types fieldNames
+    |> preferInScopeRecords env
+    |> exactlyOneRecord
+
+let private findRecordContainingFieldsInScope (env: LowerEnv) fieldNames =
+    recordsContainingFields env.Types fieldNames
+    |> preferInScopeRecords env
+    |> exactlyOneRecord
 
 let rec private stripSynExprParensAndTypes expr =
     match caseName expr with
@@ -9071,8 +9174,8 @@ and private inferExprShape env functionReturnShapes expr =
             | [] -> RecordValue record.Name
             | args -> GenericRecordValue(record.Name, args)
         let fallbackRecord () =
-            if hasCopy then findRecordContainingFields env.Types fieldNames
-            else findRecordForFields env.Types fieldNames
+            if hasCopy then findRecordContainingFieldsInScope env fieldNames
+            else findRecordForFieldsInScope env fieldNames
         let hints =
             recordFields
             |> List.choose (fun (recordHint, _, _) -> recordHint)
@@ -14589,9 +14692,19 @@ and private lowerApplicationWithExpectedResultShape env expectedResultShape expr
 
     let fallbackCallableExpr () =
         if not isInstanceMethodApplication then
-            match functionParamShapesForExactCall env funcExpr effectiveArgExprs.Length with
-            | Some(callName, _, _) ->
-                HL.Var(sourceIdent callName)
+            // `callName` is whichever CANDIDATE name hit FunctionParamShapes, and that map is
+            // keyed by CALL-SITE names as well as by canonical binding names - so the key is not
+            // necessarily the name of anything. Resolve it through the alias table and then
+            // REQUIRE that it names a live source binding; otherwise this mints a Var nobody
+            // defines (that is how the boxmodel row died on a dangling `BoxModel.borderHeight`).
+            // If it does not, drop through to the ordinary callable resolution below.
+            let fromParamShapes =
+                functionParamShapesForExactCall env funcExpr effectiveArgExprs.Length
+                |> Option.map (fun (callName, _, _) -> resolveCallableNameAlias env callName)
+                |> Option.filter (fun name -> Set.contains name env.SourceValueNames)
+                |> Option.map (fun name -> HL.Var(sourceIdent name))
+            match fromParamShapes with
+            | Some callable -> callable
             | None ->
                 resolvedCallableFunctionIdent env funcName canonicalFuncName (Some effectiveArgExprs.Length)
                 |> Option.map HL.Var
@@ -16750,6 +16863,7 @@ and private lowerRecordConstructionWithExpected env expectedRecordName expr =
         let compatible =
             candidates
             |> List.filter (fun record -> record.Fields |> List.forall (compatibleField record))
+            |> preferInScopeRecords env
         if traceFSharpLocalFunctionShapeInference() && candidates.Length > 1 then
             let inferredSummary =
                 inferredFieldShapes
@@ -16793,10 +16907,10 @@ and private lowerRecordConstructionWithExpected env expectedRecordName expr =
                 |> Option.filter acceptsFields
             | None, [] ->
                 match copyValue with
-                | Some _ -> findRecordContainingFields env.Types fieldNames
+                | Some _ -> findRecordContainingFieldsInScope env fieldNames
                 | None ->
                     findRecordForFieldsByExpressionShapes ()
-                    |> Option.orElseWith (fun () -> findRecordForFields env.Types fieldNames)
+                    |> Option.orElseWith (fun () -> findRecordForFieldsInScope env fieldNames)
             | _, hints ->
                 failwithf "Record expression mixed field qualifiers: %s" (String.concat ", " hints))
         |> Option.defaultWith (fun () ->
@@ -18422,9 +18536,13 @@ let private collectModuleBindings (parseTree: obj) =
     let cleanModulePath names =
         names
         |> List.filter (fun name ->
-            not (String.IsNullOrWhiteSpace name)
-            && name <> "global"
-            && name <> "module")
+            // `open global.Unicode` surfaces the qualifier as the ESCAPED ident "`global`",
+            // backticks and all, so an unescaped comparison never matched it and the opened
+            // path came out as ["`global`"; "Unicode"] - which matches no module anywhere.
+            let bare = (name: string).Trim('`')
+            not (String.IsNullOrWhiteSpace bare)
+            && bare <> "global"
+            && bare <> "module")
     let rec collect (tree: obj) =
         match tryAsList tree with
         | Some xs ->
@@ -18455,7 +18573,14 @@ let private collectModuleBindings (parseTree: obj) =
                             | _ when listStartsWith modulePath nested -> nested
                             | _ -> modulePath @ nested
                         if not (modulePath' |> List.exists ((=) "Native")) then
-                            walkDecls modulePath' openedModules nestedDecls
+                            // `opened`, NOT `openedModules`: a nested module inherits the opens
+                            // accumulated SO FAR IN THE FILE, not the ones that were in scope when
+                            // the enclosing module started. Passing the latter meant every binding
+                            // in `module Border = ...` inside engine/BoxModel.fs saw NO opens at
+                            // all, so `Color.black` (from the file's `open Browser.DrawOp`) could
+                            // not be resolved and the boxmodel row died with "Variable
+                            // 'Color.black' used but not defined".
+                            walkDecls modulePath' opened nestedDecls
                     | _ ->
                         ()
             match parsed with
@@ -18618,9 +18743,13 @@ let private collectSourceClasses parseTree =
     let cleanModulePath names =
         names
         |> List.filter (fun name ->
-            not (String.IsNullOrWhiteSpace name)
-            && name <> "global"
-            && name <> "module")
+            // `open global.Unicode` surfaces the qualifier as the ESCAPED ident "`global`",
+            // backticks and all, so an unescaped comparison never matched it and the opened
+            // path came out as ["`global`"; "Unicode"] - which matches no module anywhere.
+            let bare = (name: string).Trim('`')
+            not (String.IsNullOrWhiteSpace bare)
+            && bare <> "global"
+            && bare <> "module")
     let rec walk modulePath value =
         if isNull value || isPrimitiveLike value then
             []

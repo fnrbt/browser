@@ -101,6 +101,24 @@ module IdentityLog =
 // T1: typed check layer
 // ---------------------------------------------------------------------------
 
+/// PLATFORM assemblies: things the corpus BINDS AGAINST but never DEFINES, so referencing them
+/// cannot shadow anything we are compiling from source.
+///
+/// The legacy front-end never type-checks, so it simply ignores a type it cannot see
+/// (`engine/DrawOp.fs` says `type ImageBitmap = Renderer.Types.Framebuffer`). The typed one must
+/// resolve it or the whole compilation unit fails to check - so the assembly has to be on the
+/// reference list. It is deliberately NOT a wildcard over the harness's output directory:
+/// referencing Engine.dll while compiling engine/*.fs from source would give every corpus type
+/// two definitions. Anything missing shows up as a LOUD type error naming the type.
+let private platformAssemblyNames = [ "Renderer.dll" ]
+
+let private platformAssemblyReferences () =
+    let baseDir = AppContext.BaseDirectory
+    platformAssemblyNames
+    |> List.choose (fun name ->
+        let path = Path.Combine(baseDir, name)
+        if File.Exists path then Some("-r:" + path) else None)
+
 /// Build project options from the same inputs the existing harness takes.
 /// Script resolution gives us the framework/FSharp.Core reference set; we then
 /// override the source list with the (already expanded) corpus, in order.
@@ -126,6 +144,7 @@ let private projectOptionsFor (checker: FSharpChecker) (paths: string list) =
         { opts with
             ProjectFileName = Path.Combine(projectDir, "TypedFrontend.fsproj")
             SourceFiles = Array.ofList paths
+            OtherOptions = Array.append opts.OtherOptions (Array.ofList (platformAssemblyReferences ()))
             UseScriptResolutionRules = false
             IsIncompleteTypeCheckEnvironment = false }
 
@@ -373,12 +392,25 @@ let dumpTypedTree (entry: string) (paths: string list) =
     let rec find (d: FSharpImplementationFileDeclaration) =
         match d with
         | FSharpImplementationFileDeclaration.Entity(_, subs) -> for s in subs do find s
-        | FSharpImplementationFileDeclaration.MemberOrFunctionOrValue(mfv, _, body) ->
+        | FSharpImplementationFileDeclaration.MemberOrFunctionOrValue(mfv, ps, body) ->
             if mfv.CompiledName = entry || mfv.DisplayName = entry then
                 found <- true
                 printfn ""
                 printfn "=== typed tree: %s ===" mfv.FullName
                 printfn "declared: %s:%d" mfv.DeclarationLocation.FileName mfv.DeclarationLocation.StartLine
+                // The DECLARED parameter groups. These are what the call sites must agree with:
+                // FCS flattens a tuple-typed top-level parameter into one arg per element, so a
+                // `Score -> Score -> Score` can arrive here as EIGHT ints.
+                printfn
+                    "params: %s"
+                    (ps
+                     |> List.map (fun g ->
+                         g
+                         |> List.map (fun (p: FSharpMemberOrFunctionOrValue) ->
+                             sprintf "%s:%s" p.CompiledName (p.FullType.Format FSharpDisplayContext.Empty))
+                         |> String.concat ", ")
+                     |> List.map (sprintf "(%s)")
+                     |> String.concat " ")
                 printfn ""
                 dump 0 body
         | FSharpImplementationFileDeclaration.InitAction _ -> ()
