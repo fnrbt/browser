@@ -6549,6 +6549,31 @@ and private lowerExprWithShapeCore (env: LowerEnv) (expr: obj) cname : LoweredEx
                     { Expr = intLit value; Shape = EnumValue enumName })
             else
                 None
+        let lowerMemberOfReceiver (receiver: LoweredExpr) memberName =
+            match tryLowerTypedFSharpPropertyGet receiver memberName with
+            | Some lowered -> Some lowered
+            | None ->
+                match receiver.Shape with
+                | ClassValue _ ->
+                    tryLowerSourceClassMember env receiver memberName []
+                | _ when Option.isSome (recordShapeNameAndArgs receiver.Shape) ->
+                    let recordName, typeArgs = recordShapeNameAndArgs receiver.Shape |> Option.get
+                    tryFindRecordShapeByName env.Types recordName
+                    |> Option.bind (fun record ->
+                        record.Fields
+                        |> List.tryFind (fun field -> field.Name = memberName)
+                        |> Option.map (fun field -> lowerRecordFieldGet env receiver.Expr record typeArgs field |> fst))
+                | AnonRecordValue fields ->
+                    fields
+                    |> List.mapi (fun index (fieldName, fieldShape) -> index, fieldName, fieldShape)
+                    |> List.tryFind (fun (_, fieldName, _) -> fieldName = memberName)
+                    |> Option.map (fun (index, _, fieldShape) ->
+                        { Expr = aggregateSlotLoadExprForShape fieldShape (fsharpPackedFieldGet receiver.Expr (int64 index)); Shape = fieldShape })
+                | _ ->
+                    None
+        let lowerMemberChain (baseValue: LoweredExpr) memberNames =
+            (Some baseValue, memberNames)
+            ||> List.fold (fun current memberName -> current |> Option.bind (fun receiver -> lowerMemberOfReceiver receiver memberName))
         let tryLowerLocalMemberPath () =
             match names with
             | baseName :: memberNames when not (List.isEmpty memberNames) && (Set.contains baseName env.Locals || Map.containsKey baseName env.LocalValues) ->
@@ -6556,30 +6581,24 @@ and private lowerExprWithShapeCore (env: LowerEnv) (expr: obj) cname : LoweredEx
                     match Map.tryFind baseName env.LocalValues with
                     | Some(expr, shape) -> { Expr = expr; Shape = shape }
                     | None -> { Expr = HL.Var(sourceIdent baseName); Shape = Map.tryFind baseName env.Values |> Option.defaultValue UnknownValue }
-                let lowerMember (receiver: LoweredExpr) memberName =
-                    match tryLowerTypedFSharpPropertyGet receiver memberName with
-                    | Some lowered -> Some lowered
-                    | None ->
-                        match receiver.Shape with
-                        | ClassValue _ ->
-                            tryLowerSourceClassMember env receiver memberName []
-                        | _ when Option.isSome (recordShapeNameAndArgs receiver.Shape) ->
-                            let recordName, typeArgs = recordShapeNameAndArgs receiver.Shape |> Option.get
-                            tryFindRecordShapeByName env.Types recordName
-                            |> Option.bind (fun record ->
-                                record.Fields
-                                |> List.tryFind (fun field -> field.Name = memberName)
-                                |> Option.map (fun field -> lowerRecordFieldGet env receiver.Expr record typeArgs field |> fst))
-                        | AnonRecordValue fields ->
-                            fields
-                            |> List.mapi (fun index (fieldName, fieldShape) -> index, fieldName, fieldShape)
-                            |> List.tryFind (fun (_, fieldName, _) -> fieldName = memberName)
-                            |> Option.map (fun (index, _, fieldShape) ->
-                                { Expr = aggregateSlotLoadExprForShape fieldShape (fsharpPackedFieldGet receiver.Expr (int64 index)); Shape = fieldShape })
-                        | _ ->
-                            None
-                (Some baseValue, memberNames)
-                ||> List.fold (fun current memberName -> current |> Option.bind (fun receiver -> lowerMember receiver memberName))
+                lowerMemberChain baseValue memberNames
+            | _ ->
+                None
+        // A value binding in scope shadows any union-case path that happens to share its head
+        // name: `state.Value.Length` where `state` is a module-level `let mutable` is member
+        // access, never the union case `Length` of some DU whose simple name is `Value`.
+        // Without this, `prioritizedUnionCaseCandidates` reduces the whole dotted path to its
+        // last component and matches an unrelated DU case from anywhere in the corpus.
+        let tryLowerSourceValueMemberPath () =
+            match names with
+            | baseName :: memberNames when
+                not (List.isEmpty memberNames)
+                && not (Set.contains baseName env.Locals)
+                && not (Map.containsKey baseName env.LocalValues)
+                ->
+                tryLowerSourceValueReference env baseName
+                |> Option.filter (fun baseValue -> baseValue.Shape <> UnknownValue)
+                |> Option.bind (fun baseValue -> lowerMemberChain baseValue memberNames)
             | _ ->
                 None
         let lowerFinalNameFallback () =
@@ -6653,6 +6672,9 @@ and private lowerExprWithShapeCore (env: LowerEnv) (expr: obj) cname : LoweredEx
             match tryLowerSourceValueReference env fullName with
             | Some lowered -> lowered
             | None ->
+                match tryLowerSourceValueMemberPath () with
+                | Some lowered -> lowered
+                | None ->
                 match lowerQualifiedUnionCase () with
                 | Some lowered -> lowered
                 | None ->
@@ -9378,11 +9400,38 @@ and private inferExprShape env functionReturnShapes expr =
                     | prefixAndProp when prefixAndProp.Length >= 2 ->
                         let prop = prefixAndProp |> List.last
                         let receiverNames = prefixAndProp |> List.rev |> List.tail |> List.rev
-                        match tryLowerPathValue env receiverNames with
-                        | Some { Shape = AnonRecordValue fields } ->
+                        // The receiver's shape decides the property's shape, exactly as it does in
+                        // the LOWERING (lowerDotGet/tryLowerLocalMemberPath -> tryLowerTypedFSharpPropertyGet).
+                        // This arm used to answer AnonRecordValue only, so `s.Length` on a string
+                        // local inferred UnknownValue while the lowering emitted a RAW int: inside a
+                        // lambda the inferred return shape is what the caller believes, so `int64 (f 0)`
+                        // untagged (>>> 3) an already-raw int. Shape and emitted representation must
+                        // agree, and the DotGet arm below already gets this right.
+                        let receiverShape =
+                            match receiverNames with
+                            | [single] when Set.contains single env.Locals ->
+                                Map.tryFind single env.Values
+                            | _ -> None
+                            |> Option.orElseWith (fun () ->
+                                tryLowerPathValue env receiverNames |> Option.map (fun value -> value.Shape))
+                            |> Option.filter (fun shape -> shape <> UnknownValue)
+                        match receiverShape with
+                        | Some shape when Option.isSome (tryTypedFSharpPropertyShape shape prop) ->
+                            tryTypedFSharpPropertyShape shape prop |> Option.get
+                        | Some(AnonRecordValue fields) ->
                             fields
                             |> List.tryFind (fun (fieldName, _) -> fieldName = prop)
                             |> Option.map snd
+                            |> Option.defaultValue UnknownValue
+                        | Some shape when Option.isSome (recordShapeNameAndArgs shape) ->
+                            let recordName, typeArgs = recordShapeNameAndArgs shape |> Option.get
+                            tryFindRecordShapeByName env.Types recordName
+                            |> Option.bind (fun record ->
+                                record.Fields
+                                |> List.tryFind (fun field -> field.Name = prop)
+                                |> Option.map (fun field ->
+                                    let shape, _, _ = shapeOfField env.Types typeArgs field
+                                    shape))
                             |> Option.defaultValue UnknownValue
                         | _ ->
                             trySourceOwnedValueShape env prop
@@ -11778,6 +11827,16 @@ and private lowerApplyFunctionExprCore env expectedReturnShape fnExpr (extraArgs
         match expectedReturnShape with
         | ArrayValue elemShape -> elemShape
         | _ -> UnknownValue
+    /// The piped form `xs |> Array.map f` arrives here as the callee `Array.map f` applied to the
+    /// single extra argument `xs`. It is an ARRAY operation iff the callee resolves to the Array
+    /// module's own symbol, or iff the generic collection symbol is applied to an array source -
+    /// exactly the test the direct-application arms use.
+    let isPipedArrayCollectionOp arrayOperation collectionOperation =
+        shouldLowerArrayCollectionOp arrayOperation
+        || (shouldLowerCollectionOp collectionOperation
+            && (match extraArgs with
+                | [source] -> isFSharpArrayShape source.Shape
+                | _ -> false))
     let tryNumericParse operation =
         tryClassifyResolvedFSharpNumericParse operation callee
     let trySystemConvert () =
@@ -11961,10 +12020,33 @@ and private lowerApplyFunctionExprCore env expectedReturnShape fnExpr (extraArgs
             |> Option.defaultWith (fun () -> lowerFallbackApplication [])
         | _ ->
             lowerFallbackApplication []
+    // The SOURCE module decides the result representation: Array.map gives an ARRAY, List/Seq.map
+    // a cons list. These two arms used to be list-only, so a PIPED `xs |> Array.map f` produced a
+    // cons list that every consumer then read with fsharp_array_len_smi/array_get_index. It only
+    // looked right while the result's shape was also (wrongly) believed to be a list - an explicit
+    // `: 'a array` return annotation made the two disagree and the length came back as a constant 2.
+    // (This is what broke the whole Bidi stack: `codePoints |> Array.map ...`.)
+    // The array-vs-list choice is the same one the direct-application arms below make.
+    | _ when isPipedArrayCollectionOp FSharpArrayCollectionMap FSharpCollectionMap ->
+        match effectiveArgExprs, extraArgs with
+        | [fnExpr], [source] ->
+            match tryLowerArrayMapValueWithResultShape env (expectedArrayResultElementShape ()) fnExpr source with
+            | Some lowered -> lowered
+            | None -> lowerFallbackApplication []
+        | _ ->
+            lowerFallbackApplication []
     | _ when shouldLowerListOrSeqCollectionOp FSharpCollectionMap ->
         match effectiveArgExprs, extraArgs with
         | [fnExpr], [source] ->
             match tryLowerListMapValueWithResultShape env (expectedListResultElementShape ()) fnExpr source with
+            | Some lowered -> lowered
+            | None -> lowerFallbackApplication []
+        | _ ->
+            lowerFallbackApplication []
+    | _ when isPipedArrayCollectionOp FSharpArrayCollectionMapi FSharpCollectionMapi ->
+        match effectiveArgExprs, extraArgs with
+        | [fnExpr], [source] ->
+            match tryLowerArrayMapiValueWithResultShape env (expectedArrayResultElementShape ()) fnExpr source with
             | Some lowered -> lowered
             | None -> lowerFallbackApplication []
         | _ ->

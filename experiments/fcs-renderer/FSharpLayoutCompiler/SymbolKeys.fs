@@ -71,6 +71,10 @@ type Intrinsic =
     | SetArray
     | GetString
 
+    // --- Operators.OperatorIntrinsics: `a.[i..j]` desugars to a call carrying `int option`
+    //     bounds (None = open end). ---
+    | GetArraySlice
+
     // --- collection modules ---
     | CollectionOp of CollectionModule * FSharpCollectionOperation
     | CollectionConcat of CollectionModule
@@ -110,6 +114,7 @@ let [<Literal>] private Operators = "Microsoft.FSharp.Core.Operators"
 let [<Literal>] private OperatorsChecked = "Microsoft.FSharp.Core.Operators.Checked"
 let [<Literal>] private ExtraTopLevel = "Microsoft.FSharp.Core.ExtraTopLevelOperators"
 let [<Literal>] private IntrinsicFunctions = "Microsoft.FSharp.Core.LanguagePrimitives.IntrinsicFunctions"
+let [<Literal>] private OperatorIntrinsics = "Microsoft.FSharp.Core.Operators.OperatorIntrinsics"
 let [<Literal>] private ListModuleName = "Microsoft.FSharp.Collections.ListModule"
 let [<Literal>] private ArrayModuleName = "Microsoft.FSharp.Collections.ArrayModule"
 let [<Literal>] private SeqModuleName = "Microsoft.FSharp.Collections.SeqModule"
@@ -314,6 +319,8 @@ let private table : Dictionary<struct (string * string), Intrinsic> =
     add IntrinsicFunctions "GetArray" GetArray
     add IntrinsicFunctions "SetArray" SetArray
     add IntrinsicFunctions "GetString" GetString
+
+    add OperatorIntrinsics "GetArraySlice" GetArraySlice
 
     d
 

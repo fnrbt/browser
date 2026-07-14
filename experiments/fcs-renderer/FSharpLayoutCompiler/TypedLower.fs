@@ -291,6 +291,10 @@ type private Env =
       /// only materialised if f is genuinely used as a VALUE somewhere.
       Lambdas: Dictionary<FSharpMemberOrFunctionOrValue, FSharpExpr * Ident.Ident>
       LambdaUsedAsValue: HashSet<FSharpMemberOrFunctionOrValue>
+      /// The FLATTENED arity of every local function already materialised in `Vars` (`let rec`
+      /// groups). A curried chain becomes ONE n-ary HL function, so applying it to fewer arguments
+      /// than this is not a call - see `tryPartialApplicationOfMaterialisedFunction`.
+      Arities: Dictionary<FSharpMemberOrFunctionOrValue, int>
       /// The enclosing DecisionTree's targets. T3 inlines a target at every
       /// DecisionTreeSuccess (duplicating it); sharing them as join points is T5.
       mutable Targets: (FSharpMemberOrFunctionOrValue list * FSharpExpr) list }
@@ -674,12 +678,23 @@ let rec private lower (env: Env) (expr: FSharpExpr) : HL.Expr =
         // the Call node's own type here is `unit`, which is exactly as useless as it sounds.
         match stripDebugPoints f, args with
         | Call(_, mfv, _, _, _), [ unitArg ] when isPropertyGetter mfv && isUnitExpr unitArg -> lower env f
-        | _ -> HL.FSharpCall(lower env f, args |> List.map (lower env))
+        | _ ->
+            match tryPartialApplicationOfLocalLambda env f args with
+            | Some lowered -> lowered
+            | None ->
+                match tryPartialApplicationOfMaterialisedFunction env f args with
+                | Some lowered -> lowered
+                | None -> HL.FSharpCall(lower env f, args |> List.map (lower env))
 
     | ValueSet(v, value) ->
         match env.Vars.TryGetValue v with
         | true, id -> HL.Set(id, lower env value)
-        | _ -> unsupported (sprintf "assignment to unbound '%s'" v.FullName) e
+        | _ ->
+            // A module-level `let mutable` lives in TopValues (reads already resolve there); the
+            // write is the same Set against the same ident.
+            match env.TopValues.TryGetValue(topKey v) with
+            | true, id -> HL.Set(id, lower env value)
+            | _ -> unsupported (sprintf "assignment to unbound '%s'" v.FullName) e
 
     | WhileLoop(cond, body, _) -> fsharpBoolWhile (lower env cond) (lower env body)
 
@@ -746,6 +761,10 @@ let rec private lower (env: Env) (expr: FSharpExpr) : HL.Expr =
                 let id = freshIdent v.CompiledName
                 env.Vars[v] <- id
                 id)
+        // The flattened arity has to be known BEFORE any body is lowered: a recursive binding can
+        // be partially applied inside its own group.
+        for (v, rhs, _) in bindings do
+            env.Arities[v] <- curriedArity (stripDebugPoints rhs)
         let fns =
             List.map2
                 (fun id (v: FSharpMemberOrFunctionOrValue, rhs, _) ->
@@ -869,6 +888,87 @@ and private peelLambdas (env: Env) (expr: FSharpExpr) : (Ident.Ident list * HL.E
             Some(paramIds, List.foldBack (fun (id, value) acc -> HL.Let([ id ], value, acc)) lets loweredBody)
     match stripDebugPoints expr with
     | Lambda _ -> peel [] [] expr
+    | _ -> None
+
+/// The arity of a curried lambda chain, counted exactly the way `peelLambdas` flattens it.
+and private curriedArity (expr: FSharpExpr) =
+    let rec count n e =
+        match stripDebugPoints e with
+        | Lambda(_, body) -> count (n + 1) body
+        | Let(_, body) when hasFurtherLambda body -> count n body
+        | _ -> n
+    count 0 expr
+
+/// `let projection = score available` - an UNDER-application of a curried local function. The
+/// curried chain is flattened into ONE n-ary HL function, so applying it to fewer than n arguments
+/// is not a call at all. Lowering it as `HL.FSharpCall(score, [available])` is an ARITY MISMATCH,
+/// which HL does not reject: it is simply a wrong number (the missing parameter reads as 0, and
+/// `List.sumBy (score available)` then summed zeros).
+///
+/// Emit the real thing: bind the supplied arguments in the enclosing scope and close over them
+/// with a function of the REMAINING parameters. The body is an inline copy, which is what every
+/// other use of a remembered lambda already is.
+and private tryPartialApplicationOfLocalLambda env (f: FSharpExpr) (args: FSharpExpr list) : HL.Expr option =
+    match stripWrappers f with
+    | Value v ->
+        match env.Lambdas.TryGetValue v with
+        | true, (lambda, _) when curriedArity lambda > args.Length ->
+            // The applied arguments belong to the OUTER scope: lower them before the chain's
+            // parameters are bound.
+            let loweredArgs = args |> List.map (valueOf env)
+            match peelLambdas env lambda with
+            | Some(paramIds, body) when paramIds.Length > loweredArgs.Length ->
+                let appliedIds, restIds = List.splitAt loweredArgs.Length paramIds
+                let fnId = freshIdent "partial"
+                // A captured value crosses into the closure environment, so it travels in its
+                // AGGREGATE-SLOT representation - which BOXES a raw float. Storing raw f64 bits in
+                // a captured slot loses the value (and would lie to the collector). LayoutEmit owns
+                // both halves of the conversion, so the storage and the root mask cannot disagree.
+                let captures =
+                    loweredArgs
+                    |> List.map (fun arg ->
+                        let captureId = freshIdent "partial_capture"
+                        captureId, arg, aggregateSlotExprForShape arg.Shape arg.Expr)
+                let restoreBody =
+                    List.foldBack2
+                        (fun paramId (captureId, (arg: LoweredExpr), _) acc ->
+                            HL.Let([ paramId ], aggregateSlotLoadExprForShape arg.Shape (HL.Var captureId), acc))
+                        appliedIds
+                        captures
+                        body
+                HL.LetRec([ (fnId, restIds, None, restoreBody) ], HL.Var fnId)
+                |> List.foldBack (fun (captureId, _, stored) acc -> HL.Let([ captureId ], stored, acc)) captures
+                |> Some
+            | _ -> None
+        | _ -> None
+    | _ -> None
+
+/// The same under-application, but of a function that is ALREADY materialised as an n-ary HL
+/// function (a `let rec` group). Its body cannot be inlined - it is recursive and it is emitted
+/// once - so eta-expand instead: capture the supplied arguments and call the real function with
+/// them plus the remaining parameters.
+and private tryPartialApplicationOfMaterialisedFunction env (f: FSharpExpr) (args: FSharpExpr list) : HL.Expr option =
+    match stripWrappers f with
+    | Value v ->
+        match env.Arities.TryGetValue v, env.Vars.TryGetValue v with
+        | (true, arity), (true, fnId) when arity > args.Length && not args.IsEmpty ->
+            let loweredArgs = args |> List.map (valueOf env)
+            let captures = loweredArgs |> List.map (fun arg -> freshIdent "partial_capture", arg)
+            let restIds = List.init (arity - args.Length) (fun i -> freshIdent (sprintf "partial_arg%d" i))
+            let partialId = freshIdent "partial"
+            // Captured values travel in their aggregate-slot representation (a raw float is BOXED);
+            // the call restores each one to the representation the callee's parameter expects.
+            let callArgs =
+                (captures |> List.map (fun (captureId, arg) ->
+                    aggregateSlotLoadExprForShape arg.Shape (HL.Var captureId)))
+                @ (restIds |> List.map HL.Var)
+            HL.LetRec([ (partialId, restIds, None, HL.FSharpCall(HL.Var fnId, callArgs)) ], HL.Var partialId)
+            |> List.foldBack
+                (fun (captureId, (arg: LoweredExpr)) acc ->
+                    HL.Let([ captureId ], aggregateSlotExprForShape arg.Shape arg.Expr, acc))
+                captures
+            |> Some
+        | _ -> None
     | _ -> None
 
 // ---------------------------------------------------------------------------
@@ -1134,14 +1234,32 @@ and private valueOf env (e: FSharpExpr) : LoweredExpr = { Expr = lower env e; Sh
 and private applierOf env (fnExpr: FSharpExpr) : Applier =
     fun _expectedReturnShape (args: LoweredExpr list) ->
         // See through FCS's `let action = fun ... in Iterate(action, xs)` indirection to the
-        // lambda itself, so it is inlined here rather than called as a closure.
-        let fnExpr =
-            match stripWrappers fnExpr with
+        // lambda itself, so it is inlined here rather than called as a closure - AND through a
+        // PARTIAL APPLICATION of a curried local function, `List.sumBy (score available)`, whose
+        // already-applied arguments must join the inliner's argument list: `score available elem`
+        // is a full application of the curried chain, and the chain is flattened to one n-ary
+        // function. Without this the partial application lowered to an HL.FSharpCall of the
+        // arity-2 function with ONE argument - an arity mismatch in HL is not an error, it is a
+        // wrong number, and the captured argument read as 0.
+        let rec headAndAppliedArgs e (applied: FSharpExpr list) =
+            match stripWrappers e with
+            | Application(f, _, appliedArgs) -> headAndAppliedArgs f (appliedArgs @ applied)
+            | head -> head, applied
+        let head, appliedArgs = headAndAppliedArgs fnExpr []
+        let inlineTarget =
+            match head with
             | Value v ->
                 match env.Lambdas.TryGetValue v with
-                | true, (lambda, _) -> lambda
-                | _ -> fnExpr
-            | _ -> fnExpr
+                | true, (lambda, _) -> Some lambda
+                | _ -> None
+            | Lambda _ -> Some head
+            | _ -> None
+        // Only an inlinable head justifies lowering the applied arguments here; otherwise the
+        // whole expression goes to the function-value path below, unlowered and untouched.
+        let fnExpr, args =
+            match inlineTarget with
+            | Some lambda -> lambda, (appliedArgs |> List.map (valueOf env)) @ args
+            | None -> fnExpr, args
         // Consume exactly `args.Length` parameters, stepping over the bindings FCS interleaves
         // between the lambdas of a curried, tuple-parameter function (see `hasFurtherLambda`).
         // Each step becomes a Let, in source order, so the inlined body is
@@ -1444,6 +1562,23 @@ and private lowerIntrinsic env (e: FSharpExpr) (op: SymbolKeys.Intrinsic) (objOp
     | SymbolKeys.GetString, [ str; index ] ->
         let s = valueOf env str
         { Expr = lowerStringCharCodeAtValue s.Expr (idx (valueOf env index)); Shape = CharValue }
+
+    // --- Operators.OperatorIntrinsics ----------------------------------------------------------
+    // `a.[i..j]` desugars to GetArraySlice(a, start: int option, finish: int option). The bounds
+    // are built by the desugaring itself, so they are always a literal Some/None right here; the
+    // shared slice emitter takes an INCLUSIVE end and encodes an open upper bound as Int64.MaxValue.
+    | SymbolKeys.GetArraySlice, [ array; startOpt; finishOpt ] ->
+        // The bound is an option of the RESOLVED option entity - the case name alone would let a
+        // user DU case called `Some` through. Same qualification the union arms use.
+        let bound openEnd boundExpr =
+            match stripDebugPoints boundExpr with
+            | NewUnionCase(optionTy, case, caseArgs) ->
+                match entityName (unionEntityOf boundExpr optionTy), case.Name, caseArgs with
+                | (OptionEntity | ValueOptionEntity), ("None" | "ValueNone"), [] -> intLit openEnd
+                | (OptionEntity | ValueOptionEntity), ("Some" | "ValueSome"), [ inner ] -> idx (valueOf env inner)
+                | _ -> bad "array slice bound that is not a literal option"
+            | _ -> bad "array slice bound that is not a literal option"
+        lowerArraySliceValue (valueOf env array) (bound 0L startOpt) (bound Int64.MaxValue finishOpt)
 
     // --- set ----------------------------------------------------------------------------------
     // An F# Set is a cons list in this runtime (see shapeOfFSharpType), so `set xs` is the
@@ -1760,6 +1895,7 @@ let buildEntryMain (entryName: string) (args: HL.Expr list) : HL.Expr =
                 TypeInst = []
                 Lambdas = Dictionary<_, _>(symbolIdentity)
                 LambdaUsedAsValue = HashSet<_>(symbolIdentity)
+                Arities = Dictionary<_, _>(symbolIdentity)
                 Targets = [] }
 
     // Collect every top-level binding by SYMBOL.
