@@ -1,0 +1,198 @@
+#!/usr/bin/env bash
+#
+# THE SWEEP: the three-way correctness gate for the FCS front-ends.
+#
+#   .NET managed  (ground truth)  vs  legacy-compiled  vs  typed-compiled
+#
+# Every row is run on all three legs and their checksums compared. The recipe for a row -
+# managed selector, F# entry point, iteration count, and THE EXACT SOURCE LIST - lives in
+# sweep-rows.tsv next to this script. It used to live nowhere: two agents in a row had to guess
+# the source lists, both guessed wrong, and one concluded the typed leg was "broken" when it had
+# simply been handed the wrong sources. Hence this file.
+#
+# THE INVARIANT THIS GATE ENFORCES:
+#
+#   A row may FAIL LOUDLY. A row may NOT compute a WRONG NUMBER.
+#
+# The typed front-end is incomplete, so it still refuses some rows outright - that is acceptable
+# and is reported as FAIL. What is never acceptable is a leg that returns a checksum which
+# differs from .NET: that is a silent miscompile. Any WRONG row exits non-zero.
+#
+# The legacy front-end is complete and must stay that way: a legacy FAIL is also an error.
+#
+# usage:
+#   sweep.sh                     # all rows, three legs
+#   sweep.sh --row <selector>    # one row
+#   sweep.sh --group <name>      # one source group (setctor | boxmodel)
+#   sweep.sh --legs managed,legacy      # skip the typed leg
+#   sweep.sh --iters <n>         # override the per-row iteration count
+#   sweep.sh --verify-table      # check sweep-rows.tsv still matches Program.fs, then exit
+#
+set -uo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
+DLL="$SCRIPT_DIR/FSharpLayoutCompiler/bin/Debug/net10.0/FSharpLayoutCompiler.dll"
+ROWS="$SCRIPT_DIR/sweep-rows.tsv"
+PROGRAM_FS="$SCRIPT_DIR/FSharpLayoutCompiler/Program.fs"
+
+TIMEOUT_MANAGED="${TIMEOUT_MANAGED:-300}"
+TIMEOUT_COMPILED="${TIMEOUT_COMPILED:-900}"
+
+# ---------------------------------------------------------------------------
+# SOURCE GROUPS - the part that was missing from the tree.
+# Paths are relative to the repo root ($ROOT), exactly as the harness takes them.
+# ---------------------------------------------------------------------------
+sources_for_group() {
+    case "$1" in
+        setctor)
+            # Self-contained: FSharpSetConstructorBench.fs opens nothing but System.
+            echo "experiments/fcs-renderer/src/FSharpSetConstructorBench.fs"
+            ;;
+        boxmodel)
+            # The real engine corpus. Engine.fsproj is resolved through MSBuild
+            # (ProjectResolve): evaluated <Compile> list + full reference closure.
+            echo "engine/Engine.fsproj experiments/fcs-renderer/src/FSharpBoxModelBench.fs"
+            ;;
+        *)
+            printf 'sweep: unknown source group %s\n' "$1" >&2
+            exit 2
+            ;;
+    esac
+}
+
+# ---------------------------------------------------------------------------
+# Anti-drift: sweep-rows.tsv must still agree with Program.fs's dispatch table.
+# A row table that silently rots is how we got here.
+# ---------------------------------------------------------------------------
+verify_table() {
+    local derived expected
+    derived="$(paste -d'	' \
+        <(grep -oP '^\s*\| "\K[a-z0-9-]+(?=" -> Browser\.FSharpSetConstructorBench\.)' "$PROGRAM_FS") \
+        <(grep -oP 'Browser\.FSharpSetConstructorBench\.\K[A-Za-z0-9]+' "$PROGRAM_FS"))"
+    expected="$(grep -v '^#' "$ROWS" | awk -F'\t' '$4=="setctor" {print $1"\t"$2}')"
+    if [[ "$derived" != "$expected" ]]; then
+        printf 'sweep: sweep-rows.tsv is out of sync with Program.fs.\n' >&2
+        diff <(printf '%s\n' "$expected") <(printf '%s\n' "$derived") >&2
+        return 1
+    fi
+    printf 'sweep: row table matches Program.fs (%d setctor rows)\n' "$(printf '%s\n' "$derived" | wc -l)"
+    return 0
+}
+
+FILTER_ROW=""
+FILTER_GROUP=""
+LEGS="managed,legacy,typed"
+ITERS_OVERRIDE=""
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --row)   FILTER_ROW="$2"; shift 2 ;;
+        --group) FILTER_GROUP="$2"; shift 2 ;;
+        --legs)  LEGS="$2"; shift 2 ;;
+        --iters) ITERS_OVERRIDE="$2"; shift 2 ;;
+        --verify-table) verify_table; exit $? ;;
+        *) printf 'sweep: unknown argument %s\n' "$1" >&2; exit 2 ;;
+    esac
+done
+
+[[ -f "$DLL" ]] || { printf 'sweep: missing %s - build FSharpLayoutCompiler first\n' "$DLL" >&2; exit 2; }
+
+verify_table || exit 1
+
+cd "$ROOT"
+
+want_leg() { [[ ",$LEGS," == *",$1,"* ]]; }
+
+csum() { sed -n 's/.*checksum=\([-0-9][0-9]*\).*/\1/p' | tail -n 1; }
+
+# A leg that produced no checksum failed. Summarise WHY, in one line.
+reason() {
+    printf '%s' "$1" \
+        | grep -oiE '(typed-frontend: [^"]{0,60}|[0-9]+ type error\(s\)|Unhandled exception[^\n]{0,50}|System\.[A-Za-z.]*Exception[^\n]{0,50}|failwithf?[^\n]{0,50})' \
+        | tail -n 1 | tr -d '\n' | cut -c1-64
+}
+
+printf '%-52s %-12s %-14s %-14s\n' 'ROW' 'MANAGED' 'LEGACY' 'TYPED'
+printf '%.0s-' {1..96}; printf '\n'
+
+n_green=0; n_typed_fail=0; n_legacy_fail=0; n_wrong=0; n_total=0
+declare -a WRONG_ROWS=() LEGACY_FAIL_ROWS=() TYPED_FAIL_ROWS=()
+
+while IFS=$'\t' read -r selector entry iters group; do
+    [[ -z "${selector:-}" || "$selector" == \#* ]] && continue
+    [[ -n "$FILTER_ROW" && "$selector" != "$FILTER_ROW" ]] && continue
+    [[ -n "$FILTER_GROUP" && "$group" != "$FILTER_GROUP" ]] && continue
+    [[ -n "$ITERS_OVERRIDE" ]] && iters="$ITERS_OVERRIDE"
+
+    read -r -a SOURCES <<< "$(sources_for_group "$group")"
+    n_total=$((n_total + 1))
+
+    MANAGED="-"; LEGACY="-"; TYPED="-"
+
+    if want_leg managed; then
+        MANAGED="$(timeout "$TIMEOUT_MANAGED" dotnet "$DLL" --benchmark-dotnet-layout "$selector" "$iters" 2>&1 | csum)"
+        [[ -z "$MANAGED" ]] && MANAGED="FAIL"
+    fi
+
+    if want_leg legacy; then
+        OUT="$(JS_FSHARP_TYPED_FRONTEND=0 timeout "$TIMEOUT_COMPILED" dotnet "$DLL" \
+                 --benchmark-fsharp-layout-entry-many "$entry" "$iters" "${SOURCES[@]}" 2>&1)"
+        LEGACY="$(printf '%s' "$OUT" | csum)"
+        if [[ -z "$LEGACY" ]]; then
+            LEGACY="FAIL"; LEGACY_REASON="$(reason "$OUT")"
+        fi
+    fi
+
+    if want_leg typed; then
+        OUT="$(JS_FSHARP_TYPED_FRONTEND=1 timeout "$TIMEOUT_COMPILED" dotnet "$DLL" \
+                 --benchmark-fsharp-layout-entry-many "$entry" "$iters" "${SOURCES[@]}" 2>&1)"
+        TYPED="$(printf '%s' "$OUT" | csum)"
+        if [[ -z "$TYPED" ]]; then
+            TYPED="FAIL"; TYPED_REASON="$(reason "$OUT")"
+        fi
+    fi
+
+    # Classify. A checksum that differs from managed is a WRONG ANSWER - the one thing
+    # this gate exists to forbid. A missing checksum is a loud failure.
+    row_wrong=0
+    if [[ "$MANAGED" != "FAIL" && "$MANAGED" != "-" ]]; then
+        [[ "$LEGACY" != "FAIL" && "$LEGACY" != "-" && "$LEGACY" != "$MANAGED" ]] && row_wrong=1
+        [[ "$TYPED"  != "FAIL" && "$TYPED"  != "-" && "$TYPED"  != "$MANAGED" ]] && row_wrong=1
+    fi
+
+    if [[ $row_wrong -eq 1 ]]; then
+        verdict="WRONG"; n_wrong=$((n_wrong + 1)); WRONG_ROWS+=("$selector")
+    elif [[ "$LEGACY" == "FAIL" ]]; then
+        verdict="LEGACY-FAIL"; n_legacy_fail=$((n_legacy_fail + 1)); LEGACY_FAIL_ROWS+=("$selector: ${LEGACY_REASON:-}")
+    elif [[ "$TYPED" == "FAIL" ]]; then
+        verdict="typed-fail"; n_typed_fail=$((n_typed_fail + 1)); TYPED_FAIL_ROWS+=("$selector: ${TYPED_REASON:-}")
+    else
+        verdict="green"; n_green=$((n_green + 1))
+    fi
+
+    printf '%-52s %-12s %-14s %-14s %s\n' "$selector" "$MANAGED" "$LEGACY" "$TYPED" "$verdict"
+done < "$ROWS"
+
+printf '%.0s-' {1..96}; printf '\n'
+printf 'rows=%d  green=%d  typed-FAIL=%d  legacy-FAIL=%d  WRONG=%d\n' \
+    "$n_total" "$n_green" "$n_typed_fail" "$n_legacy_fail" "$n_wrong"
+
+if [[ ${#TYPED_FAIL_ROWS[@]} -gt 0 ]]; then
+    printf '\ntyped leg refuses (loud, acceptable - the front-end is incomplete):\n'
+    printf '  %s\n' "${TYPED_FAIL_ROWS[@]}"
+fi
+if [[ ${#LEGACY_FAIL_ROWS[@]} -gt 0 ]]; then
+    printf '\nLEGACY leg failed (NOT acceptable - the legacy front-end is complete):\n'
+    printf '  %s\n' "${LEGACY_FAIL_ROWS[@]}"
+fi
+if [[ ${#WRONG_ROWS[@]} -gt 0 ]]; then
+    printf '\nWRONG ANSWERS (a leg returned a checksum that differs from .NET):\n'
+    printf '  %s\n' "${WRONG_ROWS[@]}"
+fi
+
+if [[ $n_wrong -gt 0 || $n_legacy_fail -gt 0 ]]; then
+    exit 1
+fi
+printf '\nsweep: zero wrong answers.\n'
+exit 0
