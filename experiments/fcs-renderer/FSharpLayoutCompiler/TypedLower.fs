@@ -21,6 +21,7 @@ open Js.IR
 open Js.IR.Types
 open FSharpLayoutCompiler.LayoutShapes
 open FSharpLayoutCompiler.LayoutEmit
+open FSharpLayoutCompiler.LayoutIntrinsics
 
 module HL = Js.IR.HighLang
 
@@ -151,7 +152,11 @@ let rec shapeOfFSharpType (ty: FSharpType) : ValueShape =
         match args () with
         | k :: v :: _ -> TypedMapValue(k, v)
         | _ -> MapValue
-    | "Microsoft.FSharp.Collections.FSharpSet`1" -> HashSetValue(arg0 ())
+    // An F# Set is NOT a HashSetValue: HashSetValue is the BCL System.Collections.Generic.HashSet
+    // (an array-backed resize array). The runtime representation of an F# Set in this compiler is
+    // a CONS LIST - `set [...]` lowers to a seq->list conversion and Set.contains to a list scan
+    // (LayoutIntrinsics.lowerCollectionContainsValue) - so the shape must say so.
+    | "Microsoft.FSharp.Collections.FSharpSet`1" -> ListValue(arg0 ())
     | "System.Collections.Generic.List`1" -> ResizeArrayValue(arg0 ())
     | "System.Collections.Generic.Dictionary`2"
     | "System.Collections.Concurrent.ConcurrentDictionary`2" ->
@@ -211,6 +216,21 @@ type private Env =
     { Vars: Dictionary<FSharpMemberOrFunctionOrValue, Ident.Ident>
       /// Top-level corpus bindings, by symbol.
       Tops: Dictionary<FSharpMemberOrFunctionOrValue, Ident.Ident>
+      /// Which of those are top-level VALUES rather than functions. A reference to one arrives
+      /// as a zero-argument Call (`voidTags` is `Call(None, voidTags, [], [], [])`, not a Value),
+      /// and emitting that as an HL.FSharpCall would call a cons list as if it were a function.
+      TopValues: HashSet<FSharpMemberOrFunctionOrValue>
+      /// `let f = <lambda>` bindings, with the identifier reserved for f.
+      ///
+      /// FCS introduces these on its own: `xs |> List.iteri (fun i x -> ...)` arrives as
+      /// `let action = fun i x -> ... in IterateIndexed(action, xs)`. If we emitted the closure,
+      /// every mutable local it captures would be BOXED, and the intrinsic emitter would call it
+      /// through a closure instead of inlining its body - which is both slower than the legacy
+      /// front-end and trips ClosureConvert's stale-read/write invariants. So the lambda is
+      /// remembered instead, inlined at every higher-order intrinsic site, and the binding is
+      /// only materialised if f is genuinely used as a VALUE somewhere.
+      Lambdas: Dictionary<FSharpMemberOrFunctionOrValue, FSharpExpr * Ident.Ident>
+      LambdaUsedAsValue: HashSet<FSharpMemberOrFunctionOrValue>
       /// The enclosing DecisionTree's targets. T3 inlines a target at every
       /// DecisionTreeSuccess (duplicating it); sharing them as join points is T5.
       mutable Targets: (FSharpMemberOrFunctionOrValue list * FSharpExpr) list }
@@ -330,6 +350,17 @@ let rec stripDebugPoints (e: FSharpExpr) =
     | DebugPoint(_, inner) -> stripDebugPoints inner
     | _ -> e
 
+/// Strip everything that does NOT change the value representation. A Coerce belongs here: it is
+/// a no-op at this level (`lower` drops it), so the SHAPE of a coerced expression is the shape of
+/// what is underneath. Reading the shape off the Coerce instead would claim, for `set [...]`,
+/// that a seq (resize array) was emitted where a cons list actually was.
+let rec stripWrappers (e: FSharpExpr) =
+    match e with
+    | DebugPoint(_, inner) -> stripWrappers inner
+    | Coerce(_, inner) -> stripWrappers inner
+    | TypeLambda(_, inner) -> stripWrappers inner
+    | _ -> e
+
 let private unsupported (what: string) (e: FSharpExpr) : HL.Expr =
     let r = e.Range
     failwithf "typed-lower: unsupported %s at %s(%d,%d)" what r.FileName r.StartLine r.StartColumn
@@ -435,9 +466,31 @@ let rec private lower (env: Env) (expr: FSharpExpr) : HL.Expr =
         match env.Vars.TryGetValue v with
         | true, id -> HL.Var id
         | _ ->
-            match env.Tops.TryGetValue v with
-            | true, id -> HL.Var id
-            | _ -> unsupported (sprintf "unbound value '%s'" v.FullName) e
+            match env.Lambdas.TryGetValue v with
+            | true, (_, id) ->
+                // Used as a value, so the binding really does have to be materialised.
+                env.LambdaUsedAsValue.Add v |> ignore
+                HL.Var id
+            | _ ->
+                match env.Tops.TryGetValue v with
+                | true, id -> HL.Var id
+                | _ -> unsupported (sprintf "unbound value '%s'" v.FullName) e
+
+    // A let-bound LAMBDA is remembered, not emitted (see Env.Lambdas). It is inlined at every
+    // higher-order intrinsic site, and a binding is only materialised if the body uses it as a
+    // value - in which case it must be a LetRec, because writing a closure into the boxed var
+    // that a plain Let would produce trips ClosureConvert's "stale write of boxed var".
+    | Let((v, bind, _), body) when (match stripWrappers bind with Lambda _ -> true | _ -> false) ->
+        let lambda = stripWrappers bind
+        let id = freshIdent v.CompiledName
+        env.Lambdas[v] <- (lambda, id)
+        let loweredBody = lower env body
+        if env.LambdaUsedAsValue.Contains v then
+            match peelLambdas env lambda with
+            | Some(paramIds, lambdaBody) -> HL.LetRec([ (id, paramIds, None, lambdaBody) ], loweredBody)
+            | None -> unsupported "let-bound lambda" e
+        else
+            loweredBody
 
     | Let((v, bind, _), body) ->
         let id = freshIdent v.CompiledName
@@ -815,6 +868,27 @@ and private nodeKindName (e: FSharpExpr) =
     | AddressOf _ -> "AddressOf"
     | AddressSet _ -> "AddressSet"
     | Quote _ -> "Quote"
+    | Application _ -> "Application"
+    | Call _ -> "Call"
+    | Const _ -> "Const"
+    | Value _ -> "Value"
+    | ValueSet _ -> "ValueSet"
+    | Let _ -> "Let"
+    | Sequential _ -> "Sequential"
+    | IfThenElse _ -> "IfThenElse"
+    | Lambda _ -> "Lambda"
+    | WhileLoop _ -> "WhileLoop"
+    | Coerce _ -> "Coerce"
+    | TypeLambda _ -> "TypeLambda"
+    | NewDelegate _ -> "NewDelegate"
+    | NewAnonRecord _ -> "NewAnonRecord"
+    | AnonRecordGet _ -> "AnonRecordGet"
+    | TupleGet _ -> "TupleGet"
+    | NewTuple _ -> "NewTuple"
+    | BaseValue _ -> "BaseValue"
+    | ThisValue _ -> "ThisValue"
+    | DefaultValue _ -> "DefaultValue"
+    | Const _ -> "Const"
     | _ -> "unknown-node"
 
 and private lowerConst (value: obj) (ty: FSharpType) (e: FSharpExpr) : HL.Expr =
@@ -838,14 +912,64 @@ and private lowerConst (value: obj) (ty: FSharpType) (e: FSharpExpr) : HL.Expr =
         if (shapeOfFSharpType ty) = int32Shape then unitLit
         else unsupported (sprintf "constant of type %O" (value.GetType())) e
 
-and private lowerCall env (e: FSharpExpr) (objOpt: FSharpExpr option) (mfv: FSharpMemberOrFunctionOrValue) (args: FSharpExpr list) : HL.Expr =
-    let loweredArgs = args |> List.map (lower env)
+/// An expression's shape. Wrappers that do not change the VALUE REPRESENTATION are stripped
+/// first: `lower` strips them too, so taking the type off the unstripped node would describe a
+/// value nobody emitted (`set [...]` coerces its list argument to `seq`, and reading the shape
+/// off the Coerce would claim a resize-array where a cons list was emitted).
+and private shapeOf (e: FSharpExpr) = shapeOfFSharpType (stripWrappers e).Type
 
-    // 1. A call to a corpus function: symbol-keyed, so shadowing is a non-issue.
+/// An already-lowered value: HL expression + the checker's shape for it. This is the currency of
+/// every emitter in LayoutIntrinsics, and the typed front-end can mint it exactly.
+and private valueOf env (e: FSharpExpr) : LoweredExpr = { Expr = lower env e; Shape = shapeOf e }
+
+/// The Applier for a function ARGUMENT of a higher-order intrinsic (List.map's `f`).
+///
+/// A literal lambda is INLINED - its parameters are bound to the already-lowered arguments the
+/// emitter hands us - so the emitted loop body is the same shape as the legacy front-end's.
+/// Anything else is a function value and is called generically.
+and private applierOf env (fnExpr: FSharpExpr) : Applier =
+    fun _expectedReturnShape (args: LoweredExpr list) ->
+        // See through FCS's `let action = fun ... in Iterate(action, xs)` indirection to the
+        // lambda itself, so it is inlined here rather than called as a closure.
+        let fnExpr =
+            match stripWrappers fnExpr with
+            | Value v ->
+                match env.Lambdas.TryGetValue v with
+                | true, (lambda, _) -> lambda
+                | _ -> fnExpr
+            | _ -> fnExpr
+        let rec peel acc e =
+            match stripWrappers e with
+            | Lambda(p, body) -> peel (p :: acc) body
+            | body -> List.rev acc, body
+        match peel [] fnExpr with
+        | ps, body when not ps.IsEmpty && ps.Length = args.Length ->
+            let ids =
+                ps
+                |> List.map (fun p ->
+                    let id = freshIdent p.CompiledName
+                    env.Vars[p] <- id
+                    id)
+            let bodyExpr = lower env body
+            { Expr = List.foldBack2 (fun id (a: LoweredExpr) acc -> HL.Let([ id ], a.Expr, acc)) ids args bodyExpr
+              Shape = shapeOf body }
+        | _ ->
+            let fn = valueOf env fnExpr
+            let ret =
+                match fn.Shape with
+                | FunctionValue(_, r) -> r
+                | _ -> UnknownValue
+            { Expr = HL.FSharpCall(fn.Expr, args |> List.map (fun a -> a.Expr)); Shape = ret }
+
+and private lowerCall env (e: FSharpExpr) (objOpt: FSharpExpr option) (mfv: FSharpMemberOrFunctionOrValue) (args: FSharpExpr list) : HL.Expr =
+    // 1. A call to a corpus binding: symbol-keyed, so shadowing is a non-issue.
     match env.Tops.TryGetValue mfv with
+    | true, id when env.TopValues.Contains mfv && args.IsEmpty && objOpt.IsNone ->
+        // A top-level VALUE, not a function: it is Let-bound once, so read it.
+        HL.Var id
     | true, id ->
         let recv = objOpt |> Option.map (lower env) |> Option.toList
-        HL.FSharpCall(HL.Var id, recv @ loweredArgs)
+        HL.FSharpCall(HL.Var id, recv @ (args |> List.map (lower env)))
     | _ ->
 
     // 2. A primitive operator from FSharp.Core.
@@ -864,14 +988,27 @@ and private lowerCall env (e: FSharpExpr) (objOpt: FSharpExpr option) (mfv: FSha
 
     let argShape =
         match args with
-        | a :: _ -> shapeOfFSharpType (stripDebugPoints a).Type
+        | a :: _ -> shapeOf a
         | [] -> UnknownValue
 
-    if isCoreOperators && intBinaryOps.ContainsKey name && (match argShape with IntValue _ -> true | _ -> false) then
-        HL.FSharpOp(HL.FSharpIntBinary(widthOf argShape, isUnsignedShape argShape, intBinaryOps[name]), loweredArgs)
-    elif isCoreOperators && compareOps.ContainsKey name && (match argShape with IntValue _ | CharValue -> true | _ -> false) then
-        HL.FSharpOp(HL.FSharpIntCompare(widthOf argShape, isUnsignedShape argShape, compareOps[name]), loweredArgs)
-    elif isCoreOperators && intBinaryOps.ContainsKey name && (match argShape with FloatValue | RawFloat64Value -> true | _ -> false) then
+    let isScalarInt =
+        match argShape with
+        | IntValue _ -> true
+        | _ -> false
+    let isScalarIntish =
+        match argShape with
+        | IntValue _ | CharValue | EnumValue _ -> true
+        | _ -> false
+    let isScalarFloat =
+        match argShape with
+        | FloatValue | RawFloat64Value -> true
+        | _ -> false
+
+    if isCoreOperators && intBinaryOps.ContainsKey name && isScalarInt then
+        HL.FSharpOp(HL.FSharpIntBinary(widthOf argShape, isUnsignedShape argShape, intBinaryOps[name]), args |> List.map (lower env))
+    elif isCoreOperators && compareOps.ContainsKey name && isScalarIntish then
+        HL.FSharpOp(HL.FSharpIntCompare(widthOf argShape, isUnsignedShape argShape, compareOps[name]), args |> List.map (lower env))
+    elif isCoreOperators && intBinaryOps.ContainsKey name && isScalarFloat then
         let op =
             match name with
             | "op_Addition" -> HL.FloatAdd
@@ -879,31 +1016,397 @@ and private lowerCall env (e: FSharpExpr) (objOpt: FSharpExpr option) (mfv: FSha
             | "op_Multiply" -> HL.FloatMul
             | "op_Division" -> HL.FloatDiv
             | _ -> failwithf "typed-lower: unsupported float operator %s" name
-        HL.FSharpOp(HL.FSharpFloatBinary op, loweredArgs)
-    elif isCoreOperators && compareOps.ContainsKey name && (match argShape with FloatValue | RawFloat64Value -> true | _ -> false) then
-        HL.FSharpOp(HL.FSharpFloatCompare compareOps[name], loweredArgs)
+        HL.FSharpOp(HL.FSharpFloatBinary op, args |> List.map (lower env))
+    elif isCoreOperators && compareOps.ContainsKey name && isScalarFloat then
+        HL.FSharpOp(HL.FSharpFloatCompare compareOps[name], args |> List.map (lower env))
+    elif isCoreOperators && (name = "op_Equality" || name = "op_Inequality") then
+        // STRUCTURAL equality on everything that is not a scalar (strings, records, unions,
+        // options, tuples, lists) - eqExpr is the one definition, shared with the legacy path.
+        match args |> List.map (valueOf env) with
+        | [ left; right ] -> if name = "op_Equality" then eqExpr left right else neqExpr left right
+        | _ -> unsupported (sprintf "'%s' expects two arguments" name) e
+    elif isCoreOperators && compareOps.ContainsKey name then
+        // ORDERING on a non-scalar (a string, most often). numericCompare is the shared emitter;
+        // the second argument is the float comparison code the legacy front-end uses.
+        let floatCode =
+            match compareOps[name] with
+            | Lt -> 0L
+            | Le -> 1L
+            | Gt -> 2L
+            | Ge -> 3L
+            | _ -> failwithf "typed-lower: '%s' is not an ordering comparison" name
+        match args |> List.map (valueOf env) with
+        | [ left; right ] -> (numericCompare (ICmp(W64, compareOps[name])) floatCode [ left; right ]).Expr
+        | _ -> unsupported (sprintf "'%s' expects two arguments" name) e
     elif isCoreOperators && scalarConversions.ContainsKey name then
         // Scalar conversions (`int64 x`, `float x`, ...) belong with the primitives above:
         // like the operators they are FSharp.Core symbols with no corpus body to call.
-        match loweredArgs with
+        match args |> List.map (lower env) with
         | [ arg ] -> convertScalar argShape scalarConversions[name] arg
         | _ -> unsupported (sprintf "conversion '%s' expects one argument" name) e
     else
 
-    // 3. The first two entries of the T4 symbol table: `.Length`, dispatched on the RECEIVER's
-    // checker-resolved shape rather than on the member's name. Both route into emitters that
-    // now live in the shared LayoutEmit, so there is one definition, not a copy.
-    let receiverShape =
-        objOpt |> Option.map (fun o -> shapeOfFSharpType (stripDebugPoints o).Type)
+    // 3. THE SYMBOL TABLE. One (entity, compiledName) lookup replaces the whole gate machinery.
+    match SymbolKeys.tryFind entity name with
+    | Some op -> (lowerIntrinsic env e op objOpt args).Expr
+    | None ->
 
-    match name, receiverShape, objOpt |> Option.map (lower env) with
-    | "get_Length", Some StringValue, Some recv -> fsharpStringLengthValue recv
-    | "get_Length", Some(ListValue _), Some recv -> lowerListLengthValue recv
+    // 4. An instance member. The property getters go through the SHARED shape-keyed property
+    // emitter (tryLowerTypedFSharpPropertyGet), so `.Length` on a string, a list, an array and a
+    // ResizeArray are one definition rather than four.
+    match objOpt with
+    | Some receiverExpr when name.StartsWith "get_" ->
+        let receiver = valueOf env receiverExpr
+        match tryLowerTypedFSharpPropertyGet receiver (name.Substring 4) with
+        | Some lowered -> lowered.Expr
+        | None -> unsupported (sprintf "property '%s.%s'" entity name) e
     | _ ->
-        // 3. Everything else - FSharp.Core collections, BCL, printf, ... - is a T4 job:
-        // one (entityFullName, compiledName) -> operation table routing into the existing
-        // intrinsic emitters. Until then, fail loudly rather than miscompile.
-        unsupported (sprintf "call to '%s.%s' (symbol-keyed intrinsics are T4)" entity name) e
+        unsupported (sprintf "call to '%s.%s' (no symbol-table entry)" entity name) e
+
+// ---------------------------------------------------------------------------
+// The intrinsic router. Every arm hands off to an emitter that lives in the SHARED
+// LayoutIntrinsics - there are no bodies here, only the argument marshalling that the exact
+// checker types make possible. Anything unmapped is a LOUD failure, never a guess.
+// ---------------------------------------------------------------------------
+
+and private lowerIntrinsic env (e: FSharpExpr) (op: SymbolKeys.Intrinsic) (objOpt: FSharpExpr option) (args: FSharpExpr list) : LoweredExpr =
+    let vals () = args |> List.map (valueOf env)
+    let bad what =
+        failwithf
+            "typed-lower: %s for %A with %d args at %s(%d,%d)"
+            what op args.Length e.Range.FileName e.Range.StartLine e.Range.StartColumn
+    let unit_ = { Expr = unitLit; Shape = int32Shape }
+    let resultShape = shapeOfFSharpType e.Type
+    let idx (v: LoweredExpr) = coerceIntExpr W64 v.Expr v.Shape
+
+    match op, args with
+    // --- pipes and composition: pure applications, no runtime object at all ------------------
+    | SymbolKeys.OpPipeRight, [ x; f ] -> applierOf env f resultShape [ valueOf env x ]
+    | SymbolKeys.OpPipeLeft, [ f; x ] -> applierOf env f resultShape [ valueOf env x ]
+    | SymbolKeys.OpPipeRight2, [ x; y; f ] -> applierOf env f resultShape [ valueOf env x; valueOf env y ]
+    | SymbolKeys.OpComposeRight, _
+    | SymbolKeys.OpComposeLeft, _ -> bad "composition is not lowered (T5)"
+
+    | SymbolKeys.OpIdentity, [ x ] -> valueOf env x
+    | SymbolKeys.OpIgnore, [ x ] -> { Expr = HL.Seq((valueOf env x).Expr, unitLit); Shape = int32Shape }
+    | SymbolKeys.OpNot, [ x ] ->
+        let v = valueOf env x
+        { Expr = HL.Op(ICmp(W64, Eq), [ v.Expr; intLit 0L ]); Shape = int32Shape }
+    // Tuple slots hold RAW ints and BOXED raw floats, so the projection has to go back through
+    // the slot-load transform - exactly as the TupleGet node does.
+    | SymbolKeys.OpFst, [ x ] ->
+        let v = valueOf env x
+        { Expr = aggregateSlotLoadExprForShape resultShape (fsharpPackedFieldGetUnchecked v.Expr 0L); Shape = resultShape }
+    | SymbolKeys.OpSnd, [ x ] ->
+        let v = valueOf env x
+        { Expr = aggregateSlotLoadExprForShape resultShape (fsharpPackedFieldGetUnchecked v.Expr 1L); Shape = resultShape }
+
+    | SymbolKeys.OpAppend, [ left; right ] ->
+        match tryLowerListAppendValues (valueOf env left) (valueOf env right) with
+        | Some lowered -> lowered
+        | None -> bad "(@) on a non-list"
+
+    | SymbolKeys.ListIndexed, [ source ] -> lowerListIndexedValue (valueOf env source)
+
+    // The empty collections. F# Set and Map are cons lists here, so both are the immediate 0 -
+    // exactly what the legacy front-end emits for Set.empty / Map.empty.
+    | SymbolKeys.CollectionEmpty SymbolKeys.ListModule, [] -> { Expr = listNilValue; Shape = resultShape }
+    | SymbolKeys.SetEmpty, [] -> { Expr = listNilValue; Shape = resultShape }
+    | SymbolKeys.MapEmpty, [] -> { Expr = listNilValue; Shape = resultShape }
+    | SymbolKeys.CollectionEmpty SymbolKeys.ArrayModule, [] ->
+        { Expr = call "fsharp_array_alloc_root" [ tagInt64ForHiddenSlot (intLit 0L) ]; Shape = resultShape }
+    | SymbolKeys.CollectionEmpty SymbolKeys.SeqModule, [] ->
+        { Expr = fsharpBuiltin "fsharp_resize_array_new" []; Shape = resultShape }
+
+    | SymbolKeys.OpUnaryNegation, [ x ] ->
+        let v = valueOf env x
+        match v.Shape with
+        | FloatValue
+        | RawFloat64Value ->
+            { Expr = HL.FSharpOp(HL.FSharpFloatBinary HL.FloatSub, [ HL.Lit(HL.LFloat 0.0); v.Expr ]); Shape = v.Shape }
+        | IntValue(w, s) ->
+            let unsigned = (s = Unsigned)
+            { Expr = HL.FSharpOp(HL.FSharpIntBinary(w, unsigned, HL.IntSub), [ intLit 0L; v.Expr ]); Shape = v.Shape }
+        | _ -> bad "unary negation on a non-numeric shape"
+
+    | SymbolKeys.OpCharIs p, [ x ] -> lowerResolvedFSharpCharPredicateValue p (valueOf env x)
+    | SymbolKeys.OpCharCase c, [ x ] -> lowerResolvedFSharpCharCaseConversionValue c (valueOf env x)
+
+    | SymbolKeys.OpUnaryFloatMath m, [ x ] -> lowerUnaryFloatMathValue m (valueOf env x)
+    | SymbolKeys.OpBinaryFloatMath m, [ x; y ] -> lowerBinaryFloatMathValue m (valueOf env x) (valueOf env y)
+    | SymbolKeys.OpSqrt, [ x ] ->
+        let v = valueOf env x
+        if useFSharpRawFloatIntrinsics () then lowerUnaryFloatMathValue HL.FloatMathSqrt v
+        else { Expr = call "fsharp_float_sqrt" [ toFloatValue v ]; Shape = FloatValue }
+    | SymbolKeys.OpFloor, [ x ] -> lowerUnaryFloatMathValue HL.FloatMathFloor (valueOf env x)
+    | SymbolKeys.OpCeiling, [ x ] -> lowerUnaryFloatMathValue HL.FloatMathCeil (valueOf env x)
+    | SymbolKeys.OpRound, [ x ] -> lowerMathRoundValue (valueOf env x)
+    | SymbolKeys.OpTruncate, [ x ] -> lowerMathTruncateValue (valueOf env x)
+    | SymbolKeys.OpAbs, [ x ] ->
+        let v = valueOf env x
+        if isFloatShape v.Shape then lowerUnaryFloatMathValue HL.FloatMathAbs v else numericAbs v
+
+    // failwith: this pipeline has no exceptions, and the legacy front-end lowers it to the
+    // constant 0 without even evaluating the message. Mirrored exactly.
+    | SymbolKeys.OpFailWith, _ -> { Expr = intLit 0L; Shape = int32Shape }
+    | SymbolKeys.OpInvalidArg, _ -> lowerInvalidArgValue (vals ())
+
+    | SymbolKeys.OpGenericMax, [ a; b ] -> numericMinMax (ICmp(W64, Gt)) 2L [ valueOf env a; valueOf env b ]
+    | SymbolKeys.OpGenericMin, [ a; b ] -> numericMinMax (ICmp(W64, Lt)) 0L [ valueOf env a; valueOf env b ]
+    | SymbolKeys.OpGenericCompare, [ a; b ] -> numericCompare3Way [ valueOf env a; valueOf env b ]
+    | SymbolKeys.OpToString, [ x ] ->
+        let v = valueOf env x
+        match v.Shape with
+        | StringValue -> v
+        | _ ->
+            match tryFSharpStringOfValue v with
+            | Some expr -> { Expr = expr; Shape = StringValue }
+            | None -> bad "string conversion"
+
+    | SymbolKeys.OpDefaultArg, [ opt; fallback ] -> lowerOptionDefaultValue (valueOf env fallback) (valueOf env opt)
+
+    // --- LanguagePrimitives.IntrinsicFunctions ------------------------------------------------
+    | SymbolKeys.GetArray, [ array; index ] ->
+        let a = valueOf env array
+        { Expr = arrayGetForShape a.Shape a.Expr (idx (valueOf env index)); Shape = arrayElementShape a.Shape }
+    | SymbolKeys.SetArray, [ array; index; value ] ->
+        let a = valueOf env array
+        { Expr = HL.Seq(arraySetForShape a.Shape a.Expr (idx (valueOf env index)) (valueOf env value), unitLit)
+          Shape = int32Shape }
+    | SymbolKeys.GetString, [ str; index ] ->
+        let s = valueOf env str
+        { Expr = lowerStringCharCodeAtValue s.Expr (idx (valueOf env index)); Shape = CharValue }
+
+    // --- set ----------------------------------------------------------------------------------
+    // An F# Set is a cons list in this runtime (see shapeOfFSharpType), so `set xs` is the
+    // seq->list conversion and Set.contains is the list scan. Both emitters are shared.
+    | SymbolKeys.CreateSet, [ source ] ->
+        match tryLowerSeqToListConversionValue (valueOf env source) with
+        | Some lowered -> lowered
+        | None -> bad "set: source is not a sequence"
+    | SymbolKeys.SetOp FSharpSetOfList, [ source ] ->
+        match tryLowerListToListConversionValue (valueOf env source) with
+        | Some lowered -> lowered
+        | None -> bad "Set.ofList: source is not a list"
+    | SymbolKeys.SetOp FSharpSetContains, [ item; source ] ->
+        match tryLowerCollectionContainsValue true false (valueOf env item) (valueOf env source) with
+        | Some lowered -> lowered
+        | None -> bad "Set.contains"
+    | SymbolKeys.SetOp FSharpSetAdd, [ item; source ] -> lowerSetAddValue (valueOf env item) (valueOf env source)
+    | SymbolKeys.SetOp FSharpSetExists, [ f; source ] -> lowerListPredicateFoldValue (applierOf env f) (valueOf env source) true
+    | SymbolKeys.SetOp FSharpSetForall, [ f; source ] -> lowerListPredicateFoldValue (applierOf env f) (valueOf env source) false
+
+    // --- option -------------------------------------------------------------------------------
+    | SymbolKeys.OptionOp FSharpOptionIsSome, [ x ] ->
+        { Expr = privateOptionSomeTest (valueOf env x).Expr; Shape = int32Shape }
+    | SymbolKeys.OptionOp FSharpOptionIsNone, [ x ] ->
+        { Expr = HL.Op(ICmp(W64, Eq), [ privateOptionSomeTest (valueOf env x).Expr; intLit 0L ]); Shape = int32Shape }
+    | SymbolKeys.OptionOp FSharpOptionGet, [ x ] ->
+        let v = valueOf env x
+        let elem = optionElementShape v.Shape
+        { Expr = aggregateSlotLoadExprForShape elem (lowerOptionGetValue v.Expr); Shape = elem }
+    | SymbolKeys.OptionDefaultValue, [ fallback; x ] -> lowerOptionDefaultValue (valueOf env fallback) (valueOf env x)
+    | SymbolKeys.OptionOp FSharpOptionDefaultWith, [ f; x ] ->
+        let v = valueOf env x
+        let elem = optionElementShape v.Shape
+        let fallback = applierOf env f elem [ unit_ ]
+        let optionId = freshIdent "option_default_with"
+        { Expr =
+            HL.Let(
+                [ optionId ],
+                v.Expr,
+                HL.IfRawBool(
+                    privateOptionSomeTest (HL.Var optionId),
+                    aggregateSlotLoadExprForShape elem (lowerOptionGetValue (HL.Var optionId)),
+                    fallback.Expr))
+          Shape = elem }
+    | SymbolKeys.OptionOp FSharpOptionOrElse, [ fallback; x ] -> lowerOptionOrElseValue (valueOf env fallback) (valueOf env x)
+    | SymbolKeys.OptionOp FSharpOptionFlatten, [ x ] -> lowerOptionFlattenValue (valueOf env x)
+    | SymbolKeys.OptionOp FSharpOptionToList, [ x ] -> lowerOptionToListValue (valueOf env x)
+    | SymbolKeys.OptionOp FSharpOptionMap, [ f; x ] -> lowerOptionMapValue (applierOf env f) (valueOf env x)
+    | SymbolKeys.OptionOp FSharpOptionBind, [ f; x ] -> lowerOptionBindValue (applierOf env f) (valueOf env x)
+
+    // --- map ----------------------------------------------------------------------------------
+    | SymbolKeys.MapOp FSharpMapTryFind, [ key; source ] ->
+        let src = valueOf env source
+        let found = lowerMapTryFindListValue (valueOf env key) src
+        { found with Shape = mapTryFindResultShape src.Shape }
+    | SymbolKeys.MapOp FSharpMapFind, [ key; source ] ->
+        let src = valueOf env source
+        let found = lowerMapTryFindListValue (valueOf env key) src
+        let _, valueShape = mapKeyValueShapes src.Shape
+        { Expr = aggregateSlotLoadExprForShape valueShape (lowerOptionGetValue found.Expr); Shape = valueShape }
+    | SymbolKeys.MapOp FSharpMapContainsKey, [ key; source ] ->
+        let src = valueOf env source
+        let found = lowerMapTryFindListValue (valueOf env key) src
+        let foundId = freshIdent "map_contains_key"
+        { Expr = HL.Let([ foundId ], found.Expr, privateOptionSomeTest (HL.Var foundId)); Shape = int32Shape }
+    | SymbolKeys.MapOp FSharpMapAdd, [ key; value; source ] ->
+        lowerMapAddValue (valueOf env key) (valueOf env value) (valueOf env source)
+    | SymbolKeys.MapOp FSharpMapRemove, [ key; source ] -> lowerMapRemoveKeyValue (valueOf env key) (valueOf env source)
+    | SymbolKeys.MapOp FSharpMapIsEmpty, [ source ] ->
+        { Expr = lowerIsEmptyValue (valueOf env source); Shape = int32Shape }
+    | SymbolKeys.MapOp FSharpMapOfList, [ source ] ->
+        match tryLowerListToListConversionValue (valueOf env source) with
+        | Some lowered -> { lowered with Shape = resultShape }
+        | None -> bad "Map.ofList"
+    | SymbolKeys.MapOp FSharpMapToSeq, [ source ] -> { valueOf env source with Shape = resultShape }
+    | SymbolKeys.MapOp FSharpMapMap, [ f; source ] -> lowerMapMapValue (applierOf env f) (valueOf env source)
+    | SymbolKeys.MapOp FSharpMapFold, [ f; state; source ] ->
+        lowerMapFoldValue (applierOf env f) (valueOf env state) (valueOf env source)
+
+    // --- string module ------------------------------------------------------------------------
+    | SymbolKeys.StringModuleOp FSharpStringConcat, [ sep; source ] ->
+        match tryLowerStringConcatValue (valueOf env sep) (valueOf env source) with
+        | Some lowered -> lowered
+        | None -> bad "String.concat"
+    | SymbolKeys.StringModuleOp FSharpStringFilter, [ f; source ] ->
+        lowerStringFilterValue (applierOf env f) (valueOf env source)
+
+    // --- collection modules -------------------------------------------------------------------
+    | SymbolKeys.CollectionToList _, [ source ]
+    | SymbolKeys.CollectionOfSeq SymbolKeys.ListModule, [ source ]
+    | SymbolKeys.CollectionOfArray SymbolKeys.ListModule, [ source ] ->
+        match tryLowerSeqToListConversionValue (valueOf env source) with
+        | Some lowered -> lowered
+        | None -> bad "toList"
+    | SymbolKeys.CollectionToArray _, [ source ]
+    | SymbolKeys.CollectionOfSeq SymbolKeys.ArrayModule, [ source ]
+    | SymbolKeys.CollectionOfList SymbolKeys.ArrayModule, [ source ] ->
+        match tryLowerSeqToArrayConversionValue (valueOf env source) with
+        | Some expr -> { Expr = expr; Shape = resultShape }
+        | None -> bad "toArray"
+    | SymbolKeys.CollectionOfList SymbolKeys.SeqModule, [ source ]
+    | SymbolKeys.CollectionOfArray SymbolKeys.SeqModule, [ source ]
+    | SymbolKeys.CollectionOfSeq SymbolKeys.SeqModule, [ source ]
+    | SymbolKeys.CollectionOfList SymbolKeys.ListModule, [ source ]
+    | SymbolKeys.CollectionOfArray SymbolKeys.ArrayModule, [ source ] -> valueOf env source
+
+    | SymbolKeys.ListItem, [ index; source ] ->
+        let src = valueOf env source
+        { Expr = lowerListItemValue src.Expr (idx (valueOf env index)); Shape = arrayElementShape src.Shape }
+    | SymbolKeys.ListTryItem, [ index; source ] -> lowerListTryItemValue (idx (valueOf env index)) (valueOf env source)
+    | SymbolKeys.ListTail, [ source ] ->
+        let src = valueOf env source
+        { Expr = listTailUnchecked src.Expr; Shape = src.Shape }
+    | SymbolKeys.ListSingleton, [ item ] ->
+        let v = valueOf env item
+        { Expr = listConsWithHeadShape v.Expr listNilValue v.Shape; Shape = ListValue v.Shape }
+    | SymbolKeys.ArrayZeroCreate, [ length ] ->
+        let elem = arrayElementShape resultShape
+        lowerArrayCreateValue elem (valueOf env length) { Expr = intLit 0L; Shape = elem }
+    | SymbolKeys.ArrayCreate, [ length; value ] ->
+        lowerArrayCreateValue (arrayElementShape resultShape) (valueOf env length) (valueOf env value)
+
+    | SymbolKeys.CollectionConcat _, [ source ] ->
+        let src = valueOf env source
+        match resultShape with
+        | ArrayValue _ ->
+            match tryLowerArrayConcatValue src with
+            | Some lowered -> lowered
+            | None -> bad "Array.concat"
+        | _ -> lowerListConcatValue src
+
+    | SymbolKeys.CollectionOp(_, collOp), _ -> lowerCollectionOp env e collOp resultShape args
+
+    | _ -> bad "no lowering"
+
+/// The List/Array/Seq module operations. The SOURCE module is not consulted: the checker gives
+/// the exact argument shape (cons list vs array vs seq) and the exact result type, and every
+/// emitter below dispatches on those - which is precisely what the legacy front-end had to guess.
+and private lowerCollectionOp env (e: FSharpExpr) (op: FSharpCollectionOperation) (resultShape: ValueShape) (args: FSharpExpr list) : LoweredExpr =
+    let bad what =
+        failwithf
+            "typed-lower: %s for %A with %d args at %s(%d,%d)"
+            what op args.Length e.Range.FileName e.Range.StartLine e.Range.StartColumn
+    let expect (o: LoweredExpr option) what =
+        match o with
+        | Some lowered -> lowered
+        | None -> bad what
+    let wantsArray =
+        match resultShape with
+        | ArrayValue _ -> true
+        | _ -> false
+    let resultElem = arrayElementShape resultShape
+
+    match op, args with
+    | FSharpCollectionLength, [ source ] -> { Expr = lowerLengthValue (valueOf env source); Shape = int32Shape }
+    | FSharpCollectionIsEmpty, [ source ] -> { Expr = lowerIsEmptyValue (valueOf env source); Shape = int32Shape }
+    | FSharpCollectionHead, [ source ] -> expect (tryLowerCollectionHeadValue (valueOf env source)) "head"
+    | FSharpCollectionTryHead, [ source ] -> expect (tryLowerCollectionTryHeadValue (valueOf env source)) "tryHead"
+    | FSharpCollectionTryLast, [ source ] -> expect (tryLowerCollectionTryLastValue (valueOf env source)) "tryLast"
+    | FSharpCollectionRev, [ source ] -> expect (tryLowerCollectionRevValue (valueOf env source)) "rev"
+    | FSharpCollectionDistinct, [ source ] -> expect (tryLowerCollectionDistinctValue (valueOf env source)) "distinct"
+    | FSharpCollectionContains, [ item; source ] ->
+        expect (tryLowerCollectionContainsValue false true (valueOf env item) (valueOf env source)) "contains"
+    | FSharpCollectionAppend, [ left; right ] ->
+        let l = valueOf env left
+        let r = valueOf env right
+        if wantsArray then expect (tryLowerArrayAppendValue l r) "Array.append" else lowerListAppendValues l r
+    | FSharpCollectionSum, [ source ] -> expect (tryLowerCollectionSumValue (valueOf env source)) "sum"
+    | FSharpCollectionMax, [ source ] ->
+        expect (tryLowerCollectionMinMaxValue (ICmp(W64, Gt)) 2L (valueOf env source)) "max"
+    | FSharpCollectionMin, [ source ] ->
+        expect (tryLowerCollectionMinMaxValue (ICmp(W64, Lt)) 1L (valueOf env source)) "min"
+    | FSharpCollectionTake, [ count; source ] ->
+        let c = valueOf env count
+        let src = valueOf env source
+        if wantsArray then expect (tryLowerArrayTruncateValue c src) "truncate" else expect (tryLowerListTakeValue c src) "take"
+    | FSharpCollectionSkip, [ count; source ] ->
+        expect (tryLowerListSkipValue (valueOf env count) (valueOf env source)) "skip"
+    | FSharpCollectionSort, [ source ] -> expect (tryLowerArraySortValue (valueOf env source)) "sort"
+
+    // --- higher-order: the function argument arrives as an Applier ---------------------------
+    | FSharpCollectionMap, [ f; source ] ->
+        let src = valueOf env source
+        if wantsArray then lowerArrayMapValueWithResultShape (applierOf env f) resultElem src
+        else lowerListMapValueWithResultShape (applierOf env f) resultElem src
+    | FSharpCollectionMapi, [ f; source ] ->
+        let src = valueOf env source
+        if wantsArray then lowerArrayMapiValueWithResultShape (applierOf env f) resultElem src
+        else lowerListMapiValueWithResultShape (applierOf env f) resultElem src
+    | FSharpCollectionMap2, [ f; left; right ] ->
+        lowerListMap2Value (applierOf env f) (valueOf env left) (valueOf env right)
+    | FSharpCollectionFilter, [ f; source ] ->
+        let src = valueOf env source
+        if wantsArray then lowerArrayFilterValue (applierOf env f) src
+        else lowerListFilterValue (applierOf env f) src false
+    | FSharpCollectionChoose, [ f; source ] ->
+        let src = valueOf env source
+        if wantsArray then lowerArrayFilterToListValue (applierOf env f) src true
+        else lowerListFilterValue (applierOf env f) src true
+    | FSharpCollectionFold, [ f; state; source ] ->
+        lowerCollectionFoldValue (applierOf env f) (valueOf env state) (valueOf env source)
+    | FSharpCollectionIter, [ f; source ] -> lowerCollectionIterValue (applierOf env f) (valueOf env source)
+    | FSharpCollectionIteri, [ f; source ] -> lowerCollectionIteriValue (applierOf env f) (valueOf env source)
+    | FSharpCollectionExists, [ f; source ] -> lowerListPredicateFoldValue (applierOf env f) (valueOf env source) true
+    | FSharpCollectionForall, [ f; source ] -> lowerListPredicateFoldValue (applierOf env f) (valueOf env source) false
+    | FSharpCollectionCollect, [ f; source ] -> lowerListCollectValue (applierOf env f) (valueOf env source)
+    | FSharpCollectionCountBy, [ f; source ] -> lowerListCountByValue (applierOf env f) (valueOf env source)
+    | FSharpCollectionSortBy, [ f; source ] -> lowerListSortByValue (applierOf env f) (valueOf env source)
+    | FSharpCollectionFind, [ f; source ] -> lowerListFindValue (applierOf env f) (valueOf env source) false
+    | FSharpCollectionTryFind, [ f; source ] -> lowerListFindValue (applierOf env f) (valueOf env source) true
+    | FSharpCollectionTryFindBack, [ f; source ] -> lowerListTryFindBackValue (applierOf env f) (valueOf env source)
+    | FSharpCollectionTryFindIndex, [ f; source ] -> lowerListTryFindIndexValue (applierOf env f) (valueOf env source)
+    | FSharpCollectionTryPick, [ f; source ] -> lowerListTryPickValue (applierOf env f) (valueOf env source)
+    | FSharpCollectionSkipWhile, [ f; source ] -> lowerListSkipWhileValue (applierOf env f) (valueOf env source)
+    | FSharpCollectionSumBy, [ f; source ] ->
+        let src = valueOf env source
+        match src.Shape with
+        | ListValue _ -> lowerListSumByValue (applierOf env f) src
+        | _ -> lowerIndexedCollectionSumByValue (applierOf env f) src
+    | FSharpCollectionMinBy, [ f; source ] ->
+        let src = valueOf env source
+        match src.Shape with
+        | ListValue _ -> lowerListMinMaxByValue (applierOf env f) (ICmp(W64, Lt)) 1L src
+        | _ -> lowerIndexedCollectionMinMaxByValue (applierOf env f) (ICmp(W64, Lt)) 1L src
+    | FSharpCollectionMaxBy, [ f; source ] ->
+        let src = valueOf env source
+        match src.Shape with
+        | ListValue _ -> lowerListMinMaxByValue (applierOf env f) (ICmp(W64, Gt)) 2L src
+        | _ -> lowerIndexedCollectionMinMaxByValue (applierOf env f) (ICmp(W64, Gt)) 2L src
+
+    | _ -> bad "no lowering"
 
 // ---------------------------------------------------------------------------
 // AGGREGATES - the conventions the code above implements, confirmed against the legacy
@@ -975,6 +1478,9 @@ let buildEntryMain (entryName: string) (args: HL.Expr list) : HL.Expr =
     let results = TypedFrontend.parseAndCheckFSharpMany (getSourcePaths ())
     let env = { Vars = Dictionary<_, _>(symbolIdentity)
                 Tops = Dictionary<_, _>(symbolIdentity)
+                TopValues = HashSet<_>(symbolIdentity)
+                Lambdas = Dictionary<_, _>(symbolIdentity)
+                LambdaUsedAsValue = HashSet<_>(symbolIdentity)
                 Targets = [] }
 
     // Collect every top-level binding by SYMBOL.
@@ -1027,7 +1533,9 @@ let buildEntryMain (entryName: string) (args: HL.Expr list) : HL.Expr =
         ps |> List.collect id |> List.isEmpty
     let valueBindings, functionBindings = liveTops |> List.partition isValueBinding
     let valueSymbols = HashSet<_>(symbolIdentity)
-    for (mfv, _, _) in valueBindings do valueSymbols.Add mfv |> ignore
+    for (mfv, _, _) in valueBindings do
+        valueSymbols.Add mfv |> ignore
+        env.TopValues.Add mfv |> ignore
 
     // Functions that (transitively) read a top-level value must be bound AFTER the values.
     let late = HashSet<FSharpMemberOrFunctionOrValue>(symbolIdentity)

@@ -1,1 +1,324 @@
+/// ONE table: (declaring entity's FullName, member's CompiledName) -> the intrinsic operation.
+///
+/// This replaces the legacy front-end's hand-rolled, shadow-aware "identity gates"
+/// (classifyFSharpCallableReference + the ~60 shouldLowerResolvedXxx predicates), which exist to
+/// reconstruct, from source names and open-declarations, the answer the type checker already has.
+///
+/// The pair here is a CHECKER-RESOLVED SYMBOL IDENTITY, not a name: FCS has already done name
+/// resolution, so a local binding called `map` or `sprintf` is simply a different symbol and
+/// never reaches this table. The whole shadow-gate test family passes by construction.
+/// (This is emphatically NOT the name matching CLAUDE.md forbids: that rule governs the JS
+/// compiler, where a name is an opaque runtime value the compiler must not interpret.)
+///
+/// Nested modules resolve here for free: `module Ascii` inside `module OpenType.Binary` has
+/// DeclaringEntity.FullName = "OpenType.Binary.Ascii". The legacy classifier cannot see that -
+/// it only ever gets the source text `Ascii.stringFromBytes`, which is why opentype-binary-reader
+/// fails to compile at all on the legacy front-end.
 module FSharpLayoutCompiler.SymbolKeys
+
+open System.Collections.Generic
+open Js.IR
+open FSharpLayoutCompiler.LayoutIntrinsics
+
+module HL = Js.IR.HighLang
+
+/// Which FSharp.Core collection module a call came from. The emitters need this because the
+/// SOURCE module decides the result representation (List.map gives a cons list, Array.map an
+/// array) even when the argument shapes coincide.
+type CollectionModule =
+    | ListModule
+    | ArrayModule
+    | SeqModule
+
+/// The operation a resolved FSharp.Core symbol denotes. Cases carry only what the emitter needs;
+/// everything else is read off the checker's types at the call site.
+type Intrinsic =
+    // --- FSharp.Core.Operators. Arithmetic / comparison / numeric conversion are NOT here: they
+    //     go through TypedLower's primitive tables, which have the exact widths and signs. ---
+    | OpPipeRight
+    | OpPipeRight2
+    | OpPipeLeft
+    | OpComposeRight
+    | OpComposeLeft
+    | OpNot
+    | OpFst
+    | OpSnd
+    | OpIgnore
+    | OpIdentity
+    | OpAppend                       // (@) on lists
+    | OpGenericCompare
+    | OpGenericMax
+    | OpGenericMin
+    | OpToString
+    | OpAbs
+    | OpFailWith
+    | OpInvalidArg
+    | OpRaise
+    | OpDefaultArg
+    | OpUnaryFloatMath of HL.FSharpFloatUnaryMathOp
+    | OpBinaryFloatMath of HL.FSharpFloatBinaryMathOp
+    | OpFloor
+    | OpCeiling
+    | OpRound
+    | OpTruncate
+    | OpSqrt
+    | OpUnaryNegation
+    | OpCharIs of FSharpCharPredicateOperation
+    | OpCharCase of FSharpCharCaseConversionOperation
+
+    // --- LanguagePrimitives.IntrinsicFunctions: the array/string primitives ---
+    | GetArray
+    | SetArray
+    | GetString
+
+    // --- collection modules ---
+    | CollectionOp of CollectionModule * FSharpCollectionOperation
+    | CollectionConcat of CollectionModule
+    | CollectionEmpty of CollectionModule
+    | MapEmpty
+    | SetEmpty
+    | ListItem
+    | ListIndexed
+    | ListTryItem
+    | ListTail
+    | ListSingleton
+    | ArrayZeroCreate
+    | ArrayCreate
+    | CollectionToList of CollectionModule
+    | CollectionToArray of CollectionModule
+    | CollectionOfList of CollectionModule
+    | CollectionOfArray of CollectionModule
+    | CollectionOfSeq of CollectionModule
+
+    // --- option ---
+    | OptionOp of FSharpOptionOperation
+    | OptionDefaultValue
+
+    // --- map / set ---
+    | MapOp of FSharpMapOperation
+    | SetOp of FSharpSetOperation
+    | CreateSet                      // ExtraTopLevelOperators.set
+
+    // --- string module ---
+    | StringModuleOp of FSharpStringModuleOperation
+
+// ---------------------------------------------------------------------------
+// Entity names, exactly as FCS reports DeclaringEntity.FullName
+// ---------------------------------------------------------------------------
+
+let [<Literal>] private Operators = "Microsoft.FSharp.Core.Operators"
+let [<Literal>] private OperatorsChecked = "Microsoft.FSharp.Core.Operators.Checked"
+let [<Literal>] private ExtraTopLevel = "Microsoft.FSharp.Core.ExtraTopLevelOperators"
+let [<Literal>] private IntrinsicFunctions = "Microsoft.FSharp.Core.LanguagePrimitives.IntrinsicFunctions"
+let [<Literal>] private ListModuleName = "Microsoft.FSharp.Collections.ListModule"
+let [<Literal>] private ArrayModuleName = "Microsoft.FSharp.Collections.ArrayModule"
+let [<Literal>] private SeqModuleName = "Microsoft.FSharp.Collections.SeqModule"
+let [<Literal>] private MapModuleName = "Microsoft.FSharp.Collections.MapModule"
+let [<Literal>] private SetModuleName = "Microsoft.FSharp.Collections.SetModule"
+let [<Literal>] private OptionModuleName = "Microsoft.FSharp.Core.OptionModule"
+let [<Literal>] private StringModuleName = "Microsoft.FSharp.Core.StringModule"
+let [<Literal>] private CharModuleName = "Microsoft.FSharp.Core.CharModule"
+let [<Literal>] private SystemChar = "System.Char"
+
+/// FSharp.Core's compiled member names for the collection modules. List/Array/Seq share the
+/// naming convention, so one table serves all three; the emitter is then selected by the SOURCE
+/// module plus the checker's element types.
+let private collectionOps : (string * FSharpCollectionOperation) list =
+    [ "Append", FSharpCollectionAppend
+      "AverageBy", FSharpCollectionAverageBy
+      "Choose", FSharpCollectionChoose
+      "Collect", FSharpCollectionCollect
+      "Contains", FSharpCollectionContains
+      "CountBy", FSharpCollectionCountBy
+      "Distinct", FSharpCollectionDistinct
+      "Exists", FSharpCollectionExists
+      "Filter", FSharpCollectionFilter
+      "Find", FSharpCollectionFind
+      "Fold", FSharpCollectionFold
+      "ForAll", FSharpCollectionForall
+      "Head", FSharpCollectionHead
+      "IsEmpty", FSharpCollectionIsEmpty
+      "Iterate", FSharpCollectionIter
+      "IterateIndexed", FSharpCollectionIteri
+      "Length", FSharpCollectionLength
+      "Map", FSharpCollectionMap
+      "Map2", FSharpCollectionMap2
+      "MapIndexed", FSharpCollectionMapi
+      "Max", FSharpCollectionMax
+      "MaxBy", FSharpCollectionMaxBy
+      "Min", FSharpCollectionMin
+      "MinBy", FSharpCollectionMinBy
+      "Reverse", FSharpCollectionRev
+      "Skip", FSharpCollectionSkip
+      "SkipWhile", FSharpCollectionSkipWhile
+      "Sort", FSharpCollectionSort
+      "SortBy", FSharpCollectionSortBy
+      "SortWith", FSharpCollectionSortWith
+      "Sum", FSharpCollectionSum
+      "SumBy", FSharpCollectionSumBy
+      "Take", FSharpCollectionTake
+      "TryFind", FSharpCollectionTryFind
+      "TryFindBack", FSharpCollectionTryFindBack
+      "TryFindIndex", FSharpCollectionTryFindIndex
+      "TryHead", FSharpCollectionTryHead
+      "TryLast", FSharpCollectionTryLast
+      "TryPick", FSharpCollectionTryPick ]
+
+let private optionOps : (string * Intrinsic) list =
+    [ "Bind", OptionOp FSharpOptionBind
+      "DefaultWith", OptionOp FSharpOptionDefaultWith
+      "Flatten", OptionOp FSharpOptionFlatten
+      "GetValue", OptionOp FSharpOptionGet
+      "IsNone", OptionOp FSharpOptionIsNone
+      "IsSome", OptionOp FSharpOptionIsSome
+      "Map", OptionOp FSharpOptionMap
+      "OrElse", OptionOp FSharpOptionOrElse
+      "OrElseWith", OptionOp FSharpOptionOrElseWith
+      "ToList", OptionOp FSharpOptionToList
+      "DefaultValue", OptionDefaultValue ]
+
+let private mapOps : (string * FSharpMapOperation) list =
+    [ "Add", FSharpMapAdd
+      "Change", FSharpMapChange
+      "ContainsKey", FSharpMapContainsKey
+      "Find", FSharpMapFind
+      "Fold", FSharpMapFold
+      "IsEmpty", FSharpMapIsEmpty
+      "Map", FSharpMapMap
+      "OfList", FSharpMapOfList
+      "Remove", FSharpMapRemove
+      "ToSeq", FSharpMapToSeq
+      "TryFind", FSharpMapTryFind ]
+
+let private setOps : (string * FSharpSetOperation) list =
+    [ "Add", FSharpSetAdd
+      "Contains", FSharpSetContains
+      "Exists", FSharpSetExists
+      "ForAll", FSharpSetForall
+      "OfList", FSharpSetOfList
+      "Union", FSharpSetUnion ]
+
+let private operatorOps : (string * Intrinsic) list =
+    [ "op_PipeRight", OpPipeRight
+      "op_PipeRight2", OpPipeRight2
+      "op_PipeLeft", OpPipeLeft
+      "op_ComposeRight", OpComposeRight
+      "op_ComposeLeft", OpComposeLeft
+      "Not", OpNot
+      "Fst", OpFst
+      "Snd", OpSnd
+      "Ignore", OpIgnore
+      "Identity", OpIdentity
+      "op_Append", OpAppend
+      "Compare", OpGenericCompare
+      "Max", OpGenericMax
+      "Min", OpGenericMin
+      "ToString", OpToString
+      "Abs", OpAbs
+      "FailWith", OpFailWith
+      "InvalidArg", OpInvalidArg
+      "Raise", OpRaise
+      "DefaultArg", OpDefaultArg
+      "Floor", OpFloor
+      "Ceiling", OpCeiling
+      "Round", OpRound
+      "Truncate", OpTruncate
+      "Sqrt", OpSqrt
+      "op_UnaryNegation", OpUnaryNegation
+      "Sin", OpUnaryFloatMath HL.FloatMathSin
+      "Cos", OpUnaryFloatMath HL.FloatMathCos
+      "Tan", OpUnaryFloatMath HL.FloatMathTan
+      "Asin", OpUnaryFloatMath HL.FloatMathAsin
+      "Acos", OpUnaryFloatMath HL.FloatMathAcos
+      "Atan", OpUnaryFloatMath HL.FloatMathAtan
+      "Log", OpUnaryFloatMath HL.FloatMathLog
+      "Log10", OpUnaryFloatMath HL.FloatMathLog10
+      "Exp", OpUnaryFloatMath HL.FloatMathExp
+      "Atan2", OpBinaryFloatMath HL.FloatMathAtan2
+      "PowInteger", OpBinaryFloatMath HL.FloatMathPow
+      "op_Exponentiation", OpBinaryFloatMath HL.FloatMathPow ]
+
+let private charOps : (string * Intrinsic) list =
+    [ "IsDigit", OpCharIs FSharpCharIsDigit
+      "IsLetter", OpCharIs FSharpCharIsLetter
+      "IsLetterOrDigit", OpCharIs FSharpCharIsLetterOrDigit
+      "IsWhiteSpace", OpCharIs FSharpCharIsWhiteSpace
+      "IsUpper", OpCharIs FSharpCharIsUpper
+      "IsLower", OpCharIs FSharpCharIsLower
+      "IsHighSurrogate", OpCharIs FSharpCharIsHighSurrogate
+      "IsLowSurrogate", OpCharIs FSharpCharIsLowSurrogate
+      "ToLower", OpCharCase FSharpCharToLower
+      "ToLowerInvariant", OpCharCase FSharpCharToLowerInvariant
+      "ToUpper", OpCharCase FSharpCharToUpper
+      "ToUpperInvariant", OpCharCase FSharpCharToUpperInvariant ]
+
+// ---------------------------------------------------------------------------
+// The table. Built once.
+// ---------------------------------------------------------------------------
+
+let private table : Dictionary<struct (string * string), Intrinsic> =
+    let d = Dictionary<struct (string * string), Intrinsic>()
+    let add entity name op = d[struct (entity, name)] <- op
+
+    for name, op in operatorOps do
+        add Operators name op
+        // Operators.Checked shares the compiled names. We do not emit overflow checks, which is
+        // what the legacy front-end does too.
+        add OperatorsChecked name op
+
+    // Char.IsDigit & co resolve to the BCL System.Char, not to FSharp.Core's Char module - the
+    // checker tells us which, and both denote the same operation.
+    for name, op in charOps do
+        add CharModuleName name op
+        add SystemChar name op
+
+    for entity, m in [ ListModuleName, ListModule; ArrayModuleName, ArrayModule; SeqModuleName, SeqModule ] do
+        for name, op in collectionOps do
+            add entity name (CollectionOp(m, op))
+        add entity "ToList" (CollectionToList m)
+        add entity "ToArray" (CollectionToArray m)
+        add entity "OfList" (CollectionOfList m)
+        add entity "OfArray" (CollectionOfArray m)
+        add entity "OfSeq" (CollectionOfSeq m)
+
+    for entity, m in [ ListModuleName, ListModule; ArrayModuleName, ArrayModule; SeqModuleName, SeqModule ] do
+        add entity "Empty" (CollectionEmpty m)
+    add MapModuleName "Empty" MapEmpty
+    add SetModuleName "Empty" SetEmpty
+
+    add ListModuleName "Item" ListItem
+    add ListModuleName "Indexed" ListIndexed
+    add ArrayModuleName "Indexed" ListIndexed
+    add SeqModuleName "Indexed" ListIndexed
+    add ListModuleName "TryItem" ListTryItem
+    add ListModuleName "Tail" ListTail
+    add ListModuleName "Singleton" ListSingleton
+    for entity, m in [ ListModuleName, ListModule; ArrayModuleName, ArrayModule; SeqModuleName, SeqModule ] do
+        add entity "Concat" (CollectionConcat m)
+
+    add ArrayModuleName "ZeroCreate" ArrayZeroCreate
+    add ArrayModuleName "Create" ArrayCreate
+
+    for name, op in optionOps do
+        add OptionModuleName name op
+    for name, op in mapOps do
+        add MapModuleName name (MapOp op)
+    for name, op in setOps do
+        add SetModuleName name (SetOp op)
+
+    add StringModuleName "Concat" (StringModuleOp FSharpStringConcat)
+    add StringModuleName "Filter" (StringModuleOp FSharpStringFilter)
+
+    add ExtraTopLevel "CreateSet" CreateSet
+
+    add IntrinsicFunctions "GetArray" GetArray
+    add IntrinsicFunctions "SetArray" SetArray
+    add IntrinsicFunctions "GetString" GetString
+
+    d
+
+/// The whole identity question, answered by one dictionary lookup on a resolved symbol.
+let tryFind (entityFullName: string) (compiledName: string) : Intrinsic option =
+    match table.TryGetValue(struct (entityFullName, compiledName)) with
+    | true, op -> Some op
+    | _ -> None
