@@ -83,6 +83,29 @@ Once a safepoint has a stable name, the resume continuation for site *S* is
 (`descriptorJsIrForAwaitSite` + resume-continuation lifting, `Compile.fs:3729-4900`,
 ~1170 lines) collapses to that.
 
+## Corollary: a synthesized function is a distinct function
+
+**If a pass synthesizes a new function, it MUST allocate a fresh `FuncId`** — past every id the
+front end stamped. Do not reuse the id of the function you are rewriting.
+
+This is not theoretical. `rewriteGeneratorFunction` (JsIRToHL) turns a generator into an ordinary
+function returning an iterator whose `next`/`return`/`throw`/`@@iterator` are four *synthesized*
+functions — and it gave all four `FuncId = fn.FuncId`, the generator's own id. Because the
+anonymous-function path derives the HL binder from the FuncId, **five functions bound the same
+ident**. Nothing downstream re-uniquifies it (`CoreUniquify` re-freshens only *source* binders;
+`ClosureConvert` keys per-function state by ident). Two bugs followed:
+
+- **Compile failure** for anonymous generator expressions: the helper letrecs nest inside the
+  generator's letrec of the same ident, so ClosureConvert's `preReplaceMap` rewrote the helper's
+  self-reference into the *enclosing* closure's. The helper then had no value-use, never escaped,
+  got no environment, and its body kept a raw `EVar genState` with no slot.
+- **A silent wrong answer** even for *named* generators: the four helpers collided in
+  ClosureConvert's `simpleEscapingSingletonCache` (keyed by `struct(f.Name, captureList)`), so
+  `it.return(42)` ran `next()`'s body and returned `{value:1,done:false}`.
+
+Fixed in `e59e633b` (the baseline async rewrite already used the fresh-id pattern; the generator
+rewrite did not).
+
 ## Invariants to assert
 
 - Every `EAwait`/`EYield`/`EYieldStar` reachable in a compiled program has a siteId
