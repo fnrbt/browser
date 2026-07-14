@@ -590,6 +590,44 @@ let private convertScalar (fromShape: ValueShape) (target: unit -> ValueShape) (
     | (FloatValue | RawFloat64Value), FloatValue -> boxRawFloat64Bits (rawFloat64BitsExprForShape fromShape expr)
     | _ -> failwithf "typed-lower: unsupported scalar conversion %A -> %A" fromShape toShape
 
+/// A member call whose compiled name is exactly `name`. Asked of the resolved symbol, never
+/// guessed from a receiver.
+let private isMemberNamed (name: string) (mfv: FSharpMemberOrFunctionOrValue) =
+    try mfv.CompiledName = name with _ -> false
+
+/// `for x in xs do body` is desugared by FCS - BEFORE we see it - into the enumerator protocol:
+///
+///     let enum = xs.GetEnumerator() in
+///     try   while enum.MoveNext() do
+///               let x = enum.get_Current() in body
+///     finally enum.Dispose()
+///
+/// Recognise that exact shape and hand back (source, loopVar, body). This is not name-based
+/// DISPATCH (the thing CLAUDE.md forbids the JS compiler): the shape is F#'s own foreach
+/// desugaring, identified by the three members F# itself emits, and every representation
+/// decision below is re-derived from the SOURCE's exact checker type - never from a name. The
+/// finaliser is dropped exactly as the legacy `lowerForEach` drops it: a cons-walk / indexed
+/// loop over a list, array or string has nothing to dispose.
+let private (|ForEachIdiom|_|) (e: FSharpExpr) =
+    match e with
+    | Let((_, enumBind, _), body) ->
+        match stripWrappers enumBind, stripDebugPoints body with
+        | Call(Some source, getEnum, _, _, []), TryFinally(loop, _, _, _)
+                when isMemberNamed "GetEnumerator" getEnum ->
+            match stripDebugPoints loop with
+            | WhileLoop(guard, whileBody, _) ->
+                match stripDebugPoints guard, stripDebugPoints whileBody with
+                | Call(Some _, moveNext, _, _, _), Let((loopVar, curBind, _), realBody)
+                        when isMemberNamed "MoveNext" moveNext ->
+                    match stripWrappers curBind with
+                    | Call(Some _, current, _, _, _) when isMemberNamed "get_Current" current ->
+                        Some(source, loopVar, realBody)
+                    | _ -> None
+                | _ -> None
+            | _ -> None
+        | _ -> None
+    | _ -> None
+
 // ---------------------------------------------------------------------------
 // Expression lowering
 //
@@ -602,6 +640,10 @@ let private convertScalar (fromShape: ValueShape) (target: unit -> ValueShape) (
 let rec private lower (env: Env) (expr: FSharpExpr) : HL.Expr =
     let e = stripDebugPoints expr
     match e with
+    // `for x in xs do body`. Placed first so its `Let(enum, GetEnumerator ...)` shape is caught
+    // before the generic Let arms below try to emit the enumerator object we do not model.
+    | ForEachIdiom(source, loopVar, body) -> lowerForEachLoop env e source loopVar body
+
     | Const(value, ty) -> lowerConst env value ty e
 
     | Value v ->
@@ -838,6 +880,65 @@ let rec private lower (env: Env) (expr: FSharpExpr) : HL.Expr =
             List.foldBack2 (fun id arg acc -> HL.Let([ id ], arg, acc)) ids loweredArgs body
 
     | _ -> unsupported (nodeKindName e) e
+
+/// Lower a recognised `for loopVar in source do body`. The source's EXACT shape decides the
+/// iteration - cons-walk for a list, indexed load for an array/ResizeArray, char scan for a
+/// string - reusing the same SHARED emitters the legacy `lowerForEach` uses, so the two
+/// front-ends iterate identically. `loopVar` is bound to a per-iteration item ident (which the
+/// body reads through env.Vars), re-Let inside the loop exactly once per element.
+and private lowerForEachLoop env (e: FSharpExpr) (source: FSharpExpr) (loopVar: FSharpMemberOrFunctionOrValue) (body: FSharpExpr) : HL.Expr =
+    let src = valueOf env source
+    let itemId = freshIdent loopVar.CompiledName
+    env.Vars[loopVar] <- itemId
+    // The body is lowered ONCE, after itemId is bound, so every `Value loopVar` in it resolves.
+    let loweredBody () = lower env body
+    match src.Shape with
+    | ListValue elemShape
+    | ArrayBackedListValue elemShape ->
+        let curId = freshIdent "foreach_cur"
+        let cur = HL.Var curId
+        HL.Let(
+            [ curId ],
+            src.Expr,
+            HL.rawBoolWhileLoop
+                (listIsConsRaw cur)
+                (HL.Seq(
+                    HL.Let([ itemId ], listHeadValueForShape elemShape cur, loweredBody ()),
+                    HL.Set(curId, listTailUnchecked cur))))
+    | StringValue ->
+        let arrayId = freshIdent "foreach_str"
+        let indexId = freshIdent "foreach_index"
+        let index = HL.Var indexId
+        HL.Let(
+            [ arrayId ],
+            src.Expr,
+            HL.Let(
+                [ indexId ],
+                intLit 0L,
+                HL.rawBoolWhileLoop
+                    (HL.Op(ICmp(W64, Lt), [ index; lowerLengthValue { src with Expr = HL.Var arrayId } ]))
+                    (HL.Seq(
+                        HL.Let([ itemId ], fsharpStringCharCodeAtValue (HL.Var arrayId) index, loweredBody ()),
+                        HL.Set(indexId, HL.Op(IAdd W64, [ index; intLit 1L ]))))))
+    | ArrayValue _
+    | JsArrayValue _
+    | ResizeArrayValue _ ->
+        let arrayId = freshIdent "foreach_array"
+        let indexId = freshIdent "foreach_index"
+        let index = HL.Var indexId
+        let elemShape = arrayElementShape src.Shape
+        HL.Let(
+            [ arrayId ],
+            src.Expr,
+            HL.Let(
+                [ indexId ],
+                intLit 0L,
+                HL.rawBoolWhileLoop
+                    (HL.Op(ICmp(W64, Lt), [ index; arrayLengthForShape src.Shape (HL.Var arrayId) ]))
+                    (HL.Seq(
+                        HL.Let([ itemId ], arrayGetForShape src.Shape (HL.Var arrayId) index, loweredBody ()),
+                        HL.Set(indexId, HL.Op(IAdd W64, [ index; intLit 1L ]))))))
+    | other -> unsupported (sprintf "for-in over shape %A" other) e
 
 /// Is there another Lambda further down the curried chain, reachable through the bindings FCS
 /// interleaves between the lambdas?
