@@ -4529,6 +4529,19 @@ let runAwaitOsrScaffoldOnly () =
             "var r1; var p1 = new Promise(function(resolve){ r1 = resolve; }); var rej; var p2 = new Promise(function(resolve,reject){ rej = reject; }); async function f(){ var out = 0; try { var y = await p1; try { await p2; } catch(e) { out = e + y; } throw out; } catch(e) { return e + 1; } } f().then(function(v){ globalThis.__osr_nested_try_each_await = v; }); r1(1); rej(5);"
             "__osr_nested_try_each_await"
             "7"
+        // RequireObjectCoercible: a property read on a nullish receiver inside the
+        // resume continuation (compiled through the HL/CPS pipeline) must throw a
+        // TypeError the surrounding try/catch can see. Before the coercible-read
+        // fix the read silently returned undefined ("got:undefined"), so the catch
+        // never ran.
+        testGlobalAfterRun "async null property read after an await throws a catchable TypeError"
+            "var r1; var p1 = new Promise(function(resolve){ r1 = resolve; }); async function f(){ var y = await p1; var o = null; try { return 'got:' + o.boom; } catch(e) { return 'caught:' + e.constructor.name + y; } } f().then(function(v){ globalThis.__osr_null_read_after_await = v; }); r1(1);"
+            "__osr_null_read_after_await"
+            "caught:TypeError1"
+        testGlobalAfterRun "async undefined computed read after an await throws a catchable TypeError"
+            "var r1; var p1 = new Promise(function(resolve){ r1 = resolve; }); async function f(){ var y = await p1; var u; try { return u[y]; } catch(e) { return e.constructor.name; } } f().then(function(v){ globalThis.__osr_undef_read_after_await = v; }); r1('k');"
+            "__osr_undef_read_after_await"
+            "TypeError"
     finally
         for (key, value) in saved do
             System.Environment.SetEnvironmentVariable(key, value)
