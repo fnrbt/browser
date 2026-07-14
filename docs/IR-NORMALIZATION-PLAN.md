@@ -19,8 +19,14 @@ Implementation is half-realized:
   from backend SSA names (CpsEmit.fs:79-140). JsIR nodes carry NO stable ids — SiteIds derived
   by walk-order counting; baseline OSR ids correlated to them by positional cursors
   (BaselineOsr.fs:63,103-109); locals matched alphabetically by name (BaselineV4.fs:9341-9355).
-- Tier-up does not exist: activation counter written never read (FuncTable.fs:52), HotLoopPoint
-  never registered, no deopt. Only await-suspension OSR is real.
+- Tier-up does not exist: HotLoopPoint never registered, no deopt. Only await-suspension OSR
+  is real.
+  ⚠ CORRECTION (2026-07-14): the earlier claim here that "the activation counter is written
+  but never read (FuncTable.fs:52)" is WRONG. That counter is not a per-function tier-up
+  counter — it is a single GLOBAL lazy-compile-activation diagnostic with three live readers:
+  the `__compiledCount` JS builtin (Compile.fs, exercised by tests/compat/
+  test_baseline_lazy_fn_array_probe.js) and the `[hot-script]` trace in BrowserDomBridge.
+  It is lazy-compilation infrastructure, not tier-up vocabulary. Do not delete it.
 - Reconciliation tax ≈ 3-4k lines: descriptorJsIrForAwaitSite (Compile.fs:3740-4167) + resume
   continuation lifting (~4168-4560) + FrameState.fs cursor/queue layer + ~10 hand-copied JsIR walks.
 
@@ -328,4 +334,28 @@ F# thread: P1 → P2 → P3 → P4∥P5 → P6, running against the simplified s
 - [ ] B3 LExpr elimination
 - [ ] B4 typed Builtin
 - [ ] B5 LowCodeGen convergence
-- [ ] A6 tier-up
+- [x] A6 tier-up — RESOLVED 2026-07-14 as **do not build**; dead vocabulary deleted instead.
+  Deleted (each proven dead): `HotLoopPoint` (one occurrence in the whole repo — its own
+  definition), `YieldPoint` (also never constructed; generators register no OSR points),
+  the entire `OsrPointKind` type + `OsrPointInfo.Kind` + the `kind` param of
+  `registerOsrPoint` (one caller, always `AwaitPoint`; never branched on — a one-valued
+  field pretending to be a choice), and `compileProgramWithTierUpRegistration` (sole caller
+  passed `None None`). Await suspension is the only OSR point that exists.
+  VERDICT against building real tier-up, on evidence:
+  - Both tiers call the SAME runtime builtins (`obj_get_by_name`, `ic_slow_get`), and the
+    repo's measured bottleneck IS that shared runtime (see the `inline-mic-no-win`,
+    `js-perf-bottlenecks-deltablue`, `dynmap-perf-rework` memories). Tiering a function to
+    CPS does not make those builtins one cycle faster — it only improves the code around
+    them. This is structurally the same bet as the inline MIC, which was correctness-clean
+    and produced a ZERO YouTube win.
+  - Tier-up puts CPS compile time on the LATENCY critical path, which is the opposite of the
+    goal (time-to-playback). `player_ias` already costs ~2.5s to compile in baseline alone.
+  - The design excludes loop-OSR, but YT's wall is an already-executing tight loop — a
+    function-ENTRY counter cannot reach it.
+  - Cost: there is no per-function CPS compile entry point (CPS is whole-`HL.Module` only;
+    closure conversion assigns FuncTable indices for all functions at once). The calling
+    convention IS compatible (both leave thisArg at [RBP+16], argCount at [RBP+24], so a raw
+    slot swap needs no adapter) — but the isolated-function compile path does not exist.
+  Caveat recorded honestly: the decisive full-CPS-vs-baseline ceiling A/B on YouTube could
+  not be run (`--browse` on YT hangs at `player_ias`, a known pre-existing wall). The verdict
+  rests on the mechanistic shared-runtime argument plus the repo's recorded measurements.
