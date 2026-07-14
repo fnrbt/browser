@@ -723,8 +723,12 @@ let rec private linearityExprExists predicate expr =
     | Linearity.LLetFuncAddr(_, _, body)
     | Linearity.LLetICGet(_, _, _, _, body)
     | Linearity.LLetAwait(_, _, _, _, body)
+    | Linearity.LPushCatch(_, body)
+    | Linearity.LPopCatch body
     | Linearity.LCall(_, _, _, body)
     | Linearity.LCallIndirect(_, _, _, body)
+    | Linearity.LJsCall(_, _, _, body)
+    | Linearity.LJsCallIndirect(_, _, _, body)
     | Linearity.LJsClosureCall(_, _, _, body) | Linearity.LInternalClosureCall(_, _, _, body) | Linearity.LFSharpClosureCall(_, _, _, body) -> linearityExprExists predicate body
     | Linearity.LLetCont(_, _, _, contBody, body) -> linearityExprExists predicate contBody || linearityExprExists predicate body
     | Linearity.LIfJsBool(_, thn, els) | Linearity.LIfRawBool(_, thn, els) -> linearityExprExists predicate thn || linearityExprExists predicate els
@@ -736,6 +740,14 @@ let rec private linearityExprExists predicate expr =
 
 let private linearityContainsBuiltin name expr =
     linearityExprExists (function Linearity.LLetPrim(_, Linearity.BuiltinName n, _, _) when n = name -> true | _ -> false) expr
+
+/// Catch pushes/pops are structured IR nodes, not builtin calls: assert on the
+/// nodes the real pipeline emits.
+let private linearityContainsPushCatch expr =
+    linearityExprExists (function Linearity.LPushCatch _ -> true | _ -> false) expr
+
+let private linearityContainsPopCatch expr =
+    linearityExprExists (function Linearity.LPopCatch _ -> true | _ -> false) expr
 
 let private testLinearityRejectedResumeUsesExplicitExceptionValue () =
     let name = "rejected await OSR uses explicit exception value"
@@ -1521,16 +1533,13 @@ let private testLinearityPreservesMatchedCatchPop () =
     printf "  %-50s " name
     System.Console.Out.Flush()
     try
+        // A catch push/pop pair that both live in the resumed region must survive
+        // the slice: the resumed frame still enters and leaves that handler.
         let target = Id.gen "osrTarget"
         let handler = Id.gen "osrHandler"
         let awaitVar = Id.gen "osrAwait"
         let asyncPromise = Id.gen "osrAsyncPromise"
         let resumeCont = Id.gen "osrResumeCont"
-        let outcomeTag = Id.gen "osrOutcomeTag"
-        let resumeValue = Id.gen "osrResumeValue"
-        let pushTmp = Id.gen "osrPushCatch"
-        let popTmp = Id.gen "osrPopCatch"
-        let pushCatchName = "push_catch:" + Id.toLabel handler
         let targetBody =
             Linearity.LLetCont(
                 handler,
@@ -1542,30 +1551,18 @@ let private testLinearityPreservesMatchedCatchPop () =
                     Linearity.LConst 3L,
                     asyncPromise,
                     resumeCont,
-                    Linearity.LLetPrim(
-                        pushTmp,
-                        Linearity.LBuiltin pushCatchName,
-                        [],
-                        Linearity.LLetPrim(
-                            popTmp,
-                            Linearity.LBuiltin "pop_catch",
-                            [],
-                            Linearity.LHalt(Linearity.LVar awaitVar)))))
+                    Linearity.LPushCatch(
+                        handler,
+                        Linearity.LPopCatch(Linearity.LHalt(Linearity.LVar awaitVar)))))
         let prog = {
             Linearity.Functions = []
             Linearity.Main = Linearity.LLetCont(target, [], Linearity.AwaitResume, targetBody, Linearity.LHalt(Linearity.LConst 3L))
         }
-        let rewritten =
-            Linearity.makeAwaitResumeOsrProgram {
-                ContName = target
-                OutcomeTagParam = outcomeTag
-                RejectedOutcomeTagBits = 5L
-                ResumeValueParam = resumeValue
-                ThrowMarkerBits = 7L
-                RejectedContName = None
-            } prog
-        let hasPush = linearityContainsBuiltin pushCatchName rewritten.Main
-        let hasPop = linearityContainsBuiltin "pop_catch" rewritten.Main
+        Js.IR.FrameState.clear()
+        let rewritten = Linearity.makeAwaitResumeMicrotaskProgram prog
+        Js.IR.FrameState.clear()
+        let hasPush = linearityContainsPushCatch rewritten.Main
+        let hasPop = linearityContainsPopCatch rewritten.Main
         if hasPush && hasPop then
             results <- results @ [{ Name = name; Passed = true; Message = "" }]
             printfn "PASS"
@@ -1574,6 +1571,7 @@ let private testLinearityPreservesMatchedCatchPop () =
             results <- results @ [{ Name = name; Passed = false; Message = message }]
             printfn "FAIL: %s" message
     with ex ->
+        Js.IR.FrameState.clear()
         results <- results @ [{ Name = name; Passed = false; Message = ex.Message }]
         printfn "ERROR: %s" ex.Message
 
@@ -1582,44 +1580,35 @@ let private testLinearityDropsStaleCatchPop () =
     printf "  %-50s " name
     System.Console.Out.Flush()
     try
+        // The matching push ran BEFORE the suspend, so it is not in the resumed
+        // region. Replaying its pop would unwind a handler the resumed frame
+        // never pushed, so the slice must drop it.
         let target = Id.gen "osrTarget"
         let awaitVar = Id.gen "osrAwait"
         let asyncPromise = Id.gen "osrAsyncPromise"
         let resumeCont = Id.gen "osrResumeCont"
-        let outcomeTag = Id.gen "osrOutcomeTag"
-        let resumeValue = Id.gen "osrResumeValue"
-        let popTmp = Id.gen "osrPopCatch"
         let targetBody =
             Linearity.LLetAwait(
                 awaitVar,
                 Linearity.LConst 3L,
                 asyncPromise,
                 resumeCont,
-                Linearity.LLetPrim(
-                    popTmp,
-                    Linearity.LBuiltin "pop_catch",
-                    [],
-                    Linearity.LHalt(Linearity.LVar awaitVar)))
+                Linearity.LPopCatch(Linearity.LHalt(Linearity.LVar awaitVar)))
         let prog = {
             Linearity.Functions = []
             Linearity.Main = Linearity.LLetCont(target, [], Linearity.AwaitResume, targetBody, Linearity.LHalt(Linearity.LConst 3L))
         }
-        let rewritten =
-            Linearity.makeAwaitResumeOsrProgram {
-                ContName = target
-                OutcomeTagParam = outcomeTag
-                RejectedOutcomeTagBits = 5L
-                ResumeValueParam = resumeValue
-                ThrowMarkerBits = 7L
-                RejectedContName = None
-            } prog
-        if linearityContainsBuiltin "pop_catch" rewritten.Main then
+        Js.IR.FrameState.clear()
+        let rewritten = Linearity.makeAwaitResumeMicrotaskProgram prog
+        Js.IR.FrameState.clear()
+        if linearityContainsPopCatch rewritten.Main then
             results <- results @ [{ Name = name; Passed = false; Message = "stale catch pop was preserved" }]
             printfn "FAIL: stale catch pop was preserved"
         else
             results <- results @ [{ Name = name; Passed = true; Message = "" }]
             printfn "PASS"
     with ex ->
+        Js.IR.FrameState.clear()
         results <- results @ [{ Name = name; Passed = false; Message = ex.Message }]
         printfn "ERROR: %s" ex.Message
 
