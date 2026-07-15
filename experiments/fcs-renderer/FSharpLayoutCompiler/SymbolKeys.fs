@@ -58,6 +58,15 @@ type Intrinsic =
     | OpInvalidArg
     | OpRaise
     | OpDefaultArg
+    // `start .. end` (Operators.op_Range). On ints it is a counted range; its result type is
+    // `seq<'T>`, which is a cons list in this compiler (see shapeOfFSharpType), so it materialises
+    // one. The list/array comprehension `[a..b]` / `[ for i in a..b -> e ]` desugars (in the CHECKED
+    // tree) to
+    //   Seq.toList (seq (Seq.delay (fun () -> Seq.map (fun i -> e) (a..b))))
+    // so op_Range, Seq.delay and the `seq` coercion below are exactly the pieces that idiom needs.
+    | OpRange
+    // `Seq.delay (fun () -> body)`: our seqs are eager, so this forces the thunk immediately.
+    | SeqDelay
     | OpUnaryFloatMath of HL.FSharpFloatUnaryMathOp
     | OpBinaryFloatMath of HL.FSharpFloatBinaryMathOp
     | OpFloor
@@ -235,6 +244,9 @@ let private operatorOps : (string * Intrinsic) list =
       "Round", OpRound
       "Truncate", OpTruncate
       "Sqrt", OpSqrt
+      "op_Range", OpRange
+      // `seq expr`: the identity coercion the F# `seq { }` / comprehension desugaring inserts.
+      "CreateSequence", OpIdentity
       "op_UnaryNegation", OpUnaryNegation
       "Sin", OpUnaryFloatMath HL.FloatMathSin
       "Cos", OpUnaryFloatMath HL.FloatMathCos
@@ -309,6 +321,8 @@ let private table : Dictionary<struct (string * string), Intrinsic> =
 
     add ArrayModuleName "ZeroCreate" ArrayZeroCreate
     add ArrayModuleName "Create" ArrayCreate
+
+    add SeqModuleName "Delay" SeqDelay
 
     for name, op in optionOps do
         add OptionModuleName name op

@@ -170,10 +170,20 @@ let rec shapeOfFSharpType (ty: FSharpType) : ValueShape =
         | _ -> DictionaryValue(UnknownValue, UnknownValue)
     | "System.Collections.Generic.HashSet`1" -> HashSetValue(arg0 ())
     | "System.Collections.Generic.Stack`1" -> StackValue(arg0 ())
-    | "System.Collections.Generic.IEnumerable`1"
+    // A bare `seq<'T>` / IEnumerable (after StripAbbreviations `seq` IS IEnumerable`1) is
+    // represented as a CONS LIST, because the Seq module's transforming emitters (Seq.map, mapi,
+    // filter, choose, ...) all build cons lists, and op_Range / the list-comprehension desugaring
+    // do too. Keeping seq = ResizeArrayValue while those emitters returned cons lists made every
+    // `Seq.map ... |> List.ofSeq` / `[ for i in a..b -> e ]` silently misread the cons list as an
+    // array-backed collection (wrong length slot, wrong element loads). A value that is GENUINELY
+    // array-backed and merely widened to seq arrives through a Coerce, which stripWrappers removes,
+    // so its shape still comes from the underlying array - this only governs values whose STATIC
+    // type is exactly seq (Seq-op results, seq-typed parameters). IReadOnlyList/ICollection keep
+    // their indexed (ResizeArray) representation.
     | "System.Collections.Generic.IReadOnlyList`1"
-    | "System.Collections.Generic.ICollection`1"
-    | "Microsoft.FSharp.Collections.seq`1" -> ResizeArrayValue(arg0 ())
+    | "System.Collections.Generic.ICollection`1" -> ResizeArrayValue(arg0 ())
+    | "System.Collections.Generic.IEnumerable`1"
+    | "Microsoft.FSharp.Collections.seq`1" -> ListValue(arg0 ())
     | "System.Text.StringBuilder" -> StringBuilderValue
     | "System.IO.MemoryStream" -> MemoryStreamValue
     | _ ->
@@ -993,6 +1003,7 @@ and private lowerForEachLoop env (e: FSharpExpr) (source: FSharpExpr) (loopVar: 
 and private hasFurtherLambda (e: FSharpExpr) =
     match stripDebugPoints e with
     | Lambda _ -> true
+    | TypeLambda(_, inner) -> hasFurtherLambda inner
     | Let(_, body) -> hasFurtherLambda body
     | _ -> false
 
@@ -1006,6 +1017,9 @@ and private hasFurtherLambda (e: FSharpExpr) =
 and private peelLambdas (env: Env) (expr: FSharpExpr) : (Ident.Ident list * HL.Expr) option =
     let rec peel (paramIds: Ident.Ident list) (lets: (Ident.Ident * HL.Expr) list) e =
         match stripDebugPoints e with
+        // A generic local function abstracts its type parameters in a TypeLambda before the value
+        // lambdas; we monomorphise, so the type abstraction is erased and we peel straight through.
+        | TypeLambda(_, inner) -> peel paramIds lets inner
         | Lambda(p, body) ->
             let id = freshIdent p.CompiledName
             env.Vars[p] <- id
@@ -1020,12 +1034,19 @@ and private peelLambdas (env: Env) (expr: FSharpExpr) : (Ident.Ident list * HL.E
             Some(paramIds, List.foldBack (fun (id, value) acc -> HL.Let([ id ], value, acc)) lets loweredBody)
     match stripDebugPoints expr with
     | Lambda _ -> peel [] [] expr
+    // Generic local function: a TypeLambda wrapping the value lambdas. Peel only when it actually
+    // wraps a function - a generic VALUE binding (TypeLambda over a non-lambda) is not peelable.
+    | TypeLambda _ ->
+        match stripWrappers expr with
+        | Lambda _ -> peel [] [] expr
+        | _ -> None
     | _ -> None
 
 /// The arity of a curried lambda chain, counted exactly the way `peelLambdas` flattens it.
 and private curriedArity (expr: FSharpExpr) =
     let rec count n e =
         match stripDebugPoints e with
+        | TypeLambda(_, inner) -> count n inner
         | Lambda(_, body) -> count (n + 1) body
         | Let(_, body) when hasFurtherLambda body -> count n body
         | _ -> n
@@ -1748,8 +1769,44 @@ and private lowerIntrinsic env (e: FSharpExpr) (op: SymbolKeys.Intrinsic) (objOp
     | SymbolKeys.MapEmpty, [] -> { Expr = listNilValue; Shape = resultShape }
     | SymbolKeys.CollectionEmpty SymbolKeys.ArrayModule, [] ->
         { Expr = call "fsharp_array_alloc_root" [ tagInt64ForHiddenSlot (intLit 0L) ]; Shape = resultShape }
-    | SymbolKeys.CollectionEmpty SymbolKeys.SeqModule, [] ->
-        { Expr = fsharpBuiltin "fsharp_resize_array_new" []; Shape = resultShape }
+    | SymbolKeys.CollectionEmpty SymbolKeys.SeqModule, [] -> { Expr = listNilValue; Shape = resultShape }
+
+    // `start .. end`. The result type is `seq<'T>`, which is a cons list here (see shapeOfFSharpType),
+    // so the counted range is materialised straight into one - matching the legacy front-end's
+    // `tryLowerIndexRangeArrayOrList` result (a list), and letting the enclosing Seq.toList of a
+    // comprehension be a no-op. Built back-to-front (i from `end` downTo `start`, consing) so the
+    // list reads `[start; start+1; ...; end]`; an empty range (start > end) yields nil.
+    | SymbolKeys.OpRange, [ startE; endE ] ->
+        let elemShape = arrayElementShape resultShape
+        let startV = valueOf env startE
+        let endV = valueOf env endE
+        let resultId = freshIdent "range_result"
+        let iId = freshIdent "range_i"
+        let startId = freshIdent "range_start"
+        let i = HL.Var iId
+        let result = HL.Var resultId
+        { Expr =
+            HL.Let(
+                [ startId ],
+                coerceIntExpr W64 startV.Expr startV.Shape,
+                HL.Let(
+                    [ resultId ],
+                    listNilValue,
+                    HL.Let(
+                        [ iId ],
+                        coerceIntExpr W64 endV.Expr endV.Shape,
+                        HL.Seq(
+                            HL.rawBoolWhileLoop
+                                (HL.Op(ICmp(W64, Ge), [ i; HL.Var startId ]))
+                                (HL.Seq(
+                                    HL.Set(resultId, listConsWithHeadShape i result elemShape),
+                                    HL.Set(iId, HL.Op(ISub W64, [ i; intLit 1L ])))),
+                            result))))
+          Shape = ListValue elemShape }
+
+    // `Seq.delay (fun () -> body)`: eager seqs, so force the thunk now by applying it to unit. The
+    // applier inlines the literal lambda's body (binding its unit parameter), so no closure is built.
+    | SymbolKeys.SeqDelay, [ thunk ] -> applierOf env thunk resultShape [ unit_ ]
 
     | SymbolKeys.OpUnaryNegation, [ x ] ->
         let v = valueOf env x
@@ -1943,9 +2000,15 @@ and private lowerIntrinsic env (e: FSharpExpr) (op: SymbolKeys.Intrinsic) (objOp
         match tryLowerSeqToArrayConversionValue (valueOf env source) with
         | Some expr -> { Expr = expr; Shape = resultShape }
         | None -> bad "toArray"
+    // Seq.ofList / Seq.ofArray / Seq.ofSeq: a seq IS a cons list here, so materialise the source
+    // into one (identity when it already is a list, array-walk when it is array-backed).
     | SymbolKeys.CollectionOfList SymbolKeys.SeqModule, [ source ]
     | SymbolKeys.CollectionOfArray SymbolKeys.SeqModule, [ source ]
-    | SymbolKeys.CollectionOfSeq SymbolKeys.SeqModule, [ source ]
+    | SymbolKeys.CollectionOfSeq SymbolKeys.SeqModule, [ source ] ->
+        match tryLowerSeqToListConversionValue (valueOf env source) with
+        | Some lowered -> lowered
+        | None -> bad "Seq.ofX"
+    // List.ofList / Array.ofArray: genuine no-ops.
     | SymbolKeys.CollectionOfList SymbolKeys.ListModule, [ source ]
     | SymbolKeys.CollectionOfArray SymbolKeys.ArrayModule, [ source ] -> valueOf env source
 
