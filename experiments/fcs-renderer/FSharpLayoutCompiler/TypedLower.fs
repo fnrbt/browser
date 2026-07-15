@@ -2332,6 +2332,8 @@ and private tryLowerTypedStaticMethod env (entity: string) (name: string) (args:
     // cannot be brought up in this harness at all; it fails loudly instead of miscompiling.
     match entity, name, (args |> List.filter (isUnitExpr >> not) |> List.map (valueOf env)) with
     | "System.String", "Join", [ sep; values ] -> tryLowerStringConcatValue sep values
+    | "System.String", "IsNullOrEmpty", [ s ] -> Some { Expr = lowerStringIsNullOrEmptyValue { s with Shape = StringValue }; Shape = int32Shape }
+    | "System.String", "IsNullOrWhiteSpace", [ s ] -> Some { Expr = lowerStringIsNullOrWhiteSpaceValue { s with Shape = StringValue }; Shape = int32Shape }
     | _ -> None
 
 and private tryLowerTypedInstanceMethod env (receiver: LoweredExpr) (name: string) (args: LoweredExpr list) (rawArgExprs: FSharpExpr list) : LoweredExpr option =
@@ -2406,6 +2408,8 @@ and private tryLowerTypedInstanceMethod env (receiver: LoweredExpr) (name: strin
         Some { Expr = call "fsharp_string_builder_to_string" [ receiver.Expr ]; Shape = StringValue }
     | "Clear", StringBuilderValue, [] ->
         Some { Expr = emitIgnored (fsharpResizeArraySplice receiver.Expr (dwTaggedInt (intLit 0L)) (call "fsharp_resize_array_len_smi" [ receiver.Expr ])) receiver.Expr; Shape = StringBuilderValue }
+    | "Clear", (ResizeArrayValue _ | HashSetValue _ | StackValue _ | DictionaryValue _), [] ->
+        Some { Expr = emitIgnored (fsharpResizeArraySplice receiver.Expr (dwTaggedInt (intLit 0L)) (call "fsharp_resize_array_len_smi" [ receiver.Expr ])) (intLit 0L); Shape = int32Shape }
     // --- F# Map instance members ----------------------------------------------------------------
     | "TryFind", _, [ key ] when isMapReceiver ->
         let found = lowerMapTryFindListValue key receiver
