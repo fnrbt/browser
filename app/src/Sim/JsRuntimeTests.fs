@@ -4545,6 +4545,25 @@ let runAwaitOsrScaffoldOnly () =
             "var r1; var p1 = new Promise(function(resolve){ r1 = resolve; }); async function f(){ var y = await p1; var u; try { return u[y]; } catch(e) { return e.constructor.name; } } f().then(function(v){ globalThis.__osr_undef_read_after_await = v; }); r1('k');"
             "__osr_undef_read_after_await"
             "TypeError"
+        // await inside a loop inside a try/catch, where the catch reads a variable the
+        // try reassigns across the await (`sum += await`). The catch handler read the
+        // post-await SSA temp, defined only in the await's resumeBody (discarded at
+        // lowering) => "used but not defined". Regression for the await-OSR slicer.
+        testGlobalAfterRun "async await in a loop inside a try/catch resumes each iteration"
+            "async function f(){ var sum = 0; for (var i = 0; i < 3; i++) { try { sum += await Promise.resolve(i); if (i === 2) throw 0; } catch(e) { sum += 10; } } return 'sum=' + sum; } f().then(function(v){ globalThis.__osr_await_loop_try = v; });"
+            "__osr_await_loop_try"
+            "sum=13"
+        // try/finally with an await, then a further await in the tail. The finally/tail
+        // await-resume references a temp bound in a scope the sliced resume must dominate.
+        testGlobalAfterRun "async try/finally await then a second tail await"
+            "async function f(){ var out = ''; try { out += 'try' + await Promise.resolve(1); } finally { out += ';fin'; } out += ';end' + await Promise.resolve(2); return out; } f().then(function(v){ globalThis.__osr_finally_then_await = v; });"
+            "__osr_finally_then_await"
+            "try1;fin;end2"
+        // await inside a loop with no try: baseline sanity for the loop-resume slicer.
+        testGlobalAfterRun "async await inside a loop with no try resumes each iteration"
+            "async function f(){ var sum = 0; for (var i = 0; i < 3; i++) { sum += await Promise.resolve(i); } return 'd=' + sum; } f().then(function(v){ globalThis.__osr_await_loop_notry = v; });"
+            "__osr_await_loop_notry"
+            "d=3"
     finally
         for (key, value) in saved do
             System.Environment.SetEnvironmentVariable(key, value)
