@@ -462,6 +462,19 @@ let private lowerResultCase (caseName: string) (tag: int64) (valueShape: ValueSh
 let private rawEq left right = HL.Op(ICmp(W64, Eq), [ left; right ])
 let private rawNe left right = HL.Op(ICmp(W64, Ne), [ left; right ])
 
+/// The default/zero value for a shape: 0 for scalars, raw/boxed 0.0 for floats, and the tagged
+/// JS null (dwJsNullLit, NOT 0) for references - because `isNull` compares against exactly that.
+/// Shared by `Unchecked.defaultof<'T>` (OpDefaultOf) and FCS's `DefaultValue` node, which stands
+/// for both `Unchecked.defaultof` and the default initialisation of an out-parameter / mutable.
+let private zeroValueForShape (shape: ValueShape) : HL.Expr =
+    match shape with
+    | IntValue _
+    | CharValue
+    | EnumValue _ -> intLit 0L
+    | RawFloat64Value -> rawFloat64BitsLit 0.0
+    | FloatValue -> HL.Lit(HL.LFloat 0.0)
+    | _ -> dwJsNullLit
+
 // ---------------------------------------------------------------------------
 // Lowering
 // ---------------------------------------------------------------------------
@@ -878,6 +891,24 @@ let rec private lower (env: Env) (expr: FSharpExpr) : HL.Expr =
                     id)
             let body = lower env targetBody
             List.foldBack2 (fun id arg acc -> HL.Let([ id ], arg, acc)) ids loweredArgs body
+
+    // `Unchecked.defaultof<'T>` and the default initialisation FCS emits for a mutable/out-param.
+    // FCS lowers `Unchecked.defaultof` to this node directly (not a Call), so it lands here.
+    | DefaultValue ty -> zeroValueForShape (shapeOfIn env ty)
+
+    // A .NET object constructor. Every BCL collection this pipeline models (Dictionary,
+    // ResizeArray, HashSet, Stack, StringBuilder, MemoryStream) shares ONE array-backed runtime
+    // representation minted by fsharp_resize_array_new - exactly as the legacy front-end does.
+    // Constructor arguments (capacities, comparers) are irrelevant to that representation.
+    | NewObject(_, _, _) ->
+        match shapeOfIn env e.Type with
+        | ResizeArrayValue _
+        | DictionaryValue _
+        | HashSetValue _
+        | StackValue _
+        | StringBuilderValue
+        | MemoryStreamValue -> fsharpResizeArrayNew ()
+        | other -> unsupported (sprintf "NewObject producing shape %A" other) e
 
     | _ -> unsupported (nodeKindName e) e
 
@@ -1373,8 +1404,26 @@ and private valueOf env (e: FSharpExpr) : LoweredExpr = { Expr = lower env e; Sh
 /// A literal lambda is INLINED - its parameters are bound to the already-lowered arguments the
 /// emitter hands us - so the emitted loop body is the same shape as the legacy front-end's.
 /// Anything else is a function value and is called generically.
+and private composeParts (fnExpr: FSharpExpr) : (FSharpExpr * FSharpExpr) option =
+    // `f >> g` -> Some(f, g); `g << f` -> Some(f, g). The applied function is always (fun x -> g (f x)).
+    match stripWrappers fnExpr with
+    | Call(_, mfv, _, _, [ a; b ]) ->
+        let entity =
+            try match mfv.DeclaringEntity with Some ent -> ent.FullName | None -> ""
+            with _ -> ""
+        match SymbolKeys.tryFind entity mfv.CompiledName with
+        | Some SymbolKeys.OpComposeRight -> Some(a, b)
+        | Some SymbolKeys.OpComposeLeft -> Some(b, a)
+        | _ -> None
+    | _ -> None
+
 and private applierOf env (fnExpr: FSharpExpr) : Applier =
     fun _expectedReturnShape (args: LoweredExpr list) ->
+        // Function composition applied to its argument: `(f >> g) x = g (f x)`. Inlined so the shapes
+        // flow through - no materialised closure, and no UnknownValue intermediate.
+        match composeParts fnExpr, args with
+        | Some(f, g), [ x ] -> applierOf env g _expectedReturnShape [ applierOf env f UnknownValue [ x ] ]
+        | _ ->
         // See through FCS's `let action = fun ... in Iterate(action, xs)` indirection to the
         // lambda itself, so it is inlined here rather than called as a closure - AND through a
         // PARTIAL APPLICATION of a curried local function, `List.sumBy (score available)`, whose
@@ -1483,6 +1532,14 @@ and private specializationIdent env (e: FSharpExpr) (mfv: FSharpMemberOrFunction
         spec.Ident
 
 and private lowerCall env (e: FSharpExpr) (objOpt: FSharpExpr option) (mfv: FSharpMemberOrFunctionOrValue) (args: FSharpExpr list) : HL.Expr =
+    // 0. A call with an out-parameter desugared to `AddressOf` (TryParse / TryGetValue). Handled
+    // first, since the AddressOf argument is meaningless to every path below.
+    match (if args |> List.exists (fun a -> match stripWrappers a with AddressOf _ -> true | _ -> false)
+           then tryLowerByrefOutParamCall env objOpt mfv.CompiledName args
+           else None) with
+    | Some lowered -> lowered.Expr
+    | None ->
+
     // 1. A call to a corpus binding: symbol-keyed, so shadowing is a non-issue.
     match env.TopValues.TryGetValue(topKey mfv) with
     | true, id when args.IsEmpty && objOpt.IsNone ->
@@ -1579,17 +1636,32 @@ and private lowerCall env (e: FSharpExpr) (objOpt: FSharpExpr option) (mfv: FSha
     | Some op -> (lowerIntrinsic env e op objOpt args).Expr
     | None ->
 
-    // 4. An instance member. The property getters go through the SHARED shape-keyed property
-    // emitter (tryLowerTypedFSharpPropertyGet), so `.Length` on a string, a list, an array and a
-    // ResizeArray are one definition rather than four.
+    // 4. An instance member. Instance METHODS (Dictionary.TryGetValue, ResizeArray.Add, the
+    // System.String methods, the indexer get_Item/set_Item, ...) go through the shared shape-keyed
+    // dispatcher; property GETTERS (`.Length`, `.IsNone`) through tryLowerTypedFSharpPropertyGet -
+    // both reuse the SAME emitter bodies as the legacy front-end.
     match objOpt with
-    | Some receiverExpr when name.StartsWith "get_" ->
+    | Some receiverExpr ->
         let receiver = valueOf env receiverExpr
-        match tryLowerTypedFSharpPropertyGet receiver (name.Substring 4) with
+        let realArgs = args |> List.filter (isUnitExpr >> not)
+        let loweredArgs = realArgs |> List.map (valueOf env)
+        match tryLowerTypedInstanceMethod env receiver name loweredArgs realArgs with
         | Some lowered -> lowered.Expr
-        | None -> unsupported (sprintf "property '%s.%s'" entity name) e
-    | _ ->
-        unsupported (sprintf "call to '%s.%s' (no symbol-table entry)" entity name) e
+        | None when name.StartsWith "get_" ->
+            match tryLowerTypedFSharpPropertyGet receiver (name.Substring 4) with
+            | Some lowered -> lowered.Expr
+            | None -> unsupported (sprintf "property '%s.%s'" entity name) e
+        | None -> unsupported (sprintf "instance member '%s.%s'" entity name) e
+    | None ->
+        // A STATIC method with no symbol-table entry. Recover the numeric TryParse auto-tuple
+        // (`System.Int32.TryParse s : bool * int`) and String.Join, reusing the shared emitters.
+        // Everything else is a genuine gap and fails LOUDLY.
+        match tryLowerTypedNumericTryParse env e name args with
+        | Some lowered -> lowered.Expr
+        | None ->
+            match tryLowerTypedStaticMethod env entity name args with
+            | Some lowered -> lowered.Expr
+            | None -> unsupported (sprintf "static call to '%s.%s' (no symbol-table entry)" entity name) e
 
 // ---------------------------------------------------------------------------
 // The intrinsic router. Every arm hands off to an emitter that lives in the SHARED
@@ -1609,11 +1681,32 @@ and private lowerIntrinsic env (e: FSharpExpr) (op: SymbolKeys.Intrinsic) (objOp
 
     match op, args with
     // --- pipes and composition: pure applications, no runtime object at all ------------------
-    | SymbolKeys.OpPipeRight, [ x; f ] -> applierOf env f resultShape [ valueOf env x ]
-    | SymbolKeys.OpPipeLeft, [ f; x ] -> applierOf env f resultShape [ valueOf env x ]
-    | SymbolKeys.OpPipeRight2, [ x; y; f ] -> applierOf env f resultShape [ valueOf env x; valueOf env y ]
-    | SymbolKeys.OpComposeRight, _
-    | SymbolKeys.OpComposeLeft, _ -> bad "composition is not lowered (T5)"
+    // `x |> f`. When `f` is an under-applied FSharp.Core intrinsic (`List.iteri g`, `Map.change k g`),
+    // re-dispatch through the intrinsic router with the piped argument appended, so the function
+    // argument `g` is INLINED into the loop rather than materialised into a closure. A materialised
+    // closure that captures the surrounding `let mutable` (checksum / i) forces that var to be boxed,
+    // and the outer bare reads then trip ClosureConvert's stale-boxed-var invariant.
+    | SymbolKeys.OpPipeRight, [ x; f ] ->
+        match tryPipeIntoIntrinsic env e f [ x ] with
+        | Some lowered -> lowered
+        | None -> applierOf env f resultShape [ valueOf env x ]
+    | SymbolKeys.OpPipeLeft, [ f; x ] ->
+        match tryPipeIntoIntrinsic env e f [ x ] with
+        | Some lowered -> lowered
+        | None -> applierOf env f resultShape [ valueOf env x ]
+    | SymbolKeys.OpPipeRight2, [ x; y; f ] ->
+        match tryPipeIntoIntrinsic env e f [ x; y ] with
+        | Some lowered -> lowered
+        | None -> applierOf env f resultShape [ valueOf env x; valueOf env y ]
+    // `f >> g` / `g << f` used as a VALUE (not directly applied - applierOf inlines that case).
+    // Materialise `fun x -> g (f x)`.
+    | SymbolKeys.OpComposeRight, [ f; g ]
+    | SymbolKeys.OpComposeLeft, [ g; f ] ->
+        let argId = freshIdent "compose_arg"
+        let arg = { Expr = HL.Var argId; Shape = UnknownValue }
+        let applied = applierOf env g UnknownValue [ applierOf env f UnknownValue [ arg ] ]
+        let fnId = freshIdent "compose_fn"
+        { Expr = HL.LetRec([ (fnId, [ argId ], None, applied.Expr) ], HL.Var fnId); Shape = resultShape }
 
     | SymbolKeys.OpIdentity, [ x ] -> valueOf env x
     | SymbolKeys.OpIgnore, [ x ] -> { Expr = HL.Seq((valueOf env x).Expr, unitLit); Shape = int32Shape }
@@ -1625,15 +1718,7 @@ and private lowerIntrinsic env (e: FSharpExpr) (op: SymbolKeys.Intrinsic) (objOp
     // fsharpDefaultValueForShape: 0 for scalars, raw/boxed 0.0 for floats, and the tagged JS null
     // (dwJsNullLit, NOT 0) for references - because `isNull` below compares against exactly that.
     | SymbolKeys.OpDefaultOf, [] ->
-        let zero =
-            match resultShape with
-            | IntValue _
-            | CharValue
-            | EnumValue _ -> intLit 0L
-            | RawFloat64Value -> rawFloat64BitsLit 0.0
-            | FloatValue -> HL.Lit(HL.LFloat 0.0)
-            | _ -> dwJsNullLit
-        { Expr = zero; Shape = resultShape }
+        { Expr = zeroValueForShape resultShape; Shape = resultShape }
     // `isNull x`: compare against the tagged JS null, exactly as the legacy FSharpCoreIsNull does.
     | SymbolKeys.OpIsNull, [ x ] ->
         { Expr = HL.Op(ICmp(W64, Eq), [ (valueOf env x).Expr; dwJsNullLit ]); Shape = int32Shape }
@@ -1834,6 +1919,8 @@ and private lowerIntrinsic env (e: FSharpExpr) (op: SymbolKeys.Intrinsic) (objOp
     | SymbolKeys.MapOp FSharpMapMap, [ f; source ] -> lowerMapMapValue (applierOf env f) (valueOf env source)
     | SymbolKeys.MapOp FSharpMapFold, [ f; state; source ] ->
         lowerMapFoldValue (applierOf env f) (valueOf env state) (valueOf env source)
+    | SymbolKeys.MapOp FSharpMapChange, [ key; f; source ] ->
+        lowerMapChangeApplier env (valueOf env key) f (valueOf env source)
 
     // --- string module ------------------------------------------------------------------------
     | SymbolKeys.StringModuleOp FSharpStringConcat, [ sep; source ] ->
@@ -1969,6 +2056,7 @@ and private lowerCollectionOp env (e: FSharpExpr) (op: FSharpCollectionOperation
     | FSharpCollectionCollect, [ f; source ] -> lowerListCollectValue (applierOf env f) (valueOf env source)
     | FSharpCollectionCountBy, [ f; source ] -> lowerListCountByValue (applierOf env f) (valueOf env source)
     | FSharpCollectionSortBy, [ f; source ] -> lowerListSortByValue (applierOf env f) (valueOf env source)
+    | FSharpCollectionSortWith, [ f; source ] -> lowerCollectionSortWithApplier env f (valueOf env source) wantsArray
     | FSharpCollectionFind, [ f; source ] -> lowerListFindValue (applierOf env f) (valueOf env source) false
     | FSharpCollectionTryFind, [ f; source ] -> lowerListFindValue (applierOf env f) (valueOf env source) true
     | FSharpCollectionTryFindBack, [ f; source ] -> lowerListTryFindBackValue (applierOf env f) (valueOf env source)
@@ -1992,6 +2080,423 @@ and private lowerCollectionOp env (e: FSharpExpr) (op: FSharpCollectionOperation
         | _ -> lowerIndexedCollectionMinMaxByValue (applierOf env f) (ICmp(W64, Gt)) 2L src
 
     | _ -> bad "no lowering"
+
+// ---------------------------------------------------------------------------
+// INSTANCE MEMBERS on .NET / BCL objects (Dictionary, ResizeArray, HashSet, Stack,
+// StringBuilder, F# Map instance members, and the System.String methods). Dispatch is by the
+// checker-resolved (method compiled name, receiver ValueShape) - the receiver's static type IS
+// its resolved identity, so this is the same symbol discipline as the intrinsic table above and
+// mirrors the legacy front-end's `tryTypedFSharpInstanceMemberSemantic`. Every arm hands off to a
+// SHARED LayoutIntrinsics emitter; there are no bodies here, only argument marshalling.
+// ---------------------------------------------------------------------------
+
+and private lowerCollectionSortWithApplier env (compareExpr: FSharpExpr) (source: LoweredExpr) (returnArray: bool) : LoweredExpr =
+    // A direct port of the legacy `lowerCollectionSortWithArrayValue`: an insertion sort whose
+    // comparison is the (2-argument) comparer inlined at each step through the Applier. Every
+    // primitive it uses is a shared, env-free LayoutIntrinsics emitter.
+    let apply = applierOf env compareExpr
+    let arrayId = freshIdent "sortwith_array"
+    let lenId = freshIdent "sortwith_len"
+    let iId = freshIdent "sortwith_i"
+    let jId = freshIdent "sortwith_j"
+    let scanningId = freshIdent "sortwith_scanning"
+    let keyValueId = freshIdent "sortwith_key_value"
+    let jValueId = freshIdent "sortwith_j_value"
+    let compareId = freshIdent "sortwith_compare"
+    let arrayValue = HL.Var arrayId
+    let i = HL.Var iId
+    let j = HL.Var jId
+    let scanning = HL.Var scanningId
+    let keyValue = HL.Var keyValueId
+    let jValue = HL.Var jValueId
+    let elemShape = arrayElementShape source.Shape
+    let arrayShape = ArrayValue elemShape
+    let get index = arrayGetForShape arrayShape arrayValue index
+    let set index value = fsharpArraySetRawForShape elemShape arrayValue index value
+    let comparison =
+        apply int32Shape [ { Expr = jValue; Shape = elemShape }; { Expr = keyValue; Shape = elemShape } ]
+    let comparisonRaw = coerceIntExpr W64 (HL.Var compareId) comparison.Shape
+    let innerBody =
+        HL.Seq(
+            HL.Set(jValueId, get j),
+            HL.Let(
+                [ compareId ],
+                comparison.Expr,
+                HL.IfRawBool(
+                    HL.Op(ICmp(W64, Gt), [ comparisonRaw; intLit 0L ]),
+                    HL.Seq(
+                        set (HL.Op(IAdd W64, [ j; intLit 1L ])) jValue,
+                        HL.Set(jId, HL.Op(ISub W64, [ j; intLit 1L ]))),
+                    HL.Set(scanningId, intLit 0L))))
+    let outerBody =
+        HL.Seq(
+            HL.Set(keyValueId, get i),
+            HL.Seq(
+                HL.Set(jId, HL.Op(ISub W64, [ i; intLit 1L ])),
+                HL.Seq(
+                    HL.Set(scanningId, intLit 1L),
+                    HL.Seq(
+                        HL.rawBoolWhileLoop
+                            (HL.Op(IAnd W64, [ HL.Op(ICmp(W64, Ge), [ j; intLit 0L ]); scanning ]))
+                            innerBody,
+                        HL.Seq(
+                            set (HL.Op(IAdd W64, [ j; intLit 1L ])) keyValue,
+                            HL.Set(iId, HL.Op(IAdd W64, [ i; intLit 1L ])))))))
+    { Expr =
+        HL.Let(
+            [ arrayId ], lowerToArrayValue source,
+            HL.Let(
+                [ lenId ], arrayLengthForShape arrayShape arrayValue,
+                HL.Let(
+                    [ iId ], intLit 1L,
+                    HL.Let(
+                        [ jId ], intLit 0L,
+                        HL.Let(
+                            [ scanningId ], intLit 0L,
+                            HL.Let(
+                                [ keyValueId ], intLit 0L,
+                                HL.Let(
+                                    [ jValueId ], intLit 0L,
+                                    HL.Seq(
+                                        HL.rawBoolWhileLoop (HL.Op(ICmp(W64, Lt), [ i; HL.Var lenId ])) outerBody,
+                                        (if returnArray then arrayValue
+                                         else lowerArrayToListValue { Expr = arrayValue; Shape = arrayShape })))))))))
+      Shape = if returnArray then arrayShape else ListValue elemShape }
+
+/// `Map.change key f m` - a direct port of the legacy `lowerMapChangeValue`, with the changer
+/// function `f: 'v option -> 'v option` inlined through the Applier. Every step reuses a shared
+/// map emitter.
+and private lowerMapChangeApplier env (key: LoweredExpr) (fnExpr: FSharpExpr) (source: LoweredExpr) : LoweredExpr =
+    let apply = applierOf env fnExpr
+    let sourceId = freshIdent "map_change_source"
+    let keyId = freshIdent "map_change_key"
+    let currentId = freshIdent "map_change_current"
+    let changedId = freshIdent "map_change_changed"
+    let baseId = freshIdent "map_change_base"
+    let keyShape, valueShape = mapKeyValueShapes source.Shape
+    let entryShape = TupleValue [ keyShape; valueShape ]
+    let keyValue = { key with Expr = HL.Var keyId }
+    let sourceValue = { source with Expr = HL.Var sourceId }
+    let current = lowerMapTryFindListValue keyValue sourceValue
+    let changed = apply (OptionValue valueShape) [ { Expr = HL.Var currentId; Shape = OptionValue valueShape } ]
+    let withoutKey = lowerMapRemoveKeyValue keyValue sourceValue
+    let newValue =
+        { Expr = aggregateSlotLoadExprForShape valueShape (lowerOptionGetValue (HL.Var changedId)); Shape = valueShape }
+    let baseMap = { Expr = HL.Var baseId; Shape = ListValue entryShape }
+    let added = lowerMapAddValue keyValue newValue baseMap
+    let body = HL.IfRawBool(privateOptionSomeTest (HL.Var changedId), added.Expr, HL.Var baseId)
+    { Expr =
+        HL.Let(
+            [ sourceId ], source.Expr,
+            HL.Let(
+                [ keyId ], key.Expr,
+                HL.Let(
+                    [ currentId ], current.Expr,
+                    HL.Let(
+                        [ changedId ], changed.Expr,
+                        HL.Let([ baseId ], withoutKey.Expr, body)))))
+      Shape = TypedMapValue(keyShape, valueShape) }
+
+/// `x |> f` / `f <| x` where `f` is an under-applied FSharp.Core intrinsic. Re-dispatch through the
+/// intrinsic router with the piped arguments appended. `e` is the PIPE expression, so its type is the
+/// application's result type - which is exactly what lowerIntrinsic needs for `resultShape`.
+and private tryPipeIntoIntrinsic env (e: FSharpExpr) (f: FSharpExpr) (pipedArgs: FSharpExpr list) : LoweredExpr option =
+    let symbolOf (mfv: FSharpMemberOrFunctionOrValue) =
+        let entity =
+            try match mfv.DeclaringEntity with Some ent -> ent.FullName | None -> ""
+            with _ -> ""
+        SymbolKeys.tryFind entity mfv.CompiledName
+    // Resolve the head of `f` to a symbol-table intrinsic, gathering the args already applied to it.
+    // `e` is the PIPE expression, so lowerIntrinsic reads the correct result type from `e.Type`.
+    // `remainingPiped` is the piped args still to append (those an eta-expansion lambda has NOT
+    // already bound as source parameters).
+    let rec resolveHead (headExpr: FSharpExpr) (gathered: FSharpExpr list) (remainingPiped: FSharpExpr list) : LoweredExpr option =
+        match stripWrappers headExpr with
+        | Application(h, _, appArgs) -> resolveHead h (appArgs @ gathered) remainingPiped
+        | Call(objOpt, mfv, _, _, callArgs) ->
+            match symbolOf mfv with
+            | Some op -> Some(lowerIntrinsic env e op objOpt (callArgs @ gathered @ remainingPiped))
+            | None -> None
+        | Value mfv ->
+            match symbolOf mfv with
+            | Some op -> Some(lowerIntrinsic env e op None (gathered @ remainingPiped))
+            | None -> None
+        | _ -> None
+    // Peel two FCS indirections that would otherwise force the projection into a mutable-capturing
+    // closure: (1) `let action = fun ... in ...` - register the lambda in env.Lambdas so it INLINES;
+    // (2) the eta-expansion `fun src -> List.iteri action src` - bind the parameter to the piped
+    // source argument. What is left is the intrinsic call itself.
+    let rec go (g: FSharpExpr) (remainingPiped: FSharpExpr list) : LoweredExpr option =
+        match stripWrappers g with
+        | Let((v, bind, _), body) when (match stripWrappers bind with Lambda _ -> true | _ -> false) ->
+            let id = freshIdent v.CompiledName
+            env.Lambdas[v] <- (stripWrappers bind, id)
+            env.LambdaUsedAsValue.Remove v |> ignore
+            go body remainingPiped
+        | Let((v, bind, _), body) ->
+            let bound = lower env bind
+            let id = freshIdent v.CompiledName
+            env.Vars[v] <- id
+            match go body remainingPiped with
+            | Some lowered -> Some { lowered with Expr = HL.Let([ id ], bound, lowered.Expr) }
+            | None -> None
+        | Lambda(p, lambdaBody) when not remainingPiped.IsEmpty ->
+            let arg = valueOf env remainingPiped.Head
+            let id = freshIdent p.CompiledName
+            env.Vars[p] <- id
+            match go lambdaBody remainingPiped.Tail with
+            | Some lowered -> Some { lowered with Expr = HL.Let([ id ], arg.Expr, lowered.Expr) }
+            | None -> None
+        | other -> resolveHead other [] remainingPiped
+    go f pipedArgs
+
+/// A call whose out-parameter has been desugared to `AddressOf`: `Int32.TryParse(s, &out)` and
+/// `dict.TryGetValue(k, &out)`. FCS lowers the tuple-pattern idiom to a mutable temp + this call,
+/// so in the TYPED tree there is no clean tuple - the out value is written through the byref. We
+/// model a byref as the target local's own ident: the parse/lookup result is bound, the value slot
+/// written into that ident, and the boolean returned.
+and private tryLowerByrefOutParamCall env (objOpt: FSharpExpr option) (name: string) (args: FSharpExpr list) : LoweredExpr option =
+    let outIdentAndShape =
+        args
+        |> List.tryPick (fun a ->
+            match stripWrappers a with
+            | AddressOf(Value v) ->
+                match env.Vars.TryGetValue v with
+                | true, id -> Some(id, shapeOfIn env v.FullType)
+                | _ -> None
+            | _ -> None)
+    match outIdentAndShape with
+    | None -> None
+    | Some(outId, outShape) ->
+        let plainArgs =
+            args
+            |> List.filter (fun a ->
+                match stripWrappers a with
+                | AddressOf _ -> false
+                | _ -> not (isUnitExpr a))
+        match name, objOpt, plainArgs with
+        | "TryGetValue", Some dictExpr, [ keyExpr ] ->
+            let dict = valueOf env dictExpr
+            match dict.Shape with
+            | DictionaryValue(keyShape, valueShape) ->
+                let found = lowerDictionaryTryGetValue keyShape valueShape dict.Expr (valueOf env keyExpr)
+                let tmpId = freshIdent "tryget_tuple"
+                let tuple = HL.Var tmpId
+                Some
+                    { Expr =
+                        HL.Let(
+                            [ tmpId ], found.Expr,
+                            HL.Seq(
+                                HL.Set(outId, aggregateSlotLoadExprForShape valueShape (fsharpPackedFieldGet tuple 1L)),
+                                fsharpPackedFieldGet tuple 0L))
+                      Shape = int32Shape }
+            | _ -> None
+        | "TryParse", None, (strExpr :: _) ->
+            let strArg = valueOf env strExpr
+            let isFloat = (outShape = FloatValue || outShape = RawFloat64Value)
+            let radix = if (not isFloat) && plainArgs.Length >= 3 then Some(intLit 16L) else None
+            let parsedValue =
+                if isFloat then
+                    let raw = fsharpValueToRawFloat64BitsExpr strArg.Expr
+                    if outShape = RawFloat64Value then raw else boxRawFloat64Bits raw
+                else fsharpIntegerParseRawExpr strArg.Expr radix
+            let explicitOk =
+                if isFloat then Some(fsharpFloatParseOkRawExpr strArg.Expr)
+                else Some(fsharpIntegerParseOkRawExpr outShape strArg.Expr radix)
+            let parsedId = freshIdent "try_parse_value"
+            let okId = freshIdent "try_parse_ok"
+            let parsed = HL.Var parsedId
+            let ok = HL.Var okId
+            let okExpr = tryParseOkRawExpr explicitOk isFloat outShape parsed
+            let valueOnSuccess, valueOnFailure = tryParsePayloadExprs isFloat outShape parsed
+            Some
+                { Expr =
+                    HL.Let(
+                        [ parsedId ], parsedValue,
+                        HL.Let(
+                            [ okId ], okExpr,
+                            HL.Seq(
+                                HL.Set(outId, HL.IfRawBool(ok, valueOnSuccess, valueOnFailure)),
+                                ok)))
+                  Shape = int32Shape }
+        | _ -> None
+
+/// Static BCL methods that reuse existing shared emitters. `String.Join(sep, values)` is exactly
+/// `String.concat`, so it routes to the same emitter.
+and private tryLowerTypedStaticMethod env (entity: string) (name: string) (args: FSharpExpr list) : LoweredExpr option =
+    // NOTE: System.Text.RegularExpressions.Regex.* is deliberately NOT routed here. Its shared
+    // emitters (lowerRegexReplaceValue &c.) emit JAVASCRIPT-domain builtins (regex_compile,
+    // regex_match_all), which the layout-entry semantic validator rejects
+    // (DisallowedSemanticDomain/javascript) - the same reason the LEGACY front-end also refuses
+    // `regex-replace`. Anything reachable-through-Regex (e.g. cascade-value-style's valueToStyle)
+    // cannot be brought up in this harness at all; it fails loudly instead of miscompiling.
+    match entity, name, (args |> List.filter (isUnitExpr >> not) |> List.map (valueOf env)) with
+    | "System.String", "Join", [ sep; values ] -> tryLowerStringConcatValue sep values
+    | _ -> None
+
+and private tryLowerTypedInstanceMethod env (receiver: LoweredExpr) (name: string) (args: LoweredExpr list) (rawArgExprs: FSharpExpr list) : LoweredExpr option =
+    let idx (v: LoweredExpr) = coerceIntExpr W64 v.Expr v.Shape
+    // char -> string coercion for the methods that accept "char or string" (Split / Replace /
+    // Contains / IndexOf), exactly as the legacy front-end's local `charOrString`.
+    let charOrString (v: LoweredExpr) =
+        match v.Shape with
+        | CharValue -> sharedAbiBuiltin "str_fromCharCode" [ dwTaggedInt v.Expr ]
+        | _ -> v.Expr
+    let isMapReceiver =
+        match receiver.Shape with
+        | TypedMapValue _ | MapValue | StaticStringMapValue _ -> true
+        | _ -> false
+    // The `char[]`/`char` separator codes of a String.Split, read straight off the TYPED args.
+    let tryCharSeparatorCodes (e: FSharpExpr) =
+        match stripWrappers e with
+        | NewArray(_, elems) ->
+            let codes =
+                elems
+                |> List.choose (fun el ->
+                    match stripWrappers el with
+                    | Const((:? char as c), _) -> Some(int64 (uint16 c))
+                    | _ -> None)
+            if not elems.IsEmpty && codes.Length = elems.Length then Some codes else None
+        | Const((:? char as c), _) -> Some [ int64 (uint16 c) ]
+        | _ -> None
+    // StringSplitOptions.RemoveEmptyEntries is the flag whose bit 0 is set. Read off the lowered
+    // enum-valued option arguments.
+    let removeEmpty =
+        args
+        |> List.exists (fun a ->
+            match a.Shape, a.Expr with
+            | EnumValue "System.StringSplitOptions", HL.Lit(HL.LInt n) -> n &&& 1L <> 0L
+            | _ -> false)
+    let stringBuilderAppendPart (v: LoweredExpr) =
+        match v.Shape with
+        | StringValue -> v.Expr
+        | CharValue -> charOrString v
+        | _ -> fsharpStringOfValue v
+    match name, receiver.Shape, args with
+    // --- Dictionary -----------------------------------------------------------------------------
+    | "TryGetValue", DictionaryValue(keyShape, valueShape), [ key ] ->
+        Some(lowerDictionaryTryGetValue keyShape valueShape receiver.Expr key)
+    | "ContainsKey", DictionaryValue(keyShape, valueShape), [ key ] ->
+        let found = lowerDictionaryTryGetValue keyShape valueShape receiver.Expr key
+        Some { Expr = fsharpPackedFieldGet found.Expr 0L; Shape = int32Shape }
+    | "Add", DictionaryValue(keyShape, valueShape), [ key; value ] ->
+        Some { Expr = lowerDictionarySetValue keyShape valueShape receiver.Expr key value; Shape = int32Shape }
+    | ("get_Item" | "Item"), DictionaryValue(keyShape, valueShape), [ key ] ->
+        Some(lowerDictionaryGetValue keyShape valueShape receiver.Expr key)
+    | "set_Item", DictionaryValue(keyShape, valueShape), [ key; value ] ->
+        Some { Expr = lowerDictionarySetValue keyShape valueShape receiver.Expr key value; Shape = int32Shape }
+    // --- ResizeArray / HashSet / Stack (all array-backed) ---------------------------------------
+    | "Add", (ResizeArrayValue elemShape | HashSetValue elemShape | StackValue elemShape), [ value ] ->
+        Some { Expr = resizeArrayPushValue elemShape receiver.Expr value.Expr; Shape = int32Shape }
+    | ("Push"), (ResizeArrayValue elemShape | StackValue elemShape), [ value ] ->
+        Some { Expr = resizeArrayPushValue elemShape receiver.Expr value.Expr; Shape = int32Shape }
+    | ("get_Item" | "Item"), (ResizeArrayValue elemShape), [ index ] ->
+        Some { Expr = arrayGetForShape receiver.Shape receiver.Expr (idx index); Shape = elemShape }
+    | "set_Item", (ResizeArrayValue _), [ index; value ] ->
+        Some { Expr = HL.Seq(arraySetForShape receiver.Shape receiver.Expr (idx index) value, unitLit); Shape = int32Shape }
+    | "ToArray", (ResizeArrayValue elemShape | HashSetValue elemShape | StackValue elemShape), [] ->
+        Some { Expr = lowerArrayCopyValue { receiver with Shape = ResizeArrayValue elemShape }; Shape = ArrayValue elemShape }
+    | "Contains", (ResizeArrayValue _ | HashSetValue _), [ item ] ->
+        Some(lowerArrayContainsValue receiver.Shape receiver.Expr item)
+    | "Contains", ListValue _, [ item ] -> Some(lowerListContainsValue item receiver)
+    // --- StringBuilder --------------------------------------------------------------------------
+    | "Append", StringBuilderValue, [ value ] ->
+        Some { Expr = emitIgnored (fsharpResizeArrayPush receiver.Expr (stringBuilderAppendPart value)) receiver.Expr; Shape = StringBuilderValue }
+    | "ToString", StringBuilderValue, [] ->
+        Some { Expr = call "fsharp_string_builder_to_string" [ receiver.Expr ]; Shape = StringValue }
+    | "Clear", StringBuilderValue, [] ->
+        Some { Expr = emitIgnored (fsharpResizeArraySplice receiver.Expr (dwTaggedInt (intLit 0L)) (call "fsharp_resize_array_len_smi" [ receiver.Expr ])) receiver.Expr; Shape = StringBuilderValue }
+    // --- F# Map instance members ----------------------------------------------------------------
+    | "TryFind", _, [ key ] when isMapReceiver ->
+        let found = lowerMapTryFindListValue key receiver
+        Some { found with Shape = mapTryFindResultShape receiver.Shape }
+    | "ContainsKey", _, [ key ] when isMapReceiver ->
+        let found = lowerMapTryFindListValue key receiver
+        let foundId = freshIdent "map_contains_key"
+        Some { Expr = HL.Let([ foundId ], found.Expr, privateOptionSomeTest (HL.Var foundId)); Shape = int32Shape }
+    | "Find", _, [ key ] when isMapReceiver ->
+        let found = lowerMapTryFindListValue key receiver
+        let _, valueShape = mapKeyValueShapes receiver.Shape
+        Some { Expr = aggregateSlotLoadExprForShape valueShape (lowerOptionGetValue found.Expr); Shape = valueShape }
+    // --- System.String methods ------------------------------------------------------------------
+    | "Substring", StringValue, [ start ] ->
+        Some { Expr = call "fsharp_string_substring" [ receiver.Expr; dwTaggedInt start.Expr; dwTaggedInt (fsharpStringLengthValue receiver.Expr) ]; Shape = StringValue }
+    | "Substring", StringValue, [ start; len ] ->
+        let endIndex = HL.Op(IAdd W64, [ start.Expr; len.Expr ])
+        Some { Expr = call "fsharp_string_substring" [ receiver.Expr; dwTaggedInt start.Expr; dwTaggedInt endIndex ]; Shape = StringValue }
+    | ("ToLower" | "ToLowerInvariant"), StringValue, [] ->
+        Some { Expr = HL.fsharpStringCaseConversion HL.FSharpStringToLower receiver.Expr; Shape = StringValue }
+    | ("ToUpper" | "ToUpperInvariant"), StringValue, [] ->
+        Some { Expr = HL.fsharpStringCaseConversion HL.FSharpStringToUpper receiver.Expr; Shape = StringValue }
+    | "Trim", StringValue, [] -> Some { Expr = call "fsharp_string_trim" [ receiver.Expr ]; Shape = StringValue }
+    | "TrimStart", StringValue, [] -> Some { Expr = call "fsharp_string_trim_start" [ receiver.Expr ]; Shape = StringValue }
+    | "TrimEnd", StringValue, [] -> Some { Expr = call "fsharp_string_trim_end" [ receiver.Expr ]; Shape = StringValue }
+    | "StartsWith", StringValue, [ prefix ] ->
+        Some { Expr = call "fsharp_string_starts_with" [ receiver.Expr; charOrString prefix ]; Shape = int32Shape }
+    | "EndsWith", StringValue, [ suffix ] ->
+        Some { Expr = call "fsharp_string_ends_with" [ receiver.Expr; charOrString suffix ]; Shape = int32Shape }
+    | "Contains", StringValue, [ needle ] ->
+        Some { Expr = jsBoolToRaw (call "fsharp_string_contains" [ receiver.Expr; charOrString needle ]); Shape = int32Shape }
+    | "Replace", StringValue, [ search; replacement ] ->
+        Some { Expr = call "fsharp_string_replace" [ receiver.Expr; charOrString search; charOrString replacement ]; Shape = StringValue }
+    | "IndexOf", StringValue, [ needle ] ->
+        Some { Expr = untagFromHiddenSlot "int64" (call "fsharp_string_index_of" [ receiver.Expr; charOrString needle; dwTaggedInt (intLit 0L) ]); Shape = int32Shape }
+    | "IndexOf", StringValue, [ needle; start ] ->
+        Some { Expr = untagFromHiddenSlot "int64" (call "fsharp_string_index_of" [ receiver.Expr; charOrString needle; dwTaggedInt start.Expr ]); Shape = int32Shape }
+    | "ToString", StringValue, [] -> Some receiver
+    | "ToString", _, [] ->
+        match tryFSharpStringOfValue receiver with
+        | Some expr -> Some { Expr = expr; Shape = StringValue }
+        | None -> None
+    | "Split", StringValue, _ when not rawArgExprs.IsEmpty ->
+        match tryCharSeparatorCodes rawArgExprs.Head with
+        | Some codes -> Some(lowerStringSplitCharsValue receiver codes removeEmpty)
+        | None ->
+            let helper = if removeEmpty then "fsharp_string_split_parts_remove_empty" else "fsharp_string_split_parts"
+            Some(copyStringArrayResultToFSharpArrayValue (call helper [ receiver.Expr; charOrString args.Head ]) (JsArrayValue StringValue))
+    | _ -> None
+
+/// `System.{Int32,Int64,Double,...}.TryParse s` used in a tuple context. F#'s auto-tupling of the
+/// out parameter makes the call's TYPE `bool * T`, which is exactly how the checker reports it -
+/// so the recovery is entirely type-driven, and it hands off to the SAME shared parse emitters the
+/// legacy front-end's `tryLowerTryParseParts` uses.
+and private tryLowerTypedNumericTryParse env (e: FSharpExpr) (name: string) (args: FSharpExpr list) : LoweredExpr option =
+    if name <> "TryParse" then None else
+    match shapeOf env e with
+    | TupleValue [ okShape; valueShape ] when okShape = int32Shape ->
+        match args |> List.filter (isUnitExpr >> not) with
+        | (strExpr :: _) as realArgs ->
+            let strArg = valueOf env strExpr
+            let isFloat = (valueShape = FloatValue || valueShape = RawFloat64Value)
+            // Legacy convention: a 3-argument integer TryParse (value, NumberStyles, culture) is
+            // the HexNumber idiom and parses base 16.
+            let radix = if (not isFloat) && realArgs.Length >= 3 then Some(intLit 16L) else None
+            let parsedValue =
+                if isFloat then
+                    let raw = fsharpValueToRawFloat64BitsExpr strArg.Expr
+                    if valueShape = RawFloat64Value then raw else boxRawFloat64Bits raw
+                else fsharpIntegerParseRawExpr strArg.Expr radix
+            let explicitOk =
+                if isFloat then Some(fsharpFloatParseOkRawExpr strArg.Expr)
+                else Some(fsharpIntegerParseOkRawExpr valueShape strArg.Expr radix)
+            let parsedId = freshIdent "try_parse_value"
+            let okId = freshIdent "try_parse_ok"
+            let parsed = HL.Var parsedId
+            let ok = HL.Var okId
+            let okExpr = tryParseOkRawExpr explicitOk isFloat valueShape parsed
+            let valueOnSuccess, valueOnFailure = tryParsePayloadExprs isFloat valueShape parsed
+            Some
+                { Expr =
+                    HL.Let(
+                        [ parsedId ], parsedValue,
+                        HL.Let(
+                            [ okId ], okExpr,
+                            fsharpTupleNewWithMask
+                                [ ok; aggregateSlotExprForShape valueShape (HL.IfRawBool(ok, valueOnSuccess, valueOnFailure)) ]
+                                [ false; aggregateSlotIsGcRoot valueShape ]))
+                  Shape = TupleValue [ int32Shape; valueShape ] }
+        | [] -> None
+    | _ -> None
 
 // ---------------------------------------------------------------------------
 // AGGREGATES - the conventions the code above implements, confirmed against the legacy
