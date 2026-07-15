@@ -4373,6 +4373,31 @@ let runAll () =
         "__strict_promise_combined"
         "1:2:3|fast|fulfilled:a:rejected:b:c|y|AggregateError:All promises were rejected"
 
+    // Regression: a static combinator that subscribes to a *promise* member must
+    // settle. The combinators subscribe to each member via the member's own `.then`
+    // (generic fn_apply dispatch); previously they issued a direct QuoteLang call to
+    // the method-registered `promiseThen` with locally-defined capturing closures as
+    // arguments, which mis-bound the receiver (args shifted left, `item` dropped) so
+    // the member subscription never fired and the combinator never settled. Each of
+    // these has at least one already-resolved promise member — with the old bug the
+    // `.then` reaction below never ran and the global stayed `unset`.
+    testStrictBaselineV4GlobalAfterRun "strict v4 Promise.all with promise member settles"
+        "globalThis.__combo_all_member = 'unset'; Promise.all([Promise.resolve(1), 2]).then(function(v) { globalThis.__combo_all_member = v[0] + ',' + v[1]; });"
+        "__combo_all_member"
+        "1,2"
+    testStrictBaselineV4GlobalAfterRun "strict v4 Promise.race with promise member settles"
+        "globalThis.__combo_race_member = 'unset'; Promise.race([Promise.resolve('fast')]).then(function(v) { globalThis.__combo_race_member = v; });"
+        "__combo_race_member"
+        "fast"
+    testStrictBaselineV4GlobalAfterRun "strict v4 Promise.allSettled with promise members settles"
+        "globalThis.__combo_settled_member = 'unset'; Promise.allSettled([Promise.resolve('a'), Promise.reject('b')]).then(function(v) { globalThis.__combo_settled_member = v[0].status + ':' + v[0].value + ':' + v[1].status + ':' + v[1].reason; });"
+        "__combo_settled_member"
+        "fulfilled:a:rejected:b"
+    testStrictBaselineV4GlobalAfterRun "strict v4 Promise.any with promise members settles"
+        "globalThis.__combo_any_member = 'unset'; Promise.any([Promise.reject('x'), Promise.resolve('y')]).then(function(v) { globalThis.__combo_any_member = v; });"
+        "__combo_any_member"
+        "y"
+
     testStrictBaselineV4GlobalAfterRun "strict v4 dynamic import wrapper stays jit-owned"
         "globalThis.__strict_dynamic_import = 'unset'; import('placeholder').then(function(v) { globalThis.__strict_dynamic_import = v === undefined ? 'resolved' : 'unexpected'; });"
         "__strict_dynamic_import"
