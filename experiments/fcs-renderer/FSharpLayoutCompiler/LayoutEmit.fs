@@ -456,3 +456,90 @@ let compactRecordFieldSet fieldShape receiver index storedValue =
                 else HL.FSharpCompactFieldSetSmi
             | _ -> HL.FSharpPrivateFieldSetUnchecked
     fsharpFieldSet op receiver index storedValue
+
+// ---------------------------------------------------------------------------
+// INLINE f64 record slots (TYPED front-end only).
+//
+// A RawFloat64Value record field is stored as its 64 raw bits SPLIT across two adjacent 32-bit
+// slots -- low half at slot i, high half at slot i+1 -- with NO heap number. The construction
+// box alloc disappears, and every read becomes two raw slot loads + a recombine instead of a
+// checked heap-reference load + a pointer-chase + an unbox.
+//
+// This is TYPED-ONLY by construction: only TypedLower.fs calls these helpers, and it has the
+// exact per-monomorphisation field types, so the slot index of every field AFTER an inline
+// float is computed from the concrete instantiation (Sides<float> lays Top at 0/1, Right at
+// 2/3, ...; Sides<Border> lays Top at 0, Right at 1, ...) rather than guessed. The legacy
+// front-end keeps boxing floats (it calls compactRecordFieldStoredValue / compactRecordFieldGet,
+// which are unchanged).
+//
+// Only RawFloat64Value is inlined. A tagged FloatValue field's consumers expect a heap-number
+// reference, so inlining it would force a box on every read -- the opposite of the point.
+// RawFloat64Value therefore also requires the raw-float intrinsics (already default-on).
+// ---------------------------------------------------------------------------
+
+let useFSharpInlineFloatRecordSlots () = flagDefaultOn "JS_FSHARP_INLINE_F64_SLOTS"
+
+/// Does a field of this shape take the inline two-slot raw-f64 representation?
+let compactRecordFieldIsInlineFloat fieldShape =
+    match fieldShape with
+    | RawFloat64Value -> useFSharpInlineFloatRecordSlots ()
+    | _ -> false
+
+/// Number of 32-bit slots a field of this shape occupies. Inline f64 = 2, everything else = 1.
+let compactRecordFieldSlotCount fieldShape =
+    if compactRecordFieldIsInlineFloat fieldShape then 2 else 1
+
+/// THE GC MASK, per slot, for one field -- in slot order. This is the ONE place the inline-f64
+/// mask contribution is derived: an inline float contributes its TWO raw, NON-root slots; every
+/// other shape contributes its single slot's root-ness from `aggregateSlotIsGcRoot`. A wrong bit
+/// here would trace half a double as a pointer, so it stays welded to the store/load layout.
+/// For a non-inline field this is exactly `[ aggregateSlotIsGcRoot fieldShape ]`, so a record
+/// with no inline float produces a byte-for-byte identical mask.
+let compactRecordFieldSlotRoots fieldShape =
+    if compactRecordFieldIsInlineFloat fieldShape then [ false; false ]
+    else [ aggregateSlotIsGcRoot fieldShape ]
+
+let mutable private inlineF64Counter = 0
+
+let private inlineF64Ident (prefix: string) =
+    inlineF64Counter <- inlineF64Counter + 1
+    Js.IR.Ident.src (sprintf "__inlf64_%s_%d" prefix inlineF64Counter)
+
+/// Split raw f64 bits (a W64 value) into the two 32-bit slot values, low half first. The 32-bit
+/// aggregate store truncates each register to its low half, so the low slot receives bits[0..31]
+/// and the high slot receives bits[32..63]. `bitsExpr` MUST be duplication-safe (a Var/Lit) --
+/// it is referenced twice -- which the callers guarantee by binding it first.
+let inlineFloat64StoreSlots (bitsExpr: HL.Expr) : HL.Expr list =
+    [ bitsExpr; HL.Op(IShrU W64, [ bitsExpr; intLit 32L ]) ]
+
+/// Read an inline-f64 field back into raw f64 bits. `slot` is the LOW slot; the high half is at
+/// slot+1. The unchecked getter zero-extends its 32-bit load into the register, so
+/// `low ||| (high <<< 32)` reconstructs the 64 bits exactly (pairs with inlineFloat64StoreSlots).
+/// The receiver is bound once so a compound receiver expression is not evaluated twice.
+let compactRecordInlineFloatGet (receiver: HL.Expr) (slot: int64) =
+    let recvId = inlineF64Ident "get_recv"
+    let recv = HL.Var recvId
+    HL.Let(
+        [ recvId ],
+        receiver,
+        HL.Op(
+            IOr W64,
+            [ fsharpPackedFieldGetUnchecked recv slot
+              HL.Op(IShl W64, [ fsharpPackedFieldGetUnchecked recv (slot + 1L); intLit 32L ]) ]))
+
+/// Write an inline-f64 field (a `mutable` float record field). Both the receiver and the raw
+/// bits are bound once, then the low and high halves are stored to slots i and i+1.
+let compactRecordInlineFloatSet (receiver: HL.Expr) (slot: int64) (bitsExpr: HL.Expr) =
+    let recvId = inlineF64Ident "set_recv"
+    let bitsId = inlineF64Ident "set_bits"
+    let recv = HL.Var recvId
+    let bits = HL.Var bitsId
+    HL.Let(
+        [ recvId ],
+        receiver,
+        HL.Let(
+            [ bitsId ],
+            bitsExpr,
+            HL.Seq(
+                fsharpPackedFieldSet recv slot bits,
+                fsharpPackedFieldSet recv (slot + 1L) (HL.Op(IShrU W64, [ bits; intLit 32L ])))))

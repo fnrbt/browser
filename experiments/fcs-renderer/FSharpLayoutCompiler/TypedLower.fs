@@ -1083,25 +1083,59 @@ and private recordFieldsOf (e: FSharpExpr) (ty: FSharpType) =
     let ent = ty.TypeDefinition
     if DomSchema.SharedContract.isSharedRecordType ent.CompiledName then
         unsupported (sprintf "shared DOM record '%s' (hidden-slot model, not in T3)" ent.CompiledName) e |> ignore
-    ent,
-    (ent.FSharpFields
-     |> Seq.mapi (fun i f -> i, f, shapeOfFSharpType (instantiatedFieldType ty f.FieldType))
-     |> List.ofSeq)
+    // The first tuple element is the SLOT index, NOT the field ordinal. They differ once a field
+    // is laid out inline (an inline-f64 field occupies two slots), so every later field's slot is
+    // shifted. This map is PER-MONOMORPHISATION: it is computed from `instantiatedFieldType`, the
+    // concrete instantiated field type, so Sides<float> and Sides<Border> get different slot maps.
+    let withSlots, _ =
+        ent.FSharpFields
+        |> Seq.map (fun f -> f, shapeOfFSharpType (instantiatedFieldType ty f.FieldType))
+        |> List.ofSeq
+        |> List.mapFold
+            (fun slot (f, shape) -> (slot, f, shape), slot + compactRecordFieldSlotCount shape)
+            0
+    ent, withSlots
 
 and private lowerNewRecord env (e: FSharpExpr) (ty: FSharpType) (args: FSharpExpr list) =
     let ent, fields = recordFieldsOf e ty
     if fields.Length <> args.Length then
         unsupported (sprintf "record '%s' has %d fields but %d args" (entityName ent) fields.Length args.Length) e
     else
-    let elems =
-        List.map2
-            (fun (_, _, fieldShape) (arg: FSharpExpr) ->
-                let argShape = shapeOf env arg
-                compactRecordFieldStoredValue fieldShape argShape (lower env arg))
-            fields
-            args
-    // THE MASK: derived, never guessed.
-    fsharpRecordNewNamed (entityName ent) elems (fields |> List.map (fun (_, _, s) -> aggregateSlotIsGcRoot s))
+    // THE MASK: derived per SLOT, never guessed. An inline-f64 field contributes two NON-root
+    // slots; every other field contributes its single slot. For a record with no inline float
+    // this collects to exactly the old per-field `aggregateSlotIsGcRoot` list.
+    let slotRoots = fields |> List.collect (fun (_, _, s) -> compactRecordFieldSlotRoots s)
+    if fields |> List.exists (fun (_, _, s) -> compactRecordFieldIsInlineFloat s) |> not then
+        // Fast path: no inline float, so field ordinal == slot index and each field is one elem.
+        // Byte-for-byte the previous behaviour.
+        let elems =
+            List.map2
+                (fun (_, _, fieldShape) (arg: FSharpExpr) ->
+                    let argShape = shapeOf env arg
+                    compactRecordFieldStoredValue fieldShape argShape (lower env arg))
+                fields
+                args
+        fsharpRecordNewNamed (entityName ent) elems slotRoots
+    else
+        // Inline-float path. An inline field's bits are referenced twice (low/high slot), so they
+        // must be bound. To keep runtime evaluation order == source field order even across those
+        // bindings, every field value is bound to a temp in declaration order first, and the flat
+        // slot list is then built from the temps.
+        let temps =
+            List.map2
+                (fun (_, _, fieldShape) (arg: FSharpExpr) ->
+                    freshIdent "recfld", lower env arg, fieldShape, shapeOf env arg)
+                fields
+                args
+        let elems =
+            temps
+            |> List.collect (fun (id, _, fieldShape, argShape) ->
+                if compactRecordFieldIsInlineFloat fieldShape then
+                    inlineFloat64StoreSlots (rawFloat64BitsExprForShape argShape (HL.Var id))
+                else
+                    [ compactRecordFieldStoredValue fieldShape argShape (HL.Var id) ])
+        let ctor = fsharpRecordNewNamed (entityName ent) elems slotRoots
+        List.foldBack (fun (id, v, _, _) acc -> HL.Let([ id ], v, acc)) temps ctor
 
 and private lowerFieldGet env (e: FSharpExpr) (objOpt: FSharpExpr option) (ty: FSharpType) (field: FSharpField) =
     match objOpt with
@@ -1110,8 +1144,11 @@ and private lowerFieldGet env (e: FSharpExpr) (objOpt: FSharpExpr option) (ty: F
         let _, fields = recordFieldsOf e ty
         match fields |> List.tryFind (fun (_, f, _) -> f.Name = field.Name) with
         | None -> unsupported (sprintf "unknown record field '%s'" field.Name) e
-        | Some(index, f, fieldShape) ->
-            compactRecordFieldGet fieldShape f.IsMutable (lower env target) (int64 index)
+        | Some(slot, f, fieldShape) ->
+            if compactRecordFieldIsInlineFloat fieldShape then
+                compactRecordInlineFloatGet (lower env target) (int64 slot)
+            else
+                compactRecordFieldGet fieldShape f.IsMutable (lower env target) (int64 slot)
 
 and private lowerFieldSet env (e: FSharpExpr) (objOpt: FSharpExpr option) (ty: FSharpType) (field: FSharpField) (value: FSharpExpr) =
     match objOpt with
@@ -1120,10 +1157,14 @@ and private lowerFieldSet env (e: FSharpExpr) (objOpt: FSharpExpr option) (ty: F
         let _, fields = recordFieldsOf e ty
         match fields |> List.tryFind (fun (_, f, _) -> f.Name = field.Name) with
         | None -> unsupported (sprintf "unknown record field '%s'" field.Name) e
-        | Some(index, _, fieldShape) ->
+        | Some(slot, _, fieldShape) ->
             let valueShape = shapeOf env value
-            let stored = compactRecordFieldStoredValue fieldShape valueShape (lower env value)
-            HL.Seq(compactRecordFieldSet fieldShape (lower env target) (int64 index) stored, unitLit)
+            if compactRecordFieldIsInlineFloat fieldShape then
+                let bits = rawFloat64BitsExprForShape valueShape (lower env value)
+                HL.Seq(compactRecordInlineFloatSet (lower env target) (int64 slot) bits, unitLit)
+            else
+                let stored = compactRecordFieldStoredValue fieldShape valueShape (lower env value)
+                HL.Seq(compactRecordFieldSet fieldShape (lower env target) (int64 slot) stored, unitLit)
 
 // ---------------------------------------------------------------------------
 // Unions. Slot 0 is ALWAYS the tag and is never a root; case field i lives at slot i+1.
