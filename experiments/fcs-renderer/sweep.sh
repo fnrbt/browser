@@ -54,6 +54,11 @@ sources_for_group() {
             # (ProjectResolve): evaluated <Compile> list + full reference closure.
             echo "engine/Engine.fsproj experiments/fcs-renderer/src/FSharpBoxModelBench.fs"
             ;;
+        textlayout)
+            # engine/TextLayout.fs line-breaking (layoutSegmentsWithBreak / buildLines) over the
+            # real engine corpus, scored by FSharpTextLayoutBench.fs.
+            echo "engine/Engine.fsproj experiments/fcs-renderer/src/FSharpTextLayoutBench.fs"
+            ;;
         *)
             printf 'sweep: unknown source group %s\n' "$1" >&2
             exit 2
@@ -128,6 +133,7 @@ regex-replace
 function-arg-root-preservation
 function-arg-record-field-after-helper
 function-arg-escaped-local-direct-call
+textlayout
 "
 is_baseline_legacy_fail() { [[ $'\n'"$BASELINE_LEGACY_FAIL"$'\n' == *$'\n'"$1"$'\n'* ]]; }
 

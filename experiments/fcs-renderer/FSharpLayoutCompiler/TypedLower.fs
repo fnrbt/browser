@@ -704,7 +704,7 @@ let rec private lower (env: Env) (expr: FSharpExpr) : HL.Expr =
         let loweredBody = lower env body
         if env.LambdaUsedAsValue.Contains v then
             match peelLambdas env lambda with
-            | Some(paramIds, lambdaBody) -> HL.LetRec([ (id, paramIds, None, lambdaBody) ], loweredBody)
+            | Some(paramIds, lambdaBody) -> materialiseClosure env id paramIds lambdaBody loweredBody
             | None -> unsupported "let-bound lambda" e
         else
             loweredBody
@@ -729,7 +729,7 @@ let rec private lower (env: Env) (expr: FSharpExpr) : HL.Expr =
         | None -> unsupported "lambda" e
         | Some(paramIds, body) ->
             let fnId = freshIdent "lambda"
-            HL.LetRec([ (fnId, paramIds, None, body) ], HL.Var fnId)
+            materialiseClosure env fnId paramIds body (HL.Var fnId)
 
     | Application(f, _, args) ->
         // FCS models an instance PROPERTY access as a Call to the getter wrapped in an
@@ -1089,7 +1089,10 @@ and private tryPartialApplicationOfLocalLambda env (f: FSharpExpr) (args: FSharp
                         appliedIds
                         captures
                         body
-                HL.LetRec([ (fnId, restIds, None, restoreBody) ], HL.Var fnId)
+                // The rest-closure ALSO captures the lambda's natural free variables (e.g. an outer
+                // `maxWidth`); those cross the env boundary too, so box the raw-f64 ones. A bare
+                // eta-expansion (0 applied args) reaches here and is exactly this case.
+                materialiseClosure env fnId restIds restoreBody (HL.Var fnId)
                 |> List.foldBack (fun (captureId, _, stored) acc -> HL.Let([ captureId ], stored, acc)) captures
                 |> Some
             | _ -> None
@@ -1115,7 +1118,7 @@ and private tryPartialApplicationOfMaterialisedFunction env (f: FSharpExpr) (arg
                 (captures |> List.map (fun (captureId, arg) ->
                     aggregateSlotLoadExprForShape arg.Shape (HL.Var captureId)))
                 @ (restIds |> List.map HL.Var)
-            HL.LetRec([ (partialId, restIds, None, HL.FSharpCall(HL.Var fnId, callArgs)) ], HL.Var partialId)
+            materialiseClosure env partialId restIds (HL.FSharpCall(HL.Var fnId, callArgs)) (HL.Var partialId)
             |> List.foldBack
                 (fun (captureId, (arg: LoweredExpr)) acc ->
                     HL.Let([ captureId ], aggregateSlotExprForShape arg.Shape arg.Expr, acc))
@@ -1123,6 +1126,64 @@ and private tryPartialApplicationOfMaterialisedFunction env (f: FSharpExpr) (arg
             |> Some
         | _ -> None
     | _ -> None
+
+/// Materialise a local closure (`fnId`, `paramIds`, `body`) followed by `cont`, BOXING every
+/// raw-f64 free variable it captures.
+///
+/// A materialised (non-inlined) closure carries its free variables into the ClosureConvert
+/// environment. The typed front-end keeps floats as RAW f64 bits in locals; a raw f64 stored into
+/// an env slot is truncated by the 32-bit slot (the same hazard 082481fc fixed for boxed mutables)
+/// and reads back 0.0 - a SILENT wrong answer. It surfaced in engine/TextLayout.fs
+/// `layoutSegmentsWithBreak`, whose `widthAtConst _ _ = (maxWidth, 0.0)` is passed to
+/// `breakIntoLines`: `maxWidth` came back 0, so `currentX + w > 0` fired on every item and every
+/// word wrapped onto its own line (8021755 vs 8079794; the wrap-before-newline variant 17069400 vs
+/// 8210500). Arity is irrelevant - even a 0-arg `fun () -> maxWidth` captures the same way; the
+/// closures that "worked" were simply inlined before materialisation.
+///
+/// The partial-application paths above already box their captures via `aggregateSlotExprForShape`;
+/// the plain materialisation did not. Box each raw-f64 capture into its tagged aggregate-slot
+/// representation OUTSIDE the closure and untag it on entry (rebinding the same ident, so the body
+/// is unchanged), so only a tagged value crosses the env boundary - exactly what ClosureConvert's
+/// raw-f64 note prescribes ("a value gets tagged when it crosses into a closure capture").
+/// Non-raw-float captures (ints, refs, already-tagged floats) are untouched: they cross the env
+/// boundary correctly on their own.
+and private materialiseClosure (env: Env) (fnId: Ident.Ident) (paramIds: Ident.Ident list)
+                               (body: HL.Expr) (cont: HL.Expr) : HL.Expr =
+    // `body` is the closure's body WITHOUT the enclosing LetRec, so its own parameters read as
+    // free here - subtract them, they are bound by the closure, not captured.
+    let free = Set.difference (HL.freeVars body) (Set.ofList paramIds)
+    let rawFloatCaptures =
+        if Set.isEmpty free then []
+        else
+            [ for kv in env.Vars do
+                // A `let mutable` float captured-and-mutated is boxed by ClosureConvert into a SHARED
+                // mutable box (082481fc tags/untags its raw f64). Snapshotting it here would break the
+                // shared mutation, so leave every mutable to ClosureConvert - box only immutable
+                // captures (params, plain `let`), the ones ClosureConvert does NOT box.
+                if Set.contains kv.Value free && not kv.Key.IsMutable then
+                    match (try shapeOfIn env kv.Key.FullType with _ -> UnknownValue) with
+                    | RawFloat64Value -> yield kv.Value
+                    | _ -> () ]
+            |> List.distinct
+    match rawFloatCaptures with
+    | [] -> HL.LetRec([ (fnId, paramIds, None, body) ], cont)
+    | _ ->
+        let boxed = rawFloatCaptures |> List.map (fun id -> id, freshIdent "capture")
+        // On entry, untag each capture back into the raw f64 the body already expects, rebinding
+        // the ORIGINAL ident so the body needs no rewrite. The tagged boxId is now what the closure
+        // captures.
+        let bodyWithRestores =
+            List.foldBack
+                (fun (origId, boxId) acc ->
+                    HL.Let([ origId ], aggregateSlotLoadExprForShape RawFloat64Value (HL.Var boxId), acc))
+                boxed
+                body
+        // Tag each capture in the ENCLOSING scope, before the closure is built.
+        HL.LetRec([ (fnId, paramIds, None, bodyWithRestores) ], cont)
+        |> List.foldBack
+            (fun (origId, boxId) acc ->
+                HL.Let([ boxId ], aggregateSlotExprForShape RawFloat64Value (HL.Var origId), acc))
+            boxed
 
 // ---------------------------------------------------------------------------
 // Records. Every ordinary F# record is a COMPACT record: index-addressed packed slots in
@@ -1727,7 +1788,9 @@ and private lowerIntrinsic env (e: FSharpExpr) (op: SymbolKeys.Intrinsic) (objOp
         let arg = { Expr = HL.Var argId; Shape = UnknownValue }
         let applied = applierOf env g UnknownValue [ applierOf env f UnknownValue [ arg ] ]
         let fnId = freshIdent "compose_fn"
-        { Expr = HL.LetRec([ (fnId, [ argId ], None, applied.Expr) ], HL.Var fnId); Shape = resultShape }
+        // The composed closure captures f's / g's free variables; box the raw-f64 ones (same
+        // immutable-capture hazard as widthAtConst) so they survive the env crossing.
+        { Expr = materialiseClosure env fnId [ argId ] applied.Expr (HL.Var fnId); Shape = resultShape }
 
     | SymbolKeys.OpIdentity, [ x ] -> valueOf env x
     | SymbolKeys.OpIgnore, [ x ] -> { Expr = HL.Seq((valueOf env x).Expr, unitLit); Shape = int32Shape }

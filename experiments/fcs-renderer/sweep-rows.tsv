@@ -1,7 +1,10 @@
 # selector	entry	iterations	source-group
 # The 70-row sweep: every managed selector that dispatches to Browser.FSharpSetConstructorBench.
 # Plus boxmodel, the perf row, whose corpus is the real engine project.
+# Plus textlayout, engine/TextLayout.fs line-breaking (legacy leg loudly refuses - see
+# BASELINE_LEGACY_FAIL in sweep.sh; typed must match .NET = 8079794 at 100 iters).
 boxmodel	boxModelBench	1000	boxmodel
+textlayout	textLayoutBench	100	textlayout
 set-constructor	setConstructorBench	1000	setctor
 environment-default	environmentDefaultBench	1000	setctor
 mutual-rec-index	mutualRecIndexBench	1000	setctor
