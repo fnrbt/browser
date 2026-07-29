@@ -16,6 +16,8 @@ let main argv =
         if App.Sim.DomFixtureTests.runThinDomPolyfillDiagOnly() then 0 else 1
     elif argv.Length > 0 && argv.[0] = "--snapshot-relocation-test" then
         if App.Sim.JsRuntimeTests.runSnapshotRelocationOnly() then 0 else 1
+    elif argv.Length > 0 && argv.[0] = "--named-write-ic-diag" then
+        if App.Sim.JsRuntimeTests.runNamedWriteICDiagOnly() then 0 else 1
     elif argv.Length > 0 && argv.[0] = "--await-osr-lazy-test" then
         if App.Sim.JsRuntimeTests.runAwaitOsrLazyOnly() then 0 else 1
     elif argv.Length > 0 && argv.[0] = "--await-osr-scaffold-test" then

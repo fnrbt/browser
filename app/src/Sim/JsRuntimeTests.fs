@@ -254,12 +254,16 @@ let private testStrictBaselineV4PerfMaxCore
             else
                 let message =
                     sprintf
-                        "expected %s, got %s; ic_slow_get=%d, obj_set_prop=%d, obj_get_by_name=%d"
+                        "expected %s, got %s; ic_slow_get=%d, obj_set_prop=%d, obj_get_by_name=%d [DIAG calls=%d base=%x slot=%x end=%x]"
                         expected
                         resultStr
                         counters.IcSlowGet
                         counters.ObjSetProp
                         counters.ObjGetByName
+                        counters.ICPopulateOwnDataCalls
+                        counters.ICPopulateOwnDataShapeScanSteps
+                        counters.ICPopulateOwnDataDynAttempts
+                        counters.ICPopulateOwnDataDynProbes
                 results <- results @ [{ Name = name; Passed = false; Message = message }]
                 printfn "FAIL: %s" message
         with ex ->
@@ -4428,6 +4432,34 @@ let runSnapshotRelocationOnly () =
     printfn "==================================="
     testFnApplyBadTraceSnapshotTarget()
     testSnapshotRelocatesWhenSavedExecBaseOccupied()
+    results |> List.forall (fun r -> r.Passed)
+
+// TEMP DIAG: fast loop for the two failing named-write IC perf tests only.
+let runNamedWriteICDiagOnly () =
+    results <- []
+    printfn ""
+    printfn "Named Write IC Diag"
+    printfn "==================="
+    testStrictBaselineV4PerfMax "strict v4 named write IC caches dynamic-map fields"
+        "(function(){var o={base:1}; var k='dyn'+'Key'; o[k]=0; function write(v){o.dynKey=v;} for(var i=0;i<50000;i=i+1){write(i);} return o.dynKey+':'+Object.keys(o).sort().join(',');})()"
+        "49999:base,dynKey"
+        None
+        (Some 64L)
+    testStrictBaselineV4PerfMax "strict v4 named write IC slots are site-local"
+        "(function(){var a={x:0,a:1}; var b={y:1,x:0}; function wa(v){a.x=v;} function wb(v){b.x=v;} for(var i=0;i<200;i=i+1){wa(i); wb(i+1);} return a.x + ':' + b.x;})()"
+        "199:200"
+        (Some 12L)
+        (Some 30L)
+    printfn "[DIAG-MANAGED] allocBase=%x allocCount=%d ctxICDataBase=%x ctxICSlotCount=%d wordImmR9=%x wordReloadR9=%x"
+        (Js.Compile.IcSlots.getICDataBase())
+        (Js.Compile.IcSlots.getICSlotCount())
+        (Js.Runtime.Context.readCtx64 (int Js.Runtime.Context.ContextOffsets.ICDataBase))
+        (Js.Runtime.Context.readCtx64 (int Js.Runtime.Context.ContextOffsets.ICSlotCount))
+        (System.Runtime.InteropServices.Marshal.ReadInt64(nativeint Js.Runtime.Builtins.icWriteDiagImmAddr))
+        (System.Runtime.InteropServices.Marshal.ReadInt64(nativeint Js.Runtime.Builtins.icWriteDiagReloadAddr))
+    printfn "[DIAG-MANAGED2] rsiAtCall=%x r13AtCall=%x"
+        (System.Runtime.InteropServices.Marshal.ReadInt64(nativeint Js.Runtime.Builtins.icWriteDiagReloadAddr))
+        (System.Runtime.InteropServices.Marshal.ReadInt64(nativeint Js.Runtime.Builtins.icWriteDiagR13Addr))
     results |> List.forall (fun r -> r.Passed)
 
 let runAwaitOsrLazyOnly () =
