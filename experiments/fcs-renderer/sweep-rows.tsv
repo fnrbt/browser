@@ -75,3 +75,6 @@ local-rec-function-value-sumby	localRecFunctionValueSumByBench	1000	setctor
 function-arg-root-preservation	functionArgRootPreservationBench	1000	setctor
 function-arg-record-field-after-helper	functionArgRecordFieldAfterHelperBench	1000	setctor
 function-arg-escaped-local-direct-call	functionArgEscapedLocalDirectCallBench	1000	setctor
+dead-cons-head-count	deadConsHeadCountBench	1000	setctor
+live-cons-head-sum	liveConsHeadSumBench	1000	setctor
+textlayout-segments0-count	textLayoutSegments0CountBench	100	textlayout

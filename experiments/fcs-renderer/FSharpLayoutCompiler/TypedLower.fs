@@ -505,6 +505,24 @@ let rec stripWrappers (e: FSharpExpr) =
     | TypeLambda(_, inner) -> stripWrappers inner
     | _ -> e
 
+/// A type-only application - `Application(f, typeArgs, [])` with NO value arguments - is how FCS
+/// represents INSTANTIATING a generic value: a polymorphic `let rec loop` that refers to itself
+/// as `loop<'a>` produces `Application(Value loop, [ 'a ], [])`. It changes nothing at this
+/// untyped IR level, so peel it and use the callee underneath.
+///
+/// Why this matters: it only appears when the function is generic. `let rec loop remaining acc =
+/// match remaining with [] -> acc | _ :: rest -> loop rest (acc + 1L)` leaves the element type
+/// UNCONSTRAINED (the head is dead), so `loop` generalises to `'a list -> ...` and the recursive
+/// reference is wrapped in this type application. If left in place it lowers to an under-applied
+/// `fsharp_call(loop)()`, and the enclosing application then wraps `fsharp_call(_)(rest, acc+1)`
+/// AROUND that under-applied value - a malformed double-call that, for a self-recursive function,
+/// never terminates (stack overflow, input-independent). The monomorphic sibling (`h :: rest`,
+/// head used) carries no type application and lowers to a clean single call.
+let rec stripTypeInstantiation (e: FSharpExpr) =
+    match stripDebugPoints e with
+    | Application(inner, _, []) -> stripTypeInstantiation inner
+    | other -> other
+
 let private unsupported (what: string) (e: FSharpExpr) : HL.Expr =
     let r = e.Range
     failwithf "typed-lower: unsupported %s at %s(%d,%d)" what r.FileName r.StartLine r.StartColumn
@@ -744,12 +762,21 @@ let rec private lower (env: Env) (expr: FSharpExpr) : HL.Expr =
         match stripDebugPoints f, args with
         | Call(_, mfv, _, _, _), [ unitArg ] when isPropertyGetter mfv && isUnitExpr unitArg -> lower env f
         | _ ->
-            match tryPartialApplicationOfLocalLambda env f args with
-            | Some lowered -> lowered
-            | None ->
-                match tryPartialApplicationOfMaterialisedFunction env f args with
+            // Peel any transparent type-only application (generic instantiation) off the callee so
+            // partial-application detection and the final call see the REAL function. Without this,
+            // a polymorphic self-recursive `let rec` (e.g. a dead-head cons loop) would be called
+            // through `fsharp_call(loop)()` and double-applied - see stripTypeInstantiation.
+            let f = stripTypeInstantiation f
+            match args with
+            // No value args left: this was a pure type instantiation. It is just its callee.
+            | [] -> lower env f
+            | _ ->
+                match tryPartialApplicationOfLocalLambda env f args with
                 | Some lowered -> lowered
-                | None -> HL.FSharpCall(lower env f, args |> List.map (lower env))
+                | None ->
+                    match tryPartialApplicationOfMaterialisedFunction env f args with
+                    | Some lowered -> lowered
+                    | None -> HL.FSharpCall(lower env f, args |> List.map (lower env))
 
     | ValueSet(v, value) ->
         match env.Vars.TryGetValue v with

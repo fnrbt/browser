@@ -1762,3 +1762,50 @@ let functionArgEscapedLocalDirectCallBench (iterations: int) =
             checksum <- checksum + 17L
         i <- i + 1
     checksum
+
+// --- dead cons-head recursion (regression gate) ------------------------------------------------
+// A `_ :: rest` cons match whose HEAD is DEAD leaves the list element type UNCONSTRAINED, so the
+// recursive local `loop` generalises to `'a list -> ...`. Its self-reference is then a type
+// instantiation (`loop<'a>`), which the typed front-end used to lower to an under-applied
+// `fsharp_call(loop)()` wrapped in an outer call - a malformed double-call that never terminated
+// (input-independent stack overflow). The monomorphic sibling below (`h :: rest`, head used) is
+// the control: it already lowered to a clean single call. Both must equal the .NET oracle.
+let private deadConsHeadCount (items: int list) =
+    let rec loop remaining acc =
+        match remaining with
+        | [] -> acc
+        | _ :: rest -> loop rest (acc + 1L)
+    loop items 0L
+
+let private liveConsHeadSum (items: int list) =
+    let rec loop remaining acc =
+        match remaining with
+        | [] -> acc
+        | h :: rest -> loop rest (acc + int64 h)
+    loop items 0L
+
+let deadConsHeadCountBench (iterations: int) =
+    let mutable checksum = 0L
+    let mutable i = 0
+    while i < iterations do
+        let items =
+            if i % 4 = 0 then [11; 13; 17; 19; 23]
+            elif i % 4 = 1 then [11]
+            elif i % 4 = 2 then [11; 13; 17]
+            else []
+        checksum <- checksum + (int64 i + 1L) * deadConsHeadCount items
+        i <- i + 1
+    checksum
+
+let liveConsHeadSumBench (iterations: int) =
+    let mutable checksum = 0L
+    let mutable i = 0
+    while i < iterations do
+        let items =
+            if i % 4 = 0 then [11; 13; 17; 19; 23]
+            elif i % 4 = 1 then [11]
+            elif i % 4 = 2 then [11; 13; 17]
+            else []
+        checksum <- checksum + (int64 i + 1L) * liveConsHeadSum items
+        i <- i + 1
+    checksum

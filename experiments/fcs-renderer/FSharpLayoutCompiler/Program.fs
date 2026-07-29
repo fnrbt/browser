@@ -22228,6 +22228,8 @@ let private benchmarkDotnetLayoutComponent componentName iterations =
         | "function-arg-root-preservation" -> Browser.FSharpSetConstructorBench.functionArgRootPreservationBench
         | "function-arg-record-field-after-helper" -> Browser.FSharpSetConstructorBench.functionArgRecordFieldAfterHelperBench
         | "function-arg-escaped-local-direct-call" -> Browser.FSharpSetConstructorBench.functionArgEscapedLocalDirectCallBench
+        | "dead-cons-head-count" -> Browser.FSharpSetConstructorBench.deadConsHeadCountBench
+        | "live-cons-head-sum" -> Browser.FSharpSetConstructorBench.liveConsHeadSumBench
         | _ -> failwithf "Unknown layout component '%s'; expected boxmodel, units, cascade-value-style, cascade-value-style-group, textlayout, textengine, or diagnostics" componentName
     run iterations |> ignore
     GC.Collect()
