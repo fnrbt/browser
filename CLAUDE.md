@@ -37,7 +37,12 @@ We do NOT follow any ABI (SysV, Windows, etc.). We have our own calling conventi
 ## Build & Test
 
 - Build: `dotnet build app/App.fsproj`
-- Run tests: `dotnet run --project app/App.fsproj -- --test` (expect 32/32 sim + 44/44 storage)
+- Run tests: `dotnet run --project app/App.fsproj -- --test` — runs every suite and prints a gate summary; exit 0 only when all pass.
+  Baseline as of 2026-10-03 (exit 1): sim 258/262, chrome 51/51, dom-fixture 10/13, storage 44/44, jsruntime 384/386.
+  A change must not lower any of these. Known failures: 4 CSS layout tests; 3 DOM fixtures for surface the thin DOM dropped
+  (TextEncoder & co, getComputedStyle property access, canvas 2D); 2 named-write IC counter tests.
+- JS runtime only: `-- --jsruntime-test` (384/386). Await-OSR: `-- --await-osr-lazy-test`, `-- --await-osr-scaffold-test`.
+- FCS (F# through the JIT backend): `experiments/fcs-renderer/sweep.sh` — must report 0 WRONG.
 - Run browser headed: `dotnet run --project app/App.fsproj -- <url>`
 - Headless browse: `dotnet run --project app/App.fsproj -- --browse <url>`
 
