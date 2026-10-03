@@ -42,8 +42,8 @@ We do NOT follow any ABI (SysV, Windows, etc.). We have our own calling conventi
   A change must not lower any of these. Known failures: 4 CSS layout tests; 3 DOM fixtures for surface the thin DOM dropped
   (TextEncoder & co, getComputedStyle property access, canvas 2D); 2 named-write IC counter tests.
 - JS runtime only: `-- --jsruntime-test` (384/386). Await-OSR: `-- --await-osr-lazy-test`, `-- --await-osr-scaffold-test`.
-- Suspension conformance (generators, async, finally): `-- --suspend-conformance-test` — 160 cases checked against Node
-  (`tools/suspend-conformance-oracle.sh`). Baseline 2026-10-03: pass=54 xfail=102 skipped=4, exit 0. An xfail that starts
+- Suspension conformance (generators, async, finally): `-- --suspend-conformance-test` — 178 cases checked against Node
+  (`tools/suspend-conformance-oracle.sh`). Baseline 2026-10-03: pass=81 xfail=93 skipped=4, exit 0. An xfail that starts
   passing fails the gate until its xfail mark is removed; see `docs/SUSPENSION-DESIGN.md`.
 - FCS (F# through the JIT backend): `experiments/fcs-renderer/sweep.sh` — must report 0 WRONG.
 - Run browser headed: `dotnet run --project app/App.fsproj -- <url>`
