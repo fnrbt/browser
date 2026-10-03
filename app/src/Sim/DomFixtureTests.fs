@@ -2,7 +2,7 @@
 /// post-mutation pixel checks.
 module App.Sim.DomFixtureTests
 
-open Renderer
+open Rbt.Renderer
 open App.Sim.ImageCompare
 
 module DomRing = Browser.DomCommandRing

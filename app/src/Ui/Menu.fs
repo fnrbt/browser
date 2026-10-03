@@ -2,7 +2,7 @@
 /// Includes dropdown menus, context menus, and taskbar/panel
 module App.Ui.Menu
 
-open Renderer
+open Rbt.Renderer
 open App.Ui.Reactive
 open App.Ui.Widget
 

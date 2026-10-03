@@ -2,16 +2,18 @@
 module App.BrowserApp
 
 open System
-open FsPdf
-open Renderer
+open Rbt.Pdf
+open Rbt.Renderer
 open Platform
-open Composit.Ui.Reactive
-open Composit.Ui.Widget
-open Composit.Ui.Layout
-open Composit.Ui.Render
-open Composit.Ui.Menu
+open Rbt.Widgets.Composit.Ui.Reactive
+open Rbt.Widgets.Composit.Ui.Widget
+open Rbt.Widgets.Composit.Ui.Layout
+open Rbt.Widgets.Composit.Ui.Render
+open Rbt.Widgets.Composit.Ui.Menu
 open App.Chrome
 open App.BrowserDomBridge
+
+module PdfViewer = Rbt.Widgets.PdfViewer
 
 [<System.Runtime.InteropServices.DllImport("libc", EntryPoint = "prctl", SetLastError = true)>]
 extern int prctl(int option, unativeint arg2, unativeint arg3, unativeint arg4, unativeint arg5)
@@ -335,8 +337,8 @@ let private tryFindBodyProbe (rootOpt: Browser.MutableDom.DomNode option) =
 // =============================================================================
 
 type ContextMenuState = {
-    MenuState: Composit.Ui.Menu.PulldownMenuState
-    Items: Composit.Ui.Menu.MenuItem list
+    MenuState: Rbt.Widgets.Composit.Ui.Menu.PulldownMenuState
+    Items: Rbt.Widgets.Composit.Ui.Menu.MenuItem list
     X: float
     Y: float
     HitLink: string option
@@ -1271,8 +1273,8 @@ let private canvasBackgroundImageOps (root: Browser.IncrementalLayout.MLayoutBox
                     let dh = imgH * scale
                     let dx = (canvasW - dw) / 2.0
                     let dy = (canvasH - dh) / 2.0
-                    let mkVec x y : Renderer.Types.Vec2 = { X = x * 1.0<Renderer.Types.px>; Y = y * 1.0<Renderer.Types.px> }
-                    let mkRect x y w h : Renderer.Types.Rect = { Pos = mkVec x y; Size = mkVec w h }
+                    let mkVec x y : Rbt.Renderer.Types.Vec2 = { X = x * 1.0<Rbt.Renderer.Types.px>; Y = y * 1.0<Rbt.Renderer.Types.px> }
+                    let mkRect x y w h : Rbt.Renderer.Types.Rect = { Pos = mkVec x y; Size = mkVec w h }
                     let srcRect = mkRect 0.0 0.0 imgW imgH
                     let dstRect = mkRect dx dy dw dh
                     [ DrawImage(fb, srcRect, dstRect, true) ]
@@ -2667,9 +2669,9 @@ let private domKeyName (keycode: int) (shift: bool) : string option =
 // Context menu
 // =============================================================================
 
-let private buildContextMenuItems (state: BrowserState) (linkHref: string option) : Composit.Ui.Menu.MenuItem list =
+let private buildContextMenuItems (state: BrowserState) (linkHref: string option) : Rbt.Widgets.Composit.Ui.Menu.MenuItem list =
     let tab = getActiveTab state
-    let items = ResizeArray<Composit.Ui.Menu.MenuItem>()
+    let items = ResizeArray<Rbt.Widgets.Composit.Ui.Menu.MenuItem>()
 
     // Link-specific items
     match linkHref with

@@ -1,11 +1,11 @@
-/// Execute DrawOps by translating to Renderer.Cmd lists
+/// Execute DrawOps by translating to Rbt.Renderer.Cmd lists
 /// This replaces SkiaBackend for rendering via the custom renderer
 module Browser.RendererBackend
 
 open Browser.DrawOp
 
 // Module abbreviation to avoid name conflicts with DrawOp's Color, FillRule, Filter, etc.
-module R = Renderer.Types
+module R = Rbt.Renderer.Types
 
 // ============================================================================
 // State tracking
@@ -83,7 +83,7 @@ let private parseSvgPath (data: string) : R.PathSeg list =
     | _ ->
         if pathCache.Count >= pathCacheMaxEntries then
             pathCache.Clear()
-        let segs = Renderer.SvgPath.parse data
+        let segs = Rbt.Renderer.SvgPath.parse data
         pathCache.[data] <- segs
         segs
 
@@ -132,7 +132,7 @@ let private rectPath x y w h : R.PathSeg list =
 /// border-radius (so the gradient clips to the corners), else a plain rect.
 let private gradientFillPath x y w h (radius: float option) : R.PathSeg list =
     match radius with
-    | Some r when r > 0.0 -> Renderer.Raster.roundedRectPath (R.rect x y w h) (r * 1.0<R.px>)
+    | Some r when r > 0.0 -> Rbt.Renderer.Raster.roundedRectPath (R.rect x y w h) (r * 1.0<R.px>)
     | _ -> rectPath x y w h
 
 // ============================================================================
@@ -152,16 +152,17 @@ let private linearGradientEndpoints (x: float) (y: float) (w: float) (h: float) 
 // Font resolution
 // ============================================================================
 
-let mutable private loadedFont: Renderer.Text.FontData option = None
+let mutable private loadedFont: Rbt.Renderer.Text.FontData option = None
 
 let private getFont () =
     match loadedFont with
     | Some f -> f
     | None ->
         let candidates = [
+            System.IO.Path.Combine(System.AppContext.BaseDirectory, "NotoSans-Regular.ttf")
             "NotoSans-Regular.ttf"
-            "../renderer/NotoSans-Regular.ttf"
-            "../../renderer/NotoSans-Regular.ttf"
+            "../rbt-renderer/NotoSans-Regular.ttf"
+            "../../rbt-renderer/NotoSans-Regular.ttf"
             "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf"
             "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"
             "/usr/share/fonts/TTF/DejaVuSans.ttf" ]
@@ -169,7 +170,7 @@ let private getFont () =
             candidates
             |> List.tryFind System.IO.File.Exists
             |> Option.defaultWith (fun () -> failwith "No font found for RendererBackend")
-        let f = Renderer.Text.loadFontFile path
+        let f = Rbt.Renderer.Text.loadFontFile path
         loadedFont <- Some f
         f
 
@@ -193,19 +194,19 @@ let private toFilter (f: DrawOp.Filter) : R.Filter =
 // Main translation
 // ============================================================================
 
-/// Translate a list of DrawOps into a Renderer.Cmd list
-let rec translate (ops: DrawOp list) : Renderer.Cmd list =
+/// Translate a list of DrawOps into a Rbt.Renderer.Cmd list
+let rec translate (ops: DrawOp list) : Rbt.Renderer.Cmd list =
     let state = createState()
     let stateStack = System.Collections.Generic.Stack<RenderState>()
-    let cmds = ResizeArray<Renderer.Cmd>()
+    let cmds = ResizeArray<Rbt.Renderer.Cmd>()
 
     // For nested clip/layer tracking
-    let clipStack = System.Collections.Generic.Stack<ResizeArray<Renderer.Cmd>>()
+    let clipStack = System.Collections.Generic.Stack<ResizeArray<Rbt.Renderer.Cmd>>()
     let clipShapeStack = System.Collections.Generic.Stack<R.PathSeg list>()
-    let layerStack = System.Collections.Generic.Stack<ResizeArray<Renderer.Cmd> * DrawOp.Filter list>()
+    let layerStack = System.Collections.Generic.Stack<ResizeArray<Rbt.Renderer.Cmd> * DrawOp.Filter list>()
 
     // Transform tracking: stack of (transform, commandBuffer) for Save/Restore pairs with transforms
-    let transformStack = System.Collections.Generic.Stack<R.Matrix3x2 * ResizeArray<Renderer.Cmd>>()
+    let transformStack = System.Collections.Generic.Stack<R.Matrix3x2 * ResizeArray<Rbt.Renderer.Cmd>>()
     let mutable currentTransform = R.Matrix3x2.identity
 
     let output () =
@@ -220,7 +221,7 @@ let rec translate (ops: DrawOp list) : Renderer.Cmd list =
         | Save ->
             stateStack.Push(copyState state)
             // Push transform context: save current transform and start a new command buffer
-            transformStack.Push(currentTransform, ResizeArray<Renderer.Cmd>())
+            transformStack.Push(currentTransform, ResizeArray<Rbt.Renderer.Cmd>())
 
         | Restore ->
             if stateStack.Count > 0 then
@@ -246,7 +247,7 @@ let rec translate (ops: DrawOp list) : Renderer.Cmd list =
                     let relTransform =
                         if savedTransform = R.Matrix3x2.identity then currentTransform
                         else R.Matrix3x2.multiply currentTransform (R.Matrix3x2.inverse savedTransform)
-                    emit (Renderer.Cmd.Group(relTransform, 1.0, childCmds))
+                    emit (Rbt.Renderer.Cmd.Group(relTransform, 1.0, childCmds))
                 else
                     for cmd in childCmds do emit cmd
                 currentTransform <- savedTransform
@@ -292,13 +293,13 @@ let rec translate (ops: DrawOp list) : Renderer.Cmd list =
             state.Opacity <- opacity
 
         | SaveClip(x, y, w, h) ->
-            let inner = ResizeArray<Renderer.Cmd>()
+            let inner = ResizeArray<Rbt.Renderer.Cmd>()
             clipStack.Push(inner)
             clipShapeStack.Push(rectPath x y w h)
             stateStack.Push(copyState state)
 
         | SaveClipPath pathData ->
-            let inner = ResizeArray<Renderer.Cmd>()
+            let inner = ResizeArray<Rbt.Renderer.Cmd>()
             clipStack.Push(inner)
             clipShapeStack.Push(parseSvgPath pathData)
             stateStack.Push(copyState state)
@@ -308,7 +309,7 @@ let rec translate (ops: DrawOp list) : Renderer.Cmd list =
                 let inner = clipStack.Pop()
                 let clipPath = if clipShapeStack.Count > 0 then clipShapeStack.Pop() else rectPath 0.0 0.0 99999.0 99999.0
                 let clipCmds = Seq.toList inner
-                emit (Renderer.Cmd.Clip(clipPath, R.NonZero, clipCmds))
+                emit (Rbt.Renderer.Cmd.Clip(clipPath, R.NonZero, clipCmds))
                 if stateStack.Count > 0 then
                     let s = stateStack.Pop()
                     state.FillColor <- s.FillColor
@@ -318,40 +319,40 @@ let rec translate (ops: DrawOp list) : Renderer.Cmd list =
 
         | DrawOp.FillRect(x, y, w, h) ->
             let color = applyOpacity state.Opacity state.FillColor
-            emit (Renderer.Cmd.FillRect(R.rect x y w h, color))
+            emit (Rbt.Renderer.Cmd.FillRect(R.rect x y w h, color))
 
         | DrawOp.StrokeRect(x, y, w, h) ->
-            emit (Renderer.Cmd.StrokeRect(R.rect x y w h, applyOpacity state.Opacity state.StrokeColor, state.LineWidth * 1.0<R.px>))
+            emit (Rbt.Renderer.Cmd.StrokeRect(R.rect x y w h, applyOpacity state.Opacity state.StrokeColor, state.LineWidth * 1.0<R.px>))
 
         | FillRoundRect(x, y, w, h, radius) ->
             let color = applyOpacity state.Opacity state.FillColor
-            emit (Renderer.Cmd.FillRoundedRect(R.rect x y w h, radius * 1.0<R.px>, color))
+            emit (Rbt.Renderer.Cmd.FillRoundedRect(R.rect x y w h, radius * 1.0<R.px>, color))
 
         | FillRoundRectPerCorner(x, y, w, h, tl, tr, br, bl) ->
             let color = applyOpacity state.Opacity state.FillColor
-            emit (Renderer.Cmd.FillRoundedRect4(R.rect x y w h, tl * 1.0<R.px>, tr * 1.0<R.px>, br * 1.0<R.px>, bl * 1.0<R.px>, color))
+            emit (Rbt.Renderer.Cmd.FillRoundedRect4(R.rect x y w h, tl * 1.0<R.px>, tr * 1.0<R.px>, br * 1.0<R.px>, bl * 1.0<R.px>, color))
 
         | StrokeRoundRect(x, y, w, h, radius) ->
-            emit (Renderer.Cmd.StrokeRoundedRect(R.rect x y w h, radius * 1.0<R.px>, makeStrokeStyle state))
+            emit (Rbt.Renderer.Cmd.StrokeRoundedRect(R.rect x y w h, radius * 1.0<R.px>, makeStrokeStyle state))
 
         | DrawLine(x1, y1, x2, y2, lineStyle) ->
             let color = applyOpacity state.Opacity state.StrokeColor
             match lineStyle with
             | DrawOp.Solid ->
-                emit (Renderer.Cmd.Line(R.vec2 x1 y1, R.vec2 x2 y2, color, state.LineWidth * 1.0<R.px>))
+                emit (Rbt.Renderer.Cmd.Line(R.vec2 x1 y1, R.vec2 x2 y2, color, state.LineWidth * 1.0<R.px>))
             | DrawOp.Dashed ->
                 let style = { makeStrokeStyle state with DashArray = [10.0<R.px>; 5.0<R.px>] }
-                emit (Renderer.Cmd.StrokePath([R.MoveTo(R.vec2 x1 y1); R.LineTo(R.vec2 x2 y2)], style))
+                emit (Rbt.Renderer.Cmd.StrokePath([R.MoveTo(R.vec2 x1 y1); R.LineTo(R.vec2 x2 y2)], style))
             | DrawOp.Dotted ->
                 let style = { makeStrokeStyle state with DashArray = [2.0<R.px>; 3.0<R.px>] }
-                emit (Renderer.Cmd.StrokePath([R.MoveTo(R.vec2 x1 y1); R.LineTo(R.vec2 x2 y2)], style))
+                emit (Rbt.Renderer.Cmd.StrokePath([R.MoveTo(R.vec2 x1 y1); R.LineTo(R.vec2 x2 y2)], style))
             | DrawOp.Double ->
                 let gap = state.LineWidth
-                emit (Renderer.Cmd.Line(R.vec2 x1 y1, R.vec2 x2 y2, color, state.LineWidth * 1.0<R.px>))
+                emit (Rbt.Renderer.Cmd.Line(R.vec2 x1 y1, R.vec2 x2 y2, color, state.LineWidth * 1.0<R.px>))
                 if abs (y2 - y1) < 0.1 then
-                    emit (Renderer.Cmd.Line(R.vec2 x1 (y1 + gap), R.vec2 x2 (y2 + gap), color, state.LineWidth * 1.0<R.px>))
+                    emit (Rbt.Renderer.Cmd.Line(R.vec2 x1 (y1 + gap), R.vec2 x2 (y2 + gap), color, state.LineWidth * 1.0<R.px>))
                 else
-                    emit (Renderer.Cmd.Line(R.vec2 (x1 + gap) y1, R.vec2 (x2 + gap) y2, color, state.LineWidth * 1.0<R.px>))
+                    emit (Rbt.Renderer.Cmd.Line(R.vec2 (x1 + gap) y1, R.vec2 (x2 + gap) y2, color, state.LineWidth * 1.0<R.px>))
             | DrawOp.Wavy ->
                 let style = makeStrokeStyle state
                 let segs = [
@@ -366,65 +367,65 @@ let rec translate (ops: DrawOp list) : Renderer.Cmd list =
                         yield R.QuadTo(R.vec2 (xPos + wavelength / 4.0) (y1 + yOff), R.vec2 nextX y1)
                         xPos <- nextX
                         up <- not up ]
-                emit (Renderer.Cmd.StrokePath(segs, style))
+                emit (Rbt.Renderer.Cmd.StrokePath(segs, style))
 
         | DrawOp.FillCircle(x, y, radius) ->
             let color = applyOpacity state.Opacity state.FillColor
-            emit (Renderer.Cmd.FillCircle(R.vec2 x y, radius * 1.0<R.px>, color))
+            emit (Rbt.Renderer.Cmd.FillCircle(R.vec2 x y, radius * 1.0<R.px>, color))
 
         | StrokeCircle(x, y, radius) ->
-            let segs = Renderer.Raster.ellipsePath x y radius radius
-            emit (Renderer.Cmd.StrokePath(segs, makeStrokeStyle state))
+            let segs = Rbt.Renderer.Raster.ellipsePath x y radius radius
+            emit (Rbt.Renderer.Cmd.StrokePath(segs, makeStrokeStyle state))
 
         | FillEllipse(cx, cy, rx, ry) ->
             let color = applyOpacity state.Opacity state.FillColor
-            let segs = Renderer.Raster.ellipsePath cx cy rx ry
-            emit (Renderer.Cmd.FillPath(segs, R.Solid color, R.EvenOdd))
+            let segs = Rbt.Renderer.Raster.ellipsePath cx cy rx ry
+            emit (Rbt.Renderer.Cmd.FillPath(segs, R.Solid color, R.EvenOdd))
 
         | StrokeEllipse(cx, cy, rx, ry) ->
-            let segs = Renderer.Raster.ellipsePath cx cy rx ry
-            emit (Renderer.Cmd.StrokePath(segs, makeStrokeStyle state))
+            let segs = Rbt.Renderer.Raster.ellipsePath cx cy rx ry
+            emit (Rbt.Renderer.Cmd.StrokePath(segs, makeStrokeStyle state))
 
         | FillPolygon points ->
             let color = applyOpacity state.Opacity state.FillColor
             let segs = pointsToPath points true
-            emit (Renderer.Cmd.FillPath(segs, R.Solid color, R.NonZero))
+            emit (Rbt.Renderer.Cmd.FillPath(segs, R.Solid color, R.NonZero))
 
         | StrokePolygon points ->
             let segs = pointsToPath points true
-            emit (Renderer.Cmd.StrokePath(segs, makeStrokeStyle state))
+            emit (Rbt.Renderer.Cmd.StrokePath(segs, makeStrokeStyle state))
 
         | StrokePolyline points ->
             let segs = pointsToPath points false
-            emit (Renderer.Cmd.StrokePath(segs, makeStrokeStyle state))
+            emit (Rbt.Renderer.Cmd.StrokePath(segs, makeStrokeStyle state))
 
         | DrawOp.FillPath(pathData, fillRule) ->
             let color = applyOpacity state.Opacity state.FillColor
             let segs = parseSvgPath pathData
-            emit (Renderer.Cmd.FillPath(segs, R.Solid color, toFillRule fillRule))
+            emit (Rbt.Renderer.Cmd.FillPath(segs, R.Solid color, toFillRule fillRule))
 
         | FillPathWithLinearGradient(pathData, fillRule, x1, y1, x2, y2, stops, repeating) ->
             let segs = parseSvgPath pathData
             let spread = if repeating then R.Repeat else R.Pad
             let paint = R.LinearGradient(R.vec2 x1 y1, R.vec2 x2 y2, toGradientStops stops, spread)
-            emit (Renderer.Cmd.FillPath(segs, paint, toFillRule fillRule))
+            emit (Rbt.Renderer.Cmd.FillPath(segs, paint, toFillRule fillRule))
 
         | FillPathWithRadialGradient(pathData, fillRule, cx, cy, r, fx, fy, stops, repeating) ->
             let segs = parseSvgPath pathData
             let spread = if repeating then R.Repeat else R.Pad
             let paint = R.FocalRadialGradient(R.vec2 cx cy, r * 1.0<R.px>, R.vec2 fx fy, toGradientStops stops, spread)
-            emit (Renderer.Cmd.FillPath(segs, paint, toFillRule fillRule))
+            emit (Rbt.Renderer.Cmd.FillPath(segs, paint, toFillRule fillRule))
 
         | FillPathWithConicGradient(pathData, fillRule, fromAngle, cx, cy, stops, repeating) ->
             let segs = parseSvgPath pathData
             let startAngle = (fromAngle - 90.0) * System.Math.PI / 180.0
             let spread = if repeating then R.Repeat else R.Pad
             let paint = R.ConicGradient(R.vec2 cx cy, startAngle, toGradientStops stops, spread)
-            emit (Renderer.Cmd.FillPath(segs, paint, toFillRule fillRule))
+            emit (Rbt.Renderer.Cmd.FillPath(segs, paint, toFillRule fillRule))
 
         | DrawOp.StrokePath pathData ->
             let segs = parseSvgPath pathData
-            emit (Renderer.Cmd.StrokePath(segs, makeStrokeStyle state))
+            emit (Rbt.Renderer.Cmd.StrokePath(segs, makeStrokeStyle state))
 
         | FillText(text, x, y) ->
             let color = applyOpacity state.Opacity state.FillColor
@@ -436,13 +437,13 @@ let rec translate (ops: DrawOp list) : Renderer.Cmd list =
                 match Browser.FontCache.getFontChainForRendering state.FontFamilies state.FontWeight state.FontItalic with
                 | [] -> [getFont()]
                 | c -> c
-            let runs = Renderer.Text.layoutWithFallback chain state.FontSize text
-            emit (Renderer.Cmd.DrawGlyphs(R.vec2 x y, runs, R.Solid color))
+            let runs = Rbt.Renderer.Text.layoutWithFallback chain state.FontSize text
+            emit (Rbt.Renderer.Cmd.DrawGlyphs(R.vec2 x y, runs, R.Solid color))
             // Faux-bold: bold requested but only a lighter face exists. Re-draw the
             // run a pixel over so stems thicken, matching the DrawGlyphs path.
             if Browser.FontCache.needsSyntheticBold state.FontFamilies state.FontWeight state.FontItalic then
                 let dx = max 1.0 (state.FontSize * 0.04)
-                emit (Renderer.Cmd.DrawGlyphs(R.vec2 (x + dx) y, runs, R.Solid color))
+                emit (Rbt.Renderer.Cmd.DrawGlyphs(R.vec2 (x + dx) y, runs, R.Solid color))
 
         | DrawOp.DrawGlyphs(glyphIds, positions, families, fontSize, weight, italic, _fallback) ->
             let font = Browser.FontCache.getFontForRendering families weight italic |> Option.defaultWith getFont
@@ -450,17 +451,17 @@ let rec translate (ops: DrawOp list) : Renderer.Cmd list =
             let glyphs =
                 [| for i in 0 .. glyphIds.Length - 1 do
                     let (gx, gy) = positions.[i]
-                    yield { Renderer.Text.GlyphId = int glyphIds.[i]
-                            Renderer.Text.X = gx
-                            Renderer.Text.Y = gy
-                            Renderer.Text.XAdv = 0.0 } |]
-            let run : Renderer.Text.GlyphRun = {
+                    yield { Rbt.Renderer.Text.GlyphId = int glyphIds.[i]
+                            Rbt.Renderer.Text.X = gx
+                            Rbt.Renderer.Text.Y = gy
+                            Rbt.Renderer.Text.XAdv = 0.0 } |]
+            let run : Rbt.Renderer.Text.GlyphRun = {
                 Font = font
                 FontSize = fontSize
                 Glyphs = glyphs
-                Direction = Shaper.Shaper.LeftToRight
+                Direction = Rbt.Shaper.Shaper.LeftToRight
             }
-            emit (Renderer.Cmd.DrawGlyphs(R.vec2 0.0 0.0, [run], R.Solid color))
+            emit (Rbt.Renderer.Cmd.DrawGlyphs(R.vec2 0.0 0.0, [run], R.Solid color))
 
         | SetFont(families, size, weight, italic) ->
             state.FontFamilies <- families
@@ -471,30 +472,30 @@ let rec translate (ops: DrawOp list) : Renderer.Cmd list =
         | DrawOp.DrawImage(x, y, w, h, fb) ->
             let srcRect = R.rect 0.0 0.0 (float fb.W) (float fb.H)
             let dstRect = R.rect x y w h
-            emit (Renderer.Cmd.DrawImage(fb, srcRect, dstRect, true))
+            emit (Rbt.Renderer.Cmd.DrawImage(fb, srcRect, dstRect, true))
 
         | DrawOp.DrawImageNearest(x, y, w, h, fb) ->
             let srcRect = R.rect 0.0 0.0 (float fb.W) (float fb.H)
             let dstRect = R.rect x y w h
-            emit (Renderer.Cmd.DrawImage(fb, srcRect, dstRect, false))
+            emit (Rbt.Renderer.Cmd.DrawImage(fb, srcRect, dstRect, false))
 
         | DrawOp.DrawImageRegion(dx, dy, dw, dh, sx, sy, sw, sh, fb) ->
             let srcRect = R.rect sx sy sw sh
             let dstRect = R.rect dx dy dw dh
-            emit (Renderer.Cmd.DrawImage(fb, srcRect, dstRect, true))
+            emit (Rbt.Renderer.Cmd.DrawImage(fb, srcRect, dstRect, true))
 
         | DrawBoxShadow(x, y, w, h, offsetX, offsetY, blur, spread, color, inset, radius) ->
             let c = toColor color
             let cr = radius |> Option.map (fun r -> r * 1.0<R.px>)
-            emit (Renderer.Cmd.BoxShadow(R.rect x y w h, offsetX, offsetY, int blur, spread * 1.0<R.px>, c, inset, cr))
+            emit (Rbt.Renderer.Cmd.BoxShadow(R.rect x y w h, offsetX, offsetY, int blur, spread * 1.0<R.px>, c, inset, cr))
 
         | DrawTextShadow(text, x, y, offsetX, offsetY, blur, color) ->
             let font = getFont()
             let c = toColor color
-            let runs = Renderer.Text.layout font state.FontSize text
-            emit (Renderer.Cmd.Filtered(
+            let runs = Rbt.Renderer.Text.layout font state.FontSize text
+            emit (Rbt.Renderer.Cmd.Filtered(
                 [R.DropShadow(offsetX, offsetY, int blur, c)],
-                [Renderer.Cmd.DrawGlyphs(R.vec2 x y, runs, R.Solid c)]))
+                [Rbt.Renderer.Cmd.DrawGlyphs(R.vec2 x y, runs, R.Solid c)]))
 
         | DrawTextShadowGlyphs(glyphIds, positions, _families, fontSize, _weight, _italic, offsetX, offsetY, blur, color) ->
             let font = getFont()
@@ -502,44 +503,44 @@ let rec translate (ops: DrawOp list) : Renderer.Cmd list =
             let glyphs =
                 [| for i in 0 .. glyphIds.Length - 1 do
                     let (gx, gy) = positions.[i]
-                    yield { Renderer.Text.GlyphId = int glyphIds.[i]
-                            Renderer.Text.X = gx; Renderer.Text.Y = gy; Renderer.Text.XAdv = 0.0 } |]
-            let run : Renderer.Text.GlyphRun = {
+                    yield { Rbt.Renderer.Text.GlyphId = int glyphIds.[i]
+                            Rbt.Renderer.Text.X = gx; Rbt.Renderer.Text.Y = gy; Rbt.Renderer.Text.XAdv = 0.0 } |]
+            let run : Rbt.Renderer.Text.GlyphRun = {
                 Font = font
                 FontSize = fontSize
                 Glyphs = glyphs
-                Direction = Shaper.Shaper.LeftToRight
+                Direction = Rbt.Shaper.Shaper.LeftToRight
             }
-            emit (Renderer.Cmd.Filtered(
+            emit (Rbt.Renderer.Cmd.Filtered(
                 [R.DropShadow(offsetX, offsetY, int blur, c)],
-                [Renderer.Cmd.DrawGlyphs(R.vec2 0.0 0.0, [run], R.Solid c)]))
+                [Rbt.Renderer.Cmd.DrawGlyphs(R.vec2 0.0 0.0, [run], R.Solid c)]))
 
         | FillLinearGradient(x, y, w, h, angle, stops, radius, repeating) ->
             let (p0, p1) = linearGradientEndpoints x y w h angle
             let spread = if repeating then R.Repeat else R.Pad
             let paint = R.LinearGradient(p0, p1, toGradientStops stops, spread)
-            emit (Renderer.Cmd.FillPath(gradientFillPath x y w h radius, paint, R.NonZero))
+            emit (Rbt.Renderer.Cmd.FillPath(gradientFillPath x y w h radius, paint, R.NonZero))
 
         | FillRadialGradient(x, y, w, h, cx, cy, r, stops, radius, repeating) ->
             let spread = if repeating then R.Repeat else R.Pad
             let paint = R.RadialGradient(R.vec2 cx cy, (max 0.0 r) * 1.0<R.px>, toGradientStops stops, spread)
-            emit (Renderer.Cmd.FillPath(gradientFillPath x y w h radius, paint, R.NonZero))
+            emit (Rbt.Renderer.Cmd.FillPath(gradientFillPath x y w h radius, paint, R.NonZero))
 
         | FillConicGradient(x, y, w, h, fromAngle, atXPct, atYPct, stops, radius, _repeating) ->
             let cx = x + w * (atXPct / 100.0)
             let cy = y + h * (atYPct / 100.0)
             let startAngle = (fromAngle - 90.0) * System.Math.PI / 180.0
             let paint = R.ConicGradient(R.vec2 cx cy, startAngle, toGradientStops stops, R.Pad)
-            emit (Renderer.Cmd.FillPath(gradientFillPath x y w h radius, paint, R.NonZero))
+            emit (Rbt.Renderer.Cmd.FillPath(gradientFillPath x y w h radius, paint, R.NonZero))
 
         | SaveLayerWithFilters(_x, _y, _w, _h, filters) ->
-            let inner = ResizeArray<Renderer.Cmd>()
+            let inner = ResizeArray<Rbt.Renderer.Cmd>()
             layerStack.Push(inner, filters)
             clipStack.Push(inner)
             clipShapeStack.Push(rectPath 0.0 0.0 99999.0 99999.0)
 
         | SaveLayerWithBlur blurRadius ->
-            let inner = ResizeArray<Renderer.Cmd>()
+            let inner = ResizeArray<Rbt.Renderer.Cmd>()
             layerStack.Push(inner, [DrawOp.FilterBlur blurRadius])
             clipStack.Push(inner)
             clipShapeStack.Push(rectPath 0.0 0.0 99999.0 99999.0)
@@ -547,12 +548,12 @@ let rec translate (ops: DrawOp list) : Renderer.Cmd list =
         | FillPathWithPattern(pathData, fillRule, patternOps, patternWidth, patternHeight) ->
             let segs = parseSvgPath pathData
             let patternCmds = translate patternOps
-            let backend = Renderer.Raster.create()
+            let backend = Rbt.Renderer.Raster.create()
             backend.Init (int patternWidth) (int patternHeight)
             backend.Submit patternCmds
             let patternFb = backend.Finish()
             let paint = R.TilingPaint(patternFb, R.Matrix3x2.identity, R.Repeat, R.Repeat)
-            emit (Renderer.Cmd.FillPath(segs, paint, toFillRule fillRule))
+            emit (Rbt.Renderer.Cmd.FillPath(segs, paint, toFillRule fillRule))
 
         | RestoreLayer ->
             if layerStack.Count > 0 then
@@ -560,6 +561,6 @@ let rec translate (ops: DrawOp list) : Renderer.Cmd list =
                 if clipStack.Count > 0 then clipStack.Pop() |> ignore
                 if clipShapeStack.Count > 0 then clipShapeStack.Pop() |> ignore
                 let rendererFilters = filters |> List.map toFilter
-                emit (Renderer.Cmd.Filtered(rendererFilters, Seq.toList inner))
+                emit (Rbt.Renderer.Cmd.Filtered(rendererFilters, Seq.toList inner))
 
     Seq.toList cmds

@@ -1,7 +1,7 @@
 /// Layout calculation and rendering
 module App.Ui.Layout
 
-open Renderer
+open Rbt.Renderer
 open App.Ui.Widget
 
 // =============================================================================
@@ -15,9 +15,10 @@ let getDefaultFont () =
     | Some f -> f
     | None ->
         let candidates = [
+            System.IO.Path.Combine(System.AppContext.BaseDirectory, "NotoSans-Regular.ttf")
             "NotoSans-Regular.ttf"
-            "../renderer/NotoSans-Regular.ttf"
-            "../../renderer/NotoSans-Regular.ttf"
+            "../rbt-renderer/NotoSans-Regular.ttf"
+            "../../rbt-renderer/NotoSans-Regular.ttf"
             "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf"
             "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"
             "/usr/share/fonts/TTF/DejaVuSans.ttf" ]
@@ -33,8 +34,8 @@ let getBoldFont () =
     // Try to find a bold variant, fall back to regular
     let candidates = [
         "NotoSans-Bold.ttf"
-        "../renderer/NotoSans-Bold.ttf"
-        "../../renderer/NotoSans-Bold.ttf"
+        "../rbt-renderer/NotoSans-Bold.ttf"
+        "../../rbt-renderer/NotoSans-Bold.ttf"
         "/usr/share/fonts/truetype/noto/NotoSans-Bold.ttf"
         "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"
         "/usr/share/fonts/TTF/DejaVuSans-Bold.ttf" ]
@@ -43,7 +44,7 @@ let getBoldFont () =
     | None -> getDefaultFont()
 
 // =============================================================================
-// Text measurement using Renderer.Text
+// Text measurement using Rbt.Renderer.Text
 // =============================================================================
 
 let measureText (content: string) (fontSize: float32) (bold: bool) : float32 * float32 =

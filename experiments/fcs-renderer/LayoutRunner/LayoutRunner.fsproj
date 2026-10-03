@@ -8,7 +8,7 @@
   <ItemGroup>
     <ProjectReference Include="..\..\..\compiler\Compiler.fsproj" />
     <ProjectReference Include="..\..\..\js\Js.fsproj" />
-    <ProjectReference Include="..\..\..\..\renderer\Renderer.fsproj" />
+    <PackageReference Include="Rbt.Renderer" Version="0.1.1" />
   </ItemGroup>
 
   <ItemGroup>

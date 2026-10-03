@@ -1,11 +1,11 @@
 module X11App.Main
 
 open System
-open Renderer
+open Rbt.Renderer
 open Platform
-open Composit.Ui.Reactive
-open Composit.Ui.Widget
-open Composit.Ui.Layout
+open Rbt.Widgets.Composit.Ui.Reactive
+open Rbt.Widgets.Composit.Ui.Widget
+open Rbt.Widgets.Composit.Ui.Layout
 
 // =============================================================================
 // Colors (Chrome-like browser chrome)
@@ -453,7 +453,7 @@ let private drawScrollbar (state: BrowserState) (width: int) (contentY: int) (vi
           FillRoundedRect(thumbRect, 4.0<px>, thumbColor) ]
 
 // =============================================================================
-// Chrome widget tree (using Composit.Ui.Widget DSL)
+// Chrome widget tree (using Rbt.Widgets.Composit.Ui.Widget DSL)
 // =============================================================================
 
 let private chromeWidget (state: BrowserState) (onBack: unit -> unit) (onForward: unit -> unit)

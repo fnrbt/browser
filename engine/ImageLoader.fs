@@ -5,7 +5,7 @@ module Browser.ImageLoader
 
 open System
 open System.Collections.Concurrent
-open Renderer
+open Rbt.Renderer
 
 type ImageCache = ConcurrentDictionary<string, Result<Framebuffer, string>>
 

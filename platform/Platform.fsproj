@@ -25,8 +25,8 @@
     <Compile Include="src/WebRtcManager.fs" />
   </ItemGroup>
   <ItemGroup>
-    <ProjectReference Include="../../renderer/Renderer.fsproj" />
-    <ProjectReference Include="../../sfu/src/Sfu.Domain/Sfu.Domain.fsproj" />
-    <ProjectReference Include="../../sfu/src/Sfu.Protocols/Sfu.Protocols.fsproj" />
+    <PackageReference Include="Rbt.Renderer" Version="0.1.1" />
+    <PackageReference Include="Sfu.Domain" Version="0.1.1" />
+    <PackageReference Include="Sfu.Protocols" Version="0.1.1" />
   </ItemGroup>
 </Project>

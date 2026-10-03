@@ -1,11 +1,11 @@
 /// Browser chrome widgets (URL bar, tabs, navigation)
 module App.Chrome
 
-open Renderer
-open Composit.Ui.Reactive
-open Composit.Ui.Widget
-open Composit.Ui.Widgets
-open Composit.Ui.Menu
+open Rbt.Renderer
+open Rbt.Widgets.Composit.Ui.Reactive
+open Rbt.Widgets.Composit.Ui.Widget
+open Rbt.Widgets.Composit.Ui.Widgets
+open Rbt.Widgets.Composit.Ui.Menu
 
 module ChromeColors =
     let toolbar = Color.rgb 38uy 38uy 48uy

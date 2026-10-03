@@ -50,11 +50,11 @@ let mutable styleOverrides: Map<Browser.MutableDom.NodeId, Browser.Style.Style> 
 let setStyleOverrides s = styleOverrides <- s
 
 /// Canvas framebuffers per node (set by InteractiveWindow before painting)
-let mutable canvasFramebuffers: System.Collections.Generic.Dictionary<Browser.MutableDom.NodeId, Renderer.Types.Framebuffer> option = None
+let mutable canvasFramebuffers: System.Collections.Generic.Dictionary<Browser.MutableDom.NodeId, Rbt.Renderer.Types.Framebuffer> option = None
 let setCanvasFramebuffers v = canvasFramebuffers <- v
 
 /// Video framebuffers per node (set by BrowserApp before painting)
-let mutable videoFramebuffers: System.Collections.Generic.Dictionary<Browser.MutableDom.NodeId, Renderer.Types.Framebuffer> option = None
+let mutable videoFramebuffers: System.Collections.Generic.Dictionary<Browser.MutableDom.NodeId, Rbt.Renderer.Types.Framebuffer> option = None
 let setVideoFramebuffers v = videoFramebuffers <- v
 
 /// Forward reference for SVG image rendering (set after paintBoxWithContext is defined)

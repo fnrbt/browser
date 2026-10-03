@@ -14,22 +14,22 @@ let private reverseTextElements (text: string) : string =
             int high, index + 1
     let isControlBreak =
         function
-        | Unicode.GraphemeClusterBreak.CR
-        | Unicode.GraphemeClusterBreak.LF
-        | Unicode.GraphemeClusterBreak.Control -> true
+        | Rbt.Unicode.GraphemeClusterBreak.CR
+        | Rbt.Unicode.GraphemeClusterBreak.LF
+        | Rbt.Unicode.GraphemeClusterBreak.Control -> true
         | _ -> false
     let isHangulLead =
         function
-        | Unicode.GraphemeClusterBreak.L -> true
+        | Rbt.Unicode.GraphemeClusterBreak.L -> true
         | _ -> false
     let isHangulVowel =
         function
-        | Unicode.GraphemeClusterBreak.V
-        | Unicode.GraphemeClusterBreak.LV -> true
+        | Rbt.Unicode.GraphemeClusterBreak.V
+        | Rbt.Unicode.GraphemeClusterBreak.LV -> true
         | _ -> false
     let isHangulTail =
         function
-        | Unicode.GraphemeClusterBreak.T -> true
+        | Rbt.Unicode.GraphemeClusterBreak.T -> true
         | _ -> false
 
     let starts = ResizeArray<int>()
@@ -42,27 +42,27 @@ let private reverseTextElements (text: string) : string =
     while index < text.Length do
         let start = index
         let codePoint, nextIndex = scalarAt index
-        let current = Unicode.Ucd.graphemeClusterBreak codePoint
+        let current = Rbt.Unicode.Ucd.graphemeClusterBreak codePoint
         match previous with
         | None -> ()
         | Some prev ->
             let shouldBreak =
                 match prev, current with
-                | Unicode.GraphemeClusterBreak.CR, Unicode.GraphemeClusterBreak.LF -> false
+                | Rbt.Unicode.GraphemeClusterBreak.CR, Rbt.Unicode.GraphemeClusterBreak.LF -> false
                 | _ when isControlBreak prev || isControlBreak current -> true
                 | _ when isHangulLead prev
                          && (isHangulLead current || isHangulVowel current) -> false
                 | _ when isHangulVowel prev
                          && (isHangulVowel current || isHangulTail current) -> false
-                | Unicode.GraphemeClusterBreak.LVT, current when isHangulTail current -> false
-                | _ when current = Unicode.GraphemeClusterBreak.Extend
-                         || current = Unicode.GraphemeClusterBreak.ZWJ
-                         || current = Unicode.GraphemeClusterBreak.SpacingMark -> false
-                | Unicode.GraphemeClusterBreak.Prepend, _ -> false
-                | Unicode.GraphemeClusterBreak.Regional_Indicator, Unicode.GraphemeClusterBreak.Regional_Indicator
+                | Rbt.Unicode.GraphemeClusterBreak.LVT, current when isHangulTail current -> false
+                | _ when current = Rbt.Unicode.GraphemeClusterBreak.Extend
+                         || current = Rbt.Unicode.GraphemeClusterBreak.ZWJ
+                         || current = Rbt.Unicode.GraphemeClusterBreak.SpacingMark -> false
+                | Rbt.Unicode.GraphemeClusterBreak.Prepend, _ -> false
+                | Rbt.Unicode.GraphemeClusterBreak.Regional_Indicator, Rbt.Unicode.GraphemeClusterBreak.Regional_Indicator
                     when regionalRun % 2 = 1 -> false
-                | Unicode.GraphemeClusterBreak.ZWJ, _ when zwjAfterExtendedPictographic
-                                                          && Unicode.Ucd.isExtendedPictographic codePoint -> false
+                | Rbt.Unicode.GraphemeClusterBreak.ZWJ, _ when zwjAfterExtendedPictographic
+                                                          && Rbt.Unicode.Ucd.isExtendedPictographic codePoint -> false
                 | _ -> true
             if shouldBreak then
                 starts.Add(start)
@@ -70,17 +70,17 @@ let private reverseTextElements (text: string) : string =
                 clusterHasExtendedPictographic <- false
                 zwjAfterExtendedPictographic <- false
 
-        if current = Unicode.GraphemeClusterBreak.Regional_Indicator then
+        if current = Rbt.Unicode.GraphemeClusterBreak.Regional_Indicator then
             regionalRun <- regionalRun + 1
-        elif current <> Unicode.GraphemeClusterBreak.Extend
-             && current <> Unicode.GraphemeClusterBreak.ZWJ then
+        elif current <> Rbt.Unicode.GraphemeClusterBreak.Extend
+             && current <> Rbt.Unicode.GraphemeClusterBreak.ZWJ then
             regionalRun <- 0
 
-        if Unicode.Ucd.isExtendedPictographic codePoint then
+        if Rbt.Unicode.Ucd.isExtendedPictographic codePoint then
             clusterHasExtendedPictographic <- true
-        if current = Unicode.GraphemeClusterBreak.ZWJ then
+        if current = Rbt.Unicode.GraphemeClusterBreak.ZWJ then
             zwjAfterExtendedPictographic <- clusterHasExtendedPictographic
-        elif current <> Unicode.GraphemeClusterBreak.Extend then
+        elif current <> Rbt.Unicode.GraphemeClusterBreak.Extend then
             zwjAfterExtendedPictographic <- false
 
         previous <- Some current
@@ -115,8 +115,8 @@ let toVisualOrder (text: string) (isRtl: bool) (unicodeBidi: string option) : st
                     (u >= 0x0590 && u <= 0x08FF) || (u >= 0xFB1D && u <= 0xFEFC))
             if not needsBidi then text
             else
-                let dir = if isRtl then Bidi.Types.ForceRTL else Bidi.Types.AutoLTR
-                Bidi.Algorithm.reorderString text (Bidi.Algorithm.resolveWith text dir)
+                let dir = if isRtl then Rbt.Bidi.Types.ForceRTL else Rbt.Bidi.Types.AutoLTR
+                Rbt.Bidi.Algorithm.reorderString text (Rbt.Bidi.Algorithm.resolveWith text dir)
 
 /// White space handling mode
 type WhiteSpace = Normal | Nowrap | Pre | PreWrap | PreLine | BreakSpaces

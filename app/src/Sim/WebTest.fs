@@ -2,7 +2,7 @@
 module App.Sim.WebTest
 
 open System
-open Renderer
+open Rbt.Renderer
 open App.Sim.SimWindow
 open App.Sim.SimRunner
 open App.Sim.ImageCompare

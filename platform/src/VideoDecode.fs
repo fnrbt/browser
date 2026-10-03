@@ -7,7 +7,7 @@ open System.Collections.Generic
 open System.Runtime.InteropServices
 open System.Threading
 open Microsoft.FSharp.NativeInterop
-open Renderer
+open Rbt.Renderer
 
 #nowarn "9"
 

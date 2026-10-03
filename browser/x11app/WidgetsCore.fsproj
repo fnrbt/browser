@@ -11,6 +11,6 @@
     <Compile Include="../../../widgets/Render.fs" />
   </ItemGroup>
   <ItemGroup>
-    <ProjectReference Include="../../../renderer/Renderer.fsproj" />
+    <PackageReference Include="Rbt.Renderer" Version="0.1.1" />
   </ItemGroup>
 </Project>

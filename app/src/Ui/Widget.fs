@@ -2,7 +2,7 @@
 /// Flexbox-style layout with minimal widget set
 module App.Ui.Widget
 
-open Renderer
+open Rbt.Renderer
 
 // =============================================================================
 // Basic Types
@@ -30,7 +30,7 @@ type MainAlign = MStart | MCenter | MEnd | MSpaceBetween
 type CrossAlign = CStart | CCenter | CEnd | CStretch
 
 // =============================================================================
-// Colors (using Renderer.Color instead of SKColor)
+// Colors (using Rbt.Renderer.Color instead of SKColor)
 // =============================================================================
 
 module Colors =

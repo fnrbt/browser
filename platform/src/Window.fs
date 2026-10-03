@@ -1,7 +1,7 @@
 namespace Platform
 
 open System.Runtime.InteropServices
-open Renderer
+open Rbt.Renderer
 
 /// Native helpers shared across window backends
 module internal WindowNative =

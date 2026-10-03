@@ -37,7 +37,7 @@ type Filter =
 #if FABLE_COMPILER
 type ImageBitmap = Browser.Types.HTMLImageElement
 #else
-type ImageBitmap = Renderer.Types.Framebuffer
+type ImageBitmap = Rbt.Renderer.Types.Framebuffer
 #endif
 
 type DrawOp =

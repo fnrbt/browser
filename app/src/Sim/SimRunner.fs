@@ -1,7 +1,7 @@
 /// Test harness for running simulation tests
 module App.Sim.SimRunner
 
-open Renderer
+open Rbt.Renderer
 open Platform
 open App.Sim.SimWindow
 open App.Sim.ImageCompare

@@ -2,7 +2,7 @@ module X11App.Control
 
 open System
 open System.IO
-open Renderer
+open Rbt.Renderer
 
 // =============================================================================
 // PNG encoding (standalone, from ImageCompare pattern)

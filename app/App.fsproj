@@ -40,10 +40,14 @@
     <Compile Include="src/Main.fs" />
   </ItemGroup>
   <ItemGroup>
-    <ProjectReference Include="../../widgets/Widgets.fsproj" />
-    <ProjectReference Include="../../renderer/Renderer.fsproj" />
+    <!-- Rbt.Widgets and the engine look for the UI font next to the binary. -->
+    <Content Include="assets/NotoSans-Regular.ttf" Link="NotoSans-Regular.ttf" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+  <ItemGroup>
+    <PackageReference Include="Rbt.Widgets" Version="0.1.1" />
+    <PackageReference Include="Rbt.Renderer" Version="0.1.1" />
     <ProjectReference Include="../platform/Platform.fsproj" />
     <ProjectReference Include="../engine/Engine.fsproj" />
-    <ProjectReference Include="../../sfu/src/Sfu.Signaling/Sfu.Signaling.fsproj" />
+    <PackageReference Include="Sfu.Signaling" Version="0.1.1" />
   </ItemGroup>
 </Project>

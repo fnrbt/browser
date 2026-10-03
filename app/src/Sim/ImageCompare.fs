@@ -1,7 +1,7 @@
 /// Pixel-level image comparison utilities
 module App.Sim.ImageCompare
 
-open Renderer
+open Rbt.Renderer
 
 /// Comparison result between two framebuffers
 type CompareResult = {

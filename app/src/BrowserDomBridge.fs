@@ -853,7 +853,7 @@ let clearDomBridgeHandlers () =
 // Canvas 2D API via BridgeClass
 // ============================================================================
 
-module R = Renderer.Types
+module R = Rbt.Renderer.Types
 
 type CanvasSavedState = {
     FillColor: R.Color
@@ -2238,7 +2238,7 @@ let private parseCanvasColor (s: string) : R.Color =
     | Some (r, g, b, a) -> R.Color.rgba r g b a
     | None -> R.Color.black
 
-let private renderCmd (state: CanvasState) (cmd: Renderer.Cmd) =
+let private renderCmd (state: CanvasState) (cmd: Rbt.Renderer.Cmd) =
     let xf = state.Transform
     let alpha = state.GlobalAlpha
     let wrapped =
@@ -2252,8 +2252,8 @@ let private renderCmd (state: CanvasState) (cmd: Renderer.Cmd) =
                 DX = float xf.M31
                 DY = float xf.M32
             }
-            Renderer.Cmd.Group(m, alpha, [cmd])
-    Renderer.Raster.dispatch state.Framebuffer wrapped
+            Rbt.Renderer.Cmd.Group(m, alpha, [cmd])
+    Rbt.Renderer.Raster.dispatch state.Framebuffer wrapped
 
 let private arcToPathSegs (cx: float) (cy: float) (r: float) (startAngle: float) (endAngle: float) (anticlockwise: bool) : R.PathSeg list =
     let twoPi = 2.0 * System.Math.PI
@@ -4768,10 +4768,10 @@ let private modernCanvasCommand (ctxId: int64) (op: int64) =
         match op with
         | 1L ->
             let c = R.Color.toPremul state.FillColor
-            renderCmd state (Renderer.Cmd.FillRect(R.rect (d 0) (d 1) (d 2) (d 3), c))
+            renderCmd state (Rbt.Renderer.Cmd.FillRect(R.rect (d 0) (d 1) (d 2) (d 3), c))
         | 2L ->
             let c = R.Color.toPremul state.StrokeColor
-            renderCmd state (Renderer.Cmd.StrokeRect(R.rect (d 0) (d 1) (d 2) (d 3), c, state.LineWidth * 1.0<R.px>))
+            renderCmd state (Rbt.Renderer.Cmd.StrokeRect(R.rect (d 0) (d 1) (d 2) (d 3), c, state.LineWidth * 1.0<R.px>))
         | 3L ->
             let fb = state.Framebuffer
             let x = d 0
@@ -4797,7 +4797,7 @@ let private modernCanvasCommand (ctxId: int64) (op: int64) =
         | 8L ->
             if not state.CurrentPath.IsEmpty then
                 let paint = R.Solid (R.Color.toPremul state.FillColor)
-                renderCmd state (Renderer.Cmd.FillPath(state.CurrentPath, paint, R.NonZero))
+                renderCmd state (Rbt.Renderer.Cmd.FillPath(state.CurrentPath, paint, R.NonZero))
         | 9L ->
             if not state.CurrentPath.IsEmpty then
                 let style : R.StrokeStyle = {
@@ -4809,7 +4809,7 @@ let private modernCanvasCommand (ctxId: int64) (op: int64) =
                     DashOffset = 0.0<R.px>
                     MiterLimit = 10.0
                 }
-                renderCmd state (Renderer.Cmd.StrokePath(state.CurrentPath, style))
+                renderCmd state (Rbt.Renderer.Cmd.StrokePath(state.CurrentPath, style))
         | 10L ->
             let segs = arcToPathSegs (d 0) (d 1) (d 2) (d 3) (d 4) (d 5 <> 0.0)
             state.CurrentPath <- state.CurrentPath @ segs

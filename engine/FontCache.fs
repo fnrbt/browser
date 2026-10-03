@@ -18,10 +18,10 @@ type GlyphPosition = {
 
 #if !FABLE_COMPILER
 
-// .NET path: use Renderer.Text for font shaping and measurement
+// .NET path: use Rbt.Renderer.Text for font shaping and measurement
 
 // Cache: (family, weight, italic) -> FontData
-let private fontCache = System.Collections.Generic.Dictionary<string, Renderer.Text.FontData>()
+let private fontCache = System.Collections.Generic.Dictionary<string, Rbt.Renderer.Text.FontData>()
 // Keys that hold a real @font-face webfont (as opposed to an fc-match system
 // fallback that resolveFont cached for the same family name). Used so a
 // late-arriving webfont can overwrite a previously-cached fallback exactly once.
@@ -40,7 +40,7 @@ let private syntheticBoldKeys = System.Collections.Generic.HashSet<string>()
 // the fast single-font path), but rendering text that spans subsets (e.g. a name
 // with the Polish "ł") needs the whole chain so per-glyph fallback can find every
 // glyph in some sibling face rather than dropping to an unrelated system font.
-let private webFontChains = System.Collections.Generic.Dictionary<string, ResizeArray<Renderer.Text.FontData>>()
+let private webFontChains = System.Collections.Generic.Dictionary<string, ResizeArray<Rbt.Renderer.Text.FontData>>()
 let private fontLock = obj()
 
 /// (registered webfont faces, distinct families actually applied to text)
@@ -50,13 +50,14 @@ let getWebFontStats () : int * int =
 let private fontDebug = System.Environment.GetEnvironmentVariable("BROWSER_FONT_DEBUG") = "1"
 let private dbgSeen = System.Collections.Generic.HashSet<string>()
 let private fdbg (msg: string) = if fontDebug then eprintfn "[fontdbg] %s" msg
-let mutable private defaultFont: Renderer.Text.FontData option = None
-let mutable private defaultBoldFont: Renderer.Text.FontData option = None
+let mutable private defaultFont: Rbt.Renderer.Text.FontData option = None
+let mutable private defaultBoldFont: Rbt.Renderer.Text.FontData option = None
 
 let private defaultFontSearchPaths = [
+    System.IO.Path.Combine(System.AppContext.BaseDirectory, "NotoSans-Regular.ttf")
     "NotoSans-Regular.ttf"
-    "../renderer/NotoSans-Regular.ttf"
-    "../../renderer/NotoSans-Regular.ttf"
+    "../rbt-renderer/NotoSans-Regular.ttf"
+    "../../rbt-renderer/NotoSans-Regular.ttf"
     "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf"
     "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"
     "/usr/share/fonts/TTF/DejaVuSans.ttf"
@@ -83,14 +84,14 @@ let private buildFcSpec (family: string) (weight: int) (italic: bool) : string =
     family + w + i
 
 /// Load the default fallback font
-let private getDefaultFont () : Renderer.Text.FontData option =
+let private getDefaultFont () : Rbt.Renderer.Text.FontData option =
     lock fontLock (fun () ->
         match defaultFont with
         | Some f -> Some f
         | None ->
             match defaultFontSearchPaths |> List.tryFind System.IO.File.Exists with
             | Some path ->
-                let f = Renderer.Text.loadFontFile path
+                let f = Rbt.Renderer.Text.loadFontFile path
                 defaultFont <- Some f
                 Some f
             | None -> None)
@@ -99,7 +100,7 @@ let private getDefaultFont () : Renderer.Text.FontData option =
 /// Returns the font plus a synthetic-bold flag: true when a bold weight was
 /// requested but the family only has a lighter face, so the caller must faux-bold
 /// (thicken the strokes) to match what a real browser does for single-weight fonts.
-let private resolveFont (families: string list) (weight: int) (italic: bool) : (Renderer.Text.FontData * bool) option =
+let private resolveFont (families: string list) (weight: int) (italic: bool) : (Rbt.Renderer.Text.FontData * bool) option =
     let noSynth = Option.map (fun f -> (f, false))
     let rec tryFamilies fams =
         match fams with
@@ -113,7 +114,7 @@ let private resolveFont (families: string list) (weight: int) (italic: bool) : (
                 match fcMatch defaultSpec with
                 | Some path ->
                     try
-                        let font = Renderer.Text.loadFontFile path
+                        let font = Rbt.Renderer.Text.loadFontFile path
                         lock fontLock (fun () -> fontCache.[key] <- font)
                         Some (font, false)
                     with _ -> getDefaultFont() |> noSynth
@@ -170,7 +171,7 @@ let private resolveFont (families: string list) (weight: int) (italic: bool) : (
                 match fcMatch spec with
                 | Some path ->
                     try
-                        let font = Renderer.Text.loadFontFile path
+                        let font = Rbt.Renderer.Text.loadFontFile path
                         lock fontLock (fun () -> fontCache.[key] <- font)
                         Some (font, false)
                     with _ -> tryFamilies rest
@@ -178,17 +179,17 @@ let private resolveFont (families: string list) (weight: int) (italic: bool) : (
     tryFamilies families
 
 /// Get a font for rendering, using the family list from CSS
-let private getFont () : Renderer.Text.FontData option = getDefaultFont()
-let getFontForRendering (families: string list) (weight: int) (italic: bool) : Renderer.Text.FontData option =
+let private getFont () : Rbt.Renderer.Text.FontData option = getDefaultFont()
+let getFontForRendering (families: string list) (weight: int) (italic: bool) : Rbt.Renderer.Text.FontData option =
     resolveFont families weight italic |> Option.map fst
-let private getFontForFamilies (families: string list) (weight: int) (italic: bool) : Renderer.Text.FontData option =
+let private getFontForFamilies (families: string list) (weight: int) (italic: bool) : Rbt.Renderer.Text.FontData option =
     resolveFont families weight italic |> Option.map fst
 
 /// Full per-glyph fallback chain for a family list: the matching webfont's subset
 /// faces (latin, latin-ext, …) followed by the system default, so text spanning
 /// subsets resolves every glyph to a real face instead of dropping to a system
 /// font. Used by the renderer's text path; falls back to the single resolved font.
-let getFontChainForRendering (families: string list) (weight: int) (italic: bool) : Renderer.Text.FontData list =
+let getFontChainForRendering (families: string list) (weight: int) (italic: bool) : Rbt.Renderer.Text.FontData list =
     let snap = if weight >= 700 then 700 else 400
     let other = if snap = 700 then 400 else 700
     let chainForFamily family =
@@ -216,8 +217,8 @@ let getFontChainForRendering (families: string list) (weight: int) (italic: bool
         | Some f, None -> [f]
         | None, Some d -> [d]
         | None, None -> []
-    let webIds = webChain |> List.map (fun (c: Renderer.Text.FontData) -> c.Id) |> Set.ofList
-    webChain @ (fallback |> List.filter (fun (f: Renderer.Text.FontData) -> not (webIds.Contains f.Id)))
+    let webIds = webChain |> List.map (fun (c: Rbt.Renderer.Text.FontData) -> c.Id) |> Set.ofList
+    webChain @ (fallback |> List.filter (fun (f: Rbt.Renderer.Text.FontData) -> not (webIds.Contains f.Id)))
 
 /// True when a bold weight was requested but the family only has a lighter face, so
 /// the renderer should faux-bold. Mirrors the flag shapeForRendering reports, for
@@ -244,7 +245,7 @@ let measureTextForStyle (style: Browser.Style.Style) (text: string) : float =
     let i = styleItalic style.FontStyle
     let fast () =
         match getFontForFamilies style.FontFamily w i with
-        | Some font -> Renderer.Text.measureWidth font style.FontSize text
+        | Some font -> Rbt.Renderer.Text.measureWidth font style.FontSize text
         | None -> float text.Length * style.FontSize * 0.6
     // When a family is served as split webfont subsets (e.g. Quando latin +
     // latin-ext), the single primary face cached under the family key may lack
@@ -265,7 +266,7 @@ let measureTextForStyle (style: Browser.Style.Style) (text: string) : float =
         if style.FontFamily |> List.exists familyHasWebChain then
             match getFontChainForRendering style.FontFamily w i with
             | [] -> fast ()
-            | chain -> Renderer.Text.measureWidthWithFallback chain style.FontSize text
+            | chain -> Rbt.Renderer.Text.measureWidthWithFallback chain style.FontSize text
         else fast ()
 
 /// Get scaled metrics from a Style record
@@ -274,8 +275,8 @@ let metricsForStyle (style: Browser.Style.Style) : ScaledMetrics =
     let i = styleItalic style.FontStyle
     match getFontForFamilies style.FontFamily w i with
     | Some font ->
-        let asc = Renderer.Text.ascender font style.FontSize
-        let desc = Renderer.Text.descender font style.FontSize
+        let asc = Rbt.Renderer.Text.ascender font style.FontSize
+        let desc = Rbt.Renderer.Text.descender font style.FontSize
         { Ascender = asc; Descender = desc; LineGap = 0.0; UnitsPerEm = 1000.0 }
     | None ->
         { Ascender = style.FontSize * 0.8; Descender = style.FontSize * -0.2; LineGap = 0.0; UnitsPerEm = 1000.0 }
@@ -286,7 +287,7 @@ let glyphsForStyle (style: Browser.Style.Style) (text: string) : GlyphPosition[]
     let i = styleItalic style.FontStyle
     match getFontForFamilies style.FontFamily w i with
     | Some font ->
-        let runs = Renderer.Text.layout font style.FontSize text
+        let runs = Rbt.Renderer.Text.layout font style.FontSize text
         // Flatten glyph runs into per-character positions
         let mutable positions = ResizeArray<GlyphPosition>()
         let mutable x = 0.0
@@ -320,7 +321,7 @@ type ShapedGlyphRun = {
 let shapeForRendering (families: string list) (size: float) (weight: int) (italic: bool) (text: string) (x: float) (y: float) : ShapedGlyphRun option =
     match resolveFont families weight italic with
     | Some (font, syntheticBold) ->
-        let runs = Renderer.Text.layout font size text
+        let runs = Rbt.Renderer.Text.layout font size text
         let glyphIds = ResizeArray<uint16>()
         let positions = ResizeArray<float * float>()
         for run in runs do
@@ -347,7 +348,7 @@ let registerWebFont (family: string) (weight: int) (italic: bool) (fontBytes: by
     let key = (buildFcSpec family weight italic).ToLowerInvariant()
     let alreadyPrimary = lock fontLock (fun () -> webFontKeys.Contains(key))
     try
-        let font = Renderer.Text.loadFont fontBytes
+        let font = Rbt.Renderer.Text.loadFont fontBytes
         lock fontLock (fun () ->
             // Accumulate every subset face under this key for per-glyph fallback.
             match webFontChains.TryGetValue(key) with

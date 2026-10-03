@@ -6,7 +6,7 @@ open System.Runtime.InteropServices
 open Microsoft.FSharp.NativeInterop
 open Composit.EventLoop
 open Platform.X11Client
-open Renderer
+open Rbt.Renderer
 
 #nowarn "9"
 

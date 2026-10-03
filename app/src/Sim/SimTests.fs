@@ -1,7 +1,7 @@
 /// Simulation tests for the browser rendering pipeline
 module App.Sim.SimTests
 
-open Renderer
+open Rbt.Renderer
 open App.Sim.SimWindow
 open App.Sim.SimRunner
 open App.Sim.ImageCompare
@@ -587,7 +587,7 @@ let private testBrowserAppHoverCycle () =
         // Mutable state mimicking BrowserApp
         let mutable layoutRoot : Browser.IncrementalLayout.MLayoutBox option = None
         let mutable layoutCache : Browser.IncrementalLayout.LayoutCache = Map.empty
-        let mutable contentCmds : Renderer.Cmd list = []
+        let mutable contentCmds : Rbt.Renderer.Cmd list = []
         let mutable contentDirty = true
 
         let doUpdateContent () =
@@ -682,7 +682,7 @@ let private testRasterBenchmark () =
 
         // Rasterize at full resolution
         sw.Restart()
-        let raster = Renderer.Raster.create()
+        let raster = Rbt.Renderer.Raster.create()
         raster.Init 1024 768
         raster.Submit ([ Clear Color.white ] @ cmds)
         let fb = raster.Finish()
@@ -5534,7 +5534,7 @@ let private testColumnRuleProperties () =
 let private testRegisterWebFontFromDisk () =
     test "@font-face: registerWebFont loads real font bytes" (fun () ->
         // Load real font bytes from the renderer directory
-        let fontPath = "../renderer/NotoSans-Regular.ttf"
+        let fontPath = "../rbt-renderer/NotoSans-Regular.ttf"
         if not (System.IO.File.Exists fontPath) then
             false, "NotoSans-Regular.ttf not found at ../renderer/"
         else
@@ -5553,7 +5553,7 @@ let private testRegisterWebFontFromDisk () =
 
 let private testRegisterWebFontMeasuresText () =
     test "@font-face: registered font measures text correctly" (fun () ->
-        let fontPath = "../renderer/NotoSans-Regular.ttf"
+        let fontPath = "../rbt-renderer/NotoSans-Regular.ttf"
         if not (System.IO.File.Exists fontPath) then
             false, "NotoSans-Regular.ttf not found at ../renderer/"
         else
@@ -5566,7 +5566,7 @@ let private testRegisterWebFontMeasuresText () =
             Browser.FontCache.clearCache()
             false, "font not found after register"
         | Some f ->
-            let width = Renderer.Text.measureWidth f 16.0 "Hello World"
+            let width = Rbt.Renderer.Text.measureWidth f 16.0 "Hello World"
             Browser.FontCache.clearCache()
             let passed = width > 10.0 && width < 500.0
             passed, sprintf "measured width=%.1f (expect 10-500)" width
@@ -5589,7 +5589,7 @@ let private testFontFetchFromNetwork () =
             let measureOk =
                 match font with
                 | Some f ->
-                    let w = Renderer.Text.measureWidth f 16.0 "Test"
+                    let w = Rbt.Renderer.Text.measureWidth f 16.0 "Test"
                     w > 1.0
                 | None -> false
             Browser.FontCache.clearCache()
@@ -5601,7 +5601,7 @@ let private testFontFetchFromNetwork () =
 
 let private testFontFaceEndToEndPipeline () =
     test "@font-face: full CSS→parse→extract→load→measure pipeline" (fun () ->
-        let fontPath = "../renderer/NotoSans-Regular.ttf"
+        let fontPath = "../rbt-renderer/NotoSans-Regular.ttf"
         if not (System.IO.File.Exists fontPath) then
             false, "NotoSans-Regular.ttf not found at ../renderer/"
         else
@@ -5636,7 +5636,7 @@ let private testFontFaceEndToEndPipeline () =
                 let measureOk =
                     match font with
                     | Some f ->
-                        let w = Renderer.Text.measureWidth f 16.0 "Pipeline test"
+                        let w = Rbt.Renderer.Text.measureWidth f 16.0 "Pipeline test"
                         w > 5.0
                     | None -> false
                 Browser.FontCache.clearCache()
@@ -5647,7 +5647,7 @@ let private testFontFaceEndToEndPipeline () =
 
 let private testFontFaceBoldWeight () =
     test "@font-face: bold+italic registers under separate keys" (fun () ->
-        let fontPath = "../renderer/NotoSans-Regular.ttf"
+        let fontPath = "../rbt-renderer/NotoSans-Regular.ttf"
         if not (System.IO.File.Exists fontPath) then
             false, "NotoSans-Regular.ttf not found at ../renderer/"
         else

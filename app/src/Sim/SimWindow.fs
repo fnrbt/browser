@@ -1,7 +1,7 @@
 /// Headless IWindow implementation for testing
 module App.Sim.SimWindow
 
-open Renderer
+open Rbt.Renderer
 open Platform
 
 /// A headless window that renders to a framebuffer without a display server

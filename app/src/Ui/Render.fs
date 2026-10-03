@@ -1,11 +1,11 @@
-/// Render widget layout trees to Renderer.Cmd lists
+/// Render widget layout trees to Rbt.Renderer.Cmd lists
 module App.Ui.Render
 
-open Renderer
+open Rbt.Renderer
 open App.Ui.Widget
 open App.Ui.Layout
 
-/// Convert a WRect to a Renderer.Rect
+/// Convert a WRect to a Rbt.Renderer.Rect
 let private toRect (r: WRect) : Rect =
     rect (float r.X) (float r.Y) (float r.Width) (float r.Height)
 

@@ -5,7 +5,7 @@ open System
 open System.Runtime.InteropServices
 open Composit.EventLoop
 open Client.WlProtocol
-open Renderer
+open Rbt.Renderer
 open Platform.WaylandClient
 open Platform.ShmBuffer
 
@@ -71,10 +71,10 @@ type WaylandWindow(title: string, initialWidth: int, initialHeight: int) =
 
     // Callbacks
     let mutable onInput: (InputEvent -> unit) option = None
-    let mutable onRender: (int -> int -> Renderer.Cmd list) option = None
+    let mutable onRender: (int -> int -> Rbt.Renderer.Cmd list) option = None
 
     // Renderer backend
-    let rasterBackend = Renderer.Raster.create()
+    let rasterBackend = Rbt.Renderer.Raster.create()
 
     let emitInput ev =
         match onInput with Some f -> f ev | None -> ()

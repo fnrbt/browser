@@ -1,7 +1,7 @@
 /// Tests for browser chrome features: keyboard shortcuts, context menus, devtools, history
 module App.Sim.ChromeTests
 
-open Renderer
+open Rbt.Renderer
 open Platform
 open App.Sim.SimWindow
 open App.Sim.ImageCompare
@@ -9326,14 +9326,14 @@ let private testKeyboardCtrlL () =
         let html = "<html><body>Hello</body></html>"
         let state = TestHelpers.createTestBrowser 400 300 html
         let focusId = state.Chrome.UrlInputFocusId
-        let beforeFocused = Composit.Ui.Widget.Focus.isFocused focusId
+        let beforeFocused = Rbt.Widgets.Composit.Ui.Widget.Focus.isFocused focusId
 
         // Press Ctrl+L (Ctrl=37, L=46)
         TestHelpers.sendInput state (KeyDown(37, 0u)) |> ignore
         TestHelpers.sendInput state (KeyDown(46, 0u)) |> ignore
         TestHelpers.sendInput state (KeyUp(46, 0u)) |> ignore
         TestHelpers.sendInput state (KeyUp(37, 0u)) |> ignore
-        let afterFocused = Composit.Ui.Widget.Focus.isFocused focusId
+        let afterFocused = Rbt.Widgets.Composit.Ui.Widget.Focus.isFocused focusId
 
         let passed = not beforeFocused && afterFocused
         passed, sprintf "before=%b after=%b" beforeFocused afterFocused
