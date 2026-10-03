@@ -3,7 +3,7 @@ module Text.FSharpOpenTypeCharStringBench
 let private scaled100 value =
     int64 (value * 100.0)
 
-let private scoreOutlineBBox (bbox: OpenType.Outline.BBox option) =
+let private scoreOutlineBBox (bbox: Rbt.OpenType.Outline.BBox option) =
     match bbox with
     | Some b ->
         scaled100 b.XMin * 157L
@@ -12,19 +12,19 @@ let private scoreOutlineBBox (bbox: OpenType.Outline.BBox option) =
         + scaled100 b.YMax * 173L
     | None -> -19L
 
-let private scoreOutlinePath (path: OpenType.Outline.PathCmd[]) =
+let private scoreOutlinePath (path: Rbt.OpenType.Outline.PathCmd[]) =
     let mutable checksum = int64 path.Length * 151L
     for cmd in path do
         checksum <-
             checksum +
                 match cmd with
-                | OpenType.Outline.MoveTo(x, y) ->
+                | Rbt.OpenType.Outline.MoveTo(x, y) ->
                     3L + scaled100 x * 5L + scaled100 y * 7L
-                | OpenType.Outline.LineTo(x, y) ->
+                | Rbt.OpenType.Outline.LineTo(x, y) ->
                     11L + scaled100 x * 13L + scaled100 y * 17L
-                | OpenType.Outline.QuadTo(cx, cy, x, y) ->
+                | Rbt.OpenType.Outline.QuadTo(cx, cy, x, y) ->
                     19L + scaled100 cx * 23L + scaled100 cy * 29L + scaled100 x * 31L + scaled100 y * 37L
-                | OpenType.Outline.CubicTo(cx1, cy1, cx2, cy2, x, y) ->
+                | Rbt.OpenType.Outline.CubicTo(cx1, cy1, cx2, cy2, x, y) ->
                     41L
                     + scaled100 cx1 * 43L
                     + scaled100 cy1 * 47L
@@ -32,7 +32,7 @@ let private scoreOutlinePath (path: OpenType.Outline.PathCmd[]) =
                     + scaled100 cy2 * 59L
                     + scaled100 x * 61L
                     + scaled100 y * 67L
-                | OpenType.Outline.Close -> 71L
+                | Rbt.OpenType.Outline.Close -> 71L
     checksum
 
 let private cffWidthCharString () =
@@ -41,11 +41,11 @@ let private cffWidthCharString () =
        14uy |]
 
 let openTypeCffCharStringStackBench (iterations: int) =
-    let privateData: OpenType.Cff.PrivateData =
+    let privateData: Rbt.OpenType.Cff.PrivateData =
         { LocalSubrs = [||]
           DefaultWidthX = 0.0
           NominalWidthX = 0.0 }
-    let cff: OpenType.Cff.CffData =
+    let cff: Rbt.OpenType.Cff.CffData =
         { CharStrings = [| cffWidthCharString () |]
           GlobalSubrs = [||]
           Privates = [| privateData |]
@@ -53,11 +53,11 @@ let openTypeCffCharStringStackBench (iterations: int) =
     let mutable checksum = 0L
     let mutable i = 0
     while i < iterations do
-        let path = OpenType.Cff.interpret cff 0
+        let path = Rbt.OpenType.Cff.interpret cff 0
         checksum <-
             checksum
             + scoreOutlinePath path
-            + scoreOutlineBBox (OpenType.Outline.bboxFromPath path)
+            + scoreOutlineBBox (Rbt.OpenType.Outline.bboxFromPath path)
             + int64 i * 293L
         i <- i + 1
     checksum
@@ -67,19 +67,19 @@ let private cff2BlendCharString () =
        144uy; 21uy |]
 
 let private cff2BlendFixture () =
-    let region: OpenType.Variation.VariationRegion =
+    let region: Rbt.OpenType.Variation.VariationRegion =
         { StartCoord = 0.0
           PeakCoord = 1.0
           EndCoord = 1.0 }
-    let itemVariationData: OpenType.Variation.ItemVariationData =
+    let itemVariationData: Rbt.OpenType.Variation.ItemVariationData =
         { RegionIndices = [| 0 |]
           DeltaSets = [| [| 0s |] |] }
-    let itemVariationStore: OpenType.Variation.ItemVariationStore =
+    let itemVariationStore: Rbt.OpenType.Variation.ItemVariationStore =
         { Regions = [| [| region |] |]
           ItemVariationData = [| itemVariationData |] }
-    let privateData: OpenType.Cff2.Cff2PrivateData =
+    let privateData: Rbt.OpenType.Cff2.Cff2PrivateData =
         { LocalSubrs = [||] }
-    let cff2: OpenType.Cff2.Cff2Data =
+    let cff2: Rbt.OpenType.Cff2.Cff2Data =
         { CharStrings = [| cff2BlendCharString () |]
           GlobalSubrs = [||]
           Privates = [| privateData |]
@@ -89,14 +89,14 @@ let private cff2BlendFixture () =
 
 let private cff2BlendPath () =
     let cff2, coords = cff2BlendFixture ()
-    OpenType.Cff2.interpret2 cff2 0 coords
+    Rbt.OpenType.Cff2.interpret2 cff2 0 coords
 
 let openTypeCff2RegionScalarProbeBench (_iterations: int) =
-    let region: OpenType.Variation.VariationRegion =
+    let region: Rbt.OpenType.Variation.VariationRegion =
         { StartCoord = 0.0
           PeakCoord = 1.0
           EndCoord = 1.0 }
-    scaled100 (OpenType.Variation.regionScalar [| 0.5 |] [| [| region |] |] 0)
+    scaled100 (Rbt.OpenType.Variation.regionScalar [| 0.5 |] [| [| region |] |] 0)
 
 let openTypeCff2BlendPathLengthBench (_iterations: int) =
     int64 (cff2BlendPath ()).Length
@@ -106,7 +106,7 @@ let openTypeCff2BlendFirstMoveXBench (_iterations: int) =
     if path.Length = 0 then -1L
     else
         match path.[0] with
-        | OpenType.Outline.MoveTo(x, _) -> scaled100 x
+        | Rbt.OpenType.Outline.MoveTo(x, _) -> scaled100 x
         | _ -> -2L
 
 let openTypeCff2BlendFirstMoveYBench (_iterations: int) =
@@ -114,7 +114,7 @@ let openTypeCff2BlendFirstMoveYBench (_iterations: int) =
     if path.Length = 0 then -1L
     else
         match path.[0] with
-        | OpenType.Outline.MoveTo(_, y) -> scaled100 y
+        | Rbt.OpenType.Outline.MoveTo(_, y) -> scaled100 y
         | _ -> -2L
 
 let openTypeCff2BlendStackBench (iterations: int) =
@@ -122,11 +122,11 @@ let openTypeCff2BlendStackBench (iterations: int) =
     let mutable checksum = 0L
     let mutable i = 0
     while i < iterations do
-        let path = OpenType.Cff2.interpret2 cff2 0 coords
+        let path = Rbt.OpenType.Cff2.interpret2 cff2 0 coords
         checksum <-
             checksum
             + scoreOutlinePath path
-            + scoreOutlineBBox (OpenType.Outline.bboxFromPath path)
+            + scoreOutlineBBox (Rbt.OpenType.Outline.bboxFromPath path)
             + int64 i * 307L
         i <- i + 1
     checksum

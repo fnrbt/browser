@@ -11,7 +11,7 @@ open Microsoft.FSharp.Reflection
 open FSharp.Compiler.CodeAnalysis
 open FSharp.Compiler.Syntax
 open FSharp.Compiler.Text
-open Renderer
+open Rbt.Renderer
 open Js.Asm.Backend
 open Js.Asm.BackendInterface
 open Js.IR
@@ -521,16 +521,14 @@ let private tryLoadAssemblyByName name =
 
 let private reflectedFSharpAssemblyNames =
     set [
-        "Bidi"
-        "Bidi.Core"
+        "Rbt.Bidi"
+        "Rbt.Bidi.Core"
         "Engine"
-        "OpenType.Core"
-        "Renderer"
-        "Shaper.Core"
-        "Text"
-        "Text.Engine"
-        "Unicode"
-        "Unicode.Core"
+        "Rbt.OpenType.Core"
+        "Rbt.Renderer"
+        "Rbt.Shaper.Core"
+        "Rbt.Text.Engine"
+        "Rbt.Unicode.Core"
     ]
 
 let private eligibleFSharpAssemblyName (assembly: Assembly) =
@@ -539,7 +537,7 @@ let private eligibleFSharpAssemblyName (assembly: Assembly) =
 let private eligibleFSharpTypeNamespace (typ: Type) =
     match typ.Namespace |> Option.ofObj with
     | Some ns ->
-        [ "Bidi"; "Browser"; "OpenType"; "Renderer"; "Shaper"; "Text"; "Unicode" ]
+        [ "Rbt"; "Browser" ]
         |> List.exists (fun prefix -> ns = prefix || ns.StartsWith(prefix + ".", StringComparison.Ordinal))
     | None -> false
 

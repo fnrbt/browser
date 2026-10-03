@@ -59,8 +59,8 @@ let private scorePairs (pairs: (int * int) list) =
 
 let openTypeCmapFormat12Bench (iterations: int) =
     let data = format12CmapSubtable ()
-    let subtable = OpenType.Cmap.parseSubtable (OpenType.Binary.R(data, 0))
-    let pairs = OpenType.Cmap.enumerate subtable |> Seq.toList
+    let subtable = Rbt.OpenType.Cmap.parseSubtable (Rbt.OpenType.Binary.R(data, 0))
+    let pairs = Rbt.OpenType.Cmap.enumerate subtable |> Seq.toList
     let mutable checksum = int64 pairs.Length * 97L + scorePairs pairs
     let mutable i = 0
     while i < iterations do
@@ -68,13 +68,13 @@ let openTypeCmapFormat12Bench (iterations: int) =
         checksum <-
             checksum
             + int64 (i + 1) * 23L
-            + int64 (OpenType.Cmap.lookup subtable codepoint) * 31L
+            + int64 (Rbt.OpenType.Cmap.lookup subtable codepoint) * 31L
         i <- i + 1
     checksum
 
 let openTypeCmapFormat12HeaderBench (iterations: int) =
     let data = format12CmapSubtable ()
-    let r = OpenType.Binary.R(data, 0)
+    let r = Rbt.OpenType.Binary.R(data, 0)
     let mutable checksum =
         int64 data.Length * 97L
         + int64 (int (r.u16())) * 101L
@@ -90,8 +90,8 @@ let openTypeCmapFormat12HeaderBench (iterations: int) =
 
 let openTypeCmapFormat12PairsProbeBench (iterations: int) =
     let data = format12CmapSubtable ()
-    let subtable = OpenType.Cmap.parseSubtable (OpenType.Binary.R(data, 0))
-    let pairs = OpenType.Cmap.enumerate subtable |> Seq.toList
+    let subtable = Rbt.OpenType.Cmap.parseSubtable (Rbt.OpenType.Binary.R(data, 0))
+    let pairs = Rbt.OpenType.Cmap.enumerate subtable |> Seq.toList
     let mutable count = 0L
     let mutable codepointSum = 0L
     let mutable glyphSum = 0L
@@ -106,43 +106,43 @@ let openTypeCmapFormat12PairsProbeBench (iterations: int) =
         + glyphSum * 107L
     let mutable i = 0
     while i < iterations do
-        checksum <- checksum + int64 (OpenType.Cmap.lookup subtable (0x41 + (i % 4))) * 127L + int64 i * 131L
+        checksum <- checksum + int64 (Rbt.OpenType.Cmap.lookup subtable (0x41 + (i % 4))) * 127L + int64 i * 131L
         i <- i + 1
     checksum
 
 let openTypeCmapFormat12DirectProbeBench (iterations: int) =
     let data = format12CmapSubtable ()
-    let subtable = OpenType.Cmap.parseSubtable (OpenType.Binary.R(data, 0))
+    let subtable = Rbt.OpenType.Cmap.parseSubtable (Rbt.OpenType.Binary.R(data, 0))
     let mutable checksum =
         match subtable with
-        | OpenType.Cmap.Format12 groups when groups.Length > 0 ->
+        | Rbt.OpenType.Cmap.Format12 groups when groups.Length > 0 ->
             let g = groups.[0]
             int64 groups.Length * 97L
             + int64 g.StartCharCode * 101L
             + int64 g.EndCharCode * 103L
             + int64 g.StartGlyphID * 107L
-        | OpenType.Cmap.Format12 groups ->
+        | Rbt.OpenType.Cmap.Format12 groups ->
             int64 groups.Length * 97L
-        | OpenType.Cmap.Unsupported format ->
+        | Rbt.OpenType.Cmap.Unsupported format ->
             int64 format * -109L
         | _ ->
             -1L
     let mutable i = 0
     while i < iterations do
-        checksum <- checksum + int64 (OpenType.Cmap.lookup subtable (0x41 + (i % 4))) * 127L + int64 i * 131L
+        checksum <- checksum + int64 (Rbt.OpenType.Cmap.lookup subtable (0x41 + (i % 4))) * 127L + int64 i * 131L
         i <- i + 1
     checksum
 
-let private scoreOpenTypeTableRecord (record: OpenType.Tables.TableRecord) =
+let private scoreOpenTypeTableRecord (record: Rbt.OpenType.Tables.TableRecord) =
     int64 record.Tag.Length * 101L
     + int64 record.Offset * 103L
     + int64 record.Length * 107L
 
-let private scoreOpenTypeHmtxEntry (entry: OpenType.Tables.HmtxEntry) =
+let private scoreOpenTypeHmtxEntry (entry: Rbt.OpenType.Tables.HmtxEntry) =
     int64 (int entry.AdvanceWidth) * 109L
     + int64 (int entry.LeftSideBearing) * 113L
 
-let private scoreOpenTypeVmtxEntry (entry: OpenType.Tables.VmtxEntry) =
+let private scoreOpenTypeVmtxEntry (entry: Rbt.OpenType.Tables.VmtxEntry) =
     int64 (int entry.AdvanceHeight) * 127L
     + int64 (int entry.TopSideBearing) * 131L
 
@@ -196,11 +196,11 @@ let private tinyFontHmtxData () =
 let private tinyFontLocaData (loca: int[]) =
     loca |> Array.collect (uint32 >> u32be)
 
-let private writeBytes (w: OpenType.Binary.W) (bytes: byte[]) =
+let private writeBytes (w: Rbt.OpenType.Binary.W) (bytes: byte[]) =
     for b in bytes do
         w.u8 b
 
-let private writeSimpleGlyph (w: OpenType.Binary.W) =
+let private writeSimpleGlyph (w: Rbt.OpenType.Binary.W) =
     writeBytes w (simpleGlyfGlyphBytes ())
 
 let private tinyTrueTypeFontData () =
@@ -263,7 +263,7 @@ let private tinyTrueTypeFontData () =
 let private scaled100 value =
     int64 (value * 100.0)
 
-let private scoreOutlineBBox (bbox: OpenType.Outline.BBox option) =
+let private scoreOutlineBBox (bbox: Rbt.OpenType.Outline.BBox option) =
     match bbox with
     | Some b ->
         scaled100 b.XMin * 157L
@@ -281,19 +281,19 @@ let private scoreGlyfBBox (bbox: (int * int * int * int) option) =
         + int64 yMax * 269L
     | None -> -23L
 
-let private scoreOutlinePath (path: OpenType.Outline.PathCmd[]) =
+let private scoreOutlinePath (path: Rbt.OpenType.Outline.PathCmd[]) =
     let mutable checksum = int64 path.Length * 151L
     for cmd in path do
         checksum <-
             checksum +
                 match cmd with
-                | OpenType.Outline.MoveTo(x, y) ->
+                | Rbt.OpenType.Outline.MoveTo(x, y) ->
                     3L + scaled100 x * 5L + scaled100 y * 7L
-                | OpenType.Outline.LineTo(x, y) ->
+                | Rbt.OpenType.Outline.LineTo(x, y) ->
                     11L + scaled100 x * 13L + scaled100 y * 17L
-                | OpenType.Outline.QuadTo(cx, cy, x, y) ->
+                | Rbt.OpenType.Outline.QuadTo(cx, cy, x, y) ->
                     19L + scaled100 cx * 23L + scaled100 cy * 29L + scaled100 x * 31L + scaled100 y * 37L
-                | OpenType.Outline.CubicTo(cx1, cy1, cx2, cy2, x, y) ->
+                | Rbt.OpenType.Outline.CubicTo(cx1, cy1, cx2, cy2, x, y) ->
                     41L
                     + scaled100 cx1 * 43L
                     + scaled100 cy1 * 47L
@@ -301,7 +301,7 @@ let private scoreOutlinePath (path: OpenType.Outline.PathCmd[]) =
                     + scaled100 cy2 * 59L
                     + scaled100 x * 61L
                     + scaled100 y * 67L
-                | OpenType.Outline.Close -> 71L
+                | Rbt.OpenType.Outline.Close -> 71L
     checksum
 
 let openTypeFloatSentinelCompareProbeBench (iterations: int) =
@@ -323,15 +323,15 @@ let openTypeFloatSentinelCompareProbeBench (iterations: int) =
 
 let openTypeDirectPathBBoxPackedProbeBench (iterations: int) =
     let path =
-        [| OpenType.Outline.MoveTo(0.0, 0.0)
-           OpenType.Outline.LineTo(50.0, 0.0)
-           OpenType.Outline.LineTo(50.0, 40.0)
-           OpenType.Outline.Close |]
+        [| Rbt.OpenType.Outline.MoveTo(0.0, 0.0)
+           Rbt.OpenType.Outline.LineTo(50.0, 0.0)
+           Rbt.OpenType.Outline.LineTo(50.0, 40.0)
+           Rbt.OpenType.Outline.Close |]
     let mutable checksum = 0L
     let mutable i = 0
     while i < iterations do
         let packed =
-            match OpenType.Outline.bboxFromPath path with
+            match Rbt.OpenType.Outline.bboxFromPath path with
             | Some b ->
                 scaled100 b.XMin * 1000000000L
                 + scaled100 b.YMin * 1000000L
@@ -347,24 +347,24 @@ let openTypeSimplePathFirstCommandPackedProbeBench (iterations: int) =
     let mutable checksum = 0L
     let mutable i = 0
     while i < iterations do
-        let glyph = OpenType.Glyf.parseGlyph 0 loca 0 data
+        let glyph = Rbt.OpenType.Glyf.parseGlyph 0 loca 0 data
         let path =
             match glyph with
-            | OpenType.Glyf.Simple(endPts, points) -> OpenType.Outline.simpleToPath endPts points
+            | Rbt.OpenType.Glyf.Simple(endPts, points) -> Rbt.OpenType.Outline.simpleToPath endPts points
             | _ -> [||]
         let packed =
             if path.Length = 0 then -1L
             else
                 match path.[0] with
-                | OpenType.Outline.MoveTo(x, y) ->
+                | Rbt.OpenType.Outline.MoveTo(x, y) ->
                     1L * 1000000L + scaled100 x * 1000L + scaled100 y
-                | OpenType.Outline.LineTo(x, y) ->
+                | Rbt.OpenType.Outline.LineTo(x, y) ->
                     2L * 1000000L + scaled100 x * 1000L + scaled100 y
-                | OpenType.Outline.QuadTo(cx, cy, x, y) ->
+                | Rbt.OpenType.Outline.QuadTo(cx, cy, x, y) ->
                     3L * 1000000L + scaled100 cx * 1000L + scaled100 cy + scaled100 x + scaled100 y
-                | OpenType.Outline.CubicTo(cx1, cy1, cx2, cy2, x, y) ->
+                | Rbt.OpenType.Outline.CubicTo(cx1, cy1, cx2, cy2, x, y) ->
                     4L * 1000000L + scaled100 cx1 * 1000L + scaled100 cy1 + scaled100 cx2 + scaled100 cy2 + scaled100 x + scaled100 y
-                | OpenType.Outline.Close -> 5L * 1000000L
+                | Rbt.OpenType.Outline.Close -> 5L * 1000000L
         checksum <- checksum + packed + int64 i * 331L
         i <- i + 1
     checksum
@@ -374,20 +374,20 @@ let openTypeSimplePathFirstCommandCompareProbeBench (iterations: int) =
     let mutable checksum = 0L
     let mutable i = 0
     while i < iterations do
-        let glyph = OpenType.Glyf.parseGlyph 0 loca 0 data
+        let glyph = Rbt.OpenType.Glyf.parseGlyph 0 loca 0 data
         let path =
             match glyph with
-            | OpenType.Glyf.Simple(endPts, points) -> OpenType.Outline.simpleToPath endPts points
+            | Rbt.OpenType.Glyf.Simple(endPts, points) -> Rbt.OpenType.Outline.simpleToPath endPts points
             | _ -> [||]
         let score =
             if path.Length = 0 then -1L
             else
                 match path.[0] with
-                | OpenType.Outline.MoveTo(x, y) ->
+                | Rbt.OpenType.Outline.MoveTo(x, y) ->
                     100L
                     + (if x = 0.0 then 10L else 0L)
                     + (if y = 0.0 then 1L else 0L)
-                | OpenType.Outline.LineTo(x, y) ->
+                | Rbt.OpenType.Outline.LineTo(x, y) ->
                     200L
                     + (if x = 0.0 then 10L else 0L)
                     + (if y = 0.0 then 1L else 0L)
@@ -408,7 +408,7 @@ let openTypeTablesDirectoryProbeBench (iterations: int) =
     let mutable checksum = 0L
     let mutable i = 0
     while i < iterations do
-        let tables = OpenType.Tables.parseTableDirectory (OpenType.Binary.R(directory, 0))
+        let tables = Rbt.OpenType.Tables.parseTableDirectory (Rbt.OpenType.Binary.R(directory, 0))
         checksum <-
             checksum
             + int64 tables.Length * 17L
@@ -450,12 +450,12 @@ let openTypeTablesMetricsProbeBench (iterations: int) =
     let mutable checksum = 0L
     let mutable i = 0
     while i < iterations do
-        let head = OpenType.Tables.parseHead (OpenType.Binary.R(headData, 0))
-        let maxp = OpenType.Tables.parseMaxp (OpenType.Binary.R(maxpData, 0))
-        let hhea = OpenType.Tables.parseHhea (OpenType.Binary.R(hheaData, 0))
-        let hmtx = OpenType.Tables.parseHmtx (OpenType.Binary.R(hmtxData, 0)) hhea.NumberOfHMetrics maxp.NumGlyphs
-        let locaShort = OpenType.Tables.parseLoca (OpenType.Binary.R(locaShortData, 0)) 2 0
-        let locaLong = OpenType.Tables.parseLoca (OpenType.Binary.R(locaLongData, 0)) 2 1
+        let head = Rbt.OpenType.Tables.parseHead (Rbt.OpenType.Binary.R(headData, 0))
+        let maxp = Rbt.OpenType.Tables.parseMaxp (Rbt.OpenType.Binary.R(maxpData, 0))
+        let hhea = Rbt.OpenType.Tables.parseHhea (Rbt.OpenType.Binary.R(hheaData, 0))
+        let hmtx = Rbt.OpenType.Tables.parseHmtx (Rbt.OpenType.Binary.R(hmtxData, 0)) hhea.NumberOfHMetrics maxp.NumGlyphs
+        let locaShort = Rbt.OpenType.Tables.parseLoca (Rbt.OpenType.Binary.R(locaShortData, 0)) 2 0
+        let locaLong = Rbt.OpenType.Tables.parseLoca (Rbt.OpenType.Binary.R(locaLongData, 0)) 2 1
         checksum <-
             checksum
             + int64 head.UnitsPerEm * 19L
@@ -508,9 +508,9 @@ let openTypeTablesNameOs2PostProbeBench (iterations: int) =
     let mutable checksum = 0L
     let mutable i = 0
     while i < iterations do
-        let names = OpenType.Tables.parseName (OpenType.Binary.R(nameData, 0))
-        let os2 = OpenType.Tables.parseOS2 (OpenType.Binary.R(os2Data, 0))
-        let post = OpenType.Tables.parsePost (OpenType.Binary.R(postData, 0))
+        let names = Rbt.OpenType.Tables.parseName (Rbt.OpenType.Binary.R(nameData, 0))
+        let os2 = Rbt.OpenType.Tables.parseOS2 (Rbt.OpenType.Binary.R(os2Data, 0))
+        let post = Rbt.OpenType.Tables.parsePost (Rbt.OpenType.Binary.R(postData, 0))
         checksum <-
             checksum
             + int64 names.Length * 59L
@@ -557,10 +557,10 @@ let openTypeTablesKernVerticalProbeBench (iterations: int) =
     let mutable checksum = 0L
     let mutable i = 0
     while i < iterations do
-        let kern = OpenType.Tables.parseKern (OpenType.Binary.R(kernData, 0))
-        let vhea = OpenType.Tables.parseVhea (OpenType.Binary.R(vheaData, 0))
-        let vmtx = OpenType.Tables.parseVmtx (OpenType.Binary.R(vmtxData, 0)) vhea.NumberOfVMetrics 3
-        let vorg = OpenType.Tables.parseVorg (OpenType.Binary.R(vorgData, 0))
+        let kern = Rbt.OpenType.Tables.parseKern (Rbt.OpenType.Binary.R(kernData, 0))
+        let vhea = Rbt.OpenType.Tables.parseVhea (Rbt.OpenType.Binary.R(vheaData, 0))
+        let vmtx = Rbt.OpenType.Tables.parseVmtx (Rbt.OpenType.Binary.R(vmtxData, 0)) vhea.NumberOfVMetrics 3
+        let vorg = Rbt.OpenType.Tables.parseVorg (Rbt.OpenType.Binary.R(vorgData, 0))
         checksum <-
             checksum
             + int64 kern.Pairs.Length * 89L
@@ -575,16 +575,16 @@ let openTypeTablesKernVerticalProbeBench (iterations: int) =
     checksum
 
 let openTypeTablesCoreBench (iterations: int) =
-    let scoreTableRecord (record: OpenType.Tables.TableRecord) =
+    let scoreTableRecord (record: Rbt.OpenType.Tables.TableRecord) =
         int64 record.Tag.Length * 101L
         + int64 record.Offset * 103L
         + int64 record.Length * 107L
 
-    let scoreHmtxEntry (entry: OpenType.Tables.HmtxEntry) =
+    let scoreHmtxEntry (entry: Rbt.OpenType.Tables.HmtxEntry) =
         int64 (int entry.AdvanceWidth) * 109L
         + int64 (int entry.LeftSideBearing) * 113L
 
-    let scoreVmtxEntry (entry: OpenType.Tables.VmtxEntry) =
+    let scoreVmtxEntry (entry: Rbt.OpenType.Tables.VmtxEntry) =
         int64 (int entry.AdvanceHeight) * 127L
         + int64 (int entry.TopSideBearing) * 131L
 
@@ -687,20 +687,20 @@ let openTypeTablesCoreBench (iterations: int) =
     let mutable checksum = 0L
     let mutable i = 0
     while i < iterations do
-        let tables = OpenType.Tables.parseTableDirectory (OpenType.Binary.R(directory, 0))
-        let head = OpenType.Tables.parseHead (OpenType.Binary.R(headData, 0))
-        let maxp = OpenType.Tables.parseMaxp (OpenType.Binary.R(maxpData, 0))
-        let hhea = OpenType.Tables.parseHhea (OpenType.Binary.R(hheaData, 0))
-        let hmtx = OpenType.Tables.parseHmtx (OpenType.Binary.R(hmtxData, 0)) hhea.NumberOfHMetrics maxp.NumGlyphs
-        let locaShort = OpenType.Tables.parseLoca (OpenType.Binary.R(locaShortData, 0)) 2 0
-        let locaLong = OpenType.Tables.parseLoca (OpenType.Binary.R(locaLongData, 0)) 2 1
-        let names = OpenType.Tables.parseName (OpenType.Binary.R(nameData, 0))
-        let os2 = OpenType.Tables.parseOS2 (OpenType.Binary.R(os2Data, 0))
-        let post = OpenType.Tables.parsePost (OpenType.Binary.R(postData, 0))
-        let kern = OpenType.Tables.parseKern (OpenType.Binary.R(kernData, 0))
-        let vhea = OpenType.Tables.parseVhea (OpenType.Binary.R(vheaData, 0))
-        let vmtx = OpenType.Tables.parseVmtx (OpenType.Binary.R(vmtxData, 0)) vhea.NumberOfVMetrics 3
-        let vorg = OpenType.Tables.parseVorg (OpenType.Binary.R(vorgData, 0))
+        let tables = Rbt.OpenType.Tables.parseTableDirectory (Rbt.OpenType.Binary.R(directory, 0))
+        let head = Rbt.OpenType.Tables.parseHead (Rbt.OpenType.Binary.R(headData, 0))
+        let maxp = Rbt.OpenType.Tables.parseMaxp (Rbt.OpenType.Binary.R(maxpData, 0))
+        let hhea = Rbt.OpenType.Tables.parseHhea (Rbt.OpenType.Binary.R(hheaData, 0))
+        let hmtx = Rbt.OpenType.Tables.parseHmtx (Rbt.OpenType.Binary.R(hmtxData, 0)) hhea.NumberOfHMetrics maxp.NumGlyphs
+        let locaShort = Rbt.OpenType.Tables.parseLoca (Rbt.OpenType.Binary.R(locaShortData, 0)) 2 0
+        let locaLong = Rbt.OpenType.Tables.parseLoca (Rbt.OpenType.Binary.R(locaLongData, 0)) 2 1
+        let names = Rbt.OpenType.Tables.parseName (Rbt.OpenType.Binary.R(nameData, 0))
+        let os2 = Rbt.OpenType.Tables.parseOS2 (Rbt.OpenType.Binary.R(os2Data, 0))
+        let post = Rbt.OpenType.Tables.parsePost (Rbt.OpenType.Binary.R(postData, 0))
+        let kern = Rbt.OpenType.Tables.parseKern (Rbt.OpenType.Binary.R(kernData, 0))
+        let vhea = Rbt.OpenType.Tables.parseVhea (Rbt.OpenType.Binary.R(vheaData, 0))
+        let vmtx = Rbt.OpenType.Tables.parseVmtx (Rbt.OpenType.Binary.R(vmtxData, 0)) vhea.NumberOfVMetrics 3
+        let vorg = Rbt.OpenType.Tables.parseVorg (Rbt.OpenType.Binary.R(vorgData, 0))
 
         checksum <-
             checksum
@@ -741,11 +741,11 @@ let openTypeGlyfOutlineSimpleProbeBench (iterations: int) =
     let mutable checksum = 0L
     let mutable i = 0
     while i < iterations do
-        let bbox = OpenType.Glyf.parseGlyphBBox 0 loca 0 data
-        let glyph = OpenType.Glyf.parseGlyph 0 loca 0 data
+        let bbox = Rbt.OpenType.Glyf.parseGlyphBBox 0 loca 0 data
+        let glyph = Rbt.OpenType.Glyf.parseGlyph 0 loca 0 data
         let path =
             match glyph with
-            | OpenType.Glyf.Simple(endPts, points) ->
+            | Rbt.OpenType.Glyf.Simple(endPts, points) ->
                 checksum <-
                     checksum
                     + int64 endPts.Length * 179L
@@ -753,17 +753,17 @@ let openTypeGlyfOutlineSimpleProbeBench (iterations: int) =
                     + int64 points.[1].X * 191L
                     + int64 points.[2].Y * 193L
                     + int64 (if points.[0].OnCurve then 1 else 0) * 197L
-                OpenType.Outline.simpleToPath endPts points
+                Rbt.OpenType.Outline.simpleToPath endPts points
             | _ -> [||]
         checksum <-
             checksum
             + scoreOutlineBBox (bbox |> Option.map (fun (xMin, yMin, xMax, yMax) ->
-                { OpenType.Outline.XMin = float xMin
+                { Rbt.OpenType.Outline.XMin = float xMin
                   YMin = float yMin
                   XMax = float xMax
                   YMax = float yMax }))
             + scoreOutlinePath path
-            + scoreOutlineBBox (OpenType.Outline.bboxFromPath path)
+            + scoreOutlineBBox (Rbt.OpenType.Outline.bboxFromPath path)
             + int64 i * 199L
         i <- i + 1
     checksum
@@ -773,7 +773,7 @@ let openTypeGlyfOutlineSimpleParsedBBoxProbeBench (iterations: int) =
     let mutable checksum = 0L
     let mutable i = 0
     while i < iterations do
-        checksum <- checksum + scoreGlyfBBox (OpenType.Glyf.parseGlyphBBox 0 loca 0 data) + int64 i * 271L
+        checksum <- checksum + scoreGlyfBBox (Rbt.OpenType.Glyf.parseGlyphBBox 0 loca 0 data) + int64 i * 271L
         i <- i + 1
     checksum
 
@@ -782,11 +782,11 @@ let openTypeGlyfOutlineSimpleParsedBBoxOutlineProbeBench (iterations: int) =
     let mutable checksum = 0L
     let mutable i = 0
     while i < iterations do
-        let bbox = OpenType.Glyf.parseGlyphBBox 0 loca 0 data
+        let bbox = Rbt.OpenType.Glyf.parseGlyphBBox 0 loca 0 data
         checksum <-
             checksum
             + scoreOutlineBBox (bbox |> Option.map (fun (xMin, yMin, xMax, yMax) ->
-                { OpenType.Outline.XMin = float xMin
+                { Rbt.OpenType.Outline.XMin = float xMin
                   YMin = float yMin
                   XMax = float xMax
                   YMax = float yMax }))
@@ -799,10 +799,10 @@ let openTypeGlyfOutlineSimplePathProbeBench (iterations: int) =
     let mutable checksum = 0L
     let mutable i = 0
     while i < iterations do
-        let glyph = OpenType.Glyf.parseGlyph 0 loca 0 data
+        let glyph = Rbt.OpenType.Glyf.parseGlyph 0 loca 0 data
         let path =
             match glyph with
-            | OpenType.Glyf.Simple(endPts, points) -> OpenType.Outline.simpleToPath endPts points
+            | Rbt.OpenType.Glyf.Simple(endPts, points) -> Rbt.OpenType.Outline.simpleToPath endPts points
             | _ -> [||]
         checksum <- checksum + scoreOutlinePath path + int64 path.Length * 277L + int64 i * 281L
         i <- i + 1
@@ -813,12 +813,12 @@ let openTypeGlyfOutlineSimplePathBBoxProbeBench (iterations: int) =
     let mutable checksum = 0L
     let mutable i = 0
     while i < iterations do
-        let glyph = OpenType.Glyf.parseGlyph 0 loca 0 data
+        let glyph = Rbt.OpenType.Glyf.parseGlyph 0 loca 0 data
         let path =
             match glyph with
-            | OpenType.Glyf.Simple(endPts, points) -> OpenType.Outline.simpleToPath endPts points
+            | Rbt.OpenType.Glyf.Simple(endPts, points) -> Rbt.OpenType.Outline.simpleToPath endPts points
             | _ -> [||]
-        checksum <- checksum + scoreOutlineBBox (OpenType.Outline.bboxFromPath path) + int64 i * 283L
+        checksum <- checksum + scoreOutlineBBox (Rbt.OpenType.Outline.bboxFromPath path) + int64 i * 283L
         i <- i + 1
     checksum
 
@@ -827,13 +827,13 @@ let openTypeGlyfOutlineSimplePathBBoxPackedProbeBench (iterations: int) =
     let mutable checksum = 0L
     let mutable i = 0
     while i < iterations do
-        let glyph = OpenType.Glyf.parseGlyph 0 loca 0 data
+        let glyph = Rbt.OpenType.Glyf.parseGlyph 0 loca 0 data
         let path =
             match glyph with
-            | OpenType.Glyf.Simple(endPts, points) -> OpenType.Outline.simpleToPath endPts points
+            | Rbt.OpenType.Glyf.Simple(endPts, points) -> Rbt.OpenType.Outline.simpleToPath endPts points
             | _ -> [||]
         let packed =
-            match OpenType.Outline.bboxFromPath path with
+            match Rbt.OpenType.Outline.bboxFromPath path with
             | Some b ->
                 scaled100 b.XMin * 1000000000L
                 + scaled100 b.YMin * 1000000L
@@ -849,16 +849,16 @@ let openTypeGlyfOutlineCompoundPathProbeBench (iterations: int) =
     let mutable checksum = 0L
     let mutable i = 0
     while i < iterations do
-        let simpleGlyph = OpenType.Glyf.parseGlyph 0 loca 0 data
-        let compoundGlyph = OpenType.Glyf.parseGlyph 0 loca 1 data
+        let simpleGlyph = Rbt.OpenType.Glyf.parseGlyph 0 loca 0 data
+        let compoundGlyph = Rbt.OpenType.Glyf.parseGlyph 0 loca 1 data
         let resolve index =
-            if index = 0 then simpleGlyph else OpenType.Glyf.Empty
-        let path = OpenType.Outline.glyphToPath resolve compoundGlyph
+            if index = 0 then simpleGlyph else Rbt.OpenType.Glyf.Empty
+        let path = Rbt.OpenType.Outline.glyphToPath resolve compoundGlyph
         checksum <-
             checksum
             + int64 path.Length * 293L
             + scoreOutlinePath path
-            + scoreOutlineBBox (OpenType.Outline.bboxFromPath path)
+            + scoreOutlineBBox (Rbt.OpenType.Outline.bboxFromPath path)
             + int64 i * 307L
         i <- i + 1
     checksum
@@ -868,11 +868,11 @@ let openTypeGlyfOutlineCompoundProbeBench (iterations: int) =
     let mutable checksum = 0L
     let mutable i = 0
     while i < iterations do
-        let simpleGlyph = OpenType.Glyf.parseGlyph 0 loca 0 data
-        let compoundGlyph = OpenType.Glyf.parseGlyph 0 loca 1 data
+        let simpleGlyph = Rbt.OpenType.Glyf.parseGlyph 0 loca 0 data
+        let compoundGlyph = Rbt.OpenType.Glyf.parseGlyph 0 loca 1 data
         let path =
             match compoundGlyph with
-            | OpenType.Glyf.Compound components ->
+            | Rbt.OpenType.Glyf.Compound components ->
                 checksum <-
                     checksum
                     + int64 components.Length * 211L
@@ -882,13 +882,13 @@ let openTypeGlyfOutlineCompoundProbeBench (iterations: int) =
                     + scaled100 components.[0].XX * 233L
                     + scaled100 components.[0].YY * 239L
                 let resolve index =
-                    if index = 0 then simpleGlyph else OpenType.Glyf.Empty
-                OpenType.Outline.glyphToPath resolve compoundGlyph
+                    if index = 0 then simpleGlyph else Rbt.OpenType.Glyf.Empty
+                Rbt.OpenType.Outline.glyphToPath resolve compoundGlyph
             | _ -> [||]
         checksum <-
             checksum
             + scoreOutlinePath path
-            + scoreOutlineBBox (OpenType.Outline.bboxFromPath path)
+            + scoreOutlineBBox (Rbt.OpenType.Outline.bboxFromPath path)
             + int64 i * 241L
         i <- i + 1
     checksum
@@ -898,13 +898,13 @@ let openTypeFontLoadTinyTrueTypeBench (iterations: int) =
     let mutable checksum = int64 data.Length * 97L
     let mutable i = 0
     while i < iterations do
-        let font = OpenType.Font.load data
-        let glyphId = OpenType.Font.glyphId font 0x41
-        let path = OpenType.Font.outline font glyphId
-        let bbox = OpenType.Font.glyphBBox font glyphId
+        let font = Rbt.OpenType.Font.load data
+        let glyphId = Rbt.OpenType.Font.glyphId font 0x41
+        let path = Rbt.OpenType.Font.outline font glyphId
+        let bbox = Rbt.OpenType.Font.glyphBBox font glyphId
         let outlineScore =
             match font.Outlines with
-            | OpenType.Font.TrueTypeOutlines(glyfOffset, loca) ->
+            | Rbt.OpenType.Font.TrueTypeOutlines(glyfOffset, loca) ->
                 int64 glyfOffset * 353L
                 + int64 loca.Length * 359L
                 + int64 loca.[1] * 367L
@@ -915,8 +915,8 @@ let openTypeFontLoadTinyTrueTypeBench (iterations: int) =
             + int64 font.Maxp.NumGlyphs * 257L
             + int64 font.Hmtx.Length * 263L
             + int64 glyphId * 269L
-            + int64 (OpenType.Font.advanceWidth font glyphId) * 271L
-            + int64 (OpenType.Font.leftSideBearing font glyphId) * 277L
+            + int64 (Rbt.OpenType.Font.advanceWidth font glyphId) * 271L
+            + int64 (Rbt.OpenType.Font.leftSideBearing font glyphId) * 277L
             + scoreOutlinePath path
             + scoreOutlineBBox bbox
             + outlineScore
@@ -929,11 +929,11 @@ let openTypeFontLoadTinyHeaderProbeBench (iterations: int) =
     let mutable checksum = int64 data.Length * 97L
     let mutable i = 0
     while i < iterations do
-        let font = OpenType.Font.load data
-        let glyphId = OpenType.Font.glyphId font 0x41
+        let font = Rbt.OpenType.Font.load data
+        let glyphId = Rbt.OpenType.Font.glyphId font 0x41
         let outlineScore =
             match font.Outlines with
-            | OpenType.Font.TrueTypeOutlines(glyfOffset, loca) ->
+            | Rbt.OpenType.Font.TrueTypeOutlines(glyfOffset, loca) ->
                 int64 glyfOffset * 353L
                 + int64 loca.Length * 359L
                 + int64 loca.[1] * 367L
@@ -944,8 +944,8 @@ let openTypeFontLoadTinyHeaderProbeBench (iterations: int) =
             + int64 font.Maxp.NumGlyphs * 257L
             + int64 font.Hmtx.Length * 263L
             + int64 glyphId * 269L
-            + int64 (OpenType.Font.advanceWidth font glyphId) * 271L
-            + int64 (OpenType.Font.leftSideBearing font glyphId) * 277L
+            + int64 (Rbt.OpenType.Font.advanceWidth font glyphId) * 271L
+            + int64 (Rbt.OpenType.Font.leftSideBearing font glyphId) * 277L
             + outlineScore
             + int64 i * 281L
         i <- i + 1
@@ -956,11 +956,11 @@ let openTypeFontLoadSfntCoreTinyHeaderBench (iterations: int) =
     let mutable checksum = int64 data.Length * 97L
     let mutable i = 0
     while i < iterations do
-        let font = OpenType.Font.loadSfntCore data
-        let glyphId = OpenType.Font.glyphId font 0x41
+        let font = Rbt.OpenType.Font.load data
+        let glyphId = Rbt.OpenType.Font.glyphId font 0x41
         let outlineScore =
             match font.Outlines with
-            | OpenType.Font.TrueTypeOutlines(glyfOffset, loca) ->
+            | Rbt.OpenType.Font.TrueTypeOutlines(glyfOffset, loca) ->
                 int64 glyfOffset * 353L
                 + int64 loca.Length * 359L
                 + int64 loca.[1] * 367L
@@ -971,8 +971,8 @@ let openTypeFontLoadSfntCoreTinyHeaderBench (iterations: int) =
             + int64 font.Maxp.NumGlyphs * 257L
             + int64 font.Hmtx.Length * 263L
             + int64 glyphId * 269L
-            + int64 (OpenType.Font.advanceWidth font glyphId) * 271L
-            + int64 (OpenType.Font.leftSideBearing font glyphId) * 277L
+            + int64 (Rbt.OpenType.Font.advanceWidth font glyphId) * 271L
+            + int64 (Rbt.OpenType.Font.leftSideBearing font glyphId) * 277L
             + outlineScore
             + int64 i * 281L
         i <- i + 1
@@ -983,13 +983,13 @@ let openTypeFontLoadSfntCoreTinyTrueTypeBench (iterations: int) =
     let mutable checksum = int64 data.Length * 97L
     let mutable i = 0
     while i < iterations do
-        let font = OpenType.Font.loadSfntCore data
-        let glyphId = OpenType.Font.glyphId font 0x41
-        let path = OpenType.Font.trueTypeOutline font glyphId
-        let bbox = OpenType.Font.trueTypeGlyphBBox font glyphId
+        let font = Rbt.OpenType.Font.load data
+        let glyphId = Rbt.OpenType.Font.glyphId font 0x41
+        let path = Rbt.OpenType.Font.outline font glyphId
+        let bbox = Rbt.OpenType.Font.glyphBBox font glyphId
         let outlineScore =
             match font.Outlines with
-            | OpenType.Font.TrueTypeOutlines(glyfOffset, loca) ->
+            | Rbt.OpenType.Font.TrueTypeOutlines(glyfOffset, loca) ->
                 int64 glyfOffset * 353L
                 + int64 loca.Length * 359L
                 + int64 loca.[1] * 367L
@@ -1000,8 +1000,8 @@ let openTypeFontLoadSfntCoreTinyTrueTypeBench (iterations: int) =
             + int64 font.Maxp.NumGlyphs * 257L
             + int64 font.Hmtx.Length * 263L
             + int64 glyphId * 269L
-            + int64 (OpenType.Font.advanceWidth font glyphId) * 271L
-            + int64 (OpenType.Font.leftSideBearing font glyphId) * 277L
+            + int64 (Rbt.OpenType.Font.advanceWidth font glyphId) * 271L
+            + int64 (Rbt.OpenType.Font.leftSideBearing font glyphId) * 277L
             + scoreOutlinePath path
             + scoreOutlineBBox bbox
             + outlineScore
@@ -1011,7 +1011,7 @@ let openTypeFontLoadSfntCoreTinyTrueTypeBench (iterations: int) =
 
 let openTypeTinyFontDirectoryPackBench (_iterations: int) =
     let data = tinyTrueTypeFontData ()
-    let tables = OpenType.Tables.parseTableDirectory (OpenType.Binary.R(data, 0))
+    let tables = Rbt.OpenType.Tables.parseTableDirectory (Rbt.OpenType.Binary.R(data, 0))
     let mutable glyfOffset = 0
     let mutable glyfLength = 0
     let mutable cmapOffset = 0
@@ -1041,36 +1041,36 @@ let openTypeTinyFontByteAtBench index =
     int64 (tinyTrueTypeFontData ()).[index]
 
 let openTypeFontLoadSfntCoreTinyHeaderPackBench (_iterations: int) =
-    let font = OpenType.Font.loadSfntCore (tinyTrueTypeFontData ())
-    let glyphId = OpenType.Font.glyphId font 0x41
+    let font = Rbt.OpenType.Font.load (tinyTrueTypeFontData ())
+    let glyphId = Rbt.OpenType.Font.glyphId font 0x41
     let glyfOffset, locaLength, loca1 =
         match font.Outlines with
-        | OpenType.Font.TrueTypeOutlines(glyfOffset, loca) -> glyfOffset, loca.Length, loca.[1]
+        | Rbt.OpenType.Font.TrueTypeOutlines(glyfOffset, loca) -> glyfOffset, loca.Length, loca.[1]
         | _ -> -1, -1, -1
     int64 font.Head.UnitsPerEm * 1000000000000L
     + int64 font.Maxp.NumGlyphs * 1000000000L
     + int64 font.Hmtx.Length * 1000000L
     + int64 glyphId * 100000L
-    + int64 (OpenType.Font.advanceWidth font glyphId) * 100L
-    + int64 (OpenType.Font.leftSideBearing font glyphId)
+    + int64 (Rbt.OpenType.Font.advanceWidth font glyphId) * 100L
+    + int64 (Rbt.OpenType.Font.leftSideBearing font glyphId)
     + int64 glyfOffset * 10000000L
     + int64 locaLength * 10000L
     + int64 loca1
 
 let openTypeFontLoadSfntCoreTinyFieldBench selector =
-    let font = OpenType.Font.loadSfntCore (tinyTrueTypeFontData ())
-    let glyphId = OpenType.Font.glyphId font 0x41
+    let font = Rbt.OpenType.Font.load (tinyTrueTypeFontData ())
+    let glyphId = Rbt.OpenType.Font.glyphId font 0x41
     let glyfOffset, locaLength, loca1 =
         match font.Outlines with
-        | OpenType.Font.TrueTypeOutlines(glyfOffset, loca) -> glyfOffset, loca.Length, loca.[1]
+        | Rbt.OpenType.Font.TrueTypeOutlines(glyfOffset, loca) -> glyfOffset, loca.Length, loca.[1]
         | _ -> -1, -1, -1
     match selector with
     | 1 -> int64 font.Head.UnitsPerEm
     | 2 -> int64 font.Maxp.NumGlyphs
     | 3 -> int64 font.Hmtx.Length
     | 4 -> int64 glyphId
-    | 5 -> int64 (OpenType.Font.advanceWidth font glyphId)
-    | 6 -> int64 (OpenType.Font.leftSideBearing font glyphId)
+    | 5 -> int64 (Rbt.OpenType.Font.advanceWidth font glyphId)
+    | 6 -> int64 (Rbt.OpenType.Font.leftSideBearing font glyphId)
     | 7 -> int64 glyfOffset
     | 8 -> int64 locaLength
     | 9 -> int64 loca1
@@ -1081,7 +1081,7 @@ let openTypeBinaryReaderBench (iterations: int) =
     let mutable checksum = 0L
     let mutable i = 0
     while i < iterations do
-        let r = OpenType.Binary.R(data, 0)
+        let r = Rbt.OpenType.Binary.R(data, 0)
         checksum <-
             checksum
             + int64 (int (r.u16()))
@@ -1132,7 +1132,7 @@ let openTypeBinaryReaderU16OnlyBench (iterations: int) =
     let mutable checksum = 0L
     let mutable i = 0
     while i < iterations do
-        let r = OpenType.Binary.R(data, 0)
+        let r = Rbt.OpenType.Binary.R(data, 0)
         checksum <-
             checksum
             + int64 (int (r.u16()))
@@ -1155,7 +1155,7 @@ let openTypeBinaryReaderDynamicU16OnlyBench (iterations: int) =
     let mutable checksum = 0L
     let mutable i = 0
     while i < iterations do
-        let r = OpenType.Binary.R(data, 0)
+        let r = Rbt.OpenType.Binary.R(data, 0)
         checksum <-
             checksum
             + int64 (int (r.u16()))
@@ -1169,7 +1169,7 @@ let openTypeBinaryReaderTagOnlyBench (iterations: int) =
     let mutable checksum = 0L
     let mutable i = 0
     while i < iterations do
-        let r = OpenType.Binary.R(data, 4)
+        let r = Rbt.OpenType.Binary.R(data, 4)
         checksum <- checksum + int64 (r.tag().Length * 7) + int64 i * 11L
         i <- i + 1
     checksum
@@ -1215,8 +1215,8 @@ let private avarData () =
           f2dot14be 16384; f2dot14be 16384 ]
 
 let openTypeVariationNormalizeBench (iterations: int) =
-    let fvar = OpenType.Variation.parseFvar (OpenType.Binary.R(fvarData (), 0))
-    let avar = OpenType.Variation.parseAvar (OpenType.Binary.R(avarData (), 0)) fvar.Axes.Length
+    let fvar = Rbt.OpenType.Variation.parseFvar (Rbt.OpenType.Binary.R(fvarData (), 0))
+    let avar = Rbt.OpenType.Variation.parseAvar (Rbt.OpenType.Binary.R(avarData (), 0)) fvar.Axes.Length
     let coords = Map.ofList [ "wght", 700.0; "wdth", 75.0 ]
     let mutable checksum =
         int64 fvar.Axes.Length * 101L
@@ -1226,7 +1226,7 @@ let openTypeVariationNormalizeBench (iterations: int) =
         + int64 fvar.Instances.[0].Coords.Length * 113L
     let mutable i = 0
     while i < iterations do
-        let normalized = OpenType.Variation.normalizeCoords fvar.Axes (Some avar) coords
+        let normalized = Rbt.OpenType.Variation.normalizeCoords fvar.Axes (Some avar) coords
         checksum <-
             checksum
             + scoreFloat normalized.[0] * 127L
@@ -1236,22 +1236,22 @@ let openTypeVariationNormalizeBench (iterations: int) =
     checksum
 
 let openTypeVariationNormalizeDetailsBench (_iterations: int) =
-    let fvar = OpenType.Variation.parseFvar (OpenType.Binary.R(fvarData (), 0))
-    let avar = OpenType.Variation.parseAvar (OpenType.Binary.R(avarData (), 0)) fvar.Axes.Length
+    let fvar = Rbt.OpenType.Variation.parseFvar (Rbt.OpenType.Binary.R(fvarData (), 0))
+    let avar = Rbt.OpenType.Variation.parseAvar (Rbt.OpenType.Binary.R(avarData (), 0)) fvar.Axes.Length
     let coords = Map.ofList [ "wght", 700.0; "wdth", 75.0 ]
-    let rawWdth = OpenType.Variation.normalizeValue fvar.Axes.[1] 75.0
-    let avarWdth = OpenType.Variation.applyAvarSegment avar.[1] rawWdth
-    let normalized = OpenType.Variation.normalizeCoords fvar.Axes (Some avar) coords
+    let rawWdth = Rbt.OpenType.Variation.normalizeValue fvar.Axes.[1] 75.0
+    let avarWdth = Rbt.OpenType.Variation.applyAvarSegment avar.[1] rawWdth
+    let normalized = Rbt.OpenType.Variation.normalizeCoords fvar.Axes (Some avar) coords
     scoreFloat rawWdth * 1000000L
     + scoreFloat avarWdth * 1000L
     + scoreFloat normalized.[1]
 
 let openTypeVariationNormalizeRawWdthBench (_iterations: int) =
-    let fvar = OpenType.Variation.parseFvar (OpenType.Binary.R(fvarData (), 0))
-    scoreFloat (OpenType.Variation.normalizeValue fvar.Axes.[1] 75.0)
+    let fvar = Rbt.OpenType.Variation.parseFvar (Rbt.OpenType.Binary.R(fvarData (), 0))
+    scoreFloat (Rbt.OpenType.Variation.normalizeValue fvar.Axes.[1] 75.0)
 
 let openTypeVariationFvarWdthRawBench (_iterations: int) =
-    let r = OpenType.Binary.R(fvarData (), 36)
+    let r = Rbt.OpenType.Binary.R(fvarData (), 36)
     let tag = r.tag()
     let minValue = r.i32()
     let defaultValue = r.i32()
@@ -1264,23 +1264,23 @@ let openTypeVariationFvarWdthRawBench (_iterations: int) =
     + int64 tag.Length * 137L
 
 let openTypeVariationFvarWdthAxisBench (_iterations: int) =
-    let fvar = OpenType.Variation.parseFvar (OpenType.Binary.R(fvarData (), 0))
+    let fvar = Rbt.OpenType.Variation.parseFvar (Rbt.OpenType.Binary.R(fvarData (), 0))
     let axis = fvar.Axes.[1]
     (((scoreFloat axis.MinValue * 131L + scoreFloat axis.DefaultValue) * 131L + scoreFloat axis.MaxValue) * 131L
      + int64 axis.NameID) * 131L
     + int64 axis.Tag.Length * 137L
 
 let openTypeVariationNormalizeAvarWdthBench (_iterations: int) =
-    let fvar = OpenType.Variation.parseFvar (OpenType.Binary.R(fvarData (), 0))
-    let avar = OpenType.Variation.parseAvar (OpenType.Binary.R(avarData (), 0)) fvar.Axes.Length
-    let rawWdth = OpenType.Variation.normalizeValue fvar.Axes.[1] 75.0
-    scoreFloat (OpenType.Variation.applyAvarSegment avar.[1] rawWdth)
+    let fvar = Rbt.OpenType.Variation.parseFvar (Rbt.OpenType.Binary.R(fvarData (), 0))
+    let avar = Rbt.OpenType.Variation.parseAvar (Rbt.OpenType.Binary.R(avarData (), 0)) fvar.Axes.Length
+    let rawWdth = Rbt.OpenType.Variation.normalizeValue fvar.Axes.[1] 75.0
+    scoreFloat (Rbt.OpenType.Variation.applyAvarSegment avar.[1] rawWdth)
 
 let openTypeVariationNormalizeFullWdthBench (_iterations: int) =
-    let fvar = OpenType.Variation.parseFvar (OpenType.Binary.R(fvarData (), 0))
-    let avar = OpenType.Variation.parseAvar (OpenType.Binary.R(avarData (), 0)) fvar.Axes.Length
+    let fvar = Rbt.OpenType.Variation.parseFvar (Rbt.OpenType.Binary.R(fvarData (), 0))
+    let avar = Rbt.OpenType.Variation.parseAvar (Rbt.OpenType.Binary.R(avarData (), 0)) fvar.Axes.Length
     let coords = Map.ofList [ "wght", 700.0; "wdth", 75.0 ]
-    let normalized = OpenType.Variation.normalizeCoords fvar.Axes (Some avar) coords
+    let normalized = Rbt.OpenType.Variation.normalizeCoords fvar.Axes (Some avar) coords
     scoreFloat normalized.[1]
 
 let private itemVariationStoreData () =
@@ -1326,10 +1326,10 @@ let private mvarData () =
           ivs ]
 
 let openTypeVariationDeltaBench (iterations: int) =
-    let ivs = OpenType.Variation.parseItemVariationStore (itemVariationStoreData ()) 0
-    let deltaMap = OpenType.Variation.parseDeltaSetIndexMap (deltaSetIndexMapData ()) 0
-    let hvar = OpenType.Variation.parseHvar (hvarData ()) 0
-    let mvar = OpenType.Variation.parseMvar (mvarData ()) 0
+    let ivs = Rbt.OpenType.Variation.parseItemVariationStore (itemVariationStoreData ()) 0
+    let deltaMap = Rbt.OpenType.Variation.parseDeltaSetIndexMap (deltaSetIndexMapData ()) 0
+    let hvar = Rbt.OpenType.Variation.parseHvar (hvarData ()) 0
+    let mvar = Rbt.OpenType.Variation.parseMvar (mvarData ()) 0
     let coords = [| 0.25 |]
     let mutable checksum =
         int64 ivs.Regions.Length * 149L
@@ -1340,10 +1340,10 @@ let openTypeVariationDeltaBench (iterations: int) =
     while i < iterations do
         checksum <-
             checksum
-            + scoreFloat (OpenType.Variation.getItemDelta ivs coords 0 0) * 167L
-            + scoreFloat (OpenType.Variation.getItemDelta ivs coords 0 1) * 173L
-            + scoreFloat (OpenType.Variation.getAdvanceWidthDelta hvar coords 1) * 179L
-            + scoreFloat (OpenType.Variation.getMvarDelta mvar coords "hasc") * 181L
+            + scoreFloat (Rbt.OpenType.Variation.getItemDelta ivs coords 0 0) * 167L
+            + scoreFloat (Rbt.OpenType.Variation.getItemDelta ivs coords 0 1) * 173L
+            + scoreFloat (Rbt.OpenType.Variation.getAdvanceWidthDelta hvar coords 1) * 179L
+            + scoreFloat (Rbt.OpenType.Variation.getMvarDelta mvar coords "hasc") * 181L
             + int64 i * 191L
         i <- i + 1
     checksum
@@ -1389,23 +1389,23 @@ let private colrV1Data () =
 
 let private scorePaint paint =
     match paint with
-    | OpenType.Colr.PaintSolid(index, alpha) ->
+    | Rbt.OpenType.Colr.PaintSolid(index, alpha) ->
         int64 index * 197L + scoreFloat alpha * 199L
-    | OpenType.Colr.PaintColrGlyph glyph ->
+    | Rbt.OpenType.Colr.PaintColrGlyph glyph ->
         int64 glyph * 211L
-    | OpenType.Colr.PaintUnsupported format ->
+    | Rbt.OpenType.Colr.PaintUnsupported format ->
         int64 format * -223L
     | _ -> 307L
 
 let private colorTablesFixture () =
-    let cpal = OpenType.Colr.parseCpal (OpenType.Binary.R(cpalData (), 0))
-    let colr0 = OpenType.Colr.parseColr (colrV0Data ()) 0
-    let colr1 = OpenType.Colr.parseColr (colrV1Data ()) 0
+    let cpal = Rbt.OpenType.Colr.parseCpal (Rbt.OpenType.Binary.R(cpalData (), 0))
+    let colr0 = Rbt.OpenType.Colr.parseColr (colrV0Data ()) 0
+    let colr1 = Rbt.OpenType.Colr.parseColr (colrV1Data ()) 0
     cpal, colr0, colr1
 
 let openTypeColorTablesColor0Bench (_iterations: int) =
     let cpal, _, _ = colorTablesFixture ()
-    match OpenType.Colr.paletteColor cpal 0 0 with
+    match Rbt.OpenType.Colr.paletteColor cpal 0 0 with
     | Some color ->
         int64 color.Red * 251L
         + int64 color.Green * 257L
@@ -1415,7 +1415,7 @@ let openTypeColorTablesColor0Bench (_iterations: int) =
 
 let openTypeColorTablesColor1Bench (_iterations: int) =
     let cpal, _, _ = colorTablesFixture ()
-    match OpenType.Colr.paletteColor cpal 0 1 with
+    match Rbt.OpenType.Colr.paletteColor cpal 0 1 with
     | Some color ->
         int64 color.Red * 251L
         + int64 color.Green * 257L
@@ -1458,7 +1458,7 @@ let openTypeColorTablesBench (iterations: int) =
     let mutable i = 0
     while i < iterations do
         let colorScore =
-            match OpenType.Colr.paletteColor cpal 0 (i % 2) with
+            match Rbt.OpenType.Colr.paletteColor cpal 0 (i % 2) with
             | Some color ->
                 int64 color.Red * 251L
                 + int64 color.Green * 257L
@@ -1502,12 +1502,12 @@ let private woffData () =
 let openTypeWoffDecodeBench (iterations: int) =
     let source = woffData ()
     let mutable checksum =
-        (if OpenType.Woff.isWoff source then 313L else -313L)
-        + (if OpenType.Woff.isWoff2 source then -317L else 317L)
+        (if Rbt.OpenType.Woff.isWoff source then 313L else -313L)
+        + (if Rbt.OpenType.Woff.isWoff2 source then -317L else 317L)
     let mutable i = 0
     while i < iterations do
-        let decoded = OpenType.Woff.decodeWoff source
-        let r = OpenType.Binary.R(decoded, 0)
+        let decoded = Rbt.OpenType.Woff.decodeWoff source
+        let r = Rbt.OpenType.Binary.R(decoded, 0)
         let flavor = r.u32()
         let numTables = int (r.u16())
         r.skip 6

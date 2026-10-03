@@ -92,32 +92,32 @@ run_row() {
 }
 
 TEXT_ENGINE_SOURCES=(
-    ../text/unicode/src/Unicode/Unicode.Core.fsproj
-    ../text/bidi/Bidi.Core.fsproj
-    ../text/shaper/Shaper.Core.fsproj
-    ../text/engine/Text.Engine.fsproj
+    ../rbt-text/unicode/src/Rbt.Unicode/Rbt.Unicode.Core.fsproj
+    ../rbt-text/bidi/Rbt.Bidi.Core.fsproj
+    ../rbt-text/shaper/Rbt.Shaper.Core.fsproj
+    ../rbt-text/engine/Rbt.Text.Engine.fsproj
     "$SCRIPT_DIR/src/FSharpTextEngineBench.fs"
 )
 
 SHAPER_PUBLIC_SOURCES=(
-    ../text/unicode/src/Unicode/Unicode.fsproj
-    ../text/shaper/Shaper.fsproj
+    ../rbt-text/unicode/src/Rbt.Unicode/Rbt.Unicode.fsproj
+    ../rbt-text/shaper/Rbt.Shaper.fsproj
     "$SCRIPT_DIR/src/FSharpTextEngineBench.fs"
 )
 
 SHAPER_CORE_SOURCES=(
-    ../text/unicode/src/Unicode/Unicode.Core.fsproj
-    ../text/shaper/Shaper.Core.fsproj
+    ../rbt-text/unicode/src/Rbt.Unicode/Rbt.Unicode.Core.fsproj
+    ../rbt-text/shaper/Rbt.Shaper.Core.fsproj
     "$SCRIPT_DIR/src/FSharpShaperLooseBench.fs"
 )
 
 OPENTYPE_CORE_SOURCES=(
-    ../text/opentype/OpenType.Core.fsproj
+    ../rbt-text/opentype/Rbt.OpenType.Core.fsproj
     "$SCRIPT_DIR/src/FSharpOpenTypeCoreBench.fs"
 )
 
 OPENTYPE_FULL_SOURCES=(
-    ../text/opentype/OpenType.Core.fsproj
+    ../rbt-text/opentype/Rbt.OpenType.Core.fsproj
     "$SCRIPT_DIR/src/FSharpOpenTypeCoreBench.fs"
     "$SCRIPT_DIR/src/FSharpOpenTypeCharStringBench.fs"
 )

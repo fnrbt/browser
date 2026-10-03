@@ -57,7 +57,7 @@ let private tinyTrueTypeFontData () =
         | _ -> 0uy
     Array.init 297 byteAt
 
-let private scoreGlyph (glyph: Shaper.Shaper.ShapedGlyph) =
+let private scoreGlyph (glyph: Rbt.Shaper.Shaper.ShapedGlyph) =
     int64 glyph.GlyphId * 101L
     + int64 glyph.XAdvance * 103L
     + int64 glyph.YAdvance * 107L
@@ -65,12 +65,12 @@ let private scoreGlyph (glyph: Shaper.Shaper.ShapedGlyph) =
     + int64 glyph.YOffset * 113L
     + int64 glyph.Cluster * 127L
 
-let private scoreRun (run: Shaper.Shaper.ShapedRun) =
+let private scoreRun (run: Rbt.Shaper.Shaper.ShapedRun) =
     let mutable checksum =
         int64 run.Glyphs.Length * 131L
         + int64 run.TotalXAdvance * 137L
         + int64 run.TotalYAdvance * 139L
-        + (if run.Direction = Shaper.Shaper.RightToLeft then 149L else 151L)
+        + (if run.Direction = Rbt.Shaper.Shaper.RightToLeft then 149L else 151L)
     let mutable i = 0
     while i < run.Glyphs.Length do
         checksum <- checksum * 257L + scoreGlyph run.Glyphs.[i] + int64 i * 263L
@@ -78,15 +78,15 @@ let private scoreRun (run: Shaper.Shaper.ShapedRun) =
     checksum
 
 let shaperLooseParseTinyTrueTypeSmokeBench (_iterations: int) =
-    let font = Shaper.Shaper.parseFont (tinyTrueTypeFontData ())
-    let metrics = Shaper.Shaper.getMetrics font
-    let run = Shaper.Shaper.shape font Shaper.Shaper.ShaperConfig.defaults "A"
+    let font = Rbt.Shaper.Shaper.parseFont (tinyTrueTypeFontData ())
+    let metrics = Rbt.Shaper.Shaper.getMetrics font
+    let run = Rbt.Shaper.Shaper.shape font Rbt.Shaper.Shaper.ShaperConfig.defaults "A"
     let codepointRun =
-        Shaper.Shaper.shapeCodepoints
+        Rbt.Shaper.Shaper.shapeCodepoints
             font
-            Shaper.Shaper.ShaperConfig.defaults
+            Rbt.Shaper.Shaper.ShaperConfig.defaults
             [| 0x41; 0x42; 0x43 |]
-            Shaper.Shaper.LeftToRight
+            Rbt.Shaper.Shaper.LeftToRight
     int64 metrics.UnitsPerEm * 1000000000000L
     + int64 metrics.Ascender * 1000000000L
     + int64 metrics.Descender * 1000000L
@@ -95,21 +95,21 @@ let shaperLooseParseTinyTrueTypeSmokeBench (_iterations: int) =
     + scoreRun codepointRun * 5L
 
 let shaperLooseParseTinyTrueTypeSmokeFailuresBench (_iterations: int) =
-    let font = Shaper.Shaper.parseFont (tinyTrueTypeFontData ())
-    let metrics = Shaper.Shaper.getMetrics font
-    let run = Shaper.Shaper.shape font Shaper.Shaper.ShaperConfig.defaults "A"
+    let font = Rbt.Shaper.Shaper.parseFont (tinyTrueTypeFontData ())
+    let metrics = Rbt.Shaper.Shaper.getMetrics font
+    let run = Rbt.Shaper.Shaper.shape font Rbt.Shaper.Shaper.ShaperConfig.defaults "A"
     let codepointRun =
-        Shaper.Shaper.shapeCodepoints
+        Rbt.Shaper.Shaper.shapeCodepoints
             font
-            Shaper.Shaper.ShaperConfig.defaults
+            Rbt.Shaper.Shaper.ShaperConfig.defaults
             [| 0x41; 0x42; 0x43 |]
-            Shaper.Shaper.LeftToRight
+            Rbt.Shaper.Shaper.LeftToRight
     let mutable failures = 0L
     if metrics.UnitsPerEm <> 1000 then failures <- failures + 1L
     if metrics.Ascender <> 700 then failures <- failures + 2L
     if metrics.Descender <> -200 then failures <- failures + 3L
     if metrics.LineGap <> 12800 then failures <- failures + 4L
-    if run.Direction <> Shaper.Shaper.LeftToRight then failures <- failures + 5L
+    if run.Direction <> Rbt.Shaper.Shaper.LeftToRight then failures <- failures + 5L
     if run.Glyphs.Length <> 1 then failures <- failures + 6L
     if run.TotalXAdvance <> 500 then failures <- failures + 7L
     if codepointRun.Glyphs.Length <> 3 then failures <- failures + 8L
@@ -122,10 +122,10 @@ let shaperLooseParseTinyTrueTypeSmokeFailuresBench (_iterations: int) =
     failures
 
 let shaperLooseApiProbeBench (_iterations: int) =
-    let apiFont: Shaper.Shaper.ParsedFont =
+    let apiFont: Rbt.Shaper.Shaper.ParsedFont =
         {
             Data = [||]
-            Cmap = Shaper.OpenType.Types.EmptyCmap
+            Cmap = Rbt.Shaper.OpenType.Types.EmptyCmap
             GlyphWidths = [||]
             UnitsPerEm = 1000
             Ascender = 750
@@ -136,11 +136,11 @@ let shaperLooseApiProbeBench (_iterations: int) =
             GDEF = lazy None
         }
 
-    let metrics: Shaper.Shaper.FontMetrics = Shaper.Shaper.getMetrics apiFont
-    let pipelineFont: Shaper.Pipeline.Engine.ParsedFont =
+    let metrics: Rbt.Shaper.Shaper.FontMetrics = Rbt.Shaper.Shaper.getMetrics apiFont
+    let pipelineFont: Rbt.Shaper.Pipeline.Engine.ParsedFont =
         {
             Data = [||]
-            Cmap = Shaper.OpenType.Types.EmptyCmap
+            Cmap = Rbt.Shaper.OpenType.Types.EmptyCmap
             GlyphWidths = [||]
             UnitsPerEm = metrics.UnitsPerEm
             Ascender = metrics.Ascender
@@ -151,27 +151,27 @@ let shaperLooseApiProbeBench (_iterations: int) =
             GDEF = None
         }
 
-    let features: Shaper.Pipeline.FeatureCollector.CollectedFeatures =
+    let features: Rbt.Shaper.Pipeline.FeatureCollector.CollectedFeatures =
         {
             Features = Set.empty
             GsubLookups = []
             GposLookups = []
         }
 
-    let ctx: Shaper.Pipeline.Engine.ShapingContext =
+    let ctx: Rbt.Shaper.Pipeline.Engine.ShapingContext =
         {
             Font = pipelineFont
             Features = features
-            Script = Shaper.Unicode.Scripts.detectScript "A"
-            ScriptTag = Shaper.OpenType.Types.Tag 0x6c61746eu
+            Script = Rbt.Shaper.Unicode.Scripts.detectScript "A"
+            ScriptTag = Rbt.Shaper.OpenType.Types.Tag 0x6c61746eu
             Language = None
         }
 
     let buffer =
-        Shaper.Pipeline.Engine.shapeCodepointsBuffer
+        Rbt.Shaper.Pipeline.Engine.shapeCodepoints
             ctx
             [||]
-            Shaper.Pipeline.Buffer.BufferDirection.LeftToRight
+            Rbt.Shaper.Pipeline.Buffer.BufferDirection.LeftToRight
 
     int64 metrics.UnitsPerEm * 3L
     + int64 metrics.Ascender * 5L

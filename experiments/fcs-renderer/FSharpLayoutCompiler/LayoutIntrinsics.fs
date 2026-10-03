@@ -30,7 +30,7 @@ open Microsoft.FSharp.Reflection
 open FSharp.Compiler.CodeAnalysis
 open FSharp.Compiler.Syntax
 open FSharp.Compiler.Text
-open Renderer
+open Rbt.Renderer
 open Js.Asm.Backend
 open Js.Asm.BackendInterface
 open Js.IR

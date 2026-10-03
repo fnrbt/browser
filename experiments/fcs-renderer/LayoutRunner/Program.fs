@@ -3,7 +3,7 @@ module LayoutRunner.Program
 open System
 open System.IO
 open System.Runtime.InteropServices
-open Renderer
+open Rbt.Renderer
 open Js.Asm
 open Js.Asm.Backend
 open Js.Asm.BackendInterface
