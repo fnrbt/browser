@@ -32,6 +32,11 @@ let main argv =
         printfn " Gate: %s" (if allPassed then "PASS (exit 0)" else "FAIL (exit 1)")
         System.Console.Out.Flush()
         if allPassed then 0 else 1
+    elif argv.Length > 0 && argv.[0] = "--suspend-conformance-test" then
+        if App.Sim.SuspendConformanceTests.runAll() then 0 else 1
+    elif argv.Length > 1 && argv.[0] = "--suspend-conformance-dump" then
+        App.Sim.SuspendConformanceTests.dumpCases argv.[1]
+        0
     elif argv.Length > 0 && argv.[0] = "--jsruntime-test" then
         if App.Sim.JsRuntimeTests.runAll() then 0 else 1
     elif argv.Length > 0 && argv.[0] = "--thin-dom-diag" then

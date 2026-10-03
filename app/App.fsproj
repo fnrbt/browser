@@ -42,6 +42,7 @@
     <Compile Include="src/Sim/ChromeTests.fs" />
     <!-- JS runtime regression tests -->
     <Compile Include="src/Sim/JsRuntimeTests.fs" />
+    <Compile Include="src/Sim/SuspendConformanceTests.fs" />
     <!-- Entry point -->
     <Compile Include="src/Main.fs" />
   </ItemGroup>
