@@ -9326,17 +9326,69 @@ let private testKeyboardCtrlL () =
         let html = "<html><body>Hello</body></html>"
         let state = TestHelpers.createTestBrowser 400 300 html
         let focusId = state.Chrome.UrlInputFocusId
-        let beforeFocused = Rbt.Widgets.Composit.Ui.Widget.Focus.isFocused focusId
+        let beforeFocused = (Wisp.Layout.Focus.currentId.Peek() = focusId)
 
         // Press Ctrl+L (Ctrl=37, L=46)
         TestHelpers.sendInput state (KeyDown(37, 0u)) |> ignore
         TestHelpers.sendInput state (KeyDown(46, 0u)) |> ignore
         TestHelpers.sendInput state (KeyUp(46, 0u)) |> ignore
         TestHelpers.sendInput state (KeyUp(37, 0u)) |> ignore
-        let afterFocused = Rbt.Widgets.Composit.Ui.Widget.Focus.isFocused focusId
+        let afterFocused = (Wisp.Layout.Focus.currentId.Peek() = focusId)
 
         let passed = not beforeFocused && afterFocused
         passed, sprintf "before=%b after=%b" beforeFocused afterFocused
+    )
+
+let private testUrlBarTypingNavigates () =
+    test "URL bar accepts typing, editing and Enter" (fun () ->
+        let state = TestHelpers.createTestBrowser 400 300 "<html><body>Hello</body></html>"
+        let navigated = ref ""
+        state.Callbacks <- { state.Callbacks with OnNavigate = fun url -> navigated.Value <- url }
+        state.Chrome.UrlInput.Value <- ""
+        TestHelpers.renderFull state |> ignore
+
+        // Click inside the URL bar, type "a.bn", delete the stray "n", submit.
+        TestHelpers.sendInput state (MouseButton(0, true, 200.0, 45.0)) |> ignore
+        TestHelpers.sendInput state (MouseButton(0, false, 200.0, 45.0)) |> ignore
+        let focused = Wisp.Layout.Focus.currentId.Peek() = state.Chrome.UrlInputFocusId
+        for keycode in [ 38; 60; 56; 57; 22 ] do
+            TestHelpers.sendInput state (KeyDown(keycode, 0u)) |> ignore
+            TestHelpers.sendInput state (KeyUp(keycode, 0u)) |> ignore
+        let typed = state.Chrome.UrlInput.Peek()
+        TestHelpers.sendInput state (KeyDown(36, 0u)) |> ignore
+        TestHelpers.sendInput state (KeyUp(36, 0u)) |> ignore
+
+        // A click in the page releases the URL bar.
+        TestHelpers.sendInput state (MouseButton(0, true, 200.0, 200.0)) |> ignore
+        let blurred = Wisp.Layout.Focus.currentId.Peek() <> state.Chrome.UrlInputFocusId
+
+        let passed = focused && typed = "a.b" && navigated.Value = "https://a.b" && blurred
+        passed, sprintf "focused=%b typed=%s navigated=%s blurred=%b" focused typed navigated.Value blurred
+    )
+
+let private testTabStripButtons () =
+    test "Tab strip: + opens a tab, close button closes it" (fun () ->
+        let state = TestHelpers.createTestBrowser 400 300 "<html><body>Hello</body></html>"
+        TestHelpers.renderFull state |> ignore
+        let tabCount () = state.Chrome.Tabs.Peek().Length
+        let before = tabCount ()
+
+        // Sweep the tab strip left to right until a press changes the tab count. Presses on a
+        // tab body only select it, so the first change comes from the button under test.
+        let sweepUntil (target: int) =
+            let mutable x = 6.0
+            while tabCount () <> target && x < 396.0 do
+                TestHelpers.sendInput state (MouseButton(0, true, x, 14.0)) |> ignore
+                TestHelpers.sendInput state (MouseButton(0, false, x, 14.0)) |> ignore
+                TestHelpers.renderFull state |> ignore
+                x <- x + 3.0
+        sweepUntil (before + 1)
+        let afterOpen = tabCount ()
+        sweepUntil before
+        let afterClose = tabCount ()
+
+        let passed = afterOpen = before + 1 && afterClose = before
+        passed, sprintf "before=%d afterOpen=%d afterClose=%d" before afterOpen afterClose
     )
 
 let private testKeyboardAltNavigation () =
@@ -9994,6 +10046,8 @@ let runAll () =
     testKeyboardCtrlW()
     testKeyboardF12DevTools()
     testKeyboardCtrlL()
+    testUrlBarTypingNavigates()
+    testTabStripButtons()
     testKeyboardAltNavigation()
 
     printfn ""

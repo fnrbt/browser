@@ -14,7 +14,13 @@
     <Compile Include="src/Ui/Render.fs" />
     <!-- Key mapping -->
     <Compile Include="src/KeyMap.fs" />
+    <!-- Wisp UI toolkit core, linked from the sibling checkout (not yet a Forge package) -->
+    <Compile Include="../../wisp/Reactive.fs" Link="Wisp/Reactive.fs" />
+    <Compile Include="../../wisp/Layout.fs" Link="Wisp/Layout.fs" />
+    <Compile Include="../../wisp/Theme.fs" Link="Wisp/Theme.fs" />
+    <Compile Include="../../wisp/Widgets.fs" Link="Wisp/Widgets.fs" />
     <!-- Browser chrome -->
+    <Compile Include="src/Shell/TextField.fs" />
     <Compile Include="src/Chrome.fs" />
     <!-- Simulation framework -->
     <Compile Include="src/Sim/SimWindow.fs" />

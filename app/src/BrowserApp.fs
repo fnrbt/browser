@@ -15,6 +15,9 @@ open App.BrowserDomBridge
 
 module PdfViewer = Rbt.Widgets.PdfViewer
 
+// The Wisp chrome and the remaining Composit widgets each track focus; keep them exclusive.
+do App.Shell.TextField.onFocusTaken <- fun () -> Focus.clear()
+
 [<System.Runtime.InteropServices.DllImport("libc", EntryPoint = "prctl", SetLastError = true)>]
 extern int prctl(int option, unativeint arg2, unativeint arg3, unativeint arg4, unativeint arg5)
 
@@ -2624,10 +2627,13 @@ let private render (state: BrowserState) (width: int) (height: int) : Cmd list =
                 else empty)
         | None -> empty
 
+    // The chrome is a retained Wisp tree; it occupies a canvas slot in the frame.
+    let chromeCmds, chromeUiH = Chrome.render state.Chrome (fun () -> state.Callbacks) (float width)
+
     let ui =
         stack [
             column [
-                Chrome.chromeWidget state.Chrome state.Callbacks
+                canvas (float width) chromeUiH (fun _ _ -> chromeCmds)
                 expanded contentWidget
                 devToolsPanel
                 statusBar
@@ -2773,6 +2779,9 @@ let private handleInput (state: BrowserState) (window: IWindow) (ev: InputEvent)
                 handler (PointerDown(lx, ly))
             | None -> ()
         | None -> ()
+        // Overlays (settings, menus) win; otherwise the press goes to the chrome.
+        if uiHandled then Chrome.blur state.Chrome
+        elif Chrome.pointerDown state.Chrome x y then uiHandled <- true
         if inContent x y && not hasPdf then
             Focus.clear()
             if not uiHandled then
@@ -2810,6 +2819,7 @@ let private handleInput (state: BrowserState) (window: IWindow) (ev: InputEvent)
             | Some (handler, lx, ly) -> handler (PointerUp(lx, ly))
             | None -> ()
         | None -> ()
+        Chrome.pointerUp state.Chrome x y
         window.RequestRedraw()
 
     | MouseMove(x, y) ->
@@ -2824,6 +2834,7 @@ let private handleInput (state: BrowserState) (window: IWindow) (ev: InputEvent)
             | Some (handler, lx, ly) -> handler (PointerMove(lx, ly))
             | None -> ()
         | None -> ()
+        Chrome.pointerMove state.Chrome x y
         if inContent x y && not hasPdf then
             let scrollY = tab.ContentScrollY.Peek()
             match tab.LayoutRoot, tab.DomRoot with
@@ -2860,6 +2871,7 @@ let private handleInput (state: BrowserState) (window: IWindow) (ev: InputEvent)
     | MouseLeave ->
         state.LastUiHover |> Option.iter (fun f -> f false)
         state.LastUiHover <- None
+        Chrome.pointerMove state.Chrome -1.0 -1.0
         state.HoveredLink.Value <- ""
         if not hasPdf then
             let prevStyles = snapshotTransitionStyles tab.LayoutBoxMap
@@ -2910,7 +2922,8 @@ let private handleInput (state: BrowserState) (window: IWindow) (ev: InputEvent)
 
         // Ctrl+L — focus URL bar
         if state.CtrlDown && keycode = 46 (* l *) then
-            Focus.request state.Chrome.UrlInputFocusId
+            Focus.clear()
+            Chrome.focusUrlBar state.Chrome
             globalHandled <- true
         // Ctrl+T — new tab
         if state.CtrlDown && keycode = 28 (* t *) then
@@ -2962,12 +2975,16 @@ let private handleInput (state: BrowserState) (window: IWindow) (ev: InputEvent)
         else
 
         let widgetHandled =
-            match state.UILayout with
-            | Some root when not (App.KeyMap.isModifier keycode) ->
+            if App.KeyMap.isModifier keycode then false
+            else
                 match App.KeyMap.translate keycode state.ShiftDown with
-                | Some key -> dispatchKey root { Key = key; Shift = state.ShiftDown; Ctrl = state.CtrlDown; Alt = state.AltDown }
+                | Some key when Chrome.urlBarFocused state.Chrome ->
+                    Chrome.handleKey state.Chrome key state.ShiftDown state.CtrlDown
+                | Some key ->
+                    match state.UILayout with
+                    | Some root -> dispatchKey root { Key = key; Shift = state.ShiftDown; Ctrl = state.CtrlDown; Alt = state.AltDown }
+                    | None -> false
                 | None -> false
-            | _ -> false
 
         if widgetHandled then
             window.RequestRedraw()
