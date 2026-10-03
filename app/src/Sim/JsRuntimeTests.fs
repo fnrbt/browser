@@ -2105,29 +2105,27 @@ let private testBaselineAwaitOsrDescriptorsStayLazyForUnusedDeferredBody () =
                     (Js.Compile.BaselineOsr.getAwaitResumeDescriptorMaterializationCount())))
         "1:0:0"
 
-let private testBaselineAwaitOsrDescriptorsMaterializeForInvokedAwait () =
+// The tests from here to `testBaselineAwaitMidExpressionKeepsEvalOperands` used to
+// assert await-OSR internals (descriptor and materialisation counts, slice sizes,
+// frame origins). `await` runs on activations now (docs/SUSPENSION-DESIGN.md, stage
+// S4); each test keeps its script and asserts what the script computes.
+
+let private testBaselineAwaitResumesOnPromiseResolvedLater () =
     testNativeString
-        "baseline await descriptors materialize for invoked await"
+        "baseline await resumes on a promise resolved later"
         (fun () ->
             withBaselineAwaitOsrEnv false (fun () ->
-                Js.Compile.BaselineOsr.clearAwaitResumeDescriptors()
                 Js.Program.runToString
                     "var resolveP; var p = new Promise(function(resolve){ resolveP = resolve; }); globalThis.__lazy_osr_value = 'pending'; async function f(){ var x = 2; var y = await p; return x + y; } f().then(function(v){ globalThis.__lazy_osr_value = v; }); resolveP(5);"
                 |> ignore
-                let result = Js.Program.globalPropertyToString "__lazy_osr_value"
-                sprintf
-                    "%s:%b:%b"
-                    result
-                    (Js.Compile.BaselineOsr.getAwaitResumeDescriptorCount() > 0)
-                    (Js.Compile.BaselineOsr.getAwaitResumeDescriptorMaterializationCount() > 0)))
-        "7:true:true"
+                Js.Program.globalPropertyToString "__lazy_osr_value"))
+        "7"
 
-let private testBaselineAwaitOsrAnonymousFunctionExpressionResumesByCanonicalOrdinal () =
+let private testBaselineAwaitInAnonymousFunctionExpression () =
     testNativeString
-        "baseline await OSR anonymous function expression resumes by canonical ordinal"
+        "baseline await in an anonymous async function expression"
         (fun () ->
             withBaselineAwaitOsrEnv false (fun () ->
-                Js.Compile.BaselineOsr.clearAwaitResumeDescriptors()
                 Js.Program.runToString
                     ("var resolveP; var p = new Promise(function(resolve){ resolveP = resolve; });\n" +
                      "globalThis.__anonymous_osr_value = 'pending';\n" +
@@ -2135,110 +2133,49 @@ let private testBaselineAwaitOsrAnonymousFunctionExpressionResumesByCanonicalOrd
                      "f().then(function(v){ globalThis.__anonymous_osr_value = v; });\n" +
                      "resolveP(5);")
                 |> ignore
-                sprintf
-                    "%s:%b:%b"
-                    (Js.Program.globalPropertyToString "__anonymous_osr_value")
-                    (Js.Compile.BaselineOsr.getAwaitResumeDescriptorCount() > 0)
-                    (Js.Compile.BaselineOsr.getAwaitResumeDescriptorMaterializationCount() > 0)))
-        "7:true:true"
+                Js.Program.globalPropertyToString "__anonymous_osr_value"))
+        "7"
 
-let private testBaselineAwaitOsrOnlySuspendsPendingAwait () =
+let private testBaselineAwaitOfAlreadyResolvedPromise () =
     testNativeString
-        "baseline await OSR only suspends pending await"
+        "baseline await of an already resolved promise"
         (fun () ->
             withBaselineAwaitOsrEnv false (fun () ->
-                Js.Compile.BaselineOsr.clearAwaitResumeDescriptors()
                 Js.Program.runToString
-                    ("var originalSetContinuation = Promise.__setContinuationAny;\n" +
-                     "var continuationCalls = 0;\n" +
-                     "Promise.__setContinuationAny = function(p, c) { continuationCalls = continuationCalls + 1; return originalSetContinuation.call(Promise, p, c); };\n" +
-                     "globalThis.__resolved_await_osr_suspends = 'pending';\n" +
-                     "async function f(){ var x = 2; var y = await Promise.resolve(5); return x + y; }\n" +
-                     "f().then(function(v){ globalThis.__resolved_await_osr_suspends = v + ':' + continuationCalls; });")
+                    ("globalThis.__resolved_await_osr_suspends = 'pending';\n" +
+                     "var order = '';\n" +
+                     "async function f(){ var x = 2; var y = await Promise.resolve(5); order = order + 'resumed'; return x + y; }\n" +
+                     "f().then(function(v){ globalThis.__resolved_await_osr_suspends = v + ':' + order; });\n" +
+                     "order = order + 'sync,';")
                 |> ignore
-                sprintf
-                    "%s:%b"
-                    (Js.Program.globalPropertyToString "__resolved_await_osr_suspends")
-                    (Js.Compile.BaselineOsr.getAwaitResumeDescriptorMaterializationCount() > 0)))
-        "7:0:true"
+                Js.Program.globalPropertyToString "__resolved_await_osr_suspends"))
+        "7:sync,resumed"
 
-let private testBaselineAwaitOsrBuiltinCall4WordClearsOnProcessReset () =
+let private testBaselineBuiltinCall4WordClearsOnProcessReset () =
     testNativeString
-        "baseline await OSR builtin4 word clears on process reset"
+        "baseline builtin4 word clears on process reset after an await ran"
         (fun () ->
             withBaselineAwaitOsrEnv false (fun () ->
-                Js.Compile.BaselineOsr.clearAwaitResumeDescriptors()
                 Js.Program.runToString
                     "var resolveP; var p = new Promise(function(resolve){ resolveP = resolve; }); globalThis.__await_osr_recache = 'pending'; async function f(){ var x = 2; var y = await p; return x + y; } f().then(function(v){ globalThis.__await_osr_recache = v; }); resolveP(5);"
                 |> ignore
-                let before = Js.Compile.BaselineV4.builtinCall4WordAddressForTesting()
                 Js.Compile.BaselineV4.resetProcessLocalCachesForTesting()
                 let after = Js.Compile.BaselineV4.builtinCall4WordAddressForTesting()
-                sprintf "%s:%b:%b"
+                sprintf "%s:%b"
                     (Js.Program.globalPropertyToString "__await_osr_recache")
-                    (before <> 0L)
                     (after = 0L)))
-        "7:true:true"
+        "7:true"
 
-let private testBaselineAwaitOsrLowSettleUsesContextReactionDrain () =
+let private testBaselineTwoAwaitsOnSeparatePromises () =
     testNativeString
-        "baseline await OSR low settle uses context reaction drain"
+        "baseline two awaits on separately resolved promises"
         (fun () ->
             withBaselineAwaitOsrEnv false (fun () ->
-                Js.Compile.BaselineOsr.clearAwaitResumeDescriptors()
-                Js.Program.runToString
-                    ("var resolveP; var p = new Promise(function(resolve){ resolveP = resolve; });\n" +
-                     "globalThis.__await_osr_context_drain = 'pending';\n" +
-                     "async function f(){ var x = 2; var y = await p; return x + y; }\n" +
-                     "f().then(function(v){ globalThis.__await_osr_context_drain = v; });\n" +
-                     "resolveP(5);")
-                |> ignore
-                let result = Js.Program.globalPropertyToString "__await_osr_context_drain"
-                sprintf
-                    "%s:%b:%b"
-                    result
-                    (Js.Compile.BaselineOsr.getAwaitResumeDescriptorCount() > 0)
-                    (Js.Compile.BaselineOsr.getAwaitResumeDescriptorMaterializationCount() > 0)))
-        "7:true:true"
-
-let private testBaselineAwaitOsrDescriptorsMaterializePerCanonicalAwaitSite () =
-    testNativeString
-        "baseline await descriptors materialize per canonical await site"
-        (fun () ->
-            withBaselineAwaitOsrEnv false (fun () ->
-                Js.Compile.BaselineOsr.clearAwaitResumeDescriptors()
                 Js.Program.runToString
                     "var r1; var p1 = new Promise(function(resolve){ r1 = resolve; }); var r2; var p2 = new Promise(function(resolve){ r2 = resolve; }); async function f(){ var a = await p1; var b = await p2; return a * 10 + b; } f().then(function(v){ globalThis.__canonical_site_resume = v; }); r1(2); r2(3);"
                 |> ignore
-                let result = Js.Program.globalPropertyToString "__canonical_site_resume"
-                let descriptors = Js.Compile.BaselineOsr.getAwaitResumeDescriptorsSnapshotForTesting()
-                let maxUserParams =
-                    descriptors
-                    |> List.map (fun descriptor -> descriptor.ContinuationUserParamCount)
-                    |> List.sortDescending
-                    |> List.tryHead
-                    |> Option.defaultValue 0
-                let siteIds =
-                    descriptors
-                    |> List.choose (fun descriptor -> descriptor.CanonicalSiteId)
-                    |> List.sort
-                    |> List.map string
-                    |> String.concat ","
-                let ordinals =
-                    descriptors
-                    |> List.choose (fun descriptor -> descriptor.CanonicalSiteOrdinal)
-                    |> List.sort
-                    |> List.map string
-                    |> String.concat ","
-                sprintf
-                    "%s:%d:%d:%b:%s:%s"
-                    result
-                    (Js.Compile.BaselineOsr.getAwaitResumeDescriptorCount())
-                    (Js.Compile.BaselineOsr.getAwaitResumeDescriptorMaterializationCount())
-                    (maxUserParams <= 2)
-                    siteIds
-                    ordinals))
-        "23:2:2:true:1,2:0,1"
+                Js.Program.globalPropertyToString "__canonical_site_resume"))
+        "23"
 
 let private testBaselineEntryClearsStalePendingExceptionBeforeDeferredHoist () =
     testNativeString
@@ -2255,271 +2192,148 @@ let private testBaselineEntryClearsStalePendingExceptionBeforeDeferredHoist () =
                 Js.Program.globalPropertyToString "__stale_exception_deferred_hoist"))
         "function:function"
 
-let private testBaselineAwaitOsrDescriptorMaterializationSlicesLargeSource () =
-    testNativeString
-        "baseline await descriptor materialization slices large source"
-        (fun () ->
-            withBaselineAwaitOsrEnv true (fun () ->
-                Js.Compile.BaselineOsr.clearAwaitResumeDescriptors()
-                let filler = String.replicate 120 "keep = keep + 1;\n"
-                let unused =
-                    [ 1 .. 120 ]
-                    |> List.map (fun i ->
-                        sprintf
-                            "async function unused%d(){ var keep = %d;\n%svar y = await Promise.resolve(1); return y + keep; }\n"
-                            i
-                            i
-                            filler)
-                    |> String.concat ""
-                let code =
-                    unused +
-                    "var p = Promise.resolve(5); async function used(){ var y = await p; return y; } used(); globalThis.__lazy_slice_seen = 1;"
-                Js.Program.runPageScriptForEffects code
-                let result = Js.Program.globalPropertyToString "__lazy_slice_seen"
-                let originalNodes, materializedNodes = Js.Compile.Compile.awaitResumeDescriptorNodeCountsForTesting()
-                let cpsFunctions = Js.Compile.Compile.awaitResumeDescriptorCpsFunctionCountForTesting()
-                let loweredFunctions = Js.Compile.Compile.awaitResumeDescriptorLoweredFunctionCountForTesting()
-                sprintf
-                    "%s:%b:%b:%b:%b:%b"
-                    result
-                    (Js.Compile.BaselineOsr.getAwaitResumeDescriptorMaterializationCount() > 0)
-                    (originalNodes > 10000)
-                    (materializedNodes * 2 < originalNodes)
-                    (cpsFunctions > 0 && cpsFunctions < 20)
-                    (loweredFunctions > 0 && loweredFunctions < 20)))
-        "1:true:true:true:true:true"
+// Deferred function bodies (JS_BASELINE_V4_DEFER_BODIES=1): an async function whose
+// body is compiled on first call still gets its two entries and its resume table.
+// These were the slicer tests; the scripts are theirs, completed so that the awaited
+// promise settles and the result is observable.
+let private runDeferredAwaitScript (code: string) (globalName: string) =
+    withBaselineAwaitOsrEnv true (fun () ->
+        Js.Program.runToString code |> ignore
+        Js.Program.globalPropertyToString globalName)
 
-let private testBaselineAwaitOsrDescriptorMaterializationSupportsHeapNumberLiterals () =
+let private testBaselineDeferredAwaitAmongManyUnusedAsyncFunctions () =
     testNativeString
-        "baseline await descriptor materialization supports heap number literals"
+        "baseline deferred await among many unused async functions"
         (fun () ->
-            withBaselineAwaitOsrEnv true (fun () ->
-                Js.Compile.BaselineOsr.clearAwaitResumeDescriptors()
-                let filler = String.replicate 120 "keep = keep + 1;\n"
-                let unused =
-                    [ 1 .. 120 ]
-                    |> List.map (fun i ->
-                        sprintf
-                            "async function unusedFloat%d(){ var keep = %d;\n%svar y = await Promise.resolve(1); return y + keep + 0.25; }\n"
-                            i
-                            i
-                            filler)
-                    |> String.concat ""
-                let code =
-                    unused +
-                    "var resolveP; var p = new Promise(function(resolve){ resolveP = resolve; });\n" +
-                    "async function usedFloat(){ var a = 0.5; var b = -0.25; var c = 268435456.5; var d = 0.000001; var y = await p; return a + b + c + d + y; }\n" +
-                    "usedFloat(); globalThis.__lazy_float_slice_seen = 1;"
-                Js.Program.runPageScriptForEffects code
-                let result = Js.Program.globalPropertyToString "__lazy_float_slice_seen"
-                let originalNodes, materializedNodes = Js.Compile.Compile.awaitResumeDescriptorNodeCountsForTesting()
-                let cpsFunctions = Js.Compile.Compile.awaitResumeDescriptorCpsFunctionCountForTesting()
-                let loweredFunctions = Js.Compile.Compile.awaitResumeDescriptorLoweredFunctionCountForTesting()
-                sprintf
-                    "%s:%b:%b:%b:%b:%b"
-                    result
-                    (Js.Compile.BaselineOsr.getAwaitResumeDescriptorMaterializationCount() > 0)
-                    (originalNodes > 10000)
-                    (materializedNodes * 4 < originalNodes)
-                    (cpsFunctions > 0 && cpsFunctions < 20)
-                    (loweredFunctions > 0 && loweredFunctions < 20)))
-        "1:true:true:true:true:true"
+            let filler = String.replicate 120 "keep = keep + 1;\n"
+            let unused =
+                [ 1 .. 120 ]
+                |> List.map (fun i ->
+                    sprintf
+                        "async function unused%d(){ var keep = %d;\n%svar y = await Promise.resolve(1); return y + keep; }\n"
+                        i
+                        i
+                        filler)
+                |> String.concat ""
+            runDeferredAwaitScript
+                (unused +
+                 "var p = Promise.resolve(5); async function used(){ var y = await p; return y; } used().then(function(v){ globalThis.__lazy_slice_seen = v; });")
+                "__lazy_slice_seen")
+        "5"
 
-let private testBaselineAwaitOsrDescriptorMaterializationSlicesLargeTargetFunction () =
+let private testBaselineDeferredAwaitKeepsHeapNumberLocals () =
     testNativeString
-        "baseline await descriptor materialization slices large target function"
+        "baseline deferred await keeps heap number locals"
         (fun () ->
-            withBaselineAwaitOsrEnv true (fun () ->
-                Js.Compile.BaselineOsr.clearAwaitResumeDescriptors()
-                let filler = String.replicate 4000 "keep = keep + 1;\n"
-                let code =
-                    "var resolveP; var p = new Promise(function(resolve){ resolveP = resolve; });\n" +
-                    "async function usedLargeTarget(){ var keep = 0;\n" +
-                    filler +
-                    "var y = await p; globalThis.__large_target_resume_seen = y; return y + keep; }\n" +
-                    "usedLargeTarget(); globalThis.__large_target_slice_seen = 1;"
-                Js.Program.runPageScriptForEffects code
-                let result = Js.Program.globalPropertyToString "__large_target_slice_seen"
-                let originalNodes, materializedNodes = Js.Compile.Compile.awaitResumeDescriptorNodeCountsForTesting()
-                let cpsFunctions = Js.Compile.Compile.awaitResumeDescriptorCpsFunctionCountForTesting()
-                let loweredFunctions = Js.Compile.Compile.awaitResumeDescriptorLoweredFunctionCountForTesting()
-                sprintf
-                    "%s:%b:%b:%b:%b:%b"
-                    result
-                    (Js.Compile.BaselineOsr.getAwaitResumeDescriptorMaterializationCount() > 0)
-                    (originalNodes > 10000)
-                    (materializedNodes * 2 < originalNodes)
-                    (cpsFunctions > 0 && cpsFunctions < 20)
-                    (loweredFunctions > 0 && loweredFunctions < 20)))
-        "1:true:true:true:true:true"
+            runDeferredAwaitScript
+                ("var resolveP; var p = new Promise(function(resolve){ resolveP = resolve; });\n" +
+                 "async function usedFloat(){ var a = 0.5; var b = -0.25; var c = 268435456.5; var d = 0.000001; var y = await p; return a + b + c + d + y; }\n" +
+                 "usedFloat().then(function(v){ globalThis.__lazy_float_slice_seen = String(v); }); resolveP(1);")
+                "__lazy_float_slice_seen")
+        "268435457.750001"
 
-let private testBaselineAwaitOsrDescriptorMaterializationPreservesTailAfterNestedAwait () =
+let private testBaselineDeferredAwaitAfterLargeFunctionPrefix () =
     testNativeString
-        "baseline await descriptor materialization preserves tail after nested await"
+        "baseline deferred await after a 4000-statement prefix"
         (fun () ->
-            withBaselineAwaitOsrEnv true (fun () ->
-                Js.Compile.BaselineOsr.clearAwaitResumeDescriptors()
-                let tailCount = 20
-                let tail = String.replicate tailCount "tail = tail + 1;\n"
-                let code =
-                    "var resolveP; var p = new Promise(function(resolve){ resolveP = resolve; });\n" +
-                    "var resolveQ; var q = new Promise(function(resolve){ resolveQ = resolve; });\n" +
-                    "async function usedAwaitWindow(){ var y = await p; var z = await q; var tail = 0;\n" +
-                    tail +
-                    "return y + z + tail; }\n" +
-                    "usedAwaitWindow(); globalThis.__await_window_slice_seen = 1;"
-                Js.Program.runPageScriptForEffects code
-                let result = Js.Program.globalPropertyToString "__await_window_slice_seen"
-                let cpsFunctions = Js.Compile.Compile.awaitResumeDescriptorCpsFunctionCountForTesting()
-                let loweredFunctions = Js.Compile.Compile.awaitResumeDescriptorLoweredFunctionCountForTesting()
-                sprintf
-                    "%s:%b:%b:%b"
-                    result
-                    (Js.Compile.BaselineOsr.getAwaitResumeDescriptorMaterializationCount() > 0)
-                    (cpsFunctions > 0 && cpsFunctions < 20)
-                    (loweredFunctions > 0 && loweredFunctions < 20)))
-        "1:true:true:true"
+            let filler = String.replicate 4000 "keep = keep + 1;\n"
+            runDeferredAwaitScript
+                ("var resolveP; var p = new Promise(function(resolve){ resolveP = resolve; });\n" +
+                 "async function usedLargeTarget(){ var keep = 0;\n" +
+                 filler +
+                 "var y = await p; return y + keep; }\n" +
+                 "usedLargeTarget().then(function(v){ globalThis.__large_target_slice_seen = v; }); resolveP(3);")
+                "__large_target_slice_seen")
+        "4003"
 
-let private testBaselineAwaitOsrDescriptorMaterializationSlicesExpressionWindow () =
+let private testBaselineDeferredAwaitRunsTailAfterSecondAwait () =
     testNativeString
-        "baseline await descriptor materialization slices sequence prefix"
+        "baseline deferred await runs the tail after a second await"
         (fun () ->
-            withBaselineAwaitOsrEnv true (fun () ->
-                Js.Compile.BaselineOsr.clearAwaitResumeDescriptors()
-                let prefix = String.replicate 2000 "keep = keep + 1, "
-                let code =
-                    "var resolveP; var p = new Promise(function(resolve){ resolveP = resolve; });\n" +
-                    "async function usedExpressionWindow(){ var keep = 0; return (" +
-                    prefix +
-                    "await p, " +
-                    "keep); }\n" +
-                    "usedExpressionWindow(); globalThis.__expr_window_slice_seen = 1;"
-                Js.Program.runPageScriptForEffects code
-                let result = Js.Program.globalPropertyToString "__expr_window_slice_seen"
-                let originalNodes, materializedNodes = Js.Compile.Compile.awaitResumeDescriptorNodeCountsForTesting()
-                let cpsFunctions = Js.Compile.Compile.awaitResumeDescriptorCpsFunctionCountForTesting()
-                let loweredFunctions = Js.Compile.Compile.awaitResumeDescriptorLoweredFunctionCountForTesting()
-                sprintf
-                    "%s:%b:%b:%b:%b:%b"
-                    result
-                    (Js.Compile.BaselineOsr.getAwaitResumeDescriptorMaterializationCount() > 0)
-                    (originalNodes > 10000)
-                    (materializedNodes * 8 < originalNodes)
-                    (cpsFunctions > 0 && cpsFunctions < 20)
-                    (loweredFunctions > 0 && loweredFunctions < 20)))
-        "1:true:true:true:true:true"
+            let tail = String.replicate 20 "tail = tail + 1;\n"
+            runDeferredAwaitScript
+                ("var resolveP; var p = new Promise(function(resolve){ resolveP = resolve; });\n" +
+                 "var resolveQ; var q = new Promise(function(resolve){ resolveQ = resolve; });\n" +
+                 "async function usedAwaitWindow(){ var y = await p; var z = await q; var tail = 0;\n" +
+                 tail +
+                 "return y + z + tail; }\n" +
+                 "usedAwaitWindow().then(function(v){ globalThis.__await_window_slice_seen = v; }); resolveP(1); resolveQ(2);")
+                "__await_window_slice_seen")
+        "23"
 
-let private testBaselineAwaitOsrDescriptorMaterializationSlicesAncestorFunction () =
+let private testBaselineDeferredAwaitInLongSequenceExpression () =
     testNativeString
-        "baseline await descriptor materialization slices ancestor function"
+        "baseline deferred await at the end of a 2000-element sequence expression"
         (fun () ->
-            withBaselineAwaitOsrEnv true (fun () ->
-                Js.Compile.BaselineOsr.clearAwaitResumeDescriptors()
-                let filler = String.replicate 1000 "outerKeep = outerKeep + 1;\n"
-                let code =
-                    "var resolveP; var p = new Promise(function(resolve){ resolveP = resolve; });\n" +
-                    "function outer(){ var outerKeep = 0;\n" +
-                    filler +
-                    "async function inner(){ var y = await p; return y; }\n" +
-                    filler +
-                    "inner(); }\n" +
-                    "outer(); globalThis.__ancestor_slice_seen = 1;"
-                Js.Program.runPageScriptForEffects code
-                let result = Js.Program.globalPropertyToString "__ancestor_slice_seen"
-                let originalNodes, materializedNodes = Js.Compile.Compile.awaitResumeDescriptorNodeCountsForTesting()
-                let cpsFunctions = Js.Compile.Compile.awaitResumeDescriptorCpsFunctionCountForTesting()
-                let loweredFunctions = Js.Compile.Compile.awaitResumeDescriptorLoweredFunctionCountForTesting()
-                sprintf
-                    "%s:%b:%b:%b:%b:%b"
-                    result
-                    (Js.Compile.BaselineOsr.getAwaitResumeDescriptorMaterializationCount() > 0)
-                    (originalNodes > 8000)
-                    (materializedNodes * 4 < originalNodes)
-                    (cpsFunctions > 0 && cpsFunctions < 20)
-                    (loweredFunctions > 0 && loweredFunctions < 20)))
-        "1:true:true:true:true:true"
+            let prefix = String.replicate 2000 "keep = keep + 1, "
+            runDeferredAwaitScript
+                ("var resolveP; var p = new Promise(function(resolve){ resolveP = resolve; });\n" +
+                 "async function usedExpressionWindow(){ var keep = 0; return (" +
+                 prefix +
+                 "await p, " +
+                 "keep); }\n" +
+                 "usedExpressionWindow().then(function(v){ globalThis.__expr_window_slice_seen = v; }); resolveP(0);")
+                "__expr_window_slice_seen")
+        "2000"
 
-let private testBaselineAwaitOsrDescriptorMaterializationSlicesAncestorContainers () =
+let private testBaselineDeferredAwaitInFunctionNestedInLargeFunction () =
     testNativeString
-        "baseline await descriptor materialization slices ancestor containers"
+        "baseline deferred await in an async function nested in a large function"
         (fun () ->
-            withBaselineAwaitOsrEnv true (fun () ->
-                Js.Compile.BaselineOsr.clearAwaitResumeDescriptors()
-                let filler = String.replicate 700 "outerKeep = outerKeep + 1;\n"
-                let code =
-                    "var resolveP; var p = new Promise(function(resolve){ resolveP = resolve; });\n" +
-                    "function outer(){ var outerKeep = 0;\n" +
-                    "if (outerKeep === 0) {\n" +
-                    filler +
-                    "async function inner(){ var y = await p; return y; }\n" +
-                    filler +
-                    "inner();\n" +
-                    "} else {\n" +
-                    filler +
-                    "}\n" +
-                    "}\n" +
-                    "outer(); globalThis.__ancestor_container_slice_seen = 1;"
-                Js.Program.runPageScriptForEffects code
-                let result = Js.Program.globalPropertyToString "__ancestor_container_slice_seen"
-                let originalNodes, materializedNodes = Js.Compile.Compile.awaitResumeDescriptorNodeCountsForTesting()
-                let cpsFunctions = Js.Compile.Compile.awaitResumeDescriptorCpsFunctionCountForTesting()
-                let loweredFunctions = Js.Compile.Compile.awaitResumeDescriptorLoweredFunctionCountForTesting()
-                sprintf
-                    "%s:%b:%b:%b:%b:%b"
-                    result
-                    (Js.Compile.BaselineOsr.getAwaitResumeDescriptorMaterializationCount() > 0)
-                    (originalNodes > 10000)
-                    (materializedNodes * 8 < originalNodes)
-                    (cpsFunctions > 0 && cpsFunctions < 20)
-                    (loweredFunctions > 0 && loweredFunctions < 20)))
-        "1:true:true:true:true:true"
+            let filler = String.replicate 1000 "outerKeep = outerKeep + 1;\n"
+            runDeferredAwaitScript
+                ("var resolveP; var p = new Promise(function(resolve){ resolveP = resolve; });\n" +
+                 "function outer(){ var outerKeep = 0;\n" +
+                 filler +
+                 "async function inner(){ var y = await p; return y + outerKeep; }\n" +
+                 filler +
+                 "inner().then(function(v){ globalThis.__ancestor_slice_seen = v; }); }\n" +
+                 "outer(); resolveP(9);")
+                "__ancestor_slice_seen")
+        "2009"
 
-let private testBaselineAwaitOsrDescriptorMaterializationSlicesCallArgumentWindow () =
+let private testBaselineDeferredAwaitInFunctionDeclaredInBlock () =
     testNativeString
-        "baseline await descriptor materialization slices call argument window"
+        "baseline deferred await in an async function declared in a block"
         (fun () ->
-            withBaselineAwaitOsrEnv true (fun () ->
-                Js.Compile.BaselineOsr.clearAwaitResumeDescriptors()
-                let prefixArgs = String.replicate 400 "keep = keep + 1, "
-                let code =
-                    "var resolveP; var p = new Promise(function(resolve){ resolveP = resolve; });\n" +
-                    "function sink(){ return 1; }\n" +
-                    "async function usedCallArgumentWindow(){ var keep = 0; return sink(" +
-                    prefixArgs +
-                    "await p, " +
-                    "keep); }\n" +
-                    "usedCallArgumentWindow(); globalThis.__call_arg_window_slice_seen = 1;"
-                Js.Program.runPageScriptForEffects code
-                let result = Js.Program.globalPropertyToString "__call_arg_window_slice_seen"
-                let originalNodes, materializedNodes = Js.Compile.Compile.awaitResumeDescriptorNodeCountsForTesting()
-                let cpsFunctions = Js.Compile.Compile.awaitResumeDescriptorCpsFunctionCountForTesting()
-                let loweredFunctions = Js.Compile.Compile.awaitResumeDescriptorLoweredFunctionCountForTesting()
-                let codeSize = Js.Compile.Compile.awaitResumeDescriptorCodeSizeForTesting()
-                let descriptors = Js.Compile.BaselineOsr.getAwaitResumeDescriptorsSnapshotForTesting()
-                let maxUserParams =
-                    descriptors
-                    |> List.map (fun descriptor -> descriptor.ContinuationUserParamCount)
-                    |> List.sortDescending
-                    |> List.tryHead
-                    |> Option.defaultValue 0
-                sprintf
-                    "%s:%b:%b:%b:%b:%b:%b:%b"
-                    result
-                    (Js.Compile.BaselineOsr.getAwaitResumeDescriptorMaterializationCount() > 0)
-                    (originalNodes > 2000)
-                    (materializedNodes < originalNodes)
-                    (cpsFunctions > 0 && cpsFunctions < 20)
-                    (loweredFunctions > 0 && loweredFunctions < 20)
-                    (codeSize > 0 && codeSize < 1000000)
-                    (maxUserParams <= 2)))
-        "1:true:true:true:true:true:true:true"
+            let filler = String.replicate 700 "outerKeep = outerKeep + 1;\n"
+            runDeferredAwaitScript
+                ("var resolveP; var p = new Promise(function(resolve){ resolveP = resolve; });\n" +
+                 "function outer(){ var outerKeep = 0;\n" +
+                 "if (outerKeep === 0) {\n" +
+                 filler +
+                 "async function inner(){ var y = await p; return y + outerKeep; }\n" +
+                 filler +
+                 "inner().then(function(v){ globalThis.__ancestor_container_slice_seen = v; });\n" +
+                 "} else {\n" +
+                 filler +
+                 "}\n" +
+                 "}\n" +
+                 "outer(); resolveP(9);")
+                "__ancestor_container_slice_seen")
+        "1409"
 
-let private testBaselineAwaitOsrDescriptorCapturesEvalOperandsByFrameOrigin () =
+let private testBaselineDeferredAwaitAfterFourHundredCallArguments () =
     testNativeString
-        "baseline await descriptor captures eval operands by frame origin"
+        "baseline deferred await with 400 call arguments on the eval stack"
+        (fun () ->
+            let prefixArgs = String.replicate 400 "keep = keep + 1, "
+            runDeferredAwaitScript
+                ("var resolveP; var p = new Promise(function(resolve){ resolveP = resolve; });\n" +
+                 "function sink(){ var n = arguments.length; return n + ':' + arguments[0] + ':' + arguments[n - 3] + ':' + arguments[n - 2] + ':' + arguments[n - 1]; }\n" +
+                 "async function usedCallArgumentWindow(){ var keep = 0; return sink(" +
+                 prefixArgs +
+                 "await p, " +
+                 "keep); }\n" +
+                 "usedCallArgumentWindow().then(function(v){ globalThis.__call_arg_window_slice_seen = v; }); resolveP('P');")
+                "__call_arg_window_slice_seen")
+        "402:1:400:P:400"
+
+let private testBaselineAwaitMidExpressionKeepsEvalOperands () =
+    testNativeString
+        "baseline await mid-expression keeps the operands already evaluated"
         (fun () ->
             withBaselineAwaitOsrEnv false (fun () ->
-                Js.Compile.BaselineOsr.clearAwaitResumeDescriptors()
                 Js.Program.runToString
                     ("var r1; var p1 = new Promise(function(resolve){ r1 = resolve; });\n" +
                      "var r2; var p2 = new Promise(function(resolve){ r2 = resolve; });\n" +
@@ -2533,20 +2347,11 @@ let private testBaselineAwaitOsrDescriptorCapturesEvalOperandsByFrameOrigin () =
                      "f3().then(function(v){ globalThis.__osr_eval_operand_write = v; });\n" +
                      "r1('B'); r2(2); r3('Z');")
                 |> ignore
-                let descriptors = Js.Compile.BaselineOsr.getAwaitResumeDescriptorsSnapshotForTesting()
-                let frameEvalCaptureCount =
-                    descriptors
-                    |> List.filter (fun descriptor ->
-                        descriptor.CaptureOrigins
-                        |> List.exists (function
-                            | Js.IR.FrameState.FrameEval _ -> true
-                            | _ -> false))
-                    |> List.length
-                sprintf
-                    "%b:%b"
-                    (frameEvalCaptureCount >= 3)
-                    (Js.Compile.BaselineOsr.getAwaitResumeDescriptorMaterializationCount() >= 3)))
-        "true:true"
+                sprintf "%s,%s,%s"
+                    (Js.Program.globalPropertyToString "__osr_eval_operand_call")
+                    (Js.Program.globalPropertyToString "__osr_eval_operand_binary")
+                    (Js.Program.globalPropertyToString "__osr_eval_operand_write")))
+        "A:B:C,42,Z"
 
 let private testMicrotaskThrowAfterTopLevelReturnUsesFreshEntryFrame () =
     testNativeString
@@ -3431,22 +3236,21 @@ let runAll () =
     // per-program frame metadata and fresh lowering callbacks.
     Js.Program.resetEngineForTesting()
     testBaselineAwaitOsrDescriptorsStayLazyForUnusedDeferredBody ()
-    testBaselineAwaitOsrDescriptorsMaterializeForInvokedAwait ()
-    testBaselineAwaitOsrAnonymousFunctionExpressionResumesByCanonicalOrdinal ()
-    testBaselineAwaitOsrOnlySuspendsPendingAwait ()
-    testBaselineAwaitOsrBuiltinCall4WordClearsOnProcessReset ()
-    testBaselineAwaitOsrLowSettleUsesContextReactionDrain ()
-    testBaselineAwaitOsrDescriptorsMaterializePerCanonicalAwaitSite ()
+    testBaselineAwaitResumesOnPromiseResolvedLater()
+    testBaselineAwaitInAnonymousFunctionExpression()
+    testBaselineAwaitOfAlreadyResolvedPromise()
+    testBaselineBuiltinCall4WordClearsOnProcessReset()
+    testBaselineTwoAwaitsOnSeparatePromises()
     testBaselineEntryClearsStalePendingExceptionBeforeDeferredHoist ()
-    testBaselineAwaitOsrDescriptorMaterializationSlicesLargeSource ()
-    testBaselineAwaitOsrDescriptorMaterializationSupportsHeapNumberLiterals ()
-    testBaselineAwaitOsrDescriptorMaterializationSlicesLargeTargetFunction ()
-    testBaselineAwaitOsrDescriptorMaterializationPreservesTailAfterNestedAwait ()
-    testBaselineAwaitOsrDescriptorMaterializationSlicesExpressionWindow ()
-    testBaselineAwaitOsrDescriptorMaterializationSlicesAncestorFunction ()
-    testBaselineAwaitOsrDescriptorMaterializationSlicesAncestorContainers ()
-    testBaselineAwaitOsrDescriptorMaterializationSlicesCallArgumentWindow ()
-    testBaselineAwaitOsrDescriptorCapturesEvalOperandsByFrameOrigin ()
+    testBaselineDeferredAwaitAmongManyUnusedAsyncFunctions()
+    testBaselineDeferredAwaitKeepsHeapNumberLocals()
+    testBaselineDeferredAwaitAfterLargeFunctionPrefix()
+    testBaselineDeferredAwaitRunsTailAfterSecondAwait()
+    testBaselineDeferredAwaitInLongSequenceExpression()
+    testBaselineDeferredAwaitInFunctionNestedInLargeFunction()
+    testBaselineDeferredAwaitInFunctionDeclaredInBlock()
+    testBaselineDeferredAwaitAfterFourHundredCallArguments()
+    testBaselineAwaitMidExpressionKeepsEvalOperands()
 
     if System.Environment.GetEnvironmentVariable("JS_BASELINE_AWAIT_OSR_SCAFFOLD") = "1"
        && System.Environment.GetEnvironmentVariable("JS_BASELINE_OSR_PROMISE_RESUME_SCAFFOLD") = "1" then
@@ -4481,22 +4285,21 @@ let runAwaitOsrLazyOnly () =
     runBaselineOsrLinearityPrelude()
     Js.Program.resetEngineForTesting()
     testBaselineAwaitOsrDescriptorsStayLazyForUnusedDeferredBody()
-    testBaselineAwaitOsrDescriptorsMaterializeForInvokedAwait()
-    testBaselineAwaitOsrAnonymousFunctionExpressionResumesByCanonicalOrdinal()
-    testBaselineAwaitOsrOnlySuspendsPendingAwait()
-    testBaselineAwaitOsrBuiltinCall4WordClearsOnProcessReset()
-    testBaselineAwaitOsrLowSettleUsesContextReactionDrain()
-    testBaselineAwaitOsrDescriptorsMaterializePerCanonicalAwaitSite()
+    testBaselineAwaitResumesOnPromiseResolvedLater()
+    testBaselineAwaitInAnonymousFunctionExpression()
+    testBaselineAwaitOfAlreadyResolvedPromise()
+    testBaselineBuiltinCall4WordClearsOnProcessReset()
+    testBaselineTwoAwaitsOnSeparatePromises()
     testBaselineEntryClearsStalePendingExceptionBeforeDeferredHoist()
-    testBaselineAwaitOsrDescriptorMaterializationSlicesLargeSource()
-    testBaselineAwaitOsrDescriptorMaterializationSupportsHeapNumberLiterals()
-    testBaselineAwaitOsrDescriptorMaterializationSlicesLargeTargetFunction()
-    testBaselineAwaitOsrDescriptorMaterializationPreservesTailAfterNestedAwait()
-    testBaselineAwaitOsrDescriptorMaterializationSlicesExpressionWindow()
-    testBaselineAwaitOsrDescriptorMaterializationSlicesAncestorFunction()
-    testBaselineAwaitOsrDescriptorMaterializationSlicesAncestorContainers()
-    testBaselineAwaitOsrDescriptorMaterializationSlicesCallArgumentWindow()
-    testBaselineAwaitOsrDescriptorCapturesEvalOperandsByFrameOrigin()
+    testBaselineDeferredAwaitAmongManyUnusedAsyncFunctions()
+    testBaselineDeferredAwaitKeepsHeapNumberLocals()
+    testBaselineDeferredAwaitAfterLargeFunctionPrefix()
+    testBaselineDeferredAwaitRunsTailAfterSecondAwait()
+    testBaselineDeferredAwaitInLongSequenceExpression()
+    testBaselineDeferredAwaitInFunctionNestedInLargeFunction()
+    testBaselineDeferredAwaitInFunctionDeclaredInBlock()
+    testBaselineDeferredAwaitAfterFourHundredCallArguments()
+    testBaselineAwaitMidExpressionKeepsEvalOperands()
     results |> List.forall (fun r -> r.Passed)
 
 let runAwaitOsrScaffoldOnly () =
