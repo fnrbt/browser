@@ -546,6 +546,51 @@ let private testHeapRefFromAllocPtrRootedAcrossGc () =
         (sprintf "%s: converted heap ref must be rooted across GC, max=%d" name run.Diag.MaxRootSlots)
     printOk name run
 
+/// A JS value read out of a runtime-context heap slot into a local, held across a
+/// collection, then compared by identity with the slot (which the collector
+/// rewrites). This is what `JsHeap.runtimeContextGet` lowers to. The load width is
+/// the only thing that tells the backend whether the local is a GC root: W32 is a
+/// (compressed) heap ref and is rooted; W64 is raw bits and is not, so a W64 copy
+/// keeps the pre-collection address. `runtimeContextGet` used to emit the W64 form
+/// - the iteration protocol's done sentinel went stale that way - and must emit W32.
+/// Returns local - slot: 0 when the local followed the object.
+let private contextSlotLocalAcrossGc (localWidth: Width) =
+    let slotOffset =
+        Js.IR.RuntimeContextLayout.RuntimeContextHeapSlotsBase
+        + Js.QuoteLang.CoroutineLayout.ContextSlot.protocolArg0 * 8L
+    LetJsNewArray(0, [Lit (smi 5L)],
+        LetPrim(1, LowBuiltin "CtxPtr", [],
+            LetPtrAdd(2, Vreg 1, Lit slotOffset,
+                Store(W64, Vreg 2, Vreg 0,
+                    LetLoad(3, localWidth, Vreg 2,
+                        setAllocEndToCurrent
+                            (LetJsNewArray(4, [Lit (smi 6L)],
+                                LetPrim(5, LowBuiltin "CtxPtr", [],
+                                    LetPtrAdd(6, Vreg 5, Lit slotOffset,
+                                        LetLoad(7, W32, Vreg 6,
+                                            Store(W64, Vreg 6, Lit 0L,
+                                                LetPrim(8, LowOp (ISub W64), [Vreg 3; Vreg 7],
+                                                    Return(Vreg 8)))))))))))))
+
+let private testContextSlotValueLocalRootedAcrossGc () =
+    let name = "context-slot-local-w32-rooted"
+    let run = runLow name (contextSlotLocalAcrossGc W32)
+    requireGc name run
+    requireEq name 0L run.Result
+    require (run.Diag.MaxRootSlots = 1)
+        (sprintf "%s: the W32 local must be the one live root, max=%d" name run.Diag.MaxRootSlots)
+    printOk name run
+
+let private testContextSlotValueRawLoadGoesStale () =
+    let name = "context-slot-local-w64-is-raw"
+    let run = runLow name (contextSlotLocalAcrossGc W64)
+    requireGc name run
+    require (run.Result <> 0L)
+        (sprintf "%s: a W64 load is raw by the backend's rule and should not have been relocated" name)
+    require (run.Diag.MaxRootSlots = 0)
+        (sprintf "%s: raw W64 load should not be rooted, max=%d" name run.Diag.MaxRootSlots)
+    printOk name run
+
 let private testFreshHeapRefStoreSkipsDestinationGuard () =
     let name = "fresh-heap-ref-store-shape"
     let arrayHeader = int64 (0x4204 ||| (1 <<< 16))
@@ -717,6 +762,8 @@ let runAll () =
         testDirectCallRawLoadReturnNotRooted ()
         testCalleeAggregateParamRootBeforeFieldGet ()
         testHeapRefFromAllocPtrRootedAcrossGc ()
+        testContextSlotValueLocalRootedAcrossGc ()
+        testContextSlotValueRawLoadGoesStale ()
         testFreshHeapRefStoreSkipsDestinationGuard ()
         testSharedGcTrampolineHelperShape ()
         testCompactBitmapFramePushShape ()

@@ -38,12 +38,12 @@ We do NOT follow any ABI (SysV, Windows, etc.). We have our own calling conventi
 
 - Build: `dotnet build app/App.fsproj`
 - Run tests: `dotnet run --project app/App.fsproj -- --test` — runs every suite and prints a gate summary; exit 0 only when all pass.
-  Baseline as of 2026-10-03 (exit 1): sim 258/262, chrome 51/51, dom-fixture 10/13, storage 44/44, jsruntime 384/386.
+  Baseline as of 2026-10-03 (exit 1): sim 258/262, chrome 51/51, dom-fixture 10/13, storage 44/44, jsruntime 386/388.
   A change must not lower any of these. Known failures: 4 CSS layout tests; 3 DOM fixtures for surface the thin DOM dropped
   (TextEncoder & co, getComputedStyle property access, canvas 2D); 2 named-write IC counter tests.
-- JS runtime only: `-- --jsruntime-test` (384/386). Await-OSR: `-- --await-osr-lazy-test`, `-- --await-osr-scaffold-test`.
-- Suspension conformance (generators, async, finally): `-- --suspend-conformance-test` — 262 cases checked against Node
-  (`tools/suspend-conformance-oracle.sh`). Baseline 2026-10-03: pass=236 xfail=26 skipped=0, exit 0. `JS_B4_SUSPEND_GC_STRESS=1` forces a collection at every suspend and resume. An xfail that starts
+- JS runtime only: `-- --jsruntime-test` (386/388). Await-OSR: `-- --await-osr-lazy-test`, `-- --await-osr-scaffold-test`.
+- Suspension conformance (generators, async, finally): `-- --suspend-conformance-test` — 271 cases checked against Node
+  (`tools/suspend-conformance-oracle.sh`). Baseline 2026-10-03: pass=245 xfail=26 skipped=0, exit 0. `JS_B4_SUSPEND_GC_STRESS=1` forces a collection at every suspend and resume. An xfail that starts
   passing fails the gate until its xfail mark is removed; see `docs/SUSPENSION-DESIGN.md`.
 - FCS (F# through the JIT backend): `experiments/fcs-renderer/sweep.sh` — must report 0 WRONG.
   The backend is generic: F#-specific builtins, inline emitters and optimizer passes live in `compiler/FSharp/` and

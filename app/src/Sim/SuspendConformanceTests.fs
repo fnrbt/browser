@@ -335,6 +335,22 @@ let cases : Case list =
     x "async-gen" "for-await-break-closes" """async function* g(){ try{ yield 1; yield 2 }finally{ log('closed') } } (async function(){ for await (var x of g()){ log(x); break } log('end') })()""" "1,closed,end"
     x "async-gen" "ag-object-method" """var o={async *g(){ yield 1 }}; o.g().next().then(function(r){log(r.value)})""" "1"
     x "async-gen" "yield-star-async" """async function* i(){yield 1;yield 2} async function* o(){ yield* i(); yield 3 } (async function(){ var a=[]; for await(var x of o()) a.push(x); log(a.join('+'))})()""" "1+2+3"
+
+    // ---- engine-correctness regressions (expectations from Node) ----
+    // A value a QuoteLang runtime read from a runtime-context slot into a local (the
+    // iteration protocol's done sentinel) has to stay a GC root across next().
+    c "gc-roots" "spread-gc-inside-next" """function* g(){ yield 1; gc(); yield 2; gc() } log([...g()].join('+'))""" "1+2"
+    c "gc-roots" "destructure-rest-gc-inside-next" """function* g(){ yield 1; gc(); yield 2; gc() } var [a,...r]=g(); log(a+'|'+r.join('+'))""" "1|2"
+    c "gc-roots" "array-from-gc-inside-next" """function* g(){ yield 1; gc(); yield 2; gc() } log(Array.from(g(),function(v){ gc(); return v*10 }).join('+'))""" "10+20"
+    // An exception leaving a function called through the protected-call trampoline
+    // (a promise reaction, an executor) unwinds to the trampoline; nothing after the
+    // throw runs, in the thrower or in its callers.
+    c "protected-call" "throw-does-not-resume-thrower" """Promise.resolve().then(function(){ log('a'); throw 'x'; log('after-throw') }).catch(function(e){ log('rej '+e) })""" "a,rej x"
+    c "protected-call" "throw-in-nested-callee" """function a(){ log('a'); throw 'x'; log('after-throw') } Promise.resolve().then(function(){ a(); log('after-call') }).then(function(){ log('fulfilled') }, function(e){ log('rej '+e) })""" "a,rej x"
+    c "protected-call" "finally-runs-then-unwinds" """function a(){ try{ throw 'x' }finally{ log('fin') } log('after-try') } Promise.resolve().then(function(){ a(); log('after-call') }).catch(function(e){ log('rej '+e) })""" "fin,rej x"
+    c "protected-call" "executor-throw" """new Promise(function(res,rej){ log('e'); throw 'x'; log('after-throw') }).catch(function(e){ log('rej '+e) })""" "e,rej x"
+    c "protected-call" "generator-throws-in-reaction" """function* g(){ yield 1; throw 'boom' } Promise.resolve().then(function(){ var it=g(); it.next(); it.next(); log('after') }).catch(function(e){ log('rej '+e); })""" "rej boom"
+    c "protected-call" "gc-then-throw-in-reaction" """function a(o){ gc(); throw o.m; } var k={m:'x'}; Promise.resolve().then(function(){ var keep={v:'kept'}; try{ a(k) }catch(e){ gc(); log(e+':'+keep.v) } a(k); log('after-call') }).catch(function(e){ gc(); log('rej '+e+':'+k.m) })""" "x:kept,rej x:x"
   ]
 
 // ---------------------------------------------------------------------------

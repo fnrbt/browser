@@ -4351,6 +4351,19 @@ let runAll () =
         "__strict_promise_catch_result"
         "bad"
 
+    // An exception that leaves a function called through fn_apply_protected (here a
+    // promise reaction) must unwind to the protected caller. It used to return into
+    // the code after the `throw` (baseline) or after the throwing call (optimizing).
+    testStrictBaselineV4GlobalAfterRun "strict v4 protected call: throw does not resume the thrower"
+        "globalThis.__pt_b4 = ''; function a() { globalThis.__pt_b4 = globalThis.__pt_b4 + 'a'; throw 'x'; globalThis.__pt_b4 = globalThis.__pt_b4 + '!after-throw'; } Promise.resolve(0).then(function() { a(); globalThis.__pt_b4 = globalThis.__pt_b4 + '!after-call'; }).then(function() { globalThis.__pt_b4 = globalThis.__pt_b4 + ':fulfilled'; }, function(e) { globalThis.__pt_b4 = globalThis.__pt_b4 + ':rejected ' + e; });"
+        "__pt_b4"
+        "a:rejected x"
+
+    testGlobalAfterRun "protected call: throw unwinds past the throwing call (optimizing tier)"
+        "globalThis.__pt_hl = ''; function a(n) { globalThis.__pt_hl = globalThis.__pt_hl + 'a'; if (n > 0) { throw 'x'; } return n; } Promise.resolve(1).then(function(n) { a(n); globalThis.__pt_hl = globalThis.__pt_hl + '!after-call'; }).then(function() { globalThis.__pt_hl = globalThis.__pt_hl + ':fulfilled'; }, function(e) { globalThis.__pt_hl = globalThis.__pt_hl + ':rejected ' + e; });"
+        "__pt_hl"
+        "a:rejected x"
+
     testStrictBaselineV4GlobalAfterRun "strict v4 Promise handler throw rejects child"
         "Promise.resolve('start').then(function() { throw new Error('boom'); }).catch(function(e) { globalThis.__strict_promise_throw_result = e && e.message; });"
         "__strict_promise_throw_result"
