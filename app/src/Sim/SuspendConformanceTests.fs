@@ -278,6 +278,107 @@ let cases : Case list =
     c "plain-finally" "break-and-return-exits-of-one-try" """function f(n){ for(var i=0;i<3;i++){ try{ if(i==n) return 'r'+i; if(i==1) break; if(i==0) continue; log('b'+i) }finally{ log('f'+i) } } return 'end' } log(f(0)); log(f(5)); log(f(1))""" "f0,r0,f0,f1,end,f0,f1,r1"
     c "plain-finally" "throw-in-catch-without-binding" """function f(){ try{ throw 'a' }catch{ throw 'b' }finally{ log('fin') } } try{ f() }catch(e){ log(e) }""" "fin,b"
 
+    // ---- ordinary (non-suspending) JavaScript: closures, this, parameters, destructuring, labels,
+    //      switch, loops, accessors, operators, try/catch (added with the HL-tier mode; expectations from Node) ----
+    c "plain-closure" "counter-and-independent-instances" """function mk(){ var n=0; return function(){ return ++n } } var c=mk(); c(); log(c()); var d=mk(); log(d()); log(c())""" "2,1,3"
+    c "plain-closure" "var-captured-in-loop-is-shared" """var fs=[]; for(var i=0;i<3;i++){ fs.push(function(){ return i }) } log(fs.map(function(f){ return f() }).join('+'))""" "3+3+3"
+    c "plain-closure" "let-captured-per-iteration" """var fs=[]; for(let i=0;i<3;i++){ fs.push(function(){ return i }) } log(fs.map(function(f){ return f() }).join('+'))""" "0+1+2"
+    c "plain-closure" "two-closures-share-one-variable" """function mk(){ var v=1; return {inc:function(){ v+=10 }, get:function(){ return v }} } var o=mk(); o.inc(); o.inc(); log(o.get())""" "21"
+    c "plain-closure" "hoisted-inner-functions" """log(f()); function f(){ return g()+h(2); function g(){ return 'g' } function h(n){ return n*2 } }""" "g4"
+    c "plain-closure" "recursion-and-mutual-recursion" """function fib(n){ return n<2?n:fib(n-1)+fib(n-2) } function ev(n){ return n==0?true:od(n-1) } function od(n){ return n==0?false:ev(n-1) } log(fib(15)); log(ev(10)); log(od(7))""" "610,true,true"
+    c "plain-closure" "three-level-capture" """function a(x){ return function(y){ return function(z){ x++; return x+y+z } } } var f=a(1)(10); log(f(100)); log(f(100))""" "112,113"
+    c "plain-closure" "iife-and-captured-parameter" """var r=(function(a,b){ var t=a; a=b; b=t; return function(){ return a+':'+b } })(1,2); log(r())""" "2:1"
+    c "plain-closure" "named-function-expression-self-reference" """var f=function fact(n){ return n<=1?1:n*fact(n-1) }; var g=f; f=null; log(g(5))""" "120"
+    c "plain-this" "method-call-and-detached" """var o={k:'K', m:function(){ return this.k }}; log(o.m()); var d=o.m; globalThis.k='G'; log(d()); log((0,o.m)())""" "K,G,G"
+    c "plain-this" "call-apply-bind" """function f(a,b){ return this.p+a+b } log(f.call({p:'c'},1,2)); log(f.apply({p:'a'},[3,4])); var b=f.bind({p:'b'},5); log(b(6)); log(b.call({p:'x'},7))""" "c12,a34,b56,b57"
+    c "plain-this" "arrow-captures-lexical-this" """var o={k:'K', m:function(){ var a=()=>this.k; var inner={k:'I', run:a}; return inner.run()+[1].map(()=>this.k).join('') }}; log(o.m())""" "KK"
+    c "plain-this" "constructor-and-prototype" """function P(n){ this.n=n } P.prototype.get=function(){ return 'p'+this.n }; var a=new P(1), b=new P(2); log(a.get()+b.get()); log(a instanceof P); log(a.constructor===P); log(Object.getPrototypeOf(a)===P.prototype)""" "p1p2,true,true,true"
+    c "plain-this" "constructor-returning-object" """function A(){ this.x=1; return {x:2} } function B(){ this.x=1; return 5 } log(new A().x); log(new B().x)""" "2,1"
+    c "plain-this" "class-fields-methods-static" """class A{ constructor(n){ this.n=n } get(){ return this.n } static make(n){ return new A(n*2) } } log(new A(3).get()); log(A.make(3).get()); log(typeof A)""" "3,6,function"
+    c "plain-this" "class-inheritance-and-super" """class A{ constructor(n){ this.n=n } who(){ return 'A'+this.n } } class B extends A{ constructor(n){ super(n+1); this.m=n } who(){ return 'B'+this.m+'>'+super.who() } } var b=new B(1); log(b.who()); log(b instanceof A); log(b instanceof B)""" "B1>A2,true,true"
+    c "plain-this" "method-on-prototype-chain" """var base={hi:function(){ return 'hi '+this.name }}; var o=Object.create(base); o.name='o'; log(o.hi()); log(Object.prototype.hasOwnProperty.call(o,'hi'))""" "hi o,false"
+    c "plain-params" "plain-rest-parameters" """function f(a,...r){ return a+':'+r.length+':'+r.join('|') } log(f(1)); log(f(1,2,3)); log(((...xs)=>xs.length)(1,2,3,4))""" "1:0:,1:2:2|3,4"
+    c "plain-params" "plain-default-parameters" """function f(a,b=a+1,c=b*2){ return a+','+b+','+c } log(f(1)); log(f(1,5)); log(f(1,undefined,9)); log(f(1,null))""" "1,2,4,1,5,10,1,2,9,1,null,0"
+    c "plain-params" "default-evaluated-per-call" """var n=0; function f(x=++n){ return x } f(); f(7); log(f()); log(n)""" "2,2"
+    c "plain-params" "arguments-object" """function f(a){ return arguments.length+':'+arguments[1]+':'+Array.prototype.slice.call(arguments).join('|') } log(f(1,2,3)); log(f())""" "3:2:1|2|3,0:undefined:"
+    c "plain-params" "missing-and-extra-arguments" """function f(a,b,c){ return String(a)+String(b)+String(c) } log(f(1)); log(f(1,2,3,4))""" "1undefinedundefined,123"
+    c "plain-destructure" "object-pattern-defaults-rename-nested" """var {a,b:bb,c=3,d:{e,f=6}}={a:1,b:2,d:{e:5}}; log([a,bb,c,e,f].join('+'))""" "1+2+3+5+6"
+    c "plain-destructure" "array-pattern-swap-holes-rest" """var x=1,y=2; [x,y]=[y,x]; log(x+':'+y); var [p,,q=9,...r]=[1,2,undefined,4,5]; log(p+':'+q+':'+r.join('|'))""" "2:1,1:9:4|5"
+    c "plain-destructure" "parameter-patterns" """function f({a,b=2},[c,d]=[3,4]){ return a+b+c+d } log(f({a:1})); log(f({a:1,b:10},[20,30])); var g=({x},[y,z])=>x+y+z; log(g({x:1},[2,3]))""" "10,61,6"
+    c "plain-destructure" "assignment-to-members-and-object-rest" """var o={}; ({a:o.x,b:o['y']}={a:1,b:2}); log(o.x+':'+o.y); var {k,...others}={k:1,m:2,n:3}; log(k+':'+Object.keys(others).sort().join('|'))""" "1:2,1:m|n"
+    c "plain-label" "labeled-break-nested-loops" """var o=[]; outer: for(var i=0;i<3;i++){ for(var j=0;j<3;j++){ if(i==1&&j==1) break outer; o.push(i+''+j) } } log(o.join('+')); log(i+':'+j)""" "00+01+02+10,1:1"
+    c "plain-label" "labeled-continue-nested-loops" """var o=[]; outer: for(var i=0;i<3;i++){ for(var j=0;j<3;j++){ if(j==1) continue outer; o.push(i+''+j) } o.push('never') } log(o.join('+'))""" "00+10+20"
+    c "plain-label" "labeled-block-break" """var o=[]; blk: { o.push('a'); if(o.length) break blk; o.push('no') } o.push('b'); log(o.join('+'))""" "a+b"
+    c "plain-label" "unlabeled-break-inside-labeled-block-in-loop" """var o=[]; for(var i=0;i<3;i++){ blk: { if(i==1) break; o.push('in'+i) } o.push('after'+i) } log(o.join('+'))""" "in0+after0"
+    c "plain-label" "labeled-continue-in-while-and-do" """var o=[]; var i=0; a: while(i<3){ i++; var j=0; do{ j++; if(j==2) continue a; o.push(i+''+j) }while(j<3) } log(o.join('+'))""" "11+21+31"
+    c "plain-switch" "fallthrough-and-default" """function f(x){ var o=[]; switch(x){ case 1: o.push('one'); case 2: o.push('two'); break; case 3: o.push('three'); default: o.push('dflt') } return o.join('+') } log(f(1)); log(f(2)); log(f(3)); log(f(9))""" "one+two,two,three+dflt,dflt"
+    c "plain-switch" "default-in-the-middle" """function f(x){ var o=[]; switch(x){ case 1: o.push('one'); break; default: o.push('dflt'); case 2: o.push('two') } return o.join('+') } log(f(1)); log(f(2)); log(f(9))""" "one,two,dflt+two"
+    c "plain-switch" "strict-matching-and-expression-cases" """function f(x){ switch(x){ case '1': return 'str'; case 1: return 'num'; case 1+1: return 'two'; case null: return 'null' } return 'none' } log(f(1)); log(f('1')); log(f(2)); log(f(null)); log(f(undefined))""" "num,str,two,null,none"
+    c "plain-switch" "continue-inside-switch-in-loop" """var o=[]; for(var i=0;i<4;i++){ switch(i){ case 1: continue; case 2: break; default: o.push('d'+i) } o.push('a'+i) } log(o.join('+'))""" "d0+a0+a2+d3+a3"
+    c "plain-switch" "return-and-nested-switch" """function f(a,b){ switch(a){ case 1: switch(b){ case 1: return 'x'; default: break } return 'y'; default: return 'z' } } log(f(1,1)+f(1,2)+f(2,1))""" "xyz"
+    c "plain-switch" "case-tests-evaluated-lazily-in-order" """var o=[]; function t(v){ o.push('t'+v); return v } switch(2){ case t(1): o.push('b1'); break; case t(2): o.push('b2'); break; case t(3): o.push('b3') } log(o.join('+'))""" "t1+t2+b2"
+    c "plain-loop" "for-continue-runs-update" """var o=[]; for(var i=0;i<5;i++){ if(i%2) continue; o.push(i) } log(o.join('+')); log(i)""" "0+2+4,5"
+    c "plain-loop" "while-and-do-while-break-continue" """var o=[]; var i=0; while(true){ i++; if(i==2) continue; if(i>4) break; o.push(i) } var j=0; do{ j++; if(j==2) continue; o.push('d'+j) }while(j<3); log(o.join('+'))""" "1+3+4+d1+d3"
+    c "plain-loop" "nested-loops-inner-break-only" """var o=[]; for(var i=0;i<3;i++){ for(var j=0;j<3;j++){ if(j>i) break; o.push(i+''+j) } } log(o.join('+'))""" "00+10+11+20+21+22"
+    c "plain-loop" "for-in-own-and-inherited" """var p={inh:1}; var o=Object.create(p); o.a=1; o.b=2; var ks=[]; for(var k in o) ks.push(k); log(ks.join('+')); var arr=[]; for(var i in {x:1,y:2}) arr.push(typeof i+i); log(arr.join('+'))""" "a+b+inh,stringx+stringy"
+    c "plain-loop" "for-with-empty-clauses-and-multiple-vars" """var o=[]; for(var i=0,j=10;;i++,j--){ if(i>=j) break; if(i==1) continue; o.push(i+':'+j) } log(o.length+':'+o[0]+':'+o[3])""" "4:0:10:4:6"
+    c "plain-loop" "for-of-plain-array-break-continue" """var o=[]; for(var v of [1,2,3,4,5]){ if(v==2) continue; if(v==4) break; o.push(v) } log(o.join('+')); for(const ch of 'ab') o.push(ch); log(o.join('+'))""" "1+3,1+3+a+b"
+    c "plain-loop" "for-of-in-function-with-return" """function find(a,p){ for(var v of a){ if(p(v)) return v } return 'none' } log(find([1,2,3],function(v){ return v>1 })); log(find([],function(){ return true }))""" "2,none"
+    c "plain-accessor" "object-literal-getter-setter" """var o={_v:1, get v(){ return this._v*2 }, set v(x){ this._v=x+1 }}; log(o.v); o.v=10; log(o.v); o.v+=1; log(o._v)""" "2,22,24"
+    c "plain-accessor" "class-getter-setter" """class A{ constructor(){ this._n=1 } get n(){ return 'g'+this._n } set n(v){ this._n=v*2 } } var a=new A(); log(a.n); a.n=4; log(a.n)""" "g1,g8"
+    c "plain-accessor" "define-property-accessor-and-inheritance" """var calls=[]; var p={}; Object.defineProperty(p,'x',{get:function(){ calls.push('get'); return 7 }, set:function(v){ calls.push('set'+v) }, configurable:true}); var c=Object.create(p); log(c.x); c.x=3; log(Object.keys(c).length); log(calls.join('+'))""" "7,0,get+set3"
+    c "plain-expr" "short-circuit-side-effects" """var o=[]; function t(v,n){ o.push(n); return v } t(0,'a')&&t(1,'b'); t(1,'c')||t(1,'d'); t(null,'e')??t(1,'f'); t(0,'g')??t(1,'h'); log(o.join('+')); log((0||'x')+(1&&'y')+(null??'z')+(0??'w'))""" "a+c+e+f+g,xyz0"
+    c "plain-expr" "compound-assignment-and-increments" """var o={n:1,a:[1,2]}; o.n+=2; o.n*=3; o.a[1]-=5; var i=0; var a=i++ + ++i; var k='n'; o[k]++; --o.a[0]; log([o.n,o.a.join('|'),i,a].join('+')); var u; u??=5; var z=0; z||=7; var w=1; w&&=9; log(u+':'+z+':'+w)""" "10+0|-3+2+2,5:7:9"
+    c "plain-expr" "conditional-comma-typeof-void" """var x=5; log(x>3?(x>4?'a':'b'):'c'); log((1,2,3)); log(typeof undeclaredName); log(typeof null+typeof function(){}+typeof 1+typeof 's'+typeof undefined+typeof {}); log(void 0)""" "a,3,undefined,objectfunctionnumberstringundefinedobject,undefined"
+    c "plain-expr" "delete-in-instanceof" """var o={a:1,b:2}; log(delete o.a); log('a' in o); log('b' in o); log([] instanceof Array); log({} instanceof Array); log(Object.keys(o).join())""" "true,false,true,true,false,b"
+    c "plain-expr" "arithmetic-and-bitwise" """log(7%3); log(-7%3); log(2**10); log(7/2); log(5&3); log(5|3); log(5^3); log(~5); log(1<<4); log(-16>>2); log(-16>>>28); log(0.1+0.2==0.3); log(1/0); log(0/0)""" "1,-1,1024,3.5,1,7,6,-6,16,-4,15,false,Infinity,NaN"
+    c "plain-expr" "equality-and-relational" """log(1=='1'); log(1==='1'); log(null==undefined); log(null===undefined); log(NaN==NaN); log('a'<'b'); log('10'<'9'); log(10<9); log('10'<9); log(1+'2'); log('3'*'4')""" "true,false,true,false,false,true,true,false,false,12,12"
+    c "plain-expr" "template-optional-chaining-spread" """var o={a:{b:[1,2]}}; log(`x${o.a.b[1]}y${1+1}`); log(o.z?.b); log(o.a?.b?.[0]); log(o.f?.()); function s(a,b,c){ return a+b+c } log(s(...[1,2],3)); log([0,...[1,2],3].join('')); var c={...o,k:1}; log(Object.keys(c).sort().join())""" "x2y2,undefined,1,undefined,6,0123,a,k"
+    c "plain-expr" "evaluation-order-of-call-and-member" """var o=[]; function t(n){ o.push(n); return n } var obj={f:function(a,b){ return a+b }}; (t('obj'),obj)[(t('key'),'f')](t(1),t(2)); var arr=[]; arr[t(0)]=t('rhs'); log(o.join('+'))""" "obj+key+1+2+0+rhs"
+    c "plain-expr" "object-literal-forms" """var k='dyn'; var v=5; var o={v, [k+'1']:1, m(){ return this.v }, 'q r':2, 3:'three'}; log(o.v+':'+o.dyn1+':'+o.m()+':'+o['q r']+':'+o[3]); log(Object.keys(o).sort().join('|'))""" "5:1:5:2:three,3|dyn1|m|q r|v"
+    c "plain-try" "catch-thrown-value-and-error-object" """try{ throw 'v' }catch(e){ log(e) } try{ throw new Error('m') }catch(e){ log(e.message+':'+(e instanceof Error)) } log('end')""" "v,m:true,end"
+    c "plain-try" "runtime-type-errors" """try{ var und=undefined; und.x }catch(e){ log(e instanceof TypeError) } try{ null() }catch(e){ log(e instanceof TypeError) } try{ (void 0).f() }catch(e){ log(e instanceof TypeError) }""" "true,true,true"
+    c "plain-try" "throw-in-callee-caught-in-caller" """function a(){ throw 'deep' } function b(){ a(); log('no') } function c(){ try{ b() }catch(e){ return 'c:'+e } } log(c()); log(c())""" "c:deep,c:deep"
+    c "plain-try" "nested-catch-and-rethrow" """try{ try{ throw 'a' }catch(e){ log('in '+e); throw e+'b' } }catch(e2){ log('out '+e2) } log('end')""" "in a,out ab,end"
+    c "plain-try" "catch-parameter-scope" """var e='outer'; try{ throw 'inner' }catch(e){ log(e); var v='hoisted' } log(e); log(v);""" "inner,outer,hoisted"
+    c "plain-try" "break-continue-return-out-of-try-catch" """function f(){ var o=[]; for(var i=0;i<4;i++){ try{ if(i==0) continue; if(i==2) break; o.push('t'+i) }catch(e){ o.push('no') } } try{ return o.join('+') }catch(e){} } log(f()); try{ throw 'after' }catch(e){ log(e) }""" "t1,after"
+    c "plain-try" "handler-chain-intact-after-many-exits" """function g(n){ for(var i=0;i<n;i++){ try{ try{ if(i%3==0) continue; if(i==7) break; if(i==5) throw 'x' }catch(e){ continue } }catch(e){ } } return i } log(g(9)); function h(){ try{ try{ return 'h' }catch(e){} }catch(e){} } log(h()); try{ throw 'still caught' }catch(e){ log(e) }""" "7,h,still caught"
+    c "plain-try" "exception-through-native-callback" """try{ [1,2,3].forEach(function(v){ if(v==2) throw 'cb'+v }) }catch(e){ log(e) } try{ [3,1,2].sort(function(){ throw 'cmp' }) }catch(e){ log(e) } log('end')""" "cb2,cmp,end"
+    c "plain-try" "catch-in-loop-resumes" """var o=[]; for(var i=0;i<3;i++){ try{ if(i==1) throw 'e'; o.push('ok'+i) }catch(e){ o.push('c'+i) } } log(o.join('+'))""" "ok0+c1+ok2"
+    c "plain-finally" "finally-normal-completion-in-loop" """var o=[]; for(var i=0;i<2;i++){ try{ o.push('t'+i) }finally{ o.push('f'+i) } } log(o.join('+'))""" "t0+f0+t1+f1"
+    c "plain-finally" "throw-through-two-finallies-preserves-value" """function f(){ try{ try{ throw {tag:'T'} }finally{ log('in') } }finally{ log('out') } } try{ f() }catch(e){ log(e.tag) }""" "in,out,T"
+    c "plain-finally" "runtime-error-through-finally" """function f(){ try{ null.x }finally{ log('fin') } } try{ f() }catch(e){ log(e instanceof TypeError) }""" "fin,true"
+    c "plain-finally" "callee-throw-through-caller-finally" """function t(){ throw 'callee' } function f(){ try{ t() }finally{ log('fin') } } try{ f() }catch(e){ log(e) }""" "fin,callee"
+    c "plain-finally" "finally-return-swallows-throw" """function f(){ try{ throw 'x' }finally{ return 'fin' } } log(f())""" "fin"
+    c "plain-finally" "continue-in-finally-swallows-return" """function f(){ var o=[]; for(var i=0;i<2;i++){ try{ return 'r' }finally{ o.push(i); continue } } return o.join('+') } log(f())""" "0+1"
+    c "plain-finally" "finally-in-switch-in-loop-with-labels" """var o=[]; a: for(var i=0;i<3;i++){ switch(i){ case 0: try{ continue a }finally{ o.push('f0') } case 1: try{ break }finally{ o.push('f1') } default: try{ break a }finally{ o.push('f2') } } o.push('after'+i) } log(o.join('+'))""" "f0+f1+after1+f2"
+    c "plain-finally" "nested-functions-each-with-finally" """function inner(){ try{ return 'i' }finally{ log('inner fin') } } function outer(){ try{ return inner()+'o' }finally{ log('outer fin') } } log(outer())""" "inner fin,outer fin,io"
+    c "plain-finally" "catch-param-visible-finally-sees-updates" """function f(){ var s=''; try{ throw 'e' }catch(x){ s+=x; return s }finally{ s+='F'; log(s) } } log(f())""" "eF,e"
+    c "plain-finally" "three-nested-finallies-break-to-middle-label" """var o=[]; a: { try{ b: { try{ try{ break b }finally{ o.push(1) } }finally{ o.push(2) } o.push('no') } o.push('mid') }finally{ o.push(3) } } log(o.join('+'))""" "1+2+mid+3"
+
+    // ---- known gaps in ordinary JS, tracked here instead of in a report (expectations from Node).
+    //      Not fixed yet; each is xfail on the tier(s) where it fails, with the observed failure. ----
+    // baseline: got 'undefined,undefined,undefined'
+    x "plain-baseline-gaps" "function-length-property" """function f3(a,b,c){} log(f3.length); log((function(){}).length); log(((a,b)=>0).length)""" "3,0,2"
+    // baseline: got 'n|m'
+    x "plain-baseline-gaps" "object-rest-key-order" """var {k,...others}={k:1,m:2,n:3}; log(Object.keys(others).join('|'))""" "m|n"
+    // baseline: got 'b,k,a'
+    x "plain-baseline-gaps" "object-spread-key-order" """var src={a:1,b:2}; var c={...src,k:1}; log(Object.keys(c).join())""" "a,b,k"
+    // baseline: got 'sv|q r|dyn1|3|m'
+    x "plain-baseline-gaps" "object-literal-key-order-with-integer-keys" """var dk='dyn'; var sv=5; var o={sv, [dk+'1']:1, m(){ return 1 }, 'q r':2, 3:'three'}; log(Object.keys(o).join('|'))""" "3|sv|dyn1|m|q r"
+    // baseline: got 'string0+string1+stringconstructor'
+    x "plain-baseline-gaps" "for-in-over-array-yields-only-indices" """var seen=[]; for(var i in ['x','y']) seen.push(typeof i+i); log(seen.join('+'))""" "string0+string1"
+    // baseline: got 'function() { [native code] }'
+    x "plain-baseline-gaps" "class-static-getter" """class SG{ static get S(){ return 'static' } } log(SG.S)""" "static"
+    // baseline: got '[object Array],a[object Array]'
+    x "plain-baseline-gaps" "array-to-string-in-concatenation" """log([1,2]+''); log('a'+[3,[4,5]])""" "1,2,a3,4,5"
+    // passes on baseline; HL tier only (see HlTierExpectations)
+    c "plain-baseline-gaps" "undeclared-name-throws-reference-error" """try{ notDefinedAnywhere; log('no') }catch(e){ log(e instanceof ReferenceError) }""" "true"
+    // baseline: parse error: Expected exception variable name
+    x "plain-baseline-gaps" "destructured-catch-parameter" """try{ throw {a:1} }catch({a}){ log(a) }""" "1"
+    // baseline: parse error: Expected parameter name after ...
+    x "plain-baseline-gaps" "rest-element-pattern-parameter" """var g=({x},...[y,z])=>x+y+z; log(g({x:1},2,3))""" "6"
+
     // ---- async functions ----
     c "async" "return-resolves" """async function f(){return 5} f().then(function(v){log('v'+v)})""" "v5"
     xo "async" "throw-rejects" """async function f(){throw 'bad'} f().then(null,function(e){log('rej '+e)})""" "rej bad"
@@ -452,6 +553,130 @@ let cases : Case list =
     c "protected-call" "gc-then-throw-in-reaction" """function a(o){ gc(); throw o.m; } var k={m:'x'}; Promise.resolve().then(function(){ var keep={v:'kept'}; try{ a(k) }catch(e){ gc(); log(e+':'+keep.v) } a(k); log('after-call') }).catch(function(e){ gc(); log('rej '+e+':'+k.m) })""" "x:kept,rej x:x"
   ]
 
+/// Expectations of the HL/CPS tier (`SUSPEND_TIER=hl`), kept apart from the case table: the
+/// table's own marks (Xfail, XfailOsr, SkipOsr, ...) describe the baseline tier and are
+/// ignored in HL mode. A case this module says nothing about is expected to pass.
+/// `HlXfail` cases run and must fail (an unexpected pass fails the gate). `HlSkip` cases
+/// crash the process, hang, or are not deterministic on this tier and are never executed
+/// by default (`SUSPEND_RUN_SKIPPED=1` runs them).
+module HlTierExpectations =
+    type HlStatus =
+        | HlXfail of reason: string
+        | HlSkip of reason: string
+
+    /// Suspension is baseline-only by owner decision: the HL front-end refuses every
+    /// generator and async function ("suspendable function on HL tier: unsupported").
+    let unsupportedSuspension = "suspendable function on HL tier: unsupported (suspension is baseline-only)"
+
+    /// Categories in which every case declares a suspendable function.
+    let suspensionCategories =
+        set [ "gen-basic"; "gen-state"; "sent-values"; "control-flow"; "try-gen"; "gen-gc"; "yield-star"
+              "async"; "async-gc"; "async-gen"; "ordering"; "mixed" ]
+
+    /// Cases outside those categories, by name.
+    let table : (string * HlStatus) list =
+      [
+        yield! [ "function-length-property" ]
+               |> List.map (fun name -> name, HlXfail "same gap as on baseline; observed: got 'undefined,undefined,undefined', expected '3,0,2'")
+        yield! [ "object-rest-key-order"
+                 "assignment-to-members-and-object-rest"
+                 "delete-in-instanceof" ]
+               |> List.map (fun name -> name, HlXfail "'delete obj.name' (also object rest patterns): builtin obj_delete_by_name has no implementation (observed: Invalid primop: LowBuiltin obj_delete_by_name with 2 args)")
+        yield! [ "object-spread-key-order" ]
+               |> List.map (fun name -> name, HlXfail "same gap as on baseline; observed: got 'b,k,a', expected 'a,b,k'")
+        yield! [ "object-literal-key-order-with-integer-keys" ]
+               |> List.map (fun name -> name, HlXfail "same gap as on baseline; observed: got 'q r|dyn1|3|m|sv', expected '3|sv|dyn1|m|q r'")
+        yield! [ "for-in-over-array-yields-only-indices" ]
+               |> List.map (fun name -> name, HlXfail "same gap as on baseline; observed: got 'string0+string1+stringconstructor', expected 'string0+string1'")
+        yield! [ "class-static-getter" ]
+               |> List.map (fun name -> name, HlXfail "same gap as on baseline; observed: got 'function() { [native code] }', expected 'static'")
+        yield! [ "array-to-string-in-concatenation" ]
+               |> List.map (fun name -> name, HlXfail "same gap as on baseline; observed: got '[object Array],a[object Array]', expected '1,2,a3,4,5'")
+        yield! [ "undeclared-name-throws-reference-error" ]
+               |> List.map (fun name -> name, HlXfail "reading an undeclared name yields undefined instead of throwing ReferenceError on the HL tier (observed: 'no')")
+        yield! [ "destructured-catch-parameter" ]
+               |> List.map (fun name -> name, HlXfail "same gap as on baseline; observed: error: Expected exception variable name")
+        yield! [ "rest-element-pattern-parameter" ]
+               |> List.map (fun name -> name, HlXfail "same gap as on baseline; observed: error: Expected parameter name after ...")
+        // A suspendable function in a category that is not uniformly suspending (44).
+        yield! [ "spread-long-generator"
+                 "spread-generator-collecting-twice-per-step"
+                 "for-of-generator"
+                 "for-of-break-calls-return"
+                 "spread"
+                 "destructuring-closes"
+                 "array-from"
+                 "for-of-infinite-break"
+                 "for-of-infinite-break-closes"
+                 "destructure-infinite"
+                 "for-of-return-closes"
+                 "for-of-continue"
+                 "for-of-is-lazy"
+                 "for-of-throw-closes"
+                 "map-from-generator"
+                 "spread-call"
+                 "for-of-return-closes-before-later-values"
+                 "for-of-throw-closes-before-later-values"
+                 "for-of-break-in-nested-try-finally"
+                 "for-of-inside-try-finally-break-and-return"
+                 "labeled-continue-closes-inner-only"
+                 "labeled-break-closes-inner-then-outer"
+                 "nested-return-closes-inner-then-outer"
+                 "for-of-in-generator-suspends-mid-loop"
+                 "nested-for-of-in-generator-across-suspends"
+                 "for-of-destructuring-patterns"
+                 "destructuring-assignment-parameters-nested"
+                 "infinite-iterators-terminate"
+                 "own-iterator-on-array-instance"
+                 "local-Promise-binding"
+                 "global-Promise-replaced-after-define"
+                 "Promise-resolve-patched"
+                 "Promise-prototype-then-patched"
+                 "generator-unaffected-by-array-iterator"
+                 "yield-star-array-uses-patched-iterator"
+                 "generator-next-patched-direct-call"
+                 "for-of-uses-patched-next"
+                 "Promise-constructor-property-patched-await"
+                 "local-Promise-shadow-with-thenable"
+                 "global-Promise-deleted-during-run"
+                 "spread-gc-inside-next"
+                 "destructure-rest-gc-inside-next"
+                 "array-from-gc-inside-next"
+                 "generator-throws-in-reaction" ]
+               |> List.map (fun name -> name, HlXfail unsupportedSuspension)
+        yield! [ "large-arrays" ]
+               |> List.map (fun name -> name, HlSkip "not deterministic on the HL tier: Array.prototype.push past 65535 elements intermittently throws a TypeError (fails alone, can pass inside a full run)")
+        yield! [ "spread-nested-in-spread-under-gc"
+                 "arguments-object" ]
+               |> List.map (fun name -> name, HlXfail "no 'arguments' object on the HL tier (observed: Variable 'arguments' used but not defined)")
+        yield! [ "let-captured-per-iteration" ]
+               |> List.map (fun name -> name, HlXfail "a 'for (let ...)' header binding is one binding for the whole loop, not one per iteration (observed: '3+3+3')")
+        yield! [ "plain-rest-parameters" ]
+               |> List.map (fun name -> name, HlXfail "rest parameters are never materialised on the HL tier: FunDef.Rest is dropped after Core (observed: Variable 'r' used but not defined)")
+        yield! [ "for-in-own-and-inherited" ]
+               |> List.map (fun name -> name, HlXfail "property enumeration order is not insertion order for objects built on the HL tier (observed: 'b+a+inh,stringy+stringx')")
+        yield! [ "object-literal-getter-setter"
+                 "class-getter-setter"
+                 "define-property-accessor-and-inheritance" ]
+               |> List.map (fun name -> name, HlXfail "accessor properties (get/set) are returned raw, not invoked, by HL-tier property reads and writes (observed: '[object Object]')")
+        yield! [ "runtime-type-errors"
+                 "runtime-error-through-finally" ]
+               |> List.map (fun name -> name, HlSkip "segfault (exit 139): property read on a literal null/undefined lexically inside a try")
+      ]
+
+    let private byName = lazy (Map.ofList table)
+    let statusOf (category: string) (name: string) : HlStatus option =
+        match Map.tryFind name byName.Value with
+        | Some status -> Some status
+        | None when Set.contains category suspensionCategories -> Some (HlXfail unsupportedSuspension)
+        | None -> None
+    let validate (caseNames: string list) =
+        let known = Set.ofList caseNames
+        let listed = table |> List.map fst
+        if (listed |> List.distinct).Length <> listed.Length then failwith "duplicate names in HlTierExpectations"
+        for n in listed do
+            if not (Set.contains n known) then failwithf "HlTierExpectations names an unknown case: %s" n
+
 // ---------------------------------------------------------------------------
 // Runner
 // ---------------------------------------------------------------------------
@@ -520,32 +745,118 @@ let dumpCases (path: string) =
     System.IO.File.WriteAllText(path, sb.ToString())
     printfn "wrote %d cases to %s" cases.Length path
 
+/// Which tier compiles the cases. Baseline V4 is what page scripts run on and is the
+/// default. `SUSPEND_TIER=hl` compiles every case on the optimizing HL/CPS tier
+/// (JsIR -> HighLang -> Core -> CFG -> CPS -> LowIR), which has its own expectations
+/// (`HlTierExpectations`): the tiers legitimately differ in what they support.
+type Tier =
+    | Baseline
+    | Hl
+
+/// stderr tee: the compile log is the proof of which tier compiled a case.
+type private CompileLogTee(inner: System.IO.TextWriter) =
+    inherit System.IO.TextWriter()
+    let captured = System.Text.StringBuilder()
+    override _.Encoding = inner.Encoding
+    override _.Write(c: char) = lock captured (fun () -> captured.Append c |> ignore); inner.Write c
+    override _.Write(s: string) = lock captured (fun () -> captured.Append s |> ignore); inner.Write s
+    override _.Flush() = inner.Flush()
+    member _.Take() = lock captured (fun () -> let t = captured.ToString() in captured.Clear() |> ignore; t)
+
+/// What the compile log must show for a case compiled in HL mode: the HL/CPS branch was
+/// taken and the baseline compiler emitted nothing.
+let private hlTierViolation (log: string) (obs: Observed) : string option =
+    if log.Contains "[compile-baseline-v4]" || log.Contains "[baseline-v4]" || log.Contains "[page-baseline-v4]" then
+        Some "TIER VIOLATION: the baseline compiler ran in SUSPEND_TIER=hl mode"
+    else
+        match obs with
+        // A value was produced, so something compiled the script: it must have been HL/CPS.
+        | Value _ when not (log.Contains "[jsir-wrapper] branch=hl-cps") ->
+            Some "TIER VIOLATION: a result was produced without an HL/CPS compile in the compile log (SUSPEND_TIER=hl)"
+        // A failure before any compile (a parse error) proves nothing about the tier and is reported as itself.
+        | _ -> None
+
 let runAll () : bool =
-    // Page scripts run on baseline V4 (BrowserApp sets useBaselineJIT), and the unified
-    // suspension mechanism is baseline-native, so that is the only tier this gate measures.
-    let baseline = true
+    let tier =
+        match System.Environment.GetEnvironmentVariable "SUSPEND_TIER" with
+        | null | "" | "baseline" -> Baseline
+        | "hl" -> Hl
+        | other -> failwithf "SUSPEND_TIER=%s: expected 'baseline' (default) or 'hl'" other
     let discover = envOn "SUSPEND_ALL_RUN" // treat Xfail as Run: list what actually passes/fails
     let resetEach = envOn "SUSPEND_RESET"
     let filter = System.Environment.GetEnvironmentVariable "SUSPEND_FILTER"
+    // SUSPEND_CATEGORY=<substring>: only cases whose category contains it.
+    let categoryFilter = System.Environment.GetEnvironmentVariable "SUSPEND_CATEGORY"
+    // SUSPEND_FROM=<n>: skip the first n cases (inventory driver: resume after a crash/hang).
+    let fromIndex =
+        match System.Int32.TryParse(System.Environment.GetEnvironmentVariable "SUSPEND_FROM") with
+        | true, n when n > 0 -> n
+        | _ -> 0
     let timeoutSeconds =
         match System.Int32.TryParse(System.Environment.GetEnvironmentVariable "SUSPEND_CASE_TIMEOUT_S") with
         | true, n when n > 0 -> n
         | _ -> 30
     let names = cases |> List.map (fun k -> k.Name)
     if (names |> List.distinct).Length <> names.Length then failwith "duplicate case names in table"
+    HlTierExpectations.validate names
+    /// The status a case has in the mode being run. On the baseline tier the await-mode
+    /// marks resolve to the plain ones; on the HL tier the case table's marks do not apply
+    /// at all and `HlTierExpectations` decides.
+    let statusOf (k: Case) =
+        match tier with
+        | Baseline ->
+            let onActivations = Js.Compile.BaselineV4.suspendOnActivations ()
+            match k.Status with
+            | XfailOsr -> if onActivations then Run else Xfail
+            | SkipOsr reason -> if onActivations then Run else Skip reason
+            | other -> other
+        | Hl ->
+            match HlTierExpectations.statusOf k.Category k.Name with
+            | Some (HlTierExpectations.HlXfail _) -> Xfail
+            | Some (HlTierExpectations.HlSkip reason) -> Skip reason
+            | None -> Run
 
-    // Baseline setup mirrors the jsruntime testStrictBaselineV4 helper.
-    let keys = [| "JS_MANAGED_BOUNDARY_STRICT"; "JS_BASELINE_V4"; "JS_BASELINE_V4_FAIL_UNSUPPORTED" |]
+    // Baseline setup mirrors the jsruntime testStrictBaselineV4 helper. HL setup selects the
+    // optimizing entry (`compileWithFunctions` takes the HL/CPS branch only when
+    // JS_DIRECT_OPTIMIZING=1 and JS_BASELINE_V4 is unset).
+    let keys = [| "JS_MANAGED_BOUNDARY_STRICT"; "JS_BASELINE_V4"; "JS_BASELINE_V4_FAIL_UNSUPPORTED"; "JS_DIRECT_OPTIMIZING" |]
     let saved = keys |> Array.map (fun k -> k, System.Environment.GetEnvironmentVariable k)
     let prevBaseline = Js.Compile.Compile.useBaselineJIT
-    if baseline then
-        for k in keys do System.Environment.SetEnvironmentVariable(k, "1")
+    match tier with
+    | Baseline ->
+        for k in [| "JS_MANAGED_BOUNDARY_STRICT"; "JS_BASELINE_V4"; "JS_BASELINE_V4_FAIL_UNSUPPORTED" |] do
+            System.Environment.SetEnvironmentVariable(k, "1")
         Js.Compile.Compile.useBaselineJIT <- true
         Js.Program.resetEngineForTesting()
+    | Hl ->
+        System.Environment.SetEnvironmentVariable("JS_BASELINE_V4", null)
+        System.Environment.SetEnvironmentVariable("JS_BASELINE_V4_FAIL_UNSUPPORTED", null)
+        System.Environment.SetEnvironmentVariable("JS_DIRECT_OPTIMIZING", "1")
+        Js.Compile.Compile.useBaselineJIT <- false
+        Js.Program.resetEngineForTesting()
+    let restoreTier () =
+        for (key, value) in saved do System.Environment.SetEnvironmentVariable(key, value)
+        Js.Compile.Compile.useBaselineJIT <- prevBaseline
+        Js.Program.resetEngineForTesting()
+    let originalStderr = System.Console.Error
+    let tee = new CompileLogTee(originalStderr)
+    if tier = Hl then System.Console.SetError tee
+    /// Run a case; in HL mode the compile log of the case script must prove the tier.
+    let observeOnTier (k: Case) : Observed =
+        match tier with
+        | Baseline -> observe k
+        | Hl ->
+            tee.Take() |> ignore
+            let obs = observe k
+            match hlTierViolation (tee.Take()) obs with
+            | Some violation -> Failure violation
+            | None -> obs
 
     printfn ""
     let onActivations = Js.Compile.BaselineV4.suspendOnActivations ()
-    printfn "Suspension conformance gate (tier: baseline V4 strict, await: %s)" (if onActivations then "activation" else "osr")
+    match tier with
+    | Baseline -> printfn "Suspension conformance gate (tier: baseline V4 strict, await: %s)" (if onActivations then "activation" else "osr")
+    | Hl -> printfn "Suspension conformance gate (tier: HL/CPS optimizing)"
     printfn "=========================================="
     tryRun snapshotScript
     tryRun snapshotGpScript
@@ -555,34 +866,33 @@ let runAll () : bool =
     let probe = System.Environment.GetEnvironmentVariable "SUSPEND_PROBE"
     if not (System.String.IsNullOrEmpty probe) then
         let k = { Category = "probe"; Name = probe; Status = Run; Script = System.IO.File.ReadAllText probe; Expected = "" }
-        match withTimeout probe timeoutSeconds (fun () -> observe k) with
+        match withTimeout probe timeoutSeconds (fun () -> observeOnTier k) with
         | Value v -> printfn "PROBE value: %s" v
         | Failure m -> printfn "PROBE error: %s" m
         System.Console.Out.Flush()
-        for (key, value) in saved do System.Environment.SetEnvironmentVariable(key, value)
-        Js.Compile.Compile.useBaselineJIT <- prevBaseline
-        Js.Program.resetEngineForTesting()
+        System.Console.SetError originalStderr
+        restoreTier ()
         true
     else
 
     let gcCountAtStart = Js.Runtime.Builtins.gcMinorCount()
     let outcomes = System.Collections.Generic.List<Case * Outcome>()
     try
-        for k in cases do
-            if not (isNull filter) && filter <> "" && not (k.Name.Contains filter) then ()
+        for (index, k) in List.indexed cases do
+            if index < fromIndex then ()
+            elif not (isNull filter) && filter <> "" && not (k.Name.Contains filter) then ()
+            elif not (isNull categoryFilter) && categoryFilter <> "" && not (k.Category.Contains categoryFilter) then ()
             else
+            // Printed (and flushed) before the case runs: if the process dies or hangs in this
+            // case, the last BEGIN line names it.
+            printfn "BEGIN %d %s" index k.Name
+            System.Console.Out.Flush()
             let outcome =
-                // Mode-aware marks resolve to the plain ones for the mode being run.
-                let modeStatus =
-                    match k.Status with
-                    | XfailOsr -> if onActivations then Run else Xfail
-                    | SkipOsr reason -> if onActivations then Run else Skip reason
-                    | other -> other
-                match modeStatus with
+                match statusOf k with
                 | Skip reason when not (envOn "SUSPEND_RUN_SKIPPED") -> Skipped reason
                 | status ->
                     if resetEach then Js.Program.resetEngineForTesting()
-                    let obs = withTimeout k.Name timeoutSeconds (fun () -> observe k)
+                    let obs = withTimeout k.Name timeoutSeconds (fun () -> observeOnTier k)
                     tryRun restoreScript
                     tryRun restoreGpScript
                     let matches = (obs = Value k.Expected)
@@ -607,10 +917,8 @@ let runAll () : bool =
             printfn "CASE %-14s %-46s %s" k.Category k.Name verdict
             System.Console.Out.Flush()
     finally
-        if baseline then
-            for (key, value) in saved do System.Environment.SetEnvironmentVariable(key, value)
-            Js.Compile.Compile.useBaselineJIT <- prevBaseline
-            Js.Program.resetEngineForTesting()
+        System.Console.SetError originalStderr
+        restoreTier ()
 
     let count f = outcomes |> Seq.filter (fun (_, o) -> f o) |> Seq.length
     let pass = count (function Pass -> true | _ -> false)
