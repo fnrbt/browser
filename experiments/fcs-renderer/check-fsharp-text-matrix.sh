@@ -26,6 +26,14 @@ esac
 
 cd "$ROOT"
 
+# FRONT-END: PINNED TO LEGACY. The typed front-end is the default everywhere else (plan step
+# T8, stage 1), but it does not lower the text stack yet: every row of this matrix is refused
+# loudly on the typed leg (top-level value cycle through Rbt.Unicode.Ucd, `NewObject` of a
+# class, Array.init, and type errors on the public Rbt.Shaper project). These rows have only
+# ever run on the legacy front-end, so that is what the matrix keeps gating until plan step T6
+# lands. Run with JS_FSHARP_TYPED_FRONTEND=1 to see where the typed leg stands.
+export JS_FSHARP_TYPED_FRONTEND="${JS_FSHARP_TYPED_FRONTEND:-0}"
+
 dotnet build "$COMPILER_PROJECT" --no-restore --no-dependencies >/dev/null
 
 if [[ ! -f "$COMPILER_DLL" ]]; then

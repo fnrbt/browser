@@ -20,6 +20,10 @@
 #
 # The legacy front-end is complete and must stay that way: a legacy FAIL is also an error.
 #
+# WHICH FRONT-END IS WHICH (plan step T8, stage 1): the typed front-end is the DEFAULT. The typed
+# leg therefore runs with JS_FSHARP_TYPED_FRONTEND *unset* - it gates what a plain invocation
+# does - and the legacy leg runs with the explicit opt-out JS_FSHARP_TYPED_FRONTEND=0.
+#
 # usage:
 #   sweep.sh                     # all rows, three legs
 #   sweep.sh --row <selector>    # one row
@@ -134,6 +138,7 @@ function-arg-root-preservation
 function-arg-record-field-after-helper
 function-arg-escaped-local-direct-call
 textlayout
+textlayout-segments0-count
 "
 is_baseline_legacy_fail() { [[ $'\n'"$BASELINE_LEGACY_FAIL"$'\n' == *$'\n'"$1"$'\n'* ]]; }
 
@@ -169,7 +174,7 @@ while IFS=$'\t' read -r selector entry iters group; do
     fi
 
     if want_leg typed; then
-        OUT="$(JS_FSHARP_TYPED_FRONTEND=1 timeout "$TIMEOUT_COMPILED" dotnet "$DLL" \
+        OUT="$(env -u JS_FSHARP_TYPED_FRONTEND timeout "$TIMEOUT_COMPILED" dotnet "$DLL" \
                  --benchmark-fsharp-layout-entry-many "$entry" "$iters" "${SOURCES[@]}" 2>&1)"
         TYPED="$(printf '%s' "$OUT" | csum)"
         if [[ -z "$TYPED" ]]; then

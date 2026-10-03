@@ -4,8 +4,9 @@
 /// `FSharpExpr.Type`, so shapes are READ off the checker instead of being inferred by the
 /// legacy 43-case fixpoint (Program.fs `inferExprShape`, ~996 lines, iteration limit 4).
 ///
-/// Gated behind JS_FSHARP_TYPED_FRONTEND=1. With the flag unset nothing in here runs and
-/// the legacy front-end is byte-for-byte unchanged.
+/// This is the DEFAULT front-end for every entry-based path (Program.fs `buildHighLangEntry`).
+/// The legacy untyped front-end stays reachable only through the explicit opt-out
+/// JS_FSHARP_TYPED_FRONTEND=0 (see `isEnabled`), until it is deleted (plan step T8).
 ///
 /// Scope (T3): correctness only, perf may regress. Calls go through the generic
 /// HL.FSharpCall path; symbol-keyed intrinsics are T4. Anything not handled raises
@@ -29,10 +30,14 @@ module HL = Js.IR.HighLang
 // Flag
 // ---------------------------------------------------------------------------
 
+/// The typed front-end is the default. JS_FSHARP_TYPED_FRONTEND=0 is the explicit opt-out that
+/// selects the legacy untyped front-end. Anything else that is set but is not a recognised
+/// on/off spelling is an error: a typo must not silently pick a front-end.
 let isEnabled () =
     match Environment.GetEnvironmentVariable "JS_FSHARP_TYPED_FRONTEND" with
-    | "1" | "true" | "TRUE" | "True" -> true
-    | _ -> false
+    | null | "" | "1" | "true" | "TRUE" | "True" -> true
+    | "0" | "false" | "FALSE" | "False" -> false
+    | other -> failwithf "JS_FSHARP_TYPED_FRONTEND=%s is not recognised: use 1 (typed, the default) or 0 (legacy opt-out)" other
 
 /// The source paths of the corpus currently being compiled. Recorded by the legacy
 /// parse entry point so the typed front-end can re-run the checker over the same inputs.
@@ -1833,9 +1838,12 @@ and private lowerIntrinsic env (e: FSharpExpr) (op: SymbolKeys.Intrinsic) (objOp
     // `isNull x`: compare against the tagged JS null, exactly as the legacy FSharpCoreIsNull does.
     | SymbolKeys.OpIsNull, [ x ] ->
         { Expr = HL.Op(ICmp(W64, Eq), [ (valueOf env x).Expr; dwJsNullLit ]); Shape = int32Shape }
+    // The typed HL node, as the legacy front-end emits it: HLToCore lowers it to the very same
+    // `ICmp(W64, Eq) [value; 0]`, but the HighLang keeps saying "F# bool negation", which is what
+    // --check-fsharp-condition-semantics asserts.
     | SymbolKeys.OpNot, [ x ] ->
         let v = valueOf env x
-        { Expr = HL.Op(ICmp(W64, Eq), [ v.Expr; intLit 0L ]); Shape = int32Shape }
+        { Expr = HL.FSharpOp(HL.FSharpBoolUnary HL.BoolNot, [ v.Expr ]); Shape = int32Shape }
     // Tuple slots hold RAW ints and BOXED raw floats, so the projection has to go back through
     // the slot-load transform - exactly as the TupleGet node does.
     | SymbolKeys.OpFst, [ x ] ->
@@ -2723,7 +2731,7 @@ let private referencedTops (tops: HashSet<TopKey>) (expr: FSharpExpr) =
     walk expr
     found
 
-/// Entry point used by Program.fs when JS_FSHARP_TYPED_FRONTEND=1.
+/// Entry point used by Program.fs `buildHighLangEntry` (the default; see `isEnabled`).
 let buildEntryMain (entryName: string) (args: HL.Expr list) : HL.Expr =
     let results = TypedFrontend.parseAndCheckFSharpMany (getSourcePaths ())
     let env = { Vars = Dictionary<_, _>(symbolIdentity)

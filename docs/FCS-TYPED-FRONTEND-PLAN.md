@@ -205,7 +205,8 @@ And three **legacy** bugs it flushed out, which the checksum tracker never caugh
 The oracle already exists and is exactly right: `check-fsharp-text-matrix.sh` runs each row
 twice — `--benchmark-dotnet-layout` (real .NET as ground truth) vs
 `--benchmark-fsharp-layout-entry-many` (our pipeline) — and hard-fails on `checksum=` mismatch.
-The typed front-end slots in as a third leg behind `JS_FSHARP_TYPED_FRONTEND=1`; every step
+The typed front-end slots in as a third leg (opt-in behind `JS_FSHARP_TYPED_FRONTEND=1` until
+T8 stage 1 made it the default; legacy is now the opt-out `JS_FSHARP_TYPED_FRONTEND=0`); every step
 gates on **typed checksum == legacy checksum == .NET checksum**.
 
 New files (`TypedFrontend.fs`, `TypedLower.fs`, `SymbolKeys.fs`) — do **not** grow Program.fs.
@@ -236,6 +237,38 @@ New files (`TypedFrontend.fs`, `TypedLower.fs`, `SymbolKeys.fs`) — do **not** 
 - **T8. Deletion.** Flip default; delete the reflection substrate, SynType/TypeShapes
   collection, shape inference, identity machinery, syntactic match/foreach lowering, and the
   obsolete shadow-fixture suites.
+
+### T8 status, 2026-10-03: stage 1 (flip the default) done; stage 2 (deletion) BLOCKED
+
+The typed front-end is now the default for every entry-based path (`buildHighLangEntry`);
+`JS_FSHARP_TYPED_FRONTEND=0` is the explicit legacy opt-out. `sweep.sh` is row-for-row
+unchanged by the flip (the typed leg now runs with the flag unset).
+
+The legacy front-end cannot be deleted yet. Measured, not guessed - each of these passes (or
+at least runs) on legacy and is refused, loudly, by the typed front-end:
+
+1. **The text stack (T6 is not finished).** All 11 `check-fsharp-text-matrix.sh` rows are
+   refused: a top-level value cycle through `Rbt.Unicode.Ucd.coreOff`, `NewObject` of a class
+   (`Rbt.OpenType.Binary.R`), `Array.init` with no symbol-table entry, and 732 type errors on
+   the public `Rbt.Shaper` project. The script is pinned to legacy.
+2. **Parser rows.** `tokenizeHtmlBench` needs `TryWith` (`engine/HtmlParser.fs`), which
+   TypedLower does not lower. `tokenizeCssBench` does not type-check: the bench calls
+   `CssParser.nextToken`, which is `private` - the untyped front-end never noticed.
+3. **The shared-DOM / document-world / Artifact harness has no typed path at all.**
+   `buildHighLang`, `lowerDocumentWorld` and `buildSharedDomApiHighLang` are whole-file legacy
+   lowerings that never consult the flag, and TypedLower refuses the shared hidden-slot record
+   model outright (`recordFieldsOf`: "shared DOM record ... not in T3"). The plan's "reusable"
+   bucket (d) therefore still stands on bucket (a)-(c).
+4. **Most `--check-*` suites never go through the front door.** Only
+   `--check-fsharp-condition-semantics` lowers through `buildHighLangEntry` (it passes on typed).
+   At least nine (map-ops, float-ops, unicode-ucd, native-abi, member-calls, union-constructors,
+   collection-dispatch, char-predicates, scalar-operators - ~9k lines) call the legacy lowering's
+   own functions (`lower*`, `inferExprShape`, `LowerEnv`, the `classify`/`shouldLower` gates), so
+   they neither exercise the typed front-end nor survive deleting the legacy one. Each needs a
+   decision: port its fixture to an entry-based typed check, or retire it as legacy-only. The
+   lowered-source half of `--check-fsharp-frontend-boundary` is pinned to legacy (item 3). The
+   rest (pinned-contracts, signedness, equality, lanes) are emitter/contract-level and have not
+   been triaged.
 
 ## Scope: what dies
 

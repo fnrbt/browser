@@ -26,8 +26,12 @@ Environment:
   FSHARP_REBUILD_HARNESS=1   rebuild the harness once before running
   FSHARP_FAST_BUILD_JS=0     build/copy only compiler/Compiler.fsproj outputs
   FSHARP_FAST_SKIP_BUILD=1   skip assembly build/copy, just run the harness
+  JS_FSHARP_TYPED_FRONTEND=0
+                         opt out of the typed FCS front-end (the default) and use the
+                         legacy untyped one, for the entry-based commands
   JS_FSHARP_TOP_FUNCTION_SHAPES=0
                          disable top-level shape inference for diagnostics only
+                         (legacy front-end only)
   JS_HL_OPT_MAX_PASSES=2
                          opt into extra HighLang optimization passes for perf runs
   JS_FSHARP_EXPAND_PROJECT_REFERENCES=1

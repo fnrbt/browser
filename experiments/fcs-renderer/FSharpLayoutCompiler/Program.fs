@@ -20058,10 +20058,13 @@ let private pruneSourceBindingsForEntry entryName (bindings: Binding list) =
                     (kept |> List.map _.Name |> String.concat ",")
             kept
 
-let private buildHighLangEntry parseTree entryName args =
-    if TypedLower.isEnabled () then
-        // Typed FCS front-end (JS_FSHARP_TYPED_FRONTEND=1). Same module post-processing as
-        // the legacy path, so only the lowering differs.
+/// `useTyped` selects the front-end. Callers go through `buildHighLangEntry` (the default,
+/// typed unless JS_FSHARP_TYPED_FRONTEND=0) or `buildHighLangEntryLegacy` (the few consumers
+/// that are ABOUT the legacy front-end, or that the typed one cannot serve yet).
+let private buildHighLangEntryWith (useTyped: bool) parseTree entryName args =
+    if useTyped then
+        // Typed FCS front-end (the default). Same module post-processing as the legacy path,
+        // so only the lowering differs.
         let module': HL.Module = { Main = TypedLower.buildEntryMain entryName args }
         let module' = HighLangOptimize.optimizeModule module'
         requireFSharpHighLangModule (sprintf "entry:%s" entryName) module'
@@ -20378,6 +20381,16 @@ let private buildHighLangEntry parseTree entryName args =
             (sprintf "optimize-module entry=%s reachableFunctions=%d liveTopValues=%d" entryName reachableFunctions.Length liveTopValues.Length)
             (fun () -> HighLangOptimize.optimizeModule module')
     requireFSharpHighLangModule (sprintf "entry:%s" entryName) module'
+
+/// The entry-based front door. Typed by default; JS_FSHARP_TYPED_FRONTEND=0 opts out to legacy.
+let private buildHighLangEntry parseTree entryName args =
+    buildHighLangEntryWith (TypedLower.isEnabled ()) parseTree entryName args
+
+/// The legacy untyped front-end, unconditionally. Only for consumers that are about the legacy
+/// front-end itself (--identity-diff) or that depend on something the typed front-end refuses
+/// (the shared-DOM hidden-slot record model, TypedLower `unsupported "shared DOM record"`).
+let private buildHighLangEntryLegacy parseTree entryName args =
+    buildHighLangEntryWith false parseTree entryName args
 
 let private initDomRootIR (types: TypeShapes) =
     let record, kindField, widthField, heightField = domRecordAndFields types
@@ -34508,8 +34521,15 @@ let render () =
             sprintf "fsharp-lowered-source-semantic-boundary-%s.fs" (Guid.NewGuid().ToString("N")))
     try
         File.WriteAllText(path, source)
-        let parseTree = parseFSharp path
-        let hl = buildHighLangEntry parseTree "render" []
+        // PINNED TO THE LEGACY FRONT-END. The fixture constructs the shared `DomNode` record, and
+        // the typed front-end refuses the shared hidden-slot record model outright (TypedLower:
+        // `unsupported "shared DOM record ..."`), so with typed as the default this check would
+        // fail loudly. It stays on the front-end that implements what it tests; it moves when the
+        // typed front-end grows the shared-DOM model, and it is a T8 Stage 2 blocker until then.
+        // (parseFSharpMany, not parseFSharp: it records the corpus, so the day this is switched to
+        // buildHighLangEntry the typed front-end sees the fixture rather than "no source files".)
+        let parseTree = parseFSharpMany [path]
+        let hl = buildHighLangEntryLegacy parseTree "render" []
         requireFSharpSemanticBoundary "lowered-source:render" hl.Main |> ignore
         requireFSharpFrontendBoundary
             (exprContains (isBuiltinNamed "obj_alloc_default") hl.Main)
@@ -34726,11 +34746,12 @@ let main argv =
         | args when args.Length >= 3 && args.[0] = "--identity-diff" ->
             let entryName = args.[1]
             let inputs = args.[2..] |> Array.toList
-            // Run the legacy name-based front-end with the identity hook armed.
+            // Run the legacy name-based front-end with the identity hook armed. This must be
+            // the legacy front-end whatever the default is: the hook lives in its classifier.
             TypedFrontend.IdentityLog.enable ()
             let parseTree = parseFSharpMany inputs
             (try
-                buildHighLangEntry parseTree entryName [ intLit 1L ] |> ignore
+                buildHighLangEntryLegacy parseTree entryName [ intLit 1L ] |> ignore
              with ex ->
                 eprintfn "[identity-diff] legacy lowering failed; diffing the partial log: %s" ex.Message)
             let legacy = TypedFrontend.IdentityLog.snapshot ()
