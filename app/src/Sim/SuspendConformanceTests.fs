@@ -551,6 +551,25 @@ let cases : Case list =
     c "protected-call" "executor-throw" """new Promise(function(res,rej){ log('e'); throw 'x'; log('after-throw') }).catch(function(e){ log('rej '+e) })""" "e,rej x"
     c "protected-call" "generator-throws-in-reaction" """function* g(){ yield 1; throw 'boom' } Promise.resolve().then(function(){ var it=g(); it.next(); it.next(); log('after') }).catch(function(e){ log('rej '+e); })""" "rej boom"
     c "protected-call" "gc-then-throw-in-reaction" """function a(o){ gc(); throw o.m; } var k={m:'x'}; Promise.resolve().then(function(){ var keep={v:'kept'}; try{ a(k) }catch(e){ gc(); log(e+':'+keep.v) } a(k); log('after-call') }).catch(function(e){ gc(); log('rej '+e+':'+k.m) })""" "x:kept,rej x:x"
+
+    // ---- argument rooting (the callee owns rooting of what it was passed; expectations from Node) ----
+    // The baseline call words and the array-literal word bump-allocate inline. With
+    // no room left in the nursery they used to pass `undefined` for the argument
+    // array (the callee ran with no arguments) or produce `undefined` for the
+    // literal, instead of collecting.
+    c "gc-stress" "call-arguments-when-nursery-is-full" """function f(a,b){ return a+b } var bad=0; for(var k=0;k<2000;k++){ if(f(k,1)!==k+1) bad++ } log(bad)""" "0"
+    c "gc-stress" "method-arguments-and-array-literals-when-nursery-is-full" """function mk(i){ return {v:i} } var o={m:function(a,b,c){ return arguments.length }}; var bad=0; for(var k=0;k<600;k++){ var lit=[mk(1),mk(2),mk(3)]; if(!lit||lit.length!==3||lit[2].v!==3) bad++; if(o.m(lit,k,k)!==3) bad++ } log(bad)""" "0"
+    // What the caller pushed - `this`, the arguments - is not a GC root of the
+    // caller. A callee that reads it after a collection must have made it a root of
+    // its own frame; two collections with allocation in between reuse the old address.
+    c "gc-roots" "this-across-two-collections" """function fill(n){ var a=[]; for(var i=0;i<n;i++) a[i]={i:i}; return a } var o={v:41}; o.m=function(){ gc(); fill(50); gc(); fill(50); return this.v+1 }; log(o.m())""" "42"
+    c "gc-roots" "constructor-this-across-two-collections" """function fill(n){ var a=[]; for(var i=0;i<n;i++) a[i]={i:i}; return a } function K(){ gc(); fill(50); gc(); fill(50); this.z=7 } log(new K().z)""" "7"
+    c "gc-roots" "rest-index-read-across-two-collections" """function fill(n){ var a=[]; for(var i=0;i<n;i++) a[i]={i:i}; return a } function fr(x,...r){ gc(); fill(50); gc(); fill(50); return r[0].n+r[1].n+r.length+r[2] } log(fr(1,{n:'a'},{n:'b'}))""" "ab2undefined"
+    // A raw integer captured by a runtime closure sat in a traced environment slot:
+    // element index 32 of Promise.all looked like the heap reference 32 and was
+    // rewritten by the collection (the element landed at index 2320).
+    c "gc-roots" "promise-all-forty-pending-with-gc" """var rs=[]; var ps=[]; for(var i=0;i<40;i++) ps.push(new Promise(function(r){ rs.push(r) })); Promise.all(ps).then(function(v){ log('len='+v.length+' v32='+v[32]+' v39='+v[39]) }); gc(); for(var k=0;k<40;k++) rs[k](k)""" "len=40 v32=32 v39=39"
+    c "gc-roots" "promise-all-settled-forty-pending-with-gc" """var rs=[]; var ps=[]; for(var i=0;i<40;i++) ps.push(new Promise(function(r){ rs.push(r) })); Promise.allSettled(ps).then(function(v){ log('len='+v.length+' v32='+v[32].value+' '+v[39].status) }); gc(); for(var k=0;k<40;k++) rs[k](k)""" "len=40 v32=32 fulfilled"
   ]
 
 /// Expectations of the HL/CPS tier (`SUSPEND_TIER=hl`), kept apart from the case table: the
@@ -647,11 +666,15 @@ module HlTierExpectations =
         yield! [ "large-arrays" ]
                |> List.map (fun name -> name, HlSkip "not deterministic on the HL tier: Array.prototype.push past 65535 elements intermittently throws a TypeError (fails alone, can pass inside a full run)")
         yield! [ "spread-nested-in-spread-under-gc"
+                 "method-arguments-and-array-literals-when-nursery-is-full"
                  "arguments-object" ]
                |> List.map (fun name -> name, HlXfail "no 'arguments' object on the HL tier (observed: Variable 'arguments' used but not defined)")
+        yield! [ "call-arguments-when-nursery-is-full" ]
+               |> List.map (fun name -> name, HlXfail "not root-caused on the HL tier (observed: TypeError 'Cannot read properties of ...' under setGcStressInterval)")
         yield! [ "let-captured-per-iteration" ]
                |> List.map (fun name -> name, HlXfail "a 'for (let ...)' header binding is one binding for the whole loop, not one per iteration (observed: '3+3+3')")
-        yield! [ "plain-rest-parameters" ]
+        yield! [ "plain-rest-parameters"
+                 "rest-index-read-across-two-collections" ]
                |> List.map (fun name -> name, HlXfail "rest parameters are never materialised on the HL tier: FunDef.Rest is dropped after Core (observed: Variable 'r' used but not defined)")
         yield! [ "for-in-own-and-inherited" ]
                |> List.map (fun name -> name, HlXfail "property enumeration order is not insertion order for objects built on the HL tier (observed: 'b+a+inh,stringy+stringx')")
@@ -707,11 +730,24 @@ let private tryRun (code: string) =
 
 /// Run one case. The script runs, microtasks drain at the end of the run, then a
 /// second snippet reads the collected log (how the existing async tests read results).
+/// Cases of this category run with the general GC stress knob at this interval
+/// (Js.Runtime.Builtins, JS_GC_STRESS): a collection every 4 KB of allocation, so the
+/// allocation that finds the nursery full is, within a few hundred iterations, each
+/// kind of allocation the script makes. Without it the same window opens once per
+/// 512 MB. An explicit JS_GC_STRESS in the environment takes precedence.
+let private gcStressCategory = "gc-stress"
+let private gcStressCaseInterval = 4096L
+
 let private observe (cse: Case) : Observed =
+    let stressed = cse.Category = gcStressCategory && Js.Runtime.Builtins.gcStressInterval () = 0L
+    if stressed then Js.Runtime.Builtins.setGcStressInterval gcStressCaseInterval |> ignore
     try
-        Js.Program.runToString (prefix + cse.Script) |> ignore
-        Value (Js.Program.runToString "__log.join(',')")
-    with ex -> Failure (flatten ex.Message)
+        try
+            Js.Program.runToString (prefix + cse.Script) |> ignore
+            Value (Js.Program.runToString "__log.join(',')")
+        with ex -> Failure (flatten ex.Message)
+    finally
+        if stressed then Js.Runtime.Builtins.setGcStressInterval 0L |> ignore
 
 let private withTimeout (label: string) (seconds: int) (f: unit -> 'a) : 'a =
     use _timer =
@@ -869,6 +905,7 @@ let runAll () : bool =
         match withTimeout probe timeoutSeconds (fun () -> observeOnTier k) with
         | Value v -> printfn "PROBE value: %s" v
         | Failure m -> printfn "PROBE error: %s" m
+        printfn "PROBE minor-gcs: %d" (Js.Runtime.Builtins.gcMinorCount())
         System.Console.Out.Flush()
         System.Console.SetError originalStderr
         restoreTier ()

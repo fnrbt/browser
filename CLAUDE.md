@@ -42,13 +42,16 @@ We do NOT follow any ABI (SysV, Windows, etc.). We have our own calling conventi
   A change must not lower any of these. Known failures: 4 CSS layout tests; 3 DOM fixtures for surface the thin DOM dropped
   (TextEncoder & co, getComputedStyle property access, canvas 2D); 2 named-write IC counter tests.
 - JS runtime only: `-- --jsruntime-test` (385/387). Await-OSR: `-- --await-osr-lazy-test`, `-- --await-osr-scaffold-test`.
-- Suspension conformance (generators, async, finally, ordinary JS): `-- --suspend-conformance-test` — 430 cases checked against Node
-  (`tools/suspend-conformance-oracle.sh`). Baseline 2026-10-03: pass=412 xfail=18 skipped=0, exit 0. `JS_B4_SUSPEND_GC_STRESS=1` forces a collection at every suspend and resume. An xfail that starts
+- Suspension conformance (generators, async, finally, ordinary JS): `-- --suspend-conformance-test` — 437 cases checked against Node
+  (`tools/suspend-conformance-oracle.sh`). Baseline 2026-10-03: pass=419 xfail=18 skipped=0, exit 0. `JS_B4_SUSPEND_GC_STRESS=1` forces a collection at every suspend and resume. An xfail that starts
   passing fails the gate until its xfail mark is removed; see `docs/SUSPENSION-DESIGN.md`.
 - Tiers: page JS and every `--jsruntime-test` test run on the baseline tier. The HL/CPS tier compiles the runtime (QuoteLang) and
   is exercised for JS only by `SUSPEND_TIER=hl -- --suspend-conformance-test` (each case proved HL-compiled from the compile log;
-  expectations in `HlTierExpectations`: pass=123 xfail=304 skipped=3, exit 0). Generators and async functions are baseline-only:
+  expectations in `HlTierExpectations`: pass=127 xfail=307 skipped=3, exit 0). Generators and async functions are baseline-only:
   the HL front-end rejects them ("suspendable function on HL tier: unsupported").
+- GC stress: `JS_GC_STRESS=<bytes>` forces a collection every N bytes of allocation on both tiers (regenerate the runtime
+  snapshot WITHOUT it first). The collector is a two-space copier that moves everything, so any unrooted pointer is a bug.
+  The engine is NOT clean under it yet: at 1048576 jsruntime is 383/387; at 65536 and below it crashes. Clean at 65536 is the goal.
 - FCS (F# through the JIT backend): `experiments/fcs-renderer/sweep.sh` — must report 0 WRONG.
   The backend is generic: F#-specific builtins, inline emitters and optimizer passes live in `compiler/FSharp/` and
   `js/FSharpRuntime/` (separate assemblies the JS engine does not reference) and are installed by the F# compiler and
