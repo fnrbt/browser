@@ -3,6 +3,9 @@ module TestCps.Program
 
 [<EntryPoint>]
 let main args =
+    // These tests exercise the generic backend together with the F# language pack
+    // (F# aggregates, F# LowIR passes, raw-f64 boxes), so install it up front.
+    Js.Runtime.FSharpRuntimeBuiltins.install ()
     let gcBitmapFailures = TestCps.LowCodeGenGcBitmapTests.runAll ()
     let stringBuiltinFailures = TestCps.LowCodeGenStringBuiltinTests.runAll ()
     let fsharpAggregateFailures = TestCps.LowCodeGenFSharpAggregateTests.runAll ()

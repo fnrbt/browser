@@ -46,6 +46,9 @@ We do NOT follow any ABI (SysV, Windows, etc.). We have our own calling conventi
   (`tools/suspend-conformance-oracle.sh`). Baseline 2026-10-03: pass=236 xfail=26 skipped=0, exit 0. `JS_B4_SUSPEND_GC_STRESS=1` forces a collection at every suspend and resume. An xfail that starts
   passing fails the gate until its xfail mark is removed; see `docs/SUSPENSION-DESIGN.md`.
 - FCS (F# through the JIT backend): `experiments/fcs-renderer/sweep.sh` — must report 0 WRONG.
+  The backend is generic: F#-specific builtins, inline emitters and optimizer passes live in `compiler/FSharp/` and
+  `js/FSharpRuntime/` (separate assemblies the JS engine does not reference) and are installed by the F# compiler and
+  `test-cps` through `Js.Runtime.FSharpRuntimeBuiltins.install ()`. Do not add F#-specific code to the shared files.
 - Run browser headed: `dotnet run --project app/App.fsproj -- <url>`
 - Headless browse: `dotnet run --project app/App.fsproj -- --browse <url>`
 

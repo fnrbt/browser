@@ -26,6 +26,8 @@
   <ItemGroup>
     <ProjectReference Include="..\compiler\Compiler.fsproj" />
     <ProjectReference Include="..\js\Js.fsproj" />
+    <ProjectReference Include="..\compiler\FSharp\Compiler.FSharp.fsproj" />
+    <ProjectReference Include="..\js\FSharpRuntime\Js.FSharpRuntime.fsproj" />
   </ItemGroup>
 
 </Project>

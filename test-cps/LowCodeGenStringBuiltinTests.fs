@@ -154,10 +154,10 @@ let private forwardedStringChecksum value (text: string) =
     |> Seq.reduce (fun acc item -> HL.Op(IAdd W64, [acc; item]))
 
 let private staticStringPairSetContains table left right =
-    builtin(Js.IR.LowCodeGen.fsharpStaticStringPairSetContainsPrefix + table, [left; right])
+    builtin(Js.FSharpBackend.CodeGen.fsharpStaticStringPairSetContainsPrefix + table, [left; right])
 
 let private staticStringStringMapTryFind table key =
-    builtin(Js.IR.LowCodeGen.fsharpStaticStringStringMapTryFindPrefix + table, [key])
+    builtin(Js.FSharpBackend.CodeGen.fsharpStaticStringStringMapTryFindPrefix + table, [key])
 
 let private charPred builtinName ch =
     builtin(builtinName, [intLit (int64 (int ch))])
@@ -538,7 +538,7 @@ let private testSplitRemoveEmptyCases () =
 
 let private testStaticStringStringMapCases () =
     let table = "__test_static_string_string_map"
-    Js.IR.LowCodeGen.registerFSharpStaticStringStringMapTable
+    Js.FSharpBackend.CodeGen.registerFSharpStaticStringStringMapTable
         table
         [ "amp", "&"
           "lt", "<"
@@ -554,7 +554,7 @@ let private testStaticStringStringMapCases () =
 
 let private testStaticStringStringMapPreservesLiveRegs () =
     let table = "__test_static_string_string_map_live_regs"
-    Js.IR.LowCodeGen.registerFSharpStaticStringStringMapTable table [ "quot", "\"" ]
+    Js.FSharpBackend.CodeGen.registerFSharpStaticStringStringMapTable table [ "quot", "\"" ]
     let key = ident "key"
     let value = ident "value"
     let a = ident "a"
@@ -588,7 +588,7 @@ let private testStaticStringStringMapPreservesLiveRegs () =
 
 let private testStaticStringPairSetCases () =
     let table = "__test_static_pair_set"
-    Js.IR.LowCodeGen.registerFSharpStaticStringPairSetTable
+    Js.FSharpBackend.CodeGen.registerFSharpStaticStringPairSetTable
         table
         [ "p", "div"
           "p", "h1"
@@ -606,7 +606,7 @@ let private testStaticStringPairSetCases () =
 
 let private testStaticStringPairSetPreservesLiveRegs () =
     let table = "__test_static_pair_set_live_regs"
-    Js.IR.LowCodeGen.registerFSharpStaticStringPairSetTable table [ "head", "body" ]
+    Js.FSharpBackend.CodeGen.registerFSharpStaticStringPairSetTable table [ "head", "body" ]
     let parent = ident "parent"
     let child = ident "child"
     let a = ident "a"

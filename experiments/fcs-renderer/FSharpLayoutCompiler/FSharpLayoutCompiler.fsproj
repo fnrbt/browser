@@ -10,6 +10,8 @@
     <ProjectReference Include="..\..\..\compiler\Compiler.fsproj" />
     <ProjectReference Include="..\..\..\engine\Engine.fsproj" />
     <ProjectReference Include="..\..\..\js\Js.fsproj" />
+    <ProjectReference Include="..\..\..\compiler\FSharp\Compiler.FSharp.fsproj" />
+    <ProjectReference Include="..\..\..\js\FSharpRuntime\Js.FSharpRuntime.fsproj" />
     <PackageReference Include="Rbt.Renderer" Version="0.1.1" />
   </ItemGroup>
 

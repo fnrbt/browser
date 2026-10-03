@@ -18042,10 +18042,10 @@ and private tryLowerStaticStringPairSetTupleMatch env elemIds (loweredElems: Low
                         |> List.choose (fun pair ->
                             if seen.Add pair then Some pair else None)
                     let tableName = Js.IR.Ident.name (freshIdent "fsharp_string_pair_set")
-                    LowCodeGen.registerFSharpStaticStringPairSetTable tableName entries
+                    Js.FSharpBackend.CodeGen.registerFSharpStaticStringPairSetTable tableName entries
                     let body =
                         call
-                            (LowCodeGen.fsharpStaticStringPairSetContainsPrefix + tableName)
+                            (Js.FSharpBackend.CodeGen.fsharpStaticStringPairSetContainsPrefix + tableName)
                             (elemIds |> List.map HL.Var)
                     (elemIds, loweredElems)
                     ||> List.foldBack2 (fun id lowered acc -> HL.Let([id], lowered.Expr, acc))
@@ -18154,7 +18154,7 @@ and private tryLowerStaticStringStringOptionMatch env (loweredMatch: LoweredExpr
                         |> List.choose (fun (key, value) ->
                             if seen.Add key then Some(key, value) else None)
                     let tableName = Js.IR.Ident.name (freshIdent "fsharp_string_string_map")
-                    LowCodeGen.registerFSharpStaticStringStringMapTable tableName entries
+                    Js.FSharpBackend.CodeGen.registerFSharpStaticStringStringMapTable tableName entries
                     let keyId = freshIdent "static_string_map_key"
                     let hitId = freshIdent "static_string_map_hit"
                     let hit = HL.Var hitId
@@ -18163,7 +18163,7 @@ and private tryLowerStaticStringStringOptionMatch env (loweredMatch: LoweredExpr
                         loweredMatch.Expr,
                         HL.Let(
                             [hitId],
-                            call (LowCodeGen.fsharpStaticStringStringMapTryFindPrefix + tableName) [HL.Var keyId],
+                            call (Js.FSharpBackend.CodeGen.fsharpStaticStringStringMapTryFindPrefix + tableName) [HL.Var keyId],
                             HL.IfRawBool(
                                 HL.Op(ICmp(W64, Eq), [hit; intLit 0L]),
                                 lowerOptionNone (),
@@ -29917,7 +29917,7 @@ let localOkSourceBinding () : Result<int, string> =
                  | expr ->
                      match builtinName expr with
                      | Some name ->
-                         name.StartsWith(LowCodeGen.fsharpStaticStringStringMapTryFindPrefix, StringComparison.Ordinal)
+                         name.StartsWith(Js.FSharpBackend.CodeGen.fsharpStaticStringStringMapTryFindPrefix, StringComparison.Ordinal)
                      | None ->
                          false)
                 expr
@@ -34595,6 +34595,10 @@ let private usage () =
 
 [<EntryPoint>]
 let main argv =
+    // The shared backend and the JS runtime are generic; the F# front-end supplies
+    // its own builtins and passes. Must run before the first compilation and
+    // before the runtime is initialised (its snapshot is keyed on the pack).
+    Js.Runtime.FSharpRuntimeBuiltins.install ()
     try
         match argv with
         | args when args.Length >= 2 && args.[0] = "--scan" ->
