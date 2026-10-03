@@ -166,8 +166,14 @@ let private runModernQuoteDomFixture fixture script hostAction =
     try
         System.Environment.SetEnvironmentVariable("JS_MANAGED_BOUNDARY_STRICT", "1")
         Js.Program.runPageScriptForEffects script
+        // DOM mutations are batched in the command ring; the browser applies them
+        // at script completion (and before layout). This harness runs the script
+        // directly, so it has to do the same before anything reads the tree.
+        Browser.DomCommandRing.flushIfPending ()
         match hostAction with
-        | Some action -> action bridge root
+        | Some action ->
+            action bridge root
+            Browser.DomCommandRing.flushIfPending ()
         | None -> ()
     finally
         System.Environment.SetEnvironmentVariable("JS_MANAGED_BOUNDARY_STRICT", prevStrict)
@@ -1675,7 +1681,15 @@ let private thinDomProbeFixture =
             fun root ->
                 Browser.DomCommandRing.flush () |> ignore
                 if not (findDivMade root) then
-                    failwith "thin probe: <div id='made'>hello</div> not found in tree after flush")
+                    let rec describe (node: Browser.MutableDom.DomNode) =
+                        let self =
+                            match node.kind with
+                            | Browser.MutableDom.ElementNode(tag, attrs, _, _) ->
+                                sprintf "<%s %s>" tag (attrs |> Map.toList |> List.map (fun (k, v) -> sprintf "%s=%A" k v) |> String.concat " ")
+                            | Browser.MutableDom.TextNode text -> sprintf "%A" text
+                            | _ -> "?"
+                        self + "[" + (node.children |> List.map describe |> String.concat ",") + "]"
+                    failwithf "thin probe: <div id='made'>hello</div> not found in tree after flush; tree=%s" (describe root))
       PumpIterations = 0
       Queries = []
       Pixels = []
@@ -2286,10 +2300,22 @@ let runAll () =
     printfn "=========================================="
     printfn ""
 
-    for fixture in fixtures do
-        test fixture.Name (fun () -> runFixture fixture)
+    // DOM_FIXTURE_FILTER=<substring> narrows the run to matching fixtures (debug loop).
+    let filter =
+        match System.Environment.GetEnvironmentVariable("DOM_FIXTURE_FILTER") with
+        | null | "" -> None
+        | f -> Some f
+    let selected (name: string) =
+        match filter with
+        | None -> true
+        | Some f -> name.Contains(f, System.StringComparison.OrdinalIgnoreCase)
 
-    test "dom command ring applier (P1)" commandRingApplierTest
+    for fixture in fixtures do
+        if selected fixture.Name then
+            test fixture.Name (fun () -> runFixture fixture)
+
+    if selected "dom command ring applier (P1)" then
+        test "dom command ring applier (P1)" commandRingApplierTest
 
     let passed = results |> List.filter (fun r -> r.Passed) |> List.length
     let failed = results |> List.filter (fun r -> not r.Passed) |> List.length
@@ -2306,4 +2332,5 @@ let runAll () =
             if not r.Passed then
                 printfn "  - %s: %s" r.Name r.Message
 
-    failed = 0
+    // A filter that matches nothing must not read as a green suite.
+    failed = 0 && total > 0

@@ -186,6 +186,10 @@ let private notifyIfScript (node: DomNode) =
     | Some hook, ElementNode("script", _, _, _) -> hook node
     | _ -> ()
 
+/// JS_DOM_RING_TRACE=1: log every applied command and every flush.
+let private traceEnabled =
+    System.Environment.GetEnvironmentVariable("JS_DOM_RING_TRACE") = "1"
+
 /// Returns the number of commands applied.
 let drain (factory: NodeFactory) : int =
     let w = rd writeCursorAddr
@@ -194,6 +198,8 @@ let drain (factory: NodeFactory) : int =
     let mutable stop = false
     while r < w && not stop do
         let op = rdRing r
+        if traceEnabled then
+            eprintfn "[dom-ring] cmd@%d op=%d a=0x%X b=0x%X c=0x%X" r op (rdRing (r + 8L)) (rdRing (r + 16L)) (rdRing (r + 24L))
         match op with
         | L.OP_CREATE_ELEMENT ->
             let id = rdRing (r + 8L)
@@ -308,9 +314,6 @@ let seedHead (node: DomNode) : int64 =
     pinned.Add id |> ignore
     wr headIdAddr id
     id
-
-let private traceEnabled =
-    System.Environment.GetEnvironmentVariable("JS_DOM_RING_TRACE") = "1"
 
 let mutable private rootNode : DomNode option = None
 

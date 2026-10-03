@@ -1,14 +1,37 @@
 module App.Main
 
+/// Run one suite of the `--test` gate. A suite that throws counts as failed
+/// instead of taking the remaining suites (and the exit code) down with it.
+let private runGateSuite (name: string) (run: unit -> bool) : string * bool =
+    let passed =
+        try
+            run ()
+        with ex ->
+            printfn ""
+            printfn "SUITE ERROR: %s threw %s: %s" name (ex.GetType().Name) ex.Message
+            false
+    System.Console.Out.Flush()
+    name, passed
+
 [<EntryPoint>]
 let main argv =
     if argv.Length > 0 && argv.[0] = "--test" then
-        let simPassed = App.Sim.SimTests.runAll()
-        let chromePassed = App.Sim.ChromeTests.runAll()
-        let domFixturePassed = App.Sim.DomFixtureTests.runAll()
-        let storagePassed = Storage.StorageTests.runAll()
-        let jsRtPassed = App.Sim.JsRuntimeTests.runAll()
-        if simPassed && chromePassed && domFixturePassed && storagePassed && jsRtPassed then 0 else 1
+        let outcomes =
+            [ runGateSuite "sim" App.Sim.SimTests.runAll
+              runGateSuite "chrome" App.Sim.ChromeTests.runAll
+              runGateSuite "dom-fixture" App.Sim.DomFixtureTests.runAll
+              runGateSuite "storage" Storage.StorageTests.runAll
+              runGateSuite "jsruntime" App.Sim.JsRuntimeTests.runAll ]
+        let allPassed = outcomes |> List.forall snd
+        printfn ""
+        printfn "=========================================="
+        printfn " Gate summary"
+        printfn "=========================================="
+        for (name, passed) in outcomes do
+            printfn "  %-12s %s" name (if passed then "PASS" else "FAIL")
+        printfn " Gate: %s" (if allPassed then "PASS (exit 0)" else "FAIL (exit 1)")
+        System.Console.Out.Flush()
+        if allPassed then 0 else 1
     elif argv.Length > 0 && argv.[0] = "--jsruntime-test" then
         if App.Sim.JsRuntimeTests.runAll() then 0 else 1
     elif argv.Length > 0 && argv.[0] = "--thin-dom-diag" then
