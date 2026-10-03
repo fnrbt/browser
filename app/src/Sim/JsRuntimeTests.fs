@@ -2187,25 +2187,19 @@ let private testBaselineAwaitOsrLowSettleUsesContextReactionDrain () =
             withBaselineAwaitOsrEnv false (fun () ->
                 Js.Compile.BaselineOsr.clearAwaitResumeDescriptors()
                 Js.Program.runToString
-                    ("globalThis.__promiseDebugLowSettleDrainQueued = undefined;\n" +
-                     "globalThis.__promiseDebugLowSettleDrainMissing = undefined;\n" +
-                     "var resolveP; var p = new Promise(function(resolve){ resolveP = resolve; });\n" +
+                    ("var resolveP; var p = new Promise(function(resolve){ resolveP = resolve; });\n" +
                      "globalThis.__await_osr_context_drain = 'pending';\n" +
                      "async function f(){ var x = 2; var y = await p; return x + y; }\n" +
                      "f().then(function(v){ globalThis.__await_osr_context_drain = v; });\n" +
                      "resolveP(5);")
                 |> ignore
                 let result = Js.Program.globalPropertyToString "__await_osr_context_drain"
-                let drainQueued = Js.Program.globalPropertyToString "__promiseDebugLowSettleDrainQueued"
-                let drainMissing = Js.Program.globalPropertyToString "__promiseDebugLowSettleDrainMissing"
                 sprintf
-                    "%s:%s:%s:%b:%b"
+                    "%s:%b:%b"
                     result
-                    drainQueued
-                    drainMissing
                     (Js.Compile.BaselineOsr.getAwaitResumeDescriptorCount() > 0)
                     (Js.Compile.BaselineOsr.getAwaitResumeDescriptorMaterializationCount() > 0)))
-        "7:1:undefined:true:true"
+        "7:true:true"
 
 let private testBaselineAwaitOsrDescriptorsMaterializePerCanonicalAwaitSite () =
     testNativeString

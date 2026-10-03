@@ -6026,13 +6026,7 @@ let private testAsyncFunctionSecondAwaitAfterPendingTierUpOnly () =
         function push(label) { window.__asyncSecondAwaitLog.push(label); }
         function debugCounters() {
           return [
-            'hook=' + (typeof Promise.__setContinuationAny),
-            'setCont=' + (window.__promiseDebugSetContinuationAny || 0),
-            'setState=' + (typeof window.__promiseDebugSetContinuationState === 'number' ? window.__promiseDebugSetContinuationState : -1),
-            'setPending=' + (window.__promiseDebugSetContinuationPending || 0),
-            'setSettled=' + (window.__promiseDebugSetContinuationSettled || 0),
-            'osrState=' + (typeof window.__promiseDebugOsrCallState === 'number' ? window.__promiseDebugOsrCallState : -1),
-            'calleeState=' + (typeof window.__promiseDebugCalleeState === 'number' ? window.__promiseDebugCalleeState : -1)
+            'hook=' + (typeof Promise.__setContinuationAny)
           ].join(',');
         }
         async function startPlayerRequest() {
@@ -6210,17 +6204,7 @@ let private testAsyncFunctionRejectedAwaitTierUpOnly () =
         setTimeout(function() {
           var actual = window.__asyncRejectedSeen.join('|');
           var expected = 'finally|catch:9|finally-reject:11|outer-reject:13';
-          var debug = [
-            'osrCallState=' + (window.__promiseDebugOsrCallState || 0),
-            'osrCallValue=' + (window.__promiseDebugOsrCallValue || 0),
-            'calleeState=' + (window.__promiseDebugCalleeState || 0),
-            'calleeValue=' + (window.__promiseDebugCalleeValue || 0),
-            'rejectedOsrAwaitedState=' + (window.__promiseDebugRejectedOsrAwaitedState || 0),
-            'rejectedOsrAwaitedValue=' + (window.__promiseDebugRejectedOsrAwaitedValue || 0),
-            'rejectedOsrReturnState=' + (window.__promiseDebugRejectedOsrReturnState || 0),
-            'rejectedOsrReturnValue=' + (window.__promiseDebugRejectedOsrReturnValue || 0)
-          ].join(',');
-          __browserTestReport(1256, actual === expected, 'expected ' + expected + ', got ' + actual + ', debug ' + debug);
+          __browserTestReport(1256, actual === expected, 'expected ' + expected + ', got ' + actual);
         }, 180);
         } catch (e) {
           __browserTestReport(1256, false, 'error=' + (e && e.name) + ':' + (e && e.message));
@@ -6380,44 +6364,6 @@ let private testAsyncFunctionComplexAwaitTierUpOnly () =
           var actual = names.map(function(name) { return name + ':' + (window.__asyncComplexSeen[name] || 'missing'); }).join('|');
           var expected = 'nested:16|loop:16|catch:9|finally:99|shape:21|array:6|numericShape:8|optionalCall:sent:ok|multiSlots:1:2:ok:2|localSlot:old,mid,new';
           var debug = [
-            'settleRejected=' + (window.__promiseDebugSettleRejected || 0),
-            'drainRejected=' + (window.__promiseDebugDrainRejected || 0),
-            'drainRejectedLen=' + (window.__promiseDebugDrainRejectedLen || 0),
-            'queuedRejected=' + (window.__promiseDebugQueuedRejected || 0),
-            'queuedRejectedOsr=' + (window.__promiseDebugQueuedRejectedOsr || 0),
-            'queueOsr=' + (typeof window.__promiseDebugQueueOsr === 'number' ? window.__promiseDebugQueueOsr : 0),
-            'runOsr=' + (typeof window.__promiseDebugRunOsr === 'number' ? window.__promiseDebugRunOsr : 0),
-            'runOsrNonFn=' + (typeof window.__promiseDebugRunOsrNonFunction === 'number' ? window.__promiseDebugRunOsrNonFunction : 0),
-            'runRejectedOsr=' + (window.__promiseDebugRunRejectedOsr || 0),
-            'osrCallState=' + (window.__promiseDebugOsrCallState || 0),
-            'osrCallValue=' + (window.__promiseDebugOsrCallValue || 0),
-            'osrException=' + (typeof window.__promiseDebugOsrException === 'number' ? window.__promiseDebugOsrException : 0),
-            'drain=' + (typeof window.__promiseDebugDrainHandlers === 'number' ? window.__promiseDebugDrainHandlers : 0),
-            'drainLast=' + (typeof window.__promiseDebugDrainHandlersLastLen === 'number' ? window.__promiseDebugDrainHandlersLastLen : -1),
-            'drainMax=' + (typeof window.__promiseDebugDrainHandlersMaxLen === 'number' ? window.__promiseDebugDrainHandlersMaxLen : -1),
-            'drainOsr=' + (typeof window.__promiseDebugDrainHandlersOsr === 'number' ? window.__promiseDebugDrainHandlersOsr : 0),
-            'drainOsrLast=' + (typeof window.__promiseDebugDrainHandlersLastOsrLen === 'number' ? window.__promiseDebugDrainHandlersLastOsrLen : -1),
-            'drainOsrMax=' + (typeof window.__promiseDebugDrainHandlersMaxOsrLen === 'number' ? window.__promiseDebugDrainHandlersMaxOsrLen : -1),
-            'lowSet=' + (typeof window.__promiseDebugLowSetContinuationAny === 'number' ? window.__promiseDebugLowSetContinuationAny : 0),
-            'lowFastPending=' + (typeof window.__promiseDebugLowFastPending === 'number' ? window.__promiseDebugLowFastPending : 0),
-            'lowFastSettled=' + (typeof window.__promiseDebugLowFastSettled === 'number' ? window.__promiseDebugLowFastSettled : 0),
-            'lowHiddenState=' + (typeof window.__promiseDebugLowHiddenState === 'number' ? window.__promiseDebugLowHiddenState : -1),
-            'lowHiddenPending=' + (typeof window.__promiseDebugLowHiddenPending === 'number' ? window.__promiseDebugLowHiddenPending : 0),
-            'lowHiddenHandlers=' + (typeof window.__promiseDebugLowHiddenHandlers === 'number' ? window.__promiseDebugLowHiddenHandlers : 0),
-            'lowHiddenLenBefore=' + (typeof window.__promiseDebugLowHiddenHandlersLenBefore === 'number' ? window.__promiseDebugLowHiddenHandlersLenBefore : -1),
-            'lowHiddenLenAfter=' + (typeof window.__promiseDebugLowHiddenHandlersLenAfter === 'number' ? window.__promiseDebugLowHiddenHandlersLenAfter : -1),
-            'lowHiddenHandlersMissing=' + (typeof window.__promiseDebugLowHiddenHandlersMissing === 'number' ? window.__promiseDebugLowHiddenHandlersMissing : 0),
-            'lowHiddenSettled=' + (typeof window.__promiseDebugLowHiddenSettled === 'number' ? window.__promiseDebugLowHiddenSettled : 0),
-            'lowHiddenStateMissing=' + (typeof window.__promiseDebugLowHiddenStateMissing === 'number' ? window.__promiseDebugLowHiddenStateMissing : 0),
-            'lowAttachMiss=' + (typeof window.__promiseDebugLowAttachMiss === 'number' ? window.__promiseDebugLowAttachMiss : 0),
-            'rejectedOsrException=' + (window.__promiseDebugRejectedOsrException || 0),
-            'rejectedOsrAwaitedState=' + (window.__promiseDebugRejectedOsrAwaitedState || 0),
-            'rejectedOsrAwaitedValue=' + (window.__promiseDebugRejectedOsrAwaitedValue || 0),
-            'rejectedOsrReturnState=' + (window.__promiseDebugRejectedOsrReturnState || 0),
-            'rejectedOsrReturnValue=' + (window.__promiseDebugRejectedOsrReturnValue || 0),
-            'settleResolved9=' + (window.__promiseDebugSettleResolved9 || 0),
-            'queuedResolved9=' + (window.__promiseDebugQueuedResolved9 || 0),
-            'runResolved9=' + (window.__promiseDebugRunResolved9 || 0),
             'numericShape=' + (window.__asyncNumericShapeDebug || 0)
           ].join(',');
           if (actual !== expected) {
@@ -6494,38 +6440,6 @@ let private testAsyncFunctionMutableCaptureAfterSuspendTierUpOnly () =
         }, 0);
         setTimeout(function() {
           var debug = [
-            'setCont=' + (typeof window.__promiseDebugSetContinuationAny === 'number' ? window.__promiseDebugSetContinuationAny : 0),
-            'setPending=' + (typeof window.__promiseDebugSetContinuationPending === 'number' ? window.__promiseDebugSetContinuationPending : 0),
-            'setSettled=' + (typeof window.__promiseDebugSetContinuationSettled === 'number' ? window.__promiseDebugSetContinuationSettled : 0),
-            'queueOsr=' + (typeof window.__promiseDebugQueueOsr === 'number' ? window.__promiseDebugQueueOsr : 0),
-            'runOsr=' + (typeof window.__promiseDebugRunOsr === 'number' ? window.__promiseDebugRunOsr : 0),
-            'runOsrNonFn=' + (typeof window.__promiseDebugRunOsrNonFunction === 'number' ? window.__promiseDebugRunOsrNonFunction : 0),
-            'osrException=' + (typeof window.__promiseDebugOsrException === 'number' ? window.__promiseDebugOsrException : 0),
-            'osrCallState=' + (typeof window.__promiseDebugOsrCallState === 'number' ? window.__promiseDebugOsrCallState : -1),
-            'osrCallValue=' + (typeof window.__promiseDebugOsrCallValue === 'number' ? window.__promiseDebugOsrCallValue : -1),
-            'drain=' + (typeof window.__promiseDebugDrainHandlers === 'number' ? window.__promiseDebugDrainHandlers : 0),
-            'drainLast=' + (typeof window.__promiseDebugDrainHandlersLastLen === 'number' ? window.__promiseDebugDrainHandlersLastLen : -1),
-            'drainOsr=' + (typeof window.__promiseDebugDrainHandlersOsr === 'number' ? window.__promiseDebugDrainHandlersOsr : 0),
-            'drainOsrLast=' + (typeof window.__promiseDebugDrainHandlersLastOsrLen === 'number' ? window.__promiseDebugDrainHandlersLastOsrLen : -1),
-            'requeueTail=' + (typeof window.__promiseDebugDrainOsrRequeueTail === 'number' ? window.__promiseDebugDrainOsrRequeueTail : 0),
-            'requeueTailLen=' + (typeof window.__promiseDebugDrainOsrRequeueTailLen === 'number' ? window.__promiseDebugDrainOsrRequeueTailLen : -1),
-            'lowSet=' + (typeof window.__promiseDebugLowSetContinuationAny === 'number' ? window.__promiseDebugLowSetContinuationAny : 0),
-            'lowFastPending=' + (typeof window.__promiseDebugLowFastPending === 'number' ? window.__promiseDebugLowFastPending : 0),
-            'lowFastSettled=' + (typeof window.__promiseDebugLowFastSettled === 'number' ? window.__promiseDebugLowFastSettled : 0),
-            'lowHiddenState=' + (typeof window.__promiseDebugLowHiddenState === 'number' ? window.__promiseDebugLowHiddenState : -1),
-            'lowHiddenPending=' + (typeof window.__promiseDebugLowHiddenPending === 'number' ? window.__promiseDebugLowHiddenPending : 0),
-            'lowHiddenHandlers=' + (typeof window.__promiseDebugLowHiddenHandlers === 'number' ? window.__promiseDebugLowHiddenHandlers : 0),
-            'lowHiddenLenBefore=' + (typeof window.__promiseDebugLowHiddenHandlersLenBefore === 'number' ? window.__promiseDebugLowHiddenHandlersLenBefore : -1),
-            'lowHiddenLenAfter=' + (typeof window.__promiseDebugLowHiddenHandlersLenAfter === 'number' ? window.__promiseDebugLowHiddenHandlersLenAfter : -1),
-            'lowAttachMiss=' + (typeof window.__promiseDebugLowAttachMiss === 'number' ? window.__promiseDebugLowAttachMiss : 0),
-            'settleAny=' + (typeof window.__promiseDebugLowSettleAny === 'number' ? window.__promiseDebugLowSettleAny : 0),
-            'settleRaw=' + (typeof window.__promiseDebugLowSettleRaw === 'number' ? window.__promiseDebugLowSettleRaw : 0),
-            'settleHidden=' + (typeof window.__promiseDebugLowSettleHidden === 'number' ? window.__promiseDebugLowSettleHidden : 0),
-            'settleHiddenState=' + (typeof window.__promiseDebugLowSettleHiddenState === 'number' ? window.__promiseDebugLowSettleHiddenState : -1),
-            'settleHandlersLen=' + (typeof window.__promiseDebugLowSettleHandlersLen === 'number' ? window.__promiseDebugLowSettleHandlersLen : -1),
-            'settleDrainQueued=' + (typeof window.__promiseDebugLowSettleDrainQueued === 'number' ? window.__promiseDebugLowSettleDrainQueued : 0),
-            'settleDrainMissing=' + (typeof window.__promiseDebugLowSettleDrainMissing === 'number' ? window.__promiseDebugLowSettleDrainMissing : 0),
-            'settleMiss=' + (typeof window.__promiseDebugLowSettleMiss === 'number' ? window.__promiseDebugLowSettleMiss : 0),
             'beforeJoin=' + (typeof window.__asyncMutableBeforeJoin === 'string' ? window.__asyncMutableBeforeJoin : ''),
             'joinCalled=' + (typeof window.__asyncMutableJoinCalled === 'string' ? window.__asyncMutableJoinCalled : '')
           ].join(',');
@@ -7723,37 +7637,7 @@ let private testFetchAwaitPlayerBodySurfaceOnly () =
         function fetchAwaitDebug() {
           return [
             'step=' + window.__fetchAwaitStep,
-            'hook=' + (typeof Promise.__setContinuationAny),
-            'setCont=' + (typeof window.__promiseDebugSetContinuationAny === 'number' ? window.__promiseDebugSetContinuationAny : 0),
-            'setState=' + (typeof window.__promiseDebugSetContinuationState === 'number' ? window.__promiseDebugSetContinuationState : -1),
-            'setPending=' + (typeof window.__promiseDebugSetContinuationPending === 'number' ? window.__promiseDebugSetContinuationPending : 0),
-            'setSettled=' + (typeof window.__promiseDebugSetContinuationSettled === 'number' ? window.__promiseDebugSetContinuationSettled : 0),
-            'osrState=' + (typeof window.__promiseDebugOsrCallState === 'number' ? window.__promiseDebugOsrCallState : -1),
-            'osrValue=' + (typeof window.__promiseDebugOsrCallValue === 'number' ? window.__promiseDebugOsrCallValue : -1),
-            'calleeState=' + (typeof window.__promiseDebugCalleeState === 'number' ? window.__promiseDebugCalleeState : -1),
-            'calleeValue=' + (typeof window.__promiseDebugCalleeValue === 'number' ? window.__promiseDebugCalleeValue : -1),
-            'osrException=' + (typeof window.__promiseDebugOsrException === 'number' ? window.__promiseDebugOsrException : 0),
-            'drain=' + (typeof window.__promiseDebugDrainHandlers === 'number' ? window.__promiseDebugDrainHandlers : 0),
-            'drainLast=' + (typeof window.__promiseDebugDrainHandlersLastLen === 'number' ? window.__promiseDebugDrainHandlersLastLen : -1),
-            'drainMax=' + (typeof window.__promiseDebugDrainHandlersMaxLen === 'number' ? window.__promiseDebugDrainHandlersMaxLen : -1),
-            'drainOsr=' + (typeof window.__promiseDebugDrainHandlersOsr === 'number' ? window.__promiseDebugDrainHandlersOsr : 0),
-            'drainOsrLast=' + (typeof window.__promiseDebugDrainHandlersLastOsrLen === 'number' ? window.__promiseDebugDrainHandlersLastOsrLen : -1),
-            'drainOsrMax=' + (typeof window.__promiseDebugDrainHandlersMaxOsrLen === 'number' ? window.__promiseDebugDrainHandlersMaxOsrLen : -1),
-            'queueOsr=' + (typeof window.__promiseDebugQueueOsr === 'number' ? window.__promiseDebugQueueOsr : 0),
-            'runOsr=' + (typeof window.__promiseDebugRunOsr === 'number' ? window.__promiseDebugRunOsr : 0),
-            'runOsrNonFn=' + (typeof window.__promiseDebugRunOsrNonFunction === 'number' ? window.__promiseDebugRunOsrNonFunction : 0),
-            'lowSet=' + (typeof window.__promiseDebugLowSetContinuationAny === 'number' ? window.__promiseDebugLowSetContinuationAny : 0),
-            'lowFastPending=' + (typeof window.__promiseDebugLowFastPending === 'number' ? window.__promiseDebugLowFastPending : 0),
-            'lowFastSettled=' + (typeof window.__promiseDebugLowFastSettled === 'number' ? window.__promiseDebugLowFastSettled : 0),
-            'lowHiddenState=' + (typeof window.__promiseDebugLowHiddenState === 'number' ? window.__promiseDebugLowHiddenState : -1),
-            'lowHiddenPending=' + (typeof window.__promiseDebugLowHiddenPending === 'number' ? window.__promiseDebugLowHiddenPending : 0),
-            'lowHiddenHandlers=' + (typeof window.__promiseDebugLowHiddenHandlers === 'number' ? window.__promiseDebugLowHiddenHandlers : 0),
-            'lowHiddenLenBefore=' + (typeof window.__promiseDebugLowHiddenHandlersLenBefore === 'number' ? window.__promiseDebugLowHiddenHandlersLenBefore : -1),
-            'lowHiddenLenAfter=' + (typeof window.__promiseDebugLowHiddenHandlersLenAfter === 'number' ? window.__promiseDebugLowHiddenHandlersLenAfter : -1),
-            'lowHiddenHandlersMissing=' + (typeof window.__promiseDebugLowHiddenHandlersMissing === 'number' ? window.__promiseDebugLowHiddenHandlersMissing : 0),
-            'lowHiddenSettled=' + (typeof window.__promiseDebugLowHiddenSettled === 'number' ? window.__promiseDebugLowHiddenSettled : 0),
-            'lowHiddenStateMissing=' + (typeof window.__promiseDebugLowHiddenStateMissing === 'number' ? window.__promiseDebugLowHiddenStateMissing : 0),
-            'lowAttachMiss=' + (typeof window.__promiseDebugLowAttachMiss === 'number' ? window.__promiseDebugLowAttachMiss : 0)
+            'hook=' + (typeof Promise.__setContinuationAny)
           ].join(' ');
         }
         function fetchAwaitReport(passed, message) {
