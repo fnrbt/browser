@@ -1165,8 +1165,6 @@ module HlTierExpectations =
                  "assignment-to-members-and-object-rest"
                  "delete-in-instanceof" ]
                |> List.map (fun name -> name, HlXfail "'delete obj.name' (also object rest patterns): builtin obj_delete_by_name has no implementation (observed: Invalid primop: LowBuiltin obj_delete_by_name with 2 args)")
-        yield! [ "class-static-getter" ]
-               |> List.map (fun name -> name, HlXfail "same gap as on baseline; observed: got 'function() { [native code] }', expected 'static'")
         yield! [ "undeclared-name-throws-reference-error" ]
                |> List.map (fun name -> name, HlXfail "reading an undeclared name yields undefined instead of throwing ReferenceError on the HL tier (observed: 'no')")
         yield! [ "rest-element-pattern-parameter" ]
@@ -1238,8 +1236,6 @@ module HlTierExpectations =
         // "A property read through an inline cache is a safepoint", genArithSlowWithConversion).
         yield! [ "operands-converted-by-valueof-that-collects" ]
                |> List.map (fun name -> name, HlXfail "this tier's arithmetic does not reach a user valueOf on an object literal (`o+p` gives '[object Object][object Object]', `o*p` NaN; the toString conversions `s+q`, `q+s` are right), so four of the seven checks fail in every iteration (observed: got '240'). The rooting of the operands is still exercised by the toString half.")
-        yield! [ "symbol-tostring-literal-across-a-call" ]
-               |> List.map (fun name -> name, HlXfail "not root-caused on the HL tier (observed under setGcStressInterval: got 'Symbol(d0)Symbol(d599):2' - two of the 600 strings are wrong; the other LowJsOp slow paths (relational, equality, negate) and the IC accessor path still keep operands in plain pushes)")
         yield! [ "computed-keys-get-set-delete" ]
                |> List.map (fun name -> name, HlXfail "'delete o[k]' is not supported on the HL tier (observed: Invalid primop: LowBuiltin \"obj_delete_by_key\" with 2 args)")
         yield! [ "let-captured-per-iteration" ]
@@ -1269,8 +1265,7 @@ module HlTierExpectations =
                  "read-after-delete-at-warm-site"
                  "rest-order" ]
                |> List.map (fun name -> name, HlXfail "'delete' is not supported on the HL tier (observed: Invalid primop: LowBuiltin obj_delete_by_name / obj_delete_by_key)")
-        yield! [ "getter-in-destructuring"
-                 "getter-via-call-apply-and-method"
+        yield! [ "getter-via-call-apply-and-method"
                  "in-and-hasown-with-accessors"
                  "keys-undefined-valued"
                  "property-is-enumerable" ]
@@ -1288,16 +1283,11 @@ module HlTierExpectations =
                  "error-instance-keys"
                  "function-length-with-defaults-and-rest"
                  "getter-in-loop-ic"
-                 "getter-on-prototype-chain"
-                 "getter-throws-propagates"
                  "increment-and-compound-on-objects"
                  "instance-getter-setter-class"
-                 "map-and-set-constructors-use-iteration-protocol"
-                 "map-and-set-instance-keys"
                  "object-valueof-in-arithmetic"
                  "relational-and-equality-with-objects"
                  "setter-in-compound-assignment"
-                 "static-and-instance-same-name"
                  "static-getter-inherited"
                  "static-getter-setter"
                  "static-method-this-and-inheritance"
@@ -1340,9 +1330,7 @@ module HlTierExpectations =
         // ---- shadowed-intrinsics: gaps of the HL tier itself, none of them in the
         // intrinsic calls (which this tier lowers: JsIRToHL `EIntrinsic`). ----
         yield! [ "class-members-local-object-null"
-                 "class-members-defineproperty-throws"
-                 "object-literal-accessors-defineproperty-patched"
-                 "object-literal-accessors-local-object" ]
+                 "object-literal-accessors-defineproperty-patched" ]
                |> List.map (fun name -> name, HlXfail "accessor properties are not invoked by this tier's property reads (a getter reads as undefined); the same script without the shadowing gives the same wrong value on the unmodified tree")
         yield! [ "class-members-descriptor-pollution"
                  "object-spread-defines-not-sets"
@@ -1388,18 +1376,6 @@ module HlTierExpectations =
                  "arr-iter-string-and-arguments-receivers"
                  "string-iter-details" ]
                |> List.map (fun name -> name, HlXfail "`arguments` is not bound on this tier (observed: Variable 'arguments$13' used but not defined in func 'f$..')")
-        yield! [ "map-size-accessor"
-                 "set-ctor-protocol"
-                 "typedarray-iter-kinds"
-                 "map-iter-compaction"
-                 "map-iter-two-iterators-across-compaction"
-                 "map-storage-after-many-deletes"
-                 "set-storage-after-many-deletes"
-                 "map-size-descriptor"
-                 "map-ctor-adder-lookup"
-                 "gc-map-iter-with-deletes"
-                 "gc-set-iter-compaction" ]
-               |> List.map (fun name -> name, HlXfail "accessor properties are not invoked by this tier's property reads, and `size` of Map / Set is now a getter on the prototype: `m.size` reads undefined or the getter's marker (observed e.g.: got '2225:undefined,k1,k2,k4', expected '2225:34,k1,k2,k4'); everything else in these cases matches")
         yield! [ "iter-result-and-tostring" ]
                |> List.map (fun name -> name, HlXfail "`String(o)` of an object with Symbol.toStringTag gives '[object Object]' on this tier (its String() does not go through Object.prototype.toString), and the getter-defined tag is not invoked; observed: got '...[object String Iterator],[object Mine][object Objec...'")
         yield! [ "iter-helpers-present" ]
@@ -1430,8 +1406,6 @@ module HlTierExpectations =
                |> List.map (fun name -> name, HlXfail unsupportedSuspension)
         yield! [ "symbol-keyed-property-survives-collection" ]
                |> List.map (fun name -> name, HlXfail "the symbol-keyed data properties survive the collections on this tier too; `Array[Symbol.species] === Array` is false because accessor properties are not invoked by this tier's property reads (observed: got '1:1:true,object,false,2:reg')")
-        yield! [ "symbol-tostring-and-description" ]
-               |> List.map (fun name -> name, HlXfail "`Symbol.iterator.description` reads the getter of Symbol.prototype, and accessor properties are not invoked by this tier's property reads (observed: '[object Object]' in its place; everything else matches)")
         yield! [ "symbol-to-string-coercion-throws" ]
                |> List.map (fun name -> name, HlXfail "this tier has its own `+` and unary-plus paths, which do not reach the coercing builtins: `''+sym`, `sym+''` and `sym*2` do not throw (observed: got 'no,no,true,true,true,true,true,no,true,true,true,true')")
         yield! [ "symbol-keyed-function-names"
@@ -1450,59 +1424,12 @@ module HlTierExpectations =
         yield! [ "species-getters" ]
                |> List.map (fun name -> name, HlXfail "runs after `same-named-accessor-on-many-objects`, whose string-building loop breaks this tier for every later case in the process (tests/repro/string-concat-loop-fails-after-two-collections.js); alone (SUSPEND_FILTER) the getters are returned raw, because accessor properties are not invoked by this tier's property reads")
         // function-meta / polyfill-detection (step "what polyfills detect").
-        yield! [ "symbol-description" ]
-               |> List.map (fun name -> name, HlXfail "observed: got 'true,false,x,true,function:undefined:false:true,y', expected 'true,true,x,true,function:undefined:false:true,y'")
-        yield! [ "symbol-well-known-present"
-                 "symbol-to-primitive-method"
-                 "object-get-own-property-descriptors"
-                 "array-at"
-                 "array-last-index-of"
-                 "array-copy-within"
-                 "string-from-code-point"
-                 "string-raw"
-                 "reflect-apply-construct-validation"
-                 "string-trim-whitespace-set"
-                 "parse-float-whitespace"
-                 "string-escape-vertical-tab"
-                 "corejs-reflect-apply-args"
-                 "corejs-reflect-construct"
-                 "fn-name-length-builtin-descriptors"
-                 "builtin-name-length-sample"
-                 "builtin-ctor-name-length"
-                 "builtin-accessor-and-symbol-names"
-                 "corejs-assign-getter"
-                 "corejs-assign-symbol-order"
-                 "corejs-array-of-generic"
-                 "corejs-concat-spreadable"
-                 "corejs-concat-species"
-                 "corejs-is-regexp-logic"
-                 "corejs-parse-int"
-                 "corejs-json-ill-formed"
-                 "corejs-reflect-set-receiver"
-                 "corejs-promise-species"
-                 "json-indent"
-                 "json-replacer"
-                 "json-tojson"
-                 "json-wrappers-and-skips"
-                 "json-string-escapes"
-                 "json-cycle"
-                 "json-parse-reviver"
-                 "object-assign-spec"
-                 "array-of-and-concat"
-                 "string-search-methods-regexp"
-                 "promise-try"
-                 "regexp-escape"
-                 "function-has-instance"
-                 "promise-then-species"
-                 "parse-int-whitespace"
-                 "promise-combinators-iterable" ]
+        yield! [ "promise-combinators-iterable" ]
                |> List.map (fun name -> name, HlXfail "passes on this tier when run alone (SUSPEND_CATEGORY). In the full run it comes after `same-named-accessor-on-many-objects`: accessors are not invoked on this tier, so that case builds a long string in a loop, which fails once it has caused two collections (tests/repro/string-concat-loop-fails-after-two-collections.js, also on master and on the baseline tier), and every later case in the process then fails with a bare Error. The same happens on master to the cases that followed it there.")
         yield! [ "json-parse-syntax-error" ]
                |> List.map (fun name -> name, HlXfail "observed (also when run alone): `1 / JSON.parse('-0')` is Infinity, expected -Infinity")
         yield! [ "reflect-set-receiver" ]
                |> List.map (fun name -> name, HlXfail "observed (also when run alone): `Reflect.set(Object.freeze({q: 1}), 'q', 2, {})` is true, expected false")
-        yield! [ "group-by" ]
-               |> List.map (fun name -> name, HlXfail "observed (also when run alone): `Map.groupBy(...).size` is undefined, expected 2")
         yield! [ "function-expression-named-with-contextual-keyword" ]
                |> List.map (fun name -> name, HlXfail "observed: error: UnsupportedJsIrToHl 'suspendable function on HL tier: unsupported (generator function static); suspension is baseline-only'")
         yield! [ "corejs-symbol-ctor" ]
@@ -1511,8 +1438,6 @@ module HlTierExpectations =
                |> List.map (fun name -> name, HlXfail "observed: got 'trim:true:true:trim,trimStart:true:true:trimStart,trimEnd:true:true:trimEnd,trimLeft:true:true:trimStart,trimRight:true:true:trimEnd', expected '")
         yield! [ "corejs-parse-float" ]
                |> List.map (fun name -> name, HlXfail "observed: got 'Infinity,nothrow', expected '-Infinity,true'")
-        yield! [ "corejs-number-ctor" ]
-               |> List.map (fun name -> name, HlXfail "observed: got '1,1,1,31,12', expected '1,1,NaN,31,12'")
         yield! [ "corejs-symbol-delegation" ]
                |> List.map (fun name -> name, HlXfail "observed: got 'match:null,replace:,search:-1,split:', expected 'match:7,replace:7,search:7,split:7'")
         yield! [ "corejs-symbol-exec-delegation"
@@ -1548,8 +1473,6 @@ module HlTierExpectations =
                |> List.map (fun name -> name, HlXfail "observed: got 'function () { [native code] },function () { [native code] }', expected 'function grüße(ä) { return 'ß→' + ä },function () { return 1 }'")
         yield! [ "fn-tostring-nested-and-args" ]
                |> List.map (fun name -> name, HlXfail "observed: error: Variable 'arguments$16' used but not defined in func 'inner$26' (ident=(arguments,16))")
-        yield! [ "fn-tostring-not-a-function" ]
-               |> List.map (fun name -> name, HlXfail "observed: got 'nothrow,nothrow', expected 'true,true'")
         yield! [ "fn-name-inference" ]
                |> List.map (fun name -> name, HlXfail "observed: got '|||||||||||||', expected 'a|b|c|p|q|r|get s|t1|[desc]|x|e|||'")
         yield! [ "fn-name-class-members" ]
@@ -1561,8 +1484,6 @@ module HlTierExpectations =
         yield! [ "fn-name-redefine"
                  "fn-name-delete" ]
                |> List.map (fun name -> name, HlXfail "observed: error: Invalid primop: LowBuiltin 'obj_delete_by_name' with 2 args")
-        yield! [ "fn-name-static-wins" ]
-               |> List.map (fun name -> name, HlXfail "observed: got 'custom|function|undefined', expected 'custom|function|42'")
         yield! [ "fn-name-assign-ignored" ]
                |> List.map (fun name -> name, HlXfail "observed: got 'x:9,nothrow', expected 'f:1,true'")
         yield! [ "fn-length-forms" ]
