@@ -15,7 +15,17 @@ type TestResult = { Name: string; Passed: bool; Message: string }
 
 let mutable private results: TestResult list = []
 
+/// CHROME_TEST_FILTER=<substring>: run only the tests whose name contains it (to
+/// repeat one test of a suite, e.g. under JS_GC_STRESS).
+let private chromeTestFilter =
+    match System.Environment.GetEnvironmentVariable "CHROME_TEST_FILTER" with
+    | null | "" -> None
+    | s -> Some s
+
 let private test (name: string) (f: unit -> bool * string) =
+    match chromeTestFilter with
+    | Some filter when not (name.Contains filter) -> ()
+    | _ ->
     printf "  %-50s " name
     try
         let (passed, msg) = f()

@@ -228,6 +228,29 @@ let private testKnownReferences () =
     require (not (Set.contains 10 refs)) "the heap base is not a reference"
     pass "dereferenced / stored values are references; lengths and headers are not"
 
+/// The object operand of a heap load / heap store node is dereferenced by the node.
+/// The shape of a lambda-lifted local function of the QuoteLang runtime: parameter 0
+/// is the closure environment, read with heap loads before and after a call that
+/// collects, and parameter 1 is a raw count that is only compared.
+let private testHeapNodeOperandsAreReferences () =
+    let body =
+        LetHeapLoad(2, W32, Vreg 0, 20L,
+            LetHeapLoad(3, W32, Vreg 2, 4L,
+                LetPrim(4, LowOp (ICmp(W64, Gt)), [Vreg 1; Lit 0L],
+                    LetAllocPtr(5,
+                        LetHeapLoad(6, W32, Vreg 0, 24L,
+                            HeapStore(W32, Vreg 6, 4L, Vreg 3,
+                                Return(Lit 0L)))))))
+    let refs = Js.IR.LowCodeGen.knownReferenceVRegsForTesting body
+    require (Set.contains 0 refs) "the object operand of a heap load (a closure environment parameter) is a reference"
+    require (Set.contains 6 refs) "the object operand of a heap store is a reference"
+    require (not (Set.contains 1 refs)) "a parameter that is only compared is not a reference"
+    let f = { func "local_closure$1" 2 body with DirectCallAbi = true }
+    let prog = { Functions = [ f ]; Main = Return(Lit 0L) }
+    let mask = Js.IR.LowCodeGen.paramRootsForTesting (registry ()) prog "local_closure$1"
+    require (mask = [| true; false |]) (sprintf "direct-call function: expected the environment rooted and the count not, got %A" mask)
+    pass "heap load / heap store object operands are references (closure environments)"
+
 let private testParameterRootMask () =
     let hb = ctxHeapBaseAddr ()
     // An int64-style builtin: f(obj, proto, hash). obj is dereferenced after an
@@ -291,6 +314,7 @@ let runAll () =
           "raw integers", testRawIntegerRefinement
           "raw integers / context heap base", testRawIntegerRefinementSeesContextHeapBase
           "known references", testKnownReferences
+          "heap node operands", testHeapNodeOperandsAreReferences
           "parameter root mask", testParameterRootMask
           "real collection", testAddressSurvivesARealCollection ]
     let mutable failures = 0

@@ -1,0 +1,51 @@
+#!/usr/bin/env bash
+# The DOM leg of the GC stress gate: the suites that drive the DOM bridge, the event
+# loop, timers and fetch (--dombridge-surface-test, --dombridge-network-test,
+# --chrome-jsruntime-test, --dom-fixture-test), each run twice - without the knob and
+# with JS_GC_STRESS=<interval> JS_GC_POISON=1 - and compared verdict by verdict.
+# These suites have known failures of their own (CLAUDE.md), so the gate is the
+# DIFFERENCE: exit 0 means the stressed run produced the same sequence of PASS / FAIL
+# lines and the same summary as the unstressed one.
+#
+#   tools/gc-stress-dom-gate.sh            # interval 65536
+#   tools/gc-stress-dom-gate.sh 4096
+#   GC_STRESS_DOM_SUITES="dombridge-surface-test" tools/gc-stress-dom-gate.sh 1024
+#
+# As in tools/gc-stress-gate.sh the unstressed run comes first, so the runtime
+# snapshot is never built under the knob.
+set -uo pipefail
+export PATH="$HOME/.dotnet:$PATH" DOTNET_CLI_TELEMETRY_OPTOUT=1
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+cd "$ROOT"
+INTERVAL="${1:-65536}"
+POISON="${GC_STRESS_POISON:-1}"
+OUT="${GC_STRESS_OUT:-$(mktemp -d)}"
+SUITES="${GC_STRESS_DOM_SUITES:-dombridge-surface-test dombridge-network-test chrome-jsruntime-test dom-fixture-test}"
+run() { systemd-run --user --scope -q -p MemoryMax=8G -p MemorySwapMax=0 timeout "$@"; }
+# The verdict lines of a suite log: bare PASS / FAIL lines (the dombridge suites print
+# one per test, in order), named "  <test>   PASS|FAIL|ERROR" lines and the summaries.
+# Addresses and timings are not part of a verdict.
+verdicts() {
+  grep -a '^PASS$\|^FAIL\|^ERROR\|  PASS$\|  FAIL\|  ERROR\| Results: ' "$1" \
+    | sed -E 's/0x[0-9A-Fa-f]+/0x?/g; s/[0-9]+(\.[0-9]+)? ?ms/?ms/g' | cut -c1-240
+}
+status=0
+for suite in $SUITES; do
+  run 1800 dotnet run --no-build --project app/App.fsproj -- "--$suite" > "$OUT/$suite.plain.log" 2>&1; p=$?
+  JS_GC_STRESS="$INTERVAL" JS_GC_POISON="$POISON" JS_BASELINE_EXEC_TIMEOUT_MS=300000 \
+    run 3000 dotnet run --no-build --project app/App.fsproj -- "--$suite" > "$OUT/$suite.stress.log" 2>&1; s=$?
+  verdicts "$OUT/$suite.plain.log" > "$OUT/$suite.plain.verdicts"
+  verdicts "$OUT/$suite.stress.log" > "$OUT/$suite.stress.verdicts"
+  pass=$(grep -c 'PASS$' "$OUT/$suite.stress.verdicts"); fail=$(grep -c 'FAIL\|ERROR' "$OUT/$suite.stress.verdicts")
+  if [ ! -s "$OUT/$suite.plain.verdicts" ]; then
+    echo "$suite: no verdicts in the unstressed run (exit $p), see $OUT/$suite.plain.log"; status=1
+  elif [ "$p" -ne "$s" ] || ! diff -q "$OUT/$suite.plain.verdicts" "$OUT/$suite.stress.verdicts" > /dev/null; then
+    echo "$suite: DIFFERS under stress (exit $p -> $s, stressed PASS=$pass FAIL=$fail):"
+    diff "$OUT/$suite.plain.verdicts" "$OUT/$suite.stress.verdicts" | cut -c1-220 | head -40
+    status=1
+  else
+    echo "$suite: same as unstressed (exit $s, PASS=$pass FAIL=$fail)"
+  fi
+done
+echo "gc-stress-dom-gate: interval=$INTERVAL poison=$POISON status=$status logs=$OUT"
+exit $status
