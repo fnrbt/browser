@@ -302,3 +302,61 @@ let topLevelInitOrderBench (iterations: int) =
         checksum <- checksum + int64 scaledTotal.Value + int64 (scaleBy (i % 5)) + int64 adjustment
         i <- i + 1
     checksum + int64 firstHalf
+
+// ---------------------------------------------------------------------------
+// String(char[]): the string has exactly the array's code units
+// ---------------------------------------------------------------------------
+
+let stringOfCharsBench (iterations: int) =
+    let mutable checksum = 0L
+    let mutable i = 0
+    while i < iterations do
+        // Lengths 0 .. 40 and one long string; code units from ASCII up to 0xFFFF.
+        let n = if i % 97 = 96 then 300 else i % 41
+        let chars = Array.init n (fun k -> char ((i * 131 + k * 7919) % 65536))
+        let text = String(chars)
+        checksum <- checksum + int64 text.Length * 31L
+        let mutable k = 0
+        while k < text.Length do
+            checksum <- checksum + int64 (int text.[k]) * int64 (k + 1)
+            k <- k + 1
+        // The array is still the array afterwards, and a second string from it is equal.
+        if n > 0 then
+            chars.[0] <- 'x'
+            let again = String(chars)
+            if again.[0] = 'x' && again.Length = text.Length then checksum <- checksum + 7L
+            if n > 1 && again.Substring(1) = text.Substring(1) then checksum <- checksum + 11L
+        let ascii = String(Array.init (i % 5) (fun k -> char (int 'a' + (i + k) % 26)))
+        checksum <- checksum + int64 (ascii + "!").Length + (if ascii = "" then 3L else int64 (int ascii.[0]))
+        i <- i + 1
+    checksum
+
+// ---------------------------------------------------------------------------
+// ToLowerInvariant / ToUpperInvariant: every length around the four-unit step, ASCII letters at
+// every position, and caseless non-ASCII code units (CJK, a snowman) mixed in.
+// ---------------------------------------------------------------------------
+
+let stringCaseBench (iterations: int) =
+    let mutable checksum = 0L
+    let mutable i = 0
+    while i < iterations do
+        let n = i % 23
+        let chars =
+            Array.init n (fun k ->
+                let r = (i * 37 + k * 11) % 140
+                if r < 128 then char r
+                elif r < 134 then char 0x4E00
+                else char 0x2603)
+        let text = String(chars)
+        let lower = text.ToLowerInvariant()
+        let upper = text.ToUpperInvariant()
+        let mutable k = 0
+        while k < n do
+            checksum <- checksum + int64 (int lower.[k]) * int64 (k + 3) + int64 (int upper.[k]) * int64 (k + 7)
+            k <- k + 1
+        checksum <- checksum + int64 lower.Length + int64 upper.Length
+        if lower = text then checksum <- checksum + 13L
+        if upper = text then checksum <- checksum + 17L
+        if lower.ToLowerInvariant() = lower then checksum <- checksum + 1L
+        i <- i + 1
+    checksum

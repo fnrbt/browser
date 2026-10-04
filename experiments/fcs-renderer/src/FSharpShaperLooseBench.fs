@@ -77,7 +77,7 @@ let private scoreRun (run: Rbt.Shaper.Shaper.ShapedRun) =
         i <- i + 1
     checksum
 
-let shaperLooseParseTinyTrueTypeSmokeBench (_iterations: int) =
+let shaperLooseParseTinyTrueTypeSmokeBenchOnce (_iteration: int) =
     let font = Rbt.Shaper.Shaper.parseFont (tinyTrueTypeFontData ())
     let metrics = Rbt.Shaper.Shaper.getMetrics font
     let run = Rbt.Shaper.Shaper.shape font Rbt.Shaper.Shaper.ShaperConfig.defaults "A"
@@ -94,7 +94,18 @@ let shaperLooseParseTinyTrueTypeSmokeBench (_iterations: int) =
     + scoreRun run * 3L
     + scoreRun codepointRun * 5L
 
-let shaperLooseParseTinyTrueTypeSmokeFailuresBench (_iterations: int) =
+// Iterations mean iterations: the body above runs `iterations` times (at least once) and the
+// checksum is the sum of the per-iteration results, so one iteration gives the old checksum.
+let shaperLooseParseTinyTrueTypeSmokeBench (iterations: int) =
+    let n = if iterations <= 0 then 1 else iterations
+    let mutable acc = 0L
+    let mutable i = 0
+    while i < n do
+        acc <- acc + shaperLooseParseTinyTrueTypeSmokeBenchOnce i
+        i <- i + 1
+    acc
+
+let shaperLooseParseTinyTrueTypeSmokeFailuresBenchOnce (_iteration: int) =
     let font = Rbt.Shaper.Shaper.parseFont (tinyTrueTypeFontData ())
     let metrics = Rbt.Shaper.Shaper.getMetrics font
     let run = Rbt.Shaper.Shaper.shape font Rbt.Shaper.Shaper.ShaperConfig.defaults "A"
@@ -121,7 +132,18 @@ let shaperLooseParseTinyTrueTypeSmokeFailuresBench (_iterations: int) =
         if glyph.Cluster <> 0 then failures <- failures + 12L
     failures
 
-let shaperLooseApiProbeBench (_iterations: int) =
+// Iterations mean iterations: the body above runs `iterations` times (at least once) and the
+// checksum is the sum of the per-iteration results, so one iteration gives the old checksum.
+let shaperLooseParseTinyTrueTypeSmokeFailuresBench (iterations: int) =
+    let n = if iterations <= 0 then 1 else iterations
+    let mutable acc = 0L
+    let mutable i = 0
+    while i < n do
+        acc <- acc + shaperLooseParseTinyTrueTypeSmokeFailuresBenchOnce i
+        i <- i + 1
+    acc
+
+let shaperLooseApiProbeBenchOnce (_iteration: int) =
     let apiFont: Rbt.Shaper.Shaper.ParsedFont =
         {
             Data = [||]
@@ -178,3 +200,14 @@ let shaperLooseApiProbeBench (_iterations: int) =
     + int64 metrics.Descender * 7L
     + int64 metrics.LineGap * 11L
     + int64 buffer.Length * 13L
+
+// Iterations mean iterations: the body above runs `iterations` times (at least once) and the
+// checksum is the sum of the per-iteration results, so one iteration gives the old checksum.
+let shaperLooseApiProbeBench (iterations: int) =
+    let n = if iterations <= 0 then 1 else iterations
+    let mutable acc = 0L
+    let mutable i = 0
+    while i < n do
+        acc <- acc + shaperLooseApiProbeBenchOnce i
+        i <- i + 1
+    acc

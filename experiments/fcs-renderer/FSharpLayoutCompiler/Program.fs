@@ -21393,6 +21393,13 @@ let private benchmarkDotnetParsers iterations =
     benchmarkManagedParser "css-next-token-char-code-12" iterations css Browser.CssParser.nextTokenCharCode12BenchmarkShape id
     0
 
+/// The two rows `throughput.sh` compares against the compiled tokenizer benches, without the
+/// other 26 parser fixtures.
+let private benchmarkDotnetTokenizers iterations =
+    benchmarkManagedParser "html-tokenize" iterations (managedHtmlFixture()) Browser.HtmlParser.tokenize List.length
+    benchmarkManagedParser "css-tokenize" iterations (managedCssFixture()) Browser.CssParser.tokenize List.length
+    0
+
 let private boxModelChecksum iterations =
     let scaled value =
         int64 (value * 10.0)
@@ -22245,6 +22252,8 @@ let private benchmarkDotnetLayoutComponent componentName iterations =
         | "lazy-once" -> Browser.FSharpTypedConstructsBench.lazyOnceBench
         | "collection-init" -> Browser.FSharpTypedConstructsBench.collectionInitBench
         | "top-level-init-order" -> Browser.FSharpTypedConstructsBench.topLevelInitOrderBench
+        | "string-of-chars" -> Browser.FSharpTypedConstructsBench.stringOfCharsBench
+        | "string-case" -> Browser.FSharpTypedConstructsBench.stringCaseBench
         | "repr-record" -> Browser.FSharpReprBench.reprRecordBench
         | "repr-union" -> Browser.FSharpReprBench.reprUnionBench
         | "repr-class" -> Browser.FSharpReprBench.reprClassBench
@@ -22383,6 +22392,37 @@ let private failIfUncaughtException (entryName: string) =
     if uncaughtExceptionCell.IsValueCreated && Marshal.ReadInt64 uncaughtExceptionCell.Value <> 0L then
         failwithf "entry '%s' threw an exception that nothing caught (no checksum: the .NET leg would have crashed here)" entryName
 
+/// JS_FSHARP_SYMBOLS=<file>: after compilation, write `<hex address> <hex size> <name>` for every
+/// label of the compiled code blocks and every registered runtime builtin (`B_<name>`), so a
+/// sampling profiler's instruction pointers can be attributed. Sizes of builtins are unknown (0):
+/// a consumer takes the distance to the next symbol.
+let private dumpCodeSymbolsIfRequested () =
+    match System.Environment.GetEnvironmentVariable "JS_FSHARP_SYMBOLS" with
+    | null | "" -> ()
+    | path ->
+        use w = new System.IO.StreamWriter(path)
+        for (codeBase, codeSize, labels) in Js.Compile.Compile.allCodeBlocks.ToArray() do
+            let sorted = labels |> Map.toArray |> Array.sortBy snd
+            w.WriteLine(sprintf "%x %x %s" codeBase 0 (sprintf "BLOCK_%x_len%d" codeBase codeSize))
+            for i in 0 .. sorted.Length - 1 do
+                let label, off = sorted.[i]
+                let next = if i + 1 < sorted.Length then snd sorted.[i + 1] else codeSize
+                w.WriteLine(sprintf "%x %x %s" (codeBase + int64 off) (max 0 (next - off)) label)
+            w.WriteLine(sprintf "%x %x %s" (codeBase + int64 codeSize) 0 "BLOCK_END")
+        for name in Js.Runtime.BuiltinRegistry.getAllNames () do
+            match Js.Runtime.BuiltinRegistry.tryGet name with
+            | Some b when b.Address > 0L -> w.WriteLine(sprintf "%x %x B_%s" b.Address 0 name)
+            | _ -> ()
+
+/// With JS_FSHARP_SYMBOLS set: the monotonic-clock window (ns) of the compiled entry's run, in
+/// `<file>.run`, so a profiler can drop the samples taken while lowering and compiling.
+let private recordRunWindowIfRequested (startTicks: int64) (endTicks: int64) =
+    match System.Environment.GetEnvironmentVariable "JS_FSHARP_SYMBOLS" with
+    | null | "" -> ()
+    | path ->
+        let toNs (t: int64) = int64 (float t * 1e9 / float System.Diagnostics.Stopwatch.Frequency)
+        System.IO.File.WriteAllText(path + ".run", sprintf "%d %d\n" (toNs startTicks) (toNs endTicks))
+
 let private benchmarkFSharpParserEntrySources inputs entryName fixtureName iterations =
     let fixture = parserFixtureByName fixtureName
     let inputBytes = System.Text.Encoding.UTF8.GetByteCount fixture
@@ -22406,9 +22446,12 @@ let private benchmarkFSharpParserEntrySources inputs entryName fixtureName itera
             Js.Compile.Compile.compileIRToMachineCodeWithOptimizationContractAndConvention optimizationContract backend jit true hl.Main, wholeProgram)
     let func = Marshal.GetDelegateForFunctionPointer<Js.Compile.Compile.CompiledFuncWithHeap>(addr)
     compileSw.Stop()
+    dumpCodeSymbolsIfRequested ()
+    let runStartTicks = System.Diagnostics.Stopwatch.GetTimestamp()
     let runSw = System.Diagnostics.Stopwatch.StartNew()
     let checksum = Js.Compile.Compile.runWithHeapNamed "fsharp-parser-entry-benchmark" func
     runSw.Stop()
+    recordRunWindowIfRequested runStartTicks (System.Diagnostics.Stopwatch.GetTimestamp())
     failIfUncaughtException entryName
     let runsPerSec =
         if runSw.Elapsed.TotalSeconds <= 0.0 then 0.0
@@ -22463,9 +22506,12 @@ let private benchmarkFSharpLayoutEntrySources inputs entryName iterations =
     let func = Marshal.GetDelegateForFunctionPointer<Js.Compile.Compile.CompiledFuncWithHeap>(addr)
     compileSw.Stop()
     logStage (sprintf "compile-done compileMs=%.3f" compileSw.Elapsed.TotalMilliseconds)
+    dumpCodeSymbolsIfRequested ()
+    let runStartTicks = System.Diagnostics.Stopwatch.GetTimestamp()
     let runSw = System.Diagnostics.Stopwatch.StartNew()
     let checksum = Js.Compile.Compile.runWithHeapNamed "fsharp-layout-entry-benchmark" func
     runSw.Stop()
+    recordRunWindowIfRequested runStartTicks (System.Diagnostics.Stopwatch.GetTimestamp())
     failIfUncaughtException entryName
     logStage (sprintf "run-done runMs=%.3f" runSw.Elapsed.TotalMilliseconds)
     let runsPerSec =
@@ -34486,6 +34532,8 @@ let main argv =
             benchmarkDotnetParsers 20
         | [| "--benchmark-dotnet-parsers"; iterations |] ->
             benchmarkDotnetParsers (parseIterations iterations)
+        | [| "--benchmark-dotnet-tokenizers"; iterations |] ->
+            benchmarkDotnetTokenizers (parseIterations iterations)
         | [| "--dotnet-css-details"; fixtureName |] ->
             printDotnetCssDetails fixtureName
             0

@@ -84,7 +84,7 @@ let private scoreShaperRun (run: Rbt.Shaper.Shaper.ShapedRun) =
         i <- i + 1
     checksum
 
-let shaperParseTinyTrueTypeSmokeBench (_iterations: int) =
+let shaperParseTinyTrueTypeSmokeBenchOnce (_iteration: int) =
     let font: Rbt.Shaper.Shaper.ParsedFont = Rbt.Shaper.Shaper.parseFont (tinyTrueTypeFontData ())
     let metrics: Rbt.Shaper.Shaper.FontMetrics = Rbt.Shaper.Shaper.getMetrics font
     let run: Rbt.Shaper.Shaper.ShapedRun = Rbt.Shaper.Shaper.shape font Rbt.Shaper.Shaper.ShaperConfig.defaults "A"
@@ -100,6 +100,17 @@ let shaperParseTinyTrueTypeSmokeBench (_iterations: int) =
     + int64 metrics.LineGap * 1000L
     + scoreShaperRun run * 3L
     + scoreShaperRun codepointRun * 5L
+
+// Iterations mean iterations: the body above runs `iterations` times (at least once) and the
+// checksum is the sum of the per-iteration results, so one iteration gives the old checksum.
+let shaperParseTinyTrueTypeSmokeBench (iterations: int) =
+    let n = if iterations <= 0 then 1 else iterations
+    let mutable acc = 0L
+    let mutable i = 0
+    while i < n do
+        acc <- acc + shaperParseTinyTrueTypeSmokeBenchOnce i
+        i <- i + 1
+    acc
 
 let shaperParseTinyTrueTypeDetailBench (selector: int) =
     let font: Rbt.Shaper.Shaper.ParsedFont = Rbt.Shaper.Shaper.parseFont (tinyTrueTypeFontData ())
@@ -184,7 +195,7 @@ let shaperParseTinyTrueTypeSmokeFailuresBench (_iterations: int) =
         if glyph.Cluster <> 0 then failures <- failures + 12L
     failures
 
-let shaperParseTinyTrueTypeSmokeFailureMaskBench (_iterations: int) =
+let shaperParseTinyTrueTypeSmokeFailureMaskBenchOnce (_iteration: int) =
     let font: Rbt.Shaper.Shaper.ParsedFont = Rbt.Shaper.Shaper.parseFont (tinyTrueTypeFontData ())
     let metrics: Rbt.Shaper.Shaper.FontMetrics = Rbt.Shaper.Shaper.getMetrics font
     let run: Rbt.Shaper.Shaper.ShapedRun = Rbt.Shaper.Shaper.shape font Rbt.Shaper.Shaper.ShaperConfig.defaults "A"
@@ -210,3 +221,14 @@ let shaperParseTinyTrueTypeSmokeFailureMaskBench (_iterations: int) =
         if glyph.XAdvance <> 500 then failures <- failures + 1024L
         if glyph.Cluster <> 0 then failures <- failures + 2048L
     failures
+
+// Iterations mean iterations: the body above runs `iterations` times (at least once) and the
+// checksum is the sum of the per-iteration results, so one iteration gives the old checksum.
+let shaperParseTinyTrueTypeSmokeFailureMaskBench (iterations: int) =
+    let n = if iterations <= 0 then 1 else iterations
+    let mutable acc = 0L
+    let mutable i = 0
+    while i < n do
+        acc <- acc + shaperParseTinyTrueTypeSmokeFailureMaskBenchOnce i
+        i <- i + 1
+    acc

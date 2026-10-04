@@ -404,6 +404,117 @@ builtin that builds a string from code units would remove it, and needs a name i
 second is refused). An array index out of range still reads a sentinel instead of throwing.
 `[<CustomEquality>]` types are refused, not lowered.
 
+### Throughput, 2026-10-04 (branch `fcs-speed-and-legacy`): a repeatable table, and what it shows
+
+**The earlier per-row percentages were not throughputs.** Seven text rows ignored their iteration
+argument, the others ran for milliseconds, and .NET's tiered JIT had not warmed up, so the
+ratios mixed start-up with steady state in both directions (`unicode-mini` "4%" was module
+initialisation; `opentype-binary-reader` "14%" was measured against a cold .NET that is 2.6x
+faster once warm). `experiments/fcs-renderer/throughput.sh` runs every row three times per leg
+at a count that is at least a second of work, prints medians and the ratio, and flags a run
+that is too short. The seven benches now loop (`...BenchOnce` is the old body; one iteration
+gives the old checksum, so the text matrix is unchanged), `textEngineFullStackSmokeBench` runs
+its smoke `iterations` times, and `--benchmark-dotnet-tokenizers` is the .NET leg of the two
+tokenizer rows.
+
+| row | iterations | before: .NET / typed runs/s | ratio | after: .NET / typed runs/s | ratio |
+|---|---:|---|---:|---|---:|
+| boxmodel | 10,000,000 | 8,407,630 / 9,384,298 | 112% | 8,602,059 / 9,048,595 | 105% |
+| textlayout | 150,000 | 118,452 / 51,963 | 44% | 112,188 / 63,916 | 57% |
+| unicode-mini | 2,000,000 | 697,821 / 228,096 | 33% | 658,835 / 222,021 | 34% |
+| bidi-ucd-sample | 60,000 | 14,490 / 3,828 | 26% | 14,446 / 4,318 | 30% |
+| full-stack-smoke | 3,000 | 4,391 / 108 | 2.4% | 4,323 / 108 | 2.5% |
+| shaper-parse-tiny (and the three like it) | 60,000 before, 6,000 after | 108,822 / 555 | 0.5% | 51,735 / 5,194 | 10% (quadratic, see below) |
+| shaper-loose-api-probe | 5,000,000 | 3,392,702 / 3,796,283 | 112% | 3,835,505 / 3,905,450 | 102% |
+| opentype-full-smoke | 30,000 | 61,764 / 11,336 | 18% | 65,619 / 16,594 | 25% |
+| opentype-font-load | 250,000 | 906,126 / did not finish | - | 910,726 / 123,940 | 14% |
+| opentype-binary-reader | 15,000,000 | 38,086,204 / 2,154,762 | 5.7% | 38,102,302 / 9,526,828 | 25% |
+| tokenizeHtml | 1,000 | 1,015 / 460 | 45% | 975 / 647 | 66% |
+| tokenizeCss | 1,000 | 169 / 87 | 51% | 153 / 131 | 85% |
+
+boxmodel moved 9.38M -> 9.05M between the two sessions with nothing on its path changed; the
+machine is shared and the two tables were taken hours apart.
+
+**Where the time goes.** `perf` is not installed, so: `experiments/fcs-renderer/tools/sprof.c`
+(`gcc -O2 -shared -fPIC -o sprof.so sprof.c`) is a SIGPROF sampler preloaded into the harness
+(`LD_PRELOAD=sprof.so SPROF_OUT=<samples>`); `JS_FSHARP_SYMBOLS=<file>` makes the harness write
+every code label and runtime-builtin address, plus the time window of the compiled entry's run;
+`tools/sprof-symbolize.py <samples> <file>` attributes the samples inside that window. Samples
+outside generated code (the collector, managed code) show as one line.
+
+- `tokenizeCss`, before: 41% inside `method_arr_push` - every `ResizeArray.Add` /
+  `StringBuilder.Append` was a full runtime call, because the F# name
+  (`fsharp_resize_array_push`) is an alias the code generator's inline append did not know.
+  The pack now emits it as the runtime's push primop (inline store while the array has reserved
+  capacity). After: push 12% + inline append 7%, `fsharp_array_set` 10%,
+  `fsharp_string_builder_to_string` 10%, collector / managed 15%.
+- `tokenizeHtml`, before: 23% `method_str_toLowerCase`, 17% push, 15% collector / managed, 6%
+  `method_str_replace`, 6% substring. `engine/HtmlParser.fs` lowers its whole 30 KB input once
+  per raw-text element. `fsharp_string_to_lower` / `_to_upper` are now F#-pack builtins that
+  return the string itself when nothing changes and convert four code units per step. After:
+  collector / managed 23%, to_lower 14%, replace 9%, substring 6%.
+- `opentype-binary-reader`, before: `String(char[])` made one `str_fromCharCode` and one
+  `str_concat` call per character. `fsharp_string_from_char_array` builds the string in one
+  call. After: 23% in that builtin, 19% in `Ascii.stringFromBytes` (the `Array.init` closure
+  loop), 8% array allocation, 26% collector / managed. .NET is at 38M iterations/s; the row
+  allocates an object, a char array and a string per iteration.
+- `unicode-mini`: 72% inside the UCD runtime builtins (`fsharp_ucd_lookup2_table` 20%,
+  `lookup4_table` 19%, `binary_search` 16%, `find_table` 14% - a linear scan of the table
+  directory on EVERY lookup), bench body 9%. Not changed. Leads: resolve the table offset once
+  (the tag is a constant at every call site), and register the lookups as no-safepoint
+  builtins (`BuiltinRegistry.defineLowLevel` is private to the JS runtime's file).
+- The four shaper parse rows are QUADRATIC in the iteration count on the compiled leg (2,000
+  iterations 155 ms, 8,000 2.1 s, 20,000 12.5 s): 50% of the time is
+  `fsharp_resize_array_get_index` and 16% the PhysicalHash lookup function. Each iteration
+  parses a fresh font; the shaper caches per font identity; and here `Dictionary` is an
+  association list and `PhysicalHash` a linear identity table that never shrinks.
+  `full-stack-smoke` (2.5%) is the same shape. These need hash tables, not tuning.
+
+**What changed** (all in the F# pack, `TypedLower.fs` and the benches):
+`fsharp_string_from_char_array`, `fsharp_string_to_lower`, `fsharp_string_to_upper`
+(`js/FSharpRuntime/`), an inline emitter for `fsharp_resize_array_push`
+(`compiler/FSharp/FSharpCodeGen.fs`), and `compiler/FSharp/FSharpBuiltinFacts.fs`: the pack now
+supplies a new builtin's metadata (semantic domain, which arguments are references, whether
+the result is one) through `LanguagePack.BuiltinFacts`, so a new F# builtin does not add a name
+to the shared `compiler/IR/BuiltinMetadata.fs`. That needed one generic hunk there (a lookup
+table that is empty unless a pack is installed) and one in `compiler/Backend.fs`; the JS
+runtime's 27 compile records are identical before and after. Two sweep rows gate the new
+builtins (`string-of-chars`, `string-case`); the legacy front-end refuses both, so the sweep
+reads `rows=144 green=73 typed-FAIL=0 legacy-fail(baseline)=41 legacy-WRONG(known)=30
+legacy-REGRESSION=0 WRONG=0` (the 142 earlier rows unchanged).
+
+**Targets not met.** `opentype-binary-reader` 25% and `unicode-mini` 34% (target 50%);
+`tokenizeHtml` 66% (target 70%; `tokenizeCss` 85%).
+
+**Found, not fixed.** `.Head` / `.Tail` of an empty list does not throw on the compiled leg
+(`textEngineMixedBidiRunDetailBench` walks off the end of a list when its argument exceeds the
+number of runs: .NET throws "The input list was empty", the compiled leg returns a number).
+Same class as the array index out of range.
+
+**Not started on this branch:** balanced-tree `Set` / `Map`, array bounds checks, and the
+whole of the legacy front-end retirement (suite triage, DOM port, deletion). For the retirement:
+
+- `experiments/fcs-renderer/src/DocumentWorldLayout.fs` is NOT valid F#, so the typed
+  front-end cannot take it as it is: `if Native.dwStringEquals a b then` uses an `int64` as a
+  condition, `node = null` compares a record with `null`, and several `int64`-returning calls
+  are used as statements. The untyped front-end never noticed. The port has to rewrite the
+  fixture (bool-returning `Native.*` predicates, a null test the checker accepts) before the
+  lowering questions even start.
+- The three whole-file paths all build `LetRec(every function); <root>; call entry` - the same
+  shape as `TypedLower.buildEntryMain entry [rootExpr]`. What the typed front-end lacks is the
+  hidden-slot record (`recordFieldsOf` / `recordLayoutOf`), the projection of a union-typed
+  field of it (`FieldGet` feeding `UnionCaseTest` / `UnionCaseGet`, `FieldSet` from
+  `NewUnionCase`), and `Native.*` calls (module functions whose body is `failwith`).
+- `--run-shared-dom-api` FAILS on the legacy path today (exit 1, "HighLang semantic validation
+  ... `obj_get_by_val` [DisallowedSemanticDomain/javascript]"); the other DOM smokes pass.
+- None of the fifteen `--check-*` suites compiles and runs anything: they inspect lowered IR,
+  shapes, or resolver results. `condition-semantics`, `equality` and the first half of
+  `frontend-boundary` do not touch the legacy front-end. Roughly 390 assertions are shadow
+  gates or resolver facts (they die with the front-end), about 240 assert "the real call
+  lowered to builtin X" (behaviour worth keeping as run-and-compare rows; about half of the
+  operations they name have no sweep row yet), and about 150 call shared emitters directly on
+  hand-built values and survive unchanged.
+
 ## Scope: what dies
 
 | Bucket | Lines |

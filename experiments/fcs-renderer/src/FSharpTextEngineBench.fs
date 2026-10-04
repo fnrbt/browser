@@ -1527,7 +1527,7 @@ let textEngineUnicodeMiniConformanceBench (_iterations: int) =
     checksum <- unicodeMiniMix checksum (int64 (int (Rbt.Unicode.Ucd.lineBreak 0x10FFFF)))
     checksum
 
-let textEngineUnicodeMiniConformanceFailuresBench (_iterations: int) =
+let textEngineUnicodeMiniConformanceFailuresBenchOnce (_iteration: int) =
     let mutable failures = 0L
 
     failures <- failures + unicodeMiniFailInt (int (Rbt.Unicode.Ucd.generalCategory 0x0000)) (int Rbt.Unicode.GeneralCategory.Cc) 1
@@ -1643,6 +1643,17 @@ let textEngineUnicodeMiniConformanceFailuresBench (_iterations: int) =
     failures <- failures + unicodeMiniFailInt (Rbt.Unicode.Ucd.simpleUppercase 0x00DF) 0x00DF 99
     failures <- failures + unicodeMiniFailInt (int (Rbt.Unicode.Ucd.verticalOrientation 0x0041)) (int Rbt.Unicode.VerticalOrientation.R) 100
     failures
+
+// Iterations mean iterations: the body above runs `iterations` times (at least once) and the
+// checksum is the sum of the per-iteration results, so one iteration gives the old checksum.
+let textEngineUnicodeMiniConformanceFailuresBench (iterations: int) =
+    let n = if iterations <= 0 then 1 else iterations
+    let mutable acc = 0L
+    let mutable i = 0
+    while i < n do
+        acc <- acc + textEngineUnicodeMiniConformanceFailuresBenchOnce i
+        i <- i + 1
+    acc
 
 let textEngineBidiClassProbeBench (_iterations: int) =
     let classify cp =
@@ -1900,7 +1911,7 @@ let textEngineBidiUcdSampleConformanceBench (_iterations: int) =
     checksum <- checksum + scoreBidiUcdSampleCase 48 [| 33; 8296; 65; 8297; 8294; 65; 8297; 1488 |] Rbt.Bidi.Types.ForceRTL -1 [| 1; 1; 2; 1; 1; 2; 1; 1 |] [| 7; 6; 5; 4; 3; 2; 1; 0 |]
     checksum
 
-let textEngineBidiUcdSampleConformanceFailuresBench (_iterations: int) =
+let textEngineBidiUcdSampleConformanceFailuresBenchOnce (_iteration: int) =
     let mutable failures = 0L
     failures <- failures + failBidiUcdSampleCase 1 [| 8234; 1488; 40; 1489; 8236; 8237; 41 |] Rbt.Bidi.Types.AutoLTR 1 [| -1; 3; 3; 3; -1; -1; 2 |] [| 3; 2; 1; 6 |]
     failures <- failures + failBidiUcdSampleCase 2 [| 40; 41; 97; 40; 9856; 98; 41; 9857 |] Rbt.Bidi.Types.ForceRTL 1 [| 1; 1; 2; 2; 2; 2; 2; 1 |] [| 7; 2; 3; 4; 5; 6; 1; 0 |]
@@ -1951,6 +1962,17 @@ let textEngineBidiUcdSampleConformanceFailuresBench (_iterations: int) =
     failures <- failures + failBidiUcdSampleCase 47 [| 1488; 1632; 768; 65 |] Rbt.Bidi.Types.ForceRTL -1 [| 1; 2; 2; 2 |] [| 1; 2; 3; 0 |]
     failures <- failures + failBidiUcdSampleCase 48 [| 33; 8296; 65; 8297; 8294; 65; 8297; 1488 |] Rbt.Bidi.Types.ForceRTL -1 [| 1; 1; 2; 1; 1; 2; 1; 1 |] [| 7; 6; 5; 4; 3; 2; 1; 0 |]
     failures
+
+// Iterations mean iterations: the body above runs `iterations` times (at least once) and the
+// checksum is the sum of the per-iteration results, so one iteration gives the old checksum.
+let textEngineBidiUcdSampleConformanceFailuresBench (iterations: int) =
+    let n = if iterations <= 0 then 1 else iterations
+    let mutable acc = 0L
+    let mutable i = 0
+    while i < n do
+        acc <- acc + textEngineBidiUcdSampleConformanceFailuresBenchOnce i
+        i <- i + 1
+    acc
 
 let textEngineBidiUcdSampleFirstFailureBench (_iterations: int) =
     let mutable first = 0L
@@ -2418,7 +2440,7 @@ let textEngineMetricsBench (iterations: int) =
         i <- i + 1
     checksum
 
-let textEngineFullStackSmokeBench (iterations: int) =
+let textEngineFullStackSmokeBenchOnce (iterations: int) =
     let n = if iterations <= 0 then 1 else iterations
     let modulus = 1000000007L
     let normalize value =
@@ -2467,6 +2489,18 @@ let textEngineFullStackSmokeBench (iterations: int) =
     checksum <- (checksum * 1009L + normalize (textEngineBidiUcdSampleConformanceFailuresBench n) + 36L) % modulus
     checksum <- (checksum * 1009L + normalize (textEngineBidiUcdSampleConformanceBench n) + 37L) % modulus
     checksum
+
+// Iterations mean iterations: the smoke above (whose sub-benches take their argument as a loop
+// count, a run index or nothing at all) runs with argument 1, `iterations` times, and the
+// checksum is the sum - so one iteration gives the old checksum.
+let textEngineFullStackSmokeBench (iterations: int) =
+    let n = if iterations <= 0 then 1 else iterations
+    let mutable acc = 0L
+    let mutable i = 0
+    while i < n do
+        acc <- acc + textEngineFullStackSmokeBenchOnce 1
+        i <- i + 1
+    acc
 
 let textEngineFullStackSmokePrefix8Bench (iterations: int) =
     let n = if iterations <= 0 then 1 else iterations

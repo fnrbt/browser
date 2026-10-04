@@ -194,6 +194,8 @@ set-structural
 sort-structural
 very-wide-record
 wide-record
+string-of-chars
+string-case
 "
 # After `textlayout-segments0-count`, six `constructs` rows (2026-10-04): the legacy front-end
 # has no lowering for `ex.Message`, try/finally, a property setter, a mutable captured by a
@@ -203,6 +205,9 @@ wide-record
 # semantics): the legacy front-end refuses them loudly - classes, Set / Map operations,
 # structural comparison, `ref`, exception declarations, 40-field records. These rows gate the
 # TYPED front-end; the legacy one is not being extended.
+# `string-of-chars` and `string-case` (2026-10-04, added with the one-call String(char[]) builtin
+# and the ToLower / ToUpper fast paths): the legacy front-end refuses both rows ("HighLang
+# semantic validation failed"). It never passed them - they are new.
 is_baseline_legacy_fail() { [[ $'\n'"$BASELINE_LEGACY_FAIL"$'\n' == *$'\n'"$1"$'\n'* ]]; }
 
 # Rows on which the LEGACY front-end is known to compute a WRONG NUMBER. This is not a tolerance:

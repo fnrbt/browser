@@ -2752,6 +2752,11 @@ and private lowerNewObject env (e: FSharpExpr) (ctor: FSharpMemberOrFunctionOrVa
     // `String(chars)`.
     | StringValue ->
         match args |> List.map (valueOf env) with
+        // A compact `char[]` (one raw code unit per slot) becomes a string in ONE runtime call
+        // (`fsharp_string_from_char_array`, an F#-pack builtin). The generic emitter below makes
+        // two calls per character and is kept for the array-backed collections.
+        | [ chars ] when chars.Shape = ArrayValue CharValue && Environment.GetEnvironmentVariable "JS_FSHARP_STRING_FROM_CHAR_ARRAY" <> "0" ->
+            call "fsharp_string_from_char_array" [ chars.Expr ]
         | [ chars ] when arrayElementShape chars.Shape = CharValue && chars.Shape <> StringValue ->
             lowerCharArrayToStringValue chars
         | _ -> unsupported "String constructor other than String(char[])" e
