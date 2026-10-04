@@ -78,3 +78,16 @@ function-arg-escaped-local-direct-call	functionArgEscapedLocalDirectCallBench	10
 dead-cons-head-count	deadConsHeadCountBench	1000	setctor
 live-cons-head-sum	liveConsHeadSumBench	1000	setctor
 textlayout-segments0-count	textLayoutSegments0CountBench	100	textlayout
+# Constructs the typed front-end gained for plan step T8 (src/FSharpTypedConstructsBench.fs):
+# try/with, try/finally, classes, lazy, Array.init/List.init, layered module-level values.
+# The legacy front-end refuses or miscounts most of them - see BASELINE_LEGACY_FAIL in sweep.sh.
+try-with-failwith	tryWithFailwithBench	1000	constructs
+try-with-float-state	tryWithFloatStateBench	1000	constructs
+try-with-message-rethrow	tryWithMessageRethrowBench	1000	constructs
+try-with-unwind	tryWithUnwindBench	1000	constructs
+try-finally	tryFinallyBench	1000	constructs
+class-cursor	classCursorBench	1000	constructs
+class-float-field	classFloatFieldBench	1000	constructs
+lazy-once	lazyOnceBench	1000	constructs
+collection-init	collectionInitBench	1000	constructs
+top-level-init-order	topLevelInitOrderBench	1000	constructs

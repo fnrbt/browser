@@ -270,6 +270,75 @@ at least runs) on legacy and is refused, loudly, by the typed front-end:
    rest (pinned-contracts, signedness, equality, lanes) are emitter/contract-level and have not
    been triaged.
 
+### T8 status, 2026-10-04: blockers 1 and 2 mostly cleared; what still blocks stage 2
+
+Measured on branch `fcs-typed-gaps`. Sweep: `rows=85 green=67 typed-FAIL=0
+legacy-fail(baseline)=15 legacy-WRONG(known)=3 legacy-REGRESSION=0 WRONG=0`.
+
+**What the typed front-end gained** (all in `TypedLower.fs` / `SymbolKeys.fs`, each with a sweep
+row in `src/FSharpTypedConstructsBench.fs`, group `constructs`): `try/with` and `try/finally`
+(`HL.Try` as a statement, the result in a variable both arms assign - used as a value the node
+keeps only 32 bits of a 64-bit result; `reraise` rethrows the handler's bound exception; exceptions are a
+`[type chain; message]` cell so `:? T` and `ex.Message` work), classes with a primary constructor
+(an instance is a compact record of the entity's fields; the constructor body is a corpus function
+taking `this`), `lazy` (a memoising cell), ref cells for `let mutable` locals captured by a closure
+value, `Array.init`/`List.init`/`Array.sub`/`Array.blit`, anonymous records, structural `hash` and
+identity `PhysicalHash`, module-level values in LAYERED initialisation order (the "cycle through
+`Ucd.coreOff`" was an artefact of having exactly one value layer), unique identifiers for
+getter/setter/overload specialisations, and `Rbt.Unicode.Ucd.*` as symbol-keyed runtime builtins.
+`JS_FSHARP_TYPED_COLLECT_GAPS=1` lists every unsupported construct reachable from an entry.
+
+**Text matrix** (`check-fsharp-text-matrix.sh`, now on the typed front-end): typed matches .NET on
+6 of 11 rows (unicode-mini, bidi-ucd-sample, shaper-loose-api-probe, the three opentype rows) and
+refuses the other five loudly; legacy passes none (it was 1). The "732 type errors" were not a
+project-resolution problem: the two public-shaper benches lived in a file that also opens the text
+engine, which those rows do not compile. They moved to `src/FSharpShaperPublicBench.fs`.
+
+**Parser benches**: `tokenizeHtmlBench` 1806500 and `tokenizeCssBench` 11352500 on typed, equal to
+legacy and .NET. `parseHtmlShapeBench` / `parseCssShapeBench` still fail on BOTH legs.
+
+**Wrong-answer sources found on the way** (none is a typed-lowering bug; all predate this work):
+
+- `failwith` is the constant 0 on the legacy front-end (3 sweep rows, `KNOWN_LEGACY_WRONG`).
+- String `+` on the typed front-end added the two references as integers. Fixed.
+- An array longer than 65534 elements made the allocator return 0, which was then indexed. The
+  815 KB UCD table did exactly that: legacy's 3600-instead-of-0. Now a thrown error
+  (`LayoutIntrinsics.fsharpFixedArrayAlloc`).
+- An exception nothing caught came back as `checksum=<thrown value>`. Now a harness failure
+  (`Program.fs guardUncaughtException`).
+- NOT fixed, typed refuses instead: the shared `eqExpr` compares unions by TAG ONLY, so
+  `Tag 1u = Tag 2u` is true and `Set.contains`/`Map.tryFind`/`List.contains` over such a type
+  match anything (`TypedLower.refuseTagOnlyEquality`).
+- NOT fixed, NOT refused (a T7 representation item): a signed int field of a record, union or
+  class lives in a 32-bit SMI slot and keeps 29 bits; an int in a list cell or a closure capture
+  keeps 32. `{ B = 0x7FFFFFF2 }.B` reads back -14. Records and lists compare by reference.
+
+**What still blocks deleting the legacy front-end** (`Program.fs` line numbers as of this note):
+
+1. Whole-file paths with no typed equivalent - `buildHighLang` (:19408), `buildSharedDomApiHighLang`
+   (:20424), `lowerDocumentWorld` (:23458) and the lowered-source half of
+   `--check-fsharp-frontend-boundary` (:33997). They need, in the typed front-end: the shared
+   hidden-slot `DomNode` record model (`TypedLower.recordFieldsOf` refuses it), the union
+   projection of `kind: NodeKind`, and symbol-keyed `Native.*` intrinsics (every fixture except
+   `SharedDomLowering.fs` declares them). Nothing outside `experiments/fcs-renderer` uses them.
+   Estimate: 600-900 lines of typed lowering plus harness glue, or retire the smokes with their
+   ~2,000 lines of runner code.
+2. Eleven `--check-*` suites call legacy lowering functions directly (member-calls :26189,
+   collection-dispatch :29994, scalar-operators :32889, union-constructors :29209, unicode-ucd
+   :25920, native-abi :26063, and the legacy halves of map-ops :25197, float-ops :25244/:25402,
+   signedness :24949/:24970, pinned-contracts :24765, lanes :25554). `--check-fsharp-char-predicates`
+   was retired. Port the `real*` assertions as entry-based typed fixtures (~500 lines of driver),
+   delete the shadow-gate assertions (~6,500 lines) with the front-end they test.
+3. `parseFSharpMany` (:18981) is how `TypedLower.setSourcePaths` gets called; one line has to
+   survive the deletion.
+
+Not blockers for the deletion (legacy does not pass them either), but open for M3: the five
+refused text rows need structural equality for unions with fields, and after that hit a
+ClosureConvert limit (a closure inside a function of an inner LetRec group calling a function of
+an outer group: "..._closbox used but not defined"); the two parse-shape benches need
+`ResizeArray.IndexOf/Remove` with F# equality, `List.partition`, and monomorphisation of a generic
+function reached only through a generic caller (`ParserCombinators.matchTok`).
+
 ## Scope: what dies
 
 | Bucket | Lines |

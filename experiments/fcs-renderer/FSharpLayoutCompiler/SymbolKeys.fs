@@ -46,6 +46,7 @@ type Intrinsic =
     | OpIgnore
     | OpIdentity
     | OpBox                          // box: identity at our tagged representation, result shape obj
+    | OpUnbox                        // unbox / UnboxGeneric: the same value at the RESULT type's shape
     | OpDefaultOf                    // Unchecked.defaultof<'T>: the zero of the RESULT type's shape
     | OpIsNull                       // isNull x: compare against the tagged JS null
     | OpAppend                       // (@) on lists
@@ -57,7 +58,23 @@ type Intrinsic =
     | OpFailWith
     | OpInvalidArg
     | OpRaise
+    // `reraise ()`: throw the exception the enclosing `with` handler caught.
+    | OpReraise
+    // `failwithf fmt args`: throws. (ExtraTopLevelOperators.PrintFormatToStringThenFail)
+    | OpFailWithFormat
+    | OpPrintLine                    // printfn / printf: no console; arguments evaluated, text dropped
+    | OpLock                         // lock obj f: single-threaded, so f ()
+    | OpHash                         // hash x: structural
+    | OpPhysicalHash                 // LanguagePrimitives.PhysicalHash x: object identity
+    // int <-> enum: `enum<'T> n`, `LanguagePrimitives.EnumOfValue n`, `EnumToValue e`.
+    | OpEnumConvert
+    // `start .. step .. finish`
+    | OpRangeStep
     | OpDefaultArg
+    // `lazy e` (LazyExtensions.Create over a thunk) and `l.Force()`. `l.Value` is a BCL property
+    // of System.Lazy and is routed by TypedLower's instance-member path to the same force.
+    | LazyCreate
+    | LazyForce
     // `start .. end` (Operators.op_Range). On ints it is a counted range; its result type is
     // `seq<'T>`, which is a cons list in this compiler (see shapeOfFSharpType), so it materialises
     // one. The list/array comprehension `[a..b]` / `[ for i in a..b -> e ]` desugars (in the CHECKED
@@ -100,6 +117,11 @@ type Intrinsic =
     | ListSingleton
     | ArrayZeroCreate
     | ArrayCreate
+    | ArraySub                       // Array.sub (compiled name GetSubArray)
+    | ArrayBlit                      // Array.blit (compiled name CopyTo)
+    | ListSortByDescending
+    // `Array.init n f` / `List.init n f` (compiled name `Initialize`).
+    | CollectionInit of CollectionModule
     | CollectionToList of CollectionModule
     | CollectionToArray of CollectionModule
     | CollectionOfList of CollectionModule
@@ -114,6 +136,7 @@ type Intrinsic =
     | MapOp of FSharpMapOperation
     | SetOp of FSharpSetOperation
     | CreateSet                      // ExtraTopLevelOperators.set
+    | SetToList
 
     // --- string module ---
     | StringModuleOp of FSharpStringModuleOperation
@@ -137,6 +160,7 @@ let [<Literal>] private OptionModuleName = "Microsoft.FSharp.Core.OptionModule"
 let [<Literal>] private StringModuleName = "Microsoft.FSharp.Core.StringModule"
 let [<Literal>] private CharModuleName = "Microsoft.FSharp.Core.CharModule"
 let [<Literal>] private SystemChar = "System.Char"
+let [<Literal>] private LazyExtensions = "Microsoft.FSharp.Control.LazyExtensions"
 
 /// FSharp.Core's compiled member names for the collection modules. List/Array/Seq share the
 /// naming convention, so one table serves all three; the emitter is then selected by the SOURCE
@@ -238,6 +262,7 @@ let private operatorOps : (string * Intrinsic) list =
       "FailWith", OpFailWith
       "InvalidArg", OpInvalidArg
       "Raise", OpRaise
+      "Reraise", OpReraise
       "DefaultArg", OpDefaultArg
       "Floor", OpFloor
       "Ceiling", OpCeiling
@@ -245,6 +270,8 @@ let private operatorOps : (string * Intrinsic) list =
       "Truncate", OpTruncate
       "Sqrt", OpSqrt
       "op_Range", OpRange
+      "op_RangeStep", OpRangeStep
+      "ToEnum", OpEnumConvert
       // `seq expr`: the identity coercion the F# `seq { }` / comprehension desugaring inserts.
       "CreateSequence", OpIdentity
       "op_UnaryNegation", OpUnaryNegation
@@ -316,11 +343,31 @@ let private table : Dictionary<struct (string * string), Intrinsic> =
     add ListModuleName "TryItem" ListTryItem
     add ListModuleName "Tail" ListTail
     add ListModuleName "Singleton" ListSingleton
+    add SeqModuleName "Singleton" ListSingleton
+    add ListModuleName "SortByDescending" ListSortByDescending
+    add ArrayModuleName "CopyTo" ArrayBlit
+    add ExtraTopLevel "PrintFormatToStringThenFail" OpFailWithFormat
+    add ExtraTopLevel "PrintFormatLine" OpPrintLine
+    add ExtraTopLevel "PrintFormat" OpPrintLine
+    add ExtraTopLevel "PrintFormatLineToError" OpPrintLine
+    add ExtraTopLevel "PrintFormatToError" OpPrintLine
+    add Operators "Lock" OpLock
+    add Operators "Hash" OpHash
+    add "Microsoft.FSharp.Core.LanguagePrimitives" "PhysicalHash" OpPhysicalHash
+    add SetModuleName "ToList" SetToList
+    add "Microsoft.FSharp.Core.LanguagePrimitives" "EnumOfValue" OpEnumConvert
+    add "Microsoft.FSharp.Core.LanguagePrimitives" "EnumToValue" OpEnumConvert
     for entity, m in [ ListModuleName, ListModule; ArrayModuleName, ArrayModule; SeqModuleName, SeqModule ] do
         add entity "Concat" (CollectionConcat m)
 
     add ArrayModuleName "ZeroCreate" ArrayZeroCreate
     add ArrayModuleName "Create" ArrayCreate
+    add ArrayModuleName "GetSubArray" ArraySub
+    add ArrayModuleName "Initialize" (CollectionInit ArrayModule)
+    add ListModuleName "Initialize" (CollectionInit ListModule)
+
+    add LazyExtensions "Create" LazyCreate
+    add LazyExtensions "Force" LazyForce
 
     add SeqModuleName "Delay" SeqDelay
 
@@ -342,6 +389,8 @@ let private table : Dictionary<struct (string * string), Intrinsic> =
     add IntrinsicFunctions "GetArray" GetArray
     add IntrinsicFunctions "SetArray" SetArray
     add IntrinsicFunctions "GetString" GetString
+    add IntrinsicFunctions "UnboxGeneric" OpUnbox
+    add IntrinsicFunctions "UnboxFast" OpUnbox
 
     add OperatorIntrinsics "GetArraySlice" GetArraySlice
 

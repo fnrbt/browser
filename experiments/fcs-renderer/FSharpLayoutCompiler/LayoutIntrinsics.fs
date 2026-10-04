@@ -1999,16 +1999,30 @@ let byteArrayElementExpr (value: LoweredExpr) =
 let byteArrayValueExpr valueExpr =
     HL.Op(IAnd W64, [valueExpr; intLit 0xFFL])
 
+/// Allocate a fixed-size array of `lengthExpr` elements.
+///
+/// The runtime's array header keeps the length in 16 bits, and its allocators answer a request
+/// they cannot satisfy by RETURNING 0 - which the caller then indexes as if it were an array.
+/// That is how the Unicode data table (an 815 KB byte[]) came back as garbage and
+/// `textengine-unicode-mini-conformance-failures` computed 3600 failures instead of 0. An array
+/// this runtime cannot represent is an error, so it is raised as one, here, for both front-ends.
 let fsharpFixedArrayAlloc elemShape lengthExpr =
-    if isFSharpByteArrayElementShape elemShape then
-        call "fsharp_byte_array_alloc" [tagForHiddenSlot "int64" lengthExpr]
-    else
-        let builtin =
-            if aggregateSlotIsGcRoot elemShape then
-                "fsharp_array_alloc_root"
-            else
-                "fsharp_array_alloc_raw"
-        call builtin [tagForHiddenSlot "int64" lengthExpr]
+    let isBytes = isFSharpByteArrayElementShape elemShape
+    // fsharp_byte_array_alloc refuses len >= 0xFFFF; the slot arrays refuse len + 1 >= 0xFFFF.
+    let limit = if isBytes then 0xFFFFL else 0xFFFEL
+    let builtin =
+        if isBytes then "fsharp_byte_array_alloc"
+        elif aggregateSlotIsGcRoot elemShape then "fsharp_array_alloc_root"
+        else "fsharp_array_alloc_raw"
+    let lenId = freshIdent "array_alloc_len"
+    let len = HL.Var lenId
+    HL.Let(
+        [lenId],
+        lengthExpr,
+        HL.IfRawBool(
+            HL.Op(ICmp(W64, Lt), [len; intLit limit]),
+            call builtin [tagForHiddenSlot "int64" len],
+            HL.Throw(0, [stringLit "array length exceeds what this runtime can allocate (65534 elements)"])))
 
 let fsharpResizeArrayNew () =
     fsharpBuiltin "fsharp_resize_array_new" []

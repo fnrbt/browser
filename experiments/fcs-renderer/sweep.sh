@@ -19,6 +19,9 @@
 # differs from .NET: that is a silent miscompile. Any WRONG row exits non-zero.
 #
 # The legacy front-end is complete and must stay that way: a legacy FAIL is also an error.
+# (Two explicit, printed lists qualify that: BASELINE_LEGACY_FAIL, rows legacy has always refused,
+# and KNOWN_LEGACY_WRONG, rows on which legacy is a confirmed miscompile. Neither applies to the
+# typed leg.)
 #
 # WHICH FRONT-END IS WHICH (plan step T8, stage 1): the typed front-end is the DEFAULT. The typed
 # leg therefore runs with JS_FSHARP_TYPED_FRONTEND *unset* - it gates what a plain invocation
@@ -27,7 +30,7 @@
 # usage:
 #   sweep.sh                     # all rows, three legs
 #   sweep.sh --row <selector>    # one row
-#   sweep.sh --group <name>      # one source group (setctor | boxmodel)
+#   sweep.sh --group <name>      # one source group (setctor | boxmodel | textlayout | constructs)
 #   sweep.sh --legs managed,legacy      # skip the typed leg
 #   sweep.sh --iters <n>         # override the per-row iteration count
 #   sweep.sh --verify-table      # check sweep-rows.tsv still matches Program.fs, then exit
@@ -63,6 +66,12 @@ sources_for_group() {
             # real engine corpus, scored by FSharpTextLayoutBench.fs.
             echo "engine/Engine.fsproj experiments/fcs-renderer/src/FSharpTextLayoutBench.fs"
             ;;
+        constructs)
+            # Self-contained: FSharpTypedConstructsBench.fs opens nothing but System. The
+            # constructs the typed front-end gained for plan step T8 (try/with, try/finally,
+            # classes, lazy, Array.init, layered module-level values).
+            echo "experiments/fcs-renderer/src/FSharpTypedConstructsBench.fs"
+            ;;
         *)
             printf 'sweep: unknown source group %s\n' "$1" >&2
             exit 2
@@ -75,18 +84,22 @@ sources_for_group() {
 # A row table that silently rots is how we got here.
 # ---------------------------------------------------------------------------
 verify_table() {
-    local derived expected
-    derived="$(paste -d'	' \
-        <(grep -oP '^\s*\| "\K[a-z0-9-]+(?=" -> Browser\.FSharpSetConstructorBench\.)' "$PROGRAM_FS") \
-        <(grep -oP 'Browser\.FSharpSetConstructorBench\.\K[A-Za-z0-9]+' "$PROGRAM_FS"))"
-    expected="$(grep -v '^#' "$ROWS" | awk -F'\t' '$4=="setctor" {print $1"\t"$2}')"
-    if [[ "$derived" != "$expected" ]]; then
-        printf 'sweep: sweep-rows.tsv is out of sync with Program.fs.\n' >&2
-        diff <(printf '%s\n' "$expected") <(printf '%s\n' "$derived") >&2
-        return 1
-    fi
-    printf 'sweep: row table matches Program.fs (%d setctor rows)\n' "$(printf '%s\n' "$derived" | wc -l)"
-    return 0
+    local group module derived expected status=0
+    for pair in setctor:FSharpSetConstructorBench constructs:FSharpTypedConstructsBench; do
+        group="${pair%%:*}"; module="${pair##*:}"
+        derived="$(paste -d'	' \
+            <(grep -oP '^\s*\| "\K[a-z0-9-]+(?=" -> Browser\.'"$module"'\.)' "$PROGRAM_FS") \
+            <(grep -oP 'Browser\.'"$module"'\.\K[A-Za-z0-9]+' "$PROGRAM_FS"))"
+        expected="$(grep -v '^#' "$ROWS" | awk -F'\t' -v g="$group" '$4==g {print $1"\t"$2}')"
+        if [[ "$derived" != "$expected" ]]; then
+            printf 'sweep: sweep-rows.tsv (%s) is out of sync with Program.fs.\n' "$group" >&2
+            diff <(printf '%s\n' "$expected") <(printf '%s\n' "$derived") >&2
+            status=1
+        else
+            printf 'sweep: row table matches Program.fs (%d %s rows)\n' "$(printf '%s\n' "$derived" | wc -l)" "$group"
+        fi
+    done
+    return $status
 }
 
 FILTER_ROW=""
@@ -139,14 +152,39 @@ function-arg-record-field-after-helper
 function-arg-escaped-local-direct-call
 textlayout
 textlayout-segments0-count
+try-with-message-rethrow
+try-finally
+class-cursor
+lazy-once
+collection-init
+top-level-init-order
 "
+# The last six are `constructs` rows (2026-10-04): the legacy front-end has no lowering for
+# `ex.Message`, try/finally, a property setter, a mutable captured by a `lazy` thunk, List.init,
+# or a module-level value initialised through a function that reads another one. Loud refusals.
 is_baseline_legacy_fail() { [[ $'\n'"$BASELINE_LEGACY_FAIL"$'\n' == *$'\n'"$1"$'\n'* ]]; }
+
+# Rows on which the LEGACY front-end is known to compute a WRONG NUMBER. This is not a tolerance:
+# it is a list of confirmed legacy miscompiles, printed on every run, on rows that exist to gate
+# the TYPED front-end. The typed leg is still held to the .NET checksum on these rows, and a
+# legacy wrong answer on any row NOT listed here still fails the gate.
+#
+#   try-with-*: the legacy front-end lowers `failwith` to the constant 0 without throwing
+#   (Program.fs FSharpCoreFailWith), so a `try .. with` around it never runs its handler and the
+#   body carries on with 0. The typed front-end throws. Legacy is not being fixed - it is being
+#   deleted (plan step T8) - and these rows are the evidence for why.
+KNOWN_LEGACY_WRONG="
+try-with-failwith
+try-with-float-state
+try-with-unwind
+"
+is_known_legacy_wrong() { [[ $'\n'"$KNOWN_LEGACY_WRONG"$'\n' == *$'\n'"$1"$'\n'* ]]; }
 
 printf '%-52s %-12s %-14s %-14s\n' 'ROW' 'MANAGED' 'LEGACY' 'TYPED'
 printf '%.0s-' {1..96}; printf '\n'
 
-n_green=0; n_typed_fail=0; n_legacy_baseline=0; n_legacy_regress=0; n_wrong=0; n_total=0
-declare -a WRONG_ROWS=() LEGACY_REGRESS_ROWS=() TYPED_FAIL_ROWS=()
+n_green=0; n_typed_fail=0; n_legacy_baseline=0; n_legacy_regress=0; n_wrong=0; n_total=0; n_legacy_wrong_known=0
+declare -a WRONG_ROWS=() LEGACY_REGRESS_ROWS=() TYPED_FAIL_ROWS=() LEGACY_WRONG_KNOWN_ROWS=()
 
 while IFS=$'\t' read -r selector entry iters group; do
     [[ -z "${selector:-}" || "$selector" == \#* ]] && continue
@@ -187,14 +225,23 @@ while IFS=$'\t' read -r selector entry iters group; do
     # to a loud failure"). A missing checksum is a loud failure: acceptable for the TYPED leg
     # (incomplete by design), and acceptable for the LEGACY leg ONLY if it is a known baseline
     # refusal - a new legacy refusal is a regression.
-    row_wrong=0
+    row_wrong=0; legacy_wrong_known=0
     if [[ "$MANAGED" != "FAIL" && "$MANAGED" != "-" ]]; then
-        [[ "$LEGACY" != "FAIL" && "$LEGACY" != "-" && "$LEGACY" != "$MANAGED" ]] && row_wrong=1
+        if [[ "$LEGACY" != "FAIL" && "$LEGACY" != "-" && "$LEGACY" != "$MANAGED" ]]; then
+            if is_known_legacy_wrong "$selector"; then legacy_wrong_known=1; else row_wrong=1; fi
+        fi
         [[ "$TYPED"  != "FAIL" && "$TYPED"  != "-" && "$TYPED"  != "$MANAGED" ]] && row_wrong=1
     fi
 
     if [[ $row_wrong -eq 1 ]]; then
         verdict="WRONG"; n_wrong=$((n_wrong + 1)); WRONG_ROWS+=("$selector: managed=$MANAGED legacy=$LEGACY typed=$TYPED")
+    elif [[ $legacy_wrong_known -eq 1 && "$TYPED" == "FAIL" ]]; then
+        # Legacy is wrong and typed refuses: nothing on this row is right. Count the refusal.
+        verdict="typed-fail"; n_typed_fail=$((n_typed_fail + 1)); TYPED_FAIL_ROWS+=("$selector: ${TYPED_REASON:-}")
+        LEGACY_WRONG_KNOWN_ROWS+=("$selector: managed=$MANAGED legacy=$LEGACY")
+    elif [[ $legacy_wrong_known -eq 1 ]]; then
+        verdict="legacy-WRONG(known)"; n_legacy_wrong_known=$((n_legacy_wrong_known + 1))
+        LEGACY_WRONG_KNOWN_ROWS+=("$selector: managed=$MANAGED legacy=$LEGACY typed=$TYPED")
     elif [[ "$LEGACY" == "FAIL" ]] && ! is_baseline_legacy_fail "$selector"; then
         verdict="LEGACY-REGRESSION"; n_legacy_regress=$((n_legacy_regress + 1)); LEGACY_REGRESS_ROWS+=("$selector: ${LEGACY_REASON:-}")
     elif [[ "$LEGACY" == "FAIL" ]]; then
@@ -209,8 +256,13 @@ while IFS=$'\t' read -r selector entry iters group; do
 done < "$ROWS"
 
 printf '%.0s-' {1..96}; printf '\n'
-printf 'rows=%d  green=%d  typed-FAIL=%d  legacy-fail(baseline)=%d  legacy-REGRESSION=%d  WRONG=%d\n' \
-    "$n_total" "$n_green" "$n_typed_fail" "$n_legacy_baseline" "$n_legacy_regress" "$n_wrong"
+printf 'rows=%d  green=%d  typed-FAIL=%d  legacy-fail(baseline)=%d  legacy-WRONG(known)=%d  legacy-REGRESSION=%d  WRONG=%d\n' \
+    "$n_total" "$n_green" "$n_typed_fail" "$n_legacy_baseline" "$n_legacy_wrong_known" "$n_legacy_regress" "$n_wrong"
+
+if [[ ${#LEGACY_WRONG_KNOWN_ROWS[@]} -gt 0 ]]; then
+    printf '\nLEGACY front-end computes a WRONG NUMBER (known legacy miscompiles - see KNOWN_LEGACY_WRONG):\n'
+    printf '  %s\n' "${LEGACY_WRONG_KNOWN_ROWS[@]}"
+fi
 
 if [[ ${#TYPED_FAIL_ROWS[@]} -gt 0 ]]; then
     printf '\ntyped leg refuses (loud, acceptable - the front-end is incomplete):\n'

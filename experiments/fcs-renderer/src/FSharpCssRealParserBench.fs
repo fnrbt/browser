@@ -139,22 +139,34 @@ let tokenizeCssMediaHeaderNextTokenPosBench (input: string) (_inputLength: int) 
         i <- i + 1
     checksum
 
+// The two probes below used to drive `CssParser.nextToken` directly. It is `private`: the legacy
+// front-end never type-checks and did not notice, the typed front-end (and fsc) reject the
+// access, which made EVERY entry in this file - tokenizeCssBench included - uncompilable. They
+// now go through the public `tokenize`, which is `nextToken` in a loop, so the token stream they
+// score is the same one. What is lost is the lexer POSITION after the n-th token, which the
+// prefix probe used to fold into its result: nothing public exposes it for an arbitrary n
+// (`nextTokenWindowPosBenchmarkShape` does, for tokens 10..14 only).
 let nextTokenPrefixProgressBench (input: string) (_inputLength: int) (maxTokens: int) =
-    let state = { Input = input; Pos = 0 }
     let mutable idx = 0
     let mutable code = 0
+    let mutable rest = tokenize input
     while idx < maxTokens do
-        code <- tokenKindCode (nextToken state)
+        match rest with
+        | tok :: tail ->
+            code <- tokenKindCode tok
+            rest <- tail
+        | [] ->
+            // `nextToken` keeps answering TEof once the input is exhausted.
+            code <- tokenKindCode TEof
         idx <- idx + 1
-    ((idx * 1000000) + (state.Pos * 1000) + code)
+    ((idx * 1000000) + code)
 
 let firstNextTokenAtKeywordPayloadBench (input: string) (_inputLength: int) (iterations: int) =
     let mutable checksum = 0
     let mutable i = 0
     while i < iterations do
-        let state = { Input = input; Pos = 0 }
-        match nextToken state with
-        | TAtKeyword name ->
+        match tokenize input with
+        | TAtKeyword name :: _ ->
             let mutable sum = 0
             let mutable j = 0
             while j < name.Length do

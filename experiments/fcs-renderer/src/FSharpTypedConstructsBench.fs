@@ -1,0 +1,304 @@
+/// Sweep rows for the F# constructs the typed front-end gained on the way to deleting the legacy
+/// one (docs/FCS-TYPED-FRONTEND-PLAN.md, T8): try/with, try/finally, classes, `lazy`,
+/// Array.init / List.init, and module-level values whose initialisers call functions that read
+/// other module-level values.
+///
+/// Every bench is `int -> int64` and is run three ways by experiments/fcs-renderer/sweep.sh
+/// (group `constructs`): .NET is the oracle. Self-contained: opens nothing but System.
+module Browser.FSharpTypedConstructsBench
+
+open System
+
+// ---------------------------------------------------------------------------
+// try / with
+// ---------------------------------------------------------------------------
+
+let private parseDigit (c: char) : int =
+    if c >= '0' && c <= '9' then int c - int '0'
+    else failwith "not a digit"
+
+let private digitOr (fallback: int) (c: char) : int =
+    try
+        parseDigit c
+    with _ ->
+        fallback
+
+/// A result wider than 32 bits, from either arm.
+let private wideDigit (c: char) : int64 =
+    try
+        int64 (parseDigit c) + 0x500000000L
+    with _ ->
+        -0x300000001L
+
+/// The handler's value is the expression's value, and so is the body's.
+let tryWithFailwithBench (iterations: int) =
+    let text = "4x7-19?0"
+    let mutable checksum = 0L
+    let mutable i = 0
+    while i < iterations do
+        let c = text.[i % text.Length]
+        checksum <- checksum + int64 (digitOr (-(i % 3) - 1) c) * 3L + int64 i + wideDigit c
+        i <- i + 1
+    checksum
+
+/// A float through both arms (raw-float representation on the compiled legs), and a handler
+/// that reads and writes mutable locals of the enclosing function.
+let tryWithFloatStateBench (iterations: int) =
+    let mutable caught = 0
+    let mutable total = 0.0
+    let mutable i = 0
+    while i < iterations do
+        let scale =
+            try
+                if i % 4 = 1 then failwith "odd one out"
+                float (i % 7) * 0.5 + 1.25
+            with _ ->
+                caught <- caught + 1
+                float caught * 0.125
+        total <- total + scale
+        i <- i + 1
+    int64 (total * 1000.0) + int64 caught * 7L
+
+let private checkedHalf (value: int) : int =
+    if value % 2 <> 0 then invalidArg "value" "odd"
+    value / 2
+
+/// The exception's message is visible in the handler; an inner handler that rethrows hands the
+/// SAME exception to the outer one.
+let tryWithMessageRethrowBench (iterations: int) =
+    let mutable checksum = 0L
+    let mutable i = 0
+    while i < iterations do
+        let outer =
+            try
+                let inner =
+                    try
+                        if i % 5 = 0 then failwith "five"
+                        elif i % 5 = 2 then failwith "two"
+                        else checkedHalf (i % 5 * 2) + 10
+                    with ex ->
+                        if ex.Message.Length = 4 then reraise ()
+                        else 100 + ex.Message.Length
+                inner * 2
+            with ex ->
+                1000 + ex.Message.Length
+        checksum <- checksum + int64 outer + int64 i * 3L
+        i <- i + 1
+    checksum
+
+/// An exception thrown several calls down unwinds to the nearest handler, and execution
+/// carries on normally afterwards.
+let rec private descend (depth: int) (limit: int) : int =
+    if depth = limit then
+        if limit % 3 = 0 then failwith "bottom" else depth
+    else
+        1 + descend (depth + 1) limit
+
+let tryWithUnwindBench (iterations: int) =
+    let mutable checksum = 0L
+    let mutable i = 0
+    while i < iterations do
+        let limit = i % 9
+        let value =
+            try descend 0 limit
+            with _ -> -limit
+        checksum <- checksum + int64 value * 5L + 1L
+        i <- i + 1
+    checksum
+
+// ---------------------------------------------------------------------------
+// try / finally
+// ---------------------------------------------------------------------------
+
+/// The finaliser runs exactly once on the normal path and once on the exceptional path, and
+/// the exception still propagates past it.
+let tryFinallyBench (iterations: int) =
+    let mutable finalised = 0
+    let mutable checksum = 0L
+    let mutable i = 0
+    while i < iterations do
+        let value =
+            try
+                try
+                    if i % 3 = 0 then failwith "third"
+                    i * 2
+                finally
+                    finalised <- finalised + 1
+            with _ ->
+                -1
+        checksum <- checksum + int64 value + int64 finalised * 11L
+        i <- i + 1
+    checksum
+
+// ---------------------------------------------------------------------------
+// Classes
+// ---------------------------------------------------------------------------
+
+/// A big-endian cursor: constructor parameters captured as fields, a mutable `let`, methods,
+/// a read-only property, a get/set property, a method that builds another instance, and a
+/// method calling methods through `this`.
+type Cursor(data: byte[], origin: int) =
+    let mutable p = 0
+    member _.U8() =
+        let v = data.[origin + p]
+        p <- p + 1
+        v
+    member _.U16() =
+        let v = (uint16 data.[origin + p] <<< 8) ||| uint16 data.[origin + p + 1]
+        p <- p + 2
+        v
+    member this.U24() = (int (this.U16()) <<< 8) ||| int (this.U8())
+    member _.Skip(n: int) = p <- p + n
+    member _.Pos
+        with get () = p
+        and set (v: int) = p <- v
+    member _.Remaining = data.Length - origin - p
+    member _.At(offset: int) = Cursor(data, origin + offset)
+
+let classCursorBench (iterations: int) =
+    let data = [| 0x12uy; 0x34uy; 0xFEuy; 0xDCuy; 0x01uy; 0x02uy; 0x03uy; 0x04uy; 0x7Fuy; 0x80uy |]
+    let mutable checksum = 0L
+    let mutable i = 0
+    while i < iterations do
+        let r = Cursor(data, i % 2)
+        let a = int (r.U16())
+        r.Skip 1
+        let b = r.U24()
+        let sub = r.At(i % 3)
+        let c = int (sub.U8())
+        r.Pos <- r.Pos - 2
+        let d = int (r.U8())
+        checksum <-
+            checksum
+            + int64 a
+            + int64 b * 3L
+            + int64 c * 5L
+            + int64 d * 7L
+            + int64 r.Pos * 11L
+            + int64 r.Remaining * 13L
+            + int64 sub.Remaining
+        i <- i + 1
+    checksum
+
+/// Float and reference fields, a `let` computed from the constructor arguments, and a field
+/// that is itself an instance of another class.
+type Accumulator(label: string, weight: float) =
+    let scaled = weight * 2.0
+    let mutable total = 0.0
+    let mutable count = 0
+    member _.Add(value: float) =
+        total <- total + value * scaled
+        count <- count + 1
+    member _.Total = total
+    member _.Count = count
+    member _.Label = label
+
+type Pair(first: Accumulator, second: Accumulator) =
+    member _.Sum = first.Total + second.Total
+    member _.Counts = first.Count * 100 + second.Count
+    member _.Names = first.Label + "/" + second.Label
+
+let classFloatFieldBench (iterations: int) =
+    let mutable checksum = 0L
+    let mutable i = 0
+    while i < iterations do
+        let a = Accumulator("left", 0.75)
+        let b = Accumulator("right-hand", float (i % 4) + 0.5)
+        let pair = Pair(a, b)
+        let mutable k = 0
+        while k < 5 do
+            a.Add(float (k + i % 3))
+            if k % 2 = 0 then b.Add(float k * 1.5)
+            k <- k + 1
+        checksum <- checksum + int64 (pair.Sum * 16.0) + int64 pair.Counts + int64 pair.Names.Length
+        i <- i + 1
+    checksum
+
+// ---------------------------------------------------------------------------
+// lazy
+// ---------------------------------------------------------------------------
+
+/// The body of a `lazy` runs at most once, on the first force; a lazy that is never forced
+/// never runs.
+let lazyOnceBench (iterations: int) =
+    let mutable evaluations = 0
+    let mutable checksum = 0L
+    let mutable i = 0
+    while i < iterations do
+        let seed = i % 13
+        let cell =
+            lazy (
+                evaluations <- evaluations + 1
+                seed * seed + 3)
+        let ratio =
+            lazy (
+                evaluations <- evaluations + 100
+                float seed * 0.25)
+        if i % 3 <> 0 then
+            checksum <- checksum + int64 cell.Value + int64 (cell.Force()) + int64 cell.Value
+        if i % 4 = 0 then
+            checksum <- checksum + int64 (ratio.Value * 8.0)
+        i <- i + 1
+    checksum + int64 evaluations * 1000L
+
+// ---------------------------------------------------------------------------
+// Array.init / List.init
+// ---------------------------------------------------------------------------
+
+let collectionInitBench (iterations: int) =
+    let mutable checksum = 0L
+    let mutable i = 0
+    while i < iterations do
+        let n = i % 6
+        let squares = Array.init n (fun k -> k * k + i % 5)
+        let halves = Array.init (n + 1) (fun k -> float k * 0.5)
+        let names = List.init n (fun k -> if k % 2 = 0 then "even" else "odd!")
+        let mutable k = 0
+        while k < squares.Length do
+            checksum <- checksum + int64 squares.[k] * int64 (k + 1)
+            k <- k + 1
+        checksum <- checksum + int64 (halves.[n] * 4.0) + int64 halves.Length
+        for name in names do
+            checksum <- checksum + int64 name.Length
+        i <- i + 1
+    checksum
+
+// ---------------------------------------------------------------------------
+// Module-level values, in initialisation (file) order
+// ---------------------------------------------------------------------------
+
+let private table = [| 3; 1; 4; 1; 5; 9; 2; 6 |]
+
+/// A function that reads a module-level value...
+let private tableSum (upTo: int) =
+    let mutable sum = 0
+    let mutable k = 0
+    while k < upTo && k < table.Length do
+        sum <- sum + table.[k]
+        k <- k + 1
+    sum
+
+/// ...called by the initialiser of a LATER module-level value...
+let private firstHalf = tableSum 4
+
+/// ...which a later function reads...
+let private scaleBy (value: int) = value * firstHalf
+
+/// ...and a still later value is initialised through, lazily.
+let private scaledTotal = lazy (scaleBy (tableSum table.Length))
+
+let mutable private adjustment = 0
+
+let private adjust (delta: int) =
+    adjustment <- adjustment + delta
+
+let topLevelInitOrderBench (iterations: int) =
+    // Module state outlives a call; start every run from the same place.
+    adjustment <- 0
+    let mutable checksum = 0L
+    let mutable i = 0
+    while i < iterations do
+        adjust (i % 3)
+        checksum <- checksum + int64 scaledTotal.Value + int64 (scaleBy (i % 5)) + int64 adjustment
+        i <- i + 1
+    checksum + int64 firstHalf

@@ -25,6 +25,7 @@
     <Compile Include="..\src\FSharpCascadeValueStyleBench.fs" />
     <Compile Include="..\src\FSharpTextLayoutBench.fs" />
     <Compile Include="..\src\FSharpTextEngineBench.fs" />
+    <Compile Include="..\src\FSharpShaperPublicBench.fs" />
     <Compile Include="..\src\FSharpBidiLooseBench.fs" />
     <Compile Include="..\src\FSharpShaperLooseBench.fs" />
     <Compile Include="..\src\FSharpOpenTypeCoreBench.fs" />
@@ -35,6 +36,7 @@
     <Compile Include="..\src\FSharpDirectLayoutBench.fs" />
     <Compile Include="..\src\FSharpHtmlLayoutBench.fs" />
     <Compile Include="..\src\FSharpSetConstructorBench.fs" />
+    <Compile Include="..\src\FSharpTypedConstructsBench.fs" />
     <Compile Include="ProjectResolve.fs" />
     <Compile Include="LayoutShapes.fs" />
     <Compile Include="LayoutEmit.fs" />

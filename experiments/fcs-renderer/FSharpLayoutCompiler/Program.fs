@@ -21736,10 +21736,10 @@ let private benchmarkDotnetLayoutComponent componentName iterations =
         | "textengine-clear-caches-probe" -> Text.FSharpTextEngineBench.textEngineClearCachesProbeBench
         | "textengine-font-metrics-probe" -> Text.FSharpTextEngineBench.textEngineFontMetricsProbeBench
         | "shaper-shape-ascii" -> Text.FSharpTextEngineBench.shaperShapeAsciiBench
-        | "shaper-parse-tiny-truetype-smoke" -> Text.FSharpTextEngineBench.shaperParseTinyTrueTypeSmokeBench
-        | "shaper-parse-tiny-truetype-detail" -> Text.FSharpTextEngineBench.shaperParseTinyTrueTypeDetailBench
-        | "shaper-parse-tiny-truetype-smoke-failures" -> Text.FSharpTextEngineBench.shaperParseTinyTrueTypeSmokeFailuresBench
-        | "shaper-parse-tiny-truetype-smoke-failure-mask" -> Text.FSharpTextEngineBench.shaperParseTinyTrueTypeSmokeFailureMaskBench
+        | "shaper-parse-tiny-truetype-smoke" -> Text.FSharpShaperPublicBench.shaperParseTinyTrueTypeSmokeBench
+        | "shaper-parse-tiny-truetype-detail" -> Text.FSharpShaperPublicBench.shaperParseTinyTrueTypeDetailBench
+        | "shaper-parse-tiny-truetype-smoke-failures" -> Text.FSharpShaperPublicBench.shaperParseTinyTrueTypeSmokeFailuresBench
+        | "shaper-parse-tiny-truetype-smoke-failure-mask" -> Text.FSharpShaperPublicBench.shaperParseTinyTrueTypeSmokeFailureMaskBench
         | "shaper-loose-parse-tiny-truetype-smoke" -> Text.FSharpShaperLooseBench.shaperLooseParseTinyTrueTypeSmokeBench
         | "shaper-loose-parse-tiny-truetype-smoke-failures" -> Text.FSharpShaperLooseBench.shaperLooseParseTinyTrueTypeSmokeFailuresBench
         | "shaper-loose-api-probe" -> Text.FSharpShaperLooseBench.shaperLooseApiProbeBench
@@ -22237,6 +22237,16 @@ let private benchmarkDotnetLayoutComponent componentName iterations =
         | "function-arg-escaped-local-direct-call" -> Browser.FSharpSetConstructorBench.functionArgEscapedLocalDirectCallBench
         | "dead-cons-head-count" -> Browser.FSharpSetConstructorBench.deadConsHeadCountBench
         | "live-cons-head-sum" -> Browser.FSharpSetConstructorBench.liveConsHeadSumBench
+        | "try-with-failwith" -> Browser.FSharpTypedConstructsBench.tryWithFailwithBench
+        | "try-with-float-state" -> Browser.FSharpTypedConstructsBench.tryWithFloatStateBench
+        | "try-with-message-rethrow" -> Browser.FSharpTypedConstructsBench.tryWithMessageRethrowBench
+        | "try-with-unwind" -> Browser.FSharpTypedConstructsBench.tryWithUnwindBench
+        | "try-finally" -> Browser.FSharpTypedConstructsBench.tryFinallyBench
+        | "class-cursor" -> Browser.FSharpTypedConstructsBench.classCursorBench
+        | "class-float-field" -> Browser.FSharpTypedConstructsBench.classFloatFieldBench
+        | "lazy-once" -> Browser.FSharpTypedConstructsBench.lazyOnceBench
+        | "collection-init" -> Browser.FSharpTypedConstructsBench.collectionInitBench
+        | "top-level-init-order" -> Browser.FSharpTypedConstructsBench.topLevelInitOrderBench
         | _ -> failwithf "Unknown layout component '%s'; expected boxmodel, units, cascade-value-style, cascade-value-style-group, textlayout, textengine, or diagnostics" componentName
     run iterations |> ignore
     GC.Collect()
@@ -22275,6 +22285,40 @@ let private parserFixtureByName fixtureName =
     | "css-atrule" -> managedCssAtRuleFixture()
     | _ -> failwithf "Unknown parser fixture '%s'; expected html, html-tiny, html-small, html-script, html-1, html-10, html-100, html-180-noscript, css, css-1, css-10, css-100, css-small, or css-atrule" fixtureName
 
+// ---------------------------------------------------------------------------
+// UNCAUGHT EXCEPTIONS ARE NOT A CHECKSUM.
+//
+// A compiled entry returns one machine word. An exception that nothing catches unwinds out of
+// the entry and leaves the THROWN VALUE in that word, which the harness then printed as
+// `checksum=...` - a wrong number where the .NET leg would have crashed. (Seen as
+// checksum=1073763552, a string address, on two text-matrix rows.) The entry is therefore run
+// inside one outermost handler that records "something escaped" in a cell the harness owns, and
+// the harness refuses to report a checksum when it is set.
+// ---------------------------------------------------------------------------
+let private uncaughtExceptionCell = lazy (Marshal.AllocHGlobal 8)
+
+let private guardUncaughtException (hl: HL.Module) : HL.Module =
+    let cell = uncaughtExceptionCell.Value
+    Marshal.WriteInt64(cell, 0L)
+    let exnId = Js.IR.Ident.src "__uncaught_exception"
+    let resultId = Js.IR.Ident.src "__entry_result"
+    // The result is carried by a variable, not by the Try node: a 64-bit value that comes out
+    // of HL.Try used as an expression keeps only its low 32 bits.
+    { Main =
+        HL.Let(
+            [ resultId ],
+            intLit 0L,
+            HL.Seq(
+                HL.Try(
+                    HL.Seq(HL.Set(resultId, hl.Main), intLit 0L),
+                    [ 0, [ exnId ], HL.Seq(HL.Store(W64, intLit (int64 cell), intLit 1L), intLit 0L) ],
+                    None),
+                HL.Var resultId)) }
+
+let private failIfUncaughtException (entryName: string) =
+    if uncaughtExceptionCell.IsValueCreated && Marshal.ReadInt64 uncaughtExceptionCell.Value <> 0L then
+        failwithf "entry '%s' threw an exception that nothing caught (no checksum: the .NET leg would have crashed here)" entryName
+
 let private benchmarkFSharpParserEntrySources inputs entryName fixtureName iterations =
     let fixture = parserFixtureByName fixtureName
     let inputBytes = System.Text.Encoding.UTF8.GetByteCount fixture
@@ -22287,6 +22331,7 @@ let private benchmarkFSharpParserEntrySources inputs entryName fixtureName itera
             [ stringLit fixture
               intLit (int64 fixture.Length)
               intLit (int64 iterations) ]
+        |> guardUncaughtException
     let lowerMs = sw.ElapsedMilliseconds
     let jit = Js.Program.ensureJitInitialized()
     let backend = X64Backend() :> IBackend
@@ -22300,6 +22345,7 @@ let private benchmarkFSharpParserEntrySources inputs entryName fixtureName itera
     let runSw = System.Diagnostics.Stopwatch.StartNew()
     let checksum = Js.Compile.Compile.runWithHeapNamed "fsharp-parser-entry-benchmark" func
     runSw.Stop()
+    failIfUncaughtException entryName
     let runsPerSec =
         if runSw.Elapsed.TotalSeconds <= 0.0 then 0.0
         else float iterations / runSw.Elapsed.TotalSeconds
@@ -22339,6 +22385,7 @@ let private benchmarkFSharpLayoutEntrySources inputs entryName iterations =
             parseTree
             entryName
             [ intLit (int64 iterations) ]
+        |> guardUncaughtException
     let lowerMs = sw.ElapsedMilliseconds
     logStage (sprintf "highlang-done lowerMs=%d" lowerMs)
     let jit = Js.Program.ensureJitInitialized()
@@ -22355,6 +22402,7 @@ let private benchmarkFSharpLayoutEntrySources inputs entryName iterations =
     let runSw = System.Diagnostics.Stopwatch.StartNew()
     let checksum = Js.Compile.Compile.runWithHeapNamed "fsharp-layout-entry-benchmark" func
     runSw.Stop()
+    failIfUncaughtException entryName
     logStage (sprintf "run-done runMs=%.3f" runSw.Elapsed.TotalMilliseconds)
     let runsPerSec =
         if runSw.Elapsed.TotalSeconds <= 0.0 then 0.0
@@ -32827,489 +32875,12 @@ let localRootMapModuleFindCall (items: Map<string, int>) =
     printfn "fsharp-collection-dispatch=ok"
     0
 
-let private requireFSharpCharPredicates condition message =
-    if not condition then
-        failwithf "F# char-predicate check failed: %s" message
-
-let private checkFSharpCharPredicates () =
-    let source = """
-module FSharpCharPredicateRegression
-
-type Token =
-    | TWhitespace
-    | TAtKeyword of string
-
-let isDigit (c: char) =
-    c = 'x'
-
-let isIdentStart (c: char) =
-    c = 'z'
-
-let localDigitCall (c: char) =
-    isDigit c
-
-let localIdentCall (c: char) =
-    isIdentStart c
-
-let staticDigitCall (c: char) =
-    System.Char.IsDigit c
-
-let staticHighSurrogateCall (c: char) =
-    System.Char.IsHighSurrogate c
-
-module Local =
-    module System =
-        module Char =
-            let IsDigit (c: char) =
-                c = 'q'
-
-            let IsHighSurrogate (c: char) =
-                false
-
-    module ParserCombinators =
-        let atEnd (state: int) =
-            201
-
-        let peek (state: int) =
-            202
-
-        let advance (state: int) =
-            203
-
-        let check (state: int) (token: int) =
-            state + token + 204
-
-        let create (state: int) =
-            state + 205
-
-        let createArray (state: int) =
-            state + 206
-
-        let matchTok (state: int) (token: int) =
-            state + token + 207
-
-        let expect (state: int) (token: int) =
-            state + token + 208
-
-module ParserCombinators =
-    let atEnd (state: int) =
-        401
-
-    let peek (state: int) =
-        402
-
-    let advance (state: int) =
-        403
-
-    let check (state: int) (token: int) =
-        state + token + 404
-
-    let create (state: int) =
-        state + 405
-
-    let createArray (state: int) =
-        state + 406
-
-    let matchTok (state: int) (token: int) =
-        state + token + 407
-
-    let expect (state: int) (token: int) =
-        state + token + 408
-
-module OpenedLocalParser =
-    module Local =
-        module ParserCombinators =
-            let atEnd (state: int) =
-                301
-
-            let peek (state: int) =
-                302
-
-            let advance (state: int) =
-                303
-
-            let check (state: int) (token: int) =
-                state + token + 304
-
-            let create (state: int) =
-                state + 305
-
-            let createArray (state: int) =
-                state + 306
-
-            let matchTok (state: int) (token: int) =
-                state + token + 307
-
-            let expect (state: int) (token: int) =
-                state + token + 308
-
-    open Local.ParserCombinators
-
-    let localOpenedAtEndCall state =
-        atEnd state
-
-    let localOpenedPeekCall state =
-        peek state
-
-    let localOpenedAdvanceCall state =
-        advance state
-
-    let localOpenedCheckCall state token =
-        check state token
-
-    let localOpenedCreateCall state =
-        create state
-
-    let localOpenedCreateArrayCall state =
-        createArray state
-
-    let localOpenedMatchTokCall state token =
-        matchTok state token
-
-    let localOpenedExpectCall state token =
-        expect state token
-
-let localSystemDigitCall (c: char) =
-    Local.System.Char.IsDigit c
-
-let localSystemHighSurrogateCall (c: char) =
-    Local.System.Char.IsHighSurrogate c
-
-let atEnd (state: int) =
-    123
-
-let localAtEndCall state =
-    atEnd state
-
-let localParserCombinatorsAtEndCall state =
-    Local.ParserCombinators.atEnd state
-
-let localParserCombinatorsPeekCall state =
-    Local.ParserCombinators.peek state
-
-let localParserCombinatorsAdvanceCall state =
-    Local.ParserCombinators.advance state
-
-let localParserCombinatorsCheckCall state token =
-    Local.ParserCombinators.check state token
-
-let localParserCombinatorsCreateCall state =
-    Local.ParserCombinators.create state
-
-let localParserCombinatorsCreateArrayCall state =
-    Local.ParserCombinators.createArray state
-
-let localParserCombinatorsMatchTokCall state token =
-    Local.ParserCombinators.matchTok state token
-
-let localParserCombinatorsExpectCall state token =
-    Local.ParserCombinators.expect state token
-
-let directParserCombinatorsAtEndCall state =
-    ParserCombinators.atEnd state
-
-let directParserCombinatorsPeekCall state =
-    ParserCombinators.peek state
-
-let directParserCombinatorsAdvanceCall state =
-    ParserCombinators.advance state
-
-let directParserCombinatorsCheckCall state token =
-    ParserCombinators.check state token
-
-let directParserCombinatorsCreateCall state =
-    ParserCombinators.create state
-
-let directParserCombinatorsCreateArrayCall state =
-    ParserCombinators.createArray state
-
-let directParserCombinatorsMatchTokCall state token =
-    ParserCombinators.matchTok state token
-
-let directParserCombinatorsExpectCall state token =
-    ParserCombinators.expect state token
-    """
-    let path =
-        Path.Combine(
-            Path.GetTempPath(),
-            sprintf "fsharp-char-predicate-regression-%s.fs" (Guid.NewGuid().ToString("N")))
-    let containsBuiltinNamed name =
-        exprContains (isBuiltinNamed name)
-    let containsFSharpCallNamed expectedName =
-        exprContains
-            (function
-             | HL.FSharpCall(HL.Var callee, _) ->
-                 let actual = Js.IR.Ident.name callee
-                 actual = expectedName || actual.EndsWith("." + expectedName, StringComparison.Ordinal)
-             | _ -> false)
-    try
-        File.WriteAllText(path, source)
-        let systemCharCallee memberName = {
-            SourceName = "System.Char." + memberName
-            CanonicalName = "System.Char." + memberName
-            AdditionalNames = []
-            LastName = memberName
-            SemanticFacts = fsharpCallableSemanticFacts memberName ["System.Char." + memberName]
-            Resolution = SemanticCallee
-        }
-        let realDigitCallee = systemCharCallee "IsDigit"
-        requireFSharpCharPredicates
-            (shouldLowerResolvedFSharpCharPredicate FSharpCharIsDigit realDigitCallee)
-            "System.Char.IsDigit should carry explicit typed char-predicate semantic fact"
-        requireFSharpCharPredicates
-            (tryResolvedFSharpCharPredicate (
-                reclassifyResolvedFSharpCallee
-                    emptyFSharpLowerEnv
-                    "Local.System.Char.IsDigit"
-                    "Local.System.Char.IsDigit"
-                    realDigitCallee)
-             |> Option.isNone)
-            "Local.System.Char.IsDigit must not carry BCL char-predicate semantic fact"
-        let realUpperCallee = systemCharCallee "ToUpperInvariant"
-        requireFSharpCharPredicates
-            (shouldLowerResolvedFSharpCharCaseConversion FSharpCharToUpperInvariant realUpperCallee)
-            "System.Char.ToUpperInvariant should carry explicit typed char-case semantic fact"
-        requireFSharpCharPredicates
-            (tryResolvedFSharpCharCaseConversion { realUpperCallee with Resolution = SourceBindingCallee } |> Option.isNone)
-            "shadowed Char.ToUpperInvariant must not carry BCL char-case semantic fact"
-        for semantic in parserHelperSemantics do
-            let memberName = parserHelperSemanticName semantic
-            let bareHelper = {
-                SourceName = "ParserCombinators." + memberName
-                CanonicalName = "ParserCombinators." + memberName
-                AdditionalNames = []
-                LastName = memberName
-                SemanticFacts =
-                    fsharpCallableSemanticFacts
-                        memberName
-                        ["ParserCombinators." + memberName]
-                Resolution = SemanticCallee
-            }
-            requireFSharpCharPredicates
-                (tryResolvedParserHelperCall bareHelper |> Option.isNone)
-                (sprintf "bare ParserCombinators.%s must not resolve to parser-helper semantics without explicit runtime identity" memberName)
-            let realHelper = {
-                SourceName = "Browser.ParserCombinators." + memberName
-                CanonicalName = "Browser.ParserCombinators." + memberName
-                AdditionalNames = []
-                LastName = memberName
-                SemanticFacts =
-                    fsharpCallableSemanticFacts
-                        memberName
-                        ["Browser.ParserCombinators." + memberName]
-                Resolution = SemanticCallee
-            }
-            requireFSharpCharPredicates
-                (shouldLowerResolvedParserHelperCall semantic realHelper)
-                (sprintf "Browser.ParserCombinators.%s should resolve to explicit parser-helper semantics" memberName)
-            requireFSharpCharPredicates
-                (tryResolvedParserHelperCall { realHelper with Resolution = SourceBindingCallee } |> Option.isNone)
-                (sprintf "shadowed ParserCombinators.%s must not resolve to parser-helper semantics" memberName)
-            let siblingParserModuleEnv = {
-                emptyFSharpLowerEnv with
-                    ModulePath = ["Browser"; "CssParser"]
-            }
-            let siblingQualifiedHelper =
-                resolvedFSharpCallee
-                    siblingParserModuleEnv
-                    ("ParserCombinators." + memberName)
-                    ("ParserCombinators." + memberName)
-                    memberName
-            requireFSharpCharPredicates
-                (shouldLowerResolvedParserHelperCall semantic siblingQualifiedHelper)
-                (sprintf "Browser sibling ParserCombinators.%s should resolve through namespace-relative callee semantics" memberName)
-            let openedParserEnv = {
-                emptyFSharpLowerEnv with
-                    OpenedModules = [["Browser"; "ParserCombinators"]]
-            }
-            let openedHelper =
-                resolvedFSharpCallee openedParserEnv memberName memberName memberName
-            requireFSharpCharPredicates
-                (shouldLowerResolvedParserHelperCall semantic openedHelper)
-                (sprintf "opened Browser.ParserCombinators.%s should resolve through callee semantics without lowering-time shape fallback" memberName)
-            let shapeOnlyOpenedParserEnv = {
-                openedParserEnv with
-                    Values = Map.add memberName (FunctionValue([int32Shape], int32Shape)) openedParserEnv.Values
-            }
-            let shapeOnlyOpenedHelper =
-                resolvedFSharpCallee shapeOnlyOpenedParserEnv memberName memberName memberName
-            requireFSharpCharPredicates
-                (shouldLowerResolvedParserHelperCall semantic shapeOnlyOpenedHelper)
-                (sprintf "shape-only %s metadata must not shadow opened Browser.ParserCombinators.%s semantics" memberName memberName)
-            let shadowedOpenedParserEnv = {
-                shapeOnlyOpenedParserEnv with
-                    SourceValueNames = Set.singleton memberName
-                    Values = Map.add memberName (FunctionValue([int32Shape], int32Shape)) openedParserEnv.Values
-            }
-            let shadowedOpenedHelper =
-                resolvedFSharpCallee shadowedOpenedParserEnv memberName memberName memberName
-            requireFSharpCharPredicates
-                (tryResolvedParserHelperCall shadowedOpenedHelper |> Option.isNone)
-                (sprintf "source-owned binding %s must shadow opened Browser.ParserCombinators.%s semantics" memberName memberName)
-            let localSameLastNameEnv = {
-                openedParserEnv with
-                    ModulePath = ["Browser"; "CssParser"]
-                    Values =
-                        Map.add
-                            ("Browser.CssParser." + memberName)
-                            (FunctionValue([int32Shape], int32Shape))
-                            openedParserEnv.Values
-            }
-            let explicitHelperWithLocalSameLastName =
-                resolvedFSharpCallee
-                    localSameLastNameEnv
-                    ("Browser.ParserCombinators." + memberName)
-                    ("Browser.ParserCombinators." + memberName)
-                    memberName
-            requireFSharpCharPredicates
-                (shouldLowerResolvedParserHelperCall semantic explicitHelperWithLocalSameLastName)
-                (sprintf "local %s binding must not shadow explicit Browser.ParserCombinators.%s semantics" memberName memberName)
-        let openedParserEnvWithVisibleLocalPeek = {
-            emptyFSharpLowerEnv with
-                ModulePath = ["Browser"; "CssParser"]
-                OpenedModules = [["Browser"; "ParserCombinators"]]
-                Values =
-                    Map.ofList [
-                        "Browser.CssParser.peek", FunctionValue([RecordValue "LexerState"], CharValue)
-                    ]
-                SourceValueNames = Set.singleton "Browser.CssParser.peek"
-        }
-        let visibleLocalPeek =
-            resolvedFSharpCallee openedParserEnvWithVisibleLocalPeek "peek" "peek" "peek"
-        requireFSharpCharPredicates
-            (tryResolvedParserHelperCall visibleLocalPeek |> Option.isNone)
-            "visible source peek must shadow opened Browser.ParserCombinators.peek semantics"
-        let parserField name typeName typeArgs slot =
-            {
-                Name = name
-                TypeName = typeName
-                TypeArgs = typeArgs
-                Slot = slot
-                IsMutable = true
-            }
-        let parserStateRecord tokensType tokensTypeArgs =
-            {
-                Name = "ParserState"
-                Fields = [
-                    parserField "Tokens" tokensType tokensTypeArgs 0L
-                    parserField "Pos" "int32" [] 1L
-                ]
-            }
-        let parserTokenUnion =
-            {
-                Name = "Token"
-                TagSlot = 0L
-                Cases = [
-                    { Name = "TNumber"; Tag = 1L; Fields = [] }
-                    { Name = "TIdent"; Tag = 2L; Fields = [] }
-                ]
-            }
-        let parserShortcutEnvWith tokensType tokensTypeArgs =
-            {
-                Constants = Map.empty
-                SourceConstants = Map.empty
-                TopValues = Map.empty
-                LocalValues = Map.empty
-                LocalStores = Map.empty
-                Locals = Set.empty
-                Values = Map.empty
-                SourceValueNames = Set.empty
-                FunctionParamShapes = Map.empty
-                FunctionParamShapeNames = Set.empty
-                FunctionParamShapeArities = Map.empty
-                NameAliases = Map.empty
-                Types =
-                    {
-                        emptyTypeShapes with
-                            Records = Map.ofList ["ParserState", parserStateRecord tokensType tokensTypeArgs]
-                            Unions = Map.ofList ["Token", parserTokenUnion]
-                            UnionCases = Map.ofList ["TNumber", "Token"; "TIdent", "Token"]
-                    }
-                Classes = Map.empty
-                ModulePath = []
-                OpenedModules = []
-            }
-        let intTokenParserEnv = parserShortcutEnvWith "array" ["int32"]
-        let unionTokenParserEnv = parserShortcutEnvWith "array" ["Token"]
-        let parserStateValue =
-            { Expr = HL.Var(sourceIdent "state"); Shape = RecordValue "ParserState" }
-        requireFSharpCharPredicates
-            (tryLowerParserCheckValues intTokenParserEnv parserStateValue { Expr = intLit 0L; Shape = int32Shape } |> Option.isNone)
-            "ParserCombinators.check must not discover a token union from ambient T* union cases when ParserState.Tokens is not typed as that union"
-        requireFSharpCharPredicates
-            (tryLowerParserCheckValues unionTokenParserEnv parserStateValue { Expr = intLit 0L; Shape = UnionValue "Token" } |> Option.isSome)
-            "ParserCombinators.check should lower when ParserState.Tokens is explicitly typed as a token union array"
-        let _binding, _paramValues, (localDigit: LoweredExpr) =
-            lowerFunctionForEntry "localDigitCall" "localDigitCall" [path]
-        requireFSharpCharPredicates
-            (not (containsBuiltinNamed "fsharp_char_is_digit_ascii" localDigit.Expr))
-            (sprintf "local isDigit must not lower to F# char builtin by final name, got %A" localDigit.Expr)
-        let _binding, _paramValues, (localIdent: LoweredExpr) =
-            lowerFunctionForEntry "localIdentCall" "localIdentCall" [path]
-        requireFSharpCharPredicates
-            (not (containsBuiltinNamed "fsharp_char_is_css_ident_start_ascii" localIdent.Expr))
-            (sprintf "local isIdentStart must not lower through parser callable semantics, got %A" localIdent.Expr)
-        let _binding, _paramValues, (staticDigit: LoweredExpr) =
-            lowerFunctionForEntry "staticDigitCall" "staticDigitCall" [path]
-        requireFSharpCharPredicates
-            (containsBuiltinNamed "fsharp_char_is_digit_ascii" staticDigit.Expr)
-            (sprintf "qualified System.Char.IsDigit should still lower through semantic char predicate path, got %A" staticDigit.Expr)
-        let _binding, _paramValues, (staticHighSurrogate: LoweredExpr) =
-            lowerFunctionForEntry "staticHighSurrogateCall" "staticHighSurrogateCall" [path]
-        requireFSharpCharPredicates
-            (not (containsFSharpCallNamed "IsHighSurrogate" staticHighSurrogate.Expr))
-            (sprintf "qualified System.Char.IsHighSurrogate should still lower through semantic char predicate path, got %A" staticHighSurrogate.Expr)
-        let _binding, _paramValues, (localSystemDigit: LoweredExpr) =
-            lowerFunctionForEntry "localSystemDigitCall" "localSystemDigitCall" [path]
-        requireFSharpCharPredicates
-            (containsFSharpCallNamed "IsDigit" localSystemDigit.Expr && not (containsBuiltinNamed "fsharp_char_is_digit_ascii" localSystemDigit.Expr))
-            (sprintf "local Local.System.Char.IsDigit must not lower through BCL char semantics, got %A" localSystemDigit.Expr)
-        let _binding, _paramValues, (localSystemHighSurrogate: LoweredExpr) =
-            lowerFunctionForEntry "localSystemHighSurrogateCall" "localSystemHighSurrogateCall" [path]
-        requireFSharpCharPredicates
-            (containsFSharpCallNamed "IsHighSurrogate" localSystemHighSurrogate.Expr)
-            (sprintf "local Local.System.Char.IsHighSurrogate must not lower through BCL char semantics, got %A" localSystemHighSurrogate.Expr)
-        let _binding, _paramValues, (localAtEnd: LoweredExpr) =
-            lowerFunctionForEntry "localAtEndCall" "localAtEndCall" [path]
-        requireFSharpCharPredicates
-            (containsFSharpCallNamed "atEnd" localAtEnd.Expr)
-            (sprintf "parser-shaped local atEnd must not lower through ParserCombinators callable semantics, got %A" localAtEnd.Expr)
-        for entryName, calleeName in
-            [
-                "localParserCombinatorsAtEndCall", "atEnd"
-                "localParserCombinatorsPeekCall", "peek"
-                "localParserCombinatorsAdvanceCall", "advance"
-                "localParserCombinatorsCheckCall", "check"
-                "localParserCombinatorsCreateCall", "create"
-                "localParserCombinatorsCreateArrayCall", "createArray"
-                "localParserCombinatorsMatchTokCall", "matchTok"
-                "localParserCombinatorsExpectCall", "expect"
-                "directParserCombinatorsAtEndCall", "atEnd"
-                "directParserCombinatorsPeekCall", "peek"
-                "directParserCombinatorsAdvanceCall", "advance"
-                "directParserCombinatorsCheckCall", "check"
-                "directParserCombinatorsCreateCall", "create"
-                "directParserCombinatorsCreateArrayCall", "createArray"
-                "directParserCombinatorsMatchTokCall", "matchTok"
-                "directParserCombinatorsExpectCall", "expect"
-                "FSharpCharPredicateRegression.OpenedLocalParser.localOpenedAtEndCall", "atEnd"
-                "FSharpCharPredicateRegression.OpenedLocalParser.localOpenedPeekCall", "peek"
-                "FSharpCharPredicateRegression.OpenedLocalParser.localOpenedAdvanceCall", "advance"
-                "FSharpCharPredicateRegression.OpenedLocalParser.localOpenedCheckCall", "check"
-                "FSharpCharPredicateRegression.OpenedLocalParser.localOpenedCreateCall", "create"
-                "FSharpCharPredicateRegression.OpenedLocalParser.localOpenedCreateArrayCall", "createArray"
-                "FSharpCharPredicateRegression.OpenedLocalParser.localOpenedMatchTokCall", "matchTok"
-                "FSharpCharPredicateRegression.OpenedLocalParser.localOpenedExpectCall", "expect"
-            ] do
-            let _binding, _paramValues, (lowered: LoweredExpr) =
-                lowerFunctionForEntry entryName entryName [path]
-            requireFSharpCharPredicates
-                (containsFSharpCallNamed calleeName lowered.Expr && lowered.Shape = int32Shape)
-                (sprintf "local Local.ParserCombinators.%s must not lower through ParserCombinators helper semantics, got shape %A expr %A" calleeName lowered.Shape lowered.Expr)
-    finally
-        try File.Delete(path) with _ -> ()
-    printfn "fsharp-char-predicates=ok"
-    0
+// `--check-fsharp-char-predicates` was retired on 2026-10-04 (FCS-TYPED-FRONTEND-PLAN, T8): all
+// 23 of its assertions were about the legacy front-end's name-resolution gates
+// (shouldLowerResolvedFSharpCharPredicate / ...ParserHelperCall, resolvedFSharpCallee,
+// lowerFunctionForEntry) - whether a LOCAL function called `isDigit` is mistaken for
+// System.Char.IsDigit. The typed front-end resolves by checker symbol, where that question
+// cannot arise; the real predicates are gated by sweep row `char-upper-lower`.
 
 let private requireFSharpScalarOperators condition message =
     if not condition then
@@ -34665,8 +34236,6 @@ let main argv =
             checkFSharpUnionConstructors ()
         | [| "--check-fsharp-collection-dispatch" |] ->
             checkFSharpCollectionDispatch ()
-        | [| "--check-fsharp-char-predicates" |] ->
-            checkFSharpCharPredicates ()
         | [| "--check-fsharp-scalar-operators" |] ->
             checkFSharpScalarOperators ()
         | [| "--check-fsharp-condition-semantics" |] ->

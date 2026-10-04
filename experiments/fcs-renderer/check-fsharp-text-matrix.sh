@@ -26,13 +26,20 @@ esac
 
 cd "$ROOT"
 
-# FRONT-END: PINNED TO LEGACY. The typed front-end is the default everywhere else (plan step
-# T8, stage 1), but it does not lower the text stack yet: every row of this matrix is refused
-# loudly on the typed leg (top-level value cycle through Rbt.Unicode.Ucd, `NewObject` of a
-# class, Array.init, and type errors on the public Rbt.Shaper project). These rows have only
-# ever run on the legacy front-end, so that is what the matrix keeps gating until plan step T6
-# lands. Run with JS_FSHARP_TYPED_FRONTEND=1 to see where the typed leg stands.
-export JS_FSHARP_TYPED_FRONTEND="${JS_FSHARP_TYPED_FRONTEND:-0}"
+# FRONT-END: the DEFAULT one (typed). Until 2026-10-04 this script pinned the legacy front-end
+# because the typed one refused every row; measured on that day the positions are reversed:
+#
+#   typed   6 of 11 rows match .NET (unicode-mini, bidi-ucd-sample, shaper-loose-api-probe and
+#           the three opentype rows); the four shaper smoke rows and the full-stack smoke are
+#           refused loudly (structural equality over `Tag of uint32` - Set<Tag>, `tag = x`).
+#   legacy  0 of 11: loud failures and 300 s timeouts. (It used to return 3600 instead of 0 on
+#           unicode-mini, and to pass shaper-loose-api-probe by luck: the 815 KB UCD byte[]
+#           cannot be allocated, the allocator answered 0, and the probe happened not to read
+#           it. The failed allocation is now a thrown error, on both rows.)
+#
+# Every row is run and reported; the script exits non-zero if any row failed or mismatched, so
+# it is expected to exit 1 until the five refused rows are brought up. JS_FSHARP_TYPED_FRONTEND=0
+# selects the legacy front-end.
 
 dotnet build "$COMPILER_PROJECT" --no-restore --no-dependencies >/dev/null
 
@@ -67,7 +74,7 @@ run_and_checksum() {
     printf '%s\n' "$checksum"
 }
 
-run_row() {
+run_row_checked() {
     local label="$1"
     local managed_selector="$2"
     local fsharp_entry="$3"
@@ -82,20 +89,29 @@ run_row() {
         run_and_checksum "$label managed" \
             dotnet "$COMPILER_DLL" \
                 --benchmark-dotnet-layout "$managed_selector" "$iterations"
-    )"
+    )" || { printf '  managed leg failed\n'; return 1; }
 
     local fsharp_checksum
     fsharp_checksum="$(
         run_and_checksum "$label fsharp" \
             dotnet "$COMPILER_DLL" \
                 --benchmark-fsharp-layout-entry-many "$fsharp_entry" "$iterations" "${sources[@]}"
-    )"
+    )" || { printf '  compiled leg failed: %s\n' "$(printf '%s' "$fsharp_checksum" | grep -aoE 'FSharpLayoutCompiler failed: .{0,200}' | tail -n 1)"; return 1; }
 
     printf '  managed=%s fsharp=%s\n' "$managed_checksum" "$fsharp_checksum"
 
     if [[ "$managed_checksum" != "$fsharp_checksum" ]]; then
         printf 'text-matrix: %s checksum mismatch\n' "$label" >&2
         return 1
+    fi
+}
+
+FAILED_ROWS=()
+
+# One row. A failure is recorded, not fatal: every row is always run.
+run_row() {
+    if ! run_row_checked "$@"; then
+        FAILED_ROWS+=("$1")
     fi
 }
 
@@ -110,7 +126,7 @@ TEXT_ENGINE_SOURCES=(
 SHAPER_PUBLIC_SOURCES=(
     ../rbt-text/unicode/src/Rbt.Unicode/Rbt.Unicode.fsproj
     ../rbt-text/shaper/Rbt.Shaper.fsproj
-    "$SCRIPT_DIR/src/FSharpTextEngineBench.fs"
+    "$SCRIPT_DIR/src/FSharpShaperPublicBench.fs"
 )
 
 SHAPER_CORE_SOURCES=(
@@ -209,4 +225,9 @@ if [[ "$RUN_FULL" -eq 1 ]]; then
         "${TEXT_ENGINE_SOURCES[@]}"
 fi
 
+if [[ ${#FAILED_ROWS[@]} -gt 0 ]]; then
+    printf '[text-matrix] %d row(s) failed:\n' "${#FAILED_ROWS[@]}" >&2
+    printf '  %s\n' "${FAILED_ROWS[@]}" >&2
+    exit 1
+fi
 printf '[text-matrix] ok\n'
