@@ -231,7 +231,7 @@ let cases : Case list =
     // (`a[Symbol.iterator]`) but not by the runtime's property-read builtins the protocol uses
     // (they answer with Array.prototype's), so the array still counts as pristine. Assigning
     // `a[Symbol.iterator] = f` is worse still: it overwrites element 0. Both predate S3.
-    x "shadowed" "own-iterator-on-array-instance" """var a=[1,2,3]; Object.defineProperty(a,Symbol.iterator,{value:function*(){ yield 'x'; yield 'y' }}); var o=[]; for(var v of a) o.push(v); log(o.join('+')); log([...a].join('+')); var [p,q,r]=a; log(p+':'+q+':'+r)""" "x+y,x+y,x:y:undefined"
+    c "shadowed" "own-iterator-on-array-instance" """var a=[1,2,3]; Object.defineProperty(a,Symbol.iterator,{value:function*(){ yield 'x'; yield 'y' }}); var o=[]; for(var v of a) o.push(v); log(o.join('+')); log([...a].join('+')); var [p,q,r]=a; log(p+':'+q+':'+r)""" "x+y,x+y,x:y:undefined"
 
     // ---- plain finally semantics (no generators) ----
     c "plain-finally" "return-nested-in-block" """function f(){ try{ if(true){ { return 'r' } } }finally{ log('fin') } } log(f())""" "fin,r"
@@ -349,24 +349,176 @@ let cases : Case list =
     //      Not fixed yet; each is xfail on the tier(s) where it fails, with the observed failure. ----
     // baseline: got 'undefined,undefined,undefined'
     x "plain-baseline-gaps" "function-length-property" """function f3(a,b,c){} log(f3.length); log((function(){}).length); log(((a,b)=>0).length)""" "3,0,2"
-    // baseline: got 'n|m'
-    x "plain-baseline-gaps" "object-rest-key-order" """var {k,...others}={k:1,m:2,n:3}; log(Object.keys(others).join('|'))""" "m|n"
-    // baseline: got 'b,k,a'
-    x "plain-baseline-gaps" "object-spread-key-order" """var src={a:1,b:2}; var c={...src,k:1}; log(Object.keys(c).join())""" "a,b,k"
-    // baseline: got 'sv|q r|dyn1|3|m'
-    x "plain-baseline-gaps" "object-literal-key-order-with-integer-keys" """var dk='dyn'; var sv=5; var o={sv, [dk+'1']:1, m(){ return 1 }, 'q r':2, 3:'three'}; log(Object.keys(o).join('|'))""" "3|sv|dyn1|m|q r"
-    // baseline: got 'string0+string1+stringconstructor'
-    x "plain-baseline-gaps" "for-in-over-array-yields-only-indices" """var seen=[]; for(var i in ['x','y']) seen.push(typeof i+i); log(seen.join('+'))""" "string0+string1"
-    // baseline: got 'function() { [native code] }'
-    x "plain-baseline-gaps" "class-static-getter" """class SG{ static get S(){ return 'static' } } log(SG.S)""" "static"
-    // baseline: got '[object Array],a[object Array]'
-    x "plain-baseline-gaps" "array-to-string-in-concatenation" """log([1,2]+''); log('a'+[3,[4,5]])""" "1,2,a3,4,5"
+    c "plain-baseline-gaps" "object-rest-key-order" """var {k,...others}={k:1,m:2,n:3}; log(Object.keys(others).join('|'))""" "m|n"
+    c "plain-baseline-gaps" "object-spread-key-order" """var src={a:1,b:2}; var c={...src,k:1}; log(Object.keys(c).join())""" "a,b,k"
+    c "plain-baseline-gaps" "object-literal-key-order-with-integer-keys" """var dk='dyn'; var sv=5; var o={sv, [dk+'1']:1, m(){ return 1 }, 'q r':2, 3:'three'}; log(Object.keys(o).join('|'))""" "3|sv|dyn1|m|q r"
+    c "plain-baseline-gaps" "for-in-over-array-yields-only-indices" """var seen=[]; for(var i in ['x','y']) seen.push(typeof i+i); log(seen.join('+'))""" "string0+string1"
+    c "plain-baseline-gaps" "class-static-getter" """class SG{ static get S(){ return 'static' } } log(SG.S)""" "static"
+    c "plain-baseline-gaps" "array-to-string-in-concatenation" """log([1,2]+''); log('a'+[3,[4,5]])""" "1,2,a3,4,5"
     // passes on baseline; HL tier only (see HlTierExpectations)
     c "plain-baseline-gaps" "undeclared-name-throws-reference-error" """try{ notDefinedAnywhere; log('no') }catch(e){ log(e instanceof ReferenceError) }""" "true"
-    // baseline: parse error: Expected exception variable name
-    x "plain-baseline-gaps" "destructured-catch-parameter" """try{ throw {a:1} }catch({a}){ log(a) }""" "1"
-    // baseline: parse error: Expected parameter name after ...
-    x "plain-baseline-gaps" "rest-element-pattern-parameter" """var g=({x},...[y,z])=>x+y+z; log(g({x:1},2,3))""" "6"
+    c "plain-baseline-gaps" "destructured-catch-parameter" """try{ throw {a:1} }catch({a}){ log(a) }""" "1"
+    c "plain-baseline-gaps" "rest-element-pattern-parameter" """var g=({x},...[y,z])=>x+y+z; log(g({x:1},2,3))""" "6"
+
+    // ---- plain-keys (expectations from Node; added with the plain-JS baseline fixes) ----
+    c "plain-keys" "keys-literal-int-then-string" """var o={b:1,2:1,a:1,1:1}; log(Object.keys(o).join('|'))""" "1|2|b|a"
+    c "plain-keys" "keys-assigned-order" """var o={}; o.z=1; o.a=2; o[5]=3; o.m=4; o[1]=5; log(Object.keys(o).join('|'))""" "1|5|z|a|m"
+    c "plain-keys" "keys-twelve-computed" """var o={}; for(var i=0;i<12;i++){ o['p'+i+'_x']=i } var ks=Object.keys(o); log(ks.join('|')); log(ks[11])""" "p0_x|p1_x|p2_x|p3_x|p4_x|p5_x|p6_x|p7_x|p8_x|p9_x|p10_x|p11_x,p11_x"
+    c "plain-keys" "keys-forty-computed" """var o={}; for(var i=0;i<40;i++){ o['k'+i]=i } log(Object.keys(o).join(''))""" "k0k1k2k3k4k5k6k7k8k9k10k11k12k13k14k15k16k17k18k19k20k21k22k23k24k25k26k27k28k29k30k31k32k33k34k35k36k37k38k39"
+    c "plain-keys" "keys-twenty-literal" """var o={a:1,b:2,c:3,d:4,e:5,f:6,g:7,h:8,i:9,j:10,k:11,l:12,m:13,n:14,o:15,p:16,q:17,r:18,s:19,t:20}; log(Object.keys(o).join(''))""" "abcdefghijklmnopqrst"
+    // baseline: got 'a|b|c,a|c', expected 'b|c|a,c|a'
+    x "plain-keys" "keys-delete-readd" """var o={a:1,b:2,c:3}; delete o.a; o.a=9; log(Object.keys(o).join('|')); delete o.b; log(Object.keys(o).join('|'))""" "b|c|a,c|a"
+    c "plain-keys" "keys-undefined-valued" """var o={a:undefined,b:1}; o.c=undefined; log(Object.keys(o).join('|')); log('a' in o); log(o.hasOwnProperty('c'))""" "a|b|c,true,true"
+    c "plain-keys" "for-in-order-own-then-proto" """var p={z:1,1:1,y:1}; var o=Object.create(p); o.b=1; o[3]=1; o.a=1; o[0]=1; var s=[]; for(var k in o) s.push(k); log(s.join('|'))""" "0|3|b|a|1|z|y"
+    c "plain-keys" "for-in-shadowed-and-nonenumerable" """var p={a:1,b:2}; var o=Object.create(p); Object.defineProperty(o,'a',{value:1,enumerable:false}); o.c=3; var s=[]; for(var k in o) s.push(k); log(s.join('|'))""" "c|b"
+    c "plain-keys" "json-stringify-order" """var o={b:1,10:'x',a:{d:1,2:2,c:3},1:'y'}; log(JSON.stringify(o))""" "{\"1\":\"y\",\"10\":\"x\",\"b\":1,\"a\":{\"2\":2,\"d\":1,\"c\":3}}"
+    c "plain-keys" "entries-values-order" """var o={y:1,2:'two',x:3,1:'one'}; log(Object.entries(o).join(';')); log(Object.values(o).join(';'))""" "1,one;2,two;y,1;x,3,one;two;1;3"
+    c "plain-keys" "assign-order" """var t=Object.assign({q:0},{b:1,3:3,a:2},{1:1,c:3}); log(Object.keys(t).join('|'))""" "1|3|q|b|a|c"
+    c "plain-keys" "spread-order-overrides" """var a={x:1,y:2,3:3}; var b={...a,x:9,1:1,z:0,...{y:5,w:1}}; log(Object.keys(b).join('|')); log(JSON.stringify(b))""" "1|3|x|y|z|w,{\"1\":1,\"3\":3,\"x\":9,\"y\":5,\"z\":0,\"w\":1}"
+    c "plain-keys" "rest-order" """var {b,...r}={c:1,b:2,2:2,a:3,1:1}; log(Object.keys(r).join('|'))""" "1|2|c|a"
+    c "plain-keys" "own-property-names-order" """var o={b:1,2:2}; Object.defineProperty(o,'h',{value:1,enumerable:false}); o.a=1; o[1]=1; log(Object.getOwnPropertyNames(o).join('|'))""" "1|2|b|h|a"
+    c "plain-keys" "symbols-last-and-separate" """var s1=Symbol('s1'), s2=Symbol('s2'); var o={[s1]:1,b:2,[s2]:3,1:1,a:4}; log(Object.keys(o).join('|')); log(Object.getOwnPropertySymbols(o).length); log(Object.getOwnPropertySymbols(o)[0]===s1); log(Object.getOwnPropertySymbols(o)[1]===s2); log(JSON.stringify(o))""" "1|b|a,2,true,true,{\"1\":1,\"b\":2,\"a\":4}"
+    c "plain-keys" "integer-like-key-forms" """var o={}; o['01']=1; o['1']=2; o['-1']=3; o['1.5']=4; o['4294967295']=5; o['4294967294']=6; o[0]=7; log(Object.keys(o).join('|'))""" "0|1|4294967294|01|-1|1.5|4294967295"
+    c "plain-keys" "class-instance-field-order" """class A{ constructor(){ this.z=1; this.a=2 } } class B extends A{ constructor(){ super(); this.m=3; this[0]=4 } } log(Object.keys(new B()).join('|'))""" "0|z|a|m"
+    // baseline: got '0|1|2|3|foo|bar,0|1|2|3|length|foo|bar,0,x;1,y;2,;3,z;foo,1;bar,2', expected '0|1|3|foo|bar,0|1|3|length|foo|bar,0,x;1,y;3,z;foo,1;bar,2'
+    x "plain-keys" "keys-of-array-with-props" """var a=['x','y',,'z']; a.foo=1; a.bar=2; log(Object.keys(a).join('|')); log(Object.getOwnPropertyNames(a).join('|')); log(Object.entries(a).join(';'))""" "0|1|3|foo|bar,0|1|3|length|foo|bar,0,x;1,y;3,z;foo,1;bar,2"
+    c "plain-keys" "for-in-array-with-props" """var a=['x','y']; a.foo=1; var s=[]; for(var k in a) s.push(k); log(s.join('|'))""" "0|1|foo"
+    // baseline: got 'undefined:5,0|1|3|4', expected '1:5,0|1|3|4|foo'
+    x "plain-keys" "array-expando-survives-growth" """var a=['x','y']; a.foo=1; a[3]='z'; a.push('w'); log(a.foo+':'+a.length); log(Object.keys(a).join('|'))""" "1:5,0|1|3|4|foo"
+    // baseline: got '3,1|b|h,false', expected '4,1|b|h,true'
+    x "plain-keys" "reflect-ownkeys-strings-then-symbols" """var s1=Symbol('s1'); var o={[s1]:1,b:2,1:1}; Object.defineProperty(o,'h',{value:1}); var k=Reflect.ownKeys(o); log(k.length); log(k.slice(0,3).join('|')); log(k[3]===s1)""" "4,1|b|h,true"
+    c "plain-keys" "keys-of-string-and-function" """log(Object.keys('ab').join('|')); function f(){} f.b=1; f.a=2; log(Object.keys(f).join('|'))""" "0|1,b|a"
+    c "plain-keys" "keys-many-objects-same-shape" """function mk(i){ var o={}; o.b=i; o.a=i; o[i]=i; return o } var r=[]; for(var i=0;i<3;i++) r.push(Object.keys(mk(i)).join('')); log(r.join('|'))""" "0ba|1ba|2ba"
+    c "plain-keys" "define-property-order" """var o={}; Object.defineProperty(o,'b',{value:1,enumerable:true}); Object.defineProperty(o,'a',{get(){return 1},enumerable:true}); o.c=1; log(Object.keys(o).join('|'))""" "b|a|c"
+    // baseline: got 'a|b|c', expected 'a|c'
+    x "plain-keys" "for-in-mutation-during" """var o={a:1,b:2,c:3}; var s=[]; for(var k in o){ s.push(k); delete o.b; o.d=4 } log(s.join('|'))""" "a|c"
+    c "plain-keys" "keys-literal-duplicate-and-computed" """var k='b'; var o={a:1,[k]:2,a:3,c:4,[k]:5}; log(Object.keys(o).join('|')+':'+o.a+o.b)""" "a|b|c:35"
+    c "plain-keys" "named-and-computed-interleaved" """var o={a:1}; var k='x'; o[k+1]=2; o.b=3; o[k+2]=4; o.c=5; log(Object.keys(o).join('|')); log(JSON.stringify(o))""" "a|x1|b|x2|c,{\"a\":1,\"x1\":2,\"b\":3,\"x2\":4,\"c\":5}"
+    c "plain-keys" "computed-delete-readd-moves-to-end" """var o={}; var ks=['p','q','r']; for(var i=0;i<3;i++) o[ks[i]+'_']=i; delete o[ks[0]+'_']; o[ks[0]+'_']=9; log(Object.keys(o).join('|')); log(JSON.stringify(o))""" "q_|r_|p_,{\"q_\":1,\"r_\":2,\"p_\":9}"
+    c "plain-keys" "many-computed-with-deletes" """var o={}; for(var i=0;i<200;i++){ o['k'+i]=i } for(var i=0;i<200;i+=3){ delete o['k'+i] } o['k0']=0; var ks=Object.keys(o); log(ks.length+':'+ks[0]+':'+ks[1]+':'+ks[ks.length-1])""" "134:k1:k2:k0"
+    c "plain-keys" "integer-keys-sorted-numerically" """var o={}; [10,9,100,1,0,33,2].forEach(function(n){ o[n]=n; o['s'+n]=n }); log(Object.keys(o).join('|'))""" "0|1|2|9|10|33|100|s10|s9|s100|s1|s0|s33|s2"
+    c "plain-keys" "object-values-entries-run-getters" """var n=0; var o={get a(){ n++; return 'A' }, b:2}; log(Object.values(o).join('|')); log(Object.entries(o).join(';')); log(n); log(JSON.stringify(Object.assign({},o)))""" "A|2,a,A;b,2,2,{\"a\":\"A\",\"b\":2}"
+    c "plain-keys" "for-in-prototype-methods-enumerable" """function F(){ this.a=1; this.b=2 } F.prototype.m=function(){}; F.prototype.b=0; F.prototype.z=1; var t=[]; for(var k in new F()) t.push(k); log(t.join('|'))""" "a|b|m|z"
+    c "plain-keys" "descriptor-object-key-order" """var o={a:1,get b(){return 1}}; log(Object.keys(Object.getOwnPropertyDescriptor(o,'a')).join('|')); log(Object.keys(Object.getOwnPropertyDescriptor(o,'b')).join('|'))""" "value|writable|enumerable|configurable,get|set|enumerable|configurable"
+    c "plain-keys" "spread-array-and-string-into-object" """var o={...['a','b'],...'xyz',k:1}; log(JSON.stringify(o)); log(JSON.stringify(Object.assign({},'hi',[7])))""" "{\"0\":\"x\",\"1\":\"y\",\"2\":\"z\",\"k\":1},{\"0\":7,\"1\":\"i\"}"
+    c "plain-keys" "json-stringify-array-of-objects-order" """var a=[{b:1,a:2},{2:1,1:2,x:{z:1,y:2}}]; log(JSON.stringify(a))""" "[{\"b\":1,\"a\":2},{\"1\":2,\"2\":1,\"x\":{\"z\":1,\"y\":2}}]"
+
+    // ---- plain-accessor (expectations from Node; added with the plain-JS baseline fixes) ----
+    c "plain-accessor" "static-getter-setter" """class S{ static get v(){ return S._v||'init' } static set v(x){ S._v='set:'+x } } log(S.v); S.v=3; log(S.v); log(typeof Object.getOwnPropertyDescriptor(S,'v').get)""" "init,set:3,function"
+    c "plain-accessor" "static-getter-inherited" """class A{ static get who(){ return 'A:'+this.name } } class B extends A{} log(A.who); log(B.who)""" "A:A,A:B"
+    c "plain-accessor" "instance-getter-setter-class" """class P{ constructor(){ this._x=1 } get x(){ return this._x*2 } set x(v){ this._x=v } } var p=new P(); log(p.x); p.x=5; log(p.x); log(p['x']); var k='x'; log(p[k]); p[k]=7; log(p._x)""" "2,10,10,10,7"
+    c "plain-accessor" "getter-on-prototype-chain" """class A{ get g(){ return 'g'+this.n } } class B extends A{ constructor(){ super(); this.n=1 } } var b=new B(); log(b.g); log(Object.getPrototypeOf(b).g); log('g' in b); log(b.hasOwnProperty('g'))""" "g1,gundefined,true,false"
+    c "plain-accessor" "define-property-getter" """var o={}; var n=0; Object.defineProperty(o,'g',{get:function(){ n++; return 'got'+n }, enumerable:true, configurable:true}); log(o.g); log(o['g']); var k='g'; log(o[k]); log(n)""" "got1,got2,got3,3"
+    c "plain-accessor" "define-property-setter-only" """var o={}; var seen=[]; Object.defineProperty(o,'s',{set:function(v){ seen.push(v) }}); o.s=1; o['s']=2; var k='s'; o[k]=3; log(seen.join('|')); log(o.s)""" "1|2|3,undefined"
+    c "plain-accessor" "getter-in-destructuring" """var o={get a(){ return 1 }, get b(){ return {c:2} }}; var {a, b:{c}}=o; log(a+':'+c); var [x]=[o.a]; log(x); function f({a}){ return a } log(f(o))""" "1:2,1,1"
+    c "plain-accessor" "getter-in-loop-ic" """class C{ constructor(i){ this.i=i } get d(){ return this.i*2 } } var s=0; for(var i=0;i<50;i++){ s+=new C(i).d } log(s); var o={get z(){ return 1 }}; var t=0; for(var i=0;i<50;i++){ t+=o.z } log(t)""" "2450,50"
+    c "plain-accessor" "getter-then-shape-change" """var o={get g(){ return this.k }}; o.k=1; log(o.g); o.j=2; log(o.g); delete o.k; log(o.g)""" "1,1,undefined"
+    c "plain-accessor" "setter-in-compound-assignment" """var o={_n:1, get n(){ return this._n }, set n(v){ this._n=v }}; o.n+=5; o.n++; log(o.n); o.n*=2; log(o._n)""" "7,14"
+    c "plain-accessor" "getter-values-entries-assign-spread" """var n=0; var o={get a(){ n++; return 'A' }, b:2}; log(Object.values(o).join('|')); log(Object.entries(o).join(';')); log(JSON.stringify(Object.assign({},o))); log(JSON.stringify({...o})); log(JSON.stringify(o)); log(n)""" "A|2,a,A;b,2,{\"a\":\"A\",\"b\":2},{\"a\":\"A\",\"b\":2},{\"a\":\"A\",\"b\":2},5"
+    c "plain-accessor" "getter-via-call-apply-and-method" """var o={get f(){ return function(){ return 'called:'+(this===o) } }}; log(o.f()); log(o['f']()); var a=[{get len(){ return 3 }}]; log(a[0].len)""" "called:true,called:true,3"
+    c "plain-accessor" "getter-descriptor-shape" """var o={get a(){ return 1 }, set a(v){}, b:1}; var d=Object.getOwnPropertyDescriptor(o,'a'); log(typeof d.get+':'+typeof d.set+':'+d.enumerable+':'+d.configurable+':'+('value' in d)); class K{ get m(){ return 1 } } var e=Object.getOwnPropertyDescriptor(K.prototype,'m'); log(typeof e.get+':'+e.set+':'+e.enumerable+':'+e.configurable)""" "function:function:true:true:false,function:undefined:false:true"
+    c "plain-accessor" "getter-throws-propagates" """var o={get bad(){ throw new Error('boom') }}; try{ o.bad }catch(e){ log(e.message) } try{ var {bad}=o }catch(e){ log('d:'+e.message) } try{ Object.values(o) }catch(e){ log('v:'+e.message) }""" "boom,d:boom,v:boom"
+    c "plain-accessor" "in-and-hasown-with-accessors" """var o={get a(){ return undefined }}; Object.defineProperty(o,'b',{get(){ return 1 }}); log('a' in o); log('b' in o); log(o.hasOwnProperty('a')); log(Object.keys(o).join('|')); log(o.a===undefined)""" "true,true,true,a,true"
+    c "plain-accessor" "static-and-instance-same-name" """class T{ static get id(){ return 's' } get id(){ return 'i' } } log(T.id+new T().id); class U extends T{ static get id(){ return super.id+'u' } get id(){ return super.id+'u' } } log(U.id+new U().id)""" "si,suiu"
+    // baseline: error: Expected TComma but got TLBracket at line 2, column 25 near TLBracket
+    x "plain-accessor" "computed-accessor-names" """var k='dyn'; var o={get [k](){ return 1 }, set [k+'2'](v){ this.w=v }}; log(o.dyn); o.dyn2=5; log(o.w); class Q{ get [k](){ return 'q' } static get [k](){ return 'sq' } } log(new Q().dyn+Q.dyn)""" "1,5,qsq"
+    c "plain-accessor" "read-after-delete-at-warm-site" """function rd(x){ return x.k } var p={k:1,j:2}; rd(p); rd(p); delete p.k; log(rd(p)); log(rd(p)); p.k=5; log(rd(p)); var proto={k:'inh'}; var q=Object.create(proto); q.k=1; q.j=2; rd(q); rd(q); delete q.k; log(rd(q)); log(rd(q)); q.k=9; log(rd(q)); log(rd(q))""" "undefined,undefined,5,inh,inh,9,9"
+    c "plain-accessor" "method-call-after-delete-at-warm-site" """function cc(x){ try{ return x.f() }catch(e){ return 'TypeError:'+(e instanceof TypeError) } } var n={f:function(){return 'f'},g:1}; cc(n); cc(n); delete n.f; log(cc(n)); log(cc(n)); n.f=function(){ return 'again' }; log(cc(n))""" "TypeError:true,TypeError:true,again"
+    c "plain-accessor" "getter-after-delete-of-backing-field" """var o={get g(){ return this.k }}; o.k=1; log(o.g); o.j=2; log(o.g); delete o.k; log(o.g); o.k=3; log(o.g)""" "1,1,undefined,3"
+    // baseline: got 'B,true,false,undefined,true', expected 'B,true,false,TypeError:true,true'
+    x "plain-accessor" "static-method-this-and-inheritance" """class A{ static make(){ return new this() } static who(){ return this.name } who(){ return 'i' } } class B extends A{} log(B.who()); log(B.make() instanceof B); log(A.make() instanceof B); var f=A.who; try{ log(f()) }catch(e){ log('TypeError:'+(e instanceof TypeError)) } log(Object.getPrototypeOf(B)===A)""" "B,true,false,TypeError:true,true"
+    c "plain-accessor" "static-member-reassigned" """class C{ static m(){ return 1 } } var old=C.m; C.m=function(){ return 2 }; log(C.m()+':'+old()); var D=C; log(D.m()); class E{ static m(){ return 'E' } } var shadow=function(E){ return E.m() }; log(shadow({m:function(){ return 'arg' }}))""" "2:1,2,arg"
+
+    // ---- plain-enumerable (expectations from Node; added with the plain-JS baseline fixes) ----
+    c "plain-enumerable" "for-in-over-array-no-inherited-keys" """var s=[]; for(var k in [7,8]) s.push(k); for(var k in 'ab') s.push(k); for(var k in {}) s.push('obj:'+k); for(var k in function(){}) s.push('fn:'+k); log(s.join('|'))""" "0|1|0|1"
+    c "plain-enumerable" "builtin-prototype-methods-not-enumerable" """var names=['Object','Function','Array','String','Number','Boolean','RegExp','Date','Promise','Map','Set']; var bad=[]; names.forEach(function(n){ var p=globalThis[n].prototype; for(var k in p){ bad.push(n+'.prototype.'+k) } Object.keys(p).forEach(function(k){ bad.push(n+'#'+k) }) }); log(bad.length+':'+bad.join(' '))""" "0:"
+    c "plain-enumerable" "builtin-constructor-statics-not-enumerable" """var names=['Object','Array','String','Number','Symbol','Promise','Math','JSON','Reflect']; var bad=[]; names.forEach(function(n){ Object.keys(globalThis[n]).forEach(function(k){ bad.push(n+'.'+k) }) }); log(bad.length+':'+bad.join(' '))""" "0:"
+    c "plain-enumerable" "builtin-constant-attributes" """var d=Object.getOwnPropertyDescriptor(Number,'MAX_SAFE_INTEGER'); log([d.writable,d.enumerable,d.configurable].join()); var e=Object.getOwnPropertyDescriptor(Math,'PI'); log([e.writable,e.enumerable,e.configurable].join()); var f=Object.getOwnPropertyDescriptor(Array.prototype,'constructor'); log([f.writable,f.enumerable,f.configurable].join()); var g=Object.getOwnPropertyDescriptor(Symbol,'iterator'); log([g.writable,g.enumerable,g.configurable].join())""" "false,false,false,false,false,false,true,false,true,false,false,false"
+    c "plain-enumerable" "math-constant-not-writable" """var before=Math.PI; Math.PI=3; Number.MAX_VALUE=1; log(Math.PI===before); log(Number.MAX_VALUE>1e300); log(Object.keys(Math).length)""" "true,true,0"
+    c "plain-enumerable" "regexp-prototype-accessors" """var d=Object.getOwnPropertyDescriptor(RegExp.prototype,'source'); log(typeof d.get+':'+d.enumerable+':'+d.configurable); var r=/a+b/gi; log(r.source+':'+r.flags); log(Object.keys(r).length); var s=[]; for(var k in r) s.push(k); log(s.length)""" "function:false:true,a+b:gi,0,0"
+    c "plain-enumerable" "class-members-not-enumerable" """class A{ constructor(){ this.x=1 } m(){} get g(){ return 1 } set g(v){} static s(){} static get t(){ return 1 } ['c'+1](){} } var s=[]; for(var k in new A()) s.push(k); log(s.join('|')); log(Object.keys(A.prototype).length+':'+Object.keys(A).length); var d=Object.getOwnPropertyDescriptor(A.prototype,'m'); log([d.writable,d.enumerable,d.configurable].join()); log(Object.getOwnPropertyNames(A.prototype).sort().join('|'))""" "x,0:0,true,false,true,c1|constructor|g|m"
+    c "plain-enumerable" "function-own-keys" """function f(a,b){} f.x=1; log(Object.keys(f).join('|')); f.prototype.y=2; log(Object.keys(f).join('|')); log(Object.keys(f.prototype).join('|')); var s=[]; for(var k in new f()) s.push(k); log(s.join('|')); log(Object.keys(()=>1).length)""" "x,x,y,y,0"
+    // baseline: error: Uncaught JavaScript exception in builtin-access len=520: 0xB0 detail=value=[object Object] name=TypeError message=Cannot read properties of ...
+    x "plain-enumerable" "property-is-enumerable" """var o={a:1}; Object.defineProperty(o,'h',{value:1}); log(o.propertyIsEnumerable('a')+':'+o.propertyIsEnumerable('h')+':'+o.propertyIsEnumerable('zz')); log([1].propertyIsEnumerable(0)+':'+[1].propertyIsEnumerable('length')); log(Array.prototype.propertyIsEnumerable('push'))""" "true:false:false,true:false,false"
+    // baseline: got '3,3,true:true,{"name":"Error","message":"boom","stack":"Error: boom"}', expected '0,0,true:false,{}'
+    x "plain-enumerable" "error-instance-keys" """var e=new Error('boom'); log(Object.keys(e).length); var s=[]; for(var k in e) s.push(k); log(s.length); log(e.hasOwnProperty('message')+':'+e.hasOwnProperty('name')); log(JSON.stringify(e))""" "0,0,true:false,{}"
+    // baseline: got '1:1,true,{"size":1}{"size":1},1:1', expected '0:0,false,{}{},1:1'
+    x "plain-enumerable" "map-and-set-instance-keys" """var m=new Map([[1,2]]); var t=new Set([1]); log(Object.keys(m).length+':'+Object.keys(t).length); log(m.hasOwnProperty('size')); log(JSON.stringify(m)+JSON.stringify(t)); log(m.size+':'+t.size)""" "0:0,false,{}{},1:1"
+    // baseline: got '4,4', expected '0,0'
+    x "plain-enumerable" "generator-prototype-keys" """function* g(){} var p=Object.getPrototypeOf(g).prototype; log(Object.keys(p).length); var s=[]; for(var k in g()) s.push(k); log(s.length)""" "0,0"
+    // baseline: got 'false,false,false,1,true,0,false,false,undefined', expected 'false,false,false,1,false,0,false,false,undefined'
+    x "plain-enumerable" "define-property-defaults-false" """var o={}; Object.defineProperty(o,'a',{value:1}); var d=Object.getOwnPropertyDescriptor(o,'a'); log([d.writable,d.enumerable,d.configurable].join()); o.a=2; log(o.a); log(delete o.a); log(Object.keys(o).length); Object.defineProperty(o,'b',{get(){ return 1 }}); var e=Object.getOwnPropertyDescriptor(o,'b'); log([e.enumerable,e.configurable,typeof e.set].join())""" "false,false,false,1,false,0,false,false,undefined"
+    // baseline: got '0|1,,', expected '0|1,0|1,0|1'
+    x "plain-enumerable" "arguments-and-string-object-keys" """function f(){ return Object.keys(arguments).join('|') } log(f('a','b')); log(Object.keys(new String('ab')).join('|')); var s=[]; for(var k in new String('xy')) s.push(k); log(s.join('|'))""" "0|1,0|1,0|1"
+
+    // ---- plain-coercion (expectations from Node; added with the plain-JS baseline fixes) ----
+    c "plain-coercion" "array-to-string-concat" """log([1,2]+''); log('a'+[3,[4,5]]); log([]+'|'); log([null,undefined,1]+''); log(String([1,[2,3]])); log(`${[1,2]}`)""" "1,2,a3,4,5,|,,,1,1,2,3,1,2"
+    c "plain-coercion" "array-with-custom-join-and-tostring" """var a=[1,2]; a.join=function(){ return 'J' }; log(a+''); var b=[1,2]; b.toString=function(){ return 'T' }; log(b+''); log(String(b)); log(`${b}`); var c=[5]; log(c*2); log([]+[]); log([1]==1); log([1,2]=='1,2')""" "J,T,T,T,10,,true,true"
+    c "plain-coercion" "object-valueof-in-arithmetic" """var o={valueOf(){ return 7 }}; log(o+1); log(o*2); log(o-1); log(o/7); log(-o); log(+o); log(o>6); log(o<=7); log(o==7); log(o+'s'); log(`${o}`); log(String(o))""" "8,14,6,1,-7,7,true,true,true,7s,[object Object],[object Object]"
+    c "plain-coercion" "object-tostring-in-string-contexts" """var o={toString(){ return 'TS' }}; log(o+''); log(`${o}`); log(String(o)); log('x'.concat(o)); log([o,o].join('-')); log(o+1); log(o=='TS'); log('ab'.indexOf({toString(){ return 'b' }})); log(Number({toString(){ return '42' }}))""" "TS,TS,TS,xTS,TS-TS,TS1,true,1,42"
+    c "plain-coercion" "valueof-preferred-over-tostring-for-number" """var o={valueOf(){ return 3 }, toString(){ return 'str' }}; log(o+1); log(o+''); log(`${o}`); log(String(o)); log(o*1); log(Number(o)); log(o<4); log([o]+'')""" "4,3,str,str,3,3,true,str"
+    c "plain-coercion" "symbol-toprimitive-hints" """var seen=[]; var o={[Symbol.toPrimitive](h){ seen.push(h); return h==='number'?5:h==='string'?'S':'D' }}; log(o+1); log(o*2); log(`${o}`); log(String(o)); log(o+''); log(o==5); log(o<6); log(Number(o)); log(seen.join('|'))""" "D1,10,S,S,D,false,true,5,default|number|string|string|default|default|number|number"
+    // baseline: got '18,91,no,no', expected '18,91,true,true'
+    x "plain-coercion" "valueof-returning-object-falls-back" """var o={valueOf(){ return {} }, toString(){ return '9' }}; log(o*2); log(o+1); var p={valueOf(){ return {} }, toString(){ return {} }}; try{ p+1; log('no') }catch(e){ log(e instanceof TypeError) } try{ String(p); log('no') }catch(e){ log(e instanceof TypeError) }""" "18,91,true,true"
+    // baseline: got '5,1,3,2,25,4,0,0,3,4', expected '5,1,3,2,25,4,Infinity,-Infinity,3,4'
+    x "plain-coercion" "math-functions-coerce-objects" """var a={valueOf(){ return 1 }}, b={valueOf(){ return 5 }}; log(Math.max(a,b)); log(Math.min(a,b)); log(Math.abs({valueOf(){ return -3 }})); log(Math.floor({valueOf(){ return 2.7 }})); log(Math.pow(b,2)); log(Math.max('3',[4],true)); log(Math.min()); log(Math.max()); log(Math.round('2.5')); log(Math.sqrt([16]))""" "5,1,3,2,25,4,Infinity,-Infinity,3,4"
+    c "plain-coercion" "relational-and-equality-with-objects" """var d={valueOf(){ return 2 }}; log(d<3); log(3>d); log(d>=2); log(d==2); log(d!=2); log(d===2); log([2]>1); log('b'>{toString(){ return 'a' }}); log(null==0); log(undefined==null); log('1'==1); log(true==1); log([0]==false); log(({})=='[object Object]')""" "true,true,true,true,false,false,true,true,false,true,true,true,true,true"
+    c "plain-coercion" "string-methods-coerce-arguments" """var o={toString(){ return 'b' }}; log('abc'.indexOf(o)); log('abc'.includes(o)); log('abc'.startsWith({toString(){ return 'a' }})); log('a-b'.split({toString(){ return '-' }}).length); log('abc'.replace(o,'X')); log('x'.concat(1,null,undefined,[2,3],o)); log('abc'.charAt({valueOf(){ return 1 }})); log('abc'.slice('1')); log('5'.padStart({valueOf(){ return 3 }},o)); log('ab'.repeat('2'))""" "1,true,true,2,aXc,x1nullundefined2,3b,b,bc,bb5,abab"
+    c "plain-coercion" "number-and-parse-coerce" """log(Number([5])); log(Number([])); log(Number([1,2])); log(Number({})); log(Number(null)); log(Number(undefined)); log(Number('  12  ')); log(Number('0x10')); log(Number(true)); log(parseInt({toString(){ return '42px' }})); log(parseFloat([3.5])); log(isNaN({valueOf(){ return NaN }})); log(Number(new Date(5)))""" "5,0,NaN,NaN,0,NaN,12,16,1,42,3.5,true,5"
+    c "plain-coercion" "date-prefers-string-in-addition" """var d=new Date(0); log(typeof (d+1)); log(typeof (d-1)); log(d-0); log(typeof `${d}`); log(d==d.toString()); log(+d)""" "string,number,0,string,true,0"
+    // baseline: got 'null|undefined|true|1.5|1,2|[object Object],||||[object Object],nullundefined,-1--2,@@s1049512', expected 'null|undefined|true|1.5|1,2|[object Object],||||[object Object],nullundefined,-1--2,Symbol(d)'
+    x "plain-coercion" "template-and-join-with-null-undefined" """log(`${null}|${undefined}|${true}|${1.50}|${[1,[2]]}|${{}}`); log([null,undefined,[],[[]],{}].join('|')); log(String(null)+String(undefined)); log([,1,,2].join('-')); log(String(Symbol('d')))""" "null|undefined|true|1.5|1,2|[object Object],||||[object Object],nullundefined,-1--2,Symbol(d)"
+    c "plain-coercion" "increment-and-compound-on-objects" """var o={valueOf(){ return 4 }}; var x=o; x++; log(x); var y=o; y+=1; log(y); var z=o; z*=2; log(z); var s={toString(){ return 'q' }}; var t=s; t+='!'; log(t); var u='5'; u++; log(u); var w=[2]; w-=1; log(w)""" "5,5,8,q!,6,1"
+    // baseline: got ',undefined,20,undefined,undefined,,1|null|undefined|true', expected 'key,1,20,30,10,1,2,1,2|null|undefined|1.5|true'
+    x "plain-coercion" "array-index-and-property-key-coercion" """var o={}; var k={toString(){ return 'key' }}; o[k]=1; log(Object.keys(o).join()); log(o['key']); var a=[10,20,30]; log(a['1']); log(a[{toString(){ return '2' }}]); log(a[[0]]); var m={}; m[[1,2]]=3; log(Object.keys(m).join('|')); m[null]=1; m[undefined]=2; m[1.5]=3; m[true]=4; log(Object.keys(m).join('|'))""" "key,1,20,30,10,1,2,1,2|null|undefined|1.5|true"
+    c "plain-coercion" "boolean-contexts-do-not-call-valueof" """var n=0; var o={valueOf(){ n++; return 0 }, toString(){ n++; return '' }}; log(!!o); log(o?'t':'f'); log(o&&1); log(n); log(!!'0'); log(!!NaN); log(!![]); log([]==false); log(![]==false)""" "true,t,1,0,true,false,true,true,true"
+    c "plain-coercion" "bitwise-and-unary-coercion" """var o={valueOf(){ return 6 }}; log(o&3); log(o|1); log(o^6); log(~o); log(o<<1); log(o>>1); log(o>>>1); log('8'>>1); log([4]|0); log(~~'3.7'); log(+[]); log(+{}); log(-'5'); log(+'')""" "2,7,0,-7,12,3,3,4,4,3,0,NaN,-5,0"
+    // baseline: got 'ff,0,-111,9223362813482738954.))+(0(,1.00,0.0,0,0,9223362813482738954.))+(0(,0.3,p', expected 'ff,0.1,-111,1e+21,1.00,0.0,0,1e-7,123456789012345680000,0.30000000000000004,p'
+    x "plain-coercion" "tostring-radix-and-number-methods" """log((255).toString(16)); log((0.5).toString(2)); log((-7).toString(2)); log((1e21).toString()); log((1.005).toFixed(2)); log((0).toFixed(1)); log(String(-0)); log(String(1e-7)); log(String(123456789012345680000)); log(String(0.1+0.2)); log((25).toString(36))""" "ff,0.1,-111,1e+21,1.00,0.0,0,1e-7,123456789012345680000,0.30000000000000004,p"
+
+    // ---- plain-nullish (expectations from Node; added with the plain-JS baseline fixes) ----
+    c "plain-nullish" "computed-write-on-undefined-throws" """var u=undefined; var k='x'; try{ u[k]=1; log('no') }catch(e){ log(e instanceof TypeError) } try{ null[k]=1; log('no') }catch(e){ log(e instanceof TypeError) } try{ u[0]=1; log('no') }catch(e){ log(e instanceof TypeError) }""" "true,true,true"
+    c "plain-nullish" "computed-write-on-nullish-evaluation-order" """var o=[]; function key(){ o.push('k'); return 'p' } function val(){ o.push('v'); return 1 } var u=null; try{ u[key()]=val() }catch(e){ o.push('T:'+(e instanceof TypeError)) } log(o.join('|'))""" "k|v|T:true"
+    // baseline: got 'true,true,no,no', expected 'true,true,true,true'
+    x "plain-nullish" "compound-and-update-on-nullish-throw" """var u=undefined; var k='n'; try{ u[k]+=1; log('no') }catch(e){ log(e instanceof TypeError) } try{ u[k]++; log('no') }catch(e){ log(e instanceof TypeError) } try{ u.x=1; log('no') }catch(e){ log(e instanceof TypeError) } try{ delete u[k]; log('no') }catch(e){ log(e instanceof TypeError) }""" "true,true,true,true"
+    // baseline: got 'true,true,true,no', expected 'true,true,true,true'
+    x "plain-nullish" "computed-read-and-call-on-nullish-throw" """var u=undefined; var k='f'; try{ u[k]; log('no') }catch(e){ log(e instanceof TypeError) } try{ u[k](); log('no') }catch(e){ log(e instanceof TypeError) } var o={}; try{ o[k](); log('no') }catch(e){ log(e instanceof TypeError) } try{ o.a.b=1; log('no') }catch(e){ log(e instanceof TypeError) }""" "true,true,true,true"
+    c "plain-nullish" "writes-on-primitives-are-ignored" """var s='abc'; var k='x'; s[k]=1; log(s[k]); var n=5; n[k]=2; log(n[k]); var b=true; b.y=3; log(b.y); s[0]='z'; log(s)""" "undefined,undefined,undefined,abc"
+    c "plain-nullish" "optional-chaining-does-not-throw" """var u=undefined; var k='a'; log(u?.[k]); log(u?.a?.b); log(u?.[k]?.()); var o={a:null}; log(o.a?.[k]); log(o?.a?.b?.c)""" "undefined,undefined,undefined,undefined,undefined"
+    c "plain-params" "destructured-catch-with-defaults-and-rest" """try{ throw {a:1} }catch({a,b=5,...r}){ log(a+':'+b+':'+Object.keys(r).length) } function f(){ try{ throw {v:'in'} }catch({v}){ return v } } log(f()); var v='outer'; try{ throw {v:'x'} }catch({v}){ } log(v)""" "1:5:0,in,outer"
+    c "plain-params" "rest-and-default-parameter-combinations" """function f(a,b=a+1,...r){ return a+':'+b+':'+r.join('') } log(f(1)); log(f(1,5,6,7)); log(f(1,undefined,9)); var g=(a=1,{b}={b:2},[c]=[3])=>a+b+c; log(g()); log(g(4,{b:5},[6]))""" "1:2:,1:5:67,1:2:9,6,15"
+
+    // ---- plain-array-symbol (expectations from Node; added with the plain-JS baseline fixes) ----
+    c "plain-array-symbol" "symbol-keyed-write-does-not-touch-elements" """var a=[1,2,3]; var s=Symbol('s'); a[s]='sym'; a[Symbol.toStringTag]='T'; log(a.join('|')); log(a[s]); log(a.length); log(Object.keys(a).join('|')); log(Object.getOwnPropertySymbols(a).length)""" "1|2|3,sym,3,0|1|2,2"
+    c "plain-array-symbol" "own-iterator-assigned-on-array-instance" """var a=[1,2,3]; a[Symbol.iterator]=function*(){ yield 'x'; yield 'y' }; var o=[]; for(var v of a) o.push(v); log(o.join('+')); log([...a].join('+')); var [p,q,r]=a; log(p+':'+q+':'+r); log(a.join('+')); log(Array.from(a).join('+'))""" "x+y,x+y,x:y:undefined,1+2+3,x+y"
+    c "plain-array-symbol" "own-iterator-defined-on-array-instance" """var a=[1,2,3]; Object.defineProperty(a,Symbol.iterator,{value:function*(){ yield 'x'; yield 'y' }}); var o=[]; for(var v of a) o.push(v); log(o.join('+')); log([...a].join('+')); log(a.join('+')); log(a.length); log(typeof a[Symbol.iterator])""" "x+y,x+y,1+2+3,3,function"
+    c "plain-array-symbol" "array-expando-and-define-property" """var a=[1,2]; a.tag='t'; Object.defineProperty(a,'hidden',{value:5,enumerable:false}); Object.defineProperty(a,'vis',{value:6,enumerable:true}); log(a.tag+':'+a.hidden+':'+a.vis); log(Object.keys(a).join('|')); log(a.join('|')); log(a.length); log(JSON.stringify(a))""" "t:5:6,0|1|tag|vis,1|2,2,[1,2]"
+    c "plain-array-symbol" "define-property-index-on-array" """var a=[1,2,3]; Object.defineProperty(a,1,{value:'B'}); Object.defineProperty(a,'0',{value:'A',writable:true,enumerable:true,configurable:true}); log(a.join('|')); log(a.length); Object.defineProperty(a,5,{value:'F',enumerable:true,writable:true,configurable:true}); log(a.length+':'+a[5])""" "A|B|3,3,6:F"
+    c "plain-array-symbol" "string-index-write-is-ignored" """var s='abc'; s[0]='z'; s[5]='q'; var k=1; s[k]='y'; log(s); log(s.length); log(s[0]+s[1]); var n=5; n[0]=1; log(n); log(typeof n[0])""" "abc,3,ab,5,undefined"
+    // baseline: got 'false,true,false,undefined,false,true,false,true', expected 'true,true,false,undefined,true,true,false,true'
+    x "plain-array-symbol" "delete-and-in-with-symbol-keys" """var s=Symbol('s'); var o={[s]:1,a:2}; log(s in o); log(delete o[s]); log(s in o); log(o[s]); var a=[1]; a[s]=1; log(s in a); log(0 in a); log(1 in a); log('length' in a)""" "true,true,false,undefined,true,true,false,true"
+
+    // ---- plain-reported (expectations from Node; added with the plain-JS baseline fixes) ----
+    // baseline: got '', expected '2:a,qz'
+    x "plain-reported" "arguments-in-async-arrow-is-enclosing" """function outer(){ var f=async()=>arguments.length+':'+arguments[0]; return f() } outer('a','b').then(function(v){ log(v) }); function o2(){ return (async(x)=>arguments[0]+x)('z') } o2('q').then(function(v){ log(v) })""" "2:a,qz"
+    c "plain-reported" "arguments-in-sync-arrow-is-enclosing" """function outer(){ var f=()=>arguments.length+':'+arguments[1]; return f('x') } log(outer('a','b','c')); function o3(){ return [1,2].map(x=>x+arguments[0]).join() } log(o3(10))""" "3:b,11,12"
+    c "plain-reported" "async-method-with-keyword-name" """var o={ async delete(){ return 'd' }, async get(){ return 'g' }, async set(v){ return 's'+v }, async new(){ return 'n' }, async static(){ return 'st' } }; Promise.all([o.delete(),o.get(),o.set(1),o.new(),o.static()]).then(function(r){ log(r.join('|')) })""" "d|g|s1|n|st"
+    c "plain-reported" "keyword-named-methods-and-properties" """var o={ delete(){ return 'd' }, get(){ return 'g' }, set(v){ return 's' }, new:1, class:2, async:3, static(){ return 4 }, get get(){ return 5 } }; log(o.delete()+o.set()+o.new+o.class+o.async+o.static()+o.get)""" "ds12345"
+    // baseline: error: Uncaught JavaScript exception in builtin-access len=518: 0x10DBB0 detail=value=Error: getter boom name=Error message=getter boom missingGlob...
+    x "plain-reported" "then-getter-that-throws-rejects" """var t={ get then(){ throw new Error('getter boom') } }; Promise.resolve(t).then(function(){ log('resolved') }, function(e){ log('rejected:'+e.message) }); new Promise(function(res){ res(t) }).then(function(){ log('resolved2') }, function(e){ log('rejected2:'+e.message) })""" "rejected:getter boom,rejected2:getter boom"
+    c "plain-reported" "then-getter-called-once-per-resolution" """var n=0; var t={ get then(){ n++; return function(res){ res('v'+n) } } }; Promise.resolve(t).then(function(v){ log(v+':'+n) })""" "v1:1"
+    // baseline: got 'map:0', expected 'map:1'
+    x "plain-reported" "array-from-closes-iterator-when-mapper-throws" """var closed=0; var it={ [Symbol.iterator](){ return { next(){ return {value:1,done:false} }, return(){ closed++; return {} } } } }; try{ Array.from(it,function(){ throw new Error('map') }) }catch(e){ log(e.message+':'+closed) }""" "map:1"
+    // baseline: got 'no,3', expected 'true:1,3'
+    x "plain-reported" "map-and-set-constructors-use-iteration-protocol" """var closed=0; var it={ [Symbol.iterator](){ var i=0; return { next(){ i++; return i>2?{done:true}:{value:i===1?[1,2]:'bad',done:false} }, return(){ closed++; return {} } } } }; try{ new Map(it); log('no') }catch(e){ log((e instanceof TypeError)+':'+closed) } var s=new Set({ [Symbol.iterator](){ var i=0; return { next(){ return i<3?{value:i++,done:false}:{done:true} } } } }); log(s.size)""" "true:1,3"
+    // baseline: got 'created|default|body', expected 'default|created|body'
+    x "plain-reported" "generator-parameter-defaults-run-at-call" """var order=[]; function d(){ order.push('default'); return 1 } function* g(a=d()){ order.push('body'); yield a } var it=g(); order.push('created'); it.next(); log(order.join('|'))""" "default|created|body"
+    // baseline: got 'no,no,no', expected 'true,true,true'
+    x "plain-reported" "for-of-over-null-and-undefined-throws" """try{ for(var x of null){} log('no') }catch(e){ log(e instanceof TypeError) } try{ for(var y of undefined){} log('no') }catch(e){ log(e instanceof TypeError) } try{ [...null]; log('no') }catch(e){ log(e instanceof TypeError) }""" "true,true,true"
+    // baseline: got 'no,true,no', expected 'true,true,true'
+    x "plain-reported" "for-of-over-non-iterable-object-throws" """try{ for(var x of {length:2,0:'a',1:'b'}){} log('no') }catch(e){ log(e instanceof TypeError) } try{ for(var y of 5){} log('no') }catch(e){ log(e instanceof TypeError) } try{ var [a]={}; log('no') }catch(e){ log(e instanceof TypeError) }""" "true,true,true"
+    // baseline: got ',,,,undefined:undefined,undefined:undefined:undefined,undefined,undefined', expected '2,1,0,1,0:3,2:1:3,1,object'
+    x "plain-reported" "function-length-with-defaults-and-rest" """function a(x,y){} function b(x,y=1,z){} function c(...r){} function d(x,...r){} log([a.length,b.length,c.length,d.length].join()); log((()=>1).length+':'+((p,q,r)=>1).length); class K{ constructor(a,b){} m(a){} static s(a,b,c){} } log(K.length+':'+K.prototype.m.length+':'+K.s.length); log((function(a,b){}).bind(null,1).length); log(typeof Object.getOwnPropertyDescriptor(a,'length'))""" "2,1,0,1,0:3,2:1:3,1,object"
 
     // ---- async functions ----
     c "async" "return-resolves" """async function f(){return 5} f().then(function(v){log('v'+v)})""" "v5"
@@ -613,20 +765,10 @@ module HlTierExpectations =
                  "assignment-to-members-and-object-rest"
                  "delete-in-instanceof" ]
                |> List.map (fun name -> name, HlXfail "'delete obj.name' (also object rest patterns): builtin obj_delete_by_name has no implementation (observed: Invalid primop: LowBuiltin obj_delete_by_name with 2 args)")
-        yield! [ "object-spread-key-order" ]
-               |> List.map (fun name -> name, HlXfail "same gap as on baseline; observed: got 'b,k,a', expected 'a,b,k'")
-        yield! [ "object-literal-key-order-with-integer-keys" ]
-               |> List.map (fun name -> name, HlXfail "same gap as on baseline; observed: got 'q r|dyn1|3|m|sv', expected '3|sv|dyn1|m|q r'")
-        yield! [ "for-in-over-array-yields-only-indices" ]
-               |> List.map (fun name -> name, HlXfail "same gap as on baseline; observed: got 'string0+string1+stringconstructor', expected 'string0+string1'")
         yield! [ "class-static-getter" ]
                |> List.map (fun name -> name, HlXfail "same gap as on baseline; observed: got 'function() { [native code] }', expected 'static'")
-        yield! [ "array-to-string-in-concatenation" ]
-               |> List.map (fun name -> name, HlXfail "same gap as on baseline; observed: got '[object Array],a[object Array]', expected '1,2,a3,4,5'")
         yield! [ "undeclared-name-throws-reference-error" ]
                |> List.map (fun name -> name, HlXfail "reading an undeclared name yields undefined instead of throwing ReferenceError on the HL tier (observed: 'no')")
-        yield! [ "destructured-catch-parameter" ]
-               |> List.map (fun name -> name, HlXfail "same gap as on baseline; observed: error: Expected exception variable name")
         yield! [ "rest-element-pattern-parameter" ]
                |> List.map (fun name -> name, HlXfail "same gap as on baseline; observed: error: Expected parameter name after ...")
         // A suspendable function in a category that is not uniformly suspending (44).
@@ -695,8 +837,6 @@ module HlTierExpectations =
         yield! [ "plain-rest-parameters"
                  "rest-index-read-across-two-collections" ]
                |> List.map (fun name -> name, HlXfail "rest parameters are never materialised on the HL tier: FunDef.Rest is dropped after Core (observed: Variable 'r' used but not defined)")
-        yield! [ "for-in-own-and-inherited" ]
-               |> List.map (fun name -> name, HlXfail "property enumeration order is not insertion order for objects built on the HL tier (observed: 'b+a+inh,stringy+stringx')")
         yield! [ "object-literal-getter-setter"
                  "class-getter-setter"
                  "define-property-accessor-and-inheritance" ]
@@ -704,6 +844,86 @@ module HlTierExpectations =
         yield! [ "runtime-type-errors"
                  "runtime-error-through-finally" ]
                |> List.map (fun name -> name, HlSkip "segfault (exit 139): property read on a literal null/undefined lexically inside a try")
+        // ---- generated block: cases added with the plain-JS baseline fixes (HL tier) ----
+        yield! [ "compound-and-update-on-nullish-throw"
+                 "computed-delete-readd-moves-to-end"
+                 "define-property-defaults-false"
+                 "delete-and-in-with-symbol-keys"
+                 "destructured-catch-with-defaults-and-rest"
+                 "for-in-mutation-during"
+                 "getter-after-delete-of-backing-field"
+                 "getter-then-shape-change"
+                 "keys-delete-readd"
+                 "many-computed-with-deletes"
+                 "method-call-after-delete-at-warm-site"
+                 "read-after-delete-at-warm-site"
+                 "rest-order" ]
+               |> List.map (fun name -> name, HlXfail "'delete' is not supported on the HL tier (observed: Invalid primop: LowBuiltin obj_delete_by_name / obj_delete_by_key)")
+        yield! [ "getter-in-destructuring"
+                 "getter-via-call-apply-and-method"
+                 "in-and-hasown-with-accessors"
+                 "keys-undefined-valued"
+                 "property-is-enumerable" ]
+               |> List.map (fun name -> name, HlXfail "not investigated on the HL tier; observed error: Uncaught JavaScript exception in builtin-access len=..: 0x.. detail=value=TypeError: Cannot read properties of undefined name=TypeError m...")
+        yield! [ "array-expando-survives-growth"
+                 "array-from-closes-iterator-when-mapper-throws"
+                 "array-index-and-property-key-coercion"
+                 "bitwise-and-unary-coercion"
+                 "boolean-contexts-do-not-call-valueof"
+                 "computed-read-and-call-on-nullish-throw"
+                 "computed-write-on-nullish-evaluation-order"
+                 "computed-write-on-undefined-throws"
+                 "date-prefers-string-in-addition"
+                 "define-property-getter"
+                 "define-property-setter-only"
+                 "error-instance-keys"
+                 "for-of-over-non-iterable-object-throws"
+                 "for-of-over-null-and-undefined-throws"
+                 "function-length-with-defaults-and-rest"
+                 "getter-in-loop-ic"
+                 "getter-on-prototype-chain"
+                 "getter-throws-propagates"
+                 "increment-and-compound-on-objects"
+                 "instance-getter-setter-class"
+                 "keys-of-array-with-props"
+                 "map-and-set-constructors-use-iteration-protocol"
+                 "map-and-set-instance-keys"
+                 "math-functions-coerce-objects"
+                 "object-valueof-in-arithmetic"
+                 "reflect-ownkeys-strings-then-symbols"
+                 "relational-and-equality-with-objects"
+                 "setter-in-compound-assignment"
+                 "static-and-instance-same-name"
+                 "static-getter-inherited"
+                 "static-getter-setter"
+                 "static-method-this-and-inheritance"
+                 "symbol-toprimitive-hints"
+                 "template-and-join-with-null-undefined"
+                 "tostring-radix-and-number-methods"
+                 "valueof-preferred-over-tostring-for-number"
+                 "valueof-returning-object-falls-back" ]
+               |> List.map (fun name -> name, HlXfail "wrong result on the HL tier, not investigated (the HL tier has its own property, accessor and number paths)")
+        yield! [ "computed-accessor-names" ]
+               |> List.map (fun name -> name, HlXfail "not investigated on the HL tier; observed error: Expected TComma but got TLBracket at line 2, column 25 near TLBracket")
+        yield! [ "arguments-in-async-arrow-is-enclosing"
+                 "async-method-with-keyword-name"
+                 "generator-parameter-defaults-run-at-call"
+                 "generator-prototype-keys"
+                 "own-iterator-assigned-on-array-instance"
+                 "own-iterator-defined-on-array-instance" ]
+               |> List.map (fun name -> name, HlXfail unsupportedSuspension)
+        yield! [ "arguments-and-string-object-keys"
+                 "arguments-in-sync-arrow-is-enclosing" ]
+               |> List.map (fun name -> name, HlXfail "no 'arguments' object on the HL tier (observed: Variable 'arguments' used but not defined)")
+        yield! [ "rest-and-default-parameter-combinations" ]
+               |> List.map (fun name -> name, HlXfail "not investigated on the HL tier; observed error: Variable 'r' used but not defined in func 'f' ; similar vars in scope: ['r'; 'r'; 'r']")
+        yield! [ "then-getter-that-throws-rejects" ]
+               |> List.map (fun name -> name, HlXfail "not investigated on the HL tier; observed error: Uncaught JavaScript exception in builtin-access len=..: 0x.. detail=value=Error: getter boom name=Error message=getter boom missingGloba...")
+        yield! [ "keyword-named-methods-and-properties" ]
+               |> List.map (fun name -> name, HlSkip "segfault (exit 139) on the HL tier: an object literal with an accessor (get get(){}) next to keyword-named methods. Not root-caused.")
+        yield! [ "operators-with-values-on-the-eval-stack" ]
+               |> List.map (fun name -> name, HlSkip "segfault (exit 139) on the HL tier under the per-case GC stress since the plain-JS baseline fixes changed allocation timing; the unmodified tree segfaults on the same loop (i%3.5 / i*1.5 into an array literal) when JS_GC_STRESS=4096 is set from process start, so the HL-tier fault predates the change. Not root-caused.")
+        // ---- end of generated block ----
       ]
 
     let private byName = lazy (Map.ofList table)

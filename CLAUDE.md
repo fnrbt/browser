@@ -42,18 +42,21 @@ We do NOT follow any ABI (SysV, Windows, etc.). We have our own calling conventi
   A change must not lower any of these. Known failures: 4 CSS layout tests; 3 DOM fixtures for surface the thin DOM dropped
   (TextEncoder & co, getComputedStyle property access, canvas 2D); 2 named-write IC counter tests.
 - JS runtime only: `-- --jsruntime-test` (431/433). Await: `-- --await-deferred-body-test` (16), `-- --await-behaviour-test` (23).
-- Suspension conformance (generators, async, finally, ordinary JS): `-- --suspend-conformance-test` — 444 cases checked against Node
-  (`tools/suspend-conformance-oracle.sh`). Baseline 2026-10-04: pass=426 xfail=18 skipped=0, exit 0. `JS_B4_SUSPEND_GC_STRESS=1` forces a collection at every suspend and resume. An xfail that starts
+- Suspension conformance (generators, async, finally, ordinary JS): `-- --suspend-conformance-test` — 561 cases checked against Node
+  (`tools/suspend-conformance-oracle.sh`). Baseline 2026-10-04: pass=523 xfail=38 skipped=0, exit 0. `JS_B4_SUSPEND_GC_STRESS=1` forces a collection at every suspend and resume. An xfail that starts
   passing fails the gate until its xfail mark is removed; see `docs/SUSPENSION-DESIGN.md`.
 - Tiers: page JS and every `--jsruntime-test` test run on the baseline tier. The HL/CPS tier compiles the runtime (QuoteLang) and
   is exercised for JS only by `SUSPEND_TIER=hl -- --suspend-conformance-test` (each case proved HL-compiled from the compile log;
-  expectations in `HlTierExpectations`: pass=128 xfail=313 skipped=3, exit 0). Generators and async functions are baseline-only:
+  expectations in `HlTierExpectations`: pass=183 xfail=373 skipped=5, exit 0). Generators and async functions are baseline-only:
   the HL front-end rejects them ("suspendable function on HL tier: unsupported").
 - GC stress gate: `tools/gc-stress-gate.sh [interval]` (default 65536; about 1.5 minutes). It makes sure a runtime snapshot
   exists WITHOUT the knob, then runs the conformance gate (`SUSPEND_RESET=1`) and `--jsruntime-test` with
   `JS_GC_STRESS=<bytes>` (a collection every N bytes of allocation, both tiers) and `JS_GC_POISON=1` (the evacuated
   semispace is overwritten after every collection, so a pointer the collector did not update fails at its first use).
   The collector is a two-space copier that moves everything: any reference or address that is not in a root set is a bug.
+  KNOWN RED (2026-10-04): at 65536 the conformance leg fails `many-sequential-awaits` and `fifty-suspended-async-functions`
+  - a latent promise/async GC fault (it already failed at 32768-80000 before; allocation timing moved it onto 65536).
+  Do not "fix" it by changing the interval.
   Expected at 65536: conformance identical to the unstressed gate; jsruntime 384/387 - the two named-write IC counter tests
   plus `function companion IC caches lazy prototype` (a real stale read in objGetFunctionPrototype, visible only with
   poisoning; 385/387 with `GC_STRESS_POISON=0`). At 16384 conformance has one failure (`fifty-suspended-async-functions`).
