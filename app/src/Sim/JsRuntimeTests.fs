@@ -623,6 +623,59 @@ let private testDynMapDefinePropertyDescriptorShapeBudget () =
         results <- results @ [{ Name = name; Passed = false; Message = ex.Message }]
         printfn "ERROR: %s" ex.Message
 
+/// State that outlived `resetEngineForTesting`: the shape table. A re-initialized
+/// world reuses it from index 0, and the collector treats the name of every
+/// descriptor slot of every block below ShapeCount as a root, so the descriptors a
+/// previous world left in a block (beyond the new shape's PropCount) made it copy
+/// "objects" at offsets that mean nothing in the new heap and write forwarding
+/// markers into live ones. The first script only has to leave wide shapes behind;
+/// the second needs collections (the first generator's `o` lost its `id`).
+let private testEngineResetLeavesNoShapeDescriptorsBehind () =
+    testNativeString "engine reset leaves no shape descriptors behind" (fun () ->
+        let keys = [| "JS_MANAGED_BOUNDARY_STRICT"; "JS_BASELINE_V4"; "JS_BASELINE_V4_FAIL_UNSUPPORTED" |]
+        let saved = keys |> Array.map (fun k -> k, System.Environment.GetEnvironmentVariable k)
+        let prevBaseline = Js.Compile.Compile.useBaselineJIT
+        let prevStress = Js.Runtime.Builtins.gcStressInterval ()
+        try
+            for k in keys do System.Environment.SetEnvironmentVariable(k, "1")
+            Js.Compile.Compile.useBaselineJIT <- true
+            Js.Program.resetEngineForTesting()
+            let first =
+                Js.Program.runToString
+                    "var o={}, n=40; for(var i=0;i<n;i++){ (function(i){ Object.defineProperty(o,'p'+i,{get:function(){return this['_'+i]}, set:function(x){this['_'+i]=x+i}, configurable:true, enumerable:true}) })(i) } function F(){} Object.defineProperty(F,'acc',{get:function(){return F._x}, set:function(v){F._x=v+'!'}}); F.acc='f'; F.acc"
+            Js.Program.resetEngineForTesting()
+            Js.Runtime.Builtins.setGcStressInterval 65536L |> ignore
+            let second =
+                Js.Program.runToString
+                    "function* g(id){ var o={id:id}; var s=0; while(true){ var x=yield o; if(x<0) return o.id+':'+s; s+=x } } var gens=[]; for(var i=0;i<50;i++){ var it=g(i); it.next(); gens.push(it) } for(var round=1;round<=3;round++){ var junk=[]; for(var j=0;j<500;j++) junk.push({j:j}); for(var i=0;i<gens.length;i++) gens[i].next(round*i) } var out=[]; for(var i=0;i<gens.length;i+=7) out.push(gens[i].next(-1).value); out.join(',')"
+            first + "|" + second
+        finally
+            Js.Runtime.Builtins.setGcStressInterval prevStress |> ignore
+            for (key, value) in saved do System.Environment.SetEnvironmentVariable(key, value)
+            Js.Compile.Compile.useBaselineJIT <- prevBaseline
+            Js.Program.resetEngineForTesting())
+        "f!|0:0,7:42,14:84,21:126,28:168,35:210,42:252,49:294"
+
+/// The runtime image restores heap bytes whose objects hold hidden-shape ids (and
+/// whose shapes have recorded transitions), so the native tables those ids index
+/// are part of the image. They used to start empty in every cloned world: no hidden
+/// slot of an image object could be read (performance.now() lost its start time),
+/// and once the page had created as many hidden shapes itself, image objects
+/// answered with the page's layouts.
+let private testNewWorldKeepsImageNativeTables () =
+    testNativeString "new world keeps the runtime image's native tables" (fun () ->
+        Js.Program.resetEngineForTesting()
+        Js.Program.ensureJitInitialized() |> ignore
+        Js.Program.newWorldFromRuntimeImage()
+        let counts = Js.Program.nativeTableCountsForTesting ()
+        let parts = counts.Split(' ')
+        let image = parts.[0].Substring("image=".Length)
+        let world = parts.[1].Substring("world=".Length)
+        let hiddenShapes = int64 (image.Split(',').[0])
+        // 1 is the empty hidden shape alone: the image has objects with hidden slots.
+        if image = world && hiddenShapes > 1L then "same" else counts)
+        "same"
+
 let private testHighOffsetAfterMinorGc () =
     let name = "high-offset heap refs work after minor GC"
     printf "  %-50s " name
@@ -1894,6 +1947,8 @@ let runAll () =
         "var resolveP; var p = new Promise(function(resolve){ resolveP = resolve; }); async function f(){ var y = await p; return y + 1; } var r = f(); String(!!r && typeof r.then === 'function') + ':' + String(resolveP !== undefined)"
         "true:true"
     testMicrotaskThrowAfterTopLevelReturnUsesFreshEntryFrame ()
+    testEngineResetLeavesNoShapeDescriptorsBehind ()
+    testNewWorldKeepsImageNativeTables ()
 
     printfn ""
     printfn "--- Baseline await ---"

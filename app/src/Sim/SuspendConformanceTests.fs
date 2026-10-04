@@ -1287,6 +1287,12 @@ let runAll () : bool =
         match System.Int32.TryParse(System.Environment.GetEnvironmentVariable "SUSPEND_FROM") with
         | true, n when n > 0 -> n
         | _ -> 0
+    // SUSPEND_ONLY=<name>,<name>,...: only the cases with exactly these names, in table order
+    // (bisecting an interaction between cases down to a pair).
+    let onlyNames =
+        match System.Environment.GetEnvironmentVariable "SUSPEND_ONLY" with
+        | null | "" -> None
+        | s -> Some (Set.ofArray (s.Split(',', System.StringSplitOptions.RemoveEmptyEntries)))
     let timeoutSeconds =
         match System.Int32.TryParse(System.Environment.GetEnvironmentVariable "SUSPEND_CASE_TIMEOUT_S") with
         | true, n when n > 0 -> n
@@ -1354,10 +1360,16 @@ let runAll () : bool =
     // what it logged (development aid; the table below is not run).
     let probe = System.Environment.GetEnvironmentVariable "SUSPEND_PROBE"
     if not (System.String.IsNullOrEmpty probe) then
-        let k = { Category = "probe"; Name = probe; Status = Run; Script = System.IO.File.ReadAllText probe; Expected = "" }
-        match withTimeout probe timeoutSeconds (fun () -> observeOnTier k) with
-        | Value v -> printfn "PROBE value: %s" v
-        | Failure m -> printfn "PROBE error: %s" m
+        // Several files separated by commas run in order, each as its own case (with
+        // SUSPEND_RESET=1 the engine is reset before each, as the table run does).
+        for file in probe.Split(',', System.StringSplitOptions.RemoveEmptyEntries) do
+            if resetEach then Js.Program.resetEngineForTesting()
+            let k = { Category = "probe"; Name = file; Status = Run; Script = System.IO.File.ReadAllText file; Expected = "" }
+            match withTimeout file timeoutSeconds (fun () -> observeOnTier k) with
+            | Value v -> printfn "PROBE value: %s" v
+            | Failure m -> printfn "PROBE error: %s" m
+            tryRun restoreScript
+            tryRun restoreGpScript
         printfn "PROBE minor-gcs: %d" (Js.Runtime.Builtins.gcMinorCount())
         System.Console.Out.Flush()
         System.Console.SetError originalStderr
@@ -1372,6 +1384,7 @@ let runAll () : bool =
             if index < fromIndex then ()
             elif not (isNull filter) && filter <> "" && not (k.Name.Contains filter) then ()
             elif not (isNull categoryFilter) && categoryFilter <> "" && not (k.Category.Contains categoryFilter) then ()
+            elif (match onlyNames with Some names -> not (Set.contains k.Name names) | None -> false) then ()
             else
             // Printed (and flushed) before the case runs: if the process dies or hangs in this
             // case, the last BEGIN line names it.
