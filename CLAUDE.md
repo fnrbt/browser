@@ -42,12 +42,12 @@ We do NOT follow any ABI (SysV, Windows, etc.). We have our own calling conventi
   A change must not lower any of these. Known failures: 4 CSS layout tests; 3 DOM fixtures for surface the thin DOM dropped
   (TextEncoder & co, getComputedStyle property access, canvas 2D); 2 named-write IC counter tests.
 - JS runtime only: `-- --jsruntime-test` (431/433). Await: `-- --await-deferred-body-test` (16), `-- --await-behaviour-test` (23).
-- Suspension conformance (generators, async, finally, ordinary JS): `-- --suspend-conformance-test` — 561 cases checked against Node
-  (`tools/suspend-conformance-oracle.sh`). Baseline 2026-10-04: pass=523 xfail=38 skipped=0, exit 0. `JS_B4_SUSPEND_GC_STRESS=1` forces a collection at every suspend and resume. An xfail that starts
+- Suspension conformance (generators, async, finally, ordinary JS): `-- --suspend-conformance-test` — 611 cases checked against Node
+  (`tools/suspend-conformance-oracle.sh`). Baseline 2026-10-04: pass=571 xfail=40 skipped=0, exit 0. `JS_B4_SUSPEND_GC_STRESS=1` forces a collection at every suspend and resume. An xfail that starts
   passing fails the gate until its xfail mark is removed; see `docs/SUSPENSION-DESIGN.md`.
 - Tiers: page JS and every `--jsruntime-test` test run on the baseline tier. The HL/CPS tier compiles the runtime (QuoteLang) and
   is exercised for JS only by `SUSPEND_TIER=hl -- --suspend-conformance-test` (each case proved HL-compiled from the compile log;
-  expectations in `HlTierExpectations`: pass=183 xfail=373 skipped=5, exit 0). Generators and async functions are baseline-only:
+  expectations in `HlTierExpectations`: pass=214 xfail=390 skipped=7, exit 0). Generators and async functions are baseline-only:
   the HL front-end rejects them ("suspendable function on HL tier: unsupported").
 - GC stress gate: `tools/gc-stress-gate.sh [interval]` (default 65536; about 1.5 minutes). It makes sure a runtime snapshot
   exists WITHOUT the knob, then runs the conformance gate (`SUSPEND_RESET=1`) and `--jsruntime-test` with
