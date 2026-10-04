@@ -559,6 +559,29 @@ let cases : Case list =
     // rewritten by the collection (the element landed at index 2320).
     c "gc-roots" "promise-all-forty-pending-with-gc" """var rs=[]; var ps=[]; for(var i=0;i<40;i++) ps.push(new Promise(function(r){ rs.push(r) })); Promise.all(ps).then(function(v){ log('len='+v.length+' v32='+v[32]+' v39='+v[39]) }); gc(); for(var k=0;k<40;k++) rs[k](k)""" "len=40 v32=32 v39=39"
     c "gc-roots" "promise-all-settled-forty-pending-with-gc" """var rs=[]; var ps=[]; for(var i=0;i<40;i++) ps.push(new Promise(function(r){ rs.push(r) })); Promise.allSettled(ps).then(function(v){ log('len='+v.length+' v32='+v[32].value+' '+v[39].status) }); gc(); for(var k=0;k<40;k++) rs[k](k)""" "len=40 v32=32 fulfilled"
+
+    // ---- found by JS_GC_STRESS (a collection every 4 KB, from-space poisoned; expectations from Node) ----
+    // An array larger than the interval: every push reaches a collecting `allocPtr()` in
+    // method_arr_push with the array's address in a local, and after the relocating
+    // Arr.create the code set the allocation pointer to "the end of the new array",
+    // which a collection had moved into the middle of the copied objects.
+    c "gc-stress" "array-push-past-the-stress-interval" """var a=[]; for(var i=0;i<9000;i++) a.push(i); log(a.length+':'+a[0]+':'+a[8999])""" "9000:0:8999"
+    // A raw 32-bit integer (the array length) was a GC root of method_arr_push because
+    // it came from a W32 load; a length that equalled an object's heap offset was
+    // "forwarded" and the copy loop ran off the heap.
+    c "gc-stress" "push-fresh-objects-onto-a-global-array" """var junk=[]; for(var i=0;i<3000;i=i+1){ junk.push({v:i}) } var bad=0; for(var k=0;k<junk.length;k++){ if(junk[k].v!==k) bad++ } log(junk.length+':'+bad)""" "3000:0"
+    c "gc-stress" "map-with-string-keys-then-pushes" """var m=new Map(); for(var i=0;i<40;i=i+1){ m.set('s'+i,i) } gc(); var junk=[]; for(var i=0;i<4096;i=i+1) junk.push({v:i}); log(junk.length+':'+m.get('s39')+':'+m.size)""" "4096:39:40"
+    // The string literal ")" was held as a raw address across the to_string and
+    // concat calls and turned into a reference only afterwards.
+    c "gc-stress" "symbol-tostring-literal-across-a-call" """var s=[]; for(var i=0;i<600;i++){ s.push(Symbol('d'+i).toString()) } var bad=0; for(var k=0;k<600;k++){ if(s[k]!=='Symbol(d'+k+')') bad++ } log(s[0]+s[599]+':'+bad)""" "Symbol(d0)Symbol(d599):0"
+    // The generic computed get / set / delete words called obj_get_by_val / obj_set_by_val
+    // with no root frame.
+    c "gc-stress" "computed-keys-get-set-delete" """var o={}; var keys=[]; for(var i=0;i<600;i++){ var k='k'+i; o[k]={i:i}; keys.push(k) } var bad=0; for(var j=0;j<600;j++){ if(o[keys[j]].i!==j) bad++ } for(var d=0;d<600;d+=2){ delete o[keys[d]] } var left=0; for(var n in o) left++; log(bad+':'+left)""" "0:300"
+    // `**`, `>>>`, unary minus, `%` and number constants allocate heap numbers; their
+    // builtin words ran with no root frame while earlier elements of the array literal
+    // sat on the eval stack.
+    c "gc-stress" "operators-with-values-on-the-eval-stack" """var bad=0; for(var i=0;i<3000;i++){ var t=[{v:i}, 2**0.5, (i*1.5)>>>0, -i*1.5, 1.25, i%3.5]; if(t[0].v!==i||t.length!==6||t[4]!==1.25) bad++ } log(bad)""" "0"
+    c "gc-stress" "string-index-concat-split-on-the-eval-stack" """var bad=0; var acc=[]; for(var i=0;i<2000;i++){ var s='abc'+i; var t=[{v:i}, s[1], s.concat('x', i), s.split('b')]; if(t[0].v!==i||t[1]!=='b'||t[2]!=='abc'+i+'x'+i||t[3].length!==2) bad++; acc.push(t[3]) } log(bad+':'+acc.length+':'+acc[1999][1])""" "0:2000:c1999"
   ]
 
 /// Expectations of the HL/CPS tier (`SUSPEND_TIER=hl`), kept apart from the case table: the
@@ -658,8 +681,15 @@ module HlTierExpectations =
                  "method-arguments-and-array-literals-when-nursery-is-full"
                  "arguments-object" ]
                |> List.map (fun name -> name, HlXfail "no 'arguments' object on the HL tier (observed: Variable 'arguments' used but not defined)")
-        yield! [ "call-arguments-when-nursery-is-full" ]
+        yield! [ "call-arguments-when-nursery-is-full"
+                 "array-push-past-the-stress-interval"
+                 "push-fresh-objects-onto-a-global-array"
+                 "map-with-string-keys-then-pushes"
+                 "symbol-tostring-literal-across-a-call"
+                 "string-index-concat-split-on-the-eval-stack" ]
                |> List.map (fun name -> name, HlXfail "not root-caused on the HL tier (observed: TypeError 'Cannot read properties of ...' under setGcStressInterval)")
+        yield! [ "computed-keys-get-set-delete" ]
+               |> List.map (fun name -> name, HlXfail "'delete o[k]' is not supported on the HL tier (observed: Invalid primop: LowBuiltin \"obj_delete_by_key\" with 2 args)")
         yield! [ "let-captured-per-iteration" ]
                |> List.map (fun name -> name, HlXfail "a 'for (let ...)' header binding is one binding for the whole loop, not one per iteration (observed: '3+3+3')")
         yield! [ "plain-rest-parameters"
@@ -699,7 +729,9 @@ type Observed =
 
 let private flatten (s: string) =
     let t = s.Replace("\r", " ").Replace("\n", " ")
-    if t.Length > 140 then t.Substring(0, 140) + "..." else t
+    // SUSPEND_FULL_ERRORS=1: do not truncate (development aid for SUSPEND_PROBE).
+    let limit = if System.Environment.GetEnvironmentVariable "SUSPEND_FULL_ERRORS" = "1" then 4000 else 140
+    if t.Length > limit then t.Substring(0, limit) + "..." else t
 
 let private envOn name = System.Environment.GetEnvironmentVariable name = "1"
 
@@ -730,13 +762,18 @@ let private gcStressCaseInterval = 4096L
 let private observe (cse: Case) : Observed =
     let stressed = cse.Category = gcStressCategory && Js.Runtime.Builtins.gcStressInterval () = 0L
     if stressed then Js.Runtime.Builtins.setGcStressInterval gcStressCaseInterval |> ignore
+    // From-space poisoning (JS_GC_POISON) makes a pointer the collector did not update
+    // fail at its first use instead of two collections later.
+    let poisonBefore = if stressed then Js.Runtime.Builtins.setGcPoison true else false
     try
         try
             Js.Program.runToString (prefix + cse.Script) |> ignore
             Value (Js.Program.runToString "__log.join(',')")
         with ex -> Failure (flatten ex.Message)
     finally
-        if stressed then Js.Runtime.Builtins.setGcStressInterval 0L |> ignore
+        if stressed then
+            Js.Runtime.Builtins.setGcStressInterval 0L |> ignore
+            Js.Runtime.Builtins.setGcPoison poisonBefore |> ignore
 
 let private withTimeout (label: string) (seconds: int) (f: unit -> 'a) : 'a =
     use _timer =

@@ -42,16 +42,28 @@ We do NOT follow any ABI (SysV, Windows, etc.). We have our own calling conventi
   A change must not lower any of these. Known failures: 4 CSS layout tests; 3 DOM fixtures for surface the thin DOM dropped
   (TextEncoder & co, getComputedStyle property access, canvas 2D); 2 named-write IC counter tests.
 - JS runtime only: `-- --jsruntime-test` (431/433). Await: `-- --await-deferred-body-test` (16), `-- --await-behaviour-test` (23).
-- Suspension conformance (generators, async, finally, ordinary JS): `-- --suspend-conformance-test` — 437 cases checked against Node
-  (`tools/suspend-conformance-oracle.sh`). Baseline 2026-10-03: pass=419 xfail=18 skipped=0, exit 0. `JS_B4_SUSPEND_GC_STRESS=1` forces a collection at every suspend and resume. An xfail that starts
+- Suspension conformance (generators, async, finally, ordinary JS): `-- --suspend-conformance-test` — 444 cases checked against Node
+  (`tools/suspend-conformance-oracle.sh`). Baseline 2026-10-04: pass=426 xfail=18 skipped=0, exit 0. `JS_B4_SUSPEND_GC_STRESS=1` forces a collection at every suspend and resume. An xfail that starts
   passing fails the gate until its xfail mark is removed; see `docs/SUSPENSION-DESIGN.md`.
 - Tiers: page JS and every `--jsruntime-test` test run on the baseline tier. The HL/CPS tier compiles the runtime (QuoteLang) and
   is exercised for JS only by `SUSPEND_TIER=hl -- --suspend-conformance-test` (each case proved HL-compiled from the compile log;
-  expectations in `HlTierExpectations`: pass=127 xfail=307 skipped=3, exit 0). Generators and async functions are baseline-only:
+  expectations in `HlTierExpectations`: pass=128 xfail=313 skipped=3, exit 0). Generators and async functions are baseline-only:
   the HL front-end rejects them ("suspendable function on HL tier: unsupported").
-- GC stress: `JS_GC_STRESS=<bytes>` forces a collection every N bytes of allocation on both tiers (regenerate the runtime
-  snapshot WITHOUT it first). The collector is a two-space copier that moves everything, so any unrooted pointer is a bug.
-  The engine is NOT clean under it yet: at 1048576 jsruntime is 383/387; at 65536 and below it crashes. Clean at 65536 is the goal.
+- GC stress gate: `tools/gc-stress-gate.sh [interval]` (default 65536; about 1.5 minutes). It makes sure a runtime snapshot
+  exists WITHOUT the knob, then runs the conformance gate (`SUSPEND_RESET=1`) and `--jsruntime-test` with
+  `JS_GC_STRESS=<bytes>` (a collection every N bytes of allocation, both tiers) and `JS_GC_POISON=1` (the evacuated
+  semispace is overwritten after every collection, so a pointer the collector did not update fails at its first use).
+  The collector is a two-space copier that moves everything: any reference or address that is not in a root set is a bug.
+  Expected at 65536: conformance identical to the unstressed gate; jsruntime 384/387 - the two named-write IC counter tests
+  plus `function companion IC caches lazy prototype` (a real stale read in objGetFunctionPrototype, visible only with
+  poisoning; 385/387 with `GC_STRESS_POISON=0`). At 16384 conformance has one failure (`fifty-suspended-async-functions`).
+  NOT clean at 4096: conformance has 6 failures and a crash in the
+  collector's root-frame walk (async / generator / for-of-finally cases), jsruntime 382/387.
+  What keeps runtime code safe: the backend re-derives raw heap addresses across safepoints, never roots a value that is
+  only used as an integer, never collects at `allocPtr()` while an allocation is in progress, and never moves the allocation
+  pointer backwards (compiler/CodeGen/LowCodeGen.fs: "Raw heap addresses across safepoints", "Raw integers are not roots").
+  `JS_GC_RAWPTR_LINT=1` (with `JS_SNAPSHOT_AUTO=0`) lists the addresses it could not handle; `JS_GC_REMAT=0` / `JS_GC_RAWINT=0`
+  switch the two passes off for comparison. Baseline builtin-call words root the frame unless the builtin is registered no-GC.
 - FCS (F# through the JIT backend): `experiments/fcs-renderer/sweep.sh` — must report 0 WRONG.
   The backend is generic: F#-specific builtins, inline emitters and optimizer passes live in `compiler/FSharp/` and
   `js/FSharpRuntime/` (separate assemblies the JS engine does not reference) and are installed by the F# compiler and
