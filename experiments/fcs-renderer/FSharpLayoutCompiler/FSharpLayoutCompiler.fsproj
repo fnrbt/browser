@@ -37,6 +37,8 @@
     <Compile Include="..\src\FSharpHtmlLayoutBench.fs" />
     <Compile Include="..\src\FSharpSetConstructorBench.fs" />
     <Compile Include="..\src\FSharpTypedConstructsBench.fs" />
+    <Compile Include="..\src\FSharpReprBench.fs" />
+    <Compile Include="..\src\FSharpExactBench.fs" />
     <Compile Include="ProjectResolve.fs" />
     <Compile Include="LayoutShapes.fs" />
     <Compile Include="LayoutEmit.fs" />

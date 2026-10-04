@@ -26,20 +26,13 @@ esac
 
 cd "$ROOT"
 
-# FRONT-END: the DEFAULT one (typed). Until 2026-10-04 this script pinned the legacy front-end
-# because the typed one refused every row; measured on that day the positions are reversed:
+# FRONT-END: the DEFAULT one (typed). All eleven rows equal .NET on it (2026-10-04, after the
+# typed front-end gained structural equality for unions with fields, exact integers in every
+# container, and one LetRec group for the module's functions - the four shaper rows needed all
+# three). The legacy front-end (JS_FSHARP_TYPED_FRONTEND=0) passes none: loud failures and 300 s
+# timeouts.
 #
-#   typed   6 of 11 rows match .NET (unicode-mini, bidi-ucd-sample, shaper-loose-api-probe and
-#           the three opentype rows); the four shaper smoke rows and the full-stack smoke are
-#           refused loudly (structural equality over `Tag of uint32` - Set<Tag>, `tag = x`).
-#   legacy  0 of 11: loud failures and 300 s timeouts. (It used to return 3600 instead of 0 on
-#           unicode-mini, and to pass shaper-loose-api-probe by luck: the 815 KB UCD byte[]
-#           cannot be allocated, the allocator answered 0, and the probe happened not to read
-#           it. The failed allocation is now a thrown error, on both rows.)
-#
-# Every row is run and reported; the script exits non-zero if any row failed or mismatched, so
-# it is expected to exit 1 until the five refused rows are brought up. JS_FSHARP_TYPED_FRONTEND=0
-# selects the legacy front-end.
+# Every row is run and reported; the script exits non-zero if any row failed or mismatched.
 
 dotnet build "$COMPILER_PROJECT" --no-restore --no-dependencies >/dev/null
 

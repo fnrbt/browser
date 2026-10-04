@@ -339,6 +339,71 @@ an outer group: "..._closbox used but not defined"); the two parse-shape benches
 `ResizeArray.IndexOf/Remove` with F# equality, `List.partition`, and monomorphisation of a generic
 function reached only through a generic caller (`ParserCombinators.matchTok`).
 
+### T7 status, 2026-10-04 (branch `fcs-representation`): exact integers, structural equality, 11/11 text rows
+
+**Measured first.** `experiments/fcs-renderer/repr-table.sh` runs one function per (integer type,
+container) of `src/FSharpReprBench.fs` - 8 integer types x 38 containers / operations, boundary
+values in each - on .NET and through the typed front-end. Before: 150 cells equal to .NET,
+**96 silently wrong, 58 refused** (10 of those crashed the process). After: 304 / 304 equal.
+The surprises beyond the known list: `sbyte` / `int16` arithmetic did not wrap; signed 8- and
+16-bit values came back zero-extended from tuples, lists, options and arrays; an unsigned record
+or class field crashed (it was read through a getter that chases forwarding pointers on the
+loaded VALUE); `ResizeArray` / `Stack` / `HashSet` / `Dictionary` kept 29 bits; `HashSet.Add`
+answered unit, `Dictionary` set appended instead of replacing (so `Count` counted writes);
+`Set.ofList` was the identity (duplicates, insertion order) and `Map.fold` ran in insertion
+order; `List.distinct` returned a resize array where a list was promised; `uint64` printed and
+converted to float as signed; `hash` of an integer was not F#'s; `"a" < "b"` compared addresses.
+
+**Representation** (stated in full in `LayoutEmit.fs`, EXACT INTEGERS). The invariant: a slot the
+collector scans holds a reference, 0 or an SMI; raw integer bits live only in slots whose mask
+bit is clear. So: an integer of up to 32 bits is one raw slot in a record / union / class field
+and in a tuple / list / option / array element; an int64 is two raw slots in a field (the inline
+f64 layout) and a `scannedSlotInt` - an SMI when it fits 29 bits, else a reference to a two-slot
+raw box - in an element slot; every integer in a JS-array-backed collection is a
+`scannedSlotInt`; the raw scalars a closure captures travel in one capture RECORD with an exact
+layout, a captured mutable scalar is a ref cell, a module-level scalar a one-field cell. The
+32-bit mask cannot describe every aggregate of more than 32 slots: those are laid out references
+first, or (more than 31 references, e.g. `Browser.Style.Style`) with every slot scanned and the
+scalars in scanned-slot form. Loads of raw integer slots use the getters whose result the
+backend never roots.
+
+**Structural equality / comparison** are generated from the type (`TypedLower.fs`, STRUCTURAL
+EQUALITY AND COMPARISON): one function per composite shape, recursing through its parts, hooked
+into the shared emitters (`eqExpr`, the ordering emitters, `Set.add`, `Map.add`), so
+`List.contains`, `distinct`, `Dictionary` lookup, `sort`, `max` all use them. Set and Map are
+cons lists kept strictly ascending in that order. `[<CustomEquality>]` / `[<CustomComparison>]`
+/ an overridden `Equals` are refused; the "tag-only equality" refusal is gone.
+
+**Text matrix: 11 of 11 rows equal .NET.** Beyond equality the four shaper rows needed: the
+module's functions in ONE LetRec group with the module-level values in a module record (the
+layers were what produced "`_closbox` used but not defined" - ClosureConvert was not changed),
+and operands evaluated left to right (`compiler/FSharp/HighLangOptimize.fs`: an inlined method
+body in a later operand ran before a call in an earlier one, so a big-endian reader assembled
+its bytes out of order).
+
+**Also:** `sprintf` / `failwithf` with any number of conversions (`%d %u %x %s %c %b %f %.Nf %g
+%A`, widths and flags; fixed notation from the exact value of the double), F# exception
+declarations with fields, a handler always binds an exception value (a thrown string or foreign
+value is wrapped), `ref` cells, `box` / `unbox` of scalars, more Set / Map operations.
+
+**Gates.** `sweep.sh`: `rows=142 green=73 typed-FAIL=0 legacy-fail(baseline)=39
+legacy-WRONG(known)=30 legacy-REGRESSION=0 WRONG=0` (the 85 earlier rows unchanged: 67 / 15 / 3;
+57 new rows in groups `repr` and `exact`, on which the legacy front-end refuses 24 and is wrong
+on 27). `check-fsharp-text-matrix.sh`: ok. `repr-table.sh`: 304 ok. Under
+`JS_GC_STRESS=65536 JS_GC_POISON=1` the typed leg matches .NET on `repr` (38), `constructs` (10)
+and `exact` except `exception-values`, which faults: an exception thrown out of a callee that
+has allocated, then a collection - the unmodified tree faults on the same shape
+(`failwith ("a" + string i)` in a callee, caught by the caller), so it is a collector / unwind
+fault, not a layout one. Throughput is unchanged within noise (boxmodel 8.5-9.2M runs/s typed vs
+7.9-8.5M .NET; textlayout, both tokenizers and the opentype rows as before).
+
+**Not done.** Throughput: the opentype binary reader row is at ~13% of .NET and the time is in
+`String(char[])` - two runtime calls per character (`tag-only` 10% of .NET, `u16-only` 75%); one
+builtin that builds a string from code units would remove it, and needs a name in the shared
+`BuiltinMetadata`. `%g` outside 1e-5..1e6 and `%e` are not formatted (the first throws, the
+second is refused). An array index out of range still reads a sentinel instead of throwing.
+`[<CustomEquality>]` types are refused, not lowered.
+
 ## Scope: what dies
 
 | Bucket | Lines |

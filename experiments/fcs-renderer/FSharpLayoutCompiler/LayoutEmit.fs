@@ -52,6 +52,167 @@ let hiddenSlotSet obj slot value =
     sharedAbiBuiltin "hidden_slot_set" [ obj; intLit slot; value ]
 
 // ---------------------------------------------------------------------------
+// EXACT INTEGERS (typed front-end only).
+//
+// THE INVARIANT. The collector is a two-space copier; it rewrites every slot it scans whose
+// value looks like a reference into the space being evacuated. So:
+//
+//   (1) a slot the collector SCANS holds only a heap reference, 0, or a value whose low three
+//       bits are not 000 (an SMI / immediate, which the collector leaves alone);
+//   (2) raw integer bits - an int of up to 32 bits, either half of an int64 or of an f64 - live
+//       only in slots the collector SKIPS (mask bit clear), and a reference never does.
+//
+// Which slots are scanned: an aggregate slot whose mask bit is set (the mask is 32 bits wide, see
+// `aggregateSlotOrder`); EVERY slot of a closure environment, of a ClosureConvert box and of a
+// JS-array-backed collection (ResizeArray / Dictionary / HashSet / Stack); and anything typed
+// `obj`.
+//
+// The representation that follows from it, per integer type and container:
+//
+//   <= 32 bits   record / union / class field, tuple / list / option / result / array element:
+//                one RAW slot, mask bit clear. All 32 bits are the value; loads re-extend
+//                (`narrowIntAfterRawLoad`).
+//   64 bits      record / union / class field: TWO raw slots, low half first, mask bits clear
+//                (the layout inline f64 fields already had).
+//                tuple / list / option / result / array element: one SCANNED slot holding a
+//                `scannedSlotInt` (below).
+//   any width    ResizeArray / Dictionary / HashSet / Stack element: one scanned slot holding a
+//                `scannedSlotInt`.
+//   any width    closure capture, module-level value, `box`: the closure environment / module
+//                record / `obj` slot holds a REFERENCE to a compact record with one of the
+//                field layouts above (TypedLower: CAPTURES).
+//
+// `scannedSlotInt`: the SMI `(v <<< 3) ||| 1` when v fits in 29 signed bits, otherwise a
+// reference to a two-slot aggregate with mask 0 holding the 64 bits raw. Either is something the
+// collector may scan; small values cost no allocation. (`fsharp_float_box_raw` is NOT used for
+// this: it turns the bit pattern of an integral double into an SMI, which a reader could not tell
+// from a small integer.)
+//
+// HOW IT IS ENFORCED. There is one derivation of "is this slot a root" per aggregate, and the
+// store / load conversions are written next to it and keyed on the same shape:
+//
+//   tuple / list / option / result / array   `aggregateSlotIsGcRoot` with
+//                                             `aggregateSlotExprForShape` / `...LoadExprForShape`
+//   record / union case / class / cell        `compactRecordFieldSlotRoots` with
+//                                             `compactRecordFieldStoredValue` / `...FieldGet`,
+//                                             the two-slot accessors, `aggregateSlotOrder`
+//   every mask                                `fsharpAggregateRootMask`, which REFUSES a slot
+//                                             list the 32-bit mask cannot express
+//   JS-array-backed collections               `jsArrayStoreValue` / `jsArrayLoadValue`
+//                                             (LayoutIntrinsics)
+//
+// A front-end that builds its aggregates through these cannot store a raw integer in a scanned
+// slot or a reference in a skipped one. What they do not cover is the STACK: whether a value
+// that is live across a safepoint is in the frame's root set is the backend's decision. Raw
+// integer slots are therefore read with the field getters whose results the backend never roots
+// (`rawIntSlotRead`), so an integer loaded from the heap does not become a root candidate.
+//
+// The legacy front-end keeps its old representation (signed ints SMI-tagged in 29 bits in
+// record fields, int64 truncated in tuple / list slots). Both front-ends share the emitters in
+// LayoutIntrinsics, so the choice is a mode the typed front-end switches on for the duration of
+// a lowering (`withExactIntegerSlots`), not a second copy of the emitters.
+// ---------------------------------------------------------------------------
+
+let mutable private exactIntegerSlotsOn = false
+
+let exactIntegerSlots () = exactIntegerSlotsOn
+
+/// Run `f` with the exact integer representation selected (the typed front-end's lowering).
+let withExactIntegerSlots (f: unit -> 'T) : 'T =
+    let saved = exactIntegerSlotsOn
+    exactIntegerSlotsOn <- true
+    try f ()
+    finally exactIntegerSlotsOn <- saved
+
+let mutable private exactCounter = 0
+
+let private exactIdent (prefix: string) =
+    exactCounter <- exactCounter + 1
+    Js.IR.Ident.src (sprintf "__exact_%s_%d" prefix exactCounter)
+
+/// Is this a 64-bit integer shape?
+let isInt64Shape shape =
+    match shape with
+    | IntValue(W64, _) -> true
+    | _ -> false
+
+/// Is a value of this shape raw integer bits (no heap reference, no tag)?
+let isRawIntegerShape shape =
+    match shape with
+    | IntValue _
+    | EnumValue _
+    | CharValue -> true
+    | _ -> false
+
+let private signExtend32Expr expr = HL.Op(IShr W64, [ HL.Op(IShl W64, [ expr; intLit 32L ]); intLit 32L ])
+
+/// A value read back from a raw 32-bit slot, in the representation locals use: 8- and 16-bit
+/// integers are kept canonical (sign- or zero-extended to the register), 32-bit ones are only
+/// ever read through their low 32 bits, and a load may have extended either way.
+let narrowIntAfterRawLoad shape (raw: HL.Expr) =
+    match shape with
+    | IntValue(W8, Unsigned) -> HL.Op(IAnd W64, [ raw; intLit 0xFFL ])
+    | IntValue(W8, Signed) -> HL.Op(IShr W64, [ HL.Op(IShl W64, [ raw; intLit 56L ]); intLit 56L ])
+    | IntValue(W16, Unsigned)
+    | CharValue -> HL.Op(IAnd W64, [ raw; intLit 0xFFFFL ])
+    | IntValue(W16, Signed) -> HL.Op(IShr W64, [ HL.Op(IShl W64, [ raw; intLit 48L ]); intLit 48L ])
+    | _ -> raw
+
+/// The 64-bit pattern a `scannedSlotInt` carries for a value of this shape. 32-bit and narrower
+/// values are sign-extended from 32 bits first, so that every value whose low 32 bits are a
+/// small signed number takes the SMI path whatever the high half of its register held.
+let private scannedSlotIntBits shape (value: HL.Expr) =
+    match shape with
+    | IntValue(W64, _) -> value
+    | _ -> signExtend32Expr value
+
+/// Raw integer -> the one word a SCANNED slot may hold for it (see the invariant above).
+let scannedSlotIntStore shape (value: HL.Expr) : HL.Expr =
+    let smiOf bits = HL.Op(IOr W64, [ HL.Op(IShl W64, [ bits; intLit 3L ]); intLit Js.IR.Types.Tag.Smi ])
+    match shape with
+    | CharValue
+    | IntValue((W8 | W16), _) ->
+        // Always fits: 16 bits of payload in a 29-bit SMI.
+        smiOf (scannedSlotIntBits shape value)
+    | _ ->
+        let bitsId = exactIdent "int_bits"
+        let bits = HL.Var bitsId
+        HL.Let(
+            [ bitsId ],
+            scannedSlotIntBits shape value,
+            HL.IfRawBool(
+                // -2^28 <= bits < 2^28, as one unsigned comparison.
+                HL.Op(ICmpU(W64, Lt), [ HL.Op(IAdd W64, [ bits; intLit 0x10000000L ]); intLit 0x20000000L ]),
+                smiOf bits,
+                HL.fsharpBuiltin "fsharp_tuple_new:gc=0" [ bits; HL.Op(IShrU W64, [ bits; intLit 32L ]) ]))
+
+/// The inverse of `scannedSlotIntStore`.
+let scannedSlotIntLoad shape (slotValue: HL.Expr) : HL.Expr =
+    let smiValue word = HL.Op(IShr W64, [ signExtend32Expr word; intLit 3L ])
+    match shape with
+    | CharValue
+    | IntValue((W8 | W16), _) -> narrowIntAfterRawLoad shape (smiValue slotValue)
+    | _ ->
+        let wordId = exactIdent "int_word"
+        let word = HL.Var wordId
+        // The halves are raw bits: read them with the getter whose result is never a root.
+        let half index = HL.fsharpFieldGet HL.FSharpPrivateImmutableFieldGetSmi word (intLit index)
+        HL.Let(
+            [ wordId ],
+            slotValue,
+            HL.IfRawBool(
+                HL.Op(ICmp(W64, Eq), [ HL.Op(IAnd W64, [ word; intLit 7L ]); intLit Js.IR.Types.Tag.Smi ]),
+                smiValue word,
+                HL.IfRawBool(
+                    // A slot nobody has written yet (a freshly allocated array) holds 0.
+                    HL.Op(ICmp(W64, Eq), [ word; intLit 0L ]),
+                    intLit 0L,
+                    HL.Op(
+                        IOr W64,
+                        [ HL.Op(IAnd W64, [ half 0L; intLit 0xFFFFFFFFL ])
+                          HL.Op(IShl W64, [ half 1L; intLit 32L ]) ]))))
+
+// ---------------------------------------------------------------------------
 // THE GC ROOT MASK. One derivation, used by both front-ends.
 // ---------------------------------------------------------------------------
 
@@ -107,10 +268,29 @@ let shapeIsGcRoot =
 let aggregateSlotIsGcRoot shape =
     match shape with
     | RawFloat64Value -> true
+    // An int64 does not fit the 32-bit slot: the slot holds a `scannedSlotInt`.
+    | IntValue(W64, _) when exactIntegerSlots () -> true
     | _ -> shapeIsGcRoot shape
 
 /// Pack per-field root flags into the mask: bit i is set iff slot i must be traced.
+///
+/// The mask the collector reads is 32 bits: slots 32 and up are scanned only when it is all
+/// ones, which scans every slot. In exact mode a slot list that cannot be said in those terms -
+/// a reference at index 32 or above next to a raw slot, or 32 references followed by raw slots -
+/// is an error HERE, in the one derivation, rather than a raw integer the collector rewrites or
+/// a reference it never updates. (The legacy front-end keeps the old arithmetic.)
 let fsharpAggregateRootMask (fieldIsRoot: bool list) =
+    if exactIntegerSlots () && fieldIsRoot.Length >= 32 then
+        if List.forall id fieldIsRoot then 0xFFFFFFFFL
+        else
+            let low = fieldIsRoot |> List.truncate 32
+            let high = fieldIsRoot |> List.skip 32
+            if List.exists id high || List.forall id low then
+                failwithf
+                    "typed-lower: an aggregate of %d slots mixes references and raw scalars in a way the collector's 32-bit root mask cannot describe"
+                    fieldIsRoot.Length
+            low |> List.mapi (fun i isRoot -> if isRoot then 1L <<< i else 0L) |> List.fold (|||) 0L
+    else
     fieldIsRoot
     |> List.mapi (fun i isRoot -> if isRoot then 1L <<< i else 0L)
     |> List.fold (|||) 0L
@@ -171,6 +351,10 @@ let fsharpPackedFieldGetUnchecked value index =
 // Tuples / lists / options / results / choices are the exception: their slots hold RAW ints
 // (aggregateSlotExprForShape), because that is the representation the runtime builtins
 // (fsharp_list_head, ...) and the intrinsic emitters already assume.
+//
+// The table above is the LEGACY front-end's. The typed front-end lowers in exact-integer mode
+// (see EXACT INTEGERS at the top of this file), in which no integer is SMI-tagged into a 29-bit
+// field and no int64 is cut to a 32-bit slot.
 // ---------------------------------------------------------------------------
 
 let signExtend32 expr = HL.Op(IShr W64, [ HL.Op(IShl W64, [ expr; intLit 32L ]); intLit 32L ])
@@ -201,6 +385,23 @@ let boxRawFloat64Bits expr = fsharpBuiltin "fsharp_float_box_raw" [ expr ]
 let unboxRawFloat64Bits expr = fsharpBuiltin "fsharp_float_unbox_raw" [ expr ]
 
 let fsharpIntToRawFloat64BitsExpr width sign expr =
+    match width, sign with
+    | W64, Unsigned when exactIntegerSlots () ->
+        // The conversion instruction is signed. A uint64 with its top bit set is converted as
+        // 2 * float ((v >>> 1) ||| (v &&& 1)): halving keeps it in signed range, and or-ing the
+        // lost bit back in keeps the rounding of the final doubling correct.
+        let valueId = exactIdent "u64_to_float"
+        let v = HL.Var valueId
+        let toFloat bits = HL.FSharpOp(HL.FSharpIntToFloat64(W64, false), [ bits ])
+        let half = toFloat (HL.Op(IOr W64, [ HL.Op(IShrU W64, [ v; intLit 1L ]); HL.Op(IAnd W64, [ v; intLit 1L ]) ]))
+        HL.Let(
+            [ valueId ],
+            expr,
+            HL.IfRawBool(
+                HL.Op(ICmp(W64, Ge), [ v; intLit 0L ]),
+                toFloat v,
+                HL.FSharpOp(HL.FSharpFloatBinary HL.FloatAdd, [ half; half ])))
+    | _ ->
     HL.FSharpOp(HL.FSharpIntToFloat64(width, sign = Unsigned), [ coerceIntExpr W64 expr (IntValue(width, sign)) ])
 
 let fsharpValueToRawFloat64BitsExpr value = fsharpBuiltin "fsharp_float_from_value_raw" [ value ]
@@ -218,12 +419,29 @@ let rawFloat64BitsExprForShape shape expr =
 let aggregateSlotExprForShape shape expr =
     match shape with
     | RawFloat64Value -> boxRawFloat64Bits expr
+    | IntValue(W64, _) when exactIntegerSlots () -> scannedSlotIntStore shape expr
     | _ -> expr
+
+/// A raw integer slot is read with the getter whose RESULT the backend never treats as a root
+/// (`fsharp_private_immutable_field_get_smi`: a sign-extending 32-bit load). The shape-blind
+/// packed getter the emitters use (`..._get_unchecked`) leaves the root question open, and a raw
+/// integer that is live across a safepoint in a root slot is rewritten by the collector whenever
+/// it happens to equal the offset of a young object. The getter is swapped HERE because this is
+/// the one place every tuple / list / option slot read meets its shape.
+let private rawIntSlotRead (slotRead: HL.Expr) =
+    match slotRead with
+    | HL.FSharpFieldGet(HL.FSharpPrivateImmutableFieldGetUnchecked, receiver, slot) ->
+        HL.FSharpFieldGet(HL.FSharpPrivateImmutableFieldGetSmi, receiver, slot)
+    | other -> other
 
 /// Aggregate slot -> value, for the same family.
 let aggregateSlotLoadExprForShape shape expr =
     match shape with
     | RawFloat64Value -> unboxRawFloat64Bits expr
+    | IntValue(W64, _) when exactIntegerSlots () -> scannedSlotIntLoad shape expr
+    | IntValue _
+    | CharValue
+    | EnumValue _ when exactIntegerSlots () -> narrowIntAfterRawLoad shape (rawIntSlotRead expr)
     | _ -> expr
 
 let tagIntForHiddenSlot width sign value =
@@ -405,8 +623,14 @@ let compactRecordFieldStoresRaw fieldShape =
     | IntValue(_, Unsigned) -> true
     | _ -> false
 
+/// EXACT MODE: every integer / enum / char field of a compact record, union case or class is ONE
+/// raw 32-bit slot (a 64-bit integer is two - see `compactRecordFieldIsTwoSlot`), written with
+/// the plain 32-bit store and read with a getter whose result the backend never roots.
+let private exactRawIntField fieldShape = exactIntegerSlots () && isRawIntegerShape fieldShape
+
 /// Coerce a value of `valueShape` into the slot representation of a field of `fieldShape`.
 let compactRecordFieldStoredValue fieldShape valueShape (valueExpr: HL.Expr) =
+    if exactRawIntField fieldShape then valueExpr else
     match fieldShape with
     | FloatValue
     | RawFloat64Value ->
@@ -427,6 +651,12 @@ let compactRecordFieldLoadedValue fieldShape (raw: HL.Expr) =
     | _ -> raw
 
 let compactRecordFieldGet fieldShape fieldIsMutable receiver index =
+    if exactRawIntField fieldShape then
+        let op =
+            if fieldIsMutable then HL.FSharpPrivateFieldGetSmiUnchecked
+            else HL.FSharpPrivateImmutableFieldGetSmi
+        narrowIntAfterRawLoad fieldShape (fsharpFieldGet op receiver index)
+    else
     let op =
         if compactRecordFieldStoresRaw fieldShape then
             HL.FSharpPrivateImmutableFieldGet
@@ -444,6 +674,9 @@ let compactRecordFieldGet fieldShape fieldIsMutable receiver index =
     compactRecordFieldLoadedValue fieldShape (fsharpFieldGet op receiver index)
 
 let compactRecordFieldSet fieldShape receiver index storedValue =
+    if exactRawIntField fieldShape then
+        fsharpFieldSet HL.FSharpPrivateFieldSetSmiUnchecked receiver index storedValue
+    else
     let op =
         if compactRecordFieldStoresRaw fieldShape then
             HL.FSharpPrivateFieldSetUnchecked
@@ -485,9 +718,20 @@ let compactRecordFieldIsInlineFloat fieldShape =
     | RawFloat64Value -> useFSharpInlineFloatRecordSlots ()
     | _ -> false
 
-/// Number of 32-bit slots a field of this shape occupies. Inline f64 = 2, everything else = 1.
+/// Does a field of this shape occupy TWO raw slots (low half, then high half)? An inline f64,
+/// and - in exact mode - a 64-bit integer.
+let compactRecordFieldIsTwoSlot fieldShape =
+    compactRecordFieldIsInlineFloat fieldShape || (exactIntegerSlots () && isInt64Shape fieldShape)
+
+/// The 64 bits a two-slot field stores for a value of `valueShape`.
+let twoSlotFieldBits fieldShape valueShape (valueExpr: HL.Expr) =
+    match fieldShape with
+    | IntValue(W64, _) -> coerceIntExpr W64 valueExpr valueShape
+    | _ -> rawFloat64BitsExprForShape valueShape valueExpr
+
+/// Number of 32-bit slots a field of this shape occupies. Two-slot = 2, everything else = 1.
 let compactRecordFieldSlotCount fieldShape =
-    if compactRecordFieldIsInlineFloat fieldShape then 2 else 1
+    if compactRecordFieldIsTwoSlot fieldShape then 2 else 1
 
 /// THE GC MASK, per slot, for one field -- in slot order. This is the ONE place the inline-f64
 /// mask contribution is derived: an inline float contributes its TWO raw, NON-root slots; every
@@ -496,7 +740,7 @@ let compactRecordFieldSlotCount fieldShape =
 /// For a non-inline field this is exactly `[ aggregateSlotIsGcRoot fieldShape ]`, so a record
 /// with no inline float produces a byte-for-byte identical mask.
 let compactRecordFieldSlotRoots fieldShape =
-    if compactRecordFieldIsInlineFloat fieldShape then [ false; false ]
+    if compactRecordFieldIsTwoSlot fieldShape then [ false; false ]
     else [ aggregateSlotIsGcRoot fieldShape ]
 
 let mutable private inlineF64Counter = 0
@@ -543,3 +787,133 @@ let compactRecordInlineFloatSet (receiver: HL.Expr) (slot: int64) (bitsExpr: HL.
             HL.Seq(
                 fsharpPackedFieldSet recv slot bits,
                 fsharpPackedFieldSet recv (slot + 1L) (HL.Op(IShrU W64, [ bits; intLit 32L ])))))
+
+// ---------------------------------------------------------------------------
+// TWO-SLOT FIELDS in exact mode: an int64 field, and a `mutable` inline f64 field.
+//
+// The halves are raw bits, so in exact mode they are written with the plain 32-bit store (no
+// write barrier: there is no reference to remember) and read with the getters whose result is
+// never a root. A MUTABLE field must not be read with an "immutable" getter: the optimizer
+// forwards an immutable read of a freshly built aggregate to the constructor's argument, whatever
+// was stored since.
+// ---------------------------------------------------------------------------
+
+/// Read a two-slot field: `slot` is the low half.
+let compactRecordTwoSlotGet fieldShape (fieldIsMutable: bool) (receiver: HL.Expr) (slot: int64) =
+    if not (exactIntegerSlots ()) || (not fieldIsMutable && not (isInt64Shape fieldShape)) then
+        compactRecordInlineFloatGet receiver slot
+    else
+        let op =
+            if fieldIsMutable then HL.FSharpPrivateFieldGetSmiUnchecked
+            else HL.FSharpPrivateImmutableFieldGetSmi
+        let recvId = inlineF64Ident "get2_recv"
+        let recv = HL.Var recvId
+        HL.Let(
+            [ recvId ],
+            receiver,
+            HL.Op(
+                IOr W64,
+                [ HL.Op(IAnd W64, [ fsharpFieldGet op recv slot; intLit 0xFFFFFFFFL ])
+                  HL.Op(IShl W64, [ fsharpFieldGet op recv (slot + 1L); intLit 32L ]) ]))
+
+/// Write a two-slot field.
+let compactRecordTwoSlotSet (receiver: HL.Expr) (slot: int64) (bitsExpr: HL.Expr) =
+    if not (exactIntegerSlots ()) then
+        compactRecordInlineFloatSet receiver slot bitsExpr
+    else
+        let recvId = inlineF64Ident "set2_recv"
+        let bitsId = inlineF64Ident "set2_bits"
+        let recv = HL.Var recvId
+        let bits = HL.Var bitsId
+        HL.Let(
+            [ recvId ],
+            receiver,
+            HL.Let(
+                [ bitsId ],
+                bitsExpr,
+                HL.Seq(
+                    fsharpFieldSet HL.FSharpPrivateFieldSetSmiUnchecked recv slot bits,
+                    fsharpFieldSet HL.FSharpPrivateFieldSetSmiUnchecked recv (slot + 1L) (HL.Op(IShrU W64, [ bits; intLit 32L ])))))
+
+// ---------------------------------------------------------------------------
+// SLOT ORDER, and the 32-bit mask.
+//
+// The collector's root mask is ONE 32-bit word per aggregate: bit i says "scan slot i", for
+// slots 0..31 only. A slot at index 32 or above is never scanned - unless the mask is exactly
+// 0xFFFFFFFF, which means "scan EVERY slot". So an aggregate of more than 32 slots is described
+// exactly only if all of its reference slots sit below index 32 and the mask is not all ones.
+// Declaration order does not guarantee that, so a wide aggregate is laid out one of two ways:
+//
+//   references first   when it has at most 31 of them: they take the low slots, the raw scalars
+//                      follow, and the mask says exactly which is which;
+//   every slot scanned otherwise (`Browser.Style.Style`: 154 references and 4 scalars). The
+//                      mask is all ones, each field takes ONE slot, and a scalar field holds what
+//                      a scanned slot may hold: a `scannedSlotInt` for an integer / enum / char,
+//                      a boxed number for a float (`scannedField*` below).
+//
+// Before this, a record of more than 32 fields got whatever `1L <<< i` produced for its mask:
+// past 64 fields the shift wraps, the text no longer parses as 32 bits, and the allocator fell
+// back to "scan everything" - over raw integers.
+// ---------------------------------------------------------------------------
+
+/// Assign slots to `fields` (each with its shape), starting at `firstSlot` (1 for a union case:
+/// slot 0 is the tag). Returns each field with its first slot, in the order given; the per-slot
+/// root flags in SLOT order (from `firstSlot` on); and whether the aggregate is in the
+/// every-slot-scanned layout.
+let aggregateSlotOrder (firstSlot: int) (fields: ('F * ValueShape) list) : (int * 'F * ValueShape) list * bool list * bool =
+    let roots shape = compactRecordFieldSlotRoots shape
+    let total = firstSlot + (fields |> List.sumBy (fun (_, s) -> compactRecordFieldSlotCount s))
+    let inOrder (order: ('F * ValueShape) list) =
+        let placed, _ =
+            order |> List.mapFold (fun slot (f, shape) -> (slot, f, shape), slot + compactRecordFieldSlotCount shape) firstSlot
+        placed, (order |> List.collect (fun (_, s) -> roots s))
+    if total <= 32 then
+        let placed, slotRoots = inOrder fields
+        placed, slotRoots, false
+    else
+        let isRef (_, shape) = roots shape = [ true ]
+        let indexed = fields |> List.mapi (fun i field -> i, field)
+        let refs, raws = indexed |> List.partition (fun (_, field) -> isRef field)
+        if raws.IsEmpty then
+            // Every slot is a reference: the all-ones mask says exactly that.
+            let placed, slotRoots = inOrder fields
+            placed, slotRoots, false
+        elif firstSlot + refs.Length > 31 then
+            let placed = fields |> List.mapi (fun i (f, shape) -> firstSlot + i, f, shape)
+            placed, List.replicate fields.Length true, true
+        else
+            let order = refs @ raws
+            let placed, slotRoots = inOrder (order |> List.map snd)
+            // Hand the fields back in the caller's order.
+            let slotOfIndex = List.zip (order |> List.map fst) placed |> Map.ofList
+            (fields |> List.mapi (fun i _ -> slotOfIndex[i])), slotRoots, false
+
+/// A field value as its slot holds it in the every-slot-scanned layout.
+let scannedFieldStoredValue fieldShape valueShape (valueExpr: HL.Expr) =
+    if isRawIntegerShape fieldShape then scannedSlotIntStore fieldShape valueExpr
+    else compactRecordFieldStoredValue fieldShape valueShape valueExpr
+
+/// Read a field in the every-slot-scanned layout.
+let scannedFieldGet fieldShape (receiver: HL.Expr) (slot: int64) =
+    let word = fsharpFieldGet HL.FSharpPrivateImmutableFieldGet receiver slot
+    if isRawIntegerShape fieldShape then scannedSlotIntLoad fieldShape word
+    else compactRecordFieldLoadedValue fieldShape word
+
+/// Write a field in the every-slot-scanned layout (`storedValue` from `scannedFieldStoredValue`).
+/// The store carries the write barrier: the slot may now hold a reference.
+let scannedFieldSet (receiver: HL.Expr) (slot: int64) (storedValue: HL.Expr) =
+    fsharpFieldSet HL.FSharpPrivateFieldSetUnchecked receiver slot storedValue
+
+// ---------------------------------------------------------------------------
+// Runtime errors as exception values (exact mode).
+// ---------------------------------------------------------------------------
+
+/// The value an emitter in LayoutIntrinsics throws for a runtime error. The typed front-end's
+/// exceptions are a two-field record [type chain; message] (TypedLower: EXCEPTION VALUES), so
+/// that a handler can test the type and read the message; in exact mode a runtime error is the
+/// same thing. The legacy front-end throws the bare message, as it always did.
+let runtimeExceptionValue (typeChain: string) (message: string) : HL.Expr =
+    if exactIntegerSlots () then
+        fsharpRecordNewNamed "__FSharpExn" [ stringLit typeChain; stringLit message ] [ true; true ]
+    else
+        stringLit message

@@ -30,7 +30,7 @@
 # usage:
 #   sweep.sh                     # all rows, three legs
 #   sweep.sh --row <selector>    # one row
-#   sweep.sh --group <name>      # one source group (setctor | boxmodel | textlayout | constructs)
+#   sweep.sh --group <name>      # one source group (setctor | boxmodel | textlayout | constructs | repr | exact)
 #   sweep.sh --legs managed,legacy      # skip the typed leg
 #   sweep.sh --iters <n>         # override the per-row iteration count
 #   sweep.sh --verify-table      # check sweep-rows.tsv still matches Program.fs, then exit
@@ -72,6 +72,18 @@ sources_for_group() {
             # classes, lazy, Array.init, layered module-level values).
             echo "experiments/fcs-renderer/src/FSharpTypedConstructsBench.fs"
             ;;
+        repr)
+            # Self-contained: FSharpReprBench.fs opens System and System.Collections.Generic.
+            # Every integer type x every container, with boundary values (one row per container;
+            # repr-table.sh breaks a row down by type).
+            echo "experiments/fcs-renderer/src/FSharpReprBench.fs"
+            ;;
+        exact)
+            # Self-contained: FSharpExactBench.fs opens System and System.Collections.Generic.
+            # Structural equality / comparison / hashing, Set / Map / Dictionary over structural
+            # keys, wide aggregates, integers across collections, captures, mutable fields.
+            echo "experiments/fcs-renderer/src/FSharpExactBench.fs"
+            ;;
         *)
             printf 'sweep: unknown source group %s\n' "$1" >&2
             exit 2
@@ -85,11 +97,11 @@ sources_for_group() {
 # ---------------------------------------------------------------------------
 verify_table() {
     local group module derived expected status=0
-    for pair in setctor:FSharpSetConstructorBench constructs:FSharpTypedConstructsBench; do
+    for pair in setctor:FSharpSetConstructorBench constructs:FSharpTypedConstructsBench repr:FSharpReprBench exact:FSharpExactBench; do
         group="${pair%%:*}"; module="${pair##*:}"
         derived="$(paste -d'	' \
             <(grep -oP '^\s*\| "\K[a-z0-9-]+(?=" -> Browser\.'"$module"'\.)' "$PROGRAM_FS") \
-            <(grep -oP 'Browser\.'"$module"'\.\K[A-Za-z0-9]+' "$PROGRAM_FS"))"
+            <(grep -oP '^\s*\| "[a-z0-9-]+" -> Browser\.'"$module"'\.\K[A-Za-z0-9]+' "$PROGRAM_FS"))"
         expected="$(grep -v '^#' "$ROWS" | awk -F'\t' -v g="$group" '$4==g {print $1"\t"$2}')"
         if [[ "$derived" != "$expected" ]]; then
             printf 'sweep: sweep-rows.tsv (%s) is out of sync with Program.fs.\n' "$group" >&2
@@ -158,16 +170,53 @@ class-cursor
 lazy-once
 collection-init
 top-level-init-order
+box-scalars
+compare-structural
+eq-list-ops
+exception-values
+gc-integer-slots
+map-structural
+mutable-fields
+repr-class
+repr-generic
+repr-lazy
+repr-listeq
+repr-mapkey
+repr-maporder
+repr-nested
+repr-option
+repr-record
+repr-set
+repr-setorder
+repr-sort
+repr-toplevel
+set-structural
+sort-structural
+very-wide-record
+wide-record
 "
-# The last six are `constructs` rows (2026-10-04): the legacy front-end has no lowering for
-# `ex.Message`, try/finally, a property setter, a mutable captured by a `lazy` thunk, List.init,
-# or a module-level value initialised through a function that reads another one. Loud refusals.
+# After `textlayout-segments0-count`, six `constructs` rows (2026-10-04): the legacy front-end
+# has no lowering for `ex.Message`, try/finally, a property setter, a mutable captured by a
+# `lazy` thunk, List.init, or a module-level value initialised through a function that reads
+# another one. Loud refusals.
+# The rest are `repr` / `exact` rows (2026-10-04, integer representation and F# value
+# semantics): the legacy front-end refuses them loudly - classes, Set / Map operations,
+# structural comparison, `ref`, exception declarations, 40-field records. These rows gate the
+# TYPED front-end; the legacy one is not being extended.
 is_baseline_legacy_fail() { [[ $'\n'"$BASELINE_LEGACY_FAIL"$'\n' == *$'\n'"$1"$'\n'* ]]; }
 
 # Rows on which the LEGACY front-end is known to compute a WRONG NUMBER. This is not a tolerance:
 # it is a list of confirmed legacy miscompiles, printed on every run, on rows that exist to gate
 # the TYPED front-end. The typed leg is still held to the .NET checksum on these rows, and a
 # legacy wrong answer on any row NOT listed here still fails the gate.
+#
+#   repr-* / eq-* / capture-scalars / dict-structural / hash-structural / printf-format: the
+#   representation and value-semantics defects the typed front-end was fixed for on 2026-10-04,
+#   which the legacy front-end still has - signed integers kept to 29 bits in record / union
+#   fields, int64 cut to 32 bits in tuple / list / option / array slots and closure captures,
+#   8- and 16-bit arithmetic that does not wrap, unions compared by tag and records by
+#   reference, sprintf with one conversion at most. experiments/fcs-renderer/repr-table.sh shows
+#   the same cells per integer type.
 #
 #   try-with-*: the legacy front-end lowers `failwith` to the constant 0 without throwing
 #   (Program.fs FSharpCoreFailWith), so a `try .. with` around it never runs its handler and the
@@ -177,6 +226,33 @@ KNOWN_LEGACY_WRONG="
 try-with-failwith
 try-with-float-state
 try-with-unwind
+capture-scalars
+dict-structural
+eq-collections
+eq-record
+eq-union
+hash-structural
+printf-format
+repr-arith
+repr-array
+repr-bits
+repr-closure
+repr-dictkey
+repr-dictval
+repr-hash
+repr-hashset
+repr-list
+repr-mapval
+repr-refcell
+repr-resizearray
+repr-result
+repr-stack
+repr-tofloat
+repr-tostring
+repr-trywith
+repr-tuple
+repr-union
+repr-voption
 "
 is_known_legacy_wrong() { [[ $'\n'"$KNOWN_LEGACY_WRONG"$'\n' == *$'\n'"$1"$'\n'* ]]; }
 

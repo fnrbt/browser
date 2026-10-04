@@ -182,7 +182,20 @@ let private projectOptionsFor (checker: FSharpChecker) (paths: string list) =
             IsIncompleteTypeCheckEnvironment = false }
 
 /// Type-check the corpus. FAILS LOUDLY on any type error.
-let parseAndCheckFSharpMany (paths: string list) =
+/// One type-check per corpus per process: a driver that compiles several entries of the same
+/// sources (repr-table, the check suites) would otherwise re-check the project for each.
+let private checkedProjects = Dictionary<string, FSharpCheckProjectResults>()
+
+let rec parseAndCheckFSharpMany (paths: string list) =
+    let key = String.concat "\n" paths
+    match checkedProjects.TryGetValue key with
+    | true, results -> results
+    | _ ->
+        let results = parseAndCheckFSharpManyUncached paths
+        checkedProjects[key] <- results
+        results
+
+and private parseAndCheckFSharpManyUncached (paths: string list) =
     let checker = FSharpChecker.Create(keepAssemblyContents = true)
     let opts = projectOptionsFor checker paths
     let results = checker.ParseAndCheckProject opts |> Async.RunSynchronously

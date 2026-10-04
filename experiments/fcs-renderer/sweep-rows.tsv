@@ -91,3 +91,66 @@ class-float-field	classFloatFieldBench	1000	constructs
 lazy-once	lazyOnceBench	1000	constructs
 collection-init	collectionInitBench	1000	constructs
 top-level-init-order	topLevelInitOrderBench	1000	constructs
+# Integer representation (src/FSharpReprBench.fs): every F# integer type, with boundary values,
+# in every container. One row per container; experiments/fcs-renderer/repr-table.sh breaks a
+# row down by type. The legacy front-end is not held to these - see sweep.sh.
+repr-record	reprRecordBench	200	repr
+repr-union	reprUnionBench	200	repr
+repr-class	reprClassBench	200	repr
+repr-tuple	reprTupleBench	200	repr
+repr-list	reprListBench	200	repr
+repr-array	reprArrayBench	200	repr
+repr-option	reprOptionBench	200	repr
+repr-voption	reprVOptionBench	200	repr
+repr-result	reprResultBench	200	repr
+repr-closure	reprClosureBench	200	repr
+repr-refcell	reprRefCellBench	200	repr
+repr-toplevel	reprTopLevelBench	200	repr
+repr-funarg	reprFunArgBench	200	repr
+repr-mapkey	reprMapKeyBench	200	repr
+repr-mapval	reprMapValBench	200	repr
+repr-maporder	reprMapOrderBench	200	repr
+repr-set	reprSetBench	200	repr
+repr-setorder	reprSetOrderBench	200	repr
+repr-dictkey	reprDictKeyBench	200	repr
+repr-dictval	reprDictValBench	200	repr
+repr-resizearray	reprResizeArrayBench	200	repr
+repr-hashset	reprHashSetBench	200	repr
+repr-stack	reprStackBench	200	repr
+repr-anonrec	reprAnonRecBench	200	repr
+repr-generic	reprGenericBench	200	repr
+repr-lazy	reprLazyBench	200	repr
+repr-trywith	reprTryWithBench	200	repr
+repr-nested	reprNestedBench	200	repr
+repr-arith	reprArithBench	200	repr
+repr-bits	reprBitsBench	200	repr
+repr-compare	reprCompareBench	200	repr
+repr-convert	reprConvertBench	200	repr
+repr-tofloat	reprToFloatBench	200	repr
+repr-tostring	reprToStringBench	200	repr
+repr-hash	reprHashBench	200	repr
+repr-sort	reprSortBench	200	repr
+repr-listeq	reprListEqBench	200	repr
+repr-matchconst	reprMatchConstBench	200	repr
+# F# value semantics (src/FSharpExactBench.fs): structural equality / comparison / hashing,
+# Set / Map / Dictionary over structural keys, aggregates wider than the 32-bit root mask,
+# integers that look like references across collections, captures, mutable fields, obj.
+eq-record	eqRecordBench	1000	exact
+eq-union	eqUnionBench	1000	exact
+eq-collections	eqCollectionsBench	1000	exact
+eq-list-ops	eqListOpsBench	1000	exact
+compare-structural	compareStructuralBench	1000	exact
+sort-structural	sortStructuralBench	1000	exact
+set-structural	setStructuralBench	1000	exact
+map-structural	mapStructuralBench	1000	exact
+dict-structural	dictStructuralBench	1000	exact
+hash-structural	hashStructuralBench	1000	exact
+wide-record	wideRecordBench	4000	exact
+very-wide-record	veryWideRecordBench	4000	exact
+gc-integer-slots	gcIntegerSlotsBench	40000	exact
+capture-scalars	captureBench	1000	exact
+mutable-fields	mutableFieldBench	1000	exact
+box-scalars	boxScalarsBench	1000	exact
+operand-order	operandOrderBench	1000	exact
+printf-format	printfBench	1000	exact
+exception-values	exceptionValuesBench	1000	exact

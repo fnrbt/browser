@@ -22247,6 +22247,72 @@ let private benchmarkDotnetLayoutComponent componentName iterations =
         | "lazy-once" -> Browser.FSharpTypedConstructsBench.lazyOnceBench
         | "collection-init" -> Browser.FSharpTypedConstructsBench.collectionInitBench
         | "top-level-init-order" -> Browser.FSharpTypedConstructsBench.topLevelInitOrderBench
+        | "repr-record" -> Browser.FSharpReprBench.reprRecordBench
+        | "repr-union" -> Browser.FSharpReprBench.reprUnionBench
+        | "repr-class" -> Browser.FSharpReprBench.reprClassBench
+        | "repr-tuple" -> Browser.FSharpReprBench.reprTupleBench
+        | "repr-list" -> Browser.FSharpReprBench.reprListBench
+        | "repr-array" -> Browser.FSharpReprBench.reprArrayBench
+        | "repr-option" -> Browser.FSharpReprBench.reprOptionBench
+        | "repr-voption" -> Browser.FSharpReprBench.reprVOptionBench
+        | "repr-result" -> Browser.FSharpReprBench.reprResultBench
+        | "repr-closure" -> Browser.FSharpReprBench.reprClosureBench
+        | "repr-refcell" -> Browser.FSharpReprBench.reprRefCellBench
+        | "repr-toplevel" -> Browser.FSharpReprBench.reprTopLevelBench
+        | "repr-funarg" -> Browser.FSharpReprBench.reprFunArgBench
+        | "repr-mapkey" -> Browser.FSharpReprBench.reprMapKeyBench
+        | "repr-mapval" -> Browser.FSharpReprBench.reprMapValBench
+        | "repr-maporder" -> Browser.FSharpReprBench.reprMapOrderBench
+        | "repr-set" -> Browser.FSharpReprBench.reprSetBench
+        | "repr-setorder" -> Browser.FSharpReprBench.reprSetOrderBench
+        | "repr-dictkey" -> Browser.FSharpReprBench.reprDictKeyBench
+        | "repr-dictval" -> Browser.FSharpReprBench.reprDictValBench
+        | "repr-resizearray" -> Browser.FSharpReprBench.reprResizeArrayBench
+        | "repr-hashset" -> Browser.FSharpReprBench.reprHashSetBench
+        | "repr-stack" -> Browser.FSharpReprBench.reprStackBench
+        | "repr-anonrec" -> Browser.FSharpReprBench.reprAnonRecBench
+        | "repr-generic" -> Browser.FSharpReprBench.reprGenericBench
+        | "repr-lazy" -> Browser.FSharpReprBench.reprLazyBench
+        | "repr-trywith" -> Browser.FSharpReprBench.reprTryWithBench
+        | "repr-nested" -> Browser.FSharpReprBench.reprNestedBench
+        | "repr-arith" -> Browser.FSharpReprBench.reprArithBench
+        | "repr-bits" -> Browser.FSharpReprBench.reprBitsBench
+        | "repr-compare" -> Browser.FSharpReprBench.reprCompareBench
+        | "repr-convert" -> Browser.FSharpReprBench.reprConvertBench
+        | "repr-tofloat" -> Browser.FSharpReprBench.reprToFloatBench
+        | "repr-tostring" -> Browser.FSharpReprBench.reprToStringBench
+        | "repr-hash" -> Browser.FSharpReprBench.reprHashBench
+        | "repr-sort" -> Browser.FSharpReprBench.reprSortBench
+        | "repr-listeq" -> Browser.FSharpReprBench.reprListEqBench
+        | "repr-matchconst" -> Browser.FSharpReprBench.reprMatchConstBench
+        | "eq-record" -> Browser.FSharpExactBench.eqRecordBench
+        | "eq-union" -> Browser.FSharpExactBench.eqUnionBench
+        | "eq-collections" -> Browser.FSharpExactBench.eqCollectionsBench
+        | "eq-list-ops" -> Browser.FSharpExactBench.eqListOpsBench
+        | "compare-structural" -> Browser.FSharpExactBench.compareStructuralBench
+        | "sort-structural" -> Browser.FSharpExactBench.sortStructuralBench
+        | "set-structural" -> Browser.FSharpExactBench.setStructuralBench
+        | "map-structural" -> Browser.FSharpExactBench.mapStructuralBench
+        | "dict-structural" -> Browser.FSharpExactBench.dictStructuralBench
+        | "hash-structural" -> Browser.FSharpExactBench.hashStructuralBench
+        | "wide-record" -> Browser.FSharpExactBench.wideRecordBench
+        | "very-wide-record" -> Browser.FSharpExactBench.veryWideRecordBench
+        | "gc-integer-slots" -> Browser.FSharpExactBench.gcIntegerSlotsBench
+        | "capture-scalars" -> Browser.FSharpExactBench.captureBench
+        | "mutable-fields" -> Browser.FSharpExactBench.mutableFieldBench
+        | "box-scalars" -> Browser.FSharpExactBench.boxScalarsBench
+        | "operand-order" -> Browser.FSharpExactBench.operandOrderBench
+        | "printf-format" -> Browser.FSharpExactBench.printfBench
+        | "exception-values" -> Browser.FSharpExactBench.exceptionValuesBench
+        // One (integer type x container) cell of FSharpReprBench, by function name: the entries
+        // behind experiments/fcs-renderer/repr-table.sh. Looked up by reflection so the table
+        // needs no dispatch line per cell.
+        | name when name.StartsWith "repr-cell:" ->
+            let fnName = name.Substring "repr-cell:".Length
+            let moduleType = typeof<Browser.FSharpReprBench.ReprModuleMarker>.DeclaringType
+            let m = moduleType.GetMethod(fnName, System.Reflection.BindingFlags.Public ||| System.Reflection.BindingFlags.Static)
+            if isNull m then failwithf "Unknown repr cell '%s'" fnName
+            fun (iterations: int) -> m.Invoke(null, [| box iterations |]) :?> int64
         | _ -> failwithf "Unknown layout component '%s'; expected boxmodel, units, cascade-value-style, cascade-value-style-group, textlayout, textengine, or diagnostics" componentName
     run iterations |> ignore
     GC.Collect()
@@ -34375,6 +34441,45 @@ let main argv =
             benchmarkDocumentWorld input 1
         | [| "--benchmark-document-world"; input; iterations |] ->
             benchmarkDocumentWorld input (parseIterations iterations)
+        // Every `cell*` function of FSharpReprBench whose name matches <regex>, compiled and run
+        // in THIS process (one type-check for all of them): the compiled column of repr-table.sh.
+        // A cell that cannot be compiled prints `refused=`; a crash ends the run, and the script
+        // re-runs whatever is missing one process per cell.
+        | args when args.Length >= 4 && args.[0] = "--repr-cells-compiled" ->
+            let n = parseIterations args.[1]
+            let filter = System.Text.RegularExpressions.Regex args.[2]
+            let inputs = args.[3..] |> Array.toList
+            let moduleType = typeof<Browser.FSharpReprBench.ReprModuleMarker>.DeclaringType
+            let parseTree = parseFSharpMany inputs
+            let jit = Js.Program.ensureJitInitialized()
+            for m in moduleType.GetMethods(System.Reflection.BindingFlags.Public ||| System.Reflection.BindingFlags.Static) do
+                if m.Name.StartsWith "cell" && filter.IsMatch m.Name then
+                    printfn "repr-cell-start name=%s" m.Name
+                    System.Console.Out.Flush()
+                    try
+                        let hl = buildHighLangEntry parseTree m.Name [ intLit (int64 n) ] |> guardUncaughtException
+                        let backend = X64Backend() :> IBackend
+                        let addr, _ =
+                            withFSharpWholeProgramGate (fun wholeProgram ->
+                                let optimizationContract = fsharpOptimizationContract wholeProgram
+                                Js.Compile.Compile.compileIRToMachineCodeWithOptimizationContractAndConvention optimizationContract backend jit true hl.Main, wholeProgram)
+                        let func = Marshal.GetDelegateForFunctionPointer<Js.Compile.Compile.CompiledFuncWithHeap>(addr)
+                        let checksum = Js.Compile.Compile.runWithHeapNamed "fsharp-layout-entry-benchmark" func
+                        failIfUncaughtException m.Name
+                        printfn "repr-cell name=%s checksum=%d" m.Name checksum
+                    with ex ->
+                        printfn "repr-cell name=%s refused=%s" m.Name (ex.Message.Replace('\n', ' '))
+                    System.Console.Out.Flush()
+            0
+        // Every `cell*` function of FSharpReprBench on .NET, one line each: the oracle column of
+        // experiments/fcs-renderer/repr-table.sh.
+        | [| "--repr-cells-dotnet"; iterations |] ->
+            let n = parseIterations iterations
+            let moduleType = typeof<Browser.FSharpReprBench.ReprModuleMarker>.DeclaringType
+            for m in moduleType.GetMethods(System.Reflection.BindingFlags.Public ||| System.Reflection.BindingFlags.Static) do
+                if m.Name.StartsWith "cell" then
+                    printfn "repr-cell name=%s checksum=%d" m.Name (m.Invoke(null, [| box n |]) :?> int64)
+            0
         | [| "--benchmark-dotnet-layout"; componentName |] ->
             benchmarkDotnetLayoutComponent componentName 1000000
         | [| "--benchmark-dotnet-layout"; componentName; iterations |] ->

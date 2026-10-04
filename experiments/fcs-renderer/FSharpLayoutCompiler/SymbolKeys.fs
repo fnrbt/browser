@@ -48,6 +48,9 @@ type Intrinsic =
     | OpBox                          // box: identity at our tagged representation, result shape obj
     | OpUnbox                        // unbox / UnboxGeneric: the same value at the RESULT type's shape
     | OpDefaultOf                    // Unchecked.defaultof<'T>: the zero of the RESULT type's shape
+    | OpRef                          // ref v
+    | OpDeref                        // !cell
+    | OpRefAssign                    // cell := v
     | OpIsNull                       // isNull x: compare against the tagged JS null
     | OpAppend                       // (@) on lists
     | OpGenericCompare
@@ -120,6 +123,7 @@ type Intrinsic =
     | ArraySub                       // Array.sub (compiled name GetSubArray)
     | ArrayBlit                      // Array.blit (compiled name CopyTo)
     | ListSortByDescending
+    | CollectionSortDescending of CollectionModule
     // `Array.init n f` / `List.init n f` (compiled name `Initialize`).
     | CollectionInit of CollectionModule
     | CollectionToList of CollectionModule
@@ -137,6 +141,34 @@ type Intrinsic =
     | SetOp of FSharpSetOperation
     | CreateSet                      // ExtraTopLevelOperators.set
     | SetToList
+    // Set / Map operations only the typed front-end lowers. A Set is a cons list kept strictly
+    // ascending in its element order, a Map a cons list of (key, value) kept ascending by key
+    // (TypedLower: SETS AND MAPS), so most of these are list operations.
+    | SetOfSeq                       // Set.ofSeq / Set.ofArray
+    | SetCount
+    | SetIsEmpty
+    | SetMinElement
+    | SetMaxElement
+    | SetRemove
+    | SetToArray
+    | SetFilter
+    | SetMap
+    | SetFold
+    | SetIter
+    | SetDifference
+    | SetIntersect
+    | SetSingleton
+    | SetIsSubset
+    | MapOfSeq                       // Map.ofSeq / Map.ofArray
+    | MapCount
+    | MapToList
+    | MapToArray
+    | MapIter
+    | MapFilter
+    | MapExists
+    | MapForAll
+    // The `KeyValue` active pattern: a map entry is already the (key, value) tuple.
+    | KeyValuePattern
 
     // --- string module ---
     | StringModuleOp of FSharpStringModuleOperation
@@ -252,6 +284,10 @@ let private operatorOps : (string * Intrinsic) list =
       "Ignore", OpIgnore
       "Identity", OpIdentity
       "Box", OpBox
+      "Unbox", OpUnbox
+      "Ref", OpRef
+      "op_Dereference", OpDeref
+      "op_ColonEquals", OpRefAssign
       "IsNull", OpIsNull
       "op_Append", OpAppend
       "Compare", OpGenericCompare
@@ -345,6 +381,8 @@ let private table : Dictionary<struct (string * string), Intrinsic> =
     add ListModuleName "Singleton" ListSingleton
     add SeqModuleName "Singleton" ListSingleton
     add ListModuleName "SortByDescending" ListSortByDescending
+    add ListModuleName "SortDescending" (CollectionSortDescending ListModule)
+    add ArrayModuleName "SortDescending" (CollectionSortDescending ArrayModule)
     add ArrayModuleName "CopyTo" ArrayBlit
     add ExtraTopLevel "PrintFormatToStringThenFail" OpFailWithFormat
     add ExtraTopLevel "PrintFormatLine" OpPrintLine
@@ -377,6 +415,20 @@ let private table : Dictionary<struct (string * string), Intrinsic> =
         add MapModuleName name (MapOp op)
     for name, op in setOps do
         add SetModuleName name (SetOp op)
+
+    for name, op in
+        [ "OfSeq", SetOfSeq; "OfArray", SetOfSeq; "Count", SetCount; "IsEmpty", SetIsEmpty
+          "MinElement", SetMinElement; "MaxElement", SetMaxElement; "Remove", SetRemove
+          "ToSeq", SetToList; "ToArray", SetToArray; "Filter", SetFilter; "Map", SetMap
+          "Fold", SetFold; "Iterate", SetIter; "Difference", SetDifference
+          "Intersect", SetIntersect; "Singleton", SetSingleton; "IsSubset", SetIsSubset ] do
+        add SetModuleName name op
+    for name, op in
+        [ "OfSeq", MapOfSeq; "OfArray", MapOfSeq; "Count", MapCount; "ToList", MapToList
+          "ToArray", MapToArray; "Iterate", MapIter; "Filter", MapFilter; "Exists", MapExists
+          "ForAll", MapForAll ] do
+        add MapModuleName name op
+    add Operators "KeyValuePattern" KeyValuePattern
 
     add StringModuleName "Concat" (StringModuleOp FSharpStringConcat)
     add StringModuleName "Filter" (StringModuleOp FSharpStringFilter)

@@ -1370,6 +1370,28 @@ type LoweredExpr = {
     Shape: ValueShape
 }
 
+// ---------------------------------------------------------------------------
+// HOOKS the typed front-end installs for the duration of a lowering (TypedLower: STRUCTURAL
+// EQUALITY AND COMPARISON). The emitters in this file decide equality and order from the
+// ValueShape alone, which is not enough for a record or a union (their fields are in the
+// checker's type) - they compared records and lists by reference, unions by tag, strings by
+// address. With a hook installed, `eqExpr`, the ordering emitters, `Set.add` and `Map.add` ask
+// it first; `None` (and the legacy front-end, which installs nothing) means the shape-driven
+// code below.
+// ---------------------------------------------------------------------------
+
+/// `left = right` as a raw bool.
+let mutable structuralEqualityHook : LoweredExpr -> LoweredExpr -> HL.Expr option = fun _ _ -> None
+
+/// `compare left right` as a raw int: negative, zero or positive.
+let mutable structuralCompareHook : LoweredExpr -> LoweredExpr -> HL.Expr option = fun _ _ -> None
+
+/// `Set.add item set`.
+let mutable sortedSetAddHook : LoweredExpr -> LoweredExpr -> LoweredExpr option = fun _ _ -> None
+
+/// `Map.add key value map`.
+let mutable sortedMapAddHook : LoweredExpr -> LoweredExpr -> LoweredExpr -> LoweredExpr option = fun _ _ _ -> None
+
 type FSharpCharPredicateOperation =
     | FSharpCharIsDigit
     | FSharpCharIsLetter
@@ -1979,6 +2001,27 @@ let tryFSharpStringOfValue (value: LoweredExpr) =
     match value.Shape with
     | StringValue -> Some value.Expr
     | CharValue -> Some(call "fsharp_char_to_string" [value.Expr])
+    | IntValue(W64, Unsigned) when LayoutEmit.exactIntegerSlots () ->
+        // The integer formatter is signed. A uint64 with its top bit set is printed as
+        // (v / 10) followed by (v % 10), both of which fit a signed 64-bit integer.
+        let valueId = freshIdent "uint64_to_string"
+        let quotientId = freshIdent "uint64_to_string_q"
+        let v = HL.Var valueId
+        let q = HL.Var quotientId
+        Some(
+            HL.Let(
+                [valueId],
+                value.Expr,
+                HL.IfRawBool(
+                    HL.Op(ICmp(W64, Ge), [v; intLit 0L]),
+                    call "fsharp_int64_to_string" [v],
+                    HL.Let(
+                        [quotientId],
+                        HL.Op(IDivU W64, [v; intLit 10L]),
+                        sharedAbiBuiltin
+                            "str_concat"
+                            [ call "fsharp_int64_to_string" [q]
+                              call "fsharp_int64_to_string" [HL.Op(ISub W64, [v; HL.Op(IMul W64, [q; intLit 10L])])] ]))))
     | IntValue(width, sign) -> Some(call "fsharp_int64_to_string" [coerceIntExpr W64 value.Expr (IntValue(width, sign))])
     | RawFloat64Value -> Some(call "fsharp_float_to_string" [boxRawFloat64Bits value.Expr])
     | FloatValue -> Some(call "fsharp_float_to_string" [value.Expr])
@@ -2022,7 +2065,11 @@ let fsharpFixedArrayAlloc elemShape lengthExpr =
         HL.IfRawBool(
             HL.Op(ICmp(W64, Lt), [len; intLit limit]),
             call builtin [tagForHiddenSlot "int64" len],
-            HL.Throw(0, [stringLit "array length exceeds what this runtime can allocate (65534 elements)"])))
+            HL.Throw(
+                0,
+                [ LayoutEmit.runtimeExceptionValue
+                      "|System.OutOfMemoryException|System.SystemException|System.Exception|"
+                      "array length exceeds what this runtime can allocate (65534 elements)" ])))
 
 let fsharpResizeArrayNew () =
     fsharpBuiltin "fsharp_resize_array_new" []
@@ -3144,9 +3191,11 @@ and lowerListTryLastValue (source: LoweredExpr) =
     let cur = HL.Var curId
     let item = HL.Var itemId
     let elemShape = arrayElementShape source.Shape
+    // `item` is bound to the head VALUE (listHeadValueForShape below), so it is not converted
+    // from slot representation a second time: that unboxed a raw float twice.
     let itemValue =
         {
-            Expr = aggregateSlotLoadExprForShape elemShape item
+            Expr = item
             Shape = elemShape
         }
     {
@@ -3199,6 +3248,8 @@ and fsharpArraySetValueForShape elemShape arrayExpr indexExpr (value: LoweredExp
     else
         let stored =
             match elemShape, value.Shape with
+            | IntValue(W64, _), _ when LayoutEmit.exactIntegerSlots () ->
+                aggregateSlotExprForShape elemShape (coerceIntExpr W64 value.Expr value.Shape)
             | _, RawFloat64Value -> boxRawFloat64Bits value.Expr
             | RawFloat64Value, FloatValue -> value.Expr
             | RawFloat64Value, _ -> boxRawFloat64Bits (rawFloat64BitsExprForShape value.Shape value.Expr)
@@ -3210,6 +3261,8 @@ and fsharpArraySetRawForShape elemShape arrayExpr indexExpr valueExpr =
         call (fsharpByteArrayWriteBuiltinName BuiltinMetadata.ByteArrayWriteU8) [arrayExpr; indexExpr; byteArrayValueExpr valueExpr]
     elif elemShape = RawFloat64Value then
         fsharpArraySetRaw arrayExpr indexExpr (boxRawFloat64Bits valueExpr)
+    elif LayoutEmit.exactIntegerSlots () && LayoutEmit.isInt64Shape elemShape then
+        fsharpArraySetRaw arrayExpr indexExpr (aggregateSlotExprForShape elemShape valueExpr)
     else
         fsharpArraySetRaw arrayExpr indexExpr valueExpr
 
@@ -3266,6 +3319,11 @@ and fsharpResizeArraySplice (arrayExpr: HL.Expr) (indexExpr: HL.Expr) (countExpr
 
 and jsArrayStoreValue elemShape valueExpr =
     match elemShape with
+    // Every slot of a JS-array-backed collection is scanned by the collector.
+    | IntValue _
+    | EnumValue _
+    | CharValue when LayoutEmit.exactIntegerSlots () ->
+        LayoutEmit.scannedSlotIntStore elemShape valueExpr
     | RawFloat64Value ->
         boxRawFloat64Bits valueExpr
     | IntValue(width, sign) ->
@@ -3278,6 +3336,10 @@ and jsArrayStoreValue elemShape valueExpr =
 
 and jsArrayLoadValue elemShape valueExpr =
     match elemShape with
+    | IntValue _
+    | EnumValue _
+    | CharValue when LayoutEmit.exactIntegerSlots () ->
+        LayoutEmit.scannedSlotIntLoad elemShape valueExpr
     | RawFloat64Value ->
         fsharpValueToRawFloat64BitsExpr valueExpr
     | IntValue(width, sign) ->
@@ -3342,6 +3404,12 @@ and privateResultErrorTest value =
     HL.Op(ICmp(W64, Eq), [compactUnionTag value; intLit (smi 1L)])
 
 and eqExpr (left: LoweredExpr) (right: LoweredExpr) =
+    match structuralEqualityHook left right with
+    | Some lowered -> lowered
+    | None -> eqExprShapeDriven left right
+
+/// Equality decided from the two ValueShapes alone (see the hook above for what that misses).
+and eqExprShapeDriven (left: LoweredExpr) (right: LoweredExpr) =
     match left.Shape, right.Shape with
     | OptionValue leftElem, OptionValue rightElem ->
         let leftValue = { Expr = aggregateSlotLoadExprForShape leftElem (lowerOptionGetValue left.Expr); Shape = leftElem }
@@ -5965,6 +6033,11 @@ and lowerMapRemoveKeyValue (key: LoweredExpr) (source: LoweredExpr) =
     }
 
 and lowerMapAddValue (key: LoweredExpr) (value: LoweredExpr) (source: LoweredExpr) =
+    match sortedMapAddHook key value source with
+    | Some lowered -> lowered
+    | None -> lowerMapAddUnorderedValue key value source
+
+and lowerMapAddUnorderedValue (key: LoweredExpr) (value: LoweredExpr) (source: LoweredExpr) =
     let sourceId = freshIdent "map_add_source"
     let keyId = freshIdent "map_add_key"
     let valueId = freshIdent "map_add_value"
@@ -6030,6 +6103,11 @@ and lowerListContainsValue (item: LoweredExpr) (source: LoweredExpr) =
     }
 
 and lowerSetAddValue (item: LoweredExpr) (source: LoweredExpr) =
+    match sortedSetAddHook item source with
+    | Some lowered -> lowered
+    | None -> lowerSetAddUnorderedValue item source
+
+and lowerSetAddUnorderedValue (item: LoweredExpr) (source: LoweredExpr) =
     let itemId = freshIdent "set_add_item"
     let sourceId = freshIdent "set_add_source"
     let elemShape = mergeValueShape item.Shape (arrayElementShape source.Shape)
@@ -6131,7 +6209,9 @@ and lowerDictionaryTryGetValue keyShape valueShape dictExpr (key: LoweredExpr) =
     let entryId = freshIdent "dict_get_entry"
     let i = HL.Var indexId
     let entry = HL.Var entryId
-    let entryKey = { Expr = fsharpPackedFieldGet entry 0L; Shape = keyShape }
+    // The key slot was written through aggregateSlotExprForShape; read it back the same way
+    // (a raw-float or int64 key is not its slot bits).
+    let entryKey = { Expr = aggregateSlotLoadExprForShape keyShape (fsharpPackedFieldGet entry 0L); Shape = keyShape }
     let keyValue =
         { Expr = HL.Var keyId
           Shape = if key.Shape = UnknownValue then keyShape else mergeValueShape key.Shape keyShape }
@@ -6190,6 +6270,42 @@ and lowerDictionarySetValue keyShape valueShape dictExpr (key: LoweredExpr) (val
         fsharpTupleNewWithMask
             [aggregateSlotExprForShape keyShape (HL.Var keyId); aggregateSlotExprForShape valueShape (HL.Var valueId)]
             [aggregateSlotIsGcRoot keyShape; aggregateSlotIsGcRoot valueShape]
+    let store =
+        if not (LayoutEmit.exactIntegerSlots ()) then
+            // Legacy: every write appends; lookups scan from the end, so the latest entry wins,
+            // but `Count` counts writes, not keys.
+            emitIgnored (fsharpResizeArrayPush (HL.Var dictId) entry) (intLit 0L)
+        else
+            // One entry per key: overwrite the entry that already has this key, append otherwise.
+            let indexId = freshIdent "dict_set_i"
+            let foundId = freshIdent "dict_set_found"
+            let entryId = freshIdent "dict_set_entry"
+            let i = HL.Var indexId
+            let existingKey =
+                { Expr = aggregateSlotLoadExprForShape keyShape (fsharpPackedFieldGet (HL.Var entryId) 0L); Shape = keyShape }
+            let keyValue = { Expr = HL.Var keyId; Shape = keyShape }
+            HL.Let(
+                [indexId],
+                HL.Op(ISub W64, [fsharpResizeArrayLengthRaw (HL.Var dictId); intLit 1L]),
+                HL.Let(
+                    [foundId],
+                    intLit -1L,
+                    HL.Seq(
+                        HL.rawBoolWhileLoop
+                            (HL.Op(IAnd W64, [
+                                HL.Op(ICmp(W64, Ge), [i; intLit 0L])
+                                HL.Op(ICmp(W64, Lt), [HL.Var foundId; intLit 0L])
+                            ]))
+                            (HL.Let(
+                                [entryId],
+                                fsharpResizeArrayGetRaw (HL.Var dictId) i,
+                                HL.Seq(
+                                    HL.IfRawBool(eqExpr existingKey keyValue, HL.Set(foundId, i), intLit 0L),
+                                    HL.Set(indexId, HL.Op(ISub W64, [i; intLit 1L]))))),
+                        HL.IfRawBool(
+                            HL.Op(ICmp(W64, Lt), [HL.Var foundId; intLit 0L]),
+                            emitIgnored (fsharpResizeArrayPush (HL.Var dictId) entry) (intLit 0L),
+                            emitIgnored (fsharpResizeArraySetRaw (HL.Var dictId) (HL.Var foundId) entry) (intLit 0L)))))
     HL.Let(
         [dictId],
         dictExpr,
@@ -6199,7 +6315,7 @@ and lowerDictionarySetValue keyShape valueShape dictExpr (key: LoweredExpr) (val
             HL.Let(
                 [valueId],
                 value.Expr,
-                emitIgnored (fsharpResizeArrayPush (HL.Var dictId) entry) (intLit 0L))))
+                store)))
 
 and lowerHashSetAdd elemShape setExpr (item: LoweredExpr) =
     let setId = freshIdent "hashset_add_source"
@@ -6349,7 +6465,11 @@ and tryParseOkRawExpr explicitOkExpr isFloatTryParse valueShape parsed =
         | None -> syntaxOk
 
 and lowerIntegerParseFailureExpr () =
-    HL.Throw(0, [stringLit "invalid numeric parse"])
+    HL.Throw(
+        0,
+        [ LayoutEmit.runtimeExceptionValue
+              "|System.FormatException|System.SystemException|System.Exception|"
+              "invalid numeric parse" ])
 
 and lowerIntegerParseValue targetShape valueExpr radix =
     let sourceId = freshIdent "parse_source"
@@ -6770,6 +6890,8 @@ and tryTupleCompare3Way (left: LoweredExpr) (right: LoweredExpr) : LoweredExpr o
 and numericCompare intCmp floatCmp (values: LoweredExpr list) : LoweredExpr =
     checkNumericComparePair "numericCompare" intCmp floatCmp
     match values with
+    | [a; b] when (structuralCompareHook a b).IsSome ->
+        { Expr = compare3WayPredicate floatCmp (structuralCompareHook a b).Value; Shape = int32Shape }
     | [a; b] ->
         match tryTupleCompare3Way a b with
         | Some cmp ->
@@ -6810,6 +6932,8 @@ and numericCompare intCmp floatCmp (values: LoweredExpr list) : LoweredExpr =
 
 and numericCompare3Way (values: LoweredExpr list) : LoweredExpr =
     match values with
+    | [a; b] when (structuralCompareHook a b).IsSome ->
+        { Expr = (structuralCompareHook a b).Value; Shape = int32Shape }
     | [a; b] ->
         match tryTupleCompare3Way a b with
         | Some cmp -> cmp
@@ -6829,6 +6953,22 @@ and numericCompare3Way (values: LoweredExpr list) : LoweredExpr =
 and numericMinMax intCmp floatCmp (values: LoweredExpr list) : LoweredExpr =
     checkNumericComparePair "numericMinMax" intCmp floatCmp
     match values with
+    | [a; b] when (structuralCompareHook a b).IsSome ->
+        // `max a b` / `min a b` over a structural type: pick by the generated comparison.
+        let aId = freshIdent "structural_minmax_a"
+        let bId = freshIdent "structural_minmax_b"
+        let aValue = { a with Expr = HL.Var aId }
+        let bValue = { b with Expr = HL.Var bId }
+        let cmp = (structuralCompareHook aValue bValue).Value
+        { Expr =
+            HL.Let(
+                [aId],
+                a.Expr,
+                HL.Let(
+                    [bId],
+                    b.Expr,
+                    HL.IfRawBool(compare3WayPredicate floatCmp cmp, HL.Var aId, HL.Var bId)))
+          Shape = a.Shape }
     | [a; b] when useFSharpRawFloatIntrinsics() && anyFloatShape values ->
         let aId = freshIdent "raw_float_minmax_a"
         let bId = freshIdent "raw_float_minmax_b"

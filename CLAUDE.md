@@ -124,6 +124,7 @@ We do NOT follow any ABI (SysV, Windows, etc.). We have our own calling conventi
     table (expando properties on RegExp objects) is bucketed by name alone and its entries are GC roots that are never
     removed: it leaks and is quadratic in the number of objects that use one name (not fixed).
 - FCS (F# through the JIT backend): `experiments/fcs-renderer/sweep.sh` — must report 0 WRONG.
+  `experiments/fcs-renderer/repr-table.sh` breaks the `repr` rows down per (integer type, container): 304 cells, all `ok`.
   The backend is generic: F#-specific builtins, inline emitters and optimizer passes live in `compiler/FSharp/` and
   `js/FSharpRuntime/` (separate assemblies the JS engine does not reference) and are installed by the F# compiler and
   `test-cps` through `Js.Runtime.FSharpRuntimeBuiltins.install ()`. Do not add F#-specific code to the shared files.
