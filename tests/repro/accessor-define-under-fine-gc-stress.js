@@ -1,3 +1,7 @@
+// RESOLVED (gc-stress-2): the getter and setter read out of the descriptor were parked in scratch
+// root slots with 64-bit stores, which the raw-integer classification (compiler/CodeGen/LowCodeGen.fs,
+// computeRawIntegerVRegs) did not count as a JS-value use - so they were in no stack map and went
+// stale at the next allocation of the definition. Passes at 512, 4096 and 65536.
 // HAND-OVER (GC rooting of hand-written builtins; not fixed here).
 // Defining an accessor WITH a setter loses or corrupts the pair when a collection lands
 // inside the definition. Passes at JS_GC_STRESS=65536 and 4096, fails at 512, and fails

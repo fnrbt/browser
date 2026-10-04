@@ -8,6 +8,7 @@
 
   <ItemGroup>
     <Compile Include="LowCodeGenGcBitmapTests.fs" />
+    <Compile Include="LowCodeGenSafepointPassTests.fs" />
     <Compile Include="LowCodeGenStringBuiltinTests.fs" />
     <Compile Include="LowCodeGenFSharpAggregateTests.fs" />
     <Compile Include="LowCodeGenArrayBuiltinTests.fs" />

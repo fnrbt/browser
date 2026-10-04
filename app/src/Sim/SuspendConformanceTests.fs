@@ -460,8 +460,10 @@ let cases : Case list =
     c "plain-coercion" "symbol-toprimitive-hints" """var seen=[]; var o={[Symbol.toPrimitive](h){ seen.push(h); return h==='number'?5:h==='string'?'S':'D' }}; log(o+1); log(o*2); log(`${o}`); log(String(o)); log(o+''); log(o==5); log(o<6); log(Number(o)); log(seen.join('|'))""" "D1,10,S,S,D,false,true,5,default|number|string|string|default|default|number|number"
     // baseline: got '18,91,no,no', expected '18,91,true,true'
     x "plain-coercion" "valueof-returning-object-falls-back" """var o={valueOf(){ return {} }, toString(){ return '9' }}; log(o*2); log(o+1); var p={valueOf(){ return {} }, toString(){ return {} }}; try{ p+1; log('no') }catch(e){ log(e instanceof TypeError) } try{ String(p); log('no') }catch(e){ log(e instanceof TypeError) }""" "18,91,true,true"
-    // baseline: got '5,1,3,2,25,4,0,0,3,4', expected '5,1,3,2,25,4,Infinity,-Infinity,3,4'
-    x "plain-coercion" "math-functions-coerce-objects" """var a={valueOf(){ return 1 }}, b={valueOf(){ return 5 }}; log(Math.max(a,b)); log(Math.min(a,b)); log(Math.abs({valueOf(){ return -3 }})); log(Math.floor({valueOf(){ return 2.7 }})); log(Math.pow(b,2)); log(Math.max('3',[4],true)); log(Math.min()); log(Math.max()); log(Math.round('2.5')); log(Math.sqrt([16]))""" "5,1,3,2,25,4,Infinity,-Infinity,3,4"
+    // Was an expected failure (`Math.min()` / `Math.max()` gave 0): the Math closures captured
+    // the raw int64 bits of the infinities, and an environment slot holds a 32-bit JS value.
+    // The QuoteLang raw-capture rule rejected those captures; the constants are functions now.
+    c "plain-coercion" "math-functions-coerce-objects" """var a={valueOf(){ return 1 }}, b={valueOf(){ return 5 }}; log(Math.max(a,b)); log(Math.min(a,b)); log(Math.abs({valueOf(){ return -3 }})); log(Math.floor({valueOf(){ return 2.7 }})); log(Math.pow(b,2)); log(Math.max('3',[4],true)); log(Math.min()); log(Math.max()); log(Math.round('2.5')); log(Math.sqrt([16]))""" "5,1,3,2,25,4,Infinity,-Infinity,3,4"
     c "plain-coercion" "relational-and-equality-with-objects" """var d={valueOf(){ return 2 }}; log(d<3); log(3>d); log(d>=2); log(d==2); log(d!=2); log(d===2); log([2]>1); log('b'>{toString(){ return 'a' }}); log(null==0); log(undefined==null); log('1'==1); log(true==1); log([0]==false); log(({})=='[object Object]')""" "true,true,true,true,false,false,true,true,false,true,true,true,true,true"
     c "plain-coercion" "string-methods-coerce-arguments" """var o={toString(){ return 'b' }}; log('abc'.indexOf(o)); log('abc'.includes(o)); log('abc'.startsWith({toString(){ return 'a' }})); log('a-b'.split({toString(){ return '-' }}).length); log('abc'.replace(o,'X')); log('x'.concat(1,null,undefined,[2,3],o)); log('abc'.charAt({valueOf(){ return 1 }})); log('abc'.slice('1')); log('5'.padStart({valueOf(){ return 3 }},o)); log('ab'.repeat('2'))""" "1,true,true,2,aXc,x1nullundefined2,3b,b,bc,bb5,abab"
     c "plain-coercion" "number-and-parse-coerce" """log(Number([5])); log(Number([])); log(Number([1,2])); log(Number({})); log(Number(null)); log(Number(undefined)); log(Number('  12  ')); log(Number('0x10')); log(Number(true)); log(parseInt({toString(){ return '42px' }})); log(parseFloat([3.5])); log(isNaN({valueOf(){ return NaN }})); log(Number(new Date(5)))""" "5,0,NaN,NaN,0,NaN,12,16,1,42,3.5,true,5"
@@ -815,12 +817,79 @@ let cases : Case list =
     c "real-site-regressions" "many-accessors-on-one-object" """var o={}, n=40; for(var i=0;i<n;i++){ (function(i){ Object.defineProperty(o,'p'+i,{get:function(){return this['_'+i]}, set:function(x){this['_'+i]=x+i}, configurable:true, enumerable:true}) })(i) } for(var i=0;i<n;i++) o['p'+i]=100; var s=0; for(var i=0;i<n;i++) s+=o['p'+i]; log(s); Object.defineProperty(o,'ro',{get:function(){return 'r'}, configurable:true}); o.ro='x'; log(o.ro); Object.defineProperty(o,'p3',{value:'data',writable:true,configurable:true}); o.p3='d2'; log(o.p3+':'+o._3); function F(){} Object.defineProperty(F,'acc',{get:function(){return F._x}, set:function(v){F._x=v+'!'}}); F.acc='f'; log(F.acc); var child=Object.create(o); child.p39=1; log(child.p39+':'+child.hasOwnProperty('_39')+':'+o.p39)""" "4780,r,d2:103,f!,40:true:139"
     // Arrays across the small/large layout boundary (65,535 elements). `length = n` used to
     // write 16 bits of n and allocate nothing; shrinking then growing re-exposed old elements.
-    // concat over the same boundary is correct here but loses elements when collections are
-    // forced (tests/repro/array-concat-large-under-gc-stress.js); it joins this case when fixed.
-    c "real-site-regressions" "array-layout-boundary-65535" """function edge(n){ var r=[]; var a=new Array(n); r.push(a.length); a[n-1]='z'; a[0]='a'; r.push(a[n-1]+a[0]+(a[n-2]===undefined)); a.push('p'); a.push('q'); r.push(a.length+':'+a[n]+a[n+1]); var s=a.slice(n-2); r.push(s.length+':'+s.join('|')); r.push(a.slice(-3,-1).join('|')); var t=[], k=0; for(var v of a){ if(k>=n-1) t.push(v); k++ } r.push(k+':'+t.join('')); a.length=n-1; r.push(a.length+':'+(a[n-1]===undefined)+':'+a[0]); a.length=n+5; r.push(a.length+':'+(a[n+4]===undefined)+':'+(a[n-1]===undefined)); var f=new Array(n+1).fill(7); r.push(f.length+':'+f[n]+f[0]); var b=[]; b.length=n+3; r.push(b.length+':'+(b[n+2]===undefined)); b[n+2]=1; r.push(b.length+':'+b[n+2]); var d=[]; d[n]=5; r.push(d.length+':'+d[n]+':'+(d[n-1]===undefined)); r.push(a.indexOf('a')+':'+a.pop()+':'+a.length); return r.join(' ') } log(edge(65534)); log(edge(65535)); log(edge(65536))""" "65534 zatrue 65536:pq 4:|z|p|q z|p 65536:zpq 65533:true:a 65539:true:true 65535:77 65537:true 65537:1 65535:5:true 0:undefined:65538,65535 zatrue 65537:pq 4:|z|p|q z|p 65537:zpq 65534:true:a 65540:true:true 65536:77 65538:true 65538:1 65536:5:true 0:undefined:65539,65536 zatrue 65538:pq 4:|z|p|q z|p 65538:zpq 65535:true:a 65541:true:true 65537:77 65539:true 65539:1 65537:5:true 0:undefined:65540"
+    // concat over the same boundary is in the case since arr_set keeps a relocated array in the
+    // small layout (tests/repro/array-concat-large-under-gc-stress.js).
+    c "real-site-regressions" "array-layout-boundary-65535" """function edge(n){ var r=[]; var a=new Array(n); r.push(a.length); a[n-1]='z'; a[0]='a'; r.push(a[n-1]+a[0]+(a[n-2]===undefined)); a.push('p'); a.push('q'); r.push(a.length+':'+a[n]+a[n+1]); var c=a.concat(['x','y']); r.push(c.length+':'+c[n+2]+c[n+3]+c[n-1]); var s=a.slice(n-2); r.push(s.length+':'+s.join('|')); r.push(a.slice(-3,-1).join('|')); var t=[], k=0; for(var v of a){ if(k>=n-1) t.push(v); k++ } r.push(k+':'+t.join('')); a.length=n-1; r.push(a.length+':'+(a[n-1]===undefined)+':'+a[0]); a.length=n+5; r.push(a.length+':'+(a[n+4]===undefined)+':'+(a[n-1]===undefined)); var f=new Array(n+1).fill(7); r.push(f.length+':'+f[n]+f[0]); var b=[]; b.length=n+3; r.push(b.length+':'+(b[n+2]===undefined)); b[n+2]=1; r.push(b.length+':'+b[n+2]); var d=[]; d[n]=5; r.push(d.length+':'+d[n]+':'+(d[n-1]===undefined)); r.push(a.indexOf('a')+':'+a.pop()+':'+a.length); return r.join(' ') } log(edge(65534)); log(edge(65535)); log(edge(65536))""" "65534 zatrue 65536:pq 65538:xyz 4:|z|p|q z|p 65536:zpq 65533:true:a 65539:true:true 65535:77 65537:true 65537:1 65535:5:true 0:undefined:65538,65535 zatrue 65537:pq 65539:xyz 4:|z|p|q z|p 65537:zpq 65534:true:a 65540:true:true 65536:77 65538:true 65538:1 65536:5:true 0:undefined:65539,65536 zatrue 65538:pq 65540:xyz 4:|z|p|q z|p 65538:zpq 65535:true:a 65541:true:true 65537:77 65539:true 65539:1 65537:5:true 0:undefined:65540"
     c "real-site-regressions" "array-push-across-layout-boundary" """var a=[]; for(var i=0;i<65530;i++) a.push(i); var out=[]; for(var i=65530;i<65545;i++){ a.push(i); out.push(a.length) } log(out.join(' ')); log(a[65534]+':'+a[65535]+':'+a[65544]+':'+a[0]); var s=0; for(var v of a) s+=v; log(s); var m=a.map(function(x){return x+1}); log(m.length+':'+m[65544]); log(a.slice(65533,65537).join('|'))""" "65531 65532 65533 65534 65535 65536 65537 65538 65539 65540 65541 65542 65543 65544 65545,65534:65535:65544:0,2148040740,65545:65545,65533|65534|65535|65536"
     c "real-site-regressions" "array-length-assignment" """var g=[1,2,3]; g.length=1; g.length=3; log(g.length+':'+(g[2]===undefined)+':'+g.join('|')); var b=[]; b.length=70000; log(b.length+':'+(b[69999]===undefined)); b[69999]='e'; b.length=5; b.length=70000; log((b[69999]===undefined)+':'+b.length); try{ b.length=-1; log('no') }catch(e){ log('threw') } log(b.length); var h=[1,2,3,4]; h.length=2; h.push(9); log(h.join()); h.length=0; log(h.length+':'+(h[0]===undefined)); var q=[1]; q.length=3; log(q.length+':'+q.hasOwnProperty(1)+':'+q.indexOf(undefined)+':'+Object.keys(q).join())""" "3:true:1||,70000:true,true:70000,threw,70000,1,2,9,0:true,3:false:-1:0"
     // END real-site-regressions
+    // ---- found with the trap mode (JS_GC_POISON=2: the evacuated semispace is inaccessible) ----
+    // A reference PARAMETER of a runtime builtin was a root only if the body passed it
+    // to something that demanded one. objGetFunctionPrototype just dereferenced its
+    // function (`obj + heapBase`), so a collection at its first allocation left it
+    // reading the function's old copy and `F.prototype` came back a fresh object.
+    c "gc-stress" "function-prototype-identity-across-collections" """function F(){} var p=F.prototype; var bad=0; var junk; for(var i=0;i<3000;i++){ junk={a:i,b:[i]}; if(F.prototype!==p) bad++ } log(bad+':'+(p.constructor===F))""" "0:true"
+    c "gc-stress" "function-prototype-with-statics-across-collections" """(function(){ function F(){} F.x=1; var p=F.prototype; var s=0; for(var i=0;i<20000;i=i+1){ if(F.prototype===p) s=s+1 } log(s+':'+F.x) })()""" "20000:1"
+    // obj_create stored its prototype parameter into the new object after the
+    // allocation that could collect: the object got the prototype's old address.
+    c "gc-stress" "object-create-prototype-across-collections" """var P={m:function(){ return 7 }}; var bad=0; for(var i=0;i<3000;i++){ var o=Object.create(P); if(o.m()!==7||Object.getPrototypeOf(o)!==P) bad++ } log(bad)""" "0"
+    c "gc-stress" "nested-generators-under-stress" """function* chain(n){ if(n==0){ yield 'leaf'; return } var c=chain(n-1); var s=c.next(); yield n+':'+s.value } log(chain(40).next().value.length)""" "115"
+    // The cases that failed at a collection every 4 KB, in the standing gate at that interval.
+    c "gc-stress" "fifty-suspended-generators-under-stress" """function* g(id){ var o={id:id}; var s=0; while(true){ var x=yield o; if(x<0) return o.id+':'+s; s+=x } } var gens=[]; for(var i=0;i<50;i++){ var it=g(i); it.next(); gens.push(it) } for(var round=1;round<=3;round++){ var junk=[]; for(var j=0;j<500;j++) junk.push({j:j}); for(var i=0;i<gens.length;i++) gens[i].next(round*i) } var out=[]; for(var i=0;i<gens.length;i+=7) out.push(gens[i].next(-1).value); log(out.join(','))""" "0:0,7:42,14:84,21:126,28:168,35:210,42:252,49:294"
+    c "gc-stress" "for-of-try-finally-break-return-under-stress" """function* g(){ try{ yield 1; yield 2 }finally{ log('closed') } } function f(mode){ try{ for(var v of g()){ if(mode=='b') break; if(mode=='r') return 'ret'; if(mode=='t') throw 'thr' } return 'normal' }finally{ log('fin '+mode) } } log(f('b')); log(f('r')); try{ f('t') }catch(e){ log(e) } log(f('n'))""" "closed,fin b,normal,closed,fin r,ret,closed,fin t,thr,closed,fin n,normal"
+    c "gc-stress" "deep-async-recursion-under-stress" """async function d(n){ if(n==0) return 0; return 1 + await d(n-1) } d(100).then(log)""" "100"
+    c "gc-stress" "many-locals-live-across-await-under-stress" """async function f(){ var a=1,b=2,c=3,d=4,e=5,g=6,h=7,k=8,l=9,m=10,n=11,o=12,p='s',q=[1,2],r={z:3}; var x=await (a+b); a+=x; var y=await (c+d+e); q.push(y); r.z+=x; await 0; return [a,b,c,d,e,g,h,k,l,m,n,o,p,q.join('|'),r.z].join(',') } f().then(log)""" "4,2,3,4,5,6,7,8,9,10,11,12,s,1|2|12,6"
+    c "gc-stress" "reentrant-call-from-own-continuation-under-stress" """async function f(n){ await 0; if(n>0){ var inner=f(n-1); log('spawn'+n); await inner } log('end'+n); return n } f(2).then(function(v){ log('done'+v) })""" "spawn2,spawn1,end0,end1,end2,done2"
+    c "gc-stress" "fifty-suspended-async-functions-under-stress" """var rs=[]; var res=[]; async function f(id){ var o={id:id}; var s=0; for(var round=0;round<3;round++){ s+=await new Promise(function(r){ rs.push(r) }) } return o.id+':'+s } for(var i=0;i<50;i++) f(i).then(function(v){ res.push(v) }); function later(fn){ var p=Promise.resolve(); for(var t=0;t<6;t++) p=p.then(function(){}); p.then(fn) } function round(n){ var junk=[]; for(var j=0;j<300;j++) junk.push({j:j}); var cur=rs; rs=[]; for(var k=0;k<cur.length;k++) cur[k](n*k); later(function(){ if(n<3) round(n+1); else { var o=[]; for(var q=0;q<res.length;q+=7) o.push(res[q]); log(res.length+'|'+o.join(',')) } }) } round(1)""" "50|0:0,7:42,14:84,21:126,28:168,35:210,42:252,49:294"
+    // The optimizing tier's `catch` restored the registers it saved at the try's entry
+    // as raw words, so a local that lived in a register came back with the address it
+    // had before the callee collected; and the GC root-frame chain was left pointing
+    // at the frames the throw had abandoned. (Passes on the baseline tier, whose
+    // handler was fixed earlier; this is the HL-tier regression test.)
+    c "gc-stress" "catch-uses-pre-try-locals-after-callee-collects" """function thrower(n){ var junk=[]; for(var i=0;i<n;i++) junk.push({i:i}); throw junk.length } function f(k){ var o={v:41+k}; var a=[k,k+1]; try{ thrower(150) }catch(e){ return o.v+a[1]+e } return -1 } var bad=0; for(var k=0;k<40;k++){ if(f(k)!==192+2*k) bad++ } log(bad)""" "0"
+    // A runtime function that takes its arguments from the caller-pushed area
+    // (JsArgs.at) reads the later ones after appending the earlier ones has
+    // collected. The area is no frame's root table; the function publishes it in an
+    // argument-area root frame (kind -2). With JS_GC_ARGS_AREA_FRAME=0 this reports 213.
+    c "gc-stress" "varargs-builtin-reads-arguments-after-a-collection" """var bad=0; for(var i=0;i<600;i++){ var a=[0].concat([{v:i}],[{v:i+1}],[{v:i+2}],[{v:i+3}],[{v:i+4}],[{v:i+5}],[{v:i+6}],[{v:i+7}],[{v:i+8}],[{v:i+9}],[{v:i+10}],[{v:i+11}]); if(a.length!==13) bad++; for(var j=1;j<13;j++){ if(a[j].v!==i+j-1) bad++ } var b=Array.of({w:i},{w:i+1},{w:i+2},{w:i+3},{w:i+4},{w:i+5},{w:i+6},{w:i+7},{w:i+8},{w:i+9}); for(var j=0;j<10;j++){ if(b[j].w!==i+j) bad++ } } log(bad)""" "0"
+    // The hand-assembled JS-call adapters (push with several arguments, Array.of,
+    // Object.assign's fold, bind and the bound-call invoker, Object.fromEntries,
+    // "return argument 0" builtins such as Object.freeze) kept `this`, their result
+    // or their captures in registers and plain stack slots, and re-read later
+    // arguments, across calls that collect. Found with tools/gc-trap.sh.
+    c "gc-stress" "bind-push-assign-from-entries-across-collections" """var bad=0; function tgt(a,b,c,d,e,f){ return this.t+':'+a.v+':'+b.v+':'+c.v+':'+d.v+':'+(e?e.v:'-')+':'+(f?f.v:'-') } for(var i=0;i<120;i++){ var th={t:i}; var bf=tgt.bind(th,{v:i},{v:i+1},{v:i+2}); var r=bf({v:i+3},{v:i+4},{v:i+5}); if(r!==i+':'+i+':'+(i+1)+':'+(i+2)+':'+(i+3)+':'+(i+4)+':'+(i+5)) bad++; var bf2=bf.bind(null,{v:i+6}); if(bf2({v:i+7})!==i+':'+i+':'+(i+1)+':'+(i+2)+':'+(i+6)+':'+(i+7)+':-') bad++; var arr=[]; arr.push({x:i},{x:i+1},{x:i+2},{x:i+3},{x:i+4},{x:i+5},{x:i+6},{x:i+7}); for(var j=0;j<8;j++){ if(arr[j].x!==i+j) bad++ } var o=Object.fromEntries([['k'+i,{w:i}],['m'+i,{w:i+1}],['n'+i,{w:i+2}],['p'+i,{w:i+3}]]); if(o['k'+i].w!==i||o['m'+i].w!==i+1||o['n'+i].w!==i+2||o['p'+i].w!==i+3) bad++; var as=Object.assign({a0:i},{a1:{u:i}},{a2:{u:i+1}},{a3:{u:i+2}},{a4:{u:i+3}}); if(as.a0!==i||as.a1.u!==i||as.a4.u!==i+3) bad++; var fz=Object.freeze({z:{y:i}}); if(fz.z.y!==i) bad++; var t=Array.of({z:i},{z:i+1},{z:i+2}); if(t[2].z!==i+2||t[0].z!==i) bad++ } log(bad)""" "0"
+    // `this` in a suspendable function is read from [rbp+16] like anywhere else (the
+    // dedicated rooted temp is gone): across yields, awaits and collections.
+    c "gc-stress" "this-in-generator-and-async-across-collections" """function churn(){ var j=[]; for(var i=0;i<200;i++) j.push({i:i}); return j.length } var o={k:7, g:function*(){ var s=this.k; churn(); var x=yield this.k+1; churn(); s+=this.k+x; yield s; return this===o }, a:async function(){ var s=this.k; churn(); await 0; churn(); s+=this.k; await null; return s+':'+(this===o) } }; var it=o.g(); var r1=it.next().value; var r2=it.next(5).value; var r3=it.next().value; log(r1+','+r2+','+r3); o.a().then(log)""" "8,19,true,14:true"
+    // The script's completion value was held by managed code while the microtasks ran
+    // (and collected), then stringified from its old address.
+    c "gc-stress" "await-promise-all-under-stress" """async function f(){ var r=await Promise.all([1,Promise.resolve(2),(async function(){await 0;return 3})()]); var junk=[]; for(var j=0;j<300;j++) junk.push({j:j}); log(r.join('+')) } f()""" "1+2+3"
+    // arr_set (an index write or a hole past the end) relocated a small-layout array into
+    // twice its length; from 32,768 elements on that is a large-layout array, which the
+    // relocation then filled through small-layout offsets: element 0 overwrote the capacity
+    // field and the collector sized the array by a string reference ("live data does not
+    // fit in a semispace" under the stress knob, shifted elements without it).
+    c "gc-stress" "holey-array-concat-relocates-past-32768-elements" """var h=new Array(40000); h[39999]='z'; h[0]='a'; var c=h.concat(['x']); var holes=0; for(var i=0;i<c.length;i++){ if(c[i]===undefined) holes++ } log(c.length+':'+c[0]+c[39999]+c[40000]+':'+holes); var d=[]; for(var i=0;i<34000;i+=2){ d[i]=i } var bad=0; for(var i=0;i<34000;i+=2){ if(d[i]!==i||d[i+1]!==undefined) bad++ } log(d.length+':'+bad)""" "40001:azx:39998,33999:0"
+    // The pre-built RangeError lives in a context slot the collector did not scan: after
+    // the first collection `a.length = -1` threw whatever had been copied over it.
+    c "gc-stress" "range-error-object-survives-collections" """var a=[1,2]; var junk=[]; for(var i=0;i<3000;i++) junk.push({i:i}); var r=[]; for(var k=0;k<3;k++){ try{ a.length=-1; r.push('no') }catch(e){ r.push((e instanceof RangeError)+':'+e.name) } for(var i=0;i<500;i++) junk.push([i]) } log(r.join()+':'+a.length)""" "true:RangeError,true:RangeError,true:RangeError:2"
+    // A getter and a setter read out of a descriptor were parked in scratch root slots with
+    // 64-bit stores; that was not counted as a use, so they were "raw integers", in no
+    // stack map, and went stale at the next allocation of the definition - the property
+    // slot then held whatever was copied over the old function. getOwnPropertyDescriptor
+    // held the getter it had read in a join variable (no root) across the allocation of
+    // the descriptor object.
+    c "gc-stress" "accessor-pair-defined-and-described-across-collections" """var bad=0; for(var rep=0;rep<60;rep++){ var o={}; for(var i=0;i<24;i++){ var g=function(){return 7}; var s=function(x){ this._v=x }; Object.defineProperty(o,'p'+i,{get:g,set:s}); var d=Object.getOwnPropertyDescriptor(o,'p'+i); if(d.get!==g||d.set!==s) bad++; if(o['p'+i]!==7) bad++; o['p'+i]=i; if(o._v!==i) bad++ } } log(bad)""" "0"
+    // An object's hidden storage (its setters) stopped at 16 slots; the rest went to a
+    // process-wide table. 200 accessors on one object, 20 on each of 300 objects.
+    c "real-site-regressions" "two-hundred-accessors-on-one-object" """var o={}, n=200; for(var i=0;i<n;i++){ (function(i){ Object.defineProperty(o,'p'+i,{get:function(){return this['_'+i]}, set:function(x){this['_'+i]=x+i}, configurable:true}) })(i) } for(var i=0;i<n;i++) o['p'+i]=1000; var s=0; for(var i=0;i<n;i++) s+=o['p'+i]; var objs=[]; for(var k=0;k<300;k++){ var q={}; for(var i=0;i<20;i++){ (function(i){ Object.defineProperty(q,'a'+i,{get:function(){return this.v+i}, set:function(x){this.v=x}}) })(i) } q.a19=k; objs.push(q) } var t=0; for(var k=0;k<300;k++) t+=objs[k].a3; log(s+':'+t)""" "219900:45750"
+    // Optimizing tier: the result of an inline-cache property read was in no stack map,
+    // and neither the IC miss path nor the slow path of `+` published the function's
+    // roots - a global read before `t.length` / `'y'+i` kept its old address.
+    c "gc-stress" "global-held-across-a-collecting-property-read" """var s='abc'; var n=0; for(var i=0;i<3000;i++){ var t=s+'x'+i; n+=t.length } log(n); var g={v:{k:7}}; var bad=0; for(var i=0;i<2000;i++){ var a=g.v; var l=('y'+i).length; if(a.k!==7||l<2) bad++ } log(bad)""" "22890,0"
+    // Optimizing tier: the arithmetic slow path kept one operand in a plain push while a
+    // valueOf / toString call converted the other (and collected).
+    c "gc-stress" "operands-converted-by-valueof-that-collects" """function churn(){ var j=[]; for(var k=0;k<40;k++) j.push({k:k}); return j.length } var o={valueOf:function(){ churn(); return 5 }}; var p={valueOf:function(){ churn(); return 7 }}; var q={toString:function(){ churn(); return 'q' }}; var bad=0; for(var i=0;i<60;i++){ var x={v:i}; var s='s'+i; if(o+p!==12) bad++; if(o*p!==35) bad++; if(p-o!==2) bad++; if(s+q!=='s'+i+'q') bad++; if(q+s!=='qs'+i) bad++; if(o+s!=='5s'+i) bad++; if(x.v!==i) bad++ } log(bad)""" "0"
   ]
 
 /// Expectations of the HL/CPS tier (`SUSPEND_TIER=hl`), kept apart from the case table: the
@@ -858,8 +927,17 @@ module HlTierExpectations =
                |> List.map (fun name -> name, HlXfail "reading an undeclared name yields undefined instead of throwing ReferenceError on the HL tier (observed: 'no')")
         yield! [ "rest-element-pattern-parameter" ]
                |> List.map (fun name -> name, HlXfail "same gap as on baseline; observed: error: Expected parameter name after ...")
-        // A suspendable function in a category that is not uniformly suspending (44).
-        yield! [ "spread-long-generator"
+        // A suspendable function in a category that is not uniformly suspending (44 + 8 gc-stress).
+        yield! [ "this-in-generator-and-async-across-collections"
+                 "nested-generators-under-stress"
+                 "fifty-suspended-generators-under-stress"
+                 "for-of-try-finally-break-return-under-stress"
+                 "deep-async-recursion-under-stress"
+                 "many-locals-live-across-await-under-stress"
+                 "reentrant-call-from-own-continuation-under-stress"
+                 "fifty-suspended-async-functions-under-stress"
+                 "await-promise-all-under-stress"
+                 "spread-long-generator"
                  "spread-generator-collecting-twice-per-step"
                  "for-of-generator"
                  "for-of-break-calls-return"
@@ -910,13 +988,14 @@ module HlTierExpectations =
                  "method-arguments-and-array-literals-when-nursery-is-full"
                  "arguments-object" ]
                |> List.map (fun name -> name, HlXfail "no 'arguments' object on the HL tier (observed: Variable 'arguments' used but not defined)")
-        yield! [ "call-arguments-when-nursery-is-full"
-                 "array-push-past-the-stress-interval"
-                 "push-fresh-objects-onto-a-global-array"
-                 "map-with-string-keys-then-pushes"
-                 "symbol-tostring-literal-across-a-call"
-                 "string-index-concat-split-on-the-eval-stack" ]
-               |> List.map (fun name -> name, HlXfail "not root-caused on the HL tier (observed: TypeError 'Cannot read properties of ...' under setGcStressInterval)")
+        // Eight gc-stress cases that were expected failures here ("not root-caused") pass
+        // since the result of an inline-cache property read is a GC root and the IC miss
+        // and the arithmetic slow paths publish the function's roots (LowCodeGen:
+        // "A property read through an inline cache is a safepoint", genArithSlowWithConversion).
+        yield! [ "operands-converted-by-valueof-that-collects" ]
+               |> List.map (fun name -> name, HlXfail "this tier's arithmetic does not reach a user valueOf on an object literal (`o+p` gives '[object Object][object Object]', `o*p` NaN; the toString conversions `s+q`, `q+s` are right), so four of the seven checks fail in every iteration (observed: got '240'). The rooting of the operands is still exercised by the toString half.")
+        yield! [ "symbol-tostring-literal-across-a-call" ]
+               |> List.map (fun name -> name, HlXfail "not root-caused on the HL tier (observed under setGcStressInterval: got 'Symbol(d0)Symbol(d599):2' - two of the 600 strings are wrong; the other LowJsOp slow paths (relational, equality, negate) and the IC accessor path still keep operands in plain pushes)")
         yield! [ "computed-keys-get-set-delete" ]
                |> List.map (fun name -> name, HlXfail "'delete o[k]' is not supported on the HL tier (observed: Invalid primop: LowBuiltin \"obj_delete_by_key\" with 2 args)")
         yield! [ "let-captured-per-iteration" ]
@@ -975,7 +1054,6 @@ module HlTierExpectations =
                  "keys-of-array-with-props"
                  "map-and-set-constructors-use-iteration-protocol"
                  "map-and-set-instance-keys"
-                 "math-functions-coerce-objects"
                  "object-valueof-in-arithmetic"
                  "reflect-ownkeys-strings-then-symbols"
                  "relational-and-equality-with-objects"
@@ -1035,8 +1113,6 @@ module HlTierExpectations =
                  "generator-and-yield-star-with-symbol-shadowed"
                  "spread-arguments-containing-yield" ]
                |> List.map (fun name -> name, HlXfail unsupportedSuspension)
-        yield! [ "for-in-and-destructuring-defaults-with-patched-object-keys" ]
-               |> List.map (fun name -> name, HlXfail "order-dependent on this tier: in a full run `q = null; q ??= 8` leaves q null (got 'ab:567null:0'); the case passes when its category runs alone (SUSPEND_CATEGORY=shadowed-intrinsics), so the state comes from a case before the category. Loose `== null`, which this tier lowers `??` to, is the suspect (see the two skips below). Not root-caused.")
         yield! [ "optional-call-function-call-patched"
                  "optional-call-callee-with-own-call-property" ]
                |> List.map (fun name -> name, HlSkip "segfault (exit 139) on the HL tier: `f == null` with f a function crashes (`(function(t){ var f=t.m; return f==null?undefined:5 })(o)` alone does), which the `o.m?.()` desugar evaluates. The unmodified tree crashes in the first of these cases too.")
@@ -1047,13 +1123,12 @@ module HlTierExpectations =
                |> List.map (fun name -> name, HlXfail "a property read on a fresh object literal (`var l={}.propertyIsEnumerable` alone) throws 'Cannot read properties of undefined' on this tier before either method is reached")
         yield! [ "same-named-accessor-on-many-objects"
                  "class-expression-accessors-evaluated-many-times"
-                 "many-accessors-on-one-object" ]
+                 "many-accessors-on-one-object"
+                 "two-hundred-accessors-on-one-object"
+                 "accessor-pair-defined-and-described-across-collections" ]
                |> List.map (fun name -> name, HlXfail "accessor properties are not invoked by this tier's property reads and writes (defineProperty with get/set, then `o.v=1; o.v` gives undefined) - the same gap as the object-literal-accessors cases")
         yield! [ "array-push-across-layout-boundary" ]
-               |> List.map (fun name -> name, HlXfail "not the array: the pushes, map, slice and for-of across 65,535 all pass on this tier. The case sums the elements, and an integer sum that passes 2^31 throws a bare Error on this tier (`var s=0; for(var i=0;i<70000;i++) s+=i` alone does, 23,171 iterations do not) - which is what 'push past 65,535 throws on the HL tier' was")
-        yield! [ "array-layout-boundary-65535"
-                 "array-length-assignment" ]
-               |> List.map (fun name -> name, HlXfail "this tier has its own array `length` store, which still keeps only 16 bits (`b.length=70000` reads back 4464); the baseline path (obj_set_prop) is the one fixed")
+               |> List.map (fun name -> name, HlXfail "two gaps of this tier, neither in the pushes: (1) `a.length` read through the inline cache returns the 16-bit header field, which is the sentinel 65535 for an array in the large layout (observed: '65535 65535 ...' for lengths 65531..65545); (2) an integer sum that leaves the small-integer range (2^28; `var s=0; for(var i=0;i<70000;i++) s+=i`, 23,171 iterations do not) becomes a heap number, and this tier's `+` then concatenates number and integer as strings (observed: '268436035231712317223173...'; the same gap as number-literal-followed-by-member-dot). It used to throw a bare Error at that point instead. The case takes about 14 s here because of the string it builds.")
       ]
 
     let private byName = lazy (Map.ofList table)
@@ -1095,6 +1170,14 @@ let private restoreScript =
     "if (globalThis.__orig) { globalThis.Promise = __orig.P; Promise.prototype.then = __orig.then; Promise.resolve = __orig.resolve; Array.prototype[Symbol.iterator] = __orig.ai; } 0"
 let private restoreGpScript =
     "if (globalThis.__origGp) { Object.getPrototypeOf(function*(){}).prototype.next = __origGp; } 0"
+
+/// `__keep` is the set of global names that exist when the gate starts;
+/// `releaseCaseGlobalsScript` sets every other global to undefined (the values, not
+/// the bindings: a later case that declares the same name is unaffected).
+let private keepGlobalsScript =
+    "globalThis.__keep = {}; (function(){ var ks = Object.keys(globalThis); for (var i = 0; i < ks.length; i++) __keep[ks[i]] = 1 })(); 0"
+let private releaseCaseGlobalsScript =
+    "if (globalThis.__keep) { (function(){ var ks = Object.keys(globalThis); for (var i = 0; i < ks.length; i++) { var k = ks[i]; if (__keep[k] !== 1) globalThis[k] = undefined } })() } 0"
 
 let private tryRun (code: string) =
     try Js.Program.runToString code |> ignore with _ -> ()
@@ -1265,6 +1348,7 @@ let runAll () : bool =
     printfn "=========================================="
     tryRun snapshotScript
     tryRun snapshotGpScript
+    tryRun keepGlobalsScript
 
     // SUSPEND_PROBE=<file>: run one ad-hoc script under the gate's exact setup and print
     // what it logged (development aid; the table below is not run).
@@ -1297,7 +1381,14 @@ let runAll () : bool =
                 match statusOf k with
                 | Skip reason when not (envOn "SUSPEND_RUN_SKIPPED") -> Skipped reason
                 | status ->
+                    // A gc-stress case does not carry the other cases' garbage. Under the
+                    // stress knob every collection copies the whole live set, and the cases
+                    // before it leave theirs in global variables (6.8 MB by the end of the
+                    // table), so each of the case's several hundred collections cost 12 ms
+                    // instead of 0.6 and the case ran into the execution watchdog. The
+                    // globals created since the gate started are released first.
                     if resetEach then Js.Program.resetEngineForTesting()
+                    elif k.Category = gcStressCategory then tryRun releaseCaseGlobalsScript
                     let obs = withTimeout k.Name timeoutSeconds (fun () -> observeOnTier k)
                     tryRun restoreScript
                     tryRun restoreGpScript
@@ -1353,5 +1444,10 @@ let runAll () : bool =
     // How hard the run exercised the collector (JS_B4_SUSPEND_GC_STRESS=1 forces one
     // collection at every suspend and every resume).
     printfn " minor collections during the run: %d" (Js.Runtime.Builtins.gcMinorCount() - gcCountAtStart)
+    // Entries of the two process-wide side tables at the end of the run (their entries
+    // are GC roots that nothing removes: an ordinary object must not need them).
+    printfn " side tables at the end: accessor-setter overflow=%d dyn-prop=%d"
+        (Js.Runtime.Context.readCtx64 (int Js.Runtime.Context.ContextOffsets.AccessorSetterOverflowCount))
+        (Js.Runtime.Context.readCtx64 (int Js.Runtime.Context.ContextOffsets.DynPropCount))
     printfn "=========================================="
     unexpected = 0 && fail = 0

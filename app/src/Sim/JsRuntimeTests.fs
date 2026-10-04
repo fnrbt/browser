@@ -1718,6 +1718,12 @@ let runAll () =
         "var holder = (function(){ var seed = { v: 5 }; return { x: 10, cold: function(a, b){ return this.x + ':' + a.v + ':' + b.v + ':' + seed.v + ':' + (this === holder) + ':' + (a.keep === holder); } }; })(); var a = { v: 1, keep: holder }; var b = { v: 2 }; holder.cold(a, b)"
         "10:1:2:5:true:true"
 
+    // The completion value is held by managed code while the microtasks run; they
+    // collect twice and reuse the space the value was in.
+    testStrictBaselineV4 "script completion value survives collections in microtasks"
+        "function churn(){var junk=[]; for(var i=0;i<4096;i=i+1) junk.push({v:i}); return junk.length;} var r='res'+(1+1)+'-'+churn(); Promise.resolve().then(function(){ __forceMinorGC(); churn(); __forceMinorGC(); churn(); }); r"
+        "res2-4096"
+
     testPageScript "multiple escaped closures share captured var box"
         "function f(){ var x = 1; function inc(){ x = x + 1; return x; } function get(){ return x; } var o = { inc: inc, get: get }; return o.inc() + ',' + o.get(); } f()"
         "2,2"

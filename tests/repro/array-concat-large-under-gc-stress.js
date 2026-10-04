@@ -1,3 +1,6 @@
+// RESOLVED (gc-stress-2): arr_set relocated a small-layout array into twice its length; from 32,768
+// elements that is a large-layout array, which it then filled through small-layout offsets. concat
+// is back in the conformance case array-layout-boundary-65535.
 // HAND-OVER (GC rooting of the concat builtin; not fixed here).
 // concat of an array in the large layout (>= 65,535 elements) returns the right length but
 // lost elements when collections are forced: the appended elements and the tail of the

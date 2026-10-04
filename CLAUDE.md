@@ -38,35 +38,91 @@ We do NOT follow any ABI (SysV, Windows, etc.). We have our own calling conventi
 
 - Build: `dotnet build app/App.fsproj`
 - Run tests: `dotnet run --project app/App.fsproj -- --test` — runs every suite and prints a gate summary; exit 0 only when all pass.
-  Baseline as of 2026-10-03 (exit 1): sim 258/262, chrome 51/51, dom-fixture 10/13, storage 44/44, jsruntime 431/433.
+  Baseline as of 2026-10-04 (exit 1): sim 258/262, chrome 51/51, dom-fixture 10/13, storage 44/44, jsruntime 432/434.
   A change must not lower any of these. Known failures: 4 CSS layout tests; 3 DOM fixtures for surface the thin DOM dropped
   (TextEncoder & co, getComputedStyle property access, canvas 2D); 2 named-write IC counter tests.
-- JS runtime only: `-- --jsruntime-test` (431/433). Await: `-- --await-deferred-body-test` (16), `-- --await-behaviour-test` (23).
-- Suspension conformance (generators, async, finally, ordinary JS): `-- --suspend-conformance-test` — 621 cases checked against Node
-  (`tools/suspend-conformance-oracle.sh`). Baseline 2026-10-04: pass=581 xfail=40 skipped=0, exit 0. `JS_B4_SUSPEND_GC_STRESS=1` forces a collection at every suspend and resume. An xfail that starts
-  passing fails the gate until its xfail mark is removed; see `docs/SUSPENSION-DESIGN.md`.
+- JS runtime only: `-- --jsruntime-test` (432/434). Await: `-- --await-deferred-body-test` (16), `-- --await-behaviour-test` (23).
+- Suspension conformance (generators, async, finally, ordinary JS): `-- --suspend-conformance-test` — 642 cases checked against Node
+  (`tools/suspend-conformance-oracle.sh`). Baseline 2026-10-04: pass=603 xfail=39 skipped=0, exit 0, about 14 s. Cases of category
+  `gc-stress` run with a collection every 4 KB and poisoning in the ordinary gate; before each of them the gate releases the globals
+  earlier cases created (every stress collection copies the whole live set). `JS_B4_SUSPEND_GC_STRESS=1` forces a collection at every
+  suspend and resume. An xfail that starts passing fails the gate until its xfail mark is removed; see `docs/SUSPENSION-DESIGN.md`.
+  The summary also prints the entry counts of the two process-wide side tables (accessor-setter overflow, dyn-prop); the first must be 0.
 - Tiers: page JS and every `--jsruntime-test` test run on the baseline tier. The HL/CPS tier compiles the runtime (QuoteLang) and
   is exercised for JS only by `SUSPEND_TIER=hl -- --suspend-conformance-test` (each case proved HL-compiled from the compile log;
-  expectations in `HlTierExpectations`: pass=216 xfail=398 skipped=7, exit 0). Generators and async functions are baseline-only:
-  the HL front-end rejects them ("suspendable function on HL tier: unsupported").
-- GC stress gate: `tools/gc-stress-gate.sh [interval]` (default 65536; about 1.5 minutes). It makes sure a runtime snapshot
-  exists WITHOUT the knob, then runs the conformance gate (`SUSPEND_RESET=1`) and `--jsruntime-test` with
-  `JS_GC_STRESS=<bytes>` (a collection every N bytes of allocation, both tiers) and `JS_GC_POISON=1` (the evacuated
-  semispace is overwritten after every collection, so a pointer the collector did not update fails at its first use).
-  The collector is a two-space copier that moves everything: any reference or address that is not in a root set is a bug.
-  KNOWN RED (2026-10-04): at 65536 the conformance leg fails `many-sequential-awaits` and `fifty-suspended-async-functions`
-  - a latent promise/async GC fault (it already failed at 32768-80000 before; allocation timing moved it onto 65536).
-  Do not "fix" it by changing the interval.
-  Expected at 65536: conformance identical to the unstressed gate; jsruntime 384/387 - the two named-write IC counter tests
-  plus `function companion IC caches lazy prototype` (a real stale read in objGetFunctionPrototype, visible only with
-  poisoning; 385/387 with `GC_STRESS_POISON=0`). At 16384 conformance has one failure (`fifty-suspended-async-functions`).
-  NOT clean at 4096: conformance has 6 failures and a crash in the
-  collector's root-frame walk (async / generator / for-of-finally cases), jsruntime 382/387.
-  What keeps runtime code safe: the backend re-derives raw heap addresses across safepoints, never roots a value that is
-  only used as an integer, never collects at `allocPtr()` while an allocation is in progress, and never moves the allocation
-  pointer backwards (compiler/CodeGen/LowCodeGen.fs: "Raw heap addresses across safepoints", "Raw integers are not roots").
-  `JS_GC_RAWPTR_LINT=1` (with `JS_SNAPSHOT_AUTO=0`) lists the addresses it could not handle; `JS_GC_REMAT=0` / `JS_GC_RAWINT=0`
-  switch the two passes off for comparison. Baseline builtin-call words root the frame unless the builtin is registered no-GC.
+  expectations in `HlTierExpectations`: pass=234 xfail=401 skipped=7, exit 0, about 50 s). Generators and async functions are
+  baseline-only: the HL front-end rejects them ("suspendable function on HL tier: unsupported").
+- GC stress gate: `tools/gc-stress-gate.sh [interval]` (default 4096, about 5.5 minutes; 16384 about 2, 65536 about 1.5).
+  It makes sure a runtime snapshot exists WITHOUT the knob, then runs the conformance gate (`SUSPEND_RESET=1`) and
+  `--jsruntime-test` with `JS_GC_STRESS=<bytes>` (a collection every N bytes of allocation, both tiers) and `JS_GC_POISON=1`
+  (the evacuated semispace is overwritten after every collection). Exit 0 = conformance identical to the unstressed gate and
+  jsruntime with no failure other than the IC warm-up counter tests with the right value (the two named-write ones always;
+  at 4096 and below also the computed-write one, because a collection empties every inline cache).
+  Clean at 16384 and 4096 with poisoning. KNOWN RED at 65536: the conformance leg fails
+  `fifty-suspended-generators-under-stress` (first `o.id` undefined) and
+  `accessor-pair-defined-and-described-across-collections` (global `bad` unresolved) - only in a run that includes
+  `many-accessors-on-one-object` before them (`SUSPEND_FROM=617` fails, `=618` passes, each case alone passes), so state
+  that survives the per-case engine reset; the first of the two fails the same way on ac66a969. Not root-caused. Below that: 1024 needs raised case time limits; 256 fails during runtime
+  start-up, in managed bootstrap code that holds a JS value across a call into JIT code (not fixed).
+  NEVER let the first run after a build be a stressed one: the snapshot is keyed on the sources, so that run would build it
+  under the knob (run `SUSPEND_FILTER=__no_case__ ... --suspend-conformance-test` once first; the gate scripts do).
+  Do not edit a snapshot-keyed source file (js/Runtime, js/Compile/Compile.fs, compiler/...) while the gate runs.
+- GC trap mode: `tools/gc-trap.sh <interval> <app args>` (e.g. `SUSPEND_PROBE=x.js tools/gc-trap.sh 1024 --suspend-conformance-test`;
+  interval 0 = no forced collections, natural ones only).
+  `JS_GC_POISON=2` makes the evacuated semispace inaccessible (mprotect from the collector, Linux only), so the first READ OR
+  WRITE through a pointer the collector did not update faults at the instruction that holds it; `tools/gcfault` reports the
+  instruction pointer, registers, context and frame chain, and the script maps them to JIT symbols and disassembles the
+  faulting function (`JS_SNAPSHOT_AUTO=0` gives symbols for runtime builtins and adapters too). Use this, not poisoning, to
+  find the cause of a stress failure. It does not see a stale VALUE that is only moved around and stored (after the next
+  collection it points at some other live object: "the slot holds another object"); for those, check the value against the
+  current semispace at the store. `JS_GC_REMAT_DUMP=<function>` prints a builtin's LowIR one node per line with what the
+  safepoint passes classified; `JS_GC_ROOT_TRACE_FUNC=<function>` prints the roots at each of its safepoints.
+- Small-heap gate: `tools/gc-small-heap-gate.sh` (7 scripts, 4 MB heap via `JS_HEAP_SIZE_MB=4`, cold start each, about 8
+  minutes). A full nursery must collect at every allocation site. A single allocation larger than the heap can hold (an
+  array, a long string: AllocBytes) throws a catchable RangeError; live data that does not fit in a semispace, or an
+  unchecked object that ran past the semispace, ends the process with `FATAL: JS heap out of memory: ...` (exit 134, the
+  message names the site and, for an object the collector could not copy, its header words) - never a write past the heap.
+- The collector is a two-space copier that moves everything: any reference or address that is not in a root set is a bug.
+  A collection costs time proportional to the live set (the card table is cleared over its dirty range only).
+  What keeps code safe, and how each rule is enforced:
+  * Optimizing tier / runtime builtins (compiler/CodeGen/LowCodeGen.fs). By construction: raw heap addresses are re-derived
+    across safepoints ("Raw heap addresses across safepoints" - the heap base and allocation pointer read through the context
+    count as such); a value is a root if it is a 32-bit load (also in its widened form `int64 (load32i ..)`), or is
+    dereferenced (`x + heapBase`), stored into an object or into a context root slot, loaded from a context root slot, or
+    passed where a root is required ("references by use"); a join (`if`/loop variable) is a root when a value that is
+    certainly a JS value flows into it; a value with integer-only uses is never a root (a 64-bit store into a context root
+    slot is a JS-value use). A `try` keeps its saved registers in a root frame and restores the root-frame chain in the
+    handler. In JS code of this tier an inline-cache property read and the arithmetic slow paths (`+ - * / %`) publish the
+    function's root frame and keep their operands in a counted root frame; the other LowJsOp slow paths (relational,
+    equality, negate) and the IC accessor path do NOT yet.
+    By declaration + lint: a reference parameter that a builtin only passes on is listed in
+    `referenceParameterDeclarations` (js/Runtime/Builtins.fs). `JS_GC_RAWPTR_LINT=1 JS_SNAPSHOT_AUTO=0` prints
+    `[gc-rawptr-lint]` (addresses with no known base: 4 sites in js_object_get_own_property_descriptor) and
+    `[gc-unrooted-lint]` (values of unknown kind live across a safepoint: the audit list for new builtins).
+    `JS_GC_REMAT=0` / `JS_GC_RAWINT=0` / `JS_GC_KNOWNREFS=0` / `JS_GC_ARGS_AREA_FRAME=0` switch one rule off for comparison
+    (with `JS_SNAPSHOT_AUTO=0`, or the snapshot's builtins are used as they are).
+  * QuoteLang closures (compiler/QuoteLang/Compile.fs, "Raw captures"): a captured variable lives in a traced 32-bit
+    environment slot, so an escaping closure that captures a variable whose F# type is not a JS value is a compile-time
+    error naming both. Capture `JsHeap.int i` / `JsHeap.bool b` and untag inside. `QL_RAW_CAPTURE_REPORT=1` lists all.
+  * Allocation limits. `AllocEnd` is 64 KB below the end of the semispace (`Context.nurseryReserveBytes`), so an allocation
+    site that only checks "pointer below limit" (or, in hand-written builtins, does not check) cannot run past the heap with a
+    small object; the collector stops the process when less than the reserve is free after a collection. Allocations of
+    unbounded size (Arr.create, Str.create, Str.sub, argument lists) check their size, and after collecting check it against
+    the real end. Still unchecked and unbounded (they end the process if they overrun): the hand-written `allocPtr()`
+    builders in js/Runtime/BuiltinRegistry.fs - array default stringification in js_add_value_to_string, object and
+    property-array growth.
+  * Baseline tier (js/Compile/BaselineV4.fs). Every inline bump allocation has a limit check and a collecting slow path;
+    the eval stack, env, rooted locals and `this` are in the frame's root frame; at function entry the caller-pushed
+    arguments are published in an argument-area root frame (kind -2). Builtin-call words root the frame unless the builtin
+    is registered no-GC.
+  * Hand-assembled adapters (js/Compile/Compile.fs): "GC roots of the hand-assembled JS-call adapters". By convention: a JS
+    value is read from the frame after the last call, never carried across one in a register or plain stack slot.
+  * Managed code: a JS value held across a call into JIT code must sit in the native root table
+    (`Js.Runtime.Roots.pushTemporaryRoots`). By convention only; this is what fails at interval 256.
+  * Side tables. An object's setters live in its hidden storage, which grows; the process-wide accessor-setter overflow
+    table remains only for a target that is not an object or function and for a full hidden-shape table. The dyn-prop
+    table (expando properties on RegExp objects) is bucketed by name alone and its entries are GC roots that are never
+    removed: it leaks and is quadratic in the number of objects that use one name (not fixed).
 - FCS (F# through the JIT backend): `experiments/fcs-renderer/sweep.sh` — must report 0 WRONG.
   The backend is generic: F#-specific builtins, inline emitters and optimizer passes live in `compiler/FSharp/` and
   `js/FSharpRuntime/` (separate assemblies the JS engine does not reference) and are installed by the F# compiler and

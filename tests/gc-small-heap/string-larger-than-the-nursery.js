@@ -1,0 +1,1 @@
+var s='x', r=[]; try{ for(var i=0;i<23;i++){ s=s+s } r.push('made') }catch(e){ r.push((e instanceof RangeError)+'') } r.push(s.length<=1048576); var t=''; for(var j=0;j<2000;j++){ t='k'+j } r.push(t); log(r.join(':'))
