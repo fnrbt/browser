@@ -795,6 +795,32 @@ let cases : Case list =
     // ([[Set]], so an accessor on Object.prototype intercepts the copy; the spec says
     // CreateDataProperty), and `new.target` is still desugared to `this.constructor`
     // (the engine has no new.target).
+
+    // ---- real-site-regressions: reduced from pages that crashed or failed to parse, and
+    // the accessor / array representation limits found with them. Expected values from Node.
+    // react.dev (Google Tag Manager): any fn.toString() was a SIGSEGV (tests/repro/react-dev).
+    c "real-site-regressions" "function-tostring-has-a-receiver" """function Cc(a){return a.toString().indexOf("`")===-1} var f=function(a){return a(1)}; log(typeof f.toString()); log(Cc(f)); log(String(f)===f.toString()); log((f+'')===f.toString()); log(Function.prototype.toString.call(f)===f.toString()); log(f.toString().indexOf('function')===0); var o={toString:Function.prototype.toString}; log(typeof Function.prototype.toString)""" "string,true,true,true,true,true,function"
+    // react.dev (core-js polyfills): `1..toString` was a lexer error.
+    c "real-site-regressions" "number-literal-followed-by-member-dot" """log(1..toString()); log(1.5.toFixed(1)); log(1.+2); log(0..toString()+10.5e1); log(.5+1.); log([1.,2.].join()); log(5..constructor===Number); log(1.e2+1)""" "1,1.5,3,0105,1.5,1,2,true,101"
+    // react.dev (webpack runtime): a destructuring pattern as the first declarator of a classic for.
+    c "real-site-regressions" "classic-for-destructuring-first-declarator" """var e=[[[1,2],3,4]]; for(var[a,o,n]=e[0],i=!0,f=0;f<a.length;f++) log(a[f]+':'+o+':'+n+':'+i); for(let {x,y}={x:1,y:2},k=0;k<2;k++) log(x+y+k); for(const [p,q]=[5,6];;){ log(p+q); break } for(var [u]=[9];u<11;u++) log(u); for(const [r,t] of [[5,6]]) log(r*t); for(var {z} of [{z:'of'}]) log(z)""" "1:3:4:true,2:3:4:true,3,4,11,9,10,30,of"
+    // react.dev (core-js): Object.prototype.propertyIsEnumerable / isPrototypeOf were missing.
+    c "real-site-regressions" "object-prototype-propertyisenumerable-and-isprototypeof" """var l={}.propertyIsEnumerable; log(l.call({1:2},1)); log(l.call([1],'length')); log({a:1}.propertyIsEnumerable('a')); log({}.propertyIsEnumerable('toString')); var h={}; Object.defineProperty(h,'x',{value:1,enumerable:false}); log(h.propertyIsEnumerable('x')); function A(){} var a=new A(); log(A.prototype.isPrototypeOf(a)); log(Object.prototype.isPrototypeOf(a)); log(Array.prototype.isPrototypeOf(a)); log(Object.prototype.isPrototypeOf(1)); log(Function.prototype.isPrototypeOf(A)); var k=[]; for(var q in {x:1}) k.push(q); log(k.join()); log(Object.keys(Object.prototype).length)""" "true,false,true,false,false,true,true,false,false,true,x,0"
+    // Same-named accessors on many objects: every definition used to walk one global chain
+    // (quadratic; 4e4 definitions took seconds). Each object keeps its own pair.
+    c "real-site-regressions" "same-named-accessor-on-many-objects" """var N=20000, objs=[]; for(var i=0;i<N;i++){ (function(i){ var o={}; Object.defineProperty(o,'v',{get:function(){return this._v+i}, set:function(x){this._v=x*2}, configurable:true}); objs.push(o) })(i) } var s=0; for(var i=0;i<N;i++){ objs[i].v=1; s+=objs[i].v } log(s); log(objs[7].v+':'+objs[19999].v+':'+Object.keys(objs[3]).join()); Object.defineProperty(objs[5],'v',{get:function(){return 'g2'}, set:function(x){this.w='s2'+x}, configurable:true}); objs[5].v=4; log(objs[5].v+objs[5].w+':'+objs[6].v)""" "200030000,9:20001:_v,g2s24:8"
+    c "real-site-regressions" "class-expression-accessors-evaluated-many-times" """var last, first; for(var i=0;i<3000;i++){ last=class { m1(){return 1} m2(){return 2} get a(){return this._a} set a(x){this._a=x+i} get b(){return this._b} set b(x){this._b=x*2} }; if(i===0) first=last } var p=new first(), q=new last(); p.a=1; p.b=2; q.a=10; q.b=20; log(p.a+':'+p.b+':'+q.a+':'+q.b+':'+q.m2()+':'+(first.prototype!==last.prototype))""" "3001:4:3010:40:2:true"
+    // More setters than one object's hidden storage holds (16), a getter-only accessor, an
+    // accessor redefined as data, and accessors on a function and through a prototype.
+    c "real-site-regressions" "many-accessors-on-one-object" """var o={}, n=40; for(var i=0;i<n;i++){ (function(i){ Object.defineProperty(o,'p'+i,{get:function(){return this['_'+i]}, set:function(x){this['_'+i]=x+i}, configurable:true, enumerable:true}) })(i) } for(var i=0;i<n;i++) o['p'+i]=100; var s=0; for(var i=0;i<n;i++) s+=o['p'+i]; log(s); Object.defineProperty(o,'ro',{get:function(){return 'r'}, configurable:true}); o.ro='x'; log(o.ro); Object.defineProperty(o,'p3',{value:'data',writable:true,configurable:true}); o.p3='d2'; log(o.p3+':'+o._3); function F(){} Object.defineProperty(F,'acc',{get:function(){return F._x}, set:function(v){F._x=v+'!'}}); F.acc='f'; log(F.acc); var child=Object.create(o); child.p39=1; log(child.p39+':'+child.hasOwnProperty('_39')+':'+o.p39)""" "4780,r,d2:103,f!,40:true:139"
+    // Arrays across the small/large layout boundary (65,535 elements). `length = n` used to
+    // write 16 bits of n and allocate nothing; shrinking then growing re-exposed old elements.
+    // concat over the same boundary is correct here but loses elements when collections are
+    // forced (tests/repro/array-concat-large-under-gc-stress.js); it joins this case when fixed.
+    c "real-site-regressions" "array-layout-boundary-65535" """function edge(n){ var r=[]; var a=new Array(n); r.push(a.length); a[n-1]='z'; a[0]='a'; r.push(a[n-1]+a[0]+(a[n-2]===undefined)); a.push('p'); a.push('q'); r.push(a.length+':'+a[n]+a[n+1]); var s=a.slice(n-2); r.push(s.length+':'+s.join('|')); r.push(a.slice(-3,-1).join('|')); var t=[], k=0; for(var v of a){ if(k>=n-1) t.push(v); k++ } r.push(k+':'+t.join('')); a.length=n-1; r.push(a.length+':'+(a[n-1]===undefined)+':'+a[0]); a.length=n+5; r.push(a.length+':'+(a[n+4]===undefined)+':'+(a[n-1]===undefined)); var f=new Array(n+1).fill(7); r.push(f.length+':'+f[n]+f[0]); var b=[]; b.length=n+3; r.push(b.length+':'+(b[n+2]===undefined)); b[n+2]=1; r.push(b.length+':'+b[n+2]); var d=[]; d[n]=5; r.push(d.length+':'+d[n]+':'+(d[n-1]===undefined)); r.push(a.indexOf('a')+':'+a.pop()+':'+a.length); return r.join(' ') } log(edge(65534)); log(edge(65535)); log(edge(65536))""" "65534 zatrue 65536:pq 4:|z|p|q z|p 65536:zpq 65533:true:a 65539:true:true 65535:77 65537:true 65537:1 65535:5:true 0:undefined:65538,65535 zatrue 65537:pq 4:|z|p|q z|p 65537:zpq 65534:true:a 65540:true:true 65536:77 65538:true 65538:1 65536:5:true 0:undefined:65539,65536 zatrue 65538:pq 4:|z|p|q z|p 65538:zpq 65535:true:a 65541:true:true 65537:77 65539:true 65539:1 65537:5:true 0:undefined:65540"
+    c "real-site-regressions" "array-push-across-layout-boundary" """var a=[]; for(var i=0;i<65530;i++) a.push(i); var out=[]; for(var i=65530;i<65545;i++){ a.push(i); out.push(a.length) } log(out.join(' ')); log(a[65534]+':'+a[65535]+':'+a[65544]+':'+a[0]); var s=0; for(var v of a) s+=v; log(s); var m=a.map(function(x){return x+1}); log(m.length+':'+m[65544]); log(a.slice(65533,65537).join('|'))""" "65531 65532 65533 65534 65535 65536 65537 65538 65539 65540 65541 65542 65543 65544 65545,65534:65535:65544:0,2148040740,65545:65545,65533|65534|65535|65536"
+    c "real-site-regressions" "array-length-assignment" """var g=[1,2,3]; g.length=1; g.length=3; log(g.length+':'+(g[2]===undefined)+':'+g.join('|')); var b=[]; b.length=70000; log(b.length+':'+(b[69999]===undefined)); b[69999]='e'; b.length=5; b.length=70000; log((b[69999]===undefined)+':'+b.length); try{ b.length=-1; log('no') }catch(e){ log('threw') } log(b.length); var h=[1,2,3,4]; h.length=2; h.push(9); log(h.join()); h.length=0; log(h.length+':'+(h[0]===undefined)); var q=[1]; q.length=3; log(q.length+':'+q.hasOwnProperty(1)+':'+q.indexOf(undefined)+':'+Object.keys(q).join())""" "3:true:1||,70000:true,true:70000,threw,70000,1,2,9,0:true,3:false:-1:0"
+    // END real-site-regressions
   ]
 
 /// Expectations of the HL/CPS tier (`SUSPEND_TIER=hl`), kept apart from the case table: the
@@ -1014,6 +1040,20 @@ module HlTierExpectations =
         yield! [ "optional-call-function-call-patched"
                  "optional-call-callee-with-own-call-property" ]
                |> List.map (fun name -> name, HlSkip "segfault (exit 139) on the HL tier: `f == null` with f a function crashes (`(function(t){ var f=t.m; return f==null?undefined:5 })(o)` alone does), which the `o.m?.()` desugar evaluates. The unmodified tree crashes in the first of these cases too.")
+        // ---- real-site-regressions: gaps of the HL tier itself (each reduced on that tier). ----
+        yield! [ "number-literal-followed-by-member-dot" ]
+               |> List.map (fun name -> name, HlXfail "the literals lex correctly; this tier's `+` concatenates a non-integer number with an integer as strings (`0.5+1` alone gives '0.51'); observed: got '1,1.5,3,0105,0.51,1,2,true,101'")
+        yield! [ "object-prototype-propertyisenumerable-and-isprototypeof" ]
+               |> List.map (fun name -> name, HlXfail "a property read on a fresh object literal (`var l={}.propertyIsEnumerable` alone) throws 'Cannot read properties of undefined' on this tier before either method is reached")
+        yield! [ "same-named-accessor-on-many-objects"
+                 "class-expression-accessors-evaluated-many-times"
+                 "many-accessors-on-one-object" ]
+               |> List.map (fun name -> name, HlXfail "accessor properties are not invoked by this tier's property reads and writes (defineProperty with get/set, then `o.v=1; o.v` gives undefined) - the same gap as the object-literal-accessors cases")
+        yield! [ "array-push-across-layout-boundary" ]
+               |> List.map (fun name -> name, HlXfail "not the array: the pushes, map, slice and for-of across 65,535 all pass on this tier. The case sums the elements, and an integer sum that passes 2^31 throws a bare Error on this tier (`var s=0; for(var i=0;i<70000;i++) s+=i` alone does, 23,171 iterations do not) - which is what 'push past 65,535 throws on the HL tier' was")
+        yield! [ "array-layout-boundary-65535"
+                 "array-length-assignment" ]
+               |> List.map (fun name -> name, HlXfail "this tier has its own array `length` store, which still keeps only 16 bits (`b.length=70000` reads back 4464); the baseline path (obj_set_prop) is the one fixed")
       ]
 
     let private byName = lazy (Map.ofList table)
