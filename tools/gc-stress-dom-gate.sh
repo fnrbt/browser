@@ -5,7 +5,7 @@
 # with JS_GC_STRESS=<interval> JS_GC_POISON=1 - and compared verdict by verdict.
 # These suites have known failures of their own (CLAUDE.md), so the gate is the
 # DIFFERENCE: exit 0 means the stressed run produced the same sequence of PASS / FAIL
-# lines and the same summary as the unstressed one.
+# lines as the unstressed one (and the same exit code).
 #
 #   tools/gc-stress-dom-gate.sh            # interval 65536
 #   tools/gc-stress-dom-gate.sh 4096
@@ -25,9 +25,14 @@ run() { systemd-run --user --scope -q -p MemoryMax=8G -p MemorySwapMax=0 timeout
 # The verdict lines of a suite log: bare PASS / FAIL lines (the dombridge suites print
 # one per test, in order), named "  <test>   PASS|FAIL|ERROR" lines and the summaries.
 # Addresses and timings are not part of a verdict.
+# An IC warm-up counter test (--chrome-jsruntime-test runs the jsruntime suite) asserts
+# an upper bound on slow-path calls; a collection empties every inline cache, so under
+# stress the bound is exceeded while the VALUE is right ("expected X, got X; ic_slow_get=").
+# Such a line counts as a pass in both runs, as in tools/gc-stress-gate.sh; the
+# "Results:" totals are not compared for the same reason (every test line is).
 verdicts() {
-  grep -a '^PASS$\|^FAIL\|^ERROR\|  PASS$\|  FAIL\|  ERROR\| Results: ' "$1" \
-    | sed -E 's/0x[0-9A-Fa-f]+/0x?/g; s/[0-9]+(\.[0-9]+)? ?ms/?ms/g' | cut -c1-240
+  grep -a '^PASS$\|^FAIL\|^ERROR\|  PASS$\|  FAIL\|  ERROR' "$1" \
+    | sed -E 's/^(.*)FAIL: expected (.*), got \2; ic_slow_get=.*$/\1PASS/; s/0x[0-9A-Fa-f]+/0x?/g; s/[0-9]+(\.[0-9]+)? ?ms/?ms/g' | cut -c1-240
 }
 status=0
 for suite in $SUITES; do

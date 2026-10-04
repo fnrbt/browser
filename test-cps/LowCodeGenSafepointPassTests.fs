@@ -251,6 +251,27 @@ let private testHeapNodeOperandsAreReferences () =
     require (mask = [| true; false |]) (sprintf "direct-call function: expected the environment rooted and the count not, got %A" mask)
     pass "heap load / heap store object operands are references (closure environments)"
 
+/// A packed aggregate's constructor operands are roots only where the constructor's
+/// field root mask says the field is traced. f(count, text) builds a record with a raw
+/// int field and a reference field (mask 0b10) after an allocation: the count must
+/// stay an integer (it is also compared), the text is a root. With every operand a
+/// root, a loop counter stored in an exception record was "forwarded" by the first
+/// collection that found it equal to an object's heap offset.
+let private testAggregateOperandsFollowTheFieldRootMask () =
+    let body ctor =
+        LetAllocPtr(10,
+            LetPrim(11, LowOp (ICmp(W32, Lt)), [Vreg 0; Lit 100L],
+                LetFSharpPackedAggregate(12, ctor, [Vreg 0; Vreg 1],
+                    Return(Vreg 12))))
+    let maskOf ctor =
+        let prog = { Functions = [ func "make_record$1" 2 (body ctor) ]; Main = Return(Lit 0L) }
+        Js.IR.LowCodeGen.paramRootsForTesting (registry ()) prog "make_record$1"
+    let masked = maskOf "fsharp_record_new:Test.Rec:gc=2"
+    require (masked = [| false; true |]) (sprintf "mask 0b10: expected only the reference field's operand rooted, got %A" masked)
+    let unmasked = maskOf "fsharp_record_new:Test.Rec"
+    require (unmasked = [| true; true |]) (sprintf "no mask: every operand is a root, got %A" unmasked)
+    pass "packed aggregate operands are roots only for traced fields"
+
 let private testParameterRootMask () =
     let hb = ctxHeapBaseAddr ()
     // An int64-style builtin: f(obj, proto, hash). obj is dereferenced after an
@@ -315,6 +336,7 @@ let runAll () =
           "raw integers / context heap base", testRawIntegerRefinementSeesContextHeapBase
           "known references", testKnownReferences
           "heap node operands", testHeapNodeOperandsAreReferences
+          "aggregate operand roots", testAggregateOperandsFollowTheFieldRootMask
           "parameter root mask", testParameterRootMask
           "real collection", testAddressSurvivesARealCollection ]
     let mutable failures = 0
