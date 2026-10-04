@@ -90,7 +90,7 @@ let private buildModule () : C.Module =
             [ C.SSet(acc, C.EIntrinsic(FloatAdd, [C.EVar acc; rawFloat 1L]))
               C.SSet(lst, C.EJsNewArray [C.EVar acc]) ],
             C.THalt C.EUndefined)
-    let workerDef : C.FunDef = { Name = worker; Params = []; Rest = None; Body = workerBody }
+    let workerDef : C.FunDef = { Name = worker; Params = []; Rest = None; Conv = Js.IR.Ident.FunConv.plain; Body = workerBody }
     let body =
         C.TSeq(
             [ C.SSet(acc, C.EIntrinsic(FloatAdd, [C.EVar acc; rawFloat 10L]))

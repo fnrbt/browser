@@ -7504,7 +7504,7 @@ and private lowerComputationLetOrUse (env: LowerEnv) (resultExpr: HL.Expr) expr 
                                 else
                                     lowerExprWithBindingExpectedShape bodyEnv fn fn.Body)
                     sourceIdent fn.Name,
-                    fn.Params |> List.map sourceIdent,
+                    HL.Params.plain (fn.Params |> List.map sourceIdent),
                     None,
                     loweredBody.Expr)
             let loweredRest = lowerBindings envWithFunctions rest
@@ -8296,7 +8296,7 @@ and private lowerForIntegerRange env expr =
 and private lowerLambda env expr =
     let fnId, paramIds, body = lowerLambdaFunction env "lambda" expr
     {
-        Expr = HL.LetRec([(fnId, paramIds, None, body)], HL.Var fnId)
+        Expr = HL.LetRec([(fnId, HL.Params.plain paramIds, None, body)], HL.Var fnId)
         Shape = UnknownValue
     }
 
@@ -8429,7 +8429,7 @@ and private lowerLambdaFunction env prefix expr =
 and private lowerMatchLambda env expr =
     let fnId, paramIds, body = lowerMatchLambdaFunction env "match_lambda" expr
     {
-        Expr = HL.LetRec([(fnId, paramIds, None, body)], HL.Var fnId)
+        Expr = HL.LetRec([(fnId, HL.Params.plain paramIds, None, body)], HL.Var fnId)
         Shape = UnknownValue
     }
 
@@ -9007,7 +9007,7 @@ and private lowerLetOrUseWithExpectedResultShape env expectedResultShape expr =
                                     else
                                         lowerExprWithBindingExpectedShape bodyEnv fn fn.Body)
                         sourceIdent fn.Name,
-                        fn.Params |> List.map sourceIdent,
+                        HL.Params.plain (fn.Params |> List.map sourceIdent),
                         None,
                         loweredBody.Expr))
             let loweredRest = lowerBindings envWithFunctions rest
@@ -14384,7 +14384,7 @@ and private lowerApplicationWithExpectedResultShape env expectedResultShape expr
     let isEarlyListOrSeqMapApplication =
         shouldLowerResolvedFSharpCollectionOp FSharpCollectionMap callee
         || shouldLowerResolvedFSharpCollectionOp FSharpCollectionMapi callee
-    let emptyLambdaBindings : (Js.IR.Ident.Ident * Js.IR.Ident.Ident list * Js.IR.Ident.Ident option * HL.Expr) list = []
+    let emptyLambdaBindings : (Js.IR.Ident.Ident * HL.Params * Js.IR.Ident.Ident option * HL.Expr) list = []
     let lambdaBindings, loweredArgs =
         profileFSharpLowerExprCase "App.lower-args" (fun () ->
             if shouldLowerPipeOperator FSharpCorePipeRight
@@ -14422,11 +14422,11 @@ and private lowerApplicationWithExpectedResultShape env expectedResultShape expr
                                     lowerLambdaFunctionWithParamShapesAndBodyShape env "lambda_arg" paramShapes (Some expectedReturnShape) (stripValueWrapper argExpr)
                                 let paramIds = paramInfos |> List.map (fun (_, paramId, _, _) -> paramId)
                                 let returnShape = mergeValueShape expectedReturnShape bodyShape
-                                (fnId, paramIds, None, body) :: bindingsRev,
+                                (fnId, HL.Params.plain paramIds, None, body) :: bindingsRev,
                                 { Expr = HL.Var fnId; Shape = FunctionValue(paramShapes, returnShape) } :: argsRev
                             | "MatchLambda" ->
                                 let fnId, paramIds, body = lowerMatchLambdaFunction env "match_lambda_arg" (stripValueWrapper argExpr)
-                                (fnId, paramIds, None, body) :: bindingsRev,
+                                (fnId, HL.Params.plain paramIds, None, body) :: bindingsRev,
                                 { Expr = HL.Var fnId; Shape = UnknownValue } :: argsRev
                             | _ ->
                                 bindingsRev, lowerExprWithShape env argExpr :: argsRev)
@@ -16694,7 +16694,7 @@ and private lowerExprWithExpectedShape env expectedShape expr =
             lowerLambdaFunctionWithParamShapesAndBodyShape env "expected_lambda" paramShapes (Some expectedReturnShape) expr
         let paramIds = paramInfos |> List.map (fun (_, paramId, _, _) -> paramId)
         {
-            Expr = HL.LetRec([(fnId, paramIds, None, body)], HL.Var fnId)
+            Expr = HL.LetRec([(fnId, HL.Params.plain paramIds, None, body)], HL.Var fnId)
             Shape = FunctionValue(paramShapes, mergeValueShape expectedReturnShape bodyShape)
         }
     | RecordValue recordName, "Record"
@@ -19382,7 +19382,7 @@ let private lowerEnvSemanticConstants typeShapes =
     |> Map.fold (fun acc key value -> Map.add key value acc) externalEnumConstantValues
 
 let private addLiteralStringMapLookupHelper
-    (functions: ResizeArray<Ident.Ident * Ident.Ident list * Ident.Ident option * HL.Expr>)
+    (functions: ResizeArray<Ident.Ident * HL.Params * Ident.Ident option * HL.Expr>)
     topName
     expr
     shape =
@@ -19399,7 +19399,7 @@ let private addLiteralStringMapLookupHelper
                     { Expr = HL.Var keyId; Shape = StringValue }
                     valueShape
                     entries
-            functions.Add(sourceIdent helperName, [keyId], None, helper.Expr)
+            functions.Add(sourceIdent helperName, HL.Params.plain [keyId], None, helper.Expr)
         let _, valueShape = mapKeyValueShapes shape
         StaticStringMapValue(helperName, valueShape)
     | _, _, _ ->
@@ -19516,7 +19516,7 @@ let private buildHighLang parseTree =
         | _ ->
             topValues <- Map.add binding.Name bindingShape topValues
             let paramIds = binding.Params |> List.map sourceIdent
-            functions.Add(sourceIdent binding.Name, paramIds, None, body)
+            functions.Add(sourceIdent binding.Name, HL.Params.plain paramIds, None, body)
 
     let displayBase =
         constants
@@ -20302,7 +20302,7 @@ let private buildHighLangEntryWith (useTyped: bool) parseTree entryName args =
         | _ ->
             topValues <- Map.add binding.Name bindingShape topValues
             let paramIds = binding.Params |> List.map sourceIdent
-            functions.Add(sourceIdent binding.Name, paramIds, None, body)
+            functions.Add(sourceIdent binding.Name, HL.Params.plain paramIds, None, body)
         bindingSw.Stop()
         if profileBinding then
             eprintfn
@@ -20472,7 +20472,7 @@ let private buildSharedDomApiHighLang parseTree =
             constants <- Map.add binding.Name n constants
         | _ ->
             let paramIds = binding.Params |> List.map sourceIdent
-            functions.Add(sourceIdent binding.Name, paramIds, None, body)
+            functions.Add(sourceIdent binding.Name, HL.Params.plain paramIds, None, body)
 
     if not (functions |> Seq.exists (fun (name, _, _, _) -> Js.IR.Ident.name name = layoutName)) then
         failwith "Shared DOM API smoke requires a top-level layout function"
@@ -23047,7 +23047,7 @@ let private detachChildFromParentIR parent child result =
             HL.IfRawBool(
                 eq parent (intLit 0L),
                 result,
-                HL.LetRec([findPrev, [current], None, findPrevBody], unlink))))
+                HL.LetRec([findPrev, HL.Params.plain [current], None, findPrevBody], unlink))))
 
 let private compileRemoveChildMethod jit =
     let parent = generatedIdent "thisObj"
@@ -23459,7 +23459,7 @@ let private lowerDocumentWorld parseTree =
             constants <- Map.add binding.Name n constants
         | _ ->
             let paramIds = binding.Params |> List.map sourceIdent
-            functions.Add(sourceIdent binding.Name, paramIds, None, body)
+            functions.Add(sourceIdent binding.Name, HL.Params.plain paramIds, None, body)
 
     let layoutName = resolveEntryBindingName rawBindings "layout"
     if not (functions |> Seq.exists (fun (name, _, _, _) -> Js.IR.Ident.name name = layoutName)) then
@@ -34225,7 +34225,7 @@ let private findHighLangFreeVar entryName targetName paths =
             for name, parameters, rest, fnBody in bindings do
                 if targetMatches fnBody then
                     let paramSummary =
-                        parameters
+                        HL.Params.all parameters
                         |> List.map Js.IR.Ident.name
                         |> String.concat ","
                     let restSummary = rest |> Option.map Js.IR.Ident.name |> Option.defaultValue ""
@@ -34340,7 +34340,7 @@ let private listHighLangFunctions entryName filter paths =
                     printfn
                         "hl-function %s params=%d rest=%b freevars=[%s] path=%s"
                         nameText
-                        parameters.Length
+                        (HL.Params.all parameters).Length
                         (Option.isSome rest)
                         (freeVars |> String.concat ",")
                         path

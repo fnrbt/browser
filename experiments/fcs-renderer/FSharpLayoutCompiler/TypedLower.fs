@@ -866,11 +866,11 @@ let rec private lower (env: Env) (expr: FSharpExpr) : HL.Expr =
             List.map2
                 (fun id (v: FSharpMemberOrFunctionOrValue, rhs, _) ->
                     match peelLambdas env (stripDebugPoints rhs) with
-                    | Some(paramIds, bodyExpr) -> id, paramIds, None, bodyExpr
+                    | Some(paramIds, bodyExpr) -> id, HL.Params.plain paramIds, None, bodyExpr
                     | None ->
                         unsupported (sprintf "recursive binding '%s' is not a function" v.CompiledName) e
                         |> ignore
-                        id, [], None, unitLit)
+                        id, HL.Params.plain [], None, unitLit)
                 ids
                 bindings
         HL.LetRec(fns, lower env body)
@@ -1198,7 +1198,7 @@ and private materialiseClosure (env: Env) (fnId: Ident.Ident) (paramIds: Ident.I
                     | _ -> () ]
             |> List.distinct
     match rawFloatCaptures with
-    | [] -> HL.LetRec([ (fnId, paramIds, None, body) ], cont)
+    | [] -> HL.LetRec([ (fnId, HL.Params.plain paramIds, None, body) ], cont)
     | _ ->
         let boxed = rawFloatCaptures |> List.map (fun id -> id, freshIdent "capture")
         // On entry, untag each capture back into the raw f64 the body already expects, rebinding
@@ -1211,7 +1211,7 @@ and private materialiseClosure (env: Env) (fnId: Ident.Ident) (paramIds: Ident.I
                 boxed
                 body
         // Tag each capture in the ENCLOSING scope, before the closure is built.
-        HL.LetRec([ (fnId, paramIds, None, bodyWithRestores) ], cont)
+        HL.LetRec([ (fnId, HL.Params.plain paramIds, None, bodyWithRestores) ], cont)
         |> List.foldBack
             (fun (origId, boxId) acc ->
                 HL.Let([ boxId ], aggregateSlotExprForShape RawFloat64Value (HL.Var origId), acc))
@@ -2852,7 +2852,7 @@ let buildEntryMain (entryName: string) (args: HL.Expr list) : HL.Expr =
     // a function that is never called at any instantiation is never lowered.
     let entryIdent = specializationIdent env (let (_, _, b) = entry.Value in b) entryMfv []
 
-    let loweredFns = ResizeArray<Specialization * (Ident.Ident * Ident.Ident list * 'a option * HL.Expr)>()
+    let loweredFns = ResizeArray<Specialization * (Ident.Ident * HL.Params * 'a option * HL.Expr)>()
     while env.Pending.Count > 0 do
         let spec = env.Pending.Dequeue()
         env.TypeInst <- spec.Inst
@@ -2866,7 +2866,7 @@ let buildEntryMain (entryName: string) (args: HL.Expr list) : HL.Expr =
                 env.Vars[p] <- id
                 id)
         let body = lower env spec.Body
-        loweredFns.Add(spec, (spec.Ident, paramIds, None, body))
+        loweredFns.Add(spec, (spec.Ident, HL.Params.plain paramIds, None, body))
     env.TypeInst <- []
 
     let earlyFns =

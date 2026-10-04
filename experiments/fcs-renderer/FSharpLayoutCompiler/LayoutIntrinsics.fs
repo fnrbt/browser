@@ -1960,7 +1960,7 @@ let emitIgnored value body =
 
 let closureValue prefix paramIds body =
     let fnId = freshIdent prefix
-    HL.LetRec([(fnId, paramIds, None, body)], HL.Var fnId)
+    HL.LetRec([(fnId, HL.Params.plain paramIds, None, body)], HL.Var fnId)
 
 let closureValueWithBindings prefix bindings paramIds body =
     let closure = closureValue prefix paramIds body

@@ -216,7 +216,7 @@ let private testTailLetRecContifies () =
     let r = ("r", 1)
     let expr =
         CpsLetRec(
-            [{ Name = f; Params = [x]; Body = CpsHalt(CpsVar x) }],
+            [{ Name = f; Params = [x]; Conv = Js.IR.Ident.FunConv.plain; Body = CpsHalt(CpsVar x) }],
             CpsLetCont(k, [r], OneShot, CpsHalt(CpsVar r), CpsAppFun(f, [CpsConst 7L], k)))
     let optimized = contify expr
     expect
@@ -234,7 +234,7 @@ let private testNonTailLetRecRejected () =
     let y = ("y", 2)
     let expr =
         CpsLetRec(
-            [{ Name = f; Params = [x]; Body = CpsHalt(CpsVar x) }],
+            [{ Name = f; Params = [x]; Conv = Js.IR.Ident.FunConv.plain; Body = CpsHalt(CpsVar x) }],
             CpsLetCont(
                 k,
                 [r],
@@ -259,11 +259,11 @@ let private testNestedLetRecReferencesAreRenamed () =
     let retArg = ("retArg", 3)
     let fBody =
         CpsLetRec(
-            [{ Name = g; Params = [y]; Body = CpsHalt(CpsVar y) }],
+            [{ Name = g; Params = [y]; Conv = Js.IR.Ident.FunConv.plain; Body = CpsHalt(CpsVar y) }],
             CpsLetCont(k, [z], OneShot, CpsHalt(CpsVar z), CpsAppFun(g, [CpsVar x], k)))
     let expr =
         CpsLetRec(
-            [{ Name = f; Params = [x]; Body = fBody }],
+            [{ Name = f; Params = [x]; Conv = Js.IR.Ident.FunConv.plain; Body = fBody }],
             CpsLetCont(ret, [retArg], OneShot, CpsHalt(CpsVar retArg), CpsAppFun(f, [CpsConst 9L], ret)))
     let optimized = contify expr
     expect

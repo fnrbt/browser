@@ -900,7 +900,7 @@ let private testHighLangDoesNotInferFSharpListWrapperSemantics () =
                     HL.Var listLen)))
     let program callExpr =
         HL.LetRec(
-            [wrapper, [arr], None, wrapperBody],
+            [wrapper, HL.Params.plain [arr], None, wrapperBody],
             HL.Let([listValue], callExpr, listLengthBody))
     let optimize expr =
         withEnv "JS_HL_INLINE_MAX_NODES" "1" (fun () ->
@@ -2417,7 +2417,7 @@ let private testWasmCallHasExplicitSemanticsAndLowersToCoreCall () =
     let arg = src "arg"
     let expr =
         HL.LetRec(
-            [helper, [arg], None, HL.Return [HL.Var arg]],
+            [helper, HL.Params.plain [arg], None, HL.Return [HL.Var arg]],
             HL.WasmCall(HL.Var helper, [intLit 42L]))
     let optimized = Js.IR.HighLangOptimize.optimizeExpr expr
     let fsharpRejects =
@@ -2446,7 +2446,7 @@ let private testWasmSemanticValidationRejectsForeignFrontendNodes () =
     let arg = src "arg"
     let valid =
         HL.LetRec(
-            [helper, [arg], None, HL.Return [HL.Var arg]],
+            [helper, HL.Params.plain [arg], None, HL.Return [HL.Var arg]],
             HL.IfRawBool(
                 HL.Op(ICmp(W64, Eq), [intLit 1L; intLit 1L]),
                 HL.WasmCall(HL.Var helper, [intLit 42L]),
@@ -2498,6 +2498,7 @@ let private testKnownJsClosureVarCallStaysJsSpecific () =
                 [{ Name = helper
                    Params = [src "thisArg"; src "value"]
                    Rest = None
+                   Conv = Js.IR.Ident.FunConv.withThis
                    Body = C.THalt C.EUndefined }],
                 C.TSeq(
                     [C.SLet(captured, C.EFuncAddr helper)],
@@ -2524,8 +2525,7 @@ let private testInternalClosureCallUsesDirectAbiUnderJsConvention () =
         { Functions =
             [{ Name = helper
                Params = [env; arg]
-               HasThisParam = false
-               HasEnvParam = true
+               Conv = { HasThis = false; HasEnv = true }
                Body = L.LHalt(L.LVar arg) }]
           Main =
             L.LLetMakeClosure(
@@ -2564,7 +2564,7 @@ let private testFSharpCallKeepsFSharpSemanticsUntilClosureConversion () =
     let m =
         { HL.Module.Main =
             HL.LetRec(
-                [helper, [arg], None, HL.Return [HL.Var arg]],
+                [helper, HL.Params.plain [arg], None, HL.Return [HL.Var arg]],
                 HL.FSharpCall(HL.Var helper, [intLit 7L])) }
     let core = Js.IR.HLToCore.convert m
     let converted = Js.IR.ClosureConvert.convert core

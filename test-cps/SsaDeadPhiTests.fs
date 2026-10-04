@@ -14,7 +14,7 @@ let private coreBlock id stmts term =
 
 let private construct name params' entry blocks =
     let cfg =
-        buildCFG name params' entry blocks
+        buildCFG name params' Js.IR.Ident.FunConv.plain entry blocks
         |> pruneUnreachable
         |> computePreds
     let dom = computeDominators cfg |> computeDomFrontiers cfg

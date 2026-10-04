@@ -56,6 +56,12 @@ let main argv =
         let result = Js.Program.runHiddenShapeSelfTestForTesting()
         printfn "%s" result
         if result = "41:7:9:41:104:undefined:public:88:public-fn" then 0 else 1
+    elif argv.Length > 0 && argv.[0] = "--call-convention-test" then
+        let result = Js.Program.runCallConventionSelfTestForTesting()
+        printfn "%s" result
+        let passed = result = Js.Program.callConventionSelfTestExpected
+        printfn "call-convention-test: %s" (if passed then "PASS" else sprintf "FAIL (expected %s)" Js.Program.callConventionSelfTestExpected)
+        if passed then 0 else 1
     elif argv.Length > 0 && argv.[0] = "--jsruntime-new-world-test" then
         Js.Program.ensureJitInitialized() |> ignore
         Js.Program.newWorldFromRuntimeImage()
