@@ -38,16 +38,17 @@ We do NOT follow any ABI (SysV, Windows, etc.). We have our own calling conventi
 
 - Build: `dotnet build app/App.fsproj`
 - Run tests: `dotnet run --project app/App.fsproj -- --test` — runs every suite and prints a gate summary; exit 0 only when all pass.
-  Baseline as of 2026-10-04 (exit 1): sim 258/262, chrome 51/51, dom-fixture 10/13, storage 44/44, jsruntime 432/434.
+  Baseline as of 2026-10-04 (exit 1): sim 258/262, chrome 51/51, dom-fixture 10/13, storage 44/44, jsruntime 434/436.
   A change must not lower any of these. Known failures: 4 CSS layout tests; 3 DOM fixtures for surface the thin DOM dropped
   (TextEncoder & co, getComputedStyle property access, canvas 2D); 2 named-write IC counter tests.
-- JS runtime only: `-- --jsruntime-test` (432/434). Await: `-- --await-deferred-body-test` (16), `-- --await-behaviour-test` (23).
+- JS runtime only: `-- --jsruntime-test` (434/436). Await: `-- --await-deferred-body-test` (16), `-- --await-behaviour-test` (23).
 - Suspension conformance (generators, async, finally, ordinary JS): `-- --suspend-conformance-test` — 642 cases checked against Node
   (`tools/suspend-conformance-oracle.sh`). Baseline 2026-10-04: pass=603 xfail=39 skipped=0, exit 0, about 14 s. Cases of category
   `gc-stress` run with a collection every 4 KB and poisoning in the ordinary gate; before each of them the gate releases the globals
   earlier cases created (every stress collection copies the whole live set). `JS_B4_SUSPEND_GC_STRESS=1` forces a collection at every
   suspend and resume. An xfail that starts passing fails the gate until its xfail mark is removed; see `docs/SUSPENSION-DESIGN.md`.
-  The summary also prints the entry counts of the two process-wide side tables (accessor-setter overflow, dyn-prop); the first must be 0.
+  The summary also prints the entry counts of the two process-wide side tables (accessor-setter overflow, dyn-prop); the first
+  must be 2 (two entries of the runtime image: the undefined setters of RegExp.prototype `source` / `flags`; a case must not add one).
 - Tiers: page JS and every `--jsruntime-test` test run on the baseline tier. The HL/CPS tier compiles the runtime (QuoteLang) and
   is exercised for JS only by `SUSPEND_TIER=hl -- --suspend-conformance-test` (each case proved HL-compiled from the compile log;
   expectations in `HlTierExpectations`: pass=234 xfail=401 skipped=7, exit 0, about 50 s). Generators and async functions are
@@ -57,13 +58,17 @@ We do NOT follow any ABI (SysV, Windows, etc.). We have our own calling conventi
   `--jsruntime-test` with `JS_GC_STRESS=<bytes>` (a collection every N bytes of allocation, both tiers) and `JS_GC_POISON=1`
   (the evacuated semispace is overwritten after every collection). Exit 0 = conformance identical to the unstressed gate and
   jsruntime with no failure other than the IC warm-up counter tests with the right value (the two named-write ones always;
-  at 4096 and below also the computed-write one, because a collection empties every inline cache).
-  Clean at 16384 and 4096 with poisoning. KNOWN RED at 65536: the conformance leg fails
-  `fifty-suspended-generators-under-stress` (first `o.id` undefined) and
-  `accessor-pair-defined-and-described-across-collections` (global `bad` unresolved) - only in a run that includes
-  `many-accessors-on-one-object` before them (`SUSPEND_FROM=617` fails, `=618` passes, each case alone passes), so state
-  that survives the per-case engine reset; the first of the two fails the same way on ac66a969. Not root-caused. Below that: 1024 needs raised case time limits; 256 fails during runtime
-  start-up, in managed bootstrap code that holds a JS value across a call into JIT code (not fixed).
+  at 8192 and below also the computed-write one, because a collection empties every inline cache).
+  Green at 4096, 8192, 16384, 32768 and 65536 with poisoning (2026-10-04; 4, 3, 2.5, 2, 2 minutes).
+  KNOWN RED at 2048: jsruntime `strict v4 Symbol runtime stays jit-owned` reports 1 own symbol instead of 2 - a user
+  Symbol used as a property key becomes the string "@@s<heap offset of the symbol>" (js/Runtime/BuiltinRegistry.fs,
+  symbol_to_key and the tag-5 branch of the key conversion), and the collector moves the symbol: after a collection the
+  same symbol is a different key. Not a stress artifact (any page that keeps a Symbol-keyed property across a collection);
+  not fixed. 1024 was not re-run after this. Cold start (JS_SNAPSHOT_AUTO=0) passes in trap mode at 256 and at 1.
+- DOM leg: `tools/gc-stress-dom-gate.sh [interval]` (default 65536, about 2.5 minutes; 4096 about 4) runs
+  `--dombridge-surface-test`, `--dombridge-network-test`, `--chrome-jsruntime-test` and `--dom-fixture-test` without the
+  knob and with `JS_GC_STRESS` + poisoning and compares the PASS / FAIL lines one by one (these suites have known failures:
+  the gate is the difference). Green at 65536 and 4096. `CHROME_TEST_FILTER=<substring>` runs one test of such a suite.
   NEVER let the first run after a build be a stressed one: the snapshot is keyed on the sources, so that run would build it
   under the knob (run `SUSPEND_FILTER=__no_case__ ... --suspend-conformance-test` once first; the gate scripts do).
   Do not edit a snapshot-keyed source file (js/Runtime, js/Compile/Compile.fs, compiler/...) while the gate runs.
@@ -95,6 +100,13 @@ We do NOT follow any ABI (SysV, Windows, etc.). We have our own calling conventi
     handler. In JS code of this tier an inline-cache property read and the arithmetic slow paths (`+ - * / %`) publish the
     function's root frame and keep their operands in a counted root frame; the other LowJsOp slow paths (relational,
     equality, negate) and the IC accessor path do NOT yet.
+    The object operand of a heap-load / heap-store node (`[R14 + ptr + offset]`: closure environments, captured cells)
+    is a reference by use (`JS_GC_HEAPNODE_REFS=0` switches that off). A QuoteLang LOCAL function is a direct-call
+    function whose parameters are not roots by convention, and the backend has no types: QuoteLang stores every
+    parameter whose F# type is a JS value into a context root slot at entry
+    (`RuntimeContextLayout.ReferenceParameterMarkSlot`, never read), which is a JS-value use; a raw int64 / bool
+    parameter stays a non-root. Constructor operands of a packed aggregate are roots only for the fields its root mask
+    marks as traced (an F# `int` stored in an exception record must not become a root).
     By declaration + lint: a reference parameter that a builtin only passes on is listed in
     `referenceParameterDeclarations` (js/Runtime/Builtins.fs). `JS_GC_RAWPTR_LINT=1 JS_SNAPSHOT_AUTO=0` prints
     `[gc-rawptr-lint]` (addresses with no known base: 4 sites in js_object_get_own_property_descriptor) and
@@ -118,7 +130,17 @@ We do NOT follow any ABI (SysV, Windows, etc.). We have our own calling conventi
   * Hand-assembled adapters (js/Compile/Compile.fs): "GC roots of the hand-assembled JS-call adapters". By convention: a JS
     value is read from the frame after the last call, never carried across one in a register or plain stack slot.
   * Managed code: a JS value held across a call into JIT code must sit in the native root table
-    (`Js.Runtime.Roots.pushTemporaryRoots`). By convention only; this is what fails at interval 256.
+    (`Js.Runtime.Roots.pushTemporaryRoots`). By convention - except runtime initialization: the managed bootstrap
+    (js/Runtime/ObjectDef.fs) keeps every object it creates in F# locals between its calls into JIT thunks, so
+    `ensureJitInitialized` runs inside `Builtins.withNoCollection`: the stress knob does not lower the allocation limit in the
+    scope and a collection requested inside it ends the process (`FATAL: ... no-collection scope`). Do not use the scope for
+    code that runs with a page loaded. The DOM bridge exchanges handles, Smis and buffer chain ids with JIT code, not
+    references; `Program.runBits` keeps the completion value in the root table across its diagnostics.
+  * The runtime image (Program.fs captureRuntimeImage / cloneRuntimeImage, and the on-disk snapshot) carries the native
+    tables the heap bytes index: hidden shapes and their transitions, shape transitions, dyn-props, accessor-setter
+    overflow (`Context.captureNativeSideTables`). A world reset that rewinds ShapeCount clears the abandoned shape blocks:
+    the collector treats every descriptor slot of a block below ShapeCount as a root, not only the first PropCount.
+    `JS_RUNTIME_IMAGE_STATS=1` prints the counts at each capture.
   * Side tables. An object's setters live in its hidden storage, which grows; the process-wide accessor-setter overflow
     table remains only for a target that is not an object or function and for a full hidden-shape table. The dyn-prop
     table (expando properties on RegExp objects) is bucketed by name alone and its entries are GC roots that are never
