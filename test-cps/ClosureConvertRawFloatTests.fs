@@ -78,7 +78,6 @@ let rec private walkTerm (exprs: ResizeArray<C.Expr>) (stores: ResizeArray<C.Exp
         funs |> List.iter (fun f -> walkTerm exprs stores f.Body)
         walkTerm exprs stores body
     | C.TTry(b, _, h) -> walkTerm exprs stores b; walkTerm exprs stores h
-    | C.TAwait(e, _, _, k) | C.TYield(e, _, _, k) -> walkExpr exprs e; walkTerm exprs stores k
 
 /// A raw-f64 mutable `acc` and a pointer mutable `lst`, both captured AND mutated by a
 /// local `worker` (so ClosureConvert boxes both), with the body also mutating them.

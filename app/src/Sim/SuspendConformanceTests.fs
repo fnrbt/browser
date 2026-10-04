@@ -10,13 +10,6 @@ module App.Sim.SuspendConformanceTests
 type Status =
     | Run
     | Xfail
-    /// Expected to fail only on the await-OSR path (JS_SUSPEND=osr); under
-    /// JS_SUSPEND=activation the case is Run. Stage S5 deletes the OSR path and
-    /// turns these into plain Run.
-    | XfailOsr
-    /// Never executed on the await-OSR path (it would hang or kill the process
-    /// there); Run under JS_SUSPEND=activation.
-    | SkipOsr of string
     | Skip of string
 
 type Case =
@@ -40,10 +33,6 @@ let private c cat name script expected =
     { Category = cat; Name = name; Status = Run; Script = script; Expected = expected }
 let private x cat name script expected =
     { Category = cat; Name = name; Status = Xfail; Script = script; Expected = expected }
-let private xo cat name script expected =
-    { Category = cat; Name = name; Status = XfailOsr; Script = script; Expected = expected }
-let private so reason cat name script expected =
-    { Category = cat; Name = name; Status = SkipOsr reason; Script = script; Expected = expected }
 let private skip reason cat name script expected =
     { Category = cat; Name = name; Status = Skip reason; Script = script; Expected = expected }
 
@@ -381,40 +370,40 @@ let cases : Case list =
 
     // ---- async functions ----
     c "async" "return-resolves" """async function f(){return 5} f().then(function(v){log('v'+v)})""" "v5"
-    xo "async" "throw-rejects" """async function f(){throw 'bad'} f().then(null,function(e){log('rej '+e)})""" "rej bad"
+    c "async" "throw-rejects" """async function f(){throw 'bad'} f().then(null,function(e){log('rej '+e)})""" "rej bad"
     c "async" "await-non-promise" """async function f(){var x=await 3; log('x='+x); return x+1} f().then(function(v){log(v)})""" "x=3,4"
     c "async" "await-resolved-promise" """async function f(){var x=await Promise.resolve('p'); log(x)} f()""" "p"
     c "async" "await-rejected-caught" """async function f(){try{await Promise.reject('no')}catch(e){log('caught '+e)}} f()""" "caught no"
     c "async" "sequential-awaits" """async function f(){var a=await 1; var b=await (a+1); var c=await (b+1); log(a+'+'+b+'+'+c)} f()""" "1+2+3"
     c "async" "await-in-finally" """async function f(){try{await 1; log('try')}finally{await 2; log('fin')} return 'r'} f().then(log)""" "try,fin,r"
-    xo "async" "await-in-catch" """async function f(){try{throw 'e'}catch(x){var y=await 'in-catch'; log(x+':'+y)}} f()""" "e:in-catch"
-    xo "async" "await-in-call-args" """function g(a,b,c){return a+'/'+b+'/'+c} async function f(){log(g('a', await 'B', 'c'))} f()""" "a/B/c"
+    c "async" "await-in-catch" """async function f(){try{throw 'e'}catch(x){var y=await 'in-catch'; log(x+':'+y)}} f()""" "e:in-catch"
+    c "async" "await-in-call-args" """function g(a,b,c){return a+'/'+b+'/'+c} async function f(){log(g('a', await 'B', 'c'))} f()""" "a/B/c"
     c "async" "await-in-binary-operands" """async function f(){var r=(await 1)+(await 2)*(await 3); log(r)} f()""" "7"
     c "async" "await-in-for-loop" """async function f(){var s=0; for(var i=0;i<3;i++){ s+=await i } log(s)} f()""" "3"
     c "async" "await-in-condition" """async function f(x){ if(await x){ log('yes') } else { log('no') } } f(0)""" "no"
-    xo "async" "await-thenable" """async function f(){var v=await {then(res){res('thenable')}}; log(v)} f()""" "thenable"
-    xo "async" "await-rejecting-thenable" """async function f(){try{ await {then(res,rej){rej('tr')}} }catch(e){log('caught '+e)}} f()""" "caught tr"
+    c "async" "await-thenable" """async function f(){var v=await {then(res){res('thenable')}}; log(v)} f()""" "thenable"
+    c "async" "await-rejecting-thenable" """async function f(){try{ await {then(res,rej){rej('tr')}} }catch(e){log('caught '+e)}} f()""" "caught tr"
     c "async" "async-arrow-block" """var f=async (x)=>{ var y=await x; return y*2 }; f(4).then(log)""" "8"
     c "async" "async-arrow-expression" """var f=async x=>x+1; f(1).then(log)""" "2"
-    xo "async" "async-object-method" """var o={async m(x){ var y=await x; return this.k+y }, k:'K'}; o.m('v').then(log)""" "Kv"
+    c "async" "async-object-method" """var o={async m(x){ var y=await x; return this.k+y }, k:'K'}; o.m('v').then(log)""" "Kv"
     c "async" "async-class-method" """class A{ constructor(){this.n=1} async m(){ await 0; return this.n } } new A().m().then(log)""" "1"
-    xo "async" "this-preserved" """var o={n:'obj', f:async function(){ var before=this.n; await 1; return before+this.n }}; o.f().then(log)""" "objobj"
-    xo "async" "arguments-preserved" """async function f(a,b){ await 1; return a+b+arguments.length } f(1,2,3).then(log)""" "6"
+    c "async" "this-preserved" """var o={n:'obj', f:async function(){ var before=this.n; await 1; return before+this.n }}; o.f().then(log)""" "objobj"
+    c "async" "arguments-preserved" """async function f(a,b){ await 1; return a+b+arguments.length } f(1,2,3).then(log)""" "6"
     c "async" "params-and-locals-preserved" """async function f(a){ var x=a*2; var o={k:x}; await 1; x+=1; await 2; return [a,x,o.k].join('+') } f(5).then(log)""" "5+11+10"
-    xo "async" "closure-captures-across-await" """async function f(){ var fs=[]; for(var i=0;i<3;i++){ await 0; fs.push(function(){return i}) } log(fs.map(function(g){return g()}).join('+')) } f()""" "3+3+3"
+    c "async" "closure-captures-across-await" """async function f(){ var fs=[]; for(var i=0;i<3;i++){ await 0; fs.push(function(){return i}) } log(fs.map(function(g){return g()}).join('+')) } f()""" "3+3+3"
     c "async" "return-await" """async function f(){ return await Promise.resolve('ra') } f().then(log)""" "ra"
     c "async" "nested-async-calls" """async function inner(){ await 1; return 'in' } async function outer(){ var v=await inner(); return v+'-out' } outer().then(log)""" "in-out"
     c "async" "await-promise-all" """async function f(){ var r=await Promise.all([1,Promise.resolve(2),(async function(){await 0;return 3})()]); log(r.join('+')) } f()""" "1+2+3"
-    xo "async" "rest-parameters" """async function f(...r){ await 1; return r.length } f(1,2,3).then(log)""" "3"
+    c "async" "rest-parameters" """async function f(...r){ await 1; return r.length } f(1,2,3).then(log)""" "3"
     c "async" "default-parameters" """async function f(a,b=a+1){ await 0; return a+b } f(1).then(log)""" "3"
     c "async" "await-in-template" """async function f(){ log(`v=${await 'T'}`) } f()""" "v=T"
-    xo "async" "return-in-try-await-in-finally" """async function f(){ try{ return 'tr' }finally{ await 1; log('fin') } } f().then(log)""" "fin,tr"
+    c "async" "return-in-try-await-in-finally" """async function f(){ try{ return 'tr' }finally{ await 1; log('fin') } } f().then(log)""" "fin,tr"
     c "async" "await-in-object-literal" """async function f(){ var o={a:await 1,b:await 2}; log(o.a+o.b) } f()""" "3"
-    xo "async" "for-of-with-await" """async function f(){ var s=[]; for(var v of [1,2,3]){ s.push(await v*2) } log(s.join('+')) } f()""" "2+4+6"
+    c "async" "for-of-with-await" """async function f(){ var s=[]; for(var v of [1,2,3]){ s.push(await v*2) } log(s.join('+')) } f()""" "2+4+6"
     c "async" "rejection-from-awaited-propagates" """async function f(){ await Promise.reject('boom'); log('unreachable') } f().catch(function(e){log('rej '+e)})""" "rej boom"
     c "async" "return-in-try-sync-finally" """async function f(){ try{ return 'tr' }finally{ log('fin') } } f().then(log)""" "fin,tr"
     c "async" "return-in-nested-block-sync-finally" """async function f(x){ try{ if(x){ return 'tr' } }finally{ log('fin') } return 'no' } f(1).then(log)""" "fin,tr"
-    xo "async" "catch-and-rethrow-after-await" """async function f(){ try{ await 1; throw 'a' }catch(e){ await 2; throw e+'b' } } f().catch(log)""" "ab"
+    c "async" "catch-and-rethrow-after-await" """async function f(){ try{ await 1; throw 'a' }catch(e){ await 2; throw e+'b' } } f().catch(log)""" "ab"
 
     // ---- microtask ordering ----
     c "ordering" "two-async-interleave" """async function a(){ log('a1'); await 0; log('a2'); await 0; log('a3') } async function b(){ log('b1'); await 0; log('b2'); await 0; log('b3') } a(); b(); log('sync')""" "a1,b1,sync,a2,b2,a3,b3"
@@ -424,13 +413,13 @@ let cases : Case list =
     c "ordering" "async-return-promise-extra-ticks" """async function f(){ return Promise.resolve('x') } f().then(function(){log('f')}); Promise.resolve().then(function(){log('1')}).then(function(){log('2')}).then(function(){log('3')})""" "1,2,f,3"
     c "ordering" "await-non-promise-one-tick" """async function f(){ await 1; log('f') } f(); Promise.resolve().then(function(){log('t')})""" "f,t"
     c "ordering" "sync-prefix-runs-eagerly" """async function f(){ log('s1'); await 0; log('s2') } log('before'); f(); log('after')""" "before,s1,after,s2"
-    xo "ordering" "rejected-async-vs-then" """async function f(){ throw 'x' } f().catch(function(e){log('c')}); Promise.resolve().then(function(){log('t')})""" "c,t"
-    xo "ordering" "await-thenable-takes-extra-tick" """async function f(){ await {then(r){r(1)}}; log('thenable') } f(); Promise.resolve().then(function(){log('1')}).then(function(){log('2')}).then(function(){log('3')})""" "1,thenable,2,3"
+    c "ordering" "rejected-async-vs-then" """async function f(){ throw 'x' } f().catch(function(e){log('c')}); Promise.resolve().then(function(){log('t')})""" "c,t"
+    c "ordering" "await-thenable-takes-extra-tick" """async function f(){ await {then(r){r(1)}}; log('thenable') } f(); Promise.resolve().then(function(){log('1')}).then(function(){log('2')}).then(function(){log('3')})""" "1,thenable,2,3"
     c "ordering" "three-asyncs-round-robin" """async function w(n){ for(var i=0;i<2;i++){ log(n+i); await 0 } } w('a'); w('b'); w('c')""" "a0,b0,c0,a1,b1,c1"
 
     // ---- shadowed / interfered globals ----
     c "shadowed" "local-Promise-binding" """function main(){ var Promise={}; async function f(){ var x=await 5; log('x='+x); return x } f().then(function(v){log('then '+v)}) } main()""" "x=5,then 5"
-    xo "shadowed" "global-Promise-replaced-after-define" """async function f(){ await 1; log('a'); return 'ret' } var Orig=Promise; globalThis.Promise=function(){ log('FAKE') }; var p=f(); globalThis.Promise=Orig; p.then(log)""" "a,ret"
+    c "shadowed" "global-Promise-replaced-after-define" """async function f(){ await 1; log('a'); return 'ret' } var Orig=Promise; globalThis.Promise=function(){ log('FAKE') }; var p=f(); globalThis.Promise=Orig; p.then(log)""" "a,ret"
     c "shadowed" "Promise-resolve-patched" """var oldResolve=Promise.resolve; Promise.resolve=function(){ log('hijack'); return oldResolve.apply(this,arguments) }; async function f(){ await 1; log('ok') } f()""" "ok"
     c "shadowed" "Promise-prototype-then-patched" """var origThen=Promise.prototype.then; Promise.prototype.then=function(){ log('then-hijack'); return origThen.apply(this,arguments) }; async function f(){ await 1; log('ok') } f()""" "ok"
     c "shadowed" "generator-unaffected-by-array-iterator" """function* g(){ yield 1; yield 2 } var saved=Array.prototype[Symbol.iterator]; Array.prototype[Symbol.iterator]=function(){ log('arr-iter'); return saved.call(this) }; log(all(g()))""" "1+2"
@@ -450,50 +439,50 @@ let cases : Case list =
 
 
     // ---- stage S4: await on activations (expectations from Node) ----
-    xo "mixed" "await-in-for-of-over-generator" """function* g(){ yield 1; yield 2; yield 3 } async function f(){ var s=[]; for(var v of g()){ s.push(await v*10) } return s.join('+') } f().then(log)""" "10+20+30"
-    xo "mixed" "for-of-generator-break-closes-after-await" """function* g(){ try{ yield 1; yield 2; yield 3 }finally{ log('closed') } } async function f(){ for(var v of g()){ await 0; if(v==2) break } log('done') } f()""" "closed,done"
-    xo "mixed" "generator-driven-inside-async" """function* gen(){ var x = yield 1; yield x*2 } async function f(){ var it=gen(); var a=it.next().value; var b=await Promise.resolve(5); var c=it.next(b).value; return a+':'+c } f().then(log); function* g2(){ yield* [1,2] } log(all(g2()))""" "1+2,1:10"
-    xo "mixed" "coroutine-runner-over-generator-of-promises" """function* tasks(){ var a = yield Promise.resolve(1); var b = yield new Promise(function(r){ r(a+1) }); return a+b } async function run(it){ var s=it.next(); while(!s.done){ s=it.next(await s.value) } return s.value } run(tasks()).then(log)""" "3"
-    xo "mixed" "yield-star-and-await-interleaved" """function* inner(){ yield 'i1'; yield 'i2' } function* outer(){ yield* inner(); yield 'o' } async function f(){ var o=[]; for(var v of outer()){ o.push(v); await null } return o.join('+') } f().then(log); log(all(outer()))""" "i1+i2+o,i1+i2+o"
-    xo "mixed" "async-function-inside-generator-body" """function* g(){ var f=async function(x){ await 0; return x*2 }; yield f(1); yield f(2) } var it=g(); Promise.all([it.next().value, it.next().value]).then(function(r){ log(r.join('+')) })""" "2+4"
-    xo "async" "nested-try-catch-finally-return-throw" """async function f(n){ try{ try{ await 0; if(n==1) return 'r1'; if(n==2) throw 't2'; await 0 }catch(e){ log('c '+e); await 0; if(n==2) return 'rc' }finally{ log('if'+n); await 0 } return 'tail' }finally{ log('of'+n) } } f(0).then(log).then(function(){ return f(1) }).then(log).then(function(){ return f(2) }).then(log)""" "if0,of0,tail,if1,of1,r1,c t2,if2,of2,rc"
-    xo "async" "throw-through-finally-with-await-rejects" """async function f(){ try{ try{ await 0; throw 'x' }finally{ await 0; log('fin1') } }finally{ log('fin2') } } f().catch(function(e){ log('rej '+e) })""" "fin1,fin2,rej x"
-    xo "async" "finally-return-overrides-throw-after-await" """async function f(){ try{ await 0; throw 'x' }finally{ await 0; return 'fr' } } f().then(log)""" "fr"
-    xo "async" "await-in-nested-finally-during-return" """async function f(){ try{ try{ return 'v' }finally{ await 0; log('f1') } }finally{ await 0; log('f2') } } f().then(log)""" "f1,f2,v"
-    so "await-OSR path: unbounded microtask loop, then stack overflow kills the process (same on master)" "async" "finally-with-await-break-continue-in-loop" """async function f(){ var o=[]; for(var i=0;i<4;i++){ try{ if(i==1) continue; if(i==3) break; o.push('b'+await i) }finally{ o.push('f'+await i) } } log(o.join(',')) } f()""" "b0,f0,f1,b2,f2,f3"
-    xo "async" "let-loop-closures-across-await" """async function f(){ var fs=[]; for(let i=0;i<3;i++){ await 0; fs.push(function(){ return i }) } var gs=[]; for(const v of ['a','b']){ await 0; gs.push(()=>v) } log(fs.map(function(g){return g()}).join('+')+'|'+gs.map(g=>g()).join('+')) } f()""" "0+1+2|a+b"
+    c "mixed" "await-in-for-of-over-generator" """function* g(){ yield 1; yield 2; yield 3 } async function f(){ var s=[]; for(var v of g()){ s.push(await v*10) } return s.join('+') } f().then(log)""" "10+20+30"
+    c "mixed" "for-of-generator-break-closes-after-await" """function* g(){ try{ yield 1; yield 2; yield 3 }finally{ log('closed') } } async function f(){ for(var v of g()){ await 0; if(v==2) break } log('done') } f()""" "closed,done"
+    c "mixed" "generator-driven-inside-async" """function* gen(){ var x = yield 1; yield x*2 } async function f(){ var it=gen(); var a=it.next().value; var b=await Promise.resolve(5); var c=it.next(b).value; return a+':'+c } f().then(log); function* g2(){ yield* [1,2] } log(all(g2()))""" "1+2,1:10"
+    c "mixed" "coroutine-runner-over-generator-of-promises" """function* tasks(){ var a = yield Promise.resolve(1); var b = yield new Promise(function(r){ r(a+1) }); return a+b } async function run(it){ var s=it.next(); while(!s.done){ s=it.next(await s.value) } return s.value } run(tasks()).then(log)""" "3"
+    c "mixed" "yield-star-and-await-interleaved" """function* inner(){ yield 'i1'; yield 'i2' } function* outer(){ yield* inner(); yield 'o' } async function f(){ var o=[]; for(var v of outer()){ o.push(v); await null } return o.join('+') } f().then(log); log(all(outer()))""" "i1+i2+o,i1+i2+o"
+    c "mixed" "async-function-inside-generator-body" """function* g(){ var f=async function(x){ await 0; return x*2 }; yield f(1); yield f(2) } var it=g(); Promise.all([it.next().value, it.next().value]).then(function(r){ log(r.join('+')) })""" "2+4"
+    c "async" "nested-try-catch-finally-return-throw" """async function f(n){ try{ try{ await 0; if(n==1) return 'r1'; if(n==2) throw 't2'; await 0 }catch(e){ log('c '+e); await 0; if(n==2) return 'rc' }finally{ log('if'+n); await 0 } return 'tail' }finally{ log('of'+n) } } f(0).then(log).then(function(){ return f(1) }).then(log).then(function(){ return f(2) }).then(log)""" "if0,of0,tail,if1,of1,r1,c t2,if2,of2,rc"
+    c "async" "throw-through-finally-with-await-rejects" """async function f(){ try{ try{ await 0; throw 'x' }finally{ await 0; log('fin1') } }finally{ log('fin2') } } f().catch(function(e){ log('rej '+e) })""" "fin1,fin2,rej x"
+    c "async" "finally-return-overrides-throw-after-await" """async function f(){ try{ await 0; throw 'x' }finally{ await 0; return 'fr' } } f().then(log)""" "fr"
+    c "async" "await-in-nested-finally-during-return" """async function f(){ try{ try{ return 'v' }finally{ await 0; log('f1') } }finally{ await 0; log('f2') } } f().then(log)""" "f1,f2,v"
+    c "async" "finally-with-await-break-continue-in-loop" """async function f(){ var o=[]; for(var i=0;i<4;i++){ try{ if(i==1) continue; if(i==3) break; o.push('b'+await i) }finally{ o.push('f'+await i) } } log(o.join(',')) } f()""" "b0,f0,f1,b2,f2,f3"
+    c "async" "let-loop-closures-across-await" """async function f(){ var fs=[]; for(let i=0;i<3;i++){ await 0; fs.push(function(){ return i }) } var gs=[]; for(const v of ['a','b']){ await 0; gs.push(()=>v) } log(fs.map(function(g){return g()}).join('+')+'|'+gs.map(g=>g()).join('+')) } f()""" "0+1+2|a+b"
     c "async" "deep-async-recursion" """async function d(n){ if(n==0) return 0; return 1 + await d(n-1) } d(100).then(log)""" "100"
-    xo "async" "many-locals-live-across-await" """async function f(){ var a=1,b=2,c=3,d=4,e=5,g=6,h=7,k=8,l=9,m=10,n=11,o=12,p='s',q=[1,2],r={z:3}; var x=await (a+b); a+=x; var y=await (c+d+e); q.push(y); r.z+=x; await 0; return [a,b,c,d,e,g,h,k,l,m,n,o,p,q.join('|'),r.z].join(',') } f().then(log)""" "4,2,3,4,5,6,7,8,9,10,11,12,s,1|2|12,6"
-    xo "async" "reentrant-call-from-own-continuation" """async function f(n){ await 0; if(n>0){ var inner=f(n-1); log('spawn'+n); await inner } log('end'+n); return n } f(2).then(function(v){ log('done'+v) })""" "spawn2,spawn1,end0,end1,end2,done2"
+    c "async" "many-locals-live-across-await" """async function f(){ var a=1,b=2,c=3,d=4,e=5,g=6,h=7,k=8,l=9,m=10,n=11,o=12,p='s',q=[1,2],r={z:3}; var x=await (a+b); a+=x; var y=await (c+d+e); q.push(y); r.z+=x; await 0; return [a,b,c,d,e,g,h,k,l,m,n,o,p,q.join('|'),r.z].join(',') } f().then(log)""" "4,2,3,4,5,6,7,8,9,10,11,12,s,1|2|12,6"
+    c "async" "reentrant-call-from-own-continuation" """async function f(n){ await 0; if(n>0){ var inner=f(n-1); log('spawn'+n); await inner } log('end'+n); return n } f(2).then(function(v){ log('done'+v) })""" "spawn2,spawn1,end0,end1,end2,done2"
     c "async" "concurrent-activations-of-one-function" """async function f(id,p){ var x=id*10; var v=await p; return id+':'+x+':'+v } var r1,r2; var p1=new Promise(function(r){r1=r}), p2=new Promise(function(r){r2=r}); f(1,p1).then(log); f(2,p2).then(log); r2('second'); r1('first')""" "2:20:second,1:10:first"
-    xo "async" "unhandled-rejection-does-not-stop-others" """if(typeof process!=='undefined') process.on('unhandledRejection', function(){}); async function f(){ await 0; throw 'u' } f(); async function g(){ await 0; await 0; await 0; await 0; log('g still runs') } g()""" "g still runs"
-    xo "async" "late-catch-on-rejected-async" """async function f(){ await 0; throw 'u' } var p=f(); Promise.resolve().then(function(){}).then(function(){}).then(function(){}).then(function(){ p.catch(function(e){ log('late '+e) }) })""" "late u"
-    xo "async" "method-this-across-await" """class A{ constructor(){ this.n=1 } async inc(){ this.n+=await 1; await 0; return this.n } } var a=new A(); a.inc().then(function(v){ log(v); return a.inc() }).then(log); var o={k:'K', async m(){ var f=async()=>{ await 0; return this.k }; return (await f())+this.k }}; o.m().then(log)""" "2,KK,3"
+    c "async" "unhandled-rejection-does-not-stop-others" """if(typeof process!=='undefined') process.on('unhandledRejection', function(){}); async function f(){ await 0; throw 'u' } f(); async function g(){ await 0; await 0; await 0; await 0; log('g still runs') } g()""" "g still runs"
+    c "async" "late-catch-on-rejected-async" """async function f(){ await 0; throw 'u' } var p=f(); Promise.resolve().then(function(){}).then(function(){}).then(function(){}).then(function(){ p.catch(function(e){ log('late '+e) }) })""" "late u"
+    c "async" "method-this-across-await" """class A{ constructor(){ this.n=1 } async inc(){ this.n+=await 1; await 0; return this.n } } var a=new A(); a.inc().then(function(v){ log(v); return a.inc() }).then(log); var o={k:'K', async m(){ var f=async()=>{ await 0; return this.k }; return (await f())+this.k }}; o.m().then(log)""" "2,KK,3"
     c "async" "static-async-method" """class A{ static async s(x){ return (await x)+'s' } } A.s('q').then(log)""" "qs"
-    xo "async" "async-arrow-lexical-this-nested" """function Outer(){ this.v='ov'; var self=this; this.run=async()=>{ await 0; var inner=async()=>{ await 0; return this.v }; return (await inner())+(self===this) } } new Outer().run().then(log)""" "ovtrue"
-    xo "async" "rest-and-default-params-across-await" """async function f(a, b=a+1, ...rest){ await 0; var s=a+b; for(var v of rest){ s+=await v } return s+':'+rest.length } f(1).then(log); f(1,2,3,4).then(log)""" "3:0,10:2"
-    xo "async" "arguments-in-nested-arrow-across-await" """async function f(){ await 0; var g=()=>arguments.length; await 0; return g()+':'+arguments[1] } f('a','b','c').then(log)""" "3:b"
-    xo "async" "throw-before-first-await-rejects-not-throws" """async function f(){ throw new Error('early') } try{ var p=f(); log('no-throw'); p.catch(function(e){ log('rej '+e.message) }) }catch(e){ log('threw') }""" "no-throw,rej early"
-    xo "async" "default-param-throw-rejects" """async function f(a=(function(){ throw 'dflt' })()){ return 1 } try{ f().catch(function(e){ log('rej '+e) }); log('sync-ok') }catch(e){ log('threw '+e) }""" "sync-ok,rej dflt"
-    xo "async" "sync-throw-inside-callers-try-stays-a-rejection" """async function inner(){ throw 'in' } async function outer(){ try{ await inner() }catch(e){ log('c '+e) } try{ inner().catch(function(e){ log('r '+e) }); log('no sync throw') }catch(e){ log('bad') } await 0; log('end') } outer()""" "c in,no sync throw,r in,end"
+    c "async" "async-arrow-lexical-this-nested" """function Outer(){ this.v='ov'; var self=this; this.run=async()=>{ await 0; var inner=async()=>{ await 0; return this.v }; return (await inner())+(self===this) } } new Outer().run().then(log)""" "ovtrue"
+    c "async" "rest-and-default-params-across-await" """async function f(a, b=a+1, ...rest){ await 0; var s=a+b; for(var v of rest){ s+=await v } return s+':'+rest.length } f(1).then(log); f(1,2,3,4).then(log)""" "3:0,10:2"
+    c "async" "arguments-in-nested-arrow-across-await" """async function f(){ await 0; var g=()=>arguments.length; await 0; return g()+':'+arguments[1] } f('a','b','c').then(log)""" "3:b"
+    c "async" "throw-before-first-await-rejects-not-throws" """async function f(){ throw new Error('early') } try{ var p=f(); log('no-throw'); p.catch(function(e){ log('rej '+e.message) }) }catch(e){ log('threw') }""" "no-throw,rej early"
+    c "async" "default-param-throw-rejects" """async function f(a=(function(){ throw 'dflt' })()){ return 1 } try{ f().catch(function(e){ log('rej '+e) }); log('sync-ok') }catch(e){ log('threw '+e) }""" "sync-ok,rej dflt"
+    c "async" "sync-throw-inside-callers-try-stays-a-rejection" """async function inner(){ throw 'in' } async function outer(){ try{ await inner() }catch(e){ log('c '+e) } try{ inner().catch(function(e){ log('r '+e) }); log('no sync throw') }catch(e){ log('bad') } await 0; log('end') } outer()""" "c in,no sync throw,r in,end"
     c "async" "await-as-callee-and-arguments" """async function f(){ var r=(await function(x,y){return x+y})(await 3, await 4); log(r) } f()""" "7"
     c "async" "await-in-compound-and-computed-assignment" """async function f(){ var o={n:1}; o.n += await 5; var k=await 'z'; o[k]=(await 21)*2; log(o.n+':'+o.z) } f()""" "6:42"
-    xo "async" "await-in-switch-while-labeled" """async function f(){ var o=[]; outer: for(var i=0;i<3;i++){ var j=0; while(j<3){ switch(await j){ case 1: if(i==1) continue outer; o.push('one'+i); break; case 2: if(i==2) break outer; default: o.push('d'+i+j) } j++ } } log(o.join(',')) } f()""" "d00,one0,d02,d10,d20,one2"
+    c "async" "await-in-switch-while-labeled" """async function f(){ var o=[]; outer: for(var i=0;i<3;i++){ var j=0; while(j<3){ switch(await j){ case 1: if(i==1) continue outer; o.push('one'+i); break; case 2: if(i==2) break outer; default: o.push('d'+i+j) } j++ } } log(o.join(',')) } f()""" "d00,one0,d02,d10,d20,one2"
     c "async" "result-is-intrinsic-promise" """async function f(){ return 1 } var p=f(); log(p instanceof Promise); log(Object.getPrototypeOf(p)===Promise.prototype); log(typeof p.then)""" "true,true,function"
     c "async" "return-pending-promise-adopts" """var res; var inner=new Promise(function(r){res=r}); async function f(){ return inner } f().then(log); Promise.resolve().then(function(){ res('late') })""" "late"
     c "async" "return-thenable-adopts" """async function f(){ return { then(r){ log('then-called'); r('tv') } } } f().then(log); log('sync')""" "sync,then-called,tv"
-    xo "async" "thenable-getter-read-once" """var n=0; var t={ get then(){ n++; return function(r){ r('g') } } }; async function f(){ var v=await t; log(v+n) } f()""" "g1"
-    xo "async" "thenable-first-settle-wins" """async function f(){ var v=await { then(res,rej){ res('one'); res('two'); rej('three') } }; log(v) } f()""" "one"
-    xo "async" "thenable-then-throws" """async function f(){ try{ await { then(){ throw 'tt' } } }catch(e){ log('caught '+e) } var v=await { then(r){ r('ok'); throw 'ignored' } }; log(v) } f()""" "caught tt,ok"
-    xo "async" "thenable-resolving-with-thenable" """async function f(){ var v=await { then(r){ r({ then(r2){ r2('nested') } }) } }; log(v) } f()""" "nested"
-    xo "async" "await-function-with-then-property" """function t(){} t.then=function(r){ r('fn-thenable') }; async function f(){ log(await t) } f()""" "fn-thenable"
+    c "async" "thenable-getter-read-once" """var n=0; var t={ get then(){ n++; return function(r){ r('g') } } }; async function f(){ var v=await t; log(v+n) } f()""" "g1"
+    c "async" "thenable-first-settle-wins" """async function f(){ var v=await { then(res,rej){ res('one'); res('two'); rej('three') } }; log(v) } f()""" "one"
+    c "async" "thenable-then-throws" """async function f(){ try{ await { then(){ throw 'tt' } } }catch(e){ log('caught '+e) } var v=await { then(r){ r('ok'); throw 'ignored' } }; log(v) } f()""" "caught tt,ok"
+    c "async" "thenable-resolving-with-thenable" """async function f(){ var v=await { then(r){ r({ then(r2){ r2('nested') } }) } }; log(v) } f()""" "nested"
+    c "async" "await-function-with-then-property" """function t(){} t.then=function(r){ r('fn-thenable') }; async function f(){ log(await t) } f()""" "fn-thenable"
     c "async" "await-object-with-non-callable-then" """async function f(){ var o={then:5}; var v=await o; log(v===o) } f()""" "true"
-    xo "async-gc" "gc-pressure-between-suspend-and-resume" """var pending=[]; var out=[]; async function f(id){ var keep={id:id}, arr=[]; for(var i=0;i<4;i++){ arr.push({i:i}); var got=await new Promise(function(r){ pending.push(function(){ r({tag:i}) }) }); arr.push(got) } return keep.id+':'+arr.length+':'+arr[7].tag } f(1).then(function(v){out.push(v)}); f(2).then(function(v){out.push(v)}); function pump(n){ if(n==0){ log(out.join(',')); return } gc(); var junk=[]; for(var j=0;j<3000;j++) junk.push({j:j,s:'x'+j}); var p=pending; pending=[]; for(var k=0;k<p.length;k++) p[k](); gc(); Promise.resolve().then(function(){}).then(function(){}).then(function(){ pump(n-1) }) } pump(6)""" "1:8:3,2:8:3"
+    c "async-gc" "gc-pressure-between-suspend-and-resume" """var pending=[]; var out=[]; async function f(id){ var keep={id:id}, arr=[]; for(var i=0;i<4;i++){ arr.push({i:i}); var got=await new Promise(function(r){ pending.push(function(){ r({tag:i}) }) }); arr.push(got) } return keep.id+':'+arr.length+':'+arr[7].tag } f(1).then(function(v){out.push(v)}); f(2).then(function(v){out.push(v)}); function pump(n){ if(n==0){ log(out.join(',')); return } gc(); var junk=[]; for(var j=0;j<3000;j++) junk.push({j:j,s:'x'+j}); var p=pending; pending=[]; for(var k=0;k<p.length;k++) p[k](); gc(); Promise.resolve().then(function(){}).then(function(){}).then(function(){ pump(n-1) }) } pump(6)""" "1:8:3,2:8:3"
     c "async-gc" "collect-with-operands-on-eval-stack-across-await" """function mk(i){ return {n:i} } function sum(a,b,c){ return a.n+b.n+c.n } async function f(){ var t=0; for(var i=0;i<4;i++){ t+=sum(mk(i), await mk(100), (gc(), mk(i*2))) } return t } f().then(log); gc()""" "418"
-    so "await-OSR path: SIGSEGV kills the process (same on master)" "async-gc" "fifty-suspended-async-functions" """var rs=[]; var res=[]; async function f(id){ var o={id:id}; var s=0; for(var round=0;round<3;round++){ s+=await new Promise(function(r){ rs.push(r) }) } return o.id+':'+s } for(var i=0;i<50;i++) f(i).then(function(v){ res.push(v) }); function later(fn){ var p=Promise.resolve(); for(var t=0;t<6;t++) p=p.then(function(){}); p.then(fn) } function round(n){ gc(); var junk=[]; for(var j=0;j<2000;j++) junk.push({j:j}); var cur=rs; rs=[]; for(var k=0;k<cur.length;k++) cur[k](n*k); gc(); later(function(){ if(n<3) round(n+1); else { var o=[]; for(var q=0;q<res.length;q+=7) o.push(res[q]); log(res.length+'|'+o.join(',')) } }) } round(1)""" "50|0:0,7:42,14:84,21:126,28:168,35:210,42:252,49:294"
+    c "async-gc" "fifty-suspended-async-functions" """var rs=[]; var res=[]; async function f(id){ var o={id:id}; var s=0; for(var round=0;round<3;round++){ s+=await new Promise(function(r){ rs.push(r) }) } return o.id+':'+s } for(var i=0;i<50;i++) f(i).then(function(v){ res.push(v) }); function later(fn){ var p=Promise.resolve(); for(var t=0;t<6;t++) p=p.then(function(){}); p.then(fn) } function round(n){ gc(); var junk=[]; for(var j=0;j<2000;j++) junk.push({j:j}); var cur=rs; rs=[]; for(var k=0;k<cur.length;k++) cur[k](n*k); gc(); later(function(){ if(n<3) round(n+1); else { var o=[]; for(var q=0;q<res.length;q+=7) o.push(res[q]); log(res.length+'|'+o.join(',')) } }) } round(1)""" "50|0:0,7:42,14:84,21:126,28:168,35:210,42:252,49:294"
     c "async-gc" "only-the-reaction-keeps-the-frame-alive" """var go; (function(){ async function f(){ var big=[]; for(var i=0;i<100;i++) big.push('s'+i); await new Promise(function(r){ go=r }); log(big.length+':'+big[99]) } f() })(); gc(); var junk=[]; for(var j=0;j<5000;j++) junk.push({j:j}); gc(); go(); gc()""" "100:s99"
-    xo "async-gc" "catch-after-callee-collects-then-await" """function boom(o){ gc(); var j=[]; for(var i=0;i<500;i++) j.push({i:i}); gc(); throw 'boom'+o.v } async function f(){ var o={v:1}; var a=['a']; for(var i=0;i<3;i++){ try{ boom(o) }catch(e){ a.push(e); o.v++; await a.length; gc() } } return a.join('+')+':'+o.v } f().then(log)""" "a+boom1+boom2+boom3:4"
-    so "await-OSR path: SIGSEGV kills the process (same on master)" "ordering" "await-vs-then-chain-mixed" """async function a(){ log('a0'); await null; log('a1'); await new Promise(function(r){ r() }); log('a2'); return 'ar' } a().then(function(){ log('a-then') }); Promise.resolve().then(function(){log('p1')}).then(function(){log('p2')}).then(function(){log('p3')}).then(function(){log('p4')})""" "a0,a1,p1,a2,p2,a-then,p3,p4"
+    c "async-gc" "catch-after-callee-collects-then-await" """function boom(o){ gc(); var j=[]; for(var i=0;i<500;i++) j.push({i:i}); gc(); throw 'boom'+o.v } async function f(){ var o={v:1}; var a=['a']; for(var i=0;i<3;i++){ try{ boom(o) }catch(e){ a.push(e); o.v++; await a.length; gc() } } return a.join('+')+':'+o.v } f().then(log)""" "a+boom1+boom2+boom3:4"
+    c "ordering" "await-vs-then-chain-mixed" """async function a(){ log('a0'); await null; log('a1'); await new Promise(function(r){ r() }); log('a2'); return 'ar' } a().then(function(){ log('a-then') }); Promise.resolve().then(function(){log('p1')}).then(function(){log('p2')}).then(function(){log('p3')}).then(function(){log('p4')})""" "a0,a1,p1,a2,p2,a-then,p3,p4"
     c "ordering" "then-returning-promise-vs-awaits" """Promise.resolve().then(function(){ return Promise.resolve('x') }).then(function(){ log('chained') }); async function f(){ await 0; log('f1'); await 0; log('f2'); await 0; log('f3'); await 0; log('f4') } f()""" "f1,f2,f3,chained,f4"
     c "ordering" "executor-resolve-with-promise-vs-awaits" """new Promise(function(r){ r(Promise.resolve()) }).then(function(){ log('np') }); async function f(){ await 0; log('f1'); await 0; log('f2'); await 0; log('f3') } f()""" "f1,f2,np,f3"
     c "ordering" "async-return-rejected-promise-extra-ticks" """async function f(){ return Promise.reject('rr') } f().catch(function(e){ log('c '+e) }); Promise.resolve().then(function(){log('1')}).then(function(){log('2')}).then(function(){log('3')}).then(function(){log('4')})""" "1,2,c rr,3,4"
@@ -501,29 +490,29 @@ let cases : Case list =
     c "ordering" "nested-async-call-chain-order" """async function inner(){ log('i1'); await 0; log('i2') } async function outer(){ log('o1'); await inner(); log('o2') } outer().then(function(){ log('done') }); Promise.resolve().then(function(){log('1')}).then(function(){log('2')}).then(function(){log('3')}).then(function(){log('4')})""" "o1,i1,i2,1,o2,2,done,3,4"
     c "ordering" "await-pending-promise-resolved-later" """var res; var p=new Promise(function(r){ res=r }); async function f(){ log('w'); var v=await p; log('got '+v) } f(); p.then(function(){ log('then-after') }); Promise.resolve().then(function(){ log('t1'); res('v') }).then(function(){ log('t2') })""" "w,t1,got v,then-after,t2"
     c "ordering" "queueMicrotask-vs-await" """async function f(){ await 0; log('a1'); await 0; log('a2') } queueMicrotask(function(){ log('q1'); queueMicrotask(function(){ log('q2') }) }); f(); queueMicrotask(function(){ log('q3') })""" "q1,a1,q3,q2,a2"
-    xo "shadowed" "Promise-constructor-property-patched-await" """var p=Promise.resolve('v'); p.constructor=function(){}; async function f(){ log(await p) } f(); Promise.resolve().then(function(){log('1')}).then(function(){log('2')}).then(function(){log('3')})""" "1,2,v,3"
-    xo "shadowed" "local-Promise-shadow-with-thenable" """function main(){ var Promise=null; async function f(){ var x=await {then(r){ r(5) }}; return x } var p=f(); log(typeof p.then); p.then(function(v){ log('then '+v) }) } main()""" "function,then 5"
+    c "shadowed" "Promise-constructor-property-patched-await" """var p=Promise.resolve('v'); p.constructor=function(){}; async function f(){ log(await p) } f(); Promise.resolve().then(function(){log('1')}).then(function(){log('2')}).then(function(){log('3')})""" "1,2,v,3"
+    c "shadowed" "local-Promise-shadow-with-thenable" """function main(){ var Promise=null; async function f(){ var x=await {then(r){ r(5) }}; return x } var p=f(); log(typeof p.then); p.then(function(v){ log('then '+v) }) } main()""" "function,then 5"
     c "shadowed" "global-Promise-deleted-during-run" """async function f(){ await 1; log('a'); await 2; return 'ret' } var Orig=Promise; var p=f(); delete globalThis.Promise; p.then(function(v){ log(v); globalThis.Promise=Orig })""" "a,ret"
-    xo "async" "runtime-typeerror-rejects-before-and-after-await" """async function g(){ var u; return u.x } async function f(){ await 0; var u=null; return u.x } g().catch(function(e){ log('g '+(e instanceof TypeError)) }); f().catch(function(e){ log('f '+(e instanceof TypeError)) }); async function h(){ await 0; return missingName } h().catch(function(e){ log('h '+(e instanceof ReferenceError)) })""" "g true,f true,h true"
-    xo "async" "class-method-async-arrow-this" """class A{ constructor(){ this.v=7 } m(){ var f=async()=>{ await 0; return this.v }; return f() } async n(){ var xs=[1,2]; var out=[]; for(var x of xs){ out.push(await (async()=>this.v+x)()) } return out.join('+') } } var a=new A(); a.m().then(log); a.n().then(log)""" "7,8+9"
-    xo "async" "async-arrow-rest-and-default-params" """var f=async (a,b=2,...r)=>{ await 0; return a+b+r.length }; f(1).then(log); f(1,5,9,9).then(log)""" "3,8"
+    c "async" "runtime-typeerror-rejects-before-and-after-await" """async function g(){ var u; return u.x } async function f(){ await 0; var u=null; return u.x } g().catch(function(e){ log('g '+(e instanceof TypeError)) }); f().catch(function(e){ log('f '+(e instanceof TypeError)) }); async function h(){ await 0; return missingName } h().catch(function(e){ log('h '+(e instanceof ReferenceError)) })""" "g true,f true,h true"
+    c "async" "class-method-async-arrow-this" """class A{ constructor(){ this.v=7 } m(){ var f=async()=>{ await 0; return this.v }; return f() } async n(){ var xs=[1,2]; var out=[]; for(var x of xs){ out.push(await (async()=>this.v+x)()) } return out.join('+') } } var a=new A(); a.m().then(log); a.n().then(log)""" "7,8+9"
+    c "async" "async-arrow-rest-and-default-params" """var f=async (a,b=2,...r)=>{ await 0; return a+b+r.length }; f(1).then(log); f(1,5,9,9).then(log)""" "3,8"
     c "async" "async-callbacks-in-array-map" """Promise.all([1,2,3].map(async function(x,i){ await i; return x*2 })).then(function(r){ log(r.join('+')) })""" "2+4+6"
-    xo "async" "inner-async-closure-shares-outer-locals" """async function outer(){ var n=0; async function inc(){ await 0; n++; return n } await inc(); await inc(); var p=inc(); n+=10; log(await p); log(n) } outer()""" "13,13"
+    c "async" "inner-async-closure-shares-outer-locals" """async function outer(){ var n=0; async function inc(){ await 0; n++; return n } await inc(); await inc(); var p=inc(); n+=10; log(await p); log(n) } outer()""" "13,13"
     c "async" "call-apply-bind-this-across-await" """async function f(x){ await 0; return this.t+x } f.call({t:'a'},1).then(log); f.apply({t:'b'},[2]).then(log); f.bind({t:'c'})(3).then(log)""" "a1,b2,c3"
     c "async" "sloppy-and-strict-this-across-await" """async function f(){ await 0; return this===globalThis } f().then(log); async function g(){ 'use strict'; await 0; return this===undefined } g().then(log)""" "true,true"
-    xo "async" "for-of-array-mutated-across-await" """async function f(){ var a=[1,2]; var o=[]; for(var v of a){ o.push(v); if(v==1) a.push(3); await 0 } log(o.join('+')) } f()""" "1+2+3"
-    xo "async" "for-in-with-await" """async function f(){ var o=[]; for(var k in {a:1,b:2,c:3}){ o.push(k+await k.length) } log(o.join('+')) } f()""" "a1+b1+c1"
+    c "async" "for-of-array-mutated-across-await" """async function f(){ var a=[1,2]; var o=[]; for(var v of a){ o.push(v); if(v==1) a.push(3); await 0 } log(o.join('+')) } f()""" "1+2+3"
+    c "async" "for-in-with-await" """async function f(){ var o=[]; for(var k in {a:1,b:2,c:3}){ o.push(k+await k.length) } log(o.join('+')) } f()""" "a1+b1+c1"
     c "async" "many-sequential-awaits" """async function f(){ var s=0; for(var i=0;i<120;i++){ s+=await i } log(s) } f()""" "7140"
-    xo "async" "await-in-try-inside-while-with-continue" """async function f(){ var i=0, o=[]; while(i<5){ i++; try{ if(i%2) throw 'odd'+i; o.push(await i) }catch(e){ o.push(await e); continue }finally{ o.push('f') } o.push('t') } log(o.join(',')) } f()""" "odd1,f,2,f,t,odd3,f,4,f,t,odd5,f"
-    xo "async" "async-getter-and-computed-method" """var key='dyn'; var o={ v:3, async [key](){ await 0; return this.v }, get p(){ return (async()=>{ await 0; return this.v*2 })() } }; o.dyn().then(log); o.p.then(log)""" "3,6"
+    c "async" "await-in-try-inside-while-with-continue" """async function f(){ var i=0, o=[]; while(i<5){ i++; try{ if(i%2) throw 'odd'+i; o.push(await i) }catch(e){ o.push(await e); continue }finally{ o.push('f') } o.push('t') } log(o.join(',')) } f()""" "odd1,f,2,f,t,odd3,f,4,f,t,odd5,f"
+    c "async" "async-getter-and-computed-method" """var key='dyn'; var o={ v:3, async [key](){ await 0; return this.v }, get p(){ return (async()=>{ await 0; return this.v*2 })() } }; o.dyn().then(log); o.p.then(log)""" "3,6"
     c "async" "await-in-conditional-and-logical" """async function f(a){ var x = a ? await 'yes' : await 'no'; var y = (await 0) || (await 'or'); var z = (await 1) && (await 'and'); var w = (await null) ?? (await 'nc'); return [x,y,z,w].join(',') } f(1).then(log); f(0).then(log)""" "yes,or,and,nc,no,or,and,nc"
-    xo "async" "then-callbacks-and-awaits-share-one-queue" """var o=[]; async function a(){ o.push('a1'); await 0; o.push('a2'); await 0; o.push('a3') } var p=Promise.resolve(); p.then(function(){ o.push('t1') }); a(); p.then(function(){ o.push('t2') }).then(function(){ o.push('t3') }).then(function(){ o.push('t4'); log(o.join(',')) })""" "a1,t1,a2,t2,a3,t3,t4"
+    c "async" "then-callbacks-and-awaits-share-one-queue" """var o=[]; async function a(){ o.push('a1'); await 0; o.push('a2'); await 0; o.push('a3') } var p=Promise.resolve(); p.then(function(){ o.push('t1') }); a(); p.then(function(){ o.push('t2') }).then(function(){ o.push('t3') }).then(function(){ o.push('t4'); log(o.join(',')) })""" "a1,t1,a2,t2,a3,t3,t4"
     c "ordering" "promise-all-of-async-results-order" """async function w(n,t){ for(var i=0;i<t;i++) await 0; log('w'+n); return n } Promise.all([w(1,3),w(2,1),w(3,2)]).then(function(r){ log(r.join('+')) })""" "w2,w3,w1,1+2+3"
     c "ordering" "race-between-async-functions" """async function w(n,t){ for(var i=0;i<t;i++) await 0; return n } Promise.race([w('slow',3),w('fast',1)]).then(log)""" "fast"
-    xo "mixed" "generator-yielding-async-results-consumed-with-await" """async function sq(x){ await 0; return x*x } function* g(){ for(var i=1;i<=3;i++) yield sq(i) } async function f(){ var o=[]; for(var p of g()) o.push(await p); log(o.join('+')) } f()""" "1+4+9"
-    xo "mixed" "generator-return-injected-while-async-awaits" """function* g(){ try{ yield 1; yield 2 }finally{ log('gen-fin') } } async function f(){ var it=g(); log(it.next().value); await 0; var r=it.return('R'); log(r.value+':'+r.done); await 0; log(it.next().done) } f()""" "1,gen-fin,R:true,true"
+    c "mixed" "generator-yielding-async-results-consumed-with-await" """async function sq(x){ await 0; return x*x } function* g(){ for(var i=1;i<=3;i++) yield sq(i) } async function f(){ var o=[]; for(var p of g()) o.push(await p); log(o.join('+')) } f()""" "1+4+9"
+    c "mixed" "generator-return-injected-while-async-awaits" """function* g(){ try{ yield 1; yield 2 }finally{ log('gen-fin') } } async function f(){ var it=g(); log(it.next().value); await 0; var r=it.return('R'); log(r.value+':'+r.done); await 0; log(it.next().done) } f()""" "1,gen-fin,R:true,true"
     c "async-gc" "deep-recursion-with-gc-at-the-bottom" """async function d(n){ var keep={n:n}; if(n==0){ gc(); var j=[]; for(var i=0;i<2000;i++) j.push({i:i}); gc(); return 0 } var r=await d(n-1); return r+keep.n } d(60).then(log)""" "1830"
-    xo "async-gc" "this-receiver-moves-while-suspended" """function mk(){ return { n:1, async bump(){ var before=this.n; await new Promise(function(r){ go.push(r) }); this.n=before+1; gc(); return this.n+':'+(this===held[0]) } } } var go=[], held=[mk()]; var p=held[0].bump(); gc(); var junk=[]; for(var j=0;j<3000;j++) junk.push({j:j}); gc(); go[0](); p.then(function(v){ log(v+':'+held[0].n) })""" "2:true:2"
+    c "async-gc" "this-receiver-moves-while-suspended" """function mk(){ return { n:1, async bump(){ var before=this.n; await new Promise(function(r){ go.push(r) }); this.n=before+1; gc(); return this.n+':'+(this===held[0]) } } } var go=[], held=[mk()]; var p=held[0].bump(); gc(); var junk=[]; for(var j=0;j<3000;j++) junk.push({j:j}); gc(); go[0](); p.then(function(v){ log(v+':'+held[0].n) })""" "2:true:2"
     // ---- end of stage S4 cases ----
 
     // ---- async generators and for await ----
@@ -573,7 +562,7 @@ let cases : Case list =
   ]
 
 /// Expectations of the HL/CPS tier (`SUSPEND_TIER=hl`), kept apart from the case table: the
-/// table's own marks (Xfail, XfailOsr, SkipOsr, ...) describe the baseline tier and are
+/// table's own marks (Xfail, Skip) describe the baseline tier and are
 /// ignored in HL mode. A case this module says nothing about is expected to pass.
 /// `HlXfail` cases run and must fail (an unexpected pass fails the gate). `HlSkip` cases
 /// crash the process, hang, or are not deterministic on this tier and are never executed
@@ -773,7 +762,7 @@ let dumpCases (path: string) =
     let sb = System.Text.StringBuilder()
     sb.Append("[\n") |> ignore
     cases |> List.iteri (fun i k ->
-        let status = match k.Status with Run -> "run" | Xfail -> "xfail" | XfailOsr -> "xfail-osr" | SkipOsr _ -> "skip-osr" | Skip _ -> "skip"
+        let status = match k.Status with Run -> "run" | Xfail -> "xfail" | Skip _ -> "skip"
         sb.AppendFormat("{0}{{\"name\":{1},\"category\":{2},\"status\":\"{3}\",\"script\":{4},\"expected\":{5}}}\n",
                         (if i = 0 then " " else ","), jsonString k.Name, jsonString k.Category, status,
                         jsonString (prefix + k.Script), jsonString k.Expected) |> ignore)
@@ -835,17 +824,11 @@ let runAll () : bool =
     let names = cases |> List.map (fun k -> k.Name)
     if (names |> List.distinct).Length <> names.Length then failwith "duplicate case names in table"
     HlTierExpectations.validate names
-    /// The status a case has in the mode being run. On the baseline tier the await-mode
-    /// marks resolve to the plain ones; on the HL tier the case table's marks do not apply
-    /// at all and `HlTierExpectations` decides.
+    /// The status a case has in the mode being run. On the HL tier the case table's
+    /// marks do not apply at all and `HlTierExpectations` decides.
     let statusOf (k: Case) =
         match tier with
-        | Baseline ->
-            let onActivations = Js.Compile.BaselineV4.suspendOnActivations ()
-            match k.Status with
-            | XfailOsr -> if onActivations then Run else Xfail
-            | SkipOsr reason -> if onActivations then Run else Skip reason
-            | other -> other
+        | Baseline -> k.Status
         | Hl ->
             match HlTierExpectations.statusOf k.Category k.Name with
             | Some (HlTierExpectations.HlXfail _) -> Xfail
@@ -889,9 +872,8 @@ let runAll () : bool =
             | None -> obs
 
     printfn ""
-    let onActivations = Js.Compile.BaselineV4.suspendOnActivations ()
     match tier with
-    | Baseline -> printfn "Suspension conformance gate (tier: baseline V4 strict, await: %s)" (if onActivations then "activation" else "osr")
+    | Baseline -> printfn "Suspension conformance gate (tier: baseline V4 strict)"
     | Hl -> printfn "Suspension conformance gate (tier: HL/CPS optimizing)"
     printfn "=========================================="
     tryRun snapshotScript

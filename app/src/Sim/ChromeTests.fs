@@ -6026,7 +6026,6 @@ let private testAsyncFunctionSecondAwaitAfterPendingTierUpOnly () =
         function push(label) { window.__asyncSecondAwaitLog.push(label); }
         function debugCounters() {
           return [
-            'hook=' + (typeof Promise.__setContinuationAny)
           ].join(',');
         }
         async function startPlayerRequest() {
@@ -6582,36 +6581,6 @@ let private testAsyncFunctionLabeledControlTierUpOnly () =
         let state = TestHelpers.createTestBrowserWithUrl 320 180 "https://www.youtube.com/embed/async-labeled-control" html
         let tab = TestHelpers.getActiveTab state
         waitForTestReport tab 1252 300
-    )
-
-let private testJsIrCanonicalAwaitSitesOnly () =
-    test "JSIR assigns canonical await sites independent of expression context" (fun () ->
-        let source = """
-        async function canonical(a, b, c, d) {
-          var obj = { k: 3, m: function(x, y) { return x + y; } };
-          return obj.m(await a, obj[await b]) + ({ [await c]: 5 }).x + [1, await d][1];
-        }
-        """
-        let ast = Js.Lang.Parser.parse source
-        let jsir = Js.Compile.JsAstToJsIR.compileProgram ast
-        let sitesByFunction = Js.Compile.JsIRFrameState.collectAwaitSites jsir
-        match Map.tryFind "canonical" sitesByFunction with
-        | Some sites ->
-            let siteIds = sites |> List.map (fun site -> site.SiteId)
-            let ordinals = sites |> List.map (fun site -> site.Ordinal)
-            let uniqueIds = siteIds |> Set.ofList
-            let allHaveResume =
-                sites
-                |> List.forall (fun site ->
-                    match site.Safepoint.ResumeValue with
-                    | Js.IR.FrameState.FrameEval _ -> true
-                    | _ -> false)
-            if sites.Length = 4 && uniqueIds.Count = 4 && ordinals = [0; 1; 2; 3] && allHaveResume then
-                true, "canonical await-site table assigned"
-            else
-                false, sprintf "expected 4 ordered canonical sites, got count=%d ids=%A ordinals=%A" sites.Length siteIds ordinals
-        | None ->
-            false, "missing canonical await sites for function"
     )
 
 let private testPromiseUnhandledRejectionSurfaceOnly () =
@@ -7636,8 +7605,7 @@ let private testFetchAwaitPlayerBodySurfaceOnly () =
         window.__fetchAwaitReported = false;
         function fetchAwaitDebug() {
           return [
-            'step=' + window.__fetchAwaitStep,
-            'hook=' + (typeof Promise.__setContinuationAny)
+            'step=' + window.__fetchAwaitStep
           ].join(' ');
         }
         function fetchAwaitReport(passed, message) {
@@ -10351,9 +10319,7 @@ let runCallbackSurfaceOnly (name: string) =
         | "async-tier-up-mutable-capture" -> testAsyncFunctionMutableCaptureAfterSuspendTierUpOnly()
         | "async-immediate-return-hidden-promise" -> testAsyncFunctionImmediateReturnSettlesHiddenPromiseOnly()
         | "async-labeled-control" -> testAsyncFunctionLabeledControlTierUpOnly()
-        | "async-canonical-sites" -> testJsIrCanonicalAwaitSitesOnly()
         | "async-tier-up" ->
-            testJsIrCanonicalAwaitSitesOnly()
             testAsyncFunctionBodyAndAwaitSurfaceOnly()
             testAsyncFunctionCapturedEnvAwaitTierUpOnly()
             testAsyncFunctionPendingAwaitTierUpOnly()

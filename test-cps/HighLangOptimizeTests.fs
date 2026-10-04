@@ -41,7 +41,7 @@ let rec private containsBuiltin name expr =
     let many xs = xs |> List.exists (containsBuiltin name)
     match expr with
     | HL.SemanticBuiltin(builtin, args) -> builtin.Name = name || many args
-    | HL.Lit _ | HL.Var _ | HL.Continue _ | HL.Rethrow _ -> false
+    | HL.Lit _ | HL.Var _ | HL.Continue _ -> false
     | HL.Let(_, value, body) -> containsBuiltin name value || containsBuiltin name body
     | HL.Set(_, value) -> containsBuiltin name value
     | HL.LetRec(bindings, body) ->
@@ -81,8 +81,6 @@ let rec private containsBuiltin name expr =
         || (catches |> List.exists (fun (_, _, handler) -> containsBuiltin name handler))
         || (catchAll |> Option.exists (containsBuiltin name))
     | HL.ICGet(obj, _, _) -> containsBuiltin name obj
-    | HL.Await(promise, _) -> containsBuiltin name promise
-    | HL.Yield(value, _) -> containsBuiltin name value
 
 let private testShortCircuitAndWhileCondition () =
     let a = src "a"
@@ -314,9 +312,6 @@ let private testWhileHelpersRequireExplicitConditionSemantics () =
         | C.TTry(body, _, handler) ->
             coreTermContainsSemanticBuiltin domain name body
             || coreTermContainsSemanticBuiltin domain name handler
-        | C.TAwait(value, _, _, cont)
-        | C.TYield(value, _, _, cont) ->
-            exprContains value || coreTermContainsSemanticBuiltin domain name cont
     let jsBoolBranch =
         match coreJsBool.Main with
         | C.TLoop(C.TIfJsBool(C.EJsPrim(JsLt, _), _, _)) -> true
@@ -413,7 +408,6 @@ let private testSemanticDomainClassifierKeepsLanguageBoundariesVisible () =
          && Js.IR.BuiltinMetadata.semanticDomain "number_not_a_real_helper" = Js.IR.SemanticDomains.UnknownSemantics
          && Js.IR.BuiltinMetadata.semanticDomain "fn_apply" = Js.IR.SemanticDomains.JavaScriptSemantics
          && Js.IR.BuiltinMetadata.semanticDomain "fn_not_a_real_helper" = Js.IR.SemanticDomains.UnknownSemantics
-         && Js.IR.BuiltinMetadata.semanticDomain "promise_resolve_any" = Js.IR.SemanticDomains.JavaScriptSemantics
          && Js.IR.BuiltinMetadata.semanticDomain "promise_not_a_real_helper" = Js.IR.SemanticDomains.UnknownSemantics
          && Js.IR.BuiltinMetadata.semanticDomain "regex_compile" = Js.IR.SemanticDomains.JavaScriptSemantics
          && Js.IR.BuiltinMetadata.semanticDomain "regexVmRun" = Js.IR.SemanticDomains.JavaScriptSemantics
@@ -497,8 +491,6 @@ let private testSemanticDomainClassifierKeepsLanguageBoundariesVisible () =
          && (Js.IR.BuiltinMetadata.builtinRootArgMask "array_spread_append" 2 |> Array.toList) = [true; true]
          && (Js.IR.BuiltinMetadata.builtinRootArgMask "arr_set" 3 |> Array.toList) = [true; false; true]
          && (Js.IR.BuiltinMetadata.builtinRootArgMask "fn_apply" 3 |> Array.toList) = [true; true; true]
-         && (Js.IR.BuiltinMetadata.builtinRootArgMask "promise_create" 1 |> Array.toList) = [false]
-         && (Js.IR.BuiltinMetadata.builtinRootArgMask "promise_resolve_any" 2 |> Array.toList) = [true; true]
          && (Js.IR.BuiltinMetadata.builtinRootArgMask "regex_get_source" 1 |> Array.toList) = [true]
          && (Js.IR.BuiltinMetadata.builtinRootArgMask "regexVmRun" 8 |> Array.toList) = [false; false; false; false; false; false; false; false]
          && (Js.IR.BuiltinMetadata.builtinRootArgMask "regex_exec_from" 3 |> Array.toList) = [true; true; false]
@@ -980,8 +972,6 @@ let rec private coreTermHasSemanticBuiltin domain name term =
         || coreTermHasSemanticBuiltin domain name body
     | C.TTry(body, _, handler) -> coreTermHasSemanticBuiltin domain name body || coreTermHasSemanticBuiltin domain name handler
     | C.THalt expr -> exprHas expr
-    | C.TAwait(expr, _, _, body)
-    | C.TYield(expr, _, _, body) -> exprHas expr || coreTermHasSemanticBuiltin domain name body
 
 let rec private coreTermHasIntrinsic intrinsic term =
     let rec exprHas e =
@@ -1042,8 +1032,6 @@ let rec private coreTermHasIntrinsic intrinsic term =
         List.exists (fun (f: C.FunDef) -> coreTermHasIntrinsic intrinsic f.Body) funs
         || coreTermHasIntrinsic intrinsic body
     | C.TTry(body, _, handler) -> coreTermHasIntrinsic intrinsic body || coreTermHasIntrinsic intrinsic handler
-    | C.TAwait(expr, _, _, body)
-    | C.TYield(expr, _, _, body) -> exprHas expr || coreTermHasIntrinsic intrinsic body
 
 let rec private coreTermHasPrim prim term =
     let rec exprHas e =
@@ -1104,8 +1092,6 @@ let rec private coreTermHasPrim prim term =
         List.exists (fun (f: C.FunDef) -> coreTermHasPrim prim f.Body) funs
         || coreTermHasPrim prim body
     | C.TTry(body, _, handler) -> coreTermHasPrim prim body || coreTermHasPrim prim handler
-    | C.TAwait(expr, _, _, body)
-    | C.TYield(expr, _, _, body) -> exprHas expr || coreTermHasPrim prim body
 
 let rec private coreTermHasLegacyBuiltin name term =
     let rec exprHas e =
@@ -1162,8 +1148,6 @@ let rec private coreTermHasLegacyBuiltin name term =
         || coreTermHasLegacyBuiltin name body
     | C.TTry(body, _, handler) -> coreTermHasLegacyBuiltin name body || coreTermHasLegacyBuiltin name handler
     | C.THalt expr -> exprHas expr
-    | C.TAwait(expr, _, _, body)
-    | C.TYield(expr, _, _, body) -> exprHas expr || coreTermHasLegacyBuiltin name body
 
 let private cfgHasSemanticBuiltin domain name (cfg: Cfg.CoreModule) =
     let blockHas (block: Cfg.CoreBlock) =
@@ -1304,7 +1288,6 @@ let rec private linearHasSemanticBuiltin domain name expr =
     | L.LLetJsNewObject(_, _, body)
     | L.LLetFuncAddr(_, _, body)
     | L.LLetICGet(_, _, _, _, body)
-    | L.LLetAwait(_, _, _, _, body)
     | L.LPushCatch(_, body)
     | L.LPopCatch body
     | L.LTry(body, _, None)
@@ -1437,8 +1420,6 @@ let rec private coreTermHasDirectJsCall func term =
         || coreTermHasDirectJsCall func body
     | C.TTry(body, _, handler) -> coreTermHasDirectJsCall func body || coreTermHasDirectJsCall func handler
     | C.THalt expr -> exprHas expr
-    | C.TAwait(expr, _, _, body)
-    | C.TYield(expr, _, _, body) -> exprHas expr || coreTermHasDirectJsCall func body
 
 let rec private coreTermHasDirectCoreCall func term =
     let rec exprHas e =
@@ -1496,8 +1477,6 @@ let rec private coreTermHasDirectCoreCall func term =
         || coreTermHasDirectCoreCall func body
     | C.TTry(body, _, handler) -> coreTermHasDirectCoreCall func body || coreTermHasDirectCoreCall func handler
     | C.THalt expr -> exprHas expr
-    | C.TAwait(expr, _, _, body)
-    | C.TYield(expr, _, _, body) -> exprHas expr || coreTermHasDirectCoreCall func body
 
 let rec private coreTermHasAnyJsCall term =
     let rec exprHas e =
@@ -1553,8 +1532,6 @@ let rec private coreTermHasAnyJsCall term =
         || coreTermHasAnyJsCall body
     | C.TTry(body, _, handler) -> coreTermHasAnyJsCall body || coreTermHasAnyJsCall handler
     | C.THalt expr -> exprHas expr
-    | C.TAwait(expr, _, _, body)
-    | C.TYield(expr, _, _, body) -> exprHas expr || coreTermHasAnyJsCall body
 
 let rec private coreTermHasClosureCall term =
     let rec exprHas e =
@@ -1610,8 +1587,6 @@ let rec private coreTermHasClosureCall term =
         || coreTermHasClosureCall body
     | C.TTry(body, _, handler) -> coreTermHasClosureCall body || coreTermHasClosureCall handler
     | C.THalt expr -> exprHas expr
-    | C.TAwait(expr, _, _, body)
-    | C.TYield(expr, _, _, body) -> exprHas expr || coreTermHasClosureCall body
 
 let rec private coreTermHasRuntimeCall term =
     let rec exprHas e =
@@ -1667,8 +1642,6 @@ let rec private coreTermHasRuntimeCall term =
         || coreTermHasRuntimeCall body
     | C.TTry(body, _, handler) -> coreTermHasRuntimeCall body || coreTermHasRuntimeCall handler
     | C.THalt expr -> exprHas expr
-    | C.TAwait(expr, _, _, body)
-    | C.TYield(expr, _, _, body) -> exprHas expr || coreTermHasRuntimeCall body
 
 let rec private coreTermHasJsClosureCall term =
     let rec exprHas e =
@@ -1724,8 +1697,6 @@ let rec private coreTermHasJsClosureCall term =
         || coreTermHasJsClosureCall body
     | C.TTry(body, _, handler) -> coreTermHasJsClosureCall body || coreTermHasJsClosureCall handler
     | C.THalt expr -> exprHas expr
-    | C.TAwait(expr, _, _, body)
-    | C.TYield(expr, _, _, body) -> exprHas expr || coreTermHasJsClosureCall body
 
 let rec private coreTermHasFSharpClosureCall term =
     let rec exprHas e =
@@ -1781,8 +1752,6 @@ let rec private coreTermHasFSharpClosureCall term =
         || coreTermHasFSharpClosureCall body
     | C.TTry(body, _, handler) -> coreTermHasFSharpClosureCall body || coreTermHasFSharpClosureCall handler
     | C.THalt expr -> exprHas expr
-    | C.TAwait(expr, _, _, body)
-    | C.TYield(expr, _, _, body) -> exprHas expr || coreTermHasFSharpClosureCall body
 
 let private cfgHasDirectJsCall func (cfg: Cfg.CoreModule) =
     let blockHas (block: Cfg.CoreBlock) =
@@ -1937,7 +1906,6 @@ let rec private linearHasDirectJsCall func expr =
     | L.LLetJsNewObject(_, _, body)
     | L.LLetFuncAddr(_, _, body)
     | L.LLetICGet(_, _, _, _, body)
-    | L.LLetAwait(_, _, _, _, body)
     | L.LPushCatch(_, body)
     | L.LPopCatch body
     | L.LTry(body, _, None)
@@ -1982,7 +1950,6 @@ let rec private linearHasJsClosureCall expr =
     | L.LLetJsNewObject(_, _, body)
     | L.LLetFuncAddr(_, _, body)
     | L.LLetICGet(_, _, _, _, body)
-    | L.LLetAwait(_, _, _, _, body)
     | L.LPushCatch(_, body)
     | L.LPopCatch body
     | L.LTry(body, _, None)
@@ -2559,7 +2526,6 @@ let private testInternalClosureCallUsesDirectAbiUnderJsConvention () =
                Params = [env; arg]
                HasThisParam = false
                HasEnvParam = true
-               IsJsEntry = false
                Body = L.LHalt(L.LVar arg) }]
           Main =
             L.LLetMakeClosure(

@@ -20539,7 +20539,6 @@ let private countLinearExpr (expr: Linearity.LExpr) =
         | Linearity.LLetJsNewObject(_, _, body)
         | Linearity.LLetFuncAddr(_, _, body)
         | Linearity.LLetICGet(_, _, _, _, body)
-        | Linearity.LLetAwait(_, _, _, _, body)
         | Linearity.LCall(_, _, _, body)
         | Linearity.LCallIndirect(_, _, _, body)
         | Linearity.LJsCall(_, _, _, body)
@@ -20695,7 +20694,6 @@ let private countLinearBuiltinsAndCallsExpr (expr: Linearity.LExpr) =
         | Linearity.LLetJsNewObject(_, _, body)
         | Linearity.LLetFuncAddr(_, _, body)
         | Linearity.LLetICGet(_, _, _, _, body)
-        | Linearity.LLetAwait(_, _, _, _, body)
         | Linearity.LCallIndirect(_, _, _, body)
         | Linearity.LJsCallIndirect(_, _, _, body)
         | Linearity.LJsClosureCall(_, _, _, body)
@@ -21009,8 +21007,6 @@ let private benchmarkPipelineFromCfg label registry jsCallConvention forceOneSho
     let backend = X64Backend() :> IBackend
     let runOne mode =
         withCpsOptimizeSettings mode (fun () ->
-            FrameState.clear()
-            FrameState.clearSeededMetadata()
             let sw = System.Diagnostics.Stopwatch.StartNew()
             let cps = Pipeline.compileCfg cfg
             let tCps = sw.ElapsedMilliseconds
@@ -24975,8 +24971,7 @@ let rec private exprContains predicate expr =
     | HL.Set(_, value)
     | HL.Load(_, value)
     | HL.Block value
-    | HL.Loop value
-    | HL.Await(value, _) ->
+    | HL.Loop value ->
         exprContains predicate value
     | HL.LetRec(bindings, body) ->
         bindings |> List.exists (fun (_, _, _, bindingBody) -> exprContains predicate bindingBody)
@@ -25014,8 +25009,7 @@ let rec private exprContains predicate expr =
     | HL.WasmCall(func, args) ->
         exprContains predicate func || (args |> List.exists (exprContains predicate))
     | HL.JsPropGet(obj, _)
-    | HL.ICGet(obj, _, _)
-    | HL.Yield(obj, _) ->
+    | HL.ICGet(obj, _, _) ->
         exprContains predicate obj
     | HL.JsPropGetDyn(obj, key)
     | HL.JsArrayGet(obj, key) ->
@@ -25026,7 +25020,6 @@ let rec private exprContains predicate expr =
         exprContains predicate body
         || (catches |> List.exists (fun (_, _, catchBody) -> exprContains predicate catchBody))
         || (catchAll |> Option.exists (exprContains predicate))
-    | HL.Rethrow _
     | HL.Continue _ ->
         false
 
@@ -34286,9 +34279,7 @@ let private findHighLangFreeVar entryName targetName paths =
         | HL.Lambda(_, _, body) ->
             scan path body
         | HL.Set(_, value)
-        | HL.Load(_, value)
-        | HL.Await(value, _)
-        | HL.Yield(value, _) ->
+        | HL.Load(_, value) ->
             scan path value
         | HL.Store(_, address, value) ->
             scan path address
@@ -34326,8 +34317,7 @@ let private findHighLangFreeVar entryName targetName paths =
             catchAll |> Option.iter (scan path)
         | HL.Lit _
         | HL.Var _
-        | HL.Continue _
-        | HL.Rethrow _ ->
+        | HL.Continue _ ->
             ()
     scan "<main>" hl.Main
 
@@ -34391,9 +34381,7 @@ let private listHighLangFunctions entryName filter paths =
         | HL.Lambda(_, _, body) ->
             scan path body
         | HL.Set(_, value)
-        | HL.Load(_, value)
-        | HL.Await(value, _)
-        | HL.Yield(value, _) ->
+        | HL.Load(_, value) ->
             scan path value
         | HL.Store(_, address, value) ->
             scan path address
@@ -34431,8 +34419,7 @@ let private listHighLangFunctions entryName filter paths =
             catchAll |> Option.iter (scan path)
         | HL.Lit _
         | HL.Var _
-        | HL.Continue _
-        | HL.Rethrow _ ->
+        | HL.Continue _ ->
             ()
     scan "<main>" hl.Main
 

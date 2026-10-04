@@ -47,7 +47,7 @@ Focused validation also passed for the newly added resolved-await OSR regression
 
 ```bash
 dotnet build app/App.fsproj >/tmp/build-await-osr.log && \
-  timeout 120s dotnet app/bin/Debug/net10.0/App.dll --await-osr-lazy-test
+  timeout 120s dotnet app/bin/Debug/net10.0/App.dll --await-deferred-body-test
 ```
 
 Full suite command that passed:
@@ -455,7 +455,7 @@ timeout 300s dotnet app/bin/Debug/net10.0/App.dll --jsruntime-test
 Focused await OSR validation:
 
 ```bash
-timeout 120s dotnet app/bin/Debug/net10.0/App.dll --await-osr-lazy-test
+timeout 120s dotnet app/bin/Debug/net10.0/App.dll --await-deferred-body-test
 ```
 
 ## Communication notes from the user

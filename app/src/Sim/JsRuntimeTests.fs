@@ -2,9 +2,6 @@
 /// These run actual JS code through the JIT and check results.
 module App.Sim.JsRuntimeTests
 
-module Id = Js.IR.Ident
-module Linearity = Js.IR.Linearity
-module Low = Js.IR.LowIR
 module JIR = Js.Compile.JsIR
 
 type TestResult = { Name: string; Passed: bool; Message: string }
@@ -703,1296 +700,6 @@ let private testStrictBaselineV4PreventDefaultBuiltin () =
         Js.Compile.Compile.useBaselineJIT <- prevBaseline
         Js.Program.resetEngineForTesting()
 
-let rec private linearityExprExists predicate expr =
-    predicate expr
-    ||
-    match expr with
-    | Linearity.LLetVal(_, _, body)
-    | Linearity.LLetPrim(_, _, _, body)
-    | Linearity.LLetLoad(_, _, _, body)
-    | Linearity.LStore(_, _, _, body)
-    | Linearity.LLetAllocBox(_, _, body)
-    | Linearity.LLetLoadBox(_, _, body)
-    | Linearity.LStoreBox(_, _, body)
-    | Linearity.LLetMakeClosure(_, _, _, body)
-    | Linearity.LLetEnvGet(_, _, _, body)
-    | Linearity.LLetJsPropGet(_, _, _, body)
-    | Linearity.LJsPropSet(_, _, _, body)
-    | Linearity.LLetJsPropGetDyn(_, _, _, body)
-    | Linearity.LJsPropSetDyn(_, _, _, body)
-    | Linearity.LLetJsArrayGet(_, _, _, body)
-    | Linearity.LJsArraySet(_, _, _, body)
-    | Linearity.LLetJsNewArray(_, _, body)
-    | Linearity.LLetJsNewObject(_, _, body)
-    | Linearity.LLetFuncAddr(_, _, body)
-    | Linearity.LLetICGet(_, _, _, _, body)
-    | Linearity.LLetAwait(_, _, _, _, body)
-    | Linearity.LPushCatch(_, body)
-    | Linearity.LPopCatch body
-    | Linearity.LCall(_, _, _, body)
-    | Linearity.LCallIndirect(_, _, _, body)
-    | Linearity.LJsCall(_, _, _, body)
-    | Linearity.LJsCallIndirect(_, _, _, body)
-    | Linearity.LJsClosureCall(_, _, _, body) | Linearity.LInternalClosureCall(_, _, _, body) | Linearity.LFSharpClosureCall(_, _, _, body) -> linearityExprExists predicate body
-    | Linearity.LLetCont(_, _, _, contBody, body) -> linearityExprExists predicate contBody || linearityExprExists predicate body
-    | Linearity.LIfJsBool(_, thn, els) | Linearity.LIfRawBool(_, thn, els) -> linearityExprExists predicate thn || linearityExprExists predicate els
-    | Linearity.LTry(body, catches, catchAll) ->
-        linearityExprExists predicate body
-        || (catches |> List.exists (fun (_, _, h) -> linearityExprExists predicate h))
-        || (catchAll |> Option.exists (linearityExprExists predicate))
-    | Linearity.LAppCont _ | Linearity.LThrow _ | Linearity.LRethrow _ | Linearity.LHalt _ -> false
-
-let private linearityContainsBuiltin name expr =
-    linearityExprExists (function Linearity.LLetPrim(_, Linearity.BuiltinName n, _, _) when n = name -> true | _ -> false) expr
-
-/// Catch pushes/pops are structured IR nodes, not builtin calls: assert on the
-/// nodes the real pipeline emits.
-let private linearityContainsPushCatch expr =
-    linearityExprExists (function Linearity.LPushCatch _ -> true | _ -> false) expr
-
-let private linearityContainsPopCatch expr =
-    linearityExprExists (function Linearity.LPopCatch _ -> true | _ -> false) expr
-
-let private testLinearityRejectedResumeUsesExplicitExceptionValue () =
-    let name = "rejected await OSR uses explicit exception value"
-    printf "  %-50s " name
-    System.Console.Out.Flush()
-    try
-        let target = Id.gen "osrTarget"
-        let rejected = Id.gen "osrRejected"
-        let exnValue = Id.gen "osrExnValue"
-        let awaitVar = Id.gen "osrAwait"
-        let asyncPromise = Id.gen "osrAsyncPromise"
-        let resumeCont = Id.gen "osrResumeCont"
-        let targetBody =
-            Linearity.LLetCont(
-                rejected,
-                [],
-                Linearity.OneShot,
-                Linearity.LLetPrim(exnValue, Linearity.LBuiltin "load_exn_value", [], Linearity.LHalt(Linearity.LVar exnValue)),
-                Linearity.LLetAwait(awaitVar, Linearity.LConst 3L, asyncPromise, resumeCont, Linearity.LHalt(Linearity.LVar awaitVar)))
-        let prog = {
-            Linearity.Functions = []
-            Linearity.Main = Linearity.LLetCont(target, [], Linearity.AwaitResume, targetBody, Linearity.LHalt(Linearity.LConst 3L))
-        }
-        Js.IR.FrameState.clear()
-        Js.IR.FrameState.setAwaitRejectedContinuation awaitVar rejected
-        let rewritten = Linearity.makeAwaitResumeMicrotaskProgram prog
-        Js.IR.FrameState.clear()
-        if linearityContainsBuiltin "load_exn_value" rewritten.Main || linearityContainsBuiltin "store_exn_value" rewritten.Main then
-            let message = "rejected resume still uses ambient exception state"
-            results <- results @ [{ Name = name; Passed = false; Message = message }]
-            printfn "FAIL: %s" message
-        else
-            results <- results @ [{ Name = name; Passed = true; Message = "" }]
-            printfn "PASS"
-    with ex ->
-        Js.IR.FrameState.clear()
-        results <- results @ [{ Name = name; Passed = false; Message = ex.Message }]
-        printfn "ERROR: %s" ex.Message
-
-let private testLinearityAwaitResumeClosureCallsUseFnApply () =
-    let name = "await resume closure calls use fn_apply"
-    printf "  %-50s " name
-    System.Console.Out.Flush()
-    try
-        let target = Id.gen "osrTarget"
-        let callback = Id.gen "osrCallback"
-        let awaitVar = Id.gen "osrAwait"
-        let callResult = Id.gen "osrCallResult"
-        let asyncPromise = Id.gen "osrAsyncPromise"
-        let resumeCont = Id.gen "osrResumeCont"
-        let prog = {
-            Linearity.Functions = []
-            Linearity.Main =
-                Linearity.LLetCont(
-                    target,
-                    [],
-                    Linearity.AwaitResume,
-                    Linearity.LLetAwait(
-                        awaitVar,
-                        Linearity.LConst 3L,
-                        asyncPromise,
-                        resumeCont,
-                        Linearity.LJsClosureCall(
-                            callResult,
-                            Linearity.LVar callback,
-                            [Linearity.LConst 3L; Linearity.LVar awaitVar],
-                            Linearity.LHalt(Linearity.LVar callResult))),
-                    Linearity.LHalt(Linearity.LConst 3L))
-        }
-        let rewritten = Linearity.makeAwaitResumeMicrotaskProgram prog
-        let hasFnApply = linearityContainsBuiltin "fn_apply" rewritten.Main
-        let hasDirectClosureCall =
-            linearityExprExists
-                (function
-                    | Linearity.LJsClosureCall _ | Linearity.LInternalClosureCall _ | Linearity.LFSharpClosureCall _ -> true
-                    | _ -> false)
-                rewritten.Main
-        if hasFnApply && not hasDirectClosureCall then
-            results <- results @ [{ Name = name; Passed = true; Message = "" }]
-            printfn "PASS"
-        else
-            let message = sprintf "fn_apply=%b directClosureCall=%b" hasFnApply hasDirectClosureCall
-            results <- results @ [{ Name = name; Passed = false; Message = message }]
-            printfn "FAIL: %s" message
-    with ex ->
-        results <- results @ [{ Name = name; Passed = false; Message = ex.Message }]
-        printfn "ERROR: %s" ex.Message
-
-let private testLinearityAwaitResumeCapturesVisibleAsyncRejectByOrigin () =
-    let name = "await resume captures visible async reject by origin"
-    printf "  %-50s " name
-    System.Console.Out.Flush()
-    try
-        let outer = Id.gen "osrOuter"
-        let target = Id.gen "osrTarget"
-        let envParam = Id.gen "env"
-        let asyncReject = Id.gen "osrAsyncReject"
-        let asyncPromise = Id.gen "osrAsyncPromise"
-        let asyncResolve = Id.gen "osrAsyncResolve"
-        let promise = Id.gen "osrPromise"
-        let awaitVar = Id.gen "osrAwait"
-        let targetBody =
-            Linearity.LLetAwait(
-                awaitVar,
-                Linearity.LVar promise,
-                asyncPromise,
-                target,
-                Linearity.LHalt(Linearity.LVar awaitVar))
-        let prog = {
-            Linearity.Functions = []
-            Linearity.Main =
-                Linearity.LLetCont(
-                    outer,
-                    [asyncReject],
-                    Linearity.OneShot,
-                    Linearity.LLetCont(
-                        target,
-                        [envParam],
-                        Linearity.AwaitResume,
-                        targetBody,
-                        Linearity.LLetMakeClosure(
-                            target,
-                            target,
-                            [Linearity.LVar asyncPromise; Linearity.LVar asyncResolve; Linearity.LVar promise],
-                            Linearity.LHalt(Linearity.LConst 3L))),
-                    Linearity.LHalt(Linearity.LConst 3L))
-        }
-        Js.IR.FrameState.clear()
-        Js.IR.FrameState.set asyncReject Js.IR.FrameState.FrameAsyncReject
-        let infos = Linearity.collectAwaitResumeInfos prog
-        let rewritten = Linearity.makeAwaitResumeMicrotaskProgram prog
-        Js.IR.FrameState.clear()
-        let descriptorHasAsyncReject =
-            infos
-            |> List.exists (fun info ->
-                info.ContName = target
-                && (info.ClosureCaptureOrigins |> List.exists ((=) Js.IR.FrameState.FrameAsyncReject)))
-        let rec closureCapturesAsyncReject = function
-            | Linearity.LLetMakeClosure(_, f, captures, _) when f = target ->
-                captures |> List.exists (function Linearity.LVar id -> id = asyncReject | _ -> false)
-            | Linearity.LLetVal(_, _, body)
-            | Linearity.LLetPrim(_, _, _, body)
-                            | Linearity.LLetLoad(_, _, _, body)
-            | Linearity.LStore(_, _, _, body)
-            | Linearity.LLetAllocBox(_, _, body)
-            | Linearity.LLetLoadBox(_, _, body)
-            | Linearity.LStoreBox(_, _, body)
-            | Linearity.LLetMakeClosure(_, _, _, body)
-            | Linearity.LLetEnvGet(_, _, _, body)
-            | Linearity.LLetJsPropGet(_, _, _, body)
-            | Linearity.LJsPropSet(_, _, _, body)
-            | Linearity.LLetJsPropGetDyn(_, _, _, body)
-            | Linearity.LJsPropSetDyn(_, _, _, body)
-            | Linearity.LLetJsArrayGet(_, _, _, body)
-            | Linearity.LJsArraySet(_, _, _, body)
-            | Linearity.LLetJsNewArray(_, _, body)
-            | Linearity.LLetJsNewObject(_, _, body)
-            | Linearity.LLetFuncAddr(_, _, body)
-            | Linearity.LLetICGet(_, _, _, _, body)
-            | Linearity.LLetAwait(_, _, _, _, body)
-            | Linearity.LCall(_, _, _, body)
-            | Linearity.LCallIndirect(_, _, _, body)
-            | Linearity.LJsClosureCall(_, _, _, body) | Linearity.LInternalClosureCall(_, _, _, body) | Linearity.LFSharpClosureCall(_, _, _, body) -> closureCapturesAsyncReject body
-            | Linearity.LLetCont(_, _, _, contBody, body) -> closureCapturesAsyncReject contBody || closureCapturesAsyncReject body
-            | Linearity.LIfJsBool(_, thn, els) | Linearity.LIfRawBool(_, thn, els) -> closureCapturesAsyncReject thn || closureCapturesAsyncReject els
-            | Linearity.LTry(body, catches, catchAll) ->
-                closureCapturesAsyncReject body
-                || (catches |> List.exists (fun (_, _, handler) -> closureCapturesAsyncReject handler))
-                || (catchAll |> Option.exists closureCapturesAsyncReject)
-            | Linearity.LAppCont _ | Linearity.LThrow _ | Linearity.LRethrow _ | Linearity.LHalt _ -> false
-        let closureHasAsyncReject = closureCapturesAsyncReject rewritten.Main
-        let hasFnApply = linearityContainsBuiltin "fn_apply" rewritten.Main
-        let hasRawPromiseReject = linearityContainsBuiltin "promise_reject" rewritten.Main
-        if descriptorHasAsyncReject && closureHasAsyncReject && hasFnApply && not hasRawPromiseReject then
-            results <- results @ [{ Name = name; Passed = true; Message = "" }]
-            printfn "PASS"
-        else
-            let message =
-                sprintf
-                    "descriptorReject=%b closureReject=%b fnApply=%b rawPromiseReject=%b"
-                    descriptorHasAsyncReject
-                    closureHasAsyncReject
-                    hasFnApply
-                    hasRawPromiseReject
-            results <- results @ [{ Name = name; Passed = false; Message = message }]
-            printfn "FAIL: %s" message
-    with ex ->
-        Js.IR.FrameState.clear()
-        results <- results @ [{ Name = name; Passed = false; Message = ex.Message }]
-        printfn "ERROR: %s" ex.Message
-
-let private testLinearityAwaitResumeSynthesizesEnvForRequiredCapture () =
-    let name = "await resume synthesizes env for required capture"
-    printf "  %-50s " name
-    System.Console.Out.Flush()
-    try
-        let outer = Id.gen "osrOuter"
-        let target = Id.gen "osrTarget"
-        let asyncReject = Id.gen "osrAsyncReject"
-        let asyncPromise = Id.gen "osrAsyncPromise"
-        let asyncResolve = Id.gen "osrAsyncResolve"
-        let promise = Id.gen "osrPromise"
-        let awaitVar = Id.gen "osrAwait"
-        let targetBody =
-            Linearity.LLetAwait(
-                awaitVar,
-                Linearity.LVar promise,
-                asyncPromise,
-                target,
-                Linearity.LHalt(Linearity.LVar awaitVar))
-        let prog = {
-            Linearity.Functions = []
-            Linearity.Main =
-                Linearity.LLetCont(
-                    outer,
-                    [asyncReject],
-                    Linearity.OneShot,
-                    Linearity.LLetCont(
-                        target,
-                        [],
-                        Linearity.AwaitResume,
-                        targetBody,
-                        Linearity.LLetMakeClosure(
-                            target,
-                            target,
-                            [Linearity.LVar asyncPromise; Linearity.LVar asyncResolve; Linearity.LVar promise],
-                            Linearity.LHalt(Linearity.LConst 3L))),
-                    Linearity.LHalt(Linearity.LConst 3L))
-        }
-        Js.IR.FrameState.clear()
-        Js.IR.FrameState.set asyncReject Js.IR.FrameState.FrameAsyncReject
-        let rewritten = Linearity.makeAwaitResumeMicrotaskProgram prog
-        let mutable targetEnvParam = None
-        let mutable envGetSlot = None
-        let mutable closureSlot = None
-        let rec walk expr =
-            match expr with
-            | Linearity.LLetCont(n, pars, Linearity.AwaitResume, contBody, body) when n = target ->
-                match pars with
-                | envParam :: _ ->
-                    match Js.IR.FrameState.tryGet envParam with
-                    | Some Js.IR.FrameState.FrameEnv -> targetEnvParam <- Some envParam
-                    | _ -> ()
-                | [] -> ()
-                walk contBody
-                walk body
-            | Linearity.LLetMakeClosure(_, f, captures, body) when f = target ->
-                closureSlot <-
-                    captures
-                    |> List.tryFindIndex (function Linearity.LVar id -> id = asyncReject | _ -> false)
-                walk body
-            | Linearity.LLetEnvGet(v, env, slot, body) when v = asyncReject ->
-                match targetEnvParam with
-                | Some envParam when env = envParam -> envGetSlot <- Some slot
-                | _ -> ()
-                walk body
-            | Linearity.LLetVal(_, _, body)
-            | Linearity.LLetPrim(_, _, _, body)
-                            | Linearity.LLetLoad(_, _, _, body)
-            | Linearity.LStore(_, _, _, body)
-            | Linearity.LLetAllocBox(_, _, body)
-            | Linearity.LLetLoadBox(_, _, body)
-            | Linearity.LStoreBox(_, _, body)
-            | Linearity.LLetMakeClosure(_, _, _, body)
-            | Linearity.LLetEnvGet(_, _, _, body)
-            | Linearity.LLetJsPropGet(_, _, _, body)
-            | Linearity.LJsPropSet(_, _, _, body)
-            | Linearity.LLetJsPropGetDyn(_, _, _, body)
-            | Linearity.LJsPropSetDyn(_, _, _, body)
-            | Linearity.LLetJsArrayGet(_, _, _, body)
-            | Linearity.LJsArraySet(_, _, _, body)
-            | Linearity.LLetJsNewArray(_, _, body)
-            | Linearity.LLetJsNewObject(_, _, body)
-            | Linearity.LLetFuncAddr(_, _, body)
-            | Linearity.LLetICGet(_, _, _, _, body)
-            | Linearity.LLetAwait(_, _, _, _, body)
-            | Linearity.LCall(_, _, _, body)
-            | Linearity.LCallIndirect(_, _, _, body)
-            | Linearity.LJsClosureCall(_, _, _, body) | Linearity.LInternalClosureCall(_, _, _, body) | Linearity.LFSharpClosureCall(_, _, _, body) -> walk body
-            | Linearity.LLetCont(_, _, _, contBody, body) ->
-                walk contBody
-                walk body
-            | Linearity.LIfJsBool(_, thn, els) | Linearity.LIfRawBool(_, thn, els) ->
-                walk thn
-                walk els
-            | Linearity.LTry(body, catches, catchAll) ->
-                walk body
-                catches |> List.iter (fun (_, _, handler) -> walk handler)
-                catchAll |> Option.iter walk
-            | Linearity.LAppCont _ | Linearity.LThrow _ | Linearity.LRethrow _ | Linearity.LHalt _ -> ()
-        walk rewritten.Main
-        let ok =
-            match targetEnvParam, envGetSlot, closureSlot with
-            | Some _, Some envSlot, Some capSlot -> envSlot = capSlot
-            | _ -> false
-        Js.IR.FrameState.clear()
-        if ok then
-            results <- results @ [{ Name = name; Passed = true; Message = "" }]
-            printfn "PASS"
-        else
-            let message = sprintf "envParam=%b envGetSlot=%A closureSlot=%A" targetEnvParam.IsSome envGetSlot closureSlot
-            results <- results @ [{ Name = name; Passed = false; Message = message }]
-            printfn "FAIL: %s" message
-    with ex ->
-        Js.IR.FrameState.clear()
-        results <- results @ [{ Name = name; Passed = false; Message = ex.Message }]
-        printfn "ERROR: %s" ex.Message
-
-let private testLinearityAwaitResumePropagatesRequiredCaptureThroughEscapingBoundary () =
-    let name = "await resume propagates capture through escaping boundary"
-    printf "  %-50s " name
-    System.Console.Out.Flush()
-    try
-        let outer = Id.gen "osrOuter"
-        let loop = Id.gen "osrLoop"
-        let target = Id.gen "osrTarget"
-        let loopEnv = Id.gen "env"
-        let targetEnv = Id.gen "env"
-        let asyncReject = Id.gen "osrAsyncReject"
-        let asyncPromise = Id.gen "osrAsyncPromise"
-        let asyncResolve = Id.gen "osrAsyncResolve"
-        let promise = Id.gen "osrPromise"
-        let awaitVar = Id.gen "osrAwait"
-        let targetBody =
-            Linearity.LLetAwait(
-                awaitVar,
-                Linearity.LVar promise,
-                asyncPromise,
-                target,
-                Linearity.LHalt(Linearity.LVar awaitVar))
-        let prog = {
-            Linearity.Functions = []
-            Linearity.Main =
-                Linearity.LLetCont(
-                    outer,
-                    [asyncReject],
-                    Linearity.OneShot,
-                    Linearity.LLetCont(
-                        loop,
-                        [loopEnv],
-                        Linearity.Escaping,
-                        Linearity.LLetCont(
-                            target,
-                            [targetEnv],
-                            Linearity.AwaitResume,
-                            targetBody,
-                            Linearity.LLetMakeClosure(
-                                target,
-                                target,
-                                [Linearity.LVar loop; Linearity.LVar asyncPromise; Linearity.LVar promise],
-                                Linearity.LHalt(Linearity.LConst 3L))),
-                        Linearity.LLetMakeClosure(
-                            loop,
-                            loop,
-                            [Linearity.LVar asyncPromise; Linearity.LVar asyncResolve; Linearity.LVar promise],
-                            Linearity.LHalt(Linearity.LConst 3L))),
-                    Linearity.LHalt(Linearity.LConst 3L))
-        }
-        Js.IR.FrameState.clear()
-        Js.IR.FrameState.set asyncReject Js.IR.FrameState.FrameAsyncReject
-        let rewritten = Linearity.makeAwaitResumeMicrotaskProgram prog
-        let mutable loopCaptureSlot = None
-        let mutable loopEnvGetSlot = None
-        let mutable targetCapturesReject = false
-        let rec walk inLoop expr =
-            match expr with
-            | Linearity.LLetCont(n, _, Linearity.Escaping, contBody, body) when n = loop ->
-                walk true contBody
-                walk inLoop body
-            | Linearity.LLetMakeClosure(_, f, captures, body) when f = loop ->
-                loopCaptureSlot <-
-                    captures
-                    |> List.tryFindIndex (function Linearity.LVar id -> id = asyncReject | _ -> false)
-                walk inLoop body
-            | Linearity.LLetMakeClosure(_, f, captures, body) when f = target ->
-                targetCapturesReject <-
-                    captures |> List.exists (function Linearity.LVar id -> id = asyncReject | _ -> false)
-                walk inLoop body
-            | Linearity.LLetEnvGet(v, env, slot, body) when inLoop && v = asyncReject && env = loopEnv ->
-                loopEnvGetSlot <- Some slot
-                walk inLoop body
-            | Linearity.LLetVal(_, _, body)
-            | Linearity.LLetPrim(_, _, _, body)
-                            | Linearity.LLetLoad(_, _, _, body)
-            | Linearity.LStore(_, _, _, body)
-            | Linearity.LLetAllocBox(_, _, body)
-            | Linearity.LLetLoadBox(_, _, body)
-            | Linearity.LStoreBox(_, _, body)
-            | Linearity.LLetMakeClosure(_, _, _, body)
-            | Linearity.LLetEnvGet(_, _, _, body)
-            | Linearity.LLetJsPropGet(_, _, _, body)
-            | Linearity.LJsPropSet(_, _, _, body)
-            | Linearity.LLetJsPropGetDyn(_, _, _, body)
-            | Linearity.LJsPropSetDyn(_, _, _, body)
-            | Linearity.LLetJsArrayGet(_, _, _, body)
-            | Linearity.LJsArraySet(_, _, _, body)
-            | Linearity.LLetJsNewArray(_, _, body)
-            | Linearity.LLetJsNewObject(_, _, body)
-            | Linearity.LLetFuncAddr(_, _, body)
-            | Linearity.LLetICGet(_, _, _, _, body)
-            | Linearity.LLetAwait(_, _, _, _, body)
-            | Linearity.LCall(_, _, _, body)
-            | Linearity.LCallIndirect(_, _, _, body)
-            | Linearity.LJsClosureCall(_, _, _, body) | Linearity.LInternalClosureCall(_, _, _, body) | Linearity.LFSharpClosureCall(_, _, _, body) -> walk inLoop body
-            | Linearity.LLetCont(_, _, _, contBody, body) ->
-                walk inLoop contBody
-                walk inLoop body
-            | Linearity.LIfJsBool(_, thn, els) | Linearity.LIfRawBool(_, thn, els) ->
-                walk inLoop thn
-                walk inLoop els
-            | Linearity.LTry(body, catches, catchAll) ->
-                walk inLoop body
-                catches |> List.iter (fun (_, _, handler) -> walk inLoop handler)
-                catchAll |> Option.iter (walk inLoop)
-            | Linearity.LAppCont _ | Linearity.LThrow _ | Linearity.LRethrow _ | Linearity.LHalt _ -> ()
-        walk false rewritten.Main
-        let ok =
-            match loopCaptureSlot, loopEnvGetSlot with
-            | Some captureSlot, Some envSlot -> captureSlot = envSlot && targetCapturesReject
-            | _ -> false
-        Js.IR.FrameState.clear()
-        if ok then
-            results <- results @ [{ Name = name; Passed = true; Message = "" }]
-            printfn "PASS"
-        else
-            let message = sprintf "loopCaptureSlot=%A loopEnvGetSlot=%A targetCapturesReject=%b" loopCaptureSlot loopEnvGetSlot targetCapturesReject
-            results <- results @ [{ Name = name; Passed = false; Message = message }]
-            printfn "FAIL: %s" message
-    with ex ->
-        Js.IR.FrameState.clear()
-        results <- results @ [{ Name = name; Passed = false; Message = ex.Message }]
-        printfn "ERROR: %s" ex.Message
-
-let private testLinearityEscapingPlainAwaitDoesNotRequestAsyncRejectCapture () =
-    let name = "escaping plain await does not request async reject capture"
-    printf "  %-50s " name
-    System.Console.Out.Flush()
-    try
-        let outer = Id.gen "osrOuter"
-        let loop = Id.gen "osrLoop"
-        let loopEnv = Id.gen "env"
-        let asyncReject = Id.gen "osrAsyncReject"
-        let asyncPromise = Id.gen "osrAsyncPromise"
-        let promise = Id.gen "osrPromise"
-        let awaitVar = Id.gen "osrAwait"
-        let resume = Id.gen "osrResume"
-        let prog = {
-            Linearity.Functions = []
-            Linearity.Main =
-                Linearity.LLetCont(
-                    outer,
-                    [asyncReject],
-                    Linearity.OneShot,
-                    Linearity.LLetCont(
-                        loop,
-                        [loopEnv],
-                        Linearity.Escaping,
-                        Linearity.LLetAwait(
-                            awaitVar,
-                            Linearity.LVar promise,
-                            asyncPromise,
-                            resume,
-                            Linearity.LHalt(Linearity.LVar awaitVar)),
-                        Linearity.LLetMakeClosure(
-                            loop,
-                            loop,
-                            [Linearity.LVar asyncPromise; Linearity.LVar promise],
-                            Linearity.LHalt(Linearity.LConst 3L))),
-                    Linearity.LHalt(Linearity.LConst 3L))
-        }
-        Js.IR.FrameState.clear()
-        Js.IR.FrameState.set asyncReject Js.IR.FrameState.FrameAsyncReject
-        let rewritten = Linearity.makeAwaitResumeMicrotaskProgram prog
-        let loopCapturesReject, loopLoadsReject =
-            match rewritten.Main with
-            | Linearity.LLetCont(
-                _,
-                _,
-                Linearity.OneShot,
-                Linearity.LLetCont(
-                    n,
-                    _,
-                    Linearity.Escaping,
-                    contBody,
-                    Linearity.LLetMakeClosure(_, f, captures, _)),
-                _) when n = loop && f = loop ->
-                let capturesReject = captures |> List.exists (function Linearity.LVar id -> id = asyncReject | _ -> false)
-                let loadsReject =
-                    match contBody with
-                    | Linearity.LLetEnvGet(v, env, _, _) when v = asyncReject && env = loopEnv -> true
-                    | _ -> false
-                capturesReject, loadsReject
-            | _ -> true, true
-        Js.IR.FrameState.clear()
-        if not loopCapturesReject && not loopLoadsReject then
-            results <- results @ [{ Name = name; Passed = true; Message = "" }]
-            printfn "PASS"
-        else
-            let message = sprintf "loopCapturesReject=%b loopLoadsReject=%b" loopCapturesReject loopLoadsReject
-            results <- results @ [{ Name = name; Passed = false; Message = message }]
-            printfn "FAIL: %s" message
-    with ex ->
-        Js.IR.FrameState.clear()
-        results <- results @ [{ Name = name; Passed = false; Message = ex.Message }]
-        printfn "ERROR: %s" ex.Message
-
-let private testLinearityAwaitResumePayloadlessThrowRejectsOriginalValue () =
-    let name = "await resume payloadless throw keeps rejected value"
-    printf "  %-50s " name
-    System.Console.Out.Flush()
-    try
-        let outer = Id.gen "osrOuter"
-        let target = Id.gen "osrTarget"
-        let rejected = Id.gen "osrRejected"
-        let envParam = Id.gen "env"
-        let asyncReject = Id.gen "osrAsyncReject"
-        let asyncPromise = Id.gen "osrAsyncPromise"
-        let promise = Id.gen "osrPromise"
-        let awaitVar = Id.gen "osrAwait"
-        let targetBody =
-            Linearity.LLetCont(
-                rejected,
-                [],
-                Linearity.OneShot,
-                Linearity.LThrow(-1, [Linearity.LConst 0L]),
-                Linearity.LLetAwait(
-                    awaitVar,
-                    Linearity.LVar promise,
-                    asyncPromise,
-                    target,
-                    Linearity.LHalt(Linearity.LVar awaitVar)))
-        let prog = {
-            Linearity.Functions = []
-            Linearity.Main =
-                Linearity.LLetCont(
-                    outer,
-                    [asyncReject],
-                    Linearity.OneShot,
-                    Linearity.LLetCont(
-                        target,
-                        [envParam],
-                        Linearity.AwaitResume,
-                        targetBody,
-                        Linearity.LLetMakeClosure(
-                            target,
-                            target,
-                            [Linearity.LVar asyncPromise; Linearity.LVar promise],
-                            Linearity.LHalt(Linearity.LConst 3L))),
-                    Linearity.LHalt(Linearity.LConst 3L))
-        }
-        Js.IR.FrameState.clear()
-        Js.IR.FrameState.set asyncReject Js.IR.FrameState.FrameAsyncReject
-        Js.IR.FrameState.setAwaitRejectedContinuation awaitVar rejected
-        let rewritten = Linearity.makeAwaitResumeMicrotaskProgram prog
-        Js.IR.FrameState.clear()
-        let rec fnApplyUsesConstArg valueConsts arrayConsts expr =
-            let continueWith = fnApplyUsesConstArg valueConsts arrayConsts
-            match expr with
-            | Linearity.LLetVal(v, Linearity.LConst bits, body) ->
-                fnApplyUsesConstArg (Map.add v bits valueConsts) arrayConsts body
-            | Linearity.LLetPrim(_, Linearity.LBuiltin "fn_apply", [_; _; Linearity.LVar arr], body) ->
-                match Map.tryFind arr arrayConsts with
-                | Some (Some _) -> true
-                | _ -> continueWith body
-            | Linearity.LLetVal(_, _, body)
-            | Linearity.LLetPrim(_, _, _, body)
-                            | Linearity.LLetLoad(_, _, _, body)
-            | Linearity.LStore(_, _, _, body)
-            | Linearity.LLetAllocBox(_, _, body)
-            | Linearity.LLetLoadBox(_, _, body)
-            | Linearity.LStoreBox(_, _, body)
-            | Linearity.LLetMakeClosure(_, _, _, body)
-            | Linearity.LLetEnvGet(_, _, _, body)
-            | Linearity.LLetJsPropGet(_, _, _, body)
-            | Linearity.LJsPropSet(_, _, _, body)
-            | Linearity.LLetJsPropGetDyn(_, _, _, body)
-            | Linearity.LJsPropSetDyn(_, _, _, body)
-            | Linearity.LLetJsArrayGet(_, _, _, body)
-            | Linearity.LJsArraySet(_, _, _, body)
-            | Linearity.LLetJsNewObject(_, _, body)
-            | Linearity.LLetFuncAddr(_, _, body)
-            | Linearity.LLetICGet(_, _, _, _, body)
-            | Linearity.LLetAwait(_, _, _, _, body)
-            | Linearity.LCall(_, _, _, body)
-            | Linearity.LCallIndirect(_, _, _, body)
-            | Linearity.LJsClosureCall(_, _, _, body) | Linearity.LInternalClosureCall(_, _, _, body) | Linearity.LFSharpClosureCall(_, _, _, body) -> continueWith body
-            | Linearity.LLetJsNewArray(arr, [Linearity.LConst bits], body) ->
-                fnApplyUsesConstArg valueConsts (Map.add arr (Some bits) arrayConsts) body
-            | Linearity.LLetJsNewArray(arr, [Linearity.LVar id], body) ->
-                let constArg = Map.tryFind id valueConsts
-                fnApplyUsesConstArg valueConsts (Map.add arr constArg arrayConsts) body
-            | Linearity.LLetJsNewArray(_, _, body) -> continueWith body
-            | Linearity.LLetCont(_, _, _, contBody, body) -> continueWith contBody || continueWith body
-            | Linearity.LIfJsBool(_, thn, els) | Linearity.LIfRawBool(_, thn, els) -> continueWith thn || continueWith els
-            | Linearity.LTry(body, catches, catchAll) ->
-                continueWith body
-                || (catches |> List.exists (fun (_, _, handler) -> continueWith handler))
-                || (catchAll |> Option.exists continueWith)
-            | Linearity.LAppCont _ | Linearity.LThrow _ | Linearity.LRethrow _ | Linearity.LHalt _ -> false
-        let hasFnApply = linearityContainsBuiltin "fn_apply" rewritten.Main
-        let usesConst = fnApplyUsesConstArg Map.empty Map.empty rewritten.Main
-        if hasFnApply && not usesConst then
-            results <- results @ [{ Name = name; Passed = true; Message = "" }]
-            printfn "PASS"
-        else
-            let message = sprintf "fnApply=%b constRejectArg=%b" hasFnApply usesConst
-            results <- results @ [{ Name = name; Passed = false; Message = message }]
-            printfn "FAIL: %s" message
-    with ex ->
-        Js.IR.FrameState.clear()
-        results <- results @ [{ Name = name; Passed = false; Message = ex.Message }]
-        printfn "ERROR: %s" ex.Message
-
-let private testLinearityAwaitResumeBranchesFreshenContinuationBodies () =
-    let name = "await OSR branches freshen continuation bodies"
-    printf "  %-50s " name
-    System.Console.Out.Flush()
-    try
-        let target = Id.gen "osrTarget"
-        let rejected = Id.gen "osrRejected"
-        let rejectedInner = Id.gen "osrRejectedInner"
-        let fulfilledInner = Id.gen "osrFulfilledInner"
-        let exnValue = Id.gen "osrExnValue"
-        let fulfilledValue = Id.gen "osrFulfilledValue"
-        let awaitVar = Id.gen "osrAwait"
-        let asyncPromise = Id.gen "osrAsyncPromise"
-        let resumeCont = Id.gen "osrResumeCont"
-        let targetBody =
-            Linearity.LLetCont(
-                rejected,
-                [],
-                Linearity.OneShot,
-                Linearity.LLetPrim(
-                    exnValue,
-                    Linearity.LBuiltin "load_exn_value",
-                    [],
-                    Linearity.LLetCont(
-                        rejectedInner,
-                        [exnValue],
-                        Linearity.OneShot,
-                        Linearity.LHalt(Linearity.LVar exnValue),
-                        Linearity.LAppCont(rejectedInner, [Linearity.LVar exnValue]))),
-                Linearity.LLetAwait(
-                    awaitVar,
-                    Linearity.LConst 3L,
-                    asyncPromise,
-                    resumeCont,
-                    Linearity.LLetCont(
-                        fulfilledInner,
-                        [fulfilledValue],
-                        Linearity.OneShot,
-                        Linearity.LHalt(Linearity.LVar fulfilledValue),
-                        Linearity.LAppCont(fulfilledInner, [Linearity.LVar awaitVar]))))
-        let prog = {
-            Linearity.Functions = []
-            Linearity.Main = Linearity.LLetCont(target, [], Linearity.AwaitResume, targetBody, Linearity.LHalt(Linearity.LConst 3L))
-        }
-        Js.IR.FrameState.clear()
-        Js.IR.FrameState.setAwaitRejectedContinuation awaitVar rejected
-        let rewritten = Linearity.makeAwaitResumeMicrotaskProgram prog
-        Js.IR.FrameState.clear()
-        let rec collectContNames = function
-            | Linearity.LLetCont(name, _, _, contBody, body) ->
-                name :: (collectContNames contBody @ collectContNames body)
-            | Linearity.LLetVal(_, _, body)
-            | Linearity.LLetPrim(_, _, _, body)
-                            | Linearity.LLetLoad(_, _, _, body)
-            | Linearity.LStore(_, _, _, body)
-            | Linearity.LLetAllocBox(_, _, body)
-            | Linearity.LLetLoadBox(_, _, body)
-            | Linearity.LStoreBox(_, _, body)
-            | Linearity.LLetMakeClosure(_, _, _, body)
-            | Linearity.LLetEnvGet(_, _, _, body)
-            | Linearity.LLetJsPropGet(_, _, _, body)
-            | Linearity.LJsPropSet(_, _, _, body)
-            | Linearity.LLetJsPropGetDyn(_, _, _, body)
-            | Linearity.LJsPropSetDyn(_, _, _, body)
-            | Linearity.LLetJsArrayGet(_, _, _, body)
-            | Linearity.LJsArraySet(_, _, _, body)
-            | Linearity.LLetJsNewArray(_, _, body)
-            | Linearity.LLetJsNewObject(_, _, body)
-            | Linearity.LLetFuncAddr(_, _, body)
-            | Linearity.LLetICGet(_, _, _, _, body)
-            | Linearity.LLetAwait(_, _, _, _, body)
-            | Linearity.LCall(_, _, _, body)
-            | Linearity.LCallIndirect(_, _, _, body)
-            | Linearity.LJsClosureCall(_, _, _, body) | Linearity.LInternalClosureCall(_, _, _, body) | Linearity.LFSharpClosureCall(_, _, _, body) -> collectContNames body
-            | Linearity.LIfJsBool(_, thn, els) | Linearity.LIfRawBool(_, thn, els) -> collectContNames thn @ collectContNames els
-            | Linearity.LTry(body, catches, catchAll) ->
-                collectContNames body
-                @ (catches |> List.collect (fun (_, _, handler) -> collectContNames handler))
-                @ (catchAll |> Option.map collectContNames |> Option.defaultValue [])
-            | Linearity.LAppCont _ | Linearity.LThrow _ | Linearity.LRethrow _ | Linearity.LHalt _ -> []
-        let awaitResumeBody =
-            match rewritten.Main with
-            | Linearity.LLetCont(n, _, Linearity.AwaitResume, contBody, _) when n = target -> Some contBody
-            | _ -> None
-        match awaitResumeBody with
-        | Some contBody ->
-            let duplicates =
-                collectContNames contBody
-                |> List.groupBy id
-                |> List.filter (fun (_, items) -> items.Length > 1)
-            if List.isEmpty duplicates then
-                results <- results @ [{ Name = name; Passed = true; Message = "" }]
-                printfn "PASS"
-            else
-                let message =
-                    duplicates
-                    |> List.map (fun (id, items) -> sprintf "%s:%d" (Id.toLabel id) items.Length)
-                    |> String.concat ","
-                results <- results @ [{ Name = name; Passed = false; Message = "duplicate continuation bodies: " + message }]
-                printfn "FAIL: duplicate continuation bodies: %s" message
-        | None ->
-            let message = "missing await-resume continuation"
-            results <- results @ [{ Name = name; Passed = false; Message = message }]
-            printfn "FAIL: %s" message
-    with ex ->
-        Js.IR.FrameState.clear()
-        results <- results @ [{ Name = name; Passed = false; Message = ex.Message }]
-        printfn "ERROR: %s" ex.Message
-
-let private testLinearityAwaitResumeInlinesExternalOneShotContinuationChain () =
-    let name = "await OSR inlines external one-shot continuation chain"
-    printf "  %-50s " name
-    System.Console.Out.Flush()
-    try
-        Js.IR.FrameState.clear()
-        let target = Id.gen "osrTarget"
-        let outer1 = Id.gen "osrOuter1"
-        let outer2 = Id.gen "osrOuter2"
-        let outer1Param = Id.gen "osrOuter1Param"
-        let outer2Param = Id.gen "osrOuter2Param"
-        let captured = Id.gen "osrCaptured"
-        let awaitVar = Id.gen "osrAwait"
-        let asyncPromise = Id.gen "osrAsyncPromise"
-        let resumeCont = Id.gen "osrResumeCont"
-        let targetBody =
-            Linearity.LLetAwait(
-                awaitVar,
-                Linearity.LConst 3L,
-                asyncPromise,
-                resumeCont,
-                Linearity.LAppCont(outer1, [Linearity.LVar awaitVar]))
-        let targetInstall =
-            Linearity.LLetMakeClosure(target, target, [], Linearity.LHalt(Linearity.LVar target))
-        let targetDef =
-            Linearity.LLetCont(target, [], Linearity.AwaitResume, targetBody, targetInstall)
-        let outer1Def =
-            Linearity.LLetCont(
-                outer1,
-                [outer1Param],
-                Linearity.OneShot,
-                Linearity.LAppCont(outer2, [Linearity.LVar outer1Param]),
-                targetDef)
-        let outer2Def =
-            Linearity.LLetCont(
-                outer2,
-                [outer2Param],
-                Linearity.OneShot,
-                Linearity.LHalt(Linearity.LVar captured),
-                outer1Def)
-        let prog = {
-            Linearity.Functions = []
-            Linearity.Main =
-                Linearity.LLetVal(
-                    captured,
-                    Linearity.LConst 11L,
-                    outer2Def)
-        }
-        let rewritten = Linearity.makeAwaitResumeMicrotaskProgram prog
-        Js.IR.LowerToLowIR.lowerProgram rewritten true false |> ignore
-        Js.IR.FrameState.clear()
-        results <- results @ [{ Name = name; Passed = true; Message = "" }]
-        printfn "PASS"
-    with ex ->
-        Js.IR.FrameState.clear()
-        results <- results @ [{ Name = name; Passed = false; Message = ex.Message }]
-        printfn "ERROR: %s" ex.Message
-
-let private testLinearityPreservesMatchedCatchPop () =
-    let name = "await OSR preserves matched catch pop"
-    printf "  %-50s " name
-    System.Console.Out.Flush()
-    try
-        // A catch push/pop pair that both live in the resumed region must survive
-        // the slice: the resumed frame still enters and leaves that handler.
-        let target = Id.gen "osrTarget"
-        let handler = Id.gen "osrHandler"
-        let awaitVar = Id.gen "osrAwait"
-        let asyncPromise = Id.gen "osrAsyncPromise"
-        let resumeCont = Id.gen "osrResumeCont"
-        let targetBody =
-            Linearity.LLetCont(
-                handler,
-                [],
-                Linearity.OneShot,
-                Linearity.LHalt(Linearity.LConst 3L),
-                Linearity.LLetAwait(
-                    awaitVar,
-                    Linearity.LConst 3L,
-                    asyncPromise,
-                    resumeCont,
-                    Linearity.LPushCatch(
-                        handler,
-                        Linearity.LPopCatch(Linearity.LHalt(Linearity.LVar awaitVar)))))
-        let prog = {
-            Linearity.Functions = []
-            Linearity.Main = Linearity.LLetCont(target, [], Linearity.AwaitResume, targetBody, Linearity.LHalt(Linearity.LConst 3L))
-        }
-        Js.IR.FrameState.clear()
-        let rewritten = Linearity.makeAwaitResumeMicrotaskProgram prog
-        Js.IR.FrameState.clear()
-        let hasPush = linearityContainsPushCatch rewritten.Main
-        let hasPop = linearityContainsPopCatch rewritten.Main
-        if hasPush && hasPop then
-            results <- results @ [{ Name = name; Passed = true; Message = "" }]
-            printfn "PASS"
-        else
-            let message = sprintf "matched catch push/pop was not preserved: push=%b pop=%b" hasPush hasPop
-            results <- results @ [{ Name = name; Passed = false; Message = message }]
-            printfn "FAIL: %s" message
-    with ex ->
-        Js.IR.FrameState.clear()
-        results <- results @ [{ Name = name; Passed = false; Message = ex.Message }]
-        printfn "ERROR: %s" ex.Message
-
-let private testLinearityDropsStaleCatchPop () =
-    let name = "await OSR drops stale catch pop"
-    printf "  %-50s " name
-    System.Console.Out.Flush()
-    try
-        // The matching push ran BEFORE the suspend, so it is not in the resumed
-        // region. Replaying its pop would unwind a handler the resumed frame
-        // never pushed, so the slice must drop it.
-        let target = Id.gen "osrTarget"
-        let awaitVar = Id.gen "osrAwait"
-        let asyncPromise = Id.gen "osrAsyncPromise"
-        let resumeCont = Id.gen "osrResumeCont"
-        let targetBody =
-            Linearity.LLetAwait(
-                awaitVar,
-                Linearity.LConst 3L,
-                asyncPromise,
-                resumeCont,
-                Linearity.LPopCatch(Linearity.LHalt(Linearity.LVar awaitVar)))
-        let prog = {
-            Linearity.Functions = []
-            Linearity.Main = Linearity.LLetCont(target, [], Linearity.AwaitResume, targetBody, Linearity.LHalt(Linearity.LConst 3L))
-        }
-        Js.IR.FrameState.clear()
-        let rewritten = Linearity.makeAwaitResumeMicrotaskProgram prog
-        Js.IR.FrameState.clear()
-        if linearityContainsPopCatch rewritten.Main then
-            results <- results @ [{ Name = name; Passed = false; Message = "stale catch pop was preserved" }]
-            printfn "FAIL: stale catch pop was preserved"
-        else
-            results <- results @ [{ Name = name; Passed = true; Message = "" }]
-            printfn "PASS"
-    with ex ->
-        Js.IR.FrameState.clear()
-        results <- results @ [{ Name = name; Passed = false; Message = ex.Message }]
-        printfn "ERROR: %s" ex.Message
-
-let private testLinearityAwaitResumeOutcomeParamAbi () =
-    let name = "await OSR outcome params stay compact"
-    printf "  %-50s " name
-    System.Console.Out.Flush()
-    try
-        let findAwaitResumeParams target expr =
-            let rec loop = function
-                | Linearity.LLetCont(n, pars, Linearity.AwaitResume, _, _) when n = target -> Some pars
-                | Linearity.LLetVal(_, _, body)
-                | Linearity.LLetPrim(_, _, _, body)
-                                        | Linearity.LLetLoad(_, _, _, body)
-                | Linearity.LStore(_, _, _, body)
-                | Linearity.LLetAllocBox(_, _, body)
-                | Linearity.LLetLoadBox(_, _, body)
-                | Linearity.LStoreBox(_, _, body)
-                | Linearity.LLetMakeClosure(_, _, _, body)
-                | Linearity.LLetEnvGet(_, _, _, body)
-                | Linearity.LLetJsPropGet(_, _, _, body)
-                | Linearity.LJsPropSet(_, _, _, body)
-                | Linearity.LLetJsPropGetDyn(_, _, _, body)
-                | Linearity.LJsPropSetDyn(_, _, _, body)
-                | Linearity.LLetJsArrayGet(_, _, _, body)
-                | Linearity.LJsArraySet(_, _, _, body)
-                | Linearity.LLetJsNewArray(_, _, body)
-                | Linearity.LLetJsNewObject(_, _, body)
-                | Linearity.LLetFuncAddr(_, _, body)
-                | Linearity.LLetICGet(_, _, _, _, body)
-                | Linearity.LLetAwait(_, _, _, _, body)
-                | Linearity.LCall(_, _, _, body)
-                | Linearity.LCallIndirect(_, _, _, body)
-                | Linearity.LJsClosureCall(_, _, _, body) | Linearity.LInternalClosureCall(_, _, _, body) | Linearity.LFSharpClosureCall(_, _, _, body) -> loop body
-                | Linearity.LLetCont(_, _, _, contBody, body) ->
-                    match loop contBody with Some found -> Some found | None -> loop body
-                | Linearity.LIfJsBool(_, thn, els) | Linearity.LIfRawBool(_, thn, els) ->
-                    match loop thn with Some found -> Some found | None -> loop els
-                | Linearity.LTry(body, catches, catchAll) ->
-                    match loop body with
-                    | Some found -> Some found
-                    | None ->
-                        catches
-                        |> List.tryPick (fun (_, _, h) -> loop h)
-                        |> Option.orElseWith (fun () -> catchAll |> Option.bind loop)
-                | Linearity.LAppCont _ | Linearity.LThrow _ | Linearity.LRethrow _ | Linearity.LHalt _ -> None
-            loop expr
-        let makeProg target pars userParam =
-            let awaitVar = Id.gen "osrAwait"
-            let asyncPromise = Id.gen "osrAsyncPromise"
-            let resumeCont = Id.gen "osrResumeCont"
-            let resumeBody =
-                match userParam with
-                | Some user ->
-                    let result = Id.gen "osrResult"
-                    Linearity.LLetPrim(
-                        result,
-                        Linearity.LOp(Js.IR.Types.IAdd Js.IR.Types.W64),
-                        [Linearity.LVar awaitVar; Linearity.LVar user],
-                        Linearity.LHalt(Linearity.LVar result))
-                | None ->
-                    Linearity.LHalt(Linearity.LVar awaitVar)
-            {
-                Linearity.Functions = []
-                Linearity.Main =
-                    Linearity.LLetCont(
-                        target,
-                        pars,
-                        Linearity.AwaitResume,
-                        Linearity.LLetAwait(awaitVar, Linearity.LConst 3L, asyncPromise, resumeCont, resumeBody),
-                        Linearity.LHalt(Linearity.LConst 3L))
-            }
-        let isEnvParam p =
-            match Js.IR.FrameState.tryGet p with
-            | Some Js.IR.FrameState.FrameEnv -> true
-            | _ -> false
-        let noEnvTarget = Id.gen "osrTarget"
-        let noEnvUser = Id.gen "osrUser"
-        Js.IR.FrameState.clear()
-        Js.IR.FrameState.set noEnvUser (Js.IR.FrameState.FrameEval 0)
-        let noEnvRewritten = Linearity.makeAwaitResumeMicrotaskProgram (makeProg noEnvTarget [noEnvUser] (Some noEnvUser))
-        let envTarget = Id.gen "osrTarget"
-        let envParam = Id.gen "env"
-        let envUser = Id.gen "osrUser"
-        Js.IR.FrameState.set envParam Js.IR.FrameState.FrameEnv
-        Js.IR.FrameState.set envUser (Js.IR.FrameState.FrameEval 1)
-        let envRewritten = Linearity.makeAwaitResumeMicrotaskProgram (makeProg envTarget [envParam; envUser] (Some envUser))
-        match findAwaitResumeParams noEnvTarget noEnvRewritten.Main, findAwaitResumeParams envTarget envRewritten.Main with
-        | Some [noEnvEnv; noEnvState; noEnvValue], Some [envParam'; envState; envValue] when
-            isEnvParam noEnvEnv
-            && noEnvEnv <> noEnvUser
-            && noEnvState <> noEnvUser
-            && noEnvValue <> noEnvUser
-            && noEnvState <> noEnvValue
-            && envParam' = envParam
-            && envState <> envParam
-            && envState <> envUser
-            && envValue <> envParam
-            && envValue <> envUser
-            && envState <> envValue ->
-            Js.IR.FrameState.clear()
-            results <- results @ [{ Name = name; Passed = true; Message = "" }]
-            printfn "PASS"
-        | noEnvPars, envPars ->
-            Js.IR.FrameState.clear()
-            let message = sprintf "unexpected params noEnv=%A env=%A" noEnvPars envPars
-            results <- results @ [{ Name = name; Passed = false; Message = message }]
-            printfn "FAIL: %s" message
-    with ex ->
-        Js.IR.FrameState.clear()
-        results <- results @ [{ Name = name; Passed = false; Message = ex.Message }]
-        printfn "ERROR: %s" ex.Message
-
-let private testLoweredAwaitResumeClosureCarriesEnvCallMeta () =
-    let name = "lowered await resume closure carries env call meta"
-    printf "  %-50s " name
-    System.Console.Out.Flush()
-    try
-        let target = Id.gen "osrTarget"
-        let envParam = Id.gen "env"
-        let stateParam = Id.gen "osrState"
-        let valueParam = Id.gen "osrValue"
-        let prog = {
-            Linearity.Functions = []
-            Linearity.Main =
-                Linearity.LLetCont(
-                    target,
-                    [envParam; stateParam; valueParam],
-                    Linearity.AwaitResume,
-                    Linearity.LHalt(Linearity.LVar valueParam),
-                    Linearity.LLetMakeClosure(target, target, [], Linearity.LHalt(Linearity.LVar target)))
-        }
-        let rec callMetaStores = function
-            | Low.HeapStore(_, _, offset, Low.Lit value, body) when offset = Js.IR.LowerToLowIR.ClosureLayout.CallMetaOffset ->
-                value :: callMetaStores body
-            | Low.LetAtom(_, _, body)
-            | Low.LetPrim(_, _, _, body)
-            | Low.Call(_, _, _, body)
-            | Low.CallIndirect(_, _, _, body)
-            | Low.CallDirect(_, _, _, body)
-            | Low.JsCall(_, _, _, _, body)
-            | Low.JsCallIndirect(_, _, _, _, body)
-            | Low.LetAllocPtr(_, body)
-            | Low.SetAllocPtr(_, body)
-            | Low.LetLoad(_, _, _, body)
-            | Low.Store(_, _, _, body)
-            | Low.LetPtrAdd(_, _, _, body)
-            | Low.LetHeapLoad(_, _, _, _, body)
-            | Low.HeapStore(_, _, _, _, body)
-            | Low.LetICGet(_, _, _, _, body)
-            | Low.LetJsArgCount(_, body)
-            | Low.LetJsArgsBase(_, body)
-            | Low.LetJsPropGet(_, _, _, body)
-            | Low.LetJsPropGetDyn(_, _, _, body)
-            | Low.JsPropSet(_, _, _, body)
-            | Low.JsPropSetDyn(_, _, _, body)
-            | Low.LetJsArrayGet(_, _, _, body)
-            | Low.JsArraySet(_, _, _, body)
-            | Low.LetJsNewArray(_, _, body)
-            | Low.LetJsNewObject(_, _, body)
-            | Low.LetFuncAddr(_, _, body)
-            | Low.Label(_, body)
-            | Low.PushCatch(_, body)
-            | Low.PopCatch(body) ->
-                callMetaStores body
-            | Low.CaseJsBool(_, thn, els) | Low.CaseRawBool(_, thn, els) ->
-                callMetaStores thn @ callMetaStores els
-            | Low.MultiLabel blocks ->
-                blocks |> List.collect (fun (_, _, body) -> callMetaStores body)
-            | Low.Loop(_, _, _, body, after) ->
-                callMetaStores body @ callMetaStores after
-            | Low.PushCatchFrame(_, _, body, after) ->
-                callMetaStores body @ callMetaStores after
-            | Low.Return _
-            | Low.Goto _
-            | Low.Throw _
-            | Low.ThrowWithUnwind _ ->
-                []
-        let lowered = Js.IR.LowerToLowIR.lowerProgram prog true false
-        let expectedPayload = (2L <<< 1) ||| 1L
-        let expectedCallMeta = ((-(expectedPayload + 1L)) <<< 3) ||| 1L
-        let metas = callMetaStores lowered.Main
-        if List.contains expectedCallMeta metas then
-            results <- results @ [{ Name = name; Passed = true; Message = "" }]
-            printfn "PASS"
-        else
-            let message = sprintf "expected env call meta %d in %A" expectedCallMeta metas
-            results <- results @ [{ Name = name; Passed = false; Message = message }]
-            printfn "FAIL: %s" message
-    with ex ->
-        results <- results @ [{ Name = name; Passed = false; Message = ex.Message }]
-        printfn "ERROR: %s" ex.Message
-
-let private testJsIrAwaitCatchControlOrdinals () =
-    let name = "JSIR await catch controls use canonical ordinals"
-    printf "  %-50s " name
-    System.Console.Out.Flush()
-    try
-        let source = """
-        async function canonical(a, b) {
-          try {
-            return (1 + await a) + (2 + await b);
-          } catch (e) {
-            return e;
-          }
-        }
-        """
-        let ast = Js.Lang.Parser.parse source
-        let jsir = Js.Compile.JsAstToJsIR.compileProgram ast
-        let sitesByFunction = Js.Compile.JsIRFrameState.collectAwaitSites jsir
-        match Map.tryFind "canonical" sitesByFunction with
-        | Some sites ->
-            let catchControls =
-                sites
-                |> List.map (fun site ->
-                    site.Safepoint.ControlStack
-                    |> List.choose (function Js.IR.FrameState.FrameCatch slot -> Some slot | _ -> None))
-            if sites.Length = 2 && catchControls = [[0]; [0]] then
-                results <- results @ [{ Name = name; Passed = true; Message = "" }]
-                printfn "PASS"
-            else
-                let message = sprintf "expected two await sites with catch[0], got count=%d controls=%A" sites.Length catchControls
-                results <- results @ [{ Name = name; Passed = false; Message = message }]
-                printfn "FAIL: %s" message
-        | None ->
-            results <- results @ [{ Name = name; Passed = false; Message = "missing canonical function sites" }]
-            printfn "FAIL: missing canonical function sites"
-    with ex ->
-        results <- results @ [{ Name = name; Passed = false; Message = ex.Message }]
-        printfn "ERROR: %s" ex.Message
-
-let private testJsIrAwaitCatchDoesNotCatchOwnHandler () =
-    let name = "JSIR await catch control excludes catch body"
-    printf "  %-50s " name
-    System.Console.Out.Flush()
-    try
-        let source = """
-        async function canonical(a, b) {
-          try {
-            return await a;
-          } catch (e) {
-            return await b;
-          }
-        }
-        """
-        let ast = Js.Lang.Parser.parse source
-        let jsir = Js.Compile.JsAstToJsIR.compileProgram ast
-        let sitesByFunction = Js.Compile.JsIRFrameState.collectAwaitSites jsir
-        match Map.tryFind "canonical" sitesByFunction with
-        | Some [trySite; catchSite] ->
-            let tryControls =
-                trySite.Safepoint.ControlStack
-                |> List.choose (function Js.IR.FrameState.FrameCatch slot -> Some slot | _ -> None)
-            let catchControls =
-                catchSite.Safepoint.ControlStack
-                |> List.choose (function Js.IR.FrameState.FrameCatch slot -> Some slot | _ -> None)
-            if tryControls = [0] && catchControls = [] then
-                results <- results @ [{ Name = name; Passed = true; Message = "" }]
-                printfn "PASS"
-            else
-                let message = sprintf "expected try catch[0] and handler no self-catch, got try=%A handler=%A" tryControls catchControls
-                results <- results @ [{ Name = name; Passed = false; Message = message }]
-                printfn "FAIL: %s" message
-        | Some sites ->
-            let message = sprintf "expected two sites, got %d" sites.Length
-            results <- results @ [{ Name = name; Passed = false; Message = message }]
-            printfn "FAIL: %s" message
-        | None ->
-            results <- results @ [{ Name = name; Passed = false; Message = "missing canonical function sites" }]
-            printfn "FAIL: missing canonical function sites"
-    with ex ->
-        results <- results @ [{ Name = name; Passed = false; Message = ex.Message }]
-        printfn "ERROR: %s" ex.Message
-
-let private testJsIrAwaitMetadataMatchesByFunctionIdentity () =
-    let name = "JSIR await metadata matches function identity"
-    printf "  %-50s " name
-    System.Console.Out.Flush()
-    try
-        let source = """
-        async function optionalCallAwait(p) {
-          class Sender {
-            async send(cb) {
-              var f = { text: async function() { return await p; } };
-              cb?.(await f.text());
-              return 'sent';
-            }
-          }
-          var got = '';
-          var result = await (new Sender()).send(function(v) { got = v; });
-          return result + ':' + got;
-        }
-        """
-        let ast = Js.Lang.Parser.parse source
-        let jsir = Js.Compile.JsAstToJsIR.compileProgram ast
-        let scopes = Js.Compile.JsIRFrameState.collectFunctionFrameMetadataScopesForCps jsir
-        let sitesByFunction = Js.Compile.JsIRFrameState.collectAwaitSites jsir
-        let sites =
-            sitesByFunction
-            |> Seq.collect (fun kv -> kv.Value)
-            |> Seq.sortBy (fun site -> site.SiteId)
-            |> Seq.toList
-        // Every safepoint is attributed to the JsIR FuncId that actually owns it.
-        let scopeOwners =
-            scopes
-            |> List.collect (fun scope ->
-                scope.AwaitSafepoints |> List.map (fun sp -> sp.SiteId, Some scope.FuncId, sp.Pending))
-            |> List.sortBy (fun (siteId, _, _) -> siteId)
-        let expectedOwners =
-            sites |> List.map (fun site -> site.SiteId, site.FunctionOrdinal, site.Safepoint.Pending)
-        Js.IR.FrameState.seedFunctionFrameMetadataScopes scopes
-        // Lookup is by site id, so each site resolves to its own frame regardless of
-        // which scope is current and of any walk/emission order.
-        let resolved =
-            sites
-            |> List.map (fun site ->
-                Js.IR.FrameState.enterFunctionFrameMetadataScope [site.SiteId]
-                Js.IR.FrameState.tryAwaitSafepointForSite site.SiteId
-                |> Option.map (fun sp -> sp.SiteId, sp.Pending))
-        let expectedResolved = sites |> List.map (fun site -> Some(site.SiteId, site.Safepoint.Pending))
-        // A single emitted body may never carry sites of two different JsIR functions.
-        let siteOfEachFunction =
-            sites
-            |> List.groupBy (fun site -> site.FunctionOrdinal)
-            |> List.map (fun (_, group) -> (List.head group).SiteId)
-        let crossFunctionRejected =
-            match siteOfEachFunction with
-            | a :: b :: _ ->
-                try
-                    Js.IR.FrameState.enterFunctionFrameMetadataScope [a; b]
-                    false
-                with _ -> true
-            | _ -> false
-        Js.IR.FrameState.clearSeededMetadata()
-        if scopeOwners = expectedOwners && resolved = expectedResolved && crossFunctionRejected then
-            results <- results @ [{ Name = name; Passed = true; Message = "" }]
-            printfn "PASS"
-        else
-            let message =
-                sprintf
-                    "owners=%A expected=%A resolved=%A expectedResolved=%A crossFunctionRejected=%b"
-                    scopeOwners expectedOwners resolved expectedResolved crossFunctionRejected
-            results <- results @ [{ Name = name; Passed = false; Message = message }]
-            printfn "FAIL: %s" message
-    with ex ->
-        Js.IR.FrameState.clearSeededMetadata()
-        results <- results @ [{ Name = name; Passed = false; Message = ex.Message }]
-        printfn "ERROR: %s" ex.Message
-
-let private testJsIrAwaitSitesHaveCanonicalFunctionOrdinals () =
-    let name = "JSIR await sites carry canonical function ordinals"
-    printf "  %-50s " name
-    System.Console.Out.Flush()
-    try
-        let source = """
-        var f = async function(a) { return await a; };
-        var box = { m: async function(b) { return await b; } };
-        """
-        let ast = Js.Lang.Parser.parse source
-        let jsir = Js.Compile.JsAstToJsIR.compileProgram ast
-        let sites =
-            Js.Compile.JsIRFrameState.collectAwaitSites jsir
-            |> Seq.collect (fun kv -> kv.Value)
-            |> Seq.sortBy (fun site -> site.SiteId)
-            |> Seq.toList
-        let ordinals = sites |> List.choose (fun site -> site.FunctionOrdinal)
-        if sites.Length = 2 && ordinals = [1; 2] then
-            results <- results @ [{ Name = name; Passed = true; Message = "" }]
-            printfn "PASS"
-        else
-            let message =
-                sprintf
-                    "expected two canonical function ordinals [1;2], got sites=%A"
-                    (sites |> List.map (fun site -> site.SiteId, site.FunctionName, site.FunctionOrdinal, site.Ordinal))
-            results <- results @ [{ Name = name; Passed = false; Message = message }]
-            printfn "FAIL: %s" message
-    with ex ->
-        results <- results @ [{ Name = name; Passed = false; Message = ex.Message }]
-        printfn "ERROR: %s" ex.Message
-
 let private testJsIrNonScopingSeqKeepsClassDesugarInFunctionScope () =
     let name = "JSIR SSeq class desugar stays function-scoped"
     printf "  %-50s " name
@@ -2057,12 +764,10 @@ let private testJsIrNonScopingSeqKeepsClassDesugarInFunctionScope () =
         results <- results @ [{ Name = name; Passed = false; Message = ex.Message }]
         printfn "ERROR: %s" ex.Message
 
-let private withBaselineAwaitOsrEnv (forceDefer: bool) (work: unit -> string) =
+let private withBaselineAwaitEnv (forceDefer: bool) (work: unit -> string) =
     let envKeys =
         [ "JS_BASELINE_V4"
           "JS_BASELINE_V4_FAIL_UNSUPPORTED"
-          "JS_BASELINE_AWAIT_OSR_SCAFFOLD"
-          "JS_BASELINE_OSR_PROMISE_RESUME_SCAFFOLD"
           "JS_BASELINE_V4_DEFER_BODIES"
           "JS_BASELINE_V4_DEFER_BODY_THRESHOLD"
           "JS_BASELINE_EXEC_TIMEOUT_MS" ]
@@ -2071,8 +776,6 @@ let private withBaselineAwaitOsrEnv (forceDefer: bool) (work: unit -> string) =
     try
         System.Environment.SetEnvironmentVariable("JS_BASELINE_V4", "1")
         System.Environment.SetEnvironmentVariable("JS_BASELINE_V4_FAIL_UNSUPPORTED", "1")
-        System.Environment.SetEnvironmentVariable("JS_BASELINE_AWAIT_OSR_SCAFFOLD", "1")
-        System.Environment.SetEnvironmentVariable("JS_BASELINE_OSR_PROMISE_RESUME_SCAFFOLD", "1")
         System.Environment.SetEnvironmentVariable("JS_BASELINE_V4_DEFER_BODIES", if forceDefer then "1" else "0")
         System.Environment.SetEnvironmentVariable("JS_BASELINE_V4_DEFER_BODY_THRESHOLD", null)
         System.Environment.SetEnvironmentVariable("JS_BASELINE_EXEC_TIMEOUT_MS", "30000")
@@ -2083,12 +786,11 @@ let private withBaselineAwaitOsrEnv (forceDefer: bool) (work: unit -> string) =
             System.Environment.SetEnvironmentVariable(key, value)
         Js.Compile.Compile.useBaselineJIT <- prevBaseline
 
-let private testBaselineAwaitOsrDescriptorsStayLazyForUnusedDeferredBody () =
+let private testBaselineUnusedDeferredAsyncBodyDoesNotBlockScript () =
     testNativeString
-        "baseline await descriptors stay lazy for unused deferred body"
+        "baseline unused deferred async body does not block the script"
         (fun () ->
-            withBaselineAwaitOsrEnv true (fun () ->
-                Js.Compile.BaselineOsr.clearAwaitResumeDescriptors()
+            withBaselineAwaitEnv true (fun () ->
                 let filler = String.replicate 4000 "keep = keep + 1;\n"
                 let code =
                     "var fired = 1; globalThis.__lazy_unused_async_seen = 'unset';\n" +
@@ -2097,13 +799,8 @@ let private testBaselineAwaitOsrDescriptorsStayLazyForUnusedDeferredBody () =
                     "var y = await Promise.resolve(1); return y + keep; }\n" +
                     "globalThis.__lazy_unused_async_seen = fired;"
                 Js.Program.runPageScriptForEffects code
-                let result = Js.Program.globalPropertyToString "__lazy_unused_async_seen"
-                sprintf
-                    "%s:%d:%d"
-                    result
-                    (Js.Compile.BaselineOsr.getAwaitResumeDescriptorCount())
-                    (Js.Compile.BaselineOsr.getAwaitResumeDescriptorMaterializationCount())))
-        "1:0:0"
+                Js.Program.globalPropertyToString "__lazy_unused_async_seen"))
+        "1"
 
 // The tests from here to `testBaselineAwaitMidExpressionKeepsEvalOperands` used to
 // assert await-OSR internals (descriptor and materialisation counts, slice sizes,
@@ -2114,7 +811,7 @@ let private testBaselineAwaitResumesOnPromiseResolvedLater () =
     testNativeString
         "baseline await resumes on a promise resolved later"
         (fun () ->
-            withBaselineAwaitOsrEnv false (fun () ->
+            withBaselineAwaitEnv false (fun () ->
                 Js.Program.runToString
                     "var resolveP; var p = new Promise(function(resolve){ resolveP = resolve; }); globalThis.__lazy_osr_value = 'pending'; async function f(){ var x = 2; var y = await p; return x + y; } f().then(function(v){ globalThis.__lazy_osr_value = v; }); resolveP(5);"
                 |> ignore
@@ -2125,7 +822,7 @@ let private testBaselineAwaitInAnonymousFunctionExpression () =
     testNativeString
         "baseline await in an anonymous async function expression"
         (fun () ->
-            withBaselineAwaitOsrEnv false (fun () ->
+            withBaselineAwaitEnv false (fun () ->
                 Js.Program.runToString
                     ("var resolveP; var p = new Promise(function(resolve){ resolveP = resolve; });\n" +
                      "globalThis.__anonymous_osr_value = 'pending';\n" +
@@ -2140,7 +837,7 @@ let private testBaselineAwaitOfAlreadyResolvedPromise () =
     testNativeString
         "baseline await of an already resolved promise"
         (fun () ->
-            withBaselineAwaitOsrEnv false (fun () ->
+            withBaselineAwaitEnv false (fun () ->
                 Js.Program.runToString
                     ("globalThis.__resolved_await_osr_suspends = 'pending';\n" +
                      "var order = '';\n" +
@@ -2151,26 +848,11 @@ let private testBaselineAwaitOfAlreadyResolvedPromise () =
                 Js.Program.globalPropertyToString "__resolved_await_osr_suspends"))
         "7:sync,resumed"
 
-let private testBaselineBuiltinCall4WordClearsOnProcessReset () =
-    testNativeString
-        "baseline builtin4 word clears on process reset after an await ran"
-        (fun () ->
-            withBaselineAwaitOsrEnv false (fun () ->
-                Js.Program.runToString
-                    "var resolveP; var p = new Promise(function(resolve){ resolveP = resolve; }); globalThis.__await_osr_recache = 'pending'; async function f(){ var x = 2; var y = await p; return x + y; } f().then(function(v){ globalThis.__await_osr_recache = v; }); resolveP(5);"
-                |> ignore
-                Js.Compile.BaselineV4.resetProcessLocalCachesForTesting()
-                let after = Js.Compile.BaselineV4.builtinCall4WordAddressForTesting()
-                sprintf "%s:%b"
-                    (Js.Program.globalPropertyToString "__await_osr_recache")
-                    (after = 0L)))
-        "7:true"
-
 let private testBaselineTwoAwaitsOnSeparatePromises () =
     testNativeString
         "baseline two awaits on separately resolved promises"
         (fun () ->
-            withBaselineAwaitOsrEnv false (fun () ->
+            withBaselineAwaitEnv false (fun () ->
                 Js.Program.runToString
                     "var r1; var p1 = new Promise(function(resolve){ r1 = resolve; }); var r2; var p2 = new Promise(function(resolve){ r2 = resolve; }); async function f(){ var a = await p1; var b = await p2; return a * 10 + b; } f().then(function(v){ globalThis.__canonical_site_resume = v; }); r1(2); r2(3);"
                 |> ignore
@@ -2181,7 +863,7 @@ let private testBaselineEntryClearsStalePendingExceptionBeforeDeferredHoist () =
     testNativeString
         "baseline entry clears stale pending exception before deferred hoist"
         (fun () ->
-            withBaselineAwaitOsrEnv true (fun () ->
+            withBaselineAwaitEnv true (fun () ->
                 Js.Runtime.Context.writeCtx64
                     (int Js.Runtime.Context.ContextOffsets.ExceptionValue)
                     (int64 Js.Value.Tagged.jsUndefined)
@@ -2197,7 +879,7 @@ let private testBaselineEntryClearsStalePendingExceptionBeforeDeferredHoist () =
 // These were the slicer tests; the scripts are theirs, completed so that the awaited
 // promise settles and the result is observable.
 let private runDeferredAwaitScript (code: string) (globalName: string) =
-    withBaselineAwaitOsrEnv true (fun () ->
+    withBaselineAwaitEnv true (fun () ->
         Js.Program.runToString code |> ignore
         Js.Program.globalPropertyToString globalName)
 
@@ -2333,7 +1015,7 @@ let private testBaselineAwaitMidExpressionKeepsEvalOperands () =
     testNativeString
         "baseline await mid-expression keeps the operands already evaluated"
         (fun () ->
-            withBaselineAwaitOsrEnv false (fun () ->
+            withBaselineAwaitEnv false (fun () ->
                 Js.Program.runToString
                     ("var r1; var p1 = new Promise(function(resolve){ r1 = resolve; });\n" +
                      "var r2; var p2 = new Promise(function(resolve){ r2 = resolve; });\n" +
@@ -2369,26 +1051,6 @@ let private testMicrotaskThrowAfterTopLevelReturnUsesFreshEntryFrame () =
             finally
                 try Js.Program.resetEngineForTesting() with _ -> ())
         "caught"
-
-let private runBaselineOsrLinearityPrelude () =
-    testLinearityRejectedResumeUsesExplicitExceptionValue ()
-    testLinearityAwaitResumeClosureCallsUseFnApply ()
-    testLinearityAwaitResumeCapturesVisibleAsyncRejectByOrigin ()
-    testLinearityAwaitResumeSynthesizesEnvForRequiredCapture ()
-    testLinearityAwaitResumePropagatesRequiredCaptureThroughEscapingBoundary ()
-    testLinearityEscapingPlainAwaitDoesNotRequestAsyncRejectCapture ()
-    testLinearityAwaitResumePayloadlessThrowRejectsOriginalValue ()
-    testLinearityAwaitResumeBranchesFreshenContinuationBodies ()
-    testLinearityAwaitResumeInlinesExternalOneShotContinuationChain ()
-    testLinearityPreservesMatchedCatchPop ()
-    testLinearityDropsStaleCatchPop ()
-    testLinearityAwaitResumeOutcomeParamAbi ()
-    testLoweredAwaitResumeClosureCarriesEnvCallMeta ()
-    testJsIrAwaitCatchControlOrdinals ()
-    testJsIrAwaitCatchDoesNotCatchOwnHandler ()
-    testJsIrAwaitMetadataMatchesByFunctionIdentity ()
-    testJsIrAwaitSitesHaveCanonicalFunctionOrdinals ()
-    testJsIrNonScopingSeqKeepsClassDesugarInFunctionScope ()
 
 let runAll () =
     results <- []
@@ -3228,18 +1890,14 @@ let runAll () =
     testMicrotaskThrowAfterTopLevelReturnUsesFreshEntryFrame ()
 
     printfn ""
-    printfn "--- Baseline OSR linearity ---"
+    printfn "--- Baseline await ---"
     Js.Program.resetEngineForTesting()
-    runBaselineOsrLinearityPrelude ()
-    // Synthetic Linearity/JSIR tests touch process-local compiler state.
-    // Runtime descriptor materialization must start from compiler-owned
-    // per-program frame metadata and fresh lowering callbacks.
+    testJsIrNonScopingSeqKeepsClassDesugarInFunctionScope ()
     Js.Program.resetEngineForTesting()
-    testBaselineAwaitOsrDescriptorsStayLazyForUnusedDeferredBody ()
+    testBaselineUnusedDeferredAsyncBodyDoesNotBlockScript ()
     testBaselineAwaitResumesOnPromiseResolvedLater()
     testBaselineAwaitInAnonymousFunctionExpression()
     testBaselineAwaitOfAlreadyResolvedPromise()
-    testBaselineBuiltinCall4WordClearsOnProcessReset()
     testBaselineTwoAwaitsOnSeparatePromises()
     testBaselineEntryClearsStalePendingExceptionBeforeDeferredHoist ()
     testBaselineDeferredAwaitAmongManyUnusedAsyncFunctions()
@@ -3252,272 +1910,270 @@ let runAll () =
     testBaselineDeferredAwaitAfterFourHundredCallArguments()
     testBaselineAwaitMidExpressionKeepsEvalOperands()
 
-    if System.Environment.GetEnvironmentVariable("JS_BASELINE_AWAIT_OSR_SCAFFOLD") = "1"
-       && System.Environment.GetEnvironmentVariable("JS_BASELINE_OSR_PROMISE_RESUME_SCAFFOLD") = "1" then
-        let prevBaseline = Js.Compile.Compile.useBaselineJIT
-        let prevBaselineV4 = System.Environment.GetEnvironmentVariable("JS_BASELINE_V4")
-        Js.Compile.Compile.useBaselineJIT <- true
-        System.Environment.SetEnvironmentVariable("JS_BASELINE_V4", "1")
-        printfn ""
-        printfn "--- baseline await OSR scaffold ---"
-        testGlobalAfterRun "async await resolves scaffold promise"
-            "var resolveP; var p = new Promise(function(resolve){ resolveP = resolve; }); async function f(){ var x = 2; var y = await p; return x + y; } f().then(function(v){ globalThis.__osr_async_promise_value = v; }); resolveP(5);"
-            "__osr_async_promise_value"
-            "7"
-        testGlobalAfterRun "async await scaffold promise then observes value"
-            "var resolveP; var p = new Promise(function(resolve){ resolveP = resolve; }); async function f(){ var x = 2; var y = await p; return x + y; } f().then(function(v){ globalThis.__osr_async_then = v; }); resolveP(5);"
-            "__osr_async_then"
-            "7"
-        testGlobalAfterRun "async return await resumes through OSR"
-            "var resolveP; var p = new Promise(function(resolve){ resolveP = resolve; }); async function f(){ return await p; } f().then(function(v){ globalThis.__osr_return_await = v; }); resolveP(9);"
-            "__osr_return_await"
-            "9"
-        testGlobalAfterRun "async await assigned value return"
-            "var resolveP; var p = new Promise(function(resolve){ resolveP = resolve; }); async function f(){ var y = await p; return y; } f().then(function(v){ globalThis.__osr_assign_return = v; }); resolveP(11);"
-            "__osr_assign_return"
-            "11"
-        testGlobalAfterRun "async awaited expression statement preserves call"
-            "var resolveP; var p = new Promise(function(resolve){ resolveP = resolve; }); async function f(){ var seen = ''; function cb(v){ seen = v; } cb(await p); return 'done:' + seen; } f().then(function(v){ globalThis.__osr_expr_stmt_call = v; }); resolveP('ok');"
-            "__osr_expr_stmt_call"
-            "done:ok"
-        testGlobalAfterRun "async awaited optional call preserves local box"
-            "var resolveP; var p = new Promise(function(resolve){ resolveP = resolve; }); async function f(){ var seen = ''; function cb(v){ seen = v; } cb?.(await p); return 'done:' + seen; } f().then(function(v){ globalThis.__osr_optional_expr_stmt_call = v; }); resolveP('ok');"
-            "__osr_optional_expr_stmt_call"
-            "done:ok"
-        testGlobalAfterRun "async awaited expression statement preserves assignment"
-            "var resolveP; var p = new Promise(function(resolve){ resolveP = resolve; }); async function f(){ var obj = {}; obj.x = await p; return obj.x; } f().then(function(v){ globalThis.__osr_expr_stmt_assign = v; }); resolveP(17);"
-            "__osr_expr_stmt_assign"
-            "17"
-        testGlobalAfterRun "async sequence head side effect survives await lowering"
-            "var resolveP; var p = new Promise(function(resolve){ resolveP = resolve; }); async function f(){ var seen = 0; (seen = 5, await p); return seen; } f().then(function(v){ globalThis.__osr_sequence_head = v; }); resolveP(1);"
-            "__osr_sequence_head"
-            "5"
-        testGlobalAfterRun "async await multiply local"
-            "var resolveP; var p = new Promise(function(resolve){ resolveP = resolve; }); async function f(){ var x = 3; let y = await p; return x * y; } f().then(function(v){ globalThis.__osr_mul = v; }); resolveP(4);"
-            "__osr_mul"
-            "12"
-        testGlobalAfterRun "async await rejection propagates"
-            "var rejectP; var p = new Promise(function(resolve, reject){ rejectP = reject; }); async function f(){ var y = await p; return y; } f().then(null, function(e){ globalThis.__osr_rejected = e; }); rejectP(13);"
-            "__osr_rejected"
-            "13"
-        testGlobalAfterRun "async rejected statement await enters catch"
-            "var rejectP; var p = new Promise(function(resolve, reject){ rejectP = reject; }); async function f(){ try { await p; return 1; } catch(e) { return e + 1; } } f().then(function(v){ globalThis.__osr_rejected_stmt_catch = v; }, function(e){ globalThis.__osr_rejected_stmt_catch = 1000 + e; }); rejectP(7);"
-            "__osr_rejected_stmt_catch"
-            "8"
-        testGlobalAfterRun "async rejected expression await enters catch"
-            "var rejectP; var p = new Promise(function(resolve, reject){ rejectP = reject; }); async function f(){ try { return 1 + await p; } catch(e) { return e + 2; } } f().then(function(v){ globalThis.__osr_rejected_expr_catch = v; }, function(e){ globalThis.__osr_rejected_expr_catch = 1000 + e; }); rejectP(7);"
-            "__osr_rejected_expr_catch"
-            "9"
-        testGlobalAfterRun "async rejected expression catch chains cleanly"
-            "var rejectP; var p = new Promise(function(resolve, reject){ rejectP = reject; }); async function f(){ try { return 1 + await p; } catch(e) { return e + 2; } } f().then(function(v){ return v + 1; }, function(e){ return 1000 + e; }).then(function(v){ globalThis.__osr_rejected_expr_catch_chain = v; }, function(e){ globalThis.__osr_rejected_expr_catch_chain = 2000 + e; }); rejectP(7);"
-            "__osr_rejected_expr_catch_chain"
-            "10"
-        testGlobalAfterRun "async rejected statement catch clears queued microtask"
-            "var rejectP; var p = new Promise(function(resolve, reject){ rejectP = reject; }); async function f(){ try { await p; return 1; } catch(e) { return e + 1; } } f().then(function(v){ queueMicrotask(function(){ globalThis.__osr_rejected_stmt_catch_microtask = v + 1; }); }, function(e){ globalThis.__osr_rejected_stmt_catch_microtask = 1000 + e; }); rejectP(7);"
-            "__osr_rejected_stmt_catch_microtask"
-            "9"
-        testGlobalAfterRun "async finally return overrides rejected expression await"
-            "var rejectP; var p = new Promise(function(resolve,reject){ rejectP = reject; }); async function f(){ try { return 1 + await p; } finally { return 99; } } f().then(function(v){ globalThis.__osr_rejected_expr_finally_return = v; }, function(e){ globalThis.__osr_rejected_expr_finally_return = 1000 + e; }); rejectP(7);"
-            "__osr_rejected_expr_finally_return"
-            "99"
-        testGlobalAfterRun "async rejected call argument await enters catch"
-            "var rejectP; var p = new Promise(function(resolve,reject){ rejectP = reject; }); function g(a,b,c){ return a + b + c; } async function f(){ try { return g(1, await p, 3); } catch(e) { return e + 4; } } f().then(function(v){ globalThis.__osr_rejected_call_arg_catch = v; }, function(e){ globalThis.__osr_rejected_call_arg_catch = 1000 + e; }); rejectP(7);"
-            "__osr_rejected_call_arg_catch"
-            "11"
-        testGlobalAfterRun "async finally return overrides rejected method argument await"
-            "var rejectP; var p = new Promise(function(resolve,reject){ rejectP = reject; }); var o = { base: 1, m: function(a,b){ return this.base + a + b; } }; async function f(){ try { return o.m(2, await p); } finally { return 99; } } f().then(function(v){ globalThis.__osr_rejected_method_arg_finally = v; }, function(e){ globalThis.__osr_rejected_method_arg_finally = 1000 + e; }); rejectP(7);"
-            "__osr_rejected_method_arg_finally"
-            "99"
-        testGlobalAfterRun "async rejected array literal await enters catch"
-            "var rejectP; var p = new Promise(function(resolve,reject){ rejectP = reject; }); async function f(){ try { return [1, await p, 3][1]; } catch(e) { return e + 5; } } f().then(function(v){ globalThis.__osr_rejected_array_catch = v; }, function(e){ globalThis.__osr_rejected_array_catch = 1000 + e; }); rejectP(7);"
-            "__osr_rejected_array_catch"
-            "12"
-        testGlobalAfterRun "async rejected object key await enters catch"
-            "var rejectP; var p = new Promise(function(resolve,reject){ rejectP = reject; }); async function f(){ try { return ({ [await p]: 7 }).x; } catch(e) { return e + 6; } } f().then(function(v){ globalThis.__osr_rejected_object_key_catch = v; }, function(e){ globalThis.__osr_rejected_object_key_catch = 1000 + e; }); rejectP(7);"
-            "__osr_rejected_object_key_catch"
-            "13"
-        testGlobalAfterRun "async post-await throw rejects"
-            "var resolveP; var p = new Promise(function(resolve){ resolveP = resolve; }); async function f(){ var y = await p; throw y; } f().then(null, function(e){ globalThis.__osr_thrown = e; }); resolveP(17);"
-            "__osr_thrown"
-            "17"
-        testGlobalAfterRun "async await uses parameter after resume"
-            "var resolveP; var p = new Promise(function(resolve){ resolveP = resolve; }); async function f(a){ var y = await p; return a + y; } f(6).then(function(v){ globalThis.__osr_param = v; }); resolveP(7);"
-            "__osr_param"
-            "13"
-        testGlobalAfterRun "async await in loop resumes escaped continuation"
-            "var resolveP; var p = new Promise(function(resolve){ resolveP = resolve; }); async function f(){ var sum = 1; for (var i = 0; i < 3; i = i + 1) { var y = await p; sum = sum + y; } return sum; } f().then(function(v){ globalThis.__osr_loop = v; }); resolveP(5);"
-            "__osr_loop"
-            "16"
-        testGlobalAfterRun "async two awaits reuse canonical pending value"
-            "var resolveP; var p = new Promise(function(resolve){ resolveP = resolve; }); async function f(){ var y = await p; var z = await p; return y + z; } f().then(function(v){ globalThis.__osr_two_awaits = v; }); resolveP(5);"
-            "__osr_two_awaits"
-            "10"
-        testGlobalAfterRun "async await in binary expression unwinds safely"
-            "var resolveP; var p = new Promise(function(resolve){ resolveP = resolve; }); async function f(){ var a = 1; return a + await p; } f().then(function(v){ globalThis.__osr_await_expr = v; }); resolveP(6);"
-            "__osr_await_expr"
-            "7"
-        testGlobalAfterRun "async await in call argument resumes from canonical stack"
-            "var resolveP; var p = new Promise(function(resolve){ resolveP = resolve; }); function g(a,b,c){ return a + b + c; } async function f(){ return g(1, await p, 3); } f().then(function(v){ globalThis.__osr_await_call_arg = v; }); resolveP(6);"
-            "__osr_await_call_arg"
-            "10"
-        testGlobalAfterRun "async await in new argument resumes from canonical stack"
-            "var resolveP; var p = new Promise(function(resolve){ resolveP = resolve; }); function C(a,b){ this.v = a + b; } async function f(){ return (new C(1, await p)).v; } f().then(function(v){ globalThis.__osr_await_new_arg = v; }); resolveP(6);"
-            "__osr_await_new_arg"
-            "7"
-        testGlobalAfterRun "async await in method argument resumes receiver and callee"
-            "var resolveP; var p = new Promise(function(resolve){ resolveP = resolve; }); var o = { base: 1, m: function(a,b){ return this.base + a + b; } }; async function f(){ return o.m(2, await p); } f().then(function(v){ globalThis.__osr_await_method_arg = v; }); resolveP(6);"
-            "__osr_await_method_arg"
-            "9"
-        testGlobalAfterRun "async await in call argument preserves nested callee"
-            "var resolveP; var p = new Promise(function(resolve){ resolveP = resolve; }); async function outer(){ var got = ''; var f = { text: async function(){ return await p; } }; function cb(v){ got = v; } cb(await f.text()); return got; } outer().then(function(v){ globalThis.__osr_await_nested_callee = v; }); resolveP('ok');"
-            "__osr_await_nested_callee"
-            "ok"
-        testGlobalAfterRun "async await in optional call argument preserves callee"
-            "var resolveP; var p = new Promise(function(resolve){ resolveP = resolve; }); async function outer(){ var got = ''; var f = { text: async function(){ return await p; } }; function cb(v){ got = v; } cb?.(await f.text()); return got; } outer().then(function(v){ globalThis.__osr_await_optional_nested_callee = v; }); resolveP('ok');"
-            "__osr_await_optional_nested_callee"
-            "ok"
-        testGlobalAfterRun "async await in call argument preserves pre-await callee side effect"
-            "var resolveP; var p = new Promise(function(resolve){ resolveP = resolve; }); var order = ''; function getCb(){ order = order + 'G'; return function(v){ order = order + 'C' + v; }; } async function f(){ getCb()(await p); return order; } f().then(function(v){ globalThis.__osr_await_call_eval_order = v; }); order = order + 'S'; resolveP('ok');"
-            "__osr_await_call_eval_order"
-            "GSCok"
-        testGlobalAfterRun "async await captures multiple pre-await result slots in order"
-            "var resolveP; var p = new Promise(function(resolve){ resolveP = resolve; }); var n = 0; function next(){ n = n + 1; return n; } async function outer(){ function cb(a,b,c){ return '' + a + ':' + b + ':' + c + ':' + n; } return cb(next(), next(), await p); } outer().then(function(v){ globalThis.__osr_await_multi_result_slots = v; }); resolveP('ok');"
-            "__osr_await_multi_result_slots"
-            "1:2:ok:2"
-        testGlobalAfterRun "async await keeps pre-await local operand by stack slot"
-            "var resolveP; var p = new Promise(function(resolve){ resolveP = resolve; }); var setX; async function outer(){ var x = 'old'; setX = function(v){ x = v; }; function cb(a,b,c){ return a + '|' + b + '|' + c; } return cb(x, await p, x); } outer().then(function(v){ globalThis.__osr_await_local_stack_slot = v; }); setX('new'); resolveP('mid');"
-            "__osr_await_local_stack_slot"
-            "old|mid|new"
-        testGlobalAfterRun "async await returned async promise preserves value"
-            "var resolveP; var p = new Promise(function(resolve){ resolveP = resolve; }); async function outer(){ var f = { text: async function(){ return await p; } }; async function send(cb){ cb(await f.text()); return 'sent'; } var got = ''; return await send(function(v){ got = v; }) + ':' + got; } outer().then(function(v){ globalThis.__osr_nested_async_return = v; }); resolveP('ok');"
-            "__osr_nested_async_return"
-            "sent:ok"
-        testGlobalAfterRun "async await as computed index uses canonical stack"
-            "var resolveP; var p = new Promise(function(resolve){ resolveP = resolve; }); async function f(){ var o = { k: 7 }; return o[await p]; } f().then(function(v){ globalThis.__osr_await_index = v; }); resolveP('k');"
-            "__osr_await_index"
-            "7"
-        testGlobalAfterRun "async await in array literal uses canonical builder"
-            "var resolveP; var p = new Promise(function(resolve){ resolveP = resolve; }); async function f(){ return [1, await p, 3][1]; } f().then(function(v){ globalThis.__osr_await_array = v; }); resolveP(6);"
-            "__osr_await_array"
-            "6"
-        testGlobalAfterRun "async await in object literal uses canonical builder"
-            "var resolveP; var p = new Promise(function(resolve){ resolveP = resolve; }); async function f(){ return ({ x: await p }).x; } f().then(function(v){ globalThis.__osr_await_object = v; }); resolveP(6);"
-            "__osr_await_object"
-            "6"
-        testGlobalAfterRun "async await in object literal computed key uses canonical builder"
-            "var resolveP; var p = new Promise(function(resolve){ resolveP = resolve; }); async function f(){ return ({ [await p]: 7 }).x; } f().then(function(v){ globalThis.__osr_await_object_key = v; }); resolveP('x');"
-            "__osr_await_object_key"
-            "7"
-        testGlobalAfterRun "async distinct awaits continue through canonical stack"
-            "var r1; var p1 = new Promise(function(resolve){ r1 = resolve; }); var r2; var p2 = new Promise(function(resolve){ r2 = resolve; }); async function f(){ var a = await p1; var b = await p2; return a + b; } f().then(function(v){ globalThis.__osr_distinct_awaits = v; }); r1(2); r2(3);"
-            "__osr_distinct_awaits"
-            "5"
-        testGlobalAfterRun "async two awaits in expression use descriptor order"
-            "var r1; var p1 = new Promise(function(resolve){ r1 = resolve; }); var r2; var p2 = new Promise(function(resolve){ r2 = resolve; }); async function f(){ return (await p1) + (await p2); } f().then(function(v){ globalThis.__osr_two_await_expr = v; }); r1(2); r2(8);"
-            "__osr_two_await_expr"
-            "10"
-        testGlobalAfterRun "async repeated pending awaits use resume descriptor"
-            "var resolveP; var p = new Promise(function(resolve){ resolveP = resolve; }); async function f(){ return (await p) + (await p); } f().then(function(v){ globalThis.__osr_repeated_pending_awaits = v; }); resolveP(5);"
-            "__osr_repeated_pending_awaits"
-            "10"
-        testGlobalAfterRun "async two parameter awaits use descriptor origins"
-            "var r1; var p1 = new Promise(function(resolve){ r1 = resolve; }); var r2; var p2 = new Promise(function(resolve){ r2 = resolve; }); async function f(a,b){ return (await a) + (await b); } f(p1,p2).then(function(v){ globalThis.__osr_two_param_awaits = v; }); r1(2); r2(8);"
-            "__osr_two_param_awaits"
-            "10"
-        testGlobalAfterRun "async await in catch keeps catch binding origin"
-            "var resolveP; var p = new Promise(function(resolve){ resolveP = resolve; }); async function f(){ try { throw 1; } catch(e) { return await p + e; } } f().then(function(v){ globalThis.__osr_catch_await = v; }); resolveP(7);"
-            "__osr_catch_await"
-            "8"
-        testGlobalAfterRun "async mutation after await uses canonical resume"
-            "var resolveP; var p = new Promise(function(resolve){ resolveP = resolve; }); async function f(){ var x = 1; x = x + await p; return x; } f().then(function(v){ globalThis.__osr_mutate_after_await = v; }); resolveP(4);"
-            "__osr_mutate_after_await"
-            "5"
-        testGlobalAfterRun "async return await in finally preserves completion"
-            "var resolveP; var p = new Promise(function(resolve){ resolveP = resolve; }); async function f(){ try { return await p; } finally { globalThis.__osr_finally_flag = 1; } } f().then(function(v){ globalThis.__osr_finally_result = v + globalThis.__osr_finally_flag; }); resolveP(42);"
-            "__osr_finally_result"
-            "43"
-        testGlobalAfterRun "async finally return overrides awaited return"
-            "var resolveP; var p = new Promise(function(resolve){ resolveP = resolve; }); async function f(){ try { return await p; } finally { return 99; } } f().then(function(v){ globalThis.__osr_finally_override = v; }); resolveP(42);"
-            "__osr_finally_override"
-            "99"
-        testGlobalAfterRun "async finally throw overrides awaited return"
-            "var resolveP; var p = new Promise(function(resolve){ resolveP = resolve; }); async function f(){ try { return await p; } finally { throw 99; } } f().then(function(v){ globalThis.__osr_finally_throw = 1000 + v; }, function(e){ globalThis.__osr_finally_throw = e; }); resolveP(42);"
-            "__osr_finally_throw"
-            "99"
-        testGlobalAfterRun "async throw await in finally preserves throw completion"
-            "var resolveP; var p = new Promise(function(resolve){ resolveP = resolve; }); async function f(){ try { throw await p; } finally { globalThis.__osr_throw_finally_flag = 1; } } f().then(function(v){ globalThis.__osr_throw_finally = 1000 + v; }, function(e){ globalThis.__osr_throw_finally = e + globalThis.__osr_throw_finally_flag; }); resolveP(7);"
-            "__osr_throw_finally"
-            "8"
-        testGlobalAfterRun "async finally return overrides throw await"
-            "var resolveP; var p = new Promise(function(resolve){ resolveP = resolve; }); async function f(){ try { throw await p; } finally { return 99; } } f().then(function(v){ globalThis.__osr_throw_finally_override = v; }, function(e){ globalThis.__osr_throw_finally_override = 1000 + e; }); resolveP(7);"
-            "__osr_throw_finally_override"
-            "99"
-        testGlobalAfterRun "async finally undefined return overrides throw await"
-            "var resolveP; var p = new Promise(function(resolve){ resolveP = resolve; }); async function f(){ try { throw await p; } finally { return undefined; } } f().then(function(v){ globalThis.__osr_throw_finally_undef = (v === undefined ? 1 : 2); }, function(e){ globalThis.__osr_throw_finally_undef = 1000 + e; }); resolveP(7);"
-            "__osr_throw_finally_undef"
-            "1"
-        testGlobalAfterRun "async rejected throw await runs finally"
-            "var rejectP; var p = new Promise(function(resolve,reject){ rejectP = reject; }); async function f(){ try { throw await p; } finally { globalThis.__osr_rejected_throw_finally_flag = 1; } } f().then(function(v){ globalThis.__osr_rejected_throw_finally = 1000 + v; }, function(e){ globalThis.__osr_rejected_throw_finally = e + globalThis.__osr_rejected_throw_finally_flag; }); rejectP(7);"
-            "__osr_rejected_throw_finally"
-            "8"
-        testGlobalAfterRun "async rejected return await runs finally"
-            "var rejectP; var p = new Promise(function(resolve,reject){ rejectP = reject; }); async function f(){ try { return await p; } finally { globalThis.__osr_rejected_return_finally_flag = 1; } } f().then(function(v){ globalThis.__osr_rejected_return_finally = 1000 + v; }, function(e){ globalThis.__osr_rejected_return_finally = e + globalThis.__osr_rejected_return_finally_flag; }); rejectP(7);"
-            "__osr_rejected_return_finally"
-            "8"
-        testGlobalAfterRun "async finally return overrides rejected statement await"
-            "var rejectP; var p = new Promise(function(resolve,reject){ rejectP = reject; }); async function f(){ try { await p; } finally { return 99; } } f().then(function(v){ globalThis.__osr_rejected_stmt_finally_return = v; }, function(e){ globalThis.__osr_rejected_stmt_finally_return = 1000 + e; }); rejectP(7);"
-            "__osr_rejected_stmt_finally_return"
-            "99"
-        testGlobalAfterRun "async rejected statement await runs finally"
-            "var flag = 0; var rejectP; var p = new Promise(function(resolve,reject){ rejectP = reject; }); async function f(){ try { await p; } finally { flag = 1; } } f().then(function(v){ globalThis.__osr_rejected_stmt_finally = 1000 + v; }, function(e){ globalThis.__osr_rejected_stmt_finally = e + flag; }); rejectP(7);"
-            "__osr_rejected_stmt_finally"
-            "8"
-        testGlobalAfterRun "async rejected statement await runs globalThis finally"
-            "var rejectP; var p = new Promise(function(resolve,reject){ rejectP = reject; }); async function f(){ try { await p; } finally { globalThis.__osr_rejected_stmt_global_finally_flag = 1; } } f().then(function(v){ globalThis.__osr_rejected_stmt_global_finally = 1000 + v; }, function(e){ globalThis.__osr_rejected_stmt_global_finally = e + globalThis.__osr_rejected_stmt_global_finally_flag; }); rejectP(7);"
-            "__osr_rejected_stmt_global_finally"
-            "8"
-        testGlobalAfterRun "async finally return overrides rejected return await"
-            "var rejectP; var p = new Promise(function(resolve,reject){ rejectP = reject; }); async function f(){ try { return await p; } finally { return 99; } } f().then(function(v){ globalThis.__osr_rejected_return_finally_return = v; }, function(e){ globalThis.__osr_rejected_return_finally_return = 1000 + e; }); rejectP(7);"
-            "__osr_rejected_return_finally_return"
-            "99"
-        testGlobalAfterRun "async finally throw overrides rejected return await"
-            "var rejectP; var p = new Promise(function(resolve,reject){ rejectP = reject; }); async function f(){ try { return await p; } finally { throw 99; } } f().then(function(v){ globalThis.__osr_rejected_return_finally_throw = 1000 + v; }, function(e){ globalThis.__osr_rejected_return_finally_throw = e; }); rejectP(7);"
-            "__osr_rejected_return_finally_throw"
-            "99"
-        testGlobalAfterRun "async finally return overrides rejected throw await"
-            "var rejectP; var p = new Promise(function(resolve,reject){ rejectP = reject; }); async function f(){ try { throw await p; } finally { return 99; } } f().then(function(v){ globalThis.__osr_rejected_throw_finally_return = v; }, function(e){ globalThis.__osr_rejected_throw_finally_return = 1000 + e; }); rejectP(7);"
-            "__osr_rejected_throw_finally_return"
-            "99"
-        testGlobalAfterRun "async finally throw overrides rejected throw await"
-            "var rejectP; var p = new Promise(function(resolve,reject){ rejectP = reject; }); async function f(){ try { throw await p; } finally { throw 99; } } f().then(function(v){ globalThis.__osr_rejected_throw_finally_throw = 1000 + v; }, function(e){ globalThis.__osr_rejected_throw_finally_throw = e; }); rejectP(7);"
-            "__osr_rejected_throw_finally_throw"
-            "99"
-        testGlobalAfterRun "async finally throw overrides throw await"
-            "var resolveP; var p = new Promise(function(resolve){ resolveP = resolve; }); async function f(){ try { throw await p; } finally { throw 99; } } f().then(function(v){ globalThis.__osr_throw_finally_throw = 1000 + v; }, function(e){ globalThis.__osr_throw_finally_throw = e; }); resolveP(7);"
-            "__osr_throw_finally_throw"
-            "99"
-        testGlobalAfterRun "async nested finally preserves throw completion"
-            "var resolveP; var p = new Promise(function(resolve){ resolveP = resolve; }); async function f(){ try { try { throw await p; } finally { globalThis.__osr_nested_a = 1; } } finally { globalThis.__osr_nested_b = 2; } } f().then(function(v){ globalThis.__osr_nested_throw = 1000 + v; }, function(e){ globalThis.__osr_nested_throw = e + globalThis.__osr_nested_a + globalThis.__osr_nested_b; }); resolveP(7);"
-            "__osr_nested_throw"
-            "10"
-        testGlobalAfterRun "async nested finally return override"
-            "var resolveP; var p = new Promise(function(resolve){ resolveP = resolve; }); async function f(){ try { try { return await p; } finally { globalThis.__osr_nested_return_a = 1; } } finally { return 99; } } f().then(function(v){ globalThis.__osr_nested_return = v + globalThis.__osr_nested_return_a; }, function(e){ globalThis.__osr_nested_return = 1000 + e; }); resolveP(7);"
-            "__osr_nested_return"
-            "100"
-        testGlobalAfterRun "async rejected nested finally preserves throw completion"
-            "var rejectP; var p = new Promise(function(resolve,reject){ rejectP = reject; }); async function f(){ try { try { throw await p; } finally { globalThis.__osr_rejected_nested_a = 1; } } finally { globalThis.__osr_rejected_nested_b = 2; } } f().then(function(v){ globalThis.__osr_rejected_nested_throw = 1000 + v; }, function(e){ globalThis.__osr_rejected_nested_throw = e + globalThis.__osr_rejected_nested_a + globalThis.__osr_rejected_nested_b; }); rejectP(7);"
-            "__osr_rejected_nested_throw"
-            "10"
-        testGlobalAfterRun "async nested finally throw override"
-            "var resolveP; var p = new Promise(function(resolve){ resolveP = resolve; }); async function f(){ try { try { throw await p; } finally { throw 8; } } finally { throw 99; } } f().then(function(v){ globalThis.__osr_nested_throw_override = 1000 + v; }, function(e){ globalThis.__osr_nested_throw_override = e; }); resolveP(7);"
-            "__osr_nested_throw_override"
-            "99"
-        testGlobalAfterRun "async rejected nested finally throw override"
-            "var rejectP; var p = new Promise(function(resolve,reject){ rejectP = reject; }); async function f(){ try { try { throw await p; } finally { throw 8; } } finally { throw 99; } } f().then(function(v){ globalThis.__osr_rejected_nested_throw_override = 1000 + v; }, function(e){ globalThis.__osr_rejected_nested_throw_override = e; }); rejectP(7);"
-            "__osr_rejected_nested_throw_override"
-            "99"
-        Js.Compile.Compile.useBaselineJIT <- prevBaseline
-        System.Environment.SetEnvironmentVariable("JS_BASELINE_V4", prevBaselineV4)
+    let prevBaseline = Js.Compile.Compile.useBaselineJIT
+    let prevBaselineV4 = System.Environment.GetEnvironmentVariable("JS_BASELINE_V4")
+    Js.Compile.Compile.useBaselineJIT <- true
+    System.Environment.SetEnvironmentVariable("JS_BASELINE_V4", "1")
+    printfn ""
+    printfn "--- baseline await behaviour ---"
+    testGlobalAfterRun "async await resolves scaffold promise"
+        "var resolveP; var p = new Promise(function(resolve){ resolveP = resolve; }); async function f(){ var x = 2; var y = await p; return x + y; } f().then(function(v){ globalThis.__osr_async_promise_value = v; }); resolveP(5);"
+        "__osr_async_promise_value"
+        "7"
+    testGlobalAfterRun "async await scaffold promise then observes value"
+        "var resolveP; var p = new Promise(function(resolve){ resolveP = resolve; }); async function f(){ var x = 2; var y = await p; return x + y; } f().then(function(v){ globalThis.__osr_async_then = v; }); resolveP(5);"
+        "__osr_async_then"
+        "7"
+    testGlobalAfterRun "async return await resumes through OSR"
+        "var resolveP; var p = new Promise(function(resolve){ resolveP = resolve; }); async function f(){ return await p; } f().then(function(v){ globalThis.__osr_return_await = v; }); resolveP(9);"
+        "__osr_return_await"
+        "9"
+    testGlobalAfterRun "async await assigned value return"
+        "var resolveP; var p = new Promise(function(resolve){ resolveP = resolve; }); async function f(){ var y = await p; return y; } f().then(function(v){ globalThis.__osr_assign_return = v; }); resolveP(11);"
+        "__osr_assign_return"
+        "11"
+    testGlobalAfterRun "async awaited expression statement preserves call"
+        "var resolveP; var p = new Promise(function(resolve){ resolveP = resolve; }); async function f(){ var seen = ''; function cb(v){ seen = v; } cb(await p); return 'done:' + seen; } f().then(function(v){ globalThis.__osr_expr_stmt_call = v; }); resolveP('ok');"
+        "__osr_expr_stmt_call"
+        "done:ok"
+    testGlobalAfterRun "async awaited optional call preserves local box"
+        "var resolveP; var p = new Promise(function(resolve){ resolveP = resolve; }); async function f(){ var seen = ''; function cb(v){ seen = v; } cb?.(await p); return 'done:' + seen; } f().then(function(v){ globalThis.__osr_optional_expr_stmt_call = v; }); resolveP('ok');"
+        "__osr_optional_expr_stmt_call"
+        "done:ok"
+    testGlobalAfterRun "async awaited expression statement preserves assignment"
+        "var resolveP; var p = new Promise(function(resolve){ resolveP = resolve; }); async function f(){ var obj = {}; obj.x = await p; return obj.x; } f().then(function(v){ globalThis.__osr_expr_stmt_assign = v; }); resolveP(17);"
+        "__osr_expr_stmt_assign"
+        "17"
+    testGlobalAfterRun "async sequence head side effect survives await lowering"
+        "var resolveP; var p = new Promise(function(resolve){ resolveP = resolve; }); async function f(){ var seen = 0; (seen = 5, await p); return seen; } f().then(function(v){ globalThis.__osr_sequence_head = v; }); resolveP(1);"
+        "__osr_sequence_head"
+        "5"
+    testGlobalAfterRun "async await multiply local"
+        "var resolveP; var p = new Promise(function(resolve){ resolveP = resolve; }); async function f(){ var x = 3; let y = await p; return x * y; } f().then(function(v){ globalThis.__osr_mul = v; }); resolveP(4);"
+        "__osr_mul"
+        "12"
+    testGlobalAfterRun "async await rejection propagates"
+        "var rejectP; var p = new Promise(function(resolve, reject){ rejectP = reject; }); async function f(){ var y = await p; return y; } f().then(null, function(e){ globalThis.__osr_rejected = e; }); rejectP(13);"
+        "__osr_rejected"
+        "13"
+    testGlobalAfterRun "async rejected statement await enters catch"
+        "var rejectP; var p = new Promise(function(resolve, reject){ rejectP = reject; }); async function f(){ try { await p; return 1; } catch(e) { return e + 1; } } f().then(function(v){ globalThis.__osr_rejected_stmt_catch = v; }, function(e){ globalThis.__osr_rejected_stmt_catch = 1000 + e; }); rejectP(7);"
+        "__osr_rejected_stmt_catch"
+        "8"
+    testGlobalAfterRun "async rejected expression await enters catch"
+        "var rejectP; var p = new Promise(function(resolve, reject){ rejectP = reject; }); async function f(){ try { return 1 + await p; } catch(e) { return e + 2; } } f().then(function(v){ globalThis.__osr_rejected_expr_catch = v; }, function(e){ globalThis.__osr_rejected_expr_catch = 1000 + e; }); rejectP(7);"
+        "__osr_rejected_expr_catch"
+        "9"
+    testGlobalAfterRun "async rejected expression catch chains cleanly"
+        "var rejectP; var p = new Promise(function(resolve, reject){ rejectP = reject; }); async function f(){ try { return 1 + await p; } catch(e) { return e + 2; } } f().then(function(v){ return v + 1; }, function(e){ return 1000 + e; }).then(function(v){ globalThis.__osr_rejected_expr_catch_chain = v; }, function(e){ globalThis.__osr_rejected_expr_catch_chain = 2000 + e; }); rejectP(7);"
+        "__osr_rejected_expr_catch_chain"
+        "10"
+    testGlobalAfterRun "async rejected statement catch clears queued microtask"
+        "var rejectP; var p = new Promise(function(resolve, reject){ rejectP = reject; }); async function f(){ try { await p; return 1; } catch(e) { return e + 1; } } f().then(function(v){ queueMicrotask(function(){ globalThis.__osr_rejected_stmt_catch_microtask = v + 1; }); }, function(e){ globalThis.__osr_rejected_stmt_catch_microtask = 1000 + e; }); rejectP(7);"
+        "__osr_rejected_stmt_catch_microtask"
+        "9"
+    testGlobalAfterRun "async finally return overrides rejected expression await"
+        "var rejectP; var p = new Promise(function(resolve,reject){ rejectP = reject; }); async function f(){ try { return 1 + await p; } finally { return 99; } } f().then(function(v){ globalThis.__osr_rejected_expr_finally_return = v; }, function(e){ globalThis.__osr_rejected_expr_finally_return = 1000 + e; }); rejectP(7);"
+        "__osr_rejected_expr_finally_return"
+        "99"
+    testGlobalAfterRun "async rejected call argument await enters catch"
+        "var rejectP; var p = new Promise(function(resolve,reject){ rejectP = reject; }); function g(a,b,c){ return a + b + c; } async function f(){ try { return g(1, await p, 3); } catch(e) { return e + 4; } } f().then(function(v){ globalThis.__osr_rejected_call_arg_catch = v; }, function(e){ globalThis.__osr_rejected_call_arg_catch = 1000 + e; }); rejectP(7);"
+        "__osr_rejected_call_arg_catch"
+        "11"
+    testGlobalAfterRun "async finally return overrides rejected method argument await"
+        "var rejectP; var p = new Promise(function(resolve,reject){ rejectP = reject; }); var o = { base: 1, m: function(a,b){ return this.base + a + b; } }; async function f(){ try { return o.m(2, await p); } finally { return 99; } } f().then(function(v){ globalThis.__osr_rejected_method_arg_finally = v; }, function(e){ globalThis.__osr_rejected_method_arg_finally = 1000 + e; }); rejectP(7);"
+        "__osr_rejected_method_arg_finally"
+        "99"
+    testGlobalAfterRun "async rejected array literal await enters catch"
+        "var rejectP; var p = new Promise(function(resolve,reject){ rejectP = reject; }); async function f(){ try { return [1, await p, 3][1]; } catch(e) { return e + 5; } } f().then(function(v){ globalThis.__osr_rejected_array_catch = v; }, function(e){ globalThis.__osr_rejected_array_catch = 1000 + e; }); rejectP(7);"
+        "__osr_rejected_array_catch"
+        "12"
+    testGlobalAfterRun "async rejected object key await enters catch"
+        "var rejectP; var p = new Promise(function(resolve,reject){ rejectP = reject; }); async function f(){ try { return ({ [await p]: 7 }).x; } catch(e) { return e + 6; } } f().then(function(v){ globalThis.__osr_rejected_object_key_catch = v; }, function(e){ globalThis.__osr_rejected_object_key_catch = 1000 + e; }); rejectP(7);"
+        "__osr_rejected_object_key_catch"
+        "13"
+    testGlobalAfterRun "async post-await throw rejects"
+        "var resolveP; var p = new Promise(function(resolve){ resolveP = resolve; }); async function f(){ var y = await p; throw y; } f().then(null, function(e){ globalThis.__osr_thrown = e; }); resolveP(17);"
+        "__osr_thrown"
+        "17"
+    testGlobalAfterRun "async await uses parameter after resume"
+        "var resolveP; var p = new Promise(function(resolve){ resolveP = resolve; }); async function f(a){ var y = await p; return a + y; } f(6).then(function(v){ globalThis.__osr_param = v; }); resolveP(7);"
+        "__osr_param"
+        "13"
+    testGlobalAfterRun "async await in loop resumes escaped continuation"
+        "var resolveP; var p = new Promise(function(resolve){ resolveP = resolve; }); async function f(){ var sum = 1; for (var i = 0; i < 3; i = i + 1) { var y = await p; sum = sum + y; } return sum; } f().then(function(v){ globalThis.__osr_loop = v; }); resolveP(5);"
+        "__osr_loop"
+        "16"
+    testGlobalAfterRun "async two awaits reuse canonical pending value"
+        "var resolveP; var p = new Promise(function(resolve){ resolveP = resolve; }); async function f(){ var y = await p; var z = await p; return y + z; } f().then(function(v){ globalThis.__osr_two_awaits = v; }); resolveP(5);"
+        "__osr_two_awaits"
+        "10"
+    testGlobalAfterRun "async await in binary expression unwinds safely"
+        "var resolveP; var p = new Promise(function(resolve){ resolveP = resolve; }); async function f(){ var a = 1; return a + await p; } f().then(function(v){ globalThis.__osr_await_expr = v; }); resolveP(6);"
+        "__osr_await_expr"
+        "7"
+    testGlobalAfterRun "async await in call argument resumes from canonical stack"
+        "var resolveP; var p = new Promise(function(resolve){ resolveP = resolve; }); function g(a,b,c){ return a + b + c; } async function f(){ return g(1, await p, 3); } f().then(function(v){ globalThis.__osr_await_call_arg = v; }); resolveP(6);"
+        "__osr_await_call_arg"
+        "10"
+    testGlobalAfterRun "async await in new argument resumes from canonical stack"
+        "var resolveP; var p = new Promise(function(resolve){ resolveP = resolve; }); function C(a,b){ this.v = a + b; } async function f(){ return (new C(1, await p)).v; } f().then(function(v){ globalThis.__osr_await_new_arg = v; }); resolveP(6);"
+        "__osr_await_new_arg"
+        "7"
+    testGlobalAfterRun "async await in method argument resumes receiver and callee"
+        "var resolveP; var p = new Promise(function(resolve){ resolveP = resolve; }); var o = { base: 1, m: function(a,b){ return this.base + a + b; } }; async function f(){ return o.m(2, await p); } f().then(function(v){ globalThis.__osr_await_method_arg = v; }); resolveP(6);"
+        "__osr_await_method_arg"
+        "9"
+    testGlobalAfterRun "async await in call argument preserves nested callee"
+        "var resolveP; var p = new Promise(function(resolve){ resolveP = resolve; }); async function outer(){ var got = ''; var f = { text: async function(){ return await p; } }; function cb(v){ got = v; } cb(await f.text()); return got; } outer().then(function(v){ globalThis.__osr_await_nested_callee = v; }); resolveP('ok');"
+        "__osr_await_nested_callee"
+        "ok"
+    testGlobalAfterRun "async await in optional call argument preserves callee"
+        "var resolveP; var p = new Promise(function(resolve){ resolveP = resolve; }); async function outer(){ var got = ''; var f = { text: async function(){ return await p; } }; function cb(v){ got = v; } cb?.(await f.text()); return got; } outer().then(function(v){ globalThis.__osr_await_optional_nested_callee = v; }); resolveP('ok');"
+        "__osr_await_optional_nested_callee"
+        "ok"
+    testGlobalAfterRun "async await in call argument preserves pre-await callee side effect"
+        "var resolveP; var p = new Promise(function(resolve){ resolveP = resolve; }); var order = ''; function getCb(){ order = order + 'G'; return function(v){ order = order + 'C' + v; }; } async function f(){ getCb()(await p); return order; } f().then(function(v){ globalThis.__osr_await_call_eval_order = v; }); order = order + 'S'; resolveP('ok');"
+        "__osr_await_call_eval_order"
+        "GSCok"
+    testGlobalAfterRun "async await captures multiple pre-await result slots in order"
+        "var resolveP; var p = new Promise(function(resolve){ resolveP = resolve; }); var n = 0; function next(){ n = n + 1; return n; } async function outer(){ function cb(a,b,c){ return '' + a + ':' + b + ':' + c + ':' + n; } return cb(next(), next(), await p); } outer().then(function(v){ globalThis.__osr_await_multi_result_slots = v; }); resolveP('ok');"
+        "__osr_await_multi_result_slots"
+        "1:2:ok:2"
+    testGlobalAfterRun "async await keeps pre-await local operand by stack slot"
+        "var resolveP; var p = new Promise(function(resolve){ resolveP = resolve; }); var setX; async function outer(){ var x = 'old'; setX = function(v){ x = v; }; function cb(a,b,c){ return a + '|' + b + '|' + c; } return cb(x, await p, x); } outer().then(function(v){ globalThis.__osr_await_local_stack_slot = v; }); setX('new'); resolveP('mid');"
+        "__osr_await_local_stack_slot"
+        "old|mid|new"
+    testGlobalAfterRun "async await returned async promise preserves value"
+        "var resolveP; var p = new Promise(function(resolve){ resolveP = resolve; }); async function outer(){ var f = { text: async function(){ return await p; } }; async function send(cb){ cb(await f.text()); return 'sent'; } var got = ''; return await send(function(v){ got = v; }) + ':' + got; } outer().then(function(v){ globalThis.__osr_nested_async_return = v; }); resolveP('ok');"
+        "__osr_nested_async_return"
+        "sent:ok"
+    testGlobalAfterRun "async await as computed index uses canonical stack"
+        "var resolveP; var p = new Promise(function(resolve){ resolveP = resolve; }); async function f(){ var o = { k: 7 }; return o[await p]; } f().then(function(v){ globalThis.__osr_await_index = v; }); resolveP('k');"
+        "__osr_await_index"
+        "7"
+    testGlobalAfterRun "async await in array literal uses canonical builder"
+        "var resolveP; var p = new Promise(function(resolve){ resolveP = resolve; }); async function f(){ return [1, await p, 3][1]; } f().then(function(v){ globalThis.__osr_await_array = v; }); resolveP(6);"
+        "__osr_await_array"
+        "6"
+    testGlobalAfterRun "async await in object literal uses canonical builder"
+        "var resolveP; var p = new Promise(function(resolve){ resolveP = resolve; }); async function f(){ return ({ x: await p }).x; } f().then(function(v){ globalThis.__osr_await_object = v; }); resolveP(6);"
+        "__osr_await_object"
+        "6"
+    testGlobalAfterRun "async await in object literal computed key uses canonical builder"
+        "var resolveP; var p = new Promise(function(resolve){ resolveP = resolve; }); async function f(){ return ({ [await p]: 7 }).x; } f().then(function(v){ globalThis.__osr_await_object_key = v; }); resolveP('x');"
+        "__osr_await_object_key"
+        "7"
+    testGlobalAfterRun "async distinct awaits continue through canonical stack"
+        "var r1; var p1 = new Promise(function(resolve){ r1 = resolve; }); var r2; var p2 = new Promise(function(resolve){ r2 = resolve; }); async function f(){ var a = await p1; var b = await p2; return a + b; } f().then(function(v){ globalThis.__osr_distinct_awaits = v; }); r1(2); r2(3);"
+        "__osr_distinct_awaits"
+        "5"
+    testGlobalAfterRun "async two awaits in expression use descriptor order"
+        "var r1; var p1 = new Promise(function(resolve){ r1 = resolve; }); var r2; var p2 = new Promise(function(resolve){ r2 = resolve; }); async function f(){ return (await p1) + (await p2); } f().then(function(v){ globalThis.__osr_two_await_expr = v; }); r1(2); r2(8);"
+        "__osr_two_await_expr"
+        "10"
+    testGlobalAfterRun "async repeated pending awaits use resume descriptor"
+        "var resolveP; var p = new Promise(function(resolve){ resolveP = resolve; }); async function f(){ return (await p) + (await p); } f().then(function(v){ globalThis.__osr_repeated_pending_awaits = v; }); resolveP(5);"
+        "__osr_repeated_pending_awaits"
+        "10"
+    testGlobalAfterRun "async two parameter awaits use descriptor origins"
+        "var r1; var p1 = new Promise(function(resolve){ r1 = resolve; }); var r2; var p2 = new Promise(function(resolve){ r2 = resolve; }); async function f(a,b){ return (await a) + (await b); } f(p1,p2).then(function(v){ globalThis.__osr_two_param_awaits = v; }); r1(2); r2(8);"
+        "__osr_two_param_awaits"
+        "10"
+    testGlobalAfterRun "async await in catch keeps catch binding origin"
+        "var resolveP; var p = new Promise(function(resolve){ resolveP = resolve; }); async function f(){ try { throw 1; } catch(e) { return await p + e; } } f().then(function(v){ globalThis.__osr_catch_await = v; }); resolveP(7);"
+        "__osr_catch_await"
+        "8"
+    testGlobalAfterRun "async mutation after await uses canonical resume"
+        "var resolveP; var p = new Promise(function(resolve){ resolveP = resolve; }); async function f(){ var x = 1; x = x + await p; return x; } f().then(function(v){ globalThis.__osr_mutate_after_await = v; }); resolveP(4);"
+        "__osr_mutate_after_await"
+        "5"
+    testGlobalAfterRun "async return await in finally preserves completion"
+        "var resolveP; var p = new Promise(function(resolve){ resolveP = resolve; }); async function f(){ try { return await p; } finally { globalThis.__osr_finally_flag = 1; } } f().then(function(v){ globalThis.__osr_finally_result = v + globalThis.__osr_finally_flag; }); resolveP(42);"
+        "__osr_finally_result"
+        "43"
+    testGlobalAfterRun "async finally return overrides awaited return"
+        "var resolveP; var p = new Promise(function(resolve){ resolveP = resolve; }); async function f(){ try { return await p; } finally { return 99; } } f().then(function(v){ globalThis.__osr_finally_override = v; }); resolveP(42);"
+        "__osr_finally_override"
+        "99"
+    testGlobalAfterRun "async finally throw overrides awaited return"
+        "var resolveP; var p = new Promise(function(resolve){ resolveP = resolve; }); async function f(){ try { return await p; } finally { throw 99; } } f().then(function(v){ globalThis.__osr_finally_throw = 1000 + v; }, function(e){ globalThis.__osr_finally_throw = e; }); resolveP(42);"
+        "__osr_finally_throw"
+        "99"
+    testGlobalAfterRun "async throw await in finally preserves throw completion"
+        "var resolveP; var p = new Promise(function(resolve){ resolveP = resolve; }); async function f(){ try { throw await p; } finally { globalThis.__osr_throw_finally_flag = 1; } } f().then(function(v){ globalThis.__osr_throw_finally = 1000 + v; }, function(e){ globalThis.__osr_throw_finally = e + globalThis.__osr_throw_finally_flag; }); resolveP(7);"
+        "__osr_throw_finally"
+        "8"
+    testGlobalAfterRun "async finally return overrides throw await"
+        "var resolveP; var p = new Promise(function(resolve){ resolveP = resolve; }); async function f(){ try { throw await p; } finally { return 99; } } f().then(function(v){ globalThis.__osr_throw_finally_override = v; }, function(e){ globalThis.__osr_throw_finally_override = 1000 + e; }); resolveP(7);"
+        "__osr_throw_finally_override"
+        "99"
+    testGlobalAfterRun "async finally undefined return overrides throw await"
+        "var resolveP; var p = new Promise(function(resolve){ resolveP = resolve; }); async function f(){ try { throw await p; } finally { return undefined; } } f().then(function(v){ globalThis.__osr_throw_finally_undef = (v === undefined ? 1 : 2); }, function(e){ globalThis.__osr_throw_finally_undef = 1000 + e; }); resolveP(7);"
+        "__osr_throw_finally_undef"
+        "1"
+    testGlobalAfterRun "async rejected throw await runs finally"
+        "var rejectP; var p = new Promise(function(resolve,reject){ rejectP = reject; }); async function f(){ try { throw await p; } finally { globalThis.__osr_rejected_throw_finally_flag = 1; } } f().then(function(v){ globalThis.__osr_rejected_throw_finally = 1000 + v; }, function(e){ globalThis.__osr_rejected_throw_finally = e + globalThis.__osr_rejected_throw_finally_flag; }); rejectP(7);"
+        "__osr_rejected_throw_finally"
+        "8"
+    testGlobalAfterRun "async rejected return await runs finally"
+        "var rejectP; var p = new Promise(function(resolve,reject){ rejectP = reject; }); async function f(){ try { return await p; } finally { globalThis.__osr_rejected_return_finally_flag = 1; } } f().then(function(v){ globalThis.__osr_rejected_return_finally = 1000 + v; }, function(e){ globalThis.__osr_rejected_return_finally = e + globalThis.__osr_rejected_return_finally_flag; }); rejectP(7);"
+        "__osr_rejected_return_finally"
+        "8"
+    testGlobalAfterRun "async finally return overrides rejected statement await"
+        "var rejectP; var p = new Promise(function(resolve,reject){ rejectP = reject; }); async function f(){ try { await p; } finally { return 99; } } f().then(function(v){ globalThis.__osr_rejected_stmt_finally_return = v; }, function(e){ globalThis.__osr_rejected_stmt_finally_return = 1000 + e; }); rejectP(7);"
+        "__osr_rejected_stmt_finally_return"
+        "99"
+    testGlobalAfterRun "async rejected statement await runs finally"
+        "var flag = 0; var rejectP; var p = new Promise(function(resolve,reject){ rejectP = reject; }); async function f(){ try { await p; } finally { flag = 1; } } f().then(function(v){ globalThis.__osr_rejected_stmt_finally = 1000 + v; }, function(e){ globalThis.__osr_rejected_stmt_finally = e + flag; }); rejectP(7);"
+        "__osr_rejected_stmt_finally"
+        "8"
+    testGlobalAfterRun "async rejected statement await runs globalThis finally"
+        "var rejectP; var p = new Promise(function(resolve,reject){ rejectP = reject; }); async function f(){ try { await p; } finally { globalThis.__osr_rejected_stmt_global_finally_flag = 1; } } f().then(function(v){ globalThis.__osr_rejected_stmt_global_finally = 1000 + v; }, function(e){ globalThis.__osr_rejected_stmt_global_finally = e + globalThis.__osr_rejected_stmt_global_finally_flag; }); rejectP(7);"
+        "__osr_rejected_stmt_global_finally"
+        "8"
+    testGlobalAfterRun "async finally return overrides rejected return await"
+        "var rejectP; var p = new Promise(function(resolve,reject){ rejectP = reject; }); async function f(){ try { return await p; } finally { return 99; } } f().then(function(v){ globalThis.__osr_rejected_return_finally_return = v; }, function(e){ globalThis.__osr_rejected_return_finally_return = 1000 + e; }); rejectP(7);"
+        "__osr_rejected_return_finally_return"
+        "99"
+    testGlobalAfterRun "async finally throw overrides rejected return await"
+        "var rejectP; var p = new Promise(function(resolve,reject){ rejectP = reject; }); async function f(){ try { return await p; } finally { throw 99; } } f().then(function(v){ globalThis.__osr_rejected_return_finally_throw = 1000 + v; }, function(e){ globalThis.__osr_rejected_return_finally_throw = e; }); rejectP(7);"
+        "__osr_rejected_return_finally_throw"
+        "99"
+    testGlobalAfterRun "async finally return overrides rejected throw await"
+        "var rejectP; var p = new Promise(function(resolve,reject){ rejectP = reject; }); async function f(){ try { throw await p; } finally { return 99; } } f().then(function(v){ globalThis.__osr_rejected_throw_finally_return = v; }, function(e){ globalThis.__osr_rejected_throw_finally_return = 1000 + e; }); rejectP(7);"
+        "__osr_rejected_throw_finally_return"
+        "99"
+    testGlobalAfterRun "async finally throw overrides rejected throw await"
+        "var rejectP; var p = new Promise(function(resolve,reject){ rejectP = reject; }); async function f(){ try { throw await p; } finally { throw 99; } } f().then(function(v){ globalThis.__osr_rejected_throw_finally_throw = 1000 + v; }, function(e){ globalThis.__osr_rejected_throw_finally_throw = e; }); rejectP(7);"
+        "__osr_rejected_throw_finally_throw"
+        "99"
+    testGlobalAfterRun "async finally throw overrides throw await"
+        "var resolveP; var p = new Promise(function(resolve){ resolveP = resolve; }); async function f(){ try { throw await p; } finally { throw 99; } } f().then(function(v){ globalThis.__osr_throw_finally_throw = 1000 + v; }, function(e){ globalThis.__osr_throw_finally_throw = e; }); resolveP(7);"
+        "__osr_throw_finally_throw"
+        "99"
+    testGlobalAfterRun "async nested finally preserves throw completion"
+        "var resolveP; var p = new Promise(function(resolve){ resolveP = resolve; }); async function f(){ try { try { throw await p; } finally { globalThis.__osr_nested_a = 1; } } finally { globalThis.__osr_nested_b = 2; } } f().then(function(v){ globalThis.__osr_nested_throw = 1000 + v; }, function(e){ globalThis.__osr_nested_throw = e + globalThis.__osr_nested_a + globalThis.__osr_nested_b; }); resolveP(7);"
+        "__osr_nested_throw"
+        "10"
+    testGlobalAfterRun "async nested finally return override"
+        "var resolveP; var p = new Promise(function(resolve){ resolveP = resolve; }); async function f(){ try { try { return await p; } finally { globalThis.__osr_nested_return_a = 1; } } finally { return 99; } } f().then(function(v){ globalThis.__osr_nested_return = v + globalThis.__osr_nested_return_a; }, function(e){ globalThis.__osr_nested_return = 1000 + e; }); resolveP(7);"
+        "__osr_nested_return"
+        "100"
+    testGlobalAfterRun "async rejected nested finally preserves throw completion"
+        "var rejectP; var p = new Promise(function(resolve,reject){ rejectP = reject; }); async function f(){ try { try { throw await p; } finally { globalThis.__osr_rejected_nested_a = 1; } } finally { globalThis.__osr_rejected_nested_b = 2; } } f().then(function(v){ globalThis.__osr_rejected_nested_throw = 1000 + v; }, function(e){ globalThis.__osr_rejected_nested_throw = e + globalThis.__osr_rejected_nested_a + globalThis.__osr_rejected_nested_b; }); rejectP(7);"
+        "__osr_rejected_nested_throw"
+        "10"
+    testGlobalAfterRun "async nested finally throw override"
+        "var resolveP; var p = new Promise(function(resolve){ resolveP = resolve; }); async function f(){ try { try { throw await p; } finally { throw 8; } } finally { throw 99; } } f().then(function(v){ globalThis.__osr_nested_throw_override = 1000 + v; }, function(e){ globalThis.__osr_nested_throw_override = e; }); resolveP(7);"
+        "__osr_nested_throw_override"
+        "99"
+    testGlobalAfterRun "async rejected nested finally throw override"
+        "var rejectP; var p = new Promise(function(resolve,reject){ rejectP = reject; }); async function f(){ try { try { throw await p; } finally { throw 8; } } finally { throw 99; } } f().then(function(v){ globalThis.__osr_rejected_nested_throw_override = 1000 + v; }, function(e){ globalThis.__osr_rejected_nested_throw_override = e; }); rejectP(7);"
+        "__osr_rejected_nested_throw_override"
+        "99"
+    Js.Compile.Compile.useBaselineJIT <- prevBaseline
+    System.Environment.SetEnvironmentVariable("JS_BASELINE_V4", prevBaselineV4)
 
     printfn ""
     printfn "--- Strict v4 object descriptor builtins ---"
@@ -4273,22 +2929,18 @@ let runNamedWriteICDiagOnly () =
         (System.Runtime.InteropServices.Marshal.ReadInt64(nativeint Js.Runtime.Builtins.icWriteDiagR13Addr))
     results |> List.forall (fun r -> r.Passed)
 
-let runAwaitOsrLazyOnly () =
+let runAwaitDeferredBodyOnly () =
     results <- []
     printfn ""
-    printfn "JS Runtime Await OSR Lazy Descriptor Tests"
-    printfn "=========================================="
-    // Mirror the full runtime suite boundary: the synthetic Linearity/JSIR
-    // prelude touches process-local compiler state, and descriptor
-    // materialization must still start cleanly after the following reset.
+    printfn "JS Runtime Await Deferred Body Tests"
+    printfn "===================================="
     Js.Program.resetEngineForTesting()
-    runBaselineOsrLinearityPrelude()
+    testJsIrNonScopingSeqKeepsClassDesugarInFunctionScope()
     Js.Program.resetEngineForTesting()
-    testBaselineAwaitOsrDescriptorsStayLazyForUnusedDeferredBody()
+    testBaselineUnusedDeferredAsyncBodyDoesNotBlockScript()
     testBaselineAwaitResumesOnPromiseResolvedLater()
     testBaselineAwaitInAnonymousFunctionExpression()
     testBaselineAwaitOfAlreadyResolvedPromise()
-    testBaselineBuiltinCall4WordClearsOnProcessReset()
     testBaselineTwoAwaitsOnSeparatePromises()
     testBaselineEntryClearsStalePendingExceptionBeforeDeferredHoist()
     testBaselineDeferredAwaitAmongManyUnusedAsyncFunctions()
@@ -4302,21 +2954,17 @@ let runAwaitOsrLazyOnly () =
     testBaselineAwaitMidExpressionKeepsEvalOperands()
     results |> List.forall (fun r -> r.Passed)
 
-let runAwaitOsrScaffoldOnly () =
+let runAwaitBehaviourOnly () =
     results <- []
     printfn ""
-    printfn "JS Runtime Await OSR Scaffold Tests"
-    printfn "==================================="
+    printfn "JS Runtime Await Behaviour Tests"
+    printfn "==============================="
     let keys =
-        [| "JS_BASELINE_AWAIT_OSR_SCAFFOLD"
-           "JS_BASELINE_OSR_PROMISE_RESUME_SCAFFOLD"
-           "JS_BASELINE_V4"
+        [| "JS_BASELINE_V4"
            "JS_BASELINE_V4_FAIL_UNSUPPORTED" |]
     let saved = keys |> Array.map (fun k -> k, System.Environment.GetEnvironmentVariable k)
     let prevBaseline = Js.Compile.Compile.useBaselineJIT
     try
-        System.Environment.SetEnvironmentVariable("JS_BASELINE_AWAIT_OSR_SCAFFOLD", "1")
-        System.Environment.SetEnvironmentVariable("JS_BASELINE_OSR_PROMISE_RESUME_SCAFFOLD", "1")
         System.Environment.SetEnvironmentVariable("JS_BASELINE_V4", "1")
         System.Environment.SetEnvironmentVariable("JS_BASELINE_V4_FAIL_UNSUPPORTED", "1")
         Js.Compile.Compile.useBaselineJIT <- true

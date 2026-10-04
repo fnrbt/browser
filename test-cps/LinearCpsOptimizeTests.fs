@@ -93,7 +93,6 @@ let rec private countPrim target expr =
     | LLetICGet(_, _, _, _, body)
     | LPushCatch(_, body)
     | LPopCatch body
-    | LLetAwait(_, _, _, _, body)
     | LCall(_, _, _, body)
     | LCallIndirect(_, _, _, body)
     | LJsCall(_, _, _, body)
