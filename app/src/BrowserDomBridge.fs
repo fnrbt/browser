@@ -805,8 +805,10 @@ let private getScriptType (attrs: string) =
         else None  // non-JS type
 
 let extractScripts (html: string) : ScriptEntry list =
+    // A comment is matched as a unit and skipped, so a <script> inside <!-- --> does not run
+    // (whichever of the two starts first wins: a "<!--" inside a script's text stays script text).
     let re = System.Text.RegularExpressions.Regex(
-        @"<script\b([^>]*)>([\s\S]*?)</script>",
+        @"<!--[\s\S]*?-->|<script\b([^>]*)>([\s\S]*?)</script>",
         System.Text.RegularExpressions.RegexOptions.IgnoreCase)
     let srcRe = System.Text.RegularExpressions.Regex(
         @"src\s*=\s*[""']([^""']+)[""']",
@@ -815,6 +817,7 @@ let extractScripts (html: string) : ScriptEntry list =
     |> Seq.cast<System.Text.RegularExpressions.Match>
     |> Seq.choose (fun m ->
         let attrs = m.Groups.[1].Value
+        if m.Value.StartsWith("<!--", StringComparison.Ordinal) then None else
         match getScriptType attrs with
         | None -> None  // skip non-JS scripts
         | Some isModule ->

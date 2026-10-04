@@ -1373,7 +1373,12 @@ and private mAfterHead (b: Builder) (tok: Token) =
         // re-process in "in head" with head pushed back on
         if not (isNull b.Head) then push b b.Head
         mInHead b tok
-        if not (isNull b.Head) && System.Object.ReferenceEquals(current b, b.Head) then popStack b
+        // Spec 13.2.6.4.6: remove the head element from the stack of open elements - "it might not be the
+        // current node at this point" (script/style/title push themselves and switch to text mode). Leaving it
+        // there made the following <body> a child of <head>.
+        if not (isNull b.Head) then
+            let hi = b.Stack.FindLastIndex(fun n -> System.Object.ReferenceEquals(n, b.Head))
+            if hi >= 0 then b.Stack.RemoveAt hi
     | TCloseTag "template" -> mInHead b tok
     | TCloseTag ("body"|"html"|"br") -> insertBodyImplicitly b; reprocess b tok
     | TCloseTag _ -> ()

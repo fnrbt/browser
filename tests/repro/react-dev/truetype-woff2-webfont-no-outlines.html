@@ -1,0 +1,28 @@
+<!DOCTYPE html>
+<!--
+  Second cause of the missing content on https://react.dev (2026-10-04): once the body is rendered (see
+  element-between-head-and-body.html) every piece of TEXT is still invisible; only boxes, borders and SVG show.
+
+  Observed (this browser): blank page - the paragraph below is laid out (it takes up space) but no glyph is drawn.
+  Expected: "hello world" drawn in Optimistic Text (or, at worst, in the sans-serif fallback).
+
+  Cause: the page's body has `font-family: Optimistic Text, -apple-system, ui-sans-serif, system-ui, sans-serif, ...`
+  (Tailwind class .font-text) and 36 `@font-face` rules for TrueType-flavoured WOFF2 files whose `glyf`/`loca`
+  tables use the WOFF2 glyf transform (table directory: glyf transformVersion 0, loca transformLength 0).
+  `Rbt.Renderer.Text.loadFont` (NuGet package Rbt.Renderer 0.1.1 / Rbt.OpenType.Core, called from
+  engine/FontCache.fs `registerWebFont`) accepts the file, cmap and shaping work (glyph ids and advances are right),
+  but `Rbt.Renderer.Text.glyphOutline font g` is EMPTY for every glyph and `Raster.rasterizeGlyphBitmap` returns
+  None, so DrawGlyphs paints nothing; the family is registered as the primary face, so there is no fallback.
+  30 of react.dev's 38 faces load with zero outlines; the 6 `*_Deva_*` faces throw "Index was outside the bounds of
+  the array" in loadFont; only the 2 CFF-flavoured (OTTO) Source Code Pro faces have outlines.
+
+  Needs: the WOFF2 reader must reconstruct `glyf` + `loca` from the transformed glyf streams (WOFF2 spec 5.1);
+  and a face without usable outlines must not be registered (fall through to the next family in the list).
+
+  Control: delete the @font-face rule (or point it at a missing file) and the text is drawn in the fallback font.
+  The font file is not checked in (proprietary); it is fetched from react.dev.
+-->
+<html><head><style>
+@font-face{font-family:Optimistic Text;src:url(https://react.dev/fonts/Optimistic_Text_W_Rg.woff2) format("woff2");font-weight:400;font-style:normal;font-display:swap}
+p{font-family:Optimistic Text,sans-serif}
+</style></head><body><p>hello world</p></body></html>

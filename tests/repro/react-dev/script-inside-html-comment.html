@@ -1,0 +1,7 @@
+<!DOCTYPE html>
+<html><body><p>hello world</p>
+<!-- <script>document.body.innerHTML = "";</script> -->
+<p>Observed 2026-10-04 before the fix in app/src/BrowserDomBridge.fs `extractScripts`: the page was blank, because the
+script collector scanned the raw HTML with a regular expression and ran the script element that is inside the comment
+above. Expected: both paragraphs are visible; a comment's content is never a script.</p>
+</body></html>

@@ -1590,7 +1590,8 @@ let runAll () =
 
     testStrictBaselineV4 "strict v4 function lazy prototype preserves existing statics"
         "function F(){}; F.x = 1; var p1 = F.prototype; var p2 = F.prototype; var d = Object.getOwnPropertyDescriptor(F, 'prototype'); var dx = Object.getOwnPropertyDescriptor(F, 'x'); (p1 === p2) + ':' + Object.getOwnPropertyNames(F).join(',') + ':' + F.x + ':' + (d && d.value === p1) + ':' + (dx && dx.value)"
-        "true:prototype,x:1:true:1"
+        // Node (strict): a function's own names start with `length` and `name`.
+        "true:length,name,prototype,x:1:true:1"
 
     testStrictBaselineV4PerfMaxGet "strict v4 function companion IC caches lazy prototype"
         "(function(){function F(){} F.x=1; var p=F.prototype; var s=0; for(var i=0;i<50000;i=i+1){ if(F.prototype===p)s=s+1; } return s;})()"
@@ -2533,8 +2534,8 @@ let runAll () =
         "10:7:x/y:A:\""
 
     testStrictBaselineV4 "strict v4 array keys values entries"
-        "var a = [10,20]; var k = a.keys(); var v = a.values(); var e = a.entries(); typeof Array.prototype.entries + ':' + k.length + ':' + k[0] + ':' + k[1] + ':' + v[0] + ':' + v[1] + ':' + e.length + ':' + e[0][0] + ':' + e[0][1] + ':' + e[1][0] + ':' + e[1][1]"
-        "function:2:0:1:10:20:2:0:10:1:20"
+        "var a = [10,20]; var k = a.keys(); var v = a.values(); var e = a.entries(); var e0 = e.next().value; var e1 = e.next().value; typeof Array.prototype.entries + ':' + k.length + ':' + k.next().value + ':' + k.next().value + ':' + v.next().value + ':' + v.next().value + ':' + e.next().done + ':' + e0[0] + ':' + e0[1] + ':' + e1[0] + ':' + e1[1]"
+        "function:undefined:0:1:10:20:true:0:10:1:20"
 
     testStrictBaselineV4 "strict v4 Array.of stays jit-owned"
         "var of = Array.of(1, 'x', true); Array.isArray(of) + ':' + of.length + ':' + of[0] + ':' + of[1] + ':' + of[2]"

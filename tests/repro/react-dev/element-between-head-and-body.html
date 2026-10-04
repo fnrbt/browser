@@ -1,0 +1,20 @@
+<!DOCTYPE html>
+<!--
+  Reduction of the blank render of https://react.dev (2026-10-04).
+  react.dev serves its first inline script element AFTER the end tag of head and BEFORE the body start tag.
+
+  Observed (before the fix): the page is completely blank (white). Any script / style / link / meta / title / base /
+    noframes / template element between the head end tag and the body start tag does it.
+  Expected (Chrome, Firefox; HTML spec 13.2.6.4.6 "after head"): the element is inserted into head and the body
+    renders: the line "hello world" is visible.
+
+  Cause: engine/HtmlParser.fs `mAfterHead` pushed the head element, processed the token with the in-head rules and
+  then popped head ONLY IF head was still the current node. For script/style/title/noframes the in-head rules push the
+  new element and switch to text mode, so head stayed on the stack of open elements; when the text-mode element
+  closed, the body start tag was inserted as a CHILD OF head (display: none). The spec: "Remove the node pointed to by
+  the head element pointer from the stack of open elements. (It might not be the current node at this point.)"
+
+  Control: move the script inside head and the text renders.
+  (No literal tags in this comment: see script-inside-html-comment.html.)
+-->
+<html><head><title>t</title></head><script>var x = 1;</script><body><p>hello world</p></body></html>
