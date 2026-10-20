@@ -673,6 +673,44 @@ let private caughtAsException (caught: HL.Expr) : HL.Expr =
 let [<Literal>] private PlainExceptionChain = "|System.Exception|"
 let [<Literal>] private ArgumentExceptionChain = "|System.ArgumentException|System.SystemException|System.Exception|"
 let [<Literal>] private NotSupportedChain = "|System.NotSupportedException|System.SystemException|System.Exception|"
+let [<Literal>] private IndexOutOfRangeChain = "|System.IndexOutOfRangeException|System.SystemException|System.Exception|"
+
+// ---------------------------------------------------------------------------
+// ARRAY BOUNDS. `a.[i]` and `a.[i] <- v` on an F# array throw IndexOutOfRangeException when `i`
+// is outside 0 .. a.Length - 1, as in .NET (the unchecked read returned a sentinel, and the
+// unchecked write stored past the array). The test is one unsigned comparison: the index is a
+// sign-extended int32, so its low 32 bits read as unsigned are >= any length exactly when it
+// is negative or too large. The length is an inline header load.
+// `JS_FSHARP_ARRAY_BOUNDS=0` switches the checks off (to measure their cost; not a supported
+// configuration).
+// ---------------------------------------------------------------------------
+let private arrayBoundsChecks = Environment.GetEnvironmentVariable "JS_FSHARP_ARRAY_BOUNDS" <> "0"
+
+/// `access array index`, preceded by the bounds check when `shape` is an F# array.
+/// `operands` are bound after the index and before the check (the stored value of a write: F#
+/// evaluates all three operands before the store can fail).
+let private withArrayBoundsCheck (shape: ValueShape) (array: HL.Expr) (index: HL.Expr) (operands: (Ident.Ident * HL.Expr) list) (access: HL.Expr -> HL.Expr -> HL.Expr) : HL.Expr =
+    match shape with
+    | ArrayValue _ when arrayBoundsChecks ->
+        let arrayId = freshIdent "bounds_array"
+        let indexId = freshIdent "bounds_index"
+        let a, i = HL.Var arrayId, HL.Var indexId
+        let outOfRange =
+            HL.Op(ICmp(W64, Ge), [ HL.Op(IAnd W64, [ i; intLit 0xFFFFFFFFL ]); arrayLengthForShape shape a ])
+        HL.Let(
+            [ arrayId ],
+            array,
+            HL.Let(
+                [ indexId ],
+                index,
+                List.foldBack
+                    (fun (id, value) body -> HL.Let([ id ], value, body))
+                    operands
+                    (HL.IfRawBool(
+                        outOfRange,
+                        throwExn IndexOutOfRangeChain (stringLit "Index was outside the bounds of the array."),
+                        access a i))))
+    | _ -> List.foldBack (fun (id, value) body -> HL.Let([ id ], value, body)) operands (access array index)
 
 // ---------------------------------------------------------------------------
 // CAPTURES. A closure environment, a ClosureConvert box and the variable behind a module-level
@@ -4224,10 +4262,19 @@ and private lowerIntrinsic env (e: FSharpExpr) (op: SymbolKeys.Intrinsic) (objOp
     // --- LanguagePrimitives.IntrinsicFunctions ------------------------------------------------
     | SymbolKeys.GetArray, [ array; index ] ->
         let a = valueOf env array
-        { Expr = arrayGetForShape a.Shape a.Expr (idx (valueOf env index)); Shape = arrayElementShape a.Shape }
+        { Expr = withArrayBoundsCheck a.Shape a.Expr (idx (valueOf env index)) [] (arrayGetForShape a.Shape)
+          Shape = arrayElementShape a.Shape }
     | SymbolKeys.SetArray, [ array; index; value ] ->
         let a = valueOf env array
-        { Expr = HL.Seq(arraySetForShape a.Shape a.Expr (idx (valueOf env index)) (valueOf env value), unitLit)
+        let v = valueOf env value
+        let valueId = freshIdent "bounds_value"
+        let checked =
+            match a.Shape with
+            | ArrayValue _ ->
+                withArrayBoundsCheck a.Shape a.Expr (idx (valueOf env index)) [ valueId, v.Expr ] (fun arr i ->
+                    arraySetForShape a.Shape arr i { v with Expr = HL.Var valueId })
+            | _ -> arraySetForShape a.Shape a.Expr (idx (valueOf env index)) v
+        { Expr = HL.Seq(checked, unitLit)
           Shape = int32Shape }
     | SymbolKeys.GetString, [ str; index ] ->
         let s = valueOf env str

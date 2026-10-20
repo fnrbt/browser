@@ -360,3 +360,56 @@ let stringCaseBench (iterations: int) =
         if lower.ToLowerInvariant() = lower then checksum <- checksum + 1L
         i <- i + 1
     checksum
+
+// ---------------------------------------------------------------------------
+// Array bounds: an index outside 0 .. Length - 1 throws IndexOutOfRangeException, on a read
+// and on a write, for reference, integer, float and byte arrays; the stored value of a failing
+// write has been evaluated; an in-range access next to the edge still works.
+// ---------------------------------------------------------------------------
+
+let private readOrMinusOne (a: int[]) (i: int) =
+    try a.[i] with :? IndexOutOfRangeException -> -1
+
+let private writeOutcome (a: float[]) (i: int) (v: float) =
+    try
+        a.[i] <- v
+        1
+    with :? IndexOutOfRangeException -> 0
+
+let arrayBoundsBench (iterations: int) =
+    let mutable checksum = 0L
+    let mutable evaluated = 0
+    let mutable i = 0
+    while i < iterations do
+        let n = i % 7
+        let ints = Array.init n (fun k -> k * 10 + i % 13)
+        let floats = Array.zeroCreate<float> n
+        let bytes = Array.init n (fun k -> byte (k + i))
+        let names = Array.init n (fun k -> if k % 2 = 0 then "ab" else "cde")
+        let index = (i % 11) - 2
+        checksum <- checksum + int64 (readOrMinusOne ints index) + int64 (readOrMinusOne ints (n - 1)) * 3L
+        checksum <- checksum + int64 (readOrMinusOne ints n) * 5L + int64 (readOrMinusOne ints 2147483647) * 7L
+        checksum <- checksum + int64 (readOrMinusOne ints -2147483648) * 11L
+        checksum <- checksum + int64 (writeOutcome floats index 2.5) * 13L
+        let wrote =
+            try
+                floats.[index] <- (evaluated <- evaluated + 1; 1.5)
+                1
+            with :? IndexOutOfRangeException -> 0
+        checksum <- checksum + int64 wrote * 17L
+        let b = try int bytes.[index] with :? IndexOutOfRangeException -> 300
+        checksum <- checksum + int64 b * 19L
+        let s = try names.[index].Length with :? IndexOutOfRangeException -> 9
+        checksum <- checksum + int64 s * 23L
+        let wroteByte =
+            try
+                bytes.[index] <- 7uy
+                int bytes.[index]
+            with :? IndexOutOfRangeException -> 100
+        checksum <- checksum + int64 wroteByte * 29L
+        let mutable k = 0
+        while k < n do
+            checksum <- checksum + int64 (floats.[k] * 2.0) + int64 ints.[k]
+            k <- k + 1
+        i <- i + 1
+    checksum + int64 evaluated * 1000003L

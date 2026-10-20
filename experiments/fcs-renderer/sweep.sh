@@ -223,6 +223,9 @@ is_baseline_legacy_fail() { [[ $'\n'"$BASELINE_LEGACY_FAIL"$'\n' == *$'\n'"$1"$'
 #   reference, sprintf with one conversion at most. experiments/fcs-renderer/repr-table.sh shows
 #   the same cells per integer type.
 #
+#   array-bounds: the legacy front-end has no array bounds check - an index out of range reads a
+#   sentinel (and a write stores past the array) instead of throwing IndexOutOfRangeException.
+#
 #   try-with-*: the legacy front-end lowers `failwith` to the constant 0 without throwing
 #   (Program.fs FSharpCoreFailWith), so a `try .. with` around it never runs its handler and the
 #   body carries on with 0. The typed front-end throws. Legacy is not being fixed - it is being
@@ -258,6 +261,7 @@ repr-trywith
 repr-tuple
 repr-union
 repr-voption
+array-bounds
 "
 is_known_legacy_wrong() { [[ $'\n'"$KNOWN_LEGACY_WRONG"$'\n' == *$'\n'"$1"$'\n'* ]]; }
 

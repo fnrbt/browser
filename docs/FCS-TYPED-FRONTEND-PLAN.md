@@ -515,6 +515,22 @@ whole of the legacy front-end retirement (suite triage, DOM port, deletion). For
   operations they name have no sweep row yet), and about 150 call shared emitters directly on
   hand-built values and survive unchanged.
 
+### Array bounds, 2026-10-20 (branch `fcs-speed-and-legacy`)
+
+`a.[i]` and `a.[i] <- v` on an F# array now throw `IndexOutOfRangeException` when `i` is outside
+`0 .. a.Length - 1` (TypedLower ARRAY BOUNDS); the unchecked read returned a sentinel and the
+unchecked write stored past the array. The test is one compare: the low 32 bits of the
+sign-extended index, read as unsigned, against the length (an inline header load). A write's
+value is evaluated before the check, as in .NET. Nothing is hoisted or elided yet - the front-end
+does not prove `for i in 0 .. a.Length - 1` ranges. Sweep row `array-bounds` (reads and writes of
+int, float, byte and string arrays at -1, Length, Int32.MaxValue, Int32.MinValue; caught as
+`:? IndexOutOfRangeException`); the legacy front-end computes a wrong number on it (no check),
+recorded in `KNOWN_LEGACY_WRONG`. Cost, same session, three runs each, checks on vs
+`JS_FSHARP_ARRAY_BOUNDS=0` (medians): boxmodel 9.21M vs 9.15M runs/s, textlayout 65.1k vs 65.2k,
+tokenizeHtml 703 vs 694, tokenizeCss 134 vs 128 - within noise; opentype-binary-reader 8.51M vs
+9.45M (-10%: several byte reads per iteration, each checked). Strings (`s.[i]`) and `.Head` /
+`.Tail` of an empty list still do not throw.
+
 ## Scope: what dies
 
 | Bucket | Lines |
