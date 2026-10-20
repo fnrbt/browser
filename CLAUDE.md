@@ -69,7 +69,9 @@ We do NOT follow any ABI (SysV, Windows, etc.). We have our own calling conventi
   `--dombridge-surface-test`, `--dombridge-network-test`, `--chrome-jsruntime-test` and `--dom-fixture-test` without the
   knob and with `JS_GC_STRESS` + poisoning and compares the PASS / FAIL lines one by one (these suites have known failures:
   the gate is the difference). Green at 65536 and 4096. `CHROME_TEST_FILTER=<substring>` runs one test of such a suite.
-  NEVER let the first run after a build be a stressed one: the snapshot is keyed on the sources, so that run would build it
+  NEVER let the first run after a build be a stressed one: the snapshot is keyed on the sources and on the module version ids
+  of every assembly in the application directory (js/Runtime/Snapshot.fs, binaryIdentity: a rebuild of any assembly
+  invalidates it), so that run would build it
   under the knob (run `SUSPEND_FILTER=__no_case__ ... --suspend-conformance-test` once first; the gate scripts do).
   Do not edit a snapshot-keyed source file (js/Runtime, js/Compile/Compile.fs, compiler/...) while the gate runs.
 - GC trap mode: `tools/gc-trap.sh <interval> <app args>` (e.g. `SUSPEND_PROBE=x.js tools/gc-trap.sh 1024 --suspend-conformance-test`;
