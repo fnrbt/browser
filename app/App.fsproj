@@ -14,11 +14,6 @@
     <Compile Include="src/Ui/Render.fs" />
     <!-- Key mapping -->
     <Compile Include="src/KeyMap.fs" />
-    <!-- Wisp UI toolkit core, linked from the sibling checkout (not yet a Forge package) -->
-    <Compile Include="../../wisp/Reactive.fs" Link="Wisp/Reactive.fs" />
-    <Compile Include="../../wisp/Layout.fs" Link="Wisp/Layout.fs" />
-    <Compile Include="../../wisp/Theme.fs" Link="Wisp/Theme.fs" />
-    <Compile Include="../../wisp/Widgets.fs" Link="Wisp/Widgets.fs" />
     <!-- Browser chrome -->
     <Compile Include="src/Shell/TextField.fs" />
     <Compile Include="src/Chrome.fs" />
@@ -52,7 +47,11 @@
   </ItemGroup>
   <ItemGroup>
     <PackageReference Include="Rbt.Widgets" Version="0.1.1" />
-    <PackageReference Include="Rbt.Renderer" Version="0.1.1" />
+    <PackageReference Include="Rbt.Renderer" Version="0.1.4" />
+    <PackageReference Include="Rbt.Wisp" Version="0.1.0" />
+    <!-- Rbt.Wisp's window platform is another assembly named Platform.dll; the browser has its own
+         (../platform), so keep the package one out of the build. Wisp's Host is not used here. -->
+    <PackageReference Include="Rbt.Widgets.Platform" Version="0.1.2" ExcludeAssets="all" />
     <ProjectReference Include="../platform/Platform.fsproj" />
     <ProjectReference Include="../engine/Engine.fsproj" />
     <PackageReference Include="Sfu.Signaling" Version="0.1.1" />

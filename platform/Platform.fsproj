@@ -5,9 +5,6 @@
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
   </PropertyGroup>
   <ItemGroup>
-    <!-- Linked from event_loop -->
-    <Compile Include="../../event_loop/WlCore.fs" Link="WlCore.fs" />
-    <Compile Include="../../event_loop/EventLoop.fs" Link="EventLoop.fs" />
     <!-- Generated client protocol -->
     <Compile Include="src/Protocol.Client.Generated.fs" />
     <!-- Platform abstraction -->
@@ -25,7 +22,8 @@
     <Compile Include="src/WebRtcManager.fs" />
   </ItemGroup>
   <ItemGroup>
-    <PackageReference Include="Rbt.Renderer" Version="0.1.1" />
+    <PackageReference Include="Rbt.EventLoop" Version="0.1.0" />
+    <PackageReference Include="Rbt.Renderer" Version="0.1.4" />
     <PackageReference Include="Sfu.Domain" Version="0.1.1" />
     <PackageReference Include="Sfu.Protocols" Version="0.1.1" />
   </ItemGroup>

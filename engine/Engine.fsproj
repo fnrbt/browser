@@ -60,7 +60,7 @@
     <ProjectReference Include="..\wasm\Wasm.fsproj" />
     <ProjectReference Include="..\js\Js.fsproj" />
     <!-- RedBat.Shaping removed: using Renderer.Text for font operations -->
-    <PackageReference Include="Rbt.Renderer" Version="0.1.1" />
+    <PackageReference Include="Rbt.Renderer" Version="0.1.4" />
     <ProjectReference Include="..\platform\Platform.fsproj" />
     <ProjectReference Include="..\storage\Storage.fsproj" />
     <PackageReference Include="Rbt.Bidi" Version="0.1.1" />
