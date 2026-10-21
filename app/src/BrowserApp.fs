@@ -3506,8 +3506,6 @@ let run (argv: string array) =
                 // font that was measured before the webfont arrived.
                 updateContent state width height
             logStage "wait"
-            if System.Environment.GetEnvironmentVariable("JS_BROWSER_PRINT_PROBES") = "1" then
-                BrowserDomBridge.printDomStateProbe "after-browse-wait"
 
             if asyncDebugEnabled then
                 let microHead = Js.Runtime.Context.readCtx64 (int Js.Runtime.Context.ContextOffsets.MicrotaskQueueHead)

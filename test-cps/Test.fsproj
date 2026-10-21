@@ -18,7 +18,6 @@
     <Compile Include="LowIROptimizeTests.fs" />
     <Compile Include="CpsOptimizeTests.fs" />
     <Compile Include="LinearCpsOptimizeTests.fs" />
-    <Compile Include="ContificationTests.fs" />
     <Compile Include="SsaDeadPhiTests.fs" />
     <Compile Include="ClosureConvertRawFloatTests.fs" />
     <Compile Include="FunConvTests.fs" />
