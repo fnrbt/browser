@@ -1032,6 +1032,11 @@ let cases : Case list =
     // Repro files (tests/repro/) that pass on this tree, as regression cases (expectations from Node,
     // iteration counts reduced for the 4 KB stress interval of this category).
     c "gc-stress" "proto-method-read-on-fresh-objects-across-collections" """function P(){ this.a = 1; } P.prototype.then = function(){ return 1; }; var proto = { then: function(){ return 1; } }; var ctor = 0, create = 0, promise = 0, map = 0; for (var i = 0; i < 3000; i++) { var p = new P(); if (typeof p.then !== 'function') ctor++; var q = Object.create(proto); if (typeof q.then !== 'function') create++; var r = Promise.resolve(i); if (typeof r.then !== 'function') promise++; var m = new Map(); if (typeof m.get !== 'function') map++; } log('ctor=' + ctor + ' create=' + create + ' promise=' + promise + ' map=' + map)""" "ctor=0 create=0 promise=0 map=0"
+    // The slow paths of the JS operators and the getter call of a property
+    // read, each with a reference live across it and a conversion that allocates
+    // (LowCodeGen: enterJsOpSlowPath / icAccessorCall). Also the values of negate.
+    c "gc-stress" "js-operator-slow-paths-across-collections" """var keep = {a: [1,2,3]}; var big = {toString: function(){ var t = []; for (var k = 0; k < 20; k++) t.push({k:k}); return '5'; }}; var lt = 0, eq = 0, ne = 0, neg = 0, ok = 0; for (var i = 0; i < 400; i++) { var h = {n: i}; if (big < 6) lt += h.n - i + keep.a.length; if (big == 5) eq += h.n - i + 1; if (big != 4) ne += h.n - i + 1; neg += -big + 5 + (h.n - i); if (-('3') === -3 && -(1.5) === -1.5) ok++; } log([lt, eq, ne, neg, ok, -undefined, -null, -true, -'x', -'-3', -{toString: function(){ return '7' }}].join(','))""" "1200,400,400,0,400,NaN,0,-1,NaN,3,-7"
+    c "gc-stress" "getter-reads-across-collections" """function run(){ var a = {}; Object.defineProperty(a, 'g', { get: function(){ var t = []; for (var k = 0; k < 20; k++) t.push({k:k}); return 2; } }); function C(){} C.prototype = { get h(){ var u = []; for (var k = 0; k < 20; k++) u.push({k:k}); return 3; } }; var c = new C(); var s = 0; for (var i = 0; i < 300; i++) { var h = {n: i}; s += a.g + c.h + (h.n - i); } return s; } log(run())""" "1500"
     c "gc-stress" "runtime-constructor-arguments-across-collections" """var regexp = 0, promise = 0, map = 0, hit = 0; var executor = function(resolve){ hit++; resolve(1); }; var o1 = { a: 1 }, o2 = { a: 2 }; var pairs = [[1, o1], [2, o2]]; var mapGet = Map.prototype.get; for (var i = 0; i < 3000; i++) { var r = new RegExp('a' + (i & 3)); if (r.source !== 'a' + (i & 3)) regexp++; var before = hit; var p = new Promise(executor); if (hit !== before + 1) promise++; var m = new Map(pairs); if (mapGet.call(m, 2) !== o2) map++; } log('regexp=' + regexp + ' promise=' + promise + ' map=' + map)""" "regexp=0 promise=0 map=0"
     c "gc-stress" "array-join-of-integers-across-collections" """var bad=0; for (var i=0;i<3000;i++){ var s=[1234567,7654321,1111111,2222222,3333333].join(); if(s!=="1234567,7654321,1111111,2222222,3333333") bad++; var t=[1234567,[7654321,1111111],2222222,3333333].toString(); if(t!=="1234567,7654321,1111111,2222222,3333333") bad++ } log(bad)""" "0"
     c "gc-stress" "string-built-by-concatenation-across-collections" """var s = ''; for (var i = 0; i < 1000; i++) { s += '[object Object]' } log(s.length)""" "15000"
@@ -1278,7 +1283,6 @@ module HlTierExpectations =
                |> List.map (fun name -> name, HlXfail "not investigated on the HL tier; observed error: Uncaught JavaScript exception in builtin-access len=..: 0x.. detail=value=TypeError: Cannot read properties of undefined name=TypeError m...")
         yield! [ "array-expando-survives-growth"
                  "array-index-and-property-key-coercion"
-                 "bitwise-and-unary-coercion"
                  "boolean-contexts-do-not-call-valueof"
                  "computed-read-and-call-on-nullish-throw"
                  "computed-write-on-nullish-evaluation-order"
@@ -1301,18 +1305,9 @@ module HlTierExpectations =
                  "valueof-preferred-over-tostring-for-number"
                  "valueof-returning-object-falls-back" ]
                |> List.map (fun name -> name, HlXfail "wrong result on the HL tier, not investigated (the HL tier has its own property, accessor and number paths)")
-        yield! [ "tostring-radix-and-number-methods"
-                 "num-shortest-roundtrip"
-                 "num-string-edge"
-                 "num-property-key-nonint"
-                 "num-wide-string" ]
-               |> List.map (fun name -> name, HlXfail "number formatting is right on this tier; what fails is arithmetic: `+` on two numbers that are not small integers concatenates their strings (observed: 0.1+0.2 gives '0.10.2', 2**53+2 gives '90071992547409922', 1e17+2 gives '1000000000000000002') and 1e300*10 gives 10")
-        yield! [ "num-parse-detect" ]
-               |> List.map (fun name -> name, HlXfail "1/parseFloat('-0') and 1/Number('-0') give Infinity on this tier (observed: got 'NaN,NaN,31,Infinity,Infinity,true,true,1e+21,-0.5'): the division loses the sign of the zero; the parse results match baseline")
         yield! [ "num-wide-keys" ]
                |> List.map (fun name -> name, HlXfail "'delete obj[key]': observed 'Invalid primop: LowBuiltin \"obj_delete_by_key\" with 2 args' (the builtin has no implementation on this tier)")
-        yield! [ "num-wide-surfaces"
-                 "num-key-forms" ]
+        yield! [ "num-key-forms" ]
                |> List.map (fun name -> name, HlXfail "not investigated on the HL tier; observed error: TypeError: Cannot read properties of undefined (the script uses JSON.stringify of nested literals / hasOwnProperty on literals and getOwnPropertyDescriptor, not only number formatting)")
         yield! [ "computed-accessor-names" ]
                |> List.map (fun name -> name, HlXfail "not investigated on the HL tier; observed error: Expected TComma but got TLBracket at line 2, column 25 near TLBracket")
@@ -1385,8 +1380,6 @@ module HlTierExpectations =
         yield! [ "iter-helpers-present" ]
                |> List.map (fun name -> name, HlXfail "same gap as on baseline (Iterator helpers are not implemented); observed: got 'undefined:undefined:undefined', expected 'function:function:function'")
         // ---- real-site-regressions: gaps of the HL tier itself (each reduced on that tier). ----
-        yield! [ "number-literal-followed-by-member-dot" ]
-               |> List.map (fun name -> name, HlXfail "the literals lex correctly; this tier's `+` concatenates a non-integer number with an integer as strings (`0.5+1` alone gives '0.51'); observed: got '1,1.5,3,0105,0.51,1,2,true,101'")
         yield! [ "object-prototype-propertyisenumerable-and-isprototypeof" ]
                |> List.map (fun name -> name, HlXfail "a property read on a fresh object literal (`var l={}.propertyIsEnumerable` alone) throws 'Cannot read properties of undefined' on this tier before either method is reached")
         yield! [ "same-named-accessor-on-many-objects"
@@ -1395,8 +1388,6 @@ module HlTierExpectations =
                  "two-hundred-accessors-on-one-object"
                  "accessor-pair-defined-and-described-across-collections" ]
                |> List.map (fun name -> name, HlXfail "accessor properties are not invoked by this tier's property reads and writes (defineProperty with get/set, then `o.v=1; o.v` gives undefined) - the same gap as the object-literal-accessors cases")
-        yield! [ "array-push-across-layout-boundary" ]
-               |> List.map (fun name -> name, HlXfail "two gaps of this tier, neither in the pushes: (1) `a.length` read through the inline cache returns the 16-bit header field, which is the sentinel 65535 for an array in the large layout (observed: '65535 65535 ...' for lengths 65531..65545); (2) an integer sum that leaves the small-integer range (2^28; `var s=0; for(var i=0;i<70000;i++) s+=i`, 23,171 iterations do not) becomes a heap number, and this tier's `+` then concatenates number and integer as strings (observed: '268436035231712317223173...'; the same gap as number-literal-followed-by-member-dot). It used to throw a bare Error at that point instead. The case takes about 14 s here because of the string it builds.")
         // Cases added with the symbol-identity / spec-gap work.
         yield! [ "array-index-own-property-hasown-and-in"
                  "nullish-named-write-order"
@@ -1430,8 +1421,6 @@ module HlTierExpectations =
         // function-meta / polyfill-detection (step "what polyfills detect").
         yield! [ "promise-combinators-iterable" ]
                |> List.map (fun name -> name, HlXfail "passes on this tier when run alone (SUSPEND_CATEGORY). In the full run it comes after `same-named-accessor-on-many-objects`: accessors are not invoked on this tier, so that case builds a long string in a loop, which fails once it has caused two collections (tests/repro/string-concat-loop-fails-after-two-collections.js, also on master and on the baseline tier), and every later case in the process then fails with a bare Error. The same happens on master to the cases that followed it there.")
-        yield! [ "json-parse-syntax-error" ]
-               |> List.map (fun name -> name, HlXfail "observed (also when run alone): `1 / JSON.parse('-0')` is Infinity, expected -Infinity")
         yield! [ "reflect-set-receiver" ]
                |> List.map (fun name -> name, HlXfail "observed (also when run alone): `Reflect.set(Object.freeze({q: 1}), 'q', 2, {})` is true, expected false")
         yield! [ "function-expression-named-with-contextual-keyword" ]
@@ -1440,8 +1429,6 @@ module HlTierExpectations =
                |> List.map (fun name -> name, HlXfail "observed: got 'true,@@s269912,true,symbol', expected 'true,Symbol(symbol detection),true,object'")
         yield! [ "corejs-trim-forced" ]
                |> List.map (fun name -> name, HlXfail "observed: got 'trim:true:true:trim,trimStart:true:true:trimStart,trimEnd:true:true:trimEnd,trimLeft:true:true:trimStart,trimRight:true:true:trimEnd', expected '")
-        yield! [ "corejs-parse-float" ]
-               |> List.map (fun name -> name, HlXfail "observed: got 'Infinity,nothrow', expected '-Infinity,true'")
         yield! [ "corejs-symbol-delegation" ]
                |> List.map (fun name -> name, HlXfail "observed: got 'match:null,replace:,search:-1,split:', expected 'match:7,replace:7,search:7,split:7'")
         yield! [ "corejs-symbol-exec-delegation"
