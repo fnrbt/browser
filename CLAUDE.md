@@ -42,8 +42,8 @@ We do NOT follow any ABI (SysV, Windows, etc.). We have our own calling conventi
   A change must not lower any of these. Known failures: 3 CSS layout tests (CSS math functions, letter-spacing, tab-size); 3 DOM fixtures for surface the thin DOM dropped
   (TextEncoder & co, getComputedStyle property access, canvas 2D); 2 named-write IC counter tests.
 - JS runtime only: `-- --jsruntime-test` (434/436). Await: `-- --await-deferred-body-test` (16), `-- --await-behaviour-test` (23).
-- Suspension conformance (generators, async, finally, ordinary JS): `-- --suspend-conformance-test` — 855 cases checked against Node
-  (`tools/suspend-conformance-oracle.sh`). Baseline 2026-10-21: pass=811 xfail=44 skipped=0, exit 0, about 20 s. Cases of category
+- Suspension conformance (generators, async, finally, ordinary JS): `-- --suspend-conformance-test` — 857 cases checked against Node
+  (`tools/suspend-conformance-oracle.sh`). Baseline 2026-10-21: pass=813 xfail=44 skipped=0, exit 0, about 20 s. Cases of category
   `gc-stress` run with a collection every 4 KB and poisoning in the ordinary gate; before each of them the gate releases the globals
   earlier cases created (every stress collection copies the whole live set). `JS_B4_SUSPEND_GC_STRESS=1` forces a collection at every
   suspend and resume. An xfail that starts passing fails the gate until its xfail mark is removed; see `docs/SUSPENSION-DESIGN.md`.
@@ -51,7 +51,7 @@ We do NOT follow any ABI (SysV, Windows, etc.). We have our own calling conventi
   must be 2 (two entries of the runtime image: the undefined setters of RegExp.prototype `source` / `flags`; a case must not add one).
 - Tiers: page JS and every `--jsruntime-test` test run on the baseline tier. The HL/CPS tier compiles the runtime (QuoteLang) and
   is exercised for JS only by `SUSPEND_TIER=hl -- --suspend-conformance-test` (each case proved HL-compiled from the compile log;
-  expectations in `HlTierExpectations`: pass=382 xfail=465 skipped=8, exit 0, about 60 s). Generators and async functions are
+  expectations in `HlTierExpectations`: pass=398 xfail=454 skipped=5, exit 0, about 60 s). Generators and async functions are
   baseline-only: the HL front-end rejects them ("suspendable function on HL tier: unsupported").
 - GC stress gate: `tools/gc-stress-gate.sh [interval]` (default 4096, about 5.5 minutes; 16384 about 2, 65536 about 1.5).
   It makes sure a runtime snapshot exists WITHOUT the knob, then runs the conformance gate (`SUSPEND_RESET=1`) and
@@ -76,10 +76,13 @@ We do NOT follow any ABI (SysV, Windows, etc.). We have our own calling conventi
   Do not edit a snapshot-keyed source file (js/Runtime, js/Compile/Compile.fs, compiler/...) while the gate runs.
 - GC trap mode: `tools/gc-trap.sh <interval> <app args>` (e.g. `SUSPEND_PROBE=x.js tools/gc-trap.sh 1024 --suspend-conformance-test`;
   interval 0 = no forced collections, natural ones only).
-  `JS_GC_POISON=2` makes the evacuated semispace inaccessible (mprotect from the collector, Linux only), so the first READ OR
+  `JS_GC_POISON=2` makes the evacuated semispace inaccessible (mprotect from the collector, Linux only; copies then start at
+  the first whole page of to-space, so no object sits in an unprotected partial page), so the first READ OR
   WRITE through a pointer the collector did not update faults at the instruction that holds it; `tools/gcfault` reports the
   instruction pointer, registers, context and frame chain, and the script maps them to JIT symbols and disassembles the
-  faulting function (`JS_SNAPSHOT_AUTO=0` gives symbols for runtime builtins and adapters too). Use this, not poisoning, to
+  faulting function (`JS_SNAPSHOT_AUTO=0` gives symbols for runtime builtins and adapters too). `GCFAULT_ARGS=1` adds the
+  first four stack arguments of each frame, `GCFAULT_RETCODE=<n>` the code before frame n's return address (a JIT caller
+  without a symbol). Use this, not poisoning, to
   find the cause of a stress failure. It does not see a stale VALUE that is only moved around and stored (after the next
   collection it points at some other live object: "the slot holds another object"); for those, check the value against the
   current semispace at the store. `JS_GC_REMAT_DUMP=<function>` prints a builtin's LowIR one node per line with what the
@@ -99,9 +102,12 @@ We do NOT follow any ABI (SysV, Windows, etc.). We have our own calling conventi
     passed where a root is required ("references by use"); a join (`if`/loop variable) is a root when a value that is
     certainly a JS value flows into it; a value with integer-only uses is never a root (a 64-bit store into a context root
     slot is a JS-value use). A `try` keeps its saved registers in a root frame and restores the root-frame chain in the
-    handler. In JS code of this tier an inline-cache property read and the arithmetic slow paths (`+ - * / %`) publish the
-    function's root frame and keep their operands in a counted root frame; the other LowJsOp slow paths (relational,
-    equality, negate) and the IC accessor path do NOT yet.
+    handler. The live roots of each safepoint are computed in a pre-pass and looked up by the node being compiled (the
+    vreg it binds and its body: `SafepointRootTable`), never by position. In JS code of this tier every LowJsOp slow path
+    (`+ - * / %`, relational, `==`/`!=`, negate) and the getter / proxy-trap call of an inline-cache read (mono- and
+    polymorphic) run in one frame (`enterJsOpSlowPath`, `icAccessorCall`): the function's root frame is published, the
+    operands are in a counted root frame and are re-read from it after every call; an inline-cache read is bracketed by
+    the function's root frame.
     The object operand of a heap-load / heap-store node (`[R14 + ptr + offset]`: closure environments, captured cells)
     is a reference by use (`JS_GC_HEAPNODE_REFS=0` switches that off). A QuoteLang LOCAL function is a direct-call
     function whose parameters are not roots by convention, and the backend has no types: QuoteLang stores every
@@ -147,6 +153,25 @@ We do NOT follow any ABI (SysV, Windows, etc.). We have our own calling conventi
     table remains only for a target that is not an object or function and for a full hidden-shape table. The dyn-prop
     table (expando properties on RegExp objects) is bucketed by name alone and its entries are GC roots that are never
     removed: it leaks and is quadratic in the number of objects that use one name (not fixed).
+- GC gaps status (branch `gc-gaps`, 2026-10-21):
+  1. HL `proto-method-read-on-fresh-objects-across-collections` segfault: fixed (107aa6b1; safepoint root sets were taken by
+     position and the code generator reaches safepoints in another order than the pre-pass). Case un-skipped, with
+     `operators-with-values-on-the-eval-stack`; `keyword-named-methods-and-properties` is an HL xfail (wrong value).
+  2. LowJsOp slow paths and IC accessor path: fixed (43a1a683).
+  3. Unchecked unbounded allocPtr builders (js_add_value_to_string array stringification, object / property-array growth
+     in BuiltinRegistry.fs; also objSetNamedObjectPropEnsureCapacity in Builtins.fs, which bumps the context's allocation
+     pointer with no check at all, for the global object without a size bound): not started. A QuoteLang `allocBytes`
+     (AllocBytes: checked, collects, checks the real end) and a two-pass length for the array stringification are the
+     intended fix.
+  4. Dyn-prop side table: not started. Its users: RegExp expandos (obj_set_by_val / obj_get_by_name, heap tag 6),
+     JsHeap.internalGet / internalSet = the string / object index tables of every Map / Set with 8 keys or more
+     (CollectionRuntime.collIndexTable: dyn-prop=367 after the conformance run), and three global-object fallbacks that
+     never find an entry. Intended fix: an expando slot after a RegExp's bytecode (a plain object with a null prototype;
+     its dyn map holds the properties), internal properties in the object's own dyn map, the table deleted.
+  5. Managed code holding JS values across JIT calls: not started.
+  Last gates, on 43a1a683: conformance 813/44 exit 0; HL pass=398 xfail=454 skipped=5 exit 0; --test sim 259/262, chrome
+  51/51, dom-fixture 10/13, storage 44/44, jsruntime 434/436; gc-stress-gate 4096 and 16384 status=0. Not run on the branch:
+  65536, gc-stress-dom-gate, small-heap gate, test-cps, FCS sweep, browse.
 - FCS (F# through the JIT backend): `experiments/fcs-renderer/sweep.sh` — must report 0 WRONG.
   `experiments/fcs-renderer/repr-table.sh` breaks the `repr` rows down per (integer type, container): 304 cells, all `ok`.
   The backend is generic: F#-specific builtins, inline emitters and optimizer passes live in `compiler/FSharp/` and
