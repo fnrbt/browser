@@ -72,46 +72,6 @@ let private envFlag name =
     | "FALSE" -> false
     | _ -> true
 
-type private HostBufferPrimitiveSnapshot = {
-    LengthCalls: int64
-    U8Calls: int64
-    RetainCalls: int64
-    SliceCalls: int64
-    SliceBytes: int64
-    ReleaseCalls: int64
-    BuilderBeginCalls: int64
-    BuilderCodeUnitCalls: int64
-    BuilderByteCalls: int64
-    BuilderCommitCalls: int64
-    BuilderAbortCalls: int64
-}
-
-let mutable private hostBufferLengthCalls = 0L
-let mutable private hostBufferU8Calls = 0L
-let mutable private hostBufferRetainCalls = 0L
-let mutable private hostBufferSliceCalls = 0L
-let mutable private hostBufferSliceBytes = 0L
-let mutable private hostBufferReleaseCalls = 0L
-let mutable private hostBufferBuilderBeginCalls = 0L
-let mutable private hostBufferBuilderCodeUnitCalls = 0L
-let mutable private hostBufferBuilderByteCalls = 0L
-let mutable private hostBufferBuilderCommitCalls = 0L
-let mutable private hostBufferBuilderAbortCalls = 0L
-
-let private readHostBufferPrimitiveSnapshot () = {
-    LengthCalls = System.Threading.Interlocked.Read(&hostBufferLengthCalls)
-    U8Calls = System.Threading.Interlocked.Read(&hostBufferU8Calls)
-    RetainCalls = System.Threading.Interlocked.Read(&hostBufferRetainCalls)
-    SliceCalls = System.Threading.Interlocked.Read(&hostBufferSliceCalls)
-    SliceBytes = System.Threading.Interlocked.Read(&hostBufferSliceBytes)
-    ReleaseCalls = System.Threading.Interlocked.Read(&hostBufferReleaseCalls)
-    BuilderBeginCalls = System.Threading.Interlocked.Read(&hostBufferBuilderBeginCalls)
-    BuilderCodeUnitCalls = System.Threading.Interlocked.Read(&hostBufferBuilderCodeUnitCalls)
-    BuilderByteCalls = System.Threading.Interlocked.Read(&hostBufferBuilderByteCalls)
-    BuilderCommitCalls = System.Threading.Interlocked.Read(&hostBufferBuilderCommitCalls)
-    BuilderAbortCalls = System.Threading.Interlocked.Read(&hostBufferBuilderAbortCalls)
-}
-
 let private modernDomTraceCounts = Dictionary<string, int64>(StringComparer.Ordinal)
 
 let private modernDomTraceStatsEnabled () =
@@ -1269,7 +1229,6 @@ let tryGetTestReport (id: int) : BrowserTestReport option =
 let private registerSharedBufferPrimitiveBuiltins (jit: Js.Asm.Jit.JitCompiler) : unit =
     Js.Compile.Compile.registerManagedPrimitiveI32ArgI32ResultBuiltin1 jit "browser_buffer_length"
         (Js.Compile.Compile.DomUnaryDelegate(fun chainId ->
-            System.Threading.Interlocked.Increment(&hostBufferLengthCalls) |> ignore
             let id = int chainId
             let len = Browser.SharedMemory.immutableBufferChainLength id |> Option.defaultValue 0
             if System.Environment.GetEnvironmentVariable("JS_TRACE_FETCH_PRIMITIVES") = "1" then
@@ -1277,44 +1236,33 @@ let private registerSharedBufferPrimitiveBuiltins (jit: Js.Asm.Jit.JitCompiler) 
             int64 len))
     Js.Compile.Compile.registerManagedPrimitiveI32ArgI32ResultBuiltin2 jit "browser_buffer_u8"
         (Js.Compile.Compile.DomBinaryDelegate(fun chainId offset ->
-            System.Threading.Interlocked.Increment(&hostBufferU8Calls) |> ignore
             int64 (Browser.SharedMemory.immutableBufferChainByteAt (int chainId) (int offset) |> Option.defaultValue 0)))
     Js.Compile.Compile.registerManagedPrimitiveI32ArgI32ResultBuiltin1 jit "browser_buffer_retain"
         (Js.Compile.Compile.DomUnaryDelegate(fun chainId ->
-            System.Threading.Interlocked.Increment(&hostBufferRetainCalls) |> ignore
             if Browser.SharedMemory.addImmutableBufferChainRef (int chainId) then 1L else 0L))
     Js.Compile.Compile.registerManagedPrimitiveI32ArgI32ResultBuiltin3 jit "browser_buffer_slice"
         (Js.Compile.Compile.DomTernaryDelegate(fun chainId offset length ->
-            System.Threading.Interlocked.Increment(&hostBufferSliceCalls) |> ignore
-            if length > 0L then
-                System.Threading.Interlocked.Add(&hostBufferSliceBytes, length) |> ignore
             int64 (Browser.SharedMemory.createImmutableBufferChainSlice (int chainId) (int offset) (int length))))
     Js.Compile.Compile.registerManagedPrimitiveI32ArgI32ResultBuiltin2 jit "browser_buffer_append"
         (Js.Compile.Compile.DomBinaryDelegate(fun leftChainId rightChainId ->
             int64 (Browser.SharedMemory.appendImmutableBufferChains (int leftChainId) (int rightChainId))))
     Js.Compile.Compile.registerManagedPrimitiveI32ArgI32ResultBuiltin1 jit "browser_buffer_release"
         (Js.Compile.Compile.DomUnaryDelegate(fun chainId ->
-            System.Threading.Interlocked.Increment(&hostBufferReleaseCalls) |> ignore
             if Browser.SharedMemory.releaseImmutableBufferChain (int chainId) then 1L else 0L))
     Js.Compile.Compile.registerManagedPrimitiveI32ResultBuiltin0 jit "browser_buffer_builder_begin"
         (Js.Compile.Compile.DomNullaryDelegate(fun () ->
-            System.Threading.Interlocked.Increment(&hostBufferBuilderBeginCalls) |> ignore
             int64 (bufferBuilderBeginFromPrimitives())))
     Js.Compile.Compile.registerManagedPrimitiveI32ArgI32ResultBuiltin2 jit "browser_buffer_builder_code_unit"
         (Js.Compile.Compile.DomBinaryDelegate(fun builderId codeUnit ->
-            System.Threading.Interlocked.Increment(&hostBufferBuilderCodeUnitCalls) |> ignore
             int64 (bufferBuilderAppendCodeUnitFromPrimitives (int builderId) (int codeUnit))))
     Js.Compile.Compile.registerManagedPrimitiveI32ArgI32ResultBuiltin2 jit "browser_buffer_builder_byte"
         (Js.Compile.Compile.DomBinaryDelegate(fun builderId value ->
-            System.Threading.Interlocked.Increment(&hostBufferBuilderByteCalls) |> ignore
             int64 (bufferBuilderAppendByteFromPrimitives (int builderId) (int value))))
     Js.Compile.Compile.registerManagedPrimitiveI32ArgI32ResultBuiltin1 jit "browser_buffer_builder_commit"
         (Js.Compile.Compile.DomUnaryDelegate(fun builderId ->
-            System.Threading.Interlocked.Increment(&hostBufferBuilderCommitCalls) |> ignore
             int64 (bufferBuilderCommitFromPrimitives (int builderId))))
     Js.Compile.Compile.registerManagedPrimitiveI32ArgI32ResultBuiltin1 jit "browser_buffer_builder_abort"
         (Js.Compile.Compile.DomUnaryDelegate(fun builderId ->
-            System.Threading.Interlocked.Increment(&hostBufferBuilderAbortCalls) |> ignore
             int64 (bufferBuilderAbortFromPrimitives (int builderId))))
 
 let private compileQuoteLangThunk
@@ -5133,10 +5081,6 @@ let applyInlineScripts
                             drainBrowserTaskTimersWithoutPageTimers (sprintf "post-script#%d-browser-tasks" i))
                     if traceBrowseTiming && browserTasksDrained then
                         eprintfn "[browse-timing] applyInlineScripts.script#%d.browserTasks elapsed=%dms" i (elapsedMs browserTaskStart)
-                    let traceReadyAsyncHostBuffer =
-                        envFlag "BROWSER_TRACE_EVENT_LOOP_PERF" || envFlag "BROWSER_TRACE_BUILTIN_PERF"
-                    let readyAsyncHostStart =
-                        if traceReadyAsyncHostBuffer then Some (readHostBufferPrimitiveSnapshot()) else None
                     let readyAsyncStart = timestamp()
                     let readyAsyncDrained =
                         runWithEventLoopLabel (sprintf "post-script#%d.readyAsync" i) (fun () ->
@@ -5144,25 +5088,6 @@ let applyInlineScripts
                     let readyAsyncElapsed = elapsedMs readyAsyncStart
                     if traceBrowseTiming && readyAsyncDrained then
                         eprintfn "[browse-timing] applyInlineScripts.script#%d.readyAsync elapsed=%dms" i readyAsyncElapsed
-                    match readyAsyncHostStart with
-                    | Some hostStart when readyAsyncDrained && readyAsyncElapsed >= eventLoopPerfThresholdMs() ->
-                        let hostEnd = readHostBufferPrimitiveSnapshot()
-                        eprintfn
-                            "[host-buffer-perf] post-script#%d-ready-async elapsed=%dms length=%d u8=%d retain=%d slice=%d sliceBytes=%d release=%d builderBegin=%d builderCodeUnit=%d builderByte=%d builderCommit=%d builderAbort=%d"
-                            i
-                            readyAsyncElapsed
-                            (hostEnd.LengthCalls - hostStart.LengthCalls)
-                            (hostEnd.U8Calls - hostStart.U8Calls)
-                            (hostEnd.RetainCalls - hostStart.RetainCalls)
-                            (hostEnd.SliceCalls - hostStart.SliceCalls)
-                            (hostEnd.SliceBytes - hostStart.SliceBytes)
-                            (hostEnd.ReleaseCalls - hostStart.ReleaseCalls)
-                            (hostEnd.BuilderBeginCalls - hostStart.BuilderBeginCalls)
-                            (hostEnd.BuilderCodeUnitCalls - hostStart.BuilderCodeUnitCalls)
-                            (hostEnd.BuilderByteCalls - hostStart.BuilderByteCalls)
-                            (hostEnd.BuilderCommitCalls - hostStart.BuilderCommitCalls)
-                            (hostEnd.BuilderAbortCalls - hostStart.BuilderAbortCalls)
-                    | _ -> ()
                     let processStart = timestamp()
                     let processed =
                         runWithEventLoopLabel (sprintf "post-script#%d.processMessages1" i) (fun () ->
