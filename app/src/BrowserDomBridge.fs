@@ -5503,7 +5503,6 @@ let applyInlineScripts
         let traceShapeTransitions = envEnabled "JS_BROWSER_TRACE_SHAPE_TRANSITIONS"
         let traceJsMetrics = traceBrowseTiming || traceShapeTransitions || envEnabled "BROWSER_TRACE_JS_METRICS"
         let traceBuiltinPerf = traceBrowseTiming && envEnabled "BROWSER_TRACE_BUILTIN_PERF"
-        let traceCallCounts = Js.Compile.BaselineV4.callCounterTracingEnabled()
         let traceGlobalNames =
             match System.Environment.GetEnvironmentVariable("JS_BROWSER_TRACE_GLOBALS") with
             | null | "" -> [||]
@@ -5841,9 +5840,6 @@ let applyInlineScripts
                 let sourceKind = if isModule then "module" else "script"
                 let sourceSummary = if String.IsNullOrEmpty sourceUrl then "<inline>" else sourceUrl
                 try
-                    if traceCallCounts then
-                        Js.Compile.BaselineV4.resetCallCounters()
-                        Js.Compile.BaselineV4.resetDynamicCallCounters()
                     setBridgeCurrentScript (Some (i, script, scriptAttrs))
                     Js.IR.LowCodeGen.resetTypeErrorDiagnostics()
                     if traceGlobalNames.Length > 0 then
@@ -7028,17 +7024,6 @@ let applyInlineScripts
                                 (Js.IR.LowCodeGen.getTypeErrorDiagCountRaw())
                                 typeErrorAbortStart
                                 (Js.IR.LowCodeGen.getTypeErrorAbortCountRaw())
-                    if traceCallCounts then
-                        let runElapsedMs = elapsedMs scriptRunStart
-                        if (not traceHotScript) || runElapsedMs >= hotScriptThresholdMs then
-                            eprintfn
-                                "[browse-call-counts] script#%d kind=%s elapsed=%dms top=[%s] sites=[%s] url=%s"
-                                i
-                                sourceKind
-                                runElapsedMs
-                                (Js.Compile.BaselineV4.formatCallCountersTop 16)
-                                (Js.Compile.BaselineV4.formatDynamicCallCountersTop 12)
-                                sourceSummary
                     logTypeErrorDiag i sourceKind sourceSummary
                     if System.Environment.GetEnvironmentVariable("JS_BROWSER_PRINT_PROBES") = "1"
                         && sourceSummary.Contains("ytmainappweb.kevlar", StringComparison.Ordinal) then
