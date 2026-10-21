@@ -1329,11 +1329,7 @@ module HlTierExpectations =
         yield! [ "rest-and-default-parameter-combinations" ]
                |> List.map (fun name -> name, HlXfail "not investigated on the HL tier; observed error: Variable 'r' used but not defined in func 'f' ; similar vars in scope: ['r'; 'r'; 'r']")
         yield! [ "keyword-named-methods-and-properties" ]
-               |> List.map (fun name -> name, HlSkip "segfault (exit 139) on the HL tier: an object literal with an accessor (get get(){}) next to keyword-named methods. Not root-caused.")
-        yield! [ "proto-method-read-on-fresh-objects-across-collections" ]
-               |> List.map (fun name -> name, HlSkip "segfault (exit 139) on the HL tier under the 4 KB stress interval with poisoning: the four loops of the case (constructor, Object.create, Promise.resolve, new Map) each pass alone, together they crash; also with the HL named-read lowering of this branch reverted, and not in trap mode (JS_GC_POISON=2): tests/repro/hl-proto-reads-segfault-under-gc-stress-poison.js. Passes on baseline.")
-        yield! [ "operators-with-values-on-the-eval-stack" ]
-               |> List.map (fun name -> name, HlSkip "segfault (exit 139) on the HL tier under the per-case GC stress since the plain-JS baseline fixes changed allocation timing; the unmodified tree segfaults on the same loop (i%3.5 / i*1.5 into an array literal) when JS_GC_STRESS=4096 is set from process start, so the HL-tier fault predates the change. Not root-caused.")
+               |> List.map (fun name -> name, HlXfail "the getter of an object literal accessor named `get` (get get(){}) is not invoked on the HL tier: observed 'ds1234function () { [native code] }'")
         // ---- end of generated block ----
         // ---- shadowed-intrinsics: gaps of the HL tier itself, none of them in the
         // intrinsic calls (which this tier lowers: JsIRToHL `EIntrinsic`). ----

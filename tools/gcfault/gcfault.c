@@ -11,6 +11,7 @@
 // Build: gcc -O1 -shared -fPIC -o libgcfault.so gcfault.c   (tools/gc-trap.sh does it)
 #define _GNU_SOURCE
 #include <signal.h>
+#include <stdlib.h>
 #include <stdint.h>
 #include <string.h>
 #include <unistd.h>
@@ -37,6 +38,8 @@ static int readable(uint64_t a) {
     return msync((void *)page, 4096, MS_ASYNC) == 0;
 }
 
+static int getenv_args;
+static int retcode_frame;
 static void on_segv(int sig, siginfo_t *info, void *uctx) {
     ucontext_t *uc = (ucontext_t *)uctx;
     greg_t *g = uc->uc_mcontext.gregs;
@@ -69,11 +72,35 @@ static void on_segv(int sig, siginfo_t *info, void *uctx) {
         for (int i = 0; i < 24; i++) {
             if (rbp < rsp || (rbp & 7) || !readable(rbp) || !readable(rbp + 8)) break;
             hex("ret=", *(uint64_t *)(rbp + 8));
+            // The first stack-passed arguments of that frame (builtins take theirs there).
+            if (getenv_args && readable(rbp + 16) && readable(rbp + 40)) {
+                put("args{"); for (int k = 2; k < 6; k++) hex("", ((uint64_t *)rbp)[k]); put("} ");
+            }
             uint64_t next = *(uint64_t *)rbp;
             if (next <= rbp) break;
             rbp = next;
         }
         put("\n");
+        // GCFAULT_RETCODE=<n>: also the code before the return address of frame n
+        // (the caller of a faulting builtin: JIT code that has no symbol).
+        if (retcode_frame > 0) {
+            uint64_t fp = g[REG_RBP];
+            for (int i = 1; i < retcode_frame && readable(fp); i++) fp = *(uint64_t *)fp;
+            if (readable(fp) && readable(fp + 8)) {
+                uint64_t ret = *(uint64_t *)(fp + 8);
+                uint64_t from = ret - 1536, to = ret + 64;
+                if (readable(from) && readable(to)) {
+                    put("[gcfault] retcode "); hex("ret=", ret); hex("base=", from); put("hex=");
+                    char out[2 * 1600 + 2]; int n = 0;
+                    for (uint64_t a = from; a < to; a++) {
+                        unsigned char b = *(unsigned char *)a;
+                        out[n++] = "0123456789abcdef"[b >> 4]; out[n++] = "0123456789abcdef"[b & 15];
+                    }
+                    out[n++] = '\n';
+                    ssize_t r = write(2, out, n); (void)r;
+                }
+            }
+        }
         // The code leading up to the fault (for tools/gc-fault-symbolize.py, which
         // disassembles from the start of the enclosing function).
         uint64_t rip = g[REG_RIP];
@@ -99,6 +126,8 @@ static void on_segv(int sig, siginfo_t *info, void *uctx) {
 
 // Called once by the engine (Js.Runtime.Heap) when JS_GC_FAULT_LIB names this library.
 int gcfault_install(uint64_t lo, uint64_t hi, uint64_t ctx, uint64_t gc_count) {
+    getenv_args = getenv("GCFAULT_ARGS") != 0;
+    retcode_frame = getenv("GCFAULT_RETCODE") ? atoi(getenv("GCFAULT_RETCODE")) : 0;
     ctx_addr = ctx; gc_count_addr = gc_count;
     static char altstack[1 << 16];
     stack_t ss = { .ss_sp = altstack, .ss_size = sizeof altstack, .ss_flags = 0 };
