@@ -38,12 +38,12 @@ We do NOT follow any ABI (SysV, Windows, etc.). We have our own calling conventi
 
 - Build: `dotnet build app/App.fsproj`
 - Run tests: `dotnet run --project app/App.fsproj -- --test` — runs every suite and prints a gate summary; exit 0 only when all pass.
-  Baseline as of 2026-10-04 (exit 1): sim 258/262, chrome 51/51, dom-fixture 10/13, storage 44/44, jsruntime 434/436.
-  A change must not lower any of these. Known failures: 4 CSS layout tests; 3 DOM fixtures for surface the thin DOM dropped
+  Baseline as of 2026-10-21 (exit 1): sim 259/262, chrome 51/51, dom-fixture 10/13, storage 44/44, jsruntime 434/436.
+  A change must not lower any of these. Known failures: 3 CSS layout tests (CSS math functions, letter-spacing, tab-size); 3 DOM fixtures for surface the thin DOM dropped
   (TextEncoder & co, getComputedStyle property access, canvas 2D); 2 named-write IC counter tests.
 - JS runtime only: `-- --jsruntime-test` (434/436). Await: `-- --await-deferred-body-test` (16), `-- --await-behaviour-test` (23).
-- Suspension conformance (generators, async, finally, ordinary JS): `-- --suspend-conformance-test` — 642 cases checked against Node
-  (`tools/suspend-conformance-oracle.sh`). Baseline 2026-10-04: pass=603 xfail=39 skipped=0, exit 0, about 14 s. Cases of category
+- Suspension conformance (generators, async, finally, ordinary JS): `-- --suspend-conformance-test` — 855 cases checked against Node
+  (`tools/suspend-conformance-oracle.sh`). Baseline 2026-10-21: pass=811 xfail=44 skipped=0, exit 0, about 20 s. Cases of category
   `gc-stress` run with a collection every 4 KB and poisoning in the ordinary gate; before each of them the gate releases the globals
   earlier cases created (every stress collection copies the whole live set). `JS_B4_SUSPEND_GC_STRESS=1` forces a collection at every
   suspend and resume. An xfail that starts passing fails the gate until its xfail mark is removed; see `docs/SUSPENSION-DESIGN.md`.
@@ -51,7 +51,7 @@ We do NOT follow any ABI (SysV, Windows, etc.). We have our own calling conventi
   must be 2 (two entries of the runtime image: the undefined setters of RegExp.prototype `source` / `flags`; a case must not add one).
 - Tiers: page JS and every `--jsruntime-test` test run on the baseline tier. The HL/CPS tier compiles the runtime (QuoteLang) and
   is exercised for JS only by `SUSPEND_TIER=hl -- --suspend-conformance-test` (each case proved HL-compiled from the compile log;
-  expectations in `HlTierExpectations`: pass=234 xfail=401 skipped=7, exit 0, about 50 s). Generators and async functions are
+  expectations in `HlTierExpectations`: pass=382 xfail=465 skipped=8, exit 0, about 60 s). Generators and async functions are
   baseline-only: the HL front-end rejects them ("suspendable function on HL tier: unsupported").
 - GC stress gate: `tools/gc-stress-gate.sh [interval]` (default 4096, about 5.5 minutes; 16384 about 2, 65536 about 1.5).
   It makes sure a runtime snapshot exists WITHOUT the knob, then runs the conformance gate (`SUSPEND_RESET=1`) and

@@ -1,3 +1,4 @@
+// STATUS 2026-10-21: STILL FAILS ("undefined:5,0|1|3|4"), cause as below (not GC).
 // A named (expando) property of an array is lost when `push` relocates the array.
 // Run: SUSPEND_PROBE=<this file> dotnet run --no-build --project app/App.fsproj -- --suspend-conformance-test
 // Node: "1:5,0|1|3|4|foo"   engine 2026-10-04: "undefined:5,0|1|3|4"

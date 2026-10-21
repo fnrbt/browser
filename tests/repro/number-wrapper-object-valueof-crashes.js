@@ -1,3 +1,4 @@
+// STATUS 2026-10-21: STILL FAILS - the probe now hangs until the 900 s limit instead of exiting (not GC; not investigated).
 // A Number / String wrapper object kills the process (no exception, no output) at its first use.
 // Observed 2026-10-04 (baseline tier, `SUSPEND_PROBE=<this file> --suspend-conformance-test`): the
 // process exits without printing a PROBE line. `new Boolean(false).valueOf()` answers true.

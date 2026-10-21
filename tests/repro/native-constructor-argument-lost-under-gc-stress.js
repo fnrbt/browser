@@ -1,3 +1,5 @@
+// STATUS 2026-10-21 (iterators-and-reactdev on master 1ace125b): PASSES at 65536 and 4096 (RES regexp=0 promise=0 map=0);
+// conformance case gc-stress/runtime-constructor-arguments-across-collections.
 // HAND-OVER (baseline `new` of a runtime constructor under GC; not fixed here).
 // `new C(arg)` where C is a constructor implemented in the runtime (RegExp, Promise, Map,
 // Set, WeakMap, typed arrays) now and then runs the constructor with the argument missing

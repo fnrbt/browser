@@ -1,3 +1,5 @@
+// STATUS 2026-10-21 (iterators-and-reactdev on master 1ace125b): PASSES at 65536 with poisoning, value identical to Node;
+// the order-dependent segfault was the stale shape-table roots after an engine reset (master 85a57900).
 // NOT ROOT-CAUSED. This script, as ONE case of the suspension conformance table (it was the
 // case `array-index-own-property-reflection`, in category plain-baseline-gaps, right after
 // `compound-computed-key-evaluated-once`), ended the GC stress gate with a segfault (exit 139):

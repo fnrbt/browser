@@ -1,3 +1,5 @@
+// STATUS 2026-10-21 (iterators-and-reactdev on master 1ace125b): PASSES on both tiers (150000);
+// conformance case gc-stress/string-built-by-concatenation-across-collections.
 // A loop that builds or re-creates a large string fails once the allocation volume has
 // caused two minor collections. Both tiers; also on master c05da8a6 (checked on a build of
 // that commit), so it is not from the iterator / function-metadata work.

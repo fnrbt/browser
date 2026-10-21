@@ -1,3 +1,5 @@
+// STATUS 2026-10-21 (iterators-and-reactdev on master 1ace125b): PASSES at 65536 and 4096 (RES ctor=0 create=0 promise=0 map=0);
+// conformance case gc-stress/proto-method-read-on-fresh-objects-across-collections.
 // HAND-OVER (baseline named-read IC / rooting under GC; not fixed here).
 // Reading a method that lives on the PROTOTYPE of a freshly constructed object now and
 // then answers `undefined` when collections are frequent. Plain user code, no iterators:

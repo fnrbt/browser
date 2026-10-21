@@ -1,3 +1,4 @@
+// STATUS 2026-10-21: STILL FAILS (same wrong values as below; not GC).
 // String -> number conversion accumulates the digits in an int64, so a string with more than
 // 18 significant digits (integer or fraction part) converts to a wrong number.
 // Observed 2026-10-04: -4362896299872286000,-4362896299872286000,-6101065172474983000,0,1590897978359414800

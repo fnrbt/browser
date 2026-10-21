@@ -1,3 +1,5 @@
+// STATUS 2026-10-21 (iterators-and-reactdev on master 1ace125b): PASSES at 4096 with poisoning (0), the nested variant too;
+// conformance case gc-stress/array-join-of-integers-across-collections.
 // Array.prototype.join / toString return corrupted text when a collection happens inside
 // method_arr_join (BuiltinRegistry.fs). Suspected cause, not verified: it keeps element strings in a temporary array
 // addressed by pre-collection offsets and follows forwarding headers, which poisoning erases.
