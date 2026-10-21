@@ -157,3 +157,13 @@ box-scalars	boxScalarsBench	1000	exact
 operand-order	operandOrderBench	1000	exact
 printf-format	printfBench	1000	exact
 exception-values	exceptionValuesBench	1000	exact
+ops-strings	stringOpsBench	300	libops
+ops-parse-convert	parseConvertBench	300	libops
+ops-char	charOpsBench	300	libops
+ops-list	listOpsBench	300	libops
+ops-array	arrayOpsBench	300	libops
+ops-set-map	setMapOpsBench	300	libops
+ops-option	optionOpsBench	300	libops
+ops-scalar	scalarOpsBench	300	libops
+ops-float	floatOpsBench	300	libops
+ops-shadow	shadowBench	300	libops

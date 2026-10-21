@@ -22251,6 +22251,16 @@ let private benchmarkDotnetLayoutComponent componentName iterations =
         | "operand-order" -> Browser.FSharpExactBench.operandOrderBench
         | "printf-format" -> Browser.FSharpExactBench.printfBench
         | "exception-values" -> Browser.FSharpExactBench.exceptionValuesBench
+        | "ops-strings" -> Browser.FSharpLibraryOpsBench.stringOpsBench
+        | "ops-parse-convert" -> Browser.FSharpLibraryOpsBench.parseConvertBench
+        | "ops-char" -> Browser.FSharpLibraryOpsBench.charOpsBench
+        | "ops-list" -> Browser.FSharpLibraryOpsBench.listOpsBench
+        | "ops-array" -> Browser.FSharpLibraryOpsBench.arrayOpsBench
+        | "ops-set-map" -> Browser.FSharpLibraryOpsBench.setMapOpsBench
+        | "ops-option" -> Browser.FSharpLibraryOpsBench.optionOpsBench
+        | "ops-scalar" -> Browser.FSharpLibraryOpsBench.scalarOpsBench
+        | "ops-float" -> Browser.FSharpLibraryOpsBench.floatOpsBench
+        | "ops-shadow" -> Browser.FSharpLibraryOpsBench.shadowBench
         // One (integer type x container) cell of FSharpReprBench, by function name: the entries
         // behind experiments/fcs-renderer/repr-table.sh. Looked up by reflection so the table
         // needs no dispatch line per cell.

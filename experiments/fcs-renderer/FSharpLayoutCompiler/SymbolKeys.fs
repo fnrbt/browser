@@ -173,6 +173,21 @@ type Intrinsic =
     // --- string module ---
     | StringModuleOp of FSharpStringModuleOperation
 
+    // --- added with the libops sweep rows (the operations the retired legacy check suites named)
+    | OpPipeLeft2                    // f <|| (a, b)
+    | OpFloatIsNaN                   // Double.IsNaN
+    | OpFloatIsInfinity              // Double.IsInfinity
+    | CollectionTruncate of CollectionModule
+    | ListPartition
+    | ArrayCopy
+    | ArrayToSeq
+    | Array2DCreate
+    | Array2DLength of dimension: int
+    | GetArray2D
+    | SetArray2D
+    | CreateDictionary               // ExtraTopLevelOperators.dict
+    | SeqCast
+
 // ---------------------------------------------------------------------------
 // Entity names, exactly as FCS reports DeclaringEntity.FullName
 // ---------------------------------------------------------------------------
@@ -405,6 +420,46 @@ let private table : Dictionary<struct (string * string), Intrinsic> =
     add ListModuleName "Initialize" (CollectionInit ListModule)
 
     add LazyExtensions "Create" LazyCreate
+    add Operators "op_PipeLeft2" OpPipeLeft2
+    add ListModuleName "Truncate" (CollectionTruncate ListModule)
+    add ArrayModuleName "Truncate" (CollectionTruncate ArrayModule)
+    add ListModuleName "Partition" ListPartition
+    add ArrayModuleName "Copy" ArrayCopy
+    add ArrayModuleName "ToSeq" ArrayToSeq
+    add "Microsoft.FSharp.Collections.Array2DModule" "Create" Array2DCreate
+    add "Microsoft.FSharp.Collections.Array2DModule" "Length1" (Array2DLength 1)
+    add "Microsoft.FSharp.Collections.Array2DModule" "Length2" (Array2DLength 2)
+    add IntrinsicFunctions "GetArray2D" GetArray2D
+    add IntrinsicFunctions "SetArray2D" SetArray2D
+    add ExtraTopLevel "CreateDictionary" CreateDictionary
+    add SeqModuleName "Cast" SeqCast
+    // System.Math / System.Double: the same operations as the F# operators. `Math.Round` with a
+    // digits argument is told apart by its arity at the call site.
+    for name, op in
+        [ "Pow", OpBinaryFloatMath HL.FloatMathPow
+          "Atan2", OpBinaryFloatMath HL.FloatMathAtan2
+          "Log2", OpUnaryFloatMath HL.FloatMathLog2
+          "Cbrt", OpUnaryFloatMath HL.FloatMathCbrt
+          "Sin", OpUnaryFloatMath HL.FloatMathSin
+          "Cos", OpUnaryFloatMath HL.FloatMathCos
+          "Tan", OpUnaryFloatMath HL.FloatMathTan
+          "Asin", OpUnaryFloatMath HL.FloatMathAsin
+          "Acos", OpUnaryFloatMath HL.FloatMathAcos
+          "Atan", OpUnaryFloatMath HL.FloatMathAtan
+          "Exp", OpUnaryFloatMath HL.FloatMathExp
+          "Log10", OpUnaryFloatMath HL.FloatMathLog10
+          "Log", OpUnaryFloatMath HL.FloatMathLog
+          "Sqrt", OpSqrt
+          "Floor", OpFloor
+          "Ceiling", OpCeiling
+          "Round", OpRound
+          "Truncate", OpTruncate
+          "Abs", OpAbs
+          "Max", OpGenericMax
+          "Min", OpGenericMin ] do
+        add "System.Math" name op
+    add "System.Double" "IsNaN" OpFloatIsNaN
+    add "System.Double" "IsInfinity" OpFloatIsInfinity
     add LazyExtensions "Force" LazyForce
 
     add SeqModuleName "Delay" SeqDelay

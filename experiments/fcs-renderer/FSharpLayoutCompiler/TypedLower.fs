@@ -218,6 +218,8 @@ let rec shapeOfFSharpType (ty: FSharpType) : ValueShape =
     | "Microsoft.FSharp.Collections.FSharpSet`1" -> ListValue(arg0 ())
     | "System.Collections.Generic.List`1" -> ResizeArrayValue(arg0 ())
     | "System.Collections.Generic.Dictionary`2"
+    | "System.Collections.Generic.IDictionary`2"
+    | "System.Collections.Generic.IReadOnlyDictionary`2"
     | "System.Collections.Concurrent.ConcurrentDictionary`2" ->
         match args () with
         | k :: v :: _ -> DictionaryValue(k, v)
@@ -1065,7 +1067,9 @@ let private lexicographic (steps: (unit -> HL.Expr) list) =
         | step :: rest -> orElseCompare (step ()) (fun () -> go rest)
     go steps
 
-/// String.CompareOrdinal as -1 / 0 / 1: the first differing UTF-16 unit decides, then the length.
+/// String.CompareOrdinal, which is what F# `compare` is on strings - its VALUE, not just its sign:
+/// the difference of the first differing UTF-16 units, else the difference of the lengths. As in
+/// .NET, an empty string's "first unit" is 0 (`compare "" "x"` is -120, not -1).
 let private stringCompareFn () : Ident.Ident =
     match structural.StringCompareFn with
     | Some id -> id
@@ -1087,9 +1091,9 @@ let private stringCompareFn () : Ident.Ident =
                     [ cbId ],
                     lowerStringCharCodeAtValue b i,
                     HL.IfRawBool(
-                        lt ca cb,
-                        HL.Set(resultId, intLit -1L),
-                        HL.IfRawBool(lt cb ca, HL.Set(resultId, intLit 1L), HL.Set(iId, HL.Op(IAdd W64, [ i; intLit 1L ]))))))
+                        rawSame ca cb,
+                        HL.Set(iId, HL.Op(IAdd W64, [ i; intLit 1L ])),
+                        HL.Set(resultId, HL.Op(ISub W64, [ ca; cb ])))))
         let body =
             HL.Let(
                 [ lenAId ],
@@ -1105,7 +1109,20 @@ let private stringCompareFn () : Ident.Ident =
                             intLit 0L,
                             HL.Seq(
                                 HL.rawBoolWhileLoop (rawAnd (rawAnd (lt i lenA) (lt i lenB)) (rawIsZero result)) step,
-                                HL.IfRawBool(rawNonZero result, result, threeWay (lt lenA lenB) (lt lenB lenA)))))))
+                                HL.IfRawBool(
+                                    rawNonZero result,
+                                    result,
+                                    // Equal over the common prefix. With one side empty, .NET
+                                    // compares the other's first unit with 0 first.
+                                    HL.IfRawBool(
+                                        rawAnd (rawIsZero lenA) (rawNonZero lenB),
+                                        HL.Let([ cbId ], lowerStringCharCodeAtValue b (intLit 0L),
+                                            HL.IfRawBool(rawNonZero cb, HL.Op(ISub W64, [ intLit 0L; cb ]), HL.Op(ISub W64, [ lenA; lenB ]))),
+                                        HL.IfRawBool(
+                                            rawAnd (rawIsZero lenB) (rawNonZero lenA),
+                                            HL.Let([ caId ], lowerStringCharCodeAtValue a (intLit 0L),
+                                                HL.IfRawBool(rawNonZero ca, ca, HL.Op(ISub W64, [ lenA; lenB ]))),
+                                            HL.Op(ISub W64, [ lenA; lenB ])))))))))
         structural.Defs.Add(id, HL.Params.plain [ aId; bId ], None, body)
         id
 
@@ -2785,13 +2802,83 @@ and private lowerNewObject env (e: FSharpExpr) (ctor: FSharpMemberOrFunctionOrVa
     // StringBuilder, MemoryStream) shares ONE array-backed runtime representation minted by
     // fsharp_resize_array_new - exactly as the legacy front-end does. Constructor arguments
     // (capacities, comparers) are irrelevant to that representation.
-    match shapeOfIn env e.Type with
-    | ResizeArrayValue _
-    | DictionaryValue _
-    | HashSetValue _
-    | StackValue _
-    | StringBuilderValue
-    | MemoryStreamValue -> fsharpResizeArrayNew ()
+    // A constructor argument that is a COLLECTION fills the new one (`ResizeArray(xs)`,
+    // `HashSet(xs)`, `Stack(xs)`); a capacity is irrelevant to the representation; anything else
+    // (an equality comparer, a dictionary to copy) changes semantics and is refused.
+    let collectionSource =
+        args
+        |> List.filter (isUnitExpr >> not)
+        |> List.tryPick (fun a ->
+            match shapeOf env a with
+            | IntValue _ -> None
+            | _ -> Some a)
+    match shapeOfIn env e.Type, collectionSource with
+    | (ResizeArrayValue elemShape | HashSetValue elemShape | StackValue elemShape) as shape, Some source ->
+        match tryLowerSeqToListConversionValue (valueOf env source) with
+        | None -> unsupported (sprintf "constructor of %A from an argument of shape %A" shape (shapeOf env source)) e
+        | Some list when arrayElementShape list.Shape <> elemShape ->
+            unsupported (sprintf "constructor of %A from %A (an equality comparer or another element type)" shape list.Shape) e
+        | Some list ->
+            let resultId = freshIdent "ctor_collection"
+            let curId = freshIdent "ctor_cur"
+            let cur = HL.Var curId
+            let result = HL.Var resultId
+            let item = { Expr = listHeadValueForShape elemShape cur; Shape = elemShape }
+            let add =
+                match shape with
+                | HashSetValue _ -> (lowerHashSetAdd elemShape result item).Expr
+                | _ -> resizeArrayPushValue elemShape result item.Expr
+            HL.Let(
+                [ resultId ],
+                fsharpResizeArrayNew (),
+                HL.Let(
+                    [ curId ],
+                    list.Expr,
+                    HL.Seq(
+                        HL.rawBoolWhileLoop (listIsConsRaw cur) (HL.Seq(emitIgnored add unitLit, HL.Set(curId, listTailUnchecked cur))),
+                        result)))
+    // `MemoryStream(bytes)` / `MemoryStream(bytes, offset, count)`: a stream over those bytes.
+    | MemoryStreamValue, Some _ ->
+        let realArgs = args |> List.filter (isUnitExpr >> not) |> List.map (valueOf env)
+        let bytes =
+            match realArgs with
+            | [ src ] when isFSharpByteArrayElementShape (arrayElementShape src.Shape) -> Some src
+            | [ src; offset; count ] when isFSharpByteArrayElementShape (arrayElementShape src.Shape) ->
+                let srcId = freshIdent "ms_source"
+                let startId = freshIdent "ms_start"
+                let start = HL.Var startId
+                let sliced =
+                    lowerArraySliceValue { src with Expr = HL.Var srcId } start
+                        (HL.Op(ISub W64, [ HL.Op(IAdd W64, [ start; coerceIntExpr W64 count.Expr count.Shape ]); intLit 1L ]))
+                Some { sliced with Expr = HL.Let([ srcId ], src.Expr, HL.Let([ startId ], coerceIntExpr W64 offset.Expr offset.Shape, sliced.Expr)) }
+            | _ -> None
+        match bytes |> Option.bind tryLowerSeqToListConversionValue with
+        | Some list ->
+            let msId = freshIdent "ctor_ms"
+            let curId = freshIdent "ctor_ms_cur"
+            let cur = HL.Var curId
+            let elemShape = arrayElementShape list.Shape
+            HL.Let(
+                [ msId ],
+                fsharpResizeArrayNew (),
+                HL.Let(
+                    [ curId ],
+                    list.Expr,
+                    HL.Seq(
+                        HL.rawBoolWhileLoop
+                            (listIsConsRaw cur)
+                            (HL.Seq(emitIgnored (resizeArrayPushValue elemShape (HL.Var msId) (listHeadValueForShape elemShape cur)) unitLit, HL.Set(curId, listTailUnchecked cur))),
+                        HL.Var msId)))
+        | None -> unsupported (sprintf "MemoryStream constructor with %d argument(s)" realArgs.Length) e
+    | (DictionaryValue _ | StringBuilderValue | MemoryStreamValue) as shape, Some source when (match shapeOf env source with StringValue -> false | _ -> true) ->
+        unsupported (sprintf "constructor of %A from an argument of shape %A" shape (shapeOf env source)) e
+    | StringBuilderValue, Some source ->
+        // `StringBuilder(text)`: starts with the text.
+        let sbId = freshIdent "ctor_sb"
+        HL.Let([ sbId ], fsharpResizeArrayNew (), HL.Seq(emitIgnored (fsharpResizeArrayPush (HL.Var sbId) (lower env source)) unitLit, HL.Var sbId))
+    | (ResizeArrayValue _ | DictionaryValue _ | HashSetValue _ | StackValue _ | StringBuilderValue | MemoryStreamValue), _ -> fsharpResizeArrayNew ()
+    | shapeAndSource ->
+    match fst shapeAndSource with
     // `String(chars)`.
     | StringValue ->
         match args |> List.map (valueOf env) with
@@ -4137,6 +4224,10 @@ and private lowerIntrinsic env (e: FSharpExpr) (op: SymbolKeys.Intrinsic) (objOp
         match tryPipeIntoIntrinsic env e f [ x ] with
         | Some lowered -> lowered
         | None -> applierOf env f resultShape [ valueOf env x ]
+    | SymbolKeys.OpPipeLeft2, [ f; x; y ] ->
+        match tryPipeIntoIntrinsic env e f [ x; y ] with
+        | Some lowered -> lowered
+        | None -> applierOf env f resultShape [ valueOf env x; valueOf env y ]
     | SymbolKeys.OpPipeRight2, [ x; y; f ] ->
         match tryPipeIntoIntrinsic env e f [ x; y ] with
         | Some lowered -> lowered
@@ -4272,6 +4363,16 @@ and private lowerIntrinsic env (e: FSharpExpr) (op: SymbolKeys.Intrinsic) (objOp
     | SymbolKeys.OpFloor, [ x ] -> lowerUnaryFloatMathValue HL.FloatMathFloor (valueOf env x)
     | SymbolKeys.OpCeiling, [ x ] -> lowerUnaryFloatMathValue HL.FloatMathCeil (valueOf env x)
     | SymbolKeys.OpRound, [ x ] -> lowerMathRoundValue (valueOf env x)
+    // `Math.Round(x, digits)`: as .NET does it - scale by 10^digits, round to even, scale back.
+    | SymbolKeys.OpRound, [ x; digits ] ->
+        match stripWrappers digits with
+        | Const((:? int as d), _) when d >= 0 && d <= 15 ->
+            let scale = floatLit (Math.Pow(10.0, float d))
+            let scaled = numericBinary (IMul W64) 2L [ valueOf env x; { Expr = scale; Shape = floatShape () } ]
+            numericBinary (IDiv W64) 3L [ lowerMathRoundValue scaled; { Expr = scale; Shape = floatShape () } ]
+        | _ -> bad "Math.Round with a digits argument that is not a constant 0..15"
+    | SymbolKeys.OpFloatIsNaN, [ x ] -> lowerFloatIsNaNValue (valueOf env x)
+    | SymbolKeys.OpFloatIsInfinity, [ x ] -> lowerFloatIsInfinityValue (valueOf env x)
     | SymbolKeys.OpTruncate, [ x ] -> lowerMathTruncateValue (valueOf env x)
     | SymbolKeys.OpAbs, [ x ] ->
         let v = valueOf env x
@@ -4455,8 +4556,13 @@ and private lowerIntrinsic env (e: FSharpExpr) (op: SymbolKeys.Intrinsic) (objOp
     | SymbolKeys.OpGenericCompare, [ a; b ] -> numericCompare3Way [ valueOf env a; valueOf env b ]
     | SymbolKeys.OpToString, [ x ] ->
         let v = valueOf env x
+        let isBool =
+            let ty = (stripWrappers x).Type.StripAbbreviations()
+            ty.HasTypeDefinition && (try ty.TypeDefinition.FullName = "System.Boolean" with _ -> false)
         match v.Shape with
         | StringValue -> v
+        // A bool is a raw 0/1 int here; `string true` is "True" in .NET.
+        | _ when isBool -> { Expr = HL.IfRawBool(rawNonZero v.Expr, stringLit "True", stringLit "False"); Shape = StringValue }
         | _ ->
             match tryFSharpStringOfValue v with
             | Some expr -> { Expr = expr; Shape = StringValue }
@@ -4748,6 +4854,103 @@ and private lowerIntrinsic env (e: FSharpExpr) (op: SymbolKeys.Intrinsic) (objOp
             | Some lowered -> lowered
             | None -> bad "Array.concat"
         | _ -> lowerListConcatValue src
+
+    // `List.truncate n xs` / `Array.truncate n a`: at most n elements; never throws.
+    | SymbolKeys.CollectionTruncate SymbolKeys.ArrayModule, [ count; source ] ->
+        lowerArrayTruncateValue (valueOf env count) (valueOf env source)
+    | SymbolKeys.CollectionTruncate SymbolKeys.ListModule, [ count; source ] ->
+        let src = valueOf env source
+        let sourceId = freshIdent "list_truncate_source"
+        let countId = freshIdent "list_truncate_count"
+        let lenId = freshIdent "list_truncate_len"
+        let srcVar = { src with Expr = HL.Var sourceId }
+        let taken = lowerListTakeValue { Expr = HL.Var countId; Shape = int32Shape } srcVar
+        { taken with
+            Expr =
+                HL.Let(
+                    [ sourceId ],
+                    src.Expr,
+                    HL.Let(
+                        [ countId ],
+                        idx (valueOf env count),
+                        HL.Let(
+                            [ lenId ],
+                            lowerLengthValue srcVar,
+                            HL.Seq(
+                                HL.IfRawBool(
+                                    HL.Op(ICmp(W64, Gt), [ HL.Var countId; HL.Var lenId ]),
+                                    HL.Set(countId, HL.Var lenId),
+                                    HL.IfRawBool(HL.Op(ICmp(W64, Lt), [ HL.Var countId; intLit 0L ]), HL.Set(countId, intLit 0L), unitLit)),
+                                taken.Expr)))) }
+    | SymbolKeys.ListPartition, [ predicate; source ] ->
+        { lowerListPartitionValue (applierOf env predicate) (valueOf env source) with Shape = resultShape }
+    | SymbolKeys.ArrayCopy, [ source ] -> { Expr = lowerArrayCopyValue (valueOf env source); Shape = resultShape }
+    // A seq is a cons list here: Array.toSeq materialises one.
+    | SymbolKeys.ArrayToSeq, [ source ] ->
+        match tryLowerSeqToListConversionValue (valueOf env source) with
+        | Some lowered -> { lowered with Shape = resultShape }
+        | None -> bad "Array.toSeq"
+    // `Seq.cast<'T> xs` where the elements already are 'T values: the same list.
+    | SymbolKeys.SeqCast, [ source ] ->
+        let src = valueOf env source
+        if arrayElementShape src.Shape = arrayElementShape resultShape then { src with Shape = resultShape }
+        else bad (sprintf "Seq.cast from %A to %A (a representation change)" src.Shape resultShape)
+    | SymbolKeys.Array2DCreate, [ rows; cols; value ] ->
+        lowerArray2DCreateValue (match resultShape with Array2DValue elem -> elem | _ -> UnknownValue) (valueOf env rows) (valueOf env cols) (valueOf env value)
+    | SymbolKeys.GetArray2D, [ array; row; col ] ->
+        let a = valueOf env array
+        let elem = match a.Shape with Array2DValue elem -> elem | _ -> UnknownValue
+        let arrayId = freshIdent "array2d_get"
+        { Expr = HL.Let([ arrayId ], a.Expr, lowerArray2DGet elem (HL.Var arrayId) (valueOf env row) (valueOf env col)); Shape = elem }
+    | SymbolKeys.SetArray2D, [ array; row; col; value ] ->
+        let a = valueOf env array
+        let elem = match a.Shape with Array2DValue elem -> elem | _ -> UnknownValue
+        let arrayId = freshIdent "array2d_set"
+        { Expr = HL.Let([ arrayId ], a.Expr, HL.Seq(lowerArray2DSet elem (HL.Var arrayId) (valueOf env row) (valueOf env col) (valueOf env value), unitLit))
+          Shape = int32Shape }
+    // Array2D: [cols; data] (lowerArray2DCreateValue). Length2 is the column count, Length1 the
+    // data length divided by it.
+    | SymbolKeys.Array2DLength dimension, [ array ] ->
+        let a = valueOf env array
+        let elem = match a.Shape with Array2DValue elem -> elem | _ -> UnknownValue
+        let arrayId = freshIdent "array2d_len"
+        let arr = HL.Var arrayId
+        let cols = fsharpPackedFieldGetSmi arr 0L
+        let body =
+            if dimension = 2 then cols
+            else
+                let colsId = freshIdent "array2d_cols"
+                HL.Let(
+                    [ colsId ],
+                    cols,
+                    HL.IfRawBool(
+                        rawEq (HL.Var colsId) (intLit 0L),
+                        intLit 0L,
+                        HL.Op(IDiv W64, [ arrayLengthForShape (ArrayValue elem) (array2DDataExpr elem arr); HL.Var colsId ])))
+        { Expr = HL.Let([ arrayId ], a.Expr, body); Shape = int32Shape }
+    // `dict pairs`: a Dictionary filled from the (key, value) pairs, later keys replacing earlier.
+    | SymbolKeys.CreateDictionary, [ pairs ] ->
+        match resultShape, tryLowerSeqToListConversionValue (valueOf env pairs) with
+        | DictionaryValue(keyShape, valueShape), Some list ->
+            let pairShape = TupleValue [ keyShape; valueShape ]
+            let dictId = freshIdent "dict_result"
+            let curId = freshIdent "dict_cur"
+            let pairId = freshIdent "dict_pair"
+            let cur = HL.Var curId
+            let pair = HL.Var pairId
+            let store =
+                lowerDictionarySetValue keyShape valueShape (HL.Var dictId)
+                    { Expr = tupleSlotValue keyShape pair 0; Shape = keyShape }
+                    { Expr = tupleSlotValue valueShape pair 1; Shape = valueShape }
+            let loop =
+                HL.rawBoolWhileLoop
+                    (listIsConsRaw cur)
+                    (HL.Let(
+                        [ pairId ],
+                        listHeadValueForShape pairShape cur,
+                        HL.Seq(store, HL.Set(curId, listTailUnchecked cur))))
+            { Expr = HL.Let([ dictId ], fsharpResizeArrayNew (), HL.Let([ curId ], list.Expr, HL.Seq(loop, HL.Var dictId))); Shape = resultShape }
+        | _ -> bad "dict"
 
     | SymbolKeys.CollectionOp(_, collOp), _ -> lowerCollectionOp env e collOp resultShape args
 
@@ -5382,8 +5585,19 @@ and private tryLowerTypedStaticMethod env (entity: string) (name: string) (args:
     // `Int32.Parse s` / `Convert.ToInt32(s, radix)`: a malformed number THROWS, as in .NET.
     | "System.Int32", "Parse", [ text ] when text.Shape = StringValue ->
         Some { Expr = lowerIntegerParseValue int32Shape text.Expr None; Shape = int32Shape }
-    | "System.Convert", "ToInt32", [ text; radix ] when text.Shape = StringValue ->
-        Some { Expr = lowerIntegerParseValue int32Shape text.Expr (Some(coerceIntExpr W64 radix.Expr radix.Shape)); Shape = int32Shape }
+    | "System.Convert", ("ToInt32" | "ToInt64" | "ToUInt32" | "ToUInt64" | "ToInt16" | "ToUInt16" | "ToByte" | "ToSByte"), [ text; radix ]
+        when text.Shape = StringValue ->
+        let target =
+            match name with
+            | "ToInt32" -> int32Shape
+            | "ToInt64" -> IntValue(W64, Signed)
+            | "ToUInt32" -> IntValue(W32, Unsigned)
+            | "ToUInt64" -> IntValue(W64, Unsigned)
+            | "ToInt16" -> IntValue(W16, Signed)
+            | "ToUInt16" -> IntValue(W16, Unsigned)
+            | "ToByte" -> IntValue(W8, Unsigned)
+            | _ -> IntValue(W8, Signed)
+        Some { Expr = lowerIntegerParseValue target text.Expr (Some(coerceIntExpr W64 radix.Expr radix.Shape)); Shape = target }
     // `String.Equals(a, b)` / `String.Equals(a, b, comparison)`. StringComparison's IgnoreCase
     // members are exactly its odd values (CurrentCultureIgnoreCase = 1, InvariantCultureIgnoreCase
     // = 3, OrdinalIgnoreCase = 5); the comparison must be a constant for this to be decided.
@@ -5542,14 +5756,20 @@ and private tryLowerTypedInstanceMethod env (receiver: LoweredExpr) (name: strin
         Some(lowerArrayContainsValue receiver.Shape receiver.Expr item)
     | "Contains", ListValue _, [ item ] -> Some(lowerListContainsValue item receiver)
     // --- StringBuilder --------------------------------------------------------------------------
+    // The receiver is evaluated once: in `sb.Append(a).Append(b)` it is the inner Append.
     | "Append", StringBuilderValue, [ value ] ->
-        Some { Expr = emitIgnored (fsharpResizeArrayPush receiver.Expr (stringBuilderAppendPart value)) receiver.Expr; Shape = StringBuilderValue }
+        let sbId = freshIdent "sb_append"
+        Some { Expr = HL.Let([ sbId ], receiver.Expr, emitIgnored (fsharpResizeArrayPush (HL.Var sbId) (stringBuilderAppendPart value)) (HL.Var sbId)); Shape = StringBuilderValue }
     | "ToString", StringBuilderValue, [] ->
         Some { Expr = call "fsharp_string_builder_to_string" [ receiver.Expr ]; Shape = StringValue }
     | "Clear", StringBuilderValue, [] ->
-        Some { Expr = emitIgnored (fsharpResizeArraySplice receiver.Expr (dwTaggedInt (intLit 0L)) (call "fsharp_resize_array_len_smi" [ receiver.Expr ])) receiver.Expr; Shape = StringBuilderValue }
+        let sbId = freshIdent "sb_clear"
+        let sb = HL.Var sbId
+        Some { Expr = HL.Let([ sbId ], receiver.Expr, emitIgnored (fsharpResizeArraySplice sb (dwTaggedInt (intLit 0L)) (call "fsharp_resize_array_len_smi" [ sb ])) sb); Shape = StringBuilderValue }
     | "Clear", (ResizeArrayValue _ | HashSetValue _ | StackValue _ | DictionaryValue _), [] ->
-        Some { Expr = emitIgnored (fsharpResizeArraySplice receiver.Expr (dwTaggedInt (intLit 0L)) (call "fsharp_resize_array_len_smi" [ receiver.Expr ])) (intLit 0L); Shape = int32Shape }
+        let arrId = freshIdent "collection_clear"
+        let arr = HL.Var arrId
+        Some { Expr = HL.Let([ arrId ], receiver.Expr, emitIgnored (fsharpResizeArraySplice arr (dwTaggedInt (intLit 0L)) (call "fsharp_resize_array_len_smi" [ arr ])) (intLit 0L)); Shape = int32Shape }
     // --- F# Map instance members ----------------------------------------------------------------
     | "TryFind", _, [ key ] when isMapReceiver ->
         let found = lowerMapTryFindListValue key receiver
@@ -5568,6 +5788,7 @@ and private tryLowerTypedInstanceMethod env (receiver: LoweredExpr) (name: strin
     | "Substring", StringValue, [ start; len ] ->
         let endIndex = HL.Op(IAdd W64, [ start.Expr; len.Expr ])
         Some { Expr = call "fsharp_string_substring" [ receiver.Expr; dwTaggedInt start.Expr; dwTaggedInt endIndex ]; Shape = StringValue }
+    | "ToCharArray", StringValue, [] -> Some { Expr = lowerStringToArrayValue receiver; Shape = ArrayValue CharValue }
     | ("ToLower" | "ToLowerInvariant"), StringValue, [] ->
         Some { Expr = HL.fsharpStringCaseConversion HL.FSharpStringToLower receiver.Expr; Shape = StringValue }
     | ("ToUpper" | "ToUpperInvariant"), StringValue, [] ->

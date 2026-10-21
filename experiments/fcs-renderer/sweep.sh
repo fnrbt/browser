@@ -30,7 +30,7 @@
 # usage:
 #   sweep.sh                     # all rows, three legs
 #   sweep.sh --row <selector>    # one row
-#   sweep.sh --group <name>      # one source group (setctor | boxmodel | textlayout | constructs | repr | exact)
+#   sweep.sh --group <name>      # one source group (setctor | boxmodel | textlayout | constructs | repr | exact | libops)
 #   sweep.sh --legs managed,legacy      # skip the typed leg
 #   sweep.sh --iters <n>         # override the per-row iteration count
 #   sweep.sh --verify-table      # check sweep-rows.tsv still matches Program.fs, then exit
@@ -84,6 +84,12 @@ sources_for_group() {
             # keys, wide aggregates, integers across collections, captures, mutable fields.
             echo "experiments/fcs-renderer/src/FSharpExactBench.fs"
             ;;
+        libops)
+            # Self-contained: FSharpLibraryOpsBench.fs opens System, System.Text and
+            # System.Collections.Generic. The library operations the retired legacy check suites
+            # named, run and compared with .NET, plus their shadowing fixtures as behaviour.
+            echo "experiments/fcs-renderer/src/FSharpLibraryOpsBench.fs"
+            ;;
         *)
             printf 'sweep: unknown source group %s\n' "$1" >&2
             exit 2
@@ -97,7 +103,7 @@ sources_for_group() {
 # ---------------------------------------------------------------------------
 verify_table() {
     local group module derived expected status=0
-    for pair in setctor:FSharpSetConstructorBench constructs:FSharpTypedConstructsBench repr:FSharpReprBench exact:FSharpExactBench; do
+    for pair in setctor:FSharpSetConstructorBench constructs:FSharpTypedConstructsBench repr:FSharpReprBench exact:FSharpExactBench libops:FSharpLibraryOpsBench; do
         group="${pair%%:*}"; module="${pair##*:}"
         derived="$(paste -d'	' \
             <(grep -oP '^\s*\| "\K[a-z0-9-]+(?=" -> Browser\.'"$module"'\.)' "$PROGRAM_FS") \
@@ -196,6 +202,15 @@ very-wide-record
 wide-record
 string-of-chars
 string-case
+ops-strings
+ops-parse-convert
+ops-list
+ops-array
+ops-set-map
+ops-option
+ops-scalar
+ops-float
+ops-shadow
 "
 # After `textlayout-segments0-count`, six `constructs` rows (2026-10-04): the legacy front-end
 # has no lowering for `ex.Message`, try/finally, a property setter, a mutable captured by a
@@ -208,6 +223,9 @@ string-case
 # `string-of-chars` and `string-case` (2026-10-04, added with the one-call String(char[]) builtin
 # and the ToLower / ToUpper fast paths): the legacy front-end refuses both rows ("HighLang
 # semantic validation failed"). It never passed them - they are new.
+# The `ops-*` rows (group libops, 2026-10-21) gate the typed front-end on the library operations the
+# retired legacy check suites named; the legacy front-end refuses nine of the ten (Array.rev,
+# AddressOf, Array2D.length2, List.fold as a value, unbox, a user union with a case `None`, ...).
 is_baseline_legacy_fail() { [[ $'\n'"$BASELINE_LEGACY_FAIL"$'\n' == *$'\n'"$1"$'\n'* ]]; }
 
 # Rows on which the LEGACY front-end is known to compute a WRONG NUMBER. This is not a tolerance:
