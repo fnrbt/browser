@@ -36,6 +36,8 @@ We do NOT follow any ABI (SysV, Windows, etc.). We have our own calling conventi
 
 ## Build & Test
 
+Work status, open branches and the queue of known bugs: `docs/STATUS.md`.
+
 - Build: `dotnet build app/App.fsproj`
 - Run tests: `dotnet run --project app/App.fsproj -- --test` — runs every suite and prints a gate summary; exit 0 only when all pass.
   Baseline as of 2026-10-21 (exit 1): sim 259/262, chrome 51/51, dom-fixture 10/13, storage 44/44, jsruntime 434/436.

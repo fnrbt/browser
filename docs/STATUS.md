@@ -1,0 +1,52 @@
+# Work status and queue
+
+Handoff note, 2026-10-21. Work was wound down at the user's request; every branch listed below is merged into master
+and every gate in CLAUDE.md was green on the merged result. Per-area detail lives in the documents named here;
+this file is the index and the queue.
+
+## Where each area stands
+
+- **GC** (CLAUDE.md, "GC gaps status" in the GC section). The stress gate is green at 4096, 16384 and 65536 with
+  poisoning, and the DOM stress gate and small-heap gate are green. Gaps 1 (HL safepoint root sets) and 2 (JS operator
+  slow paths and IC getter calls) are fixed. Not started: gap 3 (unchecked allocation builders), gap 4 (dyn-prop side
+  table), gap 5 (managed code holding JS values across JIT calls). Draft patches for 3 and 4: `docs/wip/gc-gaps/`.
+- **JS engine cleanup** (`docs/ENV-FLAGS.md`, Status section). The engine reads 250 environment flags, down from 370.
+  Dead IR kinds, the contification pass, orphaned modules and microbenchmark instrumentation are deleted.
+  Remaining: the 53 `JS_FSHARP_*` switches, registered builtins nothing calls, and the 2026-05-26..06-08
+  special cases (DOM selector caches, custom-element caches, string-add fast paths) not yet reviewed.
+- **Suspension** (`docs/SUSPENSION-DESIGN.md`). Generators and async run on baseline activations (S0-S5 done).
+  Remaining: S6 (async generators, for await), top-level await.
+- **FCS** (`docs/FCS-TYPED-FRONTEND-PLAN.md`, dated status section). Every whole-file and DOM path runs on the typed
+  front-end; the sweep is 155 rows with 0 WRONG. Next: delete the legacy front-end (step B4: about 7,000 lines of
+  Program.fs are already unreachable), then a two-legged sweep. Throughput below target: opentype-binary-reader 26%,
+  unicode-mini 34% (table directory rescanned per lookup), shaper rows (Dictionary is a linear scan).
+- **Packages.** Rbt.EventLoop 0.1.0 and Rbt.Wisp 0.1.0 come from Forge. The rename of `Composit.*` to
+  `Rbt.EventLoop.*` (and the package id `Wisp`) needs new versions published with a publisher credential, which this
+  machine does not have; that in turn needs a new Rbt.Widgets.Platform.
+- **Shell port to Wisp.** The chrome strip is ported (f4e04252). Defaults taken: new widgets go into Wisp; the PDF
+  viewer stays on Rbt.Widgets for now.
+
+## Queue (known bugs and next work, roughly by priority)
+
+1. GC gaps 3, 4, 5 (above).
+2. FCS: legacy front-end deletion (B4).
+3. Cleanup: the remaining items in docs/ENV-FLAGS.md Status; `__forceMinorGC` is matched by name in BaselineV4.fs
+   (against the names-opaque rule): replace it with a runtime builtin that collects.
+4. Correctness, found and not fixed:
+   - baseline: `-x` is computed as `0 - x` (so `-0` is `+0`); Proxy get traps ignored on named reads.
+   - HL: arithmetic on an object calls `toString` but never `valueOf`; `-"1.25"` gives `-1` (`js_mul_slow` parses
+     integers only); `Object.is` wrong for a computed `-0`; a getter read in a top-level loop gives `undefined`;
+     `keyword-named-methods-and-properties` (an accessor named `get`) is an HL xfail.
+   - repros still failing: `tests/repro/array-expando-lost-on-push-relocation.js`,
+     `number-wrapper-object-valueof-crashes.js` (hangs), `string-to-number-long-digit-strings.js`.
+   - FCS typed leg: `.Head`/`.Tail` of an empty list and out-of-range `s.[i]` do not throw.
+   - `js/Runtime/Snapshot.fs` hashes source paths relative to the working directory: run from outside the repo, a
+     stale runtime snapshot is reused.
+5. Performance: primitive-receiver method calls about 12-20% slower than before the iterator work (cause not found);
+   `concat` +18%, `'' + n` +7%; layout of react.dev (about 30 s).
+6. Rendering: react.dev draws no text (WOFF2 glyf/loca reconstruction missing in rbt-renderer,
+   `tests/repro/react-dev/truetype-woff2-webfont-no-outlines.html`); lobste.rs story titles overlap their tag badges
+   and inline words run together (also on master before the package switch).
+7. Regex engine gaps (sticky flag, named groups, exec index/input); core-js still replaces 14 natives, mostly the
+   RegExp family.
+8. Suspension S6 and top-level await.
