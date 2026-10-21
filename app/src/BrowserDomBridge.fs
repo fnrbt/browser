@@ -125,16 +125,6 @@ let private recordModernDomTrace (message: string) =
         modernDomTraceCounts.TryGetValue(key, &count) |> ignore
         modernDomTraceCounts.[key] <- count + 1L
 
-let private printModernDomTraceStats (label: string) =
-    if modernDomTraceStatsEnabled() && modernDomTraceCounts.Count > 0 then
-        let parts =
-            modernDomTraceCounts
-            |> Seq.map (fun pair -> pair.Key, pair.Value)
-            |> Seq.sortByDescending snd
-            |> Seq.map (fun (name, count) -> sprintf "%s=%d" name count)
-            |> String.concat " "
-        eprintfn "[modern-dom-stats] %s %s" label parts
-
 let private timestamp () = System.Diagnostics.Stopwatch.GetTimestamp()
 
 let private elapsedMs start =
@@ -386,8 +376,6 @@ let private logAsyncTypeErrorDiagIfChanged (label: string) =
             let exceptionValue =
                 try Js.Runtime.Context.readCtx64 (int Js.Runtime.Context.ContextOffsets.ExceptionValue)
                 with _ -> 0L
-            let activeScopeId, activeStmtIdx, activeStmtKind =
-                Js.Runtime.ExecutionDiagnostics.getActiveBaselineExecPosition ()
             let activeFtIdx =
                 try Js.Runtime.Context.readCtx64 (int Js.Runtime.Context.ContextOffsets.CurrentBaselineFtIdx)
                 with _ -> -1L
@@ -395,7 +383,7 @@ let private logAsyncTypeErrorDiagIfChanged (label: string) =
                 try Js.IR.LowCodeGen.getTypeErrorFtIdx()
                 with _ -> -1L
             eprintfn
-                "[js-typeerror-diag] async=%s count=%d retAddr=0x%X prop='%s' propHash=0x%X reason=%d aux=0x%X callSite=%d exception=0x%X throwCount=%d throwAbort=%d throwFt=%d activeFt=%d activeScope=%d activeStmt=%d activeKind=%s"
+                "[js-typeerror-diag] async=%s count=%d retAddr=0x%X prop='%s' propHash=0x%X reason=%d aux=0x%X exception=0x%X throwCount=%d throwAbort=%d throwFt=%d activeFt=%d"
                 label
                 count
                 (uint64 retAddr)
@@ -403,15 +391,11 @@ let private logAsyncTypeErrorDiagIfChanged (label: string) =
                 (uint64 propHash)
                 (Js.IR.LowCodeGen.getTypeErrorReason())
                 (uint64 (Js.IR.LowCodeGen.getTypeErrorAux()))
-                (Js.IR.LowCodeGen.getTypeErrorCallSite())
                 (uint64 exceptionValue)
                 (Js.IR.LowCodeGen.getThrowWithUnwindCount())
                 (Js.IR.LowCodeGen.getThrowWithUnwindTookAbort())
                 throwFtIdx
                 activeFtIdx
-                activeScopeId
-                activeStmtIdx
-                activeStmtKind
 
 /// Flush the JIT console output buffer and collect the lines.
 let flushAndCollectConsole () : string list =
@@ -566,10 +550,6 @@ let extractScripts (html: string) : ScriptEntry list =
         elif String.IsNullOrWhiteSpace(code) then None
         else Some (if isModule then InlineModule (code, attrs) else InlineScript (code, attrs)))
     |> Seq.toList
-
-let extractInlineScripts (html: string) : string list =
-    extractScripts html
-    |> List.choose (function InlineScript (s, _) -> Some s | _ -> None)
 
 let clearDomBridgeHandlers () =
     Js.Runtime.HostInteropRegistry.clearDomHooks()
@@ -2043,30 +2023,6 @@ let setStyleContext (ss: Browser.CssParser.StyleSheet) (root: Browser.MutableDom
     currentStylesheet <- ss
     currentDomRoot <- root
 
-let private evaluateMediaQueryCurrent (query: string) : bool =
-    let vw =
-        match getViewportWidthCallback with
-        | Some cb -> float (cb())
-        | None -> 1280.0
-    let vh =
-        match getViewportHeightCallback with
-        | Some cb -> float (cb())
-        | None -> 800.0
-    Browser.StyleService.evaluateMediaQuery query vw vh
-
-let private parseHtmlToWrappedRoot (html: string) : int64 =
-    match currentHandleTable with
-    | Some handles ->
-        try
-            let parsed = Browser.DomService.parseHtml html
-            let root = Browser.MutableDomService.fromDomNode handles.Factory parsed
-            handles.AllocateTree(root)
-            match handles.TryGetHandle(root) with
-            | Some handle -> int64 (Js.Value.Tagged.mkSmi handle)
-            | None -> int64 Js.Value.Tagged.jsNull
-        with _ -> int64 Js.Value.Tagged.jsNull
-    | None -> int64 Js.Value.Tagged.jsNull
-
 // Convert MutableDom node to Dom.Node for cascade matching
 let private toShallowElement (node: Browser.MutableDom.DomNode) : Browser.Dom.Node =
     match node.kind with
@@ -2186,10 +2142,6 @@ let private installEventLoopQuoteLangRuntimeGlobals (jit: Js.Asm.Jit.JitCompiler
                 ignore (Js.Compile.Compile.runWithHeapNamed "browser-event-loop.browser-task" browserTaskDriver)
             finally
                 hostEventLoopBudgetMs <- 0L
-
-let private installEventLoopQuoteLangRuntimeSurface (jit: Js.Asm.Jit.JitCompiler) : unit =
-    registerEventLoopPrimitiveBuiltins jit
-    installEventLoopQuoteLangRuntimeGlobals jit
 
 let private registerWebSocketPrimitiveBuiltins (jit: Js.Asm.Jit.JitCompiler) : unit =
     registerSharedBufferPrimitiveBuiltins jit
@@ -3082,7 +3034,6 @@ let private dispatchLifecycleEventPrimitive (targetKind: int) (eventCode: int) (
 // performance/crypto runtime state
 // ============================================================================
 
-let mutable private videoBuiltinsRegistered = false
 let private mediaStateLock = obj()
 let mutable private videoSessionByHandle = System.Collections.Generic.Dictionary<int, int>()
 let mutable private directSourceByHandle = System.Collections.Generic.Dictionary<int, int * Platform.VideoDecode.DataBuffer>()
@@ -3443,42 +3394,6 @@ let private mediaPauseFromPrimitive (nodeHandle: int) : int =
     | None ->
         traceMedia (sprintf "pause miss node=%d" nodeHandle)
         0
-
-/// Parse an M3U8 playlist and return segment URLs (resolved against base URL).
-let private parseM3u8 (playlistText: string) (baseUrl: string) : string list * bool =
-    let baseUri = try System.Uri(baseUrl) with _ -> System.Uri("http://localhost/")
-    let lines = playlistText.Split([|'\n'; '\r'|], System.StringSplitOptions.RemoveEmptyEntries)
-    let mutable segments = []
-    let mutable isMaster = false
-    let mutable hasEndList = false
-    for line in lines do
-        if line.StartsWith("#EXT-X-STREAM-INF") then isMaster <- true
-        elif line = "#EXT-X-ENDLIST" then hasEndList <- true
-        elif not (line.StartsWith("#")) && line.Trim().Length > 0 then
-            let url =
-                try (System.Uri(baseUri, line.Trim())).AbsoluteUri
-                with _ -> line.Trim()
-            segments <- url :: segments
-    (List.rev segments, isMaster)
-
-/// Download HLS segments into a DataBuffer.
-let private hlsDownload (playlistUrl: string) (dataBuf: Platform.VideoDecode.DataBuffer) =
-    let playlistText = Browser.HttpFetch.fetchString playlistUrl
-    let (urls, isMaster) = parseM3u8 playlistText playlistUrl
-    let segmentUrls =
-        if isMaster && urls.Length > 0 then
-            // Master playlist — fetch first variant
-            let variantText = Browser.HttpFetch.fetchString urls.[0]
-            let (segs, _) = parseM3u8 variantText urls.[0]
-            segs
-        else urls
-    for segUrl in segmentUrls do
-        let (bytes, _ct) = Browser.HttpFetch.fetchBytesWithContentType segUrl
-        Platform.VideoDecode.writeDataBuffer dataBuf bytes 0 bytes.Length
-    Platform.VideoDecode.finishDataBuffer dataBuf
-
-let mutable private perfBuiltinsRegistered = false
-let private perfStopwatch = System.Diagnostics.Stopwatch()
 
 type private ModernDomContext = {
     ContextId: int
@@ -4380,13 +4295,11 @@ let private modernDomSetAttribute (nodeHandle: int) (nameChainId: int) (valueCha
                 let value = tryReadUtf8Chain valueChainId |> Option.defaultValue ""
                 let oldSrc = Browser.MutableDomService.getAttribute node "src" |> Option.defaultValue ""
                 let oldId = Browser.MutableDomService.getAttribute node "id" |> Option.defaultValue ""
-                let activeScopeId, activeStmtIdx, activeStmtKind =
-                    Js.Runtime.ExecutionDiagnostics.getActiveBaselineExecPosition ()
                 let activeFtIdx =
                     try Js.Runtime.Context.readCtx64 (int Js.Runtime.Context.ContextOffsets.CurrentBaselineFtIdx)
                     with _ -> -1L
                 eprintfn
-                    "[modern-dom-script] setAttribute handle=%d name=%s value=%s oldSrc=%s oldId=%s currentScript=%d activeFt=%d activeScope=%d activeStmt=%d activeKind=%s"
+                    "[modern-dom-script] setAttribute handle=%d name=%s value=%s oldSrc=%s oldId=%s currentScript=%d activeFt=%d"
                     nodeHandle
                     name
                     value
@@ -4394,9 +4307,6 @@ let private modernDomSetAttribute (nodeHandle: int) (nameChainId: int) (valueCha
                     oldId
                     modernDomCurrentScriptHandle
                     activeFtIdx
-                    activeScopeId
-                    activeStmtIdx
-                    activeStmtKind
             | _ -> ()
         let payload = Browser.NativeBridge.buildInt32TriplePayload nodeHandle nameChainId valueChainId
         emitModernDomMutationWithOwnedChains ctx Browser.NativeBridge.MsgType.SetAttribute payload [ nameChainId; valueChainId ])
@@ -4977,10 +4887,6 @@ let installModernDomCoreForTest (root: Browser.MutableDom.DomNode) : PageJsBridg
     Js.Compile.BaselineV4.invalidateAllICSlots()
     { Region = region; Handles = handles; Context = context }
 
-/// Materialize canvas prototype (called during getContext).
-/// Returns empty string since style properties are handled via direct JS property sync.
-let private materializeCanvasPrototype () : string = ""
-
 /// Execute inline page scripts through JS JIT, bridging DOM writes via
 /// SharedMemory (async mutations) + host-side id lookup (sync query).
 /// A fetcher for module resolution in browser context
@@ -5454,8 +5360,6 @@ let applyInlineScripts
                     let exceptionValue =
                         try Js.Runtime.Context.readCtx64 (int Js.Runtime.Context.ContextOffsets.ExceptionValue)
                         with _ -> 0L
-                    let activeScopeId, activeStmtIdx, activeStmtKind =
-                        Js.Runtime.ExecutionDiagnostics.getActiveBaselineExecPosition ()
                     let activeFtIdx =
                         try Js.Runtime.Context.readCtx64 (int Js.Runtime.Context.ContextOffsets.CurrentBaselineFtIdx)
                         with _ -> -1L
@@ -5466,7 +5370,7 @@ let applyInlineScripts
                         tryReadRuntimeStringDiagnostic Js.Runtime.Context.ContextOffsets.RuntimeScratchRoot3
                         |> Option.defaultValue "<none>"
                     eprintfn
-                        "[js-typeerror-diag] script#%d kind=%s url=%s count=%d retAddr=0x%X prop='%s' propHash=0x%X reason=%d aux=0x%X callSite=%d exception=0x%X referenceMissing='%s' throwCount=%d throwAbort=%d throwFt=%d activeFt=%d activeScope=%d activeStmt=%d activeKind=%s"
+                        "[js-typeerror-diag] script#%d kind=%s url=%s count=%d retAddr=0x%X prop='%s' propHash=0x%X reason=%d aux=0x%X exception=0x%X referenceMissing='%s' throwCount=%d throwAbort=%d throwFt=%d activeFt=%d"
                         scriptIndex
                         sourceKind
                         sourceSummary
@@ -5476,16 +5380,12 @@ let applyInlineScripts
                         (uint64 propHash)
                         (Js.IR.LowCodeGen.getTypeErrorReason())
                         (uint64 (Js.IR.LowCodeGen.getTypeErrorAux()))
-                        (Js.IR.LowCodeGen.getTypeErrorCallSite())
                         (uint64 exceptionValue)
                         referenceMissingName
                         (Js.IR.LowCodeGen.getThrowWithUnwindCount())
                         (Js.IR.LowCodeGen.getThrowWithUnwindTookAbort())
                         throwFtIdx
                         activeFtIdx
-                        activeScopeId
-                        activeStmtIdx
-                        activeStmtKind
             let scriptsStartMs =
                 match applyTiming with
                 | Some sw -> sw.ElapsedMilliseconds

@@ -714,24 +714,11 @@ let private loadContent (state: BrowserState) (baseUrl: string) (html: string) =
         logLoadStage "extractScripts"
         // Resolve scripts: classic scripts become (code, false), modules become (code, true)
         let scripts =
-            let annotateDumpExceptions (source: string) =
-                if Environment.GetEnvironmentVariable("JS_BROWSER_ANNOTATE_DUMP_EXCEPTION") = "1"
-                   && source.Contains("_._DumpException(e)") then
-                    let mutable dumpIndex = 0
-                    System.Text.RegularExpressions.Regex.Replace(
-                        source,
-                        @"_\._DumpException\(e\)",
-                        System.Text.RegularExpressions.MatchEvaluator(fun _ ->
-                            dumpIndex <- dumpIndex + 1
-                            sprintf "_._DumpException(e,\"dump#%d\")" dumpIndex))
-                else
-                    source
-
             let pageScripts =
                 scriptEntries |> List.choose (fun entry ->
                 match entry with
-                | BrowserDomBridge.InlineScript (code, attrs) -> Some (annotateDumpExceptions code, false, baseUrl, attrs)
-                | BrowserDomBridge.InlineModule (code, attrs) -> Some (annotateDumpExceptions code, true, baseUrl, attrs)
+                | BrowserDomBridge.InlineScript (code, attrs) -> Some (code, false, baseUrl, attrs)
+                | BrowserDomBridge.InlineModule (code, attrs) -> Some (code, true, baseUrl, attrs)
                 | BrowserDomBridge.ExternalScript (url, attrs) ->
                     let resolved =
                         if Browser.UrlService.isAbsoluteUrl url then url
@@ -741,7 +728,7 @@ let private loadContent (state: BrowserState) (baseUrl: string) (html: string) =
                         None
                     else
                     try
-                        Some (Browser.NetworkService.fetchString resolved |> annotateDumpExceptions, false, resolved, attrs)
+                        Some (Browser.NetworkService.fetchString resolved, false, resolved, attrs)
                     with ex ->
                         eprintfn "[script] Failed to fetch %s: %s" resolved ex.Message
                         None
@@ -754,7 +741,7 @@ let private loadContent (state: BrowserState) (baseUrl: string) (html: string) =
                         None
                     else
                     try
-                        Some (Browser.NetworkService.fetchString resolved |> annotateDumpExceptions, true, resolved, attrs)
+                        Some (Browser.NetworkService.fetchString resolved, true, resolved, attrs)
                     with ex ->
                         eprintfn "[script] Failed to fetch module %s: %s" resolved ex.Message
                         None)
@@ -1547,27 +1534,6 @@ let private updateContent (state: BrowserState) (width: int) (height: int) =
             let font = font()
             tab.ContentCmds <- [ DrawGlyphs(vec2 20.0 40.0, Text.layout font 16.0 (sprintf "Render error: %s" ex.Message), Solid Color.red) ]
 
-/// Render simple HTML content to DrawOps, then translate to Cmds (for --render)
-let private renderHtmlContent (html: string) (width: int) (height: int) : Cmd list =
-    try
-        let dom, quirksMode = Browser.DomService.parseHtmlWithQuirks html
-        let factory = Browser.MutableDomService.createFactory()
-        let mutableRoot = Browser.MutableDomService.fromDomNode factory dom
-        let styleCss = Browser.ResourceDomService.extractStyleText dom |> String.concat "\n"
-        let stylesheet = Browser.StyleService.parseStylesheet (defaultCss + "\n" + styleCss)
-        let ctx = { Browser.StyleService.defaultsContext with QuirksMode = quirksMode }
-        let stats = Browser.LayoutService.createStats()
-        let (layoutBox, _) =
-            Browser.LayoutService.layoutRoot
-                mutableRoot (float width) (float height) stylesheet ctx Map.empty stats
-        let ops = Browser.RenderService.paint layoutBox
-        Browser.RenderService.translate ops
-    with ex ->
-        eprintfn "HTML render error: %s" ex.Message
-        let font = font()
-        [ Clear (Color.rgb 30uy 30uy 40uy)
-          DrawGlyphs(vec2 20.0 40.0, Text.layout font 16.0 (sprintf "Render error: %s" ex.Message), Solid Color.red) ]
-
 // =============================================================================
 // Page fetching and navigation
 // =============================================================================
@@ -1588,10 +1554,6 @@ let private findLinkHref (nodeId: Browser.MutableDom.NodeId) : string option =
     match Browser.InteractiveService.getNodeById nodeId with
     | Some node -> findLinkHrefInNode node
     | None -> None
-
-/// Fetch HTML content from a URL (HTTP) or file path (local)
-let private fetchPage (url: string) : string =
-    Browser.NetworkService.fetchString url
 
 let private fetchBytesWithContentType (url: string) =
     Browser.NetworkService.fetchBytesWithContentType url
@@ -1727,10 +1689,6 @@ let private uncheckRadioGroup (state: BrowserState) (clickedNode: Browser.Mutabl
             match Browser.InteractiveService.getNodeById peerId with
             | Some peer -> setCheckboxValue state peer false
             | None -> ()
-
-let private collectFormData (state: BrowserState) (formNode: Browser.MutableDom.DomNode) : (string * string) list =
-    let tab = getActiveTab state
-    Browser.FormDomService.collectFormData tab.FormValues formNode
 
 let private tryFindLayoutBoxByNodeId (layoutRoot: Browser.IncrementalLayout.MLayoutBox) (nodeId: Browser.MutableDom.NodeId) =
     let rec walk (box: Browser.IncrementalLayout.MLayoutBox) =
@@ -3255,18 +3213,6 @@ let run (argv: string array) =
         installJsProfilingHooks()
 
         let controlMode = argv |> Array.exists (fun a -> a = "--control")
-        let browseDispatchLifecycle =
-            match System.Environment.GetEnvironmentVariable("BROWSER_BROWSE_DISPATCH_LIFECYCLE") with
-            | "1"
-            | "true"
-            | "True"
-            | "TRUE" -> true
-            | "0"
-            | "false"
-            | "False"
-            | "FALSE" -> false
-            | _ -> true
-        state.DispatchLifecycleEvents <- browseDispatchLifecycle
         let window = App.Sim.SimWindow.SimWindow(width, height)
         try Platform.VideoDecode.init (fun () ->
                 markContentRepaintDirty (getActiveTab state))
