@@ -792,6 +792,11 @@ let private newStructuralState () =
 /// The functions generated for the entry being lowered. Reset by `buildEntryMain`.
 let mutable private structural = newStructuralState ()
 
+/// Module-level values that are integer LITERALS (`let displayBase = 0x560000000000L`): they take
+/// no slot of the module record, a read is the literal (see MODULE-LEVEL VALUES). Keyed by the
+/// negative pseudo-slot `TopValues` gives them.
+let private topConstantBodies = Dictionary<int, FSharpExpr>()
+
 /// Is this the shape of a raw scalar (no reference, no tag)?
 let private isRawScalarShape (shape: ValueShape) = isRawIntegerShape shape || shape = RawFloat64Value
 
@@ -3149,6 +3154,7 @@ and private moduleSlotSet (env: Env) (slot: int) (value: HL.Expr) : HL.Expr =
 /// Read a module-level value: its slot of the module record, and - for a scalar - the one-field
 /// cell that slot holds (see CAPTURES).
 and private topValueRead (env: Env) (v: FSharpMemberOrFunctionOrValue) (slot: int) : HL.Expr =
+    if slot < 0 then lower env topConstantBodies[slot] else
     let shape = shapeOfIn env v.FullType
     if isRawScalarShape shape then cellGetWith v.IsMutable [ shape ] 0 (moduleSlotGet env slot)
     else moduleSlotGet env slot
@@ -3163,7 +3169,7 @@ and private recordFieldsOf (e: FSharpExpr) (ty: FSharpType) =
         unsupported "record type has no definition" e |> ignore
     let ent = ty.TypeDefinition
     if DomSchema.SharedContract.isSharedRecordType ent.CompiledName then
-        unsupported (sprintf "shared DOM record '%s' (hidden-slot model, not in T3)" ent.CompiledName) e |> ignore
+        unsupported (sprintf "shared DOM record '%s' here (only construction, field get / set and identity are modelled)" ent.CompiledName) e |> ignore
     let ent, withSlots, _, _ = recordLayoutOfType ty
     ent, withSlots
 
@@ -3173,10 +3179,200 @@ and private recordLayoutOf (e: FSharpExpr) (ty: FSharpType) =
     if not ty.HasTypeDefinition then
         unsupported "record type has no definition" e |> ignore
     if DomSchema.SharedContract.isSharedRecordType ty.TypeDefinition.CompiledName then
-        unsupported (sprintf "shared DOM record '%s' (hidden-slot model, not in T3)" ty.TypeDefinition.CompiledName) e |> ignore
+        unsupported (sprintf "shared DOM record '%s' here (only construction, field get / set and identity are modelled)" ty.TypeDefinition.CompiledName) e |> ignore
     recordLayoutOfType ty
 
+// ---------------------------------------------------------------------------
+// THE SHARED DOM RECORD (experiments/fcs-renderer/SHARED-HEAP-DOM.md). A `DomNode` of the
+// document-world fixtures is not a compact record: it is the JS heap object of a DOM node, and
+// its F# fields are HIDDEN SLOTS of that object (DomSchema.recordFieldSlot), so JS code and
+// compiled F# share one pointer and one set of fields. An integer field holds an SMI (JS can read
+// it), a string or DomNode field holds the JS value. The `kind: NodeKind` field is PROJECTED onto
+// the node: its case tag and case field are hidden slots of the node too (DomSchema.NodeKind).
+// Reading `node.kind` materialises an ordinary compact NodeKind value from those slots (the value
+// is immutable, so a snapshot is exact); writing it writes the slots. Which records are shared is
+// DomSchema.SharedContract (by full name), and the NodeKind declaration is checked against the
+// tags DomSchema fixes.
+// ---------------------------------------------------------------------------
+
+and private entityFullNameOf (ent: FSharpEntity) =
+    try ent.FullName with _ -> ent.CompiledName
+
+and private isSharedDomRecordType (ty: FSharpType) =
+    let ty = ty.StripAbbreviations()
+    ty.HasTypeDefinition
+    && ty.TypeDefinition.IsFSharpRecord
+    && DomSchema.SharedContract.isSharedRecordSourceType (entityFullNameOf ty.TypeDefinition)
+
+/// The NodeKind union of a `kind` field, checked against DomSchema.NodeKind: two cases, ElementNode
+/// then TextNode, one string field each.
+and private sharedDomNodeKindCases (e: FSharpExpr) (fieldTy: FSharpType) =
+    let ty = fieldTy.StripAbbreviations()
+    let cases =
+        if ty.HasTypeDefinition && ty.TypeDefinition.IsFSharpUnion then List.ofSeq ty.TypeDefinition.UnionCases else []
+    let stringField (c: FSharpUnionCase) =
+        c.Fields.Count = 1 && shapeOfFSharpType c.Fields[0].FieldType = StringValue
+    match cases with
+    | [ element; text ] when element.Name = DomSchema.NodeKind.elementCase && text.Name = DomSchema.NodeKind.textCase
+                             && stringField element && stringField text ->
+        ty, element, text
+    | _ ->
+        unsupported (sprintf "shared DOM field '%s.%s': not the DomSchema NodeKind (ElementNode of string | TextNode of string)" DomSchema.DomNode.typeName DomSchema.DomNode.kindField) e |> ignore
+        failwith "unreachable"
+
+and private sharedDomFieldShape (e: FSharpExpr) (field: FSharpField) =
+    match shapeOfFSharpType field.FieldType with
+    | IntValue(W64, Signed) | StringValue as shape -> shape
+    | RecordValue _ as shape when isSharedDomRecordType field.FieldType -> shape
+    | UnionValue _ as shape when field.Name = DomSchema.DomNode.kindField -> shape
+    | other -> unsupported (sprintf "shared DOM field '%s' of shape %A" field.Name other) e |> ignore; other
+
+/// The JS value a shared DOM field slot holds for an F# value of `shape`.
+and private sharedDomStored (shape: ValueShape) (value: HL.Expr) =
+    match shape with
+    | IntValue(W64, Signed) -> tagForHiddenSlot "int64" value
+    | _ -> value
+
+/// A compact union value of case `case` from already-evaluated field values.
+and private newUnionFromValues (ty: FSharpType) (case: FSharpUnionCase) (values: (HL.Expr * ValueShape) list) =
+    let ent = ty.TypeDefinition
+    let tag = unionCaseTag ent case
+    let fields, slotRoots, scanned = unionCaseLayoutOf ty case
+    let elems =
+        List.zip fields values
+        |> List.sortBy (fun ((slot, _, _), _) -> slot)
+        |> List.collect (fun ((_, _, fieldShape), (value, valueShape)) -> recordFieldStoreSlots scanned fieldShape valueShape value)
+    fsharpUnionNewNamed (entityName ent) case.Name (intLit (smi tag) :: elems) slotRoots
+
+and private compactUnionFieldOf (ty: FSharpType) (case: FSharpUnionCase) (index: int) (value: HL.Expr) =
+    let fields, _, scanned = unionCaseLayoutOf ty case
+    let slot, _, fieldShape = fields[index]
+    recordFieldLoad scanned fieldShape false value slot
+
+and private sharedDomFieldGet env (e: FSharpExpr) (field: FSharpField) (target: HL.Expr) =
+    let shape = sharedDomFieldShape e field
+    if field.Name = DomSchema.DomNode.kindField then
+        let kindTy, element, text = sharedDomNodeKindCases e field.FieldType
+        let nodeId = freshIdent "dom_kind_node"
+        let node = HL.Var nodeId
+        HL.Let(
+            [ nodeId ],
+            target,
+            HL.IfRawBool(
+                rawEq (hiddenSlotGet node DomSchema.NodeKind.tagSlot) (intLit (smi DomSchema.NodeKind.elementTag)),
+                newUnionFromValues kindTy element [ hiddenSlotGet node DomSchema.NodeKind.elementTagNameSlot, StringValue ],
+                newUnionFromValues kindTy text [ hiddenSlotGet node DomSchema.NodeKind.textTextSlot, StringValue ]))
+    else
+        let raw = hiddenSlotGet target (DomSchema.recordFieldSlot DomSchema.DomNode.typeName field.Name)
+        match shape with
+        | IntValue(W64, Signed) -> untagFromHiddenSlot "int64" raw
+        | _ -> raw
+
+/// The effect of `node.<field> <- value` (also used by construction). `node` must be a variable.
+and private sharedDomFieldStore env (e: FSharpExpr) (node: HL.Expr) (field: FSharpField) (value: FSharpExpr) : HL.Expr =
+    let shape = sharedDomFieldShape e field
+    if field.Name = DomSchema.DomNode.kindField then
+        let kindTy, element, text = sharedDomNodeKindCases e field.FieldType
+        let writeCase tag (fieldSlot: int64) (payload: HL.Expr) =
+            HL.Seq(
+                hiddenSlotSet node DomSchema.NodeKind.tagSlot (intLit (smi tag)),
+                hiddenSlotSet node fieldSlot payload)
+        match stripDebugPoints value with
+        // A case constructed in place: no NodeKind object at all.
+        | NewUnionCase(_, case, [ arg ]) when case.Name = element.Name ->
+            writeCase DomSchema.NodeKind.elementTag DomSchema.NodeKind.elementTagNameSlot (lower env arg)
+        | NewUnionCase(_, case, [ arg ]) when case.Name = text.Name ->
+            writeCase DomSchema.NodeKind.textTag DomSchema.NodeKind.textTextSlot (lower env arg)
+        | _ ->
+            let kindId = freshIdent "dom_kind_value"
+            let kind = HL.Var kindId
+            HL.Let(
+                [ kindId ],
+                lower env value,
+                HL.IfRawBool(
+                    rawEq (compactUnionTag kind) (intLit (smi (unionCaseTag kindTy.TypeDefinition element))),
+                    writeCase DomSchema.NodeKind.elementTag DomSchema.NodeKind.elementTagNameSlot (compactUnionFieldOf kindTy element 0 kind),
+                    writeCase DomSchema.NodeKind.textTag DomSchema.NodeKind.textTextSlot (compactUnionFieldOf kindTy text 0 kind)))
+    else
+        hiddenSlotSet node (DomSchema.recordFieldSlot DomSchema.DomNode.typeName field.Name) (sharedDomStored shape (lower env value))
+
+/// `{ kind = ..; width = .. }` of a shared DOM record: a plain JS object, every field a hidden slot.
+and private lowerNewSharedDomRecord env (e: FSharpExpr) (ty: FSharpType) (args: FSharpExpr list) =
+    let fields = ty.StripAbbreviations().TypeDefinition.FSharpFields |> List.ofSeq
+    if fields.Length <> args.Length then
+        unsupported (sprintf "shared DOM record has %d fields but %d args" fields.Length args.Length) e
+    else
+    let objId = freshIdent "dom_record"
+    let obj = HL.Var objId
+    let stores = List.map2 (fun field arg -> sharedDomFieldStore env e obj field arg) fields args
+    HL.Let([ objId ], sharedAbiBuiltin "obj_alloc_default" [ intLit 0L ], List.foldBack emitIgnored stores obj)
+
+// ---------------------------------------------------------------------------
+// DOCUMENT-WORLD INTRINSICS. The fixtures declare a module `Native` whose functions have no
+// implementation (`failwith "offline compiler intrinsic"`); they are the experiment's boundary to
+// the JS DOM surface and the display list. A call to one is keyed on the checker's symbol: the
+// declaring entity is an F# module whose name is `Native`, and the member is one of these.
+// ---------------------------------------------------------------------------
+
+and private tryDocumentWorldNative (mfv: FSharpMemberOrFunctionOrValue) : string option =
+    match mfv.DeclaringEntity with
+    | Some ent when ent.IsFSharpModule && ent.DisplayName = "Native" ->
+        match mfv.CompiledName with
+        | "store64" | "dwIndexOf" | "dwSubstring" | "dwStringEquals" | "dwObjectStringEquals"
+        | "dwCreateElement" | "dwCreateTextNode" | "dwAppendChild" | "dwIsNull" as name -> Some name
+        | _ -> None
+    | _ -> None
+
+and private lowerDocumentWorldNative env (e: FSharpExpr) (name: string) (args: FSharpExpr list) : HL.Expr =
+    let int64Of (a: FSharpExpr) = let v = valueOf env a in coerceIntExpr W64 v.Expr v.Shape
+    let isTrueJs (value: HL.Expr) = rawEq value (intLit 5L)
+    match name, args with
+    | "store64", [ addr; value ] -> HL.Seq(HL.Store(W64, int64Of addr, int64Of value), intLit 0L)
+    | "dwIndexOf", [ source; needle; fromIndex ] ->
+        dwUntagInt (javaScriptInteropBuiltin "method_str_indexOf" [ lower env source; lower env needle; dwTaggedInt (int64Of fromIndex) ])
+    | "dwSubstring", [ source; startIndex; endIndex ] ->
+        javaScriptInteropBuiltin "method_str_substring" [ lower env source; dwTaggedInt (int64Of startIndex); dwTaggedInt (int64Of endIndex) ]
+    | "dwStringEquals", [ left; right ] -> isTrueJs (sharedAbiBuiltin "str_eq" [ lower env left; lower env right ])
+    | "dwObjectStringEquals", [ node; propertyName; expected ] ->
+        let valueId = freshIdent "dw_object_property"
+        let value = HL.Var valueId
+        let expectedId = freshIdent "dw_object_expected"
+        HL.Let(
+            [ valueId ],
+            javaScriptInteropBuiltin "obj_get_by_val" [ lower env node; lower env propertyName ],
+            HL.Let(
+                [ expectedId ],
+                lower env expected,
+                HL.IfRawBool(
+                    rawEq value (intLit (int64 Js.Value.Tagged.jsUndefined)),
+                    intLit 0L,
+                    HL.IfRawBool(
+                        rawEq value (intLit (int64 Js.Value.Tagged.jsNull)),
+                        intLit 0L,
+                        isTrueJs (sharedAbiBuiltin "str_eq" [ value; HL.Var expectedId ])))))
+    | "dwCreateElement", [ tagName ] ->
+        DomLowering.createNode DomSchema.Globals.elementPrototype 1L DomSchema.NodeKind.elementCase (lower env tagName) (stringLit "")
+    | "dwCreateTextNode", [ text ] ->
+        DomLowering.createNode DomSchema.Globals.textPrototype 3L DomSchema.NodeKind.textCase (stringLit "#text") (lower env text)
+    | "dwAppendChild", [ parent; child ] ->
+        let parentId = freshIdent "dw_parent"
+        let childId = freshIdent "dw_child"
+        HL.Let([ parentId ], lower env parent, HL.Let([ childId ], lower env child, DomLowering.appendChild (HL.Var parentId) (HL.Var childId)))
+    // An absent node link is the JS null the DOM surface stores (or undefined, or 0).
+    | "dwIsNull", [ node ] ->
+        let nodeId = freshIdent "dw_is_null"
+        let v = HL.Var nodeId
+        HL.Let(
+            [ nodeId ],
+            lower env node,
+            HL.Op(
+                IOr W64,
+                [ rawEq v (intLit (int64 Js.Value.Tagged.jsNull))
+                  HL.Op(IOr W64, [ rawEq v (intLit (int64 Js.Value.Tagged.jsUndefined)); rawEq v (intLit 0L) ]) ]))
+    | _ -> unsupported (sprintf "Native.%s with %d argument(s)" name args.Length) e
+
 and private lowerNewRecord env (e: FSharpExpr) (ty: FSharpType) (args: FSharpExpr list) =
+    if isSharedDomRecordType ty then lowerNewSharedDomRecord env e ty args else
     if ty.HasTypeDefinition && ty.TypeDefinition.IsFSharpExceptionDeclaration then lowerNewFSharpException env e ty args else
     let ent, fields, slotRoots, scanned = recordLayoutOf e ty
     if fields.Length <> args.Length then
@@ -3254,6 +3450,7 @@ and private lowerNewFSharpException env (e: FSharpExpr) (ty: FSharpType) (args: 
 and private lowerFieldGet env (e: FSharpExpr) (objOpt: FSharpExpr option) (ty: FSharpType) (field: FSharpField) =
     match objOpt with
     | None -> unsupported (sprintf "static field get '%s'" field.Name) e
+    | Some target when isSharedDomRecordType ty -> sharedDomFieldGet env e field (lower env target)
     | Some target when ty.HasTypeDefinition && ty.TypeDefinition.IsFSharpExceptionDeclaration ->
         let fields, _, scanned = fsharpExceptionLayoutOf ty
         match fields |> List.tryFind (fun (_, f, _) -> f.Name = field.Name) with
@@ -3272,6 +3469,9 @@ and private lowerFieldGet env (e: FSharpExpr) (objOpt: FSharpExpr option) (ty: F
 and private lowerFieldSet env (e: FSharpExpr) (objOpt: FSharpExpr option) (ty: FSharpType) (field: FSharpField) (value: FSharpExpr) =
     match objOpt with
     | None -> unsupported (sprintf "static field set '%s'" field.Name) e
+    | Some target when isSharedDomRecordType ty ->
+        let nodeId = freshIdent "dom_field_target"
+        HL.Let([ nodeId ], lower env target, HL.Seq(sharedDomFieldStore env e (HL.Var nodeId) field value, unitLit))
     | Some target ->
         let _, fields, _, scanned = recordLayoutOf e ty
         match fields |> List.tryFind (fun (_, f, _) -> f.Name = field.Name) with
@@ -3687,6 +3887,11 @@ and private lowerCall env (e: FSharpExpr) (objOpt: FSharpExpr option) (mfv: FSha
         | (IntValue _ | EnumValue _ | ArrayValue(IntValue(W32, Signed))), [ _ ] -> call builtin codePoints
         | shape, _ ->
             unsupported (sprintf "Rbt.Unicode.Ucd.%s with result shape %A and %d argument(s)" mfv.CompiledName shape args.Length) e
+    | None ->
+
+    // 0c. A document-world `Native.*` intrinsic (see DOCUMENT-WORLD INTRINSICS).
+    match tryDocumentWorldNative mfv with
+    | Some name -> lowerDocumentWorldNative env e name args
     | None ->
 
     // 1. A call to a corpus binding: symbol-keyed, so shadowing is a non-issue.
@@ -5613,6 +5818,21 @@ let private buildEntryMainCore (entryName: string) (args: HL.Expr list) : HL.Exp
     // not be closure-converted ("..._closbox used but not defined"): the four shaper rows. With
     // one group there is no inner and outer; a function captures one variable, the record,
     // whatever it reads; and a mutable module-level value is a slot write, not a boxed variable.
+    //
+    // An immutable value whose initialiser is an integer literal is not stored at all: every read
+    // is the literal. (Code with only such values - a display-list `render` - then needs no module
+    // record, and therefore no allocation and no runtime: the artifact path runs it bare.)
+    let isLiteralConstant (mfv: FSharpMemberOrFunctionOrValue, _, body: FSharpExpr) =
+        not mfv.IsMutable
+        && (match stripWrappers body with
+            | Const(value, ty) -> not (isNull value) && isRawIntegerShape (shapeOfFSharpType ty)
+            | _ -> false)
+    let constantValues, liveValues = liveValues |> List.partition isLiteralConstant
+    topConstantBodies.Clear()
+    constantValues
+    |> List.iteri (fun i (mfv, _, body) ->
+        env.TopValues[topKey mfv] <- -1 - i
+        topConstantBodies[-1 - i] <- body)
     liveValues |> List.iteri (fun i (mfv, _, _) -> env.TopValues[topKey mfv] <- i)
 
     // The values are lowered under the empty instantiation (they are monomorphic by
@@ -5731,11 +5951,12 @@ let private buildEntryMainCore (entryName: string) (args: HL.Expr list) : HL.Exp
     // Map functions (which read nothing but their arguments).
     let fns = (loweredFns |> Seq.map snd |> List.ofSeq) @ generated @ List.ofSeq structural.Defs
     let body = HL.LetRec(fns, tableInit initialised)
-    // Every slot of the module record is a reference (a scalar's slot holds its cell).
-    let slots = max slotCount 1
+    // Every slot of the module record is a reference (a scalar's slot holds its cell). With no
+    // slot nothing reads the record, and it is not built.
+    if slotCount = 0 then body else
     HL.Let(
         [ env.Globals ],
-        fsharpRecordNewNamed "__FSharpModule" (List.replicate slots (intLit 0L)) (List.replicate slots true),
+        fsharpRecordNewNamed "__FSharpModule" (List.replicate slotCount (intLit 0L)) (List.replicate slotCount true),
         body)
 
 /// Entry point used by Program.fs `buildHighLangEntry` (the default; see `isEnabled`). The whole
@@ -5744,3 +5965,37 @@ let private buildEntryMainCore (entryName: string) (args: HL.Expr list) : HL.Exp
 /// in the emitters the two share.
 let buildEntryMain (entryName: string) (args: HL.Expr list) : HL.Expr =
     withExactIntegerSlots (fun () -> withStructuralHooks (fun () -> buildEntryMainCore entryName args))
+
+// ---------------------------------------------------------------------------
+// The whole-file harness (Program.fs WHOLE-FILE PATHS) needs two facts about the corpus besides
+// the entry's code: which entry a file has, and its display-list constants.
+// ---------------------------------------------------------------------------
+
+let private topLevelDeclarations () =
+    let results = TypedFrontend.parseAndCheckFSharpMany (getSourcePaths ())
+    let found = ResizeArray<FSharpMemberOrFunctionOrValue * FSharpMemberOrFunctionOrValue list list * FSharpExpr>()
+    let rec collect (d: FSharpImplementationFileDeclaration) =
+        match d with
+        | FSharpImplementationFileDeclaration.Entity(_, subs) -> for s in subs do collect s
+        | FSharpImplementationFileDeclaration.MemberOrFunctionOrValue(mfv, ps, body) ->
+            if not mfv.IsCompilerGenerated then found.Add(mfv, ps, body)
+        | FSharpImplementationFileDeclaration.InitAction _ -> ()
+    for file in results.AssemblyContents.ImplementationFiles do
+        for decl in file.Declarations do collect decl
+    List.ofSeq found
+
+/// Is there a top-level function (a binding with parameters) of this name?
+let hasTopLevelFunction (name: string) =
+    topLevelDeclarations ()
+    |> List.exists (fun (mfv, ps, _) -> (mfv.CompiledName = name || mfv.DisplayName = name) && not (ps |> List.collect id |> List.isEmpty))
+
+/// The value of a top-level `let name = <int64 literal>`, if the corpus has one.
+let topLevelInt64Constant (name: string) : int64 option =
+    topLevelDeclarations ()
+    |> List.tryPick (fun (mfv, ps, body) ->
+        if mfv.DisplayName = name && (ps |> List.collect id |> List.isEmpty) then
+            match stripWrappers body with
+            | Const((:? int64 as value), _) -> Some value
+            | _ -> None
+        else None)
+

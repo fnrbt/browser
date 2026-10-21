@@ -112,7 +112,7 @@ let stringIndexValue () =
         Text = "<x>"
         Pos = 0L
     }
-    let c = box.Text.[box.Pos]
+    let c = box.Text.[int box.Pos]
     if c = '<' then 7L else 3L
 
 let listIndexValue () =

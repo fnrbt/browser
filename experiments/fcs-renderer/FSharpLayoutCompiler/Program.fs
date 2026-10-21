@@ -3970,98 +3970,11 @@ let private lowerChoiceCaseValue caseIndex arity (value: LoweredExpr) =
 let private lowerValueOptionSome value =
     lowerOptionSome value
 
-let private lowerDocumentWorldCreateNode (types: TypeShapes) prototypeGlobal nodeType kindCase tagName textValue =
-    let record, kindField, widthField, heightField = domRecordAndFields types
-    let pendingScriptSlot =
-        domNodeSlot types DomSchema.DomNode.pendingScriptField DomSchema.DomNode.pendingScriptSlot
-    let nodeId = freshIdent "document_world_node"
-    let globalId = freshIdent "document_world_global"
-    let protoId = freshIdent "document_world_proto"
-    let node = HL.Var nodeId
-    let caseTag, caseFieldSlot =
-        match kindCase with
-        | "ElementNode" ->
-            let _, caseShape = domElementCase types
-            caseShape.Tag,
-            DomSchema.unionProjectionFieldSlot record.Name kindField.Name caseShape.Name 0
-        | "TextNode" ->
-            let _, caseShape = domTextCase types
-            caseShape.Tag,
-            DomSchema.unionProjectionFieldSlot record.Name kindField.Name caseShape.Name 0
-        | _ ->
-            failwithf "Unknown document-world node kind '%s'" kindCase
-    let publicDataEffects =
-        if kindCase = "TextNode" then
-            [ dwObjectSet node DomSchema.DomNode.data textValue ]
-        else
-            []
-    let baseEffects =
-        [ dwObjectSet node "nodeType" (dwSmiLit nodeType)
-          dwObjectSet node DomSchema.DomNode.localName tagName ]
-    let hiddenEffects =
-        [ dwHiddenSet node (DomSchema.unionProjectionTagSlot record.Name kindField.Name) (dwSmiLit caseTag)
-          dwHiddenSet node caseFieldSlot (if kindCase = "TextNode" then textValue else tagName)
-          dwHiddenSet node DomSchema.DomNode.parentSlot dwJsNullLit
-          dwHiddenSet node DomSchema.DomNode.firstChildSlot dwJsNullLit
-          dwHiddenSet node DomSchema.DomNode.lastChildSlot dwJsNullLit
-          dwHiddenSet node DomSchema.DomNode.nextSiblingSlot dwJsNullLit
-          dwHiddenSet node DomSchema.DomNode.textSlot textValue
-          dwHiddenSet node DomSchema.DomNode.classNameSlot (stringLit "")
-          dwHiddenSet node DomSchema.DomNode.xSlot (dwSmiLit 0L)
-          dwHiddenSet node DomSchema.DomNode.ySlot (dwSmiLit 0L)
-          dwHiddenSet node widthField.Slot (dwSmiLit 0L)
-          dwHiddenSet node heightField.Slot (dwSmiLit 0L)
-          dwHiddenSet node DomSchema.DomNode.styleWidthSlot (dwSmiLit 0L)
-          dwHiddenSet node DomSchema.DomNode.styleHeightSlot (dwSmiLit 0L)
-          dwHiddenSet node DomSchema.DomNode.styleRSlot (dwSmiLit 0L)
-          dwHiddenSet node DomSchema.DomNode.styleGSlot (dwSmiLit 0L)
-          dwHiddenSet node DomSchema.DomNode.styleBSlot (dwSmiLit 0L)
-          dwHiddenSet node DomSchema.DomNode.inlineStyleWidthSlot (dwSmiLit 0L)
-          dwHiddenSet node DomSchema.DomNode.inlineStyleHeightSlot (dwSmiLit 0L)
-          dwHiddenSet node DomSchema.DomNode.inlineStyleRSlot (dwSmiLit 0L)
-          dwHiddenSet node DomSchema.DomNode.inlineStyleGSlot (dwSmiLit 0L)
-          dwHiddenSet node DomSchema.DomNode.inlineStyleBSlot (dwSmiLit 0L)
-          dwHiddenSet node DomSchema.DomNode.dirtySlot (dwSmiLit 1L)
-          dwHiddenSet node DomSchema.DomNode.pendingInputSlot (dwSmiLit 0L)
-          dwHiddenSet node DomSchema.DomNode.pendingFetchSlot (dwSmiLit 0L)
-          dwHiddenSet node pendingScriptSlot (stringLit "")
-          dwHiddenSet node DomSchema.DomNode.inputDispatchCountSlot (dwSmiLit 0L)
-          dwHiddenSet node DomSchema.DomNode.fetchDispatchCountSlot (dwSmiLit 0L) ]
-    let effects = baseEffects @ publicDataEffects @ hiddenEffects
-    HL.Let(
-        [globalId],
-        javaScriptInteropBuiltin "load_global_this" [],
-        HL.Let(
-            [protoId],
-            javaScriptInteropBuiltin "obj_get_by_val" [HL.Var globalId; stringLit prototypeGlobal],
-            HL.Let(
-                [nodeId],
-                javaScriptInteropBuiltin "obj_create" [HL.Var protoId],
-                dwSeqEffects effects node)))
+let private lowerDocumentWorldCreateNode (_types: TypeShapes) prototypeGlobal nodeType kindCase tagName textValue =
+    DomLowering.createNode prototypeGlobal nodeType kindCase tagName textValue
 
 let private lowerDocumentWorldAppendChild parent child =
-    let firstChild = freshIdent "document_world_first_child"
-    let lastChild = freshIdent "document_world_last_child"
-    let first = HL.Var firstChild
-    let last = HL.Var lastChild
-    let link =
-        HL.IfRawBool(
-            dwEq first dwJsNullLit,
-            dwHiddenSet parent DomSchema.DomNode.firstChildSlot child,
-            dwHiddenSet last DomSchema.DomNode.nextSiblingSlot child)
-    let effects =
-        [ link
-          dwHiddenSet parent DomSchema.DomNode.lastChildSlot child
-          dwHiddenSet parent DomSchema.DomNode.dirtySlot (dwSmiLit 1L)
-          dwHiddenSet child DomSchema.DomNode.parentSlot parent
-          dwHiddenSet child DomSchema.DomNode.nextSiblingSlot dwJsNullLit ]
-    HL.Let(
-        [firstChild],
-        hiddenSlotGet parent DomSchema.DomNode.firstChildSlot,
-        HL.Let(
-            [lastChild],
-            hiddenSlotGet parent DomSchema.DomNode.lastChildSlot,
-            dwSeqEffects effects child))
+    DomLowering.appendChild parent child
 
 let private nameEquals (left: string) (right: string) =
     left.Equals(right, StringComparison.OrdinalIgnoreCase)
@@ -20392,27 +20305,14 @@ let private buildHighLangEntry parseTree entryName args =
 let private buildHighLangEntryLegacy parseTree entryName args =
     buildHighLangEntryWith false parseTree entryName args
 
-let private initDomRootIR (types: TypeShapes) =
-    let record, kindField, widthField, heightField = domRecordAndFields types
-    let _, elementCase = domElementCase types
+let private initDomRootIR () =
     let rootId = sourceIdent "__dom_root"
     let globalId = sourceIdent "__dom_global"
     let stores =
-        [ yield sharedAbiBuiltin "hidden_slot_set" [
-                HL.Var rootId
-                intLit (DomSchema.unionProjectionTagSlot record.Name kindField.Name)
-                intLit (smi elementCase.Tag)
-            ]
-          match elementCase.Fields with
-          | tagField :: _ ->
-              yield sharedAbiBuiltin "hidden_slot_set" [
-                  HL.Var rootId
-                  intLit (DomSchema.unionProjectionFieldSlot record.Name kindField.Name elementCase.Name 0)
-                  tagForHiddenSlot tagField.TypeName (stringLit "div")
-              ]
-          | [] -> ()
-          yield sharedAbiBuiltin "hidden_slot_set" [HL.Var rootId; intLit widthField.Slot; intLit (smi 0L)]
-          yield sharedAbiBuiltin "hidden_slot_set" [HL.Var rootId; intLit heightField.Slot; intLit (smi 0L)] ]
+        [ sharedAbiBuiltin "hidden_slot_set" [ HL.Var rootId; intLit DomSchema.NodeKind.tagSlot; intLit (smi DomSchema.NodeKind.elementTag) ]
+          sharedAbiBuiltin "hidden_slot_set" [ HL.Var rootId; intLit DomSchema.NodeKind.elementTagNameSlot; stringLit "div" ]
+          sharedAbiBuiltin "hidden_slot_set" [ HL.Var rootId; intLit DomSchema.DomNode.widthSlot; intLit (smi 0L) ]
+          sharedAbiBuiltin "hidden_slot_set" [ HL.Var rootId; intLit DomSchema.DomNode.heightSlot; intLit (smi 0L) ] ]
     HL.Let(
         [globalId],
         javaScriptInteropBuiltin "load_global_this" [],
@@ -20483,11 +20383,50 @@ let private buildSharedDomApiHighLang parseTree =
             functions |> Seq.toList,
             HL.Let(
                 [rootId],
-                initDomRootIR typeShapes,
+                initDomRootIR (),
                 HL.Return [HL.FSharpCall(HL.Var(sourceIdent layoutName), [HL.Var rootId])]))
     let module' : HL.Module = { Main = main }
     HighLangOptimize.optimizeModule module'
     |> requireFSharpHighLangModule "shared-dom-api"
+
+// ---------------------------------------------------------------------------
+// WHOLE-FILE PATHS (render artifacts, the shared-DOM and document-world smokes). Each compiles
+// one input file through one entry: `render ()`, `layout node`, `documentTick body`. On the typed
+// front-end that is `TypedLower.buildEntryMain` with the entry's argument built here: unit, or
+// the DOM root object the smoke created in the JS heap. The DOM-facing entries call the JS DOM
+// surface (`Native.*`, see TypedLower DOCUMENT-WORLD INTRINSICS), so they are validated as F#
+// plus the JavaScript domain those calls lower to.
+// ---------------------------------------------------------------------------
+
+let private documentWorldSemanticValidationOptions : HL.SemanticValidationOptions =
+    { HL.fsharpSemanticValidationOptions with
+        AllowedDomains = Set.add Js.IR.SemanticDomains.JavaScriptSemantics HL.fsharpSemanticValidationOptions.AllowedDomains }
+
+let private buildTypedWholeFile (input: string) (entryName: string) (args: HL.Expr list) (allowJavaScript: bool) : HL.Module =
+    TypedLower.setSourcePaths [ Path.GetFullPath input ]
+    TypedLower.rawFloatEnabled <- useFSharpRawFloatIntrinsics
+    let module' = HighLangOptimize.optimizeModule { Main = TypedLower.buildEntryMain entryName args }
+    let context = sprintf "entry:%s" entryName
+    if allowJavaScript then { module' with Main = HL.requireSemantics documentWorldSemanticValidationOptions context module'.Main }
+    else requireFSharpHighLangModule context module'
+
+let private displayConstants () =
+    TypedLower.topLevelInt64Constant "displayBase" |> Option.defaultValue 0x560000000000L,
+    TypedLower.topLevelInt64Constant "displayBytes" |> Option.defaultValue 65536L
+
+/// `render ()` of a whole file, and the display list it writes to.
+let private buildWholeFileRender (input: string) =
+    if TypedLower.isEnabled () then
+        let module' = buildTypedWholeFile input "render" [ intLit 0L ] false
+        let displayBase, displayBytes = displayConstants ()
+        module', displayBase, displayBytes
+    else
+        buildHighLang (parseFSharp input)
+
+/// `layout node` over the object the shared-DOM-API smoke created as `globalThis.__domRoot`.
+let private buildWholeFileSharedDomApi (input: string) =
+    if TypedLower.isEnabled () then buildTypedWholeFile input "layout" [ initDomRootIR () ] true
+    else buildSharedDomApiHighLang (parseFSharp input)
 
 let private compileMachineCode (m: HL.Module) =
     let backend = X64Backend() :> IBackend
@@ -22860,8 +22799,7 @@ let private dumpLowFSharpLayoutEntrySources inputs entryName iterations filter =
 
 let private benchmarkRender input iterations =
     let sw = System.Diagnostics.Stopwatch.StartNew()
-    let parseTree = parseFSharp input
-    let hl, _, _ = buildHighLang parseTree
+    let hl, _, _ = buildWholeFileRender input
     let lowerMs = sw.ElapsedMilliseconds
     let cfg = Pipeline.compileToCfg hl
     let cfgMs = sw.ElapsedMilliseconds - lowerMs
@@ -22872,8 +22810,7 @@ let private benchmarkRender input iterations =
 
 let private benchmarkFSharpRuntime input iterations =
     let sw = System.Diagnostics.Stopwatch.StartNew()
-    let parseTree = parseFSharp input
-    let hl, displayBase, displayBytes = buildHighLang parseTree
+    let hl, displayBase, displayBytes = buildWholeFileRender input
     let lowerMs = sw.ElapsedMilliseconds
     let displayPtr =
         if displayBase > 0L && displayBytes > 0L then
@@ -23222,10 +23159,7 @@ let private compileRemoveChildMethod jit =
                 HL.Var child))
     compileDomMethod1 jit "fsharp_dom_remove_child" body
 
-let private compileAppendChildMethod jit (types: TypeShapes) =
-    let record, kindField, widthField, heightField = domRecordAndFields types
-    let _, elementCase = domElementCase types
-    let _, textCase = domTextCase types
+let private compileAppendChildMethod jit =
     let parent = generatedIdent "thisObj"
     let child = generatedIdent "arg0"
     let nodeType = generatedIdent "nodeType"
@@ -23243,18 +23177,12 @@ let private compileAppendChildMethod jit (types: TypeShapes) =
         HL.IfRawBool(
             eq (HL.Var nodeType) (intLit (smi 3L)),
             seqEffects
-                [ hiddenSet (HL.Var child) (DomSchema.unionProjectionTagSlot record.Name kindField.Name) (intLit (smi textCase.Tag))
-                  hiddenSet
-                      (HL.Var child)
-                      (DomSchema.unionProjectionFieldSlot record.Name kindField.Name textCase.Name 0)
-                      (HL.Var text) ]
+                [ hiddenSet (HL.Var child) DomSchema.NodeKind.tagSlot (intLit (smi DomSchema.NodeKind.textTag))
+                  hiddenSet (HL.Var child) DomSchema.NodeKind.textTextSlot (HL.Var text) ]
                 (intLit 0L),
             seqEffects
-                [ hiddenSet (HL.Var child) (DomSchema.unionProjectionTagSlot record.Name kindField.Name) (intLit (smi elementCase.Tag))
-                  hiddenSet
-                      (HL.Var child)
-                      (DomSchema.unionProjectionFieldSlot record.Name kindField.Name elementCase.Name 0)
-                      (HL.Var tagName) ]
+                [ hiddenSet (HL.Var child) DomSchema.NodeKind.tagSlot (intLit (smi DomSchema.NodeKind.elementTag))
+                  hiddenSet (HL.Var child) DomSchema.NodeKind.elementTagNameSlot (HL.Var tagName) ]
                 (intLit 0L))
     let effects =
         [ linkChild
@@ -23267,8 +23195,8 @@ let private compileAppendChildMethod jit (types: TypeShapes) =
           initKind
           hiddenSet (HL.Var child) DomSchema.DomNode.xSlot (intLit (smi 0L))
           hiddenSet (HL.Var child) DomSchema.DomNode.ySlot (intLit (smi 0L))
-          hiddenSet (HL.Var child) widthField.Slot (intLit (smi 0L))
-          hiddenSet (HL.Var child) heightField.Slot (intLit (smi 0L))
+          hiddenSet (HL.Var child) DomSchema.DomNode.widthSlot (intLit (smi 0L))
+          hiddenSet (HL.Var child) DomSchema.DomNode.heightSlot (intLit (smi 0L))
           hiddenSet (HL.Var child) DomSchema.DomNode.styleWidthSlot (intLit (smi 0L))
           hiddenSet (HL.Var child) DomSchema.DomNode.styleHeightSlot (intLit (smi 0L))
           hiddenSet (HL.Var child) DomSchema.DomNode.styleRSlot (intLit (smi 0L))
@@ -23300,7 +23228,7 @@ let private compileAppendChildMethod jit (types: TypeShapes) =
                                     seqEffects effects (HL.Var child))))))))
     compileDomMethod1 jit "fsharp_dom_append_child" body
 
-let private installDocumentWorldMethods jit (types: TypeShapes) bodyBits childBitsOpt =
+let private installDocumentWorldMethods jit bodyBits childBitsOpt =
     let installMethod targetBits name methodBits =
         Js.Runtime.ObjectDef.defineProperty
             targetBits
@@ -23313,7 +23241,7 @@ let private installDocumentWorldMethods jit (types: TypeShapes) bodyBits childBi
     installMethod
         bodyBits
         DomSchema.DomNode.appendChild
-        (compileAppendChildMethod jit types)
+        (compileAppendChildMethod jit)
     installMethod
         bodyBits
         DomSchema.DomNode.removeChild
@@ -23341,9 +23269,8 @@ type DocumentWorldSurface = {
     TextPrototype: int64
 }
 
-let private installDocumentWorldPrototypeSurface jit (types: TypeShapes) =
-    let pendingScriptSlot =
-        domNodeSlot types DomSchema.DomNode.pendingScriptField DomSchema.DomNode.pendingScriptSlot
+let private installDocumentWorldPrototypeSurface jit =
+    let pendingScriptSlot = DomSchema.DomNode.pendingScriptSlot
     let objectProto =
         Js.Runtime.Context.readCtx64 (int Js.Runtime.Context.ContextOffsets.ObjectProtoAddr)
     let defineProto name proto =
@@ -23376,7 +23303,7 @@ let private installDocumentWorldPrototypeSurface jit (types: TypeShapes) =
     method
         nodeProto
         DomSchema.DomNode.appendChild
-        (compileAppendChildMethod jit types)
+        (compileAppendChildMethod jit)
     method
         nodeProto
         DomSchema.DomNode.removeChild
@@ -23470,22 +23397,13 @@ let private installDocumentWorldPrototypeSurface jit (types: TypeShapes) =
         TextPrototype = textProto
     }
 
-let private initDocumentBodyIR (types: TypeShapes) =
-    let record, kindField, widthField, heightField = domRecordAndFields types
-    let _, elementCase = domElementCase types
-    let pendingScriptSlot =
-        domNodeSlot types DomSchema.DomNode.pendingScriptField DomSchema.DomNode.pendingScriptSlot
+let private initDocumentBodyIR () =
+    let pendingScriptSlot = DomSchema.DomNode.pendingScriptSlot
     let rootId = sourceIdent "__document_body"
     let globalId = sourceIdent "__document_global"
     let stores =
-        [ hiddenSet
-              (HL.Var rootId)
-              (DomSchema.unionProjectionTagSlot record.Name kindField.Name)
-              (intLit (smi elementCase.Tag))
-          hiddenSet
-              (HL.Var rootId)
-              (DomSchema.unionProjectionFieldSlot record.Name kindField.Name elementCase.Name 0)
-              (stringLit "body")
+        [ hiddenSet (HL.Var rootId) DomSchema.NodeKind.tagSlot (intLit (smi DomSchema.NodeKind.elementTag))
+          hiddenSet (HL.Var rootId) DomSchema.NodeKind.elementTagNameSlot (stringLit "body")
           hiddenSet (HL.Var rootId) DomSchema.DomNode.parentSlot jsNullLit
           hiddenSet (HL.Var rootId) DomSchema.DomNode.firstChildSlot jsNullLit
           hiddenSet (HL.Var rootId) DomSchema.DomNode.lastChildSlot jsNullLit
@@ -23494,8 +23412,8 @@ let private initDocumentBodyIR (types: TypeShapes) =
           hiddenSet (HL.Var rootId) DomSchema.DomNode.classNameSlot (stringLit "")
           hiddenSet (HL.Var rootId) DomSchema.DomNode.xSlot (intLit (smi 0L))
           hiddenSet (HL.Var rootId) DomSchema.DomNode.ySlot (intLit (smi 0L))
-          hiddenSet (HL.Var rootId) widthField.Slot (intLit (smi 0L))
-          hiddenSet (HL.Var rootId) heightField.Slot (intLit (smi 0L))
+          hiddenSet (HL.Var rootId) DomSchema.DomNode.widthSlot (intLit (smi 0L))
+          hiddenSet (HL.Var rootId) DomSchema.DomNode.heightSlot (intLit (smi 0L))
           hiddenSet (HL.Var rootId) DomSchema.DomNode.styleWidthSlot (intLit (smi 0L))
           hiddenSet (HL.Var rootId) DomSchema.DomNode.styleHeightSlot (intLit (smi 0L))
           hiddenSet (HL.Var rootId) DomSchema.DomNode.styleRSlot (intLit (smi 0L))
@@ -23652,10 +23570,23 @@ let private lowerDocumentWorld parseTree =
         |> Option.defaultValue 65536L
     HighLangOptimize.optimizeModule { Main = main }, typeShapes, displayBase, displayBytes
 
+/// `documentTick body` (or `layout body`) over the document body the smoke created.
+let private buildWholeFileDocumentWorld (input: string) =
+    if TypedLower.isEnabled () then
+        TypedLower.setSourcePaths [ Path.GetFullPath input ]
+        let entryName = if TypedLower.hasTopLevelFunction "documentTick" then "documentTick" else "layout"
+        let root =
+            javaScriptInteropBuiltin "obj_get_by_val" [ javaScriptInteropBuiltin "load_global_this" []; stringLit DomSchema.Globals.domRoot ]
+        let module' = buildTypedWholeFile input entryName [ root ] true
+        let displayBase, displayBytes = displayConstants ()
+        module', displayBase, displayBytes
+    else
+        let hl, _, displayBase, displayBytes = lowerDocumentWorld (parseFSharp input)
+        hl, displayBase, displayBytes
+
 let private benchmarkDocumentWorld input iterations =
     let sw = System.Diagnostics.Stopwatch.StartNew()
-    let parseTree = parseFSharp input
-    let hl, _, _, _ = lowerDocumentWorld parseTree
+    let hl, _, _ = buildWholeFileDocumentWorld input
     let lowerMs = sw.ElapsedMilliseconds
     // Document-world code uses JS heap builtins; initialize the runtime enough
     // for codegen to see the same builtin registry as runtime compiles.
@@ -23667,14 +23598,13 @@ let private benchmarkDocumentWorld input iterations =
     0
 
 let private runDocumentWorldSmoke input outputSvg =
-    let parseTree = parseFSharp input
-    let hl, typeShapes, displayBase, displayBytes = lowerDocumentWorld parseTree
+    let hl, displayBase, displayBytes = buildWholeFileDocumentWorld input
     let displayPtr = allocFixed displayBase displayBytes
     writeZeroes displayPtr (int displayBytes)
 
     let jit = Js.Program.ensureJitInitialized()
     let jsOne = smi 1L
-    let surface = installDocumentWorldPrototypeSurface jit typeShapes
+    let surface = installDocumentWorldPrototypeSurface jit
 
     let setupSource =
         sprintf """
@@ -23778,7 +23708,7 @@ document.__drainDeterministicFetch();
         |> Js.Compile.Compile.runWithHeapNamed "document-world-js-setup"
 
     let bodyInit =
-        runHighLangMain jit "document-world-body-init" (initDocumentBodyIR typeShapes)
+        runHighLangMain jit "document-world-body-init" (initDocumentBodyIR ())
 
     let mutateSource =
         sprintf """
@@ -24023,14 +23953,13 @@ var fetchRing = globalThis.%s;
         1
 
 let private runDocumentWorldTraceSmoke input outputSvg =
-    let parseTree = parseFSharp input
-    let hl, typeShapes, displayBase, displayBytes = lowerDocumentWorld parseTree
+    let hl, displayBase, displayBytes = buildWholeFileDocumentWorld input
     let displayPtr = allocFixed displayBase displayBytes
     writeZeroes displayPtr (int displayBytes)
 
     let jit = Js.Program.ensureJitInitialized()
     let jsOne = smi 1L
-    let surface = installDocumentWorldPrototypeSurface jit typeShapes
+    let surface = installDocumentWorldPrototypeSurface jit
     let traceChain = createTraceHostChain 73001 traceHtmlFixture
     let fetchedHtml = readTraceHostChainUtf8 traceChain
     let traceParts = extractTraceHtmlParts fetchedHtml
@@ -24135,7 +24064,7 @@ document.__drainDeterministicFetch();
         |> Js.Compile.Compile.runWithHeapNamed "document-world-trace-js-setup"
 
     let bodyInit =
-        runHighLangMain jit "document-world-trace-body-init" (initDocumentBodyIR typeShapes)
+        runHighLangMain jit "document-world-trace-body-init" (initDocumentBodyIR ())
 
     let parserSource =
         sprintf """
@@ -24350,14 +24279,13 @@ var fetchRing = globalThis.%s;
         1
 
 let private runDocumentWorldCssTraceSmoke input outputSvg =
-    let parseTree = parseFSharp input
-    let hl, typeShapes, displayBase, displayBytes = lowerDocumentWorld parseTree
+    let hl, displayBase, displayBytes = buildWholeFileDocumentWorld input
     let displayPtr = allocFixed displayBase displayBytes
     writeZeroes displayPtr (int displayBytes)
 
     let jit = Js.Program.ensureJitInitialized()
     let jsOne = smi 1L
-    let surface = installDocumentWorldPrototypeSurface jit typeShapes
+    let surface = installDocumentWorldPrototypeSurface jit
     let traceChain = createTraceHostChain 73002 traceCssHtmlFixture
     let fetchedHtml = readTraceHostChainUtf8 traceChain
 
@@ -24461,7 +24389,7 @@ document.__drainDeterministicFetch();
         |> Js.Compile.Compile.runWithHeapNamed "document-world-css-trace-js-setup"
 
     let bodyInit =
-        runHighLangMain jit "document-world-css-trace-body-init" (initDocumentBodyIR typeShapes)
+        runHighLangMain jit "document-world-css-trace-body-init" (initDocumentBodyIR ())
 
     let sourceInstall =
         sprintf """
@@ -24478,7 +24406,7 @@ document.%s.%s = %s;
     let parseTickResult = runHighLangMain jit "document-world-css-trace-fsharp-parse" hl.Main
 
     let pendingScriptSlot =
-        domNodeSlot typeShapes DomSchema.DomNode.pendingScriptField DomSchema.DomNode.pendingScriptSlot
+        DomSchema.DomNode.pendingScriptSlot
     let pendingScriptBits =
         readDomRootHiddenSlotWithHighLang
             jit
@@ -24729,8 +24657,7 @@ var pendingScriptAfter = document.%s.%s();
         1
 
 let private runSharedDomApiSmoke input =
-    let parseTree = parseFSharp input
-    let hl = buildSharedDomApiHighLang parseTree
+    let hl = buildWholeFileSharedDomApi input
     let jit = Js.Program.ensureJitInitialized()
     let jsOne = smi 1L
 
@@ -34190,15 +34117,11 @@ let render () =
             sprintf "fsharp-lowered-source-semantic-boundary-%s.fs" (Guid.NewGuid().ToString("N")))
     try
         File.WriteAllText(path, source)
-        // PINNED TO THE LEGACY FRONT-END. The fixture constructs the shared `DomNode` record, and
-        // the typed front-end refuses the shared hidden-slot record model outright (TypedLower:
-        // `unsupported "shared DOM record ..."`), so with typed as the default this check would
-        // fail loudly. It stays on the front-end that implements what it tests; it moves when the
-        // typed front-end grows the shared-DOM model, and it is a T8 Stage 2 blocker until then.
-        // (parseFSharpMany, not parseFSharp: it records the corpus, so the day this is switched to
-        // buildHighLangEntry the typed front-end sees the fixture rather than "no source files".)
+        // The fixture constructs the shared `DomNode` record: the hidden-slot object model
+        // (TypedLower THE SHARED DOM RECORD). parseFSharpMany records the corpus for the typed
+        // front-end; `render ()` takes its unit argument.
         let parseTree = parseFSharpMany [path]
-        let hl = buildHighLangEntryLegacy parseTree "render" []
+        let hl = buildHighLangEntry parseTree "render" [ intLit 0L ]
         requireFSharpSemanticBoundary "lowered-source:render" hl.Main |> ignore
         requireFSharpFrontendBoundary
             (exprContains (isBuiltinNamed "obj_alloc_default") hl.Main)
@@ -34356,8 +34279,7 @@ let main argv =
             checkFSharpLoweredSourceSemanticBoundary ()
             status
         | [| "--dump-hl"; input |] ->
-            let parseTree = parseFSharp input
-            let hl, _, _ = buildHighLang parseTree
+            let hl, _, _ = buildWholeFileRender input
             printfn "%s" (HL.prettyPrint hl.Main)
             0
         | args when args.Length >= 3 && args.[0] = "--dump-hl-entry-many" ->
@@ -34368,8 +34290,7 @@ let main argv =
             printfn "%s" (HL.prettyPrint hl.Main)
             0
         | [| "--run-shared-dom"; input |] ->
-            let parseTree = parseFSharp input
-            let hl, _, _ = buildHighLang parseTree
+            let hl, _, _ = buildWholeFileRender input
             let result = runWithRealJsRuntime "fsharp-shared-dom-lowering" hl
             printfn "shared-dom-lowering input=%s result=%d 0x%X" input result result
             if result = 1L then 0 else 1
@@ -34539,8 +34460,7 @@ let main argv =
             printDotnetCssDetails fixtureName
             0
         | [| input; output |] ->
-            let parseTree = parseFSharp input
-            let hl, displayBase, displayBytes = buildHighLang parseTree
+            let hl, displayBase, displayBytes = buildWholeFileRender input
             let code = compileMachineCode hl
             Artifact.write output displayBase displayBytes code
             printfn "compiled %s -> %s" input output

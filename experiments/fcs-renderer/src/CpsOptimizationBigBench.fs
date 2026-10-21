@@ -32,20 +32,20 @@ let abs64 value =
     if value < 0L then -value else value
 
 let mixColor seed channel =
-    let folded = (seed ^^^ (seed >>> 3L) ^^^ (channel * 97L)) &&& 255L
+    let folded = (seed ^^^ (seed >>> 3) ^^^ (channel * 97L)) &&& 255L
     clamp folded 0L 255L
 
 let packStyle r g b flags =
-    ((r &&& 255L) <<< 24L) ||| ((g &&& 255L) <<< 16L) ||| ((b &&& 255L) <<< 8L) ||| (flags &&& 255L)
+    ((r &&& 255L) <<< 24) ||| ((g &&& 255L) <<< 16) ||| ((b &&& 255L) <<< 8) ||| (flags &&& 255L)
 
 let styleR style =
-    (style >>> 24L) &&& 255L
+    (style >>> 24) &&& 255L
 
 let styleG style =
-    (style >>> 16L) &&& 255L
+    (style >>> 16) &&& 255L
 
 let styleB style =
-    (style >>> 8L) &&& 255L
+    (style >>> 8) &&& 255L
 
 let styleFlags style =
     style &&& 255L
@@ -80,7 +80,7 @@ let renderNodeRange firstIndex count originX originY stride seed style =
         let w = 18L + ((seed + i * 5L) &&& 15L)
         let h = 12L + ((seed + i * 7L) &&& 11L)
         let x = originX + col * stride + jitter
-        let y = originY + row * 27L + ((seed >>> (i &&& 7L)) &&& 5L)
+        let y = originY + row * 27L + ((seed >>> int (i &&& 7L)) &&& 5L)
         let shade =
             if (i &&& 3L) = 0L then
                 12L
@@ -151,7 +151,7 @@ let renderOverlay firstIndex seed =
     while i < 64L do
         let x = 32L + ((seed + i * 29L) % 570L)
         let y = 28L + ((seed + i * 17L) % 390L)
-        let radius = 5L + ((seed >>> (i &&& 7L)) &&& 9L)
+        let radius = 5L + ((seed >>> int (i &&& 7L)) &&& 9L)
         let size = radius * 2L + (i &&& 3L)
         emitStyledRect (firstIndex + i) x y size size overlayStyle (i - 18L)
         checksum <- checksum + x + y + size

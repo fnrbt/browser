@@ -13,7 +13,7 @@ let peek state =
     if atEnd state then
         '\000'
     else
-        state.Input.[state.Pos]
+        state.Input.[int state.Pos]
 
 let advance state =
     let c = peek state

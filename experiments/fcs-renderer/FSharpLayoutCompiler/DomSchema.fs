@@ -141,6 +141,21 @@ module DomNode =
     let getPendingScriptSource = "__getPendingScriptSource"
     let setPendingScriptSource = "__setPendingScriptSource"
 
+/// The `kind: NodeKind` field of DomNode is not a reference to a separate union object: its
+/// case tag and case fields are hidden slots of the node itself (SHARED-HEAP-DOM.md). The
+/// fixtures declare `ElementNode of tagName: string | TextNode of text: string` in that order, so
+/// the tags are the declaration indexes; a front-end checks the declaration against these.
+module NodeKind =
+    let typeName = "NodeKind"
+    let elementCase = "ElementNode"
+    let textCase = "TextNode"
+    let elementTag = 0L
+    let textTag = 1L
+    let tagSlot = unionProjectionTagSlot DomNode.typeName DomNode.kindField
+    let caseFieldSlot caseName index = unionProjectionFieldSlot DomNode.typeName DomNode.kindField caseName index
+    let elementTagNameSlot = caseFieldSlot elementCase 0
+    let textTextSlot = caseFieldSlot textCase 0
+
 module SharedContract =
     let sharedRecordSourceTypes =
         Set.ofList [

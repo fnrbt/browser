@@ -43,6 +43,7 @@
     <Compile Include="LayoutShapes.fs" />
     <Compile Include="LayoutEmit.fs" />
     <Compile Include="LayoutIntrinsics.fs" />
+    <Compile Include="DomLowering.fs" />
     <Compile Include="SymbolKeys.fs" />
     <Compile Include="TypedFrontend.fs" />
     <Compile Include="TypedLower.fs" />

@@ -47,10 +47,15 @@ module Native =
     let dwSubstring (_source: string) (_startIndex: int64) (_endIndex: int64) : string =
         failwith "offline compiler intrinsic"
 
-    let dwStringEquals (_left: string) (_right: string) : int64 =
+    let dwStringEquals (_left: string) (_right: string) : bool =
         failwith "offline compiler intrinsic"
 
-    let dwObjectStringEquals (_node: DomNode) (_propertyName: string) (_expected: string) : int64 =
+    let dwObjectStringEquals (_node: DomNode) (_propertyName: string) (_expected: string) : bool =
+        failwith "offline compiler intrinsic"
+
+    /// An absent node link (the JS null the DOM surface stores). `node = null` is not F#: a
+    /// record type has no null.
+    let dwIsNull (_node: DomNode) : bool =
         failwith "offline compiler intrinsic"
 
     let dwCreateElement (_tagName: string) : DomNode =
@@ -161,7 +166,7 @@ let applyElementStyle body node =
     0L
 
 let rec applyStyles body node =
-    if node = null then
+    if Native.dwIsNull node then
         0L
     else
         match node.kind with
@@ -172,7 +177,7 @@ let rec applyStyles body node =
             applyStyles body node.nextSibling
 
 let rec layoutChildren node index y =
-    if node = null then
+    if Native.dwIsNull node then
         index
     else
         match node.kind with
@@ -230,7 +235,7 @@ let documentTick body =
         if Native.dwStringEquals body.text "" then
             applyStyles body body.firstChild
             if body.dirty = drained then
-                if body.firstChild = null then
+                if Native.dwIsNull body.firstChild then
                     0L
                 else
                     if body.width = 0L then
@@ -240,7 +245,7 @@ let documentTick body =
             else
                 layout body
         else
-            if body.firstChild = null then
+            if Native.dwIsNull body.firstChild then
                 parseDocument body body.text
             else
                 body.text <- ""

@@ -22,7 +22,7 @@ let peek state =
     if atEnd state then
         '\000'
     else
-        state.Input.[state.Pos]
+        state.Input.[int state.Pos]
 
 let advance state =
     let c = peek state
@@ -73,7 +73,7 @@ let scanAttributeValue state =
                 state
         if peek state = '"' then
             let closeQuote = advance state
-            valueLen + openQuote - closeQuote
+            valueLen + int64 openQuote - int64 closeQuote
         else
             valueLen
     else
@@ -95,7 +95,7 @@ let scanAttribute state =
     let mutable valueLen = 0L
     if peek state = '=' then
         let equals = advance state
-        valueLen <- scanAttributeValue state + equals - equals
+        valueLen <- scanAttributeValue state + int64 equals - int64 equals
     let marker = (nameLen, valueLen)
     nameLen + valueLen
 
@@ -103,7 +103,7 @@ let scanTag state =
     let openChar = advance state
     let nameLen = scanName state
     let mutable attrCount = 0L
-    let mutable checksum = nameLen + openChar - openChar
+    let mutable checksum = nameLen + int64 openChar - int64 openChar
     while (atEnd state = false) && (peek state <> '>') && (peek state <> '/') do
         let spaces = skipWhitespace state
         let attrLen = scanAttribute state
@@ -112,16 +112,16 @@ let scanTag state =
             checksum <- checksum + attrLen + spaces - spaces
     if peek state = '/' then
         let slash = advance state
-        checksum <- checksum + slash - slash
+        checksum <- checksum + int64 slash - int64 slash
     if peek state = '>' then
         let close = advance state
-        checksum <- checksum + close - close
+        checksum <- checksum + int64 close - int64 close
     let tagStats = (nameLen, attrCount)
     checksum + attrCount
 
-let decodeNumericEntity text =
+let decodeNumericEntity (text: string) =
     try
-        if text.[0L] = '#' then 1L else 0L
+        if text.[0] = '#' then 1L else 0L
     with _ ->
         0L
 
@@ -134,7 +134,7 @@ let render () =
     let delimiters = [| '<'; '>'; '/'; '=' |]
     let mutable tagCount = 0L
     let mutable textBytes = 0L
-    let mutable checksum = delimiters.[0L] - delimiters.[0L]
+    let mutable checksum = int64 delimiters.[0] - int64 delimiters.[0]
     while atEnd state = false do
         if peek state = '<' then
             tagCount <- tagCount + 1L
