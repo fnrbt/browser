@@ -2588,182 +2588,12 @@ let private eventLoopPerfThresholdMs () =
         | true, value -> value
         | _ -> 250L
 
-let private eventLoopPerfTraceEnabled () =
-    envFlag "BROWSER_TRACE_EVENT_LOOP_PERF" || envFlag "BROWSER_TRACE_BUILTIN_PERF"
+/// Runs one labelled step of the post-script / lifecycle drain (the label names
+/// the step for the reader; the per-step perf summary was removed).
+let private runWithEventLoopLabel (_label: string) (action: unit -> 'T) : 'T = action ()
 
-let private formatEventLoopHotName bits count =
-    if bits = 0L || count = 0L then "<empty>"
-    else
-        match Js.Runtime.Builtins.tryDecodeTaggedString bits with
-        | Some name ->
-            let shown =
-                if name.Length <= 48 then name
-                else name.Substring(0, 45) + "..."
-            sprintf "%s(0x%X):%d" shown bits count
-        | None -> sprintf "0x%X:%d" bits count
-
-let private logHotEventLoopRuntimeSummary
-    (label: string)
-    (elapsedMs: int64)
-    (perfStart: Js.Runtime.Builtins.BuiltinPerfSnapshot)
-    (perfEnd: Js.Runtime.Builtins.BuiltinPerfSnapshot)
-    =
-    eprintfn
-        "[hot-event-loop] %s elapsed=%dms ops: get=%d set=%d flags=%d icSlow=%d"
-        label
-        elapsedMs
-        (perfEnd.ObjGetByName - perfStart.ObjGetByName)
-        (perfEnd.ObjSetProp - perfStart.ObjSetProp)
-        (perfEnd.ObjGetPropFlags - perfStart.ObjGetPropFlags)
-        (perfEnd.IcSlowGet - perfStart.IcSlowGet)
-    eprintfn
-        "[hot-event-loop] %s named: length g/s=%d/%d numeric g/s=%d/%d yt g/s=%d/%d scheduler g/s=%d/%d instance g/s=%d/%d initialized g/s=%d/%d"
-        label
-        (perfEnd.GetLength - perfStart.GetLength)
-        (perfEnd.SetLength - perfStart.SetLength)
-        (perfEnd.GetNumeric - perfStart.GetNumeric)
-        (perfEnd.SetNumeric - perfStart.SetNumeric)
-        (perfEnd.GetYt - perfStart.GetYt)
-        (perfEnd.SetYt - perfStart.SetYt)
-        (perfEnd.GetScheduler - perfStart.GetScheduler)
-        (perfEnd.SetScheduler - perfStart.SetScheduler)
-        (perfEnd.GetInstance - perfStart.GetInstance)
-        (perfEnd.SetInstance - perfStart.SetInstance)
-        (perfEnd.GetInitialized - perfStart.GetInitialized)
-        (perfEnd.SetInitialized - perfStart.SetInitialized)
-    eprintfn
-        "[hot-event-loop] %s keys: Reflect=%d construct=%d prototype=%d call=%d apply=%d setPrototypeOf=%d create=%d defineProperty=%d defineProperties=%d assign=%d next=%d value=%d hot=[%s | %s | %s | %s]"
-        label
-        (perfEnd.GetReflect - perfStart.GetReflect)
-        (perfEnd.GetConstruct - perfStart.GetConstruct)
-        (perfEnd.GetPrototype - perfStart.GetPrototype)
-        (perfEnd.GetCall - perfStart.GetCall)
-        (perfEnd.GetApply - perfStart.GetApply)
-        (perfEnd.GetSetPrototypeOf - perfStart.GetSetPrototypeOf)
-        (perfEnd.GetCreate - perfStart.GetCreate)
-        (perfEnd.GetDefineProperty - perfStart.GetDefineProperty)
-        (perfEnd.GetDefineProperties - perfStart.GetDefineProperties)
-        (perfEnd.GetAssign - perfStart.GetAssign)
-        (perfEnd.GetNext - perfStart.GetNext)
-        (perfEnd.GetValue - perfStart.GetValue)
-        (formatEventLoopHotName perfEnd.HotName0Bits perfEnd.HotName0Count)
-        (formatEventLoopHotName perfEnd.HotName1Bits perfEnd.HotName1Count)
-        (formatEventLoopHotName perfEnd.HotName2Bits perfEnd.HotName2Count)
-        (formatEventLoopHotName perfEnd.HotName3Bits perfEnd.HotName3Count)
-    eprintfn
-        "[hot-event-loop] %s lookupBreakdown: ic ownShape=%d ownDyn=%d protoShape=%d protoDyn=%d accessor=%d missing=%d nonOrd=%d dynGet calls=%d withMap=%d noMap=%d hits=%d probes=%d dynSet calls=%d created=%d update=%d insert=%d grow=%d probes=%d"
-        label
-        (perfEnd.IcSlowOwnShapeHit - perfStart.IcSlowOwnShapeHit)
-        (perfEnd.IcSlowOwnDynHit - perfStart.IcSlowOwnDynHit)
-        (perfEnd.IcSlowProtoShapeHit - perfStart.IcSlowProtoShapeHit)
-        (perfEnd.IcSlowProtoDynHit - perfStart.IcSlowProtoDynHit)
-        (perfEnd.IcSlowAccessorHit - perfStart.IcSlowAccessorHit)
-        (perfEnd.IcSlowMissing - perfStart.IcSlowMissing)
-        (perfEnd.IcSlowNonOrdinary - perfStart.IcSlowNonOrdinary)
-        (perfEnd.DynMapGet - perfStart.DynMapGet)
-        (perfEnd.DynMapGetWithMap - perfStart.DynMapGetWithMap)
-        (perfEnd.DynMapGetNoMap - perfStart.DynMapGetNoMap)
-        (perfEnd.DynMapGetHit - perfStart.DynMapGetHit)
-        (perfEnd.DynMapGetProbes - perfStart.DynMapGetProbes)
-        (perfEnd.DynMapSet - perfStart.DynMapSet)
-        (perfEnd.DynMapSetCreated - perfStart.DynMapSetCreated)
-        (perfEnd.DynMapSetUpdate - perfStart.DynMapSetUpdate)
-        (perfEnd.DynMapSetInsert - perfStart.DynMapSetInsert)
-        (perfEnd.DynMapSetGrow - perfStart.DynMapSetGrow)
-        (perfEnd.DynMapSetProbes - perfStart.DynMapSetProbes)
-    eprintfn
-        "[hot-event-loop] %s dynMapDetails: computedGet calls=%d cacheHit=%d ownShape=%d ownDynFallback=%d genericFallback=%d flags get=%d byCaller protoSetter=%d setFront=%d objGetPropFlags=%d descriptorRaw=%d set=%d liveCount=%d entryAt=%d hash name=%d string=%d stringEq=%d"
-        label
-        (perfEnd.ComputedDynMapGetCall - perfStart.ComputedDynMapGetCall)
-        (perfEnd.ComputedDynMapGetCacheHit - perfStart.ComputedDynMapGetCacheHit)
-        (perfEnd.ComputedDynMapGetOwnShapeHit - perfStart.ComputedDynMapGetOwnShapeHit)
-        (perfEnd.ComputedDynMapGetOwnDynFallbackHit - perfStart.ComputedDynMapGetOwnDynFallbackHit)
-        (perfEnd.ComputedDynMapGetGenericFallback - perfStart.ComputedDynMapGetGenericFallback)
-        (perfEnd.DynMapGetFlags - perfStart.DynMapGetFlags)
-        (perfEnd.DynMapGetFlagsProtoSetter - perfStart.DynMapGetFlagsProtoSetter)
-        (perfEnd.DynMapGetFlagsSetFront - perfStart.DynMapGetFlagsSetFront)
-        (perfEnd.DynMapGetFlagsObjGetPropFlags - perfStart.DynMapGetFlagsObjGetPropFlags)
-        (perfEnd.DynMapGetFlagsDescriptorRaw - perfStart.DynMapGetFlagsDescriptorRaw)
-        (perfEnd.DynMapSetFlags - perfStart.DynMapSetFlags)
-        (perfEnd.DynMapLiveCount - perfStart.DynMapLiveCount)
-        (perfEnd.DynMapEntryAt - perfStart.DynMapEntryAt)
-        (perfEnd.DynMapGetNameHash - perfStart.DynMapGetNameHash)
-        (perfEnd.DynMapGetStringHash - perfStart.DynMapGetStringHash)
-        (perfEnd.DynMapGetStringEq - perfStart.DynMapGetStringEq)
-    eprintfn
-        "[hot-event-loop] %s propertyAttrib: hasOwn calls=%d shapeSteps=%d objFlags shapeSteps=%d shapeMisses=%d icPopulate calls=%d shapeSteps=%d dynAttempts=%d dynProbes=%d setExisting calls=%d scanSteps=%d preExisting=%d crossDyn probes=%d hits=%d"
-        label
-        (perfEnd.HasOwnLookupCalls - perfStart.HasOwnLookupCalls)
-        (perfEnd.HasOwnLookupShapeScanSteps - perfStart.HasOwnLookupShapeScanSteps)
-        (perfEnd.ObjGetPropFlagsShapeScanSteps - perfStart.ObjGetPropFlagsShapeScanSteps)
-        (perfEnd.ObjGetPropFlagsShapeMisses - perfStart.ObjGetPropFlagsShapeMisses)
-        (perfEnd.ICPopulateOwnDataCalls - perfStart.ICPopulateOwnDataCalls)
-        (perfEnd.ICPopulateOwnDataShapeScanSteps - perfStart.ICPopulateOwnDataShapeScanSteps)
-        (perfEnd.ICPopulateOwnDataDynAttempts - perfStart.ICPopulateOwnDataDynAttempts)
-        (perfEnd.ICPopulateOwnDataDynProbes - perfStart.ICPopulateOwnDataDynProbes)
-        (perfEnd.ObjSetNamedExistingCalls - perfStart.ObjSetNamedExistingCalls)
-        (perfEnd.ObjSetNamedExistingShapeScanSteps - perfStart.ObjSetNamedExistingShapeScanSteps)
-        (perfEnd.ObjSetPropNamedPreExistingCalls - perfStart.ObjSetPropNamedPreExistingCalls)
-        (perfEnd.ObjSetPropNamedCrossDynProbes - perfStart.ObjSetPropNamedCrossDynProbes)
-        (perfEnd.ObjSetPropNamedCrossDynHits - perfStart.ObjSetPropNamedCrossDynHits)
-    eprintfn
-        "[hot-event-loop] %s icCache: ownData insert=%d evict=%d ownDyn insert=%d evict=%d"
-        label
-        (perfEnd.ICReadOwnDataInsert - perfStart.ICReadOwnDataInsert)
-        (perfEnd.ICReadOwnDataEvict - perfStart.ICReadOwnDataEvict)
-        (perfEnd.ICReadOwnDynInsert - perfStart.ICReadOwnDynInsert)
-        (perfEnd.ICReadOwnDynEvict - perfStart.ICReadOwnDynEvict)
-    eprintfn
-        "[hot-event-loop] %s jsIn: calls=%d object=%d nonObject=%d found=%d missing=%d key smi=%d string=%d symbol=%d other=%d"
-        label
-        (perfEnd.JsInCalls - perfStart.JsInCalls)
-        (perfEnd.JsInObject - perfStart.JsInObject)
-        (perfEnd.JsInNonObject - perfStart.JsInNonObject)
-        (perfEnd.JsInFound - perfStart.JsInFound)
-        (perfEnd.JsInMissing - perfStart.JsInMissing)
-        (perfEnd.JsInSmiKey - perfStart.JsInSmiKey)
-        (perfEnd.JsInStringKey - perfStart.JsInStringKey)
-        (perfEnd.JsInSymbolKey - perfStart.JsInSymbolKey)
-        (perfEnd.JsInOtherKey - perfStart.JsInOtherKey)
-
-let private eventLoopPerfHasPropertyActivity
-    (perfStart: Js.Runtime.Builtins.BuiltinPerfSnapshot)
-    (perfEnd: Js.Runtime.Builtins.BuiltinPerfSnapshot)
-    =
-    perfEnd.ObjGetByName <> perfStart.ObjGetByName
-    || perfEnd.ObjSetProp <> perfStart.ObjSetProp
-    || perfEnd.ObjGetPropFlags <> perfStart.ObjGetPropFlags
-    || perfEnd.IcSlowGet <> perfStart.IcSlowGet
-    || perfEnd.DynMapGet <> perfStart.DynMapGet
-    || perfEnd.DynMapSet <> perfStart.DynMapSet
-    || perfEnd.ComputedDynMapGetCall <> perfStart.ComputedDynMapGetCall
-    || perfEnd.JsInCalls <> perfStart.JsInCalls
-    || perfEnd.HasOwnLookupCalls <> perfStart.HasOwnLookupCalls
-    || perfEnd.ObjGetPropFlagsShapeScanSteps <> perfStart.ObjGetPropFlagsShapeScanSteps
-    || perfEnd.ObjSetNamedExistingCalls <> perfStart.ObjSetNamedExistingCalls
-    || perfEnd.ObjSetPropNamedPreExistingCalls <> perfStart.ObjSetPropNamedPreExistingCalls
-    || perfEnd.ICReadOwnDataInsert <> perfStart.ICReadOwnDataInsert
-    || perfEnd.ICReadOwnDynInsert <> perfStart.ICReadOwnDynInsert
-
-let private runWithEventLoopPerfSummary label (action: unit -> 'T) : 'T =
-    if eventLoopPerfTraceEnabled() then
-        let previous = Js.Runtime.Builtins.builtinPerfCountersEnabled()
-        Js.Runtime.Builtins.setBuiltinPerfCountersEnabled true
-        let perfStart = Js.Runtime.Builtins.readBuiltinPerfCounters()
-        let start = timestamp()
-        try
-            action()
-        finally
-            let elapsed = elapsedMs start
-            let perfEnd = Js.Runtime.Builtins.readBuiltinPerfCounters()
-            Js.Runtime.Builtins.setBuiltinPerfCountersEnabled previous
-            if elapsed >= eventLoopPerfThresholdMs() || eventLoopPerfHasPropertyActivity perfStart perfEnd then
-                logHotEventLoopRuntimeSummary label elapsed perfStart perfEnd
-    else
-        action()
-
-let private runRuntimeEventLoopWithPerfSummary label maxMs =
-    runWithEventLoopPerfSummary label (fun () -> runRuntimeEventLoopImpl maxMs)
+let private runRuntimeEventLoopLabelled (_label: string) maxMs =
+    runRuntimeEventLoopImpl maxMs
 
 let private drainBrowserTaskTimersWithoutPageTimers (label: string) : bool =
     if hasDueTimerKind 3 then
@@ -2813,7 +2643,7 @@ let runTickWithBudget (runtimeEventLoopBudgetMs: int) =
         runTickStage traceTick "drain-browser-events" drainBrowserEventsImpl
         runMicrotasksAfterBrowserEvents traceTick "microtask-checkpoint-after-events" sweptAsync
         drainReadyAsyncEventsWithoutTimers "pre-runtime-ready-async" |> ignore
-        runTickStage traceTick "runtime-event-loop" (fun () -> runRuntimeEventLoopWithPerfSummary "runtime-event-loop" (max 0 runtimeEventLoopBudgetMs))
+        runTickStage traceTick "runtime-event-loop" (fun () -> runRuntimeEventLoopLabelled "runtime-event-loop" (max 0 runtimeEventLoopBudgetMs))
         drainReadyAsyncEventsWithoutTimers "post-runtime-ready-async" |> ignore
         if not (timerCallbackFetchYieldActive()) then
             restoreDeferredTimerMicrotasks()
@@ -4902,219 +4732,6 @@ let private envInt64 (name: string) (defaultValue: int64) =
         | true, value -> value
         | _ -> defaultValue
 
-let private formatHotName bits count =
-    if bits = 0L || count = 0L then "<empty>"
-    else
-        match Js.Runtime.Builtins.tryDecodeTaggedString bits with
-        | Some name ->
-            let shown =
-                if name.Length <= 48 then name
-                else name.Substring(0, 45) + "..."
-            sprintf "%s(0x%X):%d" shown bits count
-        | None -> sprintf "0x%X:%d" bits count
-
-let private formatHotNameWithFt bits count ftIdx =
-    match formatHotName bits count with
-    | "<empty>" -> "<empty>"
-    | text -> sprintf "%s@ft=%d" text ftIdx
-
-let private shapeOriginDelta (perfStart: Js.Runtime.Builtins.BuiltinPerfSnapshot) (perfEnd: Js.Runtime.Builtins.BuiltinPerfSnapshot) =
-    sprintf
-        "builtin=%d catchup=%d named=%d namedOverflow=%d companion=%d companionOverflow=%d fnPrototype=%d propFlags=%d defineFlags=%d preventExt=%d"
-        (perfEnd.ShapeAllocBuiltin - perfStart.ShapeAllocBuiltin)
-        (perfEnd.ShapeAllocCatchup - perfStart.ShapeAllocCatchup)
-        (perfEnd.ShapeAllocNamedNew - perfStart.ShapeAllocNamedNew)
-        (perfEnd.ShapeAllocNamedOverflow - perfStart.ShapeAllocNamedOverflow)
-        (perfEnd.ShapeAllocCompanionNew - perfStart.ShapeAllocCompanionNew)
-        (perfEnd.ShapeAllocCompanionOverflow - perfStart.ShapeAllocCompanionOverflow)
-        (perfEnd.ShapeAllocFunctionPrototype - perfStart.ShapeAllocFunctionPrototype)
-        (perfEnd.ShapeAllocPropFlags - perfStart.ShapeAllocPropFlags)
-        (perfEnd.ShapeAllocDefinePropertyFlags - perfStart.ShapeAllocDefinePropertyFlags)
-        (perfEnd.ShapeAllocPreventExtensions - perfStart.ShapeAllocPreventExtensions)
-
-let private logHotScriptRuntimeSummary
-    (scriptIndex: int)
-    (sourceKind: string)
-    (sourceSummary: string)
-    (scriptLength: int)
-    (elapsedMs: int64)
-    (activationStart: int64)
-    (activationEnd: int64)
-    (perfStart: Js.Runtime.Builtins.BuiltinPerfSnapshot)
-    (perfEnd: Js.Runtime.Builtins.BuiltinPerfSnapshot)
-    (throwStart: int64)
-    (throwEnd: int64)
-    (typeErrorStart: int64)
-    (typeErrorEnd: int64)
-    (typeErrorAbortStart: int64)
-    (typeErrorAbortEnd: int64)
-    =
-    let source =
-        if sourceSummary.Length <= 160 then sourceSummary
-        else sourceSummary.Substring(0, 160) + "..."
-    eprintfn
-        "[browse-hot-script] script#%d kind=%s elapsed=%dms len=%d url=%s ops: activations=%d get=%d set=%d computedSet=%d flags=%d icSlow=%d throws=%d typeErrors=%d typeErrorAborts=%d"
-        scriptIndex sourceKind elapsedMs scriptLength source
-        (activationEnd - activationStart)
-        (perfEnd.ObjGetByName - perfStart.ObjGetByName)
-        (perfEnd.ObjSetProp - perfStart.ObjSetProp)
-        (perfEnd.ObjSetPropComputed - perfStart.ObjSetPropComputed)
-        (perfEnd.ObjGetPropFlags - perfStart.ObjGetPropFlags)
-        (perfEnd.IcSlowGet - perfStart.IcSlowGet)
-        (throwEnd - throwStart)
-        (typeErrorEnd - typeErrorStart)
-        (typeErrorAbortEnd - typeErrorAbortStart)
-    eprintfn
-        "[browse-hot-script] script#%d named: length g/s=%d/%d numeric g/s=%d/%d yt g/s=%d/%d scheduler g/s=%d/%d instance g/s=%d/%d initialized g/s=%d/%d"
-        scriptIndex
-        (perfEnd.GetLength - perfStart.GetLength)
-        (perfEnd.SetLength - perfStart.SetLength)
-        (perfEnd.GetNumeric - perfStart.GetNumeric)
-        (perfEnd.SetNumeric - perfStart.SetNumeric)
-        (perfEnd.GetYt - perfStart.GetYt)
-        (perfEnd.SetYt - perfStart.SetYt)
-        (perfEnd.GetScheduler - perfStart.GetScheduler)
-        (perfEnd.SetScheduler - perfStart.SetScheduler)
-        (perfEnd.GetInstance - perfStart.GetInstance)
-        (perfEnd.SetInstance - perfStart.SetInstance)
-        (perfEnd.GetInitialized - perfStart.GetInitialized)
-        (perfEnd.SetInitialized - perfStart.SetInitialized)
-    eprintfn
-        "[browse-hot-script] script#%d keys: Reflect=%d construct=%d prototype=%d call=%d apply=%d setPrototypeOf=%d create=%d defineProperty=%d defineProperties=%d assign=%d next=%d value=%d hot=[%s | %s | %s | %s]"
-        scriptIndex
-        (perfEnd.GetReflect - perfStart.GetReflect)
-        (perfEnd.GetConstruct - perfStart.GetConstruct)
-        (perfEnd.GetPrototype - perfStart.GetPrototype)
-        (perfEnd.GetCall - perfStart.GetCall)
-        (perfEnd.GetApply - perfStart.GetApply)
-        (perfEnd.GetSetPrototypeOf - perfStart.GetSetPrototypeOf)
-        (perfEnd.GetCreate - perfStart.GetCreate)
-        (perfEnd.GetDefineProperty - perfStart.GetDefineProperty)
-        (perfEnd.GetDefineProperties - perfStart.GetDefineProperties)
-        (perfEnd.GetAssign - perfStart.GetAssign)
-        (perfEnd.GetNext - perfStart.GetNext)
-        (perfEnd.GetValue - perfStart.GetValue)
-        (formatHotName perfEnd.HotName0Bits perfEnd.HotName0Count)
-        (formatHotName perfEnd.HotName1Bits perfEnd.HotName1Count)
-        (formatHotName perfEnd.HotName2Bits perfEnd.HotName2Count)
-        (formatHotName perfEnd.HotName3Bits perfEnd.HotName3Count)
-    eprintfn
-        "[browse-hot-script] script#%d shapeOrigins: %s"
-        scriptIndex
-        (shapeOriginDelta perfStart perfEnd)
-    eprintfn
-        "[browse-hot-script] script#%d lookupBreakdown: ic ownShape=%d ownDyn=%d protoShape=%d protoDyn=%d accessor=%d missing=%d nonOrd=%d dynGet calls=%d withMap=%d noMap=%d hits=%d probes=%d dynSet calls=%d created=%d update=%d insert=%d grow=%d probes=%d"
-        scriptIndex
-        (perfEnd.IcSlowOwnShapeHit - perfStart.IcSlowOwnShapeHit)
-        (perfEnd.IcSlowOwnDynHit - perfStart.IcSlowOwnDynHit)
-        (perfEnd.IcSlowProtoShapeHit - perfStart.IcSlowProtoShapeHit)
-        (perfEnd.IcSlowProtoDynHit - perfStart.IcSlowProtoDynHit)
-        (perfEnd.IcSlowAccessorHit - perfStart.IcSlowAccessorHit)
-        (perfEnd.IcSlowMissing - perfStart.IcSlowMissing)
-        (perfEnd.IcSlowNonOrdinary - perfStart.IcSlowNonOrdinary)
-        (perfEnd.DynMapGet - perfStart.DynMapGet)
-        (perfEnd.DynMapGetWithMap - perfStart.DynMapGetWithMap)
-        (perfEnd.DynMapGetNoMap - perfStart.DynMapGetNoMap)
-        (perfEnd.DynMapGetHit - perfStart.DynMapGetHit)
-        (perfEnd.DynMapGetProbes - perfStart.DynMapGetProbes)
-        (perfEnd.DynMapSet - perfStart.DynMapSet)
-        (perfEnd.DynMapSetCreated - perfStart.DynMapSetCreated)
-        (perfEnd.DynMapSetUpdate - perfStart.DynMapSetUpdate)
-        (perfEnd.DynMapSetInsert - perfStart.DynMapSetInsert)
-        (perfEnd.DynMapSetGrow - perfStart.DynMapSetGrow)
-        (perfEnd.DynMapSetProbes - perfStart.DynMapSetProbes)
-    eprintfn
-        "[browse-hot-script] script#%d dynMapDetails: computedGet calls=%d cacheHit=%d ownShape=%d ownDynFallback=%d genericFallback=%d flags get=%d byCaller protoSetter=%d setFront=%d objGetPropFlags=%d descriptorRaw=%d set=%d liveCount=%d entryAt=%d hash name=%d string=%d stringEq=%d"
-        scriptIndex
-        (perfEnd.ComputedDynMapGetCall - perfStart.ComputedDynMapGetCall)
-        (perfEnd.ComputedDynMapGetCacheHit - perfStart.ComputedDynMapGetCacheHit)
-        (perfEnd.ComputedDynMapGetOwnShapeHit - perfStart.ComputedDynMapGetOwnShapeHit)
-        (perfEnd.ComputedDynMapGetOwnDynFallbackHit - perfStart.ComputedDynMapGetOwnDynFallbackHit)
-        (perfEnd.ComputedDynMapGetGenericFallback - perfStart.ComputedDynMapGetGenericFallback)
-        (perfEnd.DynMapGetFlags - perfStart.DynMapGetFlags)
-        (perfEnd.DynMapGetFlagsProtoSetter - perfStart.DynMapGetFlagsProtoSetter)
-        (perfEnd.DynMapGetFlagsSetFront - perfStart.DynMapGetFlagsSetFront)
-        (perfEnd.DynMapGetFlagsObjGetPropFlags - perfStart.DynMapGetFlagsObjGetPropFlags)
-        (perfEnd.DynMapGetFlagsDescriptorRaw - perfStart.DynMapGetFlagsDescriptorRaw)
-        (perfEnd.DynMapSetFlags - perfStart.DynMapSetFlags)
-        (perfEnd.DynMapLiveCount - perfStart.DynMapLiveCount)
-        (perfEnd.DynMapEntryAt - perfStart.DynMapEntryAt)
-        (perfEnd.DynMapGetNameHash - perfStart.DynMapGetNameHash)
-        (perfEnd.DynMapGetStringHash - perfStart.DynMapGetStringHash)
-        (perfEnd.DynMapGetStringEq - perfStart.DynMapGetStringEq)
-    eprintfn
-        "[browse-hot-script] script#%d propertyAttrib: hasOwn calls=%d shapeSteps=%d objFlags shapeSteps=%d shapeMisses=%d icPopulate calls=%d shapeSteps=%d dynAttempts=%d dynProbes=%d setExisting calls=%d scanSteps=%d preExisting=%d crossDyn probes=%d hits=%d"
-        scriptIndex
-        (perfEnd.HasOwnLookupCalls - perfStart.HasOwnLookupCalls)
-        (perfEnd.HasOwnLookupShapeScanSteps - perfStart.HasOwnLookupShapeScanSteps)
-        (perfEnd.ObjGetPropFlagsShapeScanSteps - perfStart.ObjGetPropFlagsShapeScanSteps)
-        (perfEnd.ObjGetPropFlagsShapeMisses - perfStart.ObjGetPropFlagsShapeMisses)
-        (perfEnd.ICPopulateOwnDataCalls - perfStart.ICPopulateOwnDataCalls)
-        (perfEnd.ICPopulateOwnDataShapeScanSteps - perfStart.ICPopulateOwnDataShapeScanSteps)
-        (perfEnd.ICPopulateOwnDataDynAttempts - perfStart.ICPopulateOwnDataDynAttempts)
-        (perfEnd.ICPopulateOwnDataDynProbes - perfStart.ICPopulateOwnDataDynProbes)
-        (perfEnd.ObjSetNamedExistingCalls - perfStart.ObjSetNamedExistingCalls)
-        (perfEnd.ObjSetNamedExistingShapeScanSteps - perfStart.ObjSetNamedExistingShapeScanSteps)
-        (perfEnd.ObjSetPropNamedPreExistingCalls - perfStart.ObjSetPropNamedPreExistingCalls)
-        (perfEnd.ObjSetPropNamedCrossDynProbes - perfStart.ObjSetPropNamedCrossDynProbes)
-        (perfEnd.ObjSetPropNamedCrossDynHits - perfStart.ObjSetPropNamedCrossDynHits)
-    eprintfn
-        "[browse-hot-script] script#%d icCache: ownData insert=%d evict=%d ownDyn insert=%d evict=%d"
-        scriptIndex
-        (perfEnd.ICReadOwnDataInsert - perfStart.ICReadOwnDataInsert)
-        (perfEnd.ICReadOwnDataEvict - perfStart.ICReadOwnDataEvict)
-        (perfEnd.ICReadOwnDynInsert - perfStart.ICReadOwnDynInsert)
-        (perfEnd.ICReadOwnDynEvict - perfStart.ICReadOwnDynEvict)
-    eprintfn
-        "[browse-hot-script] script#%d jsIn: calls=%d object=%d nonObject=%d found=%d missing=%d key smi=%d string=%d symbol=%d other=%d"
-        scriptIndex
-        (perfEnd.JsInCalls - perfStart.JsInCalls)
-        (perfEnd.JsInObject - perfStart.JsInObject)
-        (perfEnd.JsInNonObject - perfStart.JsInNonObject)
-        (perfEnd.JsInFound - perfStart.JsInFound)
-        (perfEnd.JsInMissing - perfStart.JsInMissing)
-        (perfEnd.JsInSmiKey - perfStart.JsInSmiKey)
-        (perfEnd.JsInStringKey - perfStart.JsInStringKey)
-        (perfEnd.JsInSymbolKey - perfStart.JsInSymbolKey)
-        (perfEnd.JsInOtherKey - perfStart.JsInOtherKey)
-    eprintfn
-        "[browse-hot-script] script#%d flagCloneKeys: hot=[%s | %s | %s | %s]"
-        scriptIndex
-        (formatHotNameWithFt perfEnd.FlagHotName0Bits perfEnd.FlagHotName0Count perfEnd.FlagHotName0FtIdx)
-        (formatHotNameWithFt perfEnd.FlagHotName1Bits perfEnd.FlagHotName1Count perfEnd.FlagHotName1FtIdx)
-        (formatHotNameWithFt perfEnd.FlagHotName2Bits perfEnd.FlagHotName2Count perfEnd.FlagHotName2FtIdx)
-        (formatHotNameWithFt perfEnd.FlagHotName3Bits perfEnd.FlagHotName3Count perfEnd.FlagHotName3FtIdx)
-    eprintfn
-        "[browse-hot-script] script#%d dataview: getUint8 fast=%d slow=%d missThis=%d missViewSlots=%d missBuffer=%d missBufferSlots=%d missData=%d missBounds=%d lastBase=%d lastIndex=%d lastByteIndex=%d lastDataLength=%d"
-        scriptIndex
-        (perfEnd.DataViewGetUint8Fast - perfStart.DataViewGetUint8Fast)
-        (perfEnd.DataViewGetUint8Slow - perfStart.DataViewGetUint8Slow)
-        (perfEnd.DataViewGetUint8MissThis - perfStart.DataViewGetUint8MissThis)
-        (perfEnd.DataViewGetUint8MissViewSlots - perfStart.DataViewGetUint8MissViewSlots)
-        (perfEnd.DataViewGetUint8MissBuffer - perfStart.DataViewGetUint8MissBuffer)
-        (perfEnd.DataViewGetUint8MissBufferSlots - perfStart.DataViewGetUint8MissBufferSlots)
-        (perfEnd.DataViewGetUint8MissData - perfStart.DataViewGetUint8MissData)
-        (perfEnd.DataViewGetUint8MissBounds - perfStart.DataViewGetUint8MissBounds)
-        perfEnd.DataViewGetUint8LastBase
-        perfEnd.DataViewGetUint8LastIndex
-        perfEnd.DataViewGetUint8LastByteIndex
-        perfEnd.DataViewGetUint8LastDataLength
-    eprintfn
-        "[browse-hot-script] script#%d regexCompile: count=%d repeat=%d unique=%d totalLen=%d maxLen=%d maxHash=0x%X maxFlags=%d maxPipes=%d maxBcLen=%d failed=%d probes=%d top=[%s]"
-        scriptIndex
-        (perfEnd.RegexCompileCount - perfStart.RegexCompileCount)
-        (perfEnd.RegexCompileRepeatCount - perfStart.RegexCompileRepeatCount)
-        (perfEnd.RegexCompileUniqueCount - perfStart.RegexCompileUniqueCount)
-        (perfEnd.RegexCompileTotalPatternLen - perfStart.RegexCompileTotalPatternLen)
-        perfEnd.RegexCompileMaxPatternLen
-        (uint64 perfEnd.RegexCompileMaxPatternHash)
-        perfEnd.RegexCompileMaxPatternFlags
-        perfEnd.RegexCompileMaxPatternPipes
-        perfEnd.RegexCompileMaxBytecodeLen
-        (perfEnd.RegexCompileFailedCount - perfStart.RegexCompileFailedCount)
-        (perfEnd.RegexCompileProbeCount - perfStart.RegexCompileProbeCount)
-        (Js.Runtime.BuiltinRegistry.formatRegexCompileTraceTop 4)
-
 let applyInlineScripts
     (mutableRoot: Browser.MutableDom.DomNode)
     (scripts: (string * bool * string * string) list)
@@ -5140,13 +4757,11 @@ let applyInlineScripts
         let traceBrowseTiming = envEnabled "BROWSER_TRACE_BROWSE_TIMING"
         let traceShapeTransitions = envEnabled "JS_BROWSER_TRACE_SHAPE_TRANSITIONS"
         let traceJsMetrics = traceBrowseTiming || traceShapeTransitions || envEnabled "BROWSER_TRACE_JS_METRICS"
-        let traceBuiltinPerf = traceBrowseTiming && envEnabled "BROWSER_TRACE_BUILTIN_PERF"
         let traceGlobalNames =
             match System.Environment.GetEnvironmentVariable("JS_BROWSER_TRACE_GLOBALS") with
             | null | "" -> [||]
             | names ->
                 names.Split(',', StringSplitOptions.RemoveEmptyEntries ||| StringSplitOptions.TrimEntries)
-        let traceGlobalSlots = traceGlobalNames.Length > 0 && envEnabled "JS_BROWSER_TRACE_GLOBAL_SLOTS"
         let applyTiming = if traceBrowseTiming then Some (System.Diagnostics.Stopwatch.StartNew()) else None
         let logTiming stage =
             match applyTiming with
@@ -5155,10 +4770,6 @@ let applyInlineScripts
         let timestamp () = System.Diagnostics.Stopwatch.GetTimestamp()
         let elapsedMs start = (timestamp() - start) * 1000L / System.Diagnostics.Stopwatch.Frequency
         let jsApplyStart = timestamp()
-        let dynMapStats = System.Environment.GetEnvironmentVariable("JS_DYNMAP_STATS") = "1"
-        if dynMapStats then
-            Js.Runtime.Builtins.resetBuiltinPerfCounters()
-            Js.Runtime.Builtins.setBuiltinPerfCountersEnabled true
         let baselineJit = Js.Compile.Compile.useBaselineJIT || (System.Environment.GetEnvironmentVariable("JS_BASELINE_V4") = "1")
         try
             if browserDebugEnabled() then
@@ -5305,7 +4916,6 @@ let applyInlineScripts
                 | dir ->
                     Directory.CreateDirectory(dir) |> ignore
                     Some dir
-            let hotScriptThresholdMs = envInt64 "BROWSER_HOT_SCRIPT_MS" 250L
             let traceTypeErrorDiag =
                 match System.Environment.GetEnvironmentVariable("JS_BROWSER_TRACE_TYPEERROR_DIAG") with
                 | null | "" | "0" | "false" | "False" | "FALSE" -> false
@@ -5437,8 +5047,6 @@ let applyInlineScripts
                     Js.IR.LowCodeGen.resetTypeErrorDiagnostics()
                     if traceGlobalNames.Length > 0 then
                         emitJsWindowProbe (sprintf "browse-global-trace script#%d.before" i) (Array.toList traceGlobalNames)
-                        if traceGlobalSlots then
-                            eprintfn "[browse-global-slot] script#%d.before raw slot inspection disabled; JS-side descriptor probe emitted" i
                     eprintfn "[run-script#%d] start kind=%s url=%s len=%d" i sourceKind sourceSummary script.Length
                     match scriptDumpDir with
                     | Some dir ->
@@ -5447,19 +5055,6 @@ let applyInlineScripts
                         File.WriteAllText(path, script)
                         File.WriteAllText(Path.Combine(dir, sprintf "script-%02d.url" i), sourceSummary)
                     | None -> ()
-                    let traceHotScript = traceBuiltinPerf && hotScriptThresholdMs >= 0L
-                    if traceHotScript then
-                        restoreBuiltinPerfEnabled <- Some (Js.Runtime.Builtins.builtinPerfCountersEnabled())
-                        Js.Runtime.Builtins.setBuiltinPerfCountersEnabled true
-                    let perfStart =
-                        if traceHotScript then Js.Runtime.Builtins.readBuiltinPerfCounters()
-                        else Unchecked.defaultof<Js.Runtime.Builtins.BuiltinPerfSnapshot>
-                    let activationStart =
-                        if traceHotScript then Marshal.ReadInt64(Js.Runtime.FuncTable.activationCountAddress())
-                        else 0L
-                    let throwStart = if traceHotScript then Js.IR.LowCodeGen.getThrowWithUnwindCount() else 0L
-                    let typeErrorStart = if traceHotScript then Js.IR.LowCodeGen.getTypeErrorDiagCountRaw() else 0L
-                    let typeErrorAbortStart = if traceHotScript then Js.IR.LowCodeGen.getTypeErrorAbortCountRaw() else 0L
                     let scriptRunStart = timestamp()
                     let shapeBefore = if traceJsMetrics then runtimeShapeCount() else 0L
                     let transitionBefore = if traceJsMetrics then runtimeShapeTransitionCount() else 0L
@@ -5518,42 +5113,23 @@ let applyInlineScripts
                                 logShapeTransitionProfile i sourceKind sourceSummary timing.ShapeBefore timing.ShapeAfterExec timing.ShapeTransitionsBefore timing.ShapeTransitionsAfterExec
                     if traceGlobalNames.Length > 0 then
                         emitJsWindowProbe (sprintf "browse-global-trace script#%d.after" i) (Array.toList traceGlobalNames)
-                        if traceGlobalSlots then
-                            eprintfn "[browse-global-slot] script#%d.after raw slot inspection disabled; JS-side descriptor probe emitted" i
                     if traceBrowseTiming then
                         let runElapsedMs = elapsedMs scriptRunStart
                         eprintfn "[browse-timing] applyInlineScripts.script#%d.run kind=%s elapsed=%dms" i sourceKind runElapsedMs
-                        if traceHotScript && runElapsedMs >= hotScriptThresholdMs then
-                            logHotScriptRuntimeSummary
-                                i
-                                sourceKind
-                                sourceSummary
-                                script.Length
-                                runElapsedMs
-                                activationStart
-                                (Marshal.ReadInt64(Js.Runtime.FuncTable.activationCountAddress()))
-                                perfStart
-                                (Js.Runtime.Builtins.readBuiltinPerfCounters())
-                                throwStart
-                                (Js.IR.LowCodeGen.getThrowWithUnwindCount())
-                                typeErrorStart
-                                (Js.IR.LowCodeGen.getTypeErrorDiagCountRaw())
-                                typeErrorAbortStart
-                                (Js.IR.LowCodeGen.getTypeErrorAbortCountRaw())
                     logTypeErrorDiag i sourceKind sourceSummary
                     restoreBuiltinPerf()
                     eprintfn "[run-script#%d] done" i
-                    runWithEventLoopPerfSummary (sprintf "post-script#%d.console1" i) (fun () ->
+                    runWithEventLoopLabel (sprintf "post-script#%d.console1" i) (fun () ->
                         flushAndCollectConsole() |> ignore)
                     let microtaskStart = timestamp()
-                    runWithEventLoopPerfSummary (sprintf "post-script#%d.microtasks" i) (fun () ->
+                    runWithEventLoopLabel (sprintf "post-script#%d.microtasks" i) (fun () ->
                         performBridgeMicrotaskCheckpoint 1000)
                     let microtaskElapsed = elapsedMs microtaskStart
                     if traceBrowseTiming then
                         eprintfn "[browse-timing] applyInlineScripts.script#%d.microtasks elapsed=%dms" i microtaskElapsed
                     let browserTaskStart = timestamp()
                     let browserTasksDrained =
-                        runWithEventLoopPerfSummary (sprintf "post-script#%d.browserTasks" i) (fun () ->
+                        runWithEventLoopLabel (sprintf "post-script#%d.browserTasks" i) (fun () ->
                             drainBrowserTaskTimersWithoutPageTimers (sprintf "post-script#%d-browser-tasks" i))
                     if traceBrowseTiming && browserTasksDrained then
                         eprintfn "[browse-timing] applyInlineScripts.script#%d.browserTasks elapsed=%dms" i (elapsedMs browserTaskStart)
@@ -5563,7 +5139,7 @@ let applyInlineScripts
                         if traceReadyAsyncHostBuffer then Some (readHostBufferPrimitiveSnapshot()) else None
                     let readyAsyncStart = timestamp()
                     let readyAsyncDrained =
-                        runWithEventLoopPerfSummary (sprintf "post-script#%d.readyAsync" i) (fun () ->
+                        runWithEventLoopLabel (sprintf "post-script#%d.readyAsync" i) (fun () ->
                             drainReadyAsyncEventsWithoutTimers (sprintf "post-script#%d-ready-async" i))
                     let readyAsyncElapsed = elapsedMs readyAsyncStart
                     if traceBrowseTiming && readyAsyncDrained then
@@ -5589,7 +5165,7 @@ let applyInlineScripts
                     | _ -> ()
                     let processStart = timestamp()
                     let processed =
-                        runWithEventLoopPerfSummary (sprintf "post-script#%d.processMessages1" i) (fun () ->
+                        runWithEventLoopLabel (sprintf "post-script#%d.processMessages1" i) (fun () ->
                             Browser.NativeBridge.processMessages region handles)
                     let processElapsed = elapsedMs processStart
                     jsProcessMessagesMs <- jsProcessMessagesMs + processElapsed
@@ -5599,7 +5175,7 @@ let applyInlineScripts
                     // before dynamic-script discovery and downstream consumers.
                     Browser.DomCommandRing.flushIfPending ()
                     let dynamicScriptCount =
-                        runWithEventLoopPerfSummary (sprintf "post-script#%d.dynamicScripts" i) (fun () ->
+                        runWithEventLoopLabel (sprintf "post-script#%d.dynamicScripts" i) (fun () ->
                             drainQueuedDynamicScripts region handles effectivePageUrl)
                     if traceBrowseTiming && dynamicScriptCount > 0 then
                         eprintfn "[browse-timing] applyInlineScripts.script#%d.dynamicScripts count=%d" i dynamicScriptCount
@@ -5611,16 +5187,16 @@ let applyInlineScripts
                             sweepAsyncToRing() |> ignore
                             runTick()
                             let drainProcessStart = timestamp()
-                            runWithEventLoopPerfSummary (sprintf "post-script#%d.drainAsync.round%d.processMessages" i rounds) (fun () ->
+                            runWithEventLoopLabel (sprintf "post-script#%d.drainAsync.round%d.processMessages" i rounds) (fun () ->
                                 Browser.NativeBridge.processMessages region handles |> ignore)
                             jsProcessMessagesMs <- jsProcessMessagesMs + elapsedMs drainProcessStart
                             if not (hasPendingFetches()) && not (hasPendingWebSocketEvents()) then
                                 keepFiring <- false
-                    runWithEventLoopPerfSummary (sprintf "post-script#%d.console2" i) (fun () ->
+                    runWithEventLoopLabel (sprintf "post-script#%d.console2" i) (fun () ->
                         flushAndCollectConsole() |> ignore)
                     let processStart = timestamp()
                     let processed =
-                        runWithEventLoopPerfSummary (sprintf "post-script#%d.processMessages2" i) (fun () ->
+                        runWithEventLoopLabel (sprintf "post-script#%d.processMessages2" i) (fun () ->
                             Browser.NativeBridge.processMessages region handles)
                     let processElapsed = elapsedMs processStart
                     jsProcessMessagesMs <- jsProcessMessagesMs + processElapsed
@@ -5660,13 +5236,13 @@ let applyInlineScripts
                 if dispatchLifecycle then
                     let dispatchLifecyclePrimitive targetKind eventCode bubbles cancelable =
                         dispatchLifecycleEventPrimitive targetKind eventCode bubbles cancelable
-                        runWithEventLoopPerfSummary (sprintf "lifecycle.event%d.microtasks" eventCode) (fun () ->
+                        runWithEventLoopLabel (sprintf "lifecycle.event%d.microtasks" eventCode) (fun () ->
                             performBridgeMicrotaskCheckpoint 1000)
                     let runLifecycleStep (label: string) (dispatch: unit -> unit) =
-                        runWithEventLoopPerfSummary (sprintf "lifecycle.%s.readyAsync" label) (fun () ->
+                        runWithEventLoopLabel (sprintf "lifecycle.%s.readyAsync" label) (fun () ->
                             drainReadyAsyncEventsWithoutTimers (sprintf "lifecycle.%s.ready-async" label) |> ignore)
                         if traceLifecycle || baselineJit then eprintfn "[bridge-lifecycle] step %s start" label
-                        runWithEventLoopPerfSummary (sprintf "lifecycle.%s.dispatch" label) dispatch
+                        runWithEventLoopLabel (sprintf "lifecycle.%s.dispatch" label) dispatch
                         if traceLifecycle || baselineJit then eprintfn "[bridge-lifecycle] step %s done" label
                     if traceLifecycle then eprintfn "[bridge-lifecycle] dispatch start"
                     runLifecycleStep "script-load-dpj" (fun () -> dispatchLifecyclePrimitive 2 1 false false)
@@ -5680,11 +5256,11 @@ let applyInlineScripts
                 else
                     setBridgeDocumentReadyState "interactive"
                     setBridgeDocumentReadyState "complete"
-                runWithEventLoopPerfSummary "lifecycle.console1" (fun () ->
+                runWithEventLoopLabel "lifecycle.console1" (fun () ->
                     flushAndCollectConsole() |> ignore)
                 let processStart = timestamp()
                 let processed =
-                    runWithEventLoopPerfSummary "lifecycle.processMessages" (fun () ->
+                    runWithEventLoopLabel "lifecycle.processMessages" (fun () ->
                         Browser.NativeBridge.processMessages region handles)
                 let processElapsed = elapsedMs processStart
                 jsProcessMessagesMs <- jsProcessMessagesMs + processElapsed
@@ -5713,12 +5289,12 @@ let applyInlineScripts
                         sweepAsyncToRing() |> ignore
                         if traceLifecycle then eprintfn "[bridge-lifecycle] drain round %d sweep done pending=%s" rounds (pendingWorkSummary())
                         if traceLifecycle then eprintfn "[bridge-lifecycle] drain round %d tick start pending=%s" rounds (pendingWorkSummary())
-                        runWithEventLoopPerfSummary (sprintf "lifecycle.round%d.tick" rounds) (fun () ->
+                        runWithEventLoopLabel (sprintf "lifecycle.round%d.tick" rounds) (fun () ->
                             runTick())
                         if traceLifecycle then eprintfn "[bridge-lifecycle] drain round %d tick done pending=%s" rounds (pendingWorkSummary())
                         let processStart = timestamp()
                         let processed =
-                            runWithEventLoopPerfSummary (sprintf "lifecycle.round%d.processMessages" rounds) (fun () ->
+                            runWithEventLoopLabel (sprintf "lifecycle.round%d.processMessages" rounds) (fun () ->
                                 Browser.NativeBridge.processMessages region handles)
                         let processElapsed = elapsedMs processStart
                         jsProcessMessagesMs <- jsProcessMessagesMs + processElapsed
@@ -5726,11 +5302,11 @@ let applyInlineScripts
                             eprintfn "[browse-timing] applyInlineScripts.lifecycle.round%d.processMessages count=%d elapsed=%dms" rounds processed processElapsed
                         if not (hasPendingFetches()) && not (hasPendingWebSocketEvents()) && not (hasDueTimers()) then
                             keepFiring <- false
-                runWithEventLoopPerfSummary "lifecycle.console2" (fun () ->
+                runWithEventLoopLabel "lifecycle.console2" (fun () ->
                     flushAndCollectConsole() |> ignore)
                 let processStart = timestamp()
                 let processed =
-                    runWithEventLoopPerfSummary "lifecycle.final.processMessages" (fun () ->
+                    runWithEventLoopLabel "lifecycle.final.processMessages" (fun () ->
                         Browser.NativeBridge.processMessages region handles)
                 let processElapsed = elapsedMs processStart
                 jsProcessMessagesMs <- jsProcessMessagesMs + processElapsed
@@ -5739,45 +5315,6 @@ let applyInlineScripts
                     eprintfn "[browse-timing] applyInlineScripts.final.processMessages count=%d elapsed=%dms" processed processElapsed
             with ex ->
                 eprintfn "[js-bridge] lifecycle dispatch error: %s" ex.Message
-            if dynMapStats then
-                try
-                    let c = Js.Runtime.Builtins.readBuiltinPerfCounters()
-                    let r (a: int64) (b: int64) = if b = 0L then 0.0 else float a / float b
-                    eprintfn "[dynmap-stats] created=%d totalInserts=%d grows=%d | avgSize=%.2f growsPerMap=%.3f || gets=%d hits=%d hitRate=%.3f probesPerGet=%.2f || internFrac=%.3f (nameHash=%d strHash=%d) strEqPerGet=%.3f (strEq=%d) || enumEntryAt=%d liveCountCalls=%d"
-                        c.DynMapSetCreated c.DynMapSetInsert c.DynMapSetGrow
-                        (r c.DynMapSetInsert c.DynMapSetCreated) (r c.DynMapSetGrow c.DynMapSetCreated)
-                        c.DynMapGet c.DynMapGetHit (r c.DynMapGetHit c.DynMapGet) (r c.DynMapGetProbes c.DynMapGet)
-                        (r c.DynMapGetNameHash (c.DynMapGetNameHash + c.DynMapGetStringHash)) c.DynMapGetNameHash c.DynMapGetStringHash
-                        (r c.DynMapGetStringEq c.DynMapGet) c.DynMapGetStringEq
-                        c.DynMapEntryAt c.DynMapLiveCount
-                    // Clustering: how many distinct object classes are these maps really?
-                    eprintfn "[dynmap-cluster] distinctKeysets=%d distinctKeys(universe)=%d | keysetsPerMap=%.4f keysPerInsert=%.4f mapsPerKeyset=%.1f"
-                        c.DynDistinctKeysets c.DynDistinctKeys
-                        (r c.DynDistinctKeysets c.DynMapSetCreated) (r c.DynDistinctKeys c.DynMapSetInsert)
-                        (r c.DynMapSetCreated c.DynDistinctKeysets)
-                    // Reuse on the non-canonical (stringHash) get path: object-reuse
-                    // (memoize-on-string pays) vs content-reuse-via-fresh-objects
-                    // (canonicalize-on-write pays). Denominator = DynMapGetStringHash.
-                    eprintfn "[dynmap-reuse] stringHashGets=%d | objReuse(ref)=%d rate=%.3f | contentReuse(hash)=%d rate=%.3f"
-                        c.DynMapGetStringHash
-                        c.DynGetKeyRefRepeat (r c.DynGetKeyRefRepeat c.DynMapGetStringHash)
-                        c.DynGetKeyContentRepeat (r c.DynGetKeyContentRepeat c.DynMapGetStringHash)
-                    // Insert-traffic key-length histogram: short=minified app/component,
-                    // long=framework/config/DOM. Weighted by write volume.
-                    let lenTot = c.DynInsLen2 + c.DynInsLen4 + c.DynInsLen8 + c.DynInsLen16 + c.DynInsLen17
-                    eprintfn "[dynmap-keylen] inserts=%d | len<=2=%d(%.2f) 3-4=%d(%.2f) 5-8=%d(%.2f) 9-16=%d(%.2f) >=17=%d(%.2f)"
-                        lenTot
-                        c.DynInsLen2 (r c.DynInsLen2 lenTot) c.DynInsLen4 (r c.DynInsLen4 lenTot)
-                        c.DynInsLen8 (r c.DynInsLen8 lenTot) c.DynInsLen16 (r c.DynInsLen16 lenTot)
-                        c.DynInsLen17 (r c.DynInsLen17 lenTot)
-                    Js.Runtime.Builtins.measureShapeBloat()
-                    // Traffic-weighted key sample (every 640th insert) — populations in
-                    // proportion to write volume (repeats = dominance).
-                    let sample = Js.Runtime.Builtins.readDynKeySampleStrings()
-                    eprintfn "[dynmap-keysample] n=%d :: %s"
-                        (List.length sample)
-                        (String.concat " | " (sample |> List.truncate 160))
-                with ex -> eprintfn "[dynmap-stats-ERROR] %s" ex.Message
             if traceJsMetrics then
                 let totalMs =
                     match applyTiming with
@@ -5825,11 +5362,8 @@ let applyInlineScripts
             if System.Environment.GetEnvironmentVariable("JS_BUILTIN_COUNTERS") = "1" then
                 try
                     let c = Js.Runtime.Builtins.readBuiltinPerfCounters()
-                    let dec b = if b = 0L then "<none>" else try Js.Program.valueBitsToStringPublic b with _ -> sprintf "0x%X" b
-                    eprintfn "[yt builtin-counters] icSlowGet=%d objGetByName=%d objSetProp=%d getLength=%d hot=[%s=%d %s=%d %s=%d %s=%d]"
-                        c.IcSlowGet c.ObjGetByName c.ObjSetProp c.GetLength
-                        (dec c.HotName0Bits) c.HotName0Count (dec c.HotName1Bits) c.HotName1Count
-                        (dec c.HotName2Bits) c.HotName2Count (dec c.HotName3Bits) c.HotName3Count
+                    eprintfn "[builtin-counters] icSlowGet=%d objGetByName=%d objSetProp=%d"
+                        c.IcSlowGet c.ObjGetByName c.ObjSetProp
                 with _ -> ()
             Some { Region = region; Handles = handles; Context = pageContext }
         with ex ->

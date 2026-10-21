@@ -3129,11 +3129,8 @@ let private installJsProfilingHooks () =
         System.AppDomain.CurrentDomain.ProcessExit.Add(fun _ ->
             try
                 let c = Js.Runtime.Builtins.readBuiltinPerfCounters()
-                let dec b = if b = 0L then "<none>" else try Js.Program.valueBitsToStringPublic b with _ -> sprintf "0x%X" b
-                eprintfn "[browse builtin-counters] icSlowGet=%d objGetByName=%d objSetProp=%d getLength=%d hotNames=[%s=%d %s=%d %s=%d %s=%d]"
-                    c.IcSlowGet c.ObjGetByName c.ObjSetProp c.GetLength
-                    (dec c.HotName0Bits) c.HotName0Count (dec c.HotName1Bits) c.HotName1Count
-                    (dec c.HotName2Bits) c.HotName2Count (dec c.HotName3Bits) c.HotName3Count
+                eprintfn "[builtin-counters] icSlowGet=%d objGetByName=%d objSetProp=%d"
+                    c.IcSlowGet c.ObjGetByName c.ObjSetProp
             with _ -> ())
 
 let run (argv: string array) =
