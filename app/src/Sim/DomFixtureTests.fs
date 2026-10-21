@@ -162,21 +162,16 @@ let private runModernQuoteDomFixture fixture script hostAction =
     App.BrowserDomBridge.setStyleContext stylesheet (Some root)
     let bridge = App.BrowserDomBridge.installModernDomCoreForTest root
 
-    let prevStrict = System.Environment.GetEnvironmentVariable("JS_MANAGED_BOUNDARY_STRICT")
-    try
-        System.Environment.SetEnvironmentVariable("JS_MANAGED_BOUNDARY_STRICT", "1")
-        Js.Program.runPageScriptForEffects script
-        // DOM mutations are batched in the command ring; the browser applies them
-        // at script completion (and before layout). This harness runs the script
-        // directly, so it has to do the same before anything reads the tree.
+    Js.Program.runPageScriptForEffects script
+    // DOM mutations are batched in the command ring; the browser applies them
+    // at script completion (and before layout). This harness runs the script
+    // directly, so it has to do the same before anything reads the tree.
+    Browser.DomCommandRing.flushIfPending ()
+    match hostAction with
+    | Some action ->
+        action bridge root
         Browser.DomCommandRing.flushIfPending ()
-        match hostAction with
-        | Some action ->
-            action bridge root
-            Browser.DomCommandRing.flushIfPending ()
-        | None -> ()
-    finally
-        System.Environment.SetEnvironmentVariable("JS_MANAGED_BOUNDARY_STRICT", prevStrict)
+    | None -> ()
 
     let fb = renderMutableRoot fixture.Html fixture.Width fixture.Height root
     { Root = root; Framebuffer = fb }
@@ -191,13 +186,8 @@ let private runThinDomFixture fixture script (action: App.BrowserDomBridge.PageJ
     let bridge = App.BrowserDomBridge.installModernDomCoreForTest root
     installThin root factory
 
-    let prevStrict = System.Environment.GetEnvironmentVariable("JS_MANAGED_BOUNDARY_STRICT")
-    try
-        System.Environment.SetEnvironmentVariable("JS_MANAGED_BOUNDARY_STRICT", "1")
-        Js.Program.runPageScriptForEffects script
-        action bridge root
-    finally
-        System.Environment.SetEnvironmentVariable("JS_MANAGED_BOUNDARY_STRICT", prevStrict)
+    Js.Program.runPageScriptForEffects script
+    action bridge root
 
     let fb = renderMutableRoot fixture.Html fixture.Width fixture.Height root
     { Root = root; Framebuffer = fb }

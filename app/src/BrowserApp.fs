@@ -780,8 +780,6 @@ let private loadContent (state: BrowserState) (baseUrl: string) (html: string) =
             |> Seq.choose (fun (script, isModule, _sourceUrl, _attrs) ->
                 if isModule then None else Some script))
         logLoadStage "preparseScripts"
-        if System.Environment.GetEnvironmentVariable("JS_BRIDGE_DEBUG") = "1" then
-            eprintfn "[js-bridge] scripts found: %d (from %d entries)" scripts.Length scriptEntries.Length
         let dom, quirksMode = Browser.DomService.parseHtmlWithQuirks html
         let factory = Browser.MutableDomService.createFactory()
         let mutableRoot = Browser.MutableDomService.fromDomNode factory dom

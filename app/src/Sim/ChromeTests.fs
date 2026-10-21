@@ -1954,64 +1954,59 @@ let private testModernDomCoreQuoteLangOnly () =
         let mutableRoot = Browser.MutableDomService.fromDomNode factory dom
         App.BrowserDomBridge.installModernDomCoreForTest mutableRoot |> ignore
 
-        let prevStrict = System.Environment.GetEnvironmentVariable("JS_MANAGED_BOUNDARY_STRICT")
-        try
-            System.Environment.SetEnvironmentVariable("JS_MANAGED_BOUNDARY_STRICT", "1")
-            Js.Program.runPageScriptForEffects """
-                var root = document.getElementById('root');
-                var rootAgain = document.querySelector('#root');
-                if (root !== rootAgain) throw new Error('root identity failed');
+        Js.Program.runPageScriptForEffects """
+            var root = document.getElementById('root');
+            var rootAgain = document.querySelector('#root');
+            if (root !== rootAgain) throw new Error('root identity failed');
 
-                var made = document.createElement('div');
-                made.setAttribute('id', 'modern-child');
-                made.setAttribute('class', 'alpha beta');
-                made.setAttribute('data-modern', 'yes');
-                made.appendChild(document.createTextNode('from-text-node'));
-                made.appendChild(document.createTextNode(' + child'));
-                root.appendChild(made);
+            var made = document.createElement('div');
+            made.setAttribute('id', 'modern-child');
+            made.setAttribute('class', 'alpha beta');
+            made.setAttribute('data-modern', 'yes');
+            made.appendChild(document.createTextNode('from-text-node'));
+            made.appendChild(document.createTextNode(' + child'));
+            root.appendChild(made);
 
-                var byElement = root.querySelector('#modern-child');
-                if (byElement !== made) throw new Error('element identity failed');
-                if (document.body !== document.body) throw new Error('body identity failed');
-                if (document.head !== document.head) throw new Error('head identity failed');
-                if (document.documentElement !== document.documentElement) throw new Error('documentElement identity failed');
-                if (document.scrollingElement !== document.documentElement) throw new Error('scrollingElement identity failed');
-                if (root.parentElement !== document.body) throw new Error('parentElement failed');
-                if (!root.isConnected || !document.documentElement.isConnected) throw new Error('isConnected failed');
-                var typeText = document.createTextNode('type text');
-                var typeComment = document.createComment('type comment');
-                var typeFragment = document.createDocumentFragment();
-                if (document.nodeType !== Node.DOCUMENT_NODE) throw new Error('document nodeType failed');
-                if (root.nodeType !== Node.ELEMENT_NODE || made.nodeType !== Node.ELEMENT_NODE) throw new Error('element nodeType failed');
-                if (typeText.nodeType !== Node.TEXT_NODE || typeComment.nodeType !== Node.COMMENT_NODE || typeFragment.nodeType !== Node.DOCUMENT_FRAGMENT_NODE) throw new Error('created nodeType failed');
-                if (Object.prototype.hasOwnProperty.call(made, '__qlHostHandle')) throw new Error('host handle leaked');
-                if (Object.prototype.hasOwnProperty.call(document, '__qlDomNodeType')) throw new Error('node type leaked');
-                if (!('appendChild' in made) || !('setAttribute' in made) || !('id' in made) || !('childNodes' in made)) throw new Error('prototype DOM surface missing');
-                if (Object.prototype.hasOwnProperty.call(made, 'appendChild')) throw new Error('appendChild materialized on wrapper');
-                if (Object.prototype.hasOwnProperty.call(made, 'setAttribute')) throw new Error('setAttribute materialized on wrapper');
-                if (Object.prototype.hasOwnProperty.call(made, 'id')) throw new Error('id accessor materialized on wrapper');
-                if (Object.prototype.hasOwnProperty.call(made, 'childNodes')) throw new Error('childNodes accessor materialized on wrapper');
-                if (made.appendChild !== Node.prototype.appendChild) throw new Error('appendChild not inherited from Node.prototype');
-                if (made.setAttribute !== Element.prototype.setAttribute) throw new Error('setAttribute not inherited from Element.prototype');
-                if (made.setAttributeNS !== Element.prototype.setAttributeNS) throw new Error('setAttributeNS not inherited from Element.prototype');
-                var video = document.createElement('video');
-                if (Object.prototype.hasOwnProperty.call(video, 'play')) throw new Error('play materialized on wrapper');
-                if (!Object.prototype.hasOwnProperty.call(video, 'paused')) throw new Error('media state not materialized on wrapper');
-                if (typeof video.play !== 'function' || video.play !== Element.prototype.play) throw new Error('media method not inherited from prototype');
-                var svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
-                var use = document.createElementNS('http://www.w3.org/2000/svg', 'use');
-                if (!(svg instanceof SVGElement) || !(svg instanceof Element)) throw new Error('svg prototype chain failed');
-                if (String(svg.namespaceURI) !== 'http://www.w3.org/2000/svg') throw new Error('svg namespaceURI failed');
-                svg.appendChild(use);
-                use.setAttributeNS('http://www.w3.org/1999/xlink', 'xlink:href', '#shape');
-                if (use.getAttribute('href') !== '#shape') throw new Error('setAttributeNS local storage failed');
-                if (use.getAttributeNS('http://www.w3.org/1999/xlink', 'href') !== '#shape') throw new Error('getAttributeNS failed');
-                if (!use.hasAttributeNS('http://www.w3.org/1999/xlink', 'href')) throw new Error('hasAttributeNS failed');
-                use.removeAttributeNS('http://www.w3.org/1999/xlink', 'href');
-                if (use.getAttribute('href') !== null) throw new Error('removeAttributeNS failed');
-            """
-        finally
-            System.Environment.SetEnvironmentVariable("JS_MANAGED_BOUNDARY_STRICT", prevStrict)
+            var byElement = root.querySelector('#modern-child');
+            if (byElement !== made) throw new Error('element identity failed');
+            if (document.body !== document.body) throw new Error('body identity failed');
+            if (document.head !== document.head) throw new Error('head identity failed');
+            if (document.documentElement !== document.documentElement) throw new Error('documentElement identity failed');
+            if (document.scrollingElement !== document.documentElement) throw new Error('scrollingElement identity failed');
+            if (root.parentElement !== document.body) throw new Error('parentElement failed');
+            if (!root.isConnected || !document.documentElement.isConnected) throw new Error('isConnected failed');
+            var typeText = document.createTextNode('type text');
+            var typeComment = document.createComment('type comment');
+            var typeFragment = document.createDocumentFragment();
+            if (document.nodeType !== Node.DOCUMENT_NODE) throw new Error('document nodeType failed');
+            if (root.nodeType !== Node.ELEMENT_NODE || made.nodeType !== Node.ELEMENT_NODE) throw new Error('element nodeType failed');
+            if (typeText.nodeType !== Node.TEXT_NODE || typeComment.nodeType !== Node.COMMENT_NODE || typeFragment.nodeType !== Node.DOCUMENT_FRAGMENT_NODE) throw new Error('created nodeType failed');
+            if (Object.prototype.hasOwnProperty.call(made, '__qlHostHandle')) throw new Error('host handle leaked');
+            if (Object.prototype.hasOwnProperty.call(document, '__qlDomNodeType')) throw new Error('node type leaked');
+            if (!('appendChild' in made) || !('setAttribute' in made) || !('id' in made) || !('childNodes' in made)) throw new Error('prototype DOM surface missing');
+            if (Object.prototype.hasOwnProperty.call(made, 'appendChild')) throw new Error('appendChild materialized on wrapper');
+            if (Object.prototype.hasOwnProperty.call(made, 'setAttribute')) throw new Error('setAttribute materialized on wrapper');
+            if (Object.prototype.hasOwnProperty.call(made, 'id')) throw new Error('id accessor materialized on wrapper');
+            if (Object.prototype.hasOwnProperty.call(made, 'childNodes')) throw new Error('childNodes accessor materialized on wrapper');
+            if (made.appendChild !== Node.prototype.appendChild) throw new Error('appendChild not inherited from Node.prototype');
+            if (made.setAttribute !== Element.prototype.setAttribute) throw new Error('setAttribute not inherited from Element.prototype');
+            if (made.setAttributeNS !== Element.prototype.setAttributeNS) throw new Error('setAttributeNS not inherited from Element.prototype');
+            var video = document.createElement('video');
+            if (Object.prototype.hasOwnProperty.call(video, 'play')) throw new Error('play materialized on wrapper');
+            if (!Object.prototype.hasOwnProperty.call(video, 'paused')) throw new Error('media state not materialized on wrapper');
+            if (typeof video.play !== 'function' || video.play !== Element.prototype.play) throw new Error('media method not inherited from prototype');
+            var svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+            var use = document.createElementNS('http://www.w3.org/2000/svg', 'use');
+            if (!(svg instanceof SVGElement) || !(svg instanceof Element)) throw new Error('svg prototype chain failed');
+            if (String(svg.namespaceURI) !== 'http://www.w3.org/2000/svg') throw new Error('svg namespaceURI failed');
+            svg.appendChild(use);
+            use.setAttributeNS('http://www.w3.org/1999/xlink', 'xlink:href', '#shape');
+            if (use.getAttribute('href') !== '#shape') throw new Error('setAttributeNS local storage failed');
+            if (use.getAttributeNS('http://www.w3.org/1999/xlink', 'href') !== '#shape') throw new Error('getAttributeNS failed');
+            if (!use.hasAttributeNS('http://www.w3.org/1999/xlink', 'href')) throw new Error('hasAttributeNS failed');
+            use.removeAttributeNS('http://www.w3.org/1999/xlink', 'href');
+            if (use.getAttribute('href') !== null) throw new Error('removeAttributeNS failed');
+        """
 
         let child = Browser.MutableDomService.getElementById mutableRoot "modern-child"
         match child with
@@ -2036,90 +2031,85 @@ let private testModernDomMutationBufferChainPayloadsOnly () =
         let mutableRoot = Browser.MutableDomService.fromDomNode factory dom
         App.BrowserDomBridge.installModernDomCoreForTest mutableRoot |> ignore
 
-        let prevStrict = System.Environment.GetEnvironmentVariable("JS_MANAGED_BOUNDARY_STRICT")
-        try
-            System.Environment.SetEnvironmentVariable("JS_MANAGED_BOUNDARY_STRICT", "1")
-            Js.Program.runPageScriptForEffects """
-                var root = document.getElementById('root');
-                var large = '';
-                for (var i = 0; i < 4000; i = i + 1) large = large + '\u03A9\u03A9\u03A9\u03A9\u03A9\u03A9\u03A9\u03A9\u03A9\u03A9';
-                large = large + 'Z';
+        Js.Program.runPageScriptForEffects """
+            var root = document.getElementById('root');
+            var large = '';
+            for (var i = 0; i < 4000; i = i + 1) large = large + '\u03A9\u03A9\u03A9\u03A9\u03A9\u03A9\u03A9\u03A9\u03A9\u03A9';
+            large = large + 'Z';
 
-                var attrTarget = document.createElement('div');
-                attrTarget.id = 'chain-attr';
-                root.appendChild(attrTarget);
-                attrTarget.setAttribute('data-large', large);
-                attrTarget.setAttribute('data-remove', 'gone');
-                attrTarget.removeAttribute('data-remove');
-                attrTarget.classList.add('one');
-                attrTarget.classList.add('two');
-                attrTarget.classList.remove('one');
-                var toggledOn = attrTarget.classList.toggle('three');
-                var toggledOff = attrTarget.classList.toggle('two');
-                attrTarget.setAttribute('data-toggle', String(toggledOn) + '|' + String(toggledOff));
-                attrTarget.style.cssText = 'width: 12px; height: 7px; display: block';
-                attrTarget.style.setProperty('background-color', 'rgb(1, 2, 3)');
+            var attrTarget = document.createElement('div');
+            attrTarget.id = 'chain-attr';
+            root.appendChild(attrTarget);
+            attrTarget.setAttribute('data-large', large);
+            attrTarget.setAttribute('data-remove', 'gone');
+            attrTarget.removeAttribute('data-remove');
+            attrTarget.classList.add('one');
+            attrTarget.classList.add('two');
+            attrTarget.classList.remove('one');
+            var toggledOn = attrTarget.classList.toggle('three');
+            var toggledOff = attrTarget.classList.toggle('two');
+            attrTarget.setAttribute('data-toggle', String(toggledOn) + '|' + String(toggledOff));
+            attrTarget.style.cssText = 'width: 12px; height: 7px; display: block';
+            attrTarget.style.setProperty('background-color', 'rgb(1, 2, 3)');
 
-                var textTarget = document.createElement('p');
-                textTarget.id = 'chain-text';
-                root.appendChild(textTarget);
-                textTarget.textContent = large;
+            var textTarget = document.createElement('p');
+            textTarget.id = 'chain-text';
+            root.appendChild(textTarget);
+            textTarget.textContent = large;
 
-                var htmlTarget = document.createElement('section');
-                htmlTarget.id = 'chain-html';
-                root.appendChild(htmlTarget);
-                htmlTarget.innerHTML = '<span id="chain-inner">inner</span>';
-                var staleInner = document.getElementById('chain-inner');
-                htmlTarget.innerHTML = '<span id="chain-inner">inner</span>';
-                var freshInner = document.getElementById('chain-inner');
-                freshInner.setAttribute('data-fresh-wrapper', String(staleInner !== freshInner));
-                staleInner.setAttribute('data-stale-write', 'should-not-land');
-                staleInner.textContent = 'stale';
-                htmlTarget.insertAdjacentHTML('beforeend', '<em id="chain-adj">adj</em>');
+            var htmlTarget = document.createElement('section');
+            htmlTarget.id = 'chain-html';
+            root.appendChild(htmlTarget);
+            htmlTarget.innerHTML = '<span id="chain-inner">inner</span>';
+            var staleInner = document.getElementById('chain-inner');
+            htmlTarget.innerHTML = '<span id="chain-inner">inner</span>';
+            var freshInner = document.getElementById('chain-inner');
+            freshInner.setAttribute('data-fresh-wrapper', String(staleInner !== freshInner));
+            staleInner.setAttribute('data-stale-write', 'should-not-land');
+            staleInner.textContent = 'stale';
+            htmlTarget.insertAdjacentHTML('beforeend', '<em id="chain-adj">adj</em>');
 
-                var malformedTarget = document.createElement('div');
-                malformedTarget.id = 'chain-malformed';
-                root.appendChild(malformedTarget);
-                malformedTarget.innerHTML = '<span id="chain-mal-before">Before</span><div /`bad></div><em id="chain-mal-after">After</em>';
-                if (!document.getElementById('chain-mal-before') || !document.getElementById('chain-mal-after')) throw new Error('malformed innerHTML recovery');
-                malformedTarget.insertAdjacentHTML('beforeend', '<strong id="chain-mal-insert-before">A</strong><section /`bad></section><i id="chain-mal-insert-after">B</i>');
-                if (!document.getElementById('chain-mal-insert-before') || !document.getElementById('chain-mal-insert-after')) throw new Error('malformed insertAdjacentHTML recovery');
+            var malformedTarget = document.createElement('div');
+            malformedTarget.id = 'chain-malformed';
+            root.appendChild(malformedTarget);
+            malformedTarget.innerHTML = '<span id="chain-mal-before">Before</span><div /`bad></div><em id="chain-mal-after">After</em>';
+            if (!document.getElementById('chain-mal-before') || !document.getElementById('chain-mal-after')) throw new Error('malformed innerHTML recovery');
+            malformedTarget.insertAdjacentHTML('beforeend', '<strong id="chain-mal-insert-before">A</strong><section /`bad></section><i id="chain-mal-insert-after">B</i>');
+            if (!document.getElementById('chain-mal-insert-before') || !document.getElementById('chain-mal-insert-after')) throw new Error('malformed insertAdjacentHTML recovery');
 
-                var tpl = document.createElement('template');
-                tpl.innerHTML = '<span id="tpl-source" class="tpl">Template</span><em class="tpl">Two</em>';
-                if (!tpl.content || tpl.content !== tpl.content || tpl.content.nodeType !== Node.DOCUMENT_FRAGMENT_NODE) throw new Error('template content');
-                if (tpl.children.length !== 0 || tpl.content.children.length !== 2 || tpl.innerHTML.indexOf('tpl-source') < 0) throw new Error('template innerHTML');
-                var tplClone = document.importNode(tpl.content, true);
-                tplClone.firstChild.id = 'tpl-clone';
-                root.appendChild(tplClone);
+            var tpl = document.createElement('template');
+            tpl.innerHTML = '<span id="tpl-source" class="tpl">Template</span><em class="tpl">Two</em>';
+            if (!tpl.content || tpl.content !== tpl.content || tpl.content.nodeType !== Node.DOCUMENT_FRAGMENT_NODE) throw new Error('template content');
+            if (tpl.children.length !== 0 || tpl.content.children.length !== 2 || tpl.innerHTML.indexOf('tpl-source') < 0) throw new Error('template innerHTML');
+            var tplClone = document.importNode(tpl.content, true);
+            tplClone.firstChild.id = 'tpl-clone';
+            root.appendChild(tplClone);
 
-                var polymerTpl = document.createElement('template');
-                polymerTpl.innerHTML = '<div id="scrim" on-click="close"></div><div id="contentContainer" opened$="[[opened]]" persistent$="[[persistent]]" position$="[[position]]" swipe-open$="[[swipeOpen]]"><slot></slot></div>';
-                var polymerContent = polymerTpl.content.querySelector('#contentContainer');
-                if (polymerTpl.content.children.length !== 2 || !polymerContent) throw new Error('polymer template attrs');
-                if (typeof polymerContent.hasAttributes !== 'function' || !polymerContent.hasAttributes()) throw new Error('polymer hasAttributes');
-                if (!polymerContent.hasAttribute('opened$') || polymerContent.getAttribute('swipe-open$') !== '[[swipeOpen]]') throw new Error('polymer dollar attrs');
-                var polymerInfos = [];
-                function parsePolymerNode(node) {
-                    var info = {};
-                    if (node.hasAttributes && node.hasAttributes()) {
-                        var names = node.getAttributeNames();
-                        for (var j = 0; j < names.length; j = j + 1) {
-                            var name = names[j];
-                            if (name === 'id' || name.slice(-1) === '$') info[name] = node.getAttribute(name);
-                        }
+            var polymerTpl = document.createElement('template');
+            polymerTpl.innerHTML = '<div id="scrim" on-click="close"></div><div id="contentContainer" opened$="[[opened]]" persistent$="[[persistent]]" position$="[[position]]" swipe-open$="[[swipeOpen]]"><slot></slot></div>';
+            var polymerContent = polymerTpl.content.querySelector('#contentContainer');
+            if (polymerTpl.content.children.length !== 2 || !polymerContent) throw new Error('polymer template attrs');
+            if (typeof polymerContent.hasAttributes !== 'function' || !polymerContent.hasAttributes()) throw new Error('polymer hasAttributes');
+            if (!polymerContent.hasAttribute('opened$') || polymerContent.getAttribute('swipe-open$') !== '[[swipeOpen]]') throw new Error('polymer dollar attrs');
+            var polymerInfos = [];
+            function parsePolymerNode(node) {
+                var info = {};
+                if (node.hasAttributes && node.hasAttributes()) {
+                    var names = node.getAttributeNames();
+                    for (var j = 0; j < names.length; j = j + 1) {
+                        var name = names[j];
+                        if (name === 'id' || name.slice(-1) === '$') info[name] = node.getAttribute(name);
                     }
-                    if (info.id || info['opened$']) polymerInfos.push(info);
-                    for (var k = 0; k < node.childNodes.length; k = k + 1) parsePolymerNode(node.childNodes[k]);
                 }
-                parsePolymerNode(polymerTpl.content);
-                if (polymerInfos.length < 2 || polymerInfos[1].id !== 'contentContainer' || polymerInfos[1]['opened$'] !== '[[opened]]') throw new Error('polymer node info');
-                var polymerClone = document.importNode(polymerTpl.content, true);
-                polymerClone.querySelector('#contentContainer').id = 'polymer-content';
-                root.appendChild(polymerClone);
-            """
-        finally
-            System.Environment.SetEnvironmentVariable("JS_MANAGED_BOUNDARY_STRICT", prevStrict)
+                if (info.id || info['opened$']) polymerInfos.push(info);
+                for (var k = 0; k < node.childNodes.length; k = k + 1) parsePolymerNode(node.childNodes[k]);
+            }
+            parsePolymerNode(polymerTpl.content);
+            if (polymerInfos.length < 2 || polymerInfos[1].id !== 'contentContainer' || polymerInfos[1]['opened$'] !== '[[opened]]') throw new Error('polymer node info');
+            var polymerClone = document.importNode(polymerTpl.content, true);
+            polymerClone.querySelector('#contentContainer').id = 'polymer-content';
+            root.appendChild(polymerClone);
+        """
 
         Browser.DomCommandRing.flushIfPending ()
 
@@ -2365,7 +2355,6 @@ let private testModernDomSyncTextBufferChainsOnly () =
         App.BrowserDomBridge.installModernDomCoreForTest mutableRoot |> ignore
 
         let events = System.Collections.Generic.List<string>()
-        let prevStrict = System.Environment.GetEnvironmentVariable("JS_MANAGED_BOUNDARY_STRICT")
         let prevNavigate = App.BrowserDomBridge.navigateCallback
         let prevPushState = App.BrowserDomBridge.pushStateCallback
         let prevReplaceState = App.BrowserDomBridge.replaceStateCallback
@@ -2379,7 +2368,6 @@ let private testModernDomSyncTextBufferChainsOnly () =
             App.BrowserDomBridge.reloadCallback <- Some(fun () -> events.Add("reload"))
             App.BrowserDomBridge.goBackCallback <- Some(fun () -> events.Add("back"))
             App.BrowserDomBridge.goForwardCallback <- Some(fun () -> events.Add("forward"))
-            System.Environment.SetEnvironmentVariable("JS_MANAGED_BOUNDARY_STRICT", "1")
             Js.Program.runPageScriptForEffects """
                 function assert(cond, label) {
                     if (!cond) throw new Error(label);
@@ -2439,7 +2427,6 @@ let private testModernDomSyncTextBufferChainsOnly () =
                 window.__qlSyncTextResult = String(suffix.length) + '|' + String(made.textContent.length) + '|' + made.textContent.slice(-1) + '|' + parsed.querySelector('#parsed' + suffix).textContent;
             """
         finally
-            System.Environment.SetEnvironmentVariable("JS_MANAGED_BOUNDARY_STRICT", prevStrict)
             App.BrowserDomBridge.navigateCallback <- prevNavigate
             App.BrowserDomBridge.pushStateCallback <- prevPushState
             App.BrowserDomBridge.replaceStateCallback <- prevReplaceState
@@ -2639,11 +2626,8 @@ try {
 let private testQuoteLangDomFullBrowserPlatformOnly () =
     test "QuoteLang DOM full-browser platform objects are runtime owned" (fun () ->
         withBrowserQuoteLangDom (fun () ->
-            let prevStrict = System.Environment.GetEnvironmentVariable("JS_MANAGED_BOUNDARY_STRICT")
-            try
-                System.Environment.SetEnvironmentVariable("JS_MANAGED_BOUNDARY_STRICT", "1")
-                resetBrowserTestReports()
-                let html = """<html><head><title>Before</title></head><body>
+            resetBrowserTestReports()
+            let html = """<html><head><title>Before</title></head><body>
 <form id="f"></form><img id="im" src="/p.png"><a id="a" name="top" href="/next">go</a>
 <script>
 try {
@@ -2806,11 +2790,9 @@ try {
   __browserTestReport(2306, false, 'step=' + platformStep + ' error=' + (e && e.name) + ':' + (e && e.message));
 }
 </script></body></html>"""
-                let state = TestHelpers.createTestBrowserWithUrl 400 300 "https://example.test/ql-dom-platform/path?q=1#frag" html
-                let tab = TestHelpers.getActiveTab state
-                waitForTestReport tab 2306 80
-            finally
-                System.Environment.SetEnvironmentVariable("JS_MANAGED_BOUNDARY_STRICT", prevStrict)))
+            let state = TestHelpers.createTestBrowserWithUrl 400 300 "https://example.test/ql-dom-platform/path?q=1#frag" html
+            let tab = TestHelpers.getActiveTab state
+            waitForTestReport tab 2306 80))
 
 let private testTreeWalkerDomSurfaceOnly () =
     test "DOM TreeWalker supports WebComponents traversal patterns" (fun () ->

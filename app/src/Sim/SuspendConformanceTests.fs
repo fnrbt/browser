@@ -1681,12 +1681,12 @@ let runAll () : bool =
     // Baseline setup mirrors the jsruntime testStrictBaselineV4 helper. HL setup selects the
     // optimizing entry (`compileWithFunctions` takes the HL/CPS branch only when
     // JS_DIRECT_OPTIMIZING=1 and JS_BASELINE_V4 is unset).
-    let keys = [| "JS_MANAGED_BOUNDARY_STRICT"; "JS_BASELINE_V4"; "JS_BASELINE_V4_FAIL_UNSUPPORTED"; "JS_DIRECT_OPTIMIZING" |]
+    let keys = [| "JS_BASELINE_V4"; "JS_BASELINE_V4_FAIL_UNSUPPORTED"; "JS_DIRECT_OPTIMIZING" |]
     let saved = keys |> Array.map (fun k -> k, System.Environment.GetEnvironmentVariable k)
     let prevBaseline = Js.Compile.Compile.useBaselineJIT
     match tier with
     | Baseline ->
-        for k in [| "JS_MANAGED_BOUNDARY_STRICT"; "JS_BASELINE_V4"; "JS_BASELINE_V4_FAIL_UNSUPPORTED" |] do
+        for k in [| "JS_BASELINE_V4"; "JS_BASELINE_V4_FAIL_UNSUPPORTED" |] do
             System.Environment.SetEnvironmentVariable(k, "1")
         Js.Compile.Compile.useBaselineJIT <- true
         Js.Program.resetEngineForTesting()
