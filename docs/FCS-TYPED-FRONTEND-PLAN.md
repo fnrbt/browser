@@ -531,6 +531,72 @@ tokenizeHtml 703 vs 694, tokenizeCss 134 vs 128 - within noise; opentype-binary-
 9.45M (-10%: several byte reads per iteration, each checked). Strings (`s.[i]`) and `.Head` /
 `.Tail` of an empty list still do not throw.
 
+### Status, 2026-10-21 (branch `fcs-speed-and-legacy`, rebased onto master eb201d71)
+
+**Throughput now** (`throughput.sh`, three runs per leg, medians, tip 1589a5a6; machine shared,
+compare ratios): boxmodel 99.6% (8.20M vs 8.23M runs/s), textlayout 57.7%, unicode-mini 33.8%,
+bidi-ucd-sample 26.7%, full-stack-smoke 2.4%, shaper parse rows 7.6-10.4% (quadratic, see the
+throughput note above), shaper-loose-api-probe 111.4%, opentype-full-smoke 26.4%,
+opentype-font-load 14.4%, opentype-binary-reader 25.9%, tokenizeHtml 70.4%, tokenizeCss 85.9%.
+Before this branch (same script, 2026-10-04): textlayout 44%, unicode-mini 33%, bidi 26%,
+opentype-full 18%, opentype-font-load did not finish, opentype-binary-reader 5.7%, tokenizeHtml
+45%, tokenizeCss 51%.
+
+**Legacy front-end: what is retired, what remains.** Nothing has been deleted yet; the work so
+far makes deletion possible.
+- Moved to the typed front-end (the legacy builders are now reached only with
+  `JS_FSHARP_TYPED_FRONTEND=0`): every whole-file path - `buildHighLang` (the `<in> <out>`
+  artifact compile, `--dump-hl`, `--run-shared-dom`, `--benchmark-render`,
+  `--benchmark-fsharp-runtime`), `buildSharedDomApiHighLang` (`--run-shared-dom-api`),
+  `lowerDocumentWorld` (`--run-document-world[-trace|-css-trace]`, `--benchmark-document-world`)
+  - through `buildWholeFileRender` / `buildWholeFileSharedDomApi` / `buildWholeFileDocumentWorld`;
+  the lowered-source half of `--check-fsharp-frontend-boundary`. The DOM harness no longer reads
+  legacy `TypeShapes` (DomSchema / DomLowering instead).
+- Still legacy and still in Program.fs: the legacy branches above and `buildHighLangEntryWith
+  false` / `buildHighLangEntryLegacy`; `--identity-diff`; `--scan`, `--dump-bindings`,
+  `--dump-shapes`, `--dump-type-shapes-many`, `--dump-function-shapes-many`,
+  `--list-entry-bindings-many`, `--dump-lowered-function-many`; the suites that call legacy
+  lowering directly - `--check-fsharp-lanes`, `-unicode-ucd`, `-native-abi`, `-member-calls`,
+  `-union-constructors`, `-collection-dispatch`, `-scalar-operators` entirely, and the legacy
+  halves of `--check-pinned-contracts` (`sharedRecordStorageName`, `recordFieldRawGetWithShape`),
+  `-signedness` (`numericIntConstraintShape`, `opWithIntShape`, `compactRecordFieldStoresRaw`,
+  `recordFieldStoredValue`), `-map-ops` (`lowerMapTryFindValue` on a `LowerEnv`) and `-float-ops`
+  (the `staticFloatMath` gate loop, `shapeOfParam`, `lowerRecordFieldGet` on a `LowerEnv`).
+  Their behaviour is now gated by the `libops` sweep rows; the rest of each is a shadow gate or a
+  resolver/shape fact of the legacy front-end and dies with it. `--check-fsharp-equality` and
+  `-condition-semantics` do not touch the legacy front-end and stay.
+- A reachability pass (`let` bindings reachable from `main` by name, over Program.fs and the
+  emitter files) finds about 7,000 lines of Program.fs already unreachable on this tree, before
+  any of the above is removed.
+
+**Next steps, in order.**
+1. Delete the legacy CLI arms and suites listed above and trim the four mixed suites; make
+   `buildHighLangEntry` typed-only and remove `JS_FSHARP_TYPED_FRONTEND` / `TypedLower.isEnabled`;
+   keep `expandFSharpInputPaths` + `TypedLower.setSourcePaths` from `parseFSharpMany` and drop the
+   untyped parse; then remove unreachable bindings to a fixpoint (build after each round).
+2. Remove the legacy leg of `sweep.sh` / `three-way.sh` (two legs; `BASELINE_LEGACY_FAIL` and
+   `KNOWN_LEGACY_WRONG` go), and the legacy mode of the shared emitters (`exactIntegerSlots ()`
+   and the structural hooks become unconditional); then list the F#-pack passes and builtins
+   whose input the typed front-end never produces, with the builtin-name census as evidence.
+3. `Dictionary` / `HashSet` and the `PhysicalHash` table as hash tables (the shaper and
+   full-stack rows are quadratic without them); balanced-tree `Set` / `Map` with 1e4-1e5 element
+   sweep rows.
+4. UCD lookups: resolve the table offset once per call site and register the lookups no-safepoint
+   (unicode-mini, bidi); `.Head` / `.Tail` of an empty list and `s.[i]` out of range must throw;
+   bounds-check elision for `for i in 0 .. a.Length - 1`.
+
+**Gates last run** (all on the rebased tip 1589a5a6 unless stated): four projects build with 0
+errors; `sweep.sh` rows=155 green=74 typed-FAIL=0 legacy-fail(baseline)=50
+legacy-WRONG(known)=31 legacy-REGRESSION=0 WRONG=0; `repr-table.sh` ok=304 WRONG=0 refused=0;
+`check-fsharp-text-matrix.sh` 11 rows equal .NET; tokenizers 1806500 / 11352500; the 14
+`--check-fsharp-*` suites pass; typed leg of constructs (13) / repr (38) / exact (19) equal .NET
+under `JS_GC_STRESS=65536 JS_GC_POISON=1`; every DOM / whole-file smoke as recorded above (SVG
+and PPM byte-identical to the legacy path's); JS: `--suspend-conformance-test` total=855 pass=811
+xfail=44 fail=0, `SUSPEND_TIER=hl` pass=382 xfail=465 skipped=8, `--test` sim 259/262 chrome
+51/51 dom-fixture 10/13 storage 44/44 jsruntime 434/436, `--call-convention-test` PASS, test-cps
+exit 0; the JS runtime's 29 compile records (`codeHash=`, ASLR off, no snapshot) identical with
+and without this branch's two shared-backend hunks.
+
 ## Scope: what dies
 
 | Bucket | Lines |
