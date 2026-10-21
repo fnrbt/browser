@@ -110,7 +110,6 @@ let rec private countPrim target expr =
         + (catchAll |> Option.map (countPrim target) |> Option.defaultValue 0)
     | LAppCont _
     | LThrow _
-    | LRethrow _
     | LHalt _ ->
         0
 

@@ -20559,7 +20559,6 @@ let private countLinearExpr (expr: Linearity.LExpr) =
             catchAll |> Option.iter work.Push
         | Linearity.LAppCont _
         | Linearity.LThrow _
-        | Linearity.LRethrow _
         | Linearity.LHalt _ ->
             ()
     count
@@ -20721,7 +20720,6 @@ let private countLinearBuiltinsAndCallsExpr (expr: Linearity.LExpr) =
             catchAll |> Option.iter pushExpr
         | Linearity.LAppCont _
         | Linearity.LThrow _
-        | Linearity.LRethrow _
         | Linearity.LHalt _ ->
             ()
     builtins, calls

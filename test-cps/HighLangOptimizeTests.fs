@@ -1213,7 +1213,6 @@ let rec private cpsHasSemanticBuiltin domain name expr =
     | CPS.CpsAppInternalClosure _
     | CPS.CpsAppFSharpClosure _
     | CPS.CpsThrow _
-    | CPS.CpsRethrow _
     | CPS.CpsHalt _ -> false
 
 let rec private cpsHasLegacyBuiltin name expr =
@@ -1262,7 +1261,6 @@ let rec private cpsHasLegacyBuiltin name expr =
     | CPS.CpsAppInternalClosure _
     | CPS.CpsAppFSharpClosure _
     | CPS.CpsThrow _
-    | CPS.CpsRethrow _
     | CPS.CpsHalt _ -> false
 
 let rec private linearHasSemanticBuiltin domain name expr =
@@ -1308,7 +1306,6 @@ let rec private linearHasSemanticBuiltin domain name expr =
         || (catchAll |> Option.exists (linearHasSemanticBuiltin domain name))
     | L.LAppCont _
     | L.LThrow _
-    | L.LRethrow _
     | L.LHalt _ -> false
 
 let rec private lowExprHasSemanticBuiltin domain name expr =
@@ -1833,7 +1830,6 @@ let rec private cpsHasDirectJsCall func expr =
     | CPS.CpsAppInternalClosure _
     | CPS.CpsAppFSharpClosure _
     | CPS.CpsThrow _
-    | CPS.CpsRethrow _
     | CPS.CpsHalt _ -> false
 
 let rec private cpsHasJsClosureCall expr =
@@ -1880,7 +1876,6 @@ let rec private cpsHasJsClosureCall expr =
     | CPS.CpsAppInternalClosure _
     | CPS.CpsAppFSharpClosure _
     | CPS.CpsThrow _
-    | CPS.CpsRethrow _
     | CPS.CpsHalt _ -> false
 
 let rec private linearHasDirectJsCall func expr =
@@ -1925,7 +1920,6 @@ let rec private linearHasDirectJsCall func expr =
         || (catchAll |> Option.exists (linearHasDirectJsCall func))
     | L.LAppCont _
     | L.LThrow _
-    | L.LRethrow _
     | L.LHalt _ -> false
 
 let rec private linearHasJsClosureCall expr =
@@ -1969,7 +1963,6 @@ let rec private linearHasJsClosureCall expr =
         || (catchAll |> Option.exists linearHasJsClosureCall)
     | L.LAppCont _
     | L.LThrow _
-    | L.LRethrow _
     | L.LHalt _ -> false
 
 let rec private lowExprHasDirectJsCall funcLabel expr =
