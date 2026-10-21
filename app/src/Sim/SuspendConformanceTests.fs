@@ -1292,7 +1292,6 @@ module HlTierExpectations =
                  "define-property-setter-only"
                  "error-instance-keys"
                  "function-length-with-defaults-and-rest"
-                 "getter-in-loop-ic"
                  "increment-and-compound-on-objects"
                  "instance-getter-setter-class"
                  "object-valueof-in-arithmetic"
