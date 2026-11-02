@@ -451,6 +451,55 @@ runs. Pauses from `JS_GC_PAUSE_LOG` (the log now has a `full` column and `promot
 - The first version marked a card for every word the collector itself copied (its local functions had the barrier):
   942,617 dirty cards and 1.4 s for the nursery collection after a full one. Fixed before the numbers above.
 
+### Promotion speed (branch `gc-promotion`)
+
+Promotion cost 5.4 ms/MiB and a full collection 4.8 against the old copier's 3 (graph bench, n = 1003020, 100 MiB, 16 MiB
+nursery, thread CPU time per MiB promoted; the bench is the F# graph of `FSharpGcGraphBench.fs`, records with root masks).
+Where the time went: `perf_event_open` is not allowed here (`perf_event_paranoid` 4), so `tools/gcsample` samples the
+instruction pointer with SIGPROF (`LD_PRELOAD=libgcsample.so`, `GCSAMPLE_OUT`; `report.py` names JIT functions from
+`JS_PERFMAP=1` and annotates the disassembly). The collector's own code is what the code generator makes of it: every
+intermediate value goes through a frame slot (`mov [rbp-x], rax` / `mov rax, [rbp-x]`), every call pushes its arguments
+(`gcScanObject` takes 11), and the register saves around a call cost more than a short body. Of the samples in the collector,
+`gcForwardVal` took 45% (two thirds of them stalls: the header load of the object being copied, a cache miss, and the first
+stores into old space), `gcScanObject` 40%, `gcObjectSizeAt` and the header validity check 12%.
+
+What was changed, each step measured (promoting / full ms per MiB, three runs each, the spread between runs about 0.1):
+
+| Step | Promoting | Full |
+|---|---:|---:|
+| Before (ece4131e) | 5.43 | 4.81 |
+| Object maps built in the Cheney walk instead of per forwarded object; slot loops test the range before calling; common kinds first in the size dispatch | 5.13 to 5.42 | 4.7 to 4.95 |
+| Transparent huge pages for the heap (`madvise(MADV_HUGEPAGE)`; `JS_HEAP_THP=0` turns it off) | 4.5 to 4.8 | 4.05 to 4.45 |
+| `gc_next_ref` (hand-assembled slot filter with the aggregates' root mask), `gc_copy` (hand-assembled word copy), `gc_prefetch_range` (the referents of the objects copied since the last request, up to 2 KiB ahead of the walk, are prefetched) | 4.06 to 4.10 | 4.09 to 4.19 |
+| The Cheney walk handles objects, closures, property arrays and F# aggregates inline (one header decode, no `gcObjectSizeAt` / `gcScanObject` call) | **3.31 to 3.37** | **3.25 to 3.33** |
+
+Tried and dropped: a `rep movsb` copy and a per-object prefetch pass before the slot loop (inside the loop the prefetches are
+issued just before the first use, so they overlap only the misses of one object: no gain over the plain loop). The
+lookahead has to be several objects ahead of the walk, which is what the Cheney queue offers.
+
+500 MiB (n = 1005020, heap 1400 MiB, one run per nursery, collections with 400 MiB or more in old space), 16 MiB and 4 MiB
+nurseries, checksum 2514927506560 as before:
+
+| Nursery | Churn p50 | p95 | p99 | max | Promoting p50 (MiB promoted) | ms/MiB | Card scan max | Full ms/MiB | Wall |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 16 MiB | 0.31 ms | 0.35 | 0.47 | 0.47 | 44.3 ms (13.8) | 3.29 | 0.03 ms | 3.21 | 16.7 s |
+| 4 MiB | 0.30 | 0.32 | 0.34 | 0.44 | 10.7 ms (3.4) | 3.18 | 0.01 ms | 3.19 | 17.7 s |
+
+Before, in the same bench: 79.7 ms for 13.8 MiB and 18.4 ms for 3.4 MiB promoted (5.5 to 6 ms/MiB), a full collection of 460 MiB
+2.1 s (now about 1.5 s), wall 20.3 s and 21.1 s. Promotion is within 1.1 times of the old copier's 3 ms/MiB, and a full collection
+now costs what a promotion does: they are the same code.
+
+Not changed: the roots (0.28 ms p50), the dirty-card scan, the order objects are copied in. Every hand-assembled helper
+is used only with `JS_GC_VERIFY` off (the verifier's per-slot checks live in the general path), so the stress gate also runs
+with `GC_STRESS_VERIFY=0`.
+
+Gates on gc-promotion (on gc-raw-data, which is on master ece4131e): conformance total=862 pass=818 xfail=44; HL pass=404 xfail=453
+skipped=5; `--test` sim 284/284, chrome 51/51, dom-fixture 10/13, storage 44/44, jsruntime 434/436; gc-store-lint green; stress gate
+status 0 at 4096, 16384 and 65536, at 16384 with 4 MiB and 1 MiB nurseries, and with the verifier off at 4096 and 16384; DOM stress
+gate (65536) status 0; small-heap gate 13/13; test-cps 0 FAIL; FCS sweep rows=182 green=179 typed-FAIL=3 WRONG=0 (the new typed
+refusal, `render:fontSizeCanonicalBench`, came with the render-fixes row, not with this branch); `--browse` lobste.rs, HN,
+react.dev and Wikipedia World War II with no script errors.
+
 ### Mutator cost of the barrier
 
 - `--jsruntime-test` wall time, three runs each on the shared machine: 41.1 / 35.9 / 41.7 s on gc-generational, 56.4 /
