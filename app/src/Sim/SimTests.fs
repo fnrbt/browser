@@ -5397,6 +5397,23 @@ let private testGridPlacementSpanOnTheEndSide () =
         (w "a" = 300.0 && w "b" = 200.0), sprintf "a=%.1f b=%.1f" (w "a") (w "b")
     )
 
+let private testVarOfMissingPropertyInvalidatesTheValue () =
+    test "var(): a reference to a missing property with no fallback makes the value invalid, so an outer var() falls back" (fun () ->
+        // MDN's csstools light-dark() polyfill: --toggle: var(--scheme-light) <dark colour>, where
+        // --scheme-light is initial in light mode (so missing) and empty in dark mode;
+        // background: var(--toggle, <light colour>). The light case came out as no background.
+        let html = """<html><head><style>body { margin: 0; }
+            .light { --scheme-light: initial; } .dark { --scheme-light: ; }
+            .light, .dark { --toggle: var(--scheme-light) rgb(9, 9, 9); --bg: var(--toggle, rgb(1, 2, 3)); }
+            .box { background-color: var(--bg); height: 10px; }
+            </style></head><body><div class="light"><div class="box" id="l"></div></div><div class="dark"><div class="box" id="d"></div></div></body></html>"""
+        let root = layoutFor html 400.0
+        let rec find (id: string) (b: Browser.IncrementalLayout.MLayoutBox) : Browser.IncrementalLayout.MLayoutBox option =
+            if b.attrs.TryFind "id" = Some id then Some b else b.children |> List.tryPick (find id)
+        let bg id = find id root |> Option.bind (fun b -> b.style.BackgroundColor) |> Option.map (fun c -> (c.R, c.G, c.B))
+        (bg "l" = Some (1uy, 2uy, 3uy) && bg "d" = Some (9uy, 9uy, 9uy)), sprintf "light=%A dark=%A" (bg "l") (bg "d")
+    )
+
 let private testSvgGroupClipPathIsRestored () =
     test "paint: an SVG <g clip-path> restores its clip" (fun () ->
         // Wikipedia's wordmark: <g clip-path="url(#a)"> ... <defs><clipPath id="a">...</clipPath></defs>
@@ -7933,6 +7950,7 @@ let runAll () =
     testGridItemsInDisplayContentsFitTheirCells()
     testImgTakesItsNaturalWidth()
     testGridPlacementSpanOnTheEndSide()
+    testVarOfMissingPropertyInvalidatesTheValue()
     testRealTableDeepInsideDoesNotTableTheAncestors()
     testFlexFractionSizesShrinkToFitRow()
     testSvgTitleEndTagCloses()

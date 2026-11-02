@@ -4284,6 +4284,12 @@ let valueToString (v: Value) : string =
     | Var _ -> "unset"
     | _ -> ""
 
+/// What a var() with no value and no fallback substitutes: the value that holds it is invalid at
+/// computed-value time (CSS Variables 3.1), so an outer var() takes its fallback. It was "unset",
+/// which left "unset #f9f9fb": the csstools light-dark() polyfill (MDN) switches by referencing a
+/// property set to initial, and its backgrounds came out as no colour at all.
+let private invalidVarMarker = "\u0001invalid-var\u0001"
+
 /// Resolve a single var() reference in a string, returning (resolved_value, end_index)
 let private resolveVarInString (computed: Map<string, Value>) (s: string) (startIdx: int) : (string * int) option =
     // startIdx points to the 'v' in "var("
@@ -4306,7 +4312,7 @@ let private resolveVarInString (computed: Map<string, Value>) (s: string) (start
             let resolved =
                 match Map.tryFind name computed with
                 | Some v -> valueToString v
-                | None -> fallback |> Option.defaultValue "unset"
+                | None -> fallback |> Option.defaultValue invalidVarMarker
             Some (resolved, i + 1)
 
 /// Inspect a `color-scheme` keyword value and decide whether dark applies.
@@ -4406,7 +4412,9 @@ let rec private tryResolveVar (computed: Map<string, Value>) (seen: Set<string>)
         // when only light-dark() is present (e.g. --background:light-dark(...)
         // has no var() but must resolve to the scheme-appropriate branch).
         let substituted = substituteVars computed s
-        if substituted = s then
+        if substituted.Contains(invalidVarMarker) then
+            None
+        elif substituted = s then
             Some (Keyword s)
         else
             tryResolveVar computed seen (CssParser.parseValue substituted)
