@@ -5429,6 +5429,20 @@ let private testTemplateStylesDoNotApplyToTheDocument () =
         (texts = [ "p { margin: 0; }" ] && color = Some 0uy), sprintf "styles=%A p.color.R=%A" texts color
     )
 
+let private testLinkedStylesheetMediaIsKept () =
+    test "link rel=stylesheet: a media query is kept for the sheet (not loaded unconditionally)" (fun () ->
+        // docs.python.org: <link media="(prefers-color-scheme: dark)" href="pydoctheme_dark.css">.
+        let html = """<html><head>
+            <link rel="stylesheet" href="a.css">
+            <link rel="stylesheet" href="b.css" media="screen">
+            <link rel="stylesheet" href="dark.css" media="(prefers-color-scheme: dark)">
+            <link rel="stylesheet" href="print.css" media="print">
+            </head><body><template><link rel="stylesheet" href="t.css"></template></body></html>"""
+        let links = Browser.IframeLoader.extractLinkedStylesheetsWithMedia (Browser.HtmlParser.parse html)
+        let expected = [ ("a.css", None); ("b.css", None); ("dark.css", Some "(prefers-color-scheme: dark)") ]
+        links = expected, sprintf "%A" links
+    )
+
 let private testSvgGroupClipPathIsRestored () =
     test "paint: an SVG <g clip-path> restores its clip" (fun () ->
         // Wikipedia's wordmark: <g clip-path="url(#a)"> ... <defs><clipPath id="a">...</clipPath></defs>
@@ -7967,6 +7981,7 @@ let runAll () =
     testGridPlacementSpanOnTheEndSide()
     testVarOfMissingPropertyInvalidatesTheValue()
     testTemplateStylesDoNotApplyToTheDocument()
+    testLinkedStylesheetMediaIsKept()
     testRealTableDeepInsideDoesNotTableTheAncestors()
     testFlexFractionSizesShrinkToFitRow()
     testSvgTitleEndTagCloses()

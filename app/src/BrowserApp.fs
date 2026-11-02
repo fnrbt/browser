@@ -840,9 +840,10 @@ let private loadContent (state: BrowserState) (baseUrl: string) (html: string) =
             else resolveItems 0 stylesheet
 
         // External CSS from <link rel="stylesheet">
-        let linkedHrefs = Browser.ResourceDomService.extractLinkedStylesheets dom
+        // Each with the media query it applies under; a sheet with one is wrapped in that @media.
+        let linkedHrefs = Browser.IframeLoader.extractLinkedStylesheetsWithMedia dom
         let fetchExternalCssTexts () =
-            let fetchOne href =
+            let fetchOne (href, media: string option) =
                 let resolvedHref =
                     if Browser.UrlService.isAbsoluteUrl href then href
                     else Browser.UrlService.resolve baseUrl href
@@ -854,7 +855,10 @@ let private loadContent (state: BrowserState) (baseUrl: string) (html: string) =
                     let css = Browser.NetworkService.fetchString resolvedHref
                     let css = Browser.PageResourceService.inlineCssImports Browser.NetworkService.fetchString css resolvedHref
                     // Resolve relative url() in CSS against the stylesheet's URL
-                    Browser.PageResourceService.resolveCssUrls resolvedHref css
+                    let css = Browser.PageResourceService.resolveCssUrls resolvedHref css
+                    match media with
+                    | Some query -> "@media " + query + " {\n" + css + "\n}"
+                    | None -> css
                 with ex ->
                     eprintfn "[css] Failed to fetch stylesheet %s: %s" resolvedHref ex.Message
                     ""

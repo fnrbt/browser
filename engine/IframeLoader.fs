@@ -78,8 +78,35 @@ let rec extractLinkedStylesheets (node: Dom.Node) : string list =
             match isDisabled, mediaOk, rel, href with
             | false, true, Some r, Some h when r.ToLowerInvariant().Contains("stylesheet") -> [h]
             | _ -> []
+        elif tag = "template" then
+            []   // inert template contents (see extractStyleText)
         else
             children |> List.collect extractLinkedStylesheets
+
+/// The linked stylesheets with the media query each applies under: None when it applies to every
+/// screen (no media attribute, or just "all" / "screen"), else the query, which the caller wraps
+/// the sheet in. A media list that excludes the screen is left out as before.
+/// docs.python.org: <link media="(prefers-color-scheme: dark)" href="pydoctheme_dark.css"> was
+/// loaded unconditionally and the page drew dark.
+let extractLinkedStylesheetsWithMedia (node: Dom.Node) : (string * string option) list =
+    let rec collect (node: Dom.Node) : (string * string option) list =
+        match node with
+        | Dom.Element (tag, _, attrs, children) ->
+            if tag = "link" then
+                let href = attrs |> List.tryFind (fun (k, _) -> k = "href") |> Option.map snd
+                match href with
+                | Some h when extractLinkedStylesheets node = [ h ] ->
+                    let media =
+                        attrs |> List.tryFind (fun (k, _) -> k = "media") |> Option.map (fun (_, m) -> m.Trim())
+                        |> Option.filter (fun m ->
+                            let lower = m.ToLowerInvariant()
+                            lower <> "" && lower <> "all" && lower <> "screen")
+                    [ (h, media) ]
+                | _ -> []
+            elif tag = "template" then []
+            else children |> List.collect collect
+        | _ -> []
+    collect node
 
 /// Load HTML document from URL or file path
 let loadDocument (url: string) : Result<IframeDocument, string> =
