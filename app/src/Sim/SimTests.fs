@@ -4772,6 +4772,26 @@ let private testAutoTableCellKeepsSpacesAndAlignment () =
         | _ -> false, sprintf "spans=%A" (List.ofSeq spans)
     )
 
+let private testMissingFamilySkippedAheadOfWebFont () =
+    test "a family that does not exist is skipped ahead of a webfont, by measure and paint alike" (fun () ->
+        let fontPath = System.IO.Path.Combine(System.AppContext.BaseDirectory, "NotoSans-Regular.ttf")
+        Browser.FontCache.registerWebFont "Sim Test Webface" 400 false (System.IO.File.ReadAllBytes fontPath)
+        let families = [ "No Such Family Anywhere"; "Sim Test Webface"; "sans-serif" ]
+        let text = "Illustrative words"
+        let style = { Browser.Style.Style.defaults with FontFamily = families; FontSize = 20.0 }
+        let measured = Browser.FontCache.measureTextForStyle style text
+        let shaped =
+            Browser.FontCache.shapeForRendering families 20.0 400 false text 0.0 0.0
+            |> Option.map (fun run -> run.TotalAdvance, run.UsedFontFamily)
+        let webOnly = Browser.FontCache.measureTextForStyle { style with FontFamily = [ "Sim Test Webface" ] } text
+        Browser.FontCache.clearCache ()
+        match shaped with
+        | Some (advance, used) ->
+            abs (measured - advance) < 0.01 && abs (measured - webOnly) < 0.01 && used = "Sim Test Webface",
+            sprintf "measured=%.2f advance=%.2f webOnly=%.2f used=%s" measured advance webOnly used
+        | None -> false, "no shaped run"
+    )
+
 let private testTabSizeAffectsPreservedWhitespace () =
     test "tab-size affects preserved whitespace width" (fun () ->
         let widthFor tabSize =
@@ -7280,6 +7300,7 @@ let runAll () =
     testTabSizeAffectsPreservedWhitespace()
     testInlineBoxesUseDrawnWidths()
     testHyphenPiecesHaveNoGap()
+    testMissingFamilySkippedAheadOfWebFont()
     testAutoTableCellKeepsSpacesAndAlignment()
     testCssScanEdgeCases()
     testCssScanMatchesRegexes()

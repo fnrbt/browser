@@ -83,6 +83,58 @@ let private buildFcSpec (family: string) (weight: int) (italic: bool) : string =
     let i = if italic then ":italic" else ""
     family + w + i
 
+let private genericFamilies =
+    set [ "serif"; "sans-serif"; "monospace"; "cursive"; "fantasy"; "system-ui"
+          "ui-serif"; "ui-sans-serif"; "ui-monospace"; "ui-rounded"; "emoji"; "math" ]
+
+let private installedFamilies = System.Collections.Generic.Dictionary<string, bool>()
+
+/// True when the system really has `family`. fc-match always answers with something, so ask
+/// which family it picked.
+let private familyIsInstalled (family: string) : bool =
+    let name = family.ToLowerInvariant()
+    if genericFamilies.Contains name then true
+    else
+        match lock fontLock (fun () -> installedFamilies.TryGetValue name) with
+        | true, known -> known
+        | _ ->
+            let installed =
+                try
+                    let psi = System.Diagnostics.ProcessStartInfo("fc-match", sprintf "--format=%%{family} \"%s\"" family)
+                    psi.RedirectStandardOutput <- true
+                    psi.UseShellExecute <- false
+                    psi.CreateNoWindow <- true
+                    let p = System.Diagnostics.Process.Start(psi)
+                    let output = p.StandardOutput.ReadToEnd().Trim()
+                    p.WaitForExit(1000) |> ignore
+                    output.Split(',') |> Array.exists (fun f -> f.Trim().ToLowerInvariant() = name)
+                with _ -> false
+            lock fontLock (fun () -> installedFamilies.[name] <- installed)
+            installed
+
+let private familyHasWebFont (family: string) : bool =
+    let name = family.ToLowerInvariant()
+    lock fontLock (fun () -> webFontKeys |> Seq.exists (fun k -> k = name || k.StartsWith(name + ":")))
+
+let private effectiveFamilyCache = System.Collections.Generic.Dictionary<string list, string list>()
+
+/// The font-family list as CSS resolves it: a family that is neither a webfont nor installed
+/// is skipped. Everything that measures, shapes or draws starts from this list, so they agree on
+/// the face. Applies only ahead of a webfont: otherwise fc-match's substitute (its metric-compatible
+/// aliases) stays the answer, as there is nothing better to fall through to.
+let private effectiveFamilies (families: string list) : string list =
+    match lock fontLock (fun () -> effectiveFamilyCache.TryGetValue families) with
+    | true, known -> known
+    | _ ->
+        let effective =
+            match families |> List.tryFindIndex familyHasWebFont with
+            | Some index ->
+                let ahead, rest = List.splitAt index families
+                (ahead |> List.filter familyIsInstalled) @ rest
+            | None -> families
+        lock fontLock (fun () -> effectiveFamilyCache.[families] <- effective)
+        effective
+
 /// Load the default fallback font
 let private getDefaultFont () : Rbt.Renderer.Text.FontData option =
     lock fontLock (fun () ->
@@ -101,6 +153,7 @@ let private getDefaultFont () : Rbt.Renderer.Text.FontData option =
 /// requested but the family only has a lighter face, so the caller must faux-bold
 /// (thicken the strokes) to match what a real browser does for single-weight fonts.
 let private resolveFont (families: string list) (weight: int) (italic: bool) : (Rbt.Renderer.Text.FontData * bool) option =
+    let families = effectiveFamilies families
     let noSynth = Option.map (fun f -> (f, false))
     let rec tryFamilies fams =
         match fams with
@@ -190,6 +243,7 @@ let private getFontForFamilies (families: string list) (weight: int) (italic: bo
 /// subsets resolves every glyph to a real face instead of dropping to a system
 /// font. Used by the renderer's text path; falls back to the single resolved font.
 let getFontChainForRendering (families: string list) (weight: int) (italic: bool) : Rbt.Renderer.Text.FontData list =
+    let families = effectiveFamilies families
     let snap = if weight >= 700 then 700 else 400
     let other = if snap = 700 then 400 else 700
     let chainForFamily family =
@@ -263,7 +317,8 @@ let measureTextForStyle (style: Browser.Style.Style) (text: string) : float =
               buildFcSpec family other i; buildFcSpec family 400 false; buildFcSpec family 700 false ]
             |> List.map (fun s -> s.ToLowerInvariant())
             |> List.exists (fun k -> lock fontLock (fun () -> webFontChains.ContainsKey k))
-        if style.FontFamily |> List.exists familyHasWebChain then
+        // The face paint uses is the first family's: a webfont further down is only its fallback.
+        if effectiveFamilies style.FontFamily |> List.tryHead |> Option.exists familyHasWebChain then
             match getFontChainForRendering style.FontFamily w i with
             | [] -> fast ()
             | chain -> Rbt.Renderer.Text.measureWidthWithFallback chain style.FontSize text
@@ -343,7 +398,7 @@ let shapeForRendering (families: string list) (size: float) (weight: int) (itali
             GlyphIds = glyphIds.ToArray()
             Positions = positions.ToArray()
             TotalAdvance = totalAdv
-            UsedFontFamily = families |> List.tryHead |> Option.defaultValue "sans-serif"
+            UsedFontFamily = effectiveFamilies families |> List.tryHead |> Option.defaultValue "sans-serif"
             SyntheticBold = syntheticBold
         }
     | None -> None
@@ -358,8 +413,18 @@ let registerWebFont (family: string) (weight: int) (italic: bool) (fontBytes: by
     let alreadyPrimary = lock fontLock (fun () -> webFontKeys.Contains(key))
     try
         let font = Rbt.Renderer.Text.loadFont fontBytes
+        // A decoder gap can leave a face with metrics but no outlines (WOFF2 glyf reconstruction
+        // in Rbt.OpenType, which drops every glyph): it shapes, and draws nothing. Without it the
+        // page gets its fallback font; with it, invisible text.
+        let drawable =
+            not (Rbt.Renderer.Text.hasOutlines font)
+            || Seq.exists (fun glyphId -> not (List.isEmpty (Rbt.Renderer.Text.glyphOutline font glyphId))) (seq { 0 .. 64 })
+        if not drawable then
+            eprintfn "[font-face] %s: no glyph outlines after decoding, using the fallback font" family
+        else
         lock fontLock (fun () ->
             // Accumulate every subset face under this key for per-glyph fallback.
+            effectiveFamilyCache.Clear()
             match webFontChains.TryGetValue(key) with
             | true, chain -> chain.Add(font)
             | _ -> webFontChains.[key] <- ResizeArray([font])
@@ -402,7 +467,8 @@ let clearCache () =
         webFontKeys.Clear()
         webFontAppliedFamilies.Clear()
         syntheticBoldKeys.Clear()
-        webFontChains.Clear())
+        webFontChains.Clear()
+        effectiveFamilyCache.Clear())
 
 #else
 
