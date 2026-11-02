@@ -30,6 +30,8 @@ Names are meaningless to the compiler. The compiler emits generic IR for propert
 
 DO NOT KILL THE VM - always run everything IN THE BACKGROUND with TIME AND MEMORY LIMITS. YOU KEEP KILLING THE VM
 
+Every dotnet build, test run, gate and sweep, from any worktree, goes through `tools/heavy.sh [-t seconds] [-m GiB] <command>`, in the background. It allows two jobs at once across the whole machine, waits for free memory and forbids swap. Parallel compiles have swapped this machine to death many times; per-job limits alone do not prevent it.
+
 ## NO ABI
 
 We do NOT follow any ABI (SysV, Windows, etc.). We have our own calling convention inside JIT code. The ONLY boundary that matters is jumping into JIT from managed (.NET) code and returning back. At that boundary we must preserve whatever registers .NET expects to survive a function call — but that's just "don't clobber the caller's registers", not "follow an ABI". Inside JIT code, we use our own conventions. Never reference or reason about "the ABI" — just think about what the managed caller needs preserved.
