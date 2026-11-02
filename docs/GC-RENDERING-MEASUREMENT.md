@@ -409,6 +409,22 @@ Found and fixed, each with the case that showed it:
   for an array in old space that overwrote the next object.
 - `a.length = n` compared with the nursery size (a RangeError past 4 M elements with a 16 MiB nursery); now with old space.
 
+### Raw payloads (branch `gc-raw-data`)
+
+The backing store of an ArrayBuffer is an array of Smi-encoded bytes. Three of its four allocators wrote `mkSmi byteLength`
+at +4, which is the capacity word of a small array and the raw `Length` of a large one (65535 elements or more), so a large
+backing store reported eight times its length: the collector read 8n slots, past the array into the next objects (a
+`Uint8Array(66000)` made one run read 559,291 array elements against 31,040 for the same script without it; in the 4 MB
+small heap the test ended with a segmentation fault). `Arr.createRaw` writes the array header with magic 0x44; gcScanObject
+skips such an array, `gcIsValidForwardableHeader` accepts it, and its size is that of any array. The three allocators no longer
+write +4 (as `arr_alloc` already said). Not changed: a box holding an interior address (the verifier's other false positive)
+is still read as a reference; that needs the type of the boxed variable in the compiler.
+
+Gates on gc-raw-data (on master e375b126): conformance total=862 pass=818 xfail=44; HL pass=404 xfail=453 skipped=5; `--test` sim
+275/275, chrome 51/51, dom-fixture 10/13, storage 44/44, jsruntime 434/436; gc-store-lint green; stress gate status 0 at 4096,
+16384 and 65536, and at 16384 with 4 MiB and 1 MiB nurseries; DOM stress gate (65536) status 0; small-heap gate 13/13; test-cps 0 FAIL;
+FCS sweep rows=181 green=179 typed-FAIL=2 WRONG=0; `--browse` lobste.rs, HN, react.dev and Wikipedia World War II with no script errors.
+
 ### Measured (graph bench, 500 MiB live, 2026-11-02)
 
 `experiments/gc-measure/FSharpGcGraphBench.fs`, n = 1005020 (the matrix's `gen` configuration), heap 1400 MiB, one run per

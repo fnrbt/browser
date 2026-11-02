@@ -50,8 +50,8 @@ Work status, open branches and the queue of known bugs: `docs/STATUS.md`.
   A change must not lower any of these. Known failures: 3 DOM fixtures for surface the thin DOM dropped
   (TextEncoder & co, getComputedStyle property access, canvas 2D); 2 named-write IC counter tests.
 - JS runtime only: `-- --jsruntime-test` (434/436). Await: `-- --await-deferred-body-test` (16), `-- --await-behaviour-test` (23).
-- Suspension conformance (generators, async, finally, ordinary JS): `-- --suspend-conformance-test` — 861 cases checked against Node
-  (`tools/suspend-conformance-oracle.sh`). Baseline 2026-11-02: pass=817 xfail=44 skipped=0, exit 0, about 20 s. Cases of category
+- Suspension conformance (generators, async, finally, ordinary JS): `-- --suspend-conformance-test` — 862 cases checked against Node
+  (`tools/suspend-conformance-oracle.sh`). Baseline 2026-11-02: pass=818 xfail=44 skipped=0, exit 0, about 20 s. Cases of category
   `gc-stress` run with a collection every 4 KB and poisoning in the ordinary gate; before each of them the gate releases the globals
   earlier cases created (every stress collection copies the whole live set). `JS_B4_SUSPEND_GC_STRESS=1` forces a collection at every
   suspend and resume. An xfail that starts passing fails the gate until its xfail mark is removed; see `docs/SUSPENSION-DESIGN.md`.
@@ -59,7 +59,7 @@ Work status, open branches and the queue of known bugs: `docs/STATUS.md`.
   has no entry, `JS_RUNTIME_IMAGE_STATS=1` prints the count at capture; a case must not add one).
 - Tiers: page JS and every `--jsruntime-test` test run on the baseline tier. The HL/CPS tier compiles the runtime (QuoteLang) and
   is exercised for JS only by `SUSPEND_TIER=hl -- --suspend-conformance-test` (each case proved HL-compiled from the compile log;
-  expectations in `HlTierExpectations`: pass=403 xfail=453 skipped=5, exit 0, about 60 s). Generators and async functions are
+  expectations in `HlTierExpectations`: pass=404 xfail=453 skipped=5, exit 0, about 60 s). Generators and async functions are
   baseline-only: the HL front-end rejects them ("suspendable function on HL tier: unsupported").
 - GC stress gate: `tools/gc-stress-gate.sh [interval]` (default 4096, about 5.5 minutes; 16384 about 2, 65536 about 1.5).
   It makes sure a runtime snapshot exists WITHOUT the knob, then runs the conformance gate (`SUSPEND_RESET=1`) and
@@ -99,7 +99,7 @@ Work status, open branches and the queue of known bugs: `docs/STATUS.md`.
   collection it points at some other live object: "the slot holds another object"); for those, check the value against the
   current nursery at the store. `JS_GC_REMAT_DUMP=<function>` prints a builtin's LowIR one node per line with what the
   safepoint passes classified; `JS_GC_ROOT_TRACE_FUNC=<function>` prints the roots at each of its safepoints.
-- Small-heap gate: `tools/gc-small-heap-gate.sh` (12 scripts, 4 MB heap via `JS_HEAP_SIZE_MB=4`: 256 KB nursery spaces,
+- Small-heap gate: `tools/gc-small-heap-gate.sh` (13 scripts, 4 MB heap via `JS_HEAP_SIZE_MB=4`: 256 KB nursery spaces,
   1.75 MB old spaces; cold start each, about 25 minutes). A full nursery must collect at every allocation site. A single allocation larger than the heap can hold (an
   array, a long string: AllocBytes) is allocated in old space and throws a catchable RangeError when that has no room;
   live data that does not fit in an old space, or an unchecked object that ran past the nursery, ends the process with `FATAL: JS heap out of memory: ...` (exit 134, the
@@ -196,6 +196,13 @@ Work status, open branches and the queue of known bugs: `docs/STATUS.md`.
     overflow (`Context.captureNativeSideTables`). A world reset that rewinds ShapeCount clears the abandoned shape blocks:
     the collector treats every descriptor slot of a block below ShapeCount as a root, not only the first PropCount.
     `JS_RUNTIME_IMAGE_STATS=1` prints the counts at each capture.
+  * Raw payloads. An ArrayBuffer's backing store (typed-array storage) is an array of Smi-encoded bytes created with
+    `Arr.createRaw`: its header carries the raw-payload magic 0x44 (`TypedPtr.Offsets.RawPayloadMagic`), and the collector, a
+    dirty-card scan and the verifier (one function, gcScanObject) read none of its elements as references; its size and copy
+    are those of an array. Only Smis and zero may be stored in it. (A large backing store, 65535 elements or more, used to
+    have its length word overwritten with a Smi, so the collector read eight times the array: a segmentation fault in the
+    small heap.) Perf slot 178 counts the array elements the collector reads; `PROBE array-slots-scanned` prints it and a
+    small-heap script's `.max-slots` file bounds it (tests/gc-small-heap/typed-arrays-hold-raw-bytes).
   * Side tables. An object's setters live in its hidden storage, which grows; the process-wide accessor-setter overflow
     table remains only for a target that is not an object or function and for a full hidden-shape table. A RegExp's
     expandos live in a plain object (null prototype) in the expando slot after its bytecode; internal properties

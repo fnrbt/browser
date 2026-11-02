@@ -882,6 +882,7 @@ let cases : Case list =
     // builtin words ran with no root frame while earlier elements of the array literal
     // sat on the eval stack.
     c "gc-stress" "operators-with-values-on-the-eval-stack" """var bad=0; for(var i=0;i<3000;i++){ var t=[{v:i}, 2**0.5, (i*1.5)>>>0, -i*1.5, 1.25, i%3.5]; if(t[0].v!==i||t.length!==6||t[4]!==1.25) bad++ } log(bad)""" "0"
+    c "gc-stress" "typed-array-storage-across-collections" """function churn(n){ var l=null; for(var i=0;i<n;i++){ l={i:i,pad:[i]} } return l } var u8=new Uint8Array(66000); var u32=new Uint32Array(8000); var w=[{v:1},{v:2}]; var h={y:null}; var bad=0; for(var r=0;r<3;r++){ for(var i=0;i<u8.length;i++) u8[i]=(i*8+r)&0xF8; for(var i=0;i<u32.length;i++) u32[i]=(i*8+0x40000+r*8)>>>0; h.y={v:r}; churn(4000); for(var i=0;i<u8.length;i++) if(u8[i]!==((i*8+r)&0xF8)) bad++; for(var i=0;i<u32.length;i++) if(u32[i]!==((i*8+0x40000+r*8)>>>0)) bad++; if(h.y.v!==r||w[0].v!==1||w[1].v!==2) bad++ } log(bad)""" "0"
     c "gc-stress" "string-index-concat-split-on-the-eval-stack" """var bad=0; var acc=[]; for(var i=0;i<2000;i++){ var s='abc'+i; var t=[{v:i}, s[1], s.concat('x', i), s.split('b')]; if(t[0].v!==i||t[1]!=='b'||t[2]!=='abc'+i+'x'+i||t[3].length!==2) bad++; acc.push(t[3]) } log(bad+':'+acc.length+':'+acc[1999][1])""" "0:2000:c1999"
 
     // ---- shadowed intrinsics: language constructs must not be observable through, or
