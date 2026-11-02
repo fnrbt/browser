@@ -5347,6 +5347,27 @@ let private testGridMinmaxFixedMaxSharesFreeSpace () =
         sprintf "992: a=%.1f c=%.1f d=%.1f  1200: a=%.1f c=%.1f d=%.1f  fr: %.1f %.1f" (w "a") (w "c") (w "d") (w "wa") (w "wc") (w "wd") (w "f1") (w "f2")
     )
 
+let private testGridItemsInDisplayContentsFitTheirCells () =
+    test "grid: items inside a display: contents child are laid out at their cell width" (fun () ->
+        // MDN: main.layout__content { display: contents } holds the grid's header and body; they took
+        // their cells' width as boxes but their content stayed as wide as the grid.
+        let html = """<html><head><style>body { margin: 0; }
+            .g { display: grid; grid-template-columns: 100px 200px; width: 300px; }
+            .c { display: contents; } .c > .item p { margin: 0; }
+            </style></head><body><div class="g"><div id="side">side</div>
+            <div class="c"><div class="item" id="b"><p id="p">text</p></div></div></div></body></html>"""
+        let root = layoutFor html 1000.0
+        let rec find (id: string) (ox: float) (b: Browser.IncrementalLayout.MLayoutBox) : (float * Browser.IncrementalLayout.MLayoutBox) option =
+            let x = ox + b.x
+            if b.attrs.TryFind "id" = Some id then Some (x, b) else b.children |> List.tryPick (find id x)
+        match find "b" 0.0 root, find "p" 0.0 root with
+        | Some (bx, b), Some (px, pb) ->
+            // The child selector .c > .item p still matches in the relayout (margin 0).
+            (bx = 100.0 && b.width = 200.0 && px = 100.0 && pb.width = 200.0 && pb.style.BoxModel.Margin.Top = 0.0),
+            sprintf "item=%.1f+%.1f p=%.1f+%.1f margin=%.1f" bx b.width px pb.width pb.style.BoxModel.Margin.Top
+        | _ -> false, "boxes not found"
+    )
+
 let private testSvgGroupClipPathIsRestored () =
     test "paint: an SVG <g clip-path> restores its clip" (fun () ->
         // Wikipedia's wordmark: <g clip-path="url(#a)"> ... <defs><clipPath id="a">...</clipPath></defs>
@@ -7880,6 +7901,7 @@ let runAll () =
     testInsetStrokeShadowIsARing()
     testGridTrackListNamedLinesAndRem()
     testGridMinmaxFixedMaxSharesFreeSpace()
+    testGridItemsInDisplayContentsFitTheirCells()
     testRealTableDeepInsideDoesNotTableTheAncestors()
     testFlexFractionSizesShrinkToFitRow()
     testSvgTitleEndTagCloses()

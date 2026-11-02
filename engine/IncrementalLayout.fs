@@ -1392,6 +1392,13 @@ let rec positionAbsoluteElements (box: MLayoutBox) (containingBlock: ContainingB
 ///   - indexed: Pre-indexed stylesheet for O(1) selector lookup
 ///   - styleCache: Cache for deduplicating Style records
 ///   - ancestors: List of ancestor elements for descendant/child selectors
+/// Relayouts of the children of display: contents elements, by nodeId. Those children are items of
+/// the nearest box ancestor (a grid or flex container) but were laid out by the contents element,
+/// with its style, ancestors and siblings; the container uses these to lay one out again at its
+/// cell width (MDN's main.layout__content is display: contents around its grid's header and body).
+let private contentsChildRelayout =
+    System.Collections.Generic.Dictionary<int, float -> LayoutCache -> MLayoutBox * LayoutCache>()
+
 let rec private layoutNodeInContext
     (node: DomNode)
     (availWidth: float)
@@ -1914,6 +1921,8 @@ let rec private layoutNodeInContext
                 let precedingHere = prevSiblings
                 relayoutChildAt.[childBox.nodeId] <- fun width c ->
                     layoutIncrementalWithBidi child width computedMap stylesheet childCtx c stats childSiblingCtx indexed styleCache childAncestors precedingHere followingSuffixes.[idx + 1] (siblingCtx :: ancestorSibCtxs) blockifyChildrenAsItems childBidiOverrideContext
+                if style.Display = Contents then
+                    contentsChildRelayout.[childBox.nodeId] <- relayoutChildAt.[childBox.nodeId]
                 // Track preceding siblings for sibling combinators (~ and +)
                 let childElem = cascadeChildren.[idx]
                 prevSiblings <- childElem :: prevSiblings
@@ -3009,6 +3018,15 @@ let rec private layoutNodeInContext
                                     layoutIncrementalWithBidi childNode spanWidth computedMap stylesheet childCtx cache stats siblingCtx indexed styleCache childAncestors precedingSiblings [] (siblingCtx :: ancestorSibCtxs) true childBidiOverrideContext
                                 cache <- newCache'
                                 reLayouted
+                            elif itemJustify = AlignStretch && abs (spanWidth - childBox.width) > 1.0 then
+                                // An item hoisted out of a display: contents child: laid out again by the
+                                // contents element's own relayout (its style, ancestors and siblings).
+                                match contentsChildRelayout.TryGetValue childBox.nodeId with
+                                | true, relayout ->
+                                    let (reLayouted, newCache') = relayout spanWidth cache
+                                    cache <- newCache'
+                                    reLayouted
+                                | _ -> childBox
                             else childBox
 
                         // Ensure we have enough row heights
