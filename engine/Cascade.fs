@@ -5669,7 +5669,9 @@ let valueToStyle (ctx: Units.Context) (computed: Map<string, Value>) : Style.Sty
                                 | _ -> (None, None, None)
                         let (start1, _, span1) = parseGridLine parts.[0]
                         let (end1, _, span2) = parseGridLine parts.[1]
-                        Some { Style.GridPlacement.Start = start1; End = end1; Span = span1 }
+                        // "1 / span 18": the span is on the end side (BBC's story columns spanned
+                        // one track of 24 because it was dropped).
+                        Some { Style.GridPlacement.Start = start1; End = end1; Span = (match span2 with Some n -> Some n | None -> span1) }
                     else
                         None
                 elif s.StartsWith("span") then
@@ -5700,7 +5702,9 @@ let valueToStyle (ctx: Units.Context) (computed: Map<string, Value>) : Style.Sty
                                 | _ -> (None, None, None)
                         let (start1, _, span1) = parseGridLine parts.[0]
                         let (end1, _, span2) = parseGridLine parts.[1]
-                        Some { Style.GridPlacement.Start = start1; End = end1; Span = span1 }
+                        // "1 / span 18": the span is on the end side (BBC's story columns spanned
+                        // one track of 24 because it was dropped).
+                        Some { Style.GridPlacement.Start = start1; End = end1; Span = (match span2 with Some n -> Some n | None -> span1) }
                     else
                         None
                 elif s.StartsWith("span") then

@@ -5368,6 +5368,19 @@ let private testGridItemsInDisplayContentsFitTheirCells () =
         | _ -> false, "boxes not found"
     )
 
+let private testGridPlacementSpanOnTheEndSide () =
+    test "grid: grid-column: 1/span N spans N tracks" (fun () ->
+        // BBC News: .iTATbz { grid-column:1/span 18 } in a repeat(24, 1fr) grid spanned one track.
+        let html = """<html><head><style>body { margin: 0; }
+            .g { display: grid; grid-template-columns: repeat(4, 100px); width: 400px; }
+            </style></head><body><div class="g"><div id="a" style="grid-column:1/span 3">a</div><div id="b" style="grid-column: 2 / 4">b</div></div></body></html>"""
+        let root = layoutFor html 800.0
+        let rec find (id: string) (b: Browser.IncrementalLayout.MLayoutBox) : Browser.IncrementalLayout.MLayoutBox option =
+            if b.attrs.TryFind "id" = Some id then Some b else b.children |> List.tryPick (find id)
+        let w id = find id root |> Option.map (fun b -> b.width) |> Option.defaultValue -1.0
+        (w "a" = 300.0 && w "b" = 200.0), sprintf "a=%.1f b=%.1f" (w "a") (w "b")
+    )
+
 let private testSvgGroupClipPathIsRestored () =
     test "paint: an SVG <g clip-path> restores its clip" (fun () ->
         // Wikipedia's wordmark: <g clip-path="url(#a)"> ... <defs><clipPath id="a">...</clipPath></defs>
@@ -7902,6 +7915,7 @@ let runAll () =
     testGridTrackListNamedLinesAndRem()
     testGridMinmaxFixedMaxSharesFreeSpace()
     testGridItemsInDisplayContentsFitTheirCells()
+    testGridPlacementSpanOnTheEndSide()
     testRealTableDeepInsideDoesNotTableTheAncestors()
     testFlexFractionSizesShrinkToFitRow()
     testSvgTitleEndTagCloses()
