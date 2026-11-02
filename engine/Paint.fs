@@ -1207,7 +1207,9 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
         match style.BoxShadow with
         | Some shadows ->
             for shadow in shadows do
-                let radius = style.BorderRadius |> Option.defaultValue 0.0
+                // The corner longhands too (Tailwind's rounded-full sets border-*-radius: 9999px, not
+                // the shorthand); a shadow takes one radius, the top-left corner's.
+                let radius = getCornerRadii style |> Option.map (fun (tl, _, _, _) -> tl) |> Option.defaultValue 0.0
                 ops.Add(DrawBoxShadow(x, bgY, box.width, bgH,
                                       shadow.OffsetX, shadow.OffsetY,
                                       shadow.BlurRadius, shadow.SpreadRadius,

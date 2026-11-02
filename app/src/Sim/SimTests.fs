@@ -5279,6 +5279,29 @@ let private testFlexItemMarginsDoNotWrapItsText () =
         | _ -> false, "boxes not found"
     )
 
+let private testInsetStrokeShadowIsARing () =
+    test "renderer: box-shadow inset 0 0 0 1px on a pill is a ring, not a filled box" (fun () ->
+        // react.dev's "API Reference": inset 0 0 0 1px #bcc1cd with border-radius: 9999px drew a grey square.
+        let color = Browser.DrawOp.Color.rgb 188uy 193uy 205uy
+        let cmds = Browser.RendererBackend.translate [ Browser.DrawOp.DrawBoxShadow(0.0, 0.0, 160.0, 48.0, 0.0, 0.0, 0.0, 1.0, color, true, Some 9999.0) ]
+        let ring =
+            cmds |> List.exists (fun c ->
+                match c with
+                | Rbt.Renderer.Cmd.FillPath (_, _, Rbt.Renderer.Types.EvenOdd) -> true
+                | _ -> false)
+        let boxShadowCmd = cmds |> List.exists (fun c -> match c with Rbt.Renderer.Cmd.BoxShadow _ -> true | _ -> false)
+        // Paint gives the shadow the corner radius also when only the longhands are set (rounded-full).
+        let html = """<html><head><style>body { margin: 0; }
+            a { display: inline-block; padding: 10px; box-shadow: inset 0 0 0 1px #bcc1cd;
+                border-top-left-radius: 9999px; border-top-right-radius: 9999px;
+                border-bottom-right-radius: 9999px; border-bottom-left-radius: 9999px; }
+            </style></head><body><a>API Reference</a></body></html>"""
+        let shadowRadius =
+            Browser.Paint.paint (layoutFor html 400.0)
+            |> List.tryPick (fun op -> match op with Browser.DrawOp.DrawBoxShadow (_, _, _, _, _, _, _, _, _, true, r) -> r | _ -> None)
+        ring && not boxShadowCmd && shadowRadius = Some 9999.0, sprintf "radius=%A %A" shadowRadius cmds
+    )
+
 let private testSvgGroupClipPathIsRestored () =
     test "paint: an SVG <g clip-path> restores its clip" (fun () ->
         // Wikipedia's wordmark: <g clip-path="url(#a)"> ... <defs><clipPath id="a">...</clipPath></defs>
@@ -7809,6 +7832,7 @@ let runAll () =
     testFlexRowMinHeightCentresItems()
     testInlineFlexIsShrinkToFit()
     testFlexItemMarginsDoNotWrapItsText()
+    testInsetStrokeShadowIsARing()
     testRealTableDeepInsideDoesNotTableTheAncestors()
     testFlexFractionSizesShrinkToFitRow()
     testSvgTitleEndTagCloses()
