@@ -1418,24 +1418,27 @@ let rec private layoutNodeInContext
     let animated = Map.containsKey node.id animStyleOverrides
     // Inputs a subtree reads that live outside the key: see `thisPass`.
     let moduleStateInUse = not containerStack.IsEmpty || parentGridColumns.IsSome
+    let sameContext (entry: CacheEntry) = entry.layoutContext = layoutContextKey ctx
     let unchanged =
         if not node.dirty && not node.subtreeDirty && not animated && not styleInvalidated && not moduleStateInUse then
-            cached
-            |> Option.bind forThisWidth
-            |> Option.filter (fun entry ->
-                entry.layoutContext = layoutContextKey ctx
-                && obj.ReferenceEquals(entry.stylesheet, stylesheet)
-                && (obj.ReferenceEquals(entry.parentComputed, parentComputed) || entry.parentComputed = parentComputed))
+            match cached |> Option.bind forThisWidth with
+            | Some entry when sameContext entry
+                              && obj.ReferenceEquals(entry.stylesheet, stylesheet)
+                              && (obj.ReferenceEquals(entry.parentComputed, parentComputed)
+                                  || entry.parentComputed = parentComputed) -> Some entry
+            | _ -> None
         else None
     // Within a pass a result stands even on a dirty node: nothing changes between the calls.
     // Container and subgrid sizes reach the subtree through module state, not through the key.
     let thisPass =
         if unchanged.IsSome || animated || moduleStateInUse then None
         else
-            cached
-            |> Option.filter (fun entry -> entry.pass = layoutPass)
-            |> Option.bind forThisWidth
-            |> Option.filter (fun entry -> entry.layoutContext = layoutContextKey ctx)
+            match cached with
+            | Some current when current.pass = layoutPass ->
+                match forThisWidth current with
+                | Some entry when sameContext entry -> Some entry
+                | _ -> None
+            | _ -> None
     match unchanged, thisPass with
     | Some entry, _ ->
         // Cache hit! Skip entire subtree.

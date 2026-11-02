@@ -144,3 +144,35 @@ let inlineMaxContentBench (iterations: int) =
                  + scaled (measure true [ " (lead"; "x" ]) * 19L
                  + int64 i
     total
+
+/// Nested flex rows through the real IncrementalLayout: geometry, and how many boxes were laid out.
+/// Before the per-width cache a depth of n laid out about 2^n boxes; now it is linear.
+let flexCacheBench (iterations: int) =
+    let rule (selector: Browser.CssParser.Selector) (decls: (string * Browser.CssParser.Value) list) =
+        Browser.CssParser.NormalRule
+            { Selectors = [ selector ]
+              Declarations = decls |> List.map (fun (p, v) -> { Property = p; Value = v; Important = false }) }
+    let sheet : Browser.CssParser.StyleSheet =
+        [ rule (Browser.CssParser.Element "div") [ "display", Browser.CssParser.Keyword "flex" ]
+          rule (Browser.CssParser.Element "span") [ "display", Browser.CssParser.Keyword "inline" ] ]
+    let factory = Browser.MutableDom.createFactory ()
+    let depth = 12
+    let leaf = Browser.MutableDom.createElement factory "span" []
+    Browser.MutableDom.appendChild leaf (Browser.MutableDom.createText factory "x")
+    let mutable node = leaf
+    for _ in 1 .. depth do
+        let parent = Browser.MutableDom.createElement factory "div" []
+        Browser.MutableDom.appendChild parent node
+        node <- parent
+    let root = node
+    let mutable total = 0L
+    for i in 1 .. iterations do
+        let stats = Browser.IncrementalLayout.createStats ()
+        let (box, _) =
+            Browser.IncrementalLayout.layoutIncremental
+                root 400.0 Map.empty sheet Browser.Units.Context.defaults Map.empty stats None None None [] [] [] []
+        let rec score (b: Browser.IncrementalLayout.MLayoutBox) =
+            scaled b.x + scaled b.y * 3L + scaled b.width * 5L + scaled b.height * 7L
+            + (b.children |> List.sumBy score) * 11L
+        total <- total + score box + int64 stats.layoutsComputed * 1000003L + int64 i
+    total

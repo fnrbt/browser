@@ -171,3 +171,4 @@ render:textMeasurerBench	textMeasurerBench	100	render
 render:cssScanBench	cssScanBench	100	render
 render:textPiecesGluedBench	textPiecesGluedBench	100	render
 render:inlineMaxContentBench	inlineMaxContentBench	100	render
+render:flexCacheBench	flexCacheBench	3	render
