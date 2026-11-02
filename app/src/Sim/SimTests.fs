@@ -5080,6 +5080,35 @@ let private testTransparentBorderColorDrawsNothing () =
         sprintf "v=%A k=%A c=%A t=%A" (border "v") (border "k") (border "c") (border "t")
     )
 
+let private testRootFontAndColorReachBody () =
+    test "UA defaults: html { font-family / font-size / color } reaches body's text" (fun () ->
+        // MDN: html { font-family: var(--font-family-text) } and nothing on body drew Times New Roman.
+        // Laid out under the real UA stylesheet (layoutFor puts its own defaults on body).
+        let layoutWithUa (html: string) =
+            let dom = Browser.HtmlParser.parse html
+            let root = Browser.MutableDom.fromDomNode (Browser.MutableDom.createFactory()) dom
+            let css = Browser.UserAgentCss.css + "\n" + (Browser.IframeLoader.extractStyleText dom |> String.concat "\n")
+            let sheet = Browser.CssParser.parse css
+            let stats = Browser.IncrementalLayout.createStats()
+            let (box, _) =
+                Browser.IncrementalLayout.layoutIncremental
+                    root 800.0 Map.empty sheet Browser.Units.Context.defaults Map.empty stats None
+                    (Some (Browser.Cascade.indexStylesheet sheet)) (Some (Browser.Cascade.createStyleCache ())) [] [] [] []
+            box
+        let rec find (b: Browser.IncrementalLayout.MLayoutBox) : Browser.IncrementalLayout.MLayoutBox option =
+            if b.attrs.TryFind "id" = Some "p" then Some b else b.children |> List.tryPick find
+        let authored = layoutWithUa """<html><head><style>html { font-family: monospace; font-size: 10px; color: rgb(1, 2, 3); }</style></head>
+            <body><p id="p">Text</p></body></html>"""
+        let plain = layoutWithUa "<html><body><p id=\"p\">Text</p></body></html>"
+        match find authored, find plain with
+        | Some p, Some d ->
+            let s, ds = p.style, d.style
+            (s.FontFamily = [ "monospace" ] && s.FontSize = 10.0 && s.Color.R = 1uy && s.Color.B = 3uy
+             && ds.FontSize = 16.0 && ds.FontFamily.Head = "Times New Roman" && ds.Color.R = 0uy && ds.Color.A = 255uy),
+            sprintf "author: %A %.1f %A; default: %A %.1f" s.FontFamily s.FontSize s.Color ds.FontFamily ds.FontSize
+        | _ -> false, "p not found"
+    )
+
 let private testSvgGroupClipPathIsRestored () =
     test "paint: an SVG <g clip-path> restores its clip" (fun () ->
         // Wikipedia's wordmark: <g clip-path="url(#a)"> ... <defs><clipPath id="a">...</clipPath></defs>
@@ -7601,6 +7630,7 @@ let runAll () =
     testSvgGroupClipPathIsRestored()
     testInheritedEmFontSizeDoesNotCompound()
     testTransparentBorderColorDrawsNothing()
+    testRootFontAndColorReachBody()
     testRealTableDeepInsideDoesNotTableTheAncestors()
     testFlexFractionSizesShrinkToFitRow()
     testSvgTitleEndTagCloses()
