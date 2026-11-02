@@ -5414,6 +5414,21 @@ let private testVarOfMissingPropertyInvalidatesTheValue () =
         (bg "l" = Some (1uy, 2uy, 3uy) && bg "d" = Some (9uy, 9uy, 9uy)), sprintf "light=%A dark=%A" (bg "l") (bg "d")
     )
 
+let private testTemplateStylesDoNotApplyToTheDocument () =
+    test "styles inside a <template> (a declarative shadow root) do not apply to the document" (fun () ->
+        // MDN: <template shadowrootmode="open"><style>:host{display:contents} ...</style></template>
+        // in its web components styled the whole page.
+        let html = """<html><head><style>p { margin: 0; }</style></head><body>
+            <div><template shadowrootmode="open"><style>p { color: rgb(255, 0, 0); } img { display: none; }</style><slot></slot></template></div>
+            <p id="p">text</p></body></html>"""
+        let texts = Browser.IframeLoader.extractStyleText (Browser.HtmlParser.parse html)
+        let root = layoutFor html 400.0
+        let rec find (id: string) (b: Browser.IncrementalLayout.MLayoutBox) : Browser.IncrementalLayout.MLayoutBox option =
+            if b.attrs.TryFind "id" = Some id then Some b else b.children |> List.tryPick (find id)
+        let color = find "p" root |> Option.map (fun b -> b.style.Color.R)
+        (texts = [ "p { margin: 0; }" ] && color = Some 0uy), sprintf "styles=%A p.color.R=%A" texts color
+    )
+
 let private testSvgGroupClipPathIsRestored () =
     test "paint: an SVG <g clip-path> restores its clip" (fun () ->
         // Wikipedia's wordmark: <g clip-path="url(#a)"> ... <defs><clipPath id="a">...</clipPath></defs>
@@ -7951,6 +7966,7 @@ let runAll () =
     testImgTakesItsNaturalWidth()
     testGridPlacementSpanOnTheEndSide()
     testVarOfMissingPropertyInvalidatesTheValue()
+    testTemplateStylesDoNotApplyToTheDocument()
     testRealTableDeepInsideDoesNotTableTheAncestors()
     testFlexFractionSizesShrinkToFitRow()
     testSvgTitleEndTagCloses()

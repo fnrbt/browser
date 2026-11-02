@@ -31,6 +31,12 @@ let rec extractStyleText (node: Dom.Node) : string list =
                     | _ -> None)
                 |> String.concat "\n"
             [styleText]
+        elif tag = "template" then
+            // A template's contents are inert; a <style> in a declarative shadow root
+            // (<template shadowrootmode>) styles that root only. Applied to the document, MDN's
+            // component styles (:host { display: contents }, *, :after, :before { ... }) hid its
+            // home page below the header.
+            []
         else
             children |> List.collect extractStyleText
 
