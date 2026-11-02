@@ -748,7 +748,64 @@ here). opentype-binary-reader: 24% `Ascii.stringFromBytes` (`Array.init`, then `
 `fsharp_string_from_char_array`, 13% collector and managed: an object, an array and a string per
 iteration, against .NET's 30 ns; nothing general found short of inline allocation.
 
-GATES_PLACEHOLDER
+**GC.** The collections rows found two classes of collector bug, both general:
+
+- A raw integer stored into a slot with the REFERENCE field store (`fsharp_private_field_set_unchecked`)
+  makes the backend treat the value, and every argument it came from, as a reference; the collector
+  then rewrites keys like 0, 7, 14 when they equal the offset of a young object. Hash-table slots
+  are read and written with the getter and setter their root bit selects (`slotBitsOf` /
+  `slotSetOf`). The same pattern exists, untouched, in the UCD resource stream cell
+  (`lowerUcdResourceStreamRead`, `fsharpPackedFieldSet stream 0L`).
+- Under `JS_GC_STRESS=65536 JS_GC_POISON=2` the new row `recursive-capture-self-call` faults with a
+  stale heap access in the closure-converted `go` of `languageRangeMatches` (a recursive closure that
+  captures a BOXED local). A closure capturing a scalar or a parameter does not fault (probe
+  `R.fs`). Before this branch that path returned garbage anyway (the double box below). NOT FIXED.
+
+**Silent miscompile fixed: a captured local boxed twice** (`compiler/IR/ClosureConvert.fs`). In a chain
+of sibling terms, the TLetRec that makes a captured, mutated local a box hoists one allocation to the
+chain's start and rewrites the earlier siblings; the sibling that introduced the box kept its first-
+pass form, which allocated the box again from the variable's unboxed value. The closure read the
+second box, which the stored value never reached. It hit any local recursive function that is
+closure-converted (a non-tail self-call and a capture) and captures a local bound to something with
+control flow (`Array.init`, `Split`): render-fixes' CSS language-range matcher `star`. Integer
+reductions with parameter captures did not reproduce it; one with `let tags = Array.init ...` does.
+The tail-call analysis next to it is now position-aware (a call on the left of a TSeqTerm, in a loop
+body or in a protected body is not a tail call). Sweep row `recursive-capture-self-call`.
+
+**`DomNode`.** The front-end refused any record compiled as `DomNode` as the experiment's shared DOM
+record; it is that record only by full type name now. Sweep row `record-named-domnode`.
+
+**The layout engine on the typed leg** (`render:flexCacheBench`). Supported on the way: `Dictionary`/
+`HashSet` constructors with a comparer that is the table's own equality (`HashIdentity.Reference` for
+a reference key, `StringComparer.Ordinal` for a string key), `Environment.GetEnvironmentVariable`
+(unset, see above), `Stopwatch` with `GetTimestamp` and `Frequency`, the `StringBuilder` indexer and
+length (`sb.Length` was the number of appended PARTS: a silent wrong answer), `Option.forall` /
+`exists` / `iter` / `filter` / `count`, `String.replicate`, `Seq.max` / `min` over any sequence,
+`Array.contains` / `Seq.contains` (routed as `List.contains`, which takes only lists), `int s` /
+`float s` of a string, and a type variable instantiated by name when FCS hands out another object
+than the function's own generic parameter (`ParserCombinators.expect`). Sweep row `render-surface`.
+The row is still refused; `JS_FSHARP_TYPED_COLLECT_GAPS=1` lists what is left (45 sites):
+`String.TrimEnd` / `TrimStart` / `Trim` with characters (26), `Byte.Parse` with a number style (6),
+`String.Equals` instance (3), `String.map`, `StringBuilder.Append` overload, `String.Insert` / `Remove`,
+`String.IndexOf` overload, `String.EndsWith` with a comparison, `SortedSet`, and two calls into
+`Rbt.Bidi`, which the engine takes as a package: its sources are not in the row's compilation, and
+adding them next to the package assembly would define its types twice.
+
+**Shared files changed** (each named in its commit): `compiler/IR/ClosureConvert.fs` (the double box,
+the tail-call positions); `js/Runtime/BuiltinRegistry.fs` (`defineBuiltinsNoGc`: a raw-memory group
+recorded as no-GC); `js/Runtime/Builtins.fs` (`gcMinorCountAddr`). Everything else is in the F# pack
+(`js/FSharpRuntime`, `compiler/FSharp/FSharpBuiltinFacts.fs`) and the experiment.
+
+**Gates** (rebased onto master 47d0527f, tip 6139f8d9, each through `tools/heavy.sh`): `sweep.sh`
+rows=180 green=178 typed-FAIL=2 WRONG=0 (`regex-replace`, refused on purpose, and `render:flexCacheBench`,
+above); `repr-table.sh` ok=304; `check-fsharp-text-matrix.sh` 11 rows equal .NET; the `--check-fsharp-*`
+suites pass; test-cps exit 0; `--test` sim 271/271, chrome 51/51, dom-fixture 10/13, storage 44/44,
+jsruntime 434/436; `--suspend-conformance-test` total=857 pass=813 xfail=44. Under
+`JS_GC_STRESS=65536 JS_GC_POISON=1`: collections 17/17, exact 19/19, repr 38/38, constructs 15/16
+(`recursive-capture-self-call`, above); collections 16/16 at 4096 before the rebase. Throughput after
+the rebase, same script, ratios within noise of the second table above (unicode-mini 76.0%, full-stack
+28.8%, shaper rows 60.6-68.9%, opentype-binary-reader 27.5%).
+
 
 ## Scope: what dies
 
