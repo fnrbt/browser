@@ -5302,6 +5302,27 @@ let private testInsetStrokeShadowIsARing () =
         ring && not boxShadowCmd && shadowRadius = Some 9999.0, sprintf "radius=%A %A" shadowRadius cmds
     )
 
+let private testGridTrackListNamedLinesAndRem () =
+    test "grid: a track list with named lines and rem lengths places the areas" (fun () ->
+        // MDN: grid-template-columns: var(--layout-1-sidebar-left), which is
+        // [full-start sidebar-start] minmax(15rem,1fr) [sidebar-end] 2rem [content-start] minmax(0,48rem) ...
+        // was read as twelve auto tracks; the article went to a third column off the page.
+        let html = """<html><head><style>body { margin: 0; }
+            .g { --cols: [full-start sidebar-start] 10rem [sidebar-end] 2rem [content-start] minmax(0, 20rem) [content-end];
+                 display: grid; width: 600px; grid-template-columns: var(--cols); grid-template-areas: "side . head"; }
+            .s { grid-area: side; } .h { grid-area: head; }
+            </style></head><body><div class="g"><div class="h" id="h">article</div><div class="s" id="s">toc</div></div></body></html>"""
+        let root = layoutFor html 1000.0
+        let rec find (id: string) (ox: float) (b: Browser.IncrementalLayout.MLayoutBox) : (float * Browser.IncrementalLayout.MLayoutBox) option =
+            let x = ox + b.x
+            if b.attrs.TryFind "id" = Some id then Some (x, b) else b.children |> List.tryPick (find id x)
+        match find "s" 0.0 root, find "h" 0.0 root with
+        | Some (sx, s), Some (hx, h) ->
+            (sx = 0.0 && s.width = 160.0 && hx = 192.0 && h.width = 320.0),
+            sprintf "side=%.1f+%.1f head=%.1f+%.1f" sx s.width hx h.width
+        | _ -> false, "boxes not found"
+    )
+
 let private testSvgGroupClipPathIsRestored () =
     test "paint: an SVG <g clip-path> restores its clip" (fun () ->
         // Wikipedia's wordmark: <g clip-path="url(#a)"> ... <defs><clipPath id="a">...</clipPath></defs>
@@ -7833,6 +7854,7 @@ let runAll () =
     testInlineFlexIsShrinkToFit()
     testFlexItemMarginsDoNotWrapItsText()
     testInsetStrokeShadowIsARing()
+    testGridTrackListNamedLinesAndRem()
     testRealTableDeepInsideDoesNotTableTheAncestors()
     testFlexFractionSizesShrinkToFitRow()
     testSvgTitleEndTagCloses()

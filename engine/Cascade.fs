@@ -4481,6 +4481,45 @@ let private parseTrackTokens (s: string) : Style.GridTrackSize list =
 /// e.g. "repeat(3, 1fr)" → [GridFr 1; GridFr 1; GridFr 1]
 ///      "220px 1fr" → [GridPx 220; GridFr 1]
 ///      "repeat(auto-fill, minmax(260px, 1fr))" → [GridAutoFill [GridMinMax(GridPx 260, GridFr 1)]]
+/// A track list as the track parser reads it: named lines ([full-start content-start]) dropped,
+/// and lengths in other units (rem, em, vw, ...) turned into px. MDN's
+/// [full-start sidebar-start] minmax(15rem,1fr) [sidebar-end] 2rem ... was read as twelve auto
+/// tracks, which put its article in a third column off the page.
+let private normalizeGridTrackText (ctx: Units.Context) (s: string) : string =
+    let sb = System.Text.StringBuilder()
+    let mutable i = 0
+    let isDigit (c: char) = c >= '0' && c <= '9'
+    let isLetter (c: char) = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+    while i < s.Length do
+        let c = s.[i]
+        if c = '[' then
+            // A named-line group: skip to its ']'.
+            while i < s.Length && s.[i] <> ']' do i <- i + 1
+            i <- i + 1
+            sb.Append(' ') |> ignore
+        elif (isDigit c || (c = '.' && i + 1 < s.Length && isDigit s.[i + 1]))
+             && (i = 0 || not (isLetter s.[i - 1] || isDigit s.[i - 1] || s.[i - 1] = '-' || s.[i - 1] = '.')) then
+            let start = i
+            while i < s.Length && (isDigit s.[i] || s.[i] = '.') do i <- i + 1
+            let numText = s.Substring(start, i - start)
+            let unitStart = i
+            while i < s.Length && isLetter s.[i] do i <- i + 1
+            let unit = s.Substring(unitStart, i - unitStart).ToLowerInvariant()
+            let converted =
+                match unit with
+                | "" | "px" | "fr" -> None
+                | _ ->
+                    match System.Double.TryParse(numText, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture) with
+                    | (true, v) -> Units.resolve { ctx with ContainingWidth = None } (Length (v, unit))
+                    | _ -> None
+            match converted with
+            | Some px -> sb.Append(px.ToString(System.Globalization.CultureInfo.InvariantCulture)).Append("px") |> ignore
+            | None -> sb.Append(s.Substring(start, i - start)) |> ignore
+        else
+            sb.Append(c) |> ignore
+            i <- i + 1
+    sb.ToString().Trim()
+
 let private parseGridTrackList (s: string) : Style.GridTrackSize list =
     let s = s.Trim()
     let result = ResizeArray<Style.GridTrackSize>()
@@ -5557,7 +5596,7 @@ let valueToStyle (ctx: Units.Context) (computed: Map<string, Value>) : Style.Sty
         GridTemplateColumns =
             match get "grid-template-columns" with
             | Some (Keyword s) when s.Trim() <> "subgrid" ->
-                let tracks = parseGridTrackList s
+                let tracks = parseGridTrackList (normalizeGridTrackText { ctx with FontSize = fontSize } s)
                 if tracks.IsEmpty then None else Some tracks
             | Some (Length (v, "%")) -> Some [Style.GridPercent v]
             | Some v ->
@@ -5566,7 +5605,7 @@ let valueToStyle (ctx: Units.Context) (computed: Map<string, Value>) : Style.Sty
         GridTemplateRows =
             match get "grid-template-rows" with
             | Some (Keyword s) when s.Trim() <> "subgrid" ->
-                let tracks = parseGridTrackList s
+                let tracks = parseGridTrackList (normalizeGridTrackText { ctx with FontSize = fontSize } s)
                 if tracks.IsEmpty then None else Some tracks
             | Some (Length (v, "%")) -> Some [Style.GridPercent v]
             | Some v ->
