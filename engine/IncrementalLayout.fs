@@ -3079,8 +3079,9 @@ let rec private layoutNodeInContext
                         while rowHeights.Count <= rowIdx do
                             rowHeights.Add(0.0)
 
-                        // Update row height based on content (skip for subgrid rows — inherited)
-                        if not useSubgridRows then
+                        // Update row height based on content (skip for subgrid rows — inherited). An item
+                        // that spans rows is sized against all of them after the loop.
+                        if not useSubgridRows && rowSpan <= 1 then
                             rowHeights.[rowIdx] <- max rowHeights.[rowIdx] childBox.height
 
                         // Calculate y position (sum of row heights + gaps before this row)
@@ -3114,6 +3115,21 @@ let rec private layoutNodeInContext
                         if not (definiteRow && definiteColumn) then
                             currentCol <- (colIdx + colSpan) % numCols
                             if currentCol = 0 then currentRow <- currentRow + 1
+
+                    // An item spanning several rows adds only what those rows lack together, to the last
+                    // of them. It set the height of its first row: MDN's contents column spans the header
+                    // and body rows, and the header row became as tall as the contents list.
+                    if not useSubgridRows then
+                        for (idx, item) in positionedItems |> Seq.indexed do
+                            let (_, _, gridRow, rowSpan) = gridPositions.[idx]
+                            if rowSpan > 1 then
+                                let first = max 0 (gridRow - 1)
+                                let last = first + rowSpan - 1
+                                while rowHeights.Count <= last do rowHeights.Add(0.0)
+                                let mutable spanned = gap * float (rowSpan - 1)
+                                for r in first .. last do spanned <- spanned + rowHeights.[r]
+                                if item.height > spanned then
+                                    rowHeights.[last] <- rowHeights.[last] + (item.height - spanned)
 
                     // Resolve fr-based row tracks: distribute remaining height among fr rows
                     do

@@ -5624,6 +5624,23 @@ let private testClampedInlineBlockWrapsItsText () =
         | _ -> false, "boxes not found"
     )
 
+let private testGridSpanningItemDoesNotGrowItsFirstRow () =
+    test "grid: an item spanning two rows grows only what they lack, not its first row" (fun () ->
+        // MDN: the contents column spans the header and body rows ("sidebar . header" / "sidebar . body");
+        // the header row became as tall as the contents list and left a gap above the article.
+        let html = """<html><head><style>body { margin: 0; }
+            .g { display: grid; grid-template-columns: 100px 200px; grid-template-areas: "side head" "side body"; }
+            .s { grid-area: side; height: 300px; } .h { grid-area: head; height: 20px; } .b { grid-area: body; height: 50px; }
+            </style></head><body><div class="g"><div class="s" id="s"></div><div class="h" id="h"></div><div class="b" id="b"></div></div></body></html>"""
+        let root = layoutFor html 800.0
+        let rec find (id: string) (oy: float) (b: Browser.IncrementalLayout.MLayoutBox) : float option =
+            let y = oy + b.y
+            if b.attrs.TryFind "id" = Some id then Some y else b.children |> List.tryPick (find id y)
+        match find "h" 0.0 root, find "b" 0.0 root with
+        | Some hy, Some by -> (by - hy = 20.0), sprintf "head y=%.1f body y=%.1f" hy by
+        | _ -> false, "boxes not found"
+    )
+
 let private testSvgGroupClipPathIsRestored () =
     test "paint: an SVG <g clip-path> restores its clip" (fun () ->
         // Wikipedia's wordmark: <g clip-path="url(#a)"> ... <defs><clipPath id="a">...</clipPath></defs>
@@ -8171,6 +8188,7 @@ let runAll () =
     testGridPlacedItemDoesNotMoveTheCursor()
     testGridEmptyAutoColumnIsEmpty()
     testClampedInlineBlockWrapsItsText()
+    testGridSpanningItemDoesNotGrowItsFirstRow()
     testRealTableDeepInsideDoesNotTableTheAncestors()
     testFlexFractionSizesShrinkToFitRow()
     testSvgTitleEndTagCloses()
