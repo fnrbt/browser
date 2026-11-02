@@ -168,3 +168,4 @@ ops-scalar	scalarOpsBench	300	libops
 ops-float	floatOpsBench	300	libops
 ops-shadow	shadowBench	300	libops
 render:textMeasurerBench	textMeasurerBench	100	render
+render:textPiecesGluedBench	textPiecesGluedBench	100	render

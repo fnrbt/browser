@@ -1887,7 +1887,7 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
                 let indent = if lineIdx = 0 then textIndent else 0.0
 
                 // Count chars on this line (for multi-line selection tracking)
-                let lineText = line.Words |> List.map (fun (w, _) -> w.Text) |> String.concat " "
+                let lineText = line.Text
                 let lineCharCount = lineText.Length
 
                 // Draw selection highlight for this line if applicable

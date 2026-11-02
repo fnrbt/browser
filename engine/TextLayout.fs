@@ -391,6 +391,7 @@ let private lineHeightOrDefault (defaultHeight: float) (segments: MeasuredSegmen
 /// Line of text with positioned words
 type TextLine = {
     Words: (Word * float) list  // (word, x-offset)
+    Text: string                // the line as drawn: words joined only where a space separates them
     Width: float
     Height: float
     Y: float
@@ -636,13 +637,23 @@ let layoutSegmentsWithBreak (segments: MeasuredSegment list) (maxWidth: float) (
         style
         |> Option.bind (fun s -> parseTextAlignLastDir s.TextAlignLast (s.Direction = Some "rtl"))
 
-    let finalizeLine (words: MeasuredSegment list) (width: float) (height: float) (y: float) (align: TextAlign) (isLastLine: bool) : TextLine =
+    // `words` pairs each word with whether it is glued to the previous one: a piece of the same
+    // source word (split at a hyphen, a solidus, or a character boundary, or a break hyphen), which
+    // has no space before it.
+    let finalizeLine (words: (MeasuredSegment * bool) list) (width: float) (height: float) (y: float) (align: TextAlign) (isLastLine: bool) : TextLine =
         let words = List.rev words
         let filteredWords =
             words
-            |> List.map (fun w -> { w with Text = stripSoftHyphens w.Text; DiscretionaryHyphenAfter = false })
-            |> List.filter (fun w -> w.Text.Length > 0)
+            |> List.map (fun (w, glued) -> ({ w with Text = stripSoftHyphens w.Text; DiscretionaryHyphenAfter = false }, glued))
+            |> List.filter (fun (w, _) -> w.Text.Length > 0)
         let wordCount = filteredWords.Length
+        let isSingleCJK (text: string) = text.Length = 1 && isCJK text.[0]
+        let wordsArr = filteredWords |> Array.ofList
+        // No space, and no justification opportunity, between word i and word i + 1.
+        let skipSpaceAfter (i: int) =
+            let (current, _) = wordsArr.[i]
+            let (next, nextGlued) = wordsArr.[i + 1]
+            nextGlued || (isSingleCJK current.Text && isSingleCJK next.Text)
 
         // For the last line, use text-align-last if specified
         let effectiveAlign =
@@ -658,28 +669,23 @@ let layoutSegmentsWithBreak (segments: MeasuredSegment list) (maxWidth: float) (
             | Center -> ((maxWidth - width) / 2.0, 0.0)
             | Right -> (maxWidth - width, 0.0)
             | Justify ->
-                // Don't justify single-word lines
-                if wordCount <= 1 then
+                // Distribute extra space between word gaps; a line with none stays as it is
+                let mutable gaps = 0
+                for i in 0 .. wordCount - 2 do
+                    if not (skipSpaceAfter i) then gaps <- gaps + 1
+                if gaps = 0 then
                     (0.0, 0.0)
                 else
-                    // Distribute extra space between word gaps
                     let extraSpace = maxWidth - width
-                    let gaps = float (wordCount - 1)
-                    (0.0, extraSpace / gaps)
+                    (0.0, extraSpace / float gaps)
 
         // Position words with justify spacing
-        // Don't add space between adjacent CJK characters
-        let isSingleCJK (text: string) = text.Length = 1 && isCJK text.[0]
-        let wordsArr = filteredWords |> Array.ofList
         let mutable x = xOffset
         let wordsWithPos =
             wordsArr
-            |> Array.mapi (fun i w ->
+            |> Array.mapi (fun i (w, _) ->
                 let pos = x
-                let currentIsCJK = isSingleCJK w.Text
-                let nextIsCJK = if i < wordsArr.Length - 1 then isSingleCJK wordsArr.[i + 1].Text else false
-                // Don't add space after this word if both current and next are CJK
-                let skipSpace = currentIsCJK && nextIsCJK
+                let skipSpace = i < wordCount - 1 && skipSpaceAfter i
                 let spaceBetween = if i < wordCount - 1 && not skipSpace then spaceWidth else 0.0
                 // Add extra space for justify (but not after the last word, and not between CJK)
                 let extraSpace = if i < wordCount - 1 && not skipSpace then justifyExtraSpace else 0.0
@@ -687,16 +693,22 @@ let layoutSegmentsWithBreak (segments: MeasuredSegment list) (maxWidth: float) (
                 ({ Text = w.Text; Width = w.Width; Height = w.Height }, pos))
             |> Array.toList
 
-        { Words = wordsWithPos; Width = width; Height = (if height > 0.0 then height else defaultHeight); Y = y }
+        let lineText = System.Text.StringBuilder()
+        for i in 0 .. wordCount - 1 do
+            let (w, _) = wordsArr.[i]
+            lineText.Append(w.Text) |> ignore
+            if i < wordCount - 1 && not (skipSpaceAfter i) then lineText.Append(' ') |> ignore
+
+        { Words = wordsWithPos; Text = lineText.ToString(); Width = width; Height = (if height > 0.0 then height else defaultHeight); Y = y }
 
     match whiteSpace with
     | Nowrap | Pre ->
         // Handle newlines but no soft wrapping
-        let rec buildLines (remaining: MeasuredSegment list) (currentLine: MeasuredSegment list) (currentWidth: float) (yOffset: float) (lines: TextLine list) : TextLine list =
+        let rec buildLines (remaining: MeasuredSegment list) (currentLine: (MeasuredSegment * bool) list) (currentWidth: float) (yOffset: float) (lines: TextLine list) : TextLine list =
             match remaining with
             | [] ->
-                if currentLine |> List.exists (fun s -> s.Text.Length > 0) then
-                    let height = lineHeightOrDefault defaultHeight currentLine
+                if currentLine |> List.exists (fun (s, _) -> s.Text.Length > 0) then
+                    let height = lineHeightOrDefault defaultHeight (currentLine |> List.map fst)
                     let line = finalizeLine currentLine currentWidth height yOffset align true  // Last line
                     List.rev (line :: lines)
                 elif not lines.IsEmpty then
@@ -707,13 +719,13 @@ let layoutSegmentsWithBreak (segments: MeasuredSegment list) (maxWidth: float) (
                 if seg.IsNewline then
                     // Force line break - check if there's more content after
                     let hasMoreContent = rest |> List.exists (fun s -> s.Text.Length > 0 || s.IsNewline)
-                    let height = lineHeightOrDefault defaultHeight currentLine
+                    let height = lineHeightOrDefault defaultHeight (currentLine |> List.map fst)
                     let line = finalizeLine currentLine currentWidth height yOffset align (not hasMoreContent)
                     buildLines rest [] 0.0 (yOffset + height) (line :: lines)
                 else
                     // Add to current line (no wrapping)
                     let newWidth = if currentLine.IsEmpty then seg.Width else currentWidth + spaceWidth + seg.Width
-                    buildLines rest (seg :: currentLine) newWidth yOffset lines
+                    buildLines rest ((seg, false) :: currentLine) newWidth yOffset lines
 
         buildLines segments [] 0.0 0.0 []
 
@@ -760,8 +772,8 @@ let layoutSegmentsWithBreak (segments: MeasuredSegment list) (maxWidth: float) (
         // Prepare one run's words into break items. Words are first split at real
         // UAX/manual opportunities, then over-wide pieces are pre-split at character
         // boundaries when word-break/overflow-wrap allows.
-        let buildItemsForRun (run: MeasuredSegment list) : BreakItem<MeasuredSegment> list =
-            let items = ResizeArray<BreakItem<MeasuredSegment>>()
+        let buildItemsForRun (run: MeasuredSegment list) : BreakItem<MeasuredSegment * bool> list =
+            let items = ResizeArray<BreakItem<MeasuredSegment * bool>>()
             let mutable prevWord : MeasuredSegment option = None
             let explicitSpaces = whiteSpace = BreakSpaces
             for seg in run do
@@ -799,8 +811,8 @@ let layoutSegmentsWithBreak (segments: MeasuredSegment list) (maxWidth: float) (
                           LeadingSpace = leading; TrailingSpace = 0.0
                           IsSignal = false; IsBr = false; BrAscent = 0.0; BrDefaultHeight = 0.0
                           BreakSuffixWidth = breakSuffix |> Option.map (fun s -> s.Width) |> Option.defaultValue 0.0
-                          BreakSuffixPayload = breakSuffix
-                          Payload = part })
+                          BreakSuffixPayload = breakSuffix |> Option.map (fun s -> (s, true))
+                          Payload = (part, k > 0) })
                 prevWord <- List.tryLast parts
             List.ofSeq items
 
@@ -809,7 +821,7 @@ let layoutSegmentsWithBreak (segments: MeasuredSegment list) (maxWidth: float) (
 
         // Collect line specs (words in source order, width, height, y), then
         // finalize. Only the last emitted line is the "last line" (text-align-last).
-        let specs = ResizeArray<MeasuredSegment list * float * float * float>()
+        let specs = ResizeArray<(MeasuredSegment * bool) list * float * float * float>()
         let mutable currentY = 0.0
         let lastIdx = runs.Length - 1
         runs |> List.iteri (fun i run ->

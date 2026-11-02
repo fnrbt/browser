@@ -30,6 +30,7 @@ let private scoreLines (lines: TextLine list) =
         acc <- acc * 31L + scaled line.Width + scaled line.Y * 3L
         for (word, x) in line.Words do
             acc <- acc * 17L + scaled word.Width + scaled x * 5L + int64 word.Text.Length
+        acc <- acc * 13L + int64 line.Text.Length
     acc
 
 let private layoutScore () =
@@ -52,4 +53,16 @@ let textMeasurerBench (iterations: int) =
         Browser.TextMetrics.clearMeasurer ()
         let after = layoutScore ()
         total <- total + before * 3L + installed * 5L + (if before = after then int64 i else -1L)
+    total
+
+/// Pieces of one word (split at a hyphen or solidus) touch; whole words keep their space.
+let textPiecesGluedBench (iterations: int) =
+    let wrap align =
+        let segments =
+            breakWords "2026-10-20 see.example/a/b well-known \u4e2d\u6587" Normal
+            |> List.map (measureSegment style)
+        layoutSegmentsWithBreak segments 900.0 align Normal None 23.0 WordBreakNormal OverflowWrapNormal (Some style)
+    let mutable total = 0L
+    for i in 1 .. iterations do
+        total <- total + scoreLines (wrap Left) + scoreLines (wrap Justify) * 3L + int64 i
     total

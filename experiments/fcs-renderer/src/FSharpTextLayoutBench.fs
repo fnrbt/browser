@@ -247,6 +247,7 @@ let textLayoutScoreWordBench (iterations: int) =
 let textLayoutScoreLineBench (iterations: int) =
     let line =
         {
+            Text = "one two three"
             Words =
                 [ ({ Text = "one"; Width = 21.0; Height = 18.0 }, 0.0)
                   ({ Text = "two"; Width = 22.0; Height = 18.0 }, 26.0)

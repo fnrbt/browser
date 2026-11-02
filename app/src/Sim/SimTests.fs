@@ -4620,6 +4620,27 @@ let private testInlineBoxesUseDrawnWidths () =
         sprintf "boxes=%A wrongWidths=%A spacedOut=%b metricsMatch=%b" (List.ofSeq pageSpans) (widthWrong |> List.map (fun b -> b.text, b.width)) spacedOut metricsMatch
     )
 
+let private testHyphenPiecesHaveNoGap () =
+    test "pieces of a hyphenated word are drawn touching" (fun () ->
+        let style = { Browser.Style.Style.defaults with FontSize = 15.0 }
+        let segments =
+            Browser.TextLayout.breakWords "2026-11-01 09:22:36" Browser.TextLayout.Normal
+            |> List.map (Browser.TextLayout.measureSegment style)
+        let lines =
+            Browser.TextLayout.layoutSegmentsWithBreak segments 400.0 Browser.TextLayout.Left Browser.TextLayout.Normal None 18.0
+                Browser.TextLayout.WordBreakNormal Browser.TextLayout.OverflowWrapNormal (Some style)
+        match lines with
+        | [ line ] ->
+            let gaps =
+                line.Words |> List.pairwise |> List.map (fun ((l, lx), (_, rx)) -> rx - (lx + l.Width))
+            let last, lastX = List.last line.Words
+            let glued = gaps.Length = 3 && gaps |> List.take 2 |> List.forall (fun g -> abs g < 0.01) && gaps.[2] > 1.0
+            let ends = abs (lastX + last.Width - line.Width) < 0.01
+            let text = line.Text = "2026-11-01 09:22:36"
+            glued && ends && text, sprintf "gaps=%A end=%.2f lineWidth=%.2f text=%s" gaps (lastX + last.Width) line.Width line.Text
+        | other -> false, sprintf "lines=%d" other.Length
+    )
+
 let private testTabSizeAffectsPreservedWhitespace () =
     test "tab-size affects preserved whitespace width" (fun () ->
         let widthFor tabSize =
@@ -7127,6 +7148,7 @@ let runAll () =
     testPreWrapPreservesBlankLines()
     testTabSizeAffectsPreservedWhitespace()
     testInlineBoxesUseDrawnWidths()
+    testHyphenPiecesHaveNoGap()
     testBreakSpacesPreservesAndWrapsSpaces()
     testWordBreakKeepAllSuppressesCjkBreaks()
     testSupplementaryCjkSegmentsForLineBreaks()
