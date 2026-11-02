@@ -2929,6 +2929,67 @@ module CssScan =
                 i <- i + 1
         List.ofSeq found
 
+    /// Rewrite the address of every url() token of a style sheet with `rewrite` (given the address
+    /// without quotes; the result is written double-quoted). Strings and comments are skipped, so a
+    /// url() inside one - an SVG data URI's url(#mask), say - is left alone, as are data: addresses.
+    let rewriteUrls (rewrite: string -> string) (css: string) : string =
+        let sb = System.Text.StringBuilder(css.Length)
+        let n = css.Length
+        let mutable i = 0
+        // Index after the string that starts at `start` (a quote), escapes included.
+        let skipString (start: int) =
+            let quote = css.[start]
+            let mutable j = start + 1
+            let mutable closed = false
+            while not closed && j < n do
+                if css.[j] = '\\' then j <- j + 2
+                elif css.[j] = quote then
+                    closed <- true
+                    j <- j + 1
+                else j <- j + 1
+            min j n
+        let isNameChar (c: char) = System.Char.IsLetterOrDigit c || c = '-' || c = '_'
+        while i < n do
+            let c = css.[i]
+            if c = '"' || c = '\'' then
+                let stop = skipString i
+                sb.Append(css.Substring(i, stop - i)) |> ignore
+                i <- stop
+            elif c = '/' && i + 1 < n && css.[i + 1] = '*' then
+                let mutable close = i + 2
+                while close + 1 < n && not (css.[close] = '*' && css.[close + 1] = '/') do
+                    close <- close + 1
+                let stop = if close + 1 < n then close + 2 else n
+                sb.Append(css.Substring(i, stop - i)) |> ignore
+                i <- stop
+            elif (c = 'u' || c = 'U') && i + 4 <= n
+                 && (css.[i + 1] = 'r' || css.[i + 1] = 'R') && (css.[i + 2] = 'l' || css.[i + 2] = 'L') && css.[i + 3] = '('
+
+                 && (i = 0 || not (isNameChar css.[i - 1])) then
+                let argStart = skipWhitespace css (i + 4)
+                // The address, and the index just past the token's ")" (-1: not a url token).
+                let (address, tokenEnd) =
+                    if argStart < n && (css.[argStart] = '"' || css.[argStart] = '\'') then
+                        let stop = skipString argStart
+                        let close = skipWhitespace css stop
+                        if close < n && css.[close] = ')' then (css.Substring(argStart + 1, max 0 (stop - argStart - 2)), close + 1)
+                        else ("", -1)
+                    else
+                        let close = indexOfChar css ')' argStart
+                        if close < 0 then ("", -1) else (css.Substring(argStart, close - argStart).Trim(), close + 1)
+                if tokenEnd < 0 || address = "" || address.StartsWith("data:") then
+                    sb.Append(css.Substring(i, 4)) |> ignore
+                    i <- i + 4
+                else
+                    let rewritten = rewrite address
+                    if rewritten = address then sb.Append(css.Substring(i, tokenEnd - i)) |> ignore
+                    else sb.Append("url(\"" + rewritten + "\")") |> ignore
+                    i <- tokenEnd
+            else
+                sb.Append(c) |> ignore
+                i <- i + 1
+        sb.ToString()
+
     /// True when every "(" has its ")". The component-value parser closes open functions at end
     /// of input, so a value whose last ")" belongs to an inner function reads as closed.
     let parensBalanced (s: string) : bool =

@@ -4945,6 +4945,16 @@ let private testBackgroundShorthandPositionOnly () =
         sprintf "b=%A c=%A repeat=%A" (b.TryFind "background-color") (c.TryFind "background-color") (c.TryFind "background-repeat")
     )
 
+let private testCssUrlRewriteSkipsStrings () =
+    test "CSS url() rewriting leaves url() inside strings and data URIs alone" (fun () ->
+        let css = """.a{background:url(img/a.png)} .b{--icon:url("data:image/svg+xml,%3Csvg mask='url(%23m)'%3E")} .c{content:"url(x)"} /* url(y) */ .d{background:url( 'img/d.png' )}"""
+        let out = Browser.CssParser.CssScan.rewriteUrls (fun u -> "https://h/" + u) css
+        let expected = """.a{background:url("https://h/img/a.png")} .b{--icon:url("data:image/svg+xml,%3Csvg mask='url(%23m)'%3E")} .c{content:"url(x)"} /* url(y) */ .d{background:url("https://h/img/d.png")}"""
+        let sheet = Browser.CssParser.parse (out + " .e{color:red}")
+        let rules = sheet |> List.filter (function Browser.CssParser.NormalRule _ -> true | _ -> false)
+        out = expected && rules.Length = 5, sprintf "out=%s rules=%d" out rules.Length
+    )
+
 let private testTabSizeAffectsPreservedWhitespace () =
     test "tab-size affects preserved whitespace width" (fun () ->
         let widthFor tabSize =
@@ -7453,6 +7463,7 @@ let runAll () =
     testTabSizeAffectsPreservedWhitespace()
     testInlineBoxesUseDrawnWidths()
     testHyphenPiecesHaveNoGap()
+    testCssUrlRewriteSkipsStrings()
     testBackgroundShorthandPositionOnly()
     testNestedFlexRowsAreNotExponential()
     testIncrementalLayoutMatchesFullLayout()

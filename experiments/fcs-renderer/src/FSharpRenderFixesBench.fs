@@ -176,3 +176,11 @@ let flexCacheBench (iterations: int) =
             + (b.children |> List.sumBy score) * 11L
         total <- total + score box + int64 stats.layoutsComputed * 1000003L + int64 i
     total
+
+/// url() rewriting skips strings, comments and data: addresses.
+let cssUrlRewriteBench (iterations: int) =
+    let css = ".a{background:url(img/a.png)} .b{--icon:url(\"data:image/svg+xml,%3Csvg mask='url(%23m)'%3E\")} .c{content:\"url(x)\"} /* url(y) */ .d{background:url( 'img/d.png' )} .e{x:url(unclosed"
+    let mutable total = 0L
+    for i in 1 .. iterations do
+        total <- total * 3L + scoreText (CssScan.rewriteUrls (fun u -> "https://h/" + u) css) + int64 i
+    total

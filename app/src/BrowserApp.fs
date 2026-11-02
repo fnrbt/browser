@@ -3484,6 +3484,13 @@ let run (argv: string array) =
             if facesRequested > 0 && familiesApplied = 0 then
                 eprintfn "[browse] WARNING: %d webfont face(s) requested but no family applied — screenshot is using fallback fonts" facesRequested
 
+            // BROWSE_DUMP_DOM=<file>: the live DOM after the page settled (what scripts made of it),
+            // for comparing layout against the parsed source.
+            match System.Environment.GetEnvironmentVariable "BROWSE_DUMP_DOM", (getActiveTab state).DomRoot with
+            | path, Some domRoot when not (System.String.IsNullOrEmpty path) ->
+                System.IO.File.WriteAllText(path, Browser.MutableDom.serializeOuterHTML domRoot)
+                printfn "DOM written to %s" path
+            | _ -> ()
             // BROWSE_GC_CENSUS=<file>: docs/GC-RENDERING-MEASUREMENT.md (measurement hook).
             match System.Environment.GetEnvironmentVariable "BROWSE_GC_CENSUS" with
             | null | "" -> ()

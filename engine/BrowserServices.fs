@@ -41,14 +41,12 @@ module PageResourceService =
     let resolveCssUrls (cssBaseUrl: string) (cssText: string) : string =
         if cssBaseUrl = "" then cssText
         else
-            let re = System.Text.RegularExpressions.Regex("""url\(\s*["']?([^"')]+)["']?\s*\)""")
-            re.Replace(cssText, fun m ->
-                let url = m.Groups.[1].Value.Trim()
-                if Browser.UrlResolver.isAbsoluteUrl url || url.StartsWith("data:") then
-                    m.Value
-                else
-                    let resolved = Browser.UrlResolver.resolve cssBaseUrl url
-                    sprintf "url(\"%s\")" resolved)
+            // Token-aware: a url() inside a string (an SVG data URI's url(#id)) is not rewritten;
+            // the regex this replaces put quotes inside such a string and ended it early.
+            cssText
+            |> Browser.CssParser.CssScan.rewriteUrls (fun url ->
+                if Browser.UrlResolver.isAbsoluteUrl url then url
+                else Browser.UrlResolver.resolve cssBaseUrl url)
 
     let parseImportPrelude (prelude: string) : Browser.CssParser.ImportLayer option * string option =
         let text = prelude.Trim()
