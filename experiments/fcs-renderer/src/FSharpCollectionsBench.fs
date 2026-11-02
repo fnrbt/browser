@@ -1,0 +1,267 @@
+/// Sweep rows for the runtime's collections: hash tables (Dictionary, HashSet, the identity table
+/// behind PhysicalHash) and balanced trees (Set, Map). Each row exercises what a program can see:
+/// enumeration order after removals, replacement, growth past the initial table, the exceptions,
+/// and big tables that survive collections.
+///
+/// Every bench is `int -> int64` and is run two ways by experiments/fcs-renderer/sweep.sh
+/// (group `collections`): .NET is the oracle.
+///
+/// Self-contained: opens nothing but System and System.Collections.Generic.
+module Browser.FSharpCollectionsBench
+
+open System
+open System.Collections.Generic
+
+let private mix (acc: int64) (x: int64) = acc * 31L + x
+
+/// Dictionary enumeration order: insertion order, a removed slot reused by the next addition.
+let dictionaryOrderBench (iterations: int) : int64 =
+    let mutable sum = 0L
+    for round in 1 .. iterations do
+        let d = Dictionary<int, int>()
+        for i in 0 .. 40 do d.[i * 7] <- i
+        d.Remove 14 |> ignore
+        d.Remove 70 |> ignore
+        d.Remove 999 |> ignore
+        d.[1000 + round] <- 1
+        d.[2000 + round] <- 2
+        d.[3000 + round] <- 3
+        d.[0] <- 77
+        for KeyValue(k, v) in d do sum <- mix sum (int64 k * 3L + int64 v)
+        sum <- mix sum (int64 d.Count)
+    sum
+
+/// HashSet enumeration order, with the same slot reuse.
+let hashSetOrderBench (iterations: int) : int64 =
+    let mutable sum = 0L
+    for round in 1 .. iterations do
+        let s = HashSet<string>()
+        for i in 0 .. 30 do s.Add("k" + string i) |> ignore
+        if s.Add "k3" then sum <- sum + 1000000L
+        s.Remove "k3" |> ignore
+        s.Remove "k29" |> ignore
+        s.Add("n" + string round) |> ignore
+        for x in s do sum <- mix sum (int64 x.Length + int64 x.[x.Length - 1])
+        if s.Contains "k3" then sum <- sum + 7L
+        if s.Contains "k4" then sum <- sum + 11L
+        sum <- mix sum (int64 s.Count)
+    sum
+
+let dictionaryKeysValuesBench (iterations: int) : int64 =
+    let mutable sum = 0L
+    for round in 1 .. iterations do
+        let d = Dictionary<string, int64>()
+        d.Add("a", 1L)
+        d.Add("b", int64 round <<< 40)
+        d.Add("c", -3L)
+        d.Remove "b" |> ignore
+        d.Add("d", 9L)
+        for k in d.Keys do sum <- mix sum (int64 k.[0])
+        for v in d.Values do sum <- mix sum v
+        d.Clear()
+        sum <- mix sum (int64 d.Count)
+        d.Add("z", 5L)
+        for KeyValue(_, v) in d do sum <- mix sum v
+    sum
+
+let dictionaryExceptionsBench (iterations: int) : int64 =
+    let mutable sum = 0L
+    for _ in 1 .. iterations do
+        let d = Dictionary<int, string>()
+        d.Add(1, "one")
+        try
+            d.Add(1, "again")
+        with :? ArgumentException as ex -> sum <- sum + int64 ex.Message.Length
+        try
+            sum <- sum + int64 d.[2].Length
+        with :? KeyNotFoundException as ex -> sum <- sum + int64 ex.Message.Length
+        d.[1] <- "uno"
+        sum <- sum + int64 d.[1].Length
+    sum
+
+/// Keys that are multiples of a power of two, and negative keys: a table that took the low bits of
+/// the hash would chain all of these.
+let dictionaryPatternedKeysBench (iterations: int) : int64 =
+    let d = Dictionary<int, int>()
+    let n = 20000
+    for i in 0 .. n - 1 do d.[i * 4096] <- i
+    for i in 0 .. n - 1 do d.[-i - 1] <- i
+    let mutable sum = int64 d.Count
+    for round in 1 .. iterations do
+        let i = round % n
+        sum <- sum + int64 d.[i * 4096] + int64 d.[-i - 1]
+        if d.ContainsKey(i * 4096 + 1) then sum <- sum + 1000000L
+    sum
+
+/// Float keys: nan is one key, 0.0 and -0.0 are one key.
+let dictionaryFloatKeysBench (iterations: int) : int64 =
+    let mutable sum = 0L
+    for round in 1 .. iterations do
+        let d = Dictionary<float, int>()
+        d.[nan] <- 1
+        d.[nan] <- 2
+        d.[0.0] <- 3
+        d.[-0.0] <- 4
+        d.[1.5] <- round
+        sum <- mix sum (int64 d.Count)
+        sum <- mix sum (int64 d.[nan] + int64 d.[0.0] + int64 d.[1.5])
+    sum
+
+/// A table with many entries, big structural keys, and enough allocation to collect while it lives.
+let dictionaryBigBench (iterations: int) : int64 =
+    let d = Dictionary<int * string, ResizeArray<int>>()
+    let n = 50000
+    for i in 0 .. n - 1 do
+        let list = ResizeArray<int>()
+        list.Add i
+        d.[(i % 100, "key" + string i)] <- list
+    let mutable sum = int64 d.Count
+    for round in 1 .. iterations do
+        let i = round * 37 % n
+        let found, list = d.TryGetValue((i % 100, "key" + string i))
+        if found then sum <- sum + int64 list.[0]
+        if d.Remove((i % 100, "key" + string i)) then d.[(i % 100, "key" + string i)] <- list
+    for KeyValue(k, v) in d do sum <- mix sum (int64 (fst k) + int64 v.[0])
+    sum
+
+type private Holder = { Id: int; Data: int[] }
+
+/// The identity table across collections: an object keeps its hash, two objects differ.
+let physicalHashBench (iterations: int) : int64 =
+    let held = ResizeArray<Holder>()
+    for i in 0 .. 2000 do held.Add { Id = i; Data = Array.create 4 i }
+    let first = ResizeArray<int>()
+    for h in held do first.Add(LanguagePrimitives.PhysicalHash h)
+    let mutable sum = 0L
+    let mutable garbage = 0
+    for round in 1 .. iterations do
+        let junk = Array.init 2000 (fun i -> { Id = i; Data = [| i |] })
+        garbage <- garbage + junk.[round % 2000].Id
+        let i = round % held.Count
+        if LanguagePrimitives.PhysicalHash held.[i] <> first.[i] then sum <- sum + 1000000L
+        if LanguagePrimitives.PhysicalHash held.[i] = LanguagePrimitives.PhysicalHash held.[(i + 1) % held.Count] then sum <- sum + 1000000L
+        sum <- sum + 1L
+    sum + int64 (garbage % 3 * 0)
+
+/// A class instance as a key: reference identity, through collections.
+type private Node(id: int) =
+    member _.Id = id
+
+let dictionaryClassKeysBench (iterations: int) : int64 =
+    let nodes = Array.init 3000 (fun i -> Node i)
+    let d = Dictionary<Node, int>()
+    for n in nodes do d.[n] <- n.Id * 2
+    let mutable sum = 0L
+    for round in 1 .. iterations do
+        let junk = Array.init 3000 (fun i -> [ i; round ])
+        sum <- sum + int64 (List.length junk.[round % 3000])
+        let n = nodes.[round % 3000]
+        sum <- sum + int64 d.[n]
+        if d.ContainsKey(Node 0) then sum <- sum + 1000000L
+    sum
+
+let setBigBench (iterations: int) : int64 =
+    let mutable s = Set.empty
+    let n = 30000
+    for i in 0 .. n - 1 do s <- Set.add (i * 7919 % 100003) s
+    let mutable sum = int64 (Set.count s)
+    for round in 1 .. iterations do
+        let x = round * 31 % 100003
+        if Set.contains x s then sum <- sum + 1L
+        let t = Set.remove x (Set.add x s)
+        if Set.count t = Set.count s then sum <- sum + 3L
+    sum <- mix sum (int64 (Set.minElement s))
+    sum <- mix sum (int64 (Set.maxElement s))
+    for x in s do sum <- mix sum (int64 x)
+    sum
+
+let setOpsBench (iterations: int) : int64 =
+    let mutable sum = 0L
+    for round in 1 .. iterations do
+        let a = set [ for i in 0 .. 60 -> (i * 13 + round) % 97 ]
+        let b = Set.ofList [ for i in 0 .. 40 -> (i * 17) % 89 ]
+        for x in Set.union a b do sum <- mix sum (int64 x)
+        for x in Set.intersect a b do sum <- mix sum (int64 x)
+        for x in Set.difference a b do sum <- mix sum (int64 x)
+        for x in Set.filter (fun x -> x % 2 = 0) a do sum <- mix sum (int64 x)
+        for x in Set.map (fun x -> x / 3) a do sum <- mix sum (int64 x)
+        sum <- mix sum (Set.fold (fun acc x -> acc + int64 x) 0L a)
+        if Set.isSubset (Set.intersect a b) a then sum <- sum + 1L
+        if a = Set.ofList (Set.toList a |> List.rev) then sum <- sum + 1L
+        if compare a b < 0 then sum <- sum + 1L
+        sum <- mix sum (int64 (hash a = hash (Set.ofArray (Set.toArray a)) |> fun b -> if b then 5 else 6))
+        sum <- mix sum (int64 (Seq.sum a))
+        sum <- mix sum (int64 (Seq.length (a :> seq<int>)))
+    sum
+
+let private seqTotal (xs: seq<int>) = Seq.sum xs
+
+let setAsSeqBench (iterations: int) : int64 =
+    let mutable sum = 0L
+    for round in 1 .. iterations do
+        let a = Set.ofList [ round; 2; 3; round + 5 ]
+        let viaLet: seq<int> = upcast a
+        sum <- mix sum (int64 (seqTotal a))
+        sum <- mix sum (int64 (Seq.length viaLet))
+        let d = Dictionary<int, int>()
+        d.[round] <- 1
+        let h = HashSet<int>(a)
+        sum <- mix sum (int64 (seqTotal h))
+        sum <- mix sum (int64 (Seq.length d))
+    sum
+
+let mapBigBench (iterations: int) : int64 =
+    let mutable m = Map.empty
+    let n = 30000
+    for i in 0 .. n - 1 do m <- Map.add ("k" + string (i * 7919 % 100003)) i m
+    let mutable sum = int64 (Map.count m)
+    for round in 1 .. iterations do
+        let key = "k" + string (round * 31 % 100003)
+        match Map.tryFind key m with
+        | Some v -> sum <- sum + int64 v
+        | None -> sum <- sum + 1L
+        let t = Map.remove key m
+        if t.Count = m.Count then sum <- sum + 3L
+    for KeyValue(k, v) in m do sum <- mix sum (int64 k.Length + int64 v)
+    sum
+
+let mapOpsBench (iterations: int) : int64 =
+    let mutable sum = 0L
+    for round in 1 .. iterations do
+        let m = Map.ofList [ for i in 0 .. 50 -> (i * 11 + round) % 67, i ]
+        for KeyValue(k, v) in Map.filter (fun k _ -> k % 3 = 0) m do sum <- mix sum (int64 k + int64 v)
+        for KeyValue(k, v) in Map.map (fun k v -> k + v) m do sum <- mix sum (int64 k * 5L + int64 v)
+        sum <- mix sum (Map.fold (fun acc k v -> acc * 3L + int64 k - int64 v) 0L m)
+        for (k, v) in Map.toList m do sum <- mix sum (int64 k - int64 v)
+        for (k, v) in Map.toArray m do sum <- mix sum (int64 k + int64 v)
+        let changed = Map.change 5 (fun o -> match o with Some v -> Some(v + 1) | None -> Some 100) m
+        sum <- mix sum (int64 changed.[5])
+        let gone = Map.change 5 (fun _ -> None) changed
+        if gone.ContainsKey 5 then sum <- sum + 1L
+        if Map.exists (fun k v -> k = v) m then sum <- sum + 1L
+        if Map.forall (fun k _ -> k >= 0) m then sum <- sum + 1L
+        if m = Map.ofList (Map.toList m |> List.rev) then sum <- sum + 1L
+        if compare m gone > 0 then sum <- sum + 1L
+        try
+            sum <- sum + int64 (Map.find 1000 m)
+        with :? KeyNotFoundException -> sum <- sum + 9L
+    sum
+
+/// Stopwatch: time does not run backwards, and a stopped watch stands still.
+let stopwatchBench (iterations: int) : int64 =
+    let sw = Diagnostics.Stopwatch.StartNew()
+    let mutable sum = 0L
+    let mutable last = 0L
+    for i in 1 .. iterations do
+        let now = sw.ElapsedMilliseconds
+        if now >= last then sum <- sum + 1L
+        last <- now
+    sw.Stop()
+    let stopped = sw.ElapsedMilliseconds
+    if stopped = sw.ElapsedMilliseconds then sum <- sum + 1L
+    if sw.IsRunning then sum <- sum + 1000000L
+    sw.Restart()
+    if sw.IsRunning then sum <- sum + 1L
+    if sw.ElapsedMilliseconds < stopped + 60000L then sum <- sum + 1L
+    if Diagnostics.Stopwatch.GetTimestamp() > 0L then sum <- sum + 1L
+    sum

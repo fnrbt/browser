@@ -448,6 +448,7 @@ let isFSharpLengthLikePropertyShape =
     | ListValue _
     | MapValue
     | TypedMapValue _
+    | TypedSetValue _
     | StaticStringMapValue _
     | StringValue
     | ResourceStreamValue
@@ -491,6 +492,7 @@ let arrayElementShape =
     | StringValue -> CharValue
     | DictionaryValue(keyShape, valueShape) -> TupleValue [keyShape; valueShape]
     | MapValue -> TupleValue [UnknownValue; UnknownValue]
+    | TypedSetValue shape -> shape
     | TypedMapValue(keyShape, valueShape) -> TupleValue [keyShape; valueShape]
     | StaticStringMapValue(_, valueShape) -> TupleValue [StringValue; valueShape]
     | FunctionValue(_, returnShape) -> returnShape
@@ -548,6 +550,16 @@ let mutable structuralCompareHook : LoweredExpr -> LoweredExpr -> HL.Expr option
 let mutable sortedSetAddHook : LoweredExpr -> LoweredExpr -> LoweredExpr = fun _ _ -> failwith "Set.add outside a typed lowering"
 
 /// `Map.add key value map`.
+/// A Set or Map as the sorted cons list of its elements (SETS AND MAPS in TypedLower).
+let mutable treeToListHook : LoweredExpr -> LoweredExpr = fun _ -> failwith "a Set or Map outside the typed lowering"
+
+/// The number of elements of a tree (0 is the empty tree). `size` is slot 5 of a node.
+let treeCount (tree: HL.Expr) =
+    HL.IfRawBool(
+        HL.Op(ICmp(W64, Ne), [tree; intLit 0L]),
+        compactRecordFieldGet (IntValue(W32, Signed)) false tree 5L,
+        intLit 0L)
+
 let mutable sortedMapAddHook : LoweredExpr -> LoweredExpr -> LoweredExpr -> LoweredExpr = fun _ _ _ -> failwith "Map.add outside a typed lowering"
 
 type FSharpCharPredicateOperation =
@@ -779,6 +791,7 @@ let rec mergeValueShape left right =
         ArrayBackedListValue(mergeValueShape leftElem rightElem)
     | ListValue leftElem, ListValue rightElem ->
         ListValue(mergeValueShape leftElem rightElem)
+    | TypedSetValue leftElem, TypedSetValue rightElem -> TypedSetValue(mergeValueShape leftElem rightElem)
     | TypedMapValue(leftKey, leftValue), TypedMapValue(rightKey, rightValue) ->
         TypedMapValue(mergeValueShape leftKey rightKey, mergeValueShape leftValue rightValue)
     | StaticStringMapValue(leftHelper, leftValue), StaticStringMapValue(rightHelper, rightValue) when leftHelper = rightHelper ->
@@ -872,6 +885,7 @@ let rec mergeBranchValueShape left right =
         ClassValue(leftName, List.map2 mergeBranchValueShape leftFields rightFields)
     | ListValue leftElem, ListValue rightElem ->
         ListValue(mergeBranchValueShape leftElem rightElem)
+    | TypedSetValue leftElem, TypedSetValue rightElem -> TypedSetValue(mergeBranchValueShape leftElem rightElem)
     | TypedMapValue(leftKey, leftValue), TypedMapValue(rightKey, rightValue) ->
         TypedMapValue(mergeBranchValueShape leftKey rightKey, mergeBranchValueShape leftValue rightValue)
     | StaticStringMapValue(leftHelper, leftValue), StaticStringMapValue(rightHelper, rightValue) when leftHelper = rightHelper ->
@@ -2540,13 +2554,16 @@ and lowerToArrayValue (value: LoweredExpr) =
     | RegexGroupCollectionValue -> lowerArrayCopyValue value
     | DictionaryValue _
     | HashSetValue _ -> lowerListToArrayValue (arrayElementShape value.Shape) (hashTableToListValue value).Expr
+    | TypedMapValue _
+    | TypedSetValue _ -> lowerListToArrayValue (arrayElementShape value.Shape) (treeToListHook value).Expr
     | _ -> lowerListToArrayValue (arrayElementShape value.Shape) value.Expr
 
 and lowerToListValue (value: LoweredExpr) =
     match value.Shape with
+    | TypedMapValue _
+    | TypedSetValue _ -> (treeToListHook value).Expr
     | ListValue _
     | MapValue
-    | TypedMapValue _
     | StaticStringMapValue _ -> value.Expr
     | StringValue -> lowerStringToListValue value
     | ArrayBackedListValue _ -> lowerArrayToListValue value
@@ -2569,7 +2586,9 @@ and tryLowerSeqToArrayConversionValue (value: LoweredExpr) =
     | RegexGroupCollectionValue -> Some(lowerArrayCopyValue value)
     | StringValue -> Some(lowerStringToArrayValue value)
     | DictionaryValue _
-    | HashSetValue _ -> Some(lowerToArrayValue value)
+    | HashSetValue _
+    | TypedMapValue _
+    | TypedSetValue _ -> Some(lowerToArrayValue value)
     | _ -> None
 
 and tryLowerListToListConversionValue (value: LoweredExpr) =
@@ -2588,8 +2607,9 @@ and tryLowerArrayToListConversionValue (value: LoweredExpr) =
 and tryLowerSeqToListConversionValue (value: LoweredExpr) =
     match value.Shape with
     | ListValue _ -> Some value
-    | MapValue
     | TypedMapValue _
+    | TypedSetValue _ -> Some(treeToListHook value)
+    | MapValue
     | StaticStringMapValue _ ->
         Some { Expr = value.Expr; Shape = ListValue(arrayElementShape value.Shape) }
     | StringValue ->
@@ -2610,9 +2630,10 @@ and tryLowerSeqToListConversionValue (value: LoweredExpr) =
 
 and lowerLengthValue (value: LoweredExpr) =
     match value.Shape with
+    | TypedMapValue _
+    | TypedSetValue _ -> treeCount value.Expr
     | ListValue _
     | MapValue
-    | TypedMapValue _
     | StaticStringMapValue _ -> lowerListLengthValue value.Expr
     | StringValue ->
         fsharpStringLengthValue value.Expr
@@ -2646,6 +2667,7 @@ and lowerIsEmptyValue (value: LoweredExpr) =
     | ListValue _
     | MapValue
     | TypedMapValue _
+    | TypedSetValue _
     | StaticStringMapValue _ -> listIsEmptyRaw value.Expr
     | StringValue -> HL.Op(ICmp(W64, Eq), [lowerLengthValue value; intLit 0L])
     | ArrayValue _

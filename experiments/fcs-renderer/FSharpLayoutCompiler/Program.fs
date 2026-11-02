@@ -2309,6 +2309,21 @@ let private benchmarkDotnetLayoutComponent componentName iterations =
         | "repr-sort" -> Browser.FSharpReprBench.reprSortBench
         | "repr-listeq" -> Browser.FSharpReprBench.reprListEqBench
         | "repr-matchconst" -> Browser.FSharpReprBench.reprMatchConstBench
+        | "dictionary-order" -> Browser.FSharpCollectionsBench.dictionaryOrderBench
+        | "hashset-order" -> Browser.FSharpCollectionsBench.hashSetOrderBench
+        | "dictionary-keys-values" -> Browser.FSharpCollectionsBench.dictionaryKeysValuesBench
+        | "dictionary-exceptions" -> Browser.FSharpCollectionsBench.dictionaryExceptionsBench
+        | "dictionary-patterned-keys" -> Browser.FSharpCollectionsBench.dictionaryPatternedKeysBench
+        | "dictionary-float-keys" -> Browser.FSharpCollectionsBench.dictionaryFloatKeysBench
+        | "dictionary-big" -> Browser.FSharpCollectionsBench.dictionaryBigBench
+        | "physical-hash" -> Browser.FSharpCollectionsBench.physicalHashBench
+        | "dictionary-class-keys" -> Browser.FSharpCollectionsBench.dictionaryClassKeysBench
+        | "set-big" -> Browser.FSharpCollectionsBench.setBigBench
+        | "set-ops" -> Browser.FSharpCollectionsBench.setOpsBench
+        | "set-as-seq" -> Browser.FSharpCollectionsBench.setAsSeqBench
+        | "map-big" -> Browser.FSharpCollectionsBench.mapBigBench
+        | "map-ops" -> Browser.FSharpCollectionsBench.mapOpsBench
+        | "stopwatch" -> Browser.FSharpCollectionsBench.stopwatchBench
         | "eq-record" -> Browser.FSharpExactBench.eqRecordBench
         | "eq-union" -> Browser.FSharpExactBench.eqUnionBench
         | "eq-collections" -> Browser.FSharpExactBench.eqCollectionsBench

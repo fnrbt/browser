@@ -236,6 +236,7 @@ let shapeIsGcRoot =
     | ListValue _
     | MapValue
     | TypedMapValue _
+    | TypedSetValue _
     | StaticStringMapValue _
     | FunctionValue _
     | RegexMatchCollectionValue

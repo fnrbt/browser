@@ -43,6 +43,7 @@ type ValueShape =
     | ListValue of ValueShape
     | MapValue
     | TypedMapValue of ValueShape * ValueShape
+    | TypedSetValue of ValueShape
     | StaticStringMapValue of helperName: string * valueShape: ValueShape
     | FunctionValue of ValueShape list * ValueShape
     | RegexMatchCollectionValue
