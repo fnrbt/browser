@@ -3081,8 +3081,12 @@ let rec private layoutNodeInContext
 
                         // Update row height based on content (skip for subgrid rows — inherited). An item
                         // that spans rows is sized against all of them after the loop.
+                        // A grid item's margins are part of what its row holds (they do not collapse
+                        // with the grid): MDN's body section starts with an h2 whose top margin
+                        // collapses through the item, and the article lost the space above that heading.
                         if not useSubgridRows && rowSpan <= 1 then
-                            rowHeights.[rowIdx] <- max rowHeights.[rowIdx] childBox.height
+                            let m = childBox.style.BoxModel.Margin
+                            rowHeights.[rowIdx] <- max rowHeights.[rowIdx] (childBox.height + m.Top + m.Bottom)
 
                         // Calculate y position (sum of row heights + gaps before this row)
                         let yPos = inset.Top +
@@ -3128,8 +3132,10 @@ let rec private layoutNodeInContext
                                 while rowHeights.Count <= last do rowHeights.Add(0.0)
                                 let mutable spanned = gap * float (rowSpan - 1)
                                 for r in first .. last do spanned <- spanned + rowHeights.[r]
-                                if item.height > spanned then
-                                    rowHeights.[last] <- rowHeights.[last] + (item.height - spanned)
+                                let m = item.style.BoxModel.Margin
+                                let outer = item.height + m.Top + m.Bottom
+                                if outer > spanned then
+                                    rowHeights.[last] <- rowHeights.[last] + (outer - spanned)
 
                     // Resolve fr-based row tracks: distribute remaining height among fr rows
                     do
@@ -3237,16 +3243,19 @@ let rec private layoutNodeInContext
                         // within the cell.
                         let gridAlign = style.AlignItems |> Option.defaultValue AlignStretch
                         let itemAlign = childList.[idx].style.AlignSelf |> Option.defaultValue gridAlign
+                        // The item's margin box sits in the cell.
+                        let m = item.style.BoxModel.Margin
                         match itemAlign with
                         | AlignStretch ->
-                            finalItems.Add({ item with y = yPos + verticalOffset; height = cellHeight })
+                            finalItems.Add({ item with y = yPos + m.Top + verticalOffset; height = cellHeight - m.Top - m.Bottom })
                         | _ ->
+                            let outerHeight = item.height + m.Top + m.Bottom
                             let alignOff =
                                 match itemAlign with
-                                | AlignFlexEnd -> max 0.0 (cellHeight - item.height)
-                                | AlignCenter -> max 0.0 ((cellHeight - item.height) / 2.0)
+                                | AlignFlexEnd -> max 0.0 (cellHeight - outerHeight)
+                                | AlignCenter -> max 0.0 ((cellHeight - outerHeight) / 2.0)
                                 | _ -> 0.0  // start / baseline: top of the cell
-                            finalItems.Add({ item with y = yPos + alignOff })
+                            finalItems.Add({ item with y = yPos + m.Top + alignOff })
 
                     let totalWidth = (columnWidths |> Array.sum) + colGapsTotal + inset.Left + inset.Right
                     let totalHeight = (rowHeights |> Seq.sum) + gap * float (max 0 (rowHeights.Count - 1)) + inset.Top + inset.Bottom

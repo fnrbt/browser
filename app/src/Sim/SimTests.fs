@@ -5641,6 +5641,25 @@ let private testGridSpanningItemDoesNotGrowItsFirstRow () =
         | _ -> false, "boxes not found"
     )
 
+let private testGridItemMarginsAreInItsRow () =
+    test "grid: an item's margins are part of its row (they do not collapse with the grid)" (fun () ->
+        // MDN: the body grid item starts with an h2 whose top margin collapses through the item; the
+        // grid ignored item margins and the heading sat on the paragraph above it.
+        let html = """<html><head><style>body { margin: 0; }
+            .g { display: grid; grid-template-columns: 200px; }
+            .a { height: 30px; margin: 20px 0; } .b { height: 10px; }
+            .c h2 { margin: 15px 0 0 0; height: 10px; font-size: 10px; }
+            </style></head><body><div class="g"><div class="a" id="a"></div><div class="b" id="b"></div><div class="c"><h2 id="h">x</h2></div></div></body></html>"""
+        let root = layoutFor html 800.0
+        let rec find (id: string) (oy: float) (b: Browser.IncrementalLayout.MLayoutBox) : (float * Browser.IncrementalLayout.MLayoutBox) option =
+            let y = oy + b.y
+            if b.attrs.TryFind "id" = Some id then Some (y, b) else b.children |> List.tryPick (find id y)
+        match find "a" 0.0 root, find "b" 0.0 root, find "h" 0.0 root with
+        | Some (ay, a), Some (by, _), Some (hy, _) ->
+            (ay = 20.0 && a.height = 30.0 && by = 70.0 && hy = 95.0), sprintf "a=%.1f+%.1f b=%.1f h=%.1f" ay a.height by hy
+        | _ -> false, "boxes not found"
+    )
+
 let private testSvgGroupClipPathIsRestored () =
     test "paint: an SVG <g clip-path> restores its clip" (fun () ->
         // Wikipedia's wordmark: <g clip-path="url(#a)"> ... <defs><clipPath id="a">...</clipPath></defs>
@@ -8189,6 +8208,7 @@ let runAll () =
     testGridEmptyAutoColumnIsEmpty()
     testClampedInlineBlockWrapsItsText()
     testGridSpanningItemDoesNotGrowItsFirstRow()
+    testGridItemMarginsAreInItsRow()
     testRealTableDeepInsideDoesNotTableTheAncestors()
     testFlexFractionSizesShrinkToFitRow()
     testSvgTitleEndTagCloses()
