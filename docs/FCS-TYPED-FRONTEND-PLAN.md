@@ -542,8 +542,7 @@ Before this branch (same script, 2026-10-04): textlayout 44%, unicode-mini 33%, 
 opentype-full 18%, opentype-font-load did not finish, opentype-binary-reader 5.7%, tokenizeHtml
 45%, tokenizeCss 51%.
 
-**Legacy front-end: what is retired, what remains.** Nothing has been deleted yet; the work so
-far makes deletion possible.
+**Legacy front-end: what is retired, what remains** (historical: deleted on 2026-11-02, see below).
 - Moved to the typed front-end (the legacy builders are now reached only with
   `JS_FSHARP_TYPED_FRONTEND=0`): every whole-file path - `buildHighLang` (the `<in> <out>`
   artifact compile, `--dump-hl`, `--run-shared-dom`, `--benchmark-render`,
@@ -596,6 +595,78 @@ xfail=44 fail=0, `SUSPEND_TIER=hl` pass=382 xfail=465 skipped=8, `--test` sim 25
 51/51 dom-fixture 10/13 storage 44/44 jsruntime 434/436, `--call-convention-test` PASS, test-cps
 exit 0; the JS runtime's 29 compile records (`codeHash=`, ASLR off, no snapshot) identical with
 and without this branch's two shared-backend hunks.
+
+### Status, 2026-11-02 (branch `fcs-legacy-delete`): B4 done, the legacy front-end is deleted
+
+Program.fs went from 34,485 lines to 5,846,
+FSharpLayoutCompiler/*.fs from 52,667 lines to 19,980.
+
+**Gates** (tip of the branch; each through `tools/heavy.sh`, one at a time): the four projects
+build with 0 errors; `sweep.sh` rows=157 green=155 typed-FAIL=2 WRONG=0 (the two refusals below;
+every row that equalled .NET still does, plus the two new rows); `repr-table.sh` ok=304 WRONG=0
+refused=0; `check-fsharp-text-matrix.sh` 11 rows equal .NET; DOM smokes, whole-file smokes and
+benches: SVG, PPM and `.mc` hashes identical to master, node counts and checksums identical; the
+7 surviving `--check-*` suites pass; test-cps exit 0; `--test` sim 259/262, chrome 51/51,
+dom-fixture 10/13, storage 44/44, jsruntime 434/436; `--suspend-conformance-test` total=857
+pass=813 xfail=44 fail=0. Not run: the stress gates, `SUSPEND_TIER=hl`. The runtime builtins changed
+only in the F# pack.
+
+**Deleted.** `--scan`, `--dump-bindings`, `--dump-shapes`, `--dump-type-shapes-many`,
+`--dump-function-shapes-many`, `--list-entry-bindings-many`, `--dump-lowered-function-many`,
+`--identity-diff` (with `TypedFrontend.IdentityLog`, `typedCallIdentities` and
+`reportIdentityDiff`); the suites `--check-fsharp-lanes`, `-unicode-ucd`, `-native-abi`,
+`-member-calls`, `-union-constructors`, `-collection-dispatch`, `-scalar-operators`; the legacy halves of
+`--check-pinned-contracts`, `-signedness`, `-map-ops`, `-float-ops`; `JS_FSHARP_TYPED_FRONTEND`,
+`TypedLower.isEnabled`, `buildHighLang`, `buildSharedDomApiHighLang`, `lowerDocumentWorld`, the
+untyped parse, `LowerEnv` and the whole untyped lowering, resolver and shape inference, the
+reflection over external assemblies for `TypeShapes`. `parseFSharpMany` became `setFSharpSources`
+(`expandFSharpInputPaths` + `TypedLower.setSourcePaths`, no parse). Unreachable bindings went by a
+name-reachability pass from `main` over the compiler's files, in F# file order (a name refers to
+something earlier in its file, in its `let rec` group, or in an earlier file), to a fixpoint.
+
+**Emitters.** Exact integers are unconditional (`exactIntegerSlots`, `withExactIntegerSlots` are
+gone), `Set.add` / `Map.add` are the hook (the unordered emitters are gone), a runtime error is
+always the `__FSharpExn` record. `structuralEqualityHook` / `structuralCompareHook` stay `option`:
+`None` is how a scalar reaches the shape-driven code.
+
+**Sweep.** `sweep.sh` / `three-way.sh` compare .NET with the typed leg; `BASELINE_LEGACY_FAIL` and
+`KNOWN_LEGACY_WRONG` are gone. They run rows one at a time, as does `repr-table.sh`.
+
+**Correction to every earlier sweep line in this file.** `typed-FAIL=0` was never true. The old
+verdict chain tested "legacy failed and is on the baseline list" before "typed failed", so a row
+both legs refused was counted as `legacy-fail(baseline)`. Two rows were hidden that way, and the
+two-legged sweep reports them: `environment-default` (`System.Diagnostics.Stopwatch.StartNew`, in a
+branch that does not run: no symbol-table entry) and `regex-replace` (`Regex.Replace`, deliberately
+not routed: its emitters are JavaScript-domain builtins, which F# validation refuses; see the note
+in TypedLower at the instance-member table). They are loud refusals, not wrong answers, and they
+fail the same way on master. The Regex emitters (`lowerRegexReplaceValue` & co) were reachable only
+from the legacy front-end and are deleted; bringing Regex to the typed leg is a decision about
+letting a JavaScript-domain builtin into an F# module, not a port.
+
+**Switches** (`docs/ENV-FLAGS.md`): 44 of the 53 `JS_FSHARP_*` names are gone, plus
+`JS_FSHARP_ARRAY_BOUNDS` and `JS_FSHARP_STRING_FROM_CHAR_ARRAY`. Kept: the diagnostics, `FAST_ITERATION` and
+`EXPAND_PROJECT_REFERENCES` (opt-ins), and the two default-OFF string literal opt-ins
+`STRING_EQ_LIT_VALUE_BUILTIN` / `STRING_EQ_LOWER_LIT_BUILTIN`, which are not off paths of a default.
+Removing the default-on ones left `--dump-hl`, the SVG, PPM and `.mc` outputs byte-identical.
+
+**F# pack.** Census: the names in the optimized Low IR of every sweep row and three text rows, read against
+the emitter sources (a name missing from Low IR alone proves nothing: many are inlined earlier). Deleted:
+`fsharp_object_new`, `fsharp_regex_empty_match`, `fsharp_resize_array_pop` / `_index_of` / `_index_of_from`,
+`fsharp_float_to_int_raw`, the 19 `fsharp_float_<math>` aliases, `fsharp_future_helper`, and the two
+static-string lookups with their tables, inline emitters and test-cps cases. Candidates left in place because
+test-cps exercises their inline emitters directly, and removing them takes those tests too:
+`fsharp_string_starts_with_lit` / `ends_with_lit` and lower-case forms (`HL.FSharpStringStartsWithLit` /
+`EndsWithLit` are never constructed), `fsharp_union_tag`, `fsharp_compact_field_set_smi`,
+`fsharp_private_field_set_smi`. The Linear and LowIR passes stay: they run on the typed output.
+
+**Empty list and string index.** `.Head` / `.Tail` of `[]` throw InvalidOperationException,
+`List.head` / `List.tail` ArgumentException, with .NET's messages (`listNonEmptyOrThrow`); a list
+PATTERN has no test, the match has made it. `s.[i]` out of range throws IndexOutOfRangeException
+(`stringCharChecked`, the same one-compare test as an array). Sweep rows `string-bounds`,
+`list-empty-head-tail`. Cost, against master, three runs each, medians (machine shared): tokenizeHtml
+644 vs 695 runs/s after, tokenizeCss 129 vs 132, textlayout 59.3k vs 62.5k: no loss within noise, though the
+check does stop the HL inliner inlining a small `peek` around `s.[i]` (`--dump-hl` of FSharpHtmlParserBench).
+Tokenizer checksums are the recorded ones (1806500 / 11352500 at 500 iterations; 3613000 / 22705000 at 1000).
 
 ## Scope: what dies
 
