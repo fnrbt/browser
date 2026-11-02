@@ -5368,6 +5368,22 @@ let private testGridItemsInDisplayContentsFitTheirCells () =
         | _ -> false, "boxes not found"
     )
 
+let private testImgTakesItsNaturalWidth () =
+    test "img with no width takes its natural width (or height x natural ratio), not 300px" (fun () ->
+        // docs.python.org: <img src="py.svg"> of a 16x16 SVG was drawn 300px wide.
+        Browser.ImageLoader.syncMode |> ignore   // reading a value loads the module, which wires the size lookup up
+        let svg = "data:image/svg+xml,%3Csvg%20xmlns%3D%27http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%27%20width%3D%2716%27%20height%3D%2724%27%3E%3C%2Fsvg%3E"
+        let html =
+            sprintf """<html><head><style>body { margin: 0; }</style></head><body>
+            <img id="n" src="%s"><img id="h" src="%s" style="height: 48px"><img id="a" src="%s" width="40"></body></html>""" svg svg svg
+        let root = layoutFor html 800.0
+        let rec find (id: string) (b: Browser.IncrementalLayout.MLayoutBox) : Browser.IncrementalLayout.MLayoutBox option =
+            if b.attrs.TryFind "id" = Some id then Some b else b.children |> List.tryPick (find id)
+        let size id = find id root |> Option.map (fun b -> (b.width, b.height)) |> Option.defaultValue (-1.0, -1.0)
+        (size "n" = (16.0, 24.0) && size "h" = (32.0, 48.0) && size "a" = (40.0, 60.0)),
+        sprintf "natural=%A height-given=%A width-attr=%A" (size "n") (size "h") (size "a")
+    )
+
 let private testGridPlacementSpanOnTheEndSide () =
     test "grid: grid-column: 1/span N spans N tracks" (fun () ->
         // BBC News: .iTATbz { grid-column:1/span 18 } in a repeat(24, 1fr) grid spanned one track.
@@ -7915,6 +7931,7 @@ let runAll () =
     testGridTrackListNamedLinesAndRem()
     testGridMinmaxFixedMaxSharesFreeSpace()
     testGridItemsInDisplayContentsFitTheirCells()
+    testImgTakesItsNaturalWidth()
     testGridPlacementSpanOnTheEndSide()
     testRealTableDeepInsideDoesNotTableTheAncestors()
     testFlexFractionSizesShrinkToFitRow()

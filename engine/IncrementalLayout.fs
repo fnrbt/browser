@@ -4958,7 +4958,29 @@ let rec private layoutNodeInContext
                             | true, pct -> (pct / 100.0) * availWidth
                             | _ -> 300.0 + padding.Left + padding.Right + borderH
                         | _ ->
-                            let attrWidth = parseAttrFloat "width" |> Option.defaultValue 300.0
+                            // No width given: the natural width, or a given height times the
+                            // natural ratio (HTML, replaced elements). 300px is only for an image
+                            // whose size is not known yet: docs.python.org's 16x16 SVG logo was
+                            // drawn 300px wide.
+                            let attrWidth =
+                                match parseAttrFloat "width" with
+                                | Some w -> w
+                                | None ->
+                                    let natural =
+                                        match attrs.TryFind "src", imageSizeLookup with
+                                        | Some url, Some lookup -> lookup url
+                                        | _ -> None
+                                    let givenHeight =
+                                        match style.Height with
+                                        | Some h ->
+                                            match style.BoxModel.BoxSizing with
+                                            | ContentBox -> Some h
+                                            | BorderBox -> Some (h - padding.Top - padding.Bottom - borderV)
+                                        | None -> parseAttrFloat "height"
+                                    match natural, givenHeight with
+                                    | Some (nw, nh), Some h when nw > 0 && nh > 0 -> h * float nw / float nh
+                                    | Some (nw, _), None when nw > 0 -> float nw
+                                    | _ -> 300.0
                             attrWidth + padding.Left + padding.Right + borderH
                 elif tag = "math" then
                     match style.Width with
