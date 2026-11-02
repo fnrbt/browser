@@ -1028,10 +1028,24 @@ let private isHtmlBooleanAttrPresent (name: string) (attrs: Map<string, string>)
 let private clipWidthStack = System.Collections.Generic.Stack<float>()
 
 /// Paint a layout box at absolute canvas coordinates with optional parent context
+/// mask-image / -webkit-mask-image / mask with a url() image layer.
+let private hasImageMask (box: MLayoutBox) =
+    let isUrl (v: CssParser.Value) =
+        match v with
+        | CssParser.Keyword s -> s.TrimStart().ToLowerInvariant().StartsWith("url(")
+        | _ -> false
+    [ "mask-image"; "-webkit-mask-image"; "mask"; "-webkit-mask" ]
+    |> List.exists (fun prop -> match Map.tryFind prop box.computed with Some v -> isUrl v | None -> false)
+
 let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (parentTag: string option) (childIndex: int) (listMarkerValue: int option) (svgCtx: SvgContext) : DrawOp list =
     // Skip display:none elements entirely — layout gives them zero-size boxes
     // but without attrs, so paint code may misinterpret them (e.g. input type default)
     if box.style.Display = Style.DisplayNone then [] else
+    // An element masked by an image (mask-image: url(...)) shows only where the image is opaque.
+    // Masks are not drawn yet, so it draws nothing rather than a solid box: Wikipedia's icons are
+    // a background colour under an SVG mask and came out as black squares. A gradient mask (a
+    // fade at an edge) is ignored and the content drawn.
+    if hasImageMask box then [] else
     // Skip SVG metadata elements and their entire subtree (e.g. <metadata>, <dc:format>, <rdf:RDF>)
     if box.tag = "metadata" || box.tag.Contains(":") then [] else
 

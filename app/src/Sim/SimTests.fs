@@ -5204,6 +5204,19 @@ let private testMediaQueryCalcValues () =
         wrong.IsEmpty && parsedOk, sprintf "wrong: %A queries: %A" wrong queries
     )
 
+let private testImageMaskedElementDrawsNothing () =
+    test "paint: an element under mask-image: url() draws nothing; a gradient mask is ignored" (fun () ->
+        // Wikipedia's icons: a background colour under an SVG mask-image drew as a black square.
+        let html = """<html><head><style>body { margin: 0; }
+            .icon { display: block; width: 20px; height: 20px; background-color: rgb(1, 2, 3); }
+            #m { -webkit-mask-image: url(https://example.com/i.svg); mask-image: url(https://example.com/i.svg); }
+            #g { mask-image: linear-gradient(black, transparent); background-color: rgb(4, 5, 6); }
+            </style></head><body><span class="icon" id="m"></span><span class="icon" id="g"></span></body></html>"""
+        let ops = Browser.Paint.paint (layoutFor html 400.0)
+        let fills (r: byte) = ops |> List.exists (fun op -> match op with Browser.DrawOp.SetFillColor c -> c.R = r && c.A = 255uy | _ -> false)
+        (not (fills 1uy)) && fills 4uy, sprintf "masked fill drawn=%b gradient-masked fill drawn=%b" (fills 1uy) (fills 4uy)
+    )
+
 let private testSvgGroupClipPathIsRestored () =
     test "paint: an SVG <g clip-path> restores its clip" (fun () ->
         // Wikipedia's wordmark: <g clip-path="url(#a)"> ... <defs><clipPath id="a">...</clipPath></defs>
@@ -7730,6 +7743,7 @@ let runAll () =
     testLineFitsItsOwnMeasuredWidth()
     testImageTakesTheCurrentOpacity()
     testMediaQueryCalcValues()
+    testImageMaskedElementDrawsNothing()
     testRealTableDeepInsideDoesNotTableTheAncestors()
     testFlexFractionSizesShrinkToFitRow()
     testSvgTitleEndTagCloses()
