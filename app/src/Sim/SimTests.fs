@@ -5323,6 +5323,30 @@ let private testGridTrackListNamedLinesAndRem () =
         | _ -> false, "boxes not found"
     )
 
+let private testGridMinmaxFixedMaxSharesFreeSpace () =
+    test "grid: minmax(0, fixed) grows only into free space; fr tracks share what is left" (fun () ->
+        // MDN at 1024px: minmax(15rem,1fr) 2rem minmax(0,48rem) minmax(0,1fr) in 992px gave the sidebar
+        // 480px and the 768px content column ran past the page.
+        let html = """<html><head><style>body { margin: 0; }
+            .g { display: grid; width: 992px; grid-template-columns: minmax(240px, 1fr) 32px minmax(0, 768px) minmax(0, 1fr); }
+            .w { display: grid; width: 1200px; grid-template-columns: minmax(240px, 1fr) 32px minmax(0, 768px) minmax(0, 1fr); }
+            .f { display: grid; width: 600px; grid-template-columns: 100px 1fr 2fr; }
+            </style></head><body>
+            <div class="g"><div id="a">a</div><div>b</div><div id="c">c</div><div id="d">d</div></div>
+            <div class="w"><div id="wa">a</div><div>b</div><div id="wc">c</div><div id="wd">d</div></div>
+            <div class="f"><div>a</div><div id="f1">b</div><div id="f2">c</div></div></body></html>"""
+        let root = layoutFor html 1400.0
+        let rec find (id: string) (b: Browser.IncrementalLayout.MLayoutBox) : Browser.IncrementalLayout.MLayoutBox option =
+            if b.attrs.TryFind "id" = Some id then Some b else b.children |> List.tryPick (find id)
+        let w id = find id root |> Option.map (fun b -> b.width) |> Option.defaultValue -1.0
+        let close a b = abs (a - b) < 0.6
+        // 992: 240 + 32 + 720 (+ 0).  1200: 32 + 768 leave 400 for the two fr, 200 each; the sidebar's
+        // base 240 is more, so it keeps 240 and the last track gets the 160 left.  600: 100 + 500 split 1:2.
+        (close (w "a") 240.0 && close (w "c") 720.0 && close (w "wa") 240.0 && close (w "wc") 768.0
+         && close (w "wd") 160.0 && close (w "f1") (500.0 / 3.0) && close (w "f2") (1000.0 / 3.0)),
+        sprintf "992: a=%.1f c=%.1f d=%.1f  1200: a=%.1f c=%.1f d=%.1f  fr: %.1f %.1f" (w "a") (w "c") (w "d") (w "wa") (w "wc") (w "wd") (w "f1") (w "f2")
+    )
+
 let private testSvgGroupClipPathIsRestored () =
     test "paint: an SVG <g clip-path> restores its clip" (fun () ->
         // Wikipedia's wordmark: <g clip-path="url(#a)"> ... <defs><clipPath id="a">...</clipPath></defs>
@@ -7855,6 +7879,7 @@ let runAll () =
     testFlexItemMarginsDoNotWrapItsText()
     testInsetStrokeShadowIsARing()
     testGridTrackListNamedLinesAndRem()
+    testGridMinmaxFixedMaxSharesFreeSpace()
     testRealTableDeepInsideDoesNotTableTheAncestors()
     testFlexFractionSizesShrinkToFitRow()
     testSvgTitleEndTagCloses()

@@ -2785,10 +2785,67 @@ let rec private layoutNodeInContext
                             let colGapsTotal' = gap * float (max 0 (numCols - 1))
                             let colFrSpace = max 0.0 (childAvailWidth - colFixedTotal - colGapsTotal')
                             let colFrUnit = if colFrTotal > 0.0 then colFrSpace / colFrTotal else 0.0
+                            ignore colFrUnit
                             if colTracks.IsEmpty then
                                 [| childAvailWidth |]
                             else
-                                colTracks |> List.map (fun t -> resolveTrackSize t childAvailWidth colFrTotal colFrUnit) |> Array.ofList
+                                // CSS Grid 12.4-12.7, for definite tracks: every track starts at its base
+                                // size (a fixed size, a minmax() minimum, 0 for fr and auto); the free
+                                // space grows the tracks with a larger fixed maximum up to it; what is
+                                // left goes to the fr tracks, freezing one whose base is more than its
+                                // share. minmax(0, 48rem) took its whole maximum and every fr took a share
+                                // of the full width, so MDN's columns ran past the page. auto tracks keep
+                                // 0 here and are sized from their content below.
+                                let tracks = Array.ofList colTracks
+                                let fixedOf (t: Style.GridTrackSize) =
+                                    match t with
+                                    | Style.GridAuto | Style.GridFr _ -> 0.0
+                                    | _ -> resolveTrackSize t childAvailWidth 0.0 0.0
+                                let baseOf (t: Style.GridTrackSize) =
+                                    match t with
+                                    | Style.GridMinMax (minT, _) -> fixedOf minT
+                                    | Style.GridFr _ | Style.GridAuto -> 0.0
+                                    | _ -> fixedOf t
+                                let limitOf (t: Style.GridTrackSize) =
+                                    match t with
+                                    | Style.GridMinMax (minT, maxT) when trackFr maxT = 0.0 ->
+                                        match maxT with
+                                        | Style.GridAuto -> baseOf t
+                                        | _ -> max (fixedOf minT) (fixedOf maxT)
+                                    | _ -> baseOf t
+                                let sizes = tracks |> Array.map baseOf
+                                let isFlex i = trackFr tracks.[i] > 0.0
+                                let space = childAvailWidth - colGapsTotal'
+                                // Grow the inflexible tracks toward their limits, sharing the free space.
+                                let mutable free = space - Array.sum sizes
+                                let mutable growing = true
+                                while free > 0.01 && growing do
+                                    let growable = [ for i in 0 .. tracks.Length - 1 do if not (isFlex i) && sizes.[i] < limitOf tracks.[i] - 0.01 then yield i ]
+                                    if growable.IsEmpty then growing <- false
+                                    else
+                                        let share = free / float growable.Length
+                                        for i in growable do
+                                            let add = min share (limitOf tracks.[i] - sizes.[i])
+                                            sizes.[i] <- sizes.[i] + add
+                                            free <- free - add
+                                // The fr tracks share what the others leave.
+                                let flex = [ for i in 0 .. tracks.Length - 1 do if isFlex i then yield i ]
+                                if not flex.IsEmpty then
+                                    let inflexibleTotal = [ for i in 0 .. tracks.Length - 1 do if not (isFlex i) then yield sizes.[i] ] |> List.sum
+                                    let mutable active = flex
+                                    let mutable frozen = 0.0
+                                    let mutable unit = 0.0
+                                    let mutable settled = false
+                                    while not settled do
+                                        let frSum = active |> List.sumBy (fun i -> trackFr tracks.[i])
+                                        unit <- if frSum > 0.0 then max 0.0 (space - inflexibleTotal - frozen) / frSum else 0.0
+                                        let tooSmall = active |> List.filter (fun i -> sizes.[i] > trackFr tracks.[i] * unit)
+                                        if tooSmall.IsEmpty then settled <- true
+                                        else
+                                            frozen <- frozen + (tooSmall |> List.sumBy (fun i -> sizes.[i]))
+                                            active <- active |> List.filter (fun i -> not (List.contains i tooSmall))
+                                    for i in active do sizes.[i] <- trackFr tracks.[i] * unit
+                                sizes
 
                     let colGapsTotal = gap * float (max 0 (numCols - 1))
 
