@@ -432,7 +432,6 @@ let isFSharpSequentialShape =
     | Array2DValue _
     | ArrayBackedListValue _
     | ResizeArrayValue _
-    | HashSetValue _
     | StackValue _
     | RegexMatchCollectionValue
     | RegexGroupCollectionValue -> true
@@ -982,6 +981,15 @@ let fsharpFixedArrayAlloc elemShape lengthExpr =
 let fsharpResizeArrayNew () =
     fsharpBuiltin "fsharp_resize_array_new" []
 
+/// The shapes of a hash table's cell and the slots of an entry (HASH TABLES in TypedLower). The
+/// emitters here only read them.
+let hashTableEntriesShape = ResizeArrayValue UnknownValue
+let hashTableCountShape = IntValue(W32, Signed)
+let hashTableEntries (table: HL.Expr) = compactRecordFieldGet hashTableEntriesShape true table 0L
+let hashTableCount (table: HL.Expr) = compactRecordFieldGet hashTableCountShape true table 2L
+/// An entry's hash: negative once the entry has been removed.
+let hashEntryHash (entry: HL.Expr) = compactRecordFieldGet hashTableCountShape true entry 2L
+
 /// Which of the two throwing forms of an operation on an empty list: `.Head` / `.Tail` throw
 /// InvalidOperationException, `List.head` / `List.tail` ArgumentException.
 type EmptyListSite =
@@ -1138,7 +1146,6 @@ and arraySetForShape shape arrayExpr indexExpr (value: LoweredExpr) =
     | ArrayBackedListValue elemShape ->
         fsharpArraySetValueForShape elemShape arrayExpr indexExpr value
     | ResizeArrayValue elemShape
-    | HashSetValue elemShape
     | StackValue elemShape ->
         fsharpResizeArraySetRaw arrayExpr indexExpr (jsArrayStoreValue elemShape value.Expr)
     | JsArrayValue elemShape ->
@@ -1262,10 +1269,11 @@ and arrayLengthForShape shape arrayExpr =
         fsharpByteArrayLengthRaw arrayExpr
     | ResizeArrayValue _ ->
         fsharpResizeArrayLengthRaw arrayExpr
-    | DictionaryValue _
-    | HashSetValue _
     | StackValue _ ->
         fsharpResizeArrayLengthRaw arrayExpr
+    | DictionaryValue _
+    | HashSetValue _ ->
+        hashTableCount arrayExpr
     | _ ->
         if isFSharpArrayShape shape then
             fsharpArrayLengthRaw arrayExpr
@@ -1280,7 +1288,6 @@ and arrayGetForShape shape arrayExpr indexExpr =
         |> aggregateSlotLoadExprForShape elemShape
     | ResizeArrayValue elemShape ->
         jsArrayLoadValue elemShape (fsharpResizeArrayGetRaw arrayExpr indexExpr)
-    | HashSetValue elemShape
     | StackValue elemShape ->
         jsArrayLoadValue elemShape (fsharpResizeArrayGetRaw arrayExpr indexExpr)
     | RegexMatchCollectionValue ->
@@ -2531,6 +2538,8 @@ and lowerToArrayValue (value: LoweredExpr) =
     | ArrayBackedListValue _ -> lowerArrayCopyValue value
     | RegexMatchCollectionValue
     | RegexGroupCollectionValue -> lowerArrayCopyValue value
+    | DictionaryValue _
+    | HashSetValue _ -> lowerListToArrayValue (arrayElementShape value.Shape) (hashTableToListValue value).Expr
     | _ -> lowerListToArrayValue (arrayElementShape value.Shape) value.Expr
 
 and lowerToListValue (value: LoweredExpr) =
@@ -2546,6 +2555,8 @@ and lowerToListValue (value: LoweredExpr) =
     | ResizeArrayValue _
     | RegexMatchCollectionValue
     | RegexGroupCollectionValue -> lowerArrayToListValue value
+    | DictionaryValue _
+    | HashSetValue _ -> (hashTableToListValue value).Expr
     | _ -> lowerArrayToListValue { value with Shape = JsArrayValue UnknownValue }
 
 and tryLowerSeqToArrayConversionValue (value: LoweredExpr) =
@@ -2557,6 +2568,8 @@ and tryLowerSeqToArrayConversionValue (value: LoweredExpr) =
     | RegexMatchCollectionValue
     | RegexGroupCollectionValue -> Some(lowerArrayCopyValue value)
     | StringValue -> Some(lowerStringToArrayValue value)
+    | DictionaryValue _
+    | HashSetValue _ -> Some(lowerToArrayValue value)
     | _ -> None
 
 and tryLowerListToListConversionValue (value: LoweredExpr) =
@@ -2589,9 +2602,8 @@ and tryLowerSeqToListConversionValue (value: LoweredExpr) =
         Some { Expr = lowerArrayToListValue value; Shape = ListValue RegexMatchValue }
     | RegexGroupCollectionValue ->
         Some { Expr = lowerArrayToListValue value; Shape = ListValue RegexGroupValue }
-    | DictionaryValue(keyShape, valueShape) ->
-        Some { Expr = lowerArrayToListValue value; Shape = ListValue(TupleValue [keyShape; valueShape]) }
-    | HashSetValue elemShape
+    | DictionaryValue _
+    | HashSetValue _ -> Some(hashTableToListValue value)
     | StackValue elemShape ->
         Some { Expr = lowerArrayToListValue value; Shape = ListValue elemShape }
     | _ -> None
@@ -3440,139 +3452,50 @@ and tryLowerCollectionContainsValue isSetContains isListContains (item: LoweredE
         | Some expr -> Some(lowerArrayContainsValue (ArrayValue(arrayElementShape source.Shape)) expr item)
         | None -> None
 
-and lowerDictionaryTryGetValue keyShape valueShape dictExpr (key: LoweredExpr) =
-    let dictId = freshIdent "dict_get_source"
-    let keyId = freshIdent "dict_get_key"
-    let indexId = freshIdent "dict_get_i"
-    let foundId = freshIdent "dict_get_found"
-    let resultId = freshIdent "dict_get_result"
-    let entryId = freshIdent "dict_get_entry"
-    let i = HL.Var indexId
-    let entry = HL.Var entryId
-    // The key slot was written through aggregateSlotExprForShape; read it back the same way
-    // (a raw-float or int64 key is not its slot bits).
-    let entryKey = { Expr = aggregateSlotLoadExprForShape keyShape (fsharpPackedFieldGet entry 0L); Shape = keyShape }
-    let keyValue =
-        { Expr = HL.Var keyId
-          Shape = if key.Shape = UnknownValue then keyShape else mergeValueShape key.Shape keyShape }
+/// The live entries of a hash table (see HASH TABLES in TypedLower), in slot order, as a cons
+/// list: of (key, value) entries for a Dictionary (an entry IS a tuple whose first two slots are
+/// the key and the value), of keys for a HashSet. Slot order is what .NET enumerates: insertion
+/// order, with a removed entry's slot taken by the next addition.
+and hashTableToListValue (table: LoweredExpr) =
+    let tableId = freshIdent "hash_table_list_source"
+    let entriesId = freshIdent "hash_table_list_entries"
+    let indexId = freshIdent "hash_table_list_i"
+    let entryId = freshIdent "hash_table_list_entry"
+    let resultId = freshIdent "hash_table_list_result"
+    let entries, i, entry, result = HL.Var entriesId, HL.Var indexId, HL.Var entryId, HL.Var resultId
+    let elemShape = arrayElementShape table.Shape
+    let head =
+        match table.Shape with
+        | DictionaryValue _ -> entry
+        | _ -> aggregateSlotLoadExprForShape elemShape (fsharpPackedFieldGetUnchecked entry 0L)
     {
         Expr =
             HL.Let(
-                [dictId],
-                dictExpr,
+                [tableId],
+                table.Expr,
                 HL.Let(
-                    [keyId],
-                    key.Expr,
+                    [entriesId],
+                    hashTableEntries (HL.Var tableId),
                     HL.Let(
                         [indexId],
-                        HL.Op(ISub W64, [fsharpResizeArrayLengthRaw (HL.Var dictId); intLit 1L]),
+                        HL.Op(ISub W64, [fsharpResizeArrayLengthRaw entries; intLit 1L]),
                         HL.Let(
-                            [foundId],
-                            intLit 0L,
-                            HL.Let(
-                                [resultId],
-                                intLit 0L,
-                                HL.Seq(
-                                    HL.rawBoolWhileLoop
-                                        (HL.Op(IAnd W64, [
-                                            HL.Op(ICmp(W64, Ge), [i; intLit 0L])
-                                            HL.Op(ICmp(W64, Eq), [HL.Var foundId; intLit 0L])
-                                        ]))
-                                        (HL.Let(
-                                            [entryId],
-                                            fsharpResizeArrayGetRaw (HL.Var dictId) i,
-                                            HL.Seq(
-                                                HL.IfRawBool(
-                                                        eqExpr entryKey keyValue,
-                                                        HL.Seq(
-                                                            HL.Set(foundId, intLit 1L),
-                                                            HL.Set(resultId, aggregateSlotLoadExprForShape valueShape (fsharpPackedFieldGet entry 1L))),
-                                                        intLit 0L),
-                                                HL.Set(indexId, HL.Op(ISub W64, [i; intLit 1L]))))),
-                                        fsharpTupleNewWithMask
-                                            [HL.Var foundId; aggregateSlotExprForShape valueShape (HL.Var resultId)]
-                                            [false; aggregateSlotIsGcRoot valueShape]))))))
-        Shape = TupleValue [int32Shape; valueShape]
-    }
-
-and lowerDictionaryGetValue keyShape valueShape dictExpr key =
-    let found = lowerDictionaryTryGetValue keyShape valueShape dictExpr key
-    {
-        Expr = aggregateSlotLoadExprForShape valueShape (fsharpPackedFieldGet found.Expr 1L)
-        Shape = valueShape
-    }
-
-and lowerDictionarySetValue keyShape valueShape dictExpr (key: LoweredExpr) (value: LoweredExpr) =
-    let dictId = freshIdent "dict_set_source"
-    let keyId = freshIdent "dict_set_key"
-    let valueId = freshIdent "dict_set_value"
-    let entry =
-        fsharpTupleNewWithMask
-            [aggregateSlotExprForShape keyShape (HL.Var keyId); aggregateSlotExprForShape valueShape (HL.Var valueId)]
-            [aggregateSlotIsGcRoot keyShape; aggregateSlotIsGcRoot valueShape]
-    let store =
-        // One entry per key: overwrite the entry that already has this key, append otherwise.
-        let indexId = freshIdent "dict_set_i"
-        let foundId = freshIdent "dict_set_found"
-        let entryId = freshIdent "dict_set_entry"
-        let i = HL.Var indexId
-        let existingKey =
-            { Expr = aggregateSlotLoadExprForShape keyShape (fsharpPackedFieldGet (HL.Var entryId) 0L); Shape = keyShape }
-        let keyValue = { Expr = HL.Var keyId; Shape = keyShape }
-        HL.Let(
-            [indexId],
-            HL.Op(ISub W64, [fsharpResizeArrayLengthRaw (HL.Var dictId); intLit 1L]),
-            HL.Let(
-                [foundId],
-                intLit -1L,
-                HL.Seq(
-                    HL.rawBoolWhileLoop
-                        (HL.Op(IAnd W64, [
-                            HL.Op(ICmp(W64, Ge), [i; intLit 0L])
-                            HL.Op(ICmp(W64, Lt), [HL.Var foundId; intLit 0L])
-                        ]))
-                        (HL.Let(
-                            [entryId],
-                            fsharpResizeArrayGetRaw (HL.Var dictId) i,
+                            [resultId],
+                            listNilValue,
                             HL.Seq(
-                                HL.IfRawBool(eqExpr existingKey keyValue, HL.Set(foundId, i), intLit 0L),
-                                HL.Set(indexId, HL.Op(ISub W64, [i; intLit 1L]))))),
-                    HL.IfRawBool(
-                        HL.Op(ICmp(W64, Lt), [HL.Var foundId; intLit 0L]),
-                        emitIgnored (fsharpResizeArrayPush (HL.Var dictId) entry) (intLit 0L),
-                        emitIgnored (fsharpResizeArraySetRaw (HL.Var dictId) (HL.Var foundId) entry) (intLit 0L)))))
-    HL.Let(
-        [dictId],
-        dictExpr,
-        HL.Let(
-            [keyId],
-            key.Expr,
-            HL.Let(
-                [valueId],
-                value.Expr,
-                store)))
-
-and lowerHashSetAdd elemShape setExpr (item: LoweredExpr) =
-    let setId = freshIdent "hashset_add_source"
-    let itemId = freshIdent "hashset_add_item"
-    let containsId = freshIdent "hashset_add_contains"
-    let itemValue = { item with Expr = HL.Var itemId }
-    {
-        Expr =
-            HL.Let(
-                [setId],
-                setExpr,
-                HL.Let(
-                    [itemId],
-                    item.Expr,
-                    HL.Let(
-                        [containsId],
-                        (lowerArrayContainsValue (HashSetValue elemShape) (HL.Var setId) itemValue).Expr,
-                        HL.IfRawBool(
-                            HL.Var containsId,
-                            intLit 0L,
-                            HL.Seq(resizeArrayPushValue elemShape (HL.Var setId) (HL.Var itemId), intLit 1L)))))
-        Shape = int32Shape
+                                HL.rawBoolWhileLoop
+                                    (HL.Op(ICmp(W64, Ge), [i; intLit 0L]))
+                                    (HL.Let(
+                                        [entryId],
+                                        fsharpResizeArrayGetRaw entries i,
+                                        HL.Seq(
+                                            HL.IfRawBool(
+                                                HL.Op(ICmp(W64, Ge), [hashEntryHash entry; intLit 0L]),
+                                                HL.Set(resultId, listConsWithHeadShape head result elemShape),
+                                                intLit 0L),
+                                            HL.Set(indexId, HL.Op(ISub W64, [i; intLit 1L]))))),
+                                result)))))
+        Shape = ListValue elemShape
     }
 
 and lowerArrayCreateValue elemShape (length: LoweredExpr) (value: LoweredExpr) =
