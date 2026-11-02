@@ -4,7 +4,7 @@
 #
 #   tools/heavy.sh [-t seconds] [-m GiB] <command> [args...]
 #
-# At most HEAVY_SLOTS jobs (default 3) run at once, across all worktrees and agents; the others wait in line. A job starts
+# At most HEAVY_SLOTS jobs (default 4) run at once, across all worktrees and agents; the others wait in line. A job starts
 # only when MemAvailable is at least its cap plus 2 GiB (other people's work on the machine counts) and it can never swap:
 # past its cap it is killed, not paged out. -t limits the run time once started (default 3600), -m the memory (default 8).
 # Nested calls (a gate script that calls this) run directly inside the slot they already hold.
@@ -28,7 +28,7 @@ export PATH=$HOME/.dotnet:$PATH DOTNET_CLI_TELEMETRY_OPTOUT=1
 # No build servers left behind after the job: they outlive its memory cap and add up across worktrees.
 export MSBUILDDISABLENODEREUSE=1 DOTNET_CLI_USE_MSBUILD_SERVER=0 UseSharedCompilation=false DOTNET_gcServer=0
 
-slots=${HEAVY_SLOTS:-3}
+slots=${HEAVY_SLOTS:-4}
 lockDir=/tmp/browser-heavy
 mkdir -p "$lockDir"
 
