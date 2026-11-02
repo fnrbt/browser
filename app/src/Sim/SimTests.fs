@@ -4897,11 +4897,17 @@ let private testIncrementalLayoutMatchesFullLayout () =
         // set changes), the rest is reused.
         let (hasFailures, hasFirst, hasLeafComputed, hasLeafHits) =
             incrementalLayoutAgainstFullLayout ".row:has(.big) { border-top: 9px solid black; } ul:has(> li + li + li) { color: blue; } div:has(+ .wide) { padding-bottom: 5px; }"
-        let reused = leafHits > 0 && leafComputed < first / 4
+        // lobste.rs's forms: :has() inside :not() anchors on its own compound (label), and a universal
+        // anchor behind `>` only on children of its parent's key. Neither is "any element".
+        let (lobFailures, lobFirst, lobLeafComputed, lobLeafHits) =
+            incrementalLayoutAgainstFullLayout "form label:not(:has(> input)) { color: red; } .row > *:has(b) { margin-top: 3px; }"
+        let lobReused = lobLeafHits > 0 && lobLeafComputed < lobFirst / 4
+        let failures = failures @ (lobFailures |> List.map (fun f -> "lobste.rs form: " + f))
+        let reused = leafHits > 0 && leafComputed < first / 4 && lobReused
         // div:has(+ .wide) makes every div before the changed leaf's .wide an anchor: those restyle too.
         let hasReused = hasLeafHits > 0 && hasLeafComputed < hasFirst / 3
         failures.IsEmpty && hasFailures.IsEmpty && reused && hasReused,
-        sprintf "mismatches=%A with :has()=%A first=%d leafComputed=%d leafHits=%d; with :has() first=%d leafComputed=%d leafHits=%d" failures hasFailures first leafComputed leafHits hasFirst hasLeafComputed hasLeafHits
+        sprintf "mismatches=%A with :has()=%A first=%d leafComputed=%d leafHits=%d; with :has() first=%d leafComputed=%d leafHits=%d; lobste.rs forms first=%d leafComputed=%d" failures hasFailures first leafComputed leafHits hasFirst hasLeafComputed hasLeafHits lobFirst lobLeafComputed
     )
 
 let private testAutoTableCellCountsLeadingSpaceOfText () =

@@ -4997,20 +4997,29 @@ let rec private layoutNodeInContext
 ///   and the elements before one of those in its parent (:has(+ / ~ ...)), when their key fits an
 ///   anchor of a :has().
 /// Selectors read the DOM, not styles, so marking once, from the changed nodes, is enough.
-and private markSelectorDependentsOfChanges (siblings: bool) (hasAnchors: Cascade.SelectorKey list option option) (root: DomNode) =
-    let anchorKeys = hasAnchors |> Option.defaultValue (Some [])
+and private markSelectorDependentsOfChanges (siblings: bool) (hasAnchors: Cascade.HasAnchor list option option) (root: DomNode) =
+    let anchors = hasAnchors |> Option.defaultValue (Some [])
+    let keyFits (key: Cascade.SelectorKey) (n: DomNode) =
+        match n.kind with
+        | ElementNode (tag, attrs, _, _) ->
+            match key with
+            | Cascade.TagKey t -> t = tag
+            | Cascade.IdKey id -> attrs.TryFind "id" = Some id
+            | Cascade.ClassKey cls ->
+                match attrs.TryFind "class" with
+                | Some classes -> classes.Split([| ' '; '\t'; '\n' |], System.StringSplitOptions.RemoveEmptyEntries) |> Array.contains cls
+                | None -> false
+            | Cascade.UniversalKey -> true
+        | _ -> false
     let fitsAnchor (n: DomNode) =
-        match n.kind, anchorKeys with
+        match n.kind, anchors with
         | ElementNode _, None -> true
-        | ElementNode (tag, attrs, _, _), Some keys ->
-            keys |> List.exists (function
-                | Cascade.TagKey t -> t = tag
-                | Cascade.IdKey id -> attrs.TryFind "id" = Some id
-                | Cascade.ClassKey cls ->
-                    match attrs.TryFind "class" with
-                    | Some classes -> classes.Split([| ' '; '\t'; '\n' |], System.StringSplitOptions.RemoveEmptyEntries) |> Array.contains cls
-                    | None -> false
-                | Cascade.UniversalKey -> true)
+        | ElementNode _, Some list ->
+            list |> List.exists (fun (a: Cascade.HasAnchor) ->
+                keyFits a.Key n
+                && (match a.ParentKey with
+                    | None -> true
+                    | Some parentKey -> n.parent |> Option.exists (keyFits parentKey)))
         | _ -> false
     let changed = ResizeArray<DomNode>()
     let rec collect (n: DomNode) =
@@ -5095,7 +5104,7 @@ let layoutIncremental
     docUsesHas <- Cascade.stylesheetUsesHas stylesheet
     styleInvalidated <- false
     if docUsesHas || docUsesSiblingSelectors then
-        markSelectorDependentsOfChanges docUsesSiblingSelectors (if docUsesHas then Some (Cascade.stylesheetHasAnchorKeys stylesheet) else None) node
+        markSelectorDependentsOfChanges docUsesSiblingSelectors (if docUsesHas then Some (Cascade.stylesheetHasAnchors stylesheet) else None) node
     let awaiting = imagesAwaitingSize
     imagesAwaitingSize <- []
     for (image, url) in awaiting do
