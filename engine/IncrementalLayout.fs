@@ -5123,6 +5123,23 @@ let rec private layoutNodeInContext
                 // max(minW, min(maxW, w)) — min-width wins when min > max (CSS 2.1 §10.4)
                 rawWidth |> min maxW |> max minW
 
+            // A shrink-to-fit box (inline-block, float, absolutely positioned) lays its content out
+            // with no width limit, then takes min(max-content, available). When that clamps it, its
+            // inline content wraps at the box's width: lay the lines out again there. MDN's contents
+            // links (inline-block, one line each) ran past the 240px column and were clipped.
+            let (positionedBoxes, contentHeight) =
+                let contentBoxWidth = width - padding.Left - padding.Right - borderH
+                let clamped =
+                    childAvailWidth >= 50000.0 && availWidth < 50000.0 && style.Width.IsNone
+                    && style.Display <> Inline && contentWidth > width + 0.5 && contentBoxWidth > 0.0
+                if clamped && not positionedBoxes.IsEmpty && hasOnlyInlineChildren positionedBoxes then
+                    let textAlign = parseTextAlignDir style.TextAlign (style.Direction = Some "rtl")
+                    let textAlignLast = TextLayout.parseTextAlignLastDir style.TextAlignLast (style.Direction = Some "rtl")
+                    let (_, relaidHeight, relaid) =
+                        layoutInlineFormattingContextWithLast (flattenInlineContent positionedBoxes) contentBoxWidth inset textAlign textAlignLast
+                    (relaid, relaidHeight)
+                else (positionedBoxes, contentHeight)
+
             // Calculate final height based on box-sizing and aspect-ratio
             // SVG, iframe, and input elements get intrinsic size from width/height attributes
             let rawHeight =

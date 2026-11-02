@@ -5598,6 +5598,32 @@ let private testGridEmptyAutoColumnIsEmpty () =
         | None -> false, "box not found"
     )
 
+let private testClampedInlineBlockWrapsItsText () =
+    test "a shrink-to-fit box clamped to the available width wraps its text inside it" (fun () ->
+        // MDN's contents links: a { display: inline-block; padding: 0 8px } in a 240px column kept their
+        // text on one line, past the column, and were clipped.
+        let html = """<html><head><style>body { margin: 0; font-family: sans-serif; font-size: 16px; line-height: 20px; }</style></head>
+            <body><div style="width: 200px"><a id="a" style="display: inline-block; padding: 0 8px">Alignment, justification and distribution of free space between items</a></div>
+            <div style="width: 200px"><div id="f" style="float: left">Alignment, justification and distribution of free space between items</div></div></body></html>"""
+        let root = layoutFor html 800.0
+        let rec find (id: string) (ox: float) (b: Browser.IncrementalLayout.MLayoutBox) : (float * Browser.IncrementalLayout.MLayoutBox) option =
+            let x = ox + b.x
+            if b.attrs.TryFind "id" = Some id then Some (x, b) else b.children |> List.tryPick (find id x)
+        let rightmost (ox: float) (b: Browser.IncrementalLayout.MLayoutBox) =
+            let rec go (ox: float) (b: Browser.IncrementalLayout.MLayoutBox) : float =
+                let x = ox + b.x
+                let own = if b.tag = "text" && b.width > 0.0 then x + b.width else 0.0
+                b.children |> List.fold (fun m c -> max m (go x c)) own
+            go ox b
+        match find "a" 0.0 root, find "f" 0.0 root with
+        | Some (ax, a), Some (fx, f) ->
+            let aRight = rightmost (ax - a.x) a
+            let fRight = rightmost (fx - f.x) f
+            (a.width <= 200.0 && a.height > 40.0 && aRight <= 200.5 && f.width <= 200.0 && f.height > 40.0 && fRight <= 200.5),
+            sprintf "a w=%.1f h=%.1f right=%.1f; float w=%.1f h=%.1f right=%.1f" a.width a.height aRight f.width f.height fRight
+        | _ -> false, "boxes not found"
+    )
+
 let private testSvgGroupClipPathIsRestored () =
     test "paint: an SVG <g clip-path> restores its clip" (fun () ->
         // Wikipedia's wordmark: <g clip-path="url(#a)"> ... <defs><clipPath id="a">...</clipPath></defs>
@@ -8144,6 +8170,7 @@ let runAll () =
     testInlineElementWrapsAcrossLines()
     testGridPlacedItemDoesNotMoveTheCursor()
     testGridEmptyAutoColumnIsEmpty()
+    testClampedInlineBlockWrapsItsText()
     testRealTableDeepInsideDoesNotTableTheAncestors()
     testFlexFractionSizesShrinkToFitRow()
     testSvgTitleEndTagCloses()
