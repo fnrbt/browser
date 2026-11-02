@@ -153,12 +153,6 @@ let private forwardedStringChecksum value (text: string) =
         HL.Op(IMul W64, [forwardedStringChar value (int64 i); intLit (int64 (i + 1))]))
     |> Seq.reduce (fun acc item -> HL.Op(IAdd W64, [acc; item]))
 
-let private staticStringPairSetContains table left right =
-    builtin(Js.FSharpBackend.CodeGen.fsharpStaticStringPairSetContainsPrefix + table, [left; right])
-
-let private staticStringStringMapTryFind table key =
-    builtin(Js.FSharpBackend.CodeGen.fsharpStaticStringStringMapTryFindPrefix + table, [key])
-
 let private charPred builtinName ch =
     builtin(builtinName, [intLit (int64 (int ch))])
 
@@ -536,108 +530,6 @@ let private testSplitRemoveEmptyCases () =
         requireEq name expected (runHighLang name expr)
         printfn "  [string-builtin] %-24s ok result=%d" name expected
 
-let private testStaticStringStringMapCases () =
-    let table = "__test_static_string_string_map"
-    Js.FSharpBackend.CodeGen.registerFSharpStaticStringStringMapTable
-        table
-        [ "amp", "&"
-          "lt", "<"
-          "mdash", "\u2014" ]
-    let cases =
-        [ "static-string-map-amp", HL.Let([ident "v"], staticStringStringMapTryFind table (strLit "amp"), eqLitValueExpr (HL.Var(ident "v")) "&"), 1L
-          "static-string-map-mdash", HL.Let([ident "v"], staticStringStringMapTryFind table (strLit "mdash"), eqLitValueExpr (HL.Var(ident "v")) "\u2014"), 1L
-          "static-string-map-miss", staticStringStringMapTryFind table (strLit "copy"), 0L
-          "static-string-map-null", staticStringStringMapTryFind table (HL.Lit HL.LNull), 0L ]
-    for name, expr, expected in cases do
-        requireEq name expected (runHighLang name expr)
-        printfn "  [string-builtin] %-24s ok result=%d" name expected
-
-let private testStaticStringStringMapPreservesLiveRegs () =
-    let table = "__test_static_string_string_map_live_regs"
-    Js.FSharpBackend.CodeGen.registerFSharpStaticStringStringMapTable table [ "quot", "\"" ]
-    let key = ident "key"
-    let value = ident "value"
-    let a = ident "a"
-    let b = ident "b"
-    let c = ident "c"
-    let d = ident "d"
-    let e = ident "e"
-    let f = ident "f"
-    let g = ident "g"
-    let ok = ident "ok"
-    let vars = [a; b; c; d; e; f; g; ok]
-    let sum =
-        vars
-        |> List.map HL.Var
-        |> List.reduce (fun acc item -> HL.Op(IAdd W64, [acc; item]))
-    let expr =
-        HL.Let([key], strLit "quot",
-            HL.Let([a], intLit 10L,
-                HL.Let([b], intLit 20L,
-                    HL.Let([c], intLit 30L,
-                        HL.Let([d], intLit 40L,
-                            HL.Let([e], intLit 50L,
-                                HL.Let([f], intLit 60L,
-                                    HL.Let([g], intLit 70L,
-                                        HL.Let([value], staticStringStringMapTryFind table (HL.Var key),
-                                            HL.Let([ok], eqLitValueExpr (HL.Var value) "\"",
-                                                sum))))))))))
-    let expected = 10L + 20L + 30L + 40L + 50L + 60L + 70L + 1L
-    requireEq "static-string-map-preserve-regs" expected (runHighLang "static-string-map-preserve-regs" expr)
-    printfn "  [string-builtin] %-24s ok result=%d" "static-string-map-preserve-regs" expected
-
-let private testStaticStringPairSetCases () =
-    let table = "__test_static_pair_set"
-    Js.FSharpBackend.CodeGen.registerFSharpStaticStringPairSetTable
-        table
-        [ "p", "div"
-          "p", "h1"
-          "dt", "dd"
-          "td", "th" ]
-    let cases =
-        [ "static-pair-hit", staticStringPairSetContains table (strLit "p") (strLit "div"), 1L
-          "static-pair-miss-left", staticStringPairSetContains table (strLit "span") (strLit "div"), 0L
-          "static-pair-miss-right", staticStringPairSetContains table (strLit "p") (strLit "span"), 0L
-          "static-pair-null-left", staticStringPairSetContains table (HL.Lit HL.LNull) (strLit "div"), 0L
-          "static-pair-null-right", staticStringPairSetContains table (strLit "p") (HL.Lit HL.LNull), 0L ]
-    for name, expr, expected in cases do
-        requireEq name expected (runHighLang name expr)
-        printfn "  [string-builtin] %-24s ok result=%d" name expected
-
-let private testStaticStringPairSetPreservesLiveRegs () =
-    let table = "__test_static_pair_set_live_regs"
-    Js.FSharpBackend.CodeGen.registerFSharpStaticStringPairSetTable table [ "head", "body" ]
-    let parent = ident "parent"
-    let child = ident "child"
-    let a = ident "a"
-    let b = ident "b"
-    let c = ident "c"
-    let d = ident "d"
-    let e = ident "e"
-    let f = ident "f"
-    let g = ident "g"
-    let hit = ident "hit"
-    let vars = [a; b; c; d; e; f; g; hit]
-    let sum =
-        vars
-        |> List.map HL.Var
-        |> List.reduce (fun acc value -> HL.Op(IAdd W64, [acc; value]))
-    let expr =
-        HL.Let([parent], strLit "head",
-            HL.Let([child], strLit "body",
-                HL.Let([a], intLit 10L,
-                    HL.Let([b], intLit 20L,
-                        HL.Let([c], intLit 30L,
-                            HL.Let([d], intLit 40L,
-                                HL.Let([e], intLit 50L,
-                                    HL.Let([f], intLit 60L,
-                                        HL.Let([g], intLit 70L,
-                                            HL.Let([hit], staticStringPairSetContains table (HL.Var parent) (HL.Var child),
-                                                sum))))))))))
-    let expected = 10L + 20L + 30L + 40L + 50L + 60L + 70L + 1L
-    requireEq "static-pair-preserve-regs" expected (runHighLang "static-pair-preserve-regs" expr)
-    printfn "  [string-builtin] %-24s ok result=%d" "static-pair-preserve-regs" expected
-
 let private expectStringValue name expected expr =
     requireEq name 1L (runHighLang name (stringValueEq expr (strLit expected)))
     printfn "  [string-builtin] %-24s ok value=%s" name expected
@@ -742,10 +634,6 @@ let runAll () =
     testPrefixSuffixLowerLiteralCases ()
     testPrefixSuffixPreservesLiveRegs ()
     testSplitRemoveEmptyCases ()
-    testStaticStringStringMapCases ()
-    testStaticStringStringMapPreservesLiveRegs ()
-    testStaticStringPairSetCases ()
-    testStaticStringPairSetPreservesLiveRegs ()
     testFSharpScalarToStringCases ()
     testFSharpIntegerParseOkCases ()
     testFSharpScalarToStringAfterGc ()

@@ -3751,32 +3751,9 @@ and lowerMathTruncateValue (value: LoweredExpr) =
     { Expr = HL.FSharpOp(HL.FSharpFloatUnaryMath HL.FloatMathTrunc, [toRawFloat64Value value]); Shape = RawFloat64Value }
 
 and lowerUnaryFloatMathValue operation (value: LoweredExpr) =
-    let builtinName =
-        match operation with
-        | HL.FloatMathAbs -> "fsharp_float_abs"
-        | HL.FloatMathSqrt -> "fsharp_float_sqrt"
-        | HL.FloatMathSin -> "fsharp_float_sin"
-        | HL.FloatMathCos -> "fsharp_float_cos"
-        | HL.FloatMathTan -> "fsharp_float_tan"
-        | HL.FloatMathAsin -> "fsharp_float_asin"
-        | HL.FloatMathAcos -> "fsharp_float_acos"
-        | HL.FloatMathAtan -> "fsharp_float_atan"
-        | HL.FloatMathLog -> "fsharp_float_log"
-        | HL.FloatMathLog2 -> "fsharp_float_log2"
-        | HL.FloatMathLog10 -> "fsharp_float_log10"
-        | HL.FloatMathExp -> "fsharp_float_exp"
-        | HL.FloatMathCbrt -> "fsharp_float_cbrt"
-        | HL.FloatMathFloor -> "fsharp_float_floor"
-        | HL.FloatMathCeil -> "fsharp_float_ceil"
-        | HL.FloatMathRound -> "fsharp_float_round"
-        | HL.FloatMathTrunc -> "fsharp_float_trunc"
     { Expr = HL.FSharpOp(HL.FSharpFloatUnaryMath operation, [toRawFloat64Value value]); Shape = RawFloat64Value }
 
 and lowerBinaryFloatMathValue operation (left: LoweredExpr) (right: LoweredExpr) =
-    let builtinName =
-        match operation with
-        | HL.FloatMathPow -> "fsharp_float_pow"
-        | HL.FloatMathAtan2 -> "fsharp_float_atan2"
     { Expr = HL.FSharpOp(HL.FSharpFloatBinaryMath operation, [toRawFloat64Value left; toRawFloat64Value right]); Shape = RawFloat64Value }
 
 and adaptCallArgumentForParamShape expectedShape (value: LoweredExpr) =
