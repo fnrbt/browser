@@ -4,8 +4,8 @@ Handoff note, 2026-10-21. Work was wound down at the user's request; every branc
 and every gate in CLAUDE.md was green on the merged result. Per-area detail lives in the documents named here;
 this file is the index and the queue.
 
-The destination and the order of work toward it are in `docs/ARCHITECTURE-BOUNDARY.md`; that order overrides the queue below
-wherever they differ. The collector measurement and FCS text throughput come before rendering fixes.
+The destination and the roadmap toward it are in `docs/ARCHITECTURE-BOUNDARY.md`; the roadmap's order overrides the queue below
+wherever they differ. The collector measurement, FCS text throughput and the FCS / JS separation come before rendering fixes.
 
 ## Where each area stands
 
