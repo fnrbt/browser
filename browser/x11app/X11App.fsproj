@@ -13,6 +13,7 @@
     <PackageReference Include="Rbt.Renderer" Version="0.1.4" />
     <ProjectReference Include="../../platform/Platform.fsproj" />
     <ProjectReference Include="../../engine/Engine.fsproj" />
+    <ProjectReference Include="../../engine/host/Engine.Host.fsproj" />
     <ProjectReference Include="WidgetsCore.fsproj" />
   </ItemGroup>
 </Project>

@@ -15,7 +15,7 @@ let private runGateSuite (name: string) (run: unit -> bool) : string * bool =
 
 [<EntryPoint>]
 let main argv =
-    Browser.FontCache.installLayoutMeasurer ()
+    Browser.EngineHost.install ()
     if argv.Length > 0 && argv.[0] = "--test" then
         let outcomes =
             [ runGateSuite "sim" App.Sim.SimTests.runAll

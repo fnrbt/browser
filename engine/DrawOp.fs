@@ -37,7 +37,10 @@ type Filter =
 #if FABLE_COMPILER
 type ImageBitmap = Browser.Types.HTMLImageElement
 #else
-type ImageBitmap = Rbt.Renderer.Types.Framebuffer
+/// A decoded image as the display list names it: its size, and the host's handle for its pixels,
+/// which paint never looks at (the .NET host puts the renderer's framebuffer there:
+/// engine/host/ImageHandles.fs). The pixels stay on the host side of the VM boundary.
+type ImageBitmap = { W: int; H: int; Pixels: obj }
 #endif
 
 type DrawOp =

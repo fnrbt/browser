@@ -130,7 +130,7 @@ a:active {
 [<EntryPoint>]
 [<System.STAThread>]
 let main args =
-    Browser.FontCache.installLayoutMeasurer ()
+    Browser.EngineHost.install ()
     let (html, css) =
         if args.Length > 0 && System.IO.File.Exists(args.[0]) then
             let content = System.IO.File.ReadAllText(args.[0])

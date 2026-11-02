@@ -1,0 +1,52 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- THE .NET HOST of the engine (docs/ARCHITECTURE-BOUNDARY.md): network, image decoding, fonts
+       through Rbt.Renderer, the translation of the display list to renderer commands, and the
+       services the app shell calls. It installs PaintHost's answers (EngineHost.install). Nothing
+       here is compiled into the VM. -->
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <RootNamespace>Browser</RootNamespace>
+    <TargetFrameworks Condition="$([MSBuild]::IsOSPlatform('Windows'))">net10.0;net10.0-windows</TargetFrameworks>
+    <TargetFrameworks Condition="!$([MSBuild]::IsOSPlatform('Windows'))">net10.0</TargetFrameworks>
+    <UseWindowsForms Condition="'$(TargetFramework)' == 'net10.0-windows'">true</UseWindowsForms>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <Compile Include="ImageHandles.fs" />
+    <Compile Include="UrlResolver.fs" />
+    <Compile Include="HttpFetch.fs" />
+    <Compile Include="AdblockFilter.fs" />
+    <Compile Include="AdblockParser.fs" />
+    <Compile Include="AdblockNetwork.fs" />
+    <Compile Include="AdblockCosmetic.fs" />
+    <Compile Include="AdblockEngine.fs" />
+    <Compile Include="FontCache.fs" />
+    <Compile Include="ImageLoader.fs" />
+    <Compile Include="IframeLoader.fs" />
+    <Compile Include="RendererBackend.fs" />
+    <Compile Include="BrowserServices.fs" />
+    <Compile Include="WasmHost.fs" />
+    <Compile Include="EngineHost.fs" />
+  </ItemGroup>
+
+  <!-- Windows-only: Interactive window with WinForms -->
+  <ItemGroup Condition="'$(TargetFramework)' == 'net10.0-windows'">
+    <Compile Include="InteractiveWindow.fs" />
+    <Compile Include="ProgramWindow.fs" />
+  </ItemGroup>
+
+  <!-- Non-Windows: PNG output only -->
+  <ItemGroup Condition="'$(TargetFramework)' == 'net10.0'">
+    <Compile Include="Program.fs" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\Engine.fsproj" />
+    <ProjectReference Include="..\..\wasm\Wasm.fsproj" />
+    <ProjectReference Include="..\..\js\Js.fsproj" />
+    <ProjectReference Include="..\..\platform\Platform.fsproj" />
+    <ProjectReference Include="..\..\storage\Storage.fsproj" />
+    <PackageReference Include="Rbt.Renderer" Version="0.1.4" />
+    <PackageReference Include="XParsec" Version="0.3.1" />
+  </ItemGroup>
+</Project>

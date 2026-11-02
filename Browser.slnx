@@ -7,4 +7,5 @@
   <Project Path="js/FSharpRuntime/Js.FSharpRuntime.fsproj" />
   <Project Path="wasm/Wasm.fsproj" />
   <Project Path="engine/Engine.fsproj" />
+  <Project Path="engine/host/Engine.Host.fsproj" />
 </Solution>

@@ -479,17 +479,17 @@ let rec translate (ops: DrawOp list) : Rbt.Renderer.Cmd list =
         | DrawOp.DrawImage(x, y, w, h, fb) ->
             let srcRect = R.rect 0.0 0.0 (float fb.W) (float fb.H)
             let dstRect = R.rect x y w h
-            emitImage (Rbt.Renderer.Cmd.DrawImage(fb, srcRect, dstRect, true))
+            emitImage (Rbt.Renderer.Cmd.DrawImage(Browser.ImageHandles.framebufferOf fb, srcRect, dstRect, true))
 
         | DrawOp.DrawImageNearest(x, y, w, h, fb) ->
             let srcRect = R.rect 0.0 0.0 (float fb.W) (float fb.H)
             let dstRect = R.rect x y w h
-            emitImage (Rbt.Renderer.Cmd.DrawImage(fb, srcRect, dstRect, false))
+            emitImage (Rbt.Renderer.Cmd.DrawImage(Browser.ImageHandles.framebufferOf fb, srcRect, dstRect, false))
 
         | DrawOp.DrawImageRegion(dx, dy, dw, dh, sx, sy, sw, sh, fb) ->
             let srcRect = R.rect sx sy sw sh
             let dstRect = R.rect dx dy dw dh
-            emitImage (Rbt.Renderer.Cmd.DrawImage(fb, srcRect, dstRect, true))
+            emitImage (Rbt.Renderer.Cmd.DrawImage(Browser.ImageHandles.framebufferOf fb, srcRect, dstRect, true))
 
         // A sharp, unshifted inset shadow (inset 0 0 0 Npx: a stroke drawn inside the box) is a ring:
         // the box minus the box shrunk by the spread, filled even-odd (react.dev's secondary button,

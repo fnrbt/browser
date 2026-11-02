@@ -5179,7 +5179,7 @@ let private testImageTakesTheCurrentOpacity () =
         let fb = Framebuffer.create 4 4 Color.red
         let under op =
             Browser.RendererBackend.translate
-                [ Browser.DrawOp.Save; Browser.DrawOp.SetOpacity op; Browser.DrawOp.DrawImage(0.0, 0.0, 4.0, 4.0, fb); Browser.DrawOp.Restore ]
+                [ Browser.DrawOp.Save; Browser.DrawOp.SetOpacity op; Browser.DrawOp.DrawImage(0.0, 0.0, 4.0, 4.0, Browser.ImageHandles.ofFramebuffer fb); Browser.DrawOp.Restore ]
         let isImage c = match c with Rbt.Renderer.Cmd.DrawImage _ -> true | _ -> false
         let isFiltered c = match c with Rbt.Renderer.Cmd.Filtered (_, inner) -> inner |> List.exists isImage | _ -> false
         let hidden, half, full = under 0.0, under 0.5, under 1.0

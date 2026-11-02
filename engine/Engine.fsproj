@@ -1,12 +1,13 @@
 <Project Sdk="Microsoft.NET.Sdk">
+  <!-- THE VM CORPUS (docs/ARCHITECTURE-BOUNDARY.md): DOM, style, cascade, layout, text, and paint up
+       to the display list. Nothing here references Rbt.Renderer, the platform or the network: what
+       paint needs from the host goes through PaintHost.fs, and the .NET host (engine/host,
+       Engine.Host.fsproj) installs it. The FCS harness compiles this project's Compile list. -->
   <PropertyGroup>
-    <OutputType>Exe</OutputType>
-    <TargetFrameworks Condition="$([MSBuild]::IsOSPlatform('Windows'))">net10.0;net10.0-windows</TargetFrameworks>
-    <TargetFrameworks Condition="!$([MSBuild]::IsOSPlatform('Windows'))">net10.0</TargetFrameworks>
-    <UseWindowsForms Condition="'$(TargetFramework)' == 'net10.0-windows'">true</UseWindowsForms>
+    <OutputType>Library</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
   </PropertyGroup>
 
-  <!-- Common files for both .NET and Fable -->
   <ItemGroup>
     <Compile Include="DrawOp.fs" />
     <Compile Include="SvgPath.fs" />
@@ -24,7 +25,7 @@
     <Compile Include="Transition.fs" />
     <Compile Include="Units.fs" />
     <Compile Include="Cascade.fs" />
-    <Compile Include="FontCache.fs" />
+    <Compile Include="PaintHost.fs" />
     <Compile Include="MathLayout.fs" />
     <Compile Include="TextLayout.fs" />
     <Compile Include="IncrementalLayout.fs" />
@@ -37,50 +38,8 @@
     <Compile Include="HostDelegates.fs" />
   </ItemGroup>
 
-
-  <!-- .NET-only files (SkiaSharp backend) -->
   <ItemGroup Condition="'$(FABLE_COMPILER)' != 'true'">
-    <Compile Include="UrlResolver.fs" />
-    <Compile Include="HttpFetch.fs" />
-    <Compile Include="AdblockFilter.fs" />
-    <Compile Include="AdblockParser.fs" />
-    <Compile Include="AdblockNetwork.fs" />
-    <Compile Include="AdblockCosmetic.fs" />
-    <Compile Include="AdblockEngine.fs" />
-    <Compile Include="ImageLoader.fs" />
-    <Compile Include="IframeLoader.fs" />
     <Compile Include="Paint.fs" />
-    <Compile Include="RendererBackend.fs" />
-    <Compile Include="BrowserServices.fs" />
-    <Compile Include="WasmHost.fs" />
-  </ItemGroup>
-
-  <!-- Project references for WASM host (.NET only) -->
-  <ItemGroup Condition="'$(FABLE_COMPILER)' != 'true'">
-    <ProjectReference Include="..\wasm\Wasm.fsproj" />
-    <ProjectReference Include="..\js\Js.fsproj" />
-    <!-- RedBat.Shaping removed: using Renderer.Text for font operations -->
-    <PackageReference Include="Rbt.Renderer" Version="0.1.4" />
-    <ProjectReference Include="..\platform\Platform.fsproj" />
-    <ProjectReference Include="..\storage\Storage.fsproj" />
-    <!-- The text stack, at the version that has the WOFF2 decoder fix. Rbt.Renderer 0.1.4 asks for
-         0.1.5 of these; the direct references lift it. -->
-    <PackageReference Include="Rbt.Bidi.Core" Version="0.1.6" />
-    <PackageReference Include="Rbt.OpenType.Core" Version="0.1.6" />
-    <PackageReference Include="Rbt.Shaper.Core" Version="0.1.6" />
-    <PackageReference Include="Rbt.Text.Engine" Version="0.1.6" />
-    <PackageReference Include="Rbt.Unicode.Core" Version="0.1.6" />
-  </ItemGroup>
-
-  <!-- Windows-only: Interactive window with WinForms -->
-  <ItemGroup Condition="'$(TargetFramework)' == 'net10.0-windows'">
-    <Compile Include="InteractiveWindow.fs" />
-    <Compile Include="ProgramWindow.fs" />
-  </ItemGroup>
-
-  <!-- Non-Windows: PNG output only -->
-  <ItemGroup Condition="'$(TargetFramework)' == 'net10.0' And '$(FABLE_COMPILER)' != 'true'">
-    <Compile Include="Program.fs" />
   </ItemGroup>
 
   <!-- Fable-only files (Canvas backend + BrowserApp) -->
@@ -89,13 +48,14 @@
     <Compile Include="BrowserApp.fs" />
   </ItemGroup>
 
-  <!-- .NET packages -->
-  <ItemGroup Condition="'$(FABLE_COMPILER)' != 'true'">
-    <PackageReference Include="XParsec" Version="0.3.1" />
-  </ItemGroup>
-
-  <!-- Fable packages (always included for IDE support) -->
   <ItemGroup>
+    <!-- The text stack, compiled from the packages' sources in the VM. -->
+    <PackageReference Include="Rbt.Bidi.Core" Version="0.1.6" />
+    <PackageReference Include="Rbt.OpenType.Core" Version="0.1.6" />
+    <PackageReference Include="Rbt.Shaper.Core" Version="0.1.6" />
+    <PackageReference Include="Rbt.Text.Engine" Version="0.1.6" />
+    <PackageReference Include="Rbt.Unicode.Core" Version="0.1.6" />
+    <!-- Fable packages (always included for IDE support) -->
     <PackageReference Include="Fable.Core" Version="4.3.0" />
     <PackageReference Include="Fable.Browser.Dom" Version="2.16.0" />
   </ItemGroup>
