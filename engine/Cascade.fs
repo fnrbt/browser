@@ -3260,6 +3260,10 @@ let expandShorthand (decl: MatchedDecl) : MatchedDecl list =
             let varParts = ResizeArray<string>()
             for part in parts do
                 if part.Contains("var(") then varParts.Add(part)
+                elif (let p = part.ToLowerInvariant()
+                      p.StartsWith("calc(") || p.StartsWith("min(") || p.StartsWith("max(") || p.StartsWith("clamp(")) then
+                    // A math function is a length: GitHub's frame border is max(1px, .0625rem) solid ...
+                    width <- Some (CssParser.parseValue part)
                 else
                     match parseLengthFromString part with
                     | Some len -> width <- Some len

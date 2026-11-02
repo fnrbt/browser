@@ -5664,6 +5664,26 @@ let private testShorthandWithVarIsExpandedAfterSubstitution () =
         | _ -> false, "boxes not found"
     )
 
+let private testBorderShorthandTakesAMathFunctionAsWidth () =
+    test "border shorthand: a math function is its width (border: max(1px, .0625rem) solid red)" (fun () ->
+        // GitHub's frame width is --brand-borderWidth-thin: max(1px, .0625rem); the border shorthand
+        // took only plain lengths, so the width was dropped and the frame had none.
+        let html = """<html><head><style>body { margin: 0; }
+            .a { border: max(1px, .0625rem) solid red; height: 10px; }
+            .b { border: calc(1px + 2px) dashed blue; height: 10px; }
+            .c { --t: max(1px, .0625rem); border: var(--t) solid red; height: 10px; }
+            </style></head><body><div class="a" id="a"></div><div class="b" id="b"></div><div class="c" id="c"></div></body></html>"""
+        let root = layoutFor html 400.0
+        let rec find (id: string) (b: Browser.IncrementalLayout.MLayoutBox) : Browser.IncrementalLayout.MLayoutBox option =
+            if b.attrs.TryFind "id" = Some id then Some b else b.children |> List.tryPick (find id)
+        let top id = find id root |> Option.map (fun b -> b.style.BoxModel.Border.Top)
+        match top "a", top "b", top "c" with
+        | Some a, Some b, Some c ->
+            (a.Width = 1.0 && a.Color.R = 255uy && b.Width = 3.0 && b.Color.B = 255uy && c.Width = 1.0),
+            sprintf "a=%A b=%A c=%A" a b c
+        | _ -> false, "boxes not found"
+    )
+
 let private testGridItemMarginsAreInItsRow () =
     test "grid: an item's margins are part of its row (they do not collapse with the grid)" (fun () ->
         // MDN: the body grid item starts with an h2 whose top margin collapses through the item; the
@@ -8233,6 +8253,7 @@ let runAll () =
     testGridSpanningItemDoesNotGrowItsFirstRow()
     testShorthandWithVarIsExpandedAfterSubstitution()
     testGridItemMarginsAreInItsRow()
+    testBorderShorthandTakesAMathFunctionAsWidth()
     testRealTableDeepInsideDoesNotTableTheAncestors()
     testFlexFractionSizesShrinkToFitRow()
     testSvgTitleEndTagCloses()
