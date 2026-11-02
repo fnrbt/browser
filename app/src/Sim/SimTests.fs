@@ -4641,6 +4641,116 @@ let private testHyphenPiecesHaveNoGap () =
         | other -> false, sprintf "lines=%d" other.Length
     )
 
+module private CssScanSpec =
+    open Browser.CssParser
+    open System.Text.RegularExpressions
+
+    // The patterns the scanners replaced: each scanner is checked against its pattern.
+    let numbers (s: string) =
+        [ for m in Regex.Matches(s, @"\d+\.?\d*%?") -> m.Value ]
+    let stripUrl (s: string) = Regex.Replace(s, @"url\([^)]*\)", " ")
+    let firstUrl (s: string) =
+        let m = Regex.Match(s, "url\\(\\s*[\"']?([^\"')]+)[\"']?\\s*\\)")
+        if m.Success then Some m.Groups.[1].Value else None
+    let units (s: string) = Regex.Replace(s, @"(\d+\.?\d*)\s+(px|em|rem|%|vw|vh)", "$1$2")
+    let quoted (s: string) =
+        [ for m in Regex.Matches(s, "\"([^\"]+)\"") -> m.Groups.[1].Value ]
+    let calls (pattern: string) (s: string) =
+        [ for m in Regex.Matches(s, pattern) -> m.Value ]
+    let language (range: string) (lang: string) =
+        let parts = range.Split([| '-' |], System.StringSplitOptions.RemoveEmptyEntries)
+        let pattern =
+            parts
+            |> Array.mapi (fun i part ->
+                let body = if part = "*" then "[a-z0-9]+(?:-[a-z0-9]+)*" else Regex.Escape part
+                if i = 0 then body else "-" + body)
+            |> String.concat ""
+        Regex.IsMatch(lang, "^" + pattern + "(?:-.*)?$", RegexOptions.CultureInvariant)
+
+    let isTransformName (c: char) = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c = '3'
+    let isFilterName (c: char) = (c >= 'a' && c <= 'z') || c = '-'
+
+    /// Strings built from the fragments that matter to these patterns.
+    let randomText (rng: System.Random) (fragments: string[]) =
+        System.String.Concat(Array.init (rng.Next(0, 9)) (fun _ -> fragments.[rng.Next fragments.Length]))
+
+let private testCssScanEdgeCases () =
+    test "CssScan: edge cases" (fun () ->
+        let scan = Browser.CssParser.CssScan.numberTokens
+        let strip = Browser.CssParser.CssScan.stripUrlFunctions
+        let url = Browser.CssParser.CssScan.firstUrlArgument
+        let units = Browser.CssParser.CssScan.collapseUnitSpacing
+        let quoted = Browser.CssParser.CssScan.doubleQuotedStrings
+        let calls = Browser.CssParser.CssScan.functionCalls CssScanSpec.isTransformName
+        let lang (r: string) l = Browser.CssParser.CssScan.matchesExtendedLanguageRange (r.Split('-')) l
+        let checks =
+            [ "decimals", scan "30.5% 1. .5 7fill" = [ "30.5%"; "1."; "5"; "7" ]
+              "number runs", scan "1.2.3" = [ "1.2"; "3" ]
+              "url spans quotes and spaces", strip "a url( 'x y.png' ) b" = "a   b"
+              "url without close", strip "a url(x" = "a url(x"
+              "url empty", strip "url()" = " "
+              "url first paren ends it", strip "url(a(b)c)" = " c)"
+              "url keeps case sensitivity", strip "URL(x)" = "URL(x)"
+              "url arg double", url "x url( \"a b.png\" ) y" = Some "a b.png"
+              "url arg single", url "url('a.png')" = Some "a.png"
+              "url arg bare keeps trailing space", url "url(a.png )" = Some "a.png "
+              "url arg mismatch tries next", url "url(\"a'b) url(c)" = Some "c"
+              "url arg empty", url "url()" = None
+              "url arg blank", url "url(  )" = None
+              "unit spacing", units "min-width: 500 px and 1.5\t em" = "min-width: 500px and 1.5em"
+              "unit spacing unknown unit", units "5 pt 6px" = "5 pt 6px"
+              "unit spacing percent", units "50 % 7 rem" = "50% 7rem"
+              "quoted rows", quoted "\"a b\"  \"c\"" = [ "a b"; "c" ]
+              "quoted single quotes ignored", quoted "'a'" = []
+              "quoted unterminated", quoted "\"a\" \"b" = [ "a" ]
+              "calls basic", calls "rotate3d(1, 2) translateX(1px)" = [ "rotate3d(1, 2)"; "translateX(1px)" ]
+              "calls cut nested parens at the first close",
+              calls "translate(calc(1px + 2px)) scale(2)" = [ "translate(calc(1px + 2px)"; "scale(2)" ]
+              "calls need arguments", calls "a() b(1)" = [ "b(1)" ]
+              "calls need a close", calls "a(1" = []
+              "parens", Browser.CssParser.CssScan.parensBalanced "min(a(b))"
+              "parens open", not (Browser.CssParser.CssScan.parensBalanced "min(a(b)")
+              "parens stray close", not (Browser.CssParser.CssScan.parensBalanced "a)(")
+              "lang star first", lang "*-ch" "de-ch"
+              "lang star skips subtags", lang "de-*-ch" "de-latn-ch"
+              "lang star takes at least one", not (lang "de-*-ch" "de-ch")
+              "lang trailing subtags", lang "de-*-ch" "de-latn-ch-1996"
+              "lang wrong first", not (lang "de-*" "fr-ch")
+              "lang whole subtags only", not (lang "de-*-c" "de-x-ch") ]
+        let failed = checks |> List.filter (snd >> not) |> List.map fst
+        failed.IsEmpty, sprintf "failed=%A" failed
+    )
+
+let private testCssScanMatchesRegexes () =
+    test "CssScan: same results as the regexes it replaced" (fun () ->
+        let rng = System.Random 20261102
+        let cases = 30000
+        let mismatches = ResizeArray<string>()
+        let check name (input: string) (equal: bool) =
+            if not equal && mismatches.Count < 8 then mismatches.Add(sprintf "%s %A" name input)
+        let valueBits = [| "url("; "url"; "("; ")"; "\""; "'"; " "; "\t"; "1"; "2.5"; "."; "%"; "px"; "em"; "rem"; "vw"; "vh"; "a"; "b"; "-"; "3"; "fill"; "\n"; "/" |]
+        let langBits = [| "de"; "ch"; "x1"; "a"; "-"; "*"; "é"; "." |]
+        for _ in 1 .. cases do
+            let s = CssScanSpec.randomText rng valueBits
+            check "numbers" s (Browser.CssParser.CssScan.numberTokens s = CssScanSpec.numbers s)
+            check "stripUrl" s (Browser.CssParser.CssScan.stripUrlFunctions s = CssScanSpec.stripUrl s)
+            check "units" s (Browser.CssParser.CssScan.collapseUnitSpacing s = CssScanSpec.units s)
+            check "quoted" s (Browser.CssParser.CssScan.doubleQuotedStrings s = CssScanSpec.quoted s)
+            check "transforms" s (Browser.CssParser.CssScan.functionCalls CssScanSpec.isTransformName s = CssScanSpec.calls @"[a-zA-Z3]+\([^)]+\)" s)
+            check "filters" s (Browser.CssParser.CssScan.functionCalls CssScanSpec.isFilterName s = CssScanSpec.calls @"[a-z-]+\([^)]+\)" s)
+            // The one intended difference: the pattern could capture a blank "url".
+            match CssScanSpec.firstUrl s with
+            | Some u when u.Trim() = "" -> ()
+            | expected -> check "firstUrl" s (Browser.CssParser.CssScan.firstUrlArgument s = expected)
+            let range = CssScanSpec.randomText rng langBits
+            let lang = CssScanSpec.randomText rng langBits
+            let parts = range.Split([| '-' |], System.StringSplitOptions.RemoveEmptyEntries)
+            if parts.Length > 0 && lang <> "" then
+                check "language" (range + " / " + lang)
+                    (Browser.CssParser.CssScan.matchesExtendedLanguageRange parts lang = CssScanSpec.language range lang)
+        mismatches.Count = 0, sprintf "mismatches=%A" (List.ofSeq mismatches)
+    )
+
 let private testTabSizeAffectsPreservedWhitespace () =
     test "tab-size affects preserved whitespace width" (fun () ->
         let widthFor tabSize =
@@ -7149,6 +7259,8 @@ let runAll () =
     testTabSizeAffectsPreservedWhitespace()
     testInlineBoxesUseDrawnWidths()
     testHyphenPiecesHaveNoGap()
+    testCssScanEdgeCases()
+    testCssScanMatchesRegexes()
     testBreakSpacesPreservesAndWrapsSpaces()
     testWordBreakKeepAllSuppressesCjkBreaks()
     testSupplementaryCjkSegmentsForLineBreaks()

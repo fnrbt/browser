@@ -575,6 +575,14 @@ let private htmlAttr (key: string) (elem: Element) : string option =
     | _ ->
         Dom.Node.attr key elem
 
+/// Name characters of a transform function: ASCII letters, and 3 for the 3d variants.
+let private isTransformNameChar (c: char) =
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c = '3'
+
+/// Name characters of a filter function.
+let private isFilterNameChar (c: char) =
+    (c >= 'a' && c <= 'z') || c = '-'
+
 let private matchesLanguageRange (language: string) (range: string) : bool =
     let lang = language.Trim().ToLowerInvariant()
     let range = range.Trim().ToLowerInvariant()
@@ -589,20 +597,7 @@ let private matchesLanguageRange (language: string) (range: string) : bool =
         if parts.Length = 0 then
             false
         else
-            let pattern =
-                parts
-                |> Array.mapi (fun i part ->
-                    let body =
-                        if part = "*" then
-                            "[a-z0-9]+(?:-[a-z0-9]+)*"
-                        else
-                            System.Text.RegularExpressions.Regex.Escape(part)
-                    if i = 0 then body else "-" + body)
-                |> String.concat ""
-            System.Text.RegularExpressions.Regex.IsMatch(
-                lang,
-                "^" + pattern + "(?:-.*)?$",
-                System.Text.RegularExpressions.RegexOptions.CultureInvariant)
+            CssScan.matchesExtendedLanguageRange parts lang
 
 /// Create an element key
 let makeElementKey (elem: Element) (path: int list) : ElementKey =
@@ -2020,7 +2015,7 @@ let rec evaluateSupportsCondition (condition: string) : bool =
 let private parseContainerCondition (cond: string) (containerWidth: float) (containerHeight: float) : bool =
     let c = cond.Trim().TrimStart('(').TrimEnd(')').Trim()
     // Normalize tokenized values: "500 px" → "500px", "1.5 em" → "1.5em", "16 rem" → "16rem"
-    let c = System.Text.RegularExpressions.Regex.Replace(c, @"(\d+\.?\d*)\s+(px|em|rem|%|vw|vh)", "$1$2")
+    let c = CssScan.collapseUnitSpacing c
     // Parse "min-width: Npx", "max-width: Npx", "width > N", "width < N", "width >= N", "width <= N"
     // Also min-height/max-height/height
     let parseLength (s: string) =
@@ -2482,7 +2477,7 @@ let expandShorthand (decl: MatchedDecl) : MatchedDecl list =
         // stretch/repeat/round/space is the repeat.
         match decl.Value with
         | Keyword s ->
-            let urlM = System.Text.RegularExpressions.Regex.Match(s, "url\\(\\s*[\"']?([^\"')]+)[\"']?\\s*\\)")
+            let urlArgument = CssScan.firstUrlArgument s
             let gradientFunction =
                 let text = s.Trim()
                 let lower = text.ToLowerInvariant()
@@ -2518,7 +2513,7 @@ let expandShorthand (decl: MatchedDecl) : MatchedDecl list =
                     let text = s.Trim()
                     text.Remove(start, closeIdx - start + 1).Insert(start, " ")
                 | None -> s
-            let noSource = System.Text.RegularExpressions.Regex.Replace(withoutGradient, @"url\([^)]*\)", " ")
+            let noSource = CssScan.stripUrlFunctions withoutGradient
             let slashParts = noSource.Split([| '/' |], System.StringSplitOptions.None)
             let cleaned = if slashParts.Length > 0 then slashParts.[0] else noSource
             let stripRepeatModes (part: string) =
@@ -2527,8 +2522,7 @@ let expandShorthand (decl: MatchedDecl) : MatchedDecl list =
                 |> Array.filter (fun t -> not (Set.contains t modes))
                 |> String.concat " "
             let nums =
-                System.Text.RegularExpressions.Regex.Matches(cleaned, @"\d+\.?\d*%?")
-                |> Seq.cast<System.Text.RegularExpressions.Match> |> Seq.map (fun m -> m.Value) |> Seq.toList
+                CssScan.numberTokens cleaned
             let sliceStr = String.concat " " (nums @ (if cleaned.Contains("fill") then ["fill"] else []))
             let widthStr =
                 if slashParts.Length > 1 then
@@ -2546,8 +2540,8 @@ let expandShorthand (decl: MatchedDecl) : MatchedDecl list =
                     |> Array.filter (fun t -> t = "stretch" || t = "repeat" || t = "round" || t = "space")
                     |> Array.truncate 2
                 if modes.Length = 0 then None else Some (String.concat " " modes)
-            [ if urlM.Success then
-                  yield { decl with Property = "border-image-source"; Value = Keyword (sprintf "url(\"%s\")" urlM.Groups.[1].Value) }
+            [ if urlArgument.IsSome then
+                  yield { decl with Property = "border-image-source"; Value = Keyword (sprintf "url(\"%s\")" urlArgument.Value) }
               else
                   match gradientFunction with
                   | Some (_, _, gradient) -> yield { decl with Property = "border-image-source"; Value = Keyword gradient }
@@ -4796,11 +4790,10 @@ let valueToStyle (ctx: Units.Context) (computed: Map<string, Value>) : Style.Sty
                 // Drop the url() FIRST (a resolved file:/// url contains '/'), THEN take the part
                 // before the top-level `/` (slice precedes width/outset), then pull number(%)
                 // tokens (robust to "30fill" gluing) and the optional `fill` keyword.
-                let noUrl = System.Text.RegularExpressions.Regex.Replace(s, @"url\([^)]*\)", " ")
+                let noUrl = CssScan.stripUrlFunctions s
                 let cleaned = match noUrl.IndexOf('/') with -1 -> noUrl | i -> noUrl.Substring(0, i)
                 let nums =
-                    System.Text.RegularExpressions.Regex.Matches(cleaned, @"\d+\.?\d*%?")
-                    |> Seq.cast<System.Text.RegularExpressions.Match> |> Seq.map (fun m -> m.Value) |> Seq.toList
+                    CssScan.numberTokens cleaned
                 let parts = nums @ (if cleaned.Contains("fill") then ["fill"] else [])
                 if parts.IsEmpty then None else Some (String.concat " " parts)
             match asStr (get "border-image-slice") with
@@ -4809,7 +4802,7 @@ let valueToStyle (ctx: Units.Context) (computed: Map<string, Value>) : Style.Sty
         BorderImageWidth =
             let asStr v = match v with Some (Keyword s) -> Some s | Some (Length (n, u)) -> Some (sprintf "%g%s" n u) | _ -> None
             let fromShorthand (s: string) =
-                let noUrl = System.Text.RegularExpressions.Regex.Replace(s, @"url\([^)]*\)", " ")
+                let noUrl = CssScan.stripUrlFunctions s
                 let parts = noUrl.Split([| '/' |], System.StringSplitOptions.None)
                 if parts.Length > 1 then
                     let modes = set ["stretch"; "repeat"; "round"; "space"]
@@ -4825,7 +4818,7 @@ let valueToStyle (ctx: Units.Context) (computed: Map<string, Value>) : Style.Sty
         BorderImageOutset =
             let asStr v = match v with Some (Keyword s) -> Some s | Some (Length (n, u)) -> Some (sprintf "%g%s" n u) | _ -> None
             let fromShorthand (s: string) =
-                let noUrl = System.Text.RegularExpressions.Regex.Replace(s, @"url\([^)]*\)", " ")
+                let noUrl = CssScan.stripUrlFunctions s
                 let parts = noUrl.Split([| '/' |], System.StringSplitOptions.None)
                 if parts.Length > 2 then
                     let modes = set ["stretch"; "repeat"; "round"; "space"]
@@ -4840,7 +4833,7 @@ let valueToStyle (ctx: Units.Context) (computed: Map<string, Value>) : Style.Sty
             | None -> match get "border-image" with Some (Keyword s) -> fromShorthand s | _ -> None
         BorderImageRepeat =
             let repeatOf (s: string) =
-                let noUrl = System.Text.RegularExpressions.Regex.Replace(s, @"url\([^)]*\)", " ")
+                let noUrl = CssScan.stripUrlFunctions s
                 let modes =
                     noUrl.Split([| ' '; '/'; ',' |], System.StringSplitOptions.RemoveEmptyEntries)
                     |> Array.filter (fun t -> t = "stretch" || t = "repeat" || t = "round" || t = "space")
@@ -5333,10 +5326,7 @@ let valueToStyle (ctx: Units.Context) (computed: Map<string, Value>) : Style.Sty
             match get "grid-template-areas" with
             | Some (Keyword s) when s <> "none" ->
                 // Parse quoted row strings: "header header" "sidebar content" "footer footer"
-                let rows = System.Text.RegularExpressions.Regex.Matches(s, "\"([^\"]+)\"")
-                           |> Seq.cast<System.Text.RegularExpressions.Match>
-                           |> Seq.map (fun m -> m.Groups.[1].Value)
-                           |> Seq.toList
+                let rows = CssScan.doubleQuotedStrings s
                 if rows.IsEmpty then None
                 else
                     let mutable areas : Map<string, int * int * int * int> = Map.empty
@@ -5762,11 +5752,8 @@ let valueToStyle (ctx: Units.Context) (computed: Map<string, Value>) : Style.Sty
                         None
 
                 // Match transform functions including 3d variants, vendor prefixes
-                let funcs = System.Text.RegularExpressions.Regex.Matches(transformStr, @"[a-zA-Z3]+\([^)]+\)")
-                              |> Seq.cast<System.Text.RegularExpressions.Match>
-                              |> Seq.map (fun m -> m.Value)
-                              |> Seq.choose parseTransformFunc
-                              |> List.ofSeq
+                let funcs = CssScan.functionCalls isTransformNameChar transformStr
+                              |> List.choose parseTransformFunc
 
                 if List.isEmpty funcs then None else Some funcs
             | _ -> None
@@ -5825,11 +5812,8 @@ let valueToStyle (ctx: Units.Context) (computed: Map<string, Value>) : Style.Sty
                         | None -> None
                     else
                         None
-                let funcs = System.Text.RegularExpressions.Regex.Matches(filterStr, @"[a-z-]+\([^)]+\)")
-                            |> Seq.cast<System.Text.RegularExpressions.Match>
-                            |> Seq.map (fun m -> m.Value)
-                            |> Seq.choose parseFilterFunc
-                            |> List.ofSeq
+                let funcs = CssScan.functionCalls isFilterNameChar filterStr
+                            |> List.choose parseFilterFunc
                 if List.isEmpty funcs then None else Some funcs
             | _ -> None
 

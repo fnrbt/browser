@@ -2785,7 +2785,150 @@ let rec private parseMathFunctionComponents (name: string) (args: ComponentValue
                 None
         buildFunction normalizedName
 
+/// Hand-written scanners that pick pieces out of a CSS value kept as text. These read substrings,
+/// not tokens ("30fill" holds the number 30), so they are not part of the tokenizer above.
 module CssScan =
+    let private startsAt (s: string) (i: int) (prefix: string) =
+        let mutable j = 0
+        while j < prefix.Length && i + j < s.Length && s.[i + j] = prefix.[j] do
+            j <- j + 1
+        j = prefix.Length
+
+    let private indexOfChar (s: string) (c: char) (start: int) =
+        let mutable i = start
+        while i < s.Length && s.[i] <> c do
+            i <- i + 1
+        if i < s.Length then i else -1
+
+    let private skipWhitespace (s: string) (start: int) =
+        let mutable i = start
+        while i < s.Length && System.Char.IsWhiteSpace s.[i] do
+            i <- i + 1
+        i
+
+    let private skipDigits (s: string) (start: int) =
+        let mutable i = start
+        while i < s.Length && System.Char.IsDigit s.[i] do
+            i <- i + 1
+        i
+
+    /// End of the number at `start` (a digit): digits, then optionally "." and more digits.
+    let private numberEnd (s: string) (start: int) =
+        let i = skipDigits s start
+        if i < s.Length && s.[i] = '.' then skipDigits s (i + 1) else i
+
+    /// Every number in `s`, with its "%" if it has one, unsigned: "30.5%fill 2" gives "30.5%", "2".
+    let numberTokens (s: string) : string list =
+        let found = ResizeArray<string>()
+        let mutable i = 0
+        while i < s.Length do
+            if System.Char.IsDigit s.[i] then
+                let numberStop = numberEnd s i
+                let stop = if numberStop < s.Length && s.[numberStop] = '%' then numberStop + 1 else numberStop
+                found.Add(s.Substring(i, stop - i))
+                i <- stop
+            else
+                i <- i + 1
+        List.ofSeq found
+
+    /// Replace each `url(...)` (up to its first ")") by one space.
+    let stripUrlFunctions (s: string) : string =
+        let sb = System.Text.StringBuilder(s.Length)
+        let mutable i = 0
+        while i < s.Length do
+            if startsAt s i "url(" then
+                let close = indexOfChar s ')' (i + 4)
+                if close < 0 then
+                    sb.Append(s.Substring(i)) |> ignore
+                    i <- s.Length
+                else
+                    sb.Append(' ') |> ignore
+                    i <- close + 1
+            else
+                sb.Append(s.[i]) |> ignore
+                i <- i + 1
+        sb.ToString()
+
+    /// The argument of the first well-formed `url(...)`: quotes and leading space dropped. An
+    /// unquoted argument keeps its trailing space. Quotes need not pair; a blank argument is no url.
+    let firstUrlArgument (s: string) : string option =
+        let isQuote (c: char) = c = '"' || c = '\''
+        let mutable result = None
+        let mutable i = 0
+        while result.IsNone && i < s.Length do
+            if startsAt s i "url(" then
+                let afterSpace = skipWhitespace s (i + 4)
+                let start = if afterSpace < s.Length && isQuote s.[afterSpace] then afterSpace + 1 else afterSpace
+                let mutable stop = start
+                while stop < s.Length && not (isQuote s.[stop]) && s.[stop] <> ')' do
+                    stop <- stop + 1
+                let afterQuote = if stop < s.Length && isQuote s.[stop] then stop + 1 else stop
+                let close = skipWhitespace s afterQuote
+                if stop > start && close < s.Length && s.[close] = ')'
+                   && s.Substring(start, stop - start).Trim() <> "" then
+                    result <- Some (s.Substring(start, stop - start))
+            i <- i + 1
+        result
+
+    /// Remove the space between a number and its unit: "500 px" gives "500px", the CSS parser's
+    /// rendering of a tokenized query value. Units: px em rem % vw vh.
+    let collapseUnitSpacing (s: string) : string =
+        let units = [| "px"; "em"; "rem"; "%"; "vw"; "vh" |]
+        let sb = System.Text.StringBuilder(s.Length)
+        let mutable i = 0
+        while i < s.Length do
+            if System.Char.IsDigit s.[i] then
+                let stop = numberEnd s i
+                let afterSpace = skipWhitespace s stop
+                if afterSpace > stop && Array.exists (startsAt s afterSpace) units then
+                    sb.Append(s.Substring(i, stop - i)) |> ignore
+                    i <- afterSpace
+                else
+                    // Not this number, but one starting later in it can be: "2.5. px" holds "5. px".
+                    sb.Append(s.[i]) |> ignore
+                    i <- i + 1
+            else
+                sb.Append(s.[i]) |> ignore
+                i <- i + 1
+        sb.ToString()
+
+    /// The contents of each non-empty double-quoted string.
+    let doubleQuotedStrings (s: string) : string list =
+        let found = ResizeArray<string>()
+        let mutable i = indexOfChar s '"' 0
+        while i >= 0 do
+            let close = indexOfChar s '"' (i + 1)
+            if close < 0 then
+                i <- -1
+            elif close = i + 1 then
+                // "" holds nothing, and its closing quote may open the next string.
+                i <- close
+            else
+                found.Add(s.Substring(i + 1, close - i - 1))
+                i <- indexOfChar s '"' (close + 1)
+        List.ofSeq found
+
+    /// Each `name(args)` in `s`, whole, where name is a run of `isNameChar` and args is non-empty.
+    /// A call ends at its FIRST ")": a nested call is cut there.
+    let functionCalls (isNameChar: char -> bool) (s: string) : string list =
+        let found = ResizeArray<string>()
+        let mutable i = 0
+        while i < s.Length do
+            if isNameChar s.[i] then
+                let mutable nameEnd = i
+                while nameEnd < s.Length && isNameChar s.[nameEnd] do
+                    nameEnd <- nameEnd + 1
+                let close =
+                    if nameEnd < s.Length && s.[nameEnd] = '(' then indexOfChar s ')' (nameEnd + 1) else -1
+                if close > nameEnd + 1 then
+                    found.Add(s.Substring(i, close + 1 - i))
+                    i <- close + 1
+                else
+                    i <- nameEnd
+            else
+                i <- i + 1
+        List.ofSeq found
+
     /// True when every "(" has its ")". The component-value parser closes open functions at end
     /// of input, so a value whose last ")" belongs to an inner function reads as closed.
     let parensBalanced (s: string) : bool =
@@ -2796,6 +2939,34 @@ module CssScan =
             elif s.[i] = ')' then depth <- depth - 1
             i <- i + 1
         depth = 0
+
+    /// RFC 4647 extended filtering, for a range with a "*" subtag. `rangeParts` are the range's
+    /// subtags, lower case, and must all be found in order from the start of `language`: a literal
+    /// equals one subtag, "*" takes one or more [a-z0-9]+ subtags; any subtags may follow the last
+    /// part. "de-*-ch" matches "de-latn-ch" and "de-ch-1996", not "de-ch" or "fr-ch".
+    let matchesExtendedLanguageRange (rangeParts: string[]) (language: string) : bool =
+        let tags = language.Split('-')
+        let isAlnumTag (tag: string) =
+            let mutable ok = tag.Length > 0
+            for c in tag do
+                if not ((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')) then ok <- false
+            ok
+        // reachable.[t]: the parts so far can end just before subtag t.
+        let mutable reachable = Array.create (tags.Length + 1) false
+        reachable.[0] <- true
+        for part in rangeParts do
+            let next = Array.create (tags.Length + 1) false
+            for start in 0 .. tags.Length - 1 do
+                if reachable.[start] then
+                    if part = "*" then
+                        let mutable tag = start
+                        while tag < tags.Length && isAlnumTag tags.[tag] do
+                            next.[tag + 1] <- true
+                            tag <- tag + 1
+                    elif tags.[start] = part then
+                        next.[start + 1] <- true
+            reachable <- next
+        Array.exists id reachable
 
 let private parseMathFunctionValue (s: string) (sLower: string) =
     if s.EndsWith(")") && isMathFunctionValue sLower && CssScan.parensBalanced s then

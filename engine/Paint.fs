@@ -1563,9 +1563,7 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
                 if iw > 0.0 && ih > 0.0 && bw > 0.0 && bh > 0.0 then
                     let sliceSpec = style.BorderImageSlice |> Option.defaultValue "100%"
                     let fill = sliceSpec.Contains("fill")
-                    let nums =
-                        System.Text.RegularExpressions.Regex.Matches(sliceSpec, @"\d+\.?\d*%?")
-                        |> Seq.cast<System.Text.RegularExpressions.Match> |> Seq.map (fun m -> m.Value) |> Seq.toArray
+                    let nums = Browser.CssParser.CssScan.numberTokens sliceSpec |> List.toArray
                     let sidePx (tok: string) (dim: float) =
                         if tok.EndsWith("%") then
                             match System.Double.TryParse(tok.TrimEnd('%'), System.Globalization.CultureInfo.InvariantCulture) with

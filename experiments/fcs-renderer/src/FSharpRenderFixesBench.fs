@@ -55,6 +55,65 @@ let textMeasurerBench (iterations: int) =
         total <- total + before * 3L + installed * 5L + (if before = after then int64 i else -1L)
     total
 
+open Browser.CssParser
+
+let private scoreText (text: string) =
+    let mutable score = int64 text.Length
+    for c in text do
+        score <- score * 131L + int64 (int c)
+    score
+
+let private scoreTexts (texts: string list) =
+    let mutable score = int64 texts.Length
+    for text in texts do
+        score <- score * 257L + scoreText text
+    score
+
+let private flag (value: bool) = if value then 1L else 2L
+
+let private cssScanInputs =
+    [ "30.5% 1. .5 7fill"; "1.2.3"; "a url( 'x y.png' ) b"; "a url(x"; "url()"; "url(a(b)c)"; "URL(x)"
+      "x url( \"a b.png\" ) y"; "url('a.png')"; "url(a.png )"; "url(\"a'b) url(c)"; "url(  )"
+      "min-width: 500 px and 1.5\t em"; "5 pt 6px"; "50 % 7 rem"; "\"a b\"  \"c\""; "\"\" \"a\""; "\"a\" \"b"
+      "rotate3d(1, 2) translateX(1px)"; "translate(calc(1px + 2px)) scale(2)"; "a() b(1)"; "a(1"
+      "drop-shadow(0 0 1px red) blur(2px)"; "min(a(b))"; "min(a(b)"; "a)(" ]
+
+let private scoreCssScan (s: string) =
+    let isTransformName (c: char) = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c = '3'
+    let isFilterName (c: char) = (c >= 'a' && c <= 'z') || c = '-'
+    let url =
+        match CssScan.firstUrlArgument s with
+        | Some value -> scoreText value
+        | None -> -1L
+    scoreTexts (CssScan.numberTokens s) * 3L
+    + scoreText (CssScan.stripUrlFunctions s) * 5L
+    + url * 7L
+    + scoreText (CssScan.collapseUnitSpacing s) * 11L
+    + scoreTexts (CssScan.doubleQuotedStrings s) * 13L
+    + scoreTexts (CssScan.functionCalls isTransformName s) * 17L
+    + scoreTexts (CssScan.functionCalls isFilterName s) * 19L
+    + flag (CssScan.parensBalanced s) * 23L
+
+let private scoreLanguage (range: string) (language: string) =
+    flag (CssScan.matchesExtendedLanguageRange (range.Split('-')) language)
+
+/// The CSS value scanners that replaced Regex in Cascade and Paint, including the parenthesis
+/// check of the math function parser.
+let cssScanBench (iterations: int) =
+    let mutable total = 0L
+    for i in 1 .. iterations do
+        for s in cssScanInputs do
+            total <- total * 3L + scoreCssScan s
+        total <- total
+                 + scoreLanguage "*-ch" "de-ch"
+                 + scoreLanguage "de-*-ch" "de-latn-ch" * 3L
+                 + scoreLanguage "de-*-ch" "de-ch" * 5L
+                 + scoreLanguage "de-*-ch" "de-latn-ch-1996" * 7L
+                 + scoreLanguage "de-*" "fr-ch" * 11L
+                 + scoreLanguage "de-*-c" "de-x-ch" * 13L
+                 + int64 i
+    total
+
 /// Pieces of one word (split at a hyphen or solidus) touch; whole words keep their space.
 let textPiecesGluedBench (iterations: int) =
     let wrap align =
