@@ -4334,12 +4334,16 @@ let computeStyle (cascaded: Map<string, Value>) (parentStyle: Map<string, Value>
     computeStyleWithRegistrations Units.Context.defaults Map.empty cascaded parentStyle tagName elem
 
 /// Convert a CSS Value to its string representation for var() substitution
-let valueToString (v: Value) : string =
+let rec valueToString (v: Value) : string =
     match v with
     | Keyword s -> s
     | Length (n, u) -> sprintf "%g%s" n u
     | Color (r, g, b, a) -> if a < 255uy then sprintf "rgba(%d, %d, %d, %g)" r g b (float a / 255.0) else sprintf "rgb(%d, %d, %d)" r g b
-    | Var _ -> "unset"
+    // A custom property from a style attribute is stored parsed: `--c: var(--d)` is Var, and it
+    // substitutes as the reference it is, so the chain goes on (it was "unset": GitHub's frame
+    // border, var(--product-border-color) set inline to var(--brand-color-border-subtle), lost its colour).
+    | Var (name, None) -> "var(" + name + ")"
+    | Var (name, Some fallback) -> "var(" + name + ", " + valueToString fallback + ")"
     | _ -> ""
 
 /// What a var() with no value and no fallback substitutes: the value that holds it is invalid at

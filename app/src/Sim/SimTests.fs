@@ -5684,6 +5684,29 @@ let private testBorderShorthandTakesAMathFunctionAsWidth () =
         | _ -> false, "boxes not found"
     )
 
+let private testInlineCustomPropertyReferenceChains () =
+    test "a custom property set in a style attribute to var() substitutes as that reference" (fun () ->
+        // GitHub's frame: style="--product-border-color: var(--brand-color-border-subtle)" on the
+        // element, used by border: ... var(--product-border-color). The inline value is stored
+        // parsed (a Var), which substituted as "unset", and the frame drew in currentColor.
+        let html = """<html><head><style>:root { --g2: #d2d9d4; --subtle: var(--g2); }
+            body { margin: 0; color: rgb(10, 10, 10); }
+            .c { border: 1px solid var(--pc); height: 10px; }
+            .f { border: 1px solid var(--pc, red); height: 10px; }
+            </style></head><body><div style="--pc: var(--subtle)"><div class="c" id="a"></div></div>
+            <div class="c" id="b" style="--pc: var(--g2)"></div>
+            <div style="--pc: var(--nothing, rgb(0, 0, 200))"><div class="c" id="c"></div></div></body></html>"""
+        let root = layoutFor html 400.0
+        let rec find (id: string) (b: Browser.IncrementalLayout.MLayoutBox) : Browser.IncrementalLayout.MLayoutBox option =
+            if b.attrs.TryFind "id" = Some id then Some b else b.children |> List.tryPick (find id)
+        let color id = find id root |> Option.map (fun b -> b.style.BoxModel.Border.Top.Color)
+        match color "a", color "b", color "c" with
+        | Some a, Some b, Some c ->
+            (a.R = 0xd2uy && a.G = 0xd9uy && b.R = 0xd2uy && b.B = 0xd4uy && c.B = 200uy && c.R = 0uy),
+            sprintf "a=%A b=%A c=%A" a b c
+        | _ -> false, "boxes not found"
+    )
+
 let private testGridItemMarginsAreInItsRow () =
     test "grid: an item's margins are part of its row (they do not collapse with the grid)" (fun () ->
         // MDN: the body grid item starts with an h2 whose top margin collapses through the item; the
@@ -8254,6 +8277,7 @@ let runAll () =
     testShorthandWithVarIsExpandedAfterSubstitution()
     testGridItemMarginsAreInItsRow()
     testBorderShorthandTakesAMathFunctionAsWidth()
+    testInlineCustomPropertyReferenceChains()
     testRealTableDeepInsideDoesNotTableTheAncestors()
     testFlexFractionSizesShrinkToFitRow()
     testSvgTitleEndTagCloses()
