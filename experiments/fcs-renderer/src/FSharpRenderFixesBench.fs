@@ -184,3 +184,25 @@ let cssUrlRewriteBench (iterations: int) =
     for i in 1 .. iterations do
         total <- total * 3L + scoreText (CssScan.rewriteUrls (fun u -> "https://h/" + u) css) + int64 i
     total
+
+/// The computed font-size is absolute: an em / % / larger size resolved against the parent's,
+/// along each chain of inheriting elements.
+let fontSizeCanonicalBench (iterations: int) =
+    let values =
+        [ Browser.CssParser.Length (1.8, "em"); Browser.CssParser.Length (150.0, "%"); Browser.CssParser.Keyword "larger"
+          Browser.CssParser.Keyword "smaller"; Browser.CssParser.Length (2.0, "rem"); Browser.CssParser.Keyword "0.75em"
+          Browser.CssParser.Length (13.0, "px"); Browser.CssParser.Var ("--size", None) ]
+    let mutable total = 0L
+    for i in 1 .. iterations do
+        let mutable ctx = { Browser.Units.Context.defaults with FontSize = 10.0 + float (i % 7) }
+        for v in values do
+            let computed =
+                Map.ofList [ "font-size", v; "--size", Browser.CssParser.Length (1.25, "em"); "line-height", Browser.CssParser.Length (1.5, "em") ]
+                |> Browser.Cascade.canonicalizeFontSize ctx
+                |> Browser.Cascade.canonicalizeLineHeight ctx
+            let px = match Map.tryFind "font-size" computed with Some (Browser.CssParser.Length (p, "px")) -> p | _ -> -1.0
+            let lh = match Map.tryFind "line-height" computed with Some (Browser.CssParser.Length (p, "px")) -> p | _ -> -1.0
+            total <- total * 7L + scaled px + scaled lh * 3L
+            ctx <- { ctx with FontSize = px }
+        total <- total + int64 i
+    total

@@ -4282,7 +4282,8 @@ let private substituteLightDark (isDark: bool) (s: string) : string =
     let mutable changed = true
     while changed do
         changed <- false
-        let idx = result.IndexOf("light-dark(", searchStart, System.StringComparison.OrdinalIgnoreCase)
+        // Case-insensitive: search a lower-cased copy (same length, so the indices carry over).
+        let idx = result.ToLowerInvariant().IndexOf("light-dark(", searchStart)
         if idx >= 0 then
             // Find matching close paren
             let mutable depth = 1
@@ -4586,6 +4587,42 @@ let private splitTopLevelCommas (s: string) =
     if sb.Length > 0 then parts.Add(sb.ToString())
     parts |> Seq.toList
 
+/// Parse "50px", "10em", "100%", etc. into Length (value, unit); a bare number is px.
+let private parseLengthString (s: string) : Value option =
+    let s = s.Trim()
+    if s = "0" then Some (Length (0.0, "px"))
+    else
+        // Extract numeric part and unit
+        let mutable i = 0
+        while i < s.Length && (System.Char.IsDigit(s.[i]) || s.[i] = '.' || s.[i] = '-') do
+            i <- i + 1
+        if i > 0 && i < s.Length then
+            match System.Double.TryParse(s.Substring(0, i)) with
+            | (true, v) -> Some (Length (v, s.Substring(i)))
+            | _ -> None
+        elif i > 0 && i = s.Length then
+            // Just a number, assume px
+            match System.Double.TryParse(s) with
+            | (true, v) -> Some (Length (v, "px"))
+            | _ -> None
+        else
+            None
+
+/// An element's font-size in px. `ctx.FontSize` is the parent's: em, % and larger / smaller in
+/// font-size are relative to it (CSS Fonts 4 §2.5).
+let private resolveFontSizePx (ctx: Units.Context) (value: Value option) : float =
+    match value with
+    | Some (Keyword "larger") -> ctx.FontSize * 1.2
+    | Some (Keyword "smaller") -> ctx.FontSize / 1.2
+    | Some v ->
+        let v = match v with
+                | Keyword s -> parseLengthString s |> Option.defaultValue v
+                | other -> other
+        match v with
+        | Length (pct, "%") -> pct / 100.0 * ctx.FontSize
+        | _ -> Units.resolve ctx v |> Option.defaultValue ctx.FontSize
+    | None -> ctx.FontSize
+
 /// Convert CSS Value to Style properties with unit resolution
 let valueToStyle (ctx: Units.Context) (computed: Map<string, Value>) : Style.Style =
     let get (key: string) : Value option =
@@ -4593,40 +4630,10 @@ let valueToStyle (ctx: Units.Context) (computed: Map<string, Value>) : Style.Sty
         | Some v -> Some (resolveVar computed v)
         | None -> None
 
-    let parseLengthFromString (s: string) : Value option =
-        // Parse "50px", "10em", "100%", etc. into Length (value, unit)
-        let s = s.Trim()
-        if s = "0" then Some (Length (0.0, "px"))
-        else
-            // Extract numeric part and unit
-            let mutable i = 0
-            while i < s.Length && (System.Char.IsDigit(s.[i]) || s.[i] = '.' || s.[i] = '-') do
-                i <- i + 1
-            if i > 0 && i < s.Length then
-                match System.Double.TryParse(s.Substring(0, i)) with
-                | (true, v) -> Some (Length (v, s.Substring(i)))
-                | _ -> None
-            elif i > 0 && i = s.Length then
-                // Just a number, assume px
-                match System.Double.TryParse(s) with
-                | (true, v) -> Some (Length (v, "px"))
-                | _ -> None
-            else
-                None
+    let parseLengthFromString (s: string) : Value option = parseLengthString s
 
     // Compute element's own font-size first (em in font-size is relative to PARENT)
-    let fontSize =
-        match get "font-size" with
-        | Some (Keyword "larger") -> ctx.FontSize * 1.2
-        | Some (Keyword "smaller") -> ctx.FontSize / 1.2
-        | Some v ->
-            let v = match v with
-                    | Keyword s -> parseLengthFromString s |> Option.defaultValue v
-                    | other -> other
-            match v with
-            | Length (pct, "%") -> pct / 100.0 * ctx.FontSize
-            | _ -> Units.resolve ctx v |> Option.defaultValue ctx.FontSize
-        | None -> ctx.FontSize
+    let fontSize = resolveFontSizePx ctx (get "font-size")
 
     let lineHeight =
         // line-height: unitless values are multipliers, values with units are pixels
@@ -6598,6 +6605,18 @@ let valueToStyle (ctx: Units.Context) (computed: Map<string, Value>) : Style.Sty
             | _ -> None
     }
 
+/// CSS Fonts 4 §2.5: the computed value of `font-size` is an absolute length, and that is what
+/// descendants inherit. Left as specified (`1.8em`, `150%`), every descendant re-resolved it
+/// against its parent's already scaled size: h1 > span > span drew at 16 * 1.8^4 px.
+/// `ctx.FontSize` is the parent's font size.
+let canonicalizeFontSize (ctx: Units.Context) (computed: Map<string, Value>) : Map<string, Value> =
+    match Map.tryFind "font-size" computed with
+    | None
+    | Some (Length (_, "px")) -> computed
+    | Some raw ->
+        let px = resolveFontSizePx ctx (Some (resolveVar computed raw))
+        Map.add "font-size" (Length (px, "px")) computed
+
 /// Compute final style for element (returns computed values map)
 /// CSS2.1 §10.8.1: a `line-height` given as a `<length>` or `<percentage>` computes to an
 /// absolute length at the element where it is specified, and that absolute value is what
@@ -6649,7 +6668,7 @@ let computeElementStyle (ctx: Units.Context) (stylesheet: StyleSheet) (elem: Ele
     let tagName = Dom.Node.tagName elem
     let registrations = extractCustomPropertyRegistrations stylesheet
     computeStyleWithRegistrations ctx registrations cascaded parentComputed tagName (Some elem)
-    |> canonicalizeLineHeight ctx
+    |> canonicalizeFontSize ctx |> canonicalizeLineHeight ctx
 
 /// Compute style with unit resolution
 let computeElementStyleResolved (ctx: Units.Context) (stylesheet: StyleSheet) (elem: Element) (parentComputed: Map<string, Value>) (interactiveState: MutableDom.InteractiveState option) (siblingCtx: SiblingContext option) (matchCtx: MatchContext option) : Style.Style * Map<string, Value> =
@@ -6927,7 +6946,7 @@ let computeElementStyleIndexed (ctx: Units.Context) (indexed: IndexedStylesheet)
     // 4. Apply inheritance and initial values
     let tagName = Dom.Node.tagName elem
     computeStyleWithRegistrations ctx indexed.CustomProperties cascaded parentComputed tagName (Some elem)
-    |> canonicalizeLineHeight ctx
+    |> canonicalizeFontSize ctx |> canonicalizeLineHeight ctx
 
 /// Compute style with indexed matching and unit resolution
 let computeElementStyleIndexedResolved (ctx: Units.Context) (indexed: IndexedStylesheet) (elem: Element) (parentComputed: Map<string, Value>) (interactiveState: MutableDom.InteractiveState option) (siblingCtx: SiblingContext option) (matchCtx: MatchContext option) (containers: ContainerInfo list) : Style.Style * Map<string, Value> =
@@ -6947,7 +6966,7 @@ let computeElementStyleIndexedCached (ctx: Units.Context) (indexed: IndexedStyle
     let computeShared () =
         let computed =
             computeStyleWithRegistrations ctx indexed.CustomProperties cascaded parentComputed tagName (Some elem)
-            |> canonicalizeLineHeight ctx
+            |> canonicalizeFontSize ctx |> canonicalizeLineHeight ctx
         styleCacheIntern cache ctx computed (fun () -> valueToStyle ctx computed)
     let (shared, style) =
         // Presentational attributes are also an input; such elements are computed every time.

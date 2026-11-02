@@ -5039,6 +5039,29 @@ let private testRealTableDeepInsideDoesNotTableTheAncestors () =
         | _ -> false, "boxes not found"
     )
 
+let private testInheritedEmFontSizeDoesNotCompound () =
+    test "font-size: an inherited em / % size is the parent's absolute size, not re-resolved" (fun () ->
+        // Wikipedia's title: .mw-body h1 { font-size: 1.8em } around <span><span>Flexbox</span></span>
+        // drew at 16 * 1.8^4 = 168px: each span and the text re-resolved the inherited 1.8em.
+        let html = """<html><head><style>body { margin: 0; font-size: 16px; } h1 { font-size: 1.8em; } .pct { font-size: 150%; }</style></head><body>
+            <h1><span><span id="title">Flexbox</span></span></h1>
+            <div class="pct"><p><b id="pct">Flexbox</b></p></div>
+            </body></html>"""
+        let root = layoutFor html 800.0
+        let sizes = ResizeArray<string * float>()
+        let rec collect (owner: string option) (b: Browser.IncrementalLayout.MLayoutBox) =
+            let owner = match b.attrs.TryFind "id" with Some id -> Some id | None -> owner
+            match owner, b.text with
+            | Some id, Some t when t.Trim() <> "" -> sizes.Add((id, b.style.FontSize))
+            | _ -> ()
+            for c in b.children do collect owner c
+        collect None root
+        let sizeOf id = sizes |> Seq.filter (fun (i, _) -> i = id) |> Seq.map snd |> List.ofSeq
+        let ok (expected: float) (xs: float list) = not xs.IsEmpty && xs |> List.forall (fun s -> abs (s - expected) < 0.01)
+        ok 28.8 (sizeOf "title") && ok 24.0 (sizeOf "pct"),
+        sprintf "title=%A pct=%A (expect 28.8 and 24)" (sizeOf "title") (sizeOf "pct")
+    )
+
 let private testSvgGroupClipPathIsRestored () =
     test "paint: an SVG <g clip-path> restores its clip" (fun () ->
         // Wikipedia's wordmark: <g clip-path="url(#a)"> ... <defs><clipPath id="a">...</clipPath></defs>
@@ -7558,6 +7581,7 @@ let runAll () =
     testInlineBoxesUseDrawnWidths()
     testHyphenPiecesHaveNoGap()
     testSvgGroupClipPathIsRestored()
+    testInheritedEmFontSizeDoesNotCompound()
     testRealTableDeepInsideDoesNotTableTheAncestors()
     testFlexFractionSizesShrinkToFitRow()
     testSvgTitleEndTagCloses()
