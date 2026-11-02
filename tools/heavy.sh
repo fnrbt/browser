@@ -4,8 +4,8 @@
 #
 #   tools/heavy.sh [-t seconds] [-m GiB] <command> [args...]
 #
-# At most HEAVY_SLOTS jobs (default 2) run at once, across all worktrees and agents; the others wait in line. A job starts
-# only when MemAvailable is at least its cap (other people's work on the machine counts) and it can never swap:
+# At most HEAVY_SLOTS jobs (default 3) run at once, across all worktrees and agents; the others wait in line. A job starts
+# only when MemAvailable is at least its cap plus 2 GiB (other people's work on the machine counts) and it can never swap:
 # past its cap it is killed, not paged out. -t limits the run time once started (default 3600), -m the memory (default 8).
 # Nested calls (a gate script that calls this) run directly inside the slot they already hold.
 set -u
@@ -28,7 +28,7 @@ export PATH=$HOME/.dotnet:$PATH DOTNET_CLI_TELEMETRY_OPTOUT=1
 # No build servers left behind after the job: they outlive its memory cap and add up across worktrees.
 export MSBUILDDISABLENODEREUSE=1 DOTNET_CLI_USE_MSBUILD_SERVER=0 UseSharedCompilation=false DOTNET_gcServer=0
 
-slots=${HEAVY_SLOTS:-2}
+slots=${HEAVY_SLOTS:-3}
 lockDir=/tmp/browser-heavy
 mkdir -p "$lockDir"
 
@@ -39,7 +39,7 @@ while :; do
     for ((i = 0; i < slots; i++)); do
         exec 9> "$lockDir/slot$i"
         if flock -n 9; then
-            if [ "$(memAvailableGiB)" -ge "$capGiB" ]; then
+            if [ "$(memAvailableGiB)" -ge $((capGiB + 2)) ]; then
                 echo "heavy: slot $i, $(memAvailableGiB) GiB available: $*" >&2
                 # fd 9 is closed in the job: a process that outlives it must not keep the slot.
                 HEAVY_HELD=1 systemd-run --user --scope -q -p MemoryMax="${capGiB}G" -p MemorySwapMax=0 \
@@ -51,7 +51,7 @@ while :; do
         exec 9>&-
     done
     if [ -z "$announced" ]; then
-        echo "heavy: waiting for a slot and ${capGiB} GiB (have $(memAvailableGiB) GiB): $*" >&2
+        echo "heavy: waiting for a slot and $((capGiB + 2)) GiB (have $(memAvailableGiB) GiB): $*" >&2
         announced=1
     fi
     sleep 10

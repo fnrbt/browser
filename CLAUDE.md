@@ -30,7 +30,7 @@ Names are meaningless to the compiler. The compiler emits generic IR for propert
 
 DO NOT KILL THE VM - always run everything IN THE BACKGROUND with TIME AND MEMORY LIMITS. YOU KEEP KILLING THE VM
 
-Every dotnet build, test run, gate and sweep, from any worktree, goes through `tools/heavy.sh [-t seconds] [-m GiB] <command>`, in the background. It allows two jobs at once across the whole machine, waits for free memory and forbids swap. Parallel compiles have swapped this machine to death many times; per-job limits alone do not prevent it.
+Every dotnet build, test run, gate and sweep, from any worktree, goes through `tools/heavy.sh [-t seconds] [-m GiB] <command>`, in the background. It allows three jobs at once across the whole machine, waits for free memory and forbids swap. Parallel compiles have swapped this machine to death many times; per-job limits alone do not prevent it.
 
 ## NO ABI
 
