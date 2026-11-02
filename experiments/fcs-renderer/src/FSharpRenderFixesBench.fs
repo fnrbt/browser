@@ -206,3 +206,18 @@ let fontSizeCanonicalBench (iterations: int) =
             ctx <- { ctx with FontSize = px }
         total <- total + int64 i
     total
+
+/// Media queries with calc() values, range syntax and "or" (Wikipedia's and MDN's), evaluated
+/// across widths.
+let mediaQueryBench (iterations: int) =
+    let queries =
+        [ "screen and (max-width:calc(1120px - 1px))"; "screen and (min-width:1120px)"
+          "(width <= 769px) or (width < calc(1rem * 2 + 15rem + 2rem + 31rem))"
+          "(width >= calc(1rem * 2 + (15rem + 2rem) * 2 + 31rem))"; "not (width <= 769px)"; "print" ]
+    let mutable total = 0L
+    for i in 1 .. iterations do
+        let width = 600.0 + float (i % 9) * 80.0
+        for q in queries do
+            total <- total * 3L + (if Browser.Cascade.evaluateMediaQuery q width 768.0 then 1L else 2L)
+        total <- total + int64 i
+    total

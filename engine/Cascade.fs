@@ -1515,6 +1515,12 @@ let evaluateMediaQueryWithEnvironment (env: MediaEnvironment) (query: string) (v
             match System.Double.TryParse(numStr) with
             | (true, v) -> Some (v * 16.0)  // 1em/1rem = 16px default
             | _ -> None
+        elif valueStr.Contains("(") then
+            // calc() / min() / max() / clamp(): Wikipedia's (max-width: calc(1120px - 1px)).
+            // em and rem in a media query are the initial font size (Media Queries 4, 1.3).
+            let ctx = { Units.Context.defaults with ViewportWidth = viewportWidth; ViewportHeight = viewportHeight
+                                                    FontSize = 16.0; RootFontSize = 16.0; ContainingWidth = None }
+            Units.resolve ctx (CssParser.parseValue valueStr)
         else
             match System.Double.TryParse(valueStr) with
             | (true, v) -> Some v
@@ -1523,7 +1529,10 @@ let evaluateMediaQueryWithEnvironment (env: MediaEnvironment) (query: string) (v
     // Evaluate a single condition like "(min-width: 300px)" or, in Media
     // Queries Level 4 range syntax, "(width >= 64rem)" / "(64rem <= width)".
     let evalCondition (cond: string) =
-        let c = cond.Trim().TrimStart('(').TrimEnd(')').Trim()
+        // Strip one pair of parentheses only: the value may end in its own (calc(... - 1px)).
+        let c =
+            let t = cond.Trim()
+            if t.StartsWith("(") && t.EndsWith(")") then t.Substring(1, t.Length - 2).Trim() else t
         // Range syntax: detect comparison operator outside any quotes.
         // Forms we handle: `width >= N`, `width <= N`, `width > N`, `width < N`,
         // and the reversed forms (`N <= width`, etc.). We translate to a
@@ -1619,8 +1628,46 @@ let evaluateMediaQueryWithEnvironment (env: MediaEnvironment) (query: string) (v
             elif q.StartsWith("all") then q.Substring(3).Trim(), true
             else q, true  // No explicit type = matches
         let q = if q.StartsWith("and ") then q.Substring(4).Trim() else q
+        // Media Queries 4: "(a) or (b)" holds when either does (MDN: (width <= 769px) or (width < calc(...))).
+        // Split at " or " outside parentheses; each part is a list of "and"-ed conditions.
+        let orParts =
+            let parts = ResizeArray<string>()
+            let mutable depth = 0
+            let mutable start = 0
+            let mutable i = 0
+            while i < q.Length do
+                let ch = q.[i]
+                if ch = '(' then depth <- depth + 1
+                elif ch = ')' then depth <- depth - 1
+                if depth = 0 && i + 4 <= q.Length && q.Substring(i, 4) = " or " then
+                    parts.Add(q.Substring(start, i - start))
+                    start <- i + 4
+                    i <- i + 4
+                else
+                    i <- i + 1
+            parts.Add(q.Substring(start))
+            List.ofSeq parts
+        let conditionsOf (q: string) =
+            let conditions = ResizeArray<string>()
+            let mutable start = 0
+            let mutable i = 0
+            while i < q.Length do
+                if q.[i] = '(' then
+                    start <- i
+                    let mutable depth = 1
+                    i <- i + 1
+                    while i < q.Length && depth > 0 do
+                        if q.[i] = '(' then depth <- depth + 1
+                        elif q.[i] = ')' then depth <- depth - 1
+                        i <- i + 1
+                    conditions.Add(q.Substring(start, i - start))
+                else
+                    i <- i + 1
+            List.ofSeq conditions
         let result =
             if not typeMatch then false
+            elif orParts.Length > 1 then
+                orParts |> List.exists (fun part -> conditionsOf part |> List.forall evalCondition)
             elif q.Contains("(") then
                 let conditions = ResizeArray<string>()
                 let mutable start = 0
@@ -4237,6 +4284,12 @@ let valueToString (v: Value) : string =
     | Var _ -> "unset"
     | _ -> ""
 
+/// What a var() with no value and no fallback substitutes: the value that holds it is invalid at
+/// computed-value time (CSS Variables 3.1), so an outer var() takes its fallback. It was "unset",
+/// which left "unset #f9f9fb": the csstools light-dark() polyfill (MDN) switches by referencing a
+/// property set to initial, and its backgrounds came out as no colour at all.
+let private invalidVarMarker = "\u0001invalid-var\u0001"
+
 /// Resolve a single var() reference in a string, returning (resolved_value, end_index)
 let private resolveVarInString (computed: Map<string, Value>) (s: string) (startIdx: int) : (string * int) option =
     // startIdx points to the 'v' in "var("
@@ -4259,7 +4312,7 @@ let private resolveVarInString (computed: Map<string, Value>) (s: string) (start
             let resolved =
                 match Map.tryFind name computed with
                 | Some v -> valueToString v
-                | None -> fallback |> Option.defaultValue "unset"
+                | None -> fallback |> Option.defaultValue invalidVarMarker
             Some (resolved, i + 1)
 
 /// Inspect a `color-scheme` keyword value and decide whether dark applies.
@@ -4359,7 +4412,9 @@ let rec private tryResolveVar (computed: Map<string, Value>) (seen: Set<string>)
         // when only light-dark() is present (e.g. --background:light-dark(...)
         // has no var() but must resolve to the scheme-appropriate branch).
         let substituted = substituteVars computed s
-        if substituted = s then
+        if substituted.Contains(invalidVarMarker) then
+            None
+        elif substituted = s then
             Some (Keyword s)
         else
             tryResolveVar computed seen (CssParser.parseValue substituted)
@@ -4434,6 +4489,110 @@ let private parseTrackTokens (s: string) : Style.GridTrackSize list =
 /// e.g. "repeat(3, 1fr)" → [GridFr 1; GridFr 1; GridFr 1]
 ///      "220px 1fr" → [GridPx 220; GridFr 1]
 ///      "repeat(auto-fill, minmax(260px, 1fr))" → [GridAutoFill [GridMinMax(GridPx 260, GridFr 1)]]
+/// A track list as the track parser reads it: named lines ([full-start content-start]) dropped,
+/// and lengths in other units (rem, em, vw, ...) turned into px. MDN's
+/// [full-start sidebar-start] minmax(15rem,1fr) [sidebar-end] 2rem ... was read as twelve auto
+/// tracks, which put its article in a third column off the page.
+let private normalizeGridTrackText (ctx: Units.Context) (s: string) : string =
+    let sb = System.Text.StringBuilder()
+    let mutable i = 0
+    let isDigit (c: char) = c >= '0' && c <= '9'
+    let isLetter (c: char) = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+    let mathStart (j: int) =
+        // calc( / min( / max( / clamp( at j, not minmax( (a track function, kept).
+        let rest = s.Substring(j)
+        let atWordStart = j = 0 || not (isLetter s.[j - 1] || s.[j - 1] = '-')
+        atWordStart
+        && (rest.StartsWith("calc(") || rest.StartsWith("min(") || rest.StartsWith("max(") || rest.StartsWith("clamp("))
+    while i < s.Length do
+        let c = s.[i]
+        if mathStart i then
+            // A math function as a whole track size (MDN: max(1rem, calc(50vw - 720px + 1rem))): its
+            // value in px, or kept as written when it does not resolve (a percentage).
+            let openParen = s.IndexOf('(', i)
+            let mutable depth = 1
+            let mutable j = openParen + 1
+            while j < s.Length && depth > 0 do
+                if s.[j] = '(' then depth <- depth + 1
+                elif s.[j] = ')' then depth <- depth - 1
+                j <- j + 1
+            let text = s.Substring(i, j - i)
+            match Units.resolve { ctx with ContainingWidth = None } (CssParser.parseValue text) with
+            | Some px -> sb.Append(px.ToString(System.Globalization.CultureInfo.InvariantCulture)).Append("px") |> ignore
+            | None -> sb.Append(text) |> ignore
+            i <- j
+        elif c = '[' then
+            // A named-line group: skip to its ']'.
+            while i < s.Length && s.[i] <> ']' do i <- i + 1
+            i <- i + 1
+            sb.Append(' ') |> ignore
+        elif (isDigit c || (c = '.' && i + 1 < s.Length && isDigit s.[i + 1]))
+             && (i = 0 || not (isLetter s.[i - 1] || isDigit s.[i - 1] || s.[i - 1] = '-' || s.[i - 1] = '.')) then
+            let start = i
+            while i < s.Length && (isDigit s.[i] || s.[i] = '.') do i <- i + 1
+            let numText = s.Substring(start, i - start)
+            let unitStart = i
+            while i < s.Length && isLetter s.[i] do i <- i + 1
+            let unit = s.Substring(unitStart, i - unitStart).ToLowerInvariant()
+            let converted =
+                match unit with
+                | "" | "px" | "fr" -> None
+                | _ ->
+                    match System.Double.TryParse(numText, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture) with
+                    | (true, v) -> Units.resolve { ctx with ContainingWidth = None } (Length (v, unit))
+                    | _ -> None
+            match converted with
+            | Some px -> sb.Append(px.ToString(System.Globalization.CultureInfo.InvariantCulture)).Append("px") |> ignore
+            | None -> sb.Append(s.Substring(start, i - start)) |> ignore
+        else
+            sb.Append(c) |> ignore
+            i <- i + 1
+    sb.ToString().Trim()
+
+/// The named lines of a track list: name -> 1-based line number. [full-start content-start] 1fr
+/// [content-end] gives full-start 1, content-start 1, content-end 2. A list with repeat() has no
+/// names here (its track count needs the expansion).
+let private gridLineNames (s: string) : Map<string, int> =
+    if s.Contains("repeat(") then Map.empty
+    else
+        let mutable names = Map.empty
+        let mutable tracks = 0
+        let mutable depth = 0
+        let mutable inToken = false
+        let mutable i = 0
+        while i < s.Length do
+            let c = s.[i]
+            if c = '[' && depth = 0 then
+                let close = s.IndexOf(']', i)
+                let stop = if close < 0 then s.Length else close
+                for name in s.Substring(i + 1, stop - i - 1).Split([| ' '; '\t'; '\n' |], System.StringSplitOptions.RemoveEmptyEntries) do
+                    names <- Map.add name (tracks + 1) names
+                inToken <- false
+                i <- stop + 1
+            else
+                if c = '(' then depth <- depth + 1
+                elif c = ')' then depth <- depth - 1
+                let isSpace = c = ' ' || c = '\t' || c = '\n'
+                if depth = 0 && isSpace then inToken <- false
+                elif not inToken && not isSpace then
+                    inToken <- true
+                    tracks <- tracks + 1
+                i <- i + 1
+        names
+
+/// The line names of grid-column (a name, or names around "/"): MDN's .homepage > * { grid-column:
+/// content } spans the lines content-start / content-end.
+let private gridColumnNames (s: string) : string option * string option =
+    let isName (p: string) =
+        let p = p.Trim()
+        p.Length > 0 && not (p.StartsWith("span")) && p <> "auto"
+        && not (System.Char.IsDigit p.[0]) && not (p.StartsWith("-") && p.Length > 1 && System.Char.IsDigit p.[1])
+    let parts = s.Split('/') |> Array.map (fun p -> p.Trim())
+    match parts with
+    | [| one |] when isName one -> (Some one, Some one)
+    | [| a; b |] -> ((if isName a then Some a else None), (if isName b then Some b else None))
+    | _ -> (None, None)
+
 let private parseGridTrackList (s: string) : Style.GridTrackSize list =
     let s = s.Trim()
     let result = ResizeArray<Style.GridTrackSize>()
@@ -4484,9 +4643,14 @@ let private parseGridTrackList (s: string) : Style.GridTrackSize list =
                 let token = s.Substring(start, i - start).Trim()
                 result.Add(parseGridTrack token)
             else
-                // Regular token: read until space or end
+                // Regular token: read until a space outside parentheses, or the end (a function with
+                // spaces inside is one track).
                 let start = i
-                while i < s.Length && s.[i] <> ' ' do i <- i + 1
+                let mutable depth = 0
+                while i < s.Length && (s.[i] <> ' ' || depth > 0) do
+                    if s.[i] = '(' then depth <- depth + 1
+                    elif s.[i] = ')' then depth <- depth - 1
+                    i <- i + 1
                 let token = s.Substring(start, i - start)
                 if token.Length > 0 then
                     result.Add(parseGridTrack token)
@@ -5510,7 +5674,7 @@ let valueToStyle (ctx: Units.Context) (computed: Map<string, Value>) : Style.Sty
         GridTemplateColumns =
             match get "grid-template-columns" with
             | Some (Keyword s) when s.Trim() <> "subgrid" ->
-                let tracks = parseGridTrackList s
+                let tracks = parseGridTrackList (normalizeGridTrackText { ctx with FontSize = fontSize } s)
                 if tracks.IsEmpty then None else Some tracks
             | Some (Length (v, "%")) -> Some [Style.GridPercent v]
             | Some v ->
@@ -5519,11 +5683,23 @@ let valueToStyle (ctx: Units.Context) (computed: Map<string, Value>) : Style.Sty
         GridTemplateRows =
             match get "grid-template-rows" with
             | Some (Keyword s) when s.Trim() <> "subgrid" ->
-                let tracks = parseGridTrackList s
+                let tracks = parseGridTrackList (normalizeGridTrackText { ctx with FontSize = fontSize } s)
                 if tracks.IsEmpty then None else Some tracks
             | Some (Length (v, "%")) -> Some [Style.GridPercent v]
             | Some v ->
                 parseLength v |> Option.map (fun px -> [Style.GridPx px])
+            | _ -> None
+        GridColumnLineNames =
+            match get "grid-template-columns" with
+            | Some (Keyword s) when s.Contains("[") -> gridLineNames s
+            | _ -> Map.empty
+        GridColumnStartName =
+            match get "grid-column" with
+            | Some (Keyword s) -> fst (gridColumnNames s)
+            | _ -> None
+        GridColumnEndName =
+            match get "grid-column" with
+            | Some (Keyword s) -> snd (gridColumnNames s)
             | _ -> None
         SubgridColumns =
             match get "grid-template-columns" with
@@ -5583,7 +5759,9 @@ let valueToStyle (ctx: Units.Context) (computed: Map<string, Value>) : Style.Sty
                                 | _ -> (None, None, None)
                         let (start1, _, span1) = parseGridLine parts.[0]
                         let (end1, _, span2) = parseGridLine parts.[1]
-                        Some { Style.GridPlacement.Start = start1; End = end1; Span = span1 }
+                        // "1 / span 18": the span is on the end side (BBC's story columns spanned
+                        // one track of 24 because it was dropped).
+                        Some { Style.GridPlacement.Start = start1; End = end1; Span = (match span2 with Some n -> Some n | None -> span1) }
                     else
                         None
                 elif s.StartsWith("span") then
@@ -5614,7 +5792,9 @@ let valueToStyle (ctx: Units.Context) (computed: Map<string, Value>) : Style.Sty
                                 | _ -> (None, None, None)
                         let (start1, _, span1) = parseGridLine parts.[0]
                         let (end1, _, span2) = parseGridLine parts.[1]
-                        Some { Style.GridPlacement.Start = start1; End = end1; Span = span1 }
+                        // "1 / span 18": the span is on the end side (BBC's story columns spanned
+                        // one track of 24 because it was dropped).
+                        Some { Style.GridPlacement.Start = start1; End = end1; Span = (match span2 with Some n -> Some n | None -> span1) }
                     else
                         None
                 elif s.StartsWith("span") then

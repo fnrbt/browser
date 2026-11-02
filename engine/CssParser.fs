@@ -1228,6 +1228,41 @@ let private cssRecoverRule (state: ParserState<Token>) consumeOuterClose =
         | _ ->
             cssAdvanceToken state |> ignore
 
+/// The text of an @media prelude, rebuilt from its tokens with the source's spacing: a space only
+/// where the source had whitespace, so a value reads back as written (calc(1120px - 1px), not
+/// "calc ( 1120 px 1 px )"), and its operators and commas are kept (Wikipedia's
+/// (max-width:calc(1120px - 1px)) lost its minus and never matched).
+let private mediaQueryText (tokens: Token list) : string =
+    let sb = System.Text.StringBuilder()
+    let mutable spaceBefore = false
+    for token in tokens do
+        let part =
+            match token with
+            | TIdent s -> s
+            | TNumber (_, raw) -> raw
+            | TColon -> ":"
+            | THash (h, _) -> "#" + h
+            | TString s -> s
+            | TGt -> ">"  // bare `>` in a media range, e.g. (width > 600px)
+            | TDelim d -> d
+            | TLParen -> "("
+            | TRParen -> ")"
+            | TMinus -> "-"
+            | TPlus -> "+"
+            | TStar -> "*"
+            | TSlash -> "/"
+            | TComma -> ","
+            | TPercent -> "%"
+            | _ -> ""
+        match token with
+        | TWhitespace -> spaceBefore <- true
+        | _ when part <> "" ->
+            if spaceBefore && sb.Length > 0 then sb.Append(' ') |> ignore
+            sb.Append(part) |> ignore
+            spaceBefore <- false
+        | _ -> spaceBefore <- true
+    sb.ToString().Trim()
+
 /// Skip TWhitespace tokens in the parser state
 let private skipWS (state: ParserState<Token>) =
     while cssAtWhitespace state do
@@ -4313,17 +4348,7 @@ and private parseRuleBodyWithNesting state : Declaration list * StyleSheetItem l
                 match ParserCombinators.advance state with
                 | Some tok -> qTokens <- tok :: qTokens
                 | None -> ()
-            let query =
-                qTokens |> List.rev
-                |> List.choose (function
-                    | TIdent s -> Some s
-                    | TNumber (_, raw) -> Some raw
-                    | TColon -> Some ":"
-                    | TLParen -> Some "("
-                    | TRParen -> Some ")"
-                    | TGt -> Some ">"
-                    | _ -> None)
-                |> String.concat " "
+            let query = mediaQueryText (List.rev qTokens)
             expect state TLBrace
             // Recursively allow nesting inside the @media body so patterns
             // like `.foo { @media (...) { :where(& > X) { decls } } }` work.
@@ -4542,27 +4567,10 @@ and private skipUnknownAtRule state =
 
 and private parseMediaRule state =
     // Read query until {
-    let mutable query = ""
-    let mutable queryFirst = true
+    let queryTokens = ResizeArray<Token>()
     while not (cssAtLBrace state) && not (cssAtEof state) do
-        let part =
-            match cssAdvanceToken state with
-            | TIdent s -> s
-            | TNumber (_, raw) -> raw
-            | TColon -> ":"
-            | THash (h, _) -> "#" + h
-            | TString s -> s
-            | TGt -> ">"  // bare `>` in a media range, e.g. (width > 600px)
-            | TDelim d -> d
-            | TLParen -> "("
-            | TRParen -> ")"
-            | _ -> ""
-        if part <> "" then
-            if queryFirst then
-                query <- part
-                queryFirst <- false
-            else
-                query <- query + " " + part
+        queryTokens.Add(cssAdvanceToken state)
+    let query = mediaQueryText (List.ofSeq queryTokens)
 
     cssExpectLBrace state
     // Parse items inside @media block using the same top-level parser,
