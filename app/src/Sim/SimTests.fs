@@ -4751,6 +4751,27 @@ let private testCssScanMatchesRegexes () =
         mismatches.Count = 0, sprintf "mismatches=%A" (List.ofSeq mismatches)
     )
 
+let private testAutoTableCellKeepsSpacesAndAlignment () =
+    test "auto table: max-content counts spaces, widest right-aligned cell stays in its column" (fun () ->
+        let html = """<html><head><style>body { margin: 0; font-family: sans-serif; }</style></head><body><table cellpadding="0" cellspacing="0">
+            <tr><td align="right"><span>9.</span></td><td>Story nine words</td></tr>
+            <tr><td align="right"><span>10.</span></td><td>Short</td></tr></table></body></html>"""
+        let root = layoutFor html 800.0
+        let spans = ResizeArray<string * float * float>()
+        let rec collect (originX: float) (originY: float) (b: Browser.IncrementalLayout.MLayoutBox) =
+            let x, y = originX + b.x, originY + b.y
+            match b.tag, b.text with
+            | "text", Some t when t.Trim() <> "" -> spans.Add((t, x, y))
+            | _ -> ()
+            for c in b.children do collect x y c
+        collect 0.0 0.0 root
+        let at (t: string) = spans |> Seq.tryFind (fun (s, _, _) -> s = t)
+        match at "10.", at "Story", at "words" with
+        | Some (_, rankX, _), Some (_, _, storyY), Some (_, _, wordsY) ->
+            rankX < 40.0 && abs (storyY - wordsY) < 1.0, sprintf "rankX=%.1f storyY=%.1f wordsY=%.1f" rankX storyY wordsY
+        | _ -> false, sprintf "spans=%A" (List.ofSeq spans)
+    )
+
 let private testTabSizeAffectsPreservedWhitespace () =
     test "tab-size affects preserved whitespace width" (fun () ->
         let widthFor tabSize =
@@ -7259,6 +7280,7 @@ let runAll () =
     testTabSizeAffectsPreservedWhitespace()
     testInlineBoxesUseDrawnWidths()
     testHyphenPiecesHaveNoGap()
+    testAutoTableCellKeepsSpacesAndAlignment()
     testCssScanEdgeCases()
     testCssScanMatchesRegexes()
     testBreakSpacesPreservesAndWrapsSpaces()

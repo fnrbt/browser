@@ -170,3 +170,4 @@ ops-shadow	shadowBench	300	libops
 render:textMeasurerBench	textMeasurerBench	100	render
 render:cssScanBench	cssScanBench	100	render
 render:textPiecesGluedBench	textPiecesGluedBench	100	render
+render:inlineMaxContentBench	inlineMaxContentBench	100	render

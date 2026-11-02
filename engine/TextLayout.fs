@@ -509,6 +509,16 @@ type BreakLine<'p> =
       Height: float
       Baseline: float }          // distance from line top to the shared baseline
 
+/// Max-content width of a run of inline items on one line. A collapsed space between items
+/// occupies no box width but does advance the line. `lineEnds`: the run fills its line, so a
+/// space at either end collapses away; inside an inline element it may separate it from a neighbour.
+let inlineMaxContentWidth (lineEnds: bool) (isCollapsedSpace: 'a -> bool) (spaceWidth: 'a -> float) (width: 'a -> float) (items: 'a list) : float =
+    let trimmed =
+        if lineEnds then
+            items |> List.skipWhile isCollapsedSpace |> List.rev |> List.skipWhile isCollapsedSpace
+        else items
+    trimmed |> List.sumBy (fun item -> if isCollapsedSpace item then spaceWidth item else width item)
+
 /// Default item: a plain run with no margins/spaces/strut/br.
 let breakItem (width: float) (above: float) (below: float) (payload: 'p) : BreakItem<'p> =
     { Width = width; MarginLeft = 0.0; MarginRight = 0.0; Above = above; Below = below

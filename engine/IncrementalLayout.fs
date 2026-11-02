@@ -3143,6 +3143,10 @@ let rec private layoutIncrementalWithBidi
                             if isBlock then childMax + pad.Left + pad.Right
                             else min box.width (childMax + pad.Left + pad.Right)
 
+                    let isCollapsedSpace (box: MLayoutBox) =
+                        box.tag = "text" && box.width = 0.0
+                        && (box.text |> Option.exists (fun t -> t.Length > 0 && t.Trim().Length = 0))
+
                     // Max-content width: widest a column wants (no wrapping)
                     let rec cellMaxContentWidth (box: MLayoutBox) : float =
                         let isBlock =
@@ -3158,15 +3162,19 @@ let rec private layoutIncrementalWithBidi
                             if isBlock then
                                 if hasOnlyInlineChildren children && not children.IsEmpty then
                                     // Inline children: max-content is sum (all on one line)
-                                    let childSum = children |> List.sumBy cellMaxContentWidth
+                                    let childSum = cellInlineMaxContent true children
                                     childSum + pad.Left + pad.Right
                                 else
                                     // Block children: max-content is max (stacking vertically)
                                     let childMax = children |> List.map cellMaxContentWidth |> List.fold max 0.0
                                     childMax + pad.Left + pad.Right
                             else
-                                let childSum = children |> List.sumBy cellMaxContentWidth
+                                let childSum = cellInlineMaxContent false children
                                 childSum + pad.Left + pad.Right
+
+                    and cellInlineMaxContent (lineEnds: bool) (children: MLayoutBox list) : float =
+                        TextLayout.inlineMaxContentWidth lineEnds
+                            isCollapsedSpace (fun box -> inlineSpaceAdvance box.style) cellMaxContentWidth children
 
                     // Re-layout cell content for a new cell width.
                     // Cells are initially laid out with the table's full available width.
@@ -3179,9 +3187,15 @@ let rec private layoutIncrementalWithBidi
                         // layout at the same content width would destroy anonymous block box positioning.
                         let cellPadW = cell.style.BoxModel.Padding.Left + cell.style.BoxModel.Padding.Right
                         let oldContentW = cell.width - cellPadW
-                        if abs (cell.width - newWidth) < 0.5 || abs (oldContentW - newWidth) < 0.5 then
+                        let sameWidth = abs (cell.width - newWidth) < 0.5 || abs (oldContentW - newWidth) < 0.5
+                        // The first layout aligned inline content against the table's whole
+                        // available width, so a cell aligned off the start is stale at any width.
+                        let startAligned =
+                            parseTextAlignDir cell.style.TextAlign (cell.style.Direction = Some "rtl") = TextLayout.Left
+                        if sameWidth && (startAligned || not (hasOnlyInlineChildren cell.children)) then
                             { cell with width = newWidth }
                         else
+                        let newWidth = if sameWidth then cell.width else newWidth
                         let cellPad = cell.style.BoxModel.Padding
                         let contentWidth = newWidth - cellPad.Left - cellPad.Right
                         if cell.children.IsEmpty then

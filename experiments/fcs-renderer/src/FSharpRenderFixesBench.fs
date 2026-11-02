@@ -125,3 +125,19 @@ let textPiecesGluedBench (iterations: int) =
     for i in 1 .. iterations do
         total <- total + scoreLines (wrap Left) + scoreLines (wrap Justify) * 3L + int64 i
     total
+
+/// Inline max-content: collapsed spaces between items count, those at either end do not.
+let inlineMaxContentBench (iterations: int) =
+    let isSpace (item: string) = item = " "
+    let width (item: string) = float item.Length * 7.5
+    let measure (lineEnds: bool) (items: string list) = inlineMaxContentWidth lineEnds isSpace (fun _ -> 4.5) width items
+    let mutable total = 0L
+    for i in 1 .. iterations do
+        total <- total
+                 + scaled (measure true [ "Story"; " "; "nine" ]) * 3L
+                 + scaled (measure true [ " "; "Story"; " "; " " ]) * 5L
+                 + scaled (measure false [ " "; "Story"; " "; " " ]) * 13L
+                 + scaled (measure true [ " "; " " ]) * 7L
+                 + scaled (measure true []) * 11L
+                 + int64 i
+    total
