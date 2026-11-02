@@ -25,9 +25,8 @@
 #
 # Exit 0 means: conformance exactly as without the knob, and --jsruntime-test with
 # no failure other than the IC warm-up counter tests. Those assert an upper bound
-# on slow-path calls; the two named-write ones fail without the knob too, and a
-# collection empties every inline cache (by design), so at 4096 and below the
-# computed-write one exceeds its bound as well. Their VALUES must still be right:
+# on slow-path calls; the two named-write ones fail without the knob too (a nursery
+# collection keeps the inline caches; a full one empties them). Their VALUES must still be right:
 # a failure whose "got" differs from its "expected" fails the gate.
 # To find the cause of a failure use tools/gc-trap.sh (see CLAUDE.md).
 set -uo pipefail

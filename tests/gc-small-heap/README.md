@@ -10,3 +10,7 @@ script goes on (`array-larger-than-the-nursery`, `string-larger-than-the-nursery
 Live data that does not fit in old space is found in the middle of a collection and
 still ends the process (`live-data-exceeds-old-space`). `old-to-young-stores` stores young
 values into old objects in every way a script can.
+`global-object-dictionary-grows-past-the-reserve` uses 12,000 globals: from about 16,000 the dictionary's next growth
+needs its old bucket array, the names and a new 1 MB bucket array live at once (about 1.9 MB), more than a 1.75 MB old
+space holds (the two-space layout had 2 MB semispaces). With 30,000 it throws the RangeError of an allocation that does
+not fit, as it should; an 8 MB heap runs the 30,000 version.

@@ -65,9 +65,10 @@ Work status, open branches and the queue of known bugs: `docs/STATUS.md`.
   It makes sure a runtime snapshot exists WITHOUT the knob, then runs the conformance gate (`SUSPEND_RESET=1`) and
   `--jsruntime-test` with `JS_GC_STRESS=<bytes>` (a collection every N bytes of allocation, both tiers) and `JS_GC_POISON=1`
   (the evacuated nursery, and after a full collection the evacuated old space, is overwritten). Exit 0 = conformance identical to the unstressed gate and
-  jsruntime with no failure other than the IC warm-up counter tests with the right value (the two named-write ones always;
-  at 8192 and below also the computed-write one, because a collection empties every inline cache).
-  Green at 4096, 16384 and 65536 with poisoning (2026-11-02; 4, 3, 2 minutes).
+  jsruntime with no failure other than the IC warm-up counter tests with the right value (the two named-write ones; a
+  nursery collection keeps the inline caches, so the computed-write one no longer fails at 4096). The heap verifier runs
+  in it (`JS_GC_VERIFY=16`), `tools/gc-store-lint.sh` first, and `GC_STRESS_NURSERY_KB=<kb>` sets the nursery.
+  Green on gc-generational at 4096, 16384 and 65536, and at 16384 with 4 MiB and 1 MiB nurseries (2026-11-02).
   RED at 2048, also before the GC gap work (90f8efca): conformance `function-length-with-defaults-and-rest` and jsruntime
   `Map backed module registration stores derived class expression` fail with "Cannot read properties of undefined"; in
   trap mode a stale callee reaches `fn_apply` from `JS_b4_compileCallFromStackWord`, an object allocated just past the
@@ -98,8 +99,8 @@ Work status, open branches and the queue of known bugs: `docs/STATUS.md`.
   collection it points at some other live object: "the slot holds another object"); for those, check the value against the
   current nursery at the store. `JS_GC_REMAT_DUMP=<function>` prints a builtin's LowIR one node per line with what the
   safepoint passes classified; `JS_GC_ROOT_TRACE_FUNC=<function>` prints the roots at each of its safepoints.
-- Small-heap gate: `tools/gc-small-heap-gate.sh` (11 scripts, 4 MB heap via `JS_HEAP_SIZE_MB=4`, cold start each, about 8
-  minutes). A full nursery must collect at every allocation site. A single allocation larger than the heap can hold (an
+- Small-heap gate: `tools/gc-small-heap-gate.sh` (12 scripts, 4 MB heap via `JS_HEAP_SIZE_MB=4`: 256 KB nursery spaces,
+  1.75 MB old spaces; cold start each, about 25 minutes). A full nursery must collect at every allocation site. A single allocation larger than the heap can hold (an
   array, a long string: AllocBytes) is allocated in old space and throws a catchable RangeError when that has no room;
   live data that does not fit in an old space, or an unchecked object that ran past the nursery, ends the process with `FATAL: JS heap out of memory: ...` (exit 134, the
   message names the site and, for an object the collector could not copy, its header words) - never a write past the heap.

@@ -434,3 +434,23 @@ runs. Pauses from `JS_GC_PAUSE_LOG` (the log now has a `full` column and `promot
   where the 16 ms frame is lost on a page that keeps growing; they run only when the limit is reached.
 - The first version marked a card for every word the collector itself copied (its local functions had the barrier):
   942,617 dirty cards and 1.4 s for the nursery collection after a full one. Fixed before the numbers above.
+
+### Mutator cost of the barrier
+
+- `--jsruntime-test` wall time, three runs each on the shared machine: 41.1 / 35.9 / 41.7 s on gc-generational, 56.4 /
+  43.5 / 37.6 s on master (f2562017). The spread between runs is larger than any difference.
+- Store microbench (2 million named stores on the baseline tier, `wb.js` in the session notes): a Smi into an old object
+  1220 ms, a young object into an old object (the marking path) 1412 ms, a Smi into a young object 1214 ms. The checks cost
+  nothing measurable next to the baseline tier's named-store path; the marking path about 16% of it here.
+- Inline caches: a nursery collection keeps them. The jsruntime IC counter test that exceeded its bound under
+  `JS_GC_STRESS=4096` because every collection emptied the caches (`computed-write`) now passes there; only the two
+  named-write ones that fail without stress remain.
+
+### Gates on gc-generational (rebased onto master f2562017)
+
+Conformance total=861 pass=817 xfail=44; HL pass=403 xfail=453 skipped=5; `--test` sim 274/274, chrome 51/51, dom-fixture
+10/13, storage 44/44, jsruntime 434/436; test-cps exit 0; stress gate status 0 at 4096, 16384 and 65536, and at 16384
+with 4 MiB and 1 MiB nurseries (verifier on); DOM stress gate (65536) status 0; FCS sweep rows=163 green=155
+typed-FAIL=8 WRONG=0; `--browse` lobste.rs, react.dev and a Wikipedia article with no script errors; small-heap gate 12/12
+after `global-object-dictionary-grows-past-the-reserve` went from 30,000 to 12,000 globals (its README says why: an
+old space of a 4 MB heap is 1.75 MB, a semispace was 2 MB).
