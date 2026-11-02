@@ -3103,9 +3103,17 @@ let rec private layoutNodeInContext
                         let positioned = { childBox with x = xPos + xOffset; y = yPos; width = itemWidth }
                         positionedItems.Add(positioned)
 
-                        // Update auto-placement cursor
-                        currentCol <- (colIdx + colSpan) % numCols
-                        if currentCol = 0 then currentRow <- currentRow + 1
+                        // Update auto-placement cursor. An item with a definite row and column is placed
+                        // before the auto-placed ones and does not move the cursor (CSS Grid 8.5 step 1): BBC's lead
+                        // story has its image at grid-row: 1, columns 9-24, and its headline at columns
+                        // 1-8 with an auto row; the cursor passed the image and sent the headline to row 2.
+                        let definiteRow =
+                            areaRow.IsSome || (childBox.style.GridRow |> Option.bind (fun gr -> gr.Start)).IsSome
+                        // (Only an item fixed in both axes: one with a definite row and an auto column
+                        // takes its column from the cursor, which then has to move on.)
+                        if not (definiteRow && definiteColumn) then
+                            currentCol <- (colIdx + colSpan) % numCols
+                            if currentCol = 0 then currentRow <- currentRow + 1
 
                     // Resolve fr-based row tracks: distribute remaining height among fr rows
                     do

@@ -5566,6 +5566,23 @@ let private testInlineElementWrapsAcrossLines () =
         | _ -> false, sprintf "%A" (List.ofSeq pieces)
     )
 
+let private testGridPlacedItemDoesNotMoveTheCursor () =
+    test "grid: an item with a definite row and column does not push an auto-row item to the next row" (fun () ->
+        // BBC's lead story: image at grid-row: 1, grid-column: 9/span 16; headline at 1/span 8 with an
+        // auto row went to row 2, under an empty column.
+        let html = """<html><head><style>body { margin: 0; }
+            .g { display: grid; grid-template-columns: repeat(4, 100px); width: 400px; }
+            </style></head><body><div class="g"><div id="img" style="grid-row: 1/span 1; grid-column: 3/span 2; height: 50px">img</div>
+            <div id="text" style="grid-column: 1/span 2">text</div></div></body></html>"""
+        let root = layoutFor html 800.0
+        let rec find (id: string) (oy: float) (b: Browser.IncrementalLayout.MLayoutBox) : (float * Browser.IncrementalLayout.MLayoutBox) option =
+            let y = oy + b.y
+            if b.attrs.TryFind "id" = Some id then Some (y, b) else b.children |> List.tryPick (find id y)
+        match find "img" 0.0 root, find "text" 0.0 root with
+        | Some (iy, _), Some (ty, t) -> (iy = ty && t.x = 0.0 && t.width = 200.0), sprintf "img y=%.1f text y=%.1f x=%.1f w=%.1f" iy ty t.x t.width
+        | _ -> false, "boxes not found"
+    )
+
 let private testGridEmptyAutoColumnIsEmpty () =
     test "grid: an auto column with no items has no width" (fun () ->
         // BBC's play-icon label: float: left; display: grid; grid-template-columns: auto auto with
@@ -8125,6 +8142,7 @@ let runAll () =
     testNoBreakSpaceInASpanIsNotCollapsible()
     testBrSurvivesTableCellRelayout()
     testInlineElementWrapsAcrossLines()
+    testGridPlacedItemDoesNotMoveTheCursor()
     testGridEmptyAutoColumnIsEmpty()
     testRealTableDeepInsideDoesNotTableTheAncestors()
     testFlexFractionSizesShrinkToFitRow()
