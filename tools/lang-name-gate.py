@@ -34,7 +34,7 @@ IR_TYPE_FILES = [
 ]
 # A shared file may not mention these: they are packs, or assemblies that sit above the backend.
 PACK_REFERENCES = re.compile(
-    r"\bJs\.(FSharpBackend|JsBackend|FSharpRuntime|Runtime|Compile|Lang)\b|\bFSharpBuiltinFacts\b|\bFSharpPack\b")
+    r"\bJs\.(FSharpBackend|JavaScriptBackend|FSharpRuntime|Runtime|Compile|Lang)\b|\bFSharpBuiltinFacts\b|\bFSharpPack\b")
 
 FSHARP = re.compile(r"fsharp", re.I)
 JS = re.compile(r"JavaScript|javaScript|javascript|Js(?=[A-Z_]|$)|(?<![A-Za-z])js(?=[A-Z_]|$)|_js_|^JS_|^js$")
