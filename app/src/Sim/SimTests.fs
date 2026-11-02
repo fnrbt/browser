@@ -5109,6 +5109,39 @@ let private testRootFontAndColorReachBody () =
         | _ -> false, "p not found"
     )
 
+let private testColumnFlexItemAlignedCenterIsFitContent () =
+    test "flex column: an auto-width item with align-self: center is fit-content and centred" (fun () ->
+        // react.dev's hero: <h1 class="flex self-center"> and a button row in a flex column.
+        let html = """<html><head><style>body { margin: 0; font-family: sans-serif; font-size: 16px; }
+            .col { display: flex; flex-direction: column; width: 600px; }
+            h1 { display: flex; align-self: center; margin: 0; font-size: 32px; }
+            .row { display: flex; align-self: center; gap: 8px; } .row a { padding: 0 24px; }
+            .end { align-self: flex-end; } .wide { align-self: center; }
+            </style></head><body><div class="col"><h1 id="h">React</h1>
+            <div class="row" id="r"><a>Learn React</a><a id="api">API Reference</a></div>
+            <p class="end" id="e">end</p><p id="s">stretched</p>
+            <p class="wide" id="w">a long paragraph a long paragraph a long paragraph a long paragraph a long paragraph a long paragraph</p>
+            <div id="f" style="align-self: center; width: 100%">full</div></div>
+            <div id="auto" style="display: flex; flex-direction: column"><span id="c" style="align-self: center">centred</span></div></body></html>"""
+        let root = layoutFor html 1000.0
+        let rec find (id: string) (ox: float) (oy: float) (b: Browser.IncrementalLayout.MLayoutBox) : (float * float * Browser.IncrementalLayout.MLayoutBox) option =
+            let x, y = ox + b.x, oy + b.y
+            if b.attrs.TryFind "id" = Some id then Some (x, y, b) else b.children |> List.tryPick (find id x y)
+        let full = find "f" 0.0 0.0 root |> Option.map (fun (_, _, b) -> b.width) |> Option.defaultValue -1.0
+        // An auto-width column in a block fills it (its line is the container's width), and centres in it.
+        let autoCol = find "auto" 0.0 0.0 root |> Option.map (fun (_, _, b) -> b.width) |> Option.defaultValue -1.0
+        let autoMid = find "c" 0.0 0.0 root |> Option.map (fun (x, _, b) -> x + b.width / 2.0) |> Option.defaultValue -1.0
+        match find "h" 0.0 0.0 root, find "r" 0.0 0.0 root, find "e" 0.0 0.0 root, find "s" 0.0 0.0 root, find "w" 0.0 0.0 root, find "api" 0.0 0.0 root with
+        | Some (hx, _, h), Some (rx, _, r), Some (ex, _, e), Some (sx, _, s), Some (wx, _, w), Some (_, _, api) ->
+            let centred x (b: Browser.IncrementalLayout.MLayoutBox) = abs ((x + b.width / 2.0) - 300.0) < 0.6
+            let apiOneLine = api.height < 1.5 * 16.0 * 1.4
+            (h.width < 200.0 && centred hx h && r.width < 400.0 && centred rx r && apiOneLine
+             && abs (ex + e.width - 600.0) < 0.6 && e.width < 100.0 && s.width = 600.0 && sx = 0.0
+             && w.width = 600.0 && wx = 0.0 && full = 600.0 && autoCol = 1000.0 && abs (autoMid - 500.0) < 0.6),
+            sprintf "h=%.1f+%.1f r=%.1f+%.1f api.h=%.1f e=%.1f+%.1f s=%.1f+%.1f w=%.1f+%.1f full=%.1f autoCol=%.1f autoMid=%.1f" hx h.width rx r.width api.height ex e.width sx s.width wx w.width full autoCol autoMid
+        | _ -> false, "boxes not found"
+    )
+
 let private testLineFitsItsOwnMeasuredWidth () =
     test "line breaking: words fit a width a few ulps under their measured sum" (fun () ->
         // react.dev's "API Reference" (Optimistic Text bold): 30.26 + 3.6805 + 84.745, handed back by a
@@ -7647,6 +7680,7 @@ let runAll () =
     testInheritedEmFontSizeDoesNotCompound()
     testTransparentBorderColorDrawsNothing()
     testRootFontAndColorReachBody()
+    testColumnFlexItemAlignedCenterIsFitContent()
     testLineFitsItsOwnMeasuredWidth()
     testRealTableDeepInsideDoesNotTableTheAncestors()
     testFlexFractionSizesShrinkToFitRow()

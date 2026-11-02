@@ -1881,6 +1881,11 @@ let rec private layoutNodeInContext
             for i = cascadeChildren.Length - 1 downto 0 do
                 followingSuffixes.[i] <- cascadeChildren.[i] :: followingSuffixes.[i + 1]
 
+            // Per child box (by nodeId): lay the child out again at another available width, with
+            // the sibling context it had here (a column flex item's fit-content width).
+            let relayoutChildAt =
+                System.Collections.Generic.Dictionary<int, float -> LayoutCache -> MLayoutBox * LayoutCache>()
+
             for (idx, child) in nodeChildren |> List.indexed do
                 let childTag = childTags.[idx]
                 let isElement = childTag <> "#text" && childTag <> "#comment"
@@ -1906,6 +1911,9 @@ let rec private layoutNodeInContext
                     layoutIncrementalWithBidi child childAvailWidth computedMap stylesheet childCtx cache stats childSiblingCtx indexed styleCache childAncestors prevSiblings followingSuffixes.[idx + 1] (siblingCtx :: ancestorSibCtxs) blockifyChildrenAsItems childBidiOverrideContext
                 cache <- newCache
                 childBoxes.Add(childBox)
+                let precedingHere = prevSiblings
+                relayoutChildAt.[childBox.nodeId] <- fun width c ->
+                    layoutIncrementalWithBidi child width computedMap stylesheet childCtx c stats childSiblingCtx indexed styleCache childAncestors precedingHere followingSuffixes.[idx + 1] (siblingCtx :: ancestorSibCtxs) blockifyChildrenAsItems childBidiOverrideContext
                 // Track preceding siblings for sibling combinators (~ and +)
                 let childElem = cascadeChildren.[idx]
                 prevSiblings <- childElem :: prevSiblings
@@ -2078,6 +2086,39 @@ let rec private layoutNodeInContext
                         |> List.filter (fun c ->
                             not (c.style.Position = Absolute || c.style.Position = Fixed))
                         |> List.sortBy (fun c -> c.style.Order |> Option.defaultValue 0)
+                    // CSS Flexbox 9.4 / 9.8: in a column, an auto-width item that is not
+                    // stretched (align-self center / start / end / baseline) is sized
+                    // fit-content, min(max-content, available), then aligned. Laid out at the
+                    // container's width it filled the line, so center / end had nothing to move
+                    // (react.dev's hero: the h1 and the button row stayed at the left).
+                    let childList =
+                        if isRow || childAvailWidth >= 50000.0 then childList
+                        else
+                            childList |> List.map (fun item ->
+                                let align = item.style.AlignSelf |> Option.defaultValue alignItems
+                                // Auto width only: a percentage width (react.dev's w-full) is not in
+                                // style.Width, it resolves against the container.
+                                let autoWidth =
+                                    match item.computed |> Map.tryFind "width" with
+                                    | None | Some (Keyword "auto") -> true
+                                    | _ -> false
+                                let fitsContent =
+                                    align <> AlignStretch && autoWidth && item.style.Width.IsNone && item.style.WidthKeyword.IsNone
+                                    && item.tag <> "text" && not (item.style.BoxModel.MarginLeftAuto || item.style.BoxModel.MarginRightAuto)
+                                match relayoutChildAt.TryGetValue item.nodeId with
+                                | true, relayout when fitsContent ->
+                                    let m = item.style.BoxModel.Margin
+                                    let (measured, c1) = relayout 100000.0 cache
+                                    cache <- c1
+                                    let outer = measured.width + m.Left + m.Right
+                                    if outer >= item.width + m.Left + m.Right - 0.01 then item
+                                    else
+                                        // Lay out again at that width, so the item's own blocks fill it.
+                                        // (0.01px over: at exactly the measured width rounding can wrap the text.)
+                                        let (fitted, c2) = relayout (outer + 0.01) cache
+                                        cache <- c2
+                                        fitted
+                                | _ -> item)
                     // Use actual container size for distributing flex items
                     // Block-level flex containers use their resolved width (ownWidth), not shrink-to-fit
                     let containerMainSize =
@@ -2374,6 +2415,17 @@ let rec private layoutNodeInContext
                                     c.height + m.Top + m.Bottom) |> List.fold max 0.0
                                 (newItems, newCrossSize))
                         else laidOutLines
+
+                    // CSS Flexbox 9.4 step 15: a single-line container with a definite cross size
+                    // has a line that is exactly that size. A column's cross size is its width:
+                    // definite when the container fills its containing block (not inline-flex /
+                    // float / abspos / button, which lay their children out at the 100000
+                    // sentinel). Taking the widest item instead shrank react.dev's hero column to
+                    // its widest line once its centred items were fit-content.
+                    let laidOutLines =
+                        match laidOutLines with
+                        | [ (items, _) ] when not isRow && childAvailWidth < 50000.0 -> [ (items, childAvailWidth) ]
+                        | _ -> laidOutLines
 
                     let lineCrossSizes = laidOutLines |> List.map snd
                     let totalCrossSize = (lineCrossSizes |> List.sum) + crossGap * float (max 0 (lines.Length - 1))
