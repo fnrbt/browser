@@ -22,8 +22,9 @@ wherever they differ. The collector measurement, FCS text throughput and the FCS
 - **FCS** (`docs/FCS-TYPED-FRONTEND-PLAN.md`, dated status section). The legacy untyped front-end is deleted (branch
   `fcs-legacy-delete`, B4); `sweep.sh` compares .NET with the typed front-end. Two rows are refused, loudly, as they
   always were: `environment-default` (Stopwatch) and `regex-replace` (Regex is JavaScript-domain builtins); the old
-  sweep never counted them. Throughput below target: opentype-binary-reader 26%, unicode-mini 34% (table directory
-  rescanned per lookup), shaper rows (Dictionary is a linear scan).
+  sweep never counted them. `environment-default` is fixed (`fcs-text-speed`). Dictionary, HashSet and PhysicalHash are
+  hash tables, Set and Map balanced trees; unicode-mini 79%, full-stack 28%, shaper parse rows 65%. Below target:
+  bidi 28%, opentype-binary-reader 24%, opentype-font-load 17%.
 - **Packages.** Rbt.EventLoop 0.2.0 (modules `Rbt.EventLoop.EventLoop` / `Rbt.EventLoop.WlCore`), Rbt.Widgets.Platform 0.2.0
   (assembly `Rbt.Widgets.Platform.dll`, so the browser no longer excludes its assets) and Rbt.Wisp 0.1.1 (package id Rbt.Wisp,
   namespace Wisp) come from Forge. The browser stays on Rbt.Widgets 0.1.1: a rbt-widgets v0.2.0 tag was pushed but its
@@ -42,8 +43,8 @@ wherever they differ. The collector measurement, FCS text throughput and the FCS
    - `o[array] = v` stores under the key "" (and `Object.keys` of `{[[1,'b',true]]: 1}` is `[""]`, not `["1,b,true"]`).
    - Bounded raw bumps kept on purpose (their callers do not expect a collection): an object's first dyn map, a function's
      lazy `.prototype`. Hundreds in a row with no checked allocation between them eat into the 64 KB reserve.
-2. FCS: decide `Regex` / `Stopwatch` on the typed leg (the two refused rows); hash-table `Dictionary` / `HashSet`,
-   balanced-tree `Set` / `Map`.
+2. FCS: the typed front-end refusals blocking IncrementalLayout (`render:flexCacheBench`); inline `ResizeArray` allocation
+   and reads; `regex-replace` stays refused on purpose.
 3. Cleanup: the remaining items in docs/ENV-FLAGS.md Status; `__forceMinorGC` is matched by name in BaselineV4.fs
    (against the names-opaque rule): replace it with a runtime builtin that collects.
 4. Correctness, found and not fixed:

@@ -45,11 +45,6 @@ SC="../rbt-text/unicode/src/Rbt.Unicode/Rbt.Unicode.Core.fsproj ../rbt-text/shap
 OC="../rbt-text/opentype/Rbt.OpenType.Core.fsproj $S/FSharpOpenTypeCoreBench.fs"
 OF="$OC $S/FSharpOpenTypeCharStringBench.fs"
 
-# The four shaper parse rows run at 6000 iterations, which is NOT a second of .NET work (they are
-# flagged `short`): each iteration parses a fresh font, the shaper caches per font identity
-# (Rbt.Shaper `pipelineFontCache`, keyed by PhysicalHash), and the compiled leg's Dictionary and
-# identity-hash table are linear, so its time is quadratic in the iteration count - 60000
-# iterations take 110 s. Raise the count when those are hash tables.
 # label | managed selector | compiled entry | iterations | sources
 ROWS="
 boxmodel|boxmodel|boxModelBench|10000000|$ENG $S/FSharpBoxModelBench.fs
@@ -57,10 +52,10 @@ textlayout|textlayout|textLayoutBench|150000|$ENG $S/FSharpTextLayoutBench.fs
 unicode-mini|textengine-unicode-mini-conformance-failures|textEngineUnicodeMiniConformanceFailuresBench|2000000|$TE
 bidi-ucd-sample|textengine-bidi-ucd-sample-conformance-failures|textEngineBidiUcdSampleConformanceFailuresBench|60000|$TE
 full-stack-smoke|textengine-full-stack-smoke|textEngineFullStackSmokeBench|3000|$TE
-shaper-parse-tiny|shaper-parse-tiny-truetype-smoke|shaperParseTinyTrueTypeSmokeBench|6000|$SP
-shaper-parse-tiny-mask|shaper-parse-tiny-truetype-smoke-failure-mask|shaperParseTinyTrueTypeSmokeFailureMaskBench|6000|$SP
-shaper-loose-parse|shaper-loose-parse-tiny-truetype-smoke|shaperLooseParseTinyTrueTypeSmokeBench|6000|$SC
-shaper-loose-failures|shaper-loose-parse-tiny-truetype-smoke-failures|shaperLooseParseTinyTrueTypeSmokeFailuresBench|6000|$SC
+shaper-parse-tiny|shaper-parse-tiny-truetype-smoke|shaperParseTinyTrueTypeSmokeBench|60000|$SP
+shaper-parse-tiny-mask|shaper-parse-tiny-truetype-smoke-failure-mask|shaperParseTinyTrueTypeSmokeFailureMaskBench|60000|$SP
+shaper-loose-parse|shaper-loose-parse-tiny-truetype-smoke|shaperLooseParseTinyTrueTypeSmokeBench|60000|$SC
+shaper-loose-failures|shaper-loose-parse-tiny-truetype-smoke-failures|shaperLooseParseTinyTrueTypeSmokeFailuresBench|60000|$SC
 shaper-loose-api-probe|shaper-loose-api-probe|shaperLooseApiProbeBench|5000000|$SC
 opentype-full-smoke|opentype-full-smoke|openTypeFullSmokeBench|30000|$OF
 opentype-font-load|opentype-font-load-sfnt-core-tiny-truetype|openTypeFontLoadSfntCoreTinyTrueTypeBench|250000|$OC

@@ -482,3 +482,46 @@ let listEmptyHeadTailBench (iterations: int) =
         checksum <- checksum + int64 wrongKind * 23L
         i <- i + 1
     checksum
+
+/// A local recursive function that captures a local of its enclosing function, with a non-tail
+/// self-call (so it becomes a closure) and a tail self-call. Closure conversion boxed the captured
+/// local twice and the closure read the second box, which the local's value never reached: the
+/// function computed with garbage (`star` of the render-fixes agent's CSS language-range matcher;
+/// tests/repro/fcs-miscompile-recursive-tail-self-call-in-while.fs).
+let private languageRangeMatches (rangeParts: string[]) (language: string) : bool =
+    let tags = language.Split('-')
+    let rec go (part: int) (tag: int) : bool =
+        if part = rangeParts.Length then true
+        elif tag >= tags.Length then false
+        elif rangeParts.[part] = "*" then
+            let mutable matched = false
+            let mutable last = tag
+            while not matched && last < tags.Length do
+                matched <- go (part + 1) (last + 1)
+                last <- last + 1
+            matched
+        else tags.[tag] = rangeParts.[part] && go (part + 1) (tag + 1)
+    go 0 0
+
+let private capturedLocalArray (rangeParts: int[]) (n: int) : bool =
+    let tags = Array.init n (fun i -> i + 1)
+    let rec go (part: int) (tag: int) : bool =
+        if part = rangeParts.Length then true
+        elif tag >= tags.Length then false
+        elif rangeParts.[part] = 0 then go (part + 1) (tag + 1) || go part (tag + 1)
+        else tags.[tag] = rangeParts.[part] && go (part + 1) (tag + 1)
+    go 0 0
+
+let recursiveCaptureSelfCallBench (iterations: int) : int64 =
+    let mutable sum = 0L
+    let flag b weight = if b then weight else 0L
+    for i in 1 .. iterations do
+        sum <- sum
+               + flag (languageRangeMatches [| "*"; "ch" |] "de-ch") 1L
+               + flag (languageRangeMatches [| "de"; "*"; "ch" |] "de-latn-ch") 10L
+               + flag (languageRangeMatches [| "de"; "ch" |] "de-ch") 100L
+               + flag (languageRangeMatches [| "de"; "fr" |] "de-ch") 1000L
+               + flag (capturedLocalArray [| 0; 2 |] 2) 10000L
+               + flag (capturedLocalArray [| 1; 0; 3 |] 3) 100000L
+               + flag (capturedLocalArray [| 1; 2 |] (1 + i % 2)) 1000000L
+    sum

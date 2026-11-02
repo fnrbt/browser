@@ -432,7 +432,6 @@ let isFSharpSequentialShape =
     | Array2DValue _
     | ArrayBackedListValue _
     | ResizeArrayValue _
-    | HashSetValue _
     | StackValue _
     | RegexMatchCollectionValue
     | RegexGroupCollectionValue -> true
@@ -449,6 +448,7 @@ let isFSharpLengthLikePropertyShape =
     | ListValue _
     | MapValue
     | TypedMapValue _
+    | TypedSetValue _
     | StaticStringMapValue _
     | StringValue
     | ResourceStreamValue
@@ -492,6 +492,7 @@ let arrayElementShape =
     | StringValue -> CharValue
     | DictionaryValue(keyShape, valueShape) -> TupleValue [keyShape; valueShape]
     | MapValue -> TupleValue [UnknownValue; UnknownValue]
+    | TypedSetValue shape -> shape
     | TypedMapValue(keyShape, valueShape) -> TupleValue [keyShape; valueShape]
     | StaticStringMapValue(_, valueShape) -> TupleValue [StringValue; valueShape]
     | FunctionValue(_, returnShape) -> returnShape
@@ -545,11 +546,30 @@ let mutable structuralEqualityHook : LoweredExpr -> LoweredExpr -> HL.Expr optio
 /// `compare left right` as a raw int: negative, zero or positive.
 let mutable structuralCompareHook : LoweredExpr -> LoweredExpr -> HL.Expr option = fun _ _ -> None
 
-/// `Set.add item set`.
-let mutable sortedSetAddHook : LoweredExpr -> LoweredExpr -> LoweredExpr = fun _ _ -> failwith "Set.add outside a typed lowering"
 
 /// `Map.add key value map`.
-let mutable sortedMapAddHook : LoweredExpr -> LoweredExpr -> LoweredExpr -> LoweredExpr = fun _ _ _ -> failwith "Map.add outside a typed lowering"
+/// How a higher-order emitter loops over its source (`sourceCursor`).
+type SourceCursor =
+    { Source: HL.Expr
+      Start: HL.Expr
+      HasMore: HL.Expr
+      Item: HL.Expr
+      Advance: HL.Expr }
+
+/// `a = b` on strings.
+let mutable stringEqualHook : HL.Expr -> HL.Expr -> HL.Expr =
+    fun left right -> HL.Op(ICmp(W64, Eq), [sharedAbiBuiltin "str_eq" [left; right]; intLit 5L])
+
+/// A Set or Map as the sorted cons list of its elements (SETS AND MAPS in TypedLower).
+let mutable treeToListHook : LoweredExpr -> LoweredExpr = fun _ -> failwith "a Set or Map outside the typed lowering"
+
+/// The number of elements of a tree (0 is the empty tree). `size` is slot 5 of a node.
+let treeCount (tree: HL.Expr) =
+    HL.IfRawBool(
+        HL.Op(ICmp(W64, Ne), [tree; intLit 0L]),
+        compactRecordFieldGet (IntValue(W32, Signed)) false tree 5L,
+        intLit 0L)
+
 
 type FSharpCharPredicateOperation =
     | FSharpCharIsDigit
@@ -780,6 +800,7 @@ let rec mergeValueShape left right =
         ArrayBackedListValue(mergeValueShape leftElem rightElem)
     | ListValue leftElem, ListValue rightElem ->
         ListValue(mergeValueShape leftElem rightElem)
+    | TypedSetValue leftElem, TypedSetValue rightElem -> TypedSetValue(mergeValueShape leftElem rightElem)
     | TypedMapValue(leftKey, leftValue), TypedMapValue(rightKey, rightValue) ->
         TypedMapValue(mergeValueShape leftKey rightKey, mergeValueShape leftValue rightValue)
     | StaticStringMapValue(leftHelper, leftValue), StaticStringMapValue(rightHelper, rightValue) when leftHelper = rightHelper ->
@@ -873,6 +894,7 @@ let rec mergeBranchValueShape left right =
         ClassValue(leftName, List.map2 mergeBranchValueShape leftFields rightFields)
     | ListValue leftElem, ListValue rightElem ->
         ListValue(mergeBranchValueShape leftElem rightElem)
+    | TypedSetValue leftElem, TypedSetValue rightElem -> TypedSetValue(mergeBranchValueShape leftElem rightElem)
     | TypedMapValue(leftKey, leftValue), TypedMapValue(rightKey, rightValue) ->
         TypedMapValue(mergeBranchValueShape leftKey rightKey, mergeBranchValueShape leftValue rightValue)
     | StaticStringMapValue(leftHelper, leftValue), StaticStringMapValue(rightHelper, rightValue) when leftHelper = rightHelper ->
@@ -981,6 +1003,15 @@ let fsharpFixedArrayAlloc elemShape lengthExpr =
 
 let fsharpResizeArrayNew () =
     fsharpBuiltin "fsharp_resize_array_new" []
+
+/// The shapes of a hash table's cell and the slots of an entry (HASH TABLES in TypedLower). The
+/// emitters here only read them.
+let hashTableEntriesShape = ResizeArrayValue UnknownValue
+let hashTableCountShape = IntValue(W32, Signed)
+let hashTableEntries (table: HL.Expr) = compactRecordFieldGet hashTableEntriesShape true table 0L
+let hashTableCount (table: HL.Expr) = compactRecordFieldGet hashTableCountShape true table 2L
+/// An entry's hash: negative once the entry has been removed.
+let hashEntryHash (entry: HL.Expr) = compactRecordFieldGet hashTableCountShape true entry 2L
 
 /// Which of the two throwing forms of an operation on an empty list: `.Head` / `.Tail` throw
 /// InvalidOperationException, `List.head` / `List.tail` ArgumentException.
@@ -1138,7 +1169,6 @@ and arraySetForShape shape arrayExpr indexExpr (value: LoweredExpr) =
     | ArrayBackedListValue elemShape ->
         fsharpArraySetValueForShape elemShape arrayExpr indexExpr value
     | ResizeArrayValue elemShape
-    | HashSetValue elemShape
     | StackValue elemShape ->
         fsharpResizeArraySetRaw arrayExpr indexExpr (jsArrayStoreValue elemShape value.Expr)
     | JsArrayValue elemShape ->
@@ -1262,10 +1292,11 @@ and arrayLengthForShape shape arrayExpr =
         fsharpByteArrayLengthRaw arrayExpr
     | ResizeArrayValue _ ->
         fsharpResizeArrayLengthRaw arrayExpr
-    | DictionaryValue _
-    | HashSetValue _
     | StackValue _ ->
         fsharpResizeArrayLengthRaw arrayExpr
+    | DictionaryValue _
+    | HashSetValue _ ->
+        hashTableCount arrayExpr
     | _ ->
         if isFSharpArrayShape shape then
             fsharpArrayLengthRaw arrayExpr
@@ -1280,7 +1311,6 @@ and arrayGetForShape shape arrayExpr indexExpr =
         |> aggregateSlotLoadExprForShape elemShape
     | ResizeArrayValue elemShape ->
         jsArrayLoadValue elemShape (fsharpResizeArrayGetRaw arrayExpr indexExpr)
-    | HashSetValue elemShape
     | StackValue elemShape ->
         jsArrayLoadValue elemShape (fsharpResizeArrayGetRaw arrayExpr indexExpr)
     | RegexMatchCollectionValue ->
@@ -1565,9 +1595,7 @@ and eqExprShapeDriven (left: LoweredExpr) (right: LoweredExpr) =
             HL.Op(ICmp(W64, Eq), [sharedAbiBuiltin "str_eq" [left.Expr; right.Expr]; intLit 5L])
     | StringValue, _
     | _, StringValue ->
-        HL.Op(ICmp(W64, Eq), [sharedAbiBuiltin "str_eq" [left.Expr; right.Expr]; intLit 5L])
-    | (MapValue | TypedMapValue _ | StaticStringMapValue _), (MapValue | TypedMapValue _ | StaticStringMapValue _) ->
-        lowerMapEquals left right
+        stringEqualHook left.Expr right.Expr
     | TupleValue leftElems, TupleValue rightElems when leftElems.Length = rightElems.Length ->
         let rec compareFields index =
             if index >= leftElems.Length then
@@ -1608,96 +1636,6 @@ and eqExprShapeDriven (left: LoweredExpr) (right: LoweredExpr) =
             failwithf "eqExpr expected two coerced integer operands, got %d" operands.Length
     | _ ->
         HL.Op(ICmp(W64, Eq), [left.Expr; right.Expr])
-
-and lowerMapEquals (left: LoweredExpr) (right: LoweredExpr) =
-    let leftKeyShape, leftValueShape = mapKeyValueShapes left.Shape
-    let rightKeyShape, rightValueShape = mapKeyValueShapes right.Shape
-    let keyShape = mergeValueShape leftKeyShape rightKeyShape
-    let valueShape = mergeValueShape leftValueShape rightValueShape
-    let keyShape = if keyShape = UnknownValue then leftKeyShape else keyShape
-    let valueShape = if valueShape = UnknownValue then leftValueShape else valueShape
-    let entryShape = TupleValue [keyShape; valueShape]
-    let leftId = freshIdent "map_eq_left"
-    let rightId = freshIdent "map_eq_right"
-    let curId = freshIdent "map_eq_cur"
-    let scanId = freshIdent "map_eq_scan"
-    let itemId = freshIdent "map_eq_item"
-    let scanItemId = freshIdent "map_eq_scan_item"
-    let foundId = freshIdent "map_eq_found"
-    let resultId = freshIdent "map_eq_result"
-    let leftList = { Expr = HL.Var leftId; Shape = ListValue entryShape }
-    let rightList = { Expr = HL.Var rightId; Shape = ListValue entryShape }
-    let item = HL.Var itemId
-    let scanItem = HL.Var scanItemId
-    let itemKey =
-        { Expr = aggregateSlotLoadExprForShape keyShape (fsharpPackedFieldGet item 0L)
-          Shape = keyShape }
-    let itemValue =
-        { Expr = aggregateSlotLoadExprForShape valueShape (fsharpPackedFieldGet item 1L)
-          Shape = valueShape }
-    let scanKey =
-        { Expr = aggregateSlotLoadExprForShape keyShape (fsharpPackedFieldGet scanItem 0L)
-          Shape = keyShape }
-    let scanValue =
-        { Expr = aggregateSlotLoadExprForShape valueShape (fsharpPackedFieldGet scanItem 1L)
-          Shape = valueShape }
-    let sameEntry =
-        HL.IfRawBool(eqExpr itemKey scanKey, eqExpr itemValue scanValue, intLit 0L)
-    let scanLoop =
-        HL.rawBoolWhileLoop
-            (HL.Op(IAnd W64, [
-                listIsConsRaw (HL.Var scanId)
-                HL.Op(ICmp(W64, Eq), [HL.Var foundId; intLit 0L])
-            ]))
-            (HL.Let(
-                [scanItemId],
-                listHeadUnchecked (HL.Var scanId),
-                HL.Seq(
-                    HL.IfRawBool(sameEntry, HL.Set(foundId, intLit 1L), intLit 0L),
-                    HL.Set(scanId, listTailUnchecked (HL.Var scanId)))))
-    let compareLoop =
-        HL.rawBoolWhileLoop
-            (HL.Op(IAnd W64, [
-                listIsConsRaw (HL.Var curId)
-                HL.Op(ICmp(W64, Eq), [HL.Var resultId; intLit 1L])
-            ]))
-            (HL.Let(
-                [itemId],
-                listHeadUnchecked (HL.Var curId),
-                HL.Seq(
-                    HL.Set(scanId, HL.Var rightId),
-                    HL.Seq(
-                        HL.Set(foundId, intLit 0L),
-                        HL.Seq(
-                            scanLoop,
-                            HL.Seq(
-                                HL.IfRawBool(
-                                    HL.Op(ICmp(W64, Eq), [HL.Var foundId; intLit 0L]),
-                                    HL.Set(resultId, intLit 0L),
-                                    intLit 0L),
-                                HL.Set(curId, listTailUnchecked (HL.Var curId))))))))
-    HL.Let(
-        [leftId],
-        lowerToListValue left,
-        HL.Let(
-            [rightId],
-            lowerToListValue right,
-            HL.IfRawBool(
-                HL.Op(ICmp(W64, Eq), [lowerLengthValue leftList; lowerLengthValue rightList]),
-                HL.Let(
-                    [curId],
-                    HL.Var leftId,
-                    HL.Let(
-                        [scanId],
-                        HL.Var rightId,
-                        HL.Let(
-                            [foundId],
-                            intLit 0L,
-                            HL.Let(
-                                [resultId],
-                                intLit 1L,
-                                HL.Seq(compareLoop, HL.Var resultId))))),
-                intLit 0L)))
 
 and neqExpr left right =
     HL.FSharpOp(HL.FSharpBoolUnary HL.BoolNot, [eqExpr left right])
@@ -2531,13 +2469,18 @@ and lowerToArrayValue (value: LoweredExpr) =
     | ArrayBackedListValue _ -> lowerArrayCopyValue value
     | RegexMatchCollectionValue
     | RegexGroupCollectionValue -> lowerArrayCopyValue value
+    | DictionaryValue _
+    | HashSetValue _ -> lowerListToArrayValue (arrayElementShape value.Shape) (hashTableToListValue value).Expr
+    | TypedMapValue _
+    | TypedSetValue _ -> lowerListToArrayValue (arrayElementShape value.Shape) (treeToListHook value).Expr
     | _ -> lowerListToArrayValue (arrayElementShape value.Shape) value.Expr
 
 and lowerToListValue (value: LoweredExpr) =
     match value.Shape with
+    | TypedMapValue _
+    | TypedSetValue _ -> (treeToListHook value).Expr
     | ListValue _
     | MapValue
-    | TypedMapValue _
     | StaticStringMapValue _ -> value.Expr
     | StringValue -> lowerStringToListValue value
     | ArrayBackedListValue _ -> lowerArrayToListValue value
@@ -2546,6 +2489,8 @@ and lowerToListValue (value: LoweredExpr) =
     | ResizeArrayValue _
     | RegexMatchCollectionValue
     | RegexGroupCollectionValue -> lowerArrayToListValue value
+    | DictionaryValue _
+    | HashSetValue _ -> (hashTableToListValue value).Expr
     | _ -> lowerArrayToListValue { value with Shape = JsArrayValue UnknownValue }
 
 and tryLowerSeqToArrayConversionValue (value: LoweredExpr) =
@@ -2557,6 +2502,10 @@ and tryLowerSeqToArrayConversionValue (value: LoweredExpr) =
     | RegexMatchCollectionValue
     | RegexGroupCollectionValue -> Some(lowerArrayCopyValue value)
     | StringValue -> Some(lowerStringToArrayValue value)
+    | DictionaryValue _
+    | HashSetValue _
+    | TypedMapValue _
+    | TypedSetValue _ -> Some(lowerToArrayValue value)
     | _ -> None
 
 and tryLowerListToListConversionValue (value: LoweredExpr) =
@@ -2575,8 +2524,9 @@ and tryLowerArrayToListConversionValue (value: LoweredExpr) =
 and tryLowerSeqToListConversionValue (value: LoweredExpr) =
     match value.Shape with
     | ListValue _ -> Some value
-    | MapValue
     | TypedMapValue _
+    | TypedSetValue _ -> Some(treeToListHook value)
+    | MapValue
     | StaticStringMapValue _ ->
         Some { Expr = value.Expr; Shape = ListValue(arrayElementShape value.Shape) }
     | StringValue ->
@@ -2589,18 +2539,18 @@ and tryLowerSeqToListConversionValue (value: LoweredExpr) =
         Some { Expr = lowerArrayToListValue value; Shape = ListValue RegexMatchValue }
     | RegexGroupCollectionValue ->
         Some { Expr = lowerArrayToListValue value; Shape = ListValue RegexGroupValue }
-    | DictionaryValue(keyShape, valueShape) ->
-        Some { Expr = lowerArrayToListValue value; Shape = ListValue(TupleValue [keyShape; valueShape]) }
-    | HashSetValue elemShape
+    | DictionaryValue _
+    | HashSetValue _ -> Some(hashTableToListValue value)
     | StackValue elemShape ->
         Some { Expr = lowerArrayToListValue value; Shape = ListValue elemShape }
     | _ -> None
 
 and lowerLengthValue (value: LoweredExpr) =
     match value.Shape with
+    | TypedMapValue _
+    | TypedSetValue _ -> treeCount value.Expr
     | ListValue _
     | MapValue
-    | TypedMapValue _
     | StaticStringMapValue _ -> lowerListLengthValue value.Expr
     | StringValue ->
         fsharpStringLengthValue value.Expr
@@ -2608,7 +2558,8 @@ and lowerLengthValue (value: LoweredExpr) =
     | JsArrayValue _
     | ArrayBackedListValue _
     | ResizeArrayValue _ -> arrayLengthForShape value.Shape value.Expr
-    | StringBuilderValue -> fsharpResizeArrayLengthRaw value.Expr
+    // A builder is a list of parts: its length is that of its text, not the number of parts.
+    | StringBuilderValue -> fsharpStringLengthValue (call "fsharp_string_builder_to_string" [value.Expr])
     | DictionaryValue _
     | HashSetValue _
     | StackValue _ -> arrayLengthForShape value.Shape value.Expr
@@ -2634,6 +2585,7 @@ and lowerIsEmptyValue (value: LoweredExpr) =
     | ListValue _
     | MapValue
     | TypedMapValue _
+    | TypedSetValue _
     | StaticStringMapValue _ -> listIsEmptyRaw value.Expr
     | StringValue -> HL.Op(ICmp(W64, Eq), [lowerLengthValue value; intLit 0L])
     | ArrayValue _
@@ -3244,102 +3196,6 @@ and lowerListConcatValue (source: LoweredExpr) =
         Shape = ListValue elemShape
     }
 
-and lowerMapTryFindListValue (key: LoweredExpr) (source: LoweredExpr) : LoweredExpr =
-    let sourceId = freshIdent "map_find_source"
-    let curId = freshIdent "map_find_cur"
-    let foundId = freshIdent "map_find_found"
-    let resultId = freshIdent "map_find_result"
-    let itemId = freshIdent "map_find_item"
-    let cur = HL.Var curId
-    let item = HL.Var itemId
-    let keyShape, valueShape = mapKeyValueShapes source.Shape
-    let itemKey =
-        {
-            Expr = aggregateSlotLoadExprForShape keyShape (fsharpPackedFieldGet item 0L)
-            Shape = keyShape
-        }
-    let itemValue =
-        {
-            Expr = aggregateSlotLoadExprForShape valueShape (fsharpPackedFieldGet item 1L)
-            Shape = valueShape
-        }
-    {
-        Expr =
-            let loop =
-                HL.rawBoolWhileLoop
-                    (HL.Op(IAnd W64, [listIsConsRaw cur; HL.Op(ICmp(W64, Eq), [HL.Var foundId; intLit 0L])]))
-                    (HL.Let(
-                        [itemId],
-                        listHeadUnchecked cur,
-                        HL.Seq(
-                            HL.IfRawBool(
-                                eqExpr itemKey key,
-                                HL.Seq(HL.Set(foundId, intLit 1L), HL.Set(resultId, lowerOptionSomeValue itemValue)),
-                                intLit 0L),
-                            HL.Set(curId, listTailUnchecked cur))))
-            HL.Let(
-                [sourceId], source.Expr,
-                HL.Let(
-                    [curId], HL.Var sourceId,
-                    HL.Let(
-                        [foundId], intLit 0L,
-                        HL.Let(
-                            [resultId], lowerOptionNone (),
-                            HL.Seq(loop, HL.Var resultId)))))
-        Shape = mapTryFindResultShape source.Shape
-    }
-
-and lowerMapRemoveKeyValue (key: LoweredExpr) (source: LoweredExpr) =
-    let sourceId = freshIdent "map_remove_source"
-    let keyId = freshIdent "map_remove_key"
-    let curId = freshIdent "map_remove_cur"
-    let resultId = freshIdent "map_remove_result"
-    let itemId = freshIdent "map_remove_item"
-    let cur = HL.Var curId
-    let item = HL.Var itemId
-    let keyShape, valueShape = mapKeyValueShapes source.Shape
-    let entryShape = TupleValue [keyShape; valueShape]
-    let itemKey =
-        {
-            Expr = aggregateSlotLoadExprForShape keyShape (fsharpPackedFieldGet item 0L)
-            Shape = keyShape
-        }
-    let keyValue = { key with Expr = HL.Var keyId }
-    let loopBody =
-        HL.Seq(
-            HL.Let(
-                [itemId],
-                listHeadUnchecked cur,
-                HL.IfRawBool(
-                    eqExpr itemKey keyValue,
-                    intLit 0L,
-                    HL.Set(resultId, listConsWithHeadShape item (HL.Var resultId) entryShape))),
-            HL.Set(curId, listTailUnchecked cur))
-    let body =
-        HL.Seq(
-            HL.rawBoolWhileLoop (listIsConsRaw cur) loopBody,
-            lowerListRevValueWithShape entryShape (HL.Var resultId))
-    {
-        Expr =
-            HL.Let(
-                [sourceId],
-                lowerToListValue source,
-                HL.Let(
-                    [keyId],
-                    key.Expr,
-                    HL.Let(
-                        [curId],
-                        HL.Var sourceId,
-                        HL.Let(
-                            [resultId],
-                            listNilValue,
-                            body))))
-        Shape = ListValue entryShape
-    }
-
-and lowerMapAddValue (key: LoweredExpr) (value: LoweredExpr) (source: LoweredExpr) =
-    sortedMapAddHook key value source
-
 and lowerListContainsValue (item: LoweredExpr) (source: LoweredExpr) =
     let itemId = freshIdent "set_contains_item"
     let sourceId = freshIdent "set_contains_source"
@@ -3376,9 +3232,6 @@ and lowerListContainsValue (item: LoweredExpr) (source: LoweredExpr) =
                                     HL.Var resultId))))))
         Shape = int32Shape
     }
-
-and lowerSetAddValue (item: LoweredExpr) (source: LoweredExpr) =
-    sortedSetAddHook item source
 
 and lowerArrayContainsValue sourceShape sourceExpr (item: LoweredExpr) =
     let elemShape = mergeValueShape (arrayElementShape sourceShape) item.Shape
@@ -3440,139 +3293,50 @@ and tryLowerCollectionContainsValue isSetContains isListContains (item: LoweredE
         | Some expr -> Some(lowerArrayContainsValue (ArrayValue(arrayElementShape source.Shape)) expr item)
         | None -> None
 
-and lowerDictionaryTryGetValue keyShape valueShape dictExpr (key: LoweredExpr) =
-    let dictId = freshIdent "dict_get_source"
-    let keyId = freshIdent "dict_get_key"
-    let indexId = freshIdent "dict_get_i"
-    let foundId = freshIdent "dict_get_found"
-    let resultId = freshIdent "dict_get_result"
-    let entryId = freshIdent "dict_get_entry"
-    let i = HL.Var indexId
-    let entry = HL.Var entryId
-    // The key slot was written through aggregateSlotExprForShape; read it back the same way
-    // (a raw-float or int64 key is not its slot bits).
-    let entryKey = { Expr = aggregateSlotLoadExprForShape keyShape (fsharpPackedFieldGet entry 0L); Shape = keyShape }
-    let keyValue =
-        { Expr = HL.Var keyId
-          Shape = if key.Shape = UnknownValue then keyShape else mergeValueShape key.Shape keyShape }
+/// The live entries of a hash table (see HASH TABLES in TypedLower), in slot order, as a cons
+/// list: of (key, value) entries for a Dictionary (an entry IS a tuple whose first two slots are
+/// the key and the value), of keys for a HashSet. Slot order is what .NET enumerates: insertion
+/// order, with a removed entry's slot taken by the next addition.
+and hashTableToListValue (table: LoweredExpr) =
+    let tableId = freshIdent "hash_table_list_source"
+    let entriesId = freshIdent "hash_table_list_entries"
+    let indexId = freshIdent "hash_table_list_i"
+    let entryId = freshIdent "hash_table_list_entry"
+    let resultId = freshIdent "hash_table_list_result"
+    let entries, i, entry, result = HL.Var entriesId, HL.Var indexId, HL.Var entryId, HL.Var resultId
+    let elemShape = arrayElementShape table.Shape
+    let head =
+        match table.Shape with
+        | DictionaryValue _ -> entry
+        | _ -> aggregateSlotLoadExprForShape elemShape (fsharpPackedFieldGetUnchecked entry 0L)
     {
         Expr =
             HL.Let(
-                [dictId],
-                dictExpr,
+                [tableId],
+                table.Expr,
                 HL.Let(
-                    [keyId],
-                    key.Expr,
+                    [entriesId],
+                    hashTableEntries (HL.Var tableId),
                     HL.Let(
                         [indexId],
-                        HL.Op(ISub W64, [fsharpResizeArrayLengthRaw (HL.Var dictId); intLit 1L]),
+                        HL.Op(ISub W64, [fsharpResizeArrayLengthRaw entries; intLit 1L]),
                         HL.Let(
-                            [foundId],
-                            intLit 0L,
-                            HL.Let(
-                                [resultId],
-                                intLit 0L,
-                                HL.Seq(
-                                    HL.rawBoolWhileLoop
-                                        (HL.Op(IAnd W64, [
-                                            HL.Op(ICmp(W64, Ge), [i; intLit 0L])
-                                            HL.Op(ICmp(W64, Eq), [HL.Var foundId; intLit 0L])
-                                        ]))
-                                        (HL.Let(
-                                            [entryId],
-                                            fsharpResizeArrayGetRaw (HL.Var dictId) i,
-                                            HL.Seq(
-                                                HL.IfRawBool(
-                                                        eqExpr entryKey keyValue,
-                                                        HL.Seq(
-                                                            HL.Set(foundId, intLit 1L),
-                                                            HL.Set(resultId, aggregateSlotLoadExprForShape valueShape (fsharpPackedFieldGet entry 1L))),
-                                                        intLit 0L),
-                                                HL.Set(indexId, HL.Op(ISub W64, [i; intLit 1L]))))),
-                                        fsharpTupleNewWithMask
-                                            [HL.Var foundId; aggregateSlotExprForShape valueShape (HL.Var resultId)]
-                                            [false; aggregateSlotIsGcRoot valueShape]))))))
-        Shape = TupleValue [int32Shape; valueShape]
-    }
-
-and lowerDictionaryGetValue keyShape valueShape dictExpr key =
-    let found = lowerDictionaryTryGetValue keyShape valueShape dictExpr key
-    {
-        Expr = aggregateSlotLoadExprForShape valueShape (fsharpPackedFieldGet found.Expr 1L)
-        Shape = valueShape
-    }
-
-and lowerDictionarySetValue keyShape valueShape dictExpr (key: LoweredExpr) (value: LoweredExpr) =
-    let dictId = freshIdent "dict_set_source"
-    let keyId = freshIdent "dict_set_key"
-    let valueId = freshIdent "dict_set_value"
-    let entry =
-        fsharpTupleNewWithMask
-            [aggregateSlotExprForShape keyShape (HL.Var keyId); aggregateSlotExprForShape valueShape (HL.Var valueId)]
-            [aggregateSlotIsGcRoot keyShape; aggregateSlotIsGcRoot valueShape]
-    let store =
-        // One entry per key: overwrite the entry that already has this key, append otherwise.
-        let indexId = freshIdent "dict_set_i"
-        let foundId = freshIdent "dict_set_found"
-        let entryId = freshIdent "dict_set_entry"
-        let i = HL.Var indexId
-        let existingKey =
-            { Expr = aggregateSlotLoadExprForShape keyShape (fsharpPackedFieldGet (HL.Var entryId) 0L); Shape = keyShape }
-        let keyValue = { Expr = HL.Var keyId; Shape = keyShape }
-        HL.Let(
-            [indexId],
-            HL.Op(ISub W64, [fsharpResizeArrayLengthRaw (HL.Var dictId); intLit 1L]),
-            HL.Let(
-                [foundId],
-                intLit -1L,
-                HL.Seq(
-                    HL.rawBoolWhileLoop
-                        (HL.Op(IAnd W64, [
-                            HL.Op(ICmp(W64, Ge), [i; intLit 0L])
-                            HL.Op(ICmp(W64, Lt), [HL.Var foundId; intLit 0L])
-                        ]))
-                        (HL.Let(
-                            [entryId],
-                            fsharpResizeArrayGetRaw (HL.Var dictId) i,
+                            [resultId],
+                            listNilValue,
                             HL.Seq(
-                                HL.IfRawBool(eqExpr existingKey keyValue, HL.Set(foundId, i), intLit 0L),
-                                HL.Set(indexId, HL.Op(ISub W64, [i; intLit 1L]))))),
-                    HL.IfRawBool(
-                        HL.Op(ICmp(W64, Lt), [HL.Var foundId; intLit 0L]),
-                        emitIgnored (fsharpResizeArrayPush (HL.Var dictId) entry) (intLit 0L),
-                        emitIgnored (fsharpResizeArraySetRaw (HL.Var dictId) (HL.Var foundId) entry) (intLit 0L)))))
-    HL.Let(
-        [dictId],
-        dictExpr,
-        HL.Let(
-            [keyId],
-            key.Expr,
-            HL.Let(
-                [valueId],
-                value.Expr,
-                store)))
-
-and lowerHashSetAdd elemShape setExpr (item: LoweredExpr) =
-    let setId = freshIdent "hashset_add_source"
-    let itemId = freshIdent "hashset_add_item"
-    let containsId = freshIdent "hashset_add_contains"
-    let itemValue = { item with Expr = HL.Var itemId }
-    {
-        Expr =
-            HL.Let(
-                [setId],
-                setExpr,
-                HL.Let(
-                    [itemId],
-                    item.Expr,
-                    HL.Let(
-                        [containsId],
-                        (lowerArrayContainsValue (HashSetValue elemShape) (HL.Var setId) itemValue).Expr,
-                        HL.IfRawBool(
-                            HL.Var containsId,
-                            intLit 0L,
-                            HL.Seq(resizeArrayPushValue elemShape (HL.Var setId) (HL.Var itemId), intLit 1L)))))
-        Shape = int32Shape
+                                HL.rawBoolWhileLoop
+                                    (HL.Op(ICmp(W64, Ge), [i; intLit 0L]))
+                                    (HL.Let(
+                                        [entryId],
+                                        fsharpResizeArrayGetRaw entries i,
+                                        HL.Seq(
+                                            HL.IfRawBool(
+                                                HL.Op(ICmp(W64, Ge), [hashEntryHash entry; intLit 0L]),
+                                                HL.Set(resultId, listConsWithHeadShape head result elemShape),
+                                                intLit 0L),
+                                            HL.Set(indexId, HL.Op(ISub W64, [i; intLit 1L]))))),
+                                result)))))
+        Shape = ListValue elemShape
     }
 
 and lowerArrayCreateValue elemShape (length: LoweredExpr) (value: LoweredExpr) =
@@ -4260,7 +4024,11 @@ and tryLowerCollectionMinMaxValue intCmp floatCmp (source: LoweredExpr) =
     else
         match tryLowerListToListConversionValue source with
         | Some _ -> Some(lowerListMinMaxValue intCmp floatCmp source)
-        | None -> None
+        | None ->
+            // Any other sequence (a ResizeArray, a set, a table): over the list of its elements.
+            match tryLowerSeqToListConversionValue source with
+            | Some list -> Some(lowerListMinMaxValue intCmp floatCmp list)
+            | None -> None
 
 // ---------------------------------------------------------------------------------------
 // HIGHER-ORDER intrinsic emitters (List.map & co).
@@ -4398,59 +4166,6 @@ and lowerListMapValueWithResultShape (apply: Applier) resultElemShape (source: L
 // (`source` was inferred from its call sites inside Program.fs's one big rec chain; out here the
 // chain no longer contains them, and a bare `.Shape` would bind to the last-declared type that has
 // one. Annotated, as every other emitter in this family already is.)
-and lowerMapMapValue (apply: Applier) (source: LoweredExpr) =
-    let sourceId = freshIdent "map_map_source"
-    let curId = freshIdent "map_map_cur"
-    let resultId = freshIdent "map_map_result"
-    let itemId = freshIdent "map_map_item"
-    let mappedId = freshIdent "map_map_mapped"
-    let cur = HL.Var curId
-    let item = HL.Var itemId
-    let keyShape, valueShape = mapKeyValueShapes source.Shape
-    let key =
-        {
-            Expr = aggregateSlotLoadExprForShape keyShape (fsharpPackedFieldGet item 0L)
-            Shape = keyShape
-        }
-    let value =
-        {
-            Expr = aggregateSlotLoadExprForShape valueShape (fsharpPackedFieldGet item 1L)
-            Shape = valueShape
-        }
-    let mapped = apply UnknownValue [key; value]
-    let mappedValue = { Expr = HL.Var mappedId; Shape = mapped.Shape }
-    let entryShape = TupleValue [keyShape; mapped.Shape]
-    let entry =
-        fsharpTupleNewWithMask
-            [aggregateSlotExpr key; aggregateSlotExpr mappedValue]
-            [aggregateSlotIsGcRoot keyShape; aggregateSlotIsGcRoot mapped.Shape]
-    {
-        Expr =
-            HL.Let(
-                [sourceId],
-                lowerToListValue source,
-                HL.Let(
-                    [curId],
-                    HL.Var sourceId,
-                    HL.Let(
-                        [resultId],
-                        listNilValue,
-                        HL.Seq(
-                            HL.rawBoolWhileLoop
-                                (listIsConsRaw cur)
-                                (HL.Let(
-                                    [itemId],
-                                    listHeadUnchecked cur,
-                                    HL.Let(
-                                        [mappedId],
-                                        mapped.Expr,
-                                        HL.Seq(
-                                            HL.Set(resultId, listConsWithHeadShape entry (HL.Var resultId) entryShape),
-                                            HL.Set(curId, listTailUnchecked cur))))),
-                            lowerListRevValueWithShape entryShape (HL.Var resultId)))))
-        Shape = TypedMapValue(keyShape, mapped.Shape)
-    }
-
 and lowerListMapiValueWithResultShape (apply: Applier) resultElemShape (source: LoweredExpr) =
     let sourceId = freshIdent "list_mapi_source"
     let curId = freshIdent "list_mapi_cur"
@@ -4553,25 +4268,26 @@ and lowerCollectionIterValue (apply: Applier) (source: LoweredExpr) =
     let curId = freshIdent "list_iter_cur"
     let itemId = freshIdent "list_iter_item"
     let cur = HL.Var curId
+    let cursor : SourceCursor = sourceCursor source sourceId curId
     let item = { Expr = HL.Var itemId; Shape = arrayElementShape source.Shape }
     let applied = apply UnknownValue [item]
     let loopBody =
         HL.Let(
             [itemId],
-            listHeadValueForShape (arrayElementShape source.Shape) cur,
+            cursor.Item,
             emitIgnored
                 applied.Expr
-                (HL.Set(curId, listTailUnchecked cur)))
+                (cursor.Advance))
     {
         Expr =
             HL.Let(
                 [sourceId],
-                lowerToListValue source,
+                cursor.Source,
                 HL.Let(
                     [curId],
-                    HL.Var sourceId,
+                    cursor.Start,
                     HL.Seq(
-                        HL.rawBoolWhileLoop (listIsConsRaw cur) loopBody,
+                        HL.rawBoolWhileLoop (cursor.HasMore) loopBody,
                         intLit 0L)))
         Shape = int32Shape
     }
@@ -4964,20 +4680,42 @@ and lowerListPartitionValue (apply: Applier) (source: LoweredExpr) =
         Shape = TupleValue [ListValue itemShape; ListValue itemShape]
     }
 
+/// A loop over a collection, for the higher-order emitters. An array or ResizeArray is walked by
+/// index: going through `lowerToListValue` allocated a cons list of the whole array for every
+/// `Array.exists` / `tryFind` / `fold`, even one that stops at the first element.
+and sourceCursor (source: LoweredExpr) (sourceId: Ident.Ident) (curId: Ident.Ident) : SourceCursor =
+    let cur = HL.Var curId
+    let sourceVar = HL.Var sourceId
+    match source.Shape with
+    | ArrayValue _
+    | ResizeArrayValue _ ->
+        { Source = source.Expr
+          Start = intLit 0L
+          HasMore = HL.Op(ICmp(W64, Lt), [cur; arrayLengthForShape source.Shape sourceVar])
+          Item = arrayGetForShape source.Shape sourceVar cur
+          Advance = HL.Set(curId, HL.Op(IAdd W64, [cur; intLit 1L])) }
+    | _ ->
+        { Source = lowerToListValue source
+          Start = sourceVar
+          HasMore = listIsConsRaw cur
+          Item = listHeadValueForShape (arrayElementShape source.Shape) cur
+          Advance = HL.Set(curId, listTailUnchecked cur) }
+
 and lowerListPredicateFoldValue (apply: Applier) (source: LoweredExpr) wantExists =
     let sourceId = freshIdent "list_pred_source"
     let curId = freshIdent "list_pred_cur"
     let resultId = freshIdent "list_pred_result"
     let itemId = freshIdent "list_pred_item"
     let cur = HL.Var curId
+    let cursor : SourceCursor = sourceCursor source sourceId curId
     let item = { Expr = HL.Var itemId; Shape = arrayElementShape source.Shape }
     let applied = apply UnknownValue [item]
     let initial = if wantExists then intLit 0L else intLit 1L
     let loopCond =
         if wantExists then
-            HL.Op(IAnd W64, [listIsConsRaw cur; HL.Op(ICmp(W64, Eq), [HL.Var resultId; intLit 0L])])
+            HL.Op(IAnd W64, [cursor.HasMore; HL.Op(ICmp(W64, Eq), [HL.Var resultId; intLit 0L])])
         else
-            HL.Op(IAnd W64, [listIsConsRaw cur; HL.Var resultId])
+            HL.Op(IAnd W64, [cursor.HasMore; HL.Var resultId])
     let updateResult =
         if wantExists then
             HL.IfRawBool(applied.Expr, HL.Set(resultId, intLit 1L), intLit 0L)
@@ -4987,10 +4725,10 @@ and lowerListPredicateFoldValue (apply: Applier) (source: LoweredExpr) wantExist
         Expr =
             HL.Let(
                 [sourceId],
-                lowerToListValue source,
+                cursor.Source,
                 HL.Let(
                     [curId],
-                    HL.Var sourceId,
+                    cursor.Start,
                     HL.Let(
                         [resultId],
                         initial,
@@ -5001,10 +4739,10 @@ and lowerListPredicateFoldValue (apply: Applier) (source: LoweredExpr) wantExist
                                 HL.rawBoolWhileLoop
                                     loopCond
                                     (HL.Seq(
-                                        HL.Set(itemId, listHeadValueForShape (arrayElementShape source.Shape) cur),
+                                        HL.Set(itemId, cursor.Item),
                                         HL.Seq(
                                             updateResult,
-                                            HL.Set(curId, listTailUnchecked cur)))),
+                                            cursor.Advance))),
                                 HL.Var resultId)))))
         Shape = int32Shape
     }
@@ -5015,6 +4753,7 @@ and lowerCollectionFoldValue (apply: Applier) (state: LoweredExpr) (source: Lowe
     let accId = freshIdent "list_fold_acc"
     let itemId = freshIdent "list_fold_item"
     let cur = HL.Var curId
+    let cursor : SourceCursor = sourceCursor source sourceId curId
     let acc = { Expr = HL.Var accId; Shape = state.Shape }
     let item = { Expr = HL.Var itemId; Shape = arrayElementShape source.Shape }
     let applied = apply UnknownValue [acc; item]
@@ -5023,10 +4762,10 @@ and lowerCollectionFoldValue (apply: Applier) (state: LoweredExpr) (source: Lowe
         Expr =
             HL.Let(
                 [sourceId],
-                lowerToListValue source,
+                cursor.Source,
                 HL.Let(
                     [curId],
-                    HL.Var sourceId,
+                    cursor.Start,
                     HL.Let(
                         [accId],
                         state.Expr,
@@ -5035,12 +4774,12 @@ and lowerCollectionFoldValue (apply: Applier) (state: LoweredExpr) (source: Lowe
                             intLit 0L,
                             HL.Seq(
                                 HL.rawBoolWhileLoop
-                                    (listIsConsRaw cur)
+                                    (cursor.HasMore)
                                     (HL.Seq(
-                                        HL.Set(itemId, listHeadValueForShape (arrayElementShape source.Shape) cur),
+                                        HL.Set(itemId, cursor.Item),
                                         HL.Seq(
                                             HL.Set(accId, applied.Expr),
-                                            HL.Set(curId, listTailUnchecked cur)))),
+                                            cursor.Advance))),
                                 HL.Var accId)))))
         Shape = resultShape
     }
@@ -5099,6 +4838,7 @@ and lowerListFindValue (apply: Applier) (source: LoweredExpr) tryFind =
     let resultId = freshIdent "list_find_result"
     let itemId = freshIdent "list_find_item"
     let cur = HL.Var curId
+    let cursor : SourceCursor = sourceCursor source sourceId curId
     let item = { Expr = HL.Var itemId; Shape = arrayElementShape source.Shape }
     let applied = apply UnknownValue [item]
     let resultValue =
@@ -5109,10 +4849,10 @@ and lowerListFindValue (apply: Applier) (source: LoweredExpr) tryFind =
         Expr =
             HL.Let(
                 [sourceId],
-                lowerToListValue source,
+                cursor.Source,
                 HL.Let(
                     [curId],
-                    HL.Var sourceId,
+                    cursor.Start,
                     HL.Let(
                         [foundId],
                         intLit 0L,
@@ -5124,15 +4864,15 @@ and lowerListFindValue (apply: Applier) (source: LoweredExpr) tryFind =
                                 intLit 0L,
                                 HL.Seq(
                                     HL.rawBoolWhileLoop
-                                        (HL.Op(IAnd W64, [listIsConsRaw cur; HL.Op(ICmp(W64, Eq), [HL.Var foundId; intLit 0L])]))
+                                        (HL.Op(IAnd W64, [cursor.HasMore; HL.Op(ICmp(W64, Eq), [HL.Var foundId; intLit 0L])]))
                                         (HL.Seq(
-                                            HL.Set(itemId, listHeadValueForShape (arrayElementShape source.Shape) cur),
+                                            HL.Set(itemId, cursor.Item),
                                             HL.Seq(
                                                 HL.IfRawBool(
                                                     applied.Expr,
                                                     HL.Seq(HL.Set(foundId, intLit 1L), HL.Set(resultId, resultValue)),
                                                     intLit 0L),
-                                                HL.Set(curId, listTailUnchecked cur)))),
+                                                cursor.Advance))),
                                     HL.Var resultId))))))
         Shape = if tryFind then OptionValue item.Shape else item.Shape
     }
@@ -5182,6 +4922,7 @@ and lowerListTryFindIndexValue (apply: Applier) (source: LoweredExpr) =
     let resultId = freshIdent "list_tryfindindex_result"
     let itemId = freshIdent "list_tryfindindex_item"
     let cur = HL.Var curId
+    let cursor : SourceCursor = sourceCursor source sourceId curId
     let item = { Expr = HL.Var itemId; Shape = arrayElementShape source.Shape }
     let applied = apply UnknownValue [item]
     let indexValue = { Expr = HL.Var indexId; Shape = int32Shape }
@@ -5189,10 +4930,10 @@ and lowerListTryFindIndexValue (apply: Applier) (source: LoweredExpr) =
         Expr =
             HL.Let(
                 [sourceId],
-                lowerToListValue source,
+                cursor.Source,
                 HL.Let(
                     [curId],
-                    HL.Var sourceId,
+                    cursor.Start,
                     HL.Let(
                         [indexId],
                         intLit 0L,
@@ -5207,16 +4948,16 @@ and lowerListTryFindIndexValue (apply: Applier) (source: LoweredExpr) =
                                     intLit 0L,
                                     HL.Seq(
                                         HL.rawBoolWhileLoop
-                                            (HL.Op(IAnd W64, [listIsConsRaw cur; HL.Op(ICmp(W64, Eq), [HL.Var foundId; intLit 0L])]))
+                                            (HL.Op(IAnd W64, [cursor.HasMore; HL.Op(ICmp(W64, Eq), [HL.Var foundId; intLit 0L])]))
                                             (HL.Seq(
-                                                HL.Set(itemId, listHeadValueForShape (arrayElementShape source.Shape) cur),
+                                                HL.Set(itemId, cursor.Item),
                                                 HL.Seq(
                                                     HL.IfRawBool(
                                                         applied.Expr,
                                                         HL.Seq(HL.Set(foundId, intLit 1L), HL.Set(resultId, lowerOptionSomeValue indexValue)),
                                                         intLit 0L),
                                                     HL.Seq(
-                                                        HL.Set(curId, listTailUnchecked cur),
+                                                        cursor.Advance,
                                                         HL.Set(indexId, HL.Op(IAdd W64, [HL.Var indexId; intLit 1L])))))),
                                         HL.Var resultId)))))))
         Shape = OptionValue int32Shape
@@ -5230,6 +4971,7 @@ and lowerListTryPickValue (apply: Applier) (source: LoweredExpr) =
     let itemId = freshIdent "list_trypick_item"
     let pickedId = freshIdent "list_trypick_picked"
     let cur = HL.Var curId
+    let cursor : SourceCursor = sourceCursor source sourceId curId
     let item = { Expr = HL.Var itemId; Shape = arrayElementShape source.Shape }
     let picked = apply UnknownValue [item]
     let resultElemShape = optionElementShape picked.Shape
@@ -5243,10 +4985,10 @@ and lowerListTryPickValue (apply: Applier) (source: LoweredExpr) =
         Expr =
             HL.Let(
                 [sourceId],
-                lowerToListValue source,
+                cursor.Source,
                 HL.Let(
                     [curId],
-                    HL.Var sourceId,
+                    cursor.Start,
                     HL.Let(
                         [foundId],
                         intLit 0L,
@@ -5258,9 +5000,9 @@ and lowerListTryPickValue (apply: Applier) (source: LoweredExpr) =
                                 intLit 0L,
                                 HL.Seq(
                                     HL.rawBoolWhileLoop
-                                        (HL.Op(IAnd W64, [listIsConsRaw cur; HL.Op(ICmp(W64, Eq), [HL.Var foundId; intLit 0L])]))
+                                        (HL.Op(IAnd W64, [cursor.HasMore; HL.Op(ICmp(W64, Eq), [HL.Var foundId; intLit 0L])]))
                                         (HL.Seq(
-                                            HL.Set(itemId, listHeadValueForShape (arrayElementShape source.Shape) cur),
+                                            HL.Set(itemId, cursor.Item),
                                             HL.Seq(
                                                 HL.Let(
                                                     [pickedId],
@@ -5271,7 +5013,7 @@ and lowerListTryPickValue (apply: Applier) (source: LoweredExpr) =
                                                             HL.Set(foundId, intLit 1L),
                                                             HL.Set(resultId, lowerOptionSomeValue pickedPayload)),
                                                         intLit 0L)),
-                                                HL.Set(curId, listTailUnchecked cur)))),
+                                                cursor.Advance))),
                                     HL.Var resultId))))))
         Shape = OptionValue resultElemShape
     }

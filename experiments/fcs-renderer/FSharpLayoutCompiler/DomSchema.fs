@@ -150,9 +150,10 @@ module NodeKind =
     let textTextSlot = caseFieldSlot textCase 0
 
 module SharedContract =
+    /// The shared record is a TYPE, identified by its full name. A record elsewhere that happens
+    /// to be called DomNode is an ordinary record.
     let sharedRecordSourceTypes =
         Set.ofList [
-            DomNode.typeName
             "SharedDomLowering.DomNode"
             "SharedDomApiLayout.DomNode"
             "DocumentWorldLayout.DomNode"

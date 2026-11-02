@@ -135,6 +135,13 @@ type Intrinsic =
     // --- option ---
     | OptionOp of FSharpOptionOperation
     | OptionDefaultValue
+    | OptionForAll                   // Option.forall
+    | OptionExists                   // Option.exists
+    | OptionIter                     // Option.iter
+    | OptionFilter                   // Option.filter
+    | OptionCount                    // Option.count
+    | StringReplicate                // String.replicate
+    | HashIdentityReference          // HashIdentity.Reference: a comparer argument
 
     // --- map / set ---
     | MapOp of FSharpMapOperation
@@ -264,7 +271,12 @@ let private optionOps : (string * Intrinsic) list =
       "OrElse", OptionOp FSharpOptionOrElse
       "OrElseWith", OptionOp FSharpOptionOrElseWith
       "ToList", OptionOp FSharpOptionToList
-      "DefaultValue", OptionDefaultValue ]
+      "DefaultValue", OptionDefaultValue
+      "ForAll", OptionForAll
+      "Exists", OptionExists
+      "Iterate", OptionIter
+      "Filter", OptionFilter
+      "Count", OptionCount ]
 
 let private mapOps : (string * FSharpMapOperation) list =
     [ "Add", FSharpMapAdd
@@ -486,6 +498,8 @@ let private table : Dictionary<struct (string * string), Intrinsic> =
     add Operators "KeyValuePattern" KeyValuePattern
 
     add StringModuleName "Concat" (StringModuleOp FSharpStringConcat)
+    add StringModuleName "Replicate" StringReplicate
+    add "Microsoft.FSharp.Collections.HashIdentity" "Reference" HashIdentityReference
     add StringModuleName "Filter" (StringModuleOp FSharpStringFilter)
 
     // `Unchecked.defaultof<'T>` resolves to Operators.Unchecked, a different entity from Operators.

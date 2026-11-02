@@ -39,6 +39,7 @@
     <Compile Include="..\src\FSharpTypedConstructsBench.fs" />
     <Compile Include="..\src\FSharpReprBench.fs" />
     <Compile Include="..\src\FSharpExactBench.fs" />
+    <Compile Include="..\src\FSharpCollectionsBench.fs" />
     <Compile Include="..\src\FSharpLibraryOpsBench.fs" />
     <Compile Include="..\src\FSharpRenderFixesBench.fs" />
     <Compile Include="ProjectResolve.fs" />

@@ -668,6 +668,145 @@ PATTERN has no test, the match has made it. `s.[i]` out of range throws IndexOut
 check does stop the HL inliner inlining a small `peek` around `s.[i]` (`--dump-hl` of FSharpHtmlParserBench).
 Tokenizer checksums are the recorded ones (1806500 / 11352500 at 500 iterations; 3613000 / 22705000 at 1000).
 
+### Status, 2026-11-02 (branch `fcs-text-speed`): text throughput, roadmap step 2
+
+**Throughput** (`throughput.sh`, three runs per leg, medians; both tables in one session of a shared
+machine, compare ratios; the four shaper rows moved from 6,000 to 60,000 iterations, so their .NET
+leg is warm in the second table and their ratio is not comparable to the 0.5% or 10% above):
+
+| row | before: .NET / typed runs/s | ratio | after: .NET / typed runs/s | ratio |
+|---|---|---:|---|---:|
+| boxmodel | 8,086,093 / 8,539,418 | 105.6% | 7,970,733 / 8,530,536 | 107.0% |
+| textlayout | 114,280 / 66,357 | 58.1% | 104,861 / 63,624 | 60.7% |
+| unicode-mini | 663,548 / 225,061 | 33.9% | 643,528 / 509,385 | 79.2% |
+| bidi-ucd-sample | 14,263 / 3,734 | 26.2% | 14,479 / 4,027 | 27.8% |
+| full-stack-smoke | 4,194 / 105 | 2.5% | 3,828 / 1,086 | 28.4% |
+| shaper-parse-tiny | 54,144 / 5,135 | 9.5% | 102,764 / 65,750 | 64.0% |
+| shaper-parse-tiny-mask | 53,089 / 5,033 | 9.5% | 100,640 / 66,761 | 66.3% |
+| shaper-loose-parse | 54,895 / 5,143 | 9.4% | 98,219 / 64,939 | 66.1% |
+| shaper-loose-failures | 53,834 / 4,876 | 9.1% | 101,209 / 64,658 | 63.9% |
+| shaper-loose-api-probe | 3,595,160 / 3,953,793 | 110.0% | 3,432,550 / 3,756,997 | 109.5% |
+| opentype-full-smoke | 79,977 / 16,381 | 20.5% | 66,522 / 18,960 | 28.5% |
+| opentype-font-load | 918,483 / 124,797 | 13.6% | 845,562 / 145,640 | 17.2% |
+| opentype-binary-reader | 36,003,929 / 8,014,766 | 22.3% | 32,637,509 / 7,805,894 | 23.9% |
+| tokenizeHtml | 1,000 / 678 | 67.8% | 948 / 707 | 74.6% |
+| tokenizeCss | 166 / 130 | 78.6% | 161 / 125 | 77.8% |
+
+**Why full-stack-smoke was at 2.4%.** The shaper's caches. The row's parts were far higher because
+each part runs one smoke with few distinct keys; the full stack adds a key per iteration:
+`pipelineFontCache`, `featureCache` and `layoutCache` are Dictionaries, each `Dictionary` lookup was a
+scan of every entry from the end, through a builtin call per entry, and `PhysicalHash` was a scan of
+every object ever hashed. The row's time grew with the square of the iteration count (`typed` was 28 s
+at 3,000 iterations, 2.7 s now). With hash tables it is linear, and it sits with its slowest part, bidi.
+
+**Hash tables** (TypedLower, HASH TABLES). A `Dictionary` or `HashSet` is a cell over entries in slot
+order and a bucket array of chains; an entry is a record that reads as a (key, value) tuple. Enumeration
+order is .NET's: slots in order, a removed entry's slot taken, last removed first, by the next addition.
+New on the way: `Remove`, `.Keys`, `.Values`, foreach over a Dictionary, `Add` of a present key and the
+indexer on a missing key throw as in .NET. A float key is equal to itself when nan and -0.0 is 0.0
+(Double.Equals). `structuralHash` is generated from the shape, as equality is. A value with no structural
+hash (a class instance) hashes by identity, so it stays usable as a key. A bucket is chosen by
+multiplying by the golden ratio: an int key is its own hash, and a power-of-two table on the low bits
+would pile up multiples of 4096. Not matched: a null key does not throw; changing a collection while
+enumerating it does not throw (enumeration runs over a list snapshot). Limit: a compact array holds 65534
+elements, so buckets stop at 2^15 and chains lengthen past that (about 3 at 10^5 entries, 30 at 10^6).
+
+**PhysicalHash** is that table keyed on the reference. The collector moves keys, so the first lookup
+after a collection (`fsharp_gc_count` differs from the stamp) takes each entry's hash again and rebuilds
+the buckets; the pass repeats if a collection overtakes it. It still holds what it was asked about
+strongly, for the life of the process; a weak table needs collector support and was not done.
+
+**Set and Map** (TypedLower, SETS AND MAPS) are AVL trees as in FSharp.Core: `TypedSetValue` is a new
+shape, a node carries its size, add and remove copy one path. Everything that walks the elements walks
+the sorted list `treeToList` builds, which equality, comparison and hashing need anyway (equal trees can
+differ in shape). A tree or hash table widened to `seq` converts at the Coerce, because a value of static
+type seq is a cons list. `Map.find` of a missing key throws. Rows: 30,000-element Set and Map.
+
+**Unicode lookups.** 72% of unicode-mini was the UCD builtins. Why each lookup rescanned the directory:
+the tag is a constant in the builtin, but the offset depends on the ucd.dat the process loaded, and the
+builtins were written against that file alone, so nothing resolved a tag once. The tag's directory
+position is now taken when the builtin is defined and checked against the directory at each call (two
+loads and a compare, a scan only if the file differs), which stays correct with a stale snapshot. The
+lookups are registered no-safepoint (`defineBuiltinsNoGc`): they read pinned tables and allocate nothing,
+so a call needs no root frame. Both are in the runtime, so they apply to every caller of every property.
+
+**Higher-order emitters on arrays.** `Array.exists`, `tryFind`, `tryFindIndex`, `tryPick`, `fold`, `iter`
+built a cons list of the whole array first, on every call. `sourceCursor` walks an array or ResizeArray
+by index. String equality is a generated function: the same reference, a null or a different length
+answer without the runtime call.
+
+**`environment-default`.** Stopwatch is a cell over the host clock (millisecond resolution; ticks in
+nanoseconds, this platform's `Stopwatch.Frequency`). After it the row needed
+`Environment.GetEnvironmentVariable`: the environment does not cross the VM boundary, so every variable
+reads as unset. That differs from .NET for a variable that is set; it is a decision, not a gap.
+
+**Where the time goes now** (`tools/sprof.c`). bidi-ucd-sample is flat apart from 12.7% in
+`arr_alloc_empty_capacity`, one runtime call per `ResizeArray()` (capacity 4, filled with holes); an inline
+allocation is the lead, and it touches the shared lowering of `fsharp_resize_array_new`. Every
+`ResizeArray` read is a call to `arr_get_index`, the same class as the push that was fixed earlier (2.5%
+here). opentype-binary-reader: 24% `Ascii.stringFromBytes` (`Array.init`, then `String(char[])`), 19%
+`fsharp_string_from_char_array`, 13% collector and managed: an object, an array and a string per
+iteration, against .NET's 30 ns; nothing general found short of inline allocation.
+
+**GC.** The collections rows found two classes of collector bug, both general:
+
+- A raw integer stored into a slot with the REFERENCE field store (`fsharp_private_field_set_unchecked`)
+  makes the backend treat the value, and every argument it came from, as a reference; the collector
+  then rewrites keys like 0, 7, 14 when they equal the offset of a young object. Hash-table slots
+  are read and written with the getter and setter their root bit selects (`slotBitsOf` /
+  `slotSetOf`). The same pattern exists, untouched, in the UCD resource stream cell
+  (`lowerUcdResourceStreamRead`, `fsharpPackedFieldSet stream 0L`).
+- Under `JS_GC_STRESS=65536 JS_GC_POISON=2` the new row `recursive-capture-self-call` faults with a
+  stale heap access in the closure-converted `go` of `languageRangeMatches` (a recursive closure that
+  captures a BOXED local). A closure capturing a scalar or a parameter does not fault (probe
+  `R.fs`). Before this branch that path returned garbage anyway (the double box below). NOT FIXED.
+
+**Silent miscompile fixed: a captured local boxed twice** (`compiler/IR/ClosureConvert.fs`). In a chain
+of sibling terms, the TLetRec that makes a captured, mutated local a box hoists one allocation to the
+chain's start and rewrites the earlier siblings; the sibling that introduced the box kept its first-
+pass form, which allocated the box again from the variable's unboxed value. The closure read the
+second box, which the stored value never reached. It hit any local recursive function that is
+closure-converted (a non-tail self-call and a capture) and captures a local bound to something with
+control flow (`Array.init`, `Split`): render-fixes' CSS language-range matcher `star`. Integer
+reductions with parameter captures did not reproduce it; one with `let tags = Array.init ...` does.
+The tail-call analysis next to it is now position-aware (a call on the left of a TSeqTerm, in a loop
+body or in a protected body is not a tail call). Sweep row `recursive-capture-self-call`.
+
+**`DomNode`.** The front-end refused any record compiled as `DomNode` as the experiment's shared DOM
+record; it is that record only by full type name now. Sweep row `record-named-domnode`.
+
+**The layout engine on the typed leg** (`render:flexCacheBench`). Supported on the way: `Dictionary`/
+`HashSet` constructors with a comparer that is the table's own equality (`HashIdentity.Reference` for
+a reference key, `StringComparer.Ordinal` for a string key), `Environment.GetEnvironmentVariable`
+(unset, see above), `Stopwatch` with `GetTimestamp` and `Frequency`, the `StringBuilder` indexer and
+length (`sb.Length` was the number of appended PARTS: a silent wrong answer), `Option.forall` /
+`exists` / `iter` / `filter` / `count`, `String.replicate`, `Seq.max` / `min` over any sequence,
+`Array.contains` / `Seq.contains` (routed as `List.contains`, which takes only lists), `int s` /
+`float s` of a string, and a type variable instantiated by name when FCS hands out another object
+than the function's own generic parameter (`ParserCombinators.expect`). Sweep row `render-surface`.
+The row is still refused; `JS_FSHARP_TYPED_COLLECT_GAPS=1` lists what is left (45 sites):
+`String.TrimEnd` / `TrimStart` / `Trim` with characters (26), `Byte.Parse` with a number style (6),
+`String.Equals` instance (3), `String.map`, `StringBuilder.Append` overload, `String.Insert` / `Remove`,
+`String.IndexOf` overload, `String.EndsWith` with a comparison, `SortedSet`, and two calls into
+`Rbt.Bidi`, which the engine takes as a package: its sources are not in the row's compilation, and
+adding them next to the package assembly would define its types twice.
+
+**Shared files changed** (each named in its commit): `compiler/IR/ClosureConvert.fs` (the double box,
+the tail-call positions); `js/Runtime/BuiltinRegistry.fs` (`defineBuiltinsNoGc`: a raw-memory group
+recorded as no-GC); `js/Runtime/Builtins.fs` (`gcMinorCountAddr`). Everything else is in the F# pack
+(`js/FSharpRuntime`, `compiler/FSharp/FSharpBuiltinFacts.fs`) and the experiment.
+
+**Gates** (rebased onto master 47d0527f, tip 6139f8d9, each through `tools/heavy.sh`): `sweep.sh`
+rows=180 green=178 typed-FAIL=2 WRONG=0 (`regex-replace`, refused on purpose, and `render:flexCacheBench`,
+above); `repr-table.sh` ok=304; `check-fsharp-text-matrix.sh` 11 rows equal .NET; the `--check-fsharp-*`
+suites pass; test-cps exit 0; `--test` sim 271/271, chrome 51/51, dom-fixture 10/13, storage 44/44,
+jsruntime 434/436; `--suspend-conformance-test` total=857 pass=813 xfail=44. Under
+`JS_GC_STRESS=65536 JS_GC_POISON=1`: collections 17/17, exact 19/19, repr 38/38, constructs 15/16
+(`recursive-capture-self-call`, above); collections 16/16 at 4096 before the rebase. Throughput after
+the rebase, same script, ratios within noise of the second table above (unicode-mini 76.0%, full-stack
+28.8%, shaper rows 60.6-68.9%, opentype-binary-reader 27.5%).
+
+
 ## Scope: what dies
 
 | Bucket | Lines |
