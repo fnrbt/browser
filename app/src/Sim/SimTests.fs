@@ -4814,6 +4814,92 @@ let private testNestedFlexRowsAreNotExponential () =
         sprintf "measures=%d depth=%d" measures depth
     )
 
+let private incrementalLayoutAgainstFullLayout (hasRule: string) =
+        let html = """<html><head><style>
+            body { margin: 0; font-family: sans-serif; color: #111; }
+            .row { display: flex; gap: 4px; }
+            .col { width: 50%; }
+            .kid { font-size: 14px; }
+            .parent.on .kid { font-size: 22px; color: red; }
+            .on + .next { padding-left: 30px; }
+            .on ~ .later { margin-top: 12px; }
+            .big { color: green; font-size: 30px; }
+            li:first-child { font-weight: bold; }
+            /*HAS-RULE*/
+            @media (min-width: 500px) { .wide { padding: 7px; } }
+        </style></head><body>
+            <div id="top" class="parent"><p class="kid">inside <b>nested</b> text</p></div>
+            <div class="row"><div class="col" id="a">first column of words</div><div class="col" id="b">second</div></div>
+            <p id="s1">one</p><p id="s2" class="next">two</p><p id="s3" class="later">three</p>
+            <ul id="list"><li>alpha</li><li>beta</li></ul>
+            <div class="wide"><span id="leaf">leaf text</span> after</div>
+            <div id="other">""" + String.replicate 30 "<p>unrelated paragraph</p>" + """</div>
+        </body></html>"""
+        let html = html.Replace("/*HAS-RULE*/", hasRule)
+        let dom = Browser.HtmlParser.parse html
+        let factory = Browser.MutableDom.createFactory()
+        let root = Browser.MutableDom.fromDomNode factory dom
+        let sheet = Browser.CssParser.parse (Browser.UserAgentCss.css + "\n" + (Browser.IframeLoader.extractStyleText dom |> String.concat "\n"))
+        let ctx = Browser.Units.Context.defaults
+        let rec find (id: string) (n: Browser.MutableDom.DomNode) : Browser.MutableDom.DomNode option =
+            match n.kind with
+            | Browser.MutableDom.ElementNode (_, attrs, _, _) when attrs.TryFind "id" = Some id -> Some n
+            | _ -> n.children |> List.tryPick (find id)
+        let byId id = (find id root).Value
+        let dump (box: Browser.IncrementalLayout.MLayoutBox) =
+            let sb = System.Text.StringBuilder()
+            let rec go (b: Browser.IncrementalLayout.MLayoutBox) =
+                sb.AppendFormat("{0}|{1}|{2:F2},{3:F2},{4:F2},{5:F2}|{6}|{7}\n", b.tag, b.text, b.x, b.y, b.width, b.height, b.style.FontSize, b.style.Color) |> ignore
+                for c in b.children do go c
+            go box
+            sb.ToString()
+        let layout cache =
+            let stats = Browser.IncrementalLayout.createStats()
+            let (box, next, _, _) = Browser.IncrementalLayout.layoutRootOptimized root 800.0 600.0 sheet ctx cache stats
+            box, next, stats
+        let (_, firstCache, firstStats) = layout Map.empty
+        let mutable cache = firstCache
+        let failures = ResizeArray<string>()
+        let steps : (string * (unit -> unit)) list =
+            [ "nothing", ignore
+              "class on ancestor", (fun () -> Browser.MutableDom.addClass (byId "top") "on")
+              "text", (fun () ->
+                  let leaf = (byId "leaf").children.Head
+                  Browser.MutableDom.setText leaf "a much longer leaf text than before")
+              "sibling selector", (fun () -> Browser.MutableDom.addClass (byId "s1") "on")
+              "class on leaf", (fun () -> Browser.MutableDom.addClass (byId "b") "big")
+              "append changes first-child", (fun () ->
+                  let list = byId "list"
+                  let item = Browser.MutableDom.createElement factory "li" []
+                  Browser.MutableDom.appendChild item (Browser.MutableDom.createText factory "gamma")
+                  Browser.MutableDom.insertBefore list item list.children.Head)
+              "remove", (fun () ->
+                  let list = byId "list"
+                  Browser.MutableDom.removeChild list list.children.Head)
+              "style attribute", (fun () -> Browser.MutableDom.setAttribute (byId "a") "style" "width: 120px") ]
+        let mutable hits = 0
+        for (name, change) in steps do
+            change ()
+            let (incremental, next, stats) = layout cache
+            cache <- next
+            hits <- hits + stats.cacheHits
+            let (full, _, _) = layout Map.empty
+            if dump incremental <> dump full then failures.Add name
+        let (_, _, leafStats) =
+            Browser.MutableDom.setAttribute (byId "leaf") "title" "changed"
+            layout cache
+        List.ofSeq failures, firstStats.layoutsComputed, leafStats.layoutsComputed, leafStats.cacheHits
+
+let private testIncrementalLayoutMatchesFullLayout () =
+    test "incremental layout equals a full layout after each DOM change, and reuses the rest" (fun () ->
+        let (failures, first, leafComputed, leafHits) = incrementalLayoutAgainstFullLayout ""
+        // With :has() a change can restyle any ancestor, so the whole path is recomputed: only correctness.
+        let (hasFailures, _, _, _) = incrementalLayoutAgainstFullLayout ".row:has(.big) { border-top: 9px solid black; }"
+        let reused = leafHits > 0 && leafComputed < first / 4
+        failures.IsEmpty && hasFailures.IsEmpty && reused,
+        sprintf "mismatches=%A with :has()=%A first=%d leafComputed=%d leafHits=%d" failures hasFailures first leafComputed leafHits
+    )
+
 let private testTabSizeAffectsPreservedWhitespace () =
     test "tab-size affects preserved whitespace width" (fun () ->
         let widthFor tabSize =
@@ -7323,6 +7409,7 @@ let runAll () =
     testInlineBoxesUseDrawnWidths()
     testHyphenPiecesHaveNoGap()
     testNestedFlexRowsAreNotExponential()
+    testIncrementalLayoutMatchesFullLayout()
     testMissingFamilySkippedAheadOfWebFont()
     testAutoTableCellKeepsSpacesAndAlignment()
     testCssScanEdgeCases()

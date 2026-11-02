@@ -22,12 +22,18 @@ let intersects (a: Rect) (b: Rect) : bool =
     a.y + a.height > b.y
 
 /// Collect all boxes with absolute screen positions and recomputed flag
-let rec collectAbsolute (box: MLayoutBox) (absX: float) (absY: float) : (NodeId * (Rect * bool)) list =
+let rec collectAbsoluteUnder (parentRecomputed: bool) (box: MLayoutBox) (absX: float) (absY: float) : (NodeId * (Rect * bool)) list =
     let x = absX + box.x
     let y = absY + box.y
     let thisRect = { x = x; y = y; width = box.width; height = box.height }
-    let childRects = box.children |> List.collect (fun c -> collectAbsolute c x y)
-    (box.nodeId, (thisRect, box.recomputed)) :: childRects
+    // A cache hit clears the flag on its root only: the boxes below it keep the flags of the pass
+    // that computed them.
+    let recomputed = parentRecomputed && box.recomputed
+    let childRects = box.children |> List.collect (fun c -> collectAbsoluteUnder recomputed c x y)
+    (box.nodeId, (thisRect, recomputed)) :: childRects
+
+let collectAbsolute (box: MLayoutBox) (absX: float) (absY: float) : (NodeId * (Rect * bool)) list =
+    collectAbsoluteUnder true box absX absY
 
 /// Diff two layout trees, return dirty rectangles.
 /// oldRoot = None means first frame (everything dirty).

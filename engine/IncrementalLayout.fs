@@ -109,7 +109,8 @@ type CacheEntry = {
     computedMap: Map<string, Value>  // Passed to children as parent computed style
     availableWidth: float            // Must match current context for cache hit
     blockifiedAsItem: bool            // Flex/grid-item blockification affects computed display
-    freshBox: MLayoutBox              // `box` as computed: reused within the pass, recomputed flags intact
+    parentComputed: Map<string, Value>  // Inherited style it was computed under
+    stylesheet: StyleSheet            // By identity: a replaced sheet invalidates everything
     pass: int                         // The layout pass that computed it
     layoutContext: Units.Context      // Context it was computed under, without ContainingWidth
     alternates: CacheEntry list       // The same node at other widths
@@ -127,9 +128,20 @@ let mutable private layoutPass = 0
 let private layoutContextKey (ctx: Units.Context) : Units.Context =
     { ctx with ContainingWidth = None }
 
-let private cacheEntry box cleared computedMap availWidth blockified ctx =
-    { box = cleared; computedMap = computedMap; availableWidth = availWidth; blockifiedAsItem = blockified
-      freshBox = box; pass = layoutPass; layoutContext = layoutContextKey ctx; alternates = [] }
+let private cacheEntry box computedMap parentComputed stylesheet availWidth blockified ctx =
+    { box = box; computedMap = computedMap; availableWidth = availWidth; blockifiedAsItem = blockified
+      parentComputed = parentComputed; stylesheet = stylesheet; pass = layoutPass; layoutContext = layoutContextKey ctx; alternates = [] }
+
+/// True while laying out inside a changed node (or under a sibling of one, if selectors can see
+/// siblings): selectors reach across nodes, so a clean descendant is not known to be unchanged.
+let mutable private styleInvalidated = false
+
+/// Selectors that can look at a sibling, and :has(), which looks at anything below.
+let mutable private docUsesSiblingSelectors = false
+let mutable private docUsesHas = false
+
+/// <img> elements laid out before their size was known. No DOM change announces the decode.
+let mutable private imagesAwaitingSize : (DomNode * string) list = []
 
 /// Add `entry`, keeping the entries for other widths that this pass computed.
 let private storeCacheEntry (nodeId: NodeId) (entry: CacheEntry) (cache: LayoutCache) : LayoutCache =
@@ -1380,7 +1392,7 @@ let rec positionAbsoluteElements (box: MLayoutBox) (containingBlock: ContainingB
 ///   - indexed: Pre-indexed stylesheet for O(1) selector lookup
 ///   - styleCache: Cache for deduplicating Style records
 ///   - ancestors: List of ancestor elements for descendant/child selectors
-let rec private layoutIncrementalWithBidi
+let rec private layoutNodeInContext
     (node: DomNode)
     (availWidth: float)
     (parentComputed: Map<string, Value>)
@@ -1404,13 +1416,21 @@ let rec private layoutIncrementalWithBidi
         entry :: entry.alternates
         |> List.tryFind (fun e -> e.availableWidth = availWidth && e.blockifiedAsItem = blockifyAsFlexGridItem)
     let animated = Map.containsKey node.id animStyleOverrides
+    // Inputs a subtree reads that live outside the key: see `thisPass`.
+    let moduleStateInUse = not containerStack.IsEmpty || parentGridColumns.IsSome
     let unchanged =
-        if not node.dirty && not node.subtreeDirty && not animated then cached |> Option.bind forThisWidth
+        if not node.dirty && not node.subtreeDirty && not animated && not styleInvalidated && not moduleStateInUse then
+            cached
+            |> Option.bind forThisWidth
+            |> Option.filter (fun entry ->
+                entry.layoutContext = layoutContextKey ctx
+                && obj.ReferenceEquals(entry.stylesheet, stylesheet)
+                && (obj.ReferenceEquals(entry.parentComputed, parentComputed) || entry.parentComputed = parentComputed))
         else None
     // Within a pass a result stands even on a dirty node: nothing changes between the calls.
     // Container and subgrid sizes reach the subtree through module state, not through the key.
     let thisPass =
-        if unchanged.IsSome || animated || not containerStack.IsEmpty || parentGridColumns.IsSome then None
+        if unchanged.IsSome || animated || moduleStateInUse then None
         else
             cached
             |> Option.filter (fun entry -> entry.pass = layoutPass)
@@ -1424,7 +1444,7 @@ let rec private layoutIncrementalWithBidi
         ({ entry.box with recomputed = false }, cache)
     | None, Some entry ->
         stats.cacheHits <- stats.cacheHits + 1
-        (entry.freshBox, cache)
+        (entry.box, cache)
     | None, None ->
         stats.layoutsComputed <- stats.layoutsComputed + 1
 
@@ -1588,7 +1608,6 @@ let rec private layoutIncrementalWithBidi
                 style = style; x = 0.0; y = 0.0; width = 0.0; height = 0.0
                 children = []; recomputed = true
             }
-            node.dirty <- false
             (box, cache)
 
         | TextNode rawTextContent ->
@@ -1627,8 +1646,7 @@ let rec private layoutIncrementalWithBidi
                 children = []; recomputed = true
             }
             // Cache stores with recomputed=false (for future cache hits)
-            let entry = cacheEntry box { box with recomputed = false } computedMap availWidth blockifyAsFlexGridItem ctx
-            node.dirty <- false
+            let entry = cacheEntry box computedMap parentComputed stylesheet availWidth blockifyAsFlexGridItem ctx
             (box, storeCacheEntry node.id entry cache)
 
         | ElementNode (tag, attrs, _, _) ->
@@ -1640,7 +1658,6 @@ let rec private layoutIncrementalWithBidi
                     style = style; x = 0.0; y = 0.0; width = 0.0; height = 0.0
                     children = []; recomputed = true
                 }
-                node.dirty <- false
                 (box, cache)
             else
 
@@ -1992,8 +2009,7 @@ let rec private layoutIncrementalWithBidi
                     style = style; x = 0.0; y = 0.0; width = 0.0; height = 0.0
                     children = allChildBoxes; recomputed = true
                 }
-                let entry = cacheEntry box (clearRecomputed box) computedMap availWidth blockifyAsFlexGridItem ctx
-                node.dirty <- false
+                let entry = cacheEntry box computedMap parentComputed stylesheet availWidth blockifyAsFlexGridItem ctx
                 (box, storeCacheEntry node.id entry cache)
             else
 
@@ -4863,7 +4879,9 @@ let rec private layoutIncrementalWithBidi
                                 | Some url, Some lookup ->
                                     match lookup url with
                                     | Some (imgW, imgH) when imgW > 0 && imgH > 0 -> Some (float imgW, float imgH)
-                                    | _ -> None
+                                    | _ ->
+                                        imagesAwaitingSize <- (node, url) :: imagesAwaitingSize
+                                        None
                                 | _ -> None
                         let contentH =
                             match ratio with
@@ -4946,9 +4964,39 @@ let rec private layoutIncrementalWithBidi
                 children = positionedBoxes; recomputed = true
             }
             // Cache stores with recomputed=false (for future cache hits)
-            let entry = cacheEntry box (clearRecomputed box) computedMap availWidth blockifyAsFlexGridItem ctx
-            node.dirty <- false
+            let entry = cacheEntry box computedMap parentComputed stylesheet availWidth blockifyAsFlexGridItem ctx
             (box, storeCacheEntry node.id entry cache)
+
+/// Lay out `node`, marking a changed subtree for the calls below it.
+and private layoutIncrementalWithBidi
+    (node: DomNode)
+    (availWidth: float)
+    (parentComputed: Map<string, Value>)
+    (stylesheet: StyleSheet)
+    (ctx: Units.Context)
+    (cache: LayoutCache)
+    (stats: LayoutStats)
+    (siblingCtx: Cascade.SiblingContext option)
+    (indexed: Cascade.IndexedStylesheet option)
+    (styleCache: Cascade.StyleCache option)
+    (ancestors: Dom.Element list)
+    (precedingSiblings: Dom.Element list)
+    (followingSiblings: Dom.Element list)
+    (ancestorSibCtxs: Cascade.SiblingContext option list)
+    (blockifyAsFlexGridItem: bool)
+    (bidiOverrideContext: (bool * string option) option) : MLayoutBox * LayoutCache =
+    let outer = styleInvalidated
+    // :has() lets a change below a node restyle the node, and so anything its selectors reach.
+    if node.dirty
+       || (docUsesHas && node.subtreeDirty)
+       || (docUsesSiblingSelectors && node.children |> List.exists (fun c -> c.dirty)) then
+        styleInvalidated <- true
+    let result =
+        layoutNodeInContext
+            node availWidth parentComputed stylesheet ctx cache stats siblingCtx indexed styleCache
+            ancestors precedingSiblings followingSiblings ancestorSibCtxs blockifyAsFlexGridItem bidiOverrideContext
+    styleInvalidated <- outer
+    result
 
 let layoutIncremental
     (node: DomNode)
@@ -4967,6 +5015,15 @@ let layoutIncremental
     (ancestorSibCtxs: Cascade.SiblingContext option list) : MLayoutBox * LayoutCache =
     if siblingCtx.IsNone && ancestors.IsEmpty && precedingSiblings.IsEmpty && followingSiblings.IsEmpty && ancestorSibCtxs.IsEmpty then
         docUsesDisplayContents <- Cascade.stylesheetUsesDisplayContents stylesheet
+    docUsesSiblingSelectors <- Cascade.stylesheetUsesSiblingSelectors stylesheet
+    docUsesHas <- Cascade.stylesheetUsesHas stylesheet
+    styleInvalidated <- false
+    let awaiting = imagesAwaitingSize
+    imagesAwaitingSize <- []
+    for (image, url) in awaiting do
+        match imageSizeLookup |> Option.bind (fun lookup -> lookup url) with
+        | Some _ -> MutableDom.markDirty image
+        | None -> imagesAwaitingSize <- (image, url) :: imagesAwaitingSize
     layoutPass <- layoutPass + 1
     layoutIncrementalWithBidi
         node availWidth parentComputed stylesheet ctx cache stats siblingCtx indexed styleCache
@@ -5031,6 +5088,7 @@ let layoutRoot
     let finalBox = positionAbsoluteElements layoutBox rootContainingBlock 0.0 0.0 viewportWidth viewportHeight
     let finalBox = { finalBox with height = max finalBox.height viewportHeight }
     animStyleOverrides <- Map.empty
+    MutableDom.clearFlags root
 
     (finalBox, newCache)
 
@@ -5089,6 +5147,7 @@ let layoutRootOptimized
     let finalBox = { finalBox with height = max finalBox.height viewportHeight }
     let absMs = phase()
     animStyleOverrides <- Map.empty
+    MutableDom.clearFlags root
 
     if traceProfile then
         let hits, misses, count = Cascade.styleCacheStats styleCache

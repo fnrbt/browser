@@ -166,6 +166,47 @@ let stylesheetUsesHas (stylesheet: StyleSheet) : bool =
             stylesheetUsesHasCache.[key] <- usesHas
             usesHas)
 
+let rec private selectorUsesSibling (selector: CssParser.Selector) : bool =
+    match selector with
+    | CssParser.Combined (left, combinator, right) ->
+        combinator = CssParser.AdjacentSibling || combinator = CssParser.GeneralSibling
+        || selectorUsesSibling left || selectorUsesSibling right
+    | CssParser.Compound (left, right) -> selectorUsesSibling left || selectorUsesSibling right
+    | CssParser.WithPseudoClass (inner, CssParser.Is selectors)
+    | CssParser.WithPseudoClass (inner, CssParser.Where selectors)
+    | CssParser.WithPseudoClass (inner, CssParser.Not selectors) ->
+        selectorUsesSibling inner || (selectors |> List.exists selectorUsesSibling)
+    | CssParser.WithPseudoClass (inner, _)
+    | CssParser.WithPseudoElement (inner, _)
+    | CssParser.WithAttribute (inner, _, _, _) -> selectorUsesSibling inner
+    | _ -> false
+
+let private computeStylesheetUsesSiblingSelectors (stylesheet: StyleSheet) : bool =
+    let rec itemUses item =
+        match item with
+        | CssParser.NormalRule rule -> rule.Selectors |> List.exists selectorUsesSibling
+        | CssParser.MediaRule rule -> rule.Items |> List.exists itemUses
+        | CssParser.SupportsRule rule -> rule.Items |> List.exists itemUses
+        | CssParser.LayerRule rule -> rule.Items |> List.exists itemUses
+        | CssParser.ContainerRule rule -> rule.Items |> List.exists itemUses
+        | CssParser.ScopeRule rule -> rule.Items |> List.exists itemUses
+        | _ -> false
+    stylesheet |> List.exists itemUses
+
+let private stylesheetUsesSiblingSelectorsCache =
+    System.Collections.Generic.Dictionary<obj, bool>(HashIdentity.Reference)
+
+/// Whether any selector has a + or ~ combinator.
+let stylesheetUsesSiblingSelectors (stylesheet: StyleSheet) : bool =
+    let key = box stylesheet
+    lock stylesheetUsesSiblingSelectorsCache (fun () ->
+        match stylesheetUsesSiblingSelectorsCache.TryGetValue key with
+        | true, uses -> uses
+        | false, _ ->
+            let uses = computeStylesheetUsesSiblingSelectors stylesheet
+            stylesheetUsesSiblingSelectorsCache.[key] <- uses
+            uses)
+
 let private rawDescriptorValue (v: Value) =
     match v with
     | Keyword s -> s.Trim().Trim('"').Trim('\'')

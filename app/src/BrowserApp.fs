@@ -1584,7 +1584,6 @@ let private markBridgeMutation (state: BrowserState) =
     let tab = getActiveTab state
     let prevStyles = snapshotTransitionStyles tab.LayoutBoxMap
     refreshInteractiveTree state
-    tab.LayoutCache <- Map.empty
     tab.ContentDirty <- true
     if not prevStyles.IsEmpty then
         tab.PendingTransitionSnapshot <- Some prevStyles
@@ -1631,7 +1630,6 @@ let private dispatchKeyToJs (state: BrowserState) (eventType: string) (key: stri
     | None -> None
     | Some _ ->
         BrowserDomBridge.dispatchKeyToJs eventType key ctrlDown shiftDown (fun () ->
-            tab.LayoutCache <- Map.empty
             tab.ContentDirty <- true)
 
 let private dispatchSimpleEventToJs (state: BrowserState) (targetNode: Browser.MutableDom.DomNode) (eventType: string) =
@@ -1640,7 +1638,6 @@ let private dispatchSimpleEventToJs (state: BrowserState) (targetNode: Browser.M
     | None -> ()
     | Some bridge ->
         ignore (BrowserDomBridge.dispatchHostEventToJs bridge targetNode eventType true false (fun () ->
-            tab.LayoutCache <- Map.empty
             tab.ContentDirty <- true))
 
 let private isTextInput (nodeId: Browser.MutableDom.NodeId) : bool =
@@ -1768,7 +1765,6 @@ let private dispatchFocusChangeToJs (state: BrowserState) (nextFocus: Browser.Mu
     | Some bridge ->
         tab.FocusedHandle <-
             BrowserDomBridge.dispatchFocusChangeToJs bridge tab.FocusedHandle nextFocus (fun () ->
-                tab.LayoutCache <- Map.empty
                 tab.ContentDirty <- true)
 
 let private pressKeyInPage (state: BrowserState) (key: string) : bool =
@@ -2800,7 +2796,6 @@ let private handleInput (state: BrowserState) (window: IWindow) (ev: InputEvent)
                 let prevStyles = snapshotTransitionStyles tab.LayoutBoxMap
                 let changed = Browser.InteractiveService.updateHoverState contentX contentY layoutRoot domRoot
                 if changed then
-                    tab.LayoutCache <- Map.empty
                     tab.ContentDirty <- true
                     if not prevStyles.IsEmpty then
                         tab.PendingTransitionSnapshot <- Some prevStyles
