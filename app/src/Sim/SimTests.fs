@@ -4972,6 +4972,22 @@ let private testPercentWidthInIntrinsicMeasureIsAuto () =
         | _ -> false, "boxes not found"
     )
 
+let private testSvgTitleEndTagCloses () =
+    test "parser: </title> closes an SVG <title>" (fun () ->
+        // vuejs.org's "Why Vue" link: everything after the icon's <title> ended up inside it.
+        let dom = Browser.HtmlParser.parse """<html><body><p><a><svg viewBox="0 0 1 1"><title>Play</title><path d="M0 0"></path></svg> Why</a><a class="g">Get</a></p></body></html>"""
+        let rec find (pred: Browser.Dom.Node -> bool) (n: Browser.Dom.Node) : Browser.Dom.Node option =
+            if pred n then Some n
+            else match n with Browser.Dom.Element (_, _, _, cs) -> cs |> List.tryPick (find pred) | _ -> None
+        let isTag t = function Browser.Dom.Element (tag, _, _, _) -> tag = t | _ -> false
+        match find (isTag "title") dom, find (isTag "p") dom with
+        | Some (Browser.Dom.Element (_, _, _, titleKids)), Some (Browser.Dom.Element (_, _, _, pKids)) ->
+            let titleOk = titleKids = [ Browser.Dom.Text "Play" ]
+            let linksInP = pKids |> List.filter (isTag "a") |> List.length
+            titleOk && linksInP = 2, sprintf "title=%A links in p=%d" titleKids linksInP
+        | _ -> false, "title or p not found"
+    )
+
 let private testTabSizeAffectsPreservedWhitespace () =
     test "tab-size affects preserved whitespace width" (fun () ->
         let widthFor tabSize =
@@ -7480,6 +7496,7 @@ let runAll () =
     testTabSizeAffectsPreservedWhitespace()
     testInlineBoxesUseDrawnWidths()
     testHyphenPiecesHaveNoGap()
+    testSvgTitleEndTagCloses()
     testPercentWidthInIntrinsicMeasureIsAuto()
     testCssUrlRewriteSkipsStrings()
     testBackgroundShorthandPositionOnly()

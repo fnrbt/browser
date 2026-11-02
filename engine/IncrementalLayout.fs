@@ -2539,7 +2539,8 @@ let rec private layoutNodeInContext
 
                 | Grid | InlineGrid ->
                     // CSS Grid layout — filter whitespace text nodes (like flex)
-                    let childList = allChildBoxes |> List.filter (fun c -> not (isWhitespaceOnly c))
+                    // Comments are not boxes, so not grid items (as for flex).
+                    let childList = allChildBoxes |> List.filter (fun c -> not (isWhitespaceOnly c) && c.tag <> "comment")
                     // Subgrid inherits parent gap if own gap not set
                     let useSubgridColumns = style.SubgridColumns && parentGridColumns.IsSome
                     let useSubgridRows = style.SubgridRows && parentGridRows.IsSome

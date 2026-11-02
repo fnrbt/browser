@@ -1176,8 +1176,14 @@ let rec private dispatch (b: Builder) (tok: Token) =
          | _ -> true)
     // Simplified foreign dispatch: only when current node is a foreign element and is NOT
     // an HTML/MathML integration point.
+    // At an integration point (SVG title / desc / foreignObject, MathML text) only start tags and
+    // characters take the HTML rules; an end tag still goes to the foreign-content rules, which is
+    // where </title> closes an SVG <title> (HTML §13.2.6 tree construction dispatcher). Sending it to
+    // the HTML rules ignored it, and everything after nested inside the <title>.
+    let htmlAtIntegrationPoint =
+        not (isNull acn) && foreignScope acn && (match tok with TOpenTag _ | TText _ -> true | _ -> false)
     let foreign =
-        b.Stack.Count > 0 && not (isNull acn) && acn.Ns <> HTML && not (foreignScope acn) &&
+        b.Stack.Count > 0 && not (isNull acn) && acn.Ns <> HTML && not htmlAtIntegrationPoint &&
         (match tok with TEof -> false | _ -> true)
     ignore useForeign
     if foreign then foreignContent b tok
