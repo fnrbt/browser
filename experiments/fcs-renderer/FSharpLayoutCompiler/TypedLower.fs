@@ -6608,6 +6608,7 @@ and private tryLowerTypedStaticMethod env (entity: string) (name: string) (args:
     | "System.Globalization.CultureInfo", "get_InvariantCulture", [] -> Some { Expr = intLit 0L; Shape = UnknownValue }
     | "Microsoft.FSharp.Core.Operators", "get_NaN", [] -> Some { Expr = floatLit nan; Shape = RawFloat64Value }
     | "Microsoft.FSharp.Core.Operators", "NaN", [] -> Some { Expr = floatLit nan; Shape = RawFloat64Value }
+    | "Microsoft.FSharp.Core.Operators", ("get_Infinity" | "Infinity"), [] -> Some { Expr = floatLit infinity; Shape = RawFloat64Value }
     | "System.Double", "Parse", (text :: _) when text.Shape = StringValue ->
         let raw = fsharpValueToRawFloat64BitsExpr text.Expr
         Some { Expr = raw; Shape = RawFloat64Value }
@@ -7024,6 +7025,18 @@ and private tryLowerTypedInstanceMethod env (receiver: LoweredExpr) (name: strin
     | "IndexOf", StringValue, [ needle; start ] ->
         Some { Expr = untagFromHiddenSlot "int64" (call "fsharp_string_index_of" [ receiver.Expr; charOrString needle; dwTaggedInt start.Expr ]); Shape = int32Shape }
     | "ToString", StringValue, [] -> Some receiver
+    // `x.ToString(CultureInfo.InvariantCulture)` on a float is .NET's "G" format, which differs
+    // from F#'s `string x` ("g", invariant) only in the case of the exponent letter: the rest of a
+    // number's text has no 'e' ("NaN", "Infinity", digits, '-', '.').
+    | "ToString", (FloatValue | RawFloat64Value), [ _ ]
+        when (match rawArgExprs |> List.map stripWrappers with
+              | [ Call(None, m, _, _, []) ] ->
+                  m.CompiledName = "get_InvariantCulture"
+                  && (m.DeclaringEntity |> Option.exists (fun e -> e.FullName = "System.Globalization.CultureInfo"))
+              | _ -> false) ->
+        match tryFSharpStringOfValue receiver with
+        | Some expr -> Some { Expr = call "fsharp_string_replace" [ expr; stringLit "e"; stringLit "E" ]; Shape = StringValue }
+        | None -> None
     | "ToString", _, [] ->
         match tryFSharpStringOfValue receiver with
         | Some expr -> Some { Expr = expr; Shape = StringValue }

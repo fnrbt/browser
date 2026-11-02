@@ -352,5 +352,8 @@ let stringOverloadsBench (iterations: int) : int64 =
         sum <- mix sum (int64 sorted.Count + (if sorted.Contains 2 then 13L else 0L))
         let part = Text.StringBuilder()
         part.Append("abcdef", 2, 3) |> ignore
+        for x in [ float i * 1.5; 1e20 * float i; -0.25 / float i; 1e-7; nan; infinity ] do
+            let text = x.ToString(Globalization.CultureInfo.InvariantCulture)
+            for c in text do sum <- mix sum (int64 c)
         sum <- mix sum (int64 (part.ToString()).[0] + int64 ("x-LIGHT-dark(".IndexOf("light-", 1, StringComparison.OrdinalIgnoreCase)))
     sum + int64 d.Count * 1000L
