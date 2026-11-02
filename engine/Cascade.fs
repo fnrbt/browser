@@ -559,11 +559,40 @@ let extractKeyframes (stylesheet: CssParser.StyleSheet) : Map<string, (float * C
 // ============================================================================
 
 /// Style cache for sharing identical Style records
+/// What an element's computed style is a function of, when it has no presentational attributes:
+/// its parent's computed style (by identity: equal ones are one object), its tag, its cascaded
+/// declarations, the unit context and the custom-property registrations (by identity).
+[<CustomEquality; NoComparison>]
+type ComputedStyleKey =
+    { Parent: Map<string, Value>
+      Registrations: Map<string, CustomPropertyRegistration>
+      Tag: string
+      Cascaded: Map<string, Value>
+      Context: Units.Context }
+    override this.Equals(other: obj) =
+        match other with
+        | :? ComputedStyleKey as o ->
+            obj.ReferenceEquals(this.Parent, o.Parent)
+            && obj.ReferenceEquals(this.Registrations, o.Registrations)
+            && this.Tag = o.Tag
+            && this.Context = o.Context
+            && this.Cascaded = o.Cascaded
+        | _ -> false
+    override this.GetHashCode() =
+        System.HashCode.Combine(
+            System.Runtime.CompilerServices.RuntimeHelpers.GetHashCode this.Parent,
+            this.Tag,
+            this.Cascaded.Count,
+            hash this.Context)
+
 /// Identical computed styles are one object: the first Map seen with a given content is kept and
 /// handed back for every later equal one, with its Style. Boxes and the layout cache hold computed
 /// Maps for every element, and most of them are equal.
 type StyleCache = {
     Cache: System.Collections.Generic.Dictionary<Map<string, Value> * Units.Context, Map<string, Value> * Style.Style>
+    /// Computed style and Style by what they are computed from, so an element whose inputs were
+    /// seen before skips inheritance and the lookup by its whole computed Map.
+    ByInputs: System.Collections.Generic.Dictionary<ComputedStyleKey, Map<string, Value> * Style.Style>
     mutable Hits: int
     mutable Misses: int
 }
@@ -571,6 +600,7 @@ type StyleCache = {
 let createStyleCache () : StyleCache =
     {
         Cache = System.Collections.Generic.Dictionary<Map<string, Value> * Units.Context, Map<string, Value> * Style.Style>()
+        ByInputs = System.Collections.Generic.Dictionary<ComputedStyleKey, Map<string, Value> * Style.Style>()
         Hits = 0
         Misses = 0
     }
@@ -599,6 +629,7 @@ let styleCacheStats (cache: StyleCache) =
 /// Clear the cache
 let styleCacheClear (cache: StyleCache) =
     cache.Cache.Clear()
+    cache.ByInputs.Clear()
     cache.Hits <- 0
     cache.Misses <- 0
 
@@ -3963,43 +3994,82 @@ let private registeredCustomFallback (registrations: Map<string, CustomPropertyR
     | Some reg -> reg.InitialValue
     | None -> None
 
-/// Apply inheritance and initial values
-let computeStyleWithRegistrations (ctx: Units.Context) (registrations: Map<string, CustomPropertyRegistration>) (cascaded: Map<string, Value>) (parentStyle: Map<string, Value>) (tagName: string) (elem: Element option) : Map<string, Value> =
-    // Start with initial values
-    let mutable style = initialValues
-
-    // Apply element-specific defaults (user-agent stylesheet)
-    style <- applyUADefaults tagName style
-
-    // Apply inherited properties from parent
+/// What an element takes from its parent before its own declarations: inherited properties,
+/// registered custom properties (inherited value or initial-value), and unregistered custom
+/// properties. Depends on the parent only, so it is built once per parent Map.
+let private inheritedLayer (registrations: Map<string, CustomPropertyRegistration>) (parentStyle: Map<string, Value>) : Map<string, Value> =
+    let mutable layer = Map.empty
     for KeyValue(prop, value) in parentStyle do
         if Set.contains prop inheritedProperties then
-            style <- Map.add prop value style
-
-    // Seed registered custom properties from either their inherited parent value or
-    // registration initial-value before unregistered custom properties inherit.
+            layer <- Map.add prop value layer
+    // Registered custom properties: the inherited parent value or the registration's
+    // initial-value, before unregistered custom properties inherit.
     for KeyValue(name, reg) in registrations do
         match Map.tryFind name parentStyle, reg.InitialValue with
-        | Some pv, _ when reg.Inherits -> style <- Map.add name pv style
-        | _, Some iv -> style <- Map.add name iv style
+        | Some pv, _ when reg.Inherits -> layer <- Map.add name pv layer
+        | _, Some iv -> layer <- Map.add name iv layer
         | _ -> ()
-
-    // Inherit custom properties (--*) from parent. Registered custom properties
-    // obey their own `inherits:` descriptor; unregistered custom properties inherit.
+    // Custom properties (--*) inherit, unless registered with inherits: false.
     for KeyValue(prop, value) in parentStyle do
         if prop.StartsWith("--") then
             match Map.tryFind prop registrations with
             | Some reg when not reg.Inherits -> ()
-            | _ ->
-                style <- Map.add prop value style
-
-    // Ensure non-inheriting registered props with no parent override still get
-    // their initial value after the generic custom-property inheritance pass.
+            | _ -> layer <- Map.add prop value layer
+    // A non-inheriting registered property with no value yet takes its initial-value.
     for KeyValue(name, reg) in registrations do
-        if not (Map.containsKey name style) then
+        if not (Map.containsKey name layer) then
             match reg.InitialValue with
-            | Some iv -> style <- Map.add name iv style
+            | Some iv -> layer <- Map.add name iv layer
             | None -> ()
+    layer
+
+let private uaBaseByTag = System.Collections.Generic.Dictionary<string, Map<string, Value>>()
+
+/// initialValues with the tag's UA defaults applied.
+let private uaBase (tagName: string) : Map<string, Value> =
+    lock uaBaseByTag (fun () ->
+        match uaBaseByTag.TryGetValue tagName with
+        | true, b -> b
+        | _ ->
+            let b = applyUADefaults tagName initialValues
+            uaBaseByTag.[tagName] <- b
+            b)
+
+/// Per parent Map (by identity; equal computed styles are one object) and registrations: the
+/// inherited layer, and the base per tag built on it. Every child of a parent shares them, so
+/// an element no longer copies its parent's custom properties (react.dev: about 970).
+let private inheritedBaseCache =
+    System.Collections.Generic.Dictionary<obj, obj * Map<string, Value> * System.Collections.Generic.Dictionary<string, Map<string, Value>>>(HashIdentity.Reference)
+
+let private inheritedBaseCacheLimit = 20000
+
+/// The computed style an element starts from: initial values, under its tag's UA defaults,
+/// under what it inherits from `parentStyle`. Same precedence as adding them in that order.
+let private inheritedBase (registrations: Map<string, CustomPropertyRegistration>) (parentStyle: Map<string, Value>) (tagName: string) : Map<string, Value> =
+    lock inheritedBaseCache (fun () ->
+        let (layer, byTag) =
+            match inheritedBaseCache.TryGetValue (box parentStyle) with
+            | true, (regs, layer, byTag) when obj.ReferenceEquals(regs, registrations) -> (layer, byTag)
+            | _ ->
+                if inheritedBaseCache.Count >= inheritedBaseCacheLimit then inheritedBaseCache.Clear()
+                let layer = inheritedLayer registrations parentStyle
+                let byTag = System.Collections.Generic.Dictionary<string, Map<string, Value>>()
+                inheritedBaseCache.[box parentStyle] <- (box registrations, layer, byTag)
+                (layer, byTag)
+        match byTag.TryGetValue tagName with
+        | true, b -> b
+        | _ ->
+            let mutable b = layer
+            for KeyValue(prop, value) in uaBase tagName do
+                if not (Map.containsKey prop layer) then
+                    b <- Map.add prop value b
+            byTag.[tagName] <- b
+            b)
+
+/// Apply inheritance and initial values
+let computeStyleWithRegistrations (ctx: Units.Context) (registrations: Map<string, CustomPropertyRegistration>) (cascaded: Map<string, Value>) (parentStyle: Map<string, Value>) (tagName: string) (elem: Element option) : Map<string, Value> =
+    // Initial values, under the UA defaults of the tag, under what the element inherits.
+    let mutable style = inheritedBase registrations parentStyle tagName
 
     // Apply presentational HTML attributes (lower priority than CSS)
     match elem with
@@ -6614,7 +6684,74 @@ let computePseudoElementStyle (ctx: Units.Context) (stylesheet: StyleSheet) (ele
         | Some Style.ContentNone | None -> None
         | Some _ -> Some style
 
+let private pseudoContentRulesCache =
+    System.Collections.Generic.Dictionary<obj, ((CssParser.PseudoElement * float * float * MediaEnvironment) * Map<SelectorKey, CssParser.Selector list>) list>(HashIdentity.Reference)
+
+/// The `pseudoElem` selectors of the rules that can give an element such a box (they declare
+/// `content`), by the key selector of their element part. Top-level and grouped rules alike.
+let private pseudoContentRules (indexed: IndexedStylesheet) (pseudoElem: CssParser.PseudoElement) (viewportWidth: float) (viewportHeight: float) =
+    let key = (pseudoElem, viewportWidth, viewportHeight, currentMediaEnvironment)
+    lock pseudoContentRulesCache (fun () ->
+        let built =
+            match pseudoContentRulesCache.TryGetValue (box indexed) with
+            | true, built -> built
+            | _ -> []
+        match built |> List.tryFind (fun (builtFor, _) -> builtFor = key) with
+        | Some (_, rules) -> rules
+        | None ->
+            let topLevel =
+                [ for KeyValue(_, rs) in indexed.ById do yield! rs
+                  for KeyValue(_, rs) in indexed.ByClass do yield! rs
+                  for KeyValue(_, rs) in indexed.ByTag do yield! rs
+                  yield! indexed.Universal ]
+                |> List.map (fun r -> r.Rule)
+            let grouped =
+                (groupedRuleIndexFor indexed viewportWidth viewportHeight 100000 1000).Rules
+                |> Array.toList |> List.map (fun r -> r.Rule)
+            let rules =
+                topLevel @ grouped
+                |> List.filter (fun rule ->
+                    rule.Declarations |> List.exists (fun d -> d.Property = "content")
+                    && rule.Selectors |> List.exists (function
+                        | WithPseudoElement (_, pe) -> pe = pseudoElem
+                        | _ -> false))
+                |> List.collect (fun rule ->
+                    rule.Selectors |> List.filter (function
+                        | WithPseudoElement (_, pe) -> pe = pseudoElem
+                        | _ -> false))
+                |> List.distinct
+                |> List.fold (fun (byKey: Map<SelectorKey, CssParser.Selector list>) selector ->
+                    getSelectorKeys selector
+                    |> List.fold (fun acc key ->
+                        Map.add key (selector :: (Map.tryFind key acc |> Option.defaultValue [])) acc) byKey) Map.empty
+            // One entry per pseudo-element and environment; a few at most.
+            pseudoContentRulesCache.[box indexed] <- (key, rules) :: List.truncate 7 built
+            rules)
+
 let computePseudoElementStyleIndexed (ctx: Units.Context) (indexed: IndexedStylesheet) (elem: Element) (parentComputed: Map<string, Value>) (pseudoElem: CssParser.PseudoElement) : Style.Style option =
+    // No box without a `content` declaration (it does not inherit; its initial value, `normal`,
+    // generates nothing): when no rule that declares it can match, there is nothing to collect.
+    let canHaveContent =
+        let byKey = pseudoContentRules indexed pseudoElem ctx.ViewportWidth ctx.ViewportHeight
+        if byKey.IsEmpty then false
+        else
+            let keys =
+                [ yield UniversalKey
+                  yield TagKey (Dom.Node.tagName elem)
+                  match htmlAttr "id" elem with
+                  | Some id -> yield IdKey id
+                  | None -> ()
+                  match htmlAttr "class" elem with
+                  | Some cls -> for c in cls.Split([| ' ' |], System.StringSplitOptions.RemoveEmptyEntries) do yield ClassKey c
+                  | None -> () ]
+            keys |> List.exists (fun key ->
+                match Map.tryFind key byKey with
+                | Some selectors ->
+                    selectors |> List.exists (function
+                        | WithPseudoElement (baseSelector, _) -> baseMatches elem baseSelector
+                        | _ -> false)
+                | None -> false)
+    if not canHaveContent then None else
     let itemOrderStride = 100000
     let ruleOrderStride = 1000
     let collectRuleDecls orderBase (rule: CssParser.Rule) =
@@ -6685,7 +6822,7 @@ let computePseudoElementStyleIndexed (ctx: Units.Context) (indexed: IndexedStyle
             (fun _ orderBase rule -> collectRuleDecls orderBase rule)
     let pseudoDecls = normalDecls @ groupedDecls
 
-    if List.isEmpty pseudoDecls then
+    if not (pseudoDecls |> List.exists (fun d -> d.Property = "content")) then
         None
     else
         let cascaded = cascade pseudoDecls
@@ -6723,7 +6860,30 @@ let computeElementStyleIndexedResolved (ctx: Units.Context) (indexed: IndexedSty
     (style, computed)
 
 /// Compute style with indexed matching and style caching
+let private presentationalAttributeNames =
+    [ "align"; "bgcolor"; "border"; "cellpadding"; "cellspacing"; "height"; "type"; "valign"; "width" ]
+
 let computeElementStyleIndexedCached (ctx: Units.Context) (indexed: IndexedStylesheet) (elem: Element) (parentComputed: Map<string, Value>) (interactiveState: MutableDom.InteractiveState option) (siblingCtx: SiblingContext option) (matchCtx: MatchContext option) (cache: StyleCache) (containers: ContainerInfo list) : Style.Style * Map<string, Value> =
-    let computed = computeElementStyleIndexed ctx indexed elem parentComputed interactiveState siblingCtx matchCtx containers
-    let (shared, style) = styleCacheIntern cache ctx computed (fun () -> valueToStyle ctx computed)
+    // The steps of computeElementStyleIndexed, with the inheritance step looked up by its inputs.
+    let sheetDecls = matchRulesIndexed indexed elem interactiveState siblingCtx matchCtx ctx.ViewportWidth ctx.ViewportHeight containers
+    let cascaded = cascade (sheetDecls @ getInlineStyle elem)
+    let tagName = Dom.Node.tagName elem
+    let computeShared () =
+        let computed =
+            computeStyleWithRegistrations ctx indexed.CustomProperties cascaded parentComputed tagName (Some elem)
+            |> canonicalizeLineHeight ctx
+        styleCacheIntern cache ctx computed (fun () -> valueToStyle ctx computed)
+    let (shared, style) =
+        // Presentational attributes are also an input; such elements are computed every time.
+        if presentationalAttributeNames |> List.exists (fun name -> (htmlAttr name elem).IsSome) then computeShared ()
+        else
+            let key =
+                { Parent = parentComputed; Registrations = indexed.CustomProperties; Tag = tagName
+                  Cascaded = cascaded; Context = ctx }
+            match cache.ByInputs.TryGetValue key with
+            | true, result -> result
+            | _ ->
+                let result = computeShared ()
+                cache.ByInputs.[key] <- result
+                result
     (style, shared)
