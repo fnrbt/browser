@@ -50,8 +50,8 @@ Work status, open branches and the queue of known bugs: `docs/STATUS.md`.
   A change must not lower any of these. Known failures: 3 DOM fixtures for surface the thin DOM dropped
   (TextEncoder & co, getComputedStyle property access, canvas 2D); 2 named-write IC counter tests.
 - JS runtime only: `-- --jsruntime-test` (434/436). Await: `-- --await-deferred-body-test` (16), `-- --await-behaviour-test` (23).
-- Suspension conformance (generators, async, finally, ordinary JS): `-- --suspend-conformance-test` — 857 cases checked against Node
-  (`tools/suspend-conformance-oracle.sh`). Baseline 2026-10-21: pass=813 xfail=44 skipped=0, exit 0, about 20 s. Cases of category
+- Suspension conformance (generators, async, finally, ordinary JS): `-- --suspend-conformance-test` — 861 cases checked against Node
+  (`tools/suspend-conformance-oracle.sh`). Baseline 2026-11-02: pass=817 xfail=44 skipped=0, exit 0, about 20 s. Cases of category
   `gc-stress` run with a collection every 4 KB and poisoning in the ordinary gate; before each of them the gate releases the globals
   earlier cases created (every stress collection copies the whole live set). `JS_B4_SUSPEND_GC_STRESS=1` forces a collection at every
   suspend and resume. An xfail that starts passing fails the gate until its xfail mark is removed; see `docs/SUSPENSION-DESIGN.md`.
@@ -59,7 +59,7 @@ Work status, open branches and the queue of known bugs: `docs/STATUS.md`.
   has no entry, `JS_RUNTIME_IMAGE_STATS=1` prints the count at capture; a case must not add one).
 - Tiers: page JS and every `--jsruntime-test` test run on the baseline tier. The HL/CPS tier compiles the runtime (QuoteLang) and
   is exercised for JS only by `SUSPEND_TIER=hl -- --suspend-conformance-test` (each case proved HL-compiled from the compile log;
-  expectations in `HlTierExpectations`: pass=399 xfail=453 skipped=5, exit 0, about 60 s). Generators and async functions are
+  expectations in `HlTierExpectations`: pass=403 xfail=453 skipped=5, exit 0, about 60 s). Generators and async functions are
   baseline-only: the HL front-end rejects them ("suspendable function on HL tier: unsupported").
 - GC stress gate: `tools/gc-stress-gate.sh [interval]` (default 4096, about 5.5 minutes; 16384 about 2, 65536 about 1.5).
   It makes sure a runtime snapshot exists WITHOUT the knob, then runs the conformance gate (`SUSPEND_RESET=1`) and
@@ -67,16 +67,19 @@ Work status, open branches and the queue of known bugs: `docs/STATUS.md`.
   (the evacuated semispace is overwritten after every collection). Exit 0 = conformance identical to the unstressed gate and
   jsruntime with no failure other than the IC warm-up counter tests with the right value (the two named-write ones always;
   at 8192 and below also the computed-write one, because a collection empties every inline cache).
-  Green at 4096, 8192, 16384, 32768 and 65536 with poisoning (2026-10-04; 4, 3, 2.5, 2, 2 minutes).
-  KNOWN RED at 2048: jsruntime `strict v4 Symbol runtime stays jit-owned` reports 1 own symbol instead of 2 - a user
-  Symbol used as a property key becomes the string "@@s<heap offset of the symbol>" (js/Runtime/BuiltinRegistry.fs,
-  symbol_to_key and the tag-5 branch of the key conversion), and the collector moves the symbol: after a collection the
-  same symbol is a different key. Not a stress artifact (any page that keeps a Symbol-keyed property across a collection);
-  not fixed. 1024 was not re-run after this. Cold start (JS_SNAPSHOT_AUTO=0) passes in trap mode at 256 and at 1.
+  Green at 4096, 16384 and 65536 with poisoning (2026-11-02; 4, 3, 2 minutes).
+  RED at 2048, also before the GC gap work (90f8efca): conformance `function-length-with-defaults-and-rest` and jsruntime
+  `Map backed module registration stores derived class expression` fail with "Cannot read properties of undefined"; in
+  trap mode a stale callee reaches `fn_apply` from `JS_b4_compileCallFromStackWord`, an object allocated just past the
+  runtime image. The script's own try/catch does not catch it, and it needs the first collection near program start (for a
+  730-byte script any interval from about 2168 up to the size where the first collection comes later). Not found: none of
+  the statements of the case fails alone. Symbol keys are not involved (`strict v4 Symbol runtime stays jit-owned` passes).
 - DOM leg: `tools/gc-stress-dom-gate.sh [interval]` (default 65536, about 2.5 minutes; 4096 about 4) runs
   `--dombridge-surface-test`, `--dombridge-network-test`, `--chrome-jsruntime-test` and `--dom-fixture-test` without the
   knob and with `JS_GC_STRESS` + poisoning and compares the PASS / FAIL lines one by one (these suites have known failures:
-  the gate is the difference). Green at 65536 and 4096. `CHROME_TEST_FILTER=<substring>` runs one test of such a suite.
+  the gate is the difference). Green at 65536. At 4096 one difference, also on master before the GC gap work (90f8efca), in two suites:
+  `Scheduler-style timer callback drains hot job records within budget` gets the right values but exceeds its inline-cache
+  slow-path bound (`icSlow < 512`; a collection empties every inline cache). `CHROME_TEST_FILTER=<substring>` runs one test of such a suite.
   NEVER let the first run after a build be a stressed one: the snapshot is keyed on the sources and on the module version ids
   of every assembly in the application directory (js/Runtime/Snapshot.fs, binaryIdentity: a rebuild of any assembly
   invalidates it), so that run would build it
@@ -95,7 +98,7 @@ Work status, open branches and the queue of known bugs: `docs/STATUS.md`.
   collection it points at some other live object: "the slot holds another object"); for those, check the value against the
   current semispace at the store. `JS_GC_REMAT_DUMP=<function>` prints a builtin's LowIR one node per line with what the
   safepoint passes classified; `JS_GC_ROOT_TRACE_FUNC=<function>` prints the roots at each of its safepoints.
-- Small-heap gate: `tools/gc-small-heap-gate.sh` (7 scripts, 4 MB heap via `JS_HEAP_SIZE_MB=4`, cold start each, about 8
+- Small-heap gate: `tools/gc-small-heap-gate.sh` (11 scripts, 4 MB heap via `JS_HEAP_SIZE_MB=4`, cold start each, about 8
   minutes). A full nursery must collect at every allocation site. A single allocation larger than the heap can hold (an
   array, a long string: AllocBytes) throws a catchable RangeError; live data that does not fit in a semispace, or an
   unchecked object that ran past the semispace, ends the process with `FATAL: JS heap out of memory: ...` (exit 134, the
@@ -150,8 +153,9 @@ Work status, open branches and the queue of known bugs: `docs/STATUS.md`.
     is registered no-GC.
   * Hand-assembled adapters (js/Compile/Compile.fs): "GC roots of the hand-assembled JS-call adapters". By convention: a JS
     value is read from the frame after the last call, never carried across one in a register or plain stack slot.
-  * Managed code: a JS value held across a call into JIT code must sit in the native root table
-    (`Js.Runtime.Roots.pushTemporaryRoots`). By convention - except runtime initialization: the managed bootstrap
+  * Managed code: a JS value held across a call into JIT code, or into the compiler (getting a thunk can compile it), must
+    sit in the native root table: `Js.Runtime.Roots.withRoots values (fun rooted -> ...)`, where `rooted i` reads the
+    current value; a copy taken out of the scope is a plain number again. By convention - except runtime initialization: the managed bootstrap
     (js/Runtime/ObjectDef.fs) keeps every object it creates in F# locals between its calls into JIT thunks, so
     `ensureJitInitialized` runs inside `Builtins.withNoCollection`: the stress knob does not lower the allocation limit in the
     scope and a collection requested inside it ends the process (`FATAL: ... no-collection scope`). Do not use the scope for
@@ -167,27 +171,11 @@ Work status, open branches and the queue of known bugs: `docs/STATUS.md`.
     expandos live in a plain object (null prototype) in the expando slot after its bytecode; internal properties
     (`JsHeap.internalGet` / `internalSet`: the index tables of a Map / Set with 8 keys or more) in the object's own dyn map.
     Symbol keys are `@@s<id>`: the id comes from `symbol_alloc` (a counter in a context slot), never from an address.
-- GC gaps status (branch `gc-gaps`, 2026-10-21):
-  1. HL `proto-method-read-on-fresh-objects-across-collections` segfault: fixed (6e5a4461; safepoint root sets were taken by
-     position and the code generator reaches safepoints in another order than the pre-pass). Case un-skipped, with
-     `operators-with-values-on-the-eval-stack`; `keyword-named-methods-and-properties` is an HL xfail (wrong value).
-  2. LowJsOp slow paths and IC accessor path: fixed (18d7e76a; the inline-cache read is the monomorphic one plus the
-     JIT path's slow-path call, both call the getter / proxy trap through icAccessorCall).
-  3. Unchecked unbounded allocPtr builders (js_add_value_to_string array stringification, object / property-array growth
-     in BuiltinRegistry.fs; also objSetNamedObjectPropEnsureCapacity in Builtins.fs, which bumps the context's allocation
-     pointer with no check at all, for the global object without a size bound): not started. A QuoteLang `allocBytes`
-     (AllocBytes: checked, collects, checks the real end) and a two-pass length for the array stringification are the
-     intended fix.
-  4. Dyn-prop side table: not started. Its users: RegExp expandos (obj_set_by_val / obj_get_by_name, heap tag 6),
-     JsHeap.internalGet / internalSet = the string / object index tables of every Map / Set with 8 keys or more
-     (CollectionRuntime.collIndexTable: dyn-prop=367 after the conformance run), and three global-object fallbacks that
-     never find an entry. Intended fix: an expando slot after a RegExp's bytecode (a plain object with a null prototype;
-     its dyn map holds the properties), internal properties in the object's own dyn map, the table deleted.
-  5. Managed code holding JS values across JIT calls: not started.
-  Last gates, on the branch rebased onto edabba8e (18d7e76a + the status commits): conformance total=857 pass=813
-  xfail=44 exit 0; HL pass=399 xfail=453 skipped=5 exit 0; --test sim 259/262, chrome 51/51, dom-fixture 10/13, storage
-  44/44, jsruntime 434/436; gc-stress-gate 4096 and 16384 status=0; gc-stress-dom-gate (65536) status=0; test-cps exit 0.
-  Not run on the branch: stress 65536, small-heap gate, FCS sweep, browse.
+- Gates on branch `gc-gaps-2` (2026-11-02): conformance total=861 pass=817 xfail=44; HL pass=403 xfail=453 skipped=5;
+  --test sim 259/262, chrome 51/51, dom-fixture 10/13, storage 44/44, jsruntime 434/436; stress gate 4096, 16384, 65536
+  status=0; DOM leg 65536 status=0 (4096: see the DOM leg); small-heap 11/11; test-cps 0 FAIL; FCS sweep rows=155 WRONG=0; --browse
+  lobste.rs and react.dev without script errors. Trap mode (cold start, 4096): --dom-fixture-test, --dombridge-surface-test
+  and --browse lobste.rs without a fault.
 - FCS (F# through the JIT backend): `experiments/fcs-renderer/sweep.sh` — must report 0 WRONG.
   `experiments/fcs-renderer/repr-table.sh` breaks the `repr` rows down per (integer type, container): 304 cells, all `ok`.
   The backend is generic: F#-specific builtins, inline emitters and optimizer passes live in `compiler/FSharp/` and

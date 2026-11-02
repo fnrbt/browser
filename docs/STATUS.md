@@ -10,9 +10,10 @@ wherever they differ. The collector measurement, FCS text throughput and the FCS
 ## Where each area stands
 
 - **GC** (CLAUDE.md, GC section). Gaps 3 (unchecked allocation builders) and 4 (the dyn-prop side table, deleted) are
-  closed; symbol keys use an id, not an address. Managed code holding JS values across JIT calls has one helper,
-  `Js.Runtime.Roots.withRoots`. The stress gate is green at 4096 and up. At 2048 and below one bug remains, also on
-  master before this work: see the queue.
+  closed; symbol keys already used an id, not an address (the 2048 note about them was stale). Managed code holding JS
+  values across JIT calls has one helper, `Js.Runtime.Roots.withRoots`; trap mode at 4096 (cold start) on the DOM fixture
+  and surface suites and on a lobste.rs browse finds no other site. Stress gate green at 4096, 16384, 65536; DOM leg green
+  at 65536. 2048 and the DOM leg at 4096 fail as they did before this work: see the queue.
 - **JS engine cleanup** (`docs/ENV-FLAGS.md`, Status section). The engine reads 250 environment flags, down from 370.
   Dead IR kinds, the contification pass, orphaned modules and microbenchmark instrumentation are deleted.
   Remaining: registered builtins nothing calls, and the 2026-05-26..06-08 special cases (DOM selector caches, custom-element caches, string-add fast paths) not yet reviewed.
@@ -32,9 +33,14 @@ wherever they differ. The collector measurement, FCS text throughput and the FCS
 ## Queue (known bugs and next work, roughly by priority)
 
 1. GC: make the collector generational (top priority, branch `gc-generational`; see docs/GC-RENDERING-MEASUREMENT.md).
-   At stress 2048: `function-length-with-defaults-and-rest` (conformance) and `Map backed module registration stores
-   derived class expression` (jsruntime) fail with `Cannot read properties of undefined`, in trap mode a stale callee in
-   `fn_apply`.
+   Found and not fixed (all also on master before the gap work):
+   - stress 2048: `function-length-with-defaults-and-rest` and `Map backed module registration stores derived class
+     expression` fail with `Cannot read properties of undefined`; trap mode: a stale callee in `fn_apply` (CLAUDE.md).
+   - DOM leg at 4096: `Scheduler-style timer callback drains hot job records within budget` exceeds `icSlow < 512`.
+   - `js_add_slow_runtime` holds `pa` (a JS value) across `coerce_toPrimitive b`, which can call user code that collects.
+   - `o[array] = v` stores under the key "" (and `Object.keys` of `{[[1,'b',true]]: 1}` is `[""]`, not `["1,b,true"]`).
+   - Bounded raw bumps kept on purpose (their callers do not expect a collection): an object's first dyn map, a function's
+     lazy `.prototype`. Hundreds in a row with no checked allocation between them eat into the 64 KB reserve.
 2. FCS: decide `Regex` / `Stopwatch` on the typed leg (the two refused rows); hash-table `Dictionary` / `HashSet`,
    balanced-tree `Set` / `Map`.
 3. Cleanup: the remaining items in docs/ENV-FLAGS.md Status; `__forceMinorGC` is matched by name in BaselineV4.fs
