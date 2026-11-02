@@ -5062,6 +5062,24 @@ let private testInheritedEmFontSizeDoesNotCompound () =
         sprintf "title=%A pct=%A (expect 28.8 and 24)" (sizeOf "title") (sizeOf "pct")
     )
 
+let private testTransparentBorderColorDrawsNothing () =
+    test "border-color: transparent (also through var()) keeps the width and draws no colour" (fun () ->
+        // Wikipedia's quiet buttons: border: 1px solid; border-color: var(--border-color-transparent, transparent)
+        // with --border-color-transparent: transparent drew a frame in the text colour.
+        let html = """<html><head><style>:root { --clear: transparent; } body { margin: 0; color: rgb(64, 66, 68); }
+            .b { display: inline-block; width: 40px; height: 20px; border-width: 1px; border-style: solid; }
+            #v { border-color: var(--clear, transparent); } #k { border-color: transparent; } #c { border-color: rgba(1, 2, 3, 0); } #t { }
+            </style></head><body><div class="b" id="v"></div><div class="b" id="k"></div><div class="b" id="c"></div><div class="b" id="t"></div></body></html>"""
+        let root = layoutFor html 800.0
+        let rec find (id: string) (b: Browser.IncrementalLayout.MLayoutBox) : Browser.IncrementalLayout.MLayoutBox option =
+            if b.attrs.TryFind "id" = Some id then Some b else b.children |> List.tryPick (find id)
+        let border id = find id root |> Option.map (fun b -> b.style.BoxModel.Border.Top)
+        let clear id = match border id with Some bt -> bt.Width = 1.0 && bt.Color.A = 0uy | None -> false
+        let textColored = match border "t" with Some bt -> bt.Color.R = 64uy && bt.Color.A = 255uy | None -> false
+        clear "v" && clear "k" && clear "c" && textColored,
+        sprintf "v=%A k=%A c=%A t=%A" (border "v") (border "k") (border "c") (border "t")
+    )
+
 let private testSvgGroupClipPathIsRestored () =
     test "paint: an SVG <g clip-path> restores its clip" (fun () ->
         // Wikipedia's wordmark: <g clip-path="url(#a)"> ... <defs><clipPath id="a">...</clipPath></defs>
@@ -7582,6 +7600,7 @@ let runAll () =
     testHyphenPiecesHaveNoGap()
     testSvgGroupClipPathIsRestored()
     testInheritedEmFontSizeDoesNotCompound()
+    testTransparentBorderColorDrawsNothing()
     testRealTableDeepInsideDoesNotTableTheAncestors()
     testFlexFractionSizesShrinkToFitRow()
     testSvgTitleEndTagCloses()

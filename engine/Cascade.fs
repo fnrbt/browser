@@ -3688,10 +3688,10 @@ let initialValues = Map.ofList [
     "border-right-style", Keyword "none"
     "border-bottom-style", Keyword "none"
     "border-left-style", Keyword "none"
-    "border-top-color", Color (0uy, 0uy, 0uy, 255uy)
-    "border-right-color", Color (0uy, 0uy, 0uy, 255uy)
-    "border-bottom-color", Color (0uy, 0uy, 0uy, 255uy)
-    "border-left-color", Color (0uy, 0uy, 0uy, 255uy)
+    "border-top-color", CurrentColor
+    "border-right-color", CurrentColor
+    "border-bottom-color", CurrentColor
+    "border-left-color", CurrentColor
     "border-radius", Length (0.0, "px")
     "border-top-left-radius", Length (0.0, "px")
     "border-top-right-radius", Length (0.0, "px")
@@ -4879,9 +4879,24 @@ let valueToStyle (ctx: Units.Context) (computed: Map<string, Value>) : Style.Sty
             match style with
             | BoxModel.NoBorder | BoxModel.Hidden -> 0.0
             | _ -> get widthKey |> parseBorderWidth |> Option.defaultValue 3.0
+        // parseColor reads transparent as "no colour" (None); a border then keeps its width and
+        // draws nothing, it does not fall back to currentColor (Wikipedia's quiet buttons:
+        // border-color: var(--border-color-transparent, transparent) drew a grey frame).
+        let isTransparent (v: Value) =
+            match v with
+            | Color (_, _, _, a) -> a = 0uy
+            | Keyword kw -> kw.ToLowerInvariant() = "transparent"
+            | _ -> false
         { Width = width
           Style = style
-          Color = get colorKey |> Option.bind (parseColorWithCurrent textColor) |> Option.defaultValue textColor }
+          Color =
+            match get colorKey with
+            | None -> textColor
+            | Some v ->
+                match parseColorWithCurrent textColor v with
+                | Some c -> c
+                | None when isTransparent v -> DrawOp.Color.rgba 0uy 0uy 0uy 0uy
+                | None -> textColor }
 
     let border : BoxModel.Sides<BoxModel.Border> = {
         Top = mkBorder "border-top-width" "border-top-style" "border-top-color"
