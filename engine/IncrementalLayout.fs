@@ -1048,7 +1048,11 @@ let buildLineBoxesWithFloatsAndLast
                 // Forced line break. An otherwise-empty <br> line still reserves a
                 // line-height's worth of space (BrAscent/BrDefaultHeight).
                 let defaultH = child.style.FontSize * (child.style.LineHeight |> Option.defaultValue 1.15)
-                Some { TextLayout.breakItem 0.0 0.0 0.0 (TextRun ("", child.style, 0.0, 0.0, childBaseline, child.nodeId)) with
+                // The break stays in the output as a zero-size br box, so laying the line boxes out
+                // again (a table cell at its column width) breaks there again: Wikipedia's
+                // "Level 1<sup>[2]</sup><br>November 9, 2018" lost its break in the infobox.
+                let brBox = { child with tag = "br"; text = None; width = 0.0; height = 0.0; children = []; style = { child.style with Display = Inline } }
+                Some { TextLayout.breakItem 0.0 0.0 0.0 (InlineElement (brBox, childBaseline)) with
                          IsBr = true; BrAscent = textBaseline child.style; BrDefaultHeight = defaultH }
             elif child.tag = "text" && childWidth = 0.0 && leadingSpace > 0.0 then
                 // Whitespace-only text node that collapsed to zero width: keep it as a

@@ -5039,6 +5039,20 @@ let private testRealTableDeepInsideDoesNotTableTheAncestors () =
         | _ -> false, "boxes not found"
     )
 
+/// Layout under the real UA stylesheet (layoutFor puts its own defaults on body and has no UA
+/// sheet, so e.g. a <br> is not the inline element it is in a page).
+let private layoutWithUaSheet (html: string) (width: float) =
+    let dom = Browser.HtmlParser.parse html
+    let root = Browser.MutableDom.fromDomNode (Browser.MutableDom.createFactory()) dom
+    let css = Browser.UserAgentCss.css + "\n" + (Browser.IframeLoader.extractStyleText dom |> String.concat "\n")
+    let sheet = Browser.CssParser.parse css
+    let stats = Browser.IncrementalLayout.createStats()
+    let (box, _) =
+        Browser.IncrementalLayout.layoutIncremental
+            root width Map.empty sheet Browser.Units.Context.defaults Map.empty stats None
+            (Some (Browser.Cascade.indexStylesheet sheet)) (Some (Browser.Cascade.createStyleCache ())) [] [] [] []
+    box
+
 let private testInheritedEmFontSizeDoesNotCompound () =
     test "font-size: an inherited em / % size is the parent's absolute size, not re-resolved" (fun () ->
         // Wikipedia's title: .mw-body h1 { font-size: 1.8em } around <span><span>Flexbox</span></span>
@@ -5505,6 +5519,26 @@ let private testNoBreakSpaceInASpanIsNotCollapsible () =
         // Each piece starts where the previous one ends.
         let touching = pieces |> List.pairwise |> List.forall (fun ((x1, w1, _), (x2, _, _)) -> abs (x2 - (x1 + w1)) < 0.6)
         pieces.Length = 5 && touching, sprintf "%A" pieces
+    )
+
+let private testBrSurvivesTableCellRelayout () =
+    test "a <br> in a table cell still breaks after the cell is laid out at its column width" (fun () ->
+        // Wikipedia's infobox: Level 1<sup>[2]</sup><br>November 9, 2018 lost its break.
+        let html = """<html><head><style>body { margin: 0; font-family: sans-serif; font-size: 16px; }</style></head>
+            <body><table><tr><td>a</td><td id="c">Level 1<sup>[2]</sup><br>November 9, 2018</td></tr></table></body></html>"""
+        let root = layoutWithUaSheet html 600.0
+        let texts = ResizeArray<string * float>()
+        let rec walk (oy: float) (b: Browser.IncrementalLayout.MLayoutBox) =
+            let y = oy + b.y
+            match b.tag, b.text with
+            | "text", Some t when t.Trim() <> "" -> texts.Add((t.Trim(), y))
+            | _ -> ()
+            for c in b.children do walk y c
+        walk 0.0 root
+        let yOf (word: string) = texts |> Seq.tryFind (fun (t, _) -> t.StartsWith word) |> Option.map snd
+        match yOf "Level", yOf "November" with
+        | Some ly, Some ny -> ny > ly + 5.0, sprintf "Level y=%.1f November y=%.1f" ly ny
+        | _ -> false, sprintf "texts=%A" (List.ofSeq texts)
     )
 
 let private testSvgGroupClipPathIsRestored () =
@@ -8049,6 +8083,7 @@ let runAll () =
     testGridColumnByLineName()
     testAutoTableFitsTheAvailableWidth()
     testNoBreakSpaceInASpanIsNotCollapsible()
+    testBrSurvivesTableCellRelayout()
     testRealTableDeepInsideDoesNotTableTheAncestors()
     testFlexFractionSizesShrinkToFitRow()
     testSvgTitleEndTagCloses()
