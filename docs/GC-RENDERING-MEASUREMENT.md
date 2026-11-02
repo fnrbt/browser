@@ -84,6 +84,30 @@ Where the bytes go:
 - **JS is small on these pages**: 0.13 MiB live on lobste.rs, 1.2 on react.dev, 0.15 on Wikipedia. It allocated 0.3 to
   4 MB during the load. JS-heavy applications were not measured.
 
+### After the layout-cache and style-sharing fixes
+
+Branch `render-fixes`, 2026-11-02, same census (`run-census.sh`, .NET build, same model). The fixes: the layout cache
+hits in the app and keeps the computed box instead of a copy of its subtree; equal computed styles are one `Map`;
+an element starts from an inherited base shared per parent; `::before` / `::after` and `:is()` stop creating a box
+for every element on react.dev. Raw data: `experiments/gc-measure/data/after-render-fixes/`.
+
+| Page | VM MiB before | VM MiB after | Layout cache MiB before → after | Cache boxes per tree box before → after | `Map` entries in the layout tree before → after |
+|---|---:|---:|---:|---:|---:|
+| lobste.rs | 9.1 | 2.3 | 5.3 → 0.8 | 9.1 → 2.3 | 80,579 → 6,709 |
+| react.dev | 21.7 | 10.0 | 11.5 → 4.4 | 18.2 → 3.1 | 202,983 → 54,533 |
+| Wikipedia, World War II | 270.6 | 42.5 | 167.9 → 23.0 | 14.2 → 2.6 | 2,770,779 → 64,651 |
+
+One pass, median time and .NET bytes allocated on the engine thread, before → after:
+
+| Page | Full relayout | Restyle 1 node | Restyle 20 nodes | Scroll repaint |
+|---|---|---|---|---|
+| lobste.rs | 524 ms, 522 MB → 256 ms, 121 MB | 563 ms, 522 MB → 222 ms, 120 MB | 546 ms → 218 ms | 11 ms → 15 ms |
+| react.dev | 32.8 s, 27.3 GB → 2.6 s, 2.2 GB | 34.0 s, 27.2 GB → 0.73 s, 0.76 GB | 35.7 s → 2.0 s | 0.58 s → 0.65 s |
+| Wikipedia | 68.7 s, 50.3 GB → 14.0 s, 10.8 GB | 59.0 s, 47.6 GB → 3.8 s, 4.0 GB | 58.4 s → 6.2 s | 3.2 s → 3.4 s |
+
+lobste.rs restyles still cost about a full pass. Its style sheet has `:has()` rules; why a one-node change there still
+reaches most of the page was not investigated. "VM" counts as before (DOM, style sheet, layout tree, layout cache, box map, display list).
+
 ## 2. Collection cost
 
 ### Pause against live set: the current copier
