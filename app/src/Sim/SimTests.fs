@@ -4924,6 +4924,27 @@ let private testAutoTableCellCountsLeadingSpaceOfText () =
         | _ -> false, "cell or paren not found"
     )
 
+let private testBackgroundShorthandPositionOnly () =
+    test "background shorthand of a position resets the color to transparent" (fun () ->
+        let sheet = Browser.CssParser.parse ".b { background: red; } .b { background: 0 0; } .c { background: #00f no-repeat 10px 5px; }"
+        let styleOf cls =
+            let elem = Browser.Dom.Element ("div", Browser.Dom.HTML, [ ("class", cls) ], [])
+            Browser.Cascade.computeElementStyle Browser.Units.Context.defaults sheet elem Map.empty None None None
+        let b = styleOf "b"
+        let c = styleOf "c"
+        let transparent =
+            match b.TryFind "background-color" with
+            | Some (Browser.CssParser.Keyword "transparent") -> true
+            | Some (Browser.CssParser.Color (_, _, _, 0uy)) -> true
+            | _ -> false
+        let blue =
+            match c.TryFind "background-color" with
+            | Some (Browser.CssParser.Color (0uy, 0uy, 255uy, 255uy)) -> true
+            | _ -> false
+        transparent && blue && c.TryFind "background-repeat" = Some (Browser.CssParser.Keyword "no-repeat"),
+        sprintf "b=%A c=%A repeat=%A" (b.TryFind "background-color") (c.TryFind "background-color") (c.TryFind "background-repeat")
+    )
+
 let private testTabSizeAffectsPreservedWhitespace () =
     test "tab-size affects preserved whitespace width" (fun () ->
         let widthFor tabSize =
@@ -7432,6 +7453,7 @@ let runAll () =
     testTabSizeAffectsPreservedWhitespace()
     testInlineBoxesUseDrawnWidths()
     testHyphenPiecesHaveNoGap()
+    testBackgroundShorthandPositionOnly()
     testNestedFlexRowsAreNotExponential()
     testIncrementalLayoutMatchesFullLayout()
     testMissingFamilySkippedAheadOfWebFont()

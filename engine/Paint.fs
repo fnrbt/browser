@@ -2697,16 +2697,9 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
                 ops.Add(SetFillColor(Color.rgba 255uy 255uy 255uy 128uy))
                 ops.Add(FillRect(x, y, box.width, box.height))
 
-        // Draw <button> elements
+        // <button>: its chrome is the UA stylesheet's background and border, painted above like any
+        // box's, so an author's `background: none; border: 0` leaves nothing behind.
         if box.tag = "button" && box.nodeId > 0 then
-            let btnBg = style.BackgroundColor |> Option.defaultValue (Color.rgb 240uy 240uy 240uy)
-            let btnBc = let b = style.BoxModel.Border.Top in if b.Style <> BoxModel.NoBorder && b.Width > 0.0 then b.Color else Color.rgb 169uy 169uy 169uy
-            ops.Add(SetFillColor btnBg)
-            ops.Add(fillRectWithRadius x y box.width box.height style)
-            ops.Add(SetStrokeColor btnBc)
-            match getCornerRadii style with
-            | Some (tl, _, _, _) -> ops.Add(StrokeRoundRect(x, y, box.width, box.height, tl))
-            | None -> ops.Add(StrokeRect(x, y, box.width, box.height))
             if box.attrs.ContainsKey "disabled" then
                 ops.Add(SetFillColor(Color.rgba 255uy 255uy 255uy 128uy))
                 ops.Add(FillRect(x, y, box.width, box.height))

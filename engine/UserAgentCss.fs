@@ -103,6 +103,8 @@ input, textarea, select, button { display: inline-block; }
 /* Form controls size with the border box so width/height include padding+border. */
 input, textarea, select, button { box-sizing: border-box; }
 button { text-align: center; }
+/* Button chrome is ordinary CSS, so author background / border rules replace it as they do in browsers. */
+button { background-color: rgb(240, 240, 240); border: 1px solid rgb(169, 169, 169); }
 textarea { white-space: pre-wrap; }
 
 /* Hidden elements */

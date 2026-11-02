@@ -2862,7 +2862,11 @@ let expandShorthand (decl: MatchedDecl) : MatchedDecl list =
             | _ -> false
         let keywordDecls (s: string) =
             let layers = splitTopLevelCommas s
-            if layers.Length <= 1 then
+            // One word is a color (or a keyword such as none); several words go through the
+            // per-layer parser below, which tells colors from positions, sizes and repeats
+            // (`background: 0 0` is a position, and leaves the color transparent).
+            let severalWords = (topLevelWords (stripBoxKeywords s)).Length > 1
+            if layers.Length <= 1 && not severalWords then
                 let boxes = boxDeclsFromKeyword s
                 let core = stripBoxKeywords s
                 let coreValue = CssParser.parseValue core

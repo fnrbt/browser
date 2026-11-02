@@ -1715,6 +1715,10 @@ let rec private layoutNodeInContext
                     | None ->
                         match style.Position with
                         | Absolute | Fixed -> 100000.0  // Shrink-to-fit
+                        // A <button>'s auto width is fit-content whatever its display (HTML
+                        // rendering, "the button element"): a display:flex button lays out its
+                        // items packed, not across the whole line.
+                        | _ when tag = "button" -> 100000.0
                         | _ -> availWidth - margin.Left - margin.Right - padding.Left - padding.Right - borderH
                 // Clamp by max-width so children are constrained properly, then floor at 0:
                 // a border-box width smaller than padding+border yields a negative content
@@ -2064,6 +2068,8 @@ let rec private layoutNodeInContext
                         // e.g. a hidden mobile-nav <details> stealing the flush-right slot
                         // and shoving the real nav list to the middle.
                         |> List.filter (fun c -> c.style.Display <> DisplayNone)
+                        // Comments are not boxes, so not flex items either (they took gap space).
+                        |> List.filter (fun c -> c.tag <> "comment")
                         |> List.filter (fun c ->
                             not (c.style.Position = Absolute || c.style.Position = Fixed))
                         |> List.sortBy (fun c -> c.style.Order |> Option.defaultValue 0)
