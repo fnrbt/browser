@@ -1850,9 +1850,17 @@ let private withStructuralHooks (f: unit -> 'T) : 'T =
 // ---------------------------------------------------------------------------
 
 let private hashCombine (acc: HL.Expr) (item: HL.Expr) : HL.Expr =
-    // acc * 33 ^ item, kept non-negative in 31 bits.
-    let acc33 = HL.Op(IAdd W64, [ HL.Op(IShl W64, [ acc; intLit 5L ]); acc ])
-    HL.Op(IAnd W64, [ HL.Op(IXor W64, [ acc33; item ]); intLit 0x7FFFFFFFL ])
+    // acc * 33 ^ item, kept non-negative in 31 bits. `acc` is used twice, so a compound one is
+    // bound first: folded over n parts, the expression would otherwise have 2^n copies of the
+    // first part (a record of 18 fields gave a hash function of 300 000 nodes).
+    let combine acc =
+        let acc33 = HL.Op(IAdd W64, [ HL.Op(IShl W64, [ acc; intLit 5L ]); acc ])
+        HL.Op(IAnd W64, [ HL.Op(IXor W64, [ acc33; item ]); intLit 0x7FFFFFFFL ])
+    match acc with
+    | HL.Var _ | HL.Lit _ -> combine acc
+    | _ ->
+        let accId = freshIdent "hash_part"
+        HL.Let([ accId ], acc, combine (HL.Var accId))
 
 let private physicalHashFn () : Ident.Ident =
     match structural.PhysicalHashFn with
