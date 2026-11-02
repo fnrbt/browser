@@ -5259,6 +5259,26 @@ let private testInlineFlexIsShrinkToFit () =
         | _ -> false, "boxes not found"
     )
 
+let private testFlexItemMarginsDoNotWrapItsText () =
+    test "flex row: an item's own margins do not narrow its text on relayout" (fun () ->
+        // Wikipedia's user links: ul { display: flex } of li { margin: 0 4px } wrapped "Create account".
+        let html = """<html><head><style>body { margin: 0; font-family: sans-serif; font-size: 14px; line-height: 16px; }
+            .row { display: inline-flex; } .row > div { margin: 0 4px; }
+            .sib + .sib { margin-left: 30px; }
+            </style></head><body><div><span class="row" id="r"><div>Donate</div><div id="c">Create account</div><div>Log in</div></span></div>
+            <div style="display: flex"><span class="sib">a</span><span class="sib" id="s">b</span></div></body></html>"""
+        let root = layoutFor html 1000.0
+        let rec find (id: string) (ox: float) (b: Browser.IncrementalLayout.MLayoutBox) : (float * Browser.IncrementalLayout.MLayoutBox) option =
+            let x = ox + b.x
+            if b.attrs.TryFind "id" = Some id then Some (x, b) else b.children |> List.tryPick (find id x)
+        match find "c" 0.0 root, find "s" 0.0 root with
+        | Some (_, c), Some (_, s) ->
+            // The sibling-selector margin survives the relayout.
+            (c.height = 16.0 && s.style.BoxModel.Margin.Left = 30.0),
+            sprintf "create account h=%.1f w=%.1f; sibling margin=%.1f" c.height c.width s.style.BoxModel.Margin.Left
+        | _ -> false, "boxes not found"
+    )
+
 let private testSvgGroupClipPathIsRestored () =
     test "paint: an SVG <g clip-path> restores its clip" (fun () ->
         // Wikipedia's wordmark: <g clip-path="url(#a)"> ... <defs><clipPath id="a">...</clipPath></defs>
@@ -7788,6 +7808,7 @@ let runAll () =
     testImageMaskedElementDrawsNothing()
     testFlexRowMinHeightCentresItems()
     testInlineFlexIsShrinkToFit()
+    testFlexItemMarginsDoNotWrapItsText()
     testRealTableDeepInsideDoesNotTableTheAncestors()
     testFlexFractionSizesShrinkToFitRow()
     testSvgTitleEndTagCloses()

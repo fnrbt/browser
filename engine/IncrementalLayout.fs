@@ -2437,8 +2437,19 @@ let rec private layoutNodeInContext
                                         // child's content width by a sub-pixel, so re-laying out at
                                         // exactly that width makes a nested flex-wrap child spuriously
                                         // wrap. The cushion only affects available width, not the box.
-                                        let relayoutWidth = if box.style.FlexWrap = Some Wrap then mainSize + 1.0 else mainSize
-                                        let (newBox, nc) = layoutIncrementalWithBidi domChild relayoutWidth computedMap stylesheet childCtx cache stats None indexed styleCache childAncestors [] [] (siblingCtx :: ancestorSibCtxs) true childBidiOverrideContext
+                                        //
+                                        // The main size is the item's border box; the item takes its own
+                                        // margins out of the width it is given, so it is given them back
+                                        // (Wikipedia's user links: li { margin: 0 4px } wrapped "Create
+                                        // account" in 8px less than it measured). It is laid out with the
+                                        // sibling context it had, so sibling selectors still match.
+                                        let m = box.style.BoxModel.Margin
+                                        let relayoutWidth =
+                                            (if box.style.FlexWrap = Some Wrap then mainSize + 1.0 else mainSize) + m.Left + m.Right
+                                        let (newBox, nc) =
+                                            match relayoutChildAt.TryGetValue box.nodeId with
+                                            | true, relayout -> relayout relayoutWidth cache
+                                            | _ -> layoutIncrementalWithBidi domChild relayoutWidth computedMap stylesheet childCtx cache stats None indexed styleCache childAncestors [] [] (siblingCtx :: ancestorSibCtxs) true childBidiOverrideContext
                                         cache <- nc
                                         (newBox, mainSize)
                                     | _ -> (box, mainSize))
