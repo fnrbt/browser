@@ -9,10 +9,10 @@ wherever they differ. The collector measurement, FCS text throughput and the FCS
 
 ## Where each area stands
 
-- **GC** (CLAUDE.md, "GC gaps status" in the GC section). The stress gate is green at 4096, 16384 and 65536 with
-  poisoning, and the DOM stress gate and small-heap gate are green. Gaps 1 (HL safepoint root sets) and 2 (JS operator
-  slow paths and IC getter calls) are fixed. Not started: gap 3 (unchecked allocation builders), gap 4 (dyn-prop side
-  table), gap 5 (managed code holding JS values across JIT calls). Draft patches for 3 and 4: `docs/wip/gc-gaps/`.
+- **GC** (CLAUDE.md, GC section). Gaps 3 (unchecked allocation builders) and 4 (the dyn-prop side table, deleted) are
+  closed; symbol keys use an id, not an address. Managed code holding JS values across JIT calls has one helper,
+  `Js.Runtime.Roots.withRoots`. The stress gate is green at 4096 and up. At 2048 and below one bug remains, also on
+  master before this work: see the queue.
 - **JS engine cleanup** (`docs/ENV-FLAGS.md`, Status section). The engine reads 250 environment flags, down from 370.
   Dead IR kinds, the contification pass, orphaned modules and microbenchmark instrumentation are deleted.
   Remaining: registered builtins nothing calls, and the 2026-05-26..06-08 special cases (DOM selector caches, custom-element caches, string-add fast paths) not yet reviewed.
@@ -31,7 +31,10 @@ wherever they differ. The collector measurement, FCS text throughput and the FCS
 
 ## Queue (known bugs and next work, roughly by priority)
 
-1. GC gaps 3, 4, 5 (above).
+1. GC: make the collector generational (top priority, branch `gc-generational`; see docs/GC-RENDERING-MEASUREMENT.md).
+   At stress 2048: `function-length-with-defaults-and-rest` (conformance) and `Map backed module registration stores
+   derived class expression` (jsruntime) fail with `Cannot read properties of undefined`, in trap mode a stale callee in
+   `fn_apply`.
 2. FCS: decide `Regex` / `Stopwatch` on the typed leg (the two refused rows); hash-table `Dictionary` / `HashSet`,
    balanced-tree `Set` / `Map`.
 3. Cleanup: the remaining items in docs/ENV-FLAGS.md Status; `__forceMinorGC` is matched by name in BaselineV4.fs

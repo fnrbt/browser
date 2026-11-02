@@ -55,8 +55,8 @@ Work status, open branches and the queue of known bugs: `docs/STATUS.md`.
   `gc-stress` run with a collection every 4 KB and poisoning in the ordinary gate; before each of them the gate releases the globals
   earlier cases created (every stress collection copies the whole live set). `JS_B4_SUSPEND_GC_STRESS=1` forces a collection at every
   suspend and resume. An xfail that starts passing fails the gate until its xfail mark is removed; see `docs/SUSPENSION-DESIGN.md`.
-  The summary also prints the entry counts of the two process-wide side tables (accessor-setter overflow, dyn-prop); the first
-  must be 2 (two entries of the runtime image: the undefined setters of RegExp.prototype `source` / `flags`; a case must not add one).
+  The summary also prints the entry count of the process-wide accessor-setter overflow table: it must be 0 (the runtime image
+  has no entry, `JS_RUNTIME_IMAGE_STATS=1` prints the count at capture; a case must not add one).
 - Tiers: page JS and every `--jsruntime-test` test run on the baseline tier. The HL/CPS tier compiles the runtime (QuoteLang) and
   is exercised for JS only by `SUSPEND_TIER=hl -- --suspend-conformance-test` (each case proved HL-compiled from the compile log;
   expectations in `HlTierExpectations`: pass=399 xfail=453 skipped=5, exit 0, about 60 s). Generators and async functions are
@@ -136,9 +136,12 @@ Work status, open branches and the queue of known bugs: `docs/STATUS.md`.
     site that only checks "pointer below limit" (or, in hand-written builtins, does not check) cannot run past the heap with a
     small object; the collector stops the process when less than the reserve is free after a collection. Allocations of
     unbounded size (Arr.create, Str.create, Str.sub, argument lists) check their size, and after collecting check it against
-    the real end. Still unchecked and unbounded (they end the process if they overrun): the hand-written `allocPtr()`
-    builders in js/Runtime/BuiltinRegistry.fs - array default stringification in js_add_value_to_string, object and
-    property-array growth.
+    the real end. The hand-written builders of unbounded size use `allocBytes`
+    (QuoteLang, AllocBytes: checked, collects, zero-filled): dyn-map growth and creation (objDictInsert, objDynMapSet), aux
+    arrays, property-array and object growth; array default stringification computes its length first (Str.create).
+    Still a raw bump, bounded and unchecked on purpose: the lazy `.prototype` of a function (objGetFunctionPrototype, under
+    ordinary reads; about 100 bytes), so hundreds of first reads in a row with no checked allocation between them eat into
+    the reserve.
   * Baseline tier (js/Compile/BaselineV4.fs). Every inline bump allocation has a limit check and a collecting slow path;
     the eval stack, env, rooted locals and `this` are in the frame's root frame; at function entry the caller-pushed
     arguments are published in an argument-area root frame (kind -2). Builtin-call words root the frame unless the builtin
@@ -153,14 +156,15 @@ Work status, open branches and the queue of known bugs: `docs/STATUS.md`.
     code that runs with a page loaded. The DOM bridge exchanges handles, Smis and buffer chain ids with JIT code, not
     references; `Program.runBits` keeps the completion value in the root table across its diagnostics.
   * The runtime image (Program.fs captureRuntimeImage / cloneRuntimeImage, and the on-disk snapshot) carries the native
-    tables the heap bytes index: hidden shapes and their transitions, shape transitions, dyn-props, accessor-setter
+    tables the heap bytes index: hidden shapes and their transitions, shape transitions, accessor-setter
     overflow (`Context.captureNativeSideTables`). A world reset that rewinds ShapeCount clears the abandoned shape blocks:
     the collector treats every descriptor slot of a block below ShapeCount as a root, not only the first PropCount.
     `JS_RUNTIME_IMAGE_STATS=1` prints the counts at each capture.
   * Side tables. An object's setters live in its hidden storage, which grows; the process-wide accessor-setter overflow
-    table remains only for a target that is not an object or function and for a full hidden-shape table. The dyn-prop
-    table (expando properties on RegExp objects) is bucketed by name alone and its entries are GC roots that are never
-    removed: it leaks and is quadratic in the number of objects that use one name (not fixed).
+    table remains only for a target that is not an object or function and for a full hidden-shape table. A RegExp's
+    expandos live in a plain object (null prototype) in the expando slot after its bytecode; internal properties
+    (`JsHeap.internalGet` / `internalSet`: the index tables of a Map / Set with 8 keys or more) in the object's own dyn map.
+    Symbol keys are `@@s<id>`: the id comes from `symbol_alloc` (a counter in a context slot), never from an address.
 - GC gaps status (branch `gc-gaps`, 2026-10-21):
   1. HL `proto-method-read-on-fresh-objects-across-collections` segfault: fixed (6e5a4461; safepoint root sets were taken by
      position and the code generator reaches safepoints in another order than the pre-pass). Case un-skipped, with
