@@ -3235,7 +3235,16 @@ let rec private layoutNodeInContext
 
                     and cellInlineMaxContent (lineEnds: bool) (children: MLayoutBox list) : float =
                         TextLayout.inlineMaxContentWidth lineEnds
-                            isCollapsedSpace (fun box -> inlineSpaceAdvance box.style) cellMaxContentWidth children
+                            isCollapsedSpace (fun box -> inlineSpaceAdvance box.style) leadingTextSpace cellMaxContentWidth children
+
+                    // A text box that starts with a collapsible space: the space is drawn before it
+                    // (the line breaker's LeadingSpace), not inside its width.
+                    and leadingTextSpace (box: MLayoutBox) : float =
+                        match box.tag, box.text with
+                        | "text", Some t when box.width > 0.0 && t.Length > 0 && System.Char.IsWhiteSpace t.[0] ->
+                            let whiteSpace = box.style.WhiteSpace |> Option.defaultValue ""
+                            if whiteSpace = "" || whiteSpace = "normal" || whiteSpace = "nowrap" then inlineSpaceAdvance box.style else 0.0
+                        | _ -> 0.0
 
                     // Re-layout cell content for a new cell width.
                     // Cells are initially laid out with the table's full available width.

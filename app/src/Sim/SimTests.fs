@@ -4900,6 +4900,26 @@ let private testIncrementalLayoutMatchesFullLayout () =
         sprintf "mismatches=%A with :has()=%A first=%d leafComputed=%d leafHits=%d" failures hasFailures first leafComputed leafHits
     )
 
+let private testAutoTableCellCountsLeadingSpaceOfText () =
+    test "auto table cell fits text that starts with a space, nothing clipped" (fun () ->
+        // Hacker News: <td class="title" style="overflow:hidden"> lost the ")" after the site name.
+        let html = """<html><head><style>body { margin: 0; font-family: sans-serif; }
+            .title { overflow: hidden; font-size: 15px; } .comhead { font-size: 11px; }</style></head><body>
+            <table cellpadding="0" cellspacing="0"><tr><td class="title"><span class="titleline"><a href="#">Show HN: a title of some length</a><span class="comhead"> (<a href="#"><span>example.com/someone</span></a>)</span></span></td></tr></table></body></html>"""
+        let root = layoutFor html 900.0
+        let rec find (ox: float) (b: Browser.IncrementalLayout.MLayoutBox) : (float * Browser.IncrementalLayout.MLayoutBox) list =
+            let x = ox + b.x
+            (x, b) :: (b.children |> List.collect (find x))
+        let all = find 0.0 root
+        let cell = all |> List.tryFind (fun (_, b) -> b.tag = "td")
+        let paren = all |> List.tryFind (fun (_, b) -> b.tag = "text" && b.text = Some ")")
+        match cell, paren with
+        | Some (cellX, cellBox), Some (parenX, parenBox) ->
+            parenX + parenBox.width <= cellX + cellBox.width + 0.01,
+            sprintf "cell=[%.1f, %.1f] paren ends %.1f" cellX (cellX + cellBox.width) (parenX + parenBox.width)
+        | _ -> false, "cell or paren not found"
+    )
+
 let private testTabSizeAffectsPreservedWhitespace () =
     test "tab-size affects preserved whitespace width" (fun () ->
         let widthFor tabSize =
@@ -7412,6 +7432,7 @@ let runAll () =
     testIncrementalLayoutMatchesFullLayout()
     testMissingFamilySkippedAheadOfWebFont()
     testAutoTableCellKeepsSpacesAndAlignment()
+    testAutoTableCellCountsLeadingSpaceOfText()
     testCssScanEdgeCases()
     testCssScanMatchesRegexes()
     testBreakSpacesPreservesAndWrapsSpaces()

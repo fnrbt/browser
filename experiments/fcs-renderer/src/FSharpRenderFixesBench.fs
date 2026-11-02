@@ -130,7 +130,8 @@ let textPiecesGluedBench (iterations: int) =
 let inlineMaxContentBench (iterations: int) =
     let isSpace (item: string) = item = " "
     let width (item: string) = float item.Length * 7.5
-    let measure (lineEnds: bool) (items: string list) = inlineMaxContentWidth lineEnds isSpace (fun _ -> 4.5) width items
+    let leading (item: string) = if item.Length > 1 && item.[0] = ' ' then 4.5 else 0.0
+    let measure (lineEnds: bool) (items: string list) = inlineMaxContentWidth lineEnds isSpace (fun _ -> 4.5) leading width items
     let mutable total = 0L
     for i in 1 .. iterations do
         total <- total
@@ -139,5 +140,7 @@ let inlineMaxContentBench (iterations: int) =
                  + scaled (measure false [ " "; "Story"; " "; " " ]) * 13L
                  + scaled (measure true [ " "; " " ]) * 7L
                  + scaled (measure true []) * 11L
+                 + scaled (measure true [ "Title"; " ("; "site"; ")" ]) * 17L
+                 + scaled (measure true [ " (lead"; "x" ]) * 19L
                  + int64 i
     total
