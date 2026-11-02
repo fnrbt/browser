@@ -69,12 +69,9 @@ let rec private containsBuiltin name expr =
     | HL.Store(_, ptr, value) -> containsBuiltin name ptr || containsBuiltin name value
     | HL.JsPropGet(obj, _) -> containsBuiltin name obj
     | HL.JsPropSet(obj, _, value) -> containsBuiltin name obj || containsBuiltin name value
-    | HL.JsPropGetDyn(obj, key)
-    | HL.JsArrayGet(obj, key) -> containsBuiltin name obj || containsBuiltin name key
-    | HL.JsPropSetDyn(obj, key, value)
-    | HL.JsArraySet(obj, key, value) -> containsBuiltin name obj || containsBuiltin name key || containsBuiltin name value
+    | HL.JsPropGetDyn(obj, key) -> containsBuiltin name obj || containsBuiltin name key
+    | HL.JsPropSetDyn(obj, key, value) -> containsBuiltin name obj || containsBuiltin name key || containsBuiltin name value
     | HL.JsNewArray elems -> many elems
-    | HL.JsNewObject props -> props |> List.exists (snd >> containsBuiltin name)
     | HL.Throw(_, payload) -> many payload
     | HL.Try(body, catches, catchAll) ->
         containsBuiltin name body
@@ -256,11 +253,8 @@ let private testWhileHelpersRequireExplicitConditionSemantics () =
             | C.EJsPropGet(obj, _)
             | C.EICGet(obj, _, _) ->
                 exprContains obj
-            | C.EJsPropGetDyn(obj, key)
-            | C.EJsArrayGet(obj, key) ->
+            | C.EJsPropGetDyn(obj, key) ->
                 exprContains obj || exprContains key
-            | C.EJsNewObject props ->
-                props |> List.exists (snd >> exprContains)
             | C.EMakeClosure(_, captures) ->
                 captures |> List.exists exprContains
             | C.EVar _
@@ -284,8 +278,7 @@ let private testWhileHelpersRequireExplicitConditionSemantics () =
                  | C.SStore(_, ptr, value)
                  | C.SStoreBox(ptr, value) -> exprContains ptr || exprContains value
                  | C.SJsPropSet(obj, _, value) -> exprContains obj || exprContains value
-                 | C.SJsPropSetDyn(obj, key, value)
-                 | C.SJsArraySet(obj, key, value) ->
+                 | C.SJsPropSetDyn(obj, key, value) ->
                     exprContains obj || exprContains key || exprContains value))
             || coreTermContainsSemanticBuiltin domain name rest
         | C.TSeqTerm(a, b) ->
@@ -393,7 +386,7 @@ let private testSemanticDomainClassifierKeepsLanguageBoundariesVisible () =
             true
     expect
         "HighLang semantic classifier distinguishes JS, F#, shared ABI, and machine ops"
-        (HL.exprNodeSemanticDomain (HL.JsArrayGet(HL.Var obj, intLit 0L)) = JavaScriptSemantics
+        (HL.exprNodeSemanticDomain (HL.JsPropGetDyn(HL.Var obj, intLit 0L)) = JavaScriptSemantics
          && HL.exprNodeSemanticDomain (HL.JsCall(HL.Var (src "helper"), [])) = JavaScriptSemantics
          && Js.IR.BuiltinMetadata.semanticDomain "method_str_slice" = Js.IR.SemanticDomains.JavaScriptSemantics
          && Js.IR.BuiltinMetadata.semanticDomain "method_str_notARealHelper" = Js.IR.SemanticDomains.UnknownSemantics
@@ -922,11 +915,8 @@ let rec private coreTermHasSemanticBuiltin domain name term =
         | C.EJsPropGet(ptr, _)
         | C.EICGet(ptr, _, _) ->
             exprHas ptr
-        | C.EJsPropGetDyn(obj, key)
-        | C.EJsArrayGet(obj, key) ->
+        | C.EJsPropGetDyn(obj, key) ->
             exprHas obj || exprHas key
-        | C.EJsNewObject props ->
-            props |> List.exists (snd >> exprHas)
         | C.ELit _ | C.EFloat _ | C.EString _ | C.EBool _ | C.ENull | C.EUndefined | C.EVar _ | C.EFuncAddr _ | C.EEnvGet _ ->
             false
     match term with
@@ -936,8 +926,7 @@ let rec private coreTermHasSemanticBuiltin domain name term =
             | C.SStore(_, ptr, value)
             | C.SJsPropSet(ptr, _, value)
             | C.SStoreBox(ptr, value) -> exprHas ptr || exprHas value
-            | C.SJsPropSetDyn(obj, key, value)
-            | C.SJsArraySet(obj, key, value) -> exprHas obj || exprHas key || exprHas value))
+            | C.SJsPropSetDyn(obj, key, value) -> exprHas obj || exprHas key || exprHas value))
         || coreTermHasSemanticBuiltin domain name body
     | C.TSeqTerm(a, b) -> coreTermHasSemanticBuiltin domain name a || coreTermHasSemanticBuiltin domain name b
     | C.TIfJsBool(cond, thn, els)
@@ -979,11 +968,8 @@ let rec private coreTermHasIntrinsic intrinsic term =
             exprHas ptr
         | C.EJsPropGet(record, _) ->
             exprHas record
-        | C.EJsPropGetDyn(record, key)
-        | C.EJsArrayGet(record, key) ->
+        | C.EJsPropGetDyn(record, key) ->
             exprHas record || exprHas key
-        | C.EJsNewObject props ->
-            props |> List.exists (snd >> exprHas)
         | C.EEnvGet _
         | C.EString _ | C.EFloat _ | C.ELit _ | C.EBool _ | C.EVar _ | C.EFuncAddr _ | C.ENull | C.EUndefined ->
             false
@@ -996,8 +982,7 @@ let rec private coreTermHasIntrinsic intrinsic term =
                 | C.SLet(_, e) | C.SSet(_, e) | C.SDo e -> exprHas e
                 | C.SStore(_, ptr, value) -> exprHas ptr || exprHas value
                 | C.SJsPropSet(obj, _, value) -> exprHas obj || exprHas value
-                | C.SJsPropSetDyn(obj, key, value)
-                | C.SJsArraySet(obj, key, value) -> exprHas obj || exprHas key || exprHas value
+                | C.SJsPropSetDyn(obj, key, value) -> exprHas obj || exprHas key || exprHas value
                 | C.SStoreBox(ptr, value) -> exprHas ptr || exprHas value)
         stmtHas || coreTermHasIntrinsic intrinsic body
     | C.TSeqTerm(a, b) -> coreTermHasIntrinsic intrinsic a || coreTermHasIntrinsic intrinsic b
@@ -1039,11 +1024,8 @@ let rec private coreTermHasPrim prim term =
             exprHas ptr
         | C.EJsPropGet(record, _) ->
             exprHas record
-        | C.EJsPropGetDyn(record, key)
-        | C.EJsArrayGet(record, key) ->
+        | C.EJsPropGetDyn(record, key) ->
             exprHas record || exprHas key
-        | C.EJsNewObject props ->
-            props |> List.exists (snd >> exprHas)
         | C.EEnvGet _
         | C.EString _ | C.EFloat _ | C.ELit _ | C.EBool _ | C.EVar _ | C.EFuncAddr _ | C.ENull | C.EUndefined ->
             false
@@ -1056,8 +1038,7 @@ let rec private coreTermHasPrim prim term =
                 | C.SLet(_, e) | C.SSet(_, e) | C.SDo e -> exprHas e
                 | C.SStore(_, ptr, value) -> exprHas ptr || exprHas value
                 | C.SJsPropSet(obj, _, value) -> exprHas obj || exprHas value
-                | C.SJsPropSetDyn(obj, key, value)
-                | C.SJsArraySet(obj, key, value) -> exprHas obj || exprHas key || exprHas value
+                | C.SJsPropSetDyn(obj, key, value) -> exprHas obj || exprHas key || exprHas value
                 | C.SStoreBox(ptr, value) -> exprHas ptr || exprHas value)
         stmtHas || coreTermHasPrim prim body
     | C.TSeqTerm(a, b) -> coreTermHasPrim prim a || coreTermHasPrim prim b
@@ -1098,11 +1079,8 @@ let rec private coreTermHasLegacyBuiltin name term =
         | C.EJsPropGet(ptr, _)
         | C.EICGet(ptr, _, _) ->
             exprHas ptr
-        | C.EJsPropGetDyn(obj, key)
-        | C.EJsArrayGet(obj, key) ->
+        | C.EJsPropGetDyn(obj, key) ->
             exprHas obj || exprHas key
-        | C.EJsNewObject props ->
-            props |> List.exists (snd >> exprHas)
         | C.ELit _ | C.EFloat _ | C.EString _ | C.EBool _ | C.ENull | C.EUndefined | C.EVar _ | C.EFuncAddr _ | C.EEnvGet _ ->
             false
     match term with
@@ -1112,8 +1090,7 @@ let rec private coreTermHasLegacyBuiltin name term =
             | C.SStore(_, ptr, value)
             | C.SJsPropSet(ptr, _, value)
             | C.SStoreBox(ptr, value) -> exprHas ptr || exprHas value
-            | C.SJsPropSetDyn(obj, key, value)
-            | C.SJsArraySet(obj, key, value) -> exprHas obj || exprHas key || exprHas value))
+            | C.SJsPropSetDyn(obj, key, value) -> exprHas obj || exprHas key || exprHas value))
         || coreTermHasLegacyBuiltin name body
     | C.TSeqTerm(a, b) -> coreTermHasLegacyBuiltin name a || coreTermHasLegacyBuiltin name b
     | C.TIfJsBool(cond, thn, els)
@@ -1164,10 +1141,7 @@ let rec private cpsHasSemanticBuiltin domain name expr =
     | CPS.CpsJsPropSet(_, _, _, body)
     | CPS.CpsLetJsPropGetDyn(_, _, _, body)
     | CPS.CpsJsPropSetDyn(_, _, _, body)
-    | CPS.CpsLetJsArrayGet(_, _, _, body)
-    | CPS.CpsJsArraySet(_, _, _, body)
     | CPS.CpsLetJsNewArray(_, _, body)
-    | CPS.CpsLetJsNewObject(_, _, body)
     | CPS.CpsLetFuncAddr(_, _, body)
     | CPS.CpsLetICGet(_, _, _, _, body)
     | CPS.CpsPushCatch(_, body)
@@ -1212,10 +1186,7 @@ let rec private cpsHasLegacyBuiltin name expr =
     | CPS.CpsJsPropSet(_, _, _, body)
     | CPS.CpsLetJsPropGetDyn(_, _, _, body)
     | CPS.CpsJsPropSetDyn(_, _, _, body)
-    | CPS.CpsLetJsArrayGet(_, _, _, body)
-    | CPS.CpsJsArraySet(_, _, _, body)
     | CPS.CpsLetJsNewArray(_, _, body)
-    | CPS.CpsLetJsNewObject(_, _, body)
     | CPS.CpsLetFuncAddr(_, _, body)
     | CPS.CpsLetICGet(_, _, _, _, body)
     | CPS.CpsPushCatch(_, body)
@@ -1260,10 +1231,7 @@ let rec private linearHasSemanticBuiltin domain name expr =
     | L.LJsPropSet(_, _, _, body)
     | L.LLetJsPropGetDyn(_, _, _, body)
     | L.LJsPropSetDyn(_, _, _, body)
-    | L.LLetJsArrayGet(_, _, _, body)
-    | L.LJsArraySet(_, _, _, body)
     | L.LLetJsNewArray(_, _, body)
-    | L.LLetJsNewObject(_, _, body)
     | L.LLetFuncAddr(_, _, body)
     | L.LLetICGet(_, _, _, _, body)
     | L.LPushCatch(_, body)
@@ -1317,11 +1285,8 @@ let rec private lowExprHasSemanticBuiltin domain name expr =
     | Low.LetJsPropGetDyn(_, _, _, body)
     | Low.JsPropSet(_, _, _, body)
     | Low.JsPropSetDyn(_, _, _, body)
-    | Low.LetJsArrayGet(_, _, _, body)
-    | Low.JsArraySet(_, _, _, body)
     | Low.LetJsNewArray(_, _, body)
-    | Low.LetFSharpPackedAggregate(_, _, _, body)
-    | Low.LetJsNewObject(_, _, body) -> lowExprHasSemanticBuiltin domain name body
+    | Low.LetFSharpPackedAggregate(_, _, _, body) -> lowExprHasSemanticBuiltin domain name body
     | Low.CaseJsBool(_, thn, els)
     | Low.CaseRawBool(_, thn, els) ->
         lowExprHasSemanticBuiltin domain name thn || lowExprHasSemanticBuiltin domain name els
@@ -1367,11 +1332,8 @@ let rec private coreTermHasDirectJsCall func term =
         | C.EJsPropGet(ptr, _)
         | C.EICGet(ptr, _, _) ->
             exprHas ptr
-        | C.EJsPropGetDyn(obj, key)
-        | C.EJsArrayGet(obj, key) ->
+        | C.EJsPropGetDyn(obj, key) ->
             exprHas obj || exprHas key
-        | C.EJsNewObject props ->
-            props |> List.exists (snd >> exprHas)
         | C.ELit _ | C.EFloat _ | C.EString _ | C.EBool _ | C.ENull | C.EUndefined | C.EVar _ | C.EFuncAddr _ | C.EEnvGet _ ->
             false
     match term with
@@ -1381,8 +1343,7 @@ let rec private coreTermHasDirectJsCall func term =
             | C.SStore(_, ptr, value)
             | C.SJsPropSet(ptr, _, value)
             | C.SStoreBox(ptr, value) -> exprHas ptr || exprHas value
-            | C.SJsPropSetDyn(obj, key, value)
-            | C.SJsArraySet(obj, key, value) -> exprHas obj || exprHas key || exprHas value))
+            | C.SJsPropSetDyn(obj, key, value) -> exprHas obj || exprHas key || exprHas value))
         || coreTermHasDirectJsCall func body
     | C.TSeqTerm(a, b) -> coreTermHasDirectJsCall func a || coreTermHasDirectJsCall func b
     | C.TIfJsBool(cond, thn, els)
@@ -1424,11 +1385,8 @@ let rec private coreTermHasDirectCoreCall func term =
         | C.EJsPropGet(ptr, _)
         | C.EICGet(ptr, _, _) ->
             exprHas ptr
-        | C.EJsPropGetDyn(obj, key)
-        | C.EJsArrayGet(obj, key) ->
+        | C.EJsPropGetDyn(obj, key) ->
             exprHas obj || exprHas key
-        | C.EJsNewObject props ->
-            props |> List.exists (snd >> exprHas)
         | C.ELit _ | C.EFloat _ | C.EString _ | C.EBool _ | C.ENull | C.EUndefined | C.EVar _ | C.EFuncAddr _ | C.EEnvGet _ ->
             false
     match term with
@@ -1438,8 +1396,7 @@ let rec private coreTermHasDirectCoreCall func term =
             | C.SStore(_, ptr, value)
             | C.SJsPropSet(ptr, _, value)
             | C.SStoreBox(ptr, value) -> exprHas ptr || exprHas value
-            | C.SJsPropSetDyn(obj, key, value)
-            | C.SJsArraySet(obj, key, value) -> exprHas obj || exprHas key || exprHas value))
+            | C.SJsPropSetDyn(obj, key, value) -> exprHas obj || exprHas key || exprHas value))
         || coreTermHasDirectCoreCall func body
     | C.TSeqTerm(a, b) -> coreTermHasDirectCoreCall func a || coreTermHasDirectCoreCall func b
     | C.TIfJsBool(cond, thn, els)
@@ -1479,11 +1436,8 @@ let rec private coreTermHasAnyJsCall term =
         | C.EJsPropGet(ptr, _)
         | C.EICGet(ptr, _, _) ->
             exprHas ptr
-        | C.EJsPropGetDyn(obj, key)
-        | C.EJsArrayGet(obj, key) ->
+        | C.EJsPropGetDyn(obj, key) ->
             exprHas obj || exprHas key
-        | C.EJsNewObject props ->
-            props |> List.exists (snd >> exprHas)
         | C.ELit _ | C.EFloat _ | C.EString _ | C.EBool _ | C.ENull | C.EUndefined | C.EVar _ | C.EFuncAddr _ | C.EEnvGet _ ->
             false
     match term with
@@ -1493,8 +1447,7 @@ let rec private coreTermHasAnyJsCall term =
             | C.SStore(_, ptr, value)
             | C.SJsPropSet(ptr, _, value)
             | C.SStoreBox(ptr, value) -> exprHas ptr || exprHas value
-            | C.SJsPropSetDyn(obj, key, value)
-            | C.SJsArraySet(obj, key, value) -> exprHas obj || exprHas key || exprHas value))
+            | C.SJsPropSetDyn(obj, key, value) -> exprHas obj || exprHas key || exprHas value))
         || coreTermHasAnyJsCall body
     | C.TSeqTerm(a, b) -> coreTermHasAnyJsCall a || coreTermHasAnyJsCall b
     | C.TIfJsBool(cond, thn, els)
@@ -1534,11 +1487,8 @@ let rec private coreTermHasClosureCall term =
         | C.EJsPropGet(ptr, _)
         | C.EICGet(ptr, _, _) ->
             exprHas ptr
-        | C.EJsPropGetDyn(obj, key)
-        | C.EJsArrayGet(obj, key) ->
+        | C.EJsPropGetDyn(obj, key) ->
             exprHas obj || exprHas key
-        | C.EJsNewObject props ->
-            props |> List.exists (snd >> exprHas)
         | C.ELit _ | C.EFloat _ | C.EString _ | C.EBool _ | C.ENull | C.EUndefined | C.EVar _ | C.EFuncAddr _ | C.EEnvGet _ ->
             false
     match term with
@@ -1548,8 +1498,7 @@ let rec private coreTermHasClosureCall term =
             | C.SStore(_, ptr, value)
             | C.SJsPropSet(ptr, _, value)
             | C.SStoreBox(ptr, value) -> exprHas ptr || exprHas value
-            | C.SJsPropSetDyn(obj, key, value)
-            | C.SJsArraySet(obj, key, value) -> exprHas obj || exprHas key || exprHas value))
+            | C.SJsPropSetDyn(obj, key, value) -> exprHas obj || exprHas key || exprHas value))
         || coreTermHasClosureCall body
     | C.TSeqTerm(a, b) -> coreTermHasClosureCall a || coreTermHasClosureCall b
     | C.TIfJsBool(cond, thn, els)
@@ -1589,11 +1538,8 @@ let rec private coreTermHasRuntimeCall term =
         | C.EJsPropGet(ptr, _)
         | C.EICGet(ptr, _, _) ->
             exprHas ptr
-        | C.EJsPropGetDyn(obj, key)
-        | C.EJsArrayGet(obj, key) ->
+        | C.EJsPropGetDyn(obj, key) ->
             exprHas obj || exprHas key
-        | C.EJsNewObject props ->
-            props |> List.exists (snd >> exprHas)
         | C.ELit _ | C.EFloat _ | C.EString _ | C.EBool _ | C.ENull | C.EUndefined | C.EVar _ | C.EFuncAddr _ | C.EEnvGet _ ->
             false
     match term with
@@ -1603,8 +1549,7 @@ let rec private coreTermHasRuntimeCall term =
             | C.SStore(_, ptr, value)
             | C.SJsPropSet(ptr, _, value)
             | C.SStoreBox(ptr, value) -> exprHas ptr || exprHas value
-            | C.SJsPropSetDyn(obj, key, value)
-            | C.SJsArraySet(obj, key, value) -> exprHas obj || exprHas key || exprHas value))
+            | C.SJsPropSetDyn(obj, key, value) -> exprHas obj || exprHas key || exprHas value))
         || coreTermHasRuntimeCall body
     | C.TSeqTerm(a, b) -> coreTermHasRuntimeCall a || coreTermHasRuntimeCall b
     | C.TIfJsBool(cond, thn, els)
@@ -1644,11 +1589,8 @@ let rec private coreTermHasJsClosureCall term =
         | C.EJsPropGet(ptr, _)
         | C.EICGet(ptr, _, _) ->
             exprHas ptr
-        | C.EJsPropGetDyn(obj, key)
-        | C.EJsArrayGet(obj, key) ->
+        | C.EJsPropGetDyn(obj, key) ->
             exprHas obj || exprHas key
-        | C.EJsNewObject props ->
-            props |> List.exists (snd >> exprHas)
         | C.ELit _ | C.EFloat _ | C.EString _ | C.EBool _ | C.ENull | C.EUndefined | C.EVar _ | C.EFuncAddr _ | C.EEnvGet _ ->
             false
     match term with
@@ -1658,8 +1600,7 @@ let rec private coreTermHasJsClosureCall term =
             | C.SStore(_, ptr, value)
             | C.SJsPropSet(ptr, _, value)
             | C.SStoreBox(ptr, value) -> exprHas ptr || exprHas value
-            | C.SJsPropSetDyn(obj, key, value)
-            | C.SJsArraySet(obj, key, value) -> exprHas obj || exprHas key || exprHas value))
+            | C.SJsPropSetDyn(obj, key, value) -> exprHas obj || exprHas key || exprHas value))
         || coreTermHasJsClosureCall body
     | C.TSeqTerm(a, b) -> coreTermHasJsClosureCall a || coreTermHasJsClosureCall b
     | C.TIfJsBool(cond, thn, els)
@@ -1699,11 +1640,8 @@ let rec private coreTermHasFSharpClosureCall term =
         | C.EJsPropGet(ptr, _)
         | C.EICGet(ptr, _, _) ->
             exprHas ptr
-        | C.EJsPropGetDyn(obj, key)
-        | C.EJsArrayGet(obj, key) ->
+        | C.EJsPropGetDyn(obj, key) ->
             exprHas obj || exprHas key
-        | C.EJsNewObject props ->
-            props |> List.exists (snd >> exprHas)
         | C.ELit _ | C.EFloat _ | C.EString _ | C.EBool _ | C.ENull | C.EUndefined | C.EVar _ | C.EFuncAddr _ | C.EEnvGet _ ->
             false
     match term with
@@ -1713,8 +1651,7 @@ let rec private coreTermHasFSharpClosureCall term =
             | C.SStore(_, ptr, value)
             | C.SJsPropSet(ptr, _, value)
             | C.SStoreBox(ptr, value) -> exprHas ptr || exprHas value
-            | C.SJsPropSetDyn(obj, key, value)
-            | C.SJsArraySet(obj, key, value) -> exprHas obj || exprHas key || exprHas value))
+            | C.SJsPropSetDyn(obj, key, value) -> exprHas obj || exprHas key || exprHas value))
         || coreTermHasFSharpClosureCall body
     | C.TSeqTerm(a, b) -> coreTermHasFSharpClosureCall a || coreTermHasFSharpClosureCall b
     | C.TIfJsBool(cond, thn, els)
@@ -1782,10 +1719,7 @@ let rec private cpsHasDirectJsCall func expr =
     | CPS.CpsJsPropSet(_, _, _, body)
     | CPS.CpsLetJsPropGetDyn(_, _, _, body)
     | CPS.CpsJsPropSetDyn(_, _, _, body)
-    | CPS.CpsLetJsArrayGet(_, _, _, body)
-    | CPS.CpsJsArraySet(_, _, _, body)
     | CPS.CpsLetJsNewArray(_, _, body)
-    | CPS.CpsLetJsNewObject(_, _, body)
     | CPS.CpsLetFuncAddr(_, _, body)
     | CPS.CpsLetICGet(_, _, _, _, body)
     | CPS.CpsPushCatch(_, body)
@@ -1828,10 +1762,7 @@ let rec private cpsHasJsClosureCall expr =
     | CPS.CpsJsPropSet(_, _, _, body)
     | CPS.CpsLetJsPropGetDyn(_, _, _, body)
     | CPS.CpsJsPropSetDyn(_, _, _, body)
-    | CPS.CpsLetJsArrayGet(_, _, _, body)
-    | CPS.CpsJsArraySet(_, _, _, body)
     | CPS.CpsLetJsNewArray(_, _, body)
-    | CPS.CpsLetJsNewObject(_, _, body)
     | CPS.CpsLetFuncAddr(_, _, body)
     | CPS.CpsLetICGet(_, _, _, _, body)
     | CPS.CpsPushCatch(_, body)
@@ -1875,10 +1806,7 @@ let rec private linearHasDirectJsCall func expr =
     | L.LJsPropSet(_, _, _, body)
     | L.LLetJsPropGetDyn(_, _, _, body)
     | L.LJsPropSetDyn(_, _, _, body)
-    | L.LLetJsArrayGet(_, _, _, body)
-    | L.LJsArraySet(_, _, _, body)
     | L.LLetJsNewArray(_, _, body)
-    | L.LLetJsNewObject(_, _, body)
     | L.LLetFuncAddr(_, _, body)
     | L.LLetICGet(_, _, _, _, body)
     | L.LPushCatch(_, body)
@@ -1918,10 +1846,7 @@ let rec private linearHasJsClosureCall expr =
     | L.LJsPropSet(_, _, _, body)
     | L.LLetJsPropGetDyn(_, _, _, body)
     | L.LJsPropSetDyn(_, _, _, body)
-    | L.LLetJsArrayGet(_, _, _, body)
-    | L.LJsArraySet(_, _, _, body)
     | L.LLetJsNewArray(_, _, body)
-    | L.LLetJsNewObject(_, _, body)
     | L.LLetFuncAddr(_, _, body)
     | L.LLetICGet(_, _, _, _, body)
     | L.LPushCatch(_, body)
@@ -1973,11 +1898,8 @@ let rec private lowExprHasDirectJsCall funcLabel expr =
     | Low.LetJsPropGetDyn(_, _, _, body)
     | Low.JsPropSet(_, _, _, body)
     | Low.JsPropSetDyn(_, _, _, body)
-    | Low.LetJsArrayGet(_, _, _, body)
-    | Low.JsArraySet(_, _, _, body)
     | Low.LetJsNewArray(_, _, body)
-    | Low.LetFSharpPackedAggregate(_, _, _, body)
-    | Low.LetJsNewObject(_, _, body) -> lowExprHasDirectJsCall funcLabel body
+    | Low.LetFSharpPackedAggregate(_, _, _, body) -> lowExprHasDirectJsCall funcLabel body
     | Low.CaseJsBool(_, thn, els)
     | Low.CaseRawBool(_, thn, els) ->
         lowExprHasDirectJsCall funcLabel thn || lowExprHasDirectJsCall funcLabel els
@@ -2024,11 +1946,8 @@ let rec private lowExprHasJsCallIndirect expr =
     | Low.LetJsPropGetDyn(_, _, _, body)
     | Low.JsPropSet(_, _, _, body)
     | Low.JsPropSetDyn(_, _, _, body)
-    | Low.LetJsArrayGet(_, _, _, body)
-    | Low.JsArraySet(_, _, _, body)
     | Low.LetJsNewArray(_, _, body)
-    | Low.LetFSharpPackedAggregate(_, _, _, body)
-    | Low.LetJsNewObject(_, _, body) -> lowExprHasJsCallIndirect body
+    | Low.LetFSharpPackedAggregate(_, _, _, body) -> lowExprHasJsCallIndirect body
     | Low.CaseJsBool(_, thn, els)
     | Low.CaseRawBool(_, thn, els) ->
         lowExprHasJsCallIndirect thn || lowExprHasJsCallIndirect els
@@ -2072,11 +1991,8 @@ let rec private lowExprHasCallIndirectWithArgCount expected expr =
     | Low.LetJsPropGetDyn(_, _, _, body)
     | Low.JsPropSet(_, _, _, body)
     | Low.JsPropSetDyn(_, _, _, body)
-    | Low.LetJsArrayGet(_, _, _, body)
-    | Low.JsArraySet(_, _, _, body)
     | Low.LetJsNewArray(_, _, body)
-    | Low.LetFSharpPackedAggregate(_, _, _, body)
-    | Low.LetJsNewObject(_, _, body) -> lowExprHasCallIndirectWithArgCount expected body
+    | Low.LetFSharpPackedAggregate(_, _, _, body) -> lowExprHasCallIndirectWithArgCount expected body
     | Low.CaseJsBool(_, thn, els)
     | Low.CaseRawBool(_, thn, els) ->
         lowExprHasCallIndirectWithArgCount expected thn || lowExprHasCallIndirectWithArgCount expected els

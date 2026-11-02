@@ -49,8 +49,7 @@ let rec private walkExpr (exprs: ResizeArray<C.Expr>) (e: C.Expr) =
         a |> List.iter (walkExpr exprs)
     | C.ELoad(_, p) | C.EAllocBox p | C.ELoadBox p -> walkExpr exprs p
     | C.EJsPropGet(o, _) | C.EICGet(o, _, _) -> walkExpr exprs o
-    | C.EJsPropGetDyn(o, k) | C.EJsArrayGet(o, k) -> walkExpr exprs o; walkExpr exprs k
-    | C.EJsNewObject ps -> ps |> List.iter (snd >> walkExpr exprs)
+    | C.EJsPropGetDyn(o, k) -> walkExpr exprs o; walkExpr exprs k
     | C.ECall(f, a) | C.ERuntimeCall(f, a) | C.EJsCall(f, a) | C.EJsClosureCall(f, a)
     | C.EInternalClosureCall(f, a) | C.EFSharpClosureCall(f, a) ->
         walkExpr exprs f; a |> List.iter (walkExpr exprs)
@@ -63,7 +62,6 @@ let rec private walkTerm (exprs: ResizeArray<C.Expr>) (stores: ResizeArray<C.Exp
         | C.SStore(_, p, v) -> walkExpr exprs p; walkExpr exprs v
         | C.SJsPropSet(o, _, v) -> walkExpr exprs o; walkExpr exprs v
         | C.SJsPropSetDyn(o, k, v) -> walkExpr exprs o; walkExpr exprs k; walkExpr exprs v
-        | C.SJsArraySet(a, i, v) -> walkExpr exprs a; walkExpr exprs i; walkExpr exprs v
         | C.SStoreBox(p, v) -> walkExpr exprs p; walkExpr exprs v; stores.Add v
     match t with
     | C.THalt e -> walkExpr exprs e

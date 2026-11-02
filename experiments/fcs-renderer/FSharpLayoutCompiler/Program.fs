@@ -577,10 +577,7 @@ let private countLinearExpr (expr: Linearity.LExpr) =
         | Linearity.LJsPropSet(_, _, _, body)
         | Linearity.LLetJsPropGetDyn(_, _, _, body)
         | Linearity.LJsPropSetDyn(_, _, _, body)
-        | Linearity.LLetJsArrayGet(_, _, _, body)
-        | Linearity.LJsArraySet(_, _, _, body)
         | Linearity.LLetJsNewArray(_, _, body)
-        | Linearity.LLetJsNewObject(_, _, body)
         | Linearity.LLetFuncAddr(_, _, body)
         | Linearity.LLetICGet(_, _, _, _, body)
         | Linearity.LCall(_, _, _, body)
@@ -639,11 +636,8 @@ let private countLowExpr (expr: LowIR.Expr) =
         | LowIR.LetJsArgsBase(_, body)
         | LowIR.PushCatch(_, body)
         | LowIR.PopCatch body
-        | LowIR.LetJsArrayGet(_, _, _, body)
-        | LowIR.JsArraySet(_, _, _, body)
         | LowIR.LetJsNewArray(_, _, body)
-        | LowIR.LetFSharpPackedAggregate(_, _, _, body)
-        | LowIR.LetJsNewObject(_, _, body) ->
+        | LowIR.LetFSharpPackedAggregate(_, _, _, body) ->
             work.Push body
         | LowIR.CaseJsBool(_, thn, els)
         | LowIR.CaseRawBool(_, thn, els) ->
@@ -727,10 +721,7 @@ let private countLinearBuiltinsAndCallsExpr (expr: Linearity.LExpr) =
         | Linearity.LJsPropSet(_, _, _, body)
         | Linearity.LLetJsPropGetDyn(_, _, _, body)
         | Linearity.LJsPropSetDyn(_, _, _, body)
-        | Linearity.LLetJsArrayGet(_, _, _, body)
-        | Linearity.LJsArraySet(_, _, _, body)
         | Linearity.LLetJsNewArray(_, _, body)
-        | Linearity.LLetJsNewObject(_, _, body)
         | Linearity.LLetFuncAddr(_, _, body)
         | Linearity.LLetICGet(_, _, _, _, body)
         | Linearity.LCallIndirect(_, _, _, body)
@@ -805,11 +796,8 @@ let private countLowBuiltinsAndCallsExpr (expr: LowIR.Expr) =
         | LowIR.LetJsArgsBase(_, body)
         | LowIR.PushCatch(_, body)
         | LowIR.PopCatch body
-        | LowIR.LetJsArrayGet(_, _, _, body)
-        | LowIR.JsArraySet(_, _, _, body)
         | LowIR.LetJsNewArray(_, _, body)
-        | LowIR.LetFSharpPackedAggregate(_, _, _, body)
-        | LowIR.LetJsNewObject(_, _, body) ->
+        | LowIR.LetFSharpPackedAggregate(_, _, _, body) ->
             pushExpr body
         | LowIR.Call(_, func, _, body)
         | LowIR.JsCall(_, func, _, _, body) ->
@@ -4950,8 +4938,7 @@ let rec private exprContains predicate expr =
     | HL.Store(_, ptr, value)
     | HL.JsPropSet(ptr, _, value) ->
         exprContains predicate ptr || exprContains predicate value
-    | HL.JsPropSetDyn(obj, key, value)
-    | HL.JsArraySet(obj, key, value) ->
+    | HL.JsPropSetDyn(obj, key, value) ->
         exprContains predicate obj || exprContains predicate key || exprContains predicate value
     | HL.FSharpFieldGet(_, receiver, slot) ->
         exprContains predicate receiver || exprContains predicate slot
@@ -4975,11 +4962,8 @@ let rec private exprContains predicate expr =
     | HL.JsPropGet(obj, _)
     | HL.ICGet(obj, _, _) ->
         exprContains predicate obj
-    | HL.JsPropGetDyn(obj, key)
-    | HL.JsArrayGet(obj, key) ->
+    | HL.JsPropGetDyn(obj, key) ->
         exprContains predicate obj || exprContains predicate key
-    | HL.JsNewObject props ->
-        props |> List.exists (snd >> exprContains predicate)
     | HL.Try(body, catches, catchAll) ->
         exprContains predicate body
         || (catches |> List.exists (fun (_, _, catchBody) -> exprContains predicate catchBody))
@@ -5350,13 +5334,6 @@ let private findHighLangFreeVar entryName targetName paths =
             scan path receiver
             scan path slot
             scan path value
-        | HL.JsArrayGet(address, index) ->
-            scan path address
-            scan path index
-        | HL.JsArraySet(address, index, value) ->
-            scan path address
-            scan path index
-            scan path value
         | HL.JsPropGet(obj, _)
         | HL.ICGet(obj, _, _) ->
             scan path obj
@@ -5368,8 +5345,6 @@ let private findHighLangFreeVar entryName targetName paths =
             scan path obj
             scan path key
             scan path value
-        | HL.JsNewObject props ->
-            props |> List.iter (snd >> scan path)
         | HL.Try(body, catches, catchAll) ->
             scan path body
             catches |> List.iter (fun (_, _, handler) -> scan path handler)
@@ -5452,13 +5427,6 @@ let private listHighLangFunctions entryName filter paths =
             scan path receiver
             scan path slot
             scan path value
-        | HL.JsArrayGet(address, index) ->
-            scan path address
-            scan path index
-        | HL.JsArraySet(address, index, value) ->
-            scan path address
-            scan path index
-            scan path value
         | HL.JsPropGet(obj, _)
         | HL.ICGet(obj, _, _) ->
             scan path obj
@@ -5470,8 +5438,6 @@ let private listHighLangFunctions entryName filter paths =
             scan path obj
             scan path key
             scan path value
-        | HL.JsNewObject props ->
-            props |> List.iter (snd >> scan path)
         | HL.Try(body, catches, catchAll) ->
             scan path body
             catches |> List.iter (fun (_, _, handler) -> scan path handler)

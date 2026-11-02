@@ -54,7 +54,7 @@ while IFS=$'\t' read -r entry iters sources; do
     # shellcheck disable=SC2086
     fcs_row "$entry" "$iters" $sources
 done < tools/output-hash-rows.tsv
-# Only the FCS compiles: the runtime batch in these processes is the runtime leg's, at an address malloc moves. The
-# process is multi-threaded, so malloc'd addresses in the code move between runs: the hash has them masked out.
+# The compiler process is multi-threaded, so malloc'd addresses in the code move between runs: the hash masks them.
+# The [builtin-compile] batch is left out: it is the runtime leg's, at an address that moves the same way.
 grep -E '\[compile-ir\].*maskedHash=' "$OUT/fcs.log" | sed -E 's/.*code=([0-9]+) labels=([0-9]+).*maskedHash=([0-9A-F]+).*/\1 \2 \3/' > "$OUT/fcs.hashes"
 wc -l "$OUT"/*.hashes

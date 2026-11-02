@@ -58,11 +58,8 @@ let private countPrim prim expr =
         | Label(_, body)
         | PushCatch(_, body)
         | PopCatch body
-        | LetJsArrayGet(_, _, _, body)
-        | JsArraySet(_, _, _, body)
         | LetJsNewArray(_, _, body)
-        | LetFSharpPackedAggregate(_, _, _, body)
-        | LetJsNewObject(_, _, body) ->
+        | LetFSharpPackedAggregate(_, _, _, body) ->
             go body
         | CaseJsBool(_, thn, els)
         | CaseRawBool(_, thn, els) ->
@@ -107,11 +104,8 @@ let private countCall func expr =
         | Label(_, body)
         | PushCatch(_, body)
         | PopCatch body
-        | LetJsArrayGet(_, _, _, body)
-        | JsArraySet(_, _, _, body)
         | LetJsNewArray(_, _, body)
-        | LetFSharpPackedAggregate(_, _, _, body)
-        | LetJsNewObject(_, _, body) ->
+        | LetFSharpPackedAggregate(_, _, _, body) ->
             go body
         | CaseJsBool(_, thn, els)
         | CaseRawBool(_, thn, els) ->
@@ -158,11 +152,8 @@ let private countGoto target expr =
         | Label(_, body)
         | PushCatch(_, body)
         | PopCatch body
-        | LetJsArrayGet(_, _, _, body)
-        | JsArraySet(_, _, _, body)
         | LetJsNewArray(_, _, body)
-        | LetFSharpPackedAggregate(_, _, _, body)
-        | LetJsNewObject(_, _, body) ->
+        | LetFSharpPackedAggregate(_, _, _, body) ->
             go body
         | CaseJsBool(_, thn, els)
         | CaseRawBool(_, thn, els) ->
@@ -208,11 +199,8 @@ let private countMultiLabelBlock target expr =
         | Label(_, body)
         | PushCatch(_, body)
         | PopCatch body
-        | LetJsArrayGet(_, _, _, body)
-        | JsArraySet(_, _, _, body)
         | LetJsNewArray(_, _, body)
-        | LetFSharpPackedAggregate(_, _, _, body)
-        | LetJsNewObject(_, _, body) ->
+        | LetFSharpPackedAggregate(_, _, _, body) ->
             go body
         | CaseJsBool(_, thn, els)
         | CaseRawBool(_, thn, els) ->
@@ -255,11 +243,8 @@ let private countMultiLabels expr =
         | Label(_, body)
         | PushCatch(_, body)
         | PopCatch body
-        | LetJsArrayGet(_, _, _, body)
-        | JsArraySet(_, _, _, body)
         | LetJsNewArray(_, _, body)
-        | LetFSharpPackedAggregate(_, _, _, body)
-        | LetJsNewObject(_, _, body) ->
+        | LetFSharpPackedAggregate(_, _, _, body) ->
             go body
         | CaseJsBool(_, thn, els)
         | CaseRawBool(_, thn, els) ->
@@ -301,11 +286,8 @@ let private countLetAtomBinding target expr =
         | Label(_, body)
         | PushCatch(_, body)
         | PopCatch body
-        | LetJsArrayGet(_, _, _, body)
-        | JsArraySet(_, _, _, body)
         | LetJsNewArray(_, _, body)
-        | LetFSharpPackedAggregate(_, _, _, body)
-        | LetJsNewObject(_, _, body) ->
+        | LetFSharpPackedAggregate(_, _, _, body) ->
             go body
         | CaseJsBool(_, thn, els)
         | CaseRawBool(_, thn, els) ->
@@ -350,10 +332,7 @@ let private countFSharpPackedAggregates expr =
         | Label(_, body)
         | PushCatch(_, body)
         | PopCatch body
-        | LetJsArrayGet(_, _, _, body)
-        | JsArraySet(_, _, _, body)
-        | LetJsNewArray(_, _, body)
-        | LetJsNewObject(_, _, body) ->
+        | LetJsNewArray(_, _, body) ->
             go body
         | CaseJsBool(_, thn, els)
         | CaseRawBool(_, thn, els) ->
@@ -413,11 +392,8 @@ let private countCaseOn target expr =
         | Label(_, body)
         | PushCatch(_, body)
         | PopCatch body
-        | LetJsArrayGet(_, _, _, body)
-        | JsArraySet(_, _, _, body)
         | LetJsNewArray(_, _, body)
-        | LetFSharpPackedAggregate(_, _, _, body)
-        | LetJsNewObject(_, _, body) ->
+        | LetFSharpPackedAggregate(_, _, _, body) ->
             go body
         | MultiLabel blocks ->
             blocks |> List.sumBy (fun (_, _, body) -> go body)
@@ -463,11 +439,8 @@ let private tryFindMultiLabelBlock target expr =
         | Label(_, body)
         | PushCatch(_, body)
         | PopCatch body
-        | LetJsArrayGet(_, _, _, body)
-        | JsArraySet(_, _, _, body)
         | LetJsNewArray(_, _, body)
-        | LetFSharpPackedAggregate(_, _, _, body)
-        | LetJsNewObject(_, _, body) ->
+        | LetFSharpPackedAggregate(_, _, _, body) ->
             go body
         | CaseJsBool(_, thn, els)
         | CaseRawBool(_, thn, els) ->
