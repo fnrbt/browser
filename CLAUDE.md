@@ -64,7 +64,7 @@ Work status, open branches and the queue of known bugs: `docs/STATUS.md`.
 - GC stress gate: `tools/gc-stress-gate.sh [interval]` (default 4096, about 5.5 minutes; 16384 about 2, 65536 about 1.5).
   It makes sure a runtime snapshot exists WITHOUT the knob, then runs the conformance gate (`SUSPEND_RESET=1`) and
   `--jsruntime-test` with `JS_GC_STRESS=<bytes>` (a collection every N bytes of allocation, both tiers) and `JS_GC_POISON=1`
-  (the evacuated semispace is overwritten after every collection). Exit 0 = conformance identical to the unstressed gate and
+  (the evacuated nursery, and after a full collection the evacuated old space, is overwritten). Exit 0 = conformance identical to the unstressed gate and
   jsruntime with no failure other than the IC warm-up counter tests with the right value (the two named-write ones always;
   at 8192 and below also the computed-write one, because a collection empties every inline cache).
   Green at 4096, 16384 and 65536 with poisoning (2026-11-02; 4, 3, 2 minutes).
@@ -87,7 +87,7 @@ Work status, open branches and the queue of known bugs: `docs/STATUS.md`.
   Do not edit a snapshot-keyed source file (js/Runtime, js/Compile/Compile.fs, compiler/...) while the gate runs.
 - GC trap mode: `tools/gc-trap.sh <interval> <app args>` (e.g. `SUSPEND_PROBE=x.js tools/gc-trap.sh 1024 --suspend-conformance-test`;
   interval 0 = no forced collections, natural ones only).
-  `JS_GC_POISON=2` makes the evacuated semispace inaccessible (mprotect from the collector, Linux only; copies then start at
+  `JS_GC_POISON=2` makes the evacuated nursery (and old space) inaccessible (mprotect from the collector, Linux only; copies then start at
   the first whole page of to-space, so no object sits in an unprotected partial page), so the first READ OR
   WRITE through a pointer the collector did not update faults at the instruction that holds it; `tools/gcfault` reports the
   instruction pointer, registers, context and frame chain, and the script maps them to JIT symbols and disassembles the
@@ -96,15 +96,44 @@ Work status, open branches and the queue of known bugs: `docs/STATUS.md`.
   without a symbol). Use this, not poisoning, to
   find the cause of a stress failure. It does not see a stale VALUE that is only moved around and stored (after the next
   collection it points at some other live object: "the slot holds another object"); for those, check the value against the
-  current semispace at the store. `JS_GC_REMAT_DUMP=<function>` prints a builtin's LowIR one node per line with what the
+  current nursery at the store. `JS_GC_REMAT_DUMP=<function>` prints a builtin's LowIR one node per line with what the
   safepoint passes classified; `JS_GC_ROOT_TRACE_FUNC=<function>` prints the roots at each of its safepoints.
 - Small-heap gate: `tools/gc-small-heap-gate.sh` (11 scripts, 4 MB heap via `JS_HEAP_SIZE_MB=4`, cold start each, about 8
   minutes). A full nursery must collect at every allocation site. A single allocation larger than the heap can hold (an
-  array, a long string: AllocBytes) throws a catchable RangeError; live data that does not fit in a semispace, or an
-  unchecked object that ran past the semispace, ends the process with `FATAL: JS heap out of memory: ...` (exit 134, the
+  array, a long string: AllocBytes) is allocated in old space and throws a catchable RangeError when that has no room;
+  live data that does not fit in an old space, or an unchecked object that ran past the nursery, ends the process with `FATAL: JS heap out of memory: ...` (exit 134, the
   message names the site and, for an object the collector could not copy, its header words) - never a write past the heap.
-- The collector is a two-space copier that moves everything: any reference or address that is not in a root set is a bug.
-  A collection costs time proportional to the live set (the card table is cleared over its dirty range only).
+- The collector is generational and copies everything it collects (js/Runtime/Builtins.fs createGcCollectBuiltin; design
+  and measurements in docs/GC-RENDERING-MEASUREMENT.md, "The generational collector"). Heap: `[nursery 0][nursery 1][old 0]
+  [old 1][permanent]` (default 1960 MiB, 16 MiB nursery spaces, `JS_GC_NURSERY_KB` sets them; the old spaces lie above the
+  nursery). A nursery collection promotes everything live in the nursery to the old space in use and leaves the nursery
+  empty; its cost is the roots, the dirty cards and what it promotes, not the old space. A full collection (old space would
+  pass `GcOldLimit` = live + max(live, 32 MiB), a large object needs the room, or `Compile.forceFullCollection`: the runtime
+  image is captured after one) copies everything live to the other old space and gives the evacuated one back to the
+  system. A block that does not fit the nursery (`AllocBytes`) is allocated in old space (`gc_old_alloc`). Old space has
+  object maps (a start bit per 8 bytes, per card the object over its first byte), so a dirty card is scanned clipped to
+  itself and no object size is read from a header (array lengths change in old space). A nursery collection keeps the
+  inline caches unless one caches a young value; a full one empties them. Any reference or address that is not in a
+  root set is still a bug, and so is every old-to-young store without the barrier.
+  Write barrier: a card byte per 512 bytes and a summary byte per 2 MiB, set when a store puts a value that may be a young
+  reference (tag 0, offset below `YoungLimit`) into old space. Rules:
+  * Every 32- and 64-bit LowIR `Store` / `HeapStore` gets it from the code generator (`LowCodeGen.storeBarrierAfter`):
+    runtime builtins, QuoteLang, the optimizing tier, the F# pack. Nothing to do in new code of those. It is left out only
+    where no reference can be stored (8/16-bit, literal value or address, an address taken from the allocation pointer in
+    the same node) and in the collector (`declareNoStoreBarrier`). `JS_GC_STORE_BARRIER=0` switches it off (measurement only).
+  * Hand-assembled code (BaselineV4, the adapters in js/Compile/Compile.fs) calls `LowCodeGen.storeBarrierBytes slot value
+    tmp` after a store into a heap object, or marks the store `// gc-store: fresh` (an object it bump-allocated, no
+    safepoint since), `native` (not the JS heap) or `smi`. `tools/gc-store-lint.sh` fails on any 32-bit store that does
+    neither; the stress gate runs it.
+  * QuoteLang `writeBarrier target value` is kept as a rooting hint (it makes `value` a reference by use); the store that
+    follows carries the barrier.
+  * Managed code writes only into objects it has just allocated; an allocation the nursery cannot take goes to old space
+    (`Heap.AllocOld`) with its object maps. Code that tests "below the allocation pointer" to mean "an allocated object"
+    is wrong now (old space lies above it): `gc_addr_to_ref`, `AllocPtrSet` (ignores an end in old space), the call
+    adapters' callee checks and the in-place array growth were such places.
+  `JS_GC_VERIFY=1`: after every collection the old space is walked through its object maps and every reference checked;
+  promoted objects and roots that point into the nursery evacuated by the previous collection are reported too (FATAL
+  reasons 6 to 9, with object, slot and value). The stress gates set it.
   What keeps code safe, and how each rule is enforced:
   * Optimizing tier / runtime builtins (compiler/CodeGen/LowCodeGen.fs). By construction: raw heap addresses are re-derived
     across safepoints ("Raw heap addresses across safepoints" - the heap base and allocation pointer read through the context
@@ -135,9 +164,9 @@ Work status, open branches and the queue of known bugs: `docs/STATUS.md`.
   * QuoteLang closures (compiler/QuoteLang/Compile.fs, "Raw captures"): a captured variable lives in a traced 32-bit
     environment slot, so an escaping closure that captures a variable whose F# type is not a JS value is a compile-time
     error naming both. Capture `JsHeap.int i` / `JsHeap.bool b` and untag inside. `QL_RAW_CAPTURE_REPORT=1` lists all.
-  * Allocation limits. `AllocEnd` is 64 KB below the end of the semispace (`Context.nurseryReserveBytes`), so an allocation
-    site that only checks "pointer below limit" (or, in hand-written builtins, does not check) cannot run past the heap with a
-    small object; the collector stops the process when less than the reserve is free after a collection. Allocations of
+  * Allocation limits. `AllocEnd` is 64 KB (an eighth of a small nursery) below the end of the nursery
+    (`Context.nurseryReserveBytes`), so an allocation site that only checks "pointer below limit" (or, in hand-written
+    builtins, does not check) cannot run past the heap with a small object; a collection leaves the nursery empty. Allocations of
     unbounded size (Arr.create, Str.create, Str.sub, argument lists) check their size, and after collecting check it against
     the real end. The hand-written builders of unbounded size use `allocBytes`
     (QuoteLang, AllocBytes: checked, collects, zero-filled): dyn-map growth (objDictInsert), aux arrays, property-array and

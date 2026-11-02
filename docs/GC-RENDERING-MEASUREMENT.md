@@ -318,3 +318,119 @@ Status of the checks on this branch, with the hook off: `--test` sim 259/262, ch
 jsruntime 434/436 (the known failures, exit 1); conformance total=857 pass=813 xfail=44, exit 0. Not run: GC stress gates, the
 small-heap gate, HL tier conformance, the FCS sweep. The conformance summary printed `accessor-setter overflow=0`, where CLAUDE.md
 says 2; this change does not touch that table, and it was not compared with master.
+
+## The generational collector (branch `gc-generational`)
+
+Option (b) as built. Facts of the design are in CLAUDE.md ("GC"); this section records what was found and measured.
+
+### Layout and policy
+
+`[context][nursery 0][nursery 1][old 0][old 1][permanent]`, one reservation (default 1960 MiB heap: two 16 MiB nursery
+spaces, two 964 MiB old spaces, permanent space capped at 80 MiB so every offset stays a positive 32-bit number). Pages are
+touched as they are used.
+
+- **Nursery collection**: everything live in the nursery is promoted to the old space in use (no aging). Roots, then the
+  dirty cards, then a Cheney scan over what was promoted. Nothing young remains, so every card is clean afterwards and the
+  nursery the mutator allocates in next starts empty. The two nursery spaces alternate only so that poisoning and the trap
+  mode have an evacuated space to protect.
+- **Full collection**: when a nursery collection would take old space past `GcOldLimit` (or one is requested: the runtime
+  image capture, `Compile.forceFullCollection`), the old space in use is condemned too and everything live is copied to the
+  other old space. Afterwards `GcOldLimit = live + max(live, 32 MiB)`, capped at the space; the evacuated space is given
+  back to the system (`madvise(MADV_DONTNEED)`, `gc_release_range`), poisoned (`JS_GC_POISON=1`) or made inaccessible (`=2`).
+- **Large objects**: a block that does not fit the nursery after a collection (`AllocBytes`: arrays, strings, argument
+  lists) is allocated in old space (`gc_old_alloc`); the collection before it knows the size (`GcPendingLarge`) and runs as
+  a full one if old space would not have room. No room after that: the catchable RangeError, as before. Live data that does
+  not fit an old space: `FATAL: JS heap out of memory` (exit 134).
+- **Remembered set**: a card byte per 512 bytes of heap and a summary byte per 2 MiB, both set by the write barrier.
+  A nursery collection reads the summary, then only the cards under a set summary byte, so its cost follows the dirty cards.
+- **Object maps of old space**: a bit per 8 bytes where an object starts, and per card the reference of the object over
+  the card's first byte. Written when an object is promoted or allocated in old space. A dirty card is scanned through
+  them, clipped to the card: no walk from the start of old space, no object size read from a header (an array's length
+  changes in old space), and a large array is not scanned whole for one dirty card.
+- **Inline caches**: a nursery collection keeps them; it empties only a cache that holds a young cached value (the value of
+  an inherited property). A full collection empties all of them, as every collection did before.
+- **Runtime image**: captured right after a full collection, so it is old space: the bytes, their object maps, the nursery
+  empty. A new world starts with clean cards and the image's maps.
+
+### The 4 MiB nursery crash: cause
+
+Not a missing barrier on the F# path. The old dirty-card scan walked old space object by object, sizing each from its
+header. When an array in old space grows, its old copy becomes a forwarding stub (tag 7) and the forward reference
+overwrites word +4, which held the array's capacity; the stub then reports `8 + length * 4` bytes instead of
+`8 + capacity * 4`, and the walk lands in the array's unused capacity. Every dirty object after that point was never
+rescanned and its old-to-young references went stale. Found with the new verifier (`JS_GC_VERIFY=1`): at the second
+collection of the graph bench it stopped on a word that is no header, just after the stub at heap offset 0x8014D8 (header
+00274207, length 39, size computed 168). The same walk had blinded the first verifier, which therefore reported no stale
+reference. Fix: the object maps above. Nothing walks old space by object sizes any more: the dirty-card scan and the verifier go
+through the start bits and the cover table, a full collection and a nursery collection scan only what they copied (sizes
+read at copy time, from objects the mutator is not changing), and the runtime image is raw bytes plus the maps. So the
+stub is left as it is: its slotCount is the array's length, which is what code that meets an unforwarded stub reads (a
+version that wrote the capacity there was tried and dropped).
+
+Regression test: `tests/gc-small-heap/old-to-young-stores.js` (stores of every kind into old objects, pushes that relocate
+an old array). On the verifier-only commit (98a68ea8) under promotion it fails with "Uncaught JavaScript exception".
+
+### Store paths and their barrier
+
+| Store path | Barrier | How it is enforced |
+|---|---|---|
+| Optimizing tier and runtime builtins: LowIR `Store` / `HeapStore` of 32 or 64 bits (QuoteLang `store32i`, `*<-`, `Arr.set`, F# pack field and array stores lowered to them, closure and box stores) | After every such store, emitted by `LowCodeGen.storeBarrierAfter` | By construction. Skipped only where no reference can be stored: 8/16-bit stores, a literal value or address, an address taken from the allocation pointer in the same node, the collector's own builtins (`declareNoStoreBarrier`) |
+| 64-bit stores (two slots, or a raw word) into old space | Marks the card when the target is old, whatever the value | Same; conservative |
+| F# pack inline emitters (`fsharp_private_field_set_unchecked`, `fsharp_array_set`) | `storeBarrierBytes` on the slot | Hand-emitted; the Smi variants store no reference |
+| QuoteLang `writeBarrier` calls in builtins (about 70) | No card marking; kept as a rooting hint | The store after each carries the barrier. The call is what made the stored value a reference by use (it read `heapBase + value`); now it stores the value into the reference-mark context slot. Turning it into a no-op left values unrooted (the conformance case `symbol-tostring-literal-across-a-call` failed under stress: a descriptor built with a stale value) |
+| Hand-written card marking in builtins (`maybeMarkWrite*`, 3 copies) | Removed | Same |
+| Baseline tier (BaselineV4): named-write IC hit, global named-write IC hit, array element write (small and large), closure environment slot write | `storeBarrierBytes` after the store | **Had no barrier at all before.** `tools/gc-store-lint.sh` fails on any 32-bit store whose base is not RBP/RSP/R13/R14 without a barrier or a reason |
+| Baseline / adapters: stores into objects bump-allocated by the same code with no safepoint since (object literals, rest arrays, argument arrays, environments, accessor and proxy argument arrays) | None needed (young) | Marked `// gc-store: fresh`, checked by the lint |
+| Baseline: generator state words, coroutine suspend kind | None (Smi) | `// gc-store: smi` |
+| Activations copied to the heap (`coro_save_frame`, QuoteLang) | Barrier by construction | |
+| `MemCopy` (`rep movsb`) | Only string bodies | No references copied |
+| Managed writes into the heap (`Heap.AllocRaw` users, `BridgeClass`, `RuntimeWorld`) | None needed | They initialize objects they just allocated, with Smis or immediates; an allocation the nursery has no room for goes to old space (`Heap.AllocOld`) with the object maps updated |
+| Managed caches holding references (name tables, prop-name string cache) | n/a | Permanent-space strings; not changed |
+| Native tables holding references: shape descriptor names, accessor-setter overflow, native roots, context slots, DOM weak table | Roots or weak, scanned by every collection | Unchanged; the shape table scan is about 0.3 ms per collection |
+| Inline caches | Cached inherited values: a nursery collection empties a cache that holds a young one | `holdsYoung` in the collector |
+| Snapshot / runtime image | Captured after a full collection: no young objects, no dirty card | |
+
+### Other places that assumed a two-space heap
+
+Found and fixed, each with the case that showed it:
+
+- `gc_addr_to_ref` (re-deriving raw addresses across safepoints) took any address above the allocation pointer as "not an
+  object"; old space lies above the nursery. Now it recognizes old-space addresses.
+- `fn_apply` and the call adapters rejected a callee or an argument array above the allocation pointer (TypeError on every
+  call after the image moved to old space). Their bound is the end of the heap now.
+- `AllocPtrSet`, `Arr.finish`, `Str.finish` and the in-place array growth of `arr_push` and friends moved the allocation
+  pointer to the end of an old object. `AllocPtrSet` now ignores an end in old space.
+- In-place array growth relocated every array in old space on every write (`aligned > allocEnd` is always true there): a
+  quadratic loop under stress (the conformance case `holey-array-concat-relocates-past-32768-elements` timed out). An old
+  array now grows in place within its capacity.
+- `js_object_get_own_property_descriptor` built the descriptor next to a target in old space (`target + 512`), in old space.
+  Its values are now read before the descriptor is built, and its reference parameters are declared.
+- The element write of `obj_set_by_val` extended an array in place when its end was not below the allocation pointer:
+  for an array in old space that overwrote the next object.
+- `a.length = n` compared with the nursery size (a RangeError past 4 M elements with a 16 MiB nursery); now with old space.
+
+### Measured (graph bench, 500 MiB live, 2026-11-02)
+
+`experiments/gc-measure/FSharpGcGraphBench.fs`, n = 1005020 (the matrix's `gen` configuration), heap 1400 MiB, one run per
+nursery size on the shared machine; checksum 2514927506560 in every run, the same as the matrix's copier and promotion
+runs. Pauses from `JS_GC_PAUSE_LOG` (the log now has a `full` column and `promoted` instead of `live`), collections with
+400 MiB or more in old space. "Churn" = less than 0.5 MiB promoted.
+
+| Nursery | Churn p50 | Churn p95 | Churn p99 | Churn max | Promoting p50 (MiB promoted) | Card scan max | Wall |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| 4 MiB | 0.35 ms | 0.49 | 0.59 | 0.74 | 18.4 ms (3.4) | 0.08 ms | 21.1 s |
+| 16 MiB | 0.34 | 0.42 | 0.51 | 0.52 | 79.7 ms (13.8) | 0.12 ms | 20.3 s |
+| 1 MiB (before the collector fix below) | 0.34 | 0.51 | 0.60 | 5.24 | 7.5 ms (0.8) | 5.5 ms | 31.0 s |
+
+- **Targets**: churn p99 under 4 ms with 500 MiB old: 0.59 ms (was 136 ms). Card scan under 1 ms with 500 MiB old: 0.12 ms
+  at most (was 149 ms). The 4 MiB nursery crash: gone, and the bench runs clean under `JS_GC_VERIFY=1` with 4 MiB and
+  1 MiB nurseries (n = 1002020; at full size the verifier's walk of 500 MiB per collection takes longer than the bench's
+  15-minute limit).
+- **The floor is the roots** (0.28 ms p50: the shape table's descriptor names, the context slots, the root frames).
+- **Promotion costs about 5.5 to 6 ms per MiB**, against the 2.2 measured for the old promotion path: every promoted
+  object now sets its start bit and, when it crosses a card, the cover entries, through three context loads. Not tuned.
+  A frame that promotes 3.4 MiB still takes 18 ms.
+- **Full collections cost about 4.6 ms per MiB** (2.1 s for 460 MiB), at the points where old space doubled. They are
+  where the 16 ms frame is lost on a page that keeps growing; they run only when the limit is reached.
+- The first version marked a card for every word the collector itself copied (its local functions had the barrier):
+  942,617 dirty cards and 1.4 s for the nursery collection after a full one. Fixed before the numbers above.
