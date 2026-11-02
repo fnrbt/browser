@@ -4897,11 +4897,17 @@ let private testIncrementalLayoutMatchesFullLayout () =
         // set changes), the rest is reused.
         let (hasFailures, hasFirst, hasLeafComputed, hasLeafHits) =
             incrementalLayoutAgainstFullLayout ".row:has(.big) { border-top: 9px solid black; } ul:has(> li + li + li) { color: blue; } div:has(+ .wide) { padding-bottom: 5px; }"
-        let reused = leafHits > 0 && leafComputed < first / 4
+        // lobste.rs's forms: :has() inside :not() anchors on its own compound (label), and a universal
+        // anchor behind `>` only on children of its parent's key. Neither is "any element".
+        let (lobFailures, lobFirst, lobLeafComputed, lobLeafHits) =
+            incrementalLayoutAgainstFullLayout "form label:not(:has(> input)) { color: red; } .row > *:has(b) { margin-top: 3px; }"
+        let lobReused = lobLeafHits > 0 && lobLeafComputed < lobFirst / 4
+        let failures = failures @ (lobFailures |> List.map (fun f -> "lobste.rs form: " + f))
+        let reused = leafHits > 0 && leafComputed < first / 4 && lobReused
         // div:has(+ .wide) makes every div before the changed leaf's .wide an anchor: those restyle too.
         let hasReused = hasLeafHits > 0 && hasLeafComputed < hasFirst / 3
         failures.IsEmpty && hasFailures.IsEmpty && reused && hasReused,
-        sprintf "mismatches=%A with :has()=%A first=%d leafComputed=%d leafHits=%d; with :has() first=%d leafComputed=%d leafHits=%d" failures hasFailures first leafComputed leafHits hasFirst hasLeafComputed hasLeafHits
+        sprintf "mismatches=%A with :has()=%A first=%d leafComputed=%d leafHits=%d; with :has() first=%d leafComputed=%d leafHits=%d; lobste.rs forms first=%d leafComputed=%d" failures hasFailures first leafComputed leafHits hasFirst hasLeafComputed hasLeafHits lobFirst lobLeafComputed
     )
 
 let private testAutoTableCellCountsLeadingSpaceOfText () =
@@ -4966,10 +4972,33 @@ let private testPercentWidthInIntrinsicMeasureIsAuto () =
         let root = layoutFor html 1000.0
         let rec find (cls: string) (b: Browser.IncrementalLayout.MLayoutBox) : Browser.IncrementalLayout.MLayoutBox option =
             if b.attrs.TryFind "class" = Some cls then Some b else b.children |> List.tryPick (find cls)
+        // And inside a definite flex row, a width:100% item is the row's width (react's nav > w-full).
+        let wrapped =
+            layoutFor """<html><head><style>body { margin: 0; } nav { display: flex; width: 700px; }
+                .full { display: flex; width: 100%; box-sizing: border-box; padding: 0 6px; }</style></head>
+                <body><nav><div class="full"><span>a</span></div></nav></body></html>""" 1000.0
+        let fullWidth = find "full" wrapped |> Option.map (fun b -> b.width) |> Option.defaultValue -1.0
         match find "mid" root, find "links" root with
         | Some mid, Some links ->
-            mid.width > 400.0 && links.width < 300.0, sprintf "mid=%.1f links=%.1f" mid.width links.width
+            mid.width > 400.0 && links.width < 300.0 && abs (fullWidth - 700.0) < 0.5,
+            sprintf "mid=%.1f links=%.1f full=%.1f" mid.width links.width fullWidth
         | _ -> false, "boxes not found"
+    )
+
+let private testSvgTitleEndTagCloses () =
+    test "parser: </title> closes an SVG <title>" (fun () ->
+        // vuejs.org's "Why Vue" link: everything after the icon's <title> ended up inside it.
+        let dom = Browser.HtmlParser.parse """<html><body><p><a><svg viewBox="0 0 1 1"><title>Play</title><path d="M0 0"></path></svg> Why</a><a class="g">Get</a></p></body></html>"""
+        let rec find (pred: Browser.Dom.Node -> bool) (n: Browser.Dom.Node) : Browser.Dom.Node option =
+            if pred n then Some n
+            else match n with Browser.Dom.Element (_, _, _, cs) -> cs |> List.tryPick (find pred) | _ -> None
+        let isTag t = function Browser.Dom.Element (tag, _, _, _) -> tag = t | _ -> false
+        match find (isTag "title") dom, find (isTag "p") dom with
+        | Some (Browser.Dom.Element (_, _, _, titleKids)), Some (Browser.Dom.Element (_, _, _, pKids)) ->
+            let titleOk = titleKids = [ Browser.Dom.Text "Play" ]
+            let linksInP = pKids |> List.filter (isTag "a") |> List.length
+            titleOk && linksInP = 2, sprintf "title=%A links in p=%d" titleKids linksInP
+        | _ -> false, "title or p not found"
     )
 
 let private testTabSizeAffectsPreservedWhitespace () =
@@ -7480,6 +7509,7 @@ let runAll () =
     testTabSizeAffectsPreservedWhitespace()
     testInlineBoxesUseDrawnWidths()
     testHyphenPiecesHaveNoGap()
+    testSvgTitleEndTagCloses()
     testPercentWidthInIntrinsicMeasureIsAuto()
     testCssUrlRewriteSkipsStrings()
     testBackgroundShorthandPositionOnly()

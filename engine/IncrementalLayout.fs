@@ -2096,13 +2096,28 @@ let rec private layoutNodeInContext
                     // the real container main size (resolved here, where it is known — not at
                     // cascade time). In shrink-to-fit (indefinite) containers a % basis has no
                     // definite size to resolve against, so it falls back to the content size.
+                    // flex-basis: auto uses the item's width. A percentage width was measured as auto (the
+                    // measuring pass has no containing width); against a definite row it is that
+                    // fraction of the container (react.dev's w-full header row).
+                    let percentWidthBasis (item: MLayoutBox) =
+                        if not isRow || containerMainSize >= 50000.0 then None
+                        else
+                            match item.computed |> Map.tryFind "width" with
+                            | Some (Length (pct, "%")) ->
+                                let bm = item.style.BoxModel
+                                let outer = pct / 100.0 * containerMainSize
+                                match bm.BoxSizing with
+                                | BorderBox -> Some outer
+                                | ContentBox ->
+                                    Some (outer + bm.Padding.Left + bm.Padding.Right + bm.Border.Left.Width + bm.Border.Right.Width)
+                            | _ -> None
                     let resolveFlexBasis (item: MLayoutBox) (naturalSize: float) =
                         match item.style.FlexBasis with
                         | Some b -> b
                         | None ->
                             match item.style.FlexBasisPercent with
                             | Some p when containerMainSize < 50000.0 -> p / 100.0 * containerMainSize
-                            | _ -> naturalSize
+                            | _ -> percentWidthBasis item |> Option.defaultValue naturalSize
 
                     // Calculate hypothetical main size for wrapping decisions
                     // Per CSS spec: use flex-basis (clamped by min/max-width), not content size
@@ -2539,7 +2554,8 @@ let rec private layoutNodeInContext
 
                 | Grid | InlineGrid ->
                     // CSS Grid layout — filter whitespace text nodes (like flex)
-                    let childList = allChildBoxes |> List.filter (fun c -> not (isWhitespaceOnly c))
+                    // Comments are not boxes, so not grid items (as for flex).
+                    let childList = allChildBoxes |> List.filter (fun c -> not (isWhitespaceOnly c) && c.tag <> "comment")
                     // Subgrid inherits parent gap if own gap not set
                     let useSubgridColumns = style.SubgridColumns && parentGridColumns.IsSome
                     let useSubgridRows = style.SubgridRows && parentGridRows.IsSome
@@ -4996,20 +5012,29 @@ let rec private layoutNodeInContext
 ///   and the elements before one of those in its parent (:has(+ / ~ ...)), when their key fits an
 ///   anchor of a :has().
 /// Selectors read the DOM, not styles, so marking once, from the changed nodes, is enough.
-and private markSelectorDependentsOfChanges (siblings: bool) (hasAnchors: Cascade.SelectorKey list option option) (root: DomNode) =
-    let anchorKeys = hasAnchors |> Option.defaultValue (Some [])
+and private markSelectorDependentsOfChanges (siblings: bool) (hasAnchors: Cascade.HasAnchor list option option) (root: DomNode) =
+    let anchors = hasAnchors |> Option.defaultValue (Some [])
+    let keyFits (key: Cascade.SelectorKey) (n: DomNode) =
+        match n.kind with
+        | ElementNode (tag, attrs, _, _) ->
+            match key with
+            | Cascade.TagKey t -> t = tag
+            | Cascade.IdKey id -> attrs.TryFind "id" = Some id
+            | Cascade.ClassKey cls ->
+                match attrs.TryFind "class" with
+                | Some classes -> classes.Split([| ' '; '\t'; '\n' |], System.StringSplitOptions.RemoveEmptyEntries) |> Array.contains cls
+                | None -> false
+            | Cascade.UniversalKey -> true
+        | _ -> false
     let fitsAnchor (n: DomNode) =
-        match n.kind, anchorKeys with
+        match n.kind, anchors with
         | ElementNode _, None -> true
-        | ElementNode (tag, attrs, _, _), Some keys ->
-            keys |> List.exists (function
-                | Cascade.TagKey t -> t = tag
-                | Cascade.IdKey id -> attrs.TryFind "id" = Some id
-                | Cascade.ClassKey cls ->
-                    match attrs.TryFind "class" with
-                    | Some classes -> classes.Split([| ' '; '\t'; '\n' |], System.StringSplitOptions.RemoveEmptyEntries) |> Array.contains cls
-                    | None -> false
-                | Cascade.UniversalKey -> true)
+        | ElementNode _, Some list ->
+            list |> List.exists (fun (a: Cascade.HasAnchor) ->
+                keyFits a.Key n
+                && (match a.ParentKey with
+                    | None -> true
+                    | Some parentKey -> n.parent |> Option.exists (keyFits parentKey)))
         | _ -> false
     let changed = ResizeArray<DomNode>()
     let rec collect (n: DomNode) =
@@ -5094,7 +5119,7 @@ let layoutIncremental
     docUsesHas <- Cascade.stylesheetUsesHas stylesheet
     styleInvalidated <- false
     if docUsesHas || docUsesSiblingSelectors then
-        markSelectorDependentsOfChanges docUsesSiblingSelectors (if docUsesHas then Some (Cascade.stylesheetHasAnchorKeys stylesheet) else None) node
+        markSelectorDependentsOfChanges docUsesSiblingSelectors (if docUsesHas then Some (Cascade.stylesheetHasAnchors stylesheet) else None) node
     let awaiting = imagesAwaitingSize
     imagesAwaitingSize <- []
     for (image, url) in awaiting do

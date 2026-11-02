@@ -207,57 +207,71 @@ let stylesheetUsesSiblingSelectors (stylesheet: StyleSheet) : bool =
             stylesheetUsesSiblingSelectorsCache.[key] <- uses
             uses)
 
-/// The key selectors of the elements a :has() is attached to (its anchors), or None when some
-/// anchor can be any element (a universal or unindexable base, or :has() inside :is / :not ...).
-let rec private hasAnchorKeysOf (selector: CssParser.Selector) : SelectorKey list option =
-    let both (a: SelectorKey list option) (b: SelectorKey list option) =
+/// An element a :has() is attached to (its anchor): its key selector, and, for an anchor that only
+/// a child combinator places (`.grid > *:has(...)`), the key its parent must have.
+type HasAnchor = { Key: SelectorKey; ParentKey: SelectorKey option }
+
+let private specificKey (selector: CssParser.Selector) : SelectorKey option =
+    getSelectorKeys selector |> List.tryFind (fun k -> k <> UniversalKey)
+
+/// The anchors of the :has() in a selector, or None when one can be any element.
+/// `parentKey`: the key of the compound a `>` puts before this one, if any.
+let rec private hasAnchorsOf (parentKey: SelectorKey option) (selector: CssParser.Selector) : HasAnchor list option =
+    let both (a: HasAnchor list option) (b: HasAnchor list option) =
         match a, b with
         | Some x, Some y -> Some (x @ y)
         | _ -> None
+    // The element `anchor` describes holds a :has(): its own key, or the parent's for `*`.
+    let anchorFor (anchor: CssParser.Selector) =
+        match specificKey anchor, parentKey with
+        | Some key, _ -> Some [ { Key = key; ParentKey = None } ]
+        | None, Some parent -> Some [ { Key = UniversalKey; ParentKey = Some parent } ]
+        | None, None -> None
     match selector with
     | CssParser.WithPseudoClass (anchor, CssParser.Has _) ->
-        match getSelectorKeys anchor with
-        | keys when keys |> List.contains UniversalKey -> None
-        | keys -> both (Some keys) (hasAnchorKeysOf anchor)
-    | CssParser.WithPseudoClass (_, CssParser.Is inners)
-    | CssParser.WithPseudoClass (_, CssParser.Where inners)
-    | CssParser.WithPseudoClass (_, CssParser.Not inners) ->
-        if inners |> List.exists selectorUsesHas then None
-        else
-            match selector with
-            | CssParser.WithPseudoClass (inner, _) -> hasAnchorKeysOf inner
-            | _ -> Some []
+        both (anchorFor anchor) (hasAnchorsOf parentKey anchor)
+    | CssParser.WithPseudoClass (anchor, CssParser.Is inners)
+    | CssParser.WithPseudoClass (anchor, CssParser.Where inners)
+    | CssParser.WithPseudoClass (anchor, CssParser.Not inners) ->
+        let rest = hasAnchorsOf parentKey anchor
+        if not (inners |> List.exists selectorUsesHas) then rest
+        // :not(:has(..)) and the like apply to this same element: it is the anchor. A :has() behind
+        // a combinator inside the list could be anywhere.
+        elif inners |> List.exists (fun inner -> match inner with CssParser.Combined _ -> selectorUsesHas inner | _ -> false) then None
+        else both (anchorFor anchor) rest
     | CssParser.WithPseudoClass (inner, _)
     | CssParser.WithPseudoElement (inner, _)
-    | CssParser.WithAttribute (inner, _, _, _) -> hasAnchorKeysOf inner
-    | CssParser.Compound (left, right)
-    | CssParser.Combined (left, _, right) -> both (hasAnchorKeysOf left) (hasAnchorKeysOf right)
+    | CssParser.WithAttribute (inner, _, _, _) -> hasAnchorsOf parentKey inner
+    | CssParser.Compound (left, right) -> both (hasAnchorsOf parentKey left) (hasAnchorsOf parentKey right)
+    | CssParser.Combined (left, combinator, right) ->
+        let rightParent = if combinator = CssParser.Child then specificKey left else None
+        both (hasAnchorsOf None left) (hasAnchorsOf rightParent right)
     | _ -> Some []
 
-let private hasAnchorKeysCache =
-    System.Collections.Generic.Dictionary<obj, SelectorKey list option>(HashIdentity.Reference)
+let private hasAnchorsCache =
+    System.Collections.Generic.Dictionary<obj, HasAnchor list option>(HashIdentity.Reference)
 
-/// The anchors of every :has() in the stylesheet (see hasAnchorKeysOf).
-let stylesheetHasAnchorKeys (stylesheet: StyleSheet) : SelectorKey list option =
-    let rec itemKeys item =
+/// The anchors of every :has() in the stylesheet (see hasAnchorsOf); None: some anchor can be any element.
+let stylesheetHasAnchors (stylesheet: StyleSheet) : HasAnchor list option =
+    let rec itemAnchors item =
         match item with
-        | CssParser.NormalRule rule -> rule.Selectors |> List.map hasAnchorKeysOf
-        | CssParser.MediaRule rule -> rule.Items |> List.collect itemKeys
-        | CssParser.SupportsRule rule -> rule.Items |> List.collect itemKeys
-        | CssParser.LayerRule rule -> rule.Items |> List.collect itemKeys
-        | CssParser.ContainerRule rule -> rule.Items |> List.collect itemKeys
-        | CssParser.ScopeRule rule -> rule.Items |> List.collect itemKeys
+        | CssParser.NormalRule rule -> rule.Selectors |> List.map (hasAnchorsOf None)
+        | CssParser.MediaRule rule -> rule.Items |> List.collect itemAnchors
+        | CssParser.SupportsRule rule -> rule.Items |> List.collect itemAnchors
+        | CssParser.LayerRule rule -> rule.Items |> List.collect itemAnchors
+        | CssParser.ContainerRule rule -> rule.Items |> List.collect itemAnchors
+        | CssParser.ScopeRule rule -> rule.Items |> List.collect itemAnchors
         | _ -> []
-    lock hasAnchorKeysCache (fun () ->
-        match hasAnchorKeysCache.TryGetValue (box stylesheet) with
-        | true, keys -> keys
+    lock hasAnchorsCache (fun () ->
+        match hasAnchorsCache.TryGetValue (box stylesheet) with
+        | true, anchors -> anchors
         | _ ->
-            let all = stylesheet |> List.collect itemKeys
-            let keys =
+            let all = stylesheet |> List.collect itemAnchors
+            let anchors =
                 if all |> List.exists Option.isNone then None
                 else Some (all |> List.collect Option.get |> List.distinct)
-            hasAnchorKeysCache.[box stylesheet] <- keys
-            keys)
+            hasAnchorsCache.[box stylesheet] <- anchors
+            anchors)
 
 let private rawDescriptorValue (v: Value) =
     match v with

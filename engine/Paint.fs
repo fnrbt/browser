@@ -1844,8 +1844,14 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
             let lineHeight = style.LineHeight |> Option.defaultValue 1.15
             let defaultHeight = style.FontSize * lineHeight
 
-            // Use word-break aware layout
-            let lines = TextLayout.layoutSegmentsWithBreak measuredSegments box.width textAlign whiteSpace style.WordSpacing defaultHeight wordBreak overflowWrap (Some style)
+            // Line breaking is layout's decision. A box layout made one line is drawn as one line:
+            // re-wrapping it here measured word, space and word apart, and when those summed to a
+            // hair more than the run layout measured, the text broke inside its own box (Hacker
+            // News: "3 points" on two lines).
+            let paintWhiteSpace =
+                if whiteSpace = TextLayout.Normal && box.height < defaultHeight * 1.5 then TextLayout.Nowrap
+                else whiteSpace
+            let lines = TextLayout.layoutSegmentsWithBreak measuredSegments box.width textAlign paintWhiteSpace style.WordSpacing defaultHeight wordBreak overflowWrap (Some style)
 
             // Check selection for this text node
             let selectionRange =
