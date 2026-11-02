@@ -39,20 +39,20 @@ let private intHalt n =
 
 let private testConstantIfFoldsOnlyJsBoolLiterals () =
     let jsFalse, jsFalseStats =
-        optimizeMain (CpsIfJsBool(CpsConst Tag.False, intHalt 10L, intHalt 20L))
+        optimizeMain (CpsIfTaggedBool(CpsConst Tag.False, intHalt 10L, intHalt 20L))
     let jsTrue, jsTrueStats =
-        optimizeMain (CpsIfJsBool(CpsConst Tag.True, intHalt 10L, intHalt 20L))
+        optimizeMain (CpsIfTaggedBool(CpsConst Tag.True, intHalt 10L, intHalt 20L))
     let rawFalse, rawFalseStats =
-        optimizeMain (CpsIfJsBool(CpsConst 0L, intHalt 10L, intHalt 20L))
+        optimizeMain (CpsIfTaggedBool(CpsConst 0L, intHalt 10L, intHalt 20L))
     let rawTrue, rawTrueStats =
-        optimizeMain (CpsIfJsBool(CpsConst 1L, intHalt 10L, intHalt 20L))
+        optimizeMain (CpsIfTaggedBool(CpsConst 1L, intHalt 10L, intHalt 20L))
 
     expect
         "CPS JS-bool If folding is limited to tagged JS booleans"
         (jsFalse = intHalt 20L
          && jsTrue = intHalt 10L
-         && rawFalse = CpsIfJsBool(CpsConst 0L, intHalt 10L, intHalt 20L)
-         && rawTrue = CpsIfJsBool(CpsConst 1L, intHalt 10L, intHalt 20L)
+         && rawFalse = CpsIfTaggedBool(CpsConst 0L, intHalt 10L, intHalt 20L)
+         && rawTrue = CpsIfTaggedBool(CpsConst 1L, intHalt 10L, intHalt 20L)
          && jsFalseStats.BranchesFolded = 1L
          && jsTrueStats.BranchesFolded = 1L
          && rawFalseStats.BranchesFolded = 0L

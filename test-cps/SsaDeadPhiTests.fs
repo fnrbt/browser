@@ -55,7 +55,7 @@ let private testDeadLoopLocalPhi () =
             0
             [
                 coreBlock 0 [] (TGoto 1)
-                coreBlock 1 [] (TIfJsBool(ABool true, 2, 3))
+                coreBlock 1 [] (TIfTaggedBool(ABool true, 2, 3))
                 coreBlock 2 [SLet([tmp], EAtom(AInt 1L))] (TGoto 1)
                 coreBlock 3 [] (THalt(AInt 0L))
             ]

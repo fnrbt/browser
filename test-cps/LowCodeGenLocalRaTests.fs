@@ -111,7 +111,7 @@ let private testSiblingBranchKeepsOuterValue () =
                 Return(Vreg 1)))
     let main =
         LetPrim(0, LowOp(IAdd W64), [Lit 40L; Lit 2L],
-            CaseJsBool(Lit Tag.False, thenBranch, Return(Vreg 0)))
+            CaseTaggedBool(Lit Tag.False, thenBranch, Return(Vreg 0)))
     let run = runLow name true main
     requireEq name 42L run.Result
     printfn "  [local-ra] %-34s ok result=%d code=%d" name run.Result run.CodeBytes
@@ -228,10 +228,10 @@ let private testDirectPrimBranchShrinks () =
     let name = "direct-prim-branch-shrinks"
     let direct =
         LetPrim(0, LowJsOp JsStrictEq, [Lit 1L; Lit 1L],
-            CaseJsBool(Vreg 0, Return(Lit 111L), Return(Lit 222L)))
+            CaseTaggedBool(Vreg 0, Return(Lit 111L), Return(Lit 222L)))
     let falseCase =
         LetPrim(0, LowJsOp JsStrictEq, [Lit 1L; Lit 9L],
-            CaseJsBool(Vreg 0, Return(Lit 111L), Return(Lit 222L)))
+            CaseTaggedBool(Vreg 0, Return(Lit 111L), Return(Lit 222L)))
     let directRun =
         withEnv "JS_CODEGEN_DIRECT_PRIM_BRANCH" "1" (fun () ->
             runLow (name + "-direct") true direct)
@@ -580,7 +580,7 @@ let private taggedJsFalseBranchProgram () =
         LetAtom(
             0,
             Lit 4L,
-            CaseJsBool(Vreg 0, Return(Lit 111L), Return(Lit 222L))) }
+            CaseTaggedBool(Vreg 0, Return(Lit 111L), Return(Lit 222L))) }
 
 let private testTaggedJsFalseKeepsGenericTruthiness () =
     let name = "tagged-js-false-branch"

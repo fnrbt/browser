@@ -67,7 +67,7 @@ let rec private walkTerm (exprs: ResizeArray<C.Expr>) (stores: ResizeArray<C.Exp
     | C.THalt e -> walkExpr exprs e
     | C.TSeq(ss, term) -> ss |> List.iter doStmt; walkTerm exprs stores term
     | C.TSeqTerm(t1, t2) -> walkTerm exprs stores t1; walkTerm exprs stores t2
-    | C.TIfJsBool(c, a, b) | C.TIfRawBool(c, a, b) ->
+    | C.TIfTaggedBool(c, a, b) | C.TIfRawBool(c, a, b) ->
         walkExpr exprs c; walkTerm exprs stores a; walkTerm exprs stores b
     | C.TBlock b | C.TLoop b -> walkTerm exprs stores b
     | C.TBreak(_, vs) | C.TContinue(_, vs) | C.TReturn vs | C.TThrow(_, vs) ->

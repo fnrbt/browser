@@ -283,7 +283,7 @@ let private testWhileHelpersRequireExplicitConditionSemantics () =
             || coreTermContainsSemanticBuiltin domain name rest
         | C.TSeqTerm(a, b) ->
             coreTermContainsSemanticBuiltin domain name a || coreTermContainsSemanticBuiltin domain name b
-        | C.TIfJsBool(cond, thn, els)
+        | C.TIfTaggedBool(cond, thn, els)
         | C.TIfRawBool(cond, thn, els) ->
             exprContains cond
             || coreTermContainsSemanticBuiltin domain name thn
@@ -307,13 +307,13 @@ let private testWhileHelpersRequireExplicitConditionSemantics () =
             || coreTermContainsSemanticBuiltin domain name handler
     let jsBoolBranch =
         match coreJsBool.Main with
-        | C.TLoop(C.TIfJsBool(C.EJsPrim(JsLt, _), _, _)) -> true
+        | C.TLoop(C.TIfTaggedBool(C.EJsPrim(JsLt, _), _, _)) -> true
         | _ -> false
     let jsTruthyBranch =
         match coreJsTruthy.Main with
-        | C.TLoop(C.TSeq(_, C.TIfJsBool(_, _, _))) ->
+        | C.TLoop(C.TSeq(_, C.TIfTaggedBool(_, _, _))) ->
             coreTermContainsSemanticBuiltin JavaScriptSemantics "js_not" coreJsTruthy.Main
-        | C.TLoop(C.TIfJsBool(_, _, _)) ->
+        | C.TLoop(C.TIfTaggedBool(_, _, _)) ->
             coreTermContainsSemanticBuiltin JavaScriptSemantics "js_not" coreJsTruthy.Main
         | _ -> false
     let rawBranch =
@@ -929,7 +929,7 @@ let rec private coreTermHasSemanticBuiltin domain name term =
             | C.SJsPropSetDyn(obj, key, value) -> exprHas obj || exprHas key || exprHas value))
         || coreTermHasSemanticBuiltin domain name body
     | C.TSeqTerm(a, b) -> coreTermHasSemanticBuiltin domain name a || coreTermHasSemanticBuiltin domain name b
-    | C.TIfJsBool(cond, thn, els)
+    | C.TIfTaggedBool(cond, thn, els)
     | C.TIfRawBool(cond, thn, els) -> exprHas cond || coreTermHasSemanticBuiltin domain name thn || coreTermHasSemanticBuiltin domain name els
     | C.TBlock body | C.TLoop body -> coreTermHasSemanticBuiltin domain name body
     | C.TBreak(_, values)
@@ -986,7 +986,7 @@ let rec private coreTermHasIntrinsic intrinsic term =
                 | C.SStoreBox(ptr, value) -> exprHas ptr || exprHas value)
         stmtHas || coreTermHasIntrinsic intrinsic body
     | C.TSeqTerm(a, b) -> coreTermHasIntrinsic intrinsic a || coreTermHasIntrinsic intrinsic b
-    | C.TIfJsBool(cond, thn, els)
+    | C.TIfTaggedBool(cond, thn, els)
     | C.TIfRawBool(cond, thn, els) -> exprHas cond || coreTermHasIntrinsic intrinsic thn || coreTermHasIntrinsic intrinsic els
     | C.TBlock body | C.TLoop body -> coreTermHasIntrinsic intrinsic body
     | C.TBreak(_, values)
@@ -1042,7 +1042,7 @@ let rec private coreTermHasPrim prim term =
                 | C.SStoreBox(ptr, value) -> exprHas ptr || exprHas value)
         stmtHas || coreTermHasPrim prim body
     | C.TSeqTerm(a, b) -> coreTermHasPrim prim a || coreTermHasPrim prim b
-    | C.TIfJsBool(cond, thn, els)
+    | C.TIfTaggedBool(cond, thn, els)
     | C.TIfRawBool(cond, thn, els) -> exprHas cond || coreTermHasPrim prim thn || coreTermHasPrim prim els
     | C.TBlock body | C.TLoop body -> coreTermHasPrim prim body
     | C.TBreak(_, values)
@@ -1093,7 +1093,7 @@ let rec private coreTermHasLegacyBuiltin name term =
             | C.SJsPropSetDyn(obj, key, value) -> exprHas obj || exprHas key || exprHas value))
         || coreTermHasLegacyBuiltin name body
     | C.TSeqTerm(a, b) -> coreTermHasLegacyBuiltin name a || coreTermHasLegacyBuiltin name b
-    | C.TIfJsBool(cond, thn, els)
+    | C.TIfTaggedBool(cond, thn, els)
     | C.TIfRawBool(cond, thn, els) -> exprHas cond || coreTermHasLegacyBuiltin name thn || coreTermHasLegacyBuiltin name els
     | C.TBlock body | C.TLoop body -> coreTermHasLegacyBuiltin name body
     | C.TBreak(_, values)
@@ -1149,7 +1149,7 @@ let rec private cpsHasSemanticBuiltin domain name expr =
     | CPS.CpsTry(body, _, None) -> cpsHasSemanticBuiltin domain name body
     | CPS.CpsLetCont(_, _, _, contBody, body) ->
         cpsHasSemanticBuiltin domain name contBody || cpsHasSemanticBuiltin domain name body
-    | CPS.CpsIfJsBool(_, thn, els)
+    | CPS.CpsIfTaggedBool(_, thn, els)
     | CPS.CpsIfRawBool(_, thn, els) -> cpsHasSemanticBuiltin domain name thn || cpsHasSemanticBuiltin domain name els
     | CPS.CpsTry(body, catches, catchAll) ->
         cpsHasSemanticBuiltin domain name body
@@ -1193,7 +1193,7 @@ let rec private cpsHasLegacyBuiltin name expr =
     | CPS.CpsTry(body, _, None) -> cpsHasLegacyBuiltin name body
     | CPS.CpsLetCont(_, _, _, contBody, body) ->
         cpsHasLegacyBuiltin name contBody || cpsHasLegacyBuiltin name body
-    | CPS.CpsIfJsBool(_, thn, els)
+    | CPS.CpsIfTaggedBool(_, thn, els)
     | CPS.CpsIfRawBool(_, thn, els) -> cpsHasLegacyBuiltin name thn || cpsHasLegacyBuiltin name els
     | CPS.CpsTry(body, catches, catchAll) ->
         cpsHasLegacyBuiltin name body
@@ -1243,7 +1243,7 @@ let rec private linearHasSemanticBuiltin domain name expr =
     | L.LInternalClosureCall(_, _, _, body) -> linearHasSemanticBuiltin domain name body
     | L.LLetCont(_, _, _, contBody, body) ->
         linearHasSemanticBuiltin domain name contBody || linearHasSemanticBuiltin domain name body
-    | L.LIfJsBool(_, thn, els)
+    | L.LIfTaggedBool(_, thn, els)
     | L.LIfRawBool(_, thn, els) -> linearHasSemanticBuiltin domain name thn || linearHasSemanticBuiltin domain name els
     | L.LTry(body, catches, catchAll) ->
         linearHasSemanticBuiltin domain name body
@@ -1280,7 +1280,7 @@ let rec private lowExprHasSemanticBuiltin domain name expr =
     | Low.JsCallIndirect(_, _, _, _, body)
     | Low.LetJsNewArray(_, _, body)
     | Low.LetHeapRecord(_, _, _, body) -> lowExprHasSemanticBuiltin domain name body
-    | Low.CaseJsBool(_, thn, els)
+    | Low.CaseTaggedBool(_, thn, els)
     | Low.CaseRawBool(_, thn, els) ->
         lowExprHasSemanticBuiltin domain name thn || lowExprHasSemanticBuiltin domain name els
     | Low.MultiLabel blocks ->
@@ -1339,7 +1339,7 @@ let rec private coreTermHasDirectJsCall func term =
             | C.SJsPropSetDyn(obj, key, value) -> exprHas obj || exprHas key || exprHas value))
         || coreTermHasDirectJsCall func body
     | C.TSeqTerm(a, b) -> coreTermHasDirectJsCall func a || coreTermHasDirectJsCall func b
-    | C.TIfJsBool(cond, thn, els)
+    | C.TIfTaggedBool(cond, thn, els)
     | C.TIfRawBool(cond, thn, els) -> exprHas cond || coreTermHasDirectJsCall func thn || coreTermHasDirectJsCall func els
     | C.TBlock body | C.TLoop body -> coreTermHasDirectJsCall func body
     | C.TBreak(_, values)
@@ -1392,7 +1392,7 @@ let rec private coreTermHasDirectCoreCall func term =
             | C.SJsPropSetDyn(obj, key, value) -> exprHas obj || exprHas key || exprHas value))
         || coreTermHasDirectCoreCall func body
     | C.TSeqTerm(a, b) -> coreTermHasDirectCoreCall func a || coreTermHasDirectCoreCall func b
-    | C.TIfJsBool(cond, thn, els)
+    | C.TIfTaggedBool(cond, thn, els)
     | C.TIfRawBool(cond, thn, els) -> exprHas cond || coreTermHasDirectCoreCall func thn || coreTermHasDirectCoreCall func els
     | C.TBlock body | C.TLoop body -> coreTermHasDirectCoreCall func body
     | C.TBreak(_, values)
@@ -1443,7 +1443,7 @@ let rec private coreTermHasAnyJsCall term =
             | C.SJsPropSetDyn(obj, key, value) -> exprHas obj || exprHas key || exprHas value))
         || coreTermHasAnyJsCall body
     | C.TSeqTerm(a, b) -> coreTermHasAnyJsCall a || coreTermHasAnyJsCall b
-    | C.TIfJsBool(cond, thn, els)
+    | C.TIfTaggedBool(cond, thn, els)
     | C.TIfRawBool(cond, thn, els) -> exprHas cond || coreTermHasAnyJsCall thn || coreTermHasAnyJsCall els
     | C.TBlock body | C.TLoop body -> coreTermHasAnyJsCall body
     | C.TBreak(_, values)
@@ -1494,7 +1494,7 @@ let rec private coreTermHasClosureCall term =
             | C.SJsPropSetDyn(obj, key, value) -> exprHas obj || exprHas key || exprHas value))
         || coreTermHasClosureCall body
     | C.TSeqTerm(a, b) -> coreTermHasClosureCall a || coreTermHasClosureCall b
-    | C.TIfJsBool(cond, thn, els)
+    | C.TIfTaggedBool(cond, thn, els)
     | C.TIfRawBool(cond, thn, els) -> exprHas cond || coreTermHasClosureCall thn || coreTermHasClosureCall els
     | C.TBlock body | C.TLoop body -> coreTermHasClosureCall body
     | C.TBreak(_, values)
@@ -1545,7 +1545,7 @@ let rec private coreTermHasRuntimeCall term =
             | C.SJsPropSetDyn(obj, key, value) -> exprHas obj || exprHas key || exprHas value))
         || coreTermHasRuntimeCall body
     | C.TSeqTerm(a, b) -> coreTermHasRuntimeCall a || coreTermHasRuntimeCall b
-    | C.TIfJsBool(cond, thn, els)
+    | C.TIfTaggedBool(cond, thn, els)
     | C.TIfRawBool(cond, thn, els) -> exprHas cond || coreTermHasRuntimeCall thn || coreTermHasRuntimeCall els
     | C.TBlock body | C.TLoop body -> coreTermHasRuntimeCall body
     | C.TBreak(_, values)
@@ -1596,7 +1596,7 @@ let rec private coreTermHasJsClosureCall term =
             | C.SJsPropSetDyn(obj, key, value) -> exprHas obj || exprHas key || exprHas value))
         || coreTermHasJsClosureCall body
     | C.TSeqTerm(a, b) -> coreTermHasJsClosureCall a || coreTermHasJsClosureCall b
-    | C.TIfJsBool(cond, thn, els)
+    | C.TIfTaggedBool(cond, thn, els)
     | C.TIfRawBool(cond, thn, els) -> exprHas cond || coreTermHasJsClosureCall thn || coreTermHasJsClosureCall els
     | C.TBlock body | C.TLoop body -> coreTermHasJsClosureCall body
     | C.TBreak(_, values)
@@ -1647,7 +1647,7 @@ let rec private coreTermHasFSharpClosureCall term =
             | C.SJsPropSetDyn(obj, key, value) -> exprHas obj || exprHas key || exprHas value))
         || coreTermHasFSharpClosureCall body
     | C.TSeqTerm(a, b) -> coreTermHasFSharpClosureCall a || coreTermHasFSharpClosureCall b
-    | C.TIfJsBool(cond, thn, els)
+    | C.TIfTaggedBool(cond, thn, els)
     | C.TIfRawBool(cond, thn, els) -> exprHas cond || coreTermHasFSharpClosureCall thn || coreTermHasFSharpClosureCall els
     | C.TBlock body | C.TLoop body -> coreTermHasFSharpClosureCall body
     | C.TBreak(_, values)
@@ -1720,7 +1720,7 @@ let rec private cpsHasDirectJsCall func expr =
     | CPS.CpsTry(body, _, None) -> cpsHasDirectJsCall func body
     | CPS.CpsLetCont(_, _, _, contBody, body) ->
         cpsHasDirectJsCall func contBody || cpsHasDirectJsCall func body
-    | CPS.CpsIfJsBool(_, thn, els)
+    | CPS.CpsIfTaggedBool(_, thn, els)
     | CPS.CpsIfRawBool(_, thn, els) -> cpsHasDirectJsCall func thn || cpsHasDirectJsCall func els
     | CPS.CpsTry(body, catches, catchAll) ->
         cpsHasDirectJsCall func body
@@ -1762,7 +1762,7 @@ let rec private cpsHasJsClosureCall expr =
     | CPS.CpsTry(body, _, None) -> cpsHasJsClosureCall body
     | CPS.CpsLetCont(_, _, _, contBody, body) ->
         cpsHasJsClosureCall contBody || cpsHasJsClosureCall body
-    | CPS.CpsIfJsBool(_, thn, els)
+    | CPS.CpsIfTaggedBool(_, thn, els)
     | CPS.CpsIfRawBool(_, thn, els) -> cpsHasJsClosureCall thn || cpsHasJsClosureCall els
     | CPS.CpsTry(body, catches, catchAll) ->
         cpsHasJsClosureCall body
@@ -1810,7 +1810,7 @@ let rec private linearHasDirectJsCall func expr =
     | L.LInternalClosureCall(_, _, _, body) -> linearHasDirectJsCall func body
     | L.LLetCont(_, _, _, contBody, body) ->
         linearHasDirectJsCall func contBody || linearHasDirectJsCall func body
-    | L.LIfJsBool(_, thn, els)
+    | L.LIfTaggedBool(_, thn, els)
     | L.LIfRawBool(_, thn, els) -> linearHasDirectJsCall func thn || linearHasDirectJsCall func els
     | L.LTry(body, catches, catchAll) ->
         linearHasDirectJsCall func body
@@ -1849,7 +1849,7 @@ let rec private linearHasJsClosureCall expr =
     | L.LInternalClosureCall(_, _, _, body) -> linearHasJsClosureCall body
     | L.LLetCont(_, _, _, contBody, body) ->
         linearHasJsClosureCall contBody || linearHasJsClosureCall body
-    | L.LIfJsBool(_, thn, els)
+    | L.LIfTaggedBool(_, thn, els)
     | L.LIfRawBool(_, thn, els) -> linearHasJsClosureCall thn || linearHasJsClosureCall els
     | L.LTry(body, catches, catchAll) ->
         linearHasJsClosureCall body
@@ -1885,7 +1885,7 @@ let rec private lowExprHasDirectJsCall funcLabel expr =
     | Low.JsCallIndirect(_, _, _, _, body)
     | Low.LetJsNewArray(_, _, body)
     | Low.LetHeapRecord(_, _, _, body) -> lowExprHasDirectJsCall funcLabel body
-    | Low.CaseJsBool(_, thn, els)
+    | Low.CaseTaggedBool(_, thn, els)
     | Low.CaseRawBool(_, thn, els) ->
         lowExprHasDirectJsCall funcLabel thn || lowExprHasDirectJsCall funcLabel els
     | Low.MultiLabel blocks ->
@@ -1929,7 +1929,7 @@ let rec private lowExprHasJsCallIndirect expr =
     | Low.JsCall(_, _, _, _, body)
     | Low.LetJsNewArray(_, _, body)
     | Low.LetHeapRecord(_, _, _, body) -> lowExprHasJsCallIndirect body
-    | Low.CaseJsBool(_, thn, els)
+    | Low.CaseTaggedBool(_, thn, els)
     | Low.CaseRawBool(_, thn, els) ->
         lowExprHasJsCallIndirect thn || lowExprHasJsCallIndirect els
     | Low.MultiLabel blocks ->
@@ -1970,7 +1970,7 @@ let rec private lowExprHasCallIndirectWithArgCount expected expr =
     | Low.JsCallIndirect(_, _, _, _, body)
     | Low.LetJsNewArray(_, _, body)
     | Low.LetHeapRecord(_, _, _, body) -> lowExprHasCallIndirectWithArgCount expected body
-    | Low.CaseJsBool(_, thn, els)
+    | Low.CaseTaggedBool(_, thn, els)
     | Low.CaseRawBool(_, thn, els) ->
         lowExprHasCallIndirectWithArgCount expected thn || lowExprHasCallIndirectWithArgCount expected els
     | Low.MultiLabel blocks ->
@@ -2561,7 +2561,7 @@ let private testFSharpBoolConditionLowersToRawCoreBoundary () =
             false
     let doesNotBecomeJsBoolBranch =
         match core.Main with
-        | C.TIfJsBool _ -> false
+        | C.TIfTaggedBool _ -> false
         | _ -> true
     expect
         "F# bool condition lowers to raw Core branch only at HighLang-to-Core boundary"
@@ -2580,7 +2580,7 @@ let private testJsTruthyConditionNormalizesBeforeCoreJsBoolBranch () =
         Js.IR.HLToCore.convert { HL.Module.Main = expr }
     let hasJsBoolBranchWithExplicitToBoolean =
         match core.Main with
-        | C.TIfJsBool(C.ESemanticBuiltin({ Domain = domain; Name = "js_not" }, [C.ESemanticBuiltin({ Domain = innerDomain; Name = "js_not" }, _)]), _, _) ->
+        | C.TIfTaggedBool(C.ESemanticBuiltin({ Domain = domain; Name = "js_not" }, [C.ESemanticBuiltin({ Domain = innerDomain; Name = "js_not" }, _)]), _, _) ->
             domain = JavaScriptSemantics && innerDomain = JavaScriptSemantics
         | _ ->
             false

@@ -61,7 +61,7 @@ let private countPrim prim expr =
         | LetJsNewArray(_, _, body)
         | LetHeapRecord(_, _, _, body) ->
             go body
-        | CaseJsBool(_, thn, els)
+        | CaseTaggedBool(_, thn, els)
         | CaseRawBool(_, thn, els) ->
             go thn + go els
         | MultiLabel blocks ->
@@ -107,7 +107,7 @@ let private countCall func expr =
         | LetJsNewArray(_, _, body)
         | LetHeapRecord(_, _, _, body) ->
             go body
-        | CaseJsBool(_, thn, els)
+        | CaseTaggedBool(_, thn, els)
         | CaseRawBool(_, thn, els) ->
             go thn + go els
         | MultiLabel blocks ->
@@ -155,7 +155,7 @@ let private countGoto target expr =
         | LetJsNewArray(_, _, body)
         | LetHeapRecord(_, _, _, body) ->
             go body
-        | CaseJsBool(_, thn, els)
+        | CaseTaggedBool(_, thn, els)
         | CaseRawBool(_, thn, els) ->
             go thn + go els
         | MultiLabel blocks ->
@@ -202,7 +202,7 @@ let private countMultiLabelBlock target expr =
         | LetJsNewArray(_, _, body)
         | LetHeapRecord(_, _, _, body) ->
             go body
-        | CaseJsBool(_, thn, els)
+        | CaseTaggedBool(_, thn, els)
         | CaseRawBool(_, thn, els) ->
             go thn + go els
         | Loop(_, _, _, body, after) ->
@@ -246,7 +246,7 @@ let private countMultiLabels expr =
         | LetJsNewArray(_, _, body)
         | LetHeapRecord(_, _, _, body) ->
             go body
-        | CaseJsBool(_, thn, els)
+        | CaseTaggedBool(_, thn, els)
         | CaseRawBool(_, thn, els) ->
             go thn + go els
         | Loop(_, _, _, body, after) ->
@@ -289,7 +289,7 @@ let private countLetAtomBinding target expr =
         | LetJsNewArray(_, _, body)
         | LetHeapRecord(_, _, _, body) ->
             go body
-        | CaseJsBool(_, thn, els)
+        | CaseTaggedBool(_, thn, els)
         | CaseRawBool(_, thn, els) ->
             go thn + go els
         | MultiLabel blocks ->
@@ -334,7 +334,7 @@ let private countFSharpPackedAggregates expr =
         | PopCatch body
         | LetJsNewArray(_, _, body) ->
             go body
-        | CaseJsBool(_, thn, els)
+        | CaseTaggedBool(_, thn, els)
         | CaseRawBool(_, thn, els) ->
             go thn + go els
         | MultiLabel blocks ->
@@ -365,10 +365,10 @@ let private returnsLiteral expected expr =
 let private countCaseOn target expr =
     let rec go e =
         match e with
-        | CaseJsBool(Vreg v, thn, els)
+        | CaseTaggedBool(Vreg v, thn, els)
         | CaseRawBool(Vreg v, thn, els) ->
             (if v = target then 1 else 0) + go thn + go els
-        | CaseJsBool(_, thn, els)
+        | CaseTaggedBool(_, thn, els)
         | CaseRawBool(_, thn, els) ->
             go thn + go els
         | LetAtom(_, _, body)
@@ -442,7 +442,7 @@ let private tryFindMultiLabelBlock target expr =
         | LetJsNewArray(_, _, body)
         | LetHeapRecord(_, _, _, body) ->
             go body
-        | CaseJsBool(_, thn, els)
+        | CaseTaggedBool(_, thn, els)
         | CaseRawBool(_, thn, els) ->
             match go thn with
             | Some _ as found -> found
@@ -735,7 +735,7 @@ let private testLiteralLowOpFolding () =
 
 let private testLiteralAtomForwardingFoldsBranch () =
     let body =
-        LetAtom(0, Lit Tag.True, CaseJsBool(Vreg 0, Return(Lit 7L), Return(Lit 9L)))
+        LetAtom(0, Lit Tag.True, CaseTaggedBool(Vreg 0, Return(Lit 7L), Return(Lit 9L)))
 
     let optimized, stats = optimize body
     expect
@@ -746,7 +746,7 @@ let private testLiteralAtomForwardingFoldsBranch () =
 
 let private testLiteralAtomForwardingKeepsTaggedJsFalseTruthiness () =
     let body =
-        LetAtom(0, Lit Tag.False, CaseJsBool(Vreg 0, Return(Lit 7L), Return(Lit 9L)))
+        LetAtom(0, Lit Tag.False, CaseTaggedBool(Vreg 0, Return(Lit 7L), Return(Lit 9L)))
 
     let optimized, stats = optimize body
     expect
@@ -774,7 +774,7 @@ let private testLiteralAtomForwardingFoldsRawBoolBranchOnlyForCanonicalLiterals 
 
 let private testLiteralAtomForwardingOptOut () =
     let body =
-        LetAtom(0, Lit Tag.True, CaseJsBool(Vreg 0, Return(Lit 7L), Return(Lit 9L)))
+        LetAtom(0, Lit Tag.True, CaseTaggedBool(Vreg 0, Return(Lit 7L), Return(Lit 9L)))
 
     let optimized, stats =
         withEnv "JS_LOWIR_OPT_LITERAL_ATOMS" "0" (fun () ->
@@ -1456,7 +1456,7 @@ let private testConstantLabelParamSpecialized () =
         MultiLabel [
             ("entry", [], LetAtom(10, Lit Tag.True, Goto "join"))
             ("other", [], LetAtom(10, Lit Tag.True, Goto "join"))
-            ("join", [10], CaseJsBool(Vreg 10, Return(Lit 7L), Return(Lit 9L)))
+            ("join", [10], CaseTaggedBool(Vreg 10, Return(Lit 7L), Return(Lit 9L)))
         ]
 
     let optimized, stats = optimize body
@@ -1546,14 +1546,14 @@ let private testConstantLabelParamKeepsMixedIncomingValues () =
         MultiLabel [
             ("entry", [], LetAtom(10, Lit Tag.True, Goto "join"))
             ("other", [], LetAtom(10, Lit Tag.False, Goto "join"))
-            ("join", [10], CaseJsBool(Vreg 10, Return(Lit 7L), Return(Lit 9L)))
+            ("join", [10], CaseTaggedBool(Vreg 10, Return(Lit 7L), Return(Lit 9L)))
         ]
 
     let optimized, stats =
         withEnv "JS_LOWIR_OPT_BOOL_LABEL_PARAMS" "0" (fun () -> optimize body)
     let joinStillHasParam =
         match tryFindMultiLabelBlock "join" optimized with
-        | Some(_, pars, CaseJsBool(Vreg 10, _, _)) -> pars = [10]
+        | Some(_, pars, CaseTaggedBool(Vreg 10, _, _)) -> pars = [10]
         | _ -> false
 
     expect
@@ -1621,7 +1621,7 @@ let private testBoolLabelParamSplitMixedLiterals () =
         MultiLabel [
             ("entry", [], LetAtom(10, Lit Tag.True, Goto "join"))
             ("other", [], LetAtom(10, Lit Tag.False, Goto "join"))
-            ("join", [10], CaseJsBool(Vreg 10, Return(Lit 7L), Return(Lit 9L)))
+            ("join", [10], CaseTaggedBool(Vreg 10, Return(Lit 7L), Return(Lit 9L)))
         ]
 
     let optimized, stats = optimize body
@@ -1640,7 +1640,7 @@ let private testBoolLabelParamSplitKeepsTaggedJsFalseTruthiness () =
         MultiLabel [
             ("entry", [], LetAtom(10, Lit Tag.False, Goto "join"))
             ("other", [], LetAtom(10, Lit Tag.True, Goto "join"))
-            ("join", [10], CaseJsBool(Vreg 10, Return(Lit 7L), Return(Lit 9L)))
+            ("join", [10], CaseTaggedBool(Vreg 10, Return(Lit 7L), Return(Lit 9L)))
         ]
 
     let optimized, stats = optimize body
@@ -1668,13 +1668,13 @@ let private testBoolLabelParamPreservesProtectedCatchLabel () =
             "handler",
             MultiLabel [
                 ("entry", [], LetAtom(10, Lit Tag.True, Goto "handler"))
-                ("handler", [10], CaseJsBool(Vreg 10, Return(Lit 7L), Return(Lit 9L)))
+                ("handler", [10], CaseTaggedBool(Vreg 10, Return(Lit 7L), Return(Lit 9L)))
             ])
 
     let optimized, stats = optimize body
     let handlerStillHasParam =
         match tryFindMultiLabelBlock "handler" optimized with
-        | Some(_, pars, CaseJsBool(Vreg 10, _, _)) -> pars = [10]
+        | Some(_, pars, CaseTaggedBool(Vreg 10, _, _)) -> pars = [10]
         | _ -> false
 
     expect
