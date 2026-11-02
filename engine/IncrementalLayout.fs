@@ -109,9 +109,39 @@ type CacheEntry = {
     computedMap: Map<string, Value>  // Passed to children as parent computed style
     availableWidth: float            // Must match current context for cache hit
     blockifiedAsItem: bool            // Flex/grid-item blockification affects computed display
+    freshBox: MLayoutBox              // `box` as computed: reused within the pass, recomputed flags intact
+    pass: int                         // The layout pass that computed it
+    layoutContext: Units.Context      // Context it was computed under, without ContainingWidth
+    alternates: CacheEntry list       // The same node at other widths
 }
 
 type LayoutCache = Map<NodeId, CacheEntry>
+
+/// A flex item is laid out at its intrinsic width and then at its final width, and so is every
+/// flex item inside it: with one entry per node each level evicts the other's result and a depth
+/// of n costs 2^n. An entry therefore keeps a few widths.
+let private maxCachedWidthsPerNode = 4
+
+let mutable private layoutPass = 0
+
+let private layoutContextKey (ctx: Units.Context) : Units.Context =
+    { ctx with ContainingWidth = None }
+
+let private cacheEntry box cleared computedMap availWidth blockified ctx =
+    { box = cleared; computedMap = computedMap; availableWidth = availWidth; blockifiedAsItem = blockified
+      freshBox = box; pass = layoutPass; layoutContext = layoutContextKey ctx; alternates = [] }
+
+/// Add `entry`, keeping the entries for other widths that this pass computed.
+let private storeCacheEntry (nodeId: NodeId) (entry: CacheEntry) (cache: LayoutCache) : LayoutCache =
+    let alternates =
+        match Map.tryFind nodeId cache with
+        | Some previous when previous.pass = layoutPass ->
+            ({ previous with alternates = [] } :: previous.alternates)
+            |> List.filter (fun e ->
+                e.availableWidth <> entry.availableWidth || e.blockifiedAsItem <> entry.blockifiedAsItem)
+            |> List.truncate (maxCachedWidthsPerNode - 1)
+        | _ -> []
+    Map.add nodeId { entry with alternates = alternates } cache
 
 /// Inline formatting context types
 type InlineBox =
@@ -1369,18 +1399,33 @@ let rec private layoutIncrementalWithBidi
     (bidiOverrideContext: (bool * string option) option) : MLayoutBox * LayoutCache =
 
     // --- Cache check ---
-    match Map.tryFind node.id cache with
-    | Some entry
-        when not node.dirty
-          && not node.subtreeDirty
-          && entry.availableWidth = availWidth
-          && entry.blockifiedAsItem = blockifyAsFlexGridItem
-          && not (Map.containsKey node.id animStyleOverrides) ->
+    let cached = Map.tryFind node.id cache
+    let forThisWidth (entry: CacheEntry) =
+        entry :: entry.alternates
+        |> List.tryFind (fun e -> e.availableWidth = availWidth && e.blockifiedAsItem = blockifyAsFlexGridItem)
+    let animated = Map.containsKey node.id animStyleOverrides
+    let unchanged =
+        if not node.dirty && not node.subtreeDirty && not animated then cached |> Option.bind forThisWidth
+        else None
+    // Within a pass a result stands even on a dirty node: nothing changes between the calls.
+    // Container and subgrid sizes reach the subtree through module state, not through the key.
+    let thisPass =
+        if unchanged.IsSome || animated || not containerStack.IsEmpty || parentGridColumns.IsSome then None
+        else
+            cached
+            |> Option.filter (fun entry -> entry.pass = layoutPass)
+            |> Option.bind forThisWidth
+            |> Option.filter (fun entry -> entry.layoutContext = layoutContextKey ctx)
+    match unchanged, thisPass with
+    | Some entry, _ ->
         // Cache hit! Skip entire subtree.
         stats.cacheHits <- stats.cacheHits + 1
         // Debug: printfn "  #%d: CACHE HIT" node.id
         ({ entry.box with recomputed = false }, cache)
-    | _ ->
+    | None, Some entry ->
+        stats.cacheHits <- stats.cacheHits + 1
+        (entry.freshBox, cache)
+    | None, None ->
         stats.layoutsComputed <- stats.layoutsComputed + 1
 
         let isComment =
@@ -1582,9 +1627,9 @@ let rec private layoutIncrementalWithBidi
                 children = []; recomputed = true
             }
             // Cache stores with recomputed=false (for future cache hits)
-            let entry = { box = { box with recomputed = false }; computedMap = computedMap; availableWidth = availWidth; blockifiedAsItem = blockifyAsFlexGridItem }
+            let entry = cacheEntry box { box with recomputed = false } computedMap availWidth blockifyAsFlexGridItem ctx
             node.dirty <- false
-            (box, Map.add node.id entry cache)
+            (box, storeCacheEntry node.id entry cache)
 
         | ElementNode (tag, attrs, _, _) ->
             // Skip invisible elements — display:none or known non-rendered tags
@@ -1947,9 +1992,9 @@ let rec private layoutIncrementalWithBidi
                     style = style; x = 0.0; y = 0.0; width = 0.0; height = 0.0
                     children = allChildBoxes; recomputed = true
                 }
-                let entry = { box = clearRecomputed box; computedMap = computedMap; availableWidth = availWidth; blockifiedAsItem = blockifyAsFlexGridItem }
+                let entry = cacheEntry box (clearRecomputed box) computedMap availWidth blockifyAsFlexGridItem ctx
                 node.dirty <- false
-                (box, Map.add node.id entry cache)
+                (box, storeCacheEntry node.id entry cache)
             else
 
             // Margin-collapse transfer-out (CSS 2.1 §8.3.1): when a block collapses its top/
@@ -4901,9 +4946,9 @@ let rec private layoutIncrementalWithBidi
                 children = positionedBoxes; recomputed = true
             }
             // Cache stores with recomputed=false (for future cache hits)
-            let entry = { box = clearRecomputed box; computedMap = computedMap; availableWidth = availWidth; blockifiedAsItem = blockifyAsFlexGridItem }
+            let entry = cacheEntry box (clearRecomputed box) computedMap availWidth blockifyAsFlexGridItem ctx
             node.dirty <- false
-            (box, Map.add node.id entry cache)
+            (box, storeCacheEntry node.id entry cache)
 
 let layoutIncremental
     (node: DomNode)
@@ -4922,6 +4967,7 @@ let layoutIncremental
     (ancestorSibCtxs: Cascade.SiblingContext option list) : MLayoutBox * LayoutCache =
     if siblingCtx.IsNone && ancestors.IsEmpty && precedingSiblings.IsEmpty && followingSiblings.IsEmpty && ancestorSibCtxs.IsEmpty then
         docUsesDisplayContents <- Cascade.stylesheetUsesDisplayContents stylesheet
+    layoutPass <- layoutPass + 1
     layoutIncrementalWithBidi
         node availWidth parentComputed stylesheet ctx cache stats siblingCtx indexed styleCache
         ancestors precedingSiblings followingSiblings ancestorSibCtxs false None

@@ -4792,6 +4792,28 @@ let private testMissingFamilySkippedAheadOfWebFont () =
         | None -> false, "no shaped run"
     )
 
+let private testNestedFlexRowsAreNotExponential () =
+    test "nested flex rows lay out in time linear in depth" (fun () ->
+        let mutable measures = 0
+        Browser.TextMetrics.installMeasurer
+            { MeasureWidth = fun style text ->
+                measures <- measures + 1
+                Browser.FontCache.measureTextForStyle style text
+              Metrics = fun style ->
+                let m = Browser.FontCache.metricsForStyle style
+                { Ascender = m.Ascender; Descender = m.Descender; LineGap = m.LineGap; UnitsPerEm = m.UnitsPerEm } }
+        let depth = 20
+        let html =
+            "<html><body>" + String.replicate depth "<div style=\"display:flex\">" + "x"
+            + String.replicate depth "</div>" + "</body></html>"
+        let root = layoutFor html 400.0
+        Browser.FontCache.installLayoutMeasurer ()
+        let first = textBoxes root |> List.tryHead
+        // 2^20 measurements before; a small multiple of the depth now.
+        measures < 2000 && (first |> Option.exists (fun b -> b.width > 0.0)),
+        sprintf "measures=%d depth=%d" measures depth
+    )
+
 let private testTabSizeAffectsPreservedWhitespace () =
     test "tab-size affects preserved whitespace width" (fun () ->
         let widthFor tabSize =
@@ -7300,6 +7322,7 @@ let runAll () =
     testTabSizeAffectsPreservedWhitespace()
     testInlineBoxesUseDrawnWidths()
     testHyphenPiecesHaveNoGap()
+    testNestedFlexRowsAreNotExponential()
     testMissingFamilySkippedAheadOfWebFont()
     testAutoTableCellKeepsSpacesAndAlignment()
     testCssScanEdgeCases()
