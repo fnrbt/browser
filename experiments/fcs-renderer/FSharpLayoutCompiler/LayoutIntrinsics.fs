@@ -41,40 +41,6 @@ open FSharpLayoutCompiler.LayoutEmit
 
 module HL = Js.IR.HighLang
 
-type FieldShape = {
-    Name: string
-    TypeName: string
-    TypeArgs: string list
-    Slot: int64
-    IsMutable: bool
-}
-
-type UnionCaseShape = {
-    Name: string
-    Tag: int64
-    Fields: FieldShape list
-}
-
-type RecordShape = {
-    Name: string
-    Fields: FieldShape list
-}
-
-type UnionShape = {
-    Name: string
-    TagSlot: int64
-    Cases: UnionCaseShape list
-}
-
-type TypeShapes = {
-    Records: Map<string, RecordShape>
-    Unions: Map<string, UnionShape>
-    UnionCases: Map<string, string>
-    Enums: Map<string, Map<string, int64>>
-    EnumCases: Map<string, int64>
-    TypeAliases: Map<string, string>
-}
-
 // IntSign and ValueShape now live in LayoutShapes.fs (moved verbatim) so that the
 // typed front-end, which is compiled before this file, can produce the same shapes.
 
@@ -85,93 +51,6 @@ let rec flattenCurriedFunctionShape =
         paramShapes @ tailParamShapes, finalReturnShape
     | shape ->
         [], shape
-
-type FSharpNumericParseKind =
-    | FSharpParseInteger of ValueShape
-    | FSharpParseFloat
-
-type FSharpNumericParseOperation =
-    | FSharpNumericParse
-    | FSharpNumericTryParse
-
-type SystemConvertKind =
-    | SystemConvertInteger of ValueShape
-    | SystemConvertFloat
-
-type ParsedPattern =
-    | PatWild
-    | PatNamed of string
-    | PatConst of HL.Expr * ValueShape
-    | PatUnion of string * ParsedPattern list
-    | PatTuple of ParsedPattern list
-    | PatArray of ParsedPattern list
-    | PatListEmpty
-    | PatListCons of ParsedPattern * ParsedPattern
-    | PatOr of ParsedPattern list
-    | PatAnd of ParsedPattern list
-
-type SourceClassField = {
-    Name: string
-    FieldInitializer: obj
-    FieldTypeName: string option
-}
-
-type SourceClassMember = {
-    Name: string
-    Params: string list
-    ParamTypeNames: string option list
-    ParamPatterns: ParsedPattern list
-    ReturnTypeName: string option
-    HeadPat: obj
-    Body: obj
-    IsMutable: bool
-    IsFunction: bool
-    IsMatchLambdaFunction: bool
-}
-
-type SourceClassShape = {
-    Name: string
-    SimpleName: string
-    ModulePath: string list
-    ConstructorParams: (string * string option) list
-    ClassFields: SourceClassField list
-    ClassMembers: Map<string, SourceClassMember>
-}
-
-type LowerEnv = {
-    Constants: Map<string, int64>
-    SourceConstants: Map<string, int64>
-    TopValues: Map<string, HL.Expr * ValueShape>
-    LocalValues: Map<string, HL.Expr * ValueShape>
-    LocalStores: Map<string, HL.Expr * int64 * ValueShape>
-    Locals: Set<string>
-    Values: Map<string, ValueShape>
-    SourceValueNames: Set<string>
-    FunctionParamShapes: Map<string * int, ValueShape list>
-    FunctionParamShapeNames: Set<string>
-    FunctionParamShapeArities: Map<string, Set<int>>
-    NameAliases: Map<string, string>
-    Types: TypeShapes
-    Classes: Map<string, SourceClassShape>
-    ModulePath: string list
-    OpenedModules: string list list
-}
-
-type Binding = {
-    Name: string
-    SimpleName: string
-    ModulePath: string list
-    OpenedModules: string list list
-    Params: string list
-    ParamTypeNames: string option list
-    ParamPatterns: ParsedPattern list
-    ReturnTypeName: string option
-    HeadPat: obj
-    Body: obj
-    IsMutable: bool
-    IsFunction: bool
-    IsMatchLambdaFunction: bool
-}
 
 type TraceHostChain = {
     Id: int
@@ -200,28 +79,12 @@ type ObjListCache = {
     CachedItems: obj list
 }
 
-type NamedObjListCache = {
-    CachedFields: (string * obj) list
-}
-
-type StringListCache = {
-    CachedTexts: string list
-}
-
-type StringListOptionCache = {
-    CachedTexts: string list option
-}
-
 let unionFieldsCache =
     System.Collections.Generic.Dictionary<obj, UnionFieldCache>(System.Collections.Generic.ReferenceEqualityComparer.Instance)
 
 let listItemsCache = ConditionalWeakTable<obj, ObjListCache>()
 
 let childrenCache = ConditionalWeakTable<obj, ObjListCache>()
-
-let exprChildFieldsCache = ConditionalWeakTable<obj, NamedObjListCache>()
-
-let identTextsCache = ConditionalWeakTable<obj, StringListCache>()
 
 let fullName (value: obj) =
     if isNull value then "" else value.GetType().FullName
@@ -244,11 +107,6 @@ let unionCaseAndFields (value: obj) =
             unionFieldsCache.[value] <- cached
             cached
     cached.CaseName, cached.CaseFields
-
-let tryField name fields =
-    fields
-    |> List.tryFind (fun (n, _) -> String.Equals(n, name, StringComparison.OrdinalIgnoreCase))
-    |> Option.map snd
 
 let tryAsOption (value: obj) =
     if isNull value then
@@ -305,41 +163,6 @@ let childrenOf (value: obj) =
                 { CachedItems = items }))
         |> fun cached -> cached.CachedItems
 
-let tryIdentText (value: obj) =
-    if isNull value then
-        None
-    else
-        let prop =
-            value.GetType().GetProperty("idText", BindingFlags.Public ||| BindingFlags.Instance ||| BindingFlags.IgnoreCase)
-        if isNull prop || prop.PropertyType <> typeof<string> then
-            None
-        else
-            Some(prop.GetValue(value) :?> string)
-
-let splitIdentPath (text: string) =
-    if text.IndexOf('.') < 0 then
-        [text]
-    else
-        text.Split('.', StringSplitOptions.RemoveEmptyEntries)
-        |> Array.toList
-
-let collectIdentTexts (value: obj) =
-    let rec loop value =
-        if isNull value || isPrimitiveLike value then
-            []
-        else
-            let cached =
-                identTextsCache.GetValue(
-                    value,
-                    ConditionalWeakTable<obj, StringListCache>.CreateValueCallback(fun value ->
-                        let texts =
-                            match tryIdentText value with
-                            | Some text -> splitIdentPath text
-                            | None -> childrenOf value |> List.collect loop
-                        { CachedTexts = texts }))
-            cached.CachedTexts
-    loop value
-
 let caseName value =
     match unionFieldsCache.TryGetValue value with
     | true, cached -> cached.CaseName
@@ -348,76 +171,6 @@ let caseName value =
             unionCaseAndFields value |> fst
         else
             value.GetType().Name
-
-let exprChildFields value =
-    exprChildFieldsCache.GetValue(
-        value,
-        ConditionalWeakTable<obj, NamedObjListCache>.CreateValueCallback(fun value ->
-            {
-                CachedFields =
-                    unionCaseAndFields value
-                    |> snd
-                    |> List.filter (fun (_, v) ->
-                        not (isNull v)
-                        && v.GetType().FullName.StartsWith("FSharp.Compiler.Syntax.SynExpr", StringComparison.Ordinal))
-            }))
-    |> fun cached -> cached.CachedFields
-
-let isSynExprValue value =
-    not (isNull value)
-    && value.GetType().FullName.StartsWith("FSharp.Compiler.Syntax.SynExpr", StringComparison.Ordinal)
-
-let rec collectSynExprs value =
-    if isNull value || isPrimitiveLike value then
-        []
-    elif isSynExprValue value then
-        [value]
-    else
-        childrenOf value |> List.collect collectSynExprs
-
-let synExprsInField name fields =
-    tryField name fields
-    |> Option.map collectSynExprs
-    |> Option.defaultValue []
-
-let describeFields fields =
-    fields
-    |> List.map (fun (name, value) ->
-        let typ = if isNull value then "<null>" else value.GetType().FullName
-        sprintf "%s:%s" name typ)
-    |> String.concat "; "
-
-let firstExprField value =
-    match exprChildFields value with
-    | (_, v) :: _ -> v
-    | [] -> failwithf "Expected expression child in %s" (caseName value)
-
-let lastExprField value =
-    match exprChildFields value |> List.rev with
-    | (_, v) :: _ -> v
-    | [] -> failwithf "Expected expression child in %s" (caseName value)
-
-let literalOfConst (value: obj) =
-    let case, fields = unionCaseAndFields value
-    let first = fields |> List.tryHead |> Option.map snd
-    match case, first with
-    | "Int32", Some (:? int as n) -> HL.Lit(HL.LInt(int64 n))
-    | "Int64", Some (:? int64 as n) -> HL.Lit(HL.LInt n)
-    | "UInt32", Some (:? uint32 as n) -> HL.Lit(HL.LInt(int64 n))
-    | "UInt64", Some (:? uint64 as n) -> HL.Lit(HL.LInt(int64 n))
-    | "Byte", Some (:? byte as n) -> HL.Lit(HL.LInt(int64 n))
-    | "SByte", Some (:? sbyte as n) -> HL.Lit(HL.LInt(int64 n))
-    | "Int16", Some (:? int16 as n) -> HL.Lit(HL.LInt(int64 n))
-    | "UInt16", Some (:? uint16 as n) -> HL.Lit(HL.LInt(int64 n))
-    | "Double", Some (:? double as n) -> HL.Lit(HL.LFloat n)
-    | "Single", Some (:? single as n) -> HL.Lit(HL.LFloat(float n))
-    | "Decimal", Some (:? decimal as n) -> HL.Lit(HL.LFloat(float n))
-    | "Bool", Some (:? bool as b) -> HL.Lit(HL.LInt(if b then 1L else 0L))
-    | "String", Some (:? string as s) -> HL.Lit(HL.LString s)
-    | "Char", Some (:? char as c) -> HL.Lit(HL.LInt(int64 (int c)))
-    | "Null", _ -> HL.Lit(HL.LInt(int64 Js.Value.Tagged.jsNull))
-    | "Unit", _ -> HL.Lit(HL.LInt 0L)
-    | _ -> failwithf "Unsupported F# constant: %s" case
 
 let sourceIdent name = Js.IR.Ident.src name
 
@@ -435,17 +188,6 @@ let builtinRef = function
 
 let builtinName expr =
     builtinRef expr |> Option.map (fun builtin -> builtin.Name)
-
-let builtinRefAndArgs = function
-    | HL.SemanticBuiltin(builtin, args) ->
-        Some(builtin, args)
-    | _ ->
-        None
-
-let fsharpBuiltinRefAndArgs expr =
-    match builtinRefAndArgs expr with
-    | Some({ Domain = FSharpSemantics } as builtin, args) -> Some(builtin, args)
-    | _ -> None
 
 let rawFloat64BitsLit value =
     intLit (BitConverter.DoubleToInt64Bits value)
@@ -558,16 +300,6 @@ let stringEqLowerLiteralExpr valueExpr literal =
         HL.FSharpStringEqLit
         (stringLiteralBuiltinArgs valueExpr (asciiLowerString literal))
 
-let useFSharpLiteralStringMapDispatch () =
-    match Environment.GetEnvironmentVariable("JS_FSHARP_LITERAL_STRING_MAP_DISPATCH") with
-    | "1" | "true" | "TRUE" -> true
-    | _ -> false
-
-let useFSharpLiteralStringMapEqLit () =
-    match Environment.GetEnvironmentVariable("JS_FSHARP_LITERAL_STRING_MAP_EQ_LIT") with
-    | "1" | "true" | "TRUE" -> true
-    | _ -> false
-
 let useFSharpImmediateNullaryUnions = LayoutEmit.useFSharpImmediateNullaryUnions
 
 let useFSharpPrivateUnionCaseTests = LayoutEmit.useFSharpPrivateUnionCaseTests
@@ -605,24 +337,11 @@ let useFSharpCharPredicateBuiltins () =
     | "0" | "false" | "FALSE" -> false
     | _ -> true
 
-let tupleItem index (value: obj) =
-    if isNull value then None
-    else
-        let flags = BindingFlags.Public ||| BindingFlags.Instance
-        let item0 = value.GetType().GetProperty("Item0", flags)
-        let propName = if isNull item0 then sprintf "Item%d" (index + 1) else sprintf "Item%d" index
-        let prop = value.GetType().GetProperty(propName, flags)
-        if isNull prop then None else Some(prop.GetValue(value))
-
 let optionValue value =
     match tryAsOption value with
     | Some null -> None
     | Some v -> Some v
     | None -> None
-
-let optionOrDirectValue value =
-    optionValue value
-    |> Option.orElseWith (fun () -> if isNull value then None else Some value)
 
 let simpleTypeName (typeName: string) =
     let dot = typeName.LastIndexOf('.')
@@ -630,267 +349,6 @@ let simpleTypeName (typeName: string) =
         typeName.Substring(dot + 1)
     else
         typeName
-
-let simpleName (name: string) =
-    let dot = name.LastIndexOf('.')
-    if dot >= 0 && dot + 1 < name.Length then name.Substring(dot + 1) else name
-
-let qualifiedName (names: string list) =
-    String.concat "." names
-
-type FSharpValueStaticSemantic =
-    | FSharpValueCollectionEmpty of collectionName:string
-    | FSharpValueInvariantCulture
-
-type ResolvedFSharpValueSemantic =
-    | FSharpValueFloatConstant of float
-    | FSharpValueIntegerConstant of value:int64 * shape:ValueShape
-    | FSharpValueExternalEnumCase of enumName:string * value:int64
-    | FSharpValueStatic of FSharpValueStaticSemantic
-
-type ResolvedFSharpValueReference = {
-    RequestedName: string
-    CanonicalName: string
-    SourceName: string option
-    SemanticName: string option
-    SemanticFacts: ResolvedFSharpValueSemantic list
-}
-
-let rec immediateSynTypeChildren value =
-    if isNull value || isPrimitiveLike value then
-        []
-    elif value.GetType().FullName.StartsWith("FSharp.Compiler.Syntax.SynType", StringComparison.Ordinal) then
-        [value]
-    else
-        match tryAsOption value with
-        | Some null -> []
-        | Some child -> immediateSynTypeChildren child
-        | None ->
-            match tryAsList value with
-            | Some xs -> xs |> List.collect immediateSynTypeChildren
-            | None when value.GetType().IsArray ->
-                value :?> IEnumerable |> Seq.cast<obj> |> Seq.toList |> List.collect immediateSynTypeChildren
-            | None when isUnion value ->
-                unionCaseAndFields value
-                |> snd
-                |> List.collect (snd >> immediateSynTypeChildren)
-            | None -> []
-
-let rec typeNameAndArgsOfSynType value =
-    let names =
-        if isUnion value && caseName value = "LongIdent" then
-            let _, fields = unionCaseAndFields value
-            tryField "longDotId" fields
-            |> Option.map collectIdentTexts
-            |> Option.filter (List.isEmpty >> not)
-            |> Option.defaultWith (fun () -> collectIdentTexts value)
-        else
-            collectIdentTexts value
-    let encodeTypeName (typeName, typeArgs) =
-        match typeArgs with
-        | [] -> typeName
-        | args -> sprintf "%s<%s>" typeName (String.concat "," args)
-    let encodeSynType elemType =
-        let elemName, elemArgs = typeNameAndArgsOfSynType elemType
-        encodeTypeName (elemName, elemArgs)
-    let trySynTypeChild () =
-        childrenOf value
-        |> List.tryPick (fun child ->
-            if not (isNull child)
-               && child.GetType().FullName.StartsWith("FSharp.Compiler.Syntax.SynType", StringComparison.Ordinal) then
-                Some child
-            else
-                None)
-    let argsAfter name =
-        match names |> List.tryFindIndex ((=) name) with
-        | Some i ->
-            match names |> List.skip (i + 1) with
-            | _ :: _ as args -> [qualifiedName args]
-            | [] when i > 0 -> [qualifiedName (names |> List.take i)]
-            | [] -> []
-        | None -> []
-    let nestedSynTypeArgsAfter typeName =
-        unionCaseAndFields value
-        |> snd
-        |> List.collect (snd >> immediateSynTypeChildren)
-        |> List.filter (fun child ->
-            let childNames = collectIdentTexts child
-            not (
-                caseName child = "LongIdent"
-                && (childNames |> List.tryLast = Some typeName)))
-        |> List.map encodeSynType
-    let appArgsAfter typeName =
-        match nestedSynTypeArgsAfter typeName with
-        | [] -> argsAfter typeName
-        | args -> args
-    let parseAnonRecordTypeField fieldValue =
-        let fields =
-            if isUnion fieldValue then unionCaseAndFields fieldValue |> snd else []
-        let fieldName =
-            tupleItem 0 fieldValue
-            |> Option.map collectIdentTexts
-            |> Option.bind List.tryLast
-            |> Option.orElseWith (fun () ->
-                [ "ident"; "id"; "fieldName" ]
-                |> List.tryPick (fun name ->
-                    tryField name fields
-                    |> Option.map collectIdentTexts
-                    |> Option.bind List.tryLast))
-            |> Option.orElseWith (fun () ->
-                collectIdentTexts fieldValue
-                |> List.tryHead)
-        let fieldType =
-            tupleItem 1 fieldValue
-            |> Option.orElseWith (fun () ->
-                [ "fieldType"; "synType"; "typeName"; "typ" ]
-                |> List.tryPick (fun name -> tryField name fields))
-            |> Option.orElseWith (fun () ->
-                immediateSynTypeChildren fieldValue
-                |> List.tryHead)
-        match fieldName, fieldType with
-        | Some name, Some typ ->
-            let typeName, typeArgs = typeNameAndArgsOfSynType typ
-            Some(name, encodeTypeName (typeName, typeArgs))
-        | _ ->
-            None
-    match caseName value with
-    | "Paren" ->
-        match trySynTypeChild () with
-        | Some inner -> typeNameAndArgsOfSynType inner
-        | None -> "obj", []
-    | "Fun" ->
-        let typeChildren =
-            unionCaseAndFields value
-            |> snd
-            |> List.collect (snd >> immediateSynTypeChildren)
-        match typeChildren with
-        | [] ->
-            "function", ["obj"]
-        | children ->
-            "function", (children |> List.map encodeSynType)
-    | "AnonRecd" ->
-        let _, fields = unionCaseAndFields value
-        let anonFields =
-            [ "fields"; "recordFields" ]
-            |> List.tryPick (fun name -> tryField name fields |> Option.bind tryAsList)
-            |> Option.defaultValue []
-        let fieldArgs =
-            anonFields
-            |> List.choose parseAnonRecordTypeField
-            |> List.map (fun (fieldName, fieldType) -> sprintf "%s:%s" fieldName fieldType)
-        "anonrecord", fieldArgs
-    | "Tuple" ->
-        let elemTypes =
-            unionCaseAndFields value
-            |> snd
-            |> List.collect (snd >> immediateSynTypeChildren)
-            |> List.map encodeSynType
-        "tuple", elemTypes
-    | "Array" ->
-        match trySynTypeChild () with
-        | Some elemType ->
-            let elemName, elemArgs = typeNameAndArgsOfSynType elemType
-            "array", [encodeTypeName (elemName, elemArgs)]
-        | None ->
-            "array", []
-    | "App" ->
-        let synTypeChildren =
-            unionCaseAndFields value
-            |> snd
-            |> List.collect (snd >> immediateSynTypeChildren)
-        let childArgs =
-            match synTypeChildren with
-            | _ :: args -> args |> List.map encodeSynType
-            | [] -> []
-        let childBase =
-            match synTypeChildren with
-            | baseType :: _ ->
-                let baseName, baseArgs = typeNameAndArgsOfSynType baseType
-                Some(baseName, baseArgs)
-            | [] ->
-                None
-        let argsFor name =
-            if not childArgs.IsEmpty then childArgs else appArgsAfter name
-        let appBaseName =
-            childBase
-            |> Option.map fst
-            |> Option.orElseWith (fun () -> names |> List.tryHead)
-        let appBaseIs name =
-            match appBaseName with
-            | Some baseName ->
-                baseName = name || simpleTypeName baseName = name
-            | None ->
-                false
-        if appBaseIs "option" then
-            "option", argsFor "option"
-        elif appBaseIs "Choice" then
-            "Choice", argsFor "Choice"
-        elif appBaseIs "list" then
-            "list", argsFor "list"
-        elif appBaseIs "array" then
-            "array", argsFor "array"
-        elif appBaseIs "seq" then
-            "seq", argsFor "seq"
-        elif appBaseIs "Map" then
-            "Map", argsFor "Map"
-        else
-            match childBase with
-            | Some(baseName, baseArgs) ->
-                baseName, if not childArgs.IsEmpty then childArgs else baseArgs
-            | None ->
-                match names with
-                | outer :: args -> outer, if not childArgs.IsEmpty then childArgs else args
-                | [] -> "obj", []
-    | _ ->
-        if names |> List.exists ((=) "list") then
-            "list", argsAfter "list"
-        elif names |> List.exists ((=) "option") then
-            "option", argsAfter "option"
-        elif names |> List.exists ((=) "Choice") then
-            "Choice", argsAfter "Choice"
-        elif names |> List.exists ((=) "array") then
-            "array", argsAfter "array"
-        elif names |> List.exists ((=) "seq") then
-            "seq", argsAfter "seq"
-        else
-            match names with
-            | [] -> "obj", []
-            | [name] -> name, []
-            | _ -> qualifiedName names, []
-
-let encodedTypeName typeName typeArgs =
-    match typeArgs with
-    | [] -> typeName
-    | args -> sprintf "%s<%s>" typeName (String.concat "," args)
-
-let splitTopLevelTypeArgs (text: string) =
-    let rec loop index depth start acc =
-        if index >= text.Length then
-            let part = text.Substring(start).Trim()
-            if part = "" then List.rev acc else List.rev (part :: acc)
-        else
-            match text.[index] with
-            | '<' -> loop (index + 1) (depth + 1) start acc
-            | '>' -> loop (index + 1) (max 0 (depth - 1)) start acc
-            | ',' when depth = 0 ->
-                let part = text.Substring(start, index - start).Trim()
-                let acc = if part = "" then acc else part :: acc
-                loop (index + 1) depth (index + 1) acc
-            | _ ->
-                loop (index + 1) depth start acc
-    loop 0 0 0 []
-
-let splitEncodedTypeName (typeName: string) =
-    let lt = typeName.IndexOf('<')
-    if lt > 0 && typeName.EndsWith(">", StringComparison.Ordinal) then
-        let inner = typeName.Substring(lt + 1, typeName.Length - lt - 2)
-        typeName.Substring(0, lt), splitTopLevelTypeArgs inner
-    else
-        typeName, []
-
-let typeNameOfSynType value =
-    let typeName, typeArgs = typeNameAndArgsOfSynType value
-    encodedTypeName typeName typeArgs
 
 let sourceIntegerTypes =
     set [
@@ -901,9 +359,6 @@ let sourceIntegerTypes =
 
 let sourceUnsignedIntegerTypes =
     set ["byte"; "uint16"; "uint"; "uint32"; "uint64"; "unativeint"]
-
-let sourceFloatTypes =
-    set ["float"; "double"; "single"; "float32"]
 
 let isIntType typeName =
     Set.contains typeName sourceIntegerTypes
@@ -928,8 +383,6 @@ let signedInt32Shape = IntValue(W32, Signed)
 let signedInt64Shape = IntValue(W64, Signed)
 
 let unsignedInt32Shape = IntValue(W32, Unsigned)
-
-let unsignedInt64Shape = IntValue(W64, Unsigned)
 
 let int32Shape = signedInt32Shape
 
@@ -1030,231 +483,8 @@ let fsharpIntMinMaxForShape shape intCmp left right =
         | other -> failwithf "Unsupported F# integer min/max comparison op %A" other
     HL.FSharpOp(HL.FSharpIntMinMax(width, (sign = Unsigned), op), [left; right])
 
-let isFloatType typeName =
-    Set.contains typeName sourceFloatTypes
-
-let isBoolType typeName =
-    typeName = "bool"
-
-let isCharType typeName =
-    typeName = "char"
-
 let isUnitType typeName =
     typeName = "unit"
-
-let typeNameLookupCandidates typeName =
-    [ typeName; simpleTypeName typeName ]
-    |> List.distinct
-
-let typeNameEquals (left: string) (right: string) =
-    left.Equals(right, StringComparison.Ordinal)
-
-let isSystemCollectionsGenericType typeName baseTypeName simpleBaseTypeName =
-    typeNameEquals simpleBaseTypeName typeName
-    && (typeNameEquals baseTypeName typeName
-        || typeNameEquals baseTypeName ("System.Collections.Generic." + typeName))
-
-let isSystemCollectionsConcurrentType typeName baseTypeName simpleBaseTypeName =
-    typeNameEquals simpleBaseTypeName typeName
-    && (typeNameEquals baseTypeName typeName
-        || typeNameEquals baseTypeName ("System.Collections.Concurrent." + typeName))
-
-let isSystemTextType typeName baseTypeName simpleBaseTypeName =
-    typeNameEquals simpleBaseTypeName typeName
-    && (typeNameEquals baseTypeName typeName
-        || typeNameEquals baseTypeName ("System.Text." + typeName))
-
-let isSystemIoType typeName baseTypeName simpleBaseTypeName =
-    typeNameEquals simpleBaseTypeName typeName
-    && (typeNameEquals baseTypeName typeName
-        || typeNameEquals baseTypeName ("IO." + typeName)
-        || typeNameEquals baseTypeName ("System.IO." + typeName))
-
-let isSystemIoCompressionType typeName baseTypeName simpleBaseTypeName =
-    typeNameEquals simpleBaseTypeName typeName
-    && (typeNameEquals baseTypeName typeName
-        || typeNameEquals baseTypeName ("IO.Compression." + typeName)
-        || typeNameEquals baseTypeName ("System.IO.Compression." + typeName))
-
-let tryRecordType (types: TypeShapes) typeName =
-    typeNameLookupCandidates typeName
-    |> List.tryPick (fun name -> Map.tryFind name types.Records |> Option.map (fun record -> name, record))
-
-let tryUnionType (types: TypeShapes) typeName =
-    typeNameLookupCandidates typeName
-    |> List.tryPick (fun name -> Map.tryFind name types.Unions |> Option.map (fun unionShape -> name, unionShape))
-
-let tryEnumType (types: TypeShapes) typeName =
-    typeNameLookupCandidates typeName
-    |> List.tryPick (fun name -> Map.tryFind name types.Enums |> Option.map (fun enumCases -> name, enumCases))
-
-let tryExternalEnumTypeName typeName =
-    if typeNameEquals typeName "System.StringComparison"
-       || typeNameEquals typeName "StringComparison" then
-        Some "System.StringComparison"
-    elif typeNameEquals typeName "System.StringSplitOptions"
-         || typeNameEquals typeName "StringSplitOptions" then
-        Some "System.StringSplitOptions"
-    elif typeNameEquals typeName "System.Text.RegularExpressions.RegexOptions"
-         || typeNameEquals typeName "Text.RegularExpressions.RegexOptions"
-         || typeNameEquals typeName "RegexOptions" then
-        Some "System.Text.RegularExpressions.RegexOptions"
-    elif typeNameEquals typeName "System.MidpointRounding"
-         || typeNameEquals typeName "MidpointRounding" then
-        Some "System.MidpointRounding"
-    else
-        None
-
-let shapeOfType (types: TypeShapes) typeName =
-    let rec resolve depth typeName =
-        let baseTypeName, typeArgs = splitEncodedTypeName typeName
-        let simpleBaseTypeName = simpleTypeName baseTypeName
-        let isUnicodeQualifiedType =
-            baseTypeName.StartsWith("Unicode.", StringComparison.Ordinal)
-        let firstArgShape () =
-            typeArgs
-            |> List.tryHead
-            |> Option.map (resolve (depth + 1))
-            |> Option.defaultValue UnknownValue
-        let collectionArgShape () =
-            match typeArgs with
-            | [] -> UnknownValue
-            | [single] -> resolve (depth + 1) single
-            | many -> TupleValue(many |> List.map (resolve (depth + 1)))
-        let recordShape recordName =
-            match typeArgs with
-            | [] -> RecordValue recordName
-            | args -> GenericRecordValue(recordName, args)
-        let hasSourceDefinedType =
-            lazy (
-                Option.isSome (tryRecordType types baseTypeName)
-                || Option.isSome (tryUnionType types baseTypeName)
-                || Option.isSome (tryEnumType types baseTypeName))
-        if isIntType simpleBaseTypeName then IntValue(sourceIntWidth simpleBaseTypeName, sourceIntSign simpleBaseTypeName)
-        elif isFloatType simpleBaseTypeName then
-            if useFSharpRawFloatIntrinsics() then RawFloat64Value else FloatValue
-        elif isCharType simpleBaseTypeName then CharValue
-        elif isBoolType simpleBaseTypeName || isUnitType simpleBaseTypeName then int32Shape
-        elif simpleBaseTypeName = "string" || baseTypeName = "System.String" then StringValue
-        elif simpleBaseTypeName = "function" then
-            match typeArgs |> List.map (resolve (depth + 1)) with
-            | [] -> FunctionValue([], UnknownValue)
-            | [returnShape] -> FunctionValue([], returnShape)
-            | shapes ->
-                let returnShape = shapes |> List.last
-                FunctionValue(shapes |> List.take (shapes.Length - 1), returnShape)
-        elif simpleBaseTypeName = "tuple" then TupleValue(typeArgs |> List.map (resolve (depth + 1)))
-        elif simpleBaseTypeName = "anonrecord" then
-            let parseFieldArg (arg: string) =
-                let colon = arg.IndexOf(':')
-                if colon <= 0 then
-                    None
-                else
-                    let fieldName = arg.Substring(0, colon)
-                    let fieldType = arg.Substring(colon + 1)
-                    Some(fieldName, resolve (depth + 1) fieldType)
-            AnonRecordValue(typeArgs |> List.choose parseFieldArg)
-        elif simpleBaseTypeName = "option" then OptionValue(collectionArgShape ())
-        elif simpleBaseTypeName = "ValueOption" || simpleBaseTypeName = "voption" then ValueOptionValue(collectionArgShape ())
-        elif simpleBaseTypeName = "Result" || simpleBaseTypeName = "FSharpResult" then
-            match typeArgs with
-            | okType :: errType :: _ -> ResultValue(resolve (depth + 1) okType, resolve (depth + 1) errType)
-            | _ -> ResultValue(UnknownValue, UnknownValue)
-        elif simpleBaseTypeName = "Choice" || simpleBaseTypeName = "FSharpChoice" then
-            ChoiceValue(typeArgs |> List.map (resolve (depth + 1)))
-        elif simpleBaseTypeName = "Lazy" then LazyValue(collectionArgShape ())
-        elif simpleBaseTypeName = "array" then ArrayValue(collectionArgShape ())
-        elif simpleBaseTypeName = "array2d" || simpleBaseTypeName = "Array2D" then Array2DValue(collectionArgShape ())
-        elif simpleBaseTypeName = "seq" || simpleBaseTypeName = "IEnumerable" then ResizeArrayValue(collectionArgShape ())
-        elif not hasSourceDefinedType.Value
-             && typeNameEquals baseTypeName "List" then
-            ListValue(collectionArgShape ())
-        elif not hasSourceDefinedType.Value
-             && (typeNameEquals baseTypeName "ResizeArray"
-                 || isSystemCollectionsGenericType "List" baseTypeName simpleBaseTypeName) then
-            ResizeArrayValue(collectionArgShape ())
-        elif not hasSourceDefinedType.Value
-             && (isSystemCollectionsGenericType "Dictionary" baseTypeName simpleBaseTypeName
-                 || isSystemCollectionsConcurrentType "ConcurrentDictionary" baseTypeName simpleBaseTypeName) then
-            match typeArgs with
-            | keyType :: valueType :: _ -> DictionaryValue(resolve (depth + 1) keyType, resolve (depth + 1) valueType)
-            | _ -> DictionaryValue(UnknownValue, UnknownValue)
-        elif not hasSourceDefinedType.Value
-             && isSystemCollectionsGenericType "HashSet" baseTypeName simpleBaseTypeName then
-            HashSetValue(firstArgShape ())
-        elif simpleBaseTypeName = "Set"
-             || simpleBaseTypeName = "set"
-             || simpleBaseTypeName = "FSharpSet" then
-            ListValue(firstArgShape ())
-        elif not hasSourceDefinedType.Value
-             && isSystemCollectionsGenericType "Stack" baseTypeName simpleBaseTypeName then
-            StackValue(firstArgShape ())
-        elif not hasSourceDefinedType.Value
-             && isSystemTextType "StringBuilder" baseTypeName simpleBaseTypeName then
-            StringBuilderValue
-        elif not hasSourceDefinedType.Value
-             && (typeNameEquals baseTypeName "System.Reflection.Assembly"
-                 || typeNameEquals baseTypeName "Reflection.Assembly"
-                 || typeNameEquals baseTypeName "Assembly") then
-            AssemblyValue
-        elif not hasSourceDefinedType.Value
-             && isSystemIoType "Stream" baseTypeName simpleBaseTypeName then
-            ResourceStreamValue
-        elif not hasSourceDefinedType.Value
-             && isSystemIoType "MemoryStream" baseTypeName simpleBaseTypeName then
-            MemoryStreamValue
-        elif not hasSourceDefinedType.Value
-             && (isSystemIoCompressionType "DeflateStream" baseTypeName simpleBaseTypeName
-                 || isSystemIoCompressionType "BrotliStream" baseTypeName simpleBaseTypeName) then
-            CompressionStreamValue
-        elif simpleBaseTypeName = "list" then ListValue(collectionArgShape ())
-        elif simpleBaseTypeName = "Map" then
-            match typeArgs with
-            | keyType :: valueType :: _ -> TypedMapValue(resolve (depth + 1) keyType, resolve (depth + 1) valueType)
-            | _ -> MapValue
-        elif not hasSourceDefinedType.Value && Option.isSome (tryExternalEnumTypeName baseTypeName) then
-            EnumValue(tryExternalEnumTypeName baseTypeName |> Option.get)
-        elif isUnicodeQualifiedType then
-            match tryEnumType types baseTypeName, tryRecordType types baseTypeName, tryUnionType types baseTypeName with
-            | Some(enumName, _), _, _ -> EnumValue enumName
-            | None, Some(_, record), _ -> recordShape record.Name
-            | None, None, Some(_, unionShape) -> UnionValue unionShape.Name
-            | None, None, None -> UnknownValue
-        else
-            match tryRecordType types baseTypeName, tryUnionType types baseTypeName, tryEnumType types baseTypeName with
-            | Some(_, record), _, _ -> recordShape record.Name
-            | None, Some(_, unionShape), _ -> UnionValue unionShape.Name
-            | None, None, Some(enumName, _) -> EnumValue enumName
-            | None, None, None ->
-                if depth < 8 then
-                    match Map.tryFind baseTypeName types.TypeAliases |> Option.orElseWith (fun () -> Map.tryFind simpleBaseTypeName types.TypeAliases) with
-                    | Some aliasedType -> resolve (depth + 1) aliasedType
-                    | None -> UnknownValue
-                else
-                    UnknownValue
-    resolve 0 typeName
-
-let rec trySourceClassShapeOfType (types: TypeShapes) (classes: Map<string, SourceClassShape>) typeName =
-    typeNameLookupCandidates typeName
-    |> List.tryPick (fun candidate -> Map.tryFind candidate classes)
-    |> Option.map (fun classShape ->
-        let ctorParamShapes =
-            classShape.ConstructorParams
-            |> List.map (fun (_, typeName) ->
-                typeName
-                |> Option.map (shapeOfTypeInScope types classes)
-                |> Option.defaultValue UnknownValue)
-        let fieldShapes =
-            classShape.ClassFields
-            |> List.map (fun field ->
-                field.FieldTypeName
-                |> Option.map (shapeOfTypeInScope types classes)
-                |> Option.defaultValue UnknownValue)
-        ClassValue(classShape.Name, ctorParamShapes @ fieldShapes))
-
-and shapeOfTypeInScope (types: TypeShapes) (classes: Map<string, SourceClassShape>) typeName =
-    trySourceClassShapeOfType types classes typeName
-    |> Option.defaultWith (fun () -> shapeOfType types typeName)
 
 let isFSharpArrayShape =
     function
@@ -1486,17 +716,6 @@ let lowerResolvedFSharpCharPredicateValue operation (value: LoweredExpr) =
                 HL.Op(IOr W64, [charEq 32L; HL.Op(IOr W64, [charEq 9L; HL.Op(IOr W64, [charEq 10L; charEq 13L])])])
         { Expr = expr; Shape = int32Shape }
 
-type PatternBinding = {
-    Name: string
-    Value: HL.Expr
-    Shape: ValueShape
-}
-
-type LoweredPattern = {
-    Tests: HL.Expr list
-    Bindings: PatternBinding list
-}
-
 let mutable freshCounter = 0
 
 let freshIdent prefix =
@@ -1539,10 +758,6 @@ let fsharpIntegerParseOkRawExpr targetShape value radix =
     | _, Some radixExpr -> fsharpInt64ParseRadixOkRawExpr value radixExpr
     | _, None -> fsharpInt64ParseOkRawExpr value
 
-let unitConst expr =
-    caseName expr = "Const"
-    && (unionCaseAndFields expr |> snd |> List.head |> snd |> caseName) = "Unit"
-
 let rawFloat64BitsExprForShape shape expr =
     LayoutEmit.rawFloat64BitsExprForShape shape expr
 
@@ -1554,71 +769,6 @@ let aggregateSlotExpr (value: LoweredExpr) =
 
 let aggregateSlotLoadExprForShape shape expr =
     LayoutEmit.aggregateSlotLoadExprForShape shape expr
-
-let arrayOrListIsArray (fields: (string * obj) list) =
-    tryField "isArray" fields
-    |> Option.bind (function :? bool as isArray -> Some isArray | _ -> None)
-    |> Option.defaultValue false
-
-let rec containsUnitArgumentPattern value =
-    if isNull value || isPrimitiveLike value then
-        false
-    else
-        match tryAsOption value with
-        | Some null -> false
-        | Some child -> containsUnitArgumentPattern child
-        | None ->
-            match tryAsList value with
-            | Some xs -> xs |> List.exists containsUnitArgumentPattern
-            | None when value.GetType().IsArray ->
-                value :?> IEnumerable |> Seq.cast<obj> |> Seq.exists containsUnitArgumentPattern
-            | None when isUnion value ->
-                let name = fullName value
-                if not (name.Contains("SynPat", StringComparison.Ordinal) || name.Contains("SynArgPats", StringComparison.Ordinal)) then
-                    false
-                else
-                    let cname, fields = unionCaseAndFields value
-                    cname = "Unit"
-                    || fields
-                       |> List.exists (fun (_, child) ->
-                           (not (isNull child) && isUnion child && caseName child = "Unit")
-                           || containsUnitArgumentPattern child)
-            | None -> false
-
-let shapeOfLiteralExpr expr =
-    match expr with
-    | HL.Lit(HL.LInt n) -> shapeOfIntLiteral n
-    | HL.Lit(HL.LFloat _) -> FloatValue
-    | HL.Lit(HL.LString _) -> StringValue
-    | _ -> UnknownValue
-
-let fsharpFloatConstShape () =
-    if useFSharpRawFloatIntrinsics() then RawFloat64Value else FloatValue
-
-let shapeOfConstValue value =
-    match caseName value with
-    | "Int64" -> int64Shape
-    | "UInt64" -> unsignedInt64Shape
-    | "Int32" -> int32Shape
-    | "SByte" -> IntValue(W8, Signed)
-    | "Int16" -> IntValue(W16, Signed)
-    | "UInt32"
-    | "UInt" -> unsignedInt32Shape
-    | "Byte" -> IntValue(W8, Unsigned)
-    | "UInt16" -> IntValue(W16, Unsigned)
-    | "Bool"
-    | "Unit" -> int32Shape
-    | "Char" -> CharValue
-    | "Double"
-    | "Single"
-    | "Decimal" -> fsharpFloatConstShape()
-    | "String" -> StringValue
-    | _ -> UnknownValue
-
-let literalForShape shape lit =
-    match shape, lit with
-    | RawFloat64Value, HL.Lit(HL.LFloat value) -> rawFloat64BitsLit value
-    | _ -> lit
 
 let tryMergeRecordShapeName (leftName: string) (rightName: string) =
     if leftName = rightName then
@@ -1812,179 +962,8 @@ let rec mergeBranchValueShape left right =
     | _ when left = right -> left
     | _ -> UnknownValue
 
-let isSynPatValue value =
-    not (isNull value)
-    && value.GetType().FullName.StartsWith("FSharp.Compiler.Syntax.SynPat", StringComparison.Ordinal)
-
-let rec immediatePatternChildren value =
-    if isNull value || isPrimitiveLike value then
-        []
-    elif isSynPatValue value then
-        [value]
-    else
-        match tryAsOption value with
-        | Some null -> []
-        | Some child -> immediatePatternChildren child
-        | None ->
-            match tryAsList value with
-            | Some xs -> xs |> List.collect immediatePatternChildren
-            | None when value.GetType().IsArray ->
-                value :?> IEnumerable |> Seq.cast<obj> |> Seq.toList |> List.collect immediatePatternChildren
-            | None when isUnion value ->
-                unionCaseAndFields value
-                |> snd
-                |> List.collect (snd >> immediatePatternChildren)
-            | None ->
-                childrenOf value |> List.collect immediatePatternChildren
-
-let immediatePatternFields fields =
-    fields |> List.collect (snd >> immediatePatternChildren)
-
-let longIdentNameFromFields fields =
-    tryField "longDotId" fields
-    |> Option.map collectIdentTexts
-    |> Option.bind List.tryLast
-
-let longIdentPathFromFields fields =
-    tryField "longDotId" fields
-    |> Option.map collectIdentTexts
-    |> Option.filter (List.isEmpty >> not)
-    |> Option.map qualifiedName
-
-let rec parsePattern pat =
-    let cname = caseName pat
-    let _, fields = unionCaseAndFields pat
-    match cname with
-    | "Wild" -> PatWild
-    | "Named" ->
-        let names =
-            tryField "ident" fields
-            |> Option.map collectIdentTexts
-            |> Option.filter (List.isEmpty >> not)
-            |> Option.defaultValue (collectIdentTexts pat)
-        match names with
-        | [] -> PatNamed "_"
-        | [name] -> PatNamed name
-        | names -> PatUnion(qualifiedName names, [])
-    | "Const" ->
-        let constValue =
-            fields
-            |> List.tryHead
-            |> Option.map snd
-            |> Option.defaultWith (fun () -> failwith "Const pattern had no literal")
-        let lit = literalOfConst constValue
-        let shape =
-            match shapeOfConstValue constValue, lit with
-            | UnknownValue, _ -> shapeOfLiteralExpr lit
-            | known, _ -> known
-        PatConst(literalForShape shape lit, shape)
-    | "LongIdent" ->
-        let caseText =
-            longIdentPathFromFields fields
-            |> Option.orElseWith (fun () -> collectIdentTexts pat |> function | [] -> None | names -> Some(qualifiedName names))
-            |> Option.defaultWith (fun () -> failwith "LongIdent pattern had no identifier")
-        let args =
-            tryField "argPats" fields
-            |> Option.map immediatePatternChildren
-            |> Option.defaultValue []
-            |> List.map parsePattern
-        match simpleName caseText, args with
-        | ("true" | "True"), [] -> PatConst(intLit 1L, int32Shape)
-        | ("false" | "False"), [] -> PatConst(intLit 0L, int32Shape)
-        | _ ->
-            PatUnion(caseText, args)
-    | "Tuple" ->
-        let args =
-            tryField "elementPats" fields
-            |> Option.map immediatePatternChildren
-            |> Option.defaultValue (immediatePatternFields fields)
-            |> List.map parsePattern
-        PatTuple args
-    | "ArrayOrList" ->
-        let elems =
-            tryField "elementPats" fields
-            |> Option.map immediatePatternChildren
-            |> Option.defaultValue (immediatePatternFields fields)
-            |> List.map parsePattern
-        if arrayOrListIsArray fields then
-            PatArray elems
-        else
-            List.foldBack (fun head tail -> PatListCons(head, tail)) elems PatListEmpty
-    | "ListCons" ->
-        match immediatePatternFields fields with
-        | head :: tail :: _ -> PatListCons(parsePattern head, parsePattern tail)
-        | _ -> failwithf "ListCons pattern had unexpected fields: %s" (describeFields fields)
-    | "Paren"
-    | "Typed" ->
-        immediatePatternFields fields
-        |> List.tryHead
-        |> Option.map parsePattern
-        |> Option.defaultValue PatWild
-    | "Or" ->
-        let alts = immediatePatternFields fields |> List.map parsePattern
-        PatOr alts
-    | "Ands" ->
-        let parts = immediatePatternFields fields |> List.map parsePattern
-        PatAnd parts
-    | "As" ->
-        let parts = immediatePatternFields fields |> List.map parsePattern
-        PatAnd parts
-    | "Null" ->
-        PatConst(intLit (int64 Js.Value.Tagged.jsNull), UnknownValue)
-    | _ ->
-        match collectIdentTexts pat with
-        | ["true"]
-        | ["True"] -> PatConst(intLit 1L, int32Shape)
-        | ["false"]
-        | ["False"] -> PatConst(intLit 0L, int32Shape)
-        | [name] -> PatNamed name
-        | names when immediatePatternFields fields |> List.isEmpty ->
-            PatUnion(qualifiedName names, [])
-        | name :: args -> PatUnion(name, args |> List.map PatNamed)
-        | [] -> PatWild
-
-let rec parsedPatternSummary pat =
-    match pat with
-    | PatWild -> "_"
-    | PatNamed name -> name
-    | PatConst(_, shape) -> sprintf "const:%A" shape
-    | PatUnion(name, args) -> sprintf "%s(%s)" name (args |> List.map parsedPatternSummary |> String.concat ",")
-    | PatTuple args -> sprintf "(%s)" (args |> List.map parsedPatternSummary |> String.concat ",")
-    | PatArray args -> sprintf "[|%s|]" (args |> List.map parsedPatternSummary |> String.concat ",")
-    | PatListEmpty -> "[]"
-    | PatListCons(head, tail) -> sprintf "%s::%s" (parsedPatternSummary head) (parsedPatternSummary tail)
-    | PatOr args -> sprintf "or(%s)" (args |> List.map parsedPatternSummary |> String.concat "|")
-    | PatAnd args -> sprintf "and(%s)" (args |> List.map parsedPatternSummary |> String.concat "&")
-
-let boundNamesOfParsedPattern pat =
-    let rec collect pat =
-        match pat with
-        | PatWild
-        | PatConst _
-        | PatListEmpty ->
-            Set.empty
-        | PatNamed name ->
-            if name = "_" then Set.empty else Set.singleton name
-        | PatUnion(_, args)
-        | PatTuple args
-        | PatArray args
-        | PatOr args
-        | PatAnd args ->
-            args |> List.fold (fun acc arg -> Set.union acc (collect arg)) Set.empty
-        | PatListCons(head, tail) ->
-            Set.union (collect head) (collect tail)
-    collect pat
-
 let emitIgnored value body =
     HL.Let([freshIdent "ignore"], value, body)
-
-let closureValue prefix paramIds body =
-    let fnId = freshIdent prefix
-    HL.LetRec([(fnId, HL.Params.plain paramIds, None, body)], HL.Var fnId)
-
-let closureValueWithBindings prefix bindings paramIds body =
-    let closure = closureValue prefix paramIds body
-    List.foldBack (fun (name, value) acc -> HL.Let([name], value, acc)) bindings closure
 
 let dwJsNullLit =
     intLit (int64 Js.Value.Tagged.jsNull)
@@ -2072,12 +1051,6 @@ let fsharpFixedArrayAlloc elemShape lengthExpr =
 let fsharpResizeArrayNew () =
     fsharpBuiltin "fsharp_resize_array_new" []
 
-let isFsharpTupleCtorName name =
-    name = "fsharp_tuple_new" || name.StartsWith("fsharp_tuple_new:", StringComparison.Ordinal)
-
-let isFsharpListConsCtorName name =
-    name = "fsharp_list_cons" || name.StartsWith("fsharp_list_cons:", StringComparison.Ordinal)
-
 let fsharpOptionUnionName = "__FSharpOption"
 
 let lowerOptionNone () =
@@ -2093,129 +1066,6 @@ let lowerOptionSomeValue (value: LoweredExpr) =
             [false; aggregateSlotIsGcRoot value.Shape])
         [intLit (smi 1L); aggregateSlotExpr value]
 
-type PrivateFSharpChoiceCaseOperation = {
-    CaseIndex: int
-    Arity: int
-}
-
-let lowerValueOptionNone () =
-    lowerOptionNone ()
-
-let lowerValueOptionSomeValue (value: LoweredExpr) =
-    lowerOptionSomeValue value
-
-type ParserHelperSemantic =
-    | ParserHelperAdvance
-    | ParserHelperAtEnd
-    | ParserHelperCheck
-    | ParserHelperCreate
-    | ParserHelperCreateArray
-    | ParserHelperExpect
-    | ParserHelperMatchTok
-    | ParserHelperPeek
-
-type NativeAbiOperation =
-    | NativeAbiLoadI8
-    | NativeAbiLoadU8
-    | NativeAbiLoadI16
-    | NativeAbiLoadU16
-    | NativeAbiLoadI32
-    | NativeAbiLoadU32
-    | NativeAbiLoad64
-    | NativeAbiStore8
-    | NativeAbiStore16
-    | NativeAbiStore32
-    | NativeAbiStore64
-    | NativeAbiDocumentWorldIndexOf
-    | NativeAbiDocumentWorldSubstring
-    | NativeAbiDocumentWorldStringEquals
-    | NativeAbiDocumentWorldObjectStringEquals
-    | NativeAbiDocumentWorldCreateElement
-    | NativeAbiDocumentWorldCreateTextNode
-    | NativeAbiDocumentWorldAppendChild
-
-type StaticRegexOperation =
-    | StaticRegexMatches
-    | StaticRegexMatch
-    | StaticRegexIsMatch
-    | StaticRegexReplace
-    | StaticRegexEscape
-
-type StaticStopwatchOperation =
-    | StaticStopwatchGetTimestamp
-    | StaticStopwatchStartNew
-
-type StaticFloatPredicateOperation =
-    | StaticFloatIsNaN
-    | StaticFloatIsInfinity
-    | StaticFloatIsPositiveInfinity
-    | StaticFloatIsNegativeInfinity
-
-type StaticFloatMathOperation =
-    | StaticFloatMathSin
-    | StaticFloatMathCos
-    | StaticFloatMathTan
-    | StaticFloatMathAsin
-    | StaticFloatMathAcos
-    | StaticFloatMathAtan
-    | StaticFloatMathLog
-    | StaticFloatMathLog2
-    | StaticFloatMathLog10
-    | StaticFloatMathExp
-    | StaticFloatMathCbrt
-    | StaticFloatMathAtan2
-
-type UnicodeUcdOperation =
-    | UnicodeUcdGeneralCategory
-    | UnicodeUcdBidiClass
-    | UnicodeUcdCanonicalCombiningClass
-    | UnicodeUcdBidiPairedBracketType
-    | UnicodeUcdBidiPairedBracket
-    | UnicodeUcdBidiMirroringGlyph
-    | UnicodeUcdScript
-    | UnicodeUcdJoiningType
-    | UnicodeUcdJoiningGroup
-    | UnicodeUcdIndicSyllabicCategory
-    | UnicodeUcdIndicPositionalCategory
-    | UnicodeUcdGraphemeClusterBreak
-    | UnicodeUcdWordBreak
-    | UnicodeUcdSentenceBreak
-    | UnicodeUcdLineBreak
-    | UnicodeUcdEastAsianWidth
-    | UnicodeUcdVerticalOrientation
-    | UnicodeUcdIsEmoji
-    | UnicodeUcdIsEmojiPresentation
-    | UnicodeUcdIsEmojiModifier
-    | UnicodeUcdIsEmojiModifierBase
-    | UnicodeUcdIsEmojiComponent
-    | UnicodeUcdIsExtendedPictographic
-    | UnicodeUcdNfcQuickCheck
-    | UnicodeUcdNfdQuickCheck
-    | UnicodeUcdNfkcQuickCheck
-    | UnicodeUcdNfkdQuickCheck
-    | UnicodeUcdIsAlphabetic
-    | UnicodeUcdIsWhiteSpace
-    | UnicodeUcdIsDefaultIgnorable
-    | UnicodeUcdIsGraphemeBase
-    | UnicodeUcdIsGraphemeExtend
-    | UnicodeUcdIsBidiControl
-    | UnicodeUcdIsJoinControl
-    | UnicodeUcdIsIdStart
-    | UnicodeUcdIsIdContinue
-    | UnicodeUcdIsXidStart
-    | UnicodeUcdIsXidContinue
-    | UnicodeUcdIsMath
-    | UnicodeUcdIsUppercase
-    | UnicodeUcdIsLowercase
-    | UnicodeUcdIsNoncharacter
-    | UnicodeUcdIsVariationSelector
-    | UnicodeUcdCanonicalDecomposition
-    | UnicodeUcdCompatibilityDecomposition
-    | UnicodeUcdCanonicalCompose
-    | UnicodeUcdSimpleUppercase
-    | UnicodeUcdSimpleLowercase
-    | UnicodeUcdSimpleTitlecase
-
 type FSharpOptionOperation =
     | FSharpOptionBind
     | FSharpOptionDefaultWith
@@ -2228,39 +1078,9 @@ type FSharpOptionOperation =
     | FSharpOptionOrElseWith
     | FSharpOptionToList
 
-type BclCollectionConstructorOperation =
-    | BclConcurrentDictionaryConstructor
-    | BclDictionaryConstructor
-    | BclHashSetConstructor
-    | BclListConstructor
-    | BclResizeArrayConstructor
-    | BclStackConstructor
-
-type BclStreamConstructorOperation =
-    | BclBrotliStreamConstructor
-    | BclDeflateStreamConstructor
-    | BclMemoryStreamConstructor
-
 type FSharpStringModuleOperation =
     | FSharpStringConcat
     | FSharpStringFilter
-
-type FSharpCollectionEmptyOperation =
-    | FSharpArrayEmpty
-    | FSharpListEmpty
-    | FSharpSeqEmpty
-    | FSharpSetEmpty
-    | FSharpMapEmpty
-
-type PrivateFSharpOptionCaseOperation =
-    | PrivateFSharpOptionNone
-    | PrivateFSharpOptionSome
-    | PrivateFSharpValueOptionNone
-    | PrivateFSharpValueOptionSome
-
-type PrivateFSharpResultCaseOperation =
-    | PrivateFSharpResultError
-    | PrivateFSharpResultOk
 
 type FSharpMapOperation =
     | FSharpMapAdd
@@ -2282,48 +1102,6 @@ type FSharpSetOperation =
     | FSharpSetForall
     | FSharpSetOfList
     | FSharpSetUnion
-
-type FSharpArray2DModuleOperation =
-    | FSharpArray2DCreate
-
-type FSharpArrayModuleOperation =
-    | FSharpArrayAppend
-    | FSharpArrayConcat
-    | FSharpArrayCopy
-    | FSharpArrayCreate
-    | FSharpArrayInit
-    | FSharpArrayIsEmpty
-    | FSharpArrayLength
-    | FSharpArraySortWith
-    | FSharpArraySub
-    | FSharpArrayZeroCreate
-
-type FSharpSeqModuleOperation =
-    | FSharpSeqConcat
-    | FSharpSeqIsEmpty
-    | FSharpSeqLength
-    | FSharpSeqTruncate
-
-type FSharpListModuleOperation =
-    | FSharpListAppend
-    | FSharpListCollect
-    | FSharpListContains
-    | FSharpListConcat
-    | FSharpListIndexed
-    | FSharpListIsEmpty
-    | FSharpListLength
-    | FSharpListPartition
-    | FSharpListSingleton
-    | FSharpListSortBy
-    | FSharpListSortWith
-    | FSharpListTruncate
-    | FSharpListTryItem
-
-type FSharpArrayCollectionOperation =
-    | FSharpArrayCollectionFilter
-    | FSharpArrayCollectionMap
-    | FSharpArrayCollectionMapi
-    | FSharpArrayCollectionTruncate
 
 type FSharpCollectionOperation =
     | FSharpCollectionAppend
@@ -2366,190 +1144,6 @@ type FSharpCollectionOperation =
     | FSharpCollectionTryLast
     | FSharpCollectionTryPick
 
-type FSharpCoreScalarOperator =
-    | FSharpCoreCompare
-    | FSharpCoreScalarMax
-    | FSharpCoreScalarMin
-    | FSharpCoreAddition
-    | FSharpCoreAppend
-    | FSharpCoreBitwiseAnd
-    | FSharpCoreBitwiseOr
-    | FSharpCoreBooleanAnd
-    | FSharpCoreBooleanOr
-    | FSharpCoreColonColon
-    | FSharpCoreComposeLeft
-    | FSharpCoreComposeRight
-    | FSharpCoreDivision
-    | FSharpCoreEquality
-    | FSharpCoreExclusiveOr
-    | FSharpCoreExponentiation
-    | FSharpCoreGreaterThan
-    | FSharpCoreGreaterThanOrEqual
-    | FSharpCoreInequality
-    | FSharpCoreLeftShift
-    | FSharpCoreLessThan
-    | FSharpCoreLessThanOrEqual
-    | FSharpCoreModulus
-    | FSharpCoreMultiply
-    | FSharpCorePipeLeft
-    | FSharpCorePipeLeft2
-    | FSharpCorePipeRight
-    | FSharpCorePipeRight2
-    | FSharpCoreRightShift
-    | FSharpCoreSubtraction
-    | FSharpCoreUnaryNegation
-
-type FSharpCoreFunction =
-    | FSharpCoreAbs
-    | FSharpCoreAcos
-    | FSharpCoreAsin
-    | FSharpCoreAtan
-    | FSharpCoreAtan2
-    | FSharpCoreBox
-    | FSharpCoreByte
-    | FSharpCoreCeil
-    | FSharpCoreChar
-    | FSharpCoreCos
-    | FSharpCoreDouble
-    | FSharpCoreEnum
-    | FSharpCoreEprintfn
-    | FSharpCoreExp
-    | FSharpCoreFailwith
-    | FSharpCoreFailwithf
-    | FSharpCoreFloat
-    | FSharpCoreFloat32
-    | FSharpCoreFloor
-    | FSharpCoreFst
-    | FSharpCoreHash
-    | FSharpCoreId
-    | FSharpCoreIgnore
-    | FSharpCoreInt
-    | FSharpCoreInt8
-    | FSharpCoreInt16
-    | FSharpCoreInt32
-    | FSharpCoreInt64
-    | FSharpCoreInvalidArg
-    | FSharpCoreIsNull
-    | FSharpCoreLog
-    | FSharpCoreLog10
-    | FSharpCoreLock
-    | FSharpCoreMax
-    | FSharpCoreMin
-    | FSharpCoreNot
-    | FSharpCoreLogicalNot
-    | FSharpCoreObj
-    | FSharpCorePrintfn
-    | FSharpCoreRound
-    | FSharpCoreSByte
-    | FSharpCoreSeq
-    | FSharpCoreSingle
-    | FSharpCoreSin
-    | FSharpCoreSprintf
-    | FSharpCoreSqrt
-    | FSharpCoreString
-    | FSharpCoreSnd
-    | FSharpCoreTan
-    | FSharpCoreTruncate
-    | FSharpCoreUInt
-    | FSharpCoreUInt8
-    | FSharpCoreUInt16
-    | FSharpCoreUInt32
-    | FSharpCoreUInt64
-
-type FSharpLanguagePrimitiveOperation =
-    | FSharpLanguagePhysicalHash
-
-type ResolvedFSharpCalleeSemantic =
-    | ResolvedFSharpArrayBlit
-    | ResolvedFSharpArrayCopy
-    | ResolvedFSharpSeqCast
-    | ResolvedFSharpListToArrayConversion
-    | ResolvedFSharpSeqToArrayConversion
-    | ResolvedFSharpArrayToListConversion
-    | ResolvedFSharpSeqToListConversion
-    | ResolvedFSharpMapOfListConversion
-    | ResolvedFSharpDictConversion
-    | ResolvedFSharpSetOfListConversion
-    | ResolvedFSharpSetConversion
-    | ResolvedFSharpCollectionIdentity
-    | ResolvedFSharpCollectionOp of FSharpCollectionOperation
-    | ResolvedFSharpArrayCollectionOp of FSharpArrayCollectionOperation
-    | ResolvedFSharpArrayModuleOp of FSharpArrayModuleOperation
-    | ResolvedFSharpArray2DModuleOp of FSharpArray2DModuleOperation
-    | ResolvedFSharpListModuleOp of FSharpListModuleOperation
-    | ResolvedFSharpSeqModuleOp of FSharpSeqModuleOperation
-    | ResolvedFSharpMapOp of FSharpMapOperation
-    | ResolvedFSharpSetOp of FSharpSetOperation
-    | ResolvedFSharpStringModuleOp of FSharpStringModuleOperation
-    | ResolvedFSharpCollectionEmptyValue of FSharpCollectionEmptyOperation
-    | ResolvedFSharpCharPredicate of FSharpCharPredicateOperation
-    | ResolvedFSharpCharCaseConversion of FSharpCharCaseConversionOperation
-    | ResolvedFSharpCharConvertFromUtf32
-    | ResolvedStaticObjectReferenceEquals
-    | ResolvedStaticMathRound
-    | ResolvedStaticHashCodeCombine
-    | ResolvedStaticEnvironmentGetEnvironmentVariable
-    | ResolvedStaticAssemblyGetExecutingAssembly
-    | ResolvedStaticEncodingAsciiGetString
-    | ResolvedStaticStopwatch of StaticStopwatchOperation
-    | ResolvedStaticRegex of StaticRegexOperation
-    | ResolvedStaticHtmlDecode
-    | ResolvedStaticFloatPredicate of StaticFloatPredicateOperation
-    | ResolvedStaticFloatMath of StaticFloatMathOperation
-    | ResolvedFSharpStringJoin
-    | ResolvedFSharpStringEquals
-    | ResolvedFSharpStringIsNullOrEmpty
-    | ResolvedFSharpStringIsNullOrWhiteSpace
-    | ResolvedFSharpOptionOp of FSharpOptionOperation
-    | ResolvedFSharpOptionGet
-    | ResolvedFSharpOptionDefaultValue
-    | ResolvedParserHelperCall of ParserHelperSemantic
-    | ResolvedFSharpCoreFunction of FSharpCoreFunction
-    | ResolvedFSharpCoreScalarOperator of FSharpCoreScalarOperator
-    | ResolvedFSharpLanguagePrimitivesFunction of FSharpLanguagePrimitiveOperation
-    | ResolvedFSharpEnumOfValue
-    | ResolvedFSharpDefaultOf
-    | ResolvedFSharpNumericParse of operation:FSharpNumericParseOperation * parseKind:FSharpNumericParseKind
-    | ResolvedSystemConvert of convertKind:SystemConvertKind
-    | ResolvedNativeAbiCall of NativeAbiOperation
-    | ResolvedUnicodeUcdCall of UnicodeUcdOperation
-    | ResolvedBclStringConstructor
-    | ResolvedBclCollectionConstructor of BclCollectionConstructorOperation
-    | ResolvedBclStringBuilderConstructor
-    | ResolvedBclStreamConstructor of BclStreamConstructorOperation
-    | ResolvedPrivateFSharpOptionCase of PrivateFSharpOptionCaseOperation
-    | ResolvedPrivateFSharpResultCase of PrivateFSharpResultCaseOperation
-    | ResolvedPrivateFSharpChoiceCase of PrivateFSharpChoiceCaseOperation
-
-type ResolvedFSharpCallee = {
-    SourceName: string
-    CanonicalName: string
-    AdditionalNames: string list
-    LastName: string
-    SemanticFacts: Set<ResolvedFSharpCalleeSemantic>
-    Resolution: FSharpCalleeResolution
-}
-
-and FSharpCalleeResolution =
-    | SourceBindingCallee
-    | SemanticCallee
-    | UnresolvedCallee
-
-let calleeAllowsResolvedFSharpSemantics callee =
-    callee.Resolution = SemanticCallee
-
-let resolvedFSharpCalleeSemanticFacts callee =
-    if not (calleeAllowsResolvedFSharpSemantics callee) then
-        Set.empty
-    else
-        callee.SemanticFacts
-
-let tryResolvedUnicodeUcdCall callee =
-    resolvedFSharpCalleeSemanticFacts callee
-    |> Seq.tryPick (function
-        | ResolvedUnicodeUcdCall operation -> Some operation
-        | _ -> None)
-
 let optionElementShape shape =
     match shape with
     | OptionValue elemShape -> elemShape
@@ -2566,102 +1160,7 @@ let mapTryFindResultShape shape =
     let _, valueShape = mapKeyValueShapes shape
     OptionValue valueShape
 
-let rec sourceClassMemberAsBinding (classShape: SourceClassShape) (memberShape: SourceClassMember) : Binding = {
-    Name = memberShape.Name
-    SimpleName = memberShape.Name
-    ModulePath = classShape.ModulePath
-    OpenedModules = []
-    Params = memberShape.Params
-    ParamTypeNames = memberShape.ParamTypeNames
-    ParamPatterns = memberShape.ParamPatterns
-    ReturnTypeName = memberShape.ReturnTypeName
-    HeadPat = memberShape.HeadPat
-    Body = memberShape.Body
-    IsMutable = memberShape.IsMutable
-    IsFunction = memberShape.IsFunction
-    IsMatchLambdaFunction = memberShape.IsMatchLambdaFunction
-}
-
-and sourceClassFieldLocalAccesses receiverExpr (classShape: SourceClassShape) fieldShapes =
-    let names =
-        (classShape.ConstructorParams |> List.map fst)
-        @ (classShape.ClassFields |> List.map _.Name)
-    let slots =
-        (names, fieldShapes)
-        ||> List.mapi2 (fun index name fieldShape ->
-            let slot = int64 index
-            let raw = fsharpPackedFieldGet receiverExpr slot
-            name, slot, fieldShape, aggregateSlotLoadExprForShape fieldShape raw)
-    let values =
-        slots
-        |> List.map (fun (name, _, fieldShape, readExpr) -> name, (readExpr, fieldShape))
-        |> Map.ofList
-    let stores =
-        slots
-        |> List.map (fun (name, slot, fieldShape, _) -> name, (receiverExpr, slot, fieldShape))
-        |> Map.ofList
-    values, stores
-
-and splitSequentialElements expr =
-    match caseName expr with
-    | "Paren"
-    | "Typed" ->
-        splitSequentialElements (firstExprField expr)
-    | "YieldOrReturn" ->
-        splitSequentialElements (yieldOrReturnExpr expr)
-    | "Sequential" ->
-        let _, fields = unionCaseAndFields expr
-        let exprs = exprChildFields expr |> List.map snd
-        let left =
-            tryField "expr1" fields
-            |> Option.defaultWith (fun () -> exprs |> List.tryItem 0 |> Option.defaultWith (fun () -> failwith "Sequential array element list had no expr1"))
-        let right =
-            tryField "expr2" fields
-            |> Option.defaultWith (fun () -> exprs |> List.tryItem 1 |> Option.defaultWith (fun () -> failwith "Sequential array element list had no expr2"))
-        splitSequentialElements left @ splitSequentialElements right
-    | _ ->
-        [expr]
-
-and yieldOrReturnExpr expr =
-    let _, fields = unionCaseAndFields expr
-    tryField "expr" fields
-    |> Option.orElseWith (fun () -> exprChildFields expr |> List.tryHead |> Option.map snd)
-    |> Option.defaultWith (fun () -> failwithf "%s had no yielded expression; fields=%s" (caseName expr) (describeFields fields))
-
-and isComputationEffectOnlyExpr expr =
-    match caseName expr with
-    | "IdentSet"
-    | "LongIdentSet"
-    | "DotSet"
-    | "DotIndexedSet"
-    | "While" -> true
-    | _ -> false
-
-and computationExpressionBody expr =
-    let _, fields = unionCaseAndFields expr
-    tryField "expr" fields
-    |> Option.orElseWith (fun () -> exprChildFields expr |> List.tryHead |> Option.map snd)
-    |> Option.defaultWith (fun () -> failwithf "ComputationExpr had no body expression; fields=%s" (describeFields fields))
-
-and dotIndexedArgExprs expr fields =
-    let direct = synExprsInField "indexArgs" fields
-    if direct.IsEmpty then
-        exprChildFields expr
-        |> List.tryItem 1
-        |> Option.map (snd >> List.singleton)
-        |> Option.defaultValue []
-    else
-        direct
-
-and dotIndexedExpandedArgExprs expr fields =
-    match dotIndexedArgExprs expr fields with
-    | [single] ->
-        match tupleExprElements single with
-        | [] -> [single]
-        | elems -> elems
-    | args -> args
-
-and array2DDataExpr elemShape arrayExpr =
+let rec array2DDataExpr elemShape arrayExpr =
     aggregateSlotLoadExprForShape (ArrayValue elemShape) (fsharpPackedFieldGet arrayExpr 1L)
 
 and array2DFlatIndex row col arrayExpr =
@@ -2770,213 +1269,6 @@ and tryLowerTypedFSharpPropertyGet (receiver: LoweredExpr) prop =
     | _ ->
         None
 
-and isSynSimplePatsValue value =
-    not (isNull value)
-    && value.GetType().FullName.StartsWith("FSharp.Compiler.Syntax.SynSimplePats", StringComparison.Ordinal)
-
-and simplePatListFromFields fields =
-    [ "pats"; "simplePats" ]
-    |> List.tryPick (fun name -> tryField name fields |> Option.bind tryAsList)
-
-and parseLambdaParamPatterns value =
-    let parseOne value =
-        match caseName value with
-        | "Wild"
-        | "Unit" ->
-            Some PatWild
-        | _ ->
-            parseParamPattern value |> Option.map fst
-    if isSynSimplePatsValue value then
-        let _, fields = unionCaseAndFields value
-        match simplePatListFromFields fields with
-        | Some pats ->
-            pats |> List.choose parseOne
-        | None ->
-            match immediatePatternChildren value with
-            | [] ->
-                parseOne value |> Option.map List.singleton |> Option.defaultValue []
-            | pats ->
-                pats |> List.choose parseOne
-    else
-        parseOne value |> Option.map List.singleton |> Option.defaultValue []
-
-and parsedPatternsEndWith (suffix: ParsedPattern list) (patterns: ParsedPattern list) =
-    let suffixLength = suffix.Length
-    let patternLength = patterns.Length
-    if suffixLength = 0 || suffixLength > patternLength then
-        false
-    else
-        let normalized values = values |> List.map parsedPatternSummary
-        (patterns |> List.skip (patternLength - suffixLength) |> normalized) = normalized suffix
-
-and parsedPatternsAlreadyInclude (nested: ParsedPattern list) (patterns: ParsedPattern list) =
-    parsedPatternsEndWith nested patterns
-    ||
-    let nestedNames =
-        nested
-        |> List.fold (fun acc pat -> Set.union acc (boundNamesOfParsedPattern pat)) Set.empty
-    let currentNames =
-        patterns
-        |> List.fold (fun acc pat -> Set.union acc (boundNamesOfParsedPattern pat)) Set.empty
-    not (Set.isEmpty nestedNames) && Set.isSubset nestedNames currentNames
-
-and removeRedundantExpandedTupleParamPatterns patterns =
-    let isGeneratedWildcardName name =
-        name = "_"
-        || (name.StartsWith("_arg", StringComparison.Ordinal)
-            && name.Length > 4
-            && name.Substring(4) |> Seq.forall Char.IsDigit)
-    let rec samePattern (left: ParsedPattern) (right: ParsedPattern) =
-        match left, right with
-        | PatWild, PatWild
-        | PatWild, PatNamed "_"
-        | PatNamed "_", PatWild
-        | PatNamed "_", PatNamed "_" ->
-            true
-        | PatNamed a, PatNamed b ->
-            a = b
-        | PatTuple leftElems, PatTuple rightElems ->
-            leftElems.Length = rightElems.Length
-            && List.forall2 samePattern leftElems rightElems
-        | PatArray leftElems, PatArray rightElems ->
-            leftElems.Length = rightElems.Length
-            && List.forall2 samePattern leftElems rightElems
-        | _ ->
-            parsedPatternSummary left = parsedPatternSummary right
-    let rec expandedTupleChildMatches (tupleElem: ParsedPattern) (expanded: ParsedPattern) =
-        match tupleElem, expanded with
-        | PatWild, PatWild ->
-            true
-        | PatWild, PatNamed name ->
-            isGeneratedWildcardName name
-        | PatNamed name, PatNamed expandedName ->
-            name = expandedName
-        | PatTuple leftElems, PatTuple rightElems ->
-            leftElems.Length = rightElems.Length
-            && List.forall2 expandedTupleChildMatches leftElems rightElems
-        | PatArray leftElems, PatArray rightElems ->
-            leftElems.Length = rightElems.Length
-            && List.forall2 expandedTupleChildMatches leftElems rightElems
-        | _ ->
-            samePattern tupleElem expanded
-    let samePatterns (left: ParsedPattern list) (right: ParsedPattern list) =
-        left.Length = right.Length
-        && List.forall2 samePattern left right
-    let nonWildcardBoundNames (patterns: ParsedPattern list) =
-        patterns
-        |> List.fold (fun acc pat -> Set.union acc (boundNamesOfParsedPattern pat)) Set.empty
-        |> Set.remove "_"
-    let sameExpandedTupleNames (tupleElems: ParsedPattern list) (expanded: ParsedPattern list) =
-        tupleElems.Length = expanded.Length
-        && nonWildcardBoundNames tupleElems = nonWildcardBoundNames expanded
-    let sameExpandedTupleChildren (tupleElems: ParsedPattern list) (expanded: ParsedPattern list) =
-        tupleElems.Length = expanded.Length
-        && List.forall2 expandedTupleChildMatches tupleElems expanded
-    let rec loop (patterns: ParsedPattern list) =
-        match patterns with
-        | PatTuple elems :: rest when rest.Length >= elems.Length ->
-            let prefix = rest |> List.take elems.Length
-            if samePatterns elems prefix || sameExpandedTupleNames elems prefix || sameExpandedTupleChildren elems prefix then
-                PatTuple elems :: loop (rest |> List.skip elems.Length)
-            else
-                PatTuple elems :: loop rest
-        | pat :: rest ->
-            pat :: loop rest
-        | [] ->
-            []
-    loop patterns
-
-and matchLambdaClauses expr =
-    let _, fields = unionCaseAndFields expr
-    tryField "matchClauses" fields
-    |> Option.bind tryAsList
-    |> Option.defaultWith (fun () -> failwithf "MatchLambda had no clauses; fields=%s" (describeFields fields))
-
-and flattenApplication (expr: obj) : obj * obj list =
-    let rec go (argsRev: obj list) (expr: obj) =
-        match expr with
-        | :? SynExpr as synExpr ->
-            match synExpr with
-            | SynExpr.Paren(expr = inner)
-            | SynExpr.Typed(expr = inner) ->
-                go argsRev inner
-            | SynExpr.App(funcExpr = funcExpr; argExpr = argExpr) ->
-                go ((argExpr :> obj) :: argsRev) funcExpr
-            | _ ->
-                expr, argsRev
-        | _ ->
-            match caseName expr with
-            | "Paren"
-            | "Typed" -> go argsRev (firstExprField expr)
-            | "App" ->
-                let _, fields = unionCaseAndFields expr
-                let exprs = exprChildFields expr |> List.map snd
-                let funcExpr =
-                    tryField "funcExpr" fields
-                    |> Option.defaultWith (fun () ->
-                        if exprs.Length >= 2 then exprs.[exprs.Length - 2] else failwith "App had no funcExpr")
-                let argExpr =
-                    tryField "argExpr" fields
-                    |> Option.defaultWith (fun () ->
-                        if exprs.Length >= 1 then exprs.[exprs.Length - 1] else failwith "App had no argExpr")
-                go (argExpr :: argsRev) funcExpr
-            | _ -> expr, argsRev
-    go [] expr
-
-and expressionName (expr: obj) =
-    let longIdentTexts (SynLongIdent(id = ids)) =
-        ids |> List.map (fun ident -> ident.idText)
-    let rec go (expr: obj) =
-        match expr with
-        | :? SynExpr as synExpr ->
-            match synExpr with
-            | SynExpr.Paren(expr = inner)
-            | SynExpr.Typed(expr = inner)
-            | SynExpr.TypeApp(expr = inner) ->
-                go inner
-            | SynExpr.Ident ident ->
-                Some ident.idText
-            | SynExpr.LongIdent(longDotId = longDotId) ->
-                longIdentTexts longDotId
-                |> function
-                   | [] -> None
-                   | names -> Some(String.concat "." names)
-            | SynExpr.DotGet(expr = target; longDotId = longDotId) ->
-                let prop =
-                    longIdentTexts longDotId
-                    |> String.concat "."
-                match go target, prop with
-                | Some targetName, "" -> Some targetName
-                | Some targetName, prop -> Some(targetName + "." + prop)
-                | None, "" -> None
-                | None, prop -> Some prop
-            | _ ->
-                collectIdentTexts expr
-                |> function
-                   | [] -> None
-                   | names -> Some(String.concat "." names)
-        | _ ->
-            match caseName expr with
-            | "Paren"
-            | "Typed" -> go (firstExprField expr)
-            | "TypeApp" ->
-                let _, fields = unionCaseAndFields expr
-                tryField "expr" fields
-                |> Option.orElseWith (fun () -> exprChildFields expr |> List.tryHead |> Option.map snd)
-                |> Option.bind go
-            | _ ->
-                collectIdentTexts expr
-                |> function
-                   | [] -> None
-                   | names -> Some(String.concat "." names)
-    go expr
-
-and paramPatternsForBinding (binding: Binding) =
-    if binding.ParamPatterns.Length = binding.Params.Length then
-        binding.ParamPatterns
-    else
-        binding.Params |> List.map PatNamed
-
 and arrayLengthRaw arrayExpr =
     untagFromHiddenSlot "int64" (javaScriptInteropBuiltin "arr_len_smi" [arrayExpr])
 
@@ -2994,12 +1286,6 @@ and arrayGetRaw arrayExpr indexExpr =
 
 and fsharpResizeArrayGetRaw arrayExpr indexExpr =
     call "fsharp_resize_array_get_index" [arrayExpr; indexExpr]
-
-and fsharpResizeArrayIndexOfRaw arrayExpr valueExpr =
-    call "fsharp_resize_array_index_of" [arrayExpr; valueExpr]
-
-and fsharpResizeArrayIndexOfFromRaw arrayExpr valueExpr fromIndexExpr =
-    call "fsharp_resize_array_index_of_from" [arrayExpr; valueExpr; fromIndexExpr]
 
 and fsharpArrayBackedPop arrayExpr =
     call "fsharp_array_backed_pop" [arrayExpr]
@@ -3309,24 +1595,6 @@ and compactUnionTag value =
 and compactUnionField value index =
     LayoutEmit.compactUnionField value index
 
-and unionTagValue unionName (unionShape: UnionShape) value =
-    if isCompactPrivateUnion unionName then
-        compactUnionTag value
-    else
-        hiddenSlotGet value unionShape.TagSlot
-
-and unionTagEquals unionName (unionShape: UnionShape) value tag =
-    HL.Op(ICmp(W64, Eq), [unionTagValue unionName unionShape value; intLit (smi tag)])
-
-and privateUnionCaseTest (unionShape: UnionShape) (caseShape: UnionCaseShape) value =
-    if isCompactPrivateUnion unionShape.Name
-       && useFSharpPrivateUnionCaseTests()
-       && List.isEmpty caseShape.Fields
-       && useFSharpImmediateNullaryUnions() then
-        HL.Op(ICmp(W64, Eq), [value; intLit (smi caseShape.Tag)])
-    else
-        unionTagEquals unionShape.Name unionShape value caseShape.Tag
-
 and privateOptionSomeTest value =
     HL.Op(ICmp(W64, Eq), [compactUnionTag value; intLit (smi 1L)])
 
@@ -3338,9 +1606,6 @@ and privateOptionNoneTest value =
 
 and privateResultOkTest value =
     HL.Op(ICmp(W64, Eq), [compactUnionTag value; intLit (smi 0L)])
-
-and privateResultErrorTest value =
-    HL.Op(ICmp(W64, Eq), [compactUnionTag value; intLit (smi 1L)])
 
 and eqExpr (left: LoweredExpr) (right: LoweredExpr) =
     match structuralEqualityHook left right with
@@ -3545,37 +1810,6 @@ and lowerHtmlDecodeValue (value: LoweredExpr) =
         Shape = StringValue
     }
 
-and lowerTupleGet index value =
-    {
-        Expr = fsharpPackedFieldGet value index
-        Shape = UnknownValue
-    }
-
-and tupleExprElements expr =
-    let rec unwrap e =
-        match caseName e with
-        | "Paren"
-        | "Typed" -> unwrap (firstExprField e)
-        | _ -> e
-    let e = unwrap expr
-    if caseName e = "Tuple" then
-        let _, fields = unionCaseAndFields e
-        synExprsInField "exprs" fields
-        |> function
-           | [] -> exprChildFields e |> List.map snd
-           | xs -> xs
-        |> List.filter (unitConst >> not)
-    else
-        []
-
-and expandTupledArgs expectedCount argExprs =
-    match argExprs with
-    | [single] when expectedCount <> 1 ->
-        match tupleExprElements single with
-        | elems when elems.Length = expectedCount -> elems
-        | _ -> argExprs
-    | _ -> argExprs
-
 and listNilValue =
     LayoutEmit.listNilValue
 
@@ -3695,19 +1929,11 @@ and lowerListTryItemValue indexValue (source: LoweredExpr) =
         Shape = OptionValue elemShape
     }
 
-and tryLowerListTryItemValue indexValue (source: LoweredExpr) =
-    match tryLowerListToListConversionValue source with
-    | Some _ -> Some(lowerListTryItemValue indexValue source)
-    | None -> None
-
 and listIsEmptyRaw listValue =
     LayoutEmit.listIsEmptyRaw listValue
 
 and listIsConsRaw listValue =
     LayoutEmit.listIsConsRaw listValue
-
-and lowerListFromValues (values: LoweredExpr list) =
-    List.foldBack (fun head tail -> listConsWithHeadShape head.Expr tail head.Shape) values listNilValue
 
 and lowerListLengthValue listValue =
     LayoutEmit.lowerListLengthValue listValue
@@ -3770,12 +1996,6 @@ and lowerArrayCopyValue (arrayValue: LoweredExpr) =
                                 fsharpArraySetRawForShape elemShape (HL.Var resultId) i (arrayGetForShape arrayValue.Shape (HL.Var sourceId) i),
                                 HL.Set(iId, HL.Op(IAdd W64, [i; intLit 1L])))),
                         HL.Var resultId)))))
-
-and tryLowerArrayCopyValue (source: LoweredExpr) =
-    if isFSharpArrayShape source.Shape then
-        Some { Expr = lowerArrayCopyValue source; Shape = ArrayValue(arrayElementShape source.Shape) }
-    else
-        None
 
 and lowerArrayBlitValue (source: LoweredExpr) sourceIndex (target: LoweredExpr) targetIndex count =
     let sourceId = freshIdent "array_blit_source"
@@ -4185,82 +2405,6 @@ and lowerArraySliceValue (arrayValue: LoweredExpr) startIndex endIndex =
         Shape = ArrayValue elemShape
     }
 
-and lowerArraySortValue (arrayValue: LoweredExpr) =
-    let resultId = freshIdent "array_sort_result"
-    let lenId = freshIdent "array_sort_len"
-    let iId = freshIdent "array_sort_i"
-    let jId = freshIdent "array_sort_j"
-    let scanningId = freshIdent "array_sort_scanning"
-    let keyId = freshIdent "array_sort_key"
-    let jValueId = freshIdent "array_sort_j_value"
-    let result = HL.Var resultId
-    let i = HL.Var iId
-    let j = HL.Var jId
-    let scanning = HL.Var scanningId
-    let key = HL.Var keyId
-    let jValue = HL.Var jValueId
-    let elemShape = arrayElementShape arrayValue.Shape
-    let get index = arrayGetForShape (ArrayValue elemShape) result index
-    let set index value =
-        fsharpArraySetRawForShape elemShape result index value
-    let innerBody =
-        HL.Let(
-            [jValueId],
-            get j,
-            HL.IfRawBool(
-                HL.Op(ICmp(W64, Gt), [jValue; key]),
-                HL.Seq(
-                    set (HL.Op(IAdd W64, [j; intLit 1L])) jValue,
-                    HL.Set(jId, HL.Op(ISub W64, [j; intLit 1L]))),
-                HL.Set(scanningId, intLit 0L)))
-    let outerBody =
-        HL.Seq(
-            HL.Set(keyId, get i),
-            HL.Seq(
-                HL.Set(jId, HL.Op(ISub W64, [i; intLit 1L])),
-                HL.Seq(
-                    HL.Set(scanningId, intLit 1L),
-                    HL.Seq(
-                        HL.rawBoolWhileLoop
-                            (HL.Op(IAnd W64, [HL.Op(ICmp(W64, Ge), [j; intLit 0L]); scanning]))
-                            innerBody,
-                        HL.Seq(
-                            set (HL.Op(IAdd W64, [j; intLit 1L])) key,
-                            HL.Set(iId, HL.Op(IAdd W64, [i; intLit 1L])))))))
-    {
-        Expr =
-            HL.Let(
-                [resultId],
-                lowerArrayCopyValue arrayValue,
-                HL.Let(
-                    [lenId],
-                    arrayLengthForShape (ArrayValue elemShape) result,
-                    HL.Let(
-                        [iId],
-                        intLit 1L,
-                        HL.Let(
-                            [jId],
-                            intLit 0L,
-                            HL.Let(
-                                [scanningId],
-                                intLit 0L,
-                                HL.Let(
-                                    [keyId],
-                                    intLit 0L,
-                                    HL.Seq(
-                                        HL.rawBoolWhileLoop
-                                            (HL.Op(ICmp(W64, Lt), [i; HL.Var lenId]))
-                                            outerBody,
-                                        result)))))))
-        Shape = ArrayValue elemShape
-    }
-
-and tryLowerArraySortValue (source: LoweredExpr) =
-    if isFSharpArrayShape source.Shape then
-        Some(lowerArraySortValue source)
-    else
-        None
-
 and lowerArrayToListValue (arrayValue: LoweredExpr) =
     let sourceId = freshIdent "array_to_list_source"
     let lenId = freshIdent "array_to_list_len"
@@ -4449,54 +2593,6 @@ and lowerCharArrayToStringValue (value: LoweredExpr) =
                             appendChar,
                         HL.Var resultId)))))
 
-and lowerAsciiGetStringValue (source: LoweredExpr) (start: LoweredExpr) (count: LoweredExpr) =
-    let sourceId = freshIdent "ascii_get_string_source"
-    let startId = freshIdent "ascii_get_string_start"
-    let countId = freshIdent "ascii_get_string_count"
-    let iId = freshIdent "ascii_get_string_i"
-    let resultId = freshIdent "ascii_get_string_result"
-    let sourceValue = HL.Var sourceId
-    let startValue = HL.Var startId
-    let countValue = HL.Var countId
-    let i = HL.Var iId
-    let byteValue =
-        arrayGetForShape
-            source.Shape
-            sourceValue
-            (HL.Op(IAdd W64, [startValue; i]))
-    let charCode =
-        HL.IfRawBool(
-            HL.Op(ICmp(W64, Le), [byteValue; intLit 0x7FL]),
-            byteValue,
-            intLit 63L)
-    HL.Let(
-        [sourceId],
-        source.Expr,
-        HL.Let(
-            [startId],
-            coerceIntExpr W64 start.Expr start.Shape,
-            HL.Let(
-                [countId],
-                coerceIntExpr W64 count.Expr count.Shape,
-                HL.Let(
-                    [resultId],
-                    stringLit "",
-                    HL.Let(
-                        [iId],
-                        intLit 0L,
-                        HL.Seq(
-                            HL.rawBoolWhileLoop
-                                (HL.Op(ICmp(W64, Lt), [i; countValue]))
-                                (HL.Seq(
-                                    HL.Set(
-                                        resultId,
-                                        sharedAbiBuiltin "str_concat" [
-                                            HL.Var resultId
-                                            sharedAbiBuiltin "str_fromCharCode" [dwTaggedInt charCode]
-                                        ]),
-                                    HL.Set(iId, HL.Op(IAdd W64, [i; intLit 1L])))),
-                            HL.Var resultId))))))
-
 and lowerToArrayValue (value: LoweredExpr) =
     match value.Shape with
     | ArrayValue _ -> value.Expr
@@ -4523,12 +2619,6 @@ and lowerToListValue (value: LoweredExpr) =
     | RegexGroupCollectionValue -> lowerArrayToListValue value
     | _ -> lowerArrayToListValue { value with Shape = JsArrayValue UnknownValue }
 
-and tryLowerListToArrayConversionValue (value: LoweredExpr) =
-    match value.Shape with
-    | ListValue _ -> Some(lowerListToArrayValue (arrayElementShape value.Shape) value.Expr)
-    | ArrayBackedListValue _ -> Some(lowerArrayCopyValue value)
-    | _ -> None
-
 and tryLowerSeqToArrayConversionValue (value: LoweredExpr) =
     match value.Shape with
     | ListValue _ -> Some(lowerListToArrayValue (arrayElementShape value.Shape) value.Expr)
@@ -4539,21 +2629,6 @@ and tryLowerSeqToArrayConversionValue (value: LoweredExpr) =
     | RegexGroupCollectionValue -> Some(lowerArrayCopyValue value)
     | StringValue -> Some(lowerStringToArrayValue value)
     | _ -> None
-
-and tryLowerHashSetCtorFromSeqValue elemShape (source: LoweredExpr) =
-    match tryLowerSeqToArrayConversionValue source with
-    | Some expr -> Some { Expr = expr; Shape = HashSetValue(mergeValueShape elemShape (arrayElementShape source.Shape)) }
-    | None -> None
-
-and tryLowerStackCtorFromSeqValue elemShape (source: LoweredExpr) =
-    match tryLowerSeqToArrayConversionValue source with
-    | Some expr -> Some { Expr = expr; Shape = StackValue(mergeValueShape elemShape (arrayElementShape source.Shape)) }
-    | None -> None
-
-and tryLowerResizeArrayCtorFromSeqValue elemShape (source: LoweredExpr) =
-    match tryLowerSeqToArrayConversionValue source with
-    | Some expr -> Some { Expr = expr; Shape = ResizeArrayValue(mergeValueShape elemShape (arrayElementShape source.Shape)) }
-    | None -> None
 
 and tryLowerListToListConversionValue (value: LoweredExpr) =
     match value.Shape with
@@ -4591,32 +2666,6 @@ and tryLowerSeqToListConversionValue (value: LoweredExpr) =
     | StackValue elemShape ->
         Some { Expr = lowerArrayToListValue value; Shape = ListValue elemShape }
     | _ -> None
-
-and tryLowerCollectionIdentityValue (value: LoweredExpr) =
-    match tryLowerSeqToListConversionValue value with
-    | Some _ -> Some value
-    | None -> None
-
-and tryLowerSeqCastValue targetElemShape (value: LoweredExpr) =
-    let elemShape =
-        if targetElemShape = UnknownValue then
-            arrayElementShape value.Shape
-        else
-            targetElemShape
-    match tryLowerSeqToListConversionValue value with
-    | None -> None
-    | Some _ ->
-        match value.Shape with
-        | ListValue _ -> Some { value with Shape = ListValue elemShape }
-        | ArrayValue _ -> Some { value with Shape = ArrayValue elemShape }
-        | ArrayBackedListValue _ -> Some { value with Shape = ArrayBackedListValue elemShape }
-        | ResizeArrayValue _ -> Some { value with Shape = ResizeArrayValue elemShape }
-        | HashSetValue _ -> Some { value with Shape = HashSetValue elemShape }
-        | StackValue _ -> Some { value with Shape = StackValue elemShape }
-        | StringValue when elemShape = CharValue -> Some value
-        | RegexMatchCollectionValue when elemShape = UnknownValue || elemShape = RegexMatchValue -> Some value
-        | RegexGroupCollectionValue when elemShape = UnknownValue || elemShape = RegexGroupValue -> Some value
-        | _ -> None
 
 and lowerLengthValue (value: LoweredExpr) =
     match value.Shape with
@@ -4668,61 +2717,6 @@ and lowerIsEmptyValue (value: LoweredExpr) =
     | RegexMatchCollectionValue
     | RegexGroupCollectionValue -> HL.Op(ICmp(W64, Eq), [arrayLengthRaw value.Expr; intLit 0L])
     | _ -> HL.Op(ICmp(W64, Eq), [arrayLengthRaw value.Expr; intLit 0L])
-
-and int32Result expr =
-    { Expr = expr; Shape = int32Shape }
-
-and tryLowerArrayLengthValue (source: LoweredExpr) =
-    if isFSharpArrayShape source.Shape then
-        Some(int32Result (lowerLengthValue source))
-    else
-        None
-
-and tryLowerListLengthValue (source: LoweredExpr) =
-    match tryLowerListToListConversionValue source with
-    | Some _ -> Some(int32Result (lowerLengthValue source))
-    | None -> None
-
-and tryLowerSeqLengthValue (source: LoweredExpr) =
-    match tryLowerSeqToListConversionValue source with
-    | Some _ -> Some(int32Result (lowerLengthValue source))
-    | None -> None
-
-and tryLowerCollectionLengthValue isArrayLength isListLength isSeqLength (source: LoweredExpr) =
-    if isArrayLength then
-        tryLowerArrayLengthValue source
-    elif isListLength then
-        tryLowerListLengthValue source
-    elif isSeqLength then
-        tryLowerSeqLengthValue source
-    else
-        None
-
-and tryLowerArrayIsEmptyValue (source: LoweredExpr) =
-    if isFSharpArrayShape source.Shape then
-        Some(int32Result (lowerIsEmptyValue source))
-    else
-        None
-
-and tryLowerListIsEmptyValue (source: LoweredExpr) =
-    match tryLowerListToListConversionValue source with
-    | Some _ -> Some(int32Result (lowerIsEmptyValue source))
-    | None -> None
-
-and tryLowerSeqIsEmptyValue (source: LoweredExpr) =
-    match tryLowerSeqToListConversionValue source with
-    | Some _ -> Some(int32Result (lowerIsEmptyValue source))
-    | None -> None
-
-and tryLowerCollectionIsEmptyValue isArrayIsEmpty isListIsEmpty isSeqIsEmpty (source: LoweredExpr) =
-    if isArrayIsEmpty then
-        tryLowerArrayIsEmptyValue source
-    elif isListIsEmpty then
-        tryLowerListIsEmptyValue source
-    elif isSeqIsEmpty then
-        tryLowerSeqIsEmptyValue source
-    else
-        None
 
 and lowerStringIsNullOrEmptyValue (value: LoweredExpr) =
     let valueId = freshIdent "string_is_null_or_empty"
@@ -5147,9 +3141,6 @@ and lowerStringSplitCharsValue (receiver: LoweredExpr) (separatorCodes: int64 li
 and lowerOptionGetValue optionValue =
     compactUnionField optionValue 0
 
-and lowerResultGetValue resultValue =
-    compactUnionField resultValue 0
-
 and lowerLazyForceValue lazyValue =
     HL.FSharpCall(lazyValue, [])
 
@@ -5220,359 +3211,6 @@ and lowerOptionToListValue (source: LoweredExpr) =
         Shape = ListValue elemShape
     }
 
-and trySplitTupleValueForUnionFields (caseShape: UnionCaseShape) (value: LoweredExpr) =
-    match value.Shape with
-    | TupleValue elemShapes when caseShape.Fields.Length > 1 && elemShapes.Length = caseShape.Fields.Length ->
-        let tupleId = freshIdent "union_tuple_arg"
-        let tupleExpr = HL.Var tupleId
-        let values =
-            elemShapes
-            |> List.mapi (fun index shape ->
-                {
-                    Expr = aggregateSlotLoadExprForShape shape (fsharpPackedFieldGet tupleExpr (int64 index))
-                    Shape = shape
-                })
-        Some(tupleId, value.Expr, values)
-    | _ ->
-        None
-
-and lowerRegexMatchesValue input pattern =
-    let regexId = freshIdent "regex_matches_re"
-    {
-        Expr =
-            HL.Let(
-                [regexId],
-                javaScriptInteropBuiltin "regex_compile" [pattern.Expr; stringLit ""],
-                javaScriptInteropBuiltin "regex_match_all" [input.Expr; HL.Var regexId])
-        Shape = RegexMatchCollectionValue
-    }
-
-and lowerRegexMatchValue input pattern =
-    let matchesId = freshIdent "regex_match_matches"
-    {
-        Expr =
-            HL.Let(
-                [matchesId],
-                (lowerRegexMatchesValue input pattern).Expr,
-                HL.IfRawBool(
-                    HL.Op(ICmp(W64, Gt), [arrayLengthRaw (HL.Var matchesId); intLit 0L]),
-                    arrayGetRaw (HL.Var matchesId) (intLit 0L),
-                    fsharpBuiltin "fsharp_regex_empty_match" []))
-        Shape = RegexMatchValue
-    }
-
-and lowerRegexIsMatchValue input pattern =
-    let matches = lowerRegexMatchesValue input pattern
-    {
-        Expr = HL.Op(ICmp(W64, Gt), [arrayLengthRaw matches.Expr; intLit 0L])
-        Shape = int32Shape
-    }
-
-and lowerRegexEscapeValue (input: LoweredExpr) =
-    let sourceId = freshIdent "regex_escape_source"
-    let lenId = freshIdent "regex_escape_len"
-    let indexId = freshIdent "regex_escape_index"
-    let outId = freshIdent "regex_escape_out"
-    let codeId = freshIdent "regex_escape_code"
-    let code = HL.Var codeId
-    let charString value =
-        sharedAbiBuiltin "str_fromCharCode" [dwTaggedInt value]
-    let prefixedChar value =
-        sharedAbiBuiltin "str_concat" [stringLit "\\"; charString value]
-    let rec ifAnyEq value cases whenMatched otherwise =
-        match cases with
-        | [] -> otherwise
-        | case :: rest ->
-            HL.IfRawBool(
-                HL.Op(ICmp(W64, Eq), [value; intLit case]),
-                whenMatched,
-                ifAnyEq value rest whenMatched otherwise)
-    let regexMetaChars =
-        [
-            32L  // space
-            35L  // #
-            36L  // $
-            40L  // (
-            41L  // )
-            42L  // *
-            43L  // +
-            46L  // .
-            63L  // ?
-            91L  // [
-            92L  // \
-            94L  // ^
-            123L // {
-            124L // |
-        ]
-    let escapedPiece =
-        HL.IfRawBool(
-            HL.Op(ICmp(W64, Eq), [code; intLit 9L]),
-            stringLit "\\t",
-            HL.IfRawBool(
-                HL.Op(ICmp(W64, Eq), [code; intLit 10L]),
-                stringLit "\\n",
-                HL.IfRawBool(
-                    HL.Op(ICmp(W64, Eq), [code; intLit 12L]),
-                    stringLit "\\f",
-                    HL.IfRawBool(
-                        HL.Op(ICmp(W64, Eq), [code; intLit 13L]),
-                        stringLit "\\r",
-                        ifAnyEq code regexMetaChars (prefixedChar code) (charString code)))))
-    let appendPiece =
-        HL.Seq(
-            HL.Set(codeId, fsharpStringCharCodeAtValue (HL.Var sourceId) (HL.Var indexId)),
-            HL.Seq(
-                HL.Set(outId, sharedAbiBuiltin "str_concat" [HL.Var outId; escapedPiece]),
-                HL.Set(indexId, HL.Op(IAdd W64, [HL.Var indexId; intLit 1L]))))
-    {
-        Expr =
-            HL.Let(
-                [sourceId],
-                input.Expr,
-                HL.Let(
-                    [lenId],
-                    lowerLengthValue { Expr = HL.Var sourceId; Shape = StringValue },
-                    HL.Let(
-                        [indexId],
-                        intLit 0L,
-                        HL.Let(
-                            [outId],
-                            stringLit "",
-                            HL.Let(
-                                [codeId],
-                                intLit 0L,
-                                HL.Seq(
-                                    HL.rawBoolWhileLoop
-                                        (HL.Op(ICmp(W64, Lt), [HL.Var indexId; HL.Var lenId]))
-                                        appendPiece,
-                                    HL.Var outId))))))
-        Shape = StringValue
-    }
-
-and stringSubstringRaw source startIndex endIndex =
-    call "fsharp_string_substring" [source; dwTaggedInt startIndex; dwTaggedInt endIndex]
-
-and stringIndexOfRaw source needle startIndex =
-    untagFromHiddenSlot "int64" (call "fsharp_string_index_of" [source; needle; dwTaggedInt startIndex])
-
-and lowerRegexReplacementTemplateValue replacement matchArray =
-    let replacementId = freshIdent "regex_replace_template"
-    let matchArrayId = freshIdent "regex_replace_match"
-    let lenId = freshIdent "regex_replace_template_len"
-    let indexId = freshIdent "regex_replace_template_index"
-    let outId = freshIdent "regex_replace_template_out"
-    let codeId = freshIdent "regex_replace_template_code"
-    let nextId = freshIdent "regex_replace_template_next"
-    let captureIndexId = freshIdent "regex_replace_capture_index"
-    let captureId = freshIdent "regex_replace_capture"
-    let replacementValue = HL.Var replacementId
-    let matchValue = HL.Var matchArrayId
-    let index = HL.Var indexId
-    let next = HL.Var nextId
-    let captureIndex = HL.Var captureIndexId
-    let append piece =
-        HL.Set(outId, sharedAbiBuiltin "str_concat" [HL.Var outId; piece])
-    let advance amount =
-        HL.Set(indexId, HL.Op(IAdd W64, [index; intLit amount]))
-    let appendAndAdvance piece amount =
-        HL.Seq(append piece, advance amount)
-    let singleLiteral () =
-        stringSubstringRaw replacementValue index (HL.Op(IAdd W64, [index; intLit 1L]))
-    let twoCharLiteral () =
-        stringSubstringRaw replacementValue index (HL.Op(IAdd W64, [index; intLit 2L]))
-    let fullMatch =
-        arrayGetRaw matchValue (intLit 0L)
-    let captureBranch =
-        HL.Seq(
-            HL.Set(captureIndexId, HL.Op(ISub W64, [next; intLit 48L])),
-            HL.IfRawBool(
-                HL.Op(ICmp(W64, Lt), [captureIndex; arrayLengthRaw matchValue]),
-                HL.Seq(
-                    HL.Set(captureId, arrayGetRaw matchValue captureIndex),
-                    HL.IfRawBool(
-                        HL.Op(ICmp(W64, Ne), [HL.Var captureId; intLit (int64 Js.Value.Tagged.jsUndefined)]),
-                        appendAndAdvance (HL.Var captureId) 2L,
-                        advance 2L)),
-                appendAndAdvance (twoCharLiteral ()) 2L))
-    let dollarBranch =
-        HL.Seq(
-            HL.Set(nextId, fsharpStringCharCodeAtValue replacementValue (HL.Op(IAdd W64, [index; intLit 1L]))),
-            HL.IfRawBool(
-                HL.Op(ICmp(W64, Eq), [next; intLit 36L]),
-                appendAndAdvance (stringLit "$") 2L,
-                HL.IfRawBool(
-                    HL.Op(ICmp(W64, Eq), [next; intLit 38L]),
-                    appendAndAdvance fullMatch 2L,
-                    HL.IfRawBool(
-                        HL.Op(IAnd W64, [
-                            HL.Op(ICmp(W64, Ge), [next; intLit 48L])
-                            HL.Op(ICmp(W64, Le), [next; intLit 57L])
-                        ]),
-                        captureBranch,
-                        appendAndAdvance (singleLiteral ()) 1L))))
-    let loopBody =
-        HL.Seq(
-            HL.Set(codeId, fsharpStringCharCodeAtValue replacementValue index),
-            HL.IfRawBool(
-                HL.Op(IAnd W64, [
-                    HL.Op(ICmp(W64, Eq), [HL.Var codeId; intLit 36L])
-                    HL.Op(ICmp(W64, Lt), [HL.Op(IAdd W64, [index; intLit 1L]); HL.Var lenId])
-                ]),
-                dollarBranch,
-                appendAndAdvance (singleLiteral ()) 1L))
-    HL.Let(
-        [replacementId],
-        replacement,
-        HL.Let(
-            [matchArrayId],
-            matchArray,
-            HL.Let(
-                [lenId],
-                lowerLengthValue { Expr = replacementValue; Shape = StringValue },
-                HL.Let(
-                    [indexId],
-                    intLit 0L,
-                    HL.Let(
-                        [outId],
-                        stringLit "",
-                        HL.Let(
-                            [codeId],
-                            intLit 0L,
-                            HL.Let(
-                                [nextId],
-                                intLit 0L,
-                                HL.Let(
-                                    [captureIndexId],
-                                    intLit 0L,
-                                    HL.Let(
-                                        [captureId],
-                                        intLit (int64 Js.Value.Tagged.jsUndefined),
-                                        HL.Seq(
-                                            HL.rawBoolWhileLoop
-                                                (HL.Op(ICmp(W64, Lt), [HL.Var indexId; HL.Var lenId]))
-                                                loopBody,
-                                            HL.Var outId))))))))))
-
-and lowerRegexReplaceValue input pattern replacement =
-    let inputId = freshIdent "regex_replace_input"
-    let patternId = freshIdent "regex_replace_pattern"
-    let replacementId = freshIdent "regex_replace_replacement"
-    let regexId = freshIdent "regex_replace_re"
-    let matchesId = freshIdent "regex_replace_matches"
-    let matchCountId = freshIdent "regex_replace_match_count"
-    let inputLenId = freshIdent "regex_replace_input_len"
-    let indexId = freshIdent "regex_replace_index"
-    let outId = freshIdent "regex_replace_out"
-    let appendStartId = freshIdent "regex_replace_append_start"
-    let searchStartId = freshIdent "regex_replace_search_start"
-    let matchArrayId = freshIdent "regex_replace_match_array"
-    let fullMatchId = freshIdent "regex_replace_full_match"
-    let matchLenId = freshIdent "regex_replace_match_len"
-    let matchPosId = freshIdent "regex_replace_match_pos"
-    let replacementPartId = freshIdent "regex_replace_part"
-    let inputValue = HL.Var inputId
-    let matchesValue = HL.Var matchesId
-    let matchArray = HL.Var matchArrayId
-    let fullMatch = HL.Var fullMatchId
-    let matchLen = HL.Var matchLenId
-    let matchPos = HL.Var matchPosId
-    let appendStart = HL.Var appendStartId
-    let searchStart = HL.Var searchStartId
-    let append piece =
-        HL.Set(outId, sharedAbiBuiltin "str_concat" [HL.Var outId; piece])
-    let appendSegment startIndex endIndex =
-        append (stringSubstringRaw inputValue startIndex endIndex)
-    let loopBody =
-        HL.Seq(
-            HL.Set(matchArrayId, arrayGetRaw matchesValue (HL.Var indexId)),
-            HL.Seq(
-                HL.Set(fullMatchId, arrayGetRaw matchArray (intLit 0L)),
-                HL.Seq(
-                    HL.Set(matchLenId, lowerLengthValue { Expr = fullMatch; Shape = StringValue }),
-                    HL.Seq(
-                        HL.Set(
-                            matchPosId,
-                            HL.IfRawBool(
-                                HL.Op(ICmp(W64, Eq), [matchLen; intLit 0L]),
-                                searchStart,
-                                stringIndexOfRaw inputValue fullMatch searchStart)),
-                        HL.Seq(
-                            appendSegment appendStart matchPos,
-                            HL.Seq(
-                                HL.Set(replacementPartId, lowerRegexReplacementTemplateValue (HL.Var replacementId) matchArray),
-                                HL.Seq(
-                                    append (HL.Var replacementPartId),
-                                    HL.Seq(
-                                        HL.Set(appendStartId, HL.Op(IAdd W64, [matchPos; matchLen])),
-                                        HL.Seq(
-                                            HL.Set(
-                                                searchStartId,
-                                                HL.IfRawBool(
-                                                    HL.Op(ICmp(W64, Eq), [matchLen; intLit 0L]),
-                                                    HL.Op(IAdd W64, [HL.Var appendStartId; intLit 1L]),
-                                                    HL.Var appendStartId)),
-                                            HL.Set(indexId, HL.Op(IAdd W64, [HL.Var indexId; intLit 1L])))))))))))
-    {
-        Expr =
-            HL.Let(
-                [inputId],
-                input.Expr,
-                HL.Let(
-                    [patternId],
-                    pattern.Expr,
-                    HL.Let(
-                        [replacementId],
-                        replacement.Expr,
-                        HL.Let(
-                            [regexId],
-                            javaScriptInteropBuiltin "regex_compile" [HL.Var patternId; stringLit ""],
-                            HL.Let(
-                                [matchesId],
-                                javaScriptInteropBuiltin "regex_match_all" [HL.Var inputId; HL.Var regexId],
-                                HL.Let(
-                                    [matchCountId],
-                                    arrayLengthRaw (HL.Var matchesId),
-                                    HL.Let(
-                                        [inputLenId],
-                                        lowerLengthValue { Expr = HL.Var inputId; Shape = StringValue },
-                                        HL.Let(
-                                            [indexId],
-                                            intLit 0L,
-                                            HL.Let(
-                                                [outId],
-                                                stringLit "",
-                                                HL.Let(
-                                                    [appendStartId],
-                                                    intLit 0L,
-                                                    HL.Let(
-                                                        [searchStartId],
-                                                        intLit 0L,
-                                                        HL.Let(
-                                                            [matchArrayId],
-                                                            dwJsNullLit,
-                                                            HL.Let(
-                                                                [fullMatchId],
-                                                                stringLit "",
-                                                                HL.Let(
-                                                                    [matchLenId],
-                                                                    intLit 0L,
-                                                                    HL.Let(
-                                                                        [matchPosId],
-                                                                        intLit 0L,
-                                                                        HL.Let(
-                                                                            [replacementPartId],
-                                                                            stringLit "",
-                                                                            HL.Seq(
-                                                                                HL.rawBoolWhileLoop
-                                                                                    (HL.Op(ICmp(W64, Lt), [HL.Var indexId; HL.Var matchCountId]))
-                                                                                    loopBody,
-                                                                                sharedAbiBuiltin "str_concat" [
-                                                                                    HL.Var outId
-                                                                                    stringSubstringRaw inputValue appendStart (HL.Var inputLenId)
-                                                                                ])))))))))))))))))
-        Shape = StringValue
-    }
-
 and lowerApplyLoweredFunctionValue _env (fn: LoweredExpr) (args: LoweredExpr list) =
     let paramShapes, returnShape =
         match fn.Shape with
@@ -5638,11 +3276,6 @@ and lowerListIndexedValue (source: LoweredExpr) =
         Shape = ListValue pairShape
     }
 
-and tryLowerListIndexedValue (source: LoweredExpr) =
-    match tryLowerListToListConversionValue source with
-    | Some _ -> Some(lowerListIndexedValue source)
-    | None -> None
-
 and lowerListConcatValue (source: LoweredExpr) =
     let sourceId = freshIdent "list_concat_source"
     let outerCurId = freshIdent "list_concat_outer"
@@ -5680,182 +3313,6 @@ and lowerListConcatValue (source: LoweredExpr) =
                             HL.rawBoolWhileLoop (listIsConsRaw outerCur) loopBody,
                             lowerListRevValueWithShape elemShape (HL.Var resultId)))))
         Shape = ListValue elemShape
-    }
-
-and tryLowerListConcatValue (source: LoweredExpr) =
-    match tryLowerSeqToListConversionValue source, arrayElementShape source.Shape with
-    | Some _, ListValue _ -> Some(lowerListConcatValue source)
-    | _ -> None
-
-and stripSynExprWrapper (expr: obj) =
-    match expr with
-    | :? SynExpr as synExpr ->
-        match synExpr with
-        | SynExpr.Paren(expr = inner)
-        | SynExpr.Typed(expr = inner) ->
-            stripSynExprWrapper inner
-        | _ ->
-            expr
-    | _ ->
-        match caseName expr with
-        | "Paren"
-        | "Typed" -> stripSynExprWrapper (firstExprField expr)
-        | _ -> expr
-
-and tryStringLiteralMapEntries expr =
-    let rec listEntries expr =
-        match expr, fsharpBuiltinRefAndArgs expr with
-        | HL.Lit(HL.LInt 0L), _ ->
-            Some []
-        | _, Some({ Name = name }, [head; tail]) when isFsharpListConsCtorName name ->
-            match mapEntry head, listEntries tail with
-            | Some entry, Some rest -> Some(entry :: rest)
-            | _ -> None
-        | _ ->
-            None
-    and mapEntry expr =
-        match fsharpBuiltinRefAndArgs expr with
-        | Some({ Name = name }, [HL.Lit(HL.LString key); value]) when isFsharpTupleCtorName name ->
-            Some(key, value)
-        | _ ->
-            None
-    listEntries expr
-    |> Option.map (fun entries ->
-        let seen = System.Collections.Generic.HashSet<string>()
-        entries
-        |> List.rev
-        |> List.choose (fun (key, value) ->
-            if seen.Add key then Some(key, value) else None)
-        |> List.rev)
-
-and lowerStringLiteralMapTryFind (key: LoweredExpr) valueShape (entries: (string * HL.Expr) list) =
-    let keyId = freshIdent "map_find_key"
-    let lenId = freshIdent "map_find_len"
-    let firstId = freshIdent "map_find_first"
-    let keyValue = { Expr = HL.Var keyId; Shape = StringValue }
-    let stringLength value =
-        fsharpStringLengthValue value
-    let stringCharAt value index =
-        fsharpStringCharCodeAtValue value (intLit index)
-    let literalStringEq (literal: string) =
-        if useFSharpFastStringBuiltins() && useFSharpLiteralStringMapEqLit() then
-            let charArgs =
-                literal
-                |> Seq.map (fun ch -> intLit (int64 (int ch)))
-                |> Seq.toList
-            let eqValue =
-                fsharpStringLiteralTestExpr
-                    (fSharpStringEqLiteralTestOp())
-                    (keyValue.Expr :: intLit (int64 literal.Length) :: charArgs)
-            HL.Op(ICmp(W64, Eq), [eqValue; intLit 1L])
-        else
-            eqExpr keyValue { Expr = HL.Lit(HL.LString literal); Shape = StringValue }
-    let rec buildExact (entries: (string * HL.Expr) list) =
-        match entries with
-        | [] -> lowerOptionNone ()
-        | (literal, value) :: rest ->
-            HL.IfRawBool(
-                literalStringEq literal,
-                lowerOptionSomeValue { Expr = value; Shape = valueShape },
-                buildExact rest)
-    let buildDispatched (entries: (string * HL.Expr) list) =
-        let rec byLength (groups: (int * (string * HL.Expr) list) list) =
-            match groups with
-            | [] -> lowerOptionNone ()
-            | (len, bucket) :: rest ->
-                HL.IfRawBool(
-                    HL.Op(ICmp(W64, Eq), [HL.Var lenId; intLit (int64 len)]),
-                    byFirstChar bucket,
-                    byLength rest)
-        and byFirstChar (bucket: (string * HL.Expr) list) =
-            if List.length bucket < 4 || (bucket |> List.exists (fun (literal, _) -> literal.Length = 0)) then
-                buildExact bucket
-            else
-                let groups =
-                    bucket
-                    |> List.groupBy (fun (literal, _) -> int64 (int literal.[0]))
-                if List.length groups <= 1 then
-                    buildExact bucket
-                else
-                    let rec loop (groups: (int64 * (string * HL.Expr) list) list) =
-                        match groups with
-                        | [] -> lowerOptionNone ()
-                        | (first, bucket) :: rest ->
-                            HL.IfRawBool(
-                                HL.Op(ICmp(W64, Eq), [HL.Var firstId; intLit first]),
-                                buildExact bucket,
-                                loop rest)
-                    loop groups
-        entries
-        |> List.groupBy (fun (literal, _) -> literal.Length)
-        |> byLength
-    let body =
-        if useFSharpLiteralStringMapDispatch() && List.length entries >= 16 then
-            HL.Let(
-                [lenId],
-                stringLength keyValue.Expr,
-                HL.Let(
-                    [firstId],
-                    stringCharAt keyValue.Expr 0L,
-                    buildDispatched entries))
-        else
-            buildExact entries
-    {
-        Expr = HL.Let([keyId], key.Expr, body)
-        Shape = OptionValue valueShape
-    }
-
-and lowerMapTryFindArrayValue (key: LoweredExpr) (source: LoweredExpr) : LoweredExpr =
-    let sourceId = freshIdent "map_find_source"
-    let lenId = freshIdent "map_find_len"
-    let iId = freshIdent "map_find_i"
-    let foundId = freshIdent "map_find_found"
-    let resultId = freshIdent "map_find_result"
-    let itemId = freshIdent "map_find_item"
-    let i = HL.Var iId
-    let item = HL.Var itemId
-    let keyShape, valueShape = mapKeyValueShapes source.Shape
-    let itemKey =
-        {
-            Expr = aggregateSlotLoadExprForShape keyShape (fsharpPackedFieldGet item 0L)
-            Shape = keyShape
-        }
-    let itemValue =
-        {
-            Expr = aggregateSlotLoadExprForShape valueShape (fsharpPackedFieldGet item 1L)
-            Shape = valueShape
-        }
-    {
-        Expr =
-            HL.Let(
-                [sourceId],
-                source.Expr,
-                HL.Let(
-                    [lenId],
-                    arrayLengthForShape source.Shape (HL.Var sourceId),
-                    HL.Let(
-                        [iId],
-                        intLit 0L,
-                        HL.Let(
-                            [foundId],
-                            intLit 0L,
-                            HL.Let(
-                                [resultId],
-                                lowerOptionNone (),
-                                HL.Seq(
-                                    HL.rawBoolWhileLoop
-                                        (HL.Op(IAnd W64, [HL.Op(ICmp(W64, Lt), [i; HL.Var lenId]); HL.Op(ICmp(W64, Eq), [HL.Var foundId; intLit 0L])]))
-                                        (HL.Let(
-                                            [itemId],
-                                            arrayGetForShape source.Shape (HL.Var sourceId) i,
-                                            HL.Seq(
-                                                HL.IfRawBool(
-                                                    eqExpr itemKey key,
-                                                    HL.Seq(HL.Set(foundId, intLit 1L), HL.Set(resultId, lowerOptionSomeValue itemValue)),
-                                                    intLit 0L),
-                                                HL.Set(iId, HL.Op(IAdd W64, [i; intLit 1L]))))),
-                                    HL.Var resultId))))))
-        Shape = mapTryFindResultShape source.Shape
     }
 
 and lowerMapTryFindListValue (key: LoweredExpr) (source: LoweredExpr) : LoweredExpr =
@@ -6047,11 +3504,6 @@ and lowerSetAddUnorderedValue (item: LoweredExpr) (source: LoweredExpr) =
                         listConsWithHeadShape (HL.Var itemId) (HL.Var sourceId) elemShape)))
         Shape = ListValue elemShape
     }
-
-and tryLowerSetAddValue (item: LoweredExpr) (source: LoweredExpr) =
-    match tryLowerListToListConversionValue source with
-    | Some _ -> Some(lowerSetAddValue item source)
-    | None -> None
 
 and lowerArrayContainsValue sourceShape sourceExpr (item: LoweredExpr) =
     let elemShape = mergeValueShape (arrayElementShape sourceShape) item.Shape
@@ -6318,34 +3770,6 @@ and lowerArray2DCreateValue elemShape (rows: LoweredExpr) (cols: LoweredExpr) (v
         Shape = Array2DValue dataElemShape
     }
 
-and parserStateFields stateRecord =
-    let tokensField = stateRecord.Fields |> List.tryFind (fun field -> field.Name = "Tokens")
-    let posField = stateRecord.Fields |> List.tryFind (fun field -> field.Name = "Pos")
-    match tokensField, posField with
-    | Some tokensField, Some posField -> Some(stateRecord, tokensField, posField)
-    | _ -> None
-
-and lexerStateFields stateRecord =
-    let inputField = stateRecord.Fields |> List.tryFind (fun field -> field.Name = "Input" && field.TypeName = "string")
-    let posField = stateRecord.Fields |> List.tryFind (fun field -> field.Name = "Pos")
-    match inputField, posField with
-    | Some inputField, Some posField -> Some(stateRecord, inputField, posField)
-    | _ -> None
-
-and lexerInputLength input =
-    fsharpStringLengthValue input
-
-and parserTokensLength tokens =
-    fsharpArrayLengthRaw tokens
-
-and methodArgumentExprs argExprs =
-    match argExprs with
-    | [single] ->
-        match tupleExprElements single with
-        | [] -> argExprs
-        | elems -> elems
-    | _ -> argExprs
-
 and jsBoolToRaw expr =
     HL.Op(ICmp(W64, Eq), [expr; intLit 5L])
 
@@ -6421,27 +3845,6 @@ and lowerIntegerParseValue targetShape valueExpr radix =
 
     HL.Let([sourceId], valueExpr, bodyWithRadix)
 
-and lowerFloatParseValue valueShape valueExpr =
-    let sourceId = freshIdent "parse_float_source"
-    let parsedId = freshIdent "parse_float_value"
-    let okId = freshIdent "parse_float_ok"
-    let source = HL.Var sourceId
-    let parsed = HL.Var parsedId
-    let ok = HL.Var okId
-    let parsedRaw = fsharpValueToRawFloat64BitsExpr source
-    let parsedValue =
-        if valueShape = RawFloat64Value then parsed else boxRawFloat64Bits parsed
-    HL.Let(
-        [sourceId],
-        valueExpr,
-        HL.Let(
-            [parsedId],
-            parsedRaw,
-            HL.Let(
-                [okId],
-                fsharpFloatParseOkRawExpr source,
-                HL.IfRawBool(ok, parsedValue, lowerIntegerParseFailureExpr ()))))
-
 and isFloatShape =
     function
     | FloatValue
@@ -6470,73 +3873,6 @@ and toFloatValue (value: LoweredExpr) =
 
 and toRawFloat64Value (value: LoweredExpr) =
     rawFloat64BitsExprForShape value.Shape value.Expr
-
-and trySinglePrintfConversion (format: string) =
-    let rec findPercent index =
-        if index >= format.Length then
-            None
-        elif format.[index] = '%' then
-            if index + 1 < format.Length && format.[index + 1] = '%' then
-                findPercent (index + 2)
-            else
-                Some index
-        else
-            findPercent (index + 1)
-    match findPercent 0 with
-    | None -> None
-    | Some percentIndex ->
-        let mutable specIndex = percentIndex + 1
-        while specIndex < format.Length
-              && (format.[specIndex] = '-'
-                  || format.[specIndex] = '+'
-                  || format.[specIndex] = '0'
-                  || format.[specIndex] = ' '
-                  || format.[specIndex] = '#'
-                  || System.Char.IsDigit format.[specIndex]
-                  || format.[specIndex] = '.') do
-            specIndex <- specIndex + 1
-        if specIndex >= format.Length then
-            None
-        else
-            let suffixStart = specIndex + 1
-            let suffix = format.Substring(suffixStart)
-            if suffix.Contains("%") then
-                None
-            else
-                Some(format.Substring(0, percentIndex), format.[specIndex], suffix)
-
-and lowerSimpleSprintf format (value: LoweredExpr) =
-    match trySinglePrintfConversion format with
-    | None -> None
-    | Some(prefix, spec, suffix) ->
-        let formatted =
-            match spec with
-            | 'd'
-            | 'i'
-            | 'u' ->
-                let raw =
-                    match value.Shape with
-                    | IntValue(width, sign) -> coerceIntExpr W64 value.Expr (IntValue(width, sign))
-                    | _ -> taggedNumberToRawInt value
-                Some(call "fsharp_int64_to_string" [raw])
-            | 's' ->
-                tryFSharpStringOfValue value
-            | 'f'
-            | 'g'
-            | 'G'
-            | 'A'
-            | 'O'
-            | 'o' ->
-                tryFSharpStringOfValue value
-            | _ ->
-                None
-        formatted
-        |> Option.map (fun valueText ->
-            match prefix, suffix with
-            | "", "" -> valueText
-            | "", _ -> sharedAbiBuiltin "str_concat" [valueText; stringLit suffix]
-            | _, "" -> sharedAbiBuiltin "str_concat" [stringLit prefix; valueText]
-            | _ -> sharedAbiBuiltin "str_concat" [stringLit prefix; sharedAbiBuiltin "str_concat" [valueText; stringLit suffix]])
 
 and lowerMathRoundValue (value: LoweredExpr) =
     if useFSharpRawFloatIntrinsics() then
@@ -6718,33 +4054,6 @@ and numericBinary intOp floatOp (values: LoweredExpr list) : LoweredExpr =
         | operands ->
             failwithf "numericBinary expected two coerced operands, got %d" operands.Length
     | _ -> failwithf "numeric operator expected two arguments, got %d" values.Length
-
-and integerBinaryOp intOp (values: LoweredExpr list) : LoweredExpr =
-    match values with
-    | [a; b] ->
-        let shape = integerOperationShape values
-        let width = intShapeWidth shape |> Option.defaultValue W64
-        match integerOperands width values with
-        | [left; right] ->
-            { Expr = fsharpIntBinaryForShape shape intOp left right; Shape = shape }
-        | operands ->
-            failwithf "integerBinaryOp expected two coerced operands, got %d" operands.Length
-    | _ -> failwithf "integer operator expected two arguments, got %d" values.Length
-
-and integerShiftOp intOp (values: LoweredExpr list) : LoweredExpr =
-    match values with
-    | [value; count] ->
-        let shape =
-            match value.Shape with
-            | IntValue _ -> value.Shape
-            | CharValue -> IntValue(W32, Unsigned)
-            | _ -> IntValue(W64, Signed)
-        let width = intShapeWidth shape |> Option.defaultValue W64
-        {
-            Expr = fsharpIntBinaryForShape shape intOp (coerceIntExpr width value.Expr value.Shape) count.Expr
-            Shape = shape
-        }
-    | _ -> failwithf "integer shift expected two arguments, got %d" values.Length
 
 and numericPow (values: LoweredExpr list) : LoweredExpr =
     match values with
@@ -6930,40 +4239,6 @@ and numericAbs (value: LoweredExpr) : LoweredExpr =
             Expr = HL.FSharpOp(HL.FSharpIntUnary(width, false, HL.IntAbs), [coerceIntExpr width value.Expr value.Shape])
             Shape = shape
         }
-
-and hashCodeArgExpr (value: LoweredExpr) =
-    match value.Shape with
-    | IntValue _
-    | CharValue
-    | EnumValue _ ->
-        coerceIntExpr W64 value.Expr value.Shape
-    | RawFloat64Value ->
-        value.Expr
-    | FloatValue ->
-        toRawFloat64Value value
-    | _ ->
-        value.Expr
-
-and lowerHashCodeCombineValue values =
-    let mixed =
-        values
-        |> List.fold
-            (fun acc value ->
-                let hash = hashCodeArgExpr value
-                let acc33 = HL.Op(IAdd W64, [HL.Op(IShl W64, [acc; intLit 5L]); acc])
-                HL.Op(IAnd W64, [HL.Op(IXor W64, [acc33; hash]); intLit 0x7FFFFFFFL]))
-            (intLit 0x345678L)
-    { Expr = mixed; Shape = int32Shape }
-
-and lowerInvalidArgValue values =
-    let payload =
-        match values with
-        | _param :: message :: _ -> message
-        | message :: _ -> message
-        | [] -> { Expr = stringLit "invalid argument"; Shape = StringValue }
-    let payloadExpr =
-        if payload.Shape = StringValue then payload.Expr else fsharpStringOfValue payload
-    { Expr = HL.Throw(0, [payloadExpr]); Shape = UnknownValue }
 
 and numericZeroExprForShape shape =
     match shape with
@@ -7165,437 +4440,6 @@ and tryLowerCollectionMinMaxValue intCmp floatCmp (source: LoweredExpr) =
         | Some _ -> Some(lowerListMinMaxValue intCmp floatCmp source)
         | None -> None
 
-and numericMinMaxOrPartialWithContext context intCmp floatCmp (values: LoweredExpr list) : LoweredExpr =
-    match values with
-    | [a; b] ->
-        numericMinMax intCmp floatCmp [a; b]
-    | [a] ->
-        let leftId = freshIdent "partial_minmax_left"
-        let rightId = freshIdent "partial_minmax"
-        let left = { Expr = HL.Var leftId; Shape = a.Shape }
-        let right = { Expr = HL.Var rightId; Shape = a.Shape }
-        let result = numericMinMax intCmp floatCmp [left; right]
-        { Expr = closureValueWithBindings "partial_minmax_fn" [leftId, a.Expr] [rightId] result.Expr; Shape = UnknownValue }
-    | _ ->
-        let shapeSummary =
-            values
-            |> List.map (fun value -> sprintf "%A" value.Shape)
-            |> String.concat ","
-        failwithf "min/max expected one or two arguments, got %d; context=%s; shapes=[%s]" values.Length context shapeSummary
-
-and tryLowerUnicodeUcdCall callee loweredArgs =
-    let resolvedOperation =
-        tryResolvedUnicodeUcdCall callee
-    let codePointArg value =
-        coerceIntExpr W64 (taggedNumberToRawInt value) value.Shape
-    let oneArg builtin shape =
-        match loweredArgs with
-        | [codePoint] -> Some { Expr = call builtin [codePointArg codePoint]; Shape = shape }
-        | _ -> failwithf "Unicode.Ucd.%s expected one argument, got %d" callee.LastName loweredArgs.Length
-    let oneArgEnum enumName builtin =
-        oneArg builtin (EnumValue("Unicode." + enumName))
-    let oneArgScalar builtin =
-        oneArg builtin int32Shape
-    let oneArgInt builtin =
-        oneArg builtin int32Shape
-    let oneArgBool builtin =
-        oneArg builtin int32Shape
-    let oneArgArray builtin =
-        oneArg builtin (ArrayValue int32Shape)
-    let twoArgValueOption builtin =
-        match loweredArgs with
-        | [starter; combining] ->
-            let resultId = freshIdent "ucd_compose"
-            let result = HL.Var resultId
-            Some {
-                Expr =
-                    HL.Let(
-                        [resultId],
-                        call builtin [codePointArg starter; codePointArg combining],
-                        HL.IfRawBool(
-                            HL.Op(ICmp(W64, Lt), [result; intLit 0L]),
-                            lowerValueOptionNone (),
-                            lowerValueOptionSomeValue { Expr = result; Shape = int32Shape }))
-                Shape = ValueOptionValue int32Shape
-            }
-        | _ -> failwithf "Unicode.Ucd.%s expected two arguments, got %d" callee.LastName loweredArgs.Length
-    match resolvedOperation with
-    | Some UnicodeUcdGeneralCategory -> oneArgEnum "GeneralCategory" "fsharp_ucd_general_category"
-    | Some UnicodeUcdBidiClass -> oneArgEnum "BidiClass" "fsharp_ucd_bidi_class"
-    | Some UnicodeUcdCanonicalCombiningClass -> oneArgInt "fsharp_ucd_canonical_combining_class"
-    | Some UnicodeUcdBidiPairedBracketType -> oneArgEnum "BidiPairedBracketType" "fsharp_ucd_bidi_paired_bracket_type"
-    | Some UnicodeUcdBidiPairedBracket -> oneArgInt "fsharp_ucd_bidi_paired_bracket"
-    | Some UnicodeUcdBidiMirroringGlyph -> oneArgInt "fsharp_ucd_bidi_mirroring_glyph"
-    | Some UnicodeUcdScript -> oneArgEnum "Script" "fsharp_ucd_script"
-    | Some UnicodeUcdJoiningType -> oneArgEnum "JoiningType" "fsharp_ucd_joining_type"
-    | Some UnicodeUcdJoiningGroup -> oneArgEnum "JoiningGroup" "fsharp_ucd_joining_group"
-    | Some UnicodeUcdIndicSyllabicCategory -> oneArgEnum "IndicSyllabicCategory" "fsharp_ucd_indic_syllabic_category"
-    | Some UnicodeUcdIndicPositionalCategory -> oneArgEnum "IndicPositionalCategory" "fsharp_ucd_indic_positional_category"
-    | Some UnicodeUcdGraphemeClusterBreak -> oneArgEnum "GraphemeClusterBreak" "fsharp_ucd_grapheme_cluster_break"
-    | Some UnicodeUcdWordBreak -> oneArgEnum "WordBreak" "fsharp_ucd_word_break"
-    | Some UnicodeUcdSentenceBreak -> oneArgEnum "SentenceBreak" "fsharp_ucd_sentence_break"
-    | Some UnicodeUcdLineBreak -> oneArgEnum "LineBreak" "fsharp_ucd_line_break"
-    | Some UnicodeUcdEastAsianWidth -> oneArgEnum "EastAsianWidth" "fsharp_ucd_east_asian_width"
-    | Some UnicodeUcdVerticalOrientation -> oneArgEnum "VerticalOrientation" "fsharp_ucd_vertical_orientation"
-    | Some UnicodeUcdIsEmoji -> oneArgBool "fsharp_ucd_is_emoji"
-    | Some UnicodeUcdIsEmojiPresentation -> oneArgBool "fsharp_ucd_is_emoji_presentation"
-    | Some UnicodeUcdIsEmojiModifier -> oneArgBool "fsharp_ucd_is_emoji_modifier"
-    | Some UnicodeUcdIsEmojiModifierBase -> oneArgBool "fsharp_ucd_is_emoji_modifier_base"
-    | Some UnicodeUcdIsEmojiComponent -> oneArgBool "fsharp_ucd_is_emoji_component"
-    | Some UnicodeUcdIsExtendedPictographic -> oneArgBool "fsharp_ucd_is_extended_pictographic"
-    | Some UnicodeUcdNfcQuickCheck -> oneArgEnum "QuickCheckResult" "fsharp_ucd_nfc_quick_check"
-    | Some UnicodeUcdNfdQuickCheck -> oneArgEnum "QuickCheckResult" "fsharp_ucd_nfd_quick_check"
-    | Some UnicodeUcdNfkcQuickCheck -> oneArgEnum "QuickCheckResult" "fsharp_ucd_nfkc_quick_check"
-    | Some UnicodeUcdNfkdQuickCheck -> oneArgEnum "QuickCheckResult" "fsharp_ucd_nfkd_quick_check"
-    | Some UnicodeUcdIsAlphabetic -> oneArgBool "fsharp_ucd_is_alphabetic"
-    | Some UnicodeUcdIsWhiteSpace -> oneArgBool "fsharp_ucd_is_white_space"
-    | Some UnicodeUcdIsDefaultIgnorable -> oneArgBool "fsharp_ucd_is_default_ignorable"
-    | Some UnicodeUcdIsGraphemeBase -> oneArgBool "fsharp_ucd_is_grapheme_base"
-    | Some UnicodeUcdIsGraphemeExtend -> oneArgBool "fsharp_ucd_is_grapheme_extend"
-    | Some UnicodeUcdIsBidiControl -> oneArgBool "fsharp_ucd_is_bidi_control"
-    | Some UnicodeUcdIsJoinControl -> oneArgBool "fsharp_ucd_is_join_control"
-    | Some UnicodeUcdIsIdStart -> oneArgBool "fsharp_ucd_is_id_start"
-    | Some UnicodeUcdIsIdContinue -> oneArgBool "fsharp_ucd_is_id_continue"
-    | Some UnicodeUcdIsXidStart -> oneArgBool "fsharp_ucd_is_xid_start"
-    | Some UnicodeUcdIsXidContinue -> oneArgBool "fsharp_ucd_is_xid_continue"
-    | Some UnicodeUcdIsMath -> oneArgBool "fsharp_ucd_is_math"
-    | Some UnicodeUcdIsUppercase -> oneArgBool "fsharp_ucd_is_uppercase"
-    | Some UnicodeUcdIsLowercase -> oneArgBool "fsharp_ucd_is_lowercase"
-    | Some UnicodeUcdIsNoncharacter -> oneArgBool "fsharp_ucd_is_noncharacter"
-    | Some UnicodeUcdIsVariationSelector -> oneArgBool "fsharp_ucd_is_variation_selector"
-    | Some UnicodeUcdCanonicalDecomposition -> oneArgArray "fsharp_ucd_canonical_decomposition"
-    | Some UnicodeUcdCompatibilityDecomposition -> oneArgArray "fsharp_ucd_compatibility_decomposition"
-    | Some UnicodeUcdCanonicalCompose -> twoArgValueOption "fsharp_ucd_canonical_compose"
-    | Some UnicodeUcdSimpleUppercase -> oneArgInt "fsharp_ucd_simple_uppercase"
-    | Some UnicodeUcdSimpleLowercase -> oneArgInt "fsharp_ucd_simple_lowercase"
-    | Some UnicodeUcdSimpleTitlecase -> oneArgInt "fsharp_ucd_simple_titlecase"
-    | _ -> None
-
-and stripCallableExprWrapper (expr: obj) =
-    match expr with
-    | :? SynExpr as synExpr ->
-        match synExpr with
-        | SynExpr.Paren(expr = inner)
-        | SynExpr.Typed(expr = inner)
-        | SynExpr.TypeApp(expr = inner) ->
-            stripCallableExprWrapper inner
-        | _ ->
-            expr
-    | _ ->
-        match caseName expr with
-        | "Paren"
-        | "Typed" ->
-            stripCallableExprWrapper (firstExprField expr)
-        | "TypeApp" ->
-            let _, fields = unionCaseAndFields expr
-            tryField "expr" fields
-            |> Option.orElseWith (fun () -> exprChildFields expr |> List.tryHead |> Option.map snd)
-            |> Option.map stripCallableExprWrapper
-            |> Option.defaultValue expr
-        | _ ->
-            expr
-
-and resolvedSourceConstructorCandidateNames (callee: ResolvedFSharpCallee) =
-    let primary = [ callee.CanonicalName; callee.SourceName ] |> List.distinct
-    let hasBareCandidate =
-        primary
-        |> List.exists (fun name -> not (name.Contains(".", StringComparison.Ordinal)))
-    if hasBareCandidate then
-        primary @ [ callee.LastName ]
-    else
-        primary
-    |> List.distinct
-
-and lowerUnionProjectionCopy target (record: RecordShape) (field: FieldShape) (unionShape: UnionShape) source result =
-    let sourceId = freshIdent "union_projection_source"
-    let sourceValue = HL.Var sourceId
-    let sourceFieldValue (caseField: FieldShape) index =
-        if isCompactPrivateUnion unionShape.Name then
-            tagForHiddenSlot caseField.TypeName (compactUnionField sourceValue index)
-        else
-            hiddenSlotGet sourceValue caseField.Slot
-    let stores =
-        [ yield sharedAbiBuiltin "hidden_slot_set" [
-                target
-                intLit (DomSchema.unionProjectionTagSlot record.Name field.Name)
-                unionTagValue unionShape.Name unionShape sourceValue
-            ]
-          for caseShape in unionShape.Cases do
-              for i, caseField in caseShape.Fields |> List.indexed do
-                  yield sharedAbiBuiltin "hidden_slot_set" [
-                      target
-                      intLit (DomSchema.unionProjectionFieldSlot record.Name field.Name caseShape.Name i)
-                      sourceFieldValue caseField i
-                  ] ]
-    HL.Let([sourceId], source, List.foldBack emitIgnored stores result)
-
-and lowerPatternAnd left right =
-    fsharpBoolIf left right (intLit 0L)
-
-and lowerPatternOr left right =
-    fsharpBoolIf left (intLit 1L) right
-
-and lowerPatternTest tests =
-    match tests with
-    | [] -> intLit 1L
-    | first :: rest -> rest |> List.fold lowerPatternAnd first
-
-and lowerPatternOrTest tests =
-    match tests with
-    | [] -> intLit 0L
-    | first :: rest -> rest |> List.fold lowerPatternOr first
-
-and tryPatternTupleElements (pat: ParsedPattern) =
-    match pat with
-    | PatTuple elems -> Some elems
-    | PatAnd [inner] -> tryPatternTupleElements inner
-    | _ -> None
-
-and expandPatternTupleArgs (expectedCount: int) (args: ParsedPattern list) : ParsedPattern list =
-    match args with
-    | [ParsedPattern.PatWild] when expectedCount > 1 ->
-        List.replicate expectedCount ParsedPattern.PatWild
-    | [PatNamed "_"] when expectedCount > 1 ->
-        List.replicate expectedCount ParsedPattern.PatWild
-    | [single] when expectedCount <> 1 ->
-        match tryPatternTupleElements single with
-        | Some elems when elems.Length = expectedCount -> elems
-        | _ -> args
-    | _ -> args
-
-and combineLoweredPatterns patterns =
-    {
-        Tests = patterns |> List.collect _.Tests
-        Bindings = patterns |> List.collect _.Bindings
-    }
-
-and generatedParamName bindingName index =
-    let clean =
-        bindingName
-        |> Seq.map (fun ch -> if Char.IsLetterOrDigit ch then ch else '_')
-        |> Seq.toArray
-        |> String
-    let clean = if String.IsNullOrWhiteSpace clean then "arg" else clean
-    sprintf "__fsharp_%s_arg%d" clean index
-
-and paramNameForPattern bindingName index pat =
-    match pat with
-    | PatNamed name when name <> "_" -> name
-    | _ -> generatedParamName bindingName index
-
-and parseParamPattern pat =
-    let cname = caseName pat
-    let _, fields = unionCaseAndFields pat
-    match cname with
-    | "Wild"
-    | "Unit" ->
-        None
-    | "Const" ->
-        let isUnitConst =
-            tryField "constant" fields
-            |> Option.orElseWith (fun () -> fields |> List.tryHead |> Option.map snd)
-            |> Option.exists (fun constValue -> caseName constValue = "Unit")
-        if isUnitConst then
-            None
-        else
-            let parsed = parsePattern pat
-            match parsed with
-            | PatWild -> None
-            | _ -> Some(parsed, None)
-    | "Named" ->
-        tryField "ident" fields
-        |> Option.map collectIdentTexts
-        |> Option.bind List.tryLast
-        |> Option.map (fun name -> PatNamed name, None)
-    | "Paren" ->
-        immediatePatternFields fields |> List.tryHead |> Option.bind parseParamPattern
-    | "Typed" ->
-        let typeName = tryField "targetType" fields |> Option.map typeNameOfSynType
-        let child =
-            tryField "pat" fields
-            |> Option.orElseWith (fun () -> immediatePatternFields fields |> List.tryHead)
-        child
-        |> Option.bind parseParamPattern
-        |> Option.map (fun (pat, _) -> pat, typeName)
-    | _ ->
-        let parsed = parsePattern pat
-        match parsed with
-        | PatWild -> None
-        | _ -> Some(parsed, None)
-
-and parseBindingHead headPat =
-    let cname = caseName headPat
-    let _, fields = unionCaseAndFields headPat
-    match cname with
-    | "LongIdent" ->
-        let name =
-            longIdentNameFromFields fields
-            |> Option.orElseWith (fun () -> collectIdentTexts headPat |> List.tryHead)
-            |> Option.defaultWith (fun () -> failwith "Binding function head had no name")
-        let args =
-            tryField "argPats" fields
-            |> Option.map immediatePatternChildren
-            |> Option.defaultValue []
-            |> List.choose parseParamPattern
-        let paramPatterns = args |> List.map fst
-        let paramInfos =
-            args
-            |> List.mapi (fun i (pat, typeName) -> paramNameForPattern name i pat, typeName)
-        name, paramInfos, paramPatterns, None
-    | "Paren" ->
-        immediatePatternFields fields
-        |> List.tryHead
-        |> Option.map parseBindingHead
-        |> Option.defaultWith (fun () -> failwith "Binding parenthesized head had no pattern")
-    | "Typed" ->
-        let typeName = tryField "targetType" fields |> Option.map typeNameOfSynType
-        let child =
-            tryField "pat" fields
-            |> Option.orElseWith (fun () -> immediatePatternFields fields |> List.tryHead)
-            |> Option.defaultWith (fun () -> failwith "Binding typed head had no child pattern")
-        let name, args, paramPatterns, childReturnType = parseBindingHead child
-        name, args, paramPatterns, typeName |> Option.orElse childReturnType
-    | "Named" ->
-        let name =
-            tryField "ident" fields
-            |> Option.map collectIdentTexts
-            |> Option.bind List.tryLast
-            |> Option.orElseWith (fun () -> collectIdentTexts headPat |> List.tryHead)
-            |> Option.defaultWith (fun () -> failwith "Binding named head had no name")
-        name, [], [], None
-    | _ ->
-        match collectIdentTexts headPat with
-        | [] -> failwith "Binding had no identifier name"
-        | name :: args ->
-            let paramPatterns = args |> List.map PatNamed
-            name, args |> List.map (fun arg -> arg, None), paramPatterns, None
-
-and tryParseValueBindingHead headPat =
-    let cname = caseName headPat
-    let _, fields = unionCaseAndFields headPat
-    match cname with
-    | "LongIdent" ->
-        longIdentNameFromFields fields
-        |> Option.orElseWith (fun () -> collectIdentTexts headPat |> List.tryHead)
-        |> Option.map (fun name -> name, [], None)
-    | "Paren" ->
-        immediatePatternFields fields
-        |> List.tryHead
-        |> Option.bind tryParseValueBindingHead
-    | "Typed" ->
-        let typeName = tryField "targetType" fields |> Option.map typeNameOfSynType
-        let child =
-            tryField "pat" fields
-            |> Option.orElseWith (fun () -> immediatePatternFields fields |> List.tryHead)
-        child
-        |> Option.bind tryParseValueBindingHead
-        |> Option.map (fun (name, args, childReturnType) -> name, args, typeName |> Option.orElse childReturnType)
-    | "Named" ->
-        tryField "ident" fields
-        |> Option.map collectIdentTexts
-        |> Option.bind List.tryLast
-        |> Option.orElseWith (fun () -> collectIdentTexts headPat |> List.tryHead)
-        |> Option.map (fun name -> name, [], None)
-    | _ ->
-        match collectIdentTexts headPat with
-        | [name] -> Some(name, [], None)
-        | _ -> None
-
-and bindingHeadIsFunction headPat =
-    let cname = caseName headPat
-    let _, fields = unionCaseAndFields headPat
-    match cname with
-    | "LongIdent" ->
-        let args =
-            tryField "argPats" fields
-            |> Option.map immediatePatternChildren
-            |> Option.defaultValue []
-        (not (List.isEmpty args)) || containsUnitArgumentPattern headPat
-    | "Paren"
-    | "Typed" ->
-        immediatePatternFields fields
-        |> List.tryHead
-        |> Option.exists bindingHeadIsFunction
-    | _ ->
-        false
-
-and parseBinding (value: obj) : Binding =
-    let _, fields = unionCaseAndFields value
-    let headPat =
-        tryField "headPat" fields
-        |> Option.defaultWith (fun () ->
-            fields
-            |> List.tryPick (fun (_, v) ->
-                if not (isNull v) && v.GetType().FullName.Contains("SynPat", StringComparison.Ordinal) then Some v else None)
-            |> Option.defaultWith (fun () -> failwith "SynBinding had no head pattern"))
-    let expr = tryField "expr" fields |> Option.defaultValue (lastExprField value)
-    let headIsFunction = bindingHeadIsFunction headPat
-    let isMatchLambdaFunction = caseName expr = "MatchLambda"
-    let isFunction = headIsFunction || isMatchLambdaFunction
-    let isMutable =
-        tryField "isMutable" fields
-        |> Option.bind (function :? bool as b -> Some b | _ -> None)
-        |> Option.defaultValue false
-    let rawName, rawParamInfos, rawParamPatterns, headReturnTypeName =
-        if headIsFunction then
-            parseBindingHead headPat
-        else
-            let valueName, valueParams, valueReturnType =
-                tryParseValueBindingHead headPat
-                |> Option.defaultValue ("_", [], None)
-            valueName, valueParams, valueParams |> List.map (fst >> PatNamed), valueReturnType
-    let paramInfos, paramPatterns =
-        if isMatchLambdaFunction then
-            let argName = rawName + "_arg"
-            rawParamInfos @ [argName, None], rawParamPatterns @ [PatNamed argName]
-        else
-            rawParamInfos, rawParamPatterns
-    let returnInfoTypeName =
-        tryField "returnInfo" fields
-        |> Option.bind optionOrDirectValue
-        |> Option.bind (fun returnInfo ->
-            let _, returnFields = unionCaseAndFields returnInfo
-            tryField "typeName" returnFields
-            |> Option.orElseWith (fun () -> tryField "returnType" returnFields)
-            |> Option.orElseWith (fun () ->
-                returnFields
-                |> List.tryPick (fun (_, v) ->
-                    if not (isNull v)
-                       && v.GetType().FullName.StartsWith("FSharp.Compiler.Syntax.SynType", StringComparison.Ordinal) then
-                        Some v
-                    else
-                        None))
-            |> Option.map typeNameOfSynType)
-    let typedBodyReturnTypeName =
-        if caseName expr = "Typed" then
-            unionCaseAndFields expr
-            |> snd
-            |> tryField "targetType"
-            |> Option.map typeNameOfSynType
-        else
-            None
-    let returnTypeName =
-        returnInfoTypeName
-        |> Option.orElse typedBodyReturnTypeName
-        |> Option.orElse headReturnTypeName
-    let name = rawName
-    let args = paramInfos |> List.map fst
-    {
-        Name = name
-        SimpleName = name
-        ModulePath = []
-        OpenedModules = []
-        Params = args
-        ParamTypeNames = paramInfos |> List.map snd
-        ParamPatterns = paramPatterns
-        ReturnTypeName = returnTypeName
-        HeadPat = headPat
-        Body = expr
-        IsMutable = isMutable
-        IsFunction = isFunction
-        IsMatchLambdaFunction = isMatchLambdaFunction
-    }
-
 // ---------------------------------------------------------------------------------------
 // HIGHER-ORDER intrinsic emitters (List.map & co).
 //
@@ -7609,100 +4453,7 @@ and parseBinding (value: obj) : Binding =
 // ---------------------------------------------------------------------------------------
 type Applier = ValueShape -> LoweredExpr list -> LoweredExpr
 
-let rec lowerListSortByValue (apply: Applier) (source: LoweredExpr) : LoweredExpr =
-    let arrayId = freshIdent "list_sortby_array"
-    let lenId = freshIdent "list_sortby_len"
-    let iId = freshIdent "list_sortby_i"
-    let jId = freshIdent "list_sortby_j"
-    let scanningId = freshIdent "list_sortby_scanning"
-    let keyValueId = freshIdent "list_sortby_key_value"
-    let keyId = freshIdent "list_sortby_key"
-    let jValueId = freshIdent "list_sortby_j_value"
-    let jKeyId = freshIdent "list_sortby_j_key"
-    let arrayValue = HL.Var arrayId
-    let i = HL.Var iId
-    let j = HL.Var jId
-    let scanning = HL.Var scanningId
-    let keyValue = HL.Var keyValueId
-    let key = HL.Var keyId
-    let jValue = HL.Var jValueId
-    let jKey = HL.Var jKeyId
-    let elemShape = arrayElementShape source.Shape
-    let arrayShape = ArrayValue elemShape
-    let get index = arrayGetForShape arrayShape arrayValue index
-    let set index value = fsharpArraySetRawForShape elemShape arrayValue index value
-    let keyOf expr : LoweredExpr =
-        apply UnknownValue [({ Expr = expr; Shape = elemShape } : LoweredExpr)]
-    let keyExpr: LoweredExpr = keyOf keyValue
-    let jKeyExpr: LoweredExpr = keyOf jValue
-    let keyShape = mergeValueShape keyExpr.Shape jKeyExpr.Shape
-    let keyValueForCompare: LoweredExpr = { Expr = key; Shape = keyShape }
-    let jKeyValueForCompare: LoweredExpr = { Expr = jKey; Shape = keyShape }
-    let innerBody =
-        HL.Seq(
-            HL.Set(jValueId, get j),
-            HL.Seq(
-                HL.Set(jKeyId, jKeyExpr.Expr),
-                HL.IfRawBool(
-                    (numericCompare (ICmp(W64, Gt)) 2L [jKeyValueForCompare; keyValueForCompare]).Expr,
-                    HL.Seq(
-                        set (HL.Op(IAdd W64, [j; intLit 1L])) jValue,
-                        HL.Set(jId, HL.Op(ISub W64, [j; intLit 1L]))),
-                    HL.Set(scanningId, intLit 0L))))
-    let outerBody =
-        HL.Seq(
-            HL.Set(keyValueId, get i),
-            HL.Seq(
-                HL.Set(keyId, keyExpr.Expr),
-                HL.Seq(
-                    HL.Set(jId, HL.Op(ISub W64, [i; intLit 1L])),
-                    HL.Seq(
-                        HL.Set(scanningId, intLit 1L),
-                        HL.Seq(
-                            HL.rawBoolWhileLoop
-                                (HL.Op(IAnd W64, [HL.Op(ICmp(W64, Ge), [j; intLit 0L]); scanning]))
-                                innerBody,
-                            HL.Seq(
-                                set (HL.Op(IAdd W64, [j; intLit 1L])) keyValue,
-                                HL.Set(iId, HL.Op(IAdd W64, [i; intLit 1L]))))))))
-    {
-        Expr =
-            HL.Let(
-                [arrayId],
-                lowerToArrayValue source,
-                HL.Let(
-                    [lenId],
-                    arrayLengthForShape arrayShape arrayValue,
-                    HL.Let(
-                        [iId],
-                        intLit 1L,
-                            HL.Let(
-                                [jId],
-                                intLit 0L,
-                                HL.Let(
-                                    [scanningId],
-                                    intLit 0L,
-                                    HL.Let(
-                                        [keyValueId],
-                                        intLit 0L,
-                                        HL.Let(
-                                            [keyId],
-                                            intLit 0L,
-                                            HL.Let(
-                                                [jValueId],
-                                                intLit 0L,
-                                                HL.Let(
-                                                    [jKeyId],
-                                                    intLit 0L,
-                                                    HL.Seq(
-                                                        HL.rawBoolWhileLoop
-                                                            (HL.Op(ICmp(W64, Lt), [i; HL.Var lenId]))
-                                                            outerBody,
-                                                        lowerArrayToListValue { Expr = arrayValue; Shape = arrayShape }))))))))))
-        Shape = ListValue elemShape
-    }
-
-and lowerStringFilterValue (apply: Applier) (source: LoweredExpr) =
+let rec lowerStringFilterValue (apply: Applier) (source: LoweredExpr) =
     let sourceId = freshIdent "string_filter_source"
     let lenId = freshIdent "string_filter_len"
     let indexId = freshIdent "string_filter_index"
@@ -8741,42 +5492,6 @@ and lowerListSkipWhileValue (apply: Applier) (source: LoweredExpr) =
                                             HL.Set(skippingId, intLit 0L)))),
                                 HL.Var curId)))))
         Shape = ListValue item.Shape
-    }
-
-and lowerDictionaryGetOrAddValue (apply: Applier) keyShape valueShape dictExpr (key: LoweredExpr) =
-    let dictId = freshIdent "dict_get_or_add_source"
-    let keyId = freshIdent "dict_get_or_add_key"
-    let foundId = freshIdent "dict_get_or_add_found"
-    let valueId = freshIdent "dict_get_or_add_value"
-    let keyValue = { key with Expr = HL.Var keyId }
-    let found = lowerDictionaryTryGetValue keyShape valueShape (HL.Var dictId) keyValue
-    let computed = apply UnknownValue [keyValue]
-    let existingValue =
-        aggregateSlotLoadExprForShape valueShape (fsharpPackedFieldGet (HL.Var foundId) 1L)
-    let computedValue = { computed with Expr = HL.Var valueId }
-    let addAndReturn =
-        HL.Let(
-            [valueId],
-            computed.Expr,
-            emitIgnored
-                (lowerDictionarySetValue keyShape valueShape (HL.Var dictId) keyValue computedValue)
-                (HL.Var valueId))
-    {
-        Expr =
-            HL.Let(
-                [dictId],
-                dictExpr,
-                HL.Let(
-                    [keyId],
-                    key.Expr,
-                    HL.Let(
-                        [foundId],
-                        found.Expr,
-                        HL.IfRawBool(
-                            fsharpPackedFieldGet (HL.Var foundId) 0L,
-                            existingValue,
-                            addAndReturn))))
-        Shape = valueShape
     }
 
 and lowerArrayInitValue (apply: Applier) elemShape length =

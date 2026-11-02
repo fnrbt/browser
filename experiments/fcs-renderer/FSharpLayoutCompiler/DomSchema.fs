@@ -16,9 +16,6 @@ let recordFieldSlot recordName fieldName =
 let unionTagSlot unionName =
     stableSlot ["union"; unionName; "tag"]
 
-let unionFieldSlot unionName caseName fieldName =
-    stableSlot ["union"; unionName; caseName; fieldName]
-
 let unionProjectionTagSlot recordName fieldName =
     stableSlot ["record-union"; recordName; fieldName; "tag"]
 

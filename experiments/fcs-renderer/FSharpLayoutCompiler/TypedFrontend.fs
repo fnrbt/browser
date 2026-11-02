@@ -1,15 +1,9 @@
 /// Typed FCS front-end scaffolding (migration steps T1 + T2).
 ///
-/// This module is ADDITIVE. It does not change any existing lowering behaviour.
 /// It provides:
 ///   * `parseAndCheckFSharpMany` - a real type-checked project (keepAssemblyContents=true)
 ///     yielding `FSharpImplementationFileContents` / `FSharpExpr` typed trees.
 ///   * a node census over the typed corpus (risk inventory for the migration).
-///   * an identity differential: the checker's resolved symbol for every `Call`
-///     vs. the legacy name-based classifier's verdict for the same call site.
-///
-/// The `IdentityLog` hook is INERT unless enabled (env var JS_FSHARP_IDENTITY_LOG,
-/// or an explicit `IdentityLog.enable()` from the --identity-diff driver).
 module FSharpLayoutCompiler.TypedFrontend
 
 open System
@@ -21,81 +15,6 @@ open FSharp.Compiler.Symbols
 open FSharp.Compiler.Symbols.FSharpExprPatterns
 open FSharp.Compiler.Syntax
 open FSharp.Compiler.Text
-
-// ---------------------------------------------------------------------------
-// T2: identity log hook. Recorded from the LEGACY front-end (Program.fs) so we
-// can diff its name-based verdicts against the checker's resolved symbols.
-// Completely inert unless enabled.
-// ---------------------------------------------------------------------------
-module IdentityLog =
-
-    [<Literal>]
-    let EnvVar = "JS_FSHARP_IDENTITY_LOG"
-
-    type Entry =
-        { File: string
-          StartLine: int
-          StartCol: int
-          EndLine: int
-          EndCol: int
-          FuncName: string
-          LastName: string
-          Resolution: string
-          SemanticFacts: int }
-
-    let private logPath = Environment.GetEnvironmentVariable EnvVar
-    let private envEnabled = not (String.IsNullOrWhiteSpace logPath)
-
-    let mutable private forced = false
-    let private entries = ResizeArray<Entry>()
-    let mutable private current: range voption = ValueNone
-
-    /// Hot-path predicate: a single static bool read when disabled.
-    let inline private isOn () = envEnabled || forced
-
-    /// Called from the legacy expression dispatcher for every expression it lowers.
-    /// Records the range of the innermost expression currently being lowered, which
-    /// is the call site's range at the moment the classifier runs.
-    let noteExpr (expr: obj) =
-        if isOn () then
-            match expr with
-            | :? SynExpr as e -> current <- ValueSome e.Range
-            | _ -> ()
-
-    /// Called from `classifyFSharpCallableReference` with its verdict.
-    let record (funcName: string) (lastName: string) (resolution: string) (semanticFacts: int) =
-        if isOn () then
-            match current with
-            | ValueSome r ->
-                entries.Add
-                    { File = r.FileName
-                      StartLine = r.StartLine
-                      StartCol = r.StartColumn
-                      EndLine = r.EndLine
-                      EndCol = r.EndColumn
-                      FuncName = funcName
-                      LastName = lastName
-                      Resolution = resolution
-                      SemanticFacts = semanticFacts }
-            | ValueNone -> ()
-
-    let flush () =
-        if envEnabled && entries.Count > 0 then
-            use writer = new StreamWriter(logPath: string)
-            writer.WriteLine "file\tstartLine\tstartCol\tendLine\tendCol\tfunc\tlastName\tresolution\tsemanticFacts"
-            for e in entries do
-                writer.WriteLine(
-                    sprintf "%s\t%d\t%d\t%d\t%d\t%s\t%s\t%s\t%d"
-                        e.File e.StartLine e.StartCol e.EndLine e.EndCol e.FuncName e.LastName e.Resolution e.SemanticFacts)
-
-    // Only wire up process-exit flushing when the env var is set.
-    do
-        if envEnabled then
-            AppDomain.CurrentDomain.ProcessExit.Add(fun _ -> flush ())
-
-// ---------------------------------------------------------------------------
-// T1: typed check layer
-// ---------------------------------------------------------------------------
 
 /// PLATFORM assemblies for a corpus of BARE .fs FILES (no .fsproj on the command line): things
 /// such a corpus binds against but never defines, so referencing them cannot shadow anything we
