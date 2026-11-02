@@ -47,7 +47,7 @@
     <Content Include="assets/NotoSans-Regular.ttf" Link="NotoSans-Regular.ttf" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
   <ItemGroup>
-    <PackageReference Include="Rbt.Widgets" Version="0.2.3" />
+    <PackageReference Include="Rbt.Widgets" Version="0.2.4" />
     <PackageReference Include="Rbt.Renderer" Version="0.1.4" />
     <PackageReference Include="Rbt.Wisp" Version="0.1.1" />
     <ProjectReference Include="../platform/Platform.fsproj" />
