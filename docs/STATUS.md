@@ -24,9 +24,10 @@ wherever they differ. The collector measurement, FCS text throughput and the FCS
   always were: `environment-default` (Stopwatch) and `regex-replace` (Regex is JavaScript-domain builtins); the old
   sweep never counted them. Throughput below target: opentype-binary-reader 26%, unicode-mini 34% (table directory
   rescanned per lookup), shaper rows (Dictionary is a linear scan).
-- **Packages.** Rbt.EventLoop 0.1.0 and Rbt.Wisp 0.1.0 come from Forge. The rename of `Composit.*` to
-  `Rbt.EventLoop.*` (and the package id `Wisp`) needs new versions published with a publisher credential, which this
-  machine does not have; that in turn needs a new Rbt.Widgets.Platform.
+- **Packages.** Rbt.EventLoop 0.2.0 (modules `Rbt.EventLoop.EventLoop` / `Rbt.EventLoop.WlCore`), Rbt.Widgets.Platform 0.2.0
+  (assembly `Rbt.Widgets.Platform.dll`, so the browser no longer excludes its assets) and Rbt.Wisp 0.1.1 (package id Rbt.Wisp,
+  namespace Wisp) come from Forge. The browser stays on Rbt.Widgets 0.1.1: a rbt-widgets v0.2.0 tag was pushed but its
+  Rbt.Widgets publish did not appear on the feed (Rbt.Widgets.Platform 0.2.0 did); nothing here depends on it.
 - **Shell port to Wisp.** The chrome strip is ported (f4e04252). Defaults taken: new widgets go into Wisp; the PDF
   viewer stays on Rbt.Widgets for now.
 

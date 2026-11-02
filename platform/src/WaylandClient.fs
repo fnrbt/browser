@@ -4,7 +4,7 @@ module Platform.WaylandClient
 open System
 open System.Runtime.InteropServices
 open Microsoft.FSharp.NativeInterop
-open Composit.EventLoop
+open Rbt.EventLoop.EventLoop
 open Client.WlProtocol
 
 #nowarn "9"

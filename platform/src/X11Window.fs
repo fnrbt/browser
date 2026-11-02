@@ -4,7 +4,7 @@ module Platform.X11Window
 open System
 open System.Runtime.InteropServices
 open Microsoft.FSharp.NativeInterop
-open Composit.EventLoop
+open Rbt.EventLoop.EventLoop
 open Platform.X11Client
 open Rbt.Renderer
 
@@ -513,7 +513,7 @@ type X11Window(title: string, initialWidth: int, initialHeight: int) =
             client.SubmitRecv()
 
             // Register eventfd for wake-up (RequestRedraw writes to this)
-            loop.AddFd(wakeFd, Composit.EventLoop.PollFlags.In, fun (_fd, _flags, _mem) ->
+            loop.AddFd(wakeFd, Rbt.EventLoop.EventLoop.PollFlags.In, fun (_fd, _flags, _mem) ->
                 WindowNative.drain wakeFd
                 if motionPending && lastMouseX >= 0s then
                     this.QueryPointerAsync()

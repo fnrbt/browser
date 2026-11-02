@@ -49,10 +49,7 @@
   <ItemGroup>
     <PackageReference Include="Rbt.Widgets" Version="0.1.1" />
     <PackageReference Include="Rbt.Renderer" Version="0.1.4" />
-    <PackageReference Include="Rbt.Wisp" Version="0.1.0" />
-    <!-- Rbt.Wisp's window platform is another assembly named Platform.dll; the browser has its own
-         (../platform), so keep the package one out of the build. Wisp's Host is not used here. -->
-    <PackageReference Include="Rbt.Widgets.Platform" Version="0.1.2" ExcludeAssets="all" />
+    <PackageReference Include="Rbt.Wisp" Version="0.1.1" />
     <ProjectReference Include="../platform/Platform.fsproj" />
     <ProjectReference Include="../engine/Engine.fsproj" />
     <PackageReference Include="Sfu.Signaling" Version="0.1.1" />

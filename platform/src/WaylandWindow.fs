@@ -3,7 +3,7 @@ module Platform.WaylandWindow
 
 open System
 open System.Runtime.InteropServices
-open Composit.EventLoop
+open Rbt.EventLoop.EventLoop
 open Client.WlProtocol
 open Rbt.Renderer
 open Platform.WaylandClient
@@ -48,7 +48,7 @@ type WaylandWindow(title: string, initialWidth: int, initialHeight: int) =
     let mutable frameCallbackPending = false
     let wakeFd = WindowNative.createWakeFd()
     let mutable nextTimeoutId = 1
-    let timeoutSources = System.Collections.Generic.Dictionary<int, Composit.EventLoop.EventSource>()
+    let timeoutSources = System.Collections.Generic.Dictionary<int, Rbt.EventLoop.EventLoop.EventSource>()
     let mutable pendingConfigure = false
     let mutable lastConfigureSerial = 0u
 
@@ -475,7 +475,7 @@ type WaylandWindow(title: string, initialWidth: int, initialHeight: int) =
             ) |> ignore
 
             // Register eventfd for wake-up
-            loop.AddFd(wakeFd, Composit.EventLoop.PollFlags.In, fun (_fd, _flags, _mem) ->
+            loop.AddFd(wakeFd, Rbt.EventLoop.EventLoop.PollFlags.In, fun (_fd, _flags, _mem) ->
                 WindowNative.drain wakeFd
             ) |> ignore
 

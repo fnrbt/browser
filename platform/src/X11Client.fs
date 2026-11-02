@@ -4,7 +4,7 @@ module Platform.X11Client
 open System
 open System.Runtime.InteropServices
 open Microsoft.FSharp.NativeInterop
-open Composit.EventLoop
+open Rbt.EventLoop.EventLoop
 
 #nowarn "9"
 
