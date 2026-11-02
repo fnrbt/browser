@@ -2785,8 +2785,20 @@ let rec private parseMathFunctionComponents (name: string) (args: ComponentValue
                 None
         buildFunction normalizedName
 
+module CssScan =
+    /// True when every "(" has its ")". The component-value parser closes open functions at end
+    /// of input, so a value whose last ")" belongs to an inner function reads as closed.
+    let parensBalanced (s: string) : bool =
+        let mutable depth = 0
+        let mutable i = 0
+        while depth >= 0 && i < s.Length do
+            if s.[i] = '(' then depth <- depth + 1
+            elif s.[i] = ')' then depth <- depth - 1
+            i <- i + 1
+        depth = 0
+
 let private parseMathFunctionValue (s: string) (sLower: string) =
-    if s.EndsWith(")") && isMathFunctionValue sLower then
+    if s.EndsWith(")") && isMathFunctionValue sLower && CssScan.parensBalanced s then
         match parseComponentValues (tokenize s) with
         | [CvFunction (name, args)] ->
             match parseMathFunctionComponents name args with
