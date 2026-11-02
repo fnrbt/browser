@@ -2096,13 +2096,28 @@ let rec private layoutNodeInContext
                     // the real container main size (resolved here, where it is known — not at
                     // cascade time). In shrink-to-fit (indefinite) containers a % basis has no
                     // definite size to resolve against, so it falls back to the content size.
+                    // flex-basis: auto uses the item's width. A percentage width was measured as auto (the
+                    // measuring pass has no containing width); against a definite row it is that
+                    // fraction of the container (react.dev's w-full header row).
+                    let percentWidthBasis (item: MLayoutBox) =
+                        if not isRow || containerMainSize >= 50000.0 then None
+                        else
+                            match item.computed |> Map.tryFind "width" with
+                            | Some (Length (pct, "%")) ->
+                                let bm = item.style.BoxModel
+                                let outer = pct / 100.0 * containerMainSize
+                                match bm.BoxSizing with
+                                | BorderBox -> Some outer
+                                | ContentBox ->
+                                    Some (outer + bm.Padding.Left + bm.Padding.Right + bm.Border.Left.Width + bm.Border.Right.Width)
+                            | _ -> None
                     let resolveFlexBasis (item: MLayoutBox) (naturalSize: float) =
                         match item.style.FlexBasis with
                         | Some b -> b
                         | None ->
                             match item.style.FlexBasisPercent with
                             | Some p when containerMainSize < 50000.0 -> p / 100.0 * containerMainSize
-                            | _ -> naturalSize
+                            | _ -> percentWidthBasis item |> Option.defaultValue naturalSize
 
                     // Calculate hypothetical main size for wrapping decisions
                     // Per CSS spec: use flex-basis (clamped by min/max-width), not content size

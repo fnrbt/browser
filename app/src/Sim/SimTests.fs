@@ -4972,9 +4972,16 @@ let private testPercentWidthInIntrinsicMeasureIsAuto () =
         let root = layoutFor html 1000.0
         let rec find (cls: string) (b: Browser.IncrementalLayout.MLayoutBox) : Browser.IncrementalLayout.MLayoutBox option =
             if b.attrs.TryFind "class" = Some cls then Some b else b.children |> List.tryPick (find cls)
+        // And inside a definite flex row, a width:100% item is the row's width (react's nav > w-full).
+        let wrapped =
+            layoutFor """<html><head><style>body { margin: 0; } nav { display: flex; width: 700px; }
+                .full { display: flex; width: 100%; box-sizing: border-box; padding: 0 6px; }</style></head>
+                <body><nav><div class="full"><span>a</span></div></nav></body></html>""" 1000.0
+        let fullWidth = find "full" wrapped |> Option.map (fun b -> b.width) |> Option.defaultValue -1.0
         match find "mid" root, find "links" root with
         | Some mid, Some links ->
-            mid.width > 400.0 && links.width < 300.0, sprintf "mid=%.1f links=%.1f" mid.width links.width
+            mid.width > 400.0 && links.width < 300.0 && abs (fullWidth - 700.0) < 0.5,
+            sprintf "mid=%.1f links=%.1f full=%.1f" mid.width links.width fullWidth
         | _ -> false, "boxes not found"
     )
 
