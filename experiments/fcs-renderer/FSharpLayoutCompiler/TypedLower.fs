@@ -1154,6 +1154,30 @@ let private stringCompareFn () : Ident.Ident =
         structural.Defs.Add(id, HL.Params.plain [ aId; bId ], None, body)
         id
 
+/// String equality: one generated function. The same reference, a null, or a different length
+/// answer without the runtime call, which is what most comparisons of unequal strings need.
+let private stringEqFn () : Ident.Ident =
+    match structural.TextFns.TryGetValue "string_eq" with
+    | true, id -> id
+    | _ ->
+        let id = freshIdent "string_eq_fn"
+        structural.TextFns["string_eq"] <- id
+        let aId, bId = freshIdent "streq_a", freshIdent "streq_b"
+        let a, b = HL.Var aId, HL.Var bId
+        let body =
+            HL.IfRawBool(
+                rawSame a b,
+                intLit 1L,
+                HL.IfRawBool(
+                    rawAnd (rawNe a dwJsNullLit) (rawNe b dwJsNullLit),
+                    HL.IfRawBool(
+                        rawSame (fsharpStringLengthValue a) (fsharpStringLengthValue b),
+                        rawSame (sharedAbiBuiltin "str_eq" [ a; b ]) (intLit 5L),
+                        intLit 0L),
+                    intLit 0L))
+        structural.Defs.Add(id, HL.Params.plain [ aId; bId ], None, body)
+        id
+
 /// `compare a b` for two values of `shape`: -1, 0 or 1.
 let rec private structuralCompare (shape: ValueShape) (a: HL.Expr) (b: HL.Expr) : HL.Expr =
     match shape with
@@ -1697,7 +1721,8 @@ let private withStructuralHooks (f: unit -> 'T) : 'T =
             | UnknownValue -> None
             | merged -> Some merged
     let savedEq, savedCmp = structuralEqualityHook, structuralCompareHook
-    let savedSetAdd, savedMapAdd, savedToList = sortedSetAddHook, sortedMapAddHook, treeToListHook
+    let savedStringEq = stringEqualHook
+    let savedToList = treeToListHook
     structuralEqualityHook <-
         fun left right ->
             let claimed shape =
@@ -1716,15 +1741,13 @@ let private withStructuralHooks (f: unit -> 'T) : 'T =
             if claimed left.Shape || claimed right.Shape then
                 commonShape "comparison" left right |> Option.map (fun shape -> structuralCompare shape left.Expr right.Expr)
             else None
-    sortedSetAddHook <- setAddValue
-    sortedMapAddHook <- mapAddValue
+    stringEqualHook <- fun left right -> HL.FSharpCall(HL.Var(stringEqFn ()), [ left; right ])
     treeToListHook <- treeToList
     try f ()
     finally
         structuralEqualityHook <- savedEq
         structuralCompareHook <- savedCmp
-        sortedSetAddHook <- savedSetAdd
-        sortedMapAddHook <- savedMapAdd
+        stringEqualHook <- savedStringEq
         treeToListHook <- savedToList
 
 // ---------------------------------------------------------------------------
