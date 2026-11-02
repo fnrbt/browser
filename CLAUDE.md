@@ -187,6 +187,11 @@ Work status, open branches and the queue of known bugs: `docs/STATUS.md`.
   The backend is generic: F#-specific builtins, inline emitters and optimizer passes live in `compiler/FSharp/` and
   `js/FSharpRuntime/` (separate assemblies the JS engine does not reference) and are installed by the F# compiler and
   `test-cps` through `Js.Runtime.FSharpRuntimeBuiltins.install ()`. Do not add F#-specific code to the shared files.
+- FCS / JS separation (`docs/ARCHITECTURE-BOUNDARY.md`, `docs/FCS-JS-SEPARATION-AUDIT.md`). JS is a pack like F#: `compiler/JavaScript`,
+  installed by `ensureJitInitialized`; `Backend.install` adds to a set. `tools/lang-name-gate.py` fails if `compiler/IR` or
+  `compiler/CodeGen` references a pack or a file's count of language names rises (`--update` lowers `tools/lang-names.baseline`,
+  never raises it). `tools/heavy.sh ... tools/output-hash.sh <dir>` then `tools/output-hash.sh --compare <a> <b>`: code hashes
+  of the runtime, the HL tier (all conformance cases) and six FCS rows, about 12 minutes; a mechanical commit must be identical.
 - Run browser headed: `dotnet run --project app/App.fsproj -- <url>`
 - Headless browse: `dotnet run --project app/App.fsproj -- --browse <url>`
 
