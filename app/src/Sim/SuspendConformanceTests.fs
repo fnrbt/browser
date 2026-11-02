@@ -970,6 +970,19 @@ let cases : Case list =
     c "real-site-regressions" "array-layout-boundary-65535" """function edge(n){ var r=[]; var a=new Array(n); r.push(a.length); a[n-1]='z'; a[0]='a'; r.push(a[n-1]+a[0]+(a[n-2]===undefined)); a.push('p'); a.push('q'); r.push(a.length+':'+a[n]+a[n+1]); var c=a.concat(['x','y']); r.push(c.length+':'+c[n+2]+c[n+3]+c[n-1]); var s=a.slice(n-2); r.push(s.length+':'+s.join('|')); r.push(a.slice(-3,-1).join('|')); var t=[], k=0; for(var v of a){ if(k>=n-1) t.push(v); k++ } r.push(k+':'+t.join('')); a.length=n-1; r.push(a.length+':'+(a[n-1]===undefined)+':'+a[0]); a.length=n+5; r.push(a.length+':'+(a[n+4]===undefined)+':'+(a[n-1]===undefined)); var f=new Array(n+1).fill(7); r.push(f.length+':'+f[n]+f[0]); var b=[]; b.length=n+3; r.push(b.length+':'+(b[n+2]===undefined)); b[n+2]=1; r.push(b.length+':'+b[n+2]); var d=[]; d[n]=5; r.push(d.length+':'+d[n]+':'+(d[n-1]===undefined)); r.push(a.indexOf('a')+':'+a.pop()+':'+a.length); return r.join(' ') } log(edge(65534)); log(edge(65535)); log(edge(65536))""" "65534 zatrue 65536:pq 65538:xyz 4:|z|p|q z|p 65536:zpq 65533:true:a 65539:true:true 65535:77 65537:true 65537:1 65535:5:true 0:undefined:65538,65535 zatrue 65537:pq 65539:xyz 4:|z|p|q z|p 65537:zpq 65534:true:a 65540:true:true 65536:77 65538:true 65538:1 65536:5:true 0:undefined:65539,65536 zatrue 65538:pq 65540:xyz 4:|z|p|q z|p 65538:zpq 65535:true:a 65541:true:true 65537:77 65539:true 65539:1 65537:5:true 0:undefined:65540"
     c "real-site-regressions" "array-push-across-layout-boundary" """var a=[]; for(var i=0;i<65530;i++) a.push(i); var out=[]; for(var i=65530;i<65545;i++){ a.push(i); out.push(a.length) } log(out.join(' ')); log(a[65534]+':'+a[65535]+':'+a[65544]+':'+a[0]); var s=0; for(var v of a) s+=v; log(s); var m=a.map(function(x){return x+1}); log(m.length+':'+m[65544]); log(a.slice(65533,65537).join('|'))""" "65531 65532 65533 65534 65535 65536 65537 65538 65539 65540 65541 65542 65543 65544 65545,65534:65535:65544:0,2148040740,65545:65545,65533|65534|65535|65536"
     c "real-site-regressions" "array-length-assignment" """var g=[1,2,3]; g.length=1; g.length=3; log(g.length+':'+(g[2]===undefined)+':'+g.join('|')); var b=[]; b.length=70000; log(b.length+':'+(b[69999]===undefined)); b[69999]='e'; b.length=5; b.length=70000; log((b[69999]===undefined)+':'+b.length); try{ b.length=-1; log('no') }catch(e){ log('threw') } log(b.length); var h=[1,2,3,4]; h.length=2; h.push(9); log(h.join()); h.length=0; log(h.length+':'+(h[0]===undefined)); var q=[1]; q.length=3; log(q.length+':'+q.hasOwnProperty(1)+':'+q.indexOf(undefined)+':'+Object.keys(q).join())""" "3:true:1||,70000:true,true:70000,threw,70000,1,2,9,0:true,3:false:-1:0"
+    // MDN (client script): a private name used before its declaration in the class body failed to
+    // parse ("Private field #c used outside of class body"; tests/repro/private-name-used-before-its-declaration.js).
+    c "real-site-regressions" "private-name-used-before-its-declaration" """class A {
+  #i = this.#c.bind(this);
+  #n = () => this.#late + 1;
+  #late = 5
+  #c() { return 1 }
+  get v() { return this.#i() }
+  get w() { return this.#n() }
+  four() { class B { #q = 4; get q() { return this.#q } } return new B().q }
+  inner() { const self = this; class C { get x() { return self.#c() === 1 ? 'inner' : 'no' } } return new C().x }
+}
+var a = new A(); log(a.v); log(a.w); log(a.four()); log(a.inner())""" "1,6,4,inner"
     // END real-site-regressions
     // ---- found with the trap mode (JS_GC_POISON=2: the evacuated semispace is inaccessible) ----
     // A reference PARAMETER of a runtime builtin was a root only if the body passed it
