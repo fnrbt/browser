@@ -5487,6 +5487,26 @@ let private testAutoTableFitsTheAvailableWidth () =
         | _ -> false, "boxes not found"
     )
 
+let private testNoBreakSpaceInASpanIsNotCollapsible () =
+    test "a no-break space alone in a span gets no collapsible spaces around it" (fun () ->
+        // Wikipedia's dates: 23<span>&nbsp;</span>July<span>&nbsp;</span>2009 drew "23  July  2009".
+        let html = """<html><head><style>body { margin: 0; font-family: sans-serif; font-size: 16px; }</style></head>
+            <body><div id="d">23<span>&nbsp;</span>July<span>&nbsp;</span>2009</div></body></html>"""
+        let root = layoutFor html 400.0
+        let texts = ResizeArray<float * float * string>()
+        let rec walk (ox: float) (b: Browser.IncrementalLayout.MLayoutBox) =
+            let x = ox + b.x
+            match b.tag, b.text with
+            | "text", Some t when t <> "" -> texts.Add((x, b.width, t))
+            | _ -> ()
+            for c in b.children do walk x c
+        walk 0.0 root
+        let pieces = texts |> List.ofSeq
+        // Each piece starts where the previous one ends.
+        let touching = pieces |> List.pairwise |> List.forall (fun ((x1, w1, _), (x2, _, _)) -> abs (x2 - (x1 + w1)) < 0.6)
+        pieces.Length = 5 && touching, sprintf "%A" pieces
+    )
+
 let private testSvgGroupClipPathIsRestored () =
     test "paint: an SVG <g clip-path> restores its clip" (fun () ->
         // Wikipedia's wordmark: <g clip-path="url(#a)"> ... <defs><clipPath id="a">...</clipPath></defs>
@@ -8028,6 +8048,7 @@ let runAll () =
     testLinkedStylesheetMediaIsKept()
     testGridColumnByLineName()
     testAutoTableFitsTheAvailableWidth()
+    testNoBreakSpaceInASpanIsNotCollapsible()
     testRealTableDeepInsideDoesNotTableTheAncestors()
     testFlexFractionSizesShrinkToFitRow()
     testSvgTitleEndTagCloses()

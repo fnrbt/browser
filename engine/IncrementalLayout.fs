@@ -23,6 +23,13 @@ let mutable private parentGridRows: float[] option = None
 let mutable private parentGridGap: float = 0.0
 /// Container query context: list of ancestor containers (nearest first)
 let mutable private containerStack: Cascade.ContainerInfo list = []
+/// A collapsible space in the sense of CSS Text 4.1: space, tab, line feed, carriage return, form
+/// feed. Not U+00A0 (Char.IsWhiteSpace is true for it): Wikipedia's dates are
+/// 23<span>&nbsp;</span>July, and each lone no-break space got a collapsible space drawn on both
+/// sides of it ("23  July  2009").
+let private isCollapsibleSpace (c: char) =
+    c = ' ' || c = '\t' || c = '\n' || c = '\r' || c = '\012'
+
 let private queryContainerWidth () =
     containerStack
     |> List.tryFind (fun c -> c.ContainerType = "inline-size" || c.ContainerType = "size")
@@ -249,7 +256,7 @@ let isInlineLevel (box: MLayoutBox) : bool =
 let isWhitespaceOnly (box: MLayoutBox) : bool =
     box.tag = "text" &&
     (match box.text with
-     | Some t -> t.Trim().Length = 0
+     | Some t -> t |> Seq.forall isCollapsibleSpace   // a no-break space is content
      | None -> true)
 
 let private anonymousTableRowFromCells (source: MLayoutBox) (cells: MLayoutBox list) =
@@ -492,8 +499,8 @@ let rec flattenInlineContent (children: MLayoutBox list) : MLayoutBox list =
                     elif child.width > 0.0 then [child]
                     else []
                 else
-                    let hasLeadingSpace = text.Length > 0 && System.Char.IsWhiteSpace(text.[0])
-                    let hasTrailingSpace = text.Length > 0 && System.Char.IsWhiteSpace(text.[text.Length - 1])
+                    let hasLeadingSpace = text.Length > 0 && isCollapsibleSpace text.[0]
+                    let hasTrailingSpace = text.Length > 0 && isCollapsibleSpace text.[text.Length - 1]
                     let collapsed = System.String.Join(" ", words)
                     let (mw, mh) = measureText child.style collapsed 100000.0
                     let result = ResizeArray<MLayoutBox>()
@@ -509,8 +516,8 @@ let rec flattenInlineContent (children: MLayoutBox list) : MLayoutBox list =
                     elif child.width > 0.0 then [child]  // Preserve margin spacer nodes
                     else []
                 else
-                    let hasLeadingSpace = text.Length > 0 && System.Char.IsWhiteSpace(text.[0])
-                    let hasTrailingSpace = text.Length > 0 && System.Char.IsWhiteSpace(text.[text.Length - 1])
+                    let hasLeadingSpace = text.Length > 0 && isCollapsibleSpace text.[0]
+                    let hasTrailingSpace = text.Length > 0 && isCollapsibleSpace text.[text.Length - 1]
                     let result = ResizeArray<MLayoutBox>()
                     if hasLeadingSpace then result.Add(spaceSignal child)
                     for i in 0 .. words.Length - 1 do
@@ -995,7 +1002,7 @@ let buildLineBoxesWithFloatsAndLast
                     let originalText = child.text |> Option.defaultValue ""
                     let whiteSpace = child.style.WhiteSpace |> Option.defaultValue ""
                     let isNormal = whiteSpace = "" || whiteSpace = "normal"
-                    if isNormal && originalText.Length > 0 && System.Char.IsWhiteSpace(originalText.[0]) then
+                    if isNormal && originalText.Length > 0 && isCollapsibleSpace originalText.[0] then
                         inlineSpaceAdvance child.style
                     else 0.0
                 elif child.style.Display = Inline then
@@ -1007,7 +1014,7 @@ let buildLineBoxesWithFloatsAndLast
                         let originalText = textNode.text |> Option.defaultValue ""
                         let whiteSpace = textNode.style.WhiteSpace |> Option.defaultValue ""
                         let isNormal = whiteSpace = "" || whiteSpace = "normal"
-                        if isNormal && originalText.Length > 0 && System.Char.IsWhiteSpace(originalText.[0]) then
+                        if isNormal && originalText.Length > 0 && isCollapsibleSpace originalText.[0] then
                             inlineSpaceAdvance textNode.style
                         else 0.0
                     | None -> 0.0
@@ -1019,7 +1026,7 @@ let buildLineBoxesWithFloatsAndLast
                     let originalText = child.text |> Option.defaultValue ""
                     let whiteSpace = child.style.WhiteSpace |> Option.defaultValue ""
                     let isNormal = whiteSpace = "" || whiteSpace = "normal"
-                    if isNormal && originalText.Length > 0 && System.Char.IsWhiteSpace(originalText.[originalText.Length - 1]) then
+                    if isNormal && originalText.Length > 0 && isCollapsibleSpace originalText.[originalText.Length - 1] then
                         inlineSpaceAdvance child.style
                     else 0.0
                 elif child.style.Display = Inline then
@@ -1031,7 +1038,7 @@ let buildLineBoxesWithFloatsAndLast
                         let originalText = textNode.text |> Option.defaultValue ""
                         let whiteSpace = textNode.style.WhiteSpace |> Option.defaultValue ""
                         let isNormal = whiteSpace = "" || whiteSpace = "normal"
-                        if isNormal && originalText.Length > 0 && System.Char.IsWhiteSpace(originalText.[originalText.Length - 1]) then
+                        if isNormal && originalText.Length > 0 && isCollapsibleSpace originalText.[originalText.Length - 1] then
                             inlineSpaceAdvance textNode.style
                         else 0.0
                     | None -> 0.0
@@ -3507,7 +3514,7 @@ let rec private layoutNodeInContext
                     // (the line breaker's LeadingSpace), not inside its width.
                     and leadingTextSpace (box: MLayoutBox) : float =
                         match box.tag, box.text with
-                        | "text", Some t when box.width > 0.0 && t.Length > 0 && System.Char.IsWhiteSpace t.[0] ->
+                        | "text", Some t when box.width > 0.0 && t.Length > 0 && isCollapsibleSpace t.[0] ->
                             let whiteSpace = box.style.WhiteSpace |> Option.defaultValue ""
                             if whiteSpace = "" || whiteSpace = "normal" || whiteSpace = "nowrap" then inlineSpaceAdvance box.style else 0.0
                         | _ -> 0.0
