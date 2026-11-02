@@ -5001,6 +5001,188 @@ let private testSvgTitleEndTagCloses () =
         | _ -> false, "title or p not found"
     )
 
+let private testFlexFractionSizesShrinkToFitRow () =
+    test "flex fraction: flex:1 1 0% items in a shrink-to-fit row each get the widest one's width" (fun () ->
+        // react.dev's nav: four flex:1 1 0% slots holding Learn / Reference / Community / Blog.
+        let html = """<html><head><style>body { margin: 0; font-family: sans-serif; font-size: 16px; }
+            .row { display: inline-flex; } .slot { display: flex; flex: 1 1 0%; } .slot a { padding: 0 8px; white-space: nowrap; }
+            </style></head><body><div class="row"><div class="slot"><a>Learn</a></div><div class="slot"><a>Reference</a></div><div class="slot"><a>Community</a></div><div class="slot"><a>Blog</a></div></div></body></html>"""
+        let root = layoutFor html 1000.0
+        let slots = ResizeArray<float * float>()
+        let rec collect (originX: float) (b: Browser.IncrementalLayout.MLayoutBox) =
+            let x = originX + b.x
+            if b.attrs.TryFind "class" = Some "slot" then slots.Add((x, b.width))
+            for c in b.children do collect x c
+        collect 0.0 root
+        let widths = slots |> Seq.map snd |> List.ofSeq
+        let community = Browser.TextMetrics.measureTextForStyle { Browser.Style.Style.defaults with FontSize = 16.0; FontFamily = [ "sans-serif" ] } "Community" + 16.0
+        let equal = widths.Length = 4 && (widths |> List.forall (fun w -> abs (w - widths.Head) < 0.5))
+        let separate = slots |> Seq.pairwise |> Seq.forall (fun ((x1, w1), (x2, _)) -> x2 >= x1 + w1 - 0.01)
+        equal && separate && widths.Head >= community - 0.5,
+        sprintf "slots=%A community=%.1f" (List.ofSeq slots) community
+    )
+
+let private testRealTableDeepInsideDoesNotTableTheAncestors () =
+    test "a table deep inside a block does not wrap its ancestors in anonymous table rows" (fun () ->
+        let html = """<html><head><style>body { margin: 0; font-family: sans-serif; }</style></head><body>
+            <div id="header">Header</div>
+            <div id="main"><div><table><tr><td>cell</td></tr></table></div></div>
+            </body></html>"""
+        let root = layoutFor html 800.0
+        let rec find (id: string) (ox: float) (oy: float) (b: Browser.IncrementalLayout.MLayoutBox) : (float * float * Browser.IncrementalLayout.MLayoutBox) option =
+            let x, y = ox + b.x, oy + b.y
+            if b.attrs.TryFind "id" = Some id then Some (x, y, b) else b.children |> List.tryPick (find id x y)
+        match find "header" 0.0 0.0 root, find "main" 0.0 0.0 root with
+        | Some (hx, hy, header), Some (mx, my, main) ->
+            let blocks = header.style.Display = Browser.Style.Block && main.style.Display = Browser.Style.Block
+            blocks && abs (hx - mx) < 0.5 && my > hy, sprintf "header=(%.0f,%.0f %A) main=(%.0f,%.0f %A)" hx hy header.style.Display mx my main.style.Display
+        | _ -> false, "boxes not found"
+    )
+
+let private testInheritedEmFontSizeDoesNotCompound () =
+    test "font-size: an inherited em / % size is the parent's absolute size, not re-resolved" (fun () ->
+        // Wikipedia's title: .mw-body h1 { font-size: 1.8em } around <span><span>Flexbox</span></span>
+        // drew at 16 * 1.8^4 = 168px: each span and the text re-resolved the inherited 1.8em.
+        let html = """<html><head><style>body { margin: 0; font-size: 16px; } h1 { font-size: 1.8em; } .pct { font-size: 150%; }</style></head><body>
+            <h1><span><span id="title">Flexbox</span></span></h1>
+            <div class="pct"><p><b id="pct">Flexbox</b></p></div>
+            </body></html>"""
+        let root = layoutFor html 800.0
+        let sizes = ResizeArray<string * float>()
+        let rec collect (owner: string option) (b: Browser.IncrementalLayout.MLayoutBox) =
+            let owner = match b.attrs.TryFind "id" with Some id -> Some id | None -> owner
+            match owner, b.text with
+            | Some id, Some t when t.Trim() <> "" -> sizes.Add((id, b.style.FontSize))
+            | _ -> ()
+            for c in b.children do collect owner c
+        collect None root
+        let sizeOf id = sizes |> Seq.filter (fun (i, _) -> i = id) |> Seq.map snd |> List.ofSeq
+        let ok (expected: float) (xs: float list) = not xs.IsEmpty && xs |> List.forall (fun s -> abs (s - expected) < 0.01)
+        ok 28.8 (sizeOf "title") && ok 24.0 (sizeOf "pct"),
+        sprintf "title=%A pct=%A (expect 28.8 and 24)" (sizeOf "title") (sizeOf "pct")
+    )
+
+let private testTransparentBorderColorDrawsNothing () =
+    test "border-color: transparent (also through var()) keeps the width and draws no colour" (fun () ->
+        // Wikipedia's quiet buttons: border: 1px solid; border-color: var(--border-color-transparent, transparent)
+        // with --border-color-transparent: transparent drew a frame in the text colour.
+        let html = """<html><head><style>:root { --clear: transparent; } body { margin: 0; color: rgb(64, 66, 68); }
+            .b { display: inline-block; width: 40px; height: 20px; border-width: 1px; border-style: solid; }
+            #v { border-color: var(--clear, transparent); } #k { border-color: transparent; } #c { border-color: rgba(1, 2, 3, 0); } #t { }
+            </style></head><body><div class="b" id="v"></div><div class="b" id="k"></div><div class="b" id="c"></div><div class="b" id="t"></div></body></html>"""
+        let root = layoutFor html 800.0
+        let rec find (id: string) (b: Browser.IncrementalLayout.MLayoutBox) : Browser.IncrementalLayout.MLayoutBox option =
+            if b.attrs.TryFind "id" = Some id then Some b else b.children |> List.tryPick (find id)
+        let border id = find id root |> Option.map (fun b -> b.style.BoxModel.Border.Top)
+        let clear id = match border id with Some bt -> bt.Width = 1.0 && bt.Color.A = 0uy | None -> false
+        let textColored = match border "t" with Some bt -> bt.Color.R = 64uy && bt.Color.A = 255uy | None -> false
+        clear "v" && clear "k" && clear "c" && textColored,
+        sprintf "v=%A k=%A c=%A t=%A" (border "v") (border "k") (border "c") (border "t")
+    )
+
+let private testRootFontAndColorReachBody () =
+    test "UA defaults: html { font-family / font-size / color } reaches body's text" (fun () ->
+        // MDN: html { font-family: var(--font-family-text) } and nothing on body drew Times New Roman.
+        // Laid out under the real UA stylesheet (layoutFor puts its own defaults on body).
+        let layoutWithUa (html: string) =
+            let dom = Browser.HtmlParser.parse html
+            let root = Browser.MutableDom.fromDomNode (Browser.MutableDom.createFactory()) dom
+            let css = Browser.UserAgentCss.css + "\n" + (Browser.IframeLoader.extractStyleText dom |> String.concat "\n")
+            let sheet = Browser.CssParser.parse css
+            let stats = Browser.IncrementalLayout.createStats()
+            let (box, _) =
+                Browser.IncrementalLayout.layoutIncremental
+                    root 800.0 Map.empty sheet Browser.Units.Context.defaults Map.empty stats None
+                    (Some (Browser.Cascade.indexStylesheet sheet)) (Some (Browser.Cascade.createStyleCache ())) [] [] [] []
+            box
+        let rec find (b: Browser.IncrementalLayout.MLayoutBox) : Browser.IncrementalLayout.MLayoutBox option =
+            if b.attrs.TryFind "id" = Some "p" then Some b else b.children |> List.tryPick find
+        let authored = layoutWithUa """<html><head><style>html { font-family: monospace; font-size: 10px; color: rgb(1, 2, 3); }</style></head>
+            <body><p id="p">Text</p></body></html>"""
+        let plain = layoutWithUa "<html><body><p id=\"p\">Text</p></body></html>"
+        match find authored, find plain with
+        | Some p, Some d ->
+            let s, ds = p.style, d.style
+            (s.FontFamily = [ "monospace" ] && s.FontSize = 10.0 && s.Color.R = 1uy && s.Color.B = 3uy
+             && ds.FontSize = 16.0 && ds.FontFamily.Head = "Times New Roman" && ds.Color.R = 0uy && ds.Color.A = 255uy),
+            sprintf "author: %A %.1f %A; default: %A %.1f" s.FontFamily s.FontSize s.Color ds.FontFamily ds.FontSize
+        | _ -> false, "p not found"
+    )
+
+let private testColumnFlexItemAlignedCenterIsFitContent () =
+    test "flex column: an auto-width item with align-self: center is fit-content and centred" (fun () ->
+        // react.dev's hero: <h1 class="flex self-center"> and a button row in a flex column.
+        let html = """<html><head><style>body { margin: 0; font-family: sans-serif; font-size: 16px; }
+            .col { display: flex; flex-direction: column; width: 600px; }
+            h1 { display: flex; align-self: center; margin: 0; font-size: 32px; }
+            .row { display: flex; align-self: center; gap: 8px; } .row a { padding: 0 24px; }
+            .end { align-self: flex-end; } .wide { align-self: center; }
+            </style></head><body><div class="col"><h1 id="h">React</h1>
+            <div class="row" id="r"><a>Learn React</a><a id="api">API Reference</a></div>
+            <p class="end" id="e">end</p><p id="s">stretched</p>
+            <p class="wide" id="w">a long paragraph a long paragraph a long paragraph a long paragraph a long paragraph a long paragraph</p>
+            <div id="f" style="align-self: center; width: 100%">full</div></div>
+            <div id="auto" style="display: flex; flex-direction: column"><span id="c" style="align-self: center">centred</span></div></body></html>"""
+        let root = layoutFor html 1000.0
+        let rec find (id: string) (ox: float) (oy: float) (b: Browser.IncrementalLayout.MLayoutBox) : (float * float * Browser.IncrementalLayout.MLayoutBox) option =
+            let x, y = ox + b.x, oy + b.y
+            if b.attrs.TryFind "id" = Some id then Some (x, y, b) else b.children |> List.tryPick (find id x y)
+        let full = find "f" 0.0 0.0 root |> Option.map (fun (_, _, b) -> b.width) |> Option.defaultValue -1.0
+        // An auto-width column in a block fills it (its line is the container's width), and centres in it.
+        let autoCol = find "auto" 0.0 0.0 root |> Option.map (fun (_, _, b) -> b.width) |> Option.defaultValue -1.0
+        let autoMid = find "c" 0.0 0.0 root |> Option.map (fun (x, _, b) -> x + b.width / 2.0) |> Option.defaultValue -1.0
+        match find "h" 0.0 0.0 root, find "r" 0.0 0.0 root, find "e" 0.0 0.0 root, find "s" 0.0 0.0 root, find "w" 0.0 0.0 root, find "api" 0.0 0.0 root with
+        | Some (hx, _, h), Some (rx, _, r), Some (ex, _, e), Some (sx, _, s), Some (wx, _, w), Some (_, _, api) ->
+            let centred x (b: Browser.IncrementalLayout.MLayoutBox) = abs ((x + b.width / 2.0) - 300.0) < 0.6
+            let apiOneLine = api.height < 1.5 * 16.0 * 1.4
+            (h.width < 200.0 && centred hx h && r.width < 400.0 && centred rx r && apiOneLine
+             && abs (ex + e.width - 600.0) < 0.6 && e.width < 100.0 && s.width = 600.0 && sx = 0.0
+             && w.width = 600.0 && wx = 0.0 && full = 600.0 && autoCol = 1000.0 && abs (autoMid - 500.0) < 0.6),
+            sprintf "h=%.1f+%.1f r=%.1f+%.1f api.h=%.1f e=%.1f+%.1f s=%.1f+%.1f w=%.1f+%.1f full=%.1f autoCol=%.1f autoMid=%.1f" hx h.width rx r.width api.height ex e.width sx s.width wx w.width full autoCol autoMid
+        | _ -> false, "boxes not found"
+    )
+
+let private testLineFitsItsOwnMeasuredWidth () =
+    test "line breaking: words fit a width a few ulps under their measured sum" (fun () ->
+        // react.dev's "API Reference" (Optimistic Text bold): 30.26 + 3.6805 + 84.745, handed back by a
+        // max-content box minus its padding, a few ulps short: it broke onto two lines.
+        let words = [ 30.26; 84.745 ]
+        let items =
+            words |> List.mapi (fun i w ->
+                let it = Browser.TextLayout.breakItem w 12.0 4.0 i
+                if i > 0 then { it with LeadingSpace = 3.6805 } else it)
+        let sum = 30.26 + 3.6805 + 84.745
+        let avail = (sum + 48.0) - 24.0 - 24.0 - 1e-12
+        let lines = Browser.TextLayout.breakIntoLines items (fun _ _ -> (avail, 0.0)) (fun _ -> None) 0.0
+        let narrow = Browser.TextLayout.breakIntoLines items (fun _ _ -> (sum - 0.5, 0.0)) (fun _ -> None) 0.0
+        lines.Length = 1 && narrow.Length = 2, sprintf "lines=%d (avail %.15f, sum %.15f) narrow=%d" lines.Length avail sum narrow.Length
+    )
+
+let private testImageTakesTheCurrentOpacity () =
+    test "renderer: an image draws under the current opacity (nothing at 0, filtered below 1)" (fun () ->
+        // GitHub's hero: <div style="opacity:0"> around an <img> (waiting for a fade-in) showed the image.
+        let fb = Framebuffer.create 4 4 Color.red
+        let under op =
+            Browser.RendererBackend.translate
+                [ Browser.DrawOp.Save; Browser.DrawOp.SetOpacity op; Browser.DrawOp.DrawImage(0.0, 0.0, 4.0, 4.0, fb); Browser.DrawOp.Restore ]
+        let isImage c = match c with Rbt.Renderer.Cmd.DrawImage _ -> true | _ -> false
+        let isFiltered c = match c with Rbt.Renderer.Cmd.Filtered (_, inner) -> inner |> List.exists isImage | _ -> false
+        let hidden, half, full = under 0.0, under 0.5, under 1.0
+        (not (List.exists isImage hidden) && not (List.exists isFiltered hidden)
+         && List.exists isFiltered half && List.exists isImage full),
+        sprintf "hidden=%A half=%A full=%A" (List.length hidden) (List.length half) (List.length full)
+    )
+
+let private testSvgGroupClipPathIsRestored () =
+    test "paint: an SVG <g clip-path> restores its clip" (fun () ->
+        // Wikipedia's wordmark: <g clip-path="url(#a)"> ... <defs><clipPath id="a">...</clipPath></defs>
+        let svg = """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 140 22"><defs><clipPath id="a"><path d="M0 0h140v22H0z"/></clipPath></defs><g clip-path="url(#a)"><path fill="#0e65c0" d="M0 0h10v10H0z"/></g></svg>"""
+        let ops = Browser.Paint.renderSvgImage svg 0.0 0.0 140.0 22.0
+        let saves = ops |> List.filter (function Browser.DrawOp.SaveClip _ | Browser.DrawOp.SaveClipPath _ -> true | _ -> false) |> List.length
+        let restores = ops |> List.filter (function Browser.DrawOp.RestoreClip -> true | _ -> false) |> List.length
+        saves > 0 && saves = restores, sprintf "clip saves=%d restores=%d" saves restores
+    )
+
 let private testTabSizeAffectsPreservedWhitespace () =
     test "tab-size affects preserved whitespace width" (fun () ->
         let widthFor tabSize =
@@ -7509,6 +7691,15 @@ let runAll () =
     testTabSizeAffectsPreservedWhitespace()
     testInlineBoxesUseDrawnWidths()
     testHyphenPiecesHaveNoGap()
+    testSvgGroupClipPathIsRestored()
+    testInheritedEmFontSizeDoesNotCompound()
+    testTransparentBorderColorDrawsNothing()
+    testRootFontAndColorReachBody()
+    testColumnFlexItemAlignedCenterIsFitContent()
+    testLineFitsItsOwnMeasuredWidth()
+    testImageTakesTheCurrentOpacity()
+    testRealTableDeepInsideDoesNotTableTheAncestors()
+    testFlexFractionSizesShrinkToFitRow()
     testSvgTitleEndTagCloses()
     testPercentWidthInIntrinsicMeasureIsAuto()
     testCssUrlRewriteSkipsStrings()

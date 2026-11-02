@@ -532,6 +532,9 @@ let breakItem (width: float) (above: float) (below: float) (payload: 'p) : Break
       IsSignal = false; IsBr = false; BrAscent = 0.0; BrDefaultHeight = 0.0
       BreakSuffixWidth = 0.0; BreakSuffixPayload = None; Payload = payload }
 
+/// How far a line may run over its available width and still fit (one 1/64px layout unit).
+let lineFitTolerance = 1.0 / 64.0
+
 /// Greedy break. `widthAt y lineHeight -> (availWidth, leftOffset)` answers the
 /// available band at a vertical position (float-aware for the inline FC, constant
 /// for the measurer). `dropBelow y -> Some y'` drops past the shortest float when
@@ -586,12 +589,16 @@ let breakIntoLines (items: BreakItem<'p> list)
             let interElementSpace = if currentX > 0.0 then max pendingSpace item.LeadingSpace else 0.0
             let totalChildWidth = item.Width + item.MarginLeft + item.MarginRight + interElementSpace
             let (availW0, _) = widthAt currentY (currentLineHeight ())
-            if currentX > 0.0 && currentX + totalChildWidth > availW0 then
+            // A line fits up to 1/64px over: widths are sums of measured floats, and a box sized to
+            // its max-content (react.dev's "API Reference": 30.26 + 3.6805 + 84.745) hands its text
+            // that width back minus padding, a few ulps short, which broke the line. Browsers lay
+            // out in 1/64px units and never see the difference.
+            if currentX > 0.0 && currentX + totalChildWidth > availW0 + lineFitTolerance then
                 applyBreakSuffix ()
                 finishLine ()
             // Too wide even for an empty line beside floats: drop below the shortest float.
             let mutable attempts = 0
-            while currentX = 0.0 && (fst (widthAt currentY (currentLineHeight ())) < totalChildWidth) && attempts < 10 do
+            while currentX = 0.0 && (fst (widthAt currentY (currentLineHeight ())) + lineFitTolerance < totalChildWidth) && attempts < 10 do
                 match dropBelow currentY with
                 | None -> attempts <- 10
                 | Some y -> currentY <- y; attempts <- attempts + 1

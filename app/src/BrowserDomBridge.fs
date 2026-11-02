@@ -3815,6 +3815,11 @@ let private modernDomGetComputedStylePropertyChain (nodeHandle: int) (nameChainI
                     style
             computed
             |> Map.tryFind name
+            // currentcolor resolves to the element's color (the initial border colours are it).
+            |> Option.map (fun v ->
+                match v with
+                | Browser.CssParser.CurrentColor -> computed |> Map.tryFind "color" |> Option.defaultValue v
+                | _ -> v)
             |> Option.map (Browser.StyleService.valueToString >> modernDomStringChain)
             |> Option.defaultValue 0
         | None -> 0)

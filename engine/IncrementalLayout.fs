@@ -1561,7 +1561,9 @@ let rec private layoutNodeInContext
                     let hostCascaded = Cascade.cascade hostMatched
                     // Merge :host cascaded values into the computed map (host overrides document defaults)
                     let mergedCascaded = Map.fold (fun acc k v -> Map.add k v acc) computedMap hostCascaded
-                    let hostComputed = Cascade.computeStyle mergedCascaded parentComputed (Dom.Node.tagName elem) (Some elem)
+                    let hostComputed =
+                        Cascade.computeStyle mergedCascaded parentComputed (Dom.Node.tagName elem) (Some elem)
+                        |> Cascade.canonicalizeFontSize ctx |> Cascade.canonicalizeLineHeight ctx
                     let hostStyle = Cascade.valueToStyle ctx hostComputed
                     (hostStyle, hostComputed)
             | None -> (style, computedMap)
@@ -1879,6 +1881,11 @@ let rec private layoutNodeInContext
             for i = cascadeChildren.Length - 1 downto 0 do
                 followingSuffixes.[i] <- cascadeChildren.[i] :: followingSuffixes.[i + 1]
 
+            // Per child box (by nodeId): lay the child out again at another available width, with
+            // the sibling context it had here (a column flex item's fit-content width).
+            let relayoutChildAt =
+                System.Collections.Generic.Dictionary<int, float -> LayoutCache -> MLayoutBox * LayoutCache>()
+
             for (idx, child) in nodeChildren |> List.indexed do
                 let childTag = childTags.[idx]
                 let isElement = childTag <> "#text" && childTag <> "#comment"
@@ -1904,6 +1911,9 @@ let rec private layoutNodeInContext
                     layoutIncrementalWithBidi child childAvailWidth computedMap stylesheet childCtx cache stats childSiblingCtx indexed styleCache childAncestors prevSiblings followingSuffixes.[idx + 1] (siblingCtx :: ancestorSibCtxs) blockifyChildrenAsItems childBidiOverrideContext
                 cache <- newCache
                 childBoxes.Add(childBox)
+                let precedingHere = prevSiblings
+                relayoutChildAt.[childBox.nodeId] <- fun width c ->
+                    layoutIncrementalWithBidi child width computedMap stylesheet childCtx c stats childSiblingCtx indexed styleCache childAncestors precedingHere followingSuffixes.[idx + 1] (siblingCtx :: ancestorSibCtxs) blockifyChildrenAsItems childBidiOverrideContext
                 // Track preceding siblings for sibling combinators (~ and +)
                 let childElem = cascadeChildren.[idx]
                 prevSiblings <- childElem :: prevSiblings
@@ -2076,6 +2086,39 @@ let rec private layoutNodeInContext
                         |> List.filter (fun c ->
                             not (c.style.Position = Absolute || c.style.Position = Fixed))
                         |> List.sortBy (fun c -> c.style.Order |> Option.defaultValue 0)
+                    // CSS Flexbox 9.4 / 9.8: in a column, an auto-width item that is not
+                    // stretched (align-self center / start / end / baseline) is sized
+                    // fit-content, min(max-content, available), then aligned. Laid out at the
+                    // container's width it filled the line, so center / end had nothing to move
+                    // (react.dev's hero: the h1 and the button row stayed at the left).
+                    let childList =
+                        if isRow || childAvailWidth >= 50000.0 then childList
+                        else
+                            childList |> List.map (fun item ->
+                                let align = item.style.AlignSelf |> Option.defaultValue alignItems
+                                // Auto width only: a percentage width (react.dev's w-full) is not in
+                                // style.Width, it resolves against the container.
+                                let autoWidth =
+                                    match item.computed |> Map.tryFind "width" with
+                                    | None | Some (Keyword "auto") -> true
+                                    | _ -> false
+                                let fitsContent =
+                                    align <> AlignStretch && autoWidth && item.style.Width.IsNone && item.style.WidthKeyword.IsNone
+                                    && item.tag <> "text" && not (item.style.BoxModel.MarginLeftAuto || item.style.BoxModel.MarginRightAuto)
+                                match relayoutChildAt.TryGetValue item.nodeId with
+                                | true, relayout when fitsContent ->
+                                    let m = item.style.BoxModel.Margin
+                                    let (measured, c1) = relayout 100000.0 cache
+                                    cache <- c1
+                                    let outer = measured.width + m.Left + m.Right
+                                    if outer >= item.width + m.Left + m.Right - 0.01 then item
+                                    else
+                                        // Lay out again at that width, so the item's own blocks fill it.
+                                        // (0.01px over: at exactly the measured width rounding can wrap the text.)
+                                        let (fitted, c2) = relayout (outer + 0.01) cache
+                                        cache <- c2
+                                        fitted
+                                | _ -> item)
                     // Use actual container size for distributing flex items
                     // Block-level flex containers use their resolved width (ownWidth), not shrink-to-fit
                     let containerMainSize =
@@ -2251,9 +2294,28 @@ let rec private layoutNodeInContext
                         let clampedItems =
                             if n = 0 then []
                             elif containerMainSize >= 50000.0 then
-                                // Shrink-to-fit / intrinsic measurement: items take their hypothetical
-                                // main size (basis clamped by min/max); no growing into the sentinel.
-                                arr |> Array.map (fun (c,_,_,b,mn,mx) -> (c, max mn (min mx b))) |> Array.toList
+                                // Shrink-to-fit / intrinsic measurement (CSS Flexbox §9.9.1, intrinsic main
+                                // sizes): an item whose flex base size is below its max-content contribution
+                                // wants a flex fraction (the difference over its flex-grow, floored at 1); the
+                                // largest one sizes every flexible item, so four flex:1 1 0% slots all get the
+                                // widest one's width. A 0% basis is 0 even against an indefinite size. Items
+                                // with no such wish keep their hypothetical size, as before.
+                                let contribution (c: MLayoutBox) = if isRow then c.width else c.height
+                                let flexBase (c: MLayoutBox) (b: float) =
+                                    match c.style.FlexBasis, c.style.FlexBasisPercent with
+                                    | Some px, _ -> px
+                                    | None, Some pct when pct = 0.0 -> 0.0
+                                    | _ -> b
+                                let fractions =
+                                    arr |> Array.map (fun (c, g, _, b, mn, mx) ->
+                                        let wanted = max mn (min mx (contribution c)) - flexBase c b
+                                        if g > 0.0 && wanted > 0.0 then wanted / max 1.0 g else 0.0)
+                                let chosen = if fractions.Length = 0 then 0.0 else Array.max fractions
+                                arr
+                                |> Array.map (fun (c, g, _, b, mn, mx) ->
+                                    if chosen > 0.0 && g > 0.0 then (c, max mn (min mx (flexBase c b + chosen * g)))
+                                    else (c, max mn (min mx b)))
+                                |> Array.toList
                             else
                                 let hyp b mn mx = max mn (min mx b)
                                 let sumHyp = arr |> Array.sumBy (fun (_,_,_,b,mn,mx) -> hyp b mn mx)
@@ -2353,6 +2415,17 @@ let rec private layoutNodeInContext
                                     c.height + m.Top + m.Bottom) |> List.fold max 0.0
                                 (newItems, newCrossSize))
                         else laidOutLines
+
+                    // CSS Flexbox 9.4 step 15: a single-line container with a definite cross size
+                    // has a line that is exactly that size. A column's cross size is its width:
+                    // definite when the container fills its containing block (not inline-flex /
+                    // float / abspos / button, which lay their children out at the 100000
+                    // sentinel). Taking the widest item instead shrank react.dev's hero column to
+                    // its widest line once its centred items were fit-content.
+                    let laidOutLines =
+                        match laidOutLines with
+                        | [ (items, _) ] when not isRow && childAvailWidth < 50000.0 -> [ (items, childAvailWidth) ]
+                        | _ -> laidOutLines
 
                     let lineCrossSizes = laidOutLines |> List.map snd
                     let totalCrossSize = (lineCrossSizes |> List.sum) + crossGap * float (max 0 (lines.Length - 1))
@@ -2682,9 +2755,13 @@ let rec private layoutNodeInContext
                     // Re-layout subgrid children: now that we know this grid's column widths,
                     // any child that is display:grid + SubgridColumns/SubgridRows needs to be
                     // re-laid-out with these tracks injected via module-level state.
+                    // Re-layouts below need the item's DOM node; a ::before / ::after box has none and
+                    // keeps the layout it has (a lookup by nodeId threw on MDN and GitHub).
+                    let isDomChild (b: MLayoutBox) = nodeChildren |> List.exists (fun c -> c.id = b.nodeId)
                     let childList =
                         childList |> List.mapi (fun idx childBox ->
-                            if (childBox.style.Display = Grid || childBox.style.Display = InlineGrid) && childBox.style.SubgridColumns then
+                            if (childBox.style.Display = Grid || childBox.style.Display = InlineGrid) && childBox.style.SubgridColumns
+                               && isDomChild childBox then
                                 let prevParentCols = parentGridColumns
                                 let prevParentRows = parentGridRows
                                 let prevParentGap = parentGridGap
@@ -2808,7 +2885,7 @@ let rec private layoutNodeInContext
                         // Re-layout child to the cell width only when stretching (the default)
                         // and the width actually changed. Non-stretch items keep their size.
                         let childBox =
-                            if itemJustify = AlignStretch && abs (spanWidth - childBox.width) > 1.0 then
+                            if itemJustify = AlignStretch && abs (spanWidth - childBox.width) > 1.0 && isDomChild childBox then
                                 let childNode = nodeChildren |> List.find (fun c -> c.id = childBox.nodeId)
                                 // Must include current element in ancestors so descendant selectors
                                 // (e.g. .grid-areas .sidebar) match during re-layout
@@ -2909,7 +2986,7 @@ let rec private layoutNodeInContext
                             let result = ResizeArray<MLayoutBox>()
                             for (idx, item) in positionedItems |> Seq.indexed do
                                 let childBox = childList.[idx]
-                                if (childBox.style.Display = Grid || childBox.style.Display = InlineGrid) && childBox.style.SubgridRows && rowHeights.Count > 0 then
+                                if (childBox.style.Display = Grid || childBox.style.Display = InlineGrid) && childBox.style.SubgridRows && rowHeights.Count > 0 && isDomChild childBox then
                                     let (_, _, rowStart, rowSpan) = gridPositions.[idx]
                                     let rowIdx = rowStart - 1
                                     let endRow = min (rowIdx + rowSpan) rowHeights.Count
@@ -4135,13 +4212,17 @@ let rec private layoutNodeInContext
                         let isCollapsed (box: MLayoutBox) =
                             box.style.Visibility = Some Browser.Style.VisibilityCollapse
 
+                        // Anonymous table boxes wrap table-internal boxes whose parent is wrong (CSS 2.1
+                        // §17.2.1): the box's own children, seen through display:contents. Looking at all
+                        // descendants made a <td> inside any real table turn the whole page into one
+                        // anonymous table row (Wikipedia rendered blank, its columns side by side off-screen).
                         let rec hasTableInternalRowContent (box: MLayoutBox) =
                             box.children
                             |> List.exists (fun child ->
                                 child.style.Display = TableCell
                                 || child.style.Display = TableRow
                                 || child.style.Display = TableRowGroup
-                                || hasTableInternalRowContent child)
+                                || (child.style.Display = Contents && hasTableInternalRowContent child))
 
                         let canSynthesizeAnonymousTableWrapper (box: MLayoutBox) =
                             not (isCollapsed box)

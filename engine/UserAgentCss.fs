@@ -5,13 +5,18 @@ let css = """
 /* === User-Agent Stylesheet === */
 
 /* Root/document */
-html { display: block; }
-body {
+/* The document's default font and colour are set on the root, where they act as initial
+   values: on body they beat what body inherits, and html { font-family: ... } (MDN) never
+   reached the text. */
+html {
     display: block;
-    margin: 8px;
     font-family: "Times New Roman", Times, serif;
     font-size: 16px;
     color: black;
+}
+body {
+    display: block;
+    margin: 8px;
 }
 
 /* Block elements */

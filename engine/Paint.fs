@@ -1119,6 +1119,7 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
     let mutable appliedFilters = false
     let mutable appliedSvgTransform = false  // For SVG <g> and <svg> elements
     let mutable appliedSvgViewportClip = false  // For SVG viewport clip
+    let mutable appliedSvgGroupClip = false  // For an SVG <g clip-path>
     let mutable appliedSvgFilter = false  // For SVG filter attribute on groups
 
     // Helper to convert Style.FilterFunction to DrawOp.Filter
@@ -2453,7 +2454,7 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
             | Some t -> for op in Svg.Transform.parse t |> List.collect Svg.Transform.toDrawOps do ops.Add(op)
             | None -> ()
             // Apply clip-path if present
-            let _ = applyClipPath ops box.attrs svgCtx.Defs
+            appliedSvgGroupClip <- applyClipPath ops box.attrs svgCtx.Defs
             appliedSvgTransform <- true
 
         // SVG <text> element
@@ -3110,6 +3111,11 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
     if shouldClip then
         ops.Add(RestoreClip)
         if clipWidthStack.Count > 0 then clipWidthStack.Pop() |> ignore
+
+    // Restore an SVG group's clip-path. It was discarded, so a <g clip-path> left its clip on and
+    // hid everything painted after it (Wikipedia's wordmark: the page stayed blank).
+    if appliedSvgGroupClip then
+        ops.Add(RestoreClip)
 
     // Restore SVG viewport clip (before restoring transform)
     if appliedSvgViewportClip then
