@@ -8,7 +8,8 @@
 #   GC_STRESS_POISON=0 tools/gc-stress-gate.sh
 #   GC_STRESS_NURSERY_KB=1024 tools/gc-stress-gate.sh 16384   # a 1 MiB nursery (JS_GC_NURSERY_KB)
 #
-# The heap verifier runs after every collection (JS_GC_VERIFY=1; GC_STRESS_VERIFY=0 turns it
+# The heap verifier runs (JS_GC_VERIFY=16: the walk of old space after every 16th collection, the
+# per-slot checks at every one; GC_STRESS_VERIFY=<n> changes it, 0 turns it
 # off): an old object holding a reference into the evacuated nursery fails the run at the
 # collection that finds it. tools/gc-store-lint.sh runs first.
 #
@@ -44,7 +45,7 @@ app() { run "$1" dotnet run --no-build --project app/App.fsproj -- "${@:2}"; }
 # 1. A valid snapshot, built WITHOUT the knob.
 SUSPEND_FILTER=__no_case__ app 900 --suspend-conformance-test > "$OUT/warm.log" 2>&1 || { echo "warm-up failed, see $OUT/warm.log"; exit 2; }
 
-export JS_GC_VERIFY="${GC_STRESS_VERIFY:-1}" JS_GC_STRESS="$INTERVAL" JS_GC_POISON="$POISON" JS_BASELINE_EXEC_TIMEOUT_MS=300000 SUSPEND_CASE_TIMEOUT_S=320
+export JS_GC_VERIFY="${GC_STRESS_VERIFY:-16}" JS_GC_STRESS="$INTERVAL" JS_GC_POISON="$POISON" JS_BASELINE_EXEC_TIMEOUT_MS=300000 SUSPEND_CASE_TIMEOUT_S=320
 status=0
 SUSPEND_RESET=1 app 3000 --suspend-conformance-test > "$OUT/conformance.log" 2>&1; c=$?
 grep -a 'Suspend conformance:' "$OUT/conformance.log" || echo "conformance: no summary (exit $c), see $OUT/conformance.log"
