@@ -654,7 +654,7 @@ let [<Literal>] private NotSupportedChain = "|System.NotSupportedException|Syste
 let [<Literal>] private IndexOutOfRangeChain = "|System.IndexOutOfRangeException|System.SystemException|System.Exception|"
 
 // ---------------------------------------------------------------------------
-// ARRAY BOUNDS. `a.[i]` and `a.[i] <- v` on an F# array throw IndexOutOfRangeException when `i`
+// BOUNDS. `a.[i]` and `a.[i] <- v` on an F# array, and `s.[i]` on a string, throw IndexOutOfRangeException when `i`
 // is outside 0 .. a.Length - 1, as in .NET (the unchecked read returned a sentinel, and the
 // unchecked write stored past the array). The test is one unsigned comparison: the index is a
 // sign-extended int32, so its low 32 bits read as unsigned are >= any length exactly when it
@@ -686,6 +686,25 @@ let private withArrayBoundsCheck (shape: ValueShape) (array: HL.Expr) (index: HL
                         throwExn IndexOutOfRangeChain (stringLit "Index was outside the bounds of the array."),
                         access a i))))
     | _ -> List.foldBack (fun (id, value) body -> HL.Let([ id ], value, body)) operands (access array index)
+
+/// `s.[i]`, with the same test as an array. The exception is .NET's too: IndexOutOfRangeException
+/// with the array message.
+let private stringCharChecked (source: HL.Expr) (index: HL.Expr) : HL.Expr =
+    let sourceId = freshIdent "bounds_string"
+    let indexId = freshIdent "bounds_index"
+    let s, i = HL.Var sourceId, HL.Var indexId
+    let outOfRange =
+        HL.Op(ICmp(W64, Ge), [ HL.Op(IAnd W64, [ i; intLit 0xFFFFFFFFL ]); lowerLengthValue { Expr = s; Shape = StringValue } ])
+    HL.Let(
+        [ sourceId ],
+        source,
+        HL.Let(
+            [ indexId ],
+            index,
+            HL.IfRawBool(
+                outOfRange,
+                throwExn IndexOutOfRangeChain (stringLit "Index was outside the bounds of the array."),
+                lowerStringCharCodeAtValue s i)))
 
 // ---------------------------------------------------------------------------
 // CAPTURES. A closure environment, a ClosureConvert box and the variable behind a module-level
@@ -4547,7 +4566,7 @@ and private lowerIntrinsic env (e: FSharpExpr) (op: SymbolKeys.Intrinsic) (objOp
           Shape = int32Shape }
     | SymbolKeys.GetString, [ str; index ] ->
         let s = valueOf env str
-        { Expr = lowerStringCharCodeAtValue s.Expr (idx (valueOf env index)); Shape = CharValue }
+        { Expr = stringCharChecked s.Expr (idx (valueOf env index)); Shape = CharValue }
 
     // --- Operators.OperatorIntrinsics ----------------------------------------------------------
     // `a.[i..j]` desugars to GetArraySlice(a, start: int option, finish: int option). The bounds
@@ -4781,7 +4800,7 @@ and private lowerIntrinsic env (e: FSharpExpr) (op: SymbolKeys.Intrinsic) (objOp
     | SymbolKeys.ListTryItem, [ index; source ] -> lowerListTryItemValue (idx (valueOf env index)) (valueOf env source)
     | SymbolKeys.ListTail, [ source ] ->
         let src = valueOf env source
-        { Expr = listTailUnchecked src.Expr; Shape = src.Shape }
+        { Expr = listNonEmptyOrThrow EmptyListModuleFunction src.Expr listTailUnchecked; Shape = src.Shape }
     | SymbolKeys.ListSingleton, [ item ] ->
         let v = valueOf env item
         { Expr = listConsWithHeadShape v.Expr listNilValue v.Shape; Shape = ListValue v.Shape }
@@ -5526,12 +5545,11 @@ and private tryLowerByrefOutParamCall env (objOpt: FSharpExpr option) (name: str
 /// Static BCL methods that reuse existing shared emitters. `String.Join(sep, values)` is exactly
 /// `String.concat`, so it routes to the same emitter.
 and private tryLowerTypedStaticMethod env (entity: string) (name: string) (args: FSharpExpr list) : LoweredExpr option =
-    // NOTE: System.Text.RegularExpressions.Regex.* is deliberately NOT routed here. Its shared
-    // emitters (lowerRegexReplaceValue &c.) emit JAVASCRIPT-domain builtins (regex_compile,
-    // regex_match_all), which the layout-entry semantic validator rejects
-    // (DisallowedSemanticDomain/javascript) - the same reason the LEGACY front-end also refuses
-    // `regex-replace`. Anything reachable-through-Regex (e.g. cascade-value-style's valueToStyle)
-    // cannot be brought up in this harness at all; it fails loudly instead of miscompiling.
+    // NOTE: System.Text.RegularExpressions.Regex.* is deliberately NOT routed here. It would lower
+    // to JAVASCRIPT-domain builtins (regex_compile, regex_match_all), which the layout-entry
+    // semantic validator rejects (DisallowedSemanticDomain/javascript). Anything
+    // reachable-through-Regex (e.g. cascade-value-style's valueToStyle) cannot be brought up in
+    // this harness at all; it fails loudly instead of miscompiling.
     match entity, name, (args |> List.filter (isUnitExpr >> not) |> List.map (valueOf env)) with
     // The executing assembly is only ever asked for its embedded resources, so it has no
     // representation of its own (legacy: the same constant).

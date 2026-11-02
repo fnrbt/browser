@@ -2,7 +2,7 @@
 
 This branch keeps CPS out of the browser/runtime path.
 
-- `FSharpLayoutCompiler` is an offline compiler. It parses normal F# source, lowers the currently supported syntax into HighLang, runs HighLang optimization plus the existing CPS/LowIR/codegen pipeline, and writes a machine-code artifact.
+- `FSharpLayoutCompiler` is an offline compiler. It type-checks normal F# source with FCS, lowers the currently supported syntax into HighLang, runs HighLang optimization plus the existing CPS/LowIR/codegen pipeline, and writes a machine-code artifact.
 - `LayoutRunner` is a runtime-side loader. It has no CPS package dependency. It maps the temporary display-list page, loads the artifact bytes into the existing JIT allocator, calls the compiled `render` entrypoint, writes an SVG from the display list, and also submits the display list through `../renderer`'s raster backend as a PPM framebuffer.
 
 There is no DOM command ring and no fixed shared-DOM arena in this experiment. The intended path is a single JS heap object graph that compiled F# and JS both operate on directly. Public DOM/Web API behavior stays on normal JS properties/prototypes; F# representation details use hidden slots on the same objects.
@@ -106,18 +106,6 @@ hidden-slot builtins directly.
   present but currently reads back `undefined`, so this smoke uses the parsed
   script node's `textContent` as the script queue source.
 
-The compiler also has a scan mode that reports which CPS syntax cases the real engine uses:
-
-```bash
-dotnet run --project experiments/fcs-renderer/FSharpLayoutCompiler/FSharpLayoutCompiler.fsproj -- \
-  --scan \
-  engine/MutableDom.fs \
-  engine/Style.fs \
-  engine/CssParser.fs \
-  engine/Cascade.fs \
-  engine/IncrementalLayout.fs
-```
-
 Example:
 
 ```bash
@@ -183,13 +171,6 @@ dotnet run --project experiments/fcs-renderer/FSharpLayoutCompiler/FSharpLayoutC
 dotnet run --project experiments/fcs-renderer/FSharpLayoutCompiler/FSharpLayoutCompiler.fsproj -- \
   --benchmark-dotnet-parsers \
   100
-
-dotnet run --project experiments/fcs-renderer/FSharpLayoutCompiler/FSharpLayoutCompiler.fsproj -- \
-  --scan \
-  engine/Dom.fs \
-  engine/ParserCombinators.fs \
-  engine/HtmlParser.fs \
-  engine/CssParser.fs
 
 dotnet run --project experiments/fcs-renderer/FSharpLayoutCompiler/FSharpLayoutCompiler.fsproj -- \
   --dump-hl \

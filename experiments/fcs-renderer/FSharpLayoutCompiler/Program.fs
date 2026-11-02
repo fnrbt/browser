@@ -2291,6 +2291,8 @@ let private benchmarkDotnetLayoutComponent componentName iterations =
         | "string-of-chars" -> Browser.FSharpTypedConstructsBench.stringOfCharsBench
         | "string-case" -> Browser.FSharpTypedConstructsBench.stringCaseBench
         | "array-bounds" -> Browser.FSharpTypedConstructsBench.arrayBoundsBench
+        | "string-bounds" -> Browser.FSharpTypedConstructsBench.stringBoundsBench
+        | "list-empty-head-tail" -> Browser.FSharpTypedConstructsBench.listEmptyHeadTailBench
         | "repr-record" -> Browser.FSharpReprBench.reprRecordBench
         | "repr-union" -> Browser.FSharpReprBench.reprUnionBench
         | "repr-class" -> Browser.FSharpReprBench.reprClassBench

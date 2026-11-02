@@ -92,6 +92,8 @@ top-level-init-order	topLevelInitOrderBench	1000	constructs
 string-of-chars	stringOfCharsBench	1000	constructs
 string-case	stringCaseBench	1000	constructs
 array-bounds	arrayBoundsBench	1000	constructs
+string-bounds	stringBoundsBench	1000	constructs
+list-empty-head-tail	listEmptyHeadTailBench	1000	constructs
 # Integer representation (src/FSharpReprBench.fs): every F# integer type, with boundary values,
 # in every container. One row per container; experiments/fcs-renderer/repr-table.sh breaks a
 # row down by type.

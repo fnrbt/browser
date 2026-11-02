@@ -982,6 +982,12 @@ let fsharpFixedArrayAlloc elemShape lengthExpr =
 let fsharpResizeArrayNew () =
     fsharpBuiltin "fsharp_resize_array_new" []
 
+/// Which of the two throwing forms of an operation on an empty list: `.Head` / `.Tail` throw
+/// InvalidOperationException, `List.head` / `List.tail` ArgumentException.
+type EmptyListSite =
+    | EmptyListProperty
+    | EmptyListModuleFunction
+
 let fsharpOptionUnionName = "__FSharpOption"
 
 let lowerOptionNone () =
@@ -1158,9 +1164,10 @@ and tryLowerTypedFSharpPropertyGet (receiver: LoweredExpr) prop =
     | "IsNone" when isFSharpOptionStatePropertyShape receiver.Shape ->
         Some { Expr = privateOptionNoneTest receiver.Expr; Shape = int32Shape }
     | "Head" when isListShape receiver.Shape ->
-        Some { Expr = listHeadRawValueForShape (arrayElementShape receiver.Shape) receiver.Expr; Shape = arrayElementShape receiver.Shape }
+        let elemShape = arrayElementShape receiver.Shape
+        Some { Expr = listNonEmptyOrThrow EmptyListProperty receiver.Expr (listHeadRawValueForShape elemShape); Shape = elemShape }
     | "Tail" when isListShape receiver.Shape ->
-        Some { Expr = listTailRaw receiver.Expr; Shape = receiver.Shape }
+        Some { Expr = listNonEmptyOrThrow EmptyListProperty receiver.Expr listTailRaw; Shape = receiver.Shape }
     | "Value" ->
         match receiver.Shape with
         | LazyValue valueShape ->
@@ -1748,6 +1755,24 @@ and listHeadRawValueForShape headShape listValue =
 
 and listTailRaw listValue =
     call "fsharp_list_tail" [listValue]
+
+/// `read list`, or the exception .NET throws when the list is empty (`[].Head` reads the immediate
+/// 0 otherwise). A list pattern needs no such test: the match has already tested the case.
+and listNonEmptyOrThrow (site: EmptyListSite) listExpr (read: HL.Expr -> HL.Expr) =
+    let listId = freshIdent "nonempty_list"
+    let typeChain, message =
+        match site with
+        | EmptyListProperty ->
+            "|System.InvalidOperationException|System.SystemException|System.Exception|", "The input list was empty."
+        | EmptyListModuleFunction ->
+            "|System.ArgumentException|System.SystemException|System.Exception|", "The input list was empty. (Parameter 'list')"
+    HL.Let(
+        [listId],
+        listExpr,
+        HL.IfRawBool(
+            listIsConsRaw (HL.Var listId),
+            read (HL.Var listId),
+            HL.Throw(0, [ LayoutEmit.runtimeExceptionValue typeChain message ])))
 
 and listHeadUnchecked listValue =
     LayoutEmit.listHeadUnchecked listValue
@@ -2399,7 +2424,8 @@ and tryLowerCollectionTryLastValue (source: LoweredExpr) =
 and tryLowerCollectionHeadValue (source: LoweredExpr) =
     match source.Shape with
     | _ when isListShape source.Shape ->
-        Some { Expr = listHeadRawValueForShape (arrayElementShape source.Shape) source.Expr; Shape = arrayElementShape source.Shape }
+        let elemShape = arrayElementShape source.Shape
+        Some { Expr = listNonEmptyOrThrow EmptyListModuleFunction source.Expr (listHeadRawValueForShape elemShape); Shape = elemShape }
     | StringValue ->
         Some { Expr = lowerStringHeadValue source; Shape = CharValue }
     | _ when isFSharpSequentialShape source.Shape ->

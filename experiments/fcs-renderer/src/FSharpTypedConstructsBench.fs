@@ -3,7 +3,7 @@
 /// Array.init / List.init, and module-level values whose initialisers call functions that read
 /// other module-level values.
 ///
-/// Every bench is `int -> int64` and is run three ways by experiments/fcs-renderer/sweep.sh
+/// Every bench is `int -> int64` and is run two ways by experiments/fcs-renderer/sweep.sh
 /// (group `constructs`): .NET is the oracle. Self-contained: opens nothing but System.
 module Browser.FSharpTypedConstructsBench
 
@@ -413,3 +413,72 @@ let arrayBoundsBench (iterations: int) =
             k <- k + 1
         i <- i + 1
     checksum + int64 evaluated * 1000003L
+
+let private charOrMinusOne (s: string) (i: int) =
+    try int s.[i] with :? IndexOutOfRangeException -> -1
+
+/// `s.[i]` at -1, Length, Int32.MaxValue, Int32.MinValue and in range, on strings of 0 to 7
+/// characters; the message of the exception; the same index computed in a loop that runs off the end.
+let stringBoundsBench (iterations: int) =
+    let mutable checksum = 0L
+    let mutable i = 0
+    while i < iterations do
+        let n = i % 8
+        let s = "abcdefg".Substring(0, n)
+        let index = (i % 11) - 2
+        checksum <- checksum + int64 (charOrMinusOne s index) + int64 (charOrMinusOne s (n - 1)) * 3L
+        checksum <- checksum + int64 (charOrMinusOne s n) * 5L + int64 (charOrMinusOne s 2147483647) * 7L
+        checksum <- checksum + int64 (charOrMinusOne s -2147483648) * 11L
+        let message = try string s.[n] with ex -> ex.Message
+        checksum <- checksum + int64 message.Length * 13L
+        let walked =
+            try
+                let mutable k = 0
+                let mutable total = 0
+                while true do
+                    total <- total + int s.[k]
+                    k <- k + 1
+                total
+            with :? IndexOutOfRangeException -> 17
+        checksum <- checksum + int64 walked * 19L
+        i <- i + 1
+    checksum
+
+let private headOrMinusOne (l: int list) =
+    try l.Head with :? InvalidOperationException -> -1
+
+let private tailLengthOrMinusOne (l: int list) =
+    try l.Tail.Length with :? InvalidOperationException -> -1
+
+let private moduleHeadOrMinusOne (l: int list) =
+    try List.head l with :? ArgumentException -> -1
+
+let private moduleTailLengthOrMinusOne (l: int list) =
+    try (List.tail l).Length with :? ArgumentException -> -1
+
+/// `.Head`, `.Tail`, `List.head`, `List.tail` of empty and non-empty lists of int, float and string,
+/// which exception each throws and its message. An empty-list property does not throw
+/// ArgumentException and List.head does not throw InvalidOperationException.
+let listEmptyHeadTailBench (iterations: int) =
+    let mutable checksum = 0L
+    let mutable i = 0
+    while i < iterations do
+        let ints = List.init (i % 3) (fun k -> k + i % 5)
+        let floats = List.init (i % 2) (fun k -> float k + 0.5)
+        let strings = List.init (i % 4) (fun k -> if k = 0 then "ab" else "cde")
+        checksum <- checksum + int64 (headOrMinusOne ints) + int64 (tailLengthOrMinusOne ints) * 3L
+        checksum <- checksum + int64 (moduleHeadOrMinusOne ints) * 5L + int64 (moduleTailLengthOrMinusOne ints) * 7L
+        let f = try floats.Head with :? InvalidOperationException -> -2.5
+        checksum <- checksum + int64 (f * 2.0) * 11L
+        let s = try strings.Head.Length with :? InvalidOperationException -> 9
+        checksum <- checksum + int64 s * 13L
+        let propertyMessage = try string ints.Tail.Length with ex -> ex.Message
+        let moduleMessage = try string (List.head ints) with ex -> ex.Message
+        checksum <- checksum + int64 propertyMessage.Length * 17L + int64 moduleMessage.Length * 19L
+        let wrongKind =
+            try
+                try ints.Head with :? ArgumentException -> 1000
+            with :? InvalidOperationException -> 2000
+        checksum <- checksum + int64 wrongKind * 23L
+        i <- i + 1
+    checksum

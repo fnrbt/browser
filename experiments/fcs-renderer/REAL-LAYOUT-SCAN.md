@@ -1,5 +1,7 @@
 # Real Layout CPS Scan
 
+Historical: `--scan` was deleted with the untyped front-end (2026-11-02).
+
 Command:
 
 ```bash

@@ -4,7 +4,7 @@
 /// collections; closures and module-level values capturing raw scalars; mutable fields read
 /// after they are written.
 ///
-/// Every bench is `int -> int64` and is run three ways by experiments/fcs-renderer/sweep.sh
+/// Every bench is `int -> int64` and is run two ways by experiments/fcs-renderer/sweep.sh
 /// (group `exact`): .NET is the oracle. The companion file FSharpReprBench.fs covers the integer
 /// types one container at a time; this one covers what is built on top of them.
 ///
