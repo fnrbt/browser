@@ -223,8 +223,6 @@ let exprChildFieldsCache = ConditionalWeakTable<obj, NamedObjListCache>()
 
 let identTextsCache = ConditionalWeakTable<obj, StringListCache>()
 
-let sourceDottedPathPartsCache = ConditionalWeakTable<obj, StringListOptionCache>()
-
 let fullName (value: obj) =
     if isNull value then "" else value.GetType().FullName
 
@@ -2888,59 +2886,6 @@ and removeRedundantExpandedTupleParamPatterns patterns =
             []
     loop patterns
 
-and bindInlineLambdaArguments funcName (paramInfos: (ParsedPattern * Js.IR.Ident.Ident * bool * ValueShape) list) (extraArgs: LoweredExpr list) (body: HL.Expr) =
-    let paramIds = paramInfos |> List.map (fun (_, paramId, _, _) -> paramId)
-    if paramIds.Length = extraArgs.Length then
-        let bindings = List.zip paramIds extraArgs
-        List.foldBack (fun (paramId, arg: LoweredExpr) acc -> HL.Let([paramId], arg.Expr, acc)) bindings body
-    elif extraArgs.Length = 1 && paramIds.Length > 1 then
-        let tupleValue = extraArgs.Head.Expr
-        paramIds
-        |> List.mapi (fun index paramId -> paramId, fsharpPackedFieldGet tupleValue (int64 index))
-        |> fun bindings -> List.foldBack (fun (paramId, value) acc -> HL.Let([paramId], value, acc)) bindings body
-    elif paramIds.Length = 1 && extraArgs.Length > 1 then
-        match paramInfos with
-        | [PatTuple _, paramId, _, _] ->
-            let tupleValue =
-                fsharpTupleNewWithMask
-                    (extraArgs |> List.map aggregateSlotExpr)
-                    (extraArgs |> List.map (fun arg -> aggregateSlotIsGcRoot arg.Shape))
-            HL.Let([paramId], tupleValue, body)
-        | _ ->
-            let paramSummary =
-                paramInfos
-                |> List.map (fun (pat, paramId, _, shape) ->
-                    sprintf "%s:%s:%A" (Js.IR.Ident.name paramId) (parsedPatternSummary pat) shape)
-                |> String.concat ","
-            let argSummary =
-                extraArgs
-                |> List.map (fun arg -> sprintf "%A" arg.Shape)
-                |> String.concat ","
-            failwithf
-                "Lambda expected %d arguments, got %d; params=[%s]; args=[%s]; callee=%s"
-                paramIds.Length
-                extraArgs.Length
-                paramSummary
-                argSummary
-                funcName
-    else
-        let paramSummary =
-            paramInfos
-            |> List.map (fun (pat, paramId, _, shape) ->
-                sprintf "%s:%s:%A" (Js.IR.Ident.name paramId) (parsedPatternSummary pat) shape)
-            |> String.concat ","
-        let argSummary =
-            extraArgs
-            |> List.map (fun arg -> sprintf "%A" arg.Shape)
-            |> String.concat ","
-        failwithf
-            "Lambda expected %d arguments, got %d; params=[%s]; args=[%s]; callee=%s"
-            paramIds.Length
-            extraArgs.Length
-            paramSummary
-            argSummary
-            funcName
-
 and matchLambdaClauses expr =
     let _, fields = unionCaseAndFields expr
     tryField "matchClauses" fields
@@ -3308,9 +3253,6 @@ and lowerUcdResourceStreamRead (receiver: LoweredExpr) (target: LoweredExpr) (of
         Shape = int32Shape
     }
 
-and arrayPush (arrayExpr: HL.Expr) (valueExpr: HL.Expr) =
-    emitIgnored (javaScriptInteropBuiltin "method_arr_push" [arrayExpr; valueExpr]) (intLit 0L)
-
 and fsharpResizeArrayPush (arrayExpr: HL.Expr) (valueExpr: HL.Expr) =
     emitIgnored (call "fsharp_resize_array_push" [arrayExpr; valueExpr]) (intLit 0L)
 
@@ -3352,9 +3294,6 @@ and jsArrayLoadValue elemShape valueExpr =
         coerceIntExpr W32 (HL.Op(IShrU W64, [valueExpr; intLit 3L])) (IntValue(W64, Unsigned))
     | _ ->
         valueExpr
-
-and arrayPushValue elemShape arrayExpr valueExpr =
-    arrayPush arrayExpr (jsArrayStoreValue elemShape valueExpr)
 
 and resizeArrayPushValue elemShape arrayExpr valueExpr =
     fsharpResizeArrayPush arrayExpr (jsArrayStoreValue elemShape valueExpr)
@@ -3639,9 +3578,6 @@ and expandTupledArgs expectedCount argExprs =
 
 and listNilValue =
     LayoutEmit.listNilValue
-
-and listConsRaw head tail =
-    fsharpListCons head tail
 
 and listConsWithHeadShape head tail headShape =
     LayoutEmit.listConsWithHeadShape head tail headShape
@@ -4587,17 +4523,6 @@ and lowerToListValue (value: LoweredExpr) =
     | RegexGroupCollectionValue -> lowerArrayToListValue value
     | _ -> lowerArrayToListValue { value with Shape = JsArrayValue UnknownValue }
 
-and lowerSeqToArrayValue (value: LoweredExpr) =
-    match value.Shape with
-    | ListValue _ -> lowerListToArrayValue (arrayElementShape value.Shape) value.Expr
-    | ArrayValue _ -> lowerArrayCopyValue value
-    | StringValue -> lowerStringToArrayValue value
-    | ArrayBackedListValue _ -> lowerArrayCopyValue value
-    | ResizeArrayValue _
-    | RegexMatchCollectionValue
-    | RegexGroupCollectionValue -> lowerArrayCopyValue value
-    | _ -> value.Expr
-
 and tryLowerListToArrayConversionValue (value: LoweredExpr) =
     match value.Shape with
     | ListValue _ -> Some(lowerListToArrayValue (arrayElementShape value.Shape) value.Expr)
@@ -4871,9 +4796,6 @@ and lowerListRevValueWithShape elemShape listValue =
                             HL.Set(resultId, listConsSlotBitsWithHeadShape (listHeadSlotForShape elemShape cur) (HL.Var resultId) elemShape),
                             HL.Set(curId, listTailUnchecked cur))),
                     HL.Var resultId))))
-
-and lowerListRevValue listValue =
-    lowerListRevValueWithShape UnknownValue listValue
 
 and tryLowerCollectionRevValue (source: LoweredExpr) =
     match tryLowerSeqToListConversionValue source with
@@ -5780,9 +5702,6 @@ and stripSynExprWrapper (expr: obj) =
         | "Typed" -> stripSynExprWrapper (firstExprField expr)
         | _ -> expr
 
-and literalMapLookupHelperName name =
-    sprintf "__fsharp_map_tryfind_%s" name
-
 and tryStringLiteralMapEntries expr =
     let rec listEntries expr =
         match expr, fsharpBuiltinRefAndArgs expr with
@@ -6180,12 +6099,6 @@ and lowerArrayContainsValue sourceShape sourceExpr (item: LoweredExpr) =
         Shape = int32Shape
     }
 
-and lowerCollectionContainsValue isSetContains isListContains (item: LoweredExpr) (source: LoweredExpr) =
-    if isSetContains || isListContains || isListShape source.Shape then
-        lowerListContainsValue item source
-    else
-        lowerArrayContainsValue source.Shape source.Expr item
-
 and tryLowerCollectionContainsValue isSetContains isListContains (item: LoweredExpr) (source: LoweredExpr) =
     if isSetContains || isListContains then
         match tryLowerListToListConversionValue source with
@@ -6538,9 +6451,6 @@ and isFloatShape =
 and anyFloatShape (values: LoweredExpr list) =
     values |> List.exists (fun value -> isFloatShape value.Shape)
 
-and anyRawFloatShape (values: LoweredExpr list) =
-    values |> List.exists (fun value -> value.Shape = RawFloat64Value)
-
 and taggedNumberToRawInt (value: LoweredExpr) =
     match value.Shape with
     | IntValue _ -> coerceIntExpr W64 value.Expr value.Shape
@@ -6752,13 +6662,6 @@ and rawFloatCompareBool floatCmp aBits bBits =
     match fsharpFloatCompareOpForCode floatCmp with
     | Some cmp -> HL.FSharpOp(HL.FSharpFloatCompare cmp, [aBits; bBits])
     | None -> intLit 0L
-
-and integerOperationWidth (values: LoweredExpr list) =
-    values
-    |> List.choose (fun value -> intShapeWidth value.Shape)
-    |> function
-       | [] -> W64
-       | widths -> List.fold widenIntWidth W32 widths
 
 and integerOperationShape (values: LoweredExpr list) =
     values
@@ -7280,9 +7183,6 @@ and numericMinMaxOrPartialWithContext context intCmp floatCmp (values: LoweredEx
             |> String.concat ","
         failwithf "min/max expected one or two arguments, got %d; context=%s; shapes=[%s]" values.Length context shapeSummary
 
-and numericMinMaxOrPartial intCmp floatCmp (values: LoweredExpr list) : LoweredExpr =
-    numericMinMaxOrPartialWithContext "<unknown>" intCmp floatCmp values
-
 and tryLowerUnicodeUcdCall callee loweredArgs =
     let resolvedOperation =
         tryResolvedUnicodeUcdCall callee
@@ -7395,16 +7295,6 @@ and stripCallableExprWrapper (expr: obj) =
         | _ ->
             expr
 
-and isCallableDotGet (expr: obj) =
-    let stripped = stripCallableExprWrapper expr
-    match stripped with
-    | :? SynExpr as synExpr ->
-        match synExpr with
-        | SynExpr.DotGet _ -> true
-        | _ -> false
-    | _ ->
-        caseName stripped = "DotGet"
-
 and resolvedSourceConstructorCandidateNames (callee: ResolvedFSharpCallee) =
     let primary = [ callee.CanonicalName; callee.SourceName ] |> List.distinct
     let hasBareCandidate =
@@ -7439,14 +7329,6 @@ and lowerUnionProjectionCopy target (record: RecordShape) (field: FieldShape) (u
                   ] ]
     HL.Let([sourceId], source, List.foldBack emitIgnored stores result)
 
-and lowerPatternTagEquals value slot tag =
-    HL.Op(
-        ICmp(W64, Eq),
-        [
-            hiddenSlotGet value slot
-            intLit (smi tag)
-        ])
-
 and lowerPatternAnd left right =
     fsharpBoolIf left right (intLit 0L)
 
@@ -7462,32 +7344,6 @@ and lowerPatternOrTest tests =
     match tests with
     | [] -> intLit 0L
     | first :: rest -> rest |> List.fold lowerPatternOr first
-
-and lowerListSliceValue source startIndex =
-    let sourceId = freshIdent "list_slice_source"
-    let resultId = freshIdent "list_slice_result"
-    let lenId = freshIdent "list_slice_len"
-    let iId = freshIdent "list_slice_i"
-    let i = HL.Var iId
-    HL.Let(
-        [sourceId],
-        source,
-        HL.Let(
-            [resultId],
-            fsharpResizeArrayNew (),
-            HL.Let(
-                [lenId],
-                fsharpResizeArrayLengthRaw (HL.Var sourceId),
-                HL.Let(
-                    [iId],
-                    intLit startIndex,
-                    HL.Seq(
-                        HL.rawBoolWhileLoop
-                            (HL.Op(ICmp(W64, Lt), [i; HL.Var lenId]))
-                            (HL.Seq(
-                                fsharpResizeArrayPush (HL.Var resultId) (fsharpResizeArrayGetRaw (HL.Var sourceId) i),
-                                HL.Set(iId, HL.Op(IAdd W64, [i; intLit 1L])))),
-                        HL.Var resultId)))))
 
 and tryPatternTupleElements (pat: ParsedPattern) =
     match pat with
@@ -7739,65 +7595,6 @@ and parseBinding (value: obj) : Binding =
         IsFunction = isFunction
         IsMatchLambdaFunction = isMatchLambdaFunction
     }
-
-let sourceMemberNameFromFields fields =
-    [ "longDotId"; "longId"; "lid"; "id"; "memberName"; "fieldName"; "name" ]
-    |> List.tryPick (fun fieldName ->
-        tryField fieldName fields
-        |> Option.bind (collectIdentTexts >> List.tryLast))
-    |> Option.orElseWith (fun () ->
-        fields
-        |> List.rev
-        |> List.tryPick (fun (fieldName, value) ->
-            if fieldName.IndexOf("id", StringComparison.OrdinalIgnoreCase) >= 0 then
-                collectIdentTexts value |> List.tryLast
-            else
-                None))
-
-let rec sourceDottedPathParts expr =
-    if isNull expr || isPrimitiveLike expr || not (isUnion expr) then
-        None
-    else
-        let cached =
-            sourceDottedPathPartsCache.GetValue(
-                expr,
-                ConditionalWeakTable<obj, StringListOptionCache>.CreateValueCallback(fun expr ->
-                    { CachedTexts = computeSourceDottedPathParts expr }))
-        cached.CachedTexts
-
-and computeSourceDottedPathParts expr =
-    let cname, fields = unionCaseAndFields expr
-    match cname with
-        | "Paren"
-        | "Typed" ->
-            sourceDottedPathParts (firstExprField expr)
-        | "TypeApp" ->
-            tryField "expr" fields
-            |> Option.orElseWith (fun () -> exprChildFields expr |> List.tryHead |> Option.map snd)
-            |> Option.bind sourceDottedPathParts
-        | "Ident"
-        | "LongIdent" ->
-            collectIdentTexts expr
-            |> function
-               | [] -> None
-               | names -> Some names
-        | "DotGet" ->
-            let target =
-                tryField "expr" fields
-                |> Option.orElseWith (fun () -> exprChildFields expr |> List.tryHead |> Option.map snd)
-            let prop =
-                sourceMemberNameFromFields fields
-                |> Option.orElseWith (fun () -> collectIdentTexts expr |> List.tryLast)
-            match target |> Option.bind sourceDottedPathParts, prop with
-            | Some targetParts, Some propName -> Some(targetParts @ [propName])
-            | _ ->
-                collectIdentTexts expr
-                |> function
-                   | [] -> None
-                   | names -> Some names
-        | _ ->
-            None
-
 
 // ---------------------------------------------------------------------------------------
 // HIGHER-ORDER intrinsic emitters (List.map & co).
@@ -9311,7 +9108,6 @@ and lowerListMinMaxByValue (apply: Applier) intCmp floatCmp (source: LoweredExpr
                                             HL.Var resultId))))))))
         Shape = elemShape
     }
-
 
 /// Char.ToUpper / Char.ToLower (and their Invariant forms): ASCII-range case folding.
 /// Lifted out of the legacy front-end's local helpers so that both front-ends emit exactly the

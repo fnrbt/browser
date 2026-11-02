@@ -308,13 +308,8 @@ let fsharpAggregateCtorWithMask ctorName fieldIsRoot =
 let fsharpTupleNewWithMask elems fieldIsRoot =
     fsharpBuiltin (fsharpAggregateCtorWithMask "fsharp_tuple_new" fieldIsRoot) elems
 
-let fsharpTupleNew elems =
-    fsharpTupleNewWithMask elems (List.replicate (List.length elems) true)
-
 let fsharpListConsWithMask head tail headIsRoot =
     fsharpBuiltin (fsharpAggregateCtorWithMask "fsharp_list_cons" [ headIsRoot; true ]) [ head; tail ]
-
-let fsharpListCons head tail = fsharpListConsWithMask head tail true
 
 let fsharpArrayNewWithMask elems fieldIsRoot =
     fsharpBuiltin (fsharpAggregateCtorWithMask "fsharp_array_new" fieldIsRoot) elems

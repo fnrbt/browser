@@ -41,15 +41,6 @@ module HL = Js.IR.HighLang
 // Flag
 // ---------------------------------------------------------------------------
 
-/// The typed front-end is the default. JS_FSHARP_TYPED_FRONTEND=0 is the explicit opt-out that
-/// selects the legacy untyped front-end. Anything else that is set but is not a recognised
-/// on/off spelling is an error: a typo must not silently pick a front-end.
-let isEnabled () =
-    match Environment.GetEnvironmentVariable "JS_FSHARP_TYPED_FRONTEND" with
-    | null | "" | "1" | "true" | "TRUE" | "True" -> true
-    | "0" | "false" | "FALSE" | "False" -> false
-    | other -> failwithf "JS_FSHARP_TYPED_FRONTEND=%s is not recognised: use 1 (typed, the default) or 0 (legacy opt-out)" other
-
 /// The source paths of the corpus currently being compiled. Recorded by the legacy
 /// parse entry point so the typed front-end can re-run the checker over the same inputs.
 let mutable private sourcePaths: string list = []
@@ -3251,15 +3242,6 @@ and private topValueRead (env: Env) (v: FSharpMemberOrFunctionOrValue) (slot: in
 // declaration order. Only the shared DomNode uses the hidden-slot object model.
 // ---------------------------------------------------------------------------
 
-and private recordFieldsOf (e: FSharpExpr) (ty: FSharpType) =
-    if not ty.HasTypeDefinition then
-        unsupported "record type has no definition" e |> ignore
-    let ent = ty.TypeDefinition
-    if DomSchema.SharedContract.isSharedRecordType ent.CompiledName then
-        unsupported (sprintf "shared DOM record '%s' here (only construction, field get / set and identity are modelled)" ent.CompiledName) e |> ignore
-    let ent, withSlots, _, _ = recordLayoutOfType ty
-    ent, withSlots
-
 /// A record's (or class instance's) fields with their slots, plus the per-slot root flags in
 /// slot order - the GC mask. See `recordLayoutOfType`.
 and private recordLayoutOf (e: FSharpExpr) (ty: FSharpType) =
@@ -6219,4 +6201,3 @@ let topLevelInt64Constant (name: string) : int64 option =
             | Const((:? int64 as value), _) -> Some value
             | _ -> None
         else None)
-
