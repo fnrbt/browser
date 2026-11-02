@@ -5566,6 +5566,21 @@ let private testInlineElementWrapsAcrossLines () =
         | _ -> false, sprintf "%A" (List.ofSeq pieces)
     )
 
+let private testGridEmptyAutoColumnIsEmpty () =
+    test "grid: an auto column with no items has no width" (fun () ->
+        // BBC's play-icon label: float: left; display: grid; grid-template-columns: auto auto with
+        // one item; the empty column was 100px and pushed the headline after it to the right.
+        let html = """<html><head><style>body { margin: 0; }
+            .f { float: left; display: grid; grid-template-columns: auto auto; }
+            </style></head><body><div class="f" id="f"><span style="display: block; width: 20px; height: 20px"></span></div>text</body></html>"""
+        let root = layoutFor html 800.0
+        let rec find (id: string) (b: Browser.IncrementalLayout.MLayoutBox) : Browser.IncrementalLayout.MLayoutBox option =
+            if b.attrs.TryFind "id" = Some id then Some b else b.children |> List.tryPick (find id)
+        match find "f" root with
+        | Some f -> f.width = 20.0, sprintf "float width=%.1f" f.width
+        | None -> false, "box not found"
+    )
+
 let private testSvgGroupClipPathIsRestored () =
     test "paint: an SVG <g clip-path> restores its clip" (fun () ->
         // Wikipedia's wordmark: <g clip-path="url(#a)"> ... <defs><clipPath id="a">...</clipPath></defs>
@@ -8110,6 +8125,7 @@ let runAll () =
     testNoBreakSpaceInASpanIsNotCollapsible()
     testBrSurvivesTableCellRelayout()
     testInlineElementWrapsAcrossLines()
+    testGridEmptyAutoColumnIsEmpty()
     testRealTableDeepInsideDoesNotTableTheAncestors()
     testFlexFractionSizesShrinkToFitRow()
     testSvgTitleEndTagCloses()

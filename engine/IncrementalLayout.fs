@@ -2888,7 +2888,10 @@ let rec private layoutNodeInContext
                                                   | None -> i % numCols + 1
                                     itemCol - 1 = col)
                                 |> List.map (fun (_, c) -> c.width)
-                                |> (fun ws -> if ws.IsEmpty then 100.0 else List.max ws)
+                                // An auto column with no items is empty (0), not 100px: BBC's play-icon
+                                // label (a float, grid-template-columns: auto auto, the second column
+                                // empty) pushed the headline after it 100px to the right.
+                                |> (fun ws -> if ws.IsEmpty then 0.0 else List.max ws)
                             else w)
 
                     // Re-layout subgrid children: now that we know this grid's column widths,
