@@ -5158,6 +5158,21 @@ let private testLineFitsItsOwnMeasuredWidth () =
         lines.Length = 1 && narrow.Length = 2, sprintf "lines=%d (avail %.15f, sum %.15f) narrow=%d" lines.Length avail sum narrow.Length
     )
 
+let private testImageTakesTheCurrentOpacity () =
+    test "renderer: an image draws under the current opacity (nothing at 0, filtered below 1)" (fun () ->
+        // GitHub's hero: <div style="opacity:0"> around an <img> (waiting for a fade-in) showed the image.
+        let fb = Framebuffer.create 4 4 Color.red
+        let under op =
+            Browser.RendererBackend.translate
+                [ Browser.DrawOp.Save; Browser.DrawOp.SetOpacity op; Browser.DrawOp.DrawImage(0.0, 0.0, 4.0, 4.0, fb); Browser.DrawOp.Restore ]
+        let isImage c = match c with Rbt.Renderer.Cmd.DrawImage _ -> true | _ -> false
+        let isFiltered c = match c with Rbt.Renderer.Cmd.Filtered (_, inner) -> inner |> List.exists isImage | _ -> false
+        let hidden, half, full = under 0.0, under 0.5, under 1.0
+        (not (List.exists isImage hidden) && not (List.exists isFiltered hidden)
+         && List.exists isFiltered half && List.exists isImage full),
+        sprintf "hidden=%A half=%A full=%A" (List.length hidden) (List.length half) (List.length full)
+    )
+
 let private testSvgGroupClipPathIsRestored () =
     test "paint: an SVG <g clip-path> restores its clip" (fun () ->
         // Wikipedia's wordmark: <g clip-path="url(#a)"> ... <defs><clipPath id="a">...</clipPath></defs>
@@ -7682,6 +7697,7 @@ let runAll () =
     testRootFontAndColorReachBody()
     testColumnFlexItemAlignedCenterIsFitContent()
     testLineFitsItsOwnMeasuredWidth()
+    testImageTakesTheCurrentOpacity()
     testRealTableDeepInsideDoesNotTableTheAncestors()
     testFlexFractionSizesShrinkToFitRow()
     testSvgTitleEndTagCloses()

@@ -215,6 +215,11 @@ let rec translate (ops: DrawOp list) : Rbt.Renderer.Cmd list =
         else cmds
 
     let emit cmd = (output()).Add(cmd)
+    // An image under the current opacity: nothing at 0, an opacity filter below 1.
+    let emitImage cmd =
+        if state.Opacity <= 0.0 then ()
+        elif state.Opacity < 1.0 then emit (Rbt.Renderer.Cmd.Filtered([ R.OpacityFilter state.Opacity ], [ cmd ]))
+        else emit cmd
 
     for op in ops do
         match op with
@@ -469,20 +474,22 @@ let rec translate (ops: DrawOp list) : Rbt.Renderer.Cmd list =
             state.FontWeight <- weight
             state.FontItalic <- italic
 
+        // Images take the current opacity like every colour does: an <img> inside an opacity: 0
+        // element (GitHub's hero before its fade-in) was drawn at full strength.
         | DrawOp.DrawImage(x, y, w, h, fb) ->
             let srcRect = R.rect 0.0 0.0 (float fb.W) (float fb.H)
             let dstRect = R.rect x y w h
-            emit (Rbt.Renderer.Cmd.DrawImage(fb, srcRect, dstRect, true))
+            emitImage (Rbt.Renderer.Cmd.DrawImage(fb, srcRect, dstRect, true))
 
         | DrawOp.DrawImageNearest(x, y, w, h, fb) ->
             let srcRect = R.rect 0.0 0.0 (float fb.W) (float fb.H)
             let dstRect = R.rect x y w h
-            emit (Rbt.Renderer.Cmd.DrawImage(fb, srcRect, dstRect, false))
+            emitImage (Rbt.Renderer.Cmd.DrawImage(fb, srcRect, dstRect, false))
 
         | DrawOp.DrawImageRegion(dx, dy, dw, dh, sx, sy, sw, sh, fb) ->
             let srcRect = R.rect sx sy sw sh
             let dstRect = R.rect dx dy dw dh
-            emit (Rbt.Renderer.Cmd.DrawImage(fb, srcRect, dstRect, true))
+            emitImage (Rbt.Renderer.Cmd.DrawImage(fb, srcRect, dstRect, true))
 
         | DrawBoxShadow(x, y, w, h, offsetX, offsetY, blur, spread, color, inset, radius) ->
             let c = toColor color
