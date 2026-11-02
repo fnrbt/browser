@@ -6637,6 +6637,12 @@ let rec baseMatches (elem: Element) (selector: Selector) : bool =
         | CssParser.Not inners ->
             // :not(list) matches when the base matches and none of the inner selectors match
             baseMatches elem baseSelector && not (inners |> List.exists (baseMatches elem))
+        | CssParser.Is inners
+        | CssParser.Where inners ->
+            // :is(list) / :where(list) match when one of the inner selectors does, by the same
+            // rules as everywhere here. Matching the base alone made :is(.dark .x)::after match
+            // every element and give each one a box.
+            baseMatches elem baseSelector && (inners |> List.exists (baseMatches elem))
         | _ ->
             // Structural pseudo-classes: match the base and let the pseudo-class be lenient
             baseMatches elem baseSelector
