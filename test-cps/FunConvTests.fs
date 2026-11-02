@@ -182,7 +182,7 @@ let private testNamedCallThroughCapturedClosureOfReceiverFunction () =
         "a named call to a receiver-taking function through a captured closure uses the JS closure protocol"
         (callee.Conv = { HasThis = true; HasEnv = true }
          && text.Contains "js_closure_call"
-         && not (text.Contains "plain_closure_call")
+         && not (text.Contains "internal_closure_call")
          && lowText.Contains "JsCallIndirect")
 
 let private testNamedCallThroughCapturedClosureOfPlainFunction () =
@@ -192,7 +192,7 @@ let private testNamedCallThroughCapturedClosureOfPlainFunction () =
     expect
         "a named call to a plain function through a captured closure uses the plain closure protocol"
         (callee.Conv = { HasThis = false; HasEnv = true }
-         && text.Contains "plain_closure_call"
+         && text.Contains "internal_closure_call"
          && not (text.Contains "js_closure_call")
          && lowText.Contains "CallIndirect"
          && not (lowText.Contains "JsCallIndirect"))
@@ -216,11 +216,12 @@ let private testUnknownCalleeUsesThePlainClosureProtocol () =
             match closureCallArgs contBody with
             | Some n -> Some n
             | None -> closureCallArgs body
+        | L.LInternalClosureCall(_, _, args, _) -> Some args.Length
         | L.LLetVal(_, _, body) | L.LLetPrim(_, _, _, body) -> closureCallArgs body
         | _ -> None
     expect
         "a call through a function-typed variable uses the one plain closure protocol"
-        (text.Contains "plain_closure_call"
+        (text.Contains "internal_closure_call"
          && closureCallArgs (linearFun apply linear).Body = Some 1
          && lowText.Contains "CallIndirect"
          && not (lowText.Contains "JsCallIndirect"))
