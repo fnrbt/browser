@@ -2701,9 +2701,13 @@ let rec private layoutNodeInContext
                     // Re-layout subgrid children: now that we know this grid's column widths,
                     // any child that is display:grid + SubgridColumns/SubgridRows needs to be
                     // re-laid-out with these tracks injected via module-level state.
+                    // Re-layouts below need the item's DOM node; a ::before / ::after box has none and
+                    // keeps the layout it has (a lookup by nodeId threw on MDN and GitHub).
+                    let isDomChild (b: MLayoutBox) = nodeChildren |> List.exists (fun c -> c.id = b.nodeId)
                     let childList =
                         childList |> List.mapi (fun idx childBox ->
-                            if (childBox.style.Display = Grid || childBox.style.Display = InlineGrid) && childBox.style.SubgridColumns then
+                            if (childBox.style.Display = Grid || childBox.style.Display = InlineGrid) && childBox.style.SubgridColumns
+                               && isDomChild childBox then
                                 let prevParentCols = parentGridColumns
                                 let prevParentRows = parentGridRows
                                 let prevParentGap = parentGridGap
@@ -2827,7 +2831,7 @@ let rec private layoutNodeInContext
                         // Re-layout child to the cell width only when stretching (the default)
                         // and the width actually changed. Non-stretch items keep their size.
                         let childBox =
-                            if itemJustify = AlignStretch && abs (spanWidth - childBox.width) > 1.0 then
+                            if itemJustify = AlignStretch && abs (spanWidth - childBox.width) > 1.0 && isDomChild childBox then
                                 let childNode = nodeChildren |> List.find (fun c -> c.id = childBox.nodeId)
                                 // Must include current element in ancestors so descendant selectors
                                 // (e.g. .grid-areas .sidebar) match during re-layout
@@ -2928,7 +2932,7 @@ let rec private layoutNodeInContext
                             let result = ResizeArray<MLayoutBox>()
                             for (idx, item) in positionedItems |> Seq.indexed do
                                 let childBox = childList.[idx]
-                                if (childBox.style.Display = Grid || childBox.style.Display = InlineGrid) && childBox.style.SubgridRows && rowHeights.Count > 0 then
+                                if (childBox.style.Display = Grid || childBox.style.Display = InlineGrid) && childBox.style.SubgridRows && rowHeights.Count > 0 && isDomChild childBox then
                                     let (_, _, rowStart, rowSpan) = gridPositions.[idx]
                                     let rowIdx = rowStart - 1
                                     let endRow = min (rowIdx + rowSpan) rowHeights.Count
