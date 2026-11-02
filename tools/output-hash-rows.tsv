@@ -1,0 +1,6 @@
+setConstructorBench	1	experiments/fcs-renderer/src/FSharpSetConstructorBench.fs
+reprRecordBench	1	experiments/fcs-renderer/src/FSharpReprBench.fs
+eqRecordBench	1	experiments/fcs-renderer/src/FSharpExactBench.fs
+stringOpsBench	1	experiments/fcs-renderer/src/FSharpLibraryOpsBench.fs
+tryWithFailwithBench	1	experiments/fcs-renderer/src/FSharpTypedConstructsBench.fs
+textLayoutBench	1	engine/Engine.fsproj experiments/fcs-renderer/src/FSharpTextLayoutBench.fs

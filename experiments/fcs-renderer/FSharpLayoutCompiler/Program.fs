@@ -639,10 +639,6 @@ let private countLowExpr (expr: LowIR.Expr) =
         | LowIR.LetJsArgsBase(_, body)
         | LowIR.PushCatch(_, body)
         | LowIR.PopCatch body
-        | LowIR.LetJsPropGet(_, _, _, body)
-        | LowIR.LetJsPropGetDyn(_, _, _, body)
-        | LowIR.JsPropSet(_, _, _, body)
-        | LowIR.JsPropSetDyn(_, _, _, body)
         | LowIR.LetJsArrayGet(_, _, _, body)
         | LowIR.JsArraySet(_, _, _, body)
         | LowIR.LetJsNewArray(_, _, body)
@@ -809,10 +805,6 @@ let private countLowBuiltinsAndCallsExpr (expr: LowIR.Expr) =
         | LowIR.LetJsArgsBase(_, body)
         | LowIR.PushCatch(_, body)
         | LowIR.PopCatch body
-        | LowIR.LetJsPropGet(_, _, _, body)
-        | LowIR.LetJsPropGetDyn(_, _, _, body)
-        | LowIR.JsPropSet(_, _, _, body)
-        | LowIR.JsPropSetDyn(_, _, _, body)
         | LowIR.LetJsArrayGet(_, _, _, body)
         | LowIR.JsArraySet(_, _, _, body)
         | LowIR.LetJsNewArray(_, _, body)

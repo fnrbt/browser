@@ -15,8 +15,8 @@ compiler/IR/HLUniquify.fs 15 36
 compiler/IR/HighLang.fs 194 136
 compiler/IR/Ident.fs 0 0
 compiler/IR/Linearity.fs 9 98
-compiler/IR/LowIR.fs 16 97
-compiler/IR/LowIROptimize.fs 153 515
+compiler/IR/LowIR.fs 16 69
+compiler/IR/LowIROptimize.fs 153 365
 compiler/IR/LowerToLowIR.fs 26 193
 compiler/IR/Pipeline.fs 0 6
 compiler/IR/RuntimeContextLayout.fs 0 0
@@ -25,4 +25,4 @@ compiler/IR/SemanticDomains.fs 3 3
 compiler/IR/StructLayout.fs 4 0
 compiler/IR/Types.fs 2 20
 compiler/CodeGen/JitConvention.fs 0 0
-compiler/CodeGen/LowCodeGen.fs 85 630
+compiler/CodeGen/LowCodeGen.fs 85 528
