@@ -5109,6 +5109,22 @@ let private testRootFontAndColorReachBody () =
         | _ -> false, "p not found"
     )
 
+let private testLineFitsItsOwnMeasuredWidth () =
+    test "line breaking: words fit a width a few ulps under their measured sum" (fun () ->
+        // react.dev's "API Reference" (Optimistic Text bold): 30.26 + 3.6805 + 84.745, handed back by a
+        // max-content box minus its padding, a few ulps short: it broke onto two lines.
+        let words = [ 30.26; 84.745 ]
+        let items =
+            words |> List.mapi (fun i w ->
+                let it = Browser.TextLayout.breakItem w 12.0 4.0 i
+                if i > 0 then { it with LeadingSpace = 3.6805 } else it)
+        let sum = 30.26 + 3.6805 + 84.745
+        let avail = (sum + 48.0) - 24.0 - 24.0 - 1e-12
+        let lines = Browser.TextLayout.breakIntoLines items (fun _ _ -> (avail, 0.0)) (fun _ -> None) 0.0
+        let narrow = Browser.TextLayout.breakIntoLines items (fun _ _ -> (sum - 0.5, 0.0)) (fun _ -> None) 0.0
+        lines.Length = 1 && narrow.Length = 2, sprintf "lines=%d (avail %.15f, sum %.15f) narrow=%d" lines.Length avail sum narrow.Length
+    )
+
 let private testSvgGroupClipPathIsRestored () =
     test "paint: an SVG <g clip-path> restores its clip" (fun () ->
         // Wikipedia's wordmark: <g clip-path="url(#a)"> ... <defs><clipPath id="a">...</clipPath></defs>
@@ -7631,6 +7647,7 @@ let runAll () =
     testInheritedEmFontSizeDoesNotCompound()
     testTransparentBorderColorDrawsNothing()
     testRootFontAndColorReachBody()
+    testLineFitsItsOwnMeasuredWidth()
     testRealTableDeepInsideDoesNotTableTheAncestors()
     testFlexFractionSizesShrinkToFitRow()
     testSvgTitleEndTagCloses()
