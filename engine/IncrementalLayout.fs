@@ -2251,9 +2251,28 @@ let rec private layoutNodeInContext
                         let clampedItems =
                             if n = 0 then []
                             elif containerMainSize >= 50000.0 then
-                                // Shrink-to-fit / intrinsic measurement: items take their hypothetical
-                                // main size (basis clamped by min/max); no growing into the sentinel.
-                                arr |> Array.map (fun (c,_,_,b,mn,mx) -> (c, max mn (min mx b))) |> Array.toList
+                                // Shrink-to-fit / intrinsic measurement (CSS Flexbox §9.9.1, intrinsic main
+                                // sizes): an item whose flex base size is below its max-content contribution
+                                // wants a flex fraction (the difference over its flex-grow, floored at 1); the
+                                // largest one sizes every flexible item, so four flex:1 1 0% slots all get the
+                                // widest one's width. A 0% basis is 0 even against an indefinite size. Items
+                                // with no such wish keep their hypothetical size, as before.
+                                let contribution (c: MLayoutBox) = if isRow then c.width else c.height
+                                let flexBase (c: MLayoutBox) (b: float) =
+                                    match c.style.FlexBasis, c.style.FlexBasisPercent with
+                                    | Some px, _ -> px
+                                    | None, Some pct when pct = 0.0 -> 0.0
+                                    | _ -> b
+                                let fractions =
+                                    arr |> Array.map (fun (c, g, _, b, mn, mx) ->
+                                        let wanted = max mn (min mx (contribution c)) - flexBase c b
+                                        if g > 0.0 && wanted > 0.0 then wanted / max 1.0 g else 0.0)
+                                let chosen = if fractions.Length = 0 then 0.0 else Array.max fractions
+                                arr
+                                |> Array.map (fun (c, g, _, b, mn, mx) ->
+                                    if chosen > 0.0 && g > 0.0 then (c, max mn (min mx (flexBase c b + chosen * g)))
+                                    else (c, max mn (min mx b)))
+                                |> Array.toList
                             else
                                 let hyp b mn mx = max mn (min mx b)
                                 let sumHyp = arr |> Array.sumBy (fun (_,_,_,b,mn,mx) -> hyp b mn mx)

@@ -5001,6 +5001,27 @@ let private testSvgTitleEndTagCloses () =
         | _ -> false, "title or p not found"
     )
 
+let private testFlexFractionSizesShrinkToFitRow () =
+    test "flex fraction: flex:1 1 0% items in a shrink-to-fit row each get the widest one's width" (fun () ->
+        // react.dev's nav: four flex:1 1 0% slots holding Learn / Reference / Community / Blog.
+        let html = """<html><head><style>body { margin: 0; font-family: sans-serif; font-size: 16px; }
+            .row { display: inline-flex; } .slot { display: flex; flex: 1 1 0%; } .slot a { padding: 0 8px; white-space: nowrap; }
+            </style></head><body><div class="row"><div class="slot"><a>Learn</a></div><div class="slot"><a>Reference</a></div><div class="slot"><a>Community</a></div><div class="slot"><a>Blog</a></div></div></body></html>"""
+        let root = layoutFor html 1000.0
+        let slots = ResizeArray<float * float>()
+        let rec collect (originX: float) (b: Browser.IncrementalLayout.MLayoutBox) =
+            let x = originX + b.x
+            if b.attrs.TryFind "class" = Some "slot" then slots.Add((x, b.width))
+            for c in b.children do collect x c
+        collect 0.0 root
+        let widths = slots |> Seq.map snd |> List.ofSeq
+        let community = Browser.TextMetrics.measureTextForStyle { Browser.Style.Style.defaults with FontSize = 16.0; FontFamily = [ "sans-serif" ] } "Community" + 16.0
+        let equal = widths.Length = 4 && (widths |> List.forall (fun w -> abs (w - widths.Head) < 0.5))
+        let separate = slots |> Seq.pairwise |> Seq.forall (fun ((x1, w1), (x2, _)) -> x2 >= x1 + w1 - 0.01)
+        equal && separate && widths.Head >= community - 0.5,
+        sprintf "slots=%A community=%.1f" (List.ofSeq slots) community
+    )
+
 let private testTabSizeAffectsPreservedWhitespace () =
     test "tab-size affects preserved whitespace width" (fun () ->
         let widthFor tabSize =
@@ -7509,6 +7530,7 @@ let runAll () =
     testTabSizeAffectsPreservedWhitespace()
     testInlineBoxesUseDrawnWidths()
     testHyphenPiecesHaveNoGap()
+    testFlexFractionSizesShrinkToFitRow()
     testSvgTitleEndTagCloses()
     testPercentWidthInIntrinsicMeasureIsAuto()
     testCssUrlRewriteSkipsStrings()
