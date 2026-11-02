@@ -559,31 +559,38 @@ let extractKeyframes (stylesheet: CssParser.StyleSheet) : Map<string, (float * C
 // ============================================================================
 
 /// Style cache for sharing identical Style records
+/// Identical computed styles are one object: the first Map seen with a given content is kept and
+/// handed back for every later equal one, with its Style. Boxes and the layout cache hold computed
+/// Maps for every element, and most of them are equal.
 type StyleCache = {
-    Cache: System.Collections.Generic.Dictionary<Map<string, Value> * Units.Context, Style.Style>
+    Cache: System.Collections.Generic.Dictionary<Map<string, Value> * Units.Context, Map<string, Value> * Style.Style>
     mutable Hits: int
     mutable Misses: int
 }
 
 let createStyleCache () : StyleCache =
     {
-        Cache = System.Collections.Generic.Dictionary<Map<string, Value> * Units.Context, Style.Style>()
+        Cache = System.Collections.Generic.Dictionary<Map<string, Value> * Units.Context, Map<string, Value> * Style.Style>()
         Hits = 0
         Misses = 0
     }
 
-/// Try to get a cached style, or compute and cache a new one
-let styleCacheGetOrAdd (cache: StyleCache) (ctx: Units.Context) (computed: Map<string, Value>) (compute: unit -> Style.Style) : Style.Style =
+/// The shared computed Map equal to `computed`, and its Style (computed on a miss).
+let styleCacheIntern (cache: StyleCache) (ctx: Units.Context) (computed: Map<string, Value>) (compute: unit -> Style.Style) : Map<string, Value> * Style.Style =
     let key = (computed, ctx)
     match cache.Cache.TryGetValue(key) with
-    | true, style ->
+    | true, shared ->
         cache.Hits <- cache.Hits + 1
-        style
+        shared
     | false, _ ->
         cache.Misses <- cache.Misses + 1
-        let style = compute()
-        cache.Cache.[key] <- style
-        style
+        let shared = (computed, compute ())
+        cache.Cache.[key] <- shared
+        shared
+
+/// Try to get a cached style, or compute and cache a new one
+let styleCacheGetOrAdd (cache: StyleCache) (ctx: Units.Context) (computed: Map<string, Value>) (compute: unit -> Style.Style) : Style.Style =
+    snd (styleCacheIntern cache ctx computed compute)
 
 /// Get cache statistics
 let styleCacheStats (cache: StyleCache) =
@@ -6416,8 +6423,8 @@ let computeElementStyleResolved (ctx: Units.Context) (stylesheet: StyleSheet) (e
 /// Compute style with caching for style sharing (reduces memory by deduplicating identical styles)
 let computeElementStyleCached (ctx: Units.Context) (stylesheet: StyleSheet) (elem: Element) (parentComputed: Map<string, Value>) (interactiveState: MutableDom.InteractiveState option) (siblingCtx: SiblingContext option) (matchCtx: MatchContext option) (cache: StyleCache) : Style.Style * Map<string, Value> =
     let computed = computeElementStyle ctx stylesheet elem parentComputed interactiveState siblingCtx matchCtx
-    let style = styleCacheGetOrAdd cache ctx computed (fun () -> valueToStyle ctx computed)
-    (style, computed)
+    let (shared, style) = styleCacheIntern cache ctx computed (fun () -> valueToStyle ctx computed)
+    (style, shared)
 
 /// Compute style with dirty tracking (only recomputes if element changed)
 let computeElementStyleTracked (ctx: Units.Context) (stylesheet: StyleSheet) (elem: Element) (parentComputed: Map<string, Value>) (interactiveState: MutableDom.InteractiveState option) (siblingCtx: SiblingContext option) (matchCtx: MatchContext option) (state: StyleState) (path: int list) : Style.Style * Map<string, Value> =
@@ -6440,9 +6447,9 @@ let computeElementStyleOptimized (ctx: Units.Context) (stylesheet: StyleSheet) (
         (style, Map.empty)
     | None ->
         let computed = computeElementStyle ctx stylesheet elem parentComputed interactiveState siblingCtx matchCtx
-        let style = styleCacheGetOrAdd cache ctx computed (fun () -> valueToStyle ctx computed)
+        let (shared, style) = styleCacheIntern cache ctx computed (fun () -> valueToStyle ctx computed)
         state.Update(key, style)
-        (style, computed)
+        (style, shared)
 
 /// Check if base selector matches element (ignoring pseudo-element part)
 /// Used for pseudo-element matching where we have no interactive state or match context.
@@ -6626,5 +6633,5 @@ let computeElementStyleIndexedResolved (ctx: Units.Context) (indexed: IndexedSty
 /// Compute style with indexed matching and style caching
 let computeElementStyleIndexedCached (ctx: Units.Context) (indexed: IndexedStylesheet) (elem: Element) (parentComputed: Map<string, Value>) (interactiveState: MutableDom.InteractiveState option) (siblingCtx: SiblingContext option) (matchCtx: MatchContext option) (cache: StyleCache) (containers: ContainerInfo list) : Style.Style * Map<string, Value> =
     let computed = computeElementStyleIndexed ctx indexed elem parentComputed interactiveState siblingCtx matchCtx containers
-    let style = styleCacheGetOrAdd cache ctx computed (fun () -> valueToStyle ctx computed)
-    (style, computed)
+    let (shared, style) = styleCacheIntern cache ctx computed (fun () -> valueToStyle ctx computed)
+    (style, shared)
