@@ -437,19 +437,6 @@ let tagInt64ForHiddenSlot value = tagIntForHiddenSlot W64 Signed value
 // Feature flags that select the packed-field instruction family. Default ON.
 // ---------------------------------------------------------------------------
 
-let private flagDefaultOn name =
-    match System.Environment.GetEnvironmentVariable(name: string) with
-    | "0" | "false" | "FALSE" -> false
-    | _ -> true
-
-let useFSharpFastPackedFieldBuiltins () = flagDefaultOn "JS_FSHARP_FAST_PACKED_FIELDS"
-let useFSharpImmediateNullaryUnions () = flagDefaultOn "JS_FSHARP_IMMEDIATE_NULLARY_UNIONS"
-let useFSharpFastPrivateRecordSmiFields () = flagDefaultOn "JS_FSHARP_FAST_PRIVATE_RECORD_SMI_FIELDS"
-let useFSharpUncheckedPrivateRecordSmiSet () = flagDefaultOn "JS_FSHARP_UNCHECKED_PRIVATE_RECORD_SMI_SET"
-let useFSharpUncheckedPrivateRecordSmiGet () = flagDefaultOn "JS_FSHARP_UNCHECKED_PRIVATE_RECORD_SMI_GET"
-let useFSharpPrivateUnionCaseTests () = flagDefaultOn "JS_FSHARP_PRIVATE_UNION_CASE_TESTS"
-let useFSharpFastListFields () = flagDefaultOn "JS_FSHARP_FAST_LIST_FIELDS"
-
 // ---------------------------------------------------------------------------
 // Packed (index-addressed) field access
 // ---------------------------------------------------------------------------
@@ -461,22 +448,13 @@ let arraySetRaw arrayExpr indexExpr valueExpr =
     javaScriptInteropBuiltin "arr_set" [ arrayExpr; tagInt64ForHiddenSlot indexExpr; valueExpr ]
 
 let fsharpPackedFieldGet value index =
-    if useFSharpFastPackedFieldBuiltins () then
-        fsharpFieldGet HL.FSharpPrivateImmutableFieldGetUnchecked value index
-    else
-        arrayGetRaw value (intLit index)
+    fsharpFieldGet HL.FSharpPrivateImmutableFieldGetUnchecked value index
 
 let fsharpPackedFieldGetSmi value index =
-    if useFSharpFastPackedFieldBuiltins () then
-        fsharpFieldGet HL.FSharpPrivateImmutableFieldGetSmi value index
-    else
-        arrayGetRaw value (intLit index)
+    fsharpFieldGet HL.FSharpPrivateImmutableFieldGetSmi value index
 
 let fsharpPackedFieldSet value index storedValue =
-    if useFSharpFastPackedFieldBuiltins () then
-        fsharpFieldSet HL.FSharpPrivateFieldSetUnchecked value index storedValue
-    else
-        arraySetRaw value (intLit index) storedValue
+    fsharpFieldSet HL.FSharpPrivateFieldSetUnchecked value index storedValue
 
 // ---------------------------------------------------------------------------
 // Compact unions (every ordinary F# DU) and F# lists.
@@ -484,9 +462,7 @@ let fsharpPackedFieldSet value index storedValue =
 // ---------------------------------------------------------------------------
 
 let compactUnionTag value =
-    if useFSharpFastPackedFieldBuiltins () then call "fsharp_private_union_tag" [ value ]
-    elif useFSharpImmediateNullaryUnions () then call "fsharp_union_tag" [ value ]
-    else fsharpPackedFieldGetSmi value 0L
+    call "fsharp_private_union_tag" [ value ]
 
 let compactUnionField value index = fsharpPackedFieldGet value (int64 index + 1L)
 
@@ -546,11 +522,7 @@ let listIsConsRaw listValue = HL.Op(ICmp(W64, Ne), [ listValue; listNilValue ])
 // Length. Both front-ends need these and neither should own a private copy.
 // ---------------------------------------------------------------------------
 
-let private useFSharpUncheckedStringBuiltins () = flagDefaultOn "JS_FSHARP_UNCHECKED_STRING_BUILTINS"
-
-let fsharpStringScalarBoundsMode () =
-    if useFSharpUncheckedStringBuiltins () then BuiltinMetadata.StringUncheckedBounds
-    else BuiltinMetadata.StringCheckedBounds
+let fsharpStringScalarBoundsMode () = BuiltinMetadata.StringUncheckedBounds
 
 let fsharpStringLengthBuiltinName () =
     BuiltinMetadata.fSharpStringLengthBuiltinName (fsharpStringScalarBoundsMode ())
@@ -639,10 +611,7 @@ let compactRecordFieldGet fieldShape fieldIsMutable receiver index =
             match fieldShape with
             | IntValue _ ->
                 if not fieldIsMutable then HL.FSharpPrivateImmutableFieldGetSmi
-                elif useFSharpFastPrivateRecordSmiFields () then
-                    if useFSharpUncheckedPrivateRecordSmiGet () then HL.FSharpPrivateFieldGetSmiUnchecked
-                    else HL.FSharpPrivateFieldGetSmi
-                else HL.FSharpCompactFieldGetSmi
+                else HL.FSharpPrivateFieldGetSmiUnchecked
             | _ ->
                 if aggregateSlotIsGcRoot fieldShape then HL.FSharpPrivateImmutableFieldGet
                 else HL.FSharpPrivateImmutableFieldGetUnchecked
@@ -658,10 +627,7 @@ let compactRecordFieldSet fieldShape receiver index storedValue =
         else
             match fieldShape with
             | IntValue _ ->
-                if useFSharpFastPrivateRecordSmiFields () then
-                    if useFSharpUncheckedPrivateRecordSmiSet () then HL.FSharpPrivateFieldSetSmiUnchecked
-                    else HL.FSharpPrivateFieldSetSmi
-                else HL.FSharpCompactFieldSetSmi
+                HL.FSharpPrivateFieldSetSmiUnchecked
             | _ -> HL.FSharpPrivateFieldSetUnchecked
     fsharpFieldSet op receiver index storedValue
 
@@ -683,12 +649,10 @@ let compactRecordFieldSet fieldShape receiver index storedValue =
 // RawFloat64Value therefore also requires the raw-float intrinsics (already default-on).
 // ---------------------------------------------------------------------------
 
-let useFSharpInlineFloatRecordSlots () = flagDefaultOn "JS_FSHARP_INLINE_F64_SLOTS"
-
 /// Does a field of this shape take the inline two-slot raw-f64 representation?
 let compactRecordFieldIsInlineFloat fieldShape =
     match fieldShape with
-    | RawFloat64Value -> useFSharpInlineFloatRecordSlots ()
+    | RawFloat64Value -> true
     | _ -> false
 
 /// Does a field of this shape occupy TWO raw slots (low half, then high half)? An inline f64,

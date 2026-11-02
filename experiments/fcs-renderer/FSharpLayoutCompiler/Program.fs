@@ -3,14 +3,9 @@ module FSharpLayoutCompiler.Program
 open System
 open System.Collections
 open System.IO
-open System.Reflection
 open System.Runtime.CompilerServices
 open System.Runtime.InteropServices
 open System.Xml.Linq
-open Microsoft.FSharp.Reflection
-open FSharp.Compiler.CodeAnalysis
-open FSharp.Compiler.Syntax
-open FSharp.Compiler.Text
 open Rbt.Renderer
 open Js.Asm.Backend
 open Js.Asm.BackendInterface
@@ -481,7 +476,6 @@ let private expandFSharpInputPaths paths =
 /// front-end checks and lowers.
 let private setFSharpSources paths =
     TypedLower.setSourcePaths (expandFSharpInputPaths paths)
-    TypedLower.rawFloatEnabled <- useFSharpRawFloatIntrinsics
 
 /// The entry-based front door: `entryName args` over the corpus `setFSharpSources` recorded.
 let private buildHighLangEntry entryName args =
@@ -520,7 +514,6 @@ let private documentWorldSemanticValidationOptions : HL.SemanticValidationOption
 
 let private buildTypedWholeFile (input: string) (entryName: string) (args: HL.Expr list) (allowJavaScript: bool) : HL.Module =
     TypedLower.setSourcePaths [ Path.GetFullPath input ]
-    TypedLower.rawFloatEnabled <- useFSharpRawFloatIntrinsics
     let module' = HighLangOptimize.optimizeModule { Main = TypedLower.buildEntryMain entryName args }
     let context = sprintf "entry:%s" entryName
     if allowJavaScript then { module' with Main = HL.requireSemantics documentWorldSemanticValidationOptions context module'.Main }
@@ -5034,55 +5027,41 @@ let sourceNot (value: bool) =
     0
 
 let private checkFSharpEquality () =
-    let oldRawEnv = Environment.GetEnvironmentVariable("JS_FSHARP_RAW_FLOAT_INTRINSICS")
     let tupleValue shape suffix =
         {
             Expr = HL.Var(sourceIdent ("__fsharp_eq_" + suffix))
             Shape = TupleValue [StringValue; shape]
         }
-    try
-        Environment.SetEnvironmentVariable("JS_FSHARP_RAW_FLOAT_INTRINSICS", "0")
-        let taggedTupleEq = eqExpr (tupleValue FloatValue "tagged_left") (tupleValue FloatValue "tagged_right")
-        requireFSharpEquality
-            (match taggedTupleEq with | HL.IfRawBool _ -> true | _ -> false)
-            "tagged tuple equality must lower structurally, not as raw pointer equality"
-        requireFSharpEquality
-            (exprContains (isBuiltinNamed "str_eq") taggedTupleEq)
-            "tagged tuple string fields must use string equality"
+    let rawTupleEq = eqExpr (tupleValue RawFloat64Value "raw_left") (tupleValue RawFloat64Value "raw_right")
+    requireFSharpEquality
+        (match rawTupleEq with | HL.IfRawBool _ -> true | _ -> false)
+        "raw tuple equality must lower structurally, not as raw pointer equality"
+    requireFSharpEquality
+        (exprContains (isBuiltinNamed "str_eq") rawTupleEq)
+        "raw tuple string fields must use string equality"
+    requireFSharpEquality
+        (exprContains (function | HL.FSharpOp(HL.FSharpFloatCompare Eq, _) -> true | _ -> false) rawTupleEq)
+        "tuple raw float fields must preserve typed F# float comparison semantics"
 
-        Environment.SetEnvironmentVariable("JS_FSHARP_RAW_FLOAT_INTRINSICS", "1")
-        let rawTupleEq = eqExpr (tupleValue RawFloat64Value "raw_left") (tupleValue RawFloat64Value "raw_right")
-        requireFSharpEquality
-            (match rawTupleEq with | HL.IfRawBool _ -> true | _ -> false)
-            "raw tuple equality must lower structurally, not as raw pointer equality"
-        requireFSharpEquality
-            (exprContains (isBuiltinNamed "str_eq") rawTupleEq)
-            "raw tuple string fields must use string equality"
-        requireFSharpEquality
-            (exprContains (function | HL.FSharpOp(HL.FSharpFloatCompare Eq, _) -> true | _ -> false) rawTupleEq)
-            "tuple raw float fields must preserve typed F# float comparison semantics"
+    let signedLeft =
+        { Expr = HL.Var(sourceIdent "__fsharp_eq_signed_left"); Shape = signedInt32Shape }
+    let signedRight =
+        { Expr = HL.Var(sourceIdent "__fsharp_eq_signed_right"); Shape = signedInt32Shape }
+    let unsignedLeft =
+        { Expr = HL.Var(sourceIdent "__fsharp_eq_unsigned_left"); Shape = unsignedInt32Shape }
+    let unsignedRight =
+        { Expr = HL.Var(sourceIdent "__fsharp_eq_unsigned_right"); Shape = unsignedInt32Shape }
 
-        let signedLeft =
-            { Expr = HL.Var(sourceIdent "__fsharp_eq_signed_left"); Shape = signedInt32Shape }
-        let signedRight =
-            { Expr = HL.Var(sourceIdent "__fsharp_eq_signed_right"); Shape = signedInt32Shape }
-        let unsignedLeft =
-            { Expr = HL.Var(sourceIdent "__fsharp_eq_unsigned_left"); Shape = unsignedInt32Shape }
-        let unsignedRight =
-            { Expr = HL.Var(sourceIdent "__fsharp_eq_unsigned_right"); Shape = unsignedInt32Shape }
+    requireFSharpIntCompare W32 false Eq (eqExpr signedLeft signedRight) "signed integer equality"
+    requireFSharpIntCompare W32 true Eq (eqExpr unsignedLeft unsignedRight) "unsigned integer equality"
 
-        requireFSharpIntCompare W32 false Eq (eqExpr signedLeft signedRight) "signed integer equality"
-        requireFSharpIntCompare W32 true Eq (eqExpr unsignedLeft unsignedRight) "unsigned integer equality"
-
-        let signedInequality = neqExpr signedLeft signedRight
-        requireFSharpEquality
-            (exprContains (function | HL.FSharpOp(HL.FSharpBoolUnary HL.BoolNot, _) -> true | _ -> false) signedInequality)
-            "integer inequality must preserve explicit F# bool negation semantics"
-        requireFSharpEquality
-            (exprContains (function | HL.FSharpOp(HL.FSharpIntCompare(W32, false, Eq), _) -> true | _ -> false) signedInequality)
-            "integer inequality must preserve typed F# equality comparison semantics"
-    finally
-        Environment.SetEnvironmentVariable("JS_FSHARP_RAW_FLOAT_INTRINSICS", oldRawEnv)
+    let signedInequality = neqExpr signedLeft signedRight
+    requireFSharpEquality
+        (exprContains (function | HL.FSharpOp(HL.FSharpBoolUnary HL.BoolNot, _) -> true | _ -> false) signedInequality)
+        "integer inequality must preserve explicit F# bool negation semantics"
+    requireFSharpEquality
+        (exprContains (function | HL.FSharpOp(HL.FSharpIntCompare(W32, false, Eq), _) -> true | _ -> false) signedInequality)
+        "integer inequality must preserve typed F# equality comparison semantics"
 
     printfn "fsharp-equality=ok"
     0
@@ -5116,223 +5095,171 @@ let private requireFSharpFloat condition message =
         failwithf "F# float check failed: %s" message
 
 let private checkFSharpFloatOps () =
-    let oldRawEnv = Environment.GetEnvironmentVariable("JS_FSHARP_RAW_FLOAT_INTRINSICS")
-    let rawChecks () =
-        Environment.SetEnvironmentVariable("JS_FSHARP_RAW_FLOAT_INTRINSICS", "1")
-        let rawValue =
-            {
-                Expr = HL.Var(sourceIdent "__fsharp_float_value")
-                Shape = RawFloat64Value
-            }
-        let intValue =
-            {
-                Expr = HL.Var(sourceIdent "__fsharp_int_value")
-                Shape = int32Shape
-            }
-        let intToFloat = toRawFloat64Value intValue
-        requireFSharpFloat
-            (exprContains (function | HL.FSharpOp(HL.FSharpIntToFloat64(W32, false), _) -> true | _ -> false) intToFloat)
-            "typed int-to-float conversion must preserve F# conversion semantics in HighLang"
-        requireFSharpFloat
-            (not (exprContains (function | HL.Intrinsic(FloatFromInt, _) -> true | _ -> false) intToFloat))
-            "typed int-to-float conversion must not emit frontend FloatFromInt directly"
+    let rawValue =
+        {
+            Expr = HL.Var(sourceIdent "__fsharp_float_value")
+            Shape = RawFloat64Value
+        }
+    let intValue =
+        {
+            Expr = HL.Var(sourceIdent "__fsharp_int_value")
+            Shape = int32Shape
+        }
+    let intToFloat = toRawFloat64Value intValue
+    requireFSharpFloat
+        (exprContains (function | HL.FSharpOp(HL.FSharpIntToFloat64(W32, false), _) -> true | _ -> false) intToFloat)
+        "typed int-to-float conversion must preserve F# conversion semantics in HighLang"
+    requireFSharpFloat
+        (not (exprContains (function | HL.Intrinsic(FloatFromInt, _) -> true | _ -> false) intToFloat))
+        "typed int-to-float conversion must not emit frontend FloatFromInt directly"
 
-        let negated = numericUnaryNeg rawValue
-        requireFSharpFloat (negated.Shape = RawFloat64Value) "raw float unary negation must preserve RawFloat64Value shape"
-        requireFSharpFloat
-            (exprContains (function | HL.FSharpOp(HL.FSharpFloatUnary HL.FloatNeg, _) -> true | _ -> false) negated.Expr)
-            "raw float unary negation must preserve typed F# unary semantics in HighLang"
-        requireFSharpFloat
-            (not (exprContains (function | HL.Op(ISub _, _) -> true | _ -> false) negated.Expr))
-            "float unary negation must not lower through integer subtraction"
+    let negated = numericUnaryNeg rawValue
+    requireFSharpFloat (negated.Shape = RawFloat64Value) "raw float unary negation must preserve RawFloat64Value shape"
+    requireFSharpFloat
+        (exprContains (function | HL.FSharpOp(HL.FSharpFloatUnary HL.FloatNeg, _) -> true | _ -> false) negated.Expr)
+        "raw float unary negation must preserve typed F# unary semantics in HighLang"
+    requireFSharpFloat
+        (not (exprContains (function | HL.Op(ISub _, _) -> true | _ -> false) negated.Expr))
+        "float unary negation must not lower through integer subtraction"
 
-        let sum = numericBinary (IAdd W64) 0L [rawValue; rawValue]
-        requireFSharpFloat (sum.Shape = RawFloat64Value) "raw float addition must produce RawFloat64Value shape"
-        requireFSharpFloat
-            (exprContains (function | HL.FSharpOp(HL.FSharpFloatBinary HL.FloatAdd, _) -> true | _ -> false) sum.Expr)
-            "raw float addition must preserve typed F# float semantics in HighLang"
+    let sum = numericBinary (IAdd W64) 0L [rawValue; rawValue]
+    requireFSharpFloat (sum.Shape = RawFloat64Value) "raw float addition must produce RawFloat64Value shape"
+    requireFSharpFloat
+        (exprContains (function | HL.FSharpOp(HL.FSharpFloatBinary HL.FloatAdd, _) -> true | _ -> false) sum.Expr)
+        "raw float addition must preserve typed F# float semantics in HighLang"
 
-        let rem = numericBinary (IRem W64) 4L [rawValue; rawValue]
-        requireFSharpFloat (rem.Shape = RawFloat64Value) "raw float remainder must produce RawFloat64Value shape"
-        requireFSharpFloat
-            (exprContains (isBuiltinNamed "fsharp_float_arith") rem.Expr)
-            "raw float remainder must fall back to the tagged F# float helper instead of using an unrelated raw intrinsic"
-        requireFSharpFloat
-            (not (exprContains (function | HL.FSharpOp(HL.FSharpFloatBinary HL.FloatSub, _) -> true | _ -> false) rem.Expr))
-            "raw float remainder must not accidentally lower as subtraction"
+    let rem = numericBinary (IRem W64) 4L [rawValue; rawValue]
+    requireFSharpFloat (rem.Shape = RawFloat64Value) "raw float remainder must produce RawFloat64Value shape"
+    requireFSharpFloat
+        (exprContains (isBuiltinNamed "fsharp_float_arith") rem.Expr)
+        "raw float remainder must fall back to the tagged F# float helper instead of using an unrelated raw intrinsic"
+    requireFSharpFloat
+        (not (exprContains (function | HL.FSharpOp(HL.FSharpFloatBinary HL.FloatSub, _) -> true | _ -> false) rem.Expr))
+        "raw float remainder must not accidentally lower as subtraction"
 
-        for label, expected in [
-            ("abs", HL.FloatMathAbs)
-            ("asin", HL.FloatMathAsin)
-            ("acos", HL.FloatMathAcos)
-            ("atan", HL.FloatMathAtan)
-            ("floor", HL.FloatMathFloor)
-            ("ceil", HL.FloatMathCeil)
-        ] do
-            let lowered = lowerUnaryFloatMathValue expected rawValue
-            requireFSharpFloat
-                (lowered.Shape = RawFloat64Value)
-                (sprintf "raw float %s must preserve RawFloat64Value shape" label)
-            requireFSharpFloat
-                (exprContains (function | HL.FSharpOp(HL.FSharpFloatUnaryMath op, _) when op = expected -> true | _ -> false) lowered.Expr)
-                (sprintf "raw float %s must preserve typed F# float math semantics in HighLang" label)
+    for label, expected in [
+        ("abs", HL.FloatMathAbs)
+        ("asin", HL.FloatMathAsin)
+        ("acos", HL.FloatMathAcos)
+        ("atan", HL.FloatMathAtan)
+        ("floor", HL.FloatMathFloor)
+        ("ceil", HL.FloatMathCeil)
+    ] do
+        let lowered = lowerUnaryFloatMathValue expected rawValue
+        requireFSharpFloat
+            (lowered.Shape = RawFloat64Value)
+            (sprintf "raw float %s must preserve RawFloat64Value shape" label)
+        requireFSharpFloat
+            (exprContains (function | HL.FSharpOp(HL.FSharpFloatUnaryMath op, _) when op = expected -> true | _ -> false) lowered.Expr)
+            (sprintf "raw float %s must preserve typed F# float math semantics in HighLang" label)
 
-        let rawRound = lowerMathRoundValue rawValue
-        requireFSharpFloat
-            (rawRound.Shape = RawFloat64Value)
-            "raw float round must preserve RawFloat64Value shape"
-        requireFSharpFloat
-            (exprContains (function | HL.FSharpOp(HL.FSharpFloatUnaryMath HL.FloatMathRound, _) -> true | _ -> false) rawRound.Expr)
-            "raw float round must preserve typed F# float math semantics in HighLang"
+    let rawRound = lowerMathRoundValue rawValue
+    requireFSharpFloat
+        (rawRound.Shape = RawFloat64Value)
+        "raw float round must preserve RawFloat64Value shape"
+    requireFSharpFloat
+        (exprContains (function | HL.FSharpOp(HL.FSharpFloatUnaryMath HL.FloatMathRound, _) -> true | _ -> false) rawRound.Expr)
+        "raw float round must preserve typed F# float math semantics in HighLang"
 
-        let rawTruncate = lowerMathTruncateValue rawValue
-        requireFSharpFloat
-            (rawTruncate.Shape = RawFloat64Value)
-            "raw float truncate must preserve RawFloat64Value shape"
-        requireFSharpFloat
-            (exprContains (function | HL.FSharpOp(HL.FSharpFloatUnaryMath HL.FloatMathTrunc, _) -> true | _ -> false) rawTruncate.Expr)
-            "raw float truncate must preserve typed F# float math semantics in HighLang"
+    let rawTruncate = lowerMathTruncateValue rawValue
+    requireFSharpFloat
+        (rawTruncate.Shape = RawFloat64Value)
+        "raw float truncate must preserve RawFloat64Value shape"
+    requireFSharpFloat
+        (exprContains (function | HL.FSharpOp(HL.FSharpFloatUnaryMath HL.FloatMathTrunc, _) -> true | _ -> false) rawTruncate.Expr)
+        "raw float truncate must preserve typed F# float math semantics in HighLang"
 
-        let rawSqrt = lowerUnaryFloatMathValue HL.FloatMathSqrt rawValue
-        requireFSharpFloat
-            (rawSqrt.Shape = RawFloat64Value)
-            "raw float sqrt must preserve RawFloat64Value shape"
-        requireFSharpFloat
-            (exprContains (function | HL.FSharpOp(HL.FSharpFloatUnaryMath HL.FloatMathSqrt, _) -> true | _ -> false) rawSqrt.Expr)
-            "raw float sqrt must preserve typed F# float math semantics in HighLang"
+    let rawSqrt = lowerUnaryFloatMathValue HL.FloatMathSqrt rawValue
+    requireFSharpFloat
+        (rawSqrt.Shape = RawFloat64Value)
+        "raw float sqrt must preserve RawFloat64Value shape"
+    requireFSharpFloat
+        (exprContains (function | HL.FSharpOp(HL.FSharpFloatUnaryMath HL.FloatMathSqrt, _) -> true | _ -> false) rawSqrt.Expr)
+        "raw float sqrt must preserve typed F# float math semantics in HighLang"
 
-        let rawAtan2 = lowerBinaryFloatMathValue HL.FloatMathAtan2 rawValue rawValue
-        requireFSharpFloat
-            (rawAtan2.Shape = RawFloat64Value)
-            "raw float atan2 must preserve RawFloat64Value shape"
-        requireFSharpFloat
-            (exprContains (function | HL.FSharpOp(HL.FSharpFloatBinaryMath HL.FloatMathAtan2, _) -> true | _ -> false) rawAtan2.Expr)
-            "raw float atan2 must preserve typed F# float math semantics in HighLang"
+    let rawAtan2 = lowerBinaryFloatMathValue HL.FloatMathAtan2 rawValue rawValue
+    requireFSharpFloat
+        (rawAtan2.Shape = RawFloat64Value)
+        "raw float atan2 must preserve RawFloat64Value shape"
+    requireFSharpFloat
+        (exprContains (function | HL.FSharpOp(HL.FSharpFloatBinaryMath HL.FloatMathAtan2, _) -> true | _ -> false) rawAtan2.Expr)
+        "raw float atan2 must preserve typed F# float math semantics in HighLang"
 
-        let rawPow = numericPow [rawValue; rawValue]
-        requireFSharpFloat
-            (rawPow.Shape = RawFloat64Value)
-            "raw float pow must preserve RawFloat64Value shape"
-        requireFSharpFloat
-            (exprContains (function | HL.FSharpOp(HL.FSharpFloatBinaryMath HL.FloatMathPow, _) -> true | _ -> false) rawPow.Expr)
-            "raw float pow must preserve typed F# float math semantics in HighLang"
+    let rawPow = numericPow [rawValue; rawValue]
+    requireFSharpFloat
+        (rawPow.Shape = RawFloat64Value)
+        "raw float pow must preserve RawFloat64Value shape"
+    requireFSharpFloat
+        (exprContains (function | HL.FSharpOp(HL.FSharpFloatBinaryMath HL.FloatMathPow, _) -> true | _ -> false) rawPow.Expr)
+        "raw float pow must preserve typed F# float math semantics in HighLang"
 
-        let cmp = numericCompare (ICmp(W64, Eq)) 4L [rawValue; rawValue]
-        requireFSharpFloat (cmp.Shape = int32Shape) "raw float comparison must produce raw boolean int32 shape"
-        requireFSharpFloat
-            (exprContains (function | HL.FSharpOp(HL.FSharpFloatCompare Eq, _) -> true | _ -> false) cmp.Expr)
-            "raw float comparison must preserve typed F# float comparison semantics in HighLang"
+    let cmp = numericCompare (ICmp(W64, Eq)) 4L [rawValue; rawValue]
+    requireFSharpFloat (cmp.Shape = int32Shape) "raw float comparison must produce raw boolean int32 shape"
+    requireFSharpFloat
+        (exprContains (function | HL.FSharpOp(HL.FSharpFloatCompare Eq, _) -> true | _ -> false) cmp.Expr)
+        "raw float comparison must preserve typed F# float comparison semantics in HighLang"
 
-        let isNaN = lowerFloatIsNaNValue rawValue
-        requireFSharpFloat (isNaN.Shape = int32Shape) "raw float IsNaN must produce raw boolean int32 shape"
-        requireFSharpFloat
-            (exprContains (function | HL.FSharpOp(HL.FSharpFloatPredicate HL.FloatIsNaN, _) -> true | _ -> false) isNaN.Expr)
-            "raw float IsNaN must preserve typed F# predicate semantics in HighLang"
+    let isNaN = lowerFloatIsNaNValue rawValue
+    requireFSharpFloat (isNaN.Shape = int32Shape) "raw float IsNaN must produce raw boolean int32 shape"
+    requireFSharpFloat
+        (exprContains (function | HL.FSharpOp(HL.FSharpFloatPredicate HL.FloatIsNaN, _) -> true | _ -> false) isNaN.Expr)
+        "raw float IsNaN must preserve typed F# predicate semantics in HighLang"
 
-        let isInfinity = lowerFloatIsInfinityValue rawValue
-        requireFSharpFloat (isInfinity.Shape = int32Shape) "raw float IsInfinity must produce raw boolean int32 shape"
-        requireFSharpFloat
-            (exprContains (function | HL.FSharpOp(HL.FSharpFloatPredicate HL.FloatIsInfinity, _) -> true | _ -> false) isInfinity.Expr)
-            "raw float IsInfinity must preserve typed F# predicate semantics in HighLang"
+    let isInfinity = lowerFloatIsInfinityValue rawValue
+    requireFSharpFloat (isInfinity.Shape = int32Shape) "raw float IsInfinity must produce raw boolean int32 shape"
+    requireFSharpFloat
+        (exprContains (function | HL.FSharpOp(HL.FSharpFloatPredicate HL.FloatIsInfinity, _) -> true | _ -> false) isInfinity.Expr)
+        "raw float IsInfinity must preserve typed F# predicate semantics in HighLang"
 
-        let rawToInt = taggedNumberToRawInt rawValue
-        requireFSharpFloat
-            (exprContains (function | HL.FSharpOp(HL.FSharpFloatToInt64, _) -> true | _ -> false) rawToInt)
-            "raw float-to-int conversion must preserve typed F# conversion semantics in HighLang"
-        requireFSharpFloat
-            (not (exprContains (function | HL.Intrinsic(FloatToInt, _) -> true | _ -> false) rawToInt))
-            "raw float-to-int conversion must not emit frontend FloatToInt directly"
+    let rawToInt = taggedNumberToRawInt rawValue
+    requireFSharpFloat
+        (exprContains (function | HL.FSharpOp(HL.FSharpFloatToInt64, _) -> true | _ -> false) rawToInt)
+        "raw float-to-int conversion must preserve typed F# conversion semantics in HighLang"
+    requireFSharpFloat
+        (not (exprContains (function | HL.Intrinsic(FloatToInt, _) -> true | _ -> false) rawToInt))
+        "raw float-to-int conversion must not emit frontend FloatToInt directly"
 
-        let defaulted =
-            lowerOptionDefaultValue
-                { Expr = rawFloat64BitsLit 0.0; Shape = RawFloat64Value }
-                { Expr = HL.Var(sourceIdent "__fsharp_float_option"); Shape = OptionValue RawFloat64Value }
-        requireFSharpFloat
-            (defaulted.Shape = RawFloat64Value)
-            "Option.defaultValue over float option must preserve RawFloat64Value shape"
-        requireFSharpFloat
-            (exprContains (isBuiltinNamed "fsharp_float_unbox_raw") defaulted.Expr)
-            "Option.defaultValue Some payload must be unboxed with F# float semantics before raw-float use"
+    let defaulted =
+        lowerOptionDefaultValue
+            { Expr = rawFloat64BitsLit 0.0; Shape = RawFloat64Value }
+            { Expr = HL.Var(sourceIdent "__fsharp_float_option"); Shape = OptionValue RawFloat64Value }
+    requireFSharpFloat
+        (defaulted.Shape = RawFloat64Value)
+        "Option.defaultValue over float option must preserve RawFloat64Value shape"
+    requireFSharpFloat
+        (exprContains (isBuiltinNamed "fsharp_float_unbox_raw") defaulted.Expr)
+        "Option.defaultValue Some payload must be unboxed with F# float semantics before raw-float use"
 
-        let tryParseSuccess, tryParseFailure =
-            tryParsePayloadExprs true RawFloat64Value (HL.Var(sourceIdent "__fsharp_try_parse_tagged_float"))
-        requireFSharpFloat
-            (tryParseSuccess = HL.Var(sourceIdent "__fsharp_try_parse_tagged_float")
-             && not (exprContains (isBuiltinNamed "to_number") tryParseSuccess))
-            "Double.TryParse raw match payload must stay raw without JS number coercion"
-        requireFSharpFloat
-            (tryParseFailure = rawFloat64BitsLit 0.0)
-            "Double.TryParse match failure payload must use raw zero bits when raw-float intrinsics are enabled"
+    let tryParseSuccess, tryParseFailure =
+        tryParsePayloadExprs true RawFloat64Value (HL.Var(sourceIdent "__fsharp_try_parse_tagged_float"))
+    requireFSharpFloat
+        (tryParseSuccess = HL.Var(sourceIdent "__fsharp_try_parse_tagged_float")
+         && not (exprContains (isBuiltinNamed "to_number") tryParseSuccess))
+        "Double.TryParse raw match payload must stay raw without JS number coercion"
+    requireFSharpFloat
+        (tryParseFailure = rawFloat64BitsLit 0.0)
+        "Double.TryParse match failure payload must use raw zero bits when raw-float intrinsics are enabled"
 
-        let stringValue =
-            {
-                Expr = HL.Var(sourceIdent "__fsharp_float_text")
-                Shape = StringValue
-            }
-        let rawFromString = toRawFloat64Value stringValue
-        requireFSharpFloat
-            (exprContains (isBuiltinNamed "fsharp_float_from_value_raw") rawFromString)
-            "typed string-to-raw-float conversion must use F# conversion semantics"
-        requireFSharpFloat
-            (not (exprContains (isBuiltinNamed "to_number") rawFromString))
-            "typed string-to-raw-float conversion must not use JS number coercion"
-        let boxedFromString = toFloatValue stringValue
-        requireFSharpFloat
-            (exprContains (isBuiltinNamed "fsharp_float_from_value_raw") boxedFromString
-             && exprContains (isBuiltinNamed "fsharp_float_box_raw") boxedFromString)
-            "typed string-to-float conversion must use F# raw conversion and F# raw boxing helpers"
-        requireFSharpFloat
-            (not (exprContains (isBuiltinNamed "to_number") boxedFromString))
-            "typed string-to-float conversion must not use JS number coercion"
-
-    let optOutChecks () =
-        Environment.SetEnvironmentVariable("JS_FSHARP_RAW_FLOAT_INTRINSICS", "0")
-        let taggedValue =
-            {
-                Expr = HL.Var(sourceIdent "__fsharp_tagged_float_value")
-                Shape = FloatValue
-            }
-        let taggedNegated = numericUnaryNeg taggedValue
-        requireFSharpFloat (taggedNegated.Shape = FloatValue) "raw-float opt-out must preserve tagged FloatValue shape"
-        requireFSharpFloat
-            (match taggedNegated.Expr with
-             | HL.SemanticBuiltin({ Domain = FSharpSemantics; Name = "fsharp_float_arith" }, [HL.Lit(HL.LInt 1L); HL.Lit(HL.LFloat 0.0); _]) -> true
-             | _ -> false)
-            "raw-float opt-out must use tagged float subtraction"
-        let taggedAcos = lowerUnaryFloatMathValue HL.FloatMathAcos taggedValue
-        requireFSharpFloat
-            (taggedAcos.Shape = FloatValue)
-            "tagged float acos must preserve FloatValue shape"
-        requireFSharpFloat
-            (match taggedAcos.Expr with | HL.SemanticBuiltin({ Domain = FSharpSemantics; Name = "fsharp_float_acos" }, [_]) -> true | _ -> false)
-            "tagged float acos must use F# semantic float acos builtin"
-        let taggedRound = lowerMathRoundValue taggedValue
-        requireFSharpFloat
-            (taggedRound.Shape = FloatValue)
-            "tagged float round must preserve FloatValue shape"
-        requireFSharpFloat
-            (match taggedRound.Expr with | HL.SemanticBuiltin({ Domain = FSharpSemantics; Name = "fsharp_float_round" }, [_]) -> true | _ -> false)
-            "tagged float round must use F# semantic float round builtin"
-        let taggedToInt = taggedNumberToRawInt taggedValue
-        requireFSharpFloat
-            (exprContains (function | HL.FSharpOp(HL.FSharpFloatToInt64, _) -> true | _ -> false) taggedToInt)
-            "tagged float-to-int conversion must preserve typed F# conversion semantics in HighLang"
-        requireFSharpFloat
-            (not (exprContains (isBuiltinNamed "fsharp_float_to_int_raw") taggedToInt))
-            "tagged float-to-int conversion must not lower through the float-to-int helper in HighLang"
-        let taggedAtan2 = lowerBinaryFloatMathValue HL.FloatMathAtan2 taggedValue taggedValue
-        requireFSharpFloat
-            (taggedAtan2.Shape = FloatValue)
-            "tagged float atan2 must preserve FloatValue shape"
-        requireFSharpFloat
-            (match taggedAtan2.Expr with | HL.SemanticBuiltin({ Domain = FSharpSemantics; Name = "fsharp_float_atan2" }, [_; _]) -> true | _ -> false)
-            "tagged float atan2 must use F# semantic float atan2 builtin"
-
-    try
-        rawChecks ()
-        optOutChecks ()
-    finally
-        Environment.SetEnvironmentVariable("JS_FSHARP_RAW_FLOAT_INTRINSICS", oldRawEnv)
+    let stringValue =
+        {
+            Expr = HL.Var(sourceIdent "__fsharp_float_text")
+            Shape = StringValue
+        }
+    let rawFromString = toRawFloat64Value stringValue
+    requireFSharpFloat
+        (exprContains (isBuiltinNamed "fsharp_float_from_value_raw") rawFromString)
+        "typed string-to-raw-float conversion must use F# conversion semantics"
+    requireFSharpFloat
+        (not (exprContains (isBuiltinNamed "to_number") rawFromString))
+        "typed string-to-raw-float conversion must not use JS number coercion"
+    let boxedFromString = toFloatValue stringValue
+    requireFSharpFloat
+        (exprContains (isBuiltinNamed "fsharp_float_from_value_raw") boxedFromString
+         && exprContains (isBuiltinNamed "fsharp_float_box_raw") boxedFromString)
+        "typed string-to-float conversion must use F# raw conversion and F# raw boxing helpers"
+    requireFSharpFloat
+        (not (exprContains (isBuiltinNamed "to_number") boxedFromString))
+        "typed string-to-float conversion must not use JS number coercion"
 
     printfn "fsharp-float-ops=ok"
     0

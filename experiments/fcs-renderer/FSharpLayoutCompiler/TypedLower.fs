@@ -67,17 +67,12 @@ let private intShapeOf (fullName: string) =
     | "System.UIntPtr" -> Some(IntValue(W64, Unsigned))
     | _ -> None
 
-/// Set by Program.fs so the typed front-end honours the same raw-float switch as the
-/// legacy one (`useFSharpRawFloatIntrinsics`).
-let mutable rawFloatEnabled: unit -> bool = fun () -> false
-
 let private floatShape () =
-    if rawFloatEnabled () then RawFloat64Value else FloatValue
+    RawFloat64Value
 
-/// A float literal, in whichever representation the raw-float switch selects. Mirrors the legacy
-/// front-end's `lowerResolvedFSharpFloatConstant`.
+/// A float literal: its raw bits.
 let private floatLit (value: float) =
-    if rawFloatEnabled () then rawFloat64BitsLit value else HL.Lit(HL.LFloat value)
+    rawFloat64BitsLit value
 
 /// A structural key for a fully-instantiated type. Two instantiations with the same key compile
 /// to the same code, so they share a specialization. It is NOT the ValueShape: `bool` and `int`
@@ -460,10 +455,7 @@ let private fsharpOptionUnionName = "__FSharpOption"
 let private fsharpResultUnionName = "__FSharpResult"
 
 let private lowerOptionNone () =
-    if useFSharpImmediateNullaryUnions () then
-        intLit (smi 0L)
-    else
-        fsharpBuiltin (fsharpAggregateCtorWithMask (sprintf "fsharp_union_new:%s:None" fsharpOptionUnionName) [ false ]) [ intLit (smi 0L) ]
+    intLit (smi 0L)
 
 let private lowerOptionSome (valueShape: ValueShape) (valueExpr: HL.Expr) =
     fsharpBuiltin
@@ -667,17 +659,14 @@ let [<Literal>] private IndexOutOfRangeChain = "|System.IndexOutOfRangeException
 // unchecked write stored past the array). The test is one unsigned comparison: the index is a
 // sign-extended int32, so its low 32 bits read as unsigned are >= any length exactly when it
 // is negative or too large. The length is an inline header load.
-// `JS_FSHARP_ARRAY_BOUNDS=0` switches the checks off (to measure their cost; not a supported
-// configuration).
 // ---------------------------------------------------------------------------
-let private arrayBoundsChecks = Environment.GetEnvironmentVariable "JS_FSHARP_ARRAY_BOUNDS" <> "0"
 
 /// `access array index`, preceded by the bounds check when `shape` is an F# array.
 /// `operands` are bound after the index and before the check (the stored value of a write: F#
 /// evaluates all three operands before the store can fail).
 let private withArrayBoundsCheck (shape: ValueShape) (array: HL.Expr) (index: HL.Expr) (operands: (Ident.Ident * HL.Expr) list) (access: HL.Expr -> HL.Expr -> HL.Expr) : HL.Expr =
     match shape with
-    | ArrayValue _ when arrayBoundsChecks ->
+    | ArrayValue _ ->
         let arrayId = freshIdent "bounds_array"
         let indexId = freshIdent "bounds_index"
         let a, i = HL.Var arrayId, HL.Var indexId
@@ -2869,7 +2858,7 @@ and private lowerNewObject env (e: FSharpExpr) (ctor: FSharpMemberOrFunctionOrVa
         // A compact `char[]` (one raw code unit per slot) becomes a string in ONE runtime call
         // (`fsharp_string_from_char_array`, an F#-pack builtin). The generic emitter below makes
         // two calls per character and is kept for the array-backed collections.
-        | [ chars ] when chars.Shape = ArrayValue CharValue && Environment.GetEnvironmentVariable "JS_FSHARP_STRING_FROM_CHAR_ARRAY" <> "0" ->
+        | [ chars ] when chars.Shape = ArrayValue CharValue ->
             call "fsharp_string_from_char_array" [ chars.Expr ]
         | [ chars ] when arrayElementShape chars.Shape = CharValue && chars.Shape <> StringValue ->
             lowerCharArrayToStringValue chars
@@ -3597,7 +3586,7 @@ and private lowerNewUnionCase env (e: FSharpExpr) (ty: FSharpType) (case: FSharp
         if caseFields.Length <> args.Length then
             unsupported (sprintf "union case '%s' has %d fields but %d args" case.Name caseFields.Length args.Length) e
         else
-        if caseFields.IsEmpty && useFSharpImmediateNullaryUnions () then
+        if caseFields.IsEmpty then
             intLit (smi tag)
         else
             // Same layout rules as a record (see `unionCaseLayoutOf`): a raw slot per integer /
@@ -3625,19 +3614,14 @@ and private lowerUnionCaseTest env (e: FSharpExpr) (target: FSharpExpr) (ty: FSh
     | ListEntity, ("Empty" | "op_Nil") -> rawEq value listNilValue
     | ListEntity, ("Cons" | "op_ColonColon") -> rawNe value listNilValue
     | (OptionEntity | ValueOptionEntity), ("None" | "ValueNone") ->
-        if useFSharpPrivateUnionCaseTests () && useFSharpImmediateNullaryUnions () then
-            rawEq value (intLit (smi 0L))
-        else
-            rawEq (compactUnionTag value) (intLit (smi 0L))
+        rawEq value (intLit (smi 0L))
     | (OptionEntity | ValueOptionEntity), ("Some" | "ValueSome") ->
         rawEq (compactUnionTag value) (intLit (smi 1L))
     | ResultEntity, "Ok" -> rawEq (compactUnionTag value) (intLit (smi 0L))
     | ResultEntity, "Error" -> rawEq (compactUnionTag value) (intLit (smi 1L))
     | _ ->
         let tag = unionCaseTag ent case
-        if useFSharpPrivateUnionCaseTests ()
-           && Seq.isEmpty case.Fields
-           && useFSharpImmediateNullaryUnions () then
+        if Seq.isEmpty case.Fields then
             // A nullary case IS the immediate smi, so no tag load is needed.
             rawEq value (intLit (smi tag))
         else
@@ -4333,8 +4317,7 @@ and private lowerIntrinsic env (e: FSharpExpr) (op: SymbolKeys.Intrinsic) (objOp
     | SymbolKeys.OpBinaryFloatMath m, [ x; y ] -> lowerBinaryFloatMathValue m (valueOf env x) (valueOf env y)
     | SymbolKeys.OpSqrt, [ x ] ->
         let v = valueOf env x
-        if useFSharpRawFloatIntrinsics () then lowerUnaryFloatMathValue HL.FloatMathSqrt v
-        else { Expr = call "fsharp_float_sqrt" [ toFloatValue v ]; Shape = FloatValue }
+        lowerUnaryFloatMathValue HL.FloatMathSqrt v
     | SymbolKeys.OpFloor, [ x ] -> lowerUnaryFloatMathValue HL.FloatMathFloor (valueOf env x)
     | SymbolKeys.OpCeiling, [ x ] -> lowerUnaryFloatMathValue HL.FloatMathCeil (valueOf env x)
     | SymbolKeys.OpRound, [ x ] -> lowerMathRoundValue (valueOf env x)
@@ -5593,8 +5576,7 @@ and private tryLowerTypedStaticMethod env (entity: string) (name: string) (args:
     | "System.Globalization.CultureInfo", "get_InvariantCulture", [] -> Some { Expr = intLit 0L; Shape = UnknownValue }
     | "System.Double", "Parse", (text :: _) when text.Shape = StringValue ->
         let raw = fsharpValueToRawFloat64BitsExpr text.Expr
-        if rawFloatEnabled () then Some { Expr = raw; Shape = RawFloat64Value }
-        else Some { Expr = boxRawFloat64Bits raw; Shape = FloatValue }
+        Some { Expr = raw; Shape = RawFloat64Value }
     // Array.Copy(source, target, count) / Array.Copy(source, sourceIndex, target, targetIndex, count)
     | "System.Array", "Copy", [ source; target; count ] ->
         let n = coerceIntExpr W64 count.Expr count.Shape

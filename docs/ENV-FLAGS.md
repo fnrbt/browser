@@ -4,9 +4,10 @@
 
 - **Task 1, environment flags: done for the JS engine, compiler, runtime and bridge; F# front-end not started.**
   370 distinct names were read by the `.fs` sources on master (eb201d71); 250 remain (120 removed).
-  Not done: the 53 `JS_FSHARP_*` switches of experiments/fcs-renderer (LayoutEmit.fs `flagDefaultOn` toggles,
-  LayoutIntrinsics.fs, Program.fs, TypedLower.fs) are classified KEEP and untouched: most are default-on A/B
-  switches that could go, but every change there needs the hour-long FCS sweep. The LowCodeGen / LowIR A/B
+  The 53 `JS_FSHARP_*` switches: 44 removed on 2026-11-02 (branch `fcs-legacy-delete`): 30 were read only by the
+  legacy front-end, 14 were default-on A/B switches, deleted with their off paths (HL dumps, SVG, PPM and machine
+  code byte-identical before and after); `JS_FSHARP_ARRAY_BOUNDS` and `JS_FSHARP_STRING_FROM_CHAR_ARRAY`, not in
+  the table, went the same way. 9 stay, plus `JS_FSHARP_SYMBOLS`: diagnostics and default-off opt-ins. The LowCodeGen / LowIR A/B
   switches that test-cps runs both ways (JS_CODEGEN_*, JS_LOWIR_OPT_*) are KEEP-DOC by the "used by tests" rule;
   deleting them means deleting those test variants.
 - **Task 2, dead code: done for what was found.** CpsRethrow/LRethrow (never constructed), JsIR ETypeOf /
@@ -249,59 +250,60 @@ Counts on master: 370 names; KEEP-DOC 72, KEEP 178, DELETE 120. Now read: 250.
 | `JS_DYNMAP_STATS` | BrowserDomBridge.fs | DELETE | removed | Dyn-map clustering statistics (32 MB of fixed buffers, per-insert instrumentation); YouTube perf era. |
 | `JS_FAIL_ENVGET_WITHOUT_ENV` | JsRuntimeTests.fs LowerToLowIR.fs | KEEP-DOC | kept | Fail on env reads without an env (tests). |
 | `JS_FNAPPLY_TRACE` | Builtins.fs | DELETE | removed | fn_apply flight recorder in /tmp; every JS-call adapter tested its slot on each dispatch. |
-| `JS_FSHARP_CHAR_PREDICATE_BUILTINS` | LayoutIntrinsics.fs | KEEP | kept | F# front-end experiment switch (experiments/fcs-renderer, compiler/FSharp); out of scope here: a change needs the hour-long FCS sweep. |
-| `JS_FSHARP_DICTIONARY_TRACE` | Program.fs | KEEP | kept | F# front-end experiment switch (experiments/fcs-renderer, compiler/FSharp); out of scope here: a change needs the hour-long FCS sweep. |
-| `JS_FSHARP_ENTRY_BINDING_TIMING` | Program.fs | KEEP | kept | F# front-end experiment switch (experiments/fcs-renderer, compiler/FSharp); out of scope here: a change needs the hour-long FCS sweep. |
-| `JS_FSHARP_ENTRY_SOURCE_DCE` | Program.fs | KEEP | kept | F# front-end experiment switch (experiments/fcs-renderer, compiler/FSharp); out of scope here: a change needs the hour-long FCS sweep. |
-| `JS_FSHARP_ENTRY_SOURCE_DCE_DETAIL` | Program.fs | KEEP | kept | F# front-end experiment switch (experiments/fcs-renderer, compiler/FSharp); out of scope here: a change needs the hour-long FCS sweep. |
-| `JS_FSHARP_ENTRY_SOURCE_DCE_TIMING_MS` | Program.fs | KEEP | kept | F# front-end experiment switch (experiments/fcs-renderer, compiler/FSharp); out of scope here: a change needs the hour-long FCS sweep. |
-| `JS_FSHARP_ENTRY_SOURCE_DCE_TRACE` | Program.fs | KEEP | kept | F# front-end experiment switch (experiments/fcs-renderer, compiler/FSharp); out of scope here: a change needs the hour-long FCS sweep. |
-| `JS_FSHARP_ENTRY_TIMING` | Program.fs | KEEP | kept | F# front-end experiment switch (experiments/fcs-renderer, compiler/FSharp); out of scope here: a change needs the hour-long FCS sweep. |
-| `JS_FSHARP_ENTRY_TOPLEVEL_DCE` | Program.fs | KEEP | kept | F# front-end experiment switch (experiments/fcs-renderer, compiler/FSharp); out of scope here: a change needs the hour-long FCS sweep. |
-| `JS_FSHARP_EXPAND_PROJECT_REFERENCES` | Program.fs | KEEP | kept | F# front-end experiment switch (experiments/fcs-renderer, compiler/FSharp); out of scope here: a change needs the hour-long FCS sweep. |
-| `JS_FSHARP_FAST_ITERATION` | HighLangOptimize.fs Program.fs | KEEP | kept | F# front-end experiment switch (experiments/fcs-renderer, compiler/FSharp); out of scope here: a change needs the hour-long FCS sweep. |
-| `JS_FSHARP_FAST_LIST_FIELDS` | LayoutEmit.fs | KEEP | kept | F# front-end experiment switch (experiments/fcs-renderer, compiler/FSharp); out of scope here: a change needs the hour-long FCS sweep. |
-| `JS_FSHARP_FAST_PACKED_FIELDS` | LayoutEmit.fs | KEEP | kept | F# front-end experiment switch (experiments/fcs-renderer, compiler/FSharp); out of scope here: a change needs the hour-long FCS sweep. |
-| `JS_FSHARP_FAST_PRIVATE_IMMUTABLE_STRING_FIELDS` | Program.fs | KEEP | kept | F# front-end experiment switch (experiments/fcs-renderer, compiler/FSharp); out of scope here: a change needs the hour-long FCS sweep. |
-| `JS_FSHARP_FAST_PRIVATE_RECORD_SMI_FIELDS` | LayoutEmit.fs | KEEP | kept | F# front-end experiment switch (experiments/fcs-renderer, compiler/FSharp); out of scope here: a change needs the hour-long FCS sweep. |
-| `JS_FSHARP_FAST_STRING_BUILTINS` | LayoutIntrinsics.fs | KEEP | kept | F# front-end experiment switch (experiments/fcs-renderer, compiler/FSharp); out of scope here: a change needs the hour-long FCS sweep. |
-| `JS_FSHARP_IDENTITY_LOG` | TypedFrontend.fs | KEEP | kept | F# front-end experiment switch (experiments/fcs-renderer, compiler/FSharp); out of scope here: a change needs the hour-long FCS sweep. |
-| `JS_FSHARP_IMMEDIATE_NULLARY_UNIONS` | LayoutEmit.fs | KEEP | kept | F# front-end experiment switch (experiments/fcs-renderer, compiler/FSharp); out of scope here: a change needs the hour-long FCS sweep. |
-| `JS_FSHARP_INLINE_CHAR_PREDICATES` | Program.fs | KEEP | kept | F# front-end experiment switch (experiments/fcs-renderer, compiler/FSharp); out of scope here: a change needs the hour-long FCS sweep. |
-| `JS_FSHARP_INLINE_F64_SLOTS` | LayoutEmit.fs | KEEP | kept | F# front-end experiment switch (experiments/fcs-renderer, compiler/FSharp); out of scope here: a change needs the hour-long FCS sweep. |
-| `JS_FSHARP_LAYOUT_BENCH_TRACE` | Program.fs | KEEP | kept | F# front-end experiment switch (experiments/fcs-renderer, compiler/FSharp); out of scope here: a change needs the hour-long FCS sweep. |
-| `JS_FSHARP_LITERAL_STRING_MAP_DISPATCH` | LayoutIntrinsics.fs | KEEP | kept | F# front-end experiment switch (experiments/fcs-renderer, compiler/FSharp); out of scope here: a change needs the hour-long FCS sweep. |
-| `JS_FSHARP_LITERAL_STRING_MAP_EQ_LIT` | LayoutIntrinsics.fs | KEEP | kept | F# front-end experiment switch (experiments/fcs-renderer, compiler/FSharp); out of scope here: a change needs the hour-long FCS sweep. |
-| `JS_FSHARP_LITERAL_STRING_MAP_HELPER` | Program.fs | KEEP | kept | F# front-end experiment switch (experiments/fcs-renderer, compiler/FSharp); out of scope here: a change needs the hour-long FCS sweep. |
-| `JS_FSHARP_LOCAL_FUNCTION_RETURN_SHAPES` | Program.fs | KEEP | kept | F# front-end experiment switch (experiments/fcs-renderer, compiler/FSharp); out of scope here: a change needs the hour-long FCS sweep. |
-| `JS_FSHARP_LOCAL_FUNCTION_SHAPES` | Program.fs | KEEP | kept | F# front-end experiment switch (experiments/fcs-renderer, compiler/FSharp); out of scope here: a change needs the hour-long FCS sweep. |
-| `JS_FSHARP_LOCAL_FUNCTION_SHAPES_TRACE` | Program.fs | KEEP | kept | F# front-end experiment switch (experiments/fcs-renderer, compiler/FSharp); out of scope here: a change needs the hour-long FCS sweep. |
-| `JS_FSHARP_LOCAL_NUMERIC_PARAM_SHAPES` | Program.fs | KEEP | kept | F# front-end experiment switch (experiments/fcs-renderer, compiler/FSharp); out of scope here: a change needs the hour-long FCS sweep. |
-| `JS_FSHARP_LOCAL_SHAPE_MAX_ITERS` | Program.fs | KEEP | kept | F# front-end experiment switch (experiments/fcs-renderer, compiler/FSharp); out of scope here: a change needs the hour-long FCS sweep. |
-| `JS_FSHARP_LOWER_PROFILE` | Program.fs | KEEP | kept | F# front-end experiment switch (experiments/fcs-renderer, compiler/FSharp); out of scope here: a change needs the hour-long FCS sweep. |
-| `JS_FSHARP_PRIVATE_UNION_CASE_TESTS` | LayoutEmit.fs | KEEP | kept | F# front-end experiment switch (experiments/fcs-renderer, compiler/FSharp); out of scope here: a change needs the hour-long FCS sweep. |
-| `JS_FSHARP_RAW_FLOAT_INTRINSICS` | LayoutIntrinsics.fs Program.fs | KEEP | kept | F# front-end experiment switch (experiments/fcs-renderer, compiler/FSharp); out of scope here: a change needs the hour-long FCS sweep. |
-| `JS_FSHARP_SCC_FUNCTION_GROUPS` | Program.fs | KEEP | kept | F# front-end experiment switch (experiments/fcs-renderer, compiler/FSharp); out of scope here: a change needs the hour-long FCS sweep. |
-| `JS_FSHARP_STATIC_STRING_PAIR_SET_MATCH` | Program.fs | KEEP | kept | F# front-end experiment switch (experiments/fcs-renderer, compiler/FSharp); out of scope here: a change needs the hour-long FCS sweep. |
-| `JS_FSHARP_STATIC_STRING_STRING_OPTION_MATCH` | Program.fs | KEEP | kept | F# front-end experiment switch (experiments/fcs-renderer, compiler/FSharp); out of scope here: a change needs the hour-long FCS sweep. |
-| `JS_FSHARP_STRING_EQ_LIT_BUILTINS` | LayoutIntrinsics.fs | KEEP | kept | F# front-end experiment switch (experiments/fcs-renderer, compiler/FSharp); out of scope here: a change needs the hour-long FCS sweep. |
-| `JS_FSHARP_STRING_EQ_LIT_MAX_INLINE` | LayoutIntrinsics.fs | KEEP | kept | F# front-end experiment switch (experiments/fcs-renderer, compiler/FSharp); out of scope here: a change needs the hour-long FCS sweep. |
-| `JS_FSHARP_STRING_EQ_LIT_VALUE_BUILTIN` | LayoutIntrinsics.fs | KEEP | kept | F# front-end experiment switch (experiments/fcs-renderer, compiler/FSharp); out of scope here: a change needs the hour-long FCS sweep. |
-| `JS_FSHARP_STRING_EQ_LOWER_LIT_BUILTIN` | LayoutIntrinsics.fs | KEEP | kept | F# front-end experiment switch (experiments/fcs-renderer, compiler/FSharp); out of scope here: a change needs the hour-long FCS sweep. |
-| `JS_FSHARP_STRING_PREFIX_SUFFIX_LIT_BUILTINS` | Program.fs | KEEP | kept | F# front-end experiment switch (experiments/fcs-renderer, compiler/FSharp); out of scope here: a change needs the hour-long FCS sweep. |
-| `JS_FSHARP_STRING_PREFIX_SUFFIX_LIT_MAX_INLINE` | Program.fs | KEEP | kept | F# front-end experiment switch (experiments/fcs-renderer, compiler/FSharp); out of scope here: a change needs the hour-long FCS sweep. |
-| `JS_FSHARP_TOP_FUNCTION_SHAPES` | Program.fs | KEEP | kept | F# front-end experiment switch (experiments/fcs-renderer, compiler/FSharp); out of scope here: a change needs the hour-long FCS sweep. |
-| `JS_FSHARP_TOP_SHAPE_MAX_ITERS` | Program.fs | KEEP | kept | F# front-end experiment switch (experiments/fcs-renderer, compiler/FSharp); out of scope here: a change needs the hour-long FCS sweep. |
-| `JS_FSHARP_TOP_SHAPE_OBS_TIMING_MS` | Program.fs | KEEP | kept | F# front-end experiment switch (experiments/fcs-renderer, compiler/FSharp); out of scope here: a change needs the hour-long FCS sweep. |
-| `JS_FSHARP_TRYPARSE_MATCH_FAST` | Program.fs | KEEP | kept | F# front-end experiment switch (experiments/fcs-renderer, compiler/FSharp); out of scope here: a change needs the hour-long FCS sweep. |
-| `JS_FSHARP_TYPED_ALL_DIAGNOSTICS` | TypedFrontend.fs | KEEP | kept | F# front-end experiment switch (experiments/fcs-renderer, compiler/FSharp); out of scope here: a change needs the hour-long FCS sweep. |
-| `JS_FSHARP_TYPED_COLLECT_GAPS` | TypedLower.fs | KEEP | kept | F# front-end experiment switch (experiments/fcs-renderer, compiler/FSharp); out of scope here: a change needs the hour-long FCS sweep. |
-| `JS_FSHARP_TYPED_FRONTEND` | TypedLower.fs | KEEP | kept | F# front-end experiment switch (experiments/fcs-renderer, compiler/FSharp); out of scope here: a change needs the hour-long FCS sweep. |
-| `JS_FSHARP_TYPED_TRACE_EXN` | TypedLower.fs | KEEP | kept | F# front-end experiment switch (experiments/fcs-renderer, compiler/FSharp); out of scope here: a change needs the hour-long FCS sweep. |
-| `JS_FSHARP_TYPED_TRACE_SPECS` | TypedLower.fs | KEEP | kept | F# front-end experiment switch (experiments/fcs-renderer, compiler/FSharp); out of scope here: a change needs the hour-long FCS sweep. |
-| `JS_FSHARP_UNCHECKED_PRIVATE_RECORD_SMI_GET` | LayoutEmit.fs | KEEP | kept | F# front-end experiment switch (experiments/fcs-renderer, compiler/FSharp); out of scope here: a change needs the hour-long FCS sweep. |
-| `JS_FSHARP_UNCHECKED_PRIVATE_RECORD_SMI_SET` | LayoutEmit.fs | KEEP | kept | F# front-end experiment switch (experiments/fcs-renderer, compiler/FSharp); out of scope here: a change needs the hour-long FCS sweep. |
-| `JS_FSHARP_UNCHECKED_STRING_BUILTINS` | LayoutEmit.fs Program.fs | KEEP | kept | F# front-end experiment switch (experiments/fcs-renderer, compiler/FSharp); out of scope here: a change needs the hour-long FCS sweep. |
+| `JS_FSHARP_CHAR_PREDICATE_BUILTINS` | - | DELETE | removed | Default-on A/B switch: the off path went with it (2026-11-02). |
+| `JS_FSHARP_DICTIONARY_TRACE` | - | DELETE | removed | Read only by the legacy untyped front-end, deleted 2026-11-02. |
+| `JS_FSHARP_ENTRY_BINDING_TIMING` | - | DELETE | removed | Read only by the legacy untyped front-end, deleted 2026-11-02. |
+| `JS_FSHARP_ENTRY_SOURCE_DCE` | - | DELETE | removed | Read only by the legacy untyped front-end, deleted 2026-11-02. |
+| `JS_FSHARP_ENTRY_SOURCE_DCE_DETAIL` | - | DELETE | removed | Read only by the legacy untyped front-end, deleted 2026-11-02. |
+| `JS_FSHARP_ENTRY_SOURCE_DCE_TIMING_MS` | - | DELETE | removed | Read only by the legacy untyped front-end, deleted 2026-11-02. |
+| `JS_FSHARP_ENTRY_SOURCE_DCE_TRACE` | - | DELETE | removed | Read only by the legacy untyped front-end, deleted 2026-11-02. |
+| `JS_FSHARP_ENTRY_TIMING` | - | DELETE | removed | Read only by the legacy untyped front-end, deleted 2026-11-02. |
+| `JS_FSHARP_ENTRY_TOPLEVEL_DCE` | - | DELETE | removed | Read only by the legacy untyped front-end, deleted 2026-11-02. |
+| `JS_FSHARP_EXPAND_PROJECT_REFERENCES` | Program.fs | KEEP | kept | Opt-in: expand ProjectReference closures of an input .fsproj. |
+| `JS_FSHARP_FAST_ITERATION` | HighLangOptimize.fs | KEEP | kept | Opt-in: one HighLang optimizer pass; set by fsharp-fast-run.sh. |
+| `JS_FSHARP_FAST_LIST_FIELDS` | - | DELETE | removed | Default-on A/B switch: the off path went with it (2026-11-02). |
+| `JS_FSHARP_FAST_PACKED_FIELDS` | - | DELETE | removed | Default-on A/B switch: the off path went with it (2026-11-02). |
+| `JS_FSHARP_FAST_PRIVATE_IMMUTABLE_STRING_FIELDS` | - | DELETE | removed | Read only by the legacy untyped front-end, deleted 2026-11-02. |
+| `JS_FSHARP_FAST_PRIVATE_RECORD_SMI_FIELDS` | - | DELETE | removed | Default-on A/B switch: the off path went with it (2026-11-02). |
+| `JS_FSHARP_FAST_STRING_BUILTINS` | - | DELETE | removed | Default-on A/B switch: the off path went with it (2026-11-02). |
+| `JS_FSHARP_IDENTITY_LOG` | - | DELETE | removed | Read only by the legacy untyped front-end, deleted 2026-11-02. |
+| `JS_FSHARP_IMMEDIATE_NULLARY_UNIONS` | - | DELETE | removed | Default-on A/B switch: the off path went with it (2026-11-02). |
+| `JS_FSHARP_INLINE_CHAR_PREDICATES` | - | DELETE | removed | Read only by the legacy untyped front-end, deleted 2026-11-02. |
+| `JS_FSHARP_INLINE_F64_SLOTS` | - | DELETE | removed | Default-on A/B switch: the off path went with it (2026-11-02). |
+| `JS_FSHARP_LAYOUT_BENCH_TRACE` | Program.fs | KEEP | kept | Trace of the layout entry benchmark. |
+| `JS_FSHARP_LITERAL_STRING_MAP_DISPATCH` | - | DELETE | removed | Read only by the legacy untyped front-end, deleted 2026-11-02. |
+| `JS_FSHARP_LITERAL_STRING_MAP_EQ_LIT` | - | DELETE | removed | Read only by the legacy untyped front-end, deleted 2026-11-02. |
+| `JS_FSHARP_LITERAL_STRING_MAP_HELPER` | - | DELETE | removed | Read only by the legacy untyped front-end, deleted 2026-11-02. |
+| `JS_FSHARP_LOCAL_FUNCTION_RETURN_SHAPES` | - | DELETE | removed | Read only by the legacy untyped front-end, deleted 2026-11-02. |
+| `JS_FSHARP_LOCAL_FUNCTION_SHAPES` | - | DELETE | removed | Read only by the legacy untyped front-end, deleted 2026-11-02. |
+| `JS_FSHARP_LOCAL_FUNCTION_SHAPES_TRACE` | - | DELETE | removed | Read only by the legacy untyped front-end, deleted 2026-11-02. |
+| `JS_FSHARP_LOCAL_NUMERIC_PARAM_SHAPES` | - | DELETE | removed | Read only by the legacy untyped front-end, deleted 2026-11-02. |
+| `JS_FSHARP_LOCAL_SHAPE_MAX_ITERS` | - | DELETE | removed | Read only by the legacy untyped front-end, deleted 2026-11-02. |
+| `JS_FSHARP_LOWER_PROFILE` | - | DELETE | removed | Read only by the legacy untyped front-end, deleted 2026-11-02. |
+| `JS_FSHARP_PRIVATE_UNION_CASE_TESTS` | - | DELETE | removed | Default-on A/B switch: the off path went with it (2026-11-02). |
+| `JS_FSHARP_RAW_FLOAT_INTRINSICS` | - | DELETE | removed | Default-on A/B switch: the off path went with it (2026-11-02). |
+| `JS_FSHARP_SCC_FUNCTION_GROUPS` | - | DELETE | removed | Read only by the legacy untyped front-end, deleted 2026-11-02. |
+| `JS_FSHARP_STATIC_STRING_PAIR_SET_MATCH` | - | DELETE | removed | Read only by the legacy untyped front-end, deleted 2026-11-02. |
+| `JS_FSHARP_STATIC_STRING_STRING_OPTION_MATCH` | - | DELETE | removed | Read only by the legacy untyped front-end, deleted 2026-11-02. |
+| `JS_FSHARP_STRING_EQ_LIT_BUILTINS` | - | DELETE | removed | Default-on A/B switch: the off path went with it (2026-11-02). |
+| `JS_FSHARP_STRING_EQ_LIT_MAX_INLINE` | - | DELETE | removed | Default-on A/B switch: the off path went with it (2026-11-02). |
+| `JS_FSHARP_STRING_EQ_LIT_VALUE_BUILTIN` | LayoutIntrinsics.fs | KEEP | kept | Default-off opt-in: value-returning string literal equality builtin (not an off path of a default). |
+| `JS_FSHARP_STRING_EQ_LOWER_LIT_BUILTIN` | LayoutIntrinsics.fs | KEEP | kept | Default-off opt-in: lower-cased literal equality builtin (not an off path of a default). |
+| `JS_FSHARP_STRING_PREFIX_SUFFIX_LIT_BUILTINS` | - | DELETE | removed | Read only by the legacy untyped front-end, deleted 2026-11-02. |
+| `JS_FSHARP_STRING_PREFIX_SUFFIX_LIT_MAX_INLINE` | - | DELETE | removed | Read only by the legacy untyped front-end, deleted 2026-11-02. |
+| `JS_FSHARP_TOP_FUNCTION_SHAPES` | - | DELETE | removed | Read only by the legacy untyped front-end, deleted 2026-11-02. |
+| `JS_FSHARP_TOP_SHAPE_MAX_ITERS` | - | DELETE | removed | Read only by the legacy untyped front-end, deleted 2026-11-02. |
+| `JS_FSHARP_TOP_SHAPE_OBS_TIMING_MS` | - | DELETE | removed | Read only by the legacy untyped front-end, deleted 2026-11-02. |
+| `JS_FSHARP_TRYPARSE_MATCH_FAST` | - | DELETE | removed | Read only by the legacy untyped front-end, deleted 2026-11-02. |
+| `JS_FSHARP_SYMBOLS` | Program.fs | KEEP | kept | Write code labels and the entry's run window, for tools/sprof-symbolize.py. |
+| `JS_FSHARP_TYPED_ALL_DIAGNOSTICS` | TypedFrontend.fs | KEEP | kept | Print every checker error. |
+| `JS_FSHARP_TYPED_COLLECT_GAPS` | TypedLower.fs | KEEP | kept | List every unsupported construct reachable from an entry. |
+| `JS_FSHARP_TYPED_FRONTEND` | - | DELETE | removed | Read only by the legacy untyped front-end, deleted 2026-11-02. |
+| `JS_FSHARP_TYPED_TRACE_EXN` | TypedLower.fs | KEEP | kept | Trace of exception lowering. |
+| `JS_FSHARP_TYPED_TRACE_SPECS` | TypedLower.fs | KEEP | kept | Trace of specialisations. |
+| `JS_FSHARP_UNCHECKED_PRIVATE_RECORD_SMI_GET` | - | DELETE | removed | Default-on A/B switch: the off path went with it (2026-11-02). |
+| `JS_FSHARP_UNCHECKED_PRIVATE_RECORD_SMI_SET` | - | DELETE | removed | Default-on A/B switch: the off path went with it (2026-11-02). |
+| `JS_FSHARP_UNCHECKED_STRING_BUILTINS` | - | DELETE | removed | Default-on A/B switch: the off path went with it (2026-11-02). |
 | `JS_GC_ARGS_AREA_FRAME` | LowCodeGen.fs | KEEP-DOC | kept | GC rule switch (CLAUDE.md). |
 | `JS_GC_FAULT_LIB` | Heap.fs | KEEP-DOC | kept | Fault handler library for GC trap mode (tools/gc-trap.sh). |
 | `JS_GC_HEAPNODE_REFS` | LowCodeGen.fs | KEEP-DOC | kept | GC rule switch (CLAUDE.md). |

@@ -200,11 +200,6 @@ let stringLiteralBuiltinArgs (valueExpr: HL.Expr) (literalText: string) =
 
     valueExpr :: intLit (int64 literalText.Length) :: charArgs
 
-let useFSharpFastStringBuiltins () =
-    match Environment.GetEnvironmentVariable("JS_FSHARP_FAST_STRING_BUILTINS") with
-    | "0" | "false" | "FALSE" -> false
-    | _ -> true
-
 let fsharpStringScalarBoundsMode = LayoutEmit.fsharpStringScalarBoundsMode
 
 let fsharpStringCharCodeAtBuiltinName () =
@@ -216,31 +211,16 @@ let fsharpStringLengthValue value =
 let fsharpStringCharCodeAtValue source index =
     call (fsharpStringCharCodeAtBuiltinName()) [source; index]
 
-let useFSharpStringEqLiteralBuiltins () =
-    useFSharpFastStringBuiltins()
-    &&
-        match Environment.GetEnvironmentVariable("JS_FSHARP_STRING_EQ_LIT_BUILTINS") with
-        | "0" | "false" | "FALSE" -> false
-        | _ -> true
-
-let fSharpStringEqLiteralMaxInlineLength () =
-    match Environment.GetEnvironmentVariable("JS_FSHARP_STRING_EQ_LIT_MAX_INLINE") with
-    | null | "" -> 4
-    | value ->
-        match System.Int32.TryParse value with
-        | true, parsed when parsed >= 0 -> parsed
-        | _ -> 4
+/// Up to this length a string literal comparison is one builtin call with the characters inline.
+let private stringEqLiteralMaxInlineLength = 4
 
 let shouldUseStringEqLiteralBuiltin (literalText: string) =
-    useFSharpStringEqLiteralBuiltins()
-    && literalText.Length <= fSharpStringEqLiteralMaxInlineLength()
+    literalText.Length <= stringEqLiteralMaxInlineLength
 
 let useFSharpStringEqLiteralValueBuiltin () =
-    useFSharpStringEqLiteralBuiltins()
-    &&
-        match Environment.GetEnvironmentVariable("JS_FSHARP_STRING_EQ_LIT_VALUE_BUILTIN") with
-        | "1" | "true" | "TRUE" -> true
-        | _ -> false
+    match Environment.GetEnvironmentVariable("JS_FSHARP_STRING_EQ_LIT_VALUE_BUILTIN") with
+    | "1" | "true" | "TRUE" -> true
+    | _ -> false
 
 let fSharpStringEqLiteralTestOp () =
     if useFSharpStringEqLiteralValueBuiltin() then
@@ -249,11 +229,9 @@ let fSharpStringEqLiteralTestOp () =
         HL.FSharpStringEqLit
 
 let useFSharpStringEqLowerLiteralBuiltin () =
-    useFSharpFastStringBuiltins()
-    &&
-        match Environment.GetEnvironmentVariable("JS_FSHARP_STRING_EQ_LOWER_LIT_BUILTIN") with
-        | "1" | "true" | "TRUE" -> true
-        | _ -> false
+    match Environment.GetEnvironmentVariable("JS_FSHARP_STRING_EQ_LOWER_LIT_BUILTIN") with
+    | "1" | "true" | "TRUE" -> true
+    | _ -> false
 
 let asciiLowerString (literalText: string) =
     literalText.ToCharArray()
@@ -291,43 +269,6 @@ let stringEqLowerLiteralExpr valueExpr literal =
     fsharpLowercaseStringLiteralTestExpr
         HL.FSharpStringEqLit
         (stringLiteralBuiltinArgs valueExpr (asciiLowerString literal))
-
-let useFSharpImmediateNullaryUnions = LayoutEmit.useFSharpImmediateNullaryUnions
-
-let useFSharpPrivateUnionCaseTests = LayoutEmit.useFSharpPrivateUnionCaseTests
-
-let useFSharpFastListFields = LayoutEmit.useFSharpFastListFields
-
-/// Keep float values in RAW 64-bit bits instead of boxing them on the heap. DEFAULT ON.
-///
-/// This is the representation lever, and it is the one that actually moves a row: boxmodel goes
-/// 26.6% -> 49.6% of .NET on the legacy front-end and 27.5% -> 48.3% on the typed one (best-of-3,
-/// 1,000,000 iterations, checksum 6323221539 == .NET on all four legs). Real types were NOT the
-/// lever -- typed/legacy is 1.03x boxed and 0.97x raw. Representation is.
-///
-/// It was previously default-off because raw float bits could leak into an aggregate slot without
-/// being boxed, which is a WRONG GC MASK -- the collector would trace a float payload as a
-/// pointer. That is now structurally handled: `aggregateSlotIsGcRoot` reports RawFloat64Value as
-/// a root precisely BECAUSE `aggregateSlotExprForShape` boxes it on the way into a slot, and the
-/// slot-bits/value distinction (listHeadSlotForShape vs listHeadValueForShape,
-/// listConsSlotBitsWithHeadShape) stops a slot-to-slot copy from boxing an already-boxed
-/// reference. One derivation, in LayoutEmit, for both front-ends.
-///
-/// Evidence for the flip: a 70-row three-way sweep (managed/legacy/typed) run with the flag off
-/// and on changes exactly ONE row's outcome, and it changes it from RED to GREEN -- `floor-float`
-/// was a typed silent miscompile (1427595 vs .NET 570795) that raw floats FIX. Zero rows regress
-/// on either front-end. 14/14 --check-fsharp-* suites pass.
-///
-/// Set JS_FSHARP_RAW_FLOAT_INTRINSICS=0 to fall back to boxed floats.
-let useFSharpRawFloatIntrinsics () =
-    match Environment.GetEnvironmentVariable("JS_FSHARP_RAW_FLOAT_INTRINSICS") with
-    | "0" | "false" | "FALSE" -> false
-    | _ -> true
-
-let useFSharpCharPredicateBuiltins () =
-    match Environment.GetEnvironmentVariable("JS_FSHARP_CHAR_PREDICATE_BUILTINS") with
-    | "0" | "false" | "FALSE" -> false
-    | _ -> true
 
 let optionValue value =
     match tryAsOption value with
@@ -672,13 +613,13 @@ let lowerResolvedFSharpCharPredicateValue operation (value: LoweredExpr) =
         { Expr = charPredicateAsciiRange code 97L 122L; Shape = int32Shape }
     | FSharpCharIsDigit ->
         let expr =
-            match if useFSharpCharPredicateBuiltins() then fsharpCharPredicateBuiltinName operation else None with
+            match fsharpCharPredicateBuiltinName operation with
             | Some builtin -> call builtin [code]
             | None -> charPredicateAsciiRange code 48L 57L
         { Expr = expr; Shape = int32Shape }
     | FSharpCharIsLetter ->
         let expr =
-            match if useFSharpCharPredicateBuiltins() then fsharpCharPredicateBuiltinName operation else None with
+            match fsharpCharPredicateBuiltinName operation with
             | Some builtin ->
                 call builtin [code]
             | None ->
@@ -686,7 +627,7 @@ let lowerResolvedFSharpCharPredicateValue operation (value: LoweredExpr) =
         { Expr = expr; Shape = int32Shape }
     | FSharpCharIsLetterOrDigit ->
         let expr =
-            match if useFSharpCharPredicateBuiltins() then fsharpCharPredicateBuiltinName operation else None with
+            match fsharpCharPredicateBuiltinName operation with
             | Some builtin ->
                 call builtin [code]
             | None ->
@@ -699,7 +640,7 @@ let lowerResolvedFSharpCharPredicateValue operation (value: LoweredExpr) =
         { Expr = expr; Shape = int32Shape }
     | FSharpCharIsWhiteSpace ->
         let expr =
-            match if useFSharpCharPredicateBuiltins() then fsharpCharPredicateBuiltinName operation else None with
+            match fsharpCharPredicateBuiltinName operation with
             | Some builtin ->
                 call builtin [code]
             | None ->
@@ -781,7 +722,7 @@ let rec mergeValueShape left right =
     | RawFloat64Value, IntValue _
     | IntValue _, RawFloat64Value -> RawFloat64Value
     | RawFloat64Value, FloatValue
-    | FloatValue, RawFloat64Value when useFSharpRawFloatIntrinsics() -> RawFloat64Value
+    | FloatValue, RawFloat64Value -> RawFloat64Value
     | FloatValue, IntValue _
     | IntValue _, FloatValue -> FloatValue
     | RecordValue leftName, RecordValue rightName ->
@@ -869,7 +810,7 @@ let rec mergeBranchValueShape left right =
     | RawFloat64Value, IntValue _
     | IntValue _, RawFloat64Value -> RawFloat64Value
     | RawFloat64Value, FloatValue
-    | FloatValue, RawFloat64Value when useFSharpRawFloatIntrinsics() -> RawFloat64Value
+    | FloatValue, RawFloat64Value -> RawFloat64Value
     | FloatValue, IntValue _
     | IntValue _, FloatValue -> FloatValue
     | RecordValue leftName, RecordValue rightName ->
@@ -1044,10 +985,7 @@ let fsharpResizeArrayNew () =
 let fsharpOptionUnionName = "__FSharpOption"
 
 let lowerOptionNone () =
-    if useFSharpImmediateNullaryUnions() then
-        intLit (smi 0L)
-    else
-        fsharpBuiltin (fsharpAggregateCtorWithMask (sprintf "fsharp_union_new:%s:None" fsharpOptionUnionName) [false]) [intLit (smi 0L)]
+    intLit (smi 0L)
 
 let lowerOptionSomeValue (value: LoweredExpr) =
     fsharpBuiltin
@@ -1576,10 +1514,7 @@ and privateOptionSomeTest value =
     HL.Op(ICmp(W64, Eq), [compactUnionTag value; intLit (smi 1L)])
 
 and privateOptionNoneTest value =
-    if useFSharpPrivateUnionCaseTests() && useFSharpImmediateNullaryUnions() then
-        HL.Op(ICmp(W64, Eq), [value; intLit (smi 0L)])
-    else
-        HL.Op(ICmp(W64, Eq), [compactUnionTag value; intLit (smi 0L)])
+    HL.Op(ICmp(W64, Eq), [value; intLit (smi 0L)])
 
 and privateResultOkTest value =
     HL.Op(ICmp(W64, Eq), [compactUnionTag value; intLit (smi 0L)])
@@ -1639,19 +1574,16 @@ and eqExprShapeDriven (left: LoweredExpr) (right: LoweredExpr) =
                       Shape = rightElems.[index] }
                 HL.IfRawBool(eqExpr leftField rightField, compareFields (index + 1), intLit 0L)
         compareFields 0
-        | _ when anyFloatShape [left; right] ->
-            if useFSharpRawFloatIntrinsics() then
-                let leftId = freshIdent "raw_float_eq_left"
-                let rightId = freshIdent "raw_float_eq_right"
-                HL.Let(
-                    [leftId],
-                    toRawFloat64Value left,
-                    HL.Let(
-                        [rightId],
-                        toRawFloat64Value right,
-                        rawFloatCompareBool 4L (HL.Var leftId) (HL.Var rightId)))
-            else
-                call "fsharp_float_compare_raw" [intLit 4L; toFloatValue left; toFloatValue right]
+    | _ when anyFloatShape [left; right] ->
+        let leftId = freshIdent "raw_float_eq_left"
+        let rightId = freshIdent "raw_float_eq_right"
+        HL.Let(
+            [leftId],
+            toRawFloat64Value left,
+            HL.Let(
+                [rightId],
+                toRawFloat64Value right,
+                rawFloatCompareBool 4L (HL.Var leftId) (HL.Var rightId)))
     | UnionValue unionName, _
     | _, UnionValue unionName ->
         if isCompactPrivateUnion unionName then
@@ -1798,10 +1730,7 @@ and listConsSlotBitsWithHeadShape headSlotBits tail headShape =
     LayoutEmit.listConsSlotBitsWithHeadShape headSlotBits tail headShape
 
 and listHeadRaw listValue =
-    if useFSharpFastListFields() then
-        call "fsharp_list_head" [listValue]
-    else
-        arrayGetRaw listValue (intLit 0L)
+    call "fsharp_list_head" [listValue]
 
 /// `listHeadRaw`, but with the getter picked from the head slot's root-ness (see
 /// LayoutEmit.listHeadSlotForShape). A raw slot must never be read through a getter that
@@ -1818,10 +1747,7 @@ and listHeadRawValueForShape headShape listValue =
     aggregateSlotLoadExprForShape headShape (listHeadRawForShape headShape listValue)
 
 and listTailRaw listValue =
-    if useFSharpFastListFields() then
-        call "fsharp_list_tail" [listValue]
-    else
-        arrayGetRaw listValue (intLit 1L)
+    call "fsharp_list_tail" [listValue]
 
 and listHeadUnchecked listValue =
     LayoutEmit.listHeadUnchecked listValue
@@ -3793,26 +3719,10 @@ and toRawFloat64Value (value: LoweredExpr) =
     rawFloat64BitsExprForShape value.Shape value.Expr
 
 and lowerMathRoundValue (value: LoweredExpr) =
-    if useFSharpRawFloatIntrinsics() then
-        { Expr = HL.FSharpOp(HL.FSharpFloatUnaryMath HL.FloatMathRound, [toRawFloat64Value value]); Shape = RawFloat64Value }
-    else
-        let rounded = call "fsharp_float_round" [toFloatValue value]
-        { Expr = rounded; Shape = FloatValue }
+    { Expr = HL.FSharpOp(HL.FSharpFloatUnaryMath HL.FloatMathRound, [toRawFloat64Value value]); Shape = RawFloat64Value }
 
 and lowerMathTruncateValue (value: LoweredExpr) =
-    if useFSharpRawFloatIntrinsics() then
-        { Expr = HL.FSharpOp(HL.FSharpFloatUnaryMath HL.FloatMathTrunc, [toRawFloat64Value value]); Shape = RawFloat64Value }
-    else
-        let rawId = freshIdent "truncate_raw"
-        let truncated =
-            HL.Let(
-                [rawId],
-                toRawFloat64Value value,
-                HL.IfRawBool(
-                    rawFloatCompareBool 0L (HL.Var rawId) (rawFloat64BitsLit 0.0),
-                    call "fsharp_float_ceil" [toFloatValue value],
-                    call "fsharp_float_floor" [toFloatValue value]))
-        { Expr = truncated; Shape = FloatValue }
+    { Expr = HL.FSharpOp(HL.FSharpFloatUnaryMath HL.FloatMathTrunc, [toRawFloat64Value value]); Shape = RawFloat64Value }
 
 and lowerUnaryFloatMathValue operation (value: LoweredExpr) =
     let builtinName =
@@ -3834,20 +3744,14 @@ and lowerUnaryFloatMathValue operation (value: LoweredExpr) =
         | HL.FloatMathCeil -> "fsharp_float_ceil"
         | HL.FloatMathRound -> "fsharp_float_round"
         | HL.FloatMathTrunc -> "fsharp_float_trunc"
-    if useFSharpRawFloatIntrinsics() then
-        { Expr = HL.FSharpOp(HL.FSharpFloatUnaryMath operation, [toRawFloat64Value value]); Shape = RawFloat64Value }
-    else
-        { Expr = call builtinName [toFloatValue value]; Shape = FloatValue }
+    { Expr = HL.FSharpOp(HL.FSharpFloatUnaryMath operation, [toRawFloat64Value value]); Shape = RawFloat64Value }
 
 and lowerBinaryFloatMathValue operation (left: LoweredExpr) (right: LoweredExpr) =
     let builtinName =
         match operation with
         | HL.FloatMathPow -> "fsharp_float_pow"
         | HL.FloatMathAtan2 -> "fsharp_float_atan2"
-    if useFSharpRawFloatIntrinsics() then
-        { Expr = HL.FSharpOp(HL.FSharpFloatBinaryMath operation, [toRawFloat64Value left; toRawFloat64Value right]); Shape = RawFloat64Value }
-    else
-        { Expr = call builtinName [toFloatValue left; toFloatValue right]; Shape = FloatValue }
+    { Expr = HL.FSharpOp(HL.FSharpFloatBinaryMath operation, [toRawFloat64Value left; toRawFloat64Value right]); Shape = RawFloat64Value }
 
 and adaptCallArgumentForParamShape expectedShape (value: LoweredExpr) =
     match expectedShape with
@@ -3938,7 +3842,7 @@ and integerOperands targetWidth (values: LoweredExpr list) =
 
 and numericBinary intOp floatOp (values: LoweredExpr list) : LoweredExpr =
     match values with
-    | [a; b] when useFSharpRawFloatIntrinsics() && anyFloatShape values ->
+    | [a; b] when anyFloatShape values ->
         match fsharpFloatBinaryOpForCode floatOp with
         | Some op ->
             let aId = freshIdent "raw_float_a"
@@ -3975,7 +3879,7 @@ and numericBinary intOp floatOp (values: LoweredExpr list) : LoweredExpr =
 
 and numericPow (values: LoweredExpr list) : LoweredExpr =
     match values with
-    | [a; b] when useFSharpRawFloatIntrinsics() ->
+    | [a; b] ->
         { Expr = HL.FSharpOp(HL.FSharpFloatBinaryMath HL.FloatMathPow, [toRawFloat64Value a; toRawFloat64Value b]); Shape = RawFloat64Value }
     | [a; b] ->
         { Expr = call "fsharp_float_pow" [toFloatValue a; toFloatValue b]; Shape = FloatValue }
@@ -4028,7 +3932,7 @@ and numericCompare intCmp floatCmp (values: LoweredExpr list) : LoweredExpr =
             { Expr = compare3WayPredicate floatCmp cmp.Expr; Shape = int32Shape }
         | None ->
             match values with
-            | [a; b] when useFSharpRawFloatIntrinsics() && anyFloatShape values ->
+            | [a; b] when anyFloatShape values ->
                 let aId = freshIdent "raw_float_cmp_a"
                 let bId = freshIdent "raw_float_cmp_b"
                 {
@@ -4099,7 +4003,7 @@ and numericMinMax intCmp floatCmp (values: LoweredExpr list) : LoweredExpr =
                     b.Expr,
                     HL.IfRawBool(compare3WayPredicate floatCmp cmp, HL.Var aId, HL.Var bId)))
           Shape = a.Shape }
-    | [a; b] when useFSharpRawFloatIntrinsics() && anyFloatShape values ->
+    | [a; b] when anyFloatShape values ->
         let aId = freshIdent "raw_float_minmax_a"
         let bId = freshIdent "raw_float_minmax_b"
         let aRaw = HL.Var aId
@@ -4131,10 +4035,7 @@ and numericUnaryNeg (value: LoweredExpr) : LoweredExpr =
     | RawFloat64Value ->
         { Expr = HL.FSharpOp(HL.FSharpFloatUnary HL.FloatNeg, [value.Expr]); Shape = RawFloat64Value }
     | FloatValue ->
-        if useFSharpRawFloatIntrinsics() then
-            { Expr = HL.FSharpOp(HL.FSharpFloatUnary HL.FloatNeg, [toRawFloat64Value value]); Shape = RawFloat64Value }
-        else
-            { Expr = call "fsharp_float_arith" [intLit 1L; HL.Lit(HL.LFloat 0.0); toFloatValue value]; Shape = FloatValue }
+        { Expr = HL.FSharpOp(HL.FSharpFloatUnary HL.FloatNeg, [toRawFloat64Value value]); Shape = RawFloat64Value }
     | IntValue(width, _) ->
         let shape = IntValue(width, Signed)
         { Expr = HL.FSharpOp(HL.FSharpIntUnary(width, false, HL.IntNeg), [coerceIntExpr width value.Expr value.Shape]); Shape = shape }
@@ -4166,7 +4067,7 @@ and numericZeroExprForShape shape =
 
 and numericAccumulatorShape elemShape =
     match elemShape with
-    | FloatValue when useFSharpRawFloatIntrinsics() -> RawFloat64Value
+    | FloatValue -> RawFloat64Value
     | shape -> shape
 
 and lowerIndexedCollectionSumValue (source: LoweredExpr) =
