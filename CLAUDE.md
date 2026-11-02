@@ -36,6 +36,10 @@ Every dotnet build, test run, gate and sweep, from any worktree, goes through `t
 
 We do NOT follow any ABI (SysV, Windows, etc.). We have our own calling convention inside JIT code. The ONLY boundary that matters is jumping into JIT from managed (.NET) code and returning back. At that boundary we must preserve whatever registers .NET expects to survive a function call — but that's just "don't clobber the caller's registers", not "follow an ABI". Inside JIT code, we use our own conventions. Never reference or reason about "the ABI" — just think about what the managed caller needs preserved.
 
+## THE VM BOUNDARY
+
+The rendering engine and the JS engine live in the VM; the rendering engine is compiled through the FCS path. Only bulk-byte work stays in .NET / native (network, decoding, GPU raster, windowing, the shell). The browser does not run this way yet: the .NET build of `engine/` is a development build and a correctness oracle, not the product. A change to `engine/` must compile on the typed front-end and match .NET. See `docs/ARCHITECTURE-BOUNDARY.md`.
+
 ## Build & Test
 
 Work status, open branches and the queue of known bugs: `docs/STATUS.md`.
