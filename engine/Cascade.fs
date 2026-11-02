@@ -2352,6 +2352,109 @@ let private collectLayeredIndexedDecls
             collectItems origin indexedItem.ItemIndex None None 0 [indexedItem.Item] |> ignore)
     results |> Seq.toList
 
+/// A rule inside @media / @supports / @layer, as collectLayeredIndexedDecls would reach it in one
+/// media environment: its place in the cascade is fixed by the walk, not by the element.
+type private GroupedRule = {
+    Rule: CssParser.Rule
+    Origin: CascadeOrigin
+    OrderBase: int
+    LayerOrder: int option
+}
+
+/// The grouped rules that apply in one media environment, in source order, bucketed by key
+/// selector like the top-level rules.
+type private GroupedRuleIndex = {
+    Rules: GroupedRule[]
+    ById: Map<string, int list>
+    ByClass: Map<string, int list>
+    ByTag: Map<string, int list>
+    Universal: int list
+}
+
+/// The walk of collectLayeredIndexedDecls without an element: the same media and supports
+/// evaluation, the same layer numbering and order bases, recording each rule it would try.
+let private buildGroupedRuleIndex
+    (viewportWidth: float)
+    (viewportHeight: float)
+    (itemOrderStride: int)
+    (ruleOrderStride: int)
+    (uaCount: int)
+    (userCount: int)
+    (indexedItems: IndexedStyleSheetItem list)
+    : GroupedRuleIndex =
+    let reached = ResizeArray<GroupedRule>()
+    collectLayeredIndexedDecls
+        viewportWidth viewportHeight itemOrderStride ruleOrderStride uaCount userCount
+        (fun origin orderBase rule ->
+            reached.Add { Rule = rule; Origin = origin; OrderBase = orderBase; LayerOrder = None }
+            [ { Property = ""; Value = Keyword ""; Specificity = Specificity.zero; Order = reached.Count - 1
+                Important = false; LayerOrder = -1; Origin = origin } ])
+        indexedItems
+    |> List.iter (fun marker ->
+        // collectLayeredIndexedDecls stamps the layer of the group on each declaration it returns.
+        if marker.LayerOrder >= 0 then
+            let i = marker.Order
+            reached.[i] <- { reached.[i] with LayerOrder = Some marker.LayerOrder })
+    let rules = reached.ToArray()
+    let mutable byId = Map.empty
+    let mutable byClass = Map.empty
+    let mutable byTag = Map.empty
+    let universal = ResizeArray<int>()
+    let add key position (bucket: Map<string, int list>) =
+        match Map.tryFind key bucket with
+        | Some positions -> Map.add key (position :: positions) bucket
+        | None -> Map.add key [ position ] bucket
+    for position in rules.Length - 1 .. -1 .. 0 do
+        let keys = rules.[position].Rule.Selectors |> List.collect getSelectorKeys |> List.distinct
+        for key in keys do
+            match key with
+            | IdKey id -> byId <- add id position byId
+            | ClassKey cls -> byClass <- add cls position byClass
+            | TagKey tag -> byTag <- add tag position byTag
+            | UniversalKey -> universal.Insert(0, position)
+    { Rules = rules; ById = byId; ByClass = byClass; ByTag = byTag; Universal = List.ofSeq universal }
+
+let private groupedRuleIndexCache =
+    System.Collections.Generic.Dictionary<obj, (float * float * MediaEnvironment * int * int) * GroupedRuleIndex>(HashIdentity.Reference)
+
+/// The grouped-rule index of `indexed` for this viewport and media environment, built once.
+let private groupedRuleIndexFor (indexed: IndexedStylesheet) (viewportWidth: float) (viewportHeight: float) itemOrderStride ruleOrderStride =
+    let key = (viewportWidth, viewportHeight, currentMediaEnvironment, itemOrderStride, ruleOrderStride)
+    lock groupedRuleIndexCache (fun () ->
+        match groupedRuleIndexCache.TryGetValue (box indexed) with
+        | true, (builtFor, index) when builtFor = key -> index
+        | _ ->
+            let index =
+                buildGroupedRuleIndex viewportWidth viewportHeight itemOrderStride ruleOrderStride
+                    indexed.UaRuleCount indexed.UserRuleCount (indexed.MediaRules @ indexed.OtherRules)
+            groupedRuleIndexCache.[box indexed] <- (key, index)
+            index)
+
+/// What collectLayeredIndexedDecls returns for an element with this id, classes and tag, trying
+/// only the grouped rules whose key selector it can match, in the same order.
+let private collectGroupedDeclsIndexed
+    (index: GroupedRuleIndex)
+    (elemId: string option)
+    (elemClasses: string list)
+    (elemTag: string)
+    (collectRuleDecls: CascadeOrigin -> int -> CssParser.Rule -> MatchedDecl list)
+    : MatchedDecl list =
+    let candidates = System.Collections.Generic.SortedSet<int>()
+    let addAll (positions: int list) = for p in positions do candidates.Add p |> ignore
+    match elemId with
+    | Some id -> Map.tryFind id index.ById |> Option.iter addAll
+    | None -> ()
+    for cls in elemClasses do
+        Map.tryFind cls index.ByClass |> Option.iter addAll
+    Map.tryFind elemTag index.ByTag |> Option.iter addAll
+    addAll index.Universal
+    [ for position in candidates do
+        let rule = index.Rules.[position]
+        let decls = collectRuleDecls rule.Origin rule.OrderBase rule.Rule
+        match rule.LayerOrder with
+        | Some layerOrder -> yield! decls |> List.map (fun d -> { d with LayerOrder = layerOrder })
+        | None -> yield! decls ]
+
 let collectLayeredIndexedDeclsForDiagnostics
     (viewportWidth: float)
     (viewportHeight: float)
@@ -2433,18 +2536,12 @@ let matchRulesIndexed (indexed: IndexedStylesheet) (elem: Element) (interactiveS
     for r in indexed.Universal do
         if seen.Add(r.RuleIndex) then candidates.Add(r)
 
-    // Process media/supports/layer rules in source order so nested @layer context is
-    // preserved across conditional groups.
+    // Media/supports/layer rules: walked once per media environment, in source order so nested
+    // @layer context is preserved, and bucketed; each element tries only its candidates.
     let groupedDecls =
-        collectLayeredIndexedDecls
-            viewportWidth
-            viewportHeight
-            itemOrderStride
-            ruleOrderStride
-            uaCount
-            userCount
-            collectRuleDecls
-            (indexed.MediaRules @ indexed.OtherRules)
+        collectGroupedDeclsIndexed
+            (groupedRuleIndexFor indexed viewportWidth viewportHeight itemOrderStride ruleOrderStride)
+            elemId elemClasses elemTag collectRuleDecls
 
     // Match candidate rules against element
     let normalDecls =
@@ -6582,15 +6679,10 @@ let computePseudoElementStyleIndexed (ctx: Units.Context) (indexed: IndexedStyle
             collectRuleDecls (indexedRule.RuleIndex * itemOrderStride) indexedRule.Rule)
         |> Seq.toList
     let groupedDecls =
-        collectLayeredIndexedDecls
-            ctx.ViewportWidth
-            ctx.ViewportHeight
-            itemOrderStride
-            ruleOrderStride
-            indexed.UaRuleCount
-            indexed.UserRuleCount
+        collectGroupedDeclsIndexed
+            (groupedRuleIndexFor indexed ctx.ViewportWidth ctx.ViewportHeight itemOrderStride ruleOrderStride)
+            elemId elemClasses elemTag
             (fun _ orderBase rule -> collectRuleDecls orderBase rule)
-            (indexed.MediaRules @ indexed.OtherRules)
     let pseudoDecls = normalDecls @ groupedDecls
 
     if List.isEmpty pseudoDecls then
