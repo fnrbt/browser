@@ -1515,6 +1515,12 @@ let evaluateMediaQueryWithEnvironment (env: MediaEnvironment) (query: string) (v
             match System.Double.TryParse(numStr) with
             | (true, v) -> Some (v * 16.0)  // 1em/1rem = 16px default
             | _ -> None
+        elif valueStr.Contains("(") then
+            // calc() / min() / max() / clamp(): Wikipedia's (max-width: calc(1120px - 1px)).
+            // em and rem in a media query are the initial font size (Media Queries 4, 1.3).
+            let ctx = { Units.Context.defaults with ViewportWidth = viewportWidth; ViewportHeight = viewportHeight
+                                                    FontSize = 16.0; RootFontSize = 16.0; ContainingWidth = None }
+            Units.resolve ctx (CssParser.parseValue valueStr)
         else
             match System.Double.TryParse(valueStr) with
             | (true, v) -> Some v
@@ -1523,7 +1529,10 @@ let evaluateMediaQueryWithEnvironment (env: MediaEnvironment) (query: string) (v
     // Evaluate a single condition like "(min-width: 300px)" or, in Media
     // Queries Level 4 range syntax, "(width >= 64rem)" / "(64rem <= width)".
     let evalCondition (cond: string) =
-        let c = cond.Trim().TrimStart('(').TrimEnd(')').Trim()
+        // Strip one pair of parentheses only: the value may end in its own (calc(... - 1px)).
+        let c =
+            let t = cond.Trim()
+            if t.StartsWith("(") && t.EndsWith(")") then t.Substring(1, t.Length - 2).Trim() else t
         // Range syntax: detect comparison operator outside any quotes.
         // Forms we handle: `width >= N`, `width <= N`, `width > N`, `width < N`,
         // and the reversed forms (`N <= width`, etc.). We translate to a
@@ -1619,8 +1628,46 @@ let evaluateMediaQueryWithEnvironment (env: MediaEnvironment) (query: string) (v
             elif q.StartsWith("all") then q.Substring(3).Trim(), true
             else q, true  // No explicit type = matches
         let q = if q.StartsWith("and ") then q.Substring(4).Trim() else q
+        // Media Queries 4: "(a) or (b)" holds when either does (MDN: (width <= 769px) or (width < calc(...))).
+        // Split at " or " outside parentheses; each part is a list of "and"-ed conditions.
+        let orParts =
+            let parts = ResizeArray<string>()
+            let mutable depth = 0
+            let mutable start = 0
+            let mutable i = 0
+            while i < q.Length do
+                let ch = q.[i]
+                if ch = '(' then depth <- depth + 1
+                elif ch = ')' then depth <- depth - 1
+                if depth = 0 && i + 4 <= q.Length && q.Substring(i, 4) = " or " then
+                    parts.Add(q.Substring(start, i - start))
+                    start <- i + 4
+                    i <- i + 4
+                else
+                    i <- i + 1
+            parts.Add(q.Substring(start))
+            List.ofSeq parts
+        let conditionsOf (q: string) =
+            let conditions = ResizeArray<string>()
+            let mutable start = 0
+            let mutable i = 0
+            while i < q.Length do
+                if q.[i] = '(' then
+                    start <- i
+                    let mutable depth = 1
+                    i <- i + 1
+                    while i < q.Length && depth > 0 do
+                        if q.[i] = '(' then depth <- depth + 1
+                        elif q.[i] = ')' then depth <- depth - 1
+                        i <- i + 1
+                    conditions.Add(q.Substring(start, i - start))
+                else
+                    i <- i + 1
+            List.ofSeq conditions
         let result =
             if not typeMatch then false
+            elif orParts.Length > 1 then
+                orParts |> List.exists (fun part -> conditionsOf part |> List.forall evalCondition)
             elif q.Contains("(") then
                 let conditions = ResizeArray<string>()
                 let mutable start = 0

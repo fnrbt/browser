@@ -5173,6 +5173,37 @@ let private testImageTakesTheCurrentOpacity () =
         sprintf "hidden=%A half=%A full=%A" (List.length hidden) (List.length half) (List.length full)
     )
 
+let private testMediaQueryCalcValues () =
+    test "media queries: calc() values, and a value's own parentheses are kept" (fun () ->
+        // Wikipedia (Vector 2022): @media screen and (max-width:calc(1120px - 1px)) hides the pinned
+        // contents column below 1120px; neither the calc nor the trailing ')' was understood.
+        let q query w = Browser.Cascade.evaluateMediaQuery query w 768.0
+        let cases =
+            [ "screen and (max-width:calc(1120px - 1px))", 1024.0, true
+              "screen and (max-width:calc(1120px - 1px))", 1200.0, false
+              "screen and (max-width:calc(1120px - 1px))", 1119.0, true
+              "screen and (min-width:calc(640px - 1px))", 1024.0, true
+              "(max-width: calc(50em))", 1024.0, false
+              "(max-width: calc(50em + 300px))", 1024.0, true
+              "screen and (min-width:1120px)", 1024.0, false
+              // MDN: range syntax with calc, and "or".
+              "(width <= 769px) or (width < calc(1rem * 2 + 15rem + 2rem + 31rem))", 790.0, true
+              "(width <= 769px) or (width < calc(1rem * 2 + 15rem + 2rem + 31rem))", 1024.0, false
+              "(width < calc(1rem * 2 + (15rem + 2rem) * 2 + 31rem))", 1024.0, true
+              "(width >= calc(1rem * 2 + (15rem + 2rem) * 2 + 31rem))", 1024.0, false
+              "not (width <= 769px)", 1024.0, true ]
+        let wrong = cases |> List.filter (fun (query, w, expected) -> q query w <> expected)
+        // Through the parser: the stored query reads back as written (it lost the minus and was
+        // spaced out, "calc ( 1120 px 1 px )"), top level and nested in a rule.
+        let queries =
+            Browser.CssParser.parse "@media screen and (max-width:calc(1120px - 1px)){.a{color:red}} .b{ @media (min-width: 640px), print { color: blue } }"
+            |> List.choose (fun item -> match item with Browser.CssParser.MediaRule m -> Some m.Query | _ -> None)
+        let parsedOk =
+            queries = [ "screen and (max-width:calc(1120px - 1px))"; "(min-width: 640px), print" ]
+            && q queries.Head 1024.0
+        wrong.IsEmpty && parsedOk, sprintf "wrong: %A queries: %A" wrong queries
+    )
+
 let private testSvgGroupClipPathIsRestored () =
     test "paint: an SVG <g clip-path> restores its clip" (fun () ->
         // Wikipedia's wordmark: <g clip-path="url(#a)"> ... <defs><clipPath id="a">...</clipPath></defs>
@@ -7698,6 +7729,7 @@ let runAll () =
     testColumnFlexItemAlignedCenterIsFitContent()
     testLineFitsItsOwnMeasuredWidth()
     testImageTakesTheCurrentOpacity()
+    testMediaQueryCalcValues()
     testRealTableDeepInsideDoesNotTableTheAncestors()
     testFlexFractionSizesShrinkToFitRow()
     testSvgTitleEndTagCloses()
