@@ -1490,7 +1490,10 @@ let rec private layoutNodeInContext
         // nearest eligible query-container sizes for cq* units.
         let ctxWithContaining =
             { ctx with
-                ContainingWidth = Some availWidth
+                // The intrinsic-measuring sentinel is no containing width: a percentage of an
+                // indefinite size behaves as auto (CSS Sizing 3, cyclic percentages). Resolving
+                // width:100% against it made a flex item 100000px wide while measuring.
+                ContainingWidth = if availWidth >= 50000.0 then None else Some availWidth
                 QueryContainerWidth = queryContainerWidth ()
                 QueryContainerHeight = queryContainerHeight () }
         let styleStart = if stats.traceProfile then Stopwatch.GetTimestamp() else 0L

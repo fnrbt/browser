@@ -4955,6 +4955,23 @@ let private testCssUrlRewriteSkipsStrings () =
         out = expected && rules.Length = 5, sprintf "out=%s rules=%d" out rules.Length
     )
 
+let private testPercentWidthInIntrinsicMeasureIsAuto () =
+    test "width:100% inside a flex item counts as auto while the row measures it" (fun () ->
+        // react.dev's header: logo, a flex:1 1 0% search, and links that are width:100% blocks.
+        let html = """<html><head><style>body { margin: 0; font-family: sans-serif; }
+            .row { display: flex; width: 800px; } .logo { width: 50px; } .mid { flex: 1 1 0%; }
+            .links { display: flex; } .slot { display: flex; flex: 1 1 0%; } .link { display: block; width: 100%; padding: 0 10px; }
+            </style></head><body><div class="row"><div class="logo">L</div><div class="mid">search</div>
+            <div class="links"><div class="slot"><a class="link">Learn</a></div><div class="slot"><a class="link">Reference</a></div></div></div></body></html>"""
+        let root = layoutFor html 1000.0
+        let rec find (cls: string) (b: Browser.IncrementalLayout.MLayoutBox) : Browser.IncrementalLayout.MLayoutBox option =
+            if b.attrs.TryFind "class" = Some cls then Some b else b.children |> List.tryPick (find cls)
+        match find "mid" root, find "links" root with
+        | Some mid, Some links ->
+            mid.width > 400.0 && links.width < 300.0, sprintf "mid=%.1f links=%.1f" mid.width links.width
+        | _ -> false, "boxes not found"
+    )
+
 let private testTabSizeAffectsPreservedWhitespace () =
     test "tab-size affects preserved whitespace width" (fun () ->
         let widthFor tabSize =
@@ -7463,6 +7480,7 @@ let runAll () =
     testTabSizeAffectsPreservedWhitespace()
     testInlineBoxesUseDrawnWidths()
     testHyphenPiecesHaveNoGap()
+    testPercentWidthInIntrinsicMeasureIsAuto()
     testCssUrlRewriteSkipsStrings()
     testBackgroundShorthandPositionOnly()
     testNestedFlexRowsAreNotExponential()
