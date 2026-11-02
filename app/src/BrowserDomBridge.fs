@@ -1341,6 +1341,7 @@ let private allBrowserQuoteLangRuntimeThunks =
        "quotelang-promise-restore-timer-reactions", Js.QuoteLang.BrowserPromiseRuntime.promiseRestoreTimerReactionsQuotation
        "quotelang-webrtc-install", Js.QuoteLang.BrowserWebRtcRuntime.webRtcGlobalsQuotation
        "quotelang-thin-dom-install", Js.QuoteLang.ThinDomRuntime.thinDomGlobalsQuotation
+       "quotelang-element-interfaces-install", Js.QuoteLang.ThinDomRuntime.elementInterfacesQuotation
        "quotelang-timer-tick", Js.QuoteLang.BrowserTimerRuntime.timerTickQuotation
        "quotelang-timer-browser-task-tick", Js.QuoteLang.BrowserTimerRuntime.timerBrowserTaskTickQuotation
        "browser-ring-event", Js.QuoteLang.BrowserNetworkRuntime.ringEventDispatchQuotation |]
@@ -4576,6 +4577,8 @@ let private installThinDomSurfaceWithRegisteredBuiltins
     let jit = Js.Program.ensureJitInitialized()
     let thunk, _ = getQuoteLangThunk jit "quotelang-thin-dom-install" Js.QuoteLang.ThinDomRuntime.thinDomGlobalsQuotation
     Js.Compile.Compile.runWithHeapNamed "quotelang-thin-dom-install" thunk |> ignore
+    let interfaces, _ = getQuoteLangThunk jit "quotelang-element-interfaces-install" Js.QuoteLang.ThinDomRuntime.elementInterfacesQuotation
+    Js.Compile.Compile.runWithHeapNamed "quotelang-element-interfaces-install" interfaces |> ignore
     Js.Compile.BridgeClass.syncAllocPtr()
     Browser.DomCommandRing.reset ()
     Browser.DomCommandRing.setRoot root
