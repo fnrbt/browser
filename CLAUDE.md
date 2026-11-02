@@ -137,11 +137,13 @@ Work status, open branches and the queue of known bugs: `docs/STATUS.md`.
     small object; the collector stops the process when less than the reserve is free after a collection. Allocations of
     unbounded size (Arr.create, Str.create, Str.sub, argument lists) check their size, and after collecting check it against
     the real end. The hand-written builders of unbounded size use `allocBytes`
-    (QuoteLang, AllocBytes: checked, collects, zero-filled): dyn-map growth and creation (objDictInsert, objDynMapSet), aux
-    arrays, property-array and object growth; array default stringification computes its length first (Str.create).
-    Still a raw bump, bounded and unchecked on purpose: the lazy `.prototype` of a function (objGetFunctionPrototype, under
-    ordinary reads; about 100 bytes), so hundreds of first reads in a row with no checked allocation between them eat into
-    the reserve.
+    (QuoteLang, AllocBytes: checked, collects, zero-filled): dyn-map growth (objDictInsert), aux arrays, property-array and
+    object growth; array default stringification computes its length first (Str.create). Still a raw bump, bounded and
+    unchecked on purpose (their callers do not expect a collection): the lazy `.prototype` of a function
+    (objGetFunctionPrototype, under ordinary reads; about 100 bytes) and the first dyn map of an object (objDynMapSet;
+    about 300 bytes), so hundreds of them in a row with no checked allocation between them eat into the reserve. A builtin
+    that starts to collect needs its callers checked: integer results classified as JS values become roots (a multiple of
+    8 reads as a heap offset: compiler/IR/BuiltinMetadata.fs), and a reference held across it must be a root.
   * Baseline tier (js/Compile/BaselineV4.fs). Every inline bump allocation has a limit check and a collecting slow path;
     the eval stack, env, rooted locals and `this` are in the frame's root frame; at function entry the caller-pushed
     arguments are published in an argument-area root frame (kind -2). Builtin-call words root the frame unless the builtin
