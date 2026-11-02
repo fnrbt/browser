@@ -278,3 +278,34 @@ let recordNamedDomNodeBench (iterations: int) : int64 =
         if parent = { parent with Width = 3 } then sum <- sum + 1L
         sum <- sum + int64 parent.Width + int64 (List.sumBy (fun c -> c.Width) parent.Children)
     sum
+
+/// The library surface the rendering engine's layout needs (render-fixes found these refusals one
+/// at a time on IncrementalLayout): option operations, String.replicate, the StringBuilder indexer
+/// and length, comparer-taking constructors whose comparer is the table's own equality, the
+/// Stopwatch frequency, Seq.toList.
+type private Box(id: int) =
+    member _.Id = id
+
+let renderSurfaceBench (iterations: int) : int64 =
+    let mutable sum = 0L
+    let boxes = Array.init 20 (fun i -> Box i)
+    for i in 1 .. iterations do
+        let some = if i % 3 = 0 then None else Some i
+        if some |> Option.forall (fun v -> v % 2 = 0) then sum <- sum + 1L
+        if some |> Option.exists (fun v -> v > 5) then sum <- sum + 2L
+        some |> Option.iter (fun v -> sum <- sum + int64 v)
+        sum <- sum + int64 (Option.count some) + (match Option.filter (fun v -> v % 4 = 1) some with Some v -> int64 v * 7L | None -> 3L)
+        sum <- sum + int64 (String.replicate (i % 4) "ab").Length
+        let sb = System.Text.StringBuilder()
+        sb.Append("ab-").Append(i).Append('c') |> ignore
+        if sb.Length > 0 && sb.[sb.Length - 1] <> '-' then sum <- sum + int64 sb.[2] + int64 sb.Length
+        let byRef = Dictionary<obj, bool>(HashIdentity.Reference)
+        byRef.[boxes.[i % 20]] <- true
+        byRef.[boxes.[(i + 1) % 20]] <- false
+        if byRef.ContainsKey(boxes.[i % 20]) && not (byRef.ContainsKey(Box 0)) then sum <- sum + 5L
+        let ordinal = Dictionary<string, int>(StringComparer.Ordinal)
+        ordinal.["a" + string (i % 3)] <- i
+        sum <- sum + int64 ordinal.Count
+        sum <- sum + (Diagnostics.Stopwatch.Frequency / 1000000000L)
+        sum <- sum + int64 (Seq.toList (seq { 1 .. i % 5 }) |> List.length)
+    sum

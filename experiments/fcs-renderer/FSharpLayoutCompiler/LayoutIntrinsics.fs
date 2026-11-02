@@ -2558,7 +2558,8 @@ and lowerLengthValue (value: LoweredExpr) =
     | JsArrayValue _
     | ArrayBackedListValue _
     | ResizeArrayValue _ -> arrayLengthForShape value.Shape value.Expr
-    | StringBuilderValue -> fsharpResizeArrayLengthRaw value.Expr
+    // A builder is a list of parts: its length is that of its text, not the number of parts.
+    | StringBuilderValue -> fsharpStringLengthValue (call "fsharp_string_builder_to_string" [value.Expr])
     | DictionaryValue _
     | HashSetValue _
     | StackValue _ -> arrayLengthForShape value.Shape value.Expr

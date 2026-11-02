@@ -190,3 +190,4 @@ map-big	mapBigBench	5000	collections
 map-ops	mapOpsBench	100	collections
 stopwatch	stopwatchBench	1000	collections
 record-named-domnode	recordNamedDomNodeBench	200	collections
+render-surface	renderSurfaceBench	300	collections

@@ -2326,6 +2326,7 @@ let private benchmarkDotnetLayoutComponent componentName iterations =
         | "map-ops" -> Browser.FSharpCollectionsBench.mapOpsBench
         | "stopwatch" -> Browser.FSharpCollectionsBench.stopwatchBench
         | "record-named-domnode" -> Browser.FSharpCollectionsBench.recordNamedDomNodeBench
+        | "render-surface" -> Browser.FSharpCollectionsBench.renderSurfaceBench
         | "eq-record" -> Browser.FSharpExactBench.eqRecordBench
         | "eq-union" -> Browser.FSharpExactBench.eqUnionBench
         | "eq-collections" -> Browser.FSharpExactBench.eqCollectionsBench

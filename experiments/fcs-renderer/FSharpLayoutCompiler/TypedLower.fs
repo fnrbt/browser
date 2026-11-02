@@ -3520,6 +3520,9 @@ let rec private lower (env: Env) (expr: FSharpExpr) : HL.Expr =
     | WhileLoop(cond, body, _) -> fsharpBoolWhile (lower env cond) (lower env body)
 
     // A coercion is a no-op at this level: the value representation does not change.
+    // `Stopwatch.Frequency`: ticks are nanoseconds (see STOPWATCH).
+    | ILFieldGet(None, ty, "Frequency") when (try ty.TypeDefinition.FullName = "System.Diagnostics.Stopwatch" with _ -> false) ->
+        intLit 1000000000L
     | Coerce(_, inner) when isSeqOfNonListCollection env e -> lowerToListValue (valueOf env inner)
     | Coerce(_, inner) -> lower env inner
     | TypeLambda(_, body) -> lower env body
@@ -3812,9 +3815,28 @@ and private lowerNewObject env (e: FSharpExpr) (ctor: FSharpMemberOrFunctionOrVa
     // A constructor argument that is a COLLECTION fills the new one (`ResizeArray(xs)`,
     // `HashSet(xs)`, `Stack(xs)`); a capacity is irrelevant to the representation; anything else
     // (an equality comparer, a dictionary to copy) changes semantics and is refused.
+    // An equality comparer the table's own equality already is: `HashIdentity.Reference` for a key
+    // whose equality here is reference identity (a class, `obj`), `StringComparer.Ordinal` for a
+    // string key. Any other comparer changes the semantics and is refused below.
+    let isSameComparer (a: FSharpExpr) =
+        let keyShape =
+            match shapeOfIn env e.Type with
+            | DictionaryValue(k, _) -> Some k
+            | HashSetValue k -> Some k
+            | _ -> None
+        let called =
+            match stripWrappers a with
+            | Call(None, mfv, _, _, _) ->
+                (try (match mfv.DeclaringEntity with Some ent -> ent.FullName | None -> "") with _ -> ""), mfv.CompiledName
+            | _ -> "", ""
+        match keyShape, called with
+        | Some(ClassValue _ | UnknownValue), ("Microsoft.FSharp.Collections.HashIdentity", "Reference") -> true
+        | Some StringValue, ("System.StringComparer", "get_Ordinal") -> true
+        | _ -> false
     let collectionSource =
         args
         |> List.filter (isUnitExpr >> not)
+        |> List.filter (isSameComparer >> not)
         |> List.tryPick (fun a ->
             match shapeOf env a with
             | IntValue _ -> None
@@ -5694,6 +5716,59 @@ and private lowerIntrinsic env (e: FSharpExpr) (op: SymbolKeys.Intrinsic) (objOp
         let elem = optionElementShape v.Shape
         { Expr = aggregateSlotLoadExprForShape elem (lowerOptionGetValue v.Expr); Shape = elem }
     | SymbolKeys.OptionDefaultValue, [ fallback; x ] -> lowerOptionDefaultValue (valueOf env fallback) (valueOf env x)
+    // Option.forall / exists / iter / filter / count: one test of the case, the function applied to
+    // the payload.
+    | (SymbolKeys.OptionForAll | SymbolKeys.OptionExists | SymbolKeys.OptionIter | SymbolKeys.OptionFilter | SymbolKeys.OptionCount), _ ->
+        let f, x =
+            match args with
+            | [ x ] -> None, x
+            | [ f; x ] -> Some f, x
+            | _ -> bad "Option operation"
+        let opt = valueOf env x
+        let elemShape =
+            match opt.Shape with
+            | OptionValue elemShape -> elemShape
+            | other -> bad (sprintf "Option operation over a value of shape %A" other)
+        let optId = freshIdent "option_op"
+        let o = HL.Var optId
+        let payload = { Expr = optionPayload elemShape o; Shape = elemShape }
+        let applied (expected: ValueShape) = (applierOf env f.Value) expected [ payload ]
+        let body =
+            match op with
+            | SymbolKeys.OptionForAll -> HL.IfRawBool(privateOptionSomeTest o, (applied int32Shape).Expr, intLit 1L)
+            | SymbolKeys.OptionExists -> HL.IfRawBool(privateOptionSomeTest o, (applied int32Shape).Expr, intLit 0L)
+            | SymbolKeys.OptionIter -> HL.IfRawBool(privateOptionSomeTest o, HL.Seq((applied int32Shape).Expr, unitLit), unitLit)
+            | SymbolKeys.OptionCount -> HL.IfRawBool(privateOptionSomeTest o, intLit 1L, intLit 0L)
+            | _ -> HL.IfRawBool(privateOptionSomeTest o, HL.IfRawBool((applied int32Shape).Expr, o, lowerOptionNone ()), lowerOptionNone ())
+        { Expr = HL.Let([ optId ], opt.Expr, body)
+          Shape = (match op with SymbolKeys.OptionFilter -> opt.Shape | _ -> int32Shape) }
+    // `String.replicate n s`: a negative count throws, as in .NET.
+    | SymbolKeys.StringReplicate, [ count; text ] ->
+        let n, t = valueOf env count, valueOf env text
+        let nId, tId, accId, iId = freshIdent "replicate_n", freshIdent "replicate_s", freshIdent "replicate_acc", freshIdent "replicate_i"
+        let nv, i = HL.Var nId, HL.Var iId
+        { Expr =
+            HL.Let(
+                [ nId ], coerceIntExpr W64 n.Expr n.Shape,
+                HL.Let(
+                    [ tId ], t.Expr,
+                    HL.IfRawBool(
+                        rawLt nv (intLit 0L),
+                        throwExn ArgumentChain (stringLit "The input must be non-negative. (Parameter 'count')"),
+                        HL.Let(
+                            [ accId ], stringLit "",
+                            HL.Let(
+                                [ iId ], intLit 0L,
+                                HL.Seq(
+                                    HL.rawBoolWhileLoop
+                                        (rawLt i nv)
+                                        (HL.Seq(
+                                            HL.Set(accId, strConcat (HL.Var accId) (HL.Var tId)),
+                                            HL.Set(iId, rawAdd i (intLit 1L)))),
+                                    HL.Var accId))))))
+          Shape = StringValue }
+    // A comparer is only ever an argument of a collection constructor (see lowerNewObject).
+    | SymbolKeys.HashIdentityReference, _ -> { Expr = intLit 0L; Shape = UnknownValue }
     | SymbolKeys.OptionOp FSharpOptionDefaultWith, [ f; x ] ->
         let v = valueOf env x
         let elem = optionElementShape v.Shape
@@ -6594,6 +6669,11 @@ and private tryLowerTypedInstanceMethod env (receiver: LoweredExpr) (name: strin
     | "Append", StringBuilderValue, [ value ] ->
         let sbId = freshIdent "sb_append"
         Some { Expr = HL.Let([ sbId ], receiver.Expr, emitIgnored (fsharpResizeArrayPush (HL.Var sbId) (stringBuilderAppendPart value)) (HL.Var sbId)); Shape = StringBuilderValue }
+    // `sb.[i]`: the text so far, then its unit (a builder is a list of parts here).
+    | ("get_Chars" | "get_Item"), StringBuilderValue, [ index ] ->
+        Some { Expr = stringCharChecked (call "fsharp_string_builder_to_string" [ receiver.Expr ]) (idx index); Shape = CharValue }
+    | "get_Length", StringBuilderValue, [] ->
+        Some { Expr = fsharpStringLengthValue (call "fsharp_string_builder_to_string" [ receiver.Expr ]); Shape = int32Shape }
     | "ToString", StringBuilderValue, [] ->
         Some { Expr = call "fsharp_string_builder_to_string" [ receiver.Expr ]; Shape = StringValue }
     | "Clear", StringBuilderValue, [] ->
