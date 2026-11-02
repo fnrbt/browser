@@ -1719,6 +1719,7 @@ let runAll () : bool =
     if not (System.String.IsNullOrEmpty probe) then
         // Several files separated by commas run in order, each as its own case (with
         // SUSPEND_RESET=1 the engine is reset before each, as the table run does).
+        let arraySlotsAtStart = Js.Runtime.Builtins.gcArraySlotsScanned()
         for file in probe.Split(',', System.StringSplitOptions.RemoveEmptyEntries) do
             if resetEach then Js.Program.resetEngineForTesting()
             let k = { Category = "probe"; Name = file; Status = Run; Script = System.IO.File.ReadAllText file; Expected = "" }
@@ -1728,6 +1729,7 @@ let runAll () : bool =
             tryRun restoreScript
             tryRun restoreGpScript
         printfn "PROBE minor-gcs: %d full: %d" (Js.Runtime.Builtins.gcMinorCount()) (Js.Runtime.Builtins.gcFullCount())
+        printfn "PROBE array-slots-scanned: %d" (Js.Runtime.Builtins.gcArraySlotsScanned() - arraySlotsAtStart)
         System.Console.Out.Flush()
         System.Console.SetError originalStderr
         restoreTier ()

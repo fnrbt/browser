@@ -36,8 +36,12 @@ for js in tests/gc-small-heap/*.js; do
     "value: "*)
       want="${expect#value: }"
       got="$(grep -a '^PROBE value: ' "$log" | head -1 | sed 's/^PROBE value: //')"
-      if [ $code -eq 0 ] && [ "$got" = "$want" ]; then echo "PASS $name ($(grep -a '^PROBE minor-gcs' "$log" | sed 's/PROBE //'))"
-      else echo "FAIL $name: exit=$code got='$got' expected='$want' (see $log)"; status=1; fi ;;
+      slots="$(grep -a '^PROBE array-slots-scanned: ' "$log" | head -1 | sed 's/^PROBE array-slots-scanned: //')"
+      maxslots=""; [ -f "${js%.js}.max-slots" ] && maxslots="$(tr -d ' \n' < "${js%.js}.max-slots")"
+      if [ $code -ne 0 ] || [ "$got" != "$want" ]; then echo "FAIL $name: exit=$code got='$got' expected='$want' (see $log)"; status=1
+      elif [ -n "$maxslots" ] && { [ -z "$slots" ] || [ "$slots" -gt "$maxslots" ]; }; then
+        echo "FAIL $name: the collector scanned ${slots:-?} array elements as references, at most $maxslots expected (raw data must not be scanned; see $log)"; status=1
+      else echo "PASS $name ($(grep -a '^PROBE minor-gcs' "$log" | sed 's/PROBE //'), array-slots-scanned ${slots:-?})"; fi ;;
     "fatal: "*)
       want="${expect#fatal: }"
       if [ $code -eq 134 ] && grep -aq "FATAL: JS heap out of memory: $want" "$log"; then echo "PASS $name (clean out-of-memory exit)"

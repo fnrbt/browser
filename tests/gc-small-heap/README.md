@@ -14,3 +14,8 @@ values into old objects in every way a script can.
 needs its old bucket array, the names and a new 1 MB bucket array live at once (about 1.9 MB), more than a 1.75 MB old
 space holds (the two-space layout had 2 MB semispaces). With 30,000 it throws the RangeError of an allocation that does
 not fit, as it should; an 8 MB heap runs the 30,000 version.
+
+`typed-arrays-hold-raw-bytes` keeps typed arrays of 65535 elements and more (the large-array layout), filled with
+values that look like heap offsets, across collections with old-to-young stores around them. Besides the value, the
+gate bounds the array elements the collector read as possible references (`PROBE array-slots-scanned`, the perf slot 178
+counted in `gcScanObject`) with the script's `.max-slots` file: an ArrayBuffer's backing store is raw data and must add nothing.
