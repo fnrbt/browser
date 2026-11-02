@@ -625,7 +625,11 @@ let rec flattenInlineContent (children: MLayoutBox list) : MLayoutBox list =
             // keep it as a unit so Paint can render its background/border correctly.
             // Exception: in white-space:pre mode, always flatten so newlines produce line breaks.
             let hasBorder = child.style.BoxModel.Border.Top.Width > 0.0 || child.style.BoxModel.Border.Left.Width > 0.0
-            let hasBoxDecoration = child.style.BackgroundColor.IsSome || child.style.BorderRadius.IsSome || hasBorder || child.style.BackgroundImage.IsSome
+            // A border radius alone draws nothing (it rounds a background or border, counted
+            // here already); it is Some 0.0 on every element, so counting it kept every span and
+            // link as one box: Wikipedia's citation notice, a span with a <br>, was laid out as a
+            // block of its own and its links lost the words they wrapped.
+            let hasBoxDecoration = child.style.BackgroundColor.IsSome || hasBorder || child.style.BackgroundImage.IsSome
             let isPreFormatted = match child.style.WhiteSpace with Some "pre" | Some "pre-wrap" | Some "pre-line" | Some "break-spaces" -> true | _ -> false
             if hasBoxDecoration && not isPreFormatted then
                 [child]  // Keep as inline box to preserve background/border styling

@@ -5059,17 +5059,18 @@ let private testInheritedEmFontSizeDoesNotCompound () =
         // drew at 16 * 1.8^4 = 168px: each span and the text re-resolved the inherited 1.8em.
         let html = """<html><head><style>body { margin: 0; font-size: 16px; } h1 { font-size: 1.8em; } .pct { font-size: 150%; }</style></head><body>
             <h1><span><span id="title">Flexbox</span></span></h1>
-            <div class="pct"><p><b id="pct">Flexbox</b></p></div>
+            <div class="pct"><p><b id="pct">Percent</b></p></div>
             </body></html>"""
         let root = layoutFor html 800.0
+        // By text: an inline element's text is flattened into the line, out of its element.
         let sizes = ResizeArray<string * float>()
-        let rec collect (owner: string option) (b: Browser.IncrementalLayout.MLayoutBox) =
-            let owner = match b.attrs.TryFind "id" with Some id -> Some id | None -> owner
-            match owner, b.text with
-            | Some id, Some t when t.Trim() <> "" -> sizes.Add((id, b.style.FontSize))
+        let rec collect (b: Browser.IncrementalLayout.MLayoutBox) =
+            match b.text with
+            | Some t when t.Trim() = "Flexbox" -> sizes.Add(("title", b.style.FontSize))
+            | Some t when t.Trim() = "Percent" -> sizes.Add(("pct", b.style.FontSize))
             | _ -> ()
-            for c in b.children do collect owner c
-        collect None root
+            for c in b.children do collect c
+        collect root
         let sizeOf id = sizes |> Seq.filter (fun (i, _) -> i = id) |> Seq.map snd |> List.ofSeq
         let ok (expected: float) (xs: float list) = not xs.IsEmpty && xs |> List.forall (fun s -> abs (s - expected) < 0.01)
         ok 28.8 (sizeOf "title") && ok 24.0 (sizeOf "pct"),
@@ -5539,6 +5540,30 @@ let private testBrSurvivesTableCellRelayout () =
         match yOf "Level", yOf "November" with
         | Some ly, Some ny -> ny > ly + 5.0, sprintf "Level y=%.1f November y=%.1f" ly ny
         | _ -> false, sprintf "texts=%A" (List.ofSeq texts)
+    )
+
+let private testInlineElementWrapsAcrossLines () =
+    test "an inline element (span, link) flows across lines with the text around it" (fun () ->
+        // Wikipedia's citation notice: a plain span (border-radius is 0 on every element and was
+        // counted as decoration) was laid out as one box; text after it went below it.
+        let html = """<html><head><style>body { margin: 0; font-family: sans-serif; font-size: 16px; }</style></head>
+            <body><div id="d" style="width: 160px">aa <span><a>one two three four five six</a>.<br>x</span> bb</div></body></html>"""
+        let root = layoutFor html 400.0
+        let pieces = ResizeArray<string * float * float>()
+        let rec walk (ox: float) (oy: float) (b: Browser.IncrementalLayout.MLayoutBox) =
+            let x, y = ox + b.x, oy + b.y
+            match b.tag, b.text with
+            | "text", Some t when t.Trim() <> "" -> pieces.Add((t.Trim(), x, y))
+            | _ -> ()
+            for c in b.children do walk x y c
+        walk 0.0 0.0 root
+        let find (w: string) = pieces |> Seq.tryFind (fun (t, _, _) -> t = w || t.StartsWith (w + " "))
+        match find "aa", find "one", find "six", find "x", find "bb" with
+        | Some (_, _, aaY), Some (_, oneX, oneY), Some (_, _, sixY), Some (_, _, xY), Some (_, bbX, bbY) ->
+            // "one" follows "aa" on the first line; the link wraps; "bb" follows "x" on its line.
+            (oneY = aaY && oneX > 10.0 && sixY > oneY && xY > sixY && bbY = xY && bbX > 5.0),
+            sprintf "%A" (List.ofSeq pieces)
+        | _ -> false, sprintf "%A" (List.ofSeq pieces)
     )
 
 let private testSvgGroupClipPathIsRestored () =
@@ -8084,6 +8109,7 @@ let runAll () =
     testAutoTableFitsTheAvailableWidth()
     testNoBreakSpaceInASpanIsNotCollapsible()
     testBrSurvivesTableCellRelayout()
+    testInlineElementWrapsAcrossLines()
     testRealTableDeepInsideDoesNotTableTheAncestors()
     testFlexFractionSizesShrinkToFitRow()
     testSvgTitleEndTagCloses()
