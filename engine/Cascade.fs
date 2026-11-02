@@ -4498,9 +4498,30 @@ let private normalizeGridTrackText (ctx: Units.Context) (s: string) : string =
     let mutable i = 0
     let isDigit (c: char) = c >= '0' && c <= '9'
     let isLetter (c: char) = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+    let mathStart (j: int) =
+        // calc( / min( / max( / clamp( at j, not minmax( (a track function, kept).
+        let rest = s.Substring(j)
+        let atWordStart = j = 0 || not (isLetter s.[j - 1] || s.[j - 1] = '-')
+        atWordStart
+        && (rest.StartsWith("calc(") || rest.StartsWith("min(") || rest.StartsWith("max(") || rest.StartsWith("clamp("))
     while i < s.Length do
         let c = s.[i]
-        if c = '[' then
+        if mathStart i then
+            // A math function as a whole track size (MDN: max(1rem, calc(50vw - 720px + 1rem))): its
+            // value in px, or kept as written when it does not resolve (a percentage).
+            let openParen = s.IndexOf('(', i)
+            let mutable depth = 1
+            let mutable j = openParen + 1
+            while j < s.Length && depth > 0 do
+                if s.[j] = '(' then depth <- depth + 1
+                elif s.[j] = ')' then depth <- depth - 1
+                j <- j + 1
+            let text = s.Substring(i, j - i)
+            match Units.resolve { ctx with ContainingWidth = None } (CssParser.parseValue text) with
+            | Some px -> sb.Append(px.ToString(System.Globalization.CultureInfo.InvariantCulture)).Append("px") |> ignore
+            | None -> sb.Append(text) |> ignore
+            i <- j
+        elif c = '[' then
             // A named-line group: skip to its ']'.
             while i < s.Length && s.[i] <> ']' do i <- i + 1
             i <- i + 1
@@ -4527,6 +4548,50 @@ let private normalizeGridTrackText (ctx: Units.Context) (s: string) : string =
             sb.Append(c) |> ignore
             i <- i + 1
     sb.ToString().Trim()
+
+/// The named lines of a track list: name -> 1-based line number. [full-start content-start] 1fr
+/// [content-end] gives full-start 1, content-start 1, content-end 2. A list with repeat() has no
+/// names here (its track count needs the expansion).
+let private gridLineNames (s: string) : Map<string, int> =
+    if s.Contains("repeat(") then Map.empty
+    else
+        let mutable names = Map.empty
+        let mutable tracks = 0
+        let mutable depth = 0
+        let mutable inToken = false
+        let mutable i = 0
+        while i < s.Length do
+            let c = s.[i]
+            if c = '[' && depth = 0 then
+                let close = s.IndexOf(']', i)
+                let stop = if close < 0 then s.Length else close
+                for name in s.Substring(i + 1, stop - i - 1).Split([| ' '; '\t'; '\n' |], System.StringSplitOptions.RemoveEmptyEntries) do
+                    names <- Map.add name (tracks + 1) names
+                inToken <- false
+                i <- stop + 1
+            else
+                if c = '(' then depth <- depth + 1
+                elif c = ')' then depth <- depth - 1
+                let isSpace = c = ' ' || c = '\t' || c = '\n'
+                if depth = 0 && isSpace then inToken <- false
+                elif not inToken && not isSpace then
+                    inToken <- true
+                    tracks <- tracks + 1
+                i <- i + 1
+        names
+
+/// The line names of grid-column (a name, or names around "/"): MDN's .homepage > * { grid-column:
+/// content } spans the lines content-start / content-end.
+let private gridColumnNames (s: string) : string option * string option =
+    let isName (p: string) =
+        let p = p.Trim()
+        p.Length > 0 && not (p.StartsWith("span")) && p <> "auto"
+        && not (System.Char.IsDigit p.[0]) && not (p.StartsWith("-") && p.Length > 1 && System.Char.IsDigit p.[1])
+    let parts = s.Split('/') |> Array.map (fun p -> p.Trim())
+    match parts with
+    | [| one |] when isName one -> (Some one, Some one)
+    | [| a; b |] -> ((if isName a then Some a else None), (if isName b then Some b else None))
+    | _ -> (None, None)
 
 let private parseGridTrackList (s: string) : Style.GridTrackSize list =
     let s = s.Trim()
@@ -4578,9 +4643,14 @@ let private parseGridTrackList (s: string) : Style.GridTrackSize list =
                 let token = s.Substring(start, i - start).Trim()
                 result.Add(parseGridTrack token)
             else
-                // Regular token: read until space or end
+                // Regular token: read until a space outside parentheses, or the end (a function with
+                // spaces inside is one track).
                 let start = i
-                while i < s.Length && s.[i] <> ' ' do i <- i + 1
+                let mutable depth = 0
+                while i < s.Length && (s.[i] <> ' ' || depth > 0) do
+                    if s.[i] = '(' then depth <- depth + 1
+                    elif s.[i] = ')' then depth <- depth - 1
+                    i <- i + 1
                 let token = s.Substring(start, i - start)
                 if token.Length > 0 then
                     result.Add(parseGridTrack token)
@@ -5618,6 +5688,18 @@ let valueToStyle (ctx: Units.Context) (computed: Map<string, Value>) : Style.Sty
             | Some (Length (v, "%")) -> Some [Style.GridPercent v]
             | Some v ->
                 parseLength v |> Option.map (fun px -> [Style.GridPx px])
+            | _ -> None
+        GridColumnLineNames =
+            match get "grid-template-columns" with
+            | Some (Keyword s) when s.Contains("[") -> gridLineNames s
+            | _ -> Map.empty
+        GridColumnStartName =
+            match get "grid-column" with
+            | Some (Keyword s) -> fst (gridColumnNames s)
+            | _ -> None
+        GridColumnEndName =
+            match get "grid-column" with
+            | Some (Keyword s) -> snd (gridColumnNames s)
             | _ -> None
         SubgridColumns =
             match get "grid-template-columns" with

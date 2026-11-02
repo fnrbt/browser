@@ -402,6 +402,11 @@ type Style = {
     // Grid template areas
     GridTemplateAreas: Map<string, int * int * int * int> option  // name -> (rowStart, colStart, rowEnd, colEnd)
     GridArea: string option
+    // Named column lines of a grid container ([content-start] ...): name -> 1-based line number
+    GridColumnLineNames: Map<string, int>
+    // A grid item's grid-column given by line names (grid-column: content / a-start / b-end)
+    GridColumnStartName: string option
+    GridColumnEndName: string option
 
     // Subgrid: inherit parent grid tracks instead of defining own
     SubgridColumns: bool
@@ -613,6 +618,9 @@ module Style =
         GridRow = None
         GridTemplateAreas = None
         GridArea = None
+        GridColumnLineNames = Map.empty
+        GridColumnStartName = None
+        GridColumnEndName = None
         SubgridColumns = false
         SubgridRows = false
         ColumnCount = None

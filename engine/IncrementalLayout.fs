@@ -2959,10 +2959,30 @@ let rec private layoutNodeInContext
                             | _ -> (None, 1, None, 1)
 
                         // Determine grid position
+                        // grid-column by line names: a name X is the line X-start (start) / X-end
+                        // (end), or a line named X (CSS Grid 8.3.1).
+                        let namedColumn =
+                            match childBox.style.GridColumnStartName with
+                            | Some startName when not style.GridColumnLineNames.IsEmpty ->
+                                let line (name: string) (suffix: string) =
+                                    match Map.tryFind (name + suffix) style.GridColumnLineNames with
+                                    | Some l -> Some l
+                                    | None -> Map.tryFind name style.GridColumnLineNames
+                                let startLine = line startName "-start"
+                                let endLine =
+                                    match childBox.style.GridColumnEndName with
+                                    | Some endName -> line endName "-end"
+                                    | None -> None
+                                match startLine, endLine with
+                                | Some a, Some b when b > a -> Some (a, b - a)
+                                | Some a, _ -> Some (a, 1)
+                                | _ -> None
+                            | _ -> None
                         let (gridCol, colSpan) =
-                            match areaCol with
-                            | Some c -> (c, areaColSpan)
-                            | None ->
+                            match areaCol, namedColumn with
+                            | Some c, _ -> (c, areaColSpan)
+                            | None, Some (c, span) -> (c, span)
+                            | None, None ->
                             match childBox.style.GridColumn with
                             | Some gc ->
                                 let col = gc.Start |> Option.defaultValue (currentCol + 1)
@@ -2970,6 +2990,14 @@ let rec private layoutNodeInContext
                                 (col, span)
                             | None -> (currentCol + 1, 1)
 
+                        // An item with a definite column and an auto row goes on the next row when
+                        // the cursor has passed that column (CSS Grid 8.5, sparse placement): MDN's
+                        // .homepage > * { grid-column: content } stacked every section in one cell.
+                        let definiteColumn =
+                            areaCol.IsSome || namedColumn.IsSome
+                            || (childBox.style.GridColumn |> Option.bind (fun gc -> gc.Start)).IsSome
+                        if definiteColumn && areaRow.IsNone && childBox.style.GridRow.IsNone && gridCol - 1 < currentCol then
+                            currentRow <- currentRow + 1
                         let (gridRow, rowSpan) =
                             match areaRow with
                             | Some r -> (r, areaRowSpan)

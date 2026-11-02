@@ -5443,6 +5443,27 @@ let private testLinkedStylesheetMediaIsKept () =
         links = expected, sprintf "%A" links
     )
 
+let private testGridColumnByLineName () =
+    test "grid: grid-column: <name> places by the name-start / name-end lines, one item per row" (fun () ->
+        // MDN's home page: .homepage { grid-template-columns: [extended-full-start] 16px [full-start] 1fr
+        // [content-start] minmax(0, 48rem) [content-end] 1fr [full-end] 16px [extended-full-end] } and
+        // .homepage > * { grid-column: content }: the sections went into the 16px first column.
+        let html = """<html><head><style>body { margin: 0; }
+            .g { display: grid; width: 400px; grid-template-columns: [full-start] max(10px, calc(15px + 5px)) [content-start] 100px [content-end] 1fr [full-end]; }
+            .g > div { grid-column: content; height: 10px; } .g > .wide { grid-column: full-start / full-end; }
+            </style></head><body><div class="g"><div id="a">a</div><div id="b">b</div><div class="wide" id="w">w</div></div></body></html>"""
+        let root = layoutFor html 800.0
+        let rec find (id: string) (ox: float) (oy: float) (b: Browser.IncrementalLayout.MLayoutBox) : (float * float * Browser.IncrementalLayout.MLayoutBox) option =
+            let x, y = ox + b.x, oy + b.y
+            if b.attrs.TryFind "id" = Some id then Some (x, y, b) else b.children |> List.tryPick (find id x y)
+        match find "a" 0.0 0.0 root, find "b" 0.0 0.0 root, find "w" 0.0 0.0 root with
+        | Some (ax, ay, a), Some (bx, by, b), Some (wx, wy, w) ->
+            (ax = 20.0 && a.width = 100.0 && bx = 20.0 && b.width = 100.0 && by > ay
+             && wx = 0.0 && w.width = 400.0 && wy > by),
+            sprintf "a=(%.0f,%.0f %.0f) b=(%.0f,%.0f %.0f) w=(%.0f,%.0f %.0f)" ax ay a.width bx by b.width wx wy w.width
+        | _ -> false, "boxes not found"
+    )
+
 let private testSvgGroupClipPathIsRestored () =
     test "paint: an SVG <g clip-path> restores its clip" (fun () ->
         // Wikipedia's wordmark: <g clip-path="url(#a)"> ... <defs><clipPath id="a">...</clipPath></defs>
@@ -7982,6 +8003,7 @@ let runAll () =
     testVarOfMissingPropertyInvalidatesTheValue()
     testTemplateStylesDoNotApplyToTheDocument()
     testLinkedStylesheetMediaIsKept()
+    testGridColumnByLineName()
     testRealTableDeepInsideDoesNotTableTheAncestors()
     testFlexFractionSizesShrinkToFitRow()
     testSvgTitleEndTagCloses()
