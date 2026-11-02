@@ -5237,6 +5237,28 @@ let private testFlexRowMinHeightCentresItems () =
         | _ -> false, "boxes not found"
     )
 
+let private testInlineFlexIsShrinkToFit () =
+    test "inline-flex with auto width is shrink-to-fit, not the line (or its max-width)" (fun () ->
+        // Wikipedia's icon buttons: label.cdx-button { display: inline-flex; justify-content: center;
+        // max-width: 28rem } around a 20px icon was 448px wide, the icon in its middle.
+        let html = """<html><head><style>body { margin: 0; }
+            .btn { display: inline-flex; justify-content: center; max-width: 448px; min-width: 32px; gap: 4px; }
+            .icon { display: block; width: 20px; height: 20px; }
+            .wide { display: inline-flex; } .wide span { display: block; width: 500px; height: 10px; }
+            </style></head><body><div><label class="btn" id="b"><span class="icon" id="i"></span></label></div>
+            <div><label class="btn" id="two"><span class="icon"></span><span class="icon"></span></label></div>
+            <div style="width: 300px"><span class="wide" id="w"><span></span><span></span></span></div></body></html>"""
+        let root = layoutFor html 1000.0
+        let rec find (id: string) (ox: float) (b: Browser.IncrementalLayout.MLayoutBox) : (float * Browser.IncrementalLayout.MLayoutBox) option =
+            let x = ox + b.x
+            if b.attrs.TryFind "id" = Some id then Some (x, b) else b.children |> List.tryPick (find id x)
+        match find "b" 0.0 root, find "i" 0.0 root, find "two" 0.0 root, find "w" 0.0 root with
+        | Some (bx, b), Some (ix, _), Some (_, two), Some (_, w) ->
+            (b.width = 32.0 && abs (ix - (bx + 6.0)) < 0.6 && two.width = 44.0 && w.width = 300.0),
+            sprintf "b=%.1f+%.1f icon x=%.1f two=%.1f wide=%.1f" bx b.width ix two.width w.width
+        | _ -> false, "boxes not found"
+    )
+
 let private testSvgGroupClipPathIsRestored () =
     test "paint: an SVG <g clip-path> restores its clip" (fun () ->
         // Wikipedia's wordmark: <g clip-path="url(#a)"> ... <defs><clipPath id="a">...</clipPath></defs>
@@ -7765,6 +7787,7 @@ let runAll () =
     testMediaQueryCalcValues()
     testImageMaskedElementDrawsNothing()
     testFlexRowMinHeightCentresItems()
+    testInlineFlexIsShrinkToFit()
     testRealTableDeepInsideDoesNotTableTheAncestors()
     testFlexFractionSizesShrinkToFitRow()
     testSvgTitleEndTagCloses()

@@ -2122,7 +2122,42 @@ let rec private layoutNodeInContext
                     // Use actual container size for distributing flex items
                     // Block-level flex containers use their resolved width (ownWidth), not shrink-to-fit
                     let containerMainSize =
-                        if isRow then ownWidth
+                        if isRow && style.Display = InlineFlex && style.Width.IsNone && ownWidth < 50000.0 then
+                            // An auto-width inline-flex is shrink-to-fit: min(available, max-content).
+                            // Its items were measured at their intrinsic size, so the max-content
+                            // main size is theirs plus gaps. Laid out across the whole line it took
+                            // its max-width (Wikipedia's icon buttons: 448px, the icon centred in it).
+                            // The max-content size of a row with flex fractions (9.9.1), as in the
+                            // measuring pass: a growing item's size is its basis plus the largest
+                            // fraction times its grow factor (four flex: 1 1 0% slots each get the
+                            // widest one's width).
+                            let basisOf (c: MLayoutBox) =
+                                match c.style.FlexBasis, c.style.FlexBasisPercent with
+                                | Some px, _ -> px
+                                | None, Some pct when pct = 0.0 -> 0.0
+                                | _ -> c.width
+                            let growOf (c: MLayoutBox) = c.style.FlexGrow |> Option.defaultValue 0.0
+                            let chosen =
+                                childList
+                                |> List.map (fun c -> if growOf c > 0.0 then max 0.0 (c.width - basisOf c) / growOf c else 0.0)
+                                |> List.fold max 0.0
+                            let outer (c: MLayoutBox) =
+                                let m = c.style.BoxModel.Margin
+                                let size = if growOf c > 0.0 then basisOf c + chosen * growOf c else basisOf c
+                                size + m.Left + m.Right
+                            let intrinsic =
+                                (childList |> List.sumBy outer) + mainGap * float (max 0 (childList.Length - 1))
+                            // min-width counts before the items are placed: a 20px icon in a
+                            // min-width: 32px, justify-content: center button sits in its middle.
+                            let minInner =
+                                match style.BoxModel.MinWidth with
+                                | Some w ->
+                                    match style.BoxModel.BoxSizing with
+                                    | BorderBox -> w - inset.Left - inset.Right
+                                    | ContentBox -> w
+                                | None -> 0.0
+                            min ownWidth (max intrinsic minInner)
+                        elif isRow then ownWidth
                         else
                             // Flex column main-axis = container height. Without an
                             // explicit Height, shrink-to-fit. We do NOT fall back to
