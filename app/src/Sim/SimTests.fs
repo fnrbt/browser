@@ -5039,6 +5039,16 @@ let private testRealTableDeepInsideDoesNotTableTheAncestors () =
         | _ -> false, "boxes not found"
     )
 
+let private testSvgGroupClipPathIsRestored () =
+    test "paint: an SVG <g clip-path> restores its clip" (fun () ->
+        // Wikipedia's wordmark: <g clip-path="url(#a)"> ... <defs><clipPath id="a">...</clipPath></defs>
+        let svg = """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 140 22"><defs><clipPath id="a"><path d="M0 0h140v22H0z"/></clipPath></defs><g clip-path="url(#a)"><path fill="#0e65c0" d="M0 0h10v10H0z"/></g></svg>"""
+        let ops = Browser.Paint.renderSvgImage svg 0.0 0.0 140.0 22.0
+        let saves = ops |> List.filter (function Browser.DrawOp.SaveClip _ | Browser.DrawOp.SaveClipPath _ -> true | _ -> false) |> List.length
+        let restores = ops |> List.filter (function Browser.DrawOp.RestoreClip -> true | _ -> false) |> List.length
+        saves > 0 && saves = restores, sprintf "clip saves=%d restores=%d" saves restores
+    )
+
 let private testTabSizeAffectsPreservedWhitespace () =
     test "tab-size affects preserved whitespace width" (fun () ->
         let widthFor tabSize =
@@ -7547,6 +7557,7 @@ let runAll () =
     testTabSizeAffectsPreservedWhitespace()
     testInlineBoxesUseDrawnWidths()
     testHyphenPiecesHaveNoGap()
+    testSvgGroupClipPathIsRestored()
     testRealTableDeepInsideDoesNotTableTheAncestors()
     testFlexFractionSizesShrinkToFitRow()
     testSvgTitleEndTagCloses()
