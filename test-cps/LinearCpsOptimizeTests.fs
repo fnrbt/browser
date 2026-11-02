@@ -95,8 +95,7 @@ let rec private countPrim target expr =
     | LJsCall(_, _, _, body)
     | LJsCallIndirect(_, _, _, body)
     | LJsClosureCall(_, _, _, body)
-    | LInternalClosureCall(_, _, _, body)
-    | LFSharpClosureCall(_, _, _, body) ->
+    | LInternalClosureCall(_, _, _, body) ->
         countPrim target body
     | LIfJsBool(_, thn, els)
     | LIfRawBool(_, thn, els) ->

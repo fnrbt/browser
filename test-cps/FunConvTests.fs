@@ -53,7 +53,7 @@ let private testMisleadingNamesOnPlainFunction () =
     let main =
         HL.LetRec(
             [f, HL.Params.plain [p0; p1], None, HL.Return [HL.Op(IAdd W64, [HL.Var p0; HL.Var p1])]],
-            HL.FSharpCall(HL.Var f, [intLit 1L; intLit 2L]))
+            HL.PlainClosureCall(HL.Var f, [intLit 1L; intLit 2L]))
     let linear = linearize main
     let lf = linearFun f linear
     let low = Js.IR.LowerToLowIR.lowerProgram linear true false
@@ -72,7 +72,7 @@ let private testEnvNamedFirstParameter () =
     let main =
         HL.LetRec(
             [f, HL.Params.plain [p0], None, HL.Return [HL.Var p0]],
-            HL.FSharpCall(HL.Var f, [intLit 1L]))
+            HL.PlainClosureCall(HL.Var f, [intLit 1L]))
     let linear = linearize main
     let low = Js.IR.LowerToLowIR.lowerProgram linear true false
     expect
@@ -167,7 +167,7 @@ let private closureCallProgram (calleeParams: Ident list -> HL.Params) =
             HL.LetRec(
                 [callee, calleeParams [r; x], None, HL.Return [HL.Op(IAdd W64, [HL.Var x; HL.Var captured])]],
                 HL.LetRec(
-                    [caller, HL.Params.plain [y], None, HL.Return [HL.FSharpCall(HL.Var callee, [HL.Var y; HL.Var y])]],
+                    [caller, HL.Params.plain [y], None, HL.Return [HL.PlainClosureCall(HL.Var callee, [HL.Var y; HL.Var y])]],
                     HL.JsNewArray [HL.Var callee; HL.Var caller])))
     let linear = linearize main
     let low = Js.IR.LowerToLowIR.lowerProgram linear true false
@@ -182,7 +182,7 @@ let private testNamedCallThroughCapturedClosureOfReceiverFunction () =
         "a named call to a receiver-taking function through a captured closure uses the JS closure protocol"
         (callee.Conv = { HasThis = true; HasEnv = true }
          && text.Contains "js_closure_call"
-         && not (text.Contains "fsharp_closure_call")
+         && not (text.Contains "plain_closure_call")
          && lowText.Contains "JsCallIndirect")
 
 let private testNamedCallThroughCapturedClosureOfPlainFunction () =
@@ -192,7 +192,7 @@ let private testNamedCallThroughCapturedClosureOfPlainFunction () =
     expect
         "a named call to a plain function through a captured closure uses the plain closure protocol"
         (callee.Conv = { HasThis = false; HasEnv = true }
-         && text.Contains "fsharp_closure_call"
+         && text.Contains "plain_closure_call"
          && not (text.Contains "js_closure_call")
          && lowText.Contains "CallIndirect"
          && not (lowText.Contains "JsCallIndirect"))
@@ -204,15 +204,14 @@ let private testUnknownCalleeUsesThePlainClosureProtocol () =
     let apply, fn, x = gen "applyFn", gen "fn", gen "x"
     let main =
         HL.LetRec(
-            [apply, HL.Params.plain [fn; x], None, HL.Return [HL.FSharpCall(HL.Var fn, [HL.Var x])]],
-            HL.FSharpCall(HL.Var apply, [intLit 0L; intLit 1L]))
+            [apply, HL.Params.plain [fn; x], None, HL.Return [HL.PlainClosureCall(HL.Var fn, [HL.Var x])]],
+            HL.PlainClosureCall(HL.Var apply, [intLit 0L; intLit 1L]))
     let linear = linearize main
     let low = Js.IR.LowerToLowIR.lowerProgram linear true false
     let text = bodyText (linearFun apply linear)
     let lowText = sprintf "%A" (lowFun apply low).Body
     let rec closureCallArgs (e: L.LExpr) =
         match e with
-        | L.LFSharpClosureCall(_, _, args, _) -> Some args.Length
         | L.LLetCont(_, _, _, contBody, body) ->
             match closureCallArgs contBody with
             | Some n -> Some n
@@ -221,7 +220,7 @@ let private testUnknownCalleeUsesThePlainClosureProtocol () =
         | _ -> None
     expect
         "a call through a function-typed variable uses the one plain closure protocol"
-        (text.Contains "fsharp_closure_call"
+        (text.Contains "plain_closure_call"
          && closureCallArgs (linearFun apply linear).Body = Some 1
          && lowText.Contains "CallIndirect"
          && not (lowText.Contains "JsCallIndirect"))

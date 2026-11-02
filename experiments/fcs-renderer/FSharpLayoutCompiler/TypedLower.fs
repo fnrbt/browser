@@ -327,7 +327,7 @@ type private Env =
       /// Top-level corpus VALUES (no parameters). A value cannot be generic (the F# value
       /// restriction), so it needs no specialization. A reference to one arrives as a
       /// zero-argument Call (`voidTags` is `Call(None, voidTags, [], [], [])`, not a Value), and
-      /// emitting that as an HL.FSharpCall would call a cons list as if it were a function.
+      /// emitting that as an HL.PlainClosureCall would call a cons list as if it were a function.
       TopValues: Dictionary<TopKey, int>
       /// The module record: one slot per live module-level value (see MODULE-LEVEL VALUES in
       /// `buildEntryMain`). `TopValues` maps a value to its slot.
@@ -905,7 +905,7 @@ let rec private structuralEq (shape: ValueShape) (a: HL.Expr) (b: HL.Expr) : HL.
                 failwithf "typed-lower: equality over the struct type '%s' is not lowered" name
         | _ -> ()
         rawSame a b
-    | _ when isCompositeShape shape -> HL.FSharpCall(HL.Var(eqFnOf shape), [ a; b ])
+    | _ when isCompositeShape shape -> HL.PlainClosureCall(HL.Var(eqFnOf shape), [ a; b ])
     // Everything else (the BCL collections, `obj`, a lazy) is reference identity.
     | _ -> rawSame a b
 
@@ -1144,8 +1144,8 @@ let rec private structuralCompare (shape: ValueShape) (a: HL.Expr) (b: HL.Expr) 
                         intLit 0L,
                         // At least one is nan.
                         HL.IfRawBool(eq b b, intLit -1L, HL.IfRawBool(eq a a, intLit 1L, intLit 0L))))))
-    | StringValue -> HL.FSharpCall(HL.Var(stringCompareFn ()), [ a; b ])
-    | _ when isCompositeShape shape -> HL.FSharpCall(HL.Var(cmpFnOf shape), [ a; b ])
+    | StringValue -> HL.PlainClosureCall(HL.Var(stringCompareFn ()), [ a; b ])
+    | _ when isCompositeShape shape -> HL.PlainClosureCall(HL.Var(cmpFnOf shape), [ a; b ])
     | other -> failwithf "typed-lower: comparison over a value of shape %A is not lowered (no structural order)" other
 
 and private cmpFnOf (shape: ValueShape) : Ident.Ident =
@@ -1417,7 +1417,7 @@ let private listElementShapeOf (shape: ValueShape) =
 
 let private setAddValue (item: LoweredExpr) (set: LoweredExpr) : LoweredExpr =
     let elemShape = listElementShapeOf set.Shape
-    { Expr = HL.FSharpCall(HL.Var(setAddFnOf elemShape), [ item.Expr; set.Expr ]); Shape = ListValue elemShape }
+    { Expr = HL.PlainClosureCall(HL.Var(setAddFnOf elemShape), [ item.Expr; set.Expr ]); Shape = ListValue elemShape }
 
 let private mapAddValue (key: LoweredExpr) (value: LoweredExpr) (map: LoweredExpr) : LoweredExpr =
     let keyShape, valueShape =
@@ -1425,7 +1425,7 @@ let private mapAddValue (key: LoweredExpr) (value: LoweredExpr) (map: LoweredExp
         | TypedMapValue(k, v) -> k, v
         | ListValue(TupleValue [ k; v ]) -> k, v
         | other -> failwithf "typed-lower: a map is a cons list of (key, value) here, not a value of shape %A" other
-    { Expr = HL.FSharpCall(HL.Var(mapAddFnOf keyShape valueShape), [ key.Expr; value.Expr; map.Expr ])
+    { Expr = HL.PlainClosureCall(HL.Var(mapAddFnOf keyShape valueShape), [ key.Expr; value.Expr; map.Expr ])
       Shape = TypedMapValue(keyShape, valueShape) }
 
 /// The entry shape of a map value, and the same value seen as the list of its entries.
@@ -1617,7 +1617,7 @@ let private padFn () =
         let text, width, mode = ps[0], ps[1], ps[2]
         let lenId, fillId = freshIdent "pad_len", freshIdent "pad_fill"
         let len, fill = HL.Var lenId, HL.Var fillId
-        let repeat code = HL.FSharpCall(HL.Var(repeatCharFn ()), [ intLit code; fill ])
+        let repeat code = HL.PlainClosureCall(HL.Var(repeatCharFn ()), [ intLit code; fill ])
         let isNegative =
             rawAnd (HL.Op(ICmp(W64, Gt), [ len; intLit 0L ])) (rawSame (lowerStringCharCodeAtValue text (intLit 0L)) (intLit 45L))
         HL.Let(
@@ -1781,7 +1781,7 @@ let private fixedFn () =
                                     text
                                     (strConcat
                                         (stringLit ".")
-                                        (HL.FSharpCall(HL.Var(padFn ()), [ digits; decimals; intLit 2L ]))))))))
+                                        (HL.PlainClosureCall(HL.Var(padFn ()), [ digits; decimals; intLit 2L ]))))))))
         let finite =
             HL.Let(
                 [ absId ],
@@ -1845,7 +1845,7 @@ let private generalFn () =
                 HL.IfRawBool(rawNonZero (HL.Op(IShrU W64, [ bits; intLit 63L ])), stringLit "-0", stringLit "0"),
                 HL.IfRawBool(
                     rawSame (HL.Op(IAnd W64, [ HL.Op(IShrU W64, [ bits; intLit 52L ]); intLit 0x7FFL ])) (intLit 0x7FFL),
-                    HL.FSharpCall(HL.Var(fixedFn ()), [ bits; intLit 0L ]),
+                    HL.PlainClosureCall(HL.Var(fixedFn ()), [ bits; intLit 0L ]),
                     HL.IfRawBool(
                         // Below 1e-5 (0.0000099999995 already rounds up to it) or at / above
                         // 999999.5 (which rounds to 1e+06): exponent notation.
@@ -1856,7 +1856,7 @@ let private generalFn () =
                             decimalsFor,
                             HL.Let(
                                 [ textId ],
-                                HL.FSharpCall(HL.Var(fixedFn ()), [ bits; decimals ]),
+                                HL.PlainClosureCall(HL.Var(fixedFn ()), [ bits; decimals ]),
                                 HL.IfRawBool(rawIsZero decimals, text, trimmed))))))))
 
 /// One conversion applied to its argument: `Some text`, or `None` if it is not formatted.
@@ -1869,7 +1869,7 @@ let private formatConversion (flags: string) (width: int option) (precision: int
         | None -> text
         | Some w ->
             let mode = if leftJustify then 1L elif zeroPad && isNumber then 2L else 0L
-            HL.FSharpCall(HL.Var(padFn ()), [ text; intLit (int64 w); intLit mode ])
+            HL.PlainClosureCall(HL.Var(padFn ()), [ text; intLit (int64 w); intLit mode ])
     let floatBits () =
         match arg.Shape with
         | RawFloat64Value | FloatValue -> Some(rawFloat64BitsExprForShape arg.Shape arg.Expr)
@@ -1884,7 +1884,7 @@ let private formatConversion (flags: string) (width: int option) (precision: int
             | W16 -> HL.Op(IAnd W64, [ arg.Expr; intLit 0xFFFFL ])
             | W32 -> zeroExtend32 arg.Expr
             | W64 -> arg.Expr
-        Some(padded true (HL.FSharpCall(HL.Var(hexFn ()), [ bits; intLit (if spec = 'X' then 1L else 0L) ])))
+        Some(padded true (HL.PlainClosureCall(HL.Var(hexFn ()), [ bits; intLit (if spec = 'X' then 1L else 0L) ])))
     | 's', StringValue when precision.IsNone -> Some(padded false arg.Expr)
     | 'c', CharValue when precision.IsNone -> Some(padded false (strOfChar arg.Expr))
     // bool has no shape of its own (it is a 32-bit int); `%b` only type-checks on a bool.
@@ -1892,10 +1892,10 @@ let private formatConversion (flags: string) (width: int option) (precision: int
     | ('f' | 'F'), _ ->
         match floatBits (), defaultArg precision 6 with
         | Some bits, decimals when decimals <= 15 ->
-            Some(padded true (HL.FSharpCall(HL.Var(fixedFn ()), [ bits; intLit (int64 decimals) ])))
+            Some(padded true (HL.PlainClosureCall(HL.Var(fixedFn ()), [ bits; intLit (int64 decimals) ])))
         | _ -> None
     | 'g', _ when precision.IsNone ->
-        floatBits () |> Option.map (fun bits -> padded true (HL.FSharpCall(HL.Var(generalFn ()), [ bits ])))
+        floatBits () |> Option.map (fun bits -> padded true (HL.PlainClosureCall(HL.Var(generalFn ()), [ bits ])))
     | ('A' | 'O'), IntValue _ when precision.IsNone && width.IsNone -> tryFSharpStringOfValue arg
     | 'A', StringValue when precision.IsNone && width.IsNone ->
         Some(strConcat (stringLit "\"") (strConcat arg.Expr (stringLit "\"")))
@@ -2325,7 +2325,7 @@ let private intBinaryForShape (shape: ValueShape) (op: HL.FSharpIntBinaryOp) (le
 // Expression lowering
 //
 // T3 scope: the scalar / control-flow core, with every call routed through either the
-// generic HL.FSharpCall path (corpus functions, resolved by SYMBOL) or the primitive table
+// generic HL.PlainClosureCall path (corpus functions, resolved by SYMBOL) or the primitive table
 // above. Aggregates (records, unions, lists) are deliberately NOT lowered here - see the
 // note at the bottom of this file.
 // ---------------------------------------------------------------------------
@@ -2425,7 +2425,7 @@ let rec private lower (env: Env) (expr: FSharpExpr) : HL.Expr =
         // FCS models an instance PROPERTY access as a Call to the getter wrapped in an
         // Application to a unit literal: `value.IsNone` is
         //     Application(Call(get_IsNone, [value]), [unit])
-        // The Call has already produced the bool, so applying it emits an HL.FSharpCall on a
+        // The Call has already produced the bool, so applying it emits an HL.PlainClosureCall on a
         // BOOL - which is not an error, it is a wrong answer (optionIsNoneBench came out 3864
         // instead of 12543, and `.Value`/`.IsSome`/every other property went the same way).
         //
@@ -2474,7 +2474,7 @@ let rec private lower (env: Env) (expr: FSharpExpr) : HL.Expr =
                 | None ->
                     match tryPartialApplicationOfMaterialisedFunction env f args with
                     | Some lowered -> lowered
-                    | None -> HL.FSharpCall(lower env f, args |> List.map (lower env))
+                    | None -> HL.PlainClosureCall(lower env f, args |> List.map (lower env))
 
     | ValueSet(v, value) when env.Cells.Contains v && env.Vars.ContainsKey v ->
         let valueId = freshIdent (v.CompiledName + "_new")
@@ -2767,7 +2767,7 @@ and private lowerNewObject env (e: FSharpExpr) (ctor: FSharpMemberOrFunctionOrVa
         HL.Let(
             [ objId ],
             fsharpRecordNewNamed (entityName ent) zeroSlots slotRoots,
-            HL.Seq(HL.FSharpCall(HL.Var ctorId, HL.Var objId :: ctorArgs), HL.Var objId))
+            HL.Seq(HL.PlainClosureCall(HL.Var ctorId, HL.Var objId :: ctorArgs), HL.Var objId))
     else
     match declaring |> Option.map entityName with
     // The base-constructor call every class constructor body opens with.
@@ -3050,7 +3050,7 @@ and private curriedArity (expr: FSharpExpr) =
 
 /// `let projection = score available` - an UNDER-application of a curried local function. The
 /// curried chain is flattened into ONE n-ary HL function, so applying it to fewer than n arguments
-/// is not a call at all. Lowering it as `HL.FSharpCall(score, [available])` is an ARITY MISMATCH,
+/// is not a call at all. Lowering it as `HL.PlainClosureCall(score, [available])` is an ARITY MISMATCH,
 /// which HL does not reject: it is simply a wrong number (the missing parameter reads as 0, and
 /// `List.sumBy (score available)` then summed zeros).
 ///
@@ -3121,7 +3121,7 @@ and private tryPartialApplicationOfMaterialisedFunction env (f: FSharpExpr) (arg
             let callArgs =
                 (captures |> List.map (fun (captureId, _) -> HL.Var captureId))
                 @ (restIds |> List.map HL.Var)
-            materialiseClosure env partialId restIds (HL.FSharpCall(HL.Var fnId, callArgs)) (HL.Var partialId)
+            materialiseClosure env partialId restIds (HL.PlainClosureCall(HL.Var fnId, callArgs)) (HL.Var partialId)
             |> List.foldBack
                 (fun (captureId, (arg: LoweredExpr)) acc ->
                     HL.Let([ captureId ], arg.Expr, acc))
@@ -3813,7 +3813,7 @@ and private applierOf env (fnExpr: FSharpExpr) : Applier =
         // PARTIAL APPLICATION of a curried local function, `List.sumBy (score available)`, whose
         // already-applied arguments must join the inliner's argument list: `score available elem`
         // is a full application of the curried chain, and the chain is flattened to one n-ary
-        // function. Without this the partial application lowered to an HL.FSharpCall of the
+        // function. Without this the partial application lowered to an HL.PlainClosureCall of the
         // arity-2 function with ONE argument - an arity mismatch in HL is not an error, it is a
         // wrong number, and the captured argument read as 0.
         let rec headAndAppliedArgs e (applied: FSharpExpr list) =
@@ -3864,7 +3864,7 @@ and private applierOf env (fnExpr: FSharpExpr) : Applier =
             { Expr = List.foldBack (fun (id, value) acc -> HL.Let([ id ], value, acc)) steps bodyExpr
               Shape = shapeOf env body }
         | None ->
-            // A function VALUE, not a lambda. Applying it is NOT just an HL.FSharpCall: the
+            // A function VALUE, not a lambda. Applying it is NOT just an HL.PlainClosureCall: the
             // arguments must be adapted to the callee's parameter shapes (a raw float boxed, a
             // value moved into its aggregate-slot representation). lowerApplyLoweredFunctionValue
             // is that adaptation, and it is the shared one.
@@ -3975,7 +3975,7 @@ and private lowerCall env (e: FSharpExpr) (objOpt: FSharpExpr option) (mfv: FSha
             | _ -> []
         let id = specializationIdent env e mfv typeArgs
         let ps, _ = env.TopFunctions[topKey mfv]
-        HL.FSharpCall(HL.Var id, corpusCallArgs env e mfv (List.concat ps) (Option.toList objOpt @ args))
+        HL.PlainClosureCall(HL.Var id, corpusCallArgs env e mfv (List.concat ps) (Option.toList objOpt @ args))
     else
 
     // 2. A primitive operator from FSharp.Core.
@@ -5000,7 +5000,7 @@ and private hashOfType env (e: FSharpExpr) (ty: FSharpType) (value: HL.Expr) : H
                 let argId = freshIdent "hash_arg"
                 env.HashFnDefs.Add(id, HL.Params.plain [ argId ], None, hashBodyOf env e ty shape (HL.Var argId))
                 id
-        HL.FSharpCall(HL.Var fnId, [ value ])
+        HL.PlainClosureCall(HL.Var fnId, [ value ])
 
 and private hashBodyOf env (e: FSharpExpr) (ty: FSharpType) (shape: ValueShape) (v: HL.Expr) : HL.Expr =
     let argTy i = ty.GenericArguments[i]
@@ -5150,7 +5150,7 @@ and private physicalHashOf env (value: HL.Expr) : HL.Expr =
             let ids = freshIdent "physical_hash_table", freshIdent "physical_hash"
             env.PhysicalHash <- Some ids
             ids
-    HL.FSharpCall(HL.Var fnId, [ value ])
+    HL.PlainClosureCall(HL.Var fnId, [ value ])
 
 /// Force a `lazy` cell (see LazyCreate): run the thunk on the first force, read the slot after.
 and private lowerLazyForce (cell: LoweredExpr) : LoweredExpr =
@@ -5171,7 +5171,7 @@ and private lowerLazyForce (cell: LoweredExpr) : LoweredExpr =
                 cellGet shapes 1 c,
                 HL.Let(
                     [ valueId ],
-                    HL.FSharpCall(cellGet shapes 2 c, [ unitLit ]),
+                    HL.PlainClosureCall(cellGet shapes 2 c, [ unitLit ]),
                     HL.Seq(
                         cellSet shapes 1 c (HL.Var valueId),
                         HL.Seq(cellSet shapes 0 c (intLit 1L), HL.Var valueId)))))
@@ -6102,7 +6102,7 @@ let private buildEntryMainCore (entryName: string) (args: HL.Expr list) : HL.Exp
         List.foldBack
             (fun (slot: int, stored) acc -> HL.Seq(moduleSlotSet env slot stored, acc))
             valueLets
-            (HL.FSharpCall(HL.Var entryIdent, args))
+            (HL.PlainClosureCall(HL.Var entryIdent, args))
     // `PhysicalHash`: the identity table is one more slot of the module record, its lookup one
     // more function of the group.
     let tableInit =

@@ -63,7 +63,7 @@ let rec private containsBuiltin name expr =
         containsBuiltin name receiver || containsBuiltin name slot || containsBuiltin name value
     | HL.RuntimeCall(func, args)
     | HL.JsCall(func, args)
-    | HL.FSharpCall(func, args)
+    | HL.PlainClosureCall(func, args)
     | HL.WasmCall(func, args) -> containsBuiltin name func || many args
     | HL.Load(_, ptr) -> containsBuiltin name ptr
     | HL.Store(_, ptr, value) -> containsBuiltin name ptr || containsBuiltin name value
@@ -241,7 +241,7 @@ let private testWhileHelpersRequireExplicitConditionSemantics () =
             | C.EJsCall(_, args)
             | C.EJsClosureCall(_, args)
             | C.EInternalClosureCall(_, args)
-            | C.EFSharpClosureCall(_, args) ->
+            | C.EPlainClosureCall(_, args) ->
                 List.exists exprContains args
             | C.ESemanticBuiltin(_, args)
             | C.EJsNewArray args ->
@@ -353,7 +353,7 @@ let private testSemanticDomainClassifierKeepsLanguageBoundariesVisible () =
                     HL.Seq(
                         HL.JsCall(HL.Var (src "jsHelper"), [HL.Var obj]),
                             HL.Seq(
-                                HL.FSharpCall(HL.Var (src "sourceHelper"), [HL.Var value]),
+                                HL.PlainClosureCall(HL.Var (src "sourceHelper"), [HL.Var value]),
                                 HL.Seq(
                                     HL.FSharpOp(HL.FSharpIntBinary(W32, false, HL.IntAdd), [intLit 1L; intLit 2L]),
                                     HL.Seq(
@@ -559,7 +559,7 @@ let private testSemanticDomainClassifierKeepsLanguageBoundariesVisible () =
          && throws (fun () -> HL.runtimeBuiltin "hidden_slot_get" [])
          && HL.exprNodeSemanticDomain (HL.sharedAbiBuiltin "hidden_slot_get" [intLit 0L; intLit 0L]) = SharedAbiSemantics
              && HL.exprNodeSemanticDomain (HL.runtimeBuiltin "runtime_scratch_root0" []) = RuntimeSemantics
-             && HL.exprNodeSemanticDomain (HL.FSharpCall(HL.Var (src "helper"), [])) = FSharpSemantics
+             && HL.exprNodeSemanticDomain (HL.PlainClosureCall(HL.Var (src "helper"), [])) = FSharpSemantics
              && HL.exprNodeSemanticDomain (HL.FSharpOp(HL.FSharpIntCompare(W32, false, Eq), [intLit 0L; intLit 1L])) = FSharpSemantics
              && HL.exprNodeSemanticDomain (HL.FSharpOp(HL.FSharpIntUnary(W32, false, HL.IntNeg), [intLit 0L])) = FSharpSemantics
              && HL.exprNodeSemanticDomain (HL.FSharpOp(HL.FSharpIntUnary(W32, false, HL.IntAbs), [intLit 0L])) = FSharpSemantics
@@ -628,13 +628,13 @@ let private testFSharpSemanticOpsSurviveHighLangOptimization () =
     let arg = src "arg"
     let expr =
         HL.Seq(
-            HL.FSharpCall(
+            HL.PlainClosureCall(
                 HL.Var helper,
                 [HL.SemanticBuiltin({ Domain = FSharpSemantics; Name = "fsharp_array_len_smi" }, [HL.Var arg])]),
             HL.FSharpOp(HL.FSharpIntCompare(W32, false, Lt), [intLit 1L; intLit 2L]))
     let optimized = HighLangOptimize.optimizeExpr expr
     match optimized with
-    | HL.Seq(HL.FSharpCall(HL.Var helper', [HL.SemanticBuiltin({ Domain = FSharpSemantics; Name = "fsharp_array_len_smi" }, [HL.Var arg'])]), HL.FSharpOp(HL.FSharpIntCompare(W32, false, Lt), [HL.Lit(HL.LInt 1L); HL.Lit(HL.LInt 2L)])) ->
+    | HL.Seq(HL.PlainClosureCall(HL.Var helper', [HL.SemanticBuiltin({ Domain = FSharpSemantics; Name = "fsharp_array_len_smi" }, [HL.Var arg'])]), HL.FSharpOp(HL.FSharpIntCompare(W32, false, Lt), [HL.Lit(HL.LInt 1L); HL.Lit(HL.LInt 2L)])) ->
         expect
             "F# semantic call/op nodes survive HighLang optimization with explicit semantic builtin children"
             (helper' = helper && arg' = arg)
@@ -879,10 +879,10 @@ let private testHighLangDoesNotInferFSharpListWrapperSemantics () =
         withEnv "JS_HL_INLINE_MAX_NODES" "1" (fun () ->
             HighLangOptimize.optimizeExpr expr)
     let fsharpOptimized =
-        optimize (program (HL.FSharpCall(HL.Var wrapper, [arrValue])))
+        optimize (program (HL.PlainClosureCall(HL.Var wrapper, [arrValue])))
     let fsharpKept =
         match fsharpOptimized with
-        | HL.LetRec(_, HL.Let([listValue'], HL.FSharpCall(HL.Var wrapper', [HL.Var input']), _)) ->
+        | HL.LetRec(_, HL.Let([listValue'], HL.PlainClosureCall(HL.Var wrapper', [HL.Var input']), _)) ->
             listValue' = listValue && wrapper' = wrapper && input' = inputArray
         | _ ->
             false
@@ -907,7 +907,7 @@ let rec private coreTermHasSemanticBuiltin domain name term =
         | C.EJsCall(func, args)
         | C.EJsClosureCall(func, args)
         | C.EInternalClosureCall(func, args)
-        | C.EFSharpClosureCall(func, args) ->
+        | C.EPlainClosureCall(func, args) ->
             exprHas func || List.exists exprHas args
         | C.ELoad(_, ptr)
         | C.EAllocBox ptr
@@ -959,7 +959,7 @@ let rec private coreTermHasIntrinsic intrinsic term =
         | C.EJsCall(func, args)
         | C.EJsClosureCall(func, args)
         | C.EInternalClosureCall(func, args)
-        | C.EFSharpClosureCall(func, args) ->
+        | C.EPlainClosureCall(func, args) ->
             exprHas func || List.exists exprHas args
         | C.ELoad(_, ptr)
         | C.EICGet(ptr, _, _)
@@ -1015,7 +1015,7 @@ let rec private coreTermHasPrim prim term =
         | C.EJsCall(func, args)
         | C.EJsClosureCall(func, args)
         | C.EInternalClosureCall(func, args)
-        | C.EFSharpClosureCall(func, args) ->
+        | C.EPlainClosureCall(func, args) ->
             exprHas func || List.exists exprHas args
         | C.ELoad(_, ptr)
         | C.EICGet(ptr, _, _)
@@ -1071,7 +1071,7 @@ let rec private coreTermHasLegacyBuiltin name term =
         | C.EJsCall(func, args)
         | C.EJsClosureCall(func, args)
         | C.EInternalClosureCall(func, args)
-        | C.EFSharpClosureCall(func, args) ->
+        | C.EPlainClosureCall(func, args) ->
             exprHas func || List.exists exprHas args
         | C.ELoad(_, ptr)
         | C.EAllocBox ptr
@@ -1165,7 +1165,6 @@ let rec private cpsHasSemanticBuiltin domain name expr =
     | CPS.CpsAppJsFunIndirect _
     | CPS.CpsAppJsClosure _
     | CPS.CpsAppInternalClosure _
-    | CPS.CpsAppFSharpClosure _
     | CPS.CpsThrow _
     | CPS.CpsHalt _ -> false
 
@@ -1210,7 +1209,6 @@ let rec private cpsHasLegacyBuiltin name expr =
     | CPS.CpsAppJsFunIndirect _
     | CPS.CpsAppJsClosure _
     | CPS.CpsAppInternalClosure _
-    | CPS.CpsAppFSharpClosure _
     | CPS.CpsThrow _
     | CPS.CpsHalt _ -> false
 
@@ -1242,8 +1240,7 @@ let rec private linearHasSemanticBuiltin domain name expr =
     | L.LJsCall(_, _, _, body)
     | L.LJsCallIndirect(_, _, _, body)
     | L.LJsClosureCall(_, _, _, body)
-    | L.LInternalClosureCall(_, _, _, body)
-    | L.LFSharpClosureCall(_, _, _, body) -> linearHasSemanticBuiltin domain name body
+    | L.LInternalClosureCall(_, _, _, body) -> linearHasSemanticBuiltin domain name body
     | L.LLetCont(_, _, _, contBody, body) ->
         linearHasSemanticBuiltin domain name contBody || linearHasSemanticBuiltin domain name body
     | L.LIfJsBool(_, thn, els)
@@ -1320,7 +1317,7 @@ let rec private coreTermHasDirectJsCall func term =
         | C.EJsCall(f, args)
         | C.EJsClosureCall(f, args)
         | C.EInternalClosureCall(f, args)
-        | C.EFSharpClosureCall(f, args) ->
+        | C.EPlainClosureCall(f, args) ->
             exprHas f || List.exists exprHas args
         | C.ELoad(_, ptr)
         | C.EAllocBox ptr
@@ -1373,7 +1370,7 @@ let rec private coreTermHasDirectCoreCall func term =
         | C.EJsCall(f, args)
         | C.EJsClosureCall(f, args)
         | C.EInternalClosureCall(f, args)
-        | C.EFSharpClosureCall(f, args) ->
+        | C.EPlainClosureCall(f, args) ->
             exprHas f || List.exists exprHas args
         | C.ELoad(_, ptr)
         | C.EAllocBox ptr
@@ -1424,7 +1421,7 @@ let rec private coreTermHasAnyJsCall term =
         | C.ERuntimeCall(f, args)
         | C.EJsClosureCall(f, args)
         | C.EInternalClosureCall(f, args)
-        | C.EFSharpClosureCall(f, args) ->
+        | C.EPlainClosureCall(f, args) ->
             exprHas f || List.exists exprHas args
         | C.ELoad(_, ptr)
         | C.EAllocBox ptr
@@ -1475,7 +1472,7 @@ let rec private coreTermHasClosureCall term =
         | C.ERuntimeCall(f, args)
         | C.EJsCall(f, args)
         | C.EJsClosureCall(f, args)
-        | C.EFSharpClosureCall(f, args) ->
+        | C.EPlainClosureCall(f, args) ->
             exprHas f || List.exists exprHas args
         | C.ELoad(_, ptr)
         | C.EAllocBox ptr
@@ -1526,7 +1523,7 @@ let rec private coreTermHasRuntimeCall term =
         | C.EJsCall(f, args)
         | C.EJsClosureCall(f, args)
         | C.EInternalClosureCall(f, args)
-        | C.EFSharpClosureCall(f, args) ->
+        | C.EPlainClosureCall(f, args) ->
             exprHas f || List.exists exprHas args
         | C.ELoad(_, ptr)
         | C.EAllocBox ptr
@@ -1577,7 +1574,7 @@ let rec private coreTermHasJsClosureCall term =
         | C.ERuntimeCall(f, args)
         | C.EJsCall(f, args)
         | C.EInternalClosureCall(f, args)
-        | C.EFSharpClosureCall(f, args) ->
+        | C.EPlainClosureCall(f, args) ->
             exprHas f || List.exists exprHas args
         | C.ELoad(_, ptr)
         | C.EAllocBox ptr
@@ -1615,7 +1612,7 @@ let rec private coreTermHasJsClosureCall term =
 let rec private coreTermHasFSharpClosureCall term =
     let rec exprHas e =
         match e with
-        | C.EFSharpClosureCall _ -> true
+        | C.EPlainClosureCall _ -> true
         | C.EPrim(_, args)
         | C.EJsPrim(_, args)
         | C.EBuiltin(_, args)
@@ -1738,7 +1735,6 @@ let rec private cpsHasDirectJsCall func expr =
     | CPS.CpsAppJsFunIndirect _
     | CPS.CpsAppJsClosure _
     | CPS.CpsAppInternalClosure _
-    | CPS.CpsAppFSharpClosure _
     | CPS.CpsThrow _
     | CPS.CpsHalt _ -> false
 
@@ -1781,7 +1777,6 @@ let rec private cpsHasJsClosureCall expr =
     | CPS.CpsAppJsFun _
     | CPS.CpsAppJsFunIndirect _
     | CPS.CpsAppInternalClosure _
-    | CPS.CpsAppFSharpClosure _
     | CPS.CpsThrow _
     | CPS.CpsHalt _ -> false
 
@@ -1812,8 +1807,7 @@ let rec private linearHasDirectJsCall func expr =
     | L.LCallIndirect(_, _, _, body)
     | L.LJsCallIndirect(_, _, _, body)
     | L.LJsClosureCall(_, _, _, body)
-    | L.LInternalClosureCall(_, _, _, body)
-    | L.LFSharpClosureCall(_, _, _, body) -> linearHasDirectJsCall func body
+    | L.LInternalClosureCall(_, _, _, body) -> linearHasDirectJsCall func body
     | L.LLetCont(_, _, _, contBody, body) ->
         linearHasDirectJsCall func contBody || linearHasDirectJsCall func body
     | L.LIfJsBool(_, thn, els)
@@ -1852,8 +1846,7 @@ let rec private linearHasJsClosureCall expr =
     | L.LCallIndirect(_, _, _, body)
     | L.LJsCall(_, _, _, body)
     | L.LJsCallIndirect(_, _, _, body)
-    | L.LInternalClosureCall(_, _, _, body)
-    | L.LFSharpClosureCall(_, _, _, body) -> linearHasJsClosureCall body
+    | L.LInternalClosureCall(_, _, _, body) -> linearHasJsClosureCall body
     | L.LLetCont(_, _, _, contBody, body) ->
         linearHasJsClosureCall contBody || linearHasJsClosureCall body
     | L.LIfJsBool(_, thn, els)
@@ -2327,7 +2320,7 @@ let private testWasmSemanticValidationRejectsForeignFrontendNodes () =
     let jsNode =
         HL.JsPropGet(HL.Var(src "obj"), "slice")
     let fsharpNode =
-        HL.FSharpCall(HL.Var helper, [intLit 42L])
+        HL.PlainClosureCall(HL.Var helper, [intLit 42L])
     let runtimeNode =
         HL.RuntimeCall(HL.Var helper, [intLit 42L])
     let validWarnings =
@@ -2438,12 +2431,12 @@ let private testFSharpCallKeepsFSharpSemanticsUntilClosureConversion () =
         { HL.Module.Main =
             HL.LetRec(
                 [helper, HL.Params.plain [arg], None, HL.Return [HL.Var arg]],
-                HL.FSharpCall(HL.Var helper, [intLit 7L])) }
+                HL.PlainClosureCall(HL.Var helper, [intLit 7L])) }
     let core = Js.IR.HLToCore.convert m
     let converted = Js.IR.ClosureConvert.convert core
     let cfg = Js.IR.CoreToCFG.convert converted
     expect
-        "FSharpCall stays F#-specific until closure conversion, then lowers to internal direct call"
+        "PlainClosureCall stays F#-specific until closure conversion, then lowers to internal direct call"
         (coreTermHasFSharpClosureCall core.Main
          && not (coreTermHasClosureCall core.Main)
          && not (coreTermHasAnyJsCall core.Main)
@@ -2486,7 +2479,7 @@ let private testStrictFSharpSemanticValidationFlagsForeignCalls () =
     let jsCall =
         HL.JsCall(HL.Var helper, [intLit 1L])
     let fsharpCall =
-        HL.FSharpCall(HL.Var helper, [intLit 1L])
+        HL.PlainClosureCall(HL.Var helper, [intLit 1L])
     let runtimeWarnings =
         HL.validateSemantics HL.fsharpSemanticValidationOptions runtimeCall
     let strictJsCallWarnings =
@@ -2517,7 +2510,7 @@ let private testStrictFSharpSemanticValidationFlagsForeignCalls () =
         with _ ->
             false
     expect
-        "F# semantic validation flags JS and runtime calls without rejecting FSharpCall"
+        "F# semantic validation flags JS and runtime calls without rejecting PlainClosureCall"
         (hasRuntimeCallWarning
          && not (List.isEmpty strictJsCallWarnings)
          && jsCallRequireFails
@@ -2958,7 +2951,7 @@ let private testJavaScriptSemanticValidationFlagsFSharpNodes () =
             HL.Seq(
                 HL.JsCall(HL.Var (src "jsHelper"), [HL.Var obj]),
                 HL.Seq(
-                    HL.FSharpCall(
+                    HL.PlainClosureCall(
                         HL.Var helper,
                         [HL.fsharpBuiltin "fsharp_array_len_smi" [HL.Var obj]]),
                     HL.FSharpOp(HL.FSharpIntBinary(W32, false, HL.IntAdd), [intLit 1L; intLit 2L]))),

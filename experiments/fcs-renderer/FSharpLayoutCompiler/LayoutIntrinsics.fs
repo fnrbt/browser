@@ -3071,7 +3071,7 @@ and lowerOptionGetValue optionValue =
     compactUnionField optionValue 0
 
 and lowerLazyForceValue lazyValue =
-    HL.FSharpCall(lazyValue, [])
+    HL.PlainClosureCall(lazyValue, [])
 
 and lowerOptionDefaultValue (defaultValue: LoweredExpr) (optionValue: LoweredExpr) =
     let optionId = freshIdent "option_default"
@@ -3152,7 +3152,7 @@ and lowerApplyLoweredFunctionValue _env (fn: LoweredExpr) (args: LoweredExpr lis
         else
             args |> List.map aggregateSlotExpr
     {
-        Expr = HL.FSharpCall(fn.Expr, adaptedArgs)
+        Expr = HL.PlainClosureCall(fn.Expr, adaptedArgs)
         Shape = returnShape
     }
 

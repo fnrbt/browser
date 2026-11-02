@@ -379,11 +379,11 @@ let private checkFSharpFrontendBoundary () =
         "frontend helper constructors must emit explicit SemanticBuiltin nodes"
 
     let fsharpCall =
-        HL.FSharpCall(HL.Var(sourceIdent "__fsharp_frontend_boundary_fn"), [value])
+        HL.PlainClosureCall(HL.Var(sourceIdent "__fsharp_frontend_boundary_fn"), [value])
 
     requireFSharpFrontendBoundary
         (HL.validateSemantics HL.strictFSharpSemanticValidationOptions fsharpCall |> List.isEmpty)
-        "F# call sites must pass strict validation when emitted as FSharpCall"
+        "F# call sites must pass strict validation when emitted as PlainClosureCall"
 
     requireFSharpFrontendBoundary
         (HL.validateSemantics HL.strictFSharpSemanticValidationOptions sourceHelper |> List.isEmpty)
@@ -586,7 +586,6 @@ let private countLinearExpr (expr: Linearity.LExpr) =
         | Linearity.LJsCallIndirect(_, _, _, body)
         | Linearity.LJsClosureCall(_, _, _, body)
         | Linearity.LInternalClosureCall(_, _, _, body)
-        | Linearity.LFSharpClosureCall(_, _, _, body)
         | Linearity.LPushCatch(_, body)
         | Linearity.LPopCatch body ->
             work.Push body
@@ -728,7 +727,6 @@ let private countLinearBuiltinsAndCallsExpr (expr: Linearity.LExpr) =
         | Linearity.LJsCallIndirect(_, _, _, body)
         | Linearity.LJsClosureCall(_, _, _, body)
         | Linearity.LInternalClosureCall(_, _, _, body)
-        | Linearity.LFSharpClosureCall(_, _, _, body)
         | Linearity.LPushCatch(_, body)
         | Linearity.LPopCatch body ->
             pushExpr body
@@ -3184,7 +3182,7 @@ let private detachChildFromParentIR parent child result =
                 HL.IfRawBool(
                     eq (HL.Var currentNext) child,
                     HL.Var current,
-                    HL.FSharpCall(HL.Var findPrev, [HL.Var currentNext]))))
+                    HL.PlainClosureCall(HL.Var findPrev, [HL.Var currentNext]))))
     let unlinkEffects =
         [ HL.IfRawBool(
               eq (HL.Var firstChild) child,
@@ -3212,7 +3210,7 @@ let private detachChildFromParentIR parent child result =
                     HL.IfRawBool(
                         eq (HL.Var firstChild) child,
                         jsNullLit,
-                        HL.FSharpCall(HL.Var findPrev, [HL.Var firstChild])),
+                        HL.PlainClosureCall(HL.Var findPrev, [HL.Var firstChild])),
                     HL.Let(
                         [lastChild],
                         hiddenGet parent DomSchema.DomNode.lastChildSlot,
@@ -4956,7 +4954,7 @@ let rec private exprContains predicate expr =
         args |> List.exists (exprContains predicate)
     | HL.RuntimeCall(func, args)
     | HL.JsCall(func, args)
-    | HL.FSharpCall(func, args)
+    | HL.PlainClosureCall(func, args)
     | HL.WasmCall(func, args) ->
         exprContains predicate func || (args |> List.exists (exprContains predicate))
     | HL.JsPropGet(obj, _)
@@ -5315,7 +5313,7 @@ let private findHighLangFreeVar entryName targetName paths =
             values |> List.iter (scan path)
         | HL.RuntimeCall(func, values)
         | HL.JsCall(func, values)
-        | HL.FSharpCall(func, values)
+        | HL.PlainClosureCall(func, values)
         | HL.WasmCall(func, values) ->
             scan path func
             values |> List.iter (scan path)
@@ -5408,7 +5406,7 @@ let private listHighLangFunctions entryName filter paths =
             values |> List.iter (scan path)
         | HL.RuntimeCall(func, values)
         | HL.JsCall(func, values)
-        | HL.FSharpCall(func, values)
+        | HL.PlainClosureCall(func, values)
         | HL.WasmCall(func, values) ->
             scan path func
             values |> List.iter (scan path)
