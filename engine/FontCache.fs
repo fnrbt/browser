@@ -413,15 +413,6 @@ let registerWebFont (family: string) (weight: int) (italic: bool) (fontBytes: by
     let alreadyPrimary = lock fontLock (fun () -> webFontKeys.Contains(key))
     try
         let font = Rbt.Renderer.Text.loadFont fontBytes
-        // A decoder gap can leave a face with metrics but no outlines (WOFF2 glyf reconstruction
-        // in Rbt.OpenType, which drops every glyph): it shapes, and draws nothing. Without it the
-        // page gets its fallback font; with it, invisible text.
-        let drawable =
-            not (Rbt.Renderer.Text.hasOutlines font)
-            || Seq.exists (fun glyphId -> not (List.isEmpty (Rbt.Renderer.Text.glyphOutline font glyphId))) (seq { 0 .. 64 })
-        if not drawable then
-            eprintfn "[font-face] %s: no glyph outlines after decoding, using the fallback font" family
-        else
         lock fontLock (fun () ->
             // Accumulate every subset face under this key for per-glyph fallback.
             effectiveFamilyCache.Clear()

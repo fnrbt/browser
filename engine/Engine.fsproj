@@ -63,7 +63,13 @@
     <PackageReference Include="Rbt.Renderer" Version="0.1.4" />
     <ProjectReference Include="..\platform\Platform.fsproj" />
     <ProjectReference Include="..\storage\Storage.fsproj" />
-    <PackageReference Include="Rbt.Bidi" Version="0.1.1" />
+    <!-- The text stack, at the version that has the WOFF2 decoder fix. Rbt.Renderer 0.1.4 asks for
+         0.1.5 of these; the direct references lift it. -->
+    <PackageReference Include="Rbt.Bidi.Core" Version="0.1.6" />
+    <PackageReference Include="Rbt.OpenType.Core" Version="0.1.6" />
+    <PackageReference Include="Rbt.Shaper.Core" Version="0.1.6" />
+    <PackageReference Include="Rbt.Text.Engine" Version="0.1.6" />
+    <PackageReference Include="Rbt.Unicode.Core" Version="0.1.6" />
   </ItemGroup>
 
   <!-- Windows-only: Interactive window with WinForms -->
