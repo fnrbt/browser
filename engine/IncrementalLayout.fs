@@ -4979,6 +4979,63 @@ let rec private layoutNodeInContext
             let entry = cacheEntry box computedMap parentComputed stylesheet availWidth blockifyAsFlexGridItem ctx
             (box, storeCacheEntry node.id entry cache)
 
+/// Selectors make an element's style depend on other nodes than itself and its ancestors. For each
+/// changed node N, mark dirty (so they and their subtrees are restyled) the elements whose matching
+/// can change:
+/// - with + or ~ selectors (`siblings`), the elements after N in its parent;
+/// - with :has() (`hasAnchors`: Some anchor keys; inside, None means any element), N, its ancestors,
+///   and the elements before one of those in its parent (:has(+ / ~ ...)), when their key fits an
+///   anchor of a :has().
+/// Selectors read the DOM, not styles, so marking once, from the changed nodes, is enough.
+and private markSelectorDependentsOfChanges (siblings: bool) (hasAnchors: Cascade.SelectorKey list option option) (root: DomNode) =
+    let anchorKeys = hasAnchors |> Option.defaultValue (Some [])
+    let fitsAnchor (n: DomNode) =
+        match n.kind, anchorKeys with
+        | ElementNode _, None -> true
+        | ElementNode (tag, attrs, _, _), Some keys ->
+            keys |> List.exists (function
+                | Cascade.TagKey t -> t = tag
+                | Cascade.IdKey id -> attrs.TryFind "id" = Some id
+                | Cascade.ClassKey cls ->
+                    match attrs.TryFind "class" with
+                    | Some classes -> classes.Split([| ' '; '\t'; '\n' |], System.StringSplitOptions.RemoveEmptyEntries) |> Array.contains cls
+                    | None -> false
+                | Cascade.UniversalKey -> true)
+        | _ -> false
+    let changed = ResizeArray<DomNode>()
+    let rec collect (n: DomNode) =
+        if n.dirty then changed.Add n
+        if n.subtreeDirty || n.dirty then
+            for c in n.children do collect c
+    collect root
+    if siblings then
+        for n in changed do
+            match n.parent with
+            | Some p ->
+                let mutable after = false
+                for sibling in p.children do
+                    if after && not sibling.dirty then MutableDom.markDirty sibling
+                    elif obj.ReferenceEquals(sibling, n) then after <- true
+            | None -> ()
+    let marked = System.Collections.Generic.HashSet<int>()
+    let mark (n: DomNode) =
+        if marked.Add n.id && fitsAnchor n then MutableDom.markDirty n
+    if hasAnchors.IsSome then
+        for n in changed do
+            let mutable current = Some n
+            while current.IsSome do
+                let c = current.Value
+                mark c
+                match c.parent with
+                | Some p ->
+                    // Elements before `c` in its parent.
+                    let mutable before = true
+                    for sibling in p.children do
+                        if obj.ReferenceEquals(sibling, c) then before <- false
+                        elif before then mark sibling
+                | None -> ()
+                current <- c.parent
+
 /// Lay out `node`, marking a changed subtree for the calls below it.
 and private layoutIncrementalWithBidi
     (node: DomNode)
@@ -4998,10 +5055,7 @@ and private layoutIncrementalWithBidi
     (blockifyAsFlexGridItem: bool)
     (bidiOverrideContext: (bool * string option) option) : MLayoutBox * LayoutCache =
     let outer = styleInvalidated
-    // :has() lets a change below a node restyle the node, and so anything its selectors reach.
-    if node.dirty
-       || (docUsesHas && node.subtreeDirty)
-       || (docUsesSiblingSelectors && node.children |> List.exists (fun c -> c.dirty)) then
+    if node.dirty then
         styleInvalidated <- true
     let result =
         layoutNodeInContext
@@ -5030,6 +5084,8 @@ let layoutIncremental
     docUsesSiblingSelectors <- Cascade.stylesheetUsesSiblingSelectors stylesheet
     docUsesHas <- Cascade.stylesheetUsesHas stylesheet
     styleInvalidated <- false
+    if docUsesHas || docUsesSiblingSelectors then
+        markSelectorDependentsOfChanges docUsesSiblingSelectors (if docUsesHas then Some (Cascade.stylesheetHasAnchorKeys stylesheet) else None) node
     let awaiting = imagesAwaitingSize
     imagesAwaitingSize <- []
     for (image, url) in awaiting do

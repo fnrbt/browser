@@ -4893,11 +4893,15 @@ let private incrementalLayoutAgainstFullLayout (hasRule: string) =
 let private testIncrementalLayoutMatchesFullLayout () =
     test "incremental layout equals a full layout after each DOM change, and reuses the rest" (fun () ->
         let (failures, first, leafComputed, leafHits) = incrementalLayoutAgainstFullLayout ""
-        // With :has() a change can restyle any ancestor, so the whole path is recomputed: only correctness.
-        let (hasFailures, _, _, _) = incrementalLayoutAgainstFullLayout ".row:has(.big) { border-top: 9px solid black; }"
+        // :has(): the anchors a change can affect are restyled (the .row, and the ul whose child
+        // set changes), the rest is reused.
+        let (hasFailures, hasFirst, hasLeafComputed, hasLeafHits) =
+            incrementalLayoutAgainstFullLayout ".row:has(.big) { border-top: 9px solid black; } ul:has(> li + li + li) { color: blue; } div:has(+ .wide) { padding-bottom: 5px; }"
         let reused = leafHits > 0 && leafComputed < first / 4
-        failures.IsEmpty && hasFailures.IsEmpty && reused,
-        sprintf "mismatches=%A with :has()=%A first=%d leafComputed=%d leafHits=%d" failures hasFailures first leafComputed leafHits
+        // div:has(+ .wide) makes every div before the changed leaf's .wide an anchor: those restyle too.
+        let hasReused = hasLeafHits > 0 && hasLeafComputed < hasFirst / 3
+        failures.IsEmpty && hasFailures.IsEmpty && reused && hasReused,
+        sprintf "mismatches=%A with :has()=%A first=%d leafComputed=%d leafHits=%d; with :has() first=%d leafComputed=%d leafHits=%d" failures hasFailures first leafComputed leafHits hasFirst hasLeafComputed hasLeafHits
     )
 
 let private testAutoTableCellCountsLeadingSpaceOfText () =

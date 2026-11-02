@@ -207,6 +207,58 @@ let stylesheetUsesSiblingSelectors (stylesheet: StyleSheet) : bool =
             stylesheetUsesSiblingSelectorsCache.[key] <- uses
             uses)
 
+/// The key selectors of the elements a :has() is attached to (its anchors), or None when some
+/// anchor can be any element (a universal or unindexable base, or :has() inside :is / :not ...).
+let rec private hasAnchorKeysOf (selector: CssParser.Selector) : SelectorKey list option =
+    let both (a: SelectorKey list option) (b: SelectorKey list option) =
+        match a, b with
+        | Some x, Some y -> Some (x @ y)
+        | _ -> None
+    match selector with
+    | CssParser.WithPseudoClass (anchor, CssParser.Has _) ->
+        match getSelectorKeys anchor with
+        | keys when keys |> List.contains UniversalKey -> None
+        | keys -> both (Some keys) (hasAnchorKeysOf anchor)
+    | CssParser.WithPseudoClass (_, CssParser.Is inners)
+    | CssParser.WithPseudoClass (_, CssParser.Where inners)
+    | CssParser.WithPseudoClass (_, CssParser.Not inners) ->
+        if inners |> List.exists selectorUsesHas then None
+        else
+            match selector with
+            | CssParser.WithPseudoClass (inner, _) -> hasAnchorKeysOf inner
+            | _ -> Some []
+    | CssParser.WithPseudoClass (inner, _)
+    | CssParser.WithPseudoElement (inner, _)
+    | CssParser.WithAttribute (inner, _, _, _) -> hasAnchorKeysOf inner
+    | CssParser.Compound (left, right)
+    | CssParser.Combined (left, _, right) -> both (hasAnchorKeysOf left) (hasAnchorKeysOf right)
+    | _ -> Some []
+
+let private hasAnchorKeysCache =
+    System.Collections.Generic.Dictionary<obj, SelectorKey list option>(HashIdentity.Reference)
+
+/// The anchors of every :has() in the stylesheet (see hasAnchorKeysOf).
+let stylesheetHasAnchorKeys (stylesheet: StyleSheet) : SelectorKey list option =
+    let rec itemKeys item =
+        match item with
+        | CssParser.NormalRule rule -> rule.Selectors |> List.map hasAnchorKeysOf
+        | CssParser.MediaRule rule -> rule.Items |> List.collect itemKeys
+        | CssParser.SupportsRule rule -> rule.Items |> List.collect itemKeys
+        | CssParser.LayerRule rule -> rule.Items |> List.collect itemKeys
+        | CssParser.ContainerRule rule -> rule.Items |> List.collect itemKeys
+        | CssParser.ScopeRule rule -> rule.Items |> List.collect itemKeys
+        | _ -> []
+    lock hasAnchorKeysCache (fun () ->
+        match hasAnchorKeysCache.TryGetValue (box stylesheet) with
+        | true, keys -> keys
+        | _ ->
+            let all = stylesheet |> List.collect itemKeys
+            let keys =
+                if all |> List.exists Option.isNone then None
+                else Some (all |> List.collect Option.get |> List.distinct)
+            hasAnchorKeysCache.[box stylesheet] <- keys
+            keys)
+
 let private rawDescriptorValue (v: Value) =
     match v with
     | Keyword s -> s.Trim().Trim('"').Trim('\'')
