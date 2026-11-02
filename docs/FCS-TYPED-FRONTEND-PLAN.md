@@ -807,6 +807,35 @@ the rebase, same script, ratios within noise of the second table above (unicode-
 28.8%, shaper rows 60.6-68.9%, opentype-binary-reader 27.5%).
 
 
+### Status, 2026-11-02, backend scaling (branch `fcs-text-speed`): render:flexCacheBench
+
+**Measured on the whole layout engine** (render:flexCacheBench, 1011 functions), with the bidi
+package compiled from source. Before: closure conversion 609 s, then "Stack overflow." in
+`CpsOptimize.cleanupExprs` on the 1 GB compile thread. After: closure conversion 13 s, total
+compile 119 s (CPS passes and SSA 53 s, codegen 46 s), and the row runs with .NET's checksum
+(1148347339272503033, 190 runs/s).
+
+- `cleanupExprs` runs on a trampoline (explicit continuations), so its stack depth no longer depends
+  on the size of a function. Output hashes identical.
+- Closure conversion: `Set.difference` walks its second set (the large one here), so the free-variable
+  walk was quadratic in the length of a body; the sibling pre-replacement rewrote the rest of a function
+  at every nested local function; and the per-group analyses of the whole remaining body were recomputed
+  at every nesting level. Now: a linear `setMinus`, untouched terms returned as they are, analyses
+  memoized per term. Output hashes identical.
+- The structural hash of a record or tuple held 2^n copies of its first field's hash (`hashCombine` used
+  its accumulator twice): 300 000 nodes for 18 fields, which overflowed the stack of the F# linear pass
+  `optimizeLinearFSharpAggregates`. The accumulator is let-bound. That pass, and the other recursive
+  passes after CPS, still recurse once per node; no row reaches their limit now.
+
+**Why the sweep row still refuses.** On master the engine also references Rbt.Renderer 0.1.4, which ships
+no sources and depends on all of the rbt-text Core packages. Its assembly names their types by assembly,
+so those packages cannot be compiled from source in the same compilation (FS0074 on RendererBackend.fs).
+ProjectResolve now keeps every package an assembly-only package depends on as an assembly, and so
+`Rbt.Bidi.Algorithm.resolveWith` has no body for the typed lowering. The way out is a design decision:
+compile such packages as separate units checked against the same assemblies and link their bodies by
+symbol (not by declaration site, which TopKey uses today), or take the renderer's text types out of the
+engine's VM corpus.
+
 ### Status, 2026-11-02, second round (branch `fcs-text-speed`): GC, package sources, the layout engine
 
 **The closure fault under GC stress, fixed.** Trap mode (`JS_GC_POISON=2`) put the stale access in the
