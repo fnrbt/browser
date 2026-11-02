@@ -5217,6 +5217,26 @@ let private testImageMaskedElementDrawsNothing () =
         (not (fills 1uy)) && fills 4uy, sprintf "masked fill drawn=%b gradient-masked fill drawn=%b" (fills 1uy) (fills 4uy)
     )
 
+let private testFlexRowMinHeightCentresItems () =
+    test "flex row: align-items: center centres within min-height" (fun () ->
+        // Wikipedia's page tabs: a { display: inline-flex; align-items: center; min-height: 32px }.
+        let html = """<html><head><style>body { margin: 0; font-size: 16px; line-height: 20px; }
+            a { display: inline-flex; align-items: center; min-height: 40px; }
+            b { display: flex; align-items: center; min-height: 40px; padding: 5px; box-sizing: border-box; }
+            </style></head><body><a id="a"><span id="s">Article</span></a><b id="b"><span id="t">Talk</span></b></body></html>"""
+        let root = layoutFor html 800.0
+        let rec find (id: string) (oy: float) (b: Browser.IncrementalLayout.MLayoutBox) : (float * Browser.IncrementalLayout.MLayoutBox) option =
+            let y = oy + b.y
+            if b.attrs.TryFind "id" = Some id then Some (y, b) else b.children |> List.tryPick (find id y)
+        match find "a" 0.0 root, find "s" 0.0 root, find "b" 0.0 root, find "t" 0.0 root with
+        | Some (ay, a), Some (sy, s), Some (by, b), Some (ty, t) ->
+            let mid (y: float) (h: float) = y + h / 2.0
+            (a.height = 40.0 && abs (mid sy s.height - mid ay a.height) < 0.6
+             && b.height = 40.0 && abs (mid ty t.height - mid by b.height) < 0.6),
+            sprintf "a=%.1f+%.1f s=%.1f+%.1f b=%.1f+%.1f t=%.1f+%.1f" ay a.height sy s.height by b.height ty t.height
+        | _ -> false, "boxes not found"
+    )
+
 let private testSvgGroupClipPathIsRestored () =
     test "paint: an SVG <g clip-path> restores its clip" (fun () ->
         // Wikipedia's wordmark: <g clip-path="url(#a)"> ... <defs><clipPath id="a">...</clipPath></defs>
@@ -7744,6 +7764,7 @@ let runAll () =
     testImageTakesTheCurrentOpacity()
     testMediaQueryCalcValues()
     testImageMaskedElementDrawsNothing()
+    testFlexRowMinHeightCentresItems()
     testRealTableDeepInsideDoesNotTableTheAncestors()
     testFlexFractionSizesShrinkToFitRow()
     testSvgTitleEndTagCloses()

@@ -2431,8 +2431,20 @@ let rec private layoutNodeInContext
                     let totalCrossSize = (lineCrossSizes |> List.sum) + crossGap * float (max 0 (lines.Length - 1))
 
                     // Calculate cross-axis start position based on align-content
+                    // A row's cross size is at least its min-height (CSS Flexbox 9.4 step 15 clamps a
+                    // single line to the container's min / max cross size): Wikipedia's tabs are inline-flex,
+                    // align-items: center, min-height: 32px, and their text sat at the top.
+                    let contentBoxHeight (h: float) =
+                        match style.BoxModel.BoxSizing with
+                        | BorderBox -> h - inset.Top - inset.Bottom
+                        | ContentBox -> h
                     let containerCrossSize =
-                        if isRow then style.Height |> Option.defaultValue totalCrossSize
+                        if isRow then
+                            match style.Height with
+                            | Some h -> h
+                            | None ->
+                                let atLeast = style.BoxModel.MinHeight |> Option.map contentBoxHeight |> Option.defaultValue 0.0
+                                max atLeast totalCrossSize
                         else style.Width |> Option.defaultValue totalCrossSize
                     let crossFreeSpace = containerCrossSize - totalCrossSize
 
