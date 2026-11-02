@@ -637,7 +637,7 @@ let private countLowExpr (expr: LowIR.Expr) =
         | LowIR.PushCatch(_, body)
         | LowIR.PopCatch body
         | LowIR.LetJsNewArray(_, _, body)
-        | LowIR.LetFSharpPackedAggregate(_, _, _, body) ->
+        | LowIR.LetHeapRecord(_, _, _, body) ->
             work.Push body
         | LowIR.CaseJsBool(_, thn, els)
         | LowIR.CaseRawBool(_, thn, els) ->
@@ -797,7 +797,7 @@ let private countLowBuiltinsAndCallsExpr (expr: LowIR.Expr) =
         | LowIR.PushCatch(_, body)
         | LowIR.PopCatch body
         | LowIR.LetJsNewArray(_, _, body)
-        | LowIR.LetFSharpPackedAggregate(_, _, _, body) ->
+        | LowIR.LetHeapRecord(_, _, _, body) ->
             pushExpr body
         | LowIR.Call(_, func, _, body)
         | LowIR.JsCall(_, func, _, _, body) ->

@@ -59,7 +59,7 @@ let private countPrim prim expr =
         | PushCatch(_, body)
         | PopCatch body
         | LetJsNewArray(_, _, body)
-        | LetFSharpPackedAggregate(_, _, _, body) ->
+        | LetHeapRecord(_, _, _, body) ->
             go body
         | CaseJsBool(_, thn, els)
         | CaseRawBool(_, thn, els) ->
@@ -105,7 +105,7 @@ let private countCall func expr =
         | PushCatch(_, body)
         | PopCatch body
         | LetJsNewArray(_, _, body)
-        | LetFSharpPackedAggregate(_, _, _, body) ->
+        | LetHeapRecord(_, _, _, body) ->
             go body
         | CaseJsBool(_, thn, els)
         | CaseRawBool(_, thn, els) ->
@@ -153,7 +153,7 @@ let private countGoto target expr =
         | PushCatch(_, body)
         | PopCatch body
         | LetJsNewArray(_, _, body)
-        | LetFSharpPackedAggregate(_, _, _, body) ->
+        | LetHeapRecord(_, _, _, body) ->
             go body
         | CaseJsBool(_, thn, els)
         | CaseRawBool(_, thn, els) ->
@@ -200,7 +200,7 @@ let private countMultiLabelBlock target expr =
         | PushCatch(_, body)
         | PopCatch body
         | LetJsNewArray(_, _, body)
-        | LetFSharpPackedAggregate(_, _, _, body) ->
+        | LetHeapRecord(_, _, _, body) ->
             go body
         | CaseJsBool(_, thn, els)
         | CaseRawBool(_, thn, els) ->
@@ -244,7 +244,7 @@ let private countMultiLabels expr =
         | PushCatch(_, body)
         | PopCatch body
         | LetJsNewArray(_, _, body)
-        | LetFSharpPackedAggregate(_, _, _, body) ->
+        | LetHeapRecord(_, _, _, body) ->
             go body
         | CaseJsBool(_, thn, els)
         | CaseRawBool(_, thn, els) ->
@@ -287,7 +287,7 @@ let private countLetAtomBinding target expr =
         | PushCatch(_, body)
         | PopCatch body
         | LetJsNewArray(_, _, body)
-        | LetFSharpPackedAggregate(_, _, _, body) ->
+        | LetHeapRecord(_, _, _, body) ->
             go body
         | CaseJsBool(_, thn, els)
         | CaseRawBool(_, thn, els) ->
@@ -309,7 +309,7 @@ let private countLetAtomBinding target expr =
 let private countFSharpPackedAggregates expr =
     let rec go e =
         match e with
-        | LetFSharpPackedAggregate(_, _, _, body) ->
+        | LetHeapRecord(_, _, _, body) ->
             1 + go body
         | LetAtom(_, _, body)
         | LetPrim(_, _, _, body)
@@ -356,7 +356,7 @@ let private returnsLiteral expected expr =
         match e with
         | LetAtom(_, _, body)
         | LetPrim(_, _, _, body)
-        | LetFSharpPackedAggregate(_, _, _, body) ->
+        | LetHeapRecord(_, _, _, body) ->
             go body
         | Return(Lit actual) -> actual = expected
         | _ -> false
@@ -393,7 +393,7 @@ let private countCaseOn target expr =
         | PushCatch(_, body)
         | PopCatch body
         | LetJsNewArray(_, _, body)
-        | LetFSharpPackedAggregate(_, _, _, body) ->
+        | LetHeapRecord(_, _, _, body) ->
             go body
         | MultiLabel blocks ->
             blocks |> List.sumBy (fun (_, _, body) -> go body)
@@ -440,7 +440,7 @@ let private tryFindMultiLabelBlock target expr =
         | PushCatch(_, body)
         | PopCatch body
         | LetJsNewArray(_, _, body)
-        | LetFSharpPackedAggregate(_, _, _, body) ->
+        | LetHeapRecord(_, _, _, body) ->
             go body
         | CaseJsBool(_, thn, els)
         | CaseRawBool(_, thn, els) ->
@@ -786,9 +786,7 @@ let private testLiteralAtomForwardingOptOut () =
          && countLetAtomBinding 0 optimized = 1)
 
 let private aggregateFieldBody rest =
-    LetFSharpPackedAggregate(
-        0,
-        "fsharp_tuple_new:gc=0",
+    LetHeapRecord(0, heapRecord "fsharp_tuple_new:gc=0",
         [Lit 11L; Lit 20L],
         rest)
 
@@ -811,9 +809,7 @@ let private testFSharpAggregateFieldForwarding () =
 let private testFSharpArrayElementForwardingFromFreshAggregate () =
     let fieldGet = LowBuiltin "fsharp_array_get_index_raw"
     let body =
-        LetFSharpPackedAggregate(
-            0,
-            "fsharp_array_new:gc=0",
+        LetHeapRecord(0, heapRecord "fsharp_array_new:gc=0",
             [Lit 11L; Lit 20L],
             LetPrim(1, fieldGet, [Vreg 0; Lit 1L],
                 Return(Vreg 1)))
@@ -829,9 +825,7 @@ let private testFSharpArrayElementForwardingFromFreshAggregate () =
 let private testFSharpArrayLengthForwardingFromFreshAggregate () =
     let lenGet = LowBuiltin "fsharp_array_len_smi"
     let body =
-        LetFSharpPackedAggregate(
-            0,
-            "fsharp_array_new:gc=0",
+        LetHeapRecord(0, heapRecord "fsharp_array_new:gc=0",
             [Lit 11L; Lit 20L],
             LetPrim(1, lenGet, [Vreg 0],
                 Return(Vreg 1)))
@@ -848,9 +842,7 @@ let private testFSharpArrayKnownLengthReadFromFreshAggregate () =
     let fieldGet = LowBuiltin "fsharp_array_get_index_raw"
     let knownLengthGet = LowBuiltin "fsharp_array_get_index_raw_known_length"
     let body =
-        LetFSharpPackedAggregate(
-            0,
-            "fsharp_array_new:gc=0",
+        LetHeapRecord(0, heapRecord "fsharp_array_new:gc=0",
             [Lit 11L; Lit 20L],
             LetPrim(1, fieldGet, [Vreg 0; Vreg 99],
                 Return(Vreg 1)))
@@ -867,9 +859,7 @@ let private testFSharpArrayUncheckedReadFromRangeProof () =
     let fieldGet = LowBuiltin "fsharp_array_get_index_raw"
     let uncheckedGet = LowBuiltin "fsharp_array_get_index_raw_unchecked"
     let body =
-        LetFSharpPackedAggregate(
-            0,
-            "fsharp_array_new:gc=0",
+        LetHeapRecord(0, heapRecord "fsharp_array_new:gc=0",
             [Lit 11L; Lit 20L],
             LetAtom(2, Lit 7L,
                 LetPrim(3, LowOp(IRem W32), [Vreg 2; Lit 2L],
@@ -889,9 +879,7 @@ let private testFSharpByteArrayUncheckedReadFromRangeProof () =
     let knownLengthGet = LowBuiltin "fsharp_byte_array_get_u8_known_length"
     let uncheckedGet = LowBuiltin "fsharp_byte_array_get_u8_unchecked"
     let body =
-        LetFSharpPackedAggregate(
-            0,
-            "fsharp_byte_array_new",
+        LetHeapRecord(0, heapRecord "fsharp_byte_array_new",
             [Lit 18L; Lit 52L],
             LetAtom(2, Lit 7L,
                 LetPrim(3, LowOp(IRem W32), [Vreg 2; Lit 2L],
@@ -910,9 +898,7 @@ let private testFSharpByteArrayUncheckedReadFromRangeProof () =
 let private testFSharpByteArrayLiteralForwardingNormalizesU8 () =
     let fieldGet = LowBuiltin "fsharp_byte_array_get_u8_raw"
     let body =
-        LetFSharpPackedAggregate(
-            0,
-            "fsharp_byte_array_new",
+        LetHeapRecord(0, heapRecord "fsharp_byte_array_new",
             [Lit 18L; Lit 300L; Lit -1L],
             LetPrim(1, fieldGet, [Vreg 0; Lit 1L],
                 LetPrim(2, fieldGet, [Vreg 0; Lit 2L],
@@ -932,9 +918,7 @@ let private testFSharpByteArrayBigEndianLaneForwardingFromFreshAggregate () =
     let u16Get = LowBuiltin "fsharp_byte_array_get_u16_be_unchecked"
     let u32Get = LowBuiltin "fsharp_byte_array_get_u32_be_unchecked"
     let body =
-        LetFSharpPackedAggregate(
-            0,
-            "fsharp_byte_array_new",
+        LetHeapRecord(0, heapRecord "fsharp_byte_array_new",
             [Lit 0x12L; Lit 0x34L; Lit 0xFEL; Lit 0xDCL; Lit 0x6EL; Lit 0x61L; Lit 0x6DL; Lit 0x65L],
             LetPrim(1, u16Get, [Vreg 0; Lit 0L],
                 LetPrim(2, u32Get, [Vreg 0; Lit 4L],
@@ -1116,9 +1100,7 @@ let private testFSharpArrayKnownLengthReadTightenedFromRangeProof () =
     let knownLengthGet = LowBuiltin "fsharp_array_get_index_raw_known_length"
     let uncheckedGet = LowBuiltin "fsharp_array_get_index_raw_unchecked"
     let body =
-        LetFSharpPackedAggregate(
-            0,
-            "fsharp_array_new:gc=0",
+        LetHeapRecord(0, heapRecord "fsharp_array_new:gc=0",
             [Lit 11L; Lit 20L],
             LetAtom(2, Lit 7L,
                 LetPrim(3, LowOp(IRem W32), [Vreg 2; Lit 2L],
@@ -1152,9 +1134,7 @@ let private fsharpByteArrayIndexLoopBody fieldGet =
     let joinBody =
         LetPrim(6, LowOp(ICmp(W32, Lt)), [Vreg 5; Vreg 0],
             CaseRawBool(Vreg 6, thenBody, Return(Vreg 4)))
-    LetFSharpPackedAggregate(
-        1,
-        "fsharp_array_new:gc=0",
+    LetHeapRecord(1, heapRecord "fsharp_array_new:gc=0",
         [Lit 18L; Lit 52L; Lit 254L; Lit 220L; Lit 110L; Lit 97L; Lit 109L; Lit 101L],
         MultiLabel [
             "__body", [], init
@@ -1230,9 +1210,7 @@ let private testFSharpArrayUncheckedReadFromSignExtendedInductionRangeProof () =
         LetPrim(6, LowOp(ICmp(W32, Lt)), [Vreg 5; Vreg 0],
             CaseRawBool(Vreg 6, thenBody, Return(Vreg 4)))
     let body =
-        LetFSharpPackedAggregate(
-            1,
-            "fsharp_array_new:gc=0",
+        LetHeapRecord(1, heapRecord "fsharp_array_new:gc=0",
             [Lit 18L; Lit 52L; Lit 254L; Lit 220L; Lit 110L; Lit 97L; Lit 109L; Lit 101L],
             MultiLabel [
                 "__body", [], init
@@ -1283,9 +1261,7 @@ let private testSignedPowerOfTwoRemainderUsesMaskAfterInductionRangeProof () =
 let private testRootBearingDeadFSharpAggregateIsKept () =
     let fieldGet = LowBuiltin "fsharp_private_immutable_field_get_unchecked"
     let body =
-        LetFSharpPackedAggregate(
-            0,
-            "fsharp_union_new:__FSharpOption:Some:gc=2",
+        LetHeapRecord(0, heapRecord "fsharp_union_new:__FSharpOption:Some:gc=2",
             [Lit 9L; Vreg 20],
             LetPrim(1, fieldGet, [Vreg 0; Lit 1L],
                 Return(Vreg 1)))
@@ -1301,9 +1277,7 @@ let private testRootBearingDeadFSharpAggregateIsKept () =
 let private testRootBearingFSharpArrayElementForwardingKeepsAggregate () =
     let fieldGet = LowBuiltin "fsharp_array_get_index"
     let body =
-        LetFSharpPackedAggregate(
-            0,
-            "fsharp_array_new:gc=1",
+        LetHeapRecord(0, heapRecord "fsharp_array_new:gc=1",
             [Vreg 20],
             LetPrim(1, fieldGet, [Vreg 0; Lit 0L],
                 Return(Vreg 1)))

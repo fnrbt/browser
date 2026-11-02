@@ -261,7 +261,7 @@ let private testAggregateOperandsFollowTheFieldRootMask () =
     let body ctor =
         LetAllocPtr(10,
             LetPrim(11, LowOp (ICmp(W32, Lt)), [Vreg 0; Lit 100L],
-                LetFSharpPackedAggregate(12, ctor, [Vreg 0; Vreg 1],
+                LetHeapRecord(12, heapRecord ctor, [Vreg 0; Vreg 1],
                     Return(Vreg 12))))
     let maskOf ctor =
         let prog = { Functions = [ func "make_record$1" 2 (body ctor) ]; Main = Return(Lit 0L) }

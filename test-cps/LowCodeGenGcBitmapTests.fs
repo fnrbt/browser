@@ -47,7 +47,7 @@ let private programWithFunctions functions main : Program =
       Main = main }
 
 let private fsharpAgg(v, elems, body) =
-    LetFSharpPackedAggregate(v, "fsharp_tuple_new", elems, body)
+    LetHeapRecord(v, heapRecord "fsharp_tuple_new", elems, body)
 
 let private withEnv name value f =
     let old = System.Environment.GetEnvironmentVariable name
@@ -367,7 +367,7 @@ let private testFSharpAggregatePayloadSafepointRoots () =
     let name = "fsharp-aggregate-payload-safepoint-roots"
     let main =
         LetJsNewArray(0, [Lit (smi 111L)],
-            LetFSharpPackedAggregate(1, "fsharp_union_new:test:Case:gc=2", [Lit (smi 7L); Vreg 0],
+            LetHeapRecord(1, heapRecord "fsharp_union_new:test:Case:gc=2", [Lit (smi 7L); Vreg 0],
                 Return(Vreg 1)))
     requireAllocRootSets name [Set.empty; Set.singleton 0] main
 

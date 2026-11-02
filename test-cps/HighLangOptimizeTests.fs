@@ -1281,12 +1281,8 @@ let rec private lowExprHasSemanticBuiltin domain name expr =
     | Low.CallDirect(_, _, _, body)
     | Low.JsCall(_, _, _, _, body)
     | Low.JsCallIndirect(_, _, _, _, body)
-    | Low.LetJsPropGet(_, _, _, body)
-    | Low.LetJsPropGetDyn(_, _, _, body)
-    | Low.JsPropSet(_, _, _, body)
-    | Low.JsPropSetDyn(_, _, _, body)
     | Low.LetJsNewArray(_, _, body)
-    | Low.LetFSharpPackedAggregate(_, _, _, body) -> lowExprHasSemanticBuiltin domain name body
+    | Low.LetHeapRecord(_, _, _, body) -> lowExprHasSemanticBuiltin domain name body
     | Low.CaseJsBool(_, thn, els)
     | Low.CaseRawBool(_, thn, els) ->
         lowExprHasSemanticBuiltin domain name thn || lowExprHasSemanticBuiltin domain name els
@@ -1894,12 +1890,8 @@ let rec private lowExprHasDirectJsCall funcLabel expr =
     | Low.CallIndirect(_, _, _, body)
     | Low.CallDirect(_, _, _, body)
     | Low.JsCallIndirect(_, _, _, _, body)
-    | Low.LetJsPropGet(_, _, _, body)
-    | Low.LetJsPropGetDyn(_, _, _, body)
-    | Low.JsPropSet(_, _, _, body)
-    | Low.JsPropSetDyn(_, _, _, body)
     | Low.LetJsNewArray(_, _, body)
-    | Low.LetFSharpPackedAggregate(_, _, _, body) -> lowExprHasDirectJsCall funcLabel body
+    | Low.LetHeapRecord(_, _, _, body) -> lowExprHasDirectJsCall funcLabel body
     | Low.CaseJsBool(_, thn, els)
     | Low.CaseRawBool(_, thn, els) ->
         lowExprHasDirectJsCall funcLabel thn || lowExprHasDirectJsCall funcLabel els
@@ -1942,12 +1934,8 @@ let rec private lowExprHasJsCallIndirect expr =
     | Low.CallIndirect(_, _, _, body)
     | Low.CallDirect(_, _, _, body)
     | Low.JsCall(_, _, _, _, body)
-    | Low.LetJsPropGet(_, _, _, body)
-    | Low.LetJsPropGetDyn(_, _, _, body)
-    | Low.JsPropSet(_, _, _, body)
-    | Low.JsPropSetDyn(_, _, _, body)
     | Low.LetJsNewArray(_, _, body)
-    | Low.LetFSharpPackedAggregate(_, _, _, body) -> lowExprHasJsCallIndirect body
+    | Low.LetHeapRecord(_, _, _, body) -> lowExprHasJsCallIndirect body
     | Low.CaseJsBool(_, thn, els)
     | Low.CaseRawBool(_, thn, els) ->
         lowExprHasJsCallIndirect thn || lowExprHasJsCallIndirect els
@@ -1987,12 +1975,8 @@ let rec private lowExprHasCallIndirectWithArgCount expected expr =
     | Low.CallDirect(_, _, _, body)
     | Low.JsCall(_, _, _, _, body)
     | Low.JsCallIndirect(_, _, _, _, body)
-    | Low.LetJsPropGet(_, _, _, body)
-    | Low.LetJsPropGetDyn(_, _, _, body)
-    | Low.JsPropSet(_, _, _, body)
-    | Low.JsPropSetDyn(_, _, _, body)
     | Low.LetJsNewArray(_, _, body)
-    | Low.LetFSharpPackedAggregate(_, _, _, body) -> lowExprHasCallIndirectWithArgCount expected body
+    | Low.LetHeapRecord(_, _, _, body) -> lowExprHasCallIndirectWithArgCount expected body
     | Low.CaseJsBool(_, thn, els)
     | Low.CaseRawBool(_, thn, els) ->
         lowExprHasCallIndirectWithArgCount expected thn || lowExprHasCallIndirectWithArgCount expected els

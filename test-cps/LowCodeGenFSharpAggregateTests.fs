@@ -21,10 +21,10 @@ type private RunResult = {
 let private smi (n: int64) = (n <<< 3) ||| 1L
 
 let private fsharpAgg(v, elems, body) =
-    LetFSharpPackedAggregate(v, "fsharp_tuple_new", elems, body)
+    LetHeapRecord(v, heapRecord "fsharp_tuple_new", elems, body)
 
-let private fsharpAggWithCtor(v, ctorName, elems, body) =
-    LetFSharpPackedAggregate(v, ctorName, elems, body)
+let private fsharpAggWithCtor(v, ctor, elems, body) =
+    LetHeapRecord(v, heapRecord ctor, elems, body)
 
 let private program main : Program =
     { Functions = []
@@ -123,7 +123,7 @@ let private testFSharpConstructorLowersToDedicatedLowIRNode () =
             true
             true
     match low.Main with
-    | LetFSharpPackedAggregate(_, "fsharp_tuple_new", [Lit a; Lit b], Return(Vreg _))
+    | LetHeapRecord(_, { Ctor = "fsharp_tuple_new" }, [Lit a; Lit b], Return(Vreg _))
         when a = smi 11L && b = smi 22L ->
         printfn "  [fsharp-agg] %-34s ok" name
     | LetJsNewArray _ ->
@@ -146,7 +146,7 @@ let private testFSharpArrayConstructorLowersToDedicatedLowIRNode () =
             true
             true
     match low.Main with
-    | LetFSharpPackedAggregate(_, "fsharp_array_new:gc=0", [Lit a; Lit b], Return(Vreg _))
+    | LetHeapRecord(_, { Ctor = "fsharp_array_new:gc=0" }, [Lit a; Lit b], Return(Vreg _))
         when a = smi 11L && b = smi 22L ->
         printfn "  [fsharp-agg] %-34s ok" name
     | LetJsNewArray _ ->
