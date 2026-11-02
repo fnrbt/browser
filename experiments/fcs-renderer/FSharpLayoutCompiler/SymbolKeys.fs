@@ -141,6 +141,7 @@ type Intrinsic =
     | OptionFilter                   // Option.filter
     | OptionCount                    // Option.count
     | StringReplicate                // String.replicate
+    | StringMap                      // String.map
     | HashIdentityReference          // HashIdentity.Reference: a comparer argument
 
     // --- map / set ---
@@ -499,6 +500,7 @@ let private table : Dictionary<struct (string * string), Intrinsic> =
 
     add StringModuleName "Concat" (StringModuleOp FSharpStringConcat)
     add StringModuleName "Replicate" StringReplicate
+    add StringModuleName "Map" StringMap
     add "Microsoft.FSharp.Collections.HashIdentity" "Reference" HashIdentityReference
     add StringModuleName "Filter" (StringModuleOp FSharpStringFilter)
 
