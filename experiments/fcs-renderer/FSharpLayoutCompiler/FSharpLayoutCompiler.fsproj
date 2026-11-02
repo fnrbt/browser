@@ -40,6 +40,7 @@
     <Compile Include="..\src\FSharpReprBench.fs" />
     <Compile Include="..\src\FSharpExactBench.fs" />
     <Compile Include="..\src\FSharpLibraryOpsBench.fs" />
+    <Compile Include="..\src\FSharpRenderFixesBench.fs" />
     <Compile Include="ProjectResolve.fs" />
     <Compile Include="LayoutShapes.fs" />
     <Compile Include="LayoutEmit.fs" />

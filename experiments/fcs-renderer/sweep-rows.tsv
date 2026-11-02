@@ -167,3 +167,4 @@ ops-option	optionOpsBench	300	libops
 ops-scalar	scalarOpsBench	300	libops
 ops-float	floatOpsBench	300	libops
 ops-shadow	shadowBench	300	libops
+render:textMeasurerBench	textMeasurerBench	100	render

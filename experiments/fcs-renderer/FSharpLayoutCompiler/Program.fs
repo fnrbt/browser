@@ -2369,6 +2369,13 @@ let private benchmarkDotnetLayoutComponent componentName iterations =
             let m = moduleType.GetMethod(fnName, System.Reflection.BindingFlags.Public ||| System.Reflection.BindingFlags.Static)
             if isNull m then failwithf "Unknown repr cell '%s'" fnName
             fun (iterations: int) -> m.Invoke(null, [| box iterations |]) :?> int64
+        // Rendering-fix rows (group `render`), by function name, so a new row needs no line here.
+        | name when name.StartsWith "render:" ->
+            let fnName = name.Substring "render:".Length
+            let moduleType = typeof<Browser.FSharpRenderFixesBench.RenderModuleMarker>.DeclaringType
+            let m = moduleType.GetMethod(fnName, System.Reflection.BindingFlags.Public ||| System.Reflection.BindingFlags.Static)
+            if isNull m then failwithf "Unknown render row '%s'" fnName
+            fun (iterations: int) -> m.Invoke(null, [| box iterations |]) :?> int64
         | _ -> failwithf "Unknown layout component '%s'; expected boxmodel, units, cascade-value-style, cascade-value-style-group, textlayout, textengine, or diagnostics" componentName
     run iterations |> ignore
     GC.Collect()

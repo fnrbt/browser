@@ -281,6 +281,15 @@ let metricsForStyle (style: Browser.Style.Style) : ScaledMetrics =
     | None ->
         { Ascender = style.FontSize * 0.8; Descender = style.FontSize * -0.2; LineGap = 0.0; UnitsPerEm = 1000.0 }
 
+/// Make layout measure with the fonts paint draws with. Every host that paints calls
+/// this once at start-up.
+let installLayoutMeasurer () =
+    Browser.TextMetrics.installMeasurer
+        { MeasureWidth = measureTextForStyle
+          Metrics = fun style ->
+              let m = metricsForStyle style
+              { Ascender = m.Ascender; Descender = m.Descender; LineGap = m.LineGap; UnitsPerEm = m.UnitsPerEm } }
+
 /// Measure glyph positions from a Style record
 let glyphsForStyle (style: Browser.Style.Style) (text: string) : GlyphPosition[] =
     let w = styleWeight style.FontWeight

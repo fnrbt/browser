@@ -21,7 +21,7 @@
 # usage:
 #   sweep.sh                     # all rows, both legs
 #   sweep.sh --row <selector>    # one row
-#   sweep.sh --group <name>      # one source group (setctor | boxmodel | textlayout | constructs | repr | exact | libops)
+#   sweep.sh --group <name>      # one source group (setctor | boxmodel | textlayout | constructs | repr | exact | libops | render)
 #   sweep.sh --legs managed      # skip the typed leg
 #   sweep.sh --iters <n>         # override the per-row iteration count
 #   sweep.sh --verify-table      # check sweep-rows.tsv still matches Program.fs, then exit
@@ -80,6 +80,10 @@ sources_for_group() {
             # System.Collections.Generic. The library operations the retired legacy check suites
             # named, run and compared with .NET, plus their shadowing fixtures as behaviour.
             echo "experiments/fcs-renderer/src/FSharpLibraryOpsBench.fs"
+            ;;
+        render)
+            # The rendering fixes: real engine corpus, one row per fix, FSharpRenderFixesBench.fs.
+            echo "engine/Engine.fsproj experiments/fcs-renderer/src/FSharpRenderFixesBench.fs"
             ;;
         *)
             printf 'sweep: unknown source group %s\n' "$1" >&2

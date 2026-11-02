@@ -1,0 +1,55 @@
+/// Sweep rows for the rendering fixes: each runs the engine code a fix touched, on .NET and
+/// through the typed front-end, and the checksums must agree.
+module Browser.FSharpRenderFixesBench
+
+open Browser.TextLayout
+
+/// DeclaringType gives this module to the harness's `render:` selector lookup.
+type RenderModuleMarker = class end
+
+let private scaled (value: float) =
+    int64 (value * 1000.0)
+
+let private style : Browser.Style.Style =
+    { Browser.Style.Style.defaults with FontSize = 20.0 }
+
+/// A measurer a font could be: not the built-in estimate, so a row only passes if the installed
+/// closures are what layout really called.
+let private tableMeasurer : Browser.TextMetrics.TextMeasurer =
+    { MeasureWidth = fun s text ->
+          let mutable units = 0
+          for c in text do
+              units <- units + (if c = ' ' then 3 elif c = '-' then 4 else 6 + int c % 3)
+          float units * s.FontSize / 10.0
+      Metrics = fun s ->
+          { Ascender = s.FontSize * 0.75; Descender = s.FontSize * -0.25; LineGap = 0.0; UnitsPerEm = 1000.0 } }
+
+let private scoreLines (lines: TextLine list) =
+    let mutable acc = 0L
+    for line in lines do
+        acc <- acc * 31L + scaled line.Width + scaled line.Y * 3L
+        for (word, x) in line.Words do
+            acc <- acc * 17L + scaled word.Width + scaled x * 5L + int64 word.Text.Length
+    acc
+
+let private layoutScore () =
+    let segments =
+        breakWords "Active Recent Comments 2026-10-20 08:00:50 caches" Normal
+        |> List.map (measureSegment style)
+    let lines = layoutSegmentsWithBreak segments 260.0 Left Normal None 23.0 WordBreakNormal OverflowWrapNormal (Some style)
+    let m = Browser.TextMetrics.metricsForStyle style
+    scoreLines lines + scaled m.Ascender * 7L + scaled m.Descender * 11L
+
+/// The layout paths with a measurer installed and with the built-in estimate, and that
+/// clearing the measurer restores the estimate.
+let textMeasurerBench (iterations: int) =
+    let mutable total = 0L
+    for i in 1 .. iterations do
+        Browser.TextMetrics.clearMeasurer ()
+        let before = layoutScore ()
+        Browser.TextMetrics.installMeasurer tableMeasurer
+        let installed = layoutScore ()
+        Browser.TextMetrics.clearMeasurer ()
+        let after = layoutScore ()
+        total <- total + before * 3L + installed * 5L + (if before = after then int64 i else -1L)
+    total

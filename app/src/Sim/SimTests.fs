@@ -4586,6 +4586,40 @@ b</div></body></html>"""
         | _ -> false, "Could not find a/b text boxes"
     )
 
+let private testInlineBoxesUseDrawnWidths () =
+    test "inline text boxes are as wide as the text paint draws" (fun () ->
+        let html = """<html><head><style>
+            body { margin: 0; font-family: sans-serif; }
+            a { font-weight: bold; font-size: 17px; }
+            .d { font-size: 15px; }
+        </style></head><body><div><a>Active</a> <a>Recent</a> <a>Comments</a> <span class="d">2026-10-20 08:00:50 caches</span></div></body></html>"""
+        let root = layoutFor html 900.0
+        let boxes = textBoxes root
+        // Box x is relative to the parent; walk down to page coordinates.
+        let pageSpans = ResizeArray<float * float * float>()
+        let rec collect (originX: float) (originY: float) (b: Browser.IncrementalLayout.MLayoutBox) =
+            let x, y = originX + b.x, originY + b.y
+            if b.tag = "text" && (b.text |> Option.exists (fun t -> t.Trim() <> "")) then pageSpans.Add((x, y, b.width))
+            for c in b.children do collect x y c
+        collect 0.0 0.0 root
+        let widthWrong =
+            boxes |> List.filter (fun b ->
+                let drawn = Browser.FontCache.measureTextForStyle b.style (b.text |> Option.defaultValue "")
+                abs (b.width - drawn) > 0.01)
+        let spacedOut =
+            pageSpans |> List.ofSeq |> List.pairwise |> List.forall (fun ((lx, ly, lw), (rx, ry, _)) ->
+                abs (ly - ry) > 8.0 || rx >= lx + lw - 0.01)
+        let metricsMatch =
+            match boxes with
+            | b :: _ ->
+                let layout = Browser.TextMetrics.metricsForStyle b.style
+                let paint = Browser.FontCache.metricsForStyle b.style
+                abs (layout.Ascender - paint.Ascender) < 0.001 && abs (layout.Descender - paint.Descender) < 0.001
+            | [] -> false
+        widthWrong.IsEmpty && spacedOut && metricsMatch && boxes.Length >= 4,
+        sprintf "boxes=%A wrongWidths=%A spacedOut=%b metricsMatch=%b" (List.ofSeq pageSpans) (widthWrong |> List.map (fun b -> b.text, b.width)) spacedOut metricsMatch
+    )
+
 let private testTabSizeAffectsPreservedWhitespace () =
     test "tab-size affects preserved whitespace width" (fun () ->
         let widthFor tabSize =
@@ -7092,6 +7126,7 @@ let runAll () =
     testVerticalAlignTextTopBottom()
     testPreWrapPreservesBlankLines()
     testTabSizeAffectsPreservedWhitespace()
+    testInlineBoxesUseDrawnWidths()
     testBreakSpacesPreservesAndWrapsSpaces()
     testWordBreakKeepAllSuppressesCjkBreaks()
     testSupplementaryCjkSegmentsForLineBreaks()
