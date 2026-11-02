@@ -442,11 +442,14 @@ let tagInt64ForHiddenSlot value = tagIntForHiddenSlot W64 Signed value
 // Packed (index-addressed) field access
 // ---------------------------------------------------------------------------
 
+// A JS-array-backed value the F# code holds (a String.Split result, a ResizeArray) is read and
+// written through the F# names of the array operations, which are F#-domain builtins: the
+// JavaScript-domain ones are refused by the F# semantic validation.
 let arrayGetRaw arrayExpr indexExpr =
-    javaScriptInteropBuiltin "arr_get_index" [ arrayExpr; indexExpr ]
+    call "fsharp_resize_array_get_index" [ arrayExpr; indexExpr ]
 
 let arraySetRaw arrayExpr indexExpr valueExpr =
-    javaScriptInteropBuiltin "arr_set" [ arrayExpr; tagInt64ForHiddenSlot indexExpr; valueExpr ]
+    call "fsharp_resize_array_set" [ arrayExpr; tagInt64ForHiddenSlot indexExpr; valueExpr ]
 
 let fsharpPackedFieldGet value index =
     fsharpFieldGet HL.FSharpPrivateImmutableFieldGetUnchecked value index

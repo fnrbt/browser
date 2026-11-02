@@ -1235,7 +1235,7 @@ and tryLowerTypedFSharpPropertyGet (receiver: LoweredExpr) prop =
         None
 
 and arrayLengthRaw arrayExpr =
-    untagFromHiddenSlot "int64" (javaScriptInteropBuiltin "arr_len_smi" [arrayExpr])
+    untagFromHiddenSlot "int64" (call "fsharp_resize_array_len_smi" [arrayExpr])
 
 and fsharpResizeArrayLengthRaw arrayExpr =
     untagFromHiddenSlot "int64" (call "fsharp_resize_array_len_smi" [arrayExpr])

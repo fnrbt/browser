@@ -7328,6 +7328,8 @@ let private buildEntryMainCore (entryName: string) (args: HL.Expr list) : HL.Exp
     let loweredFns = ResizeArray<Specialization * (Ident.Ident * HL.Params * 'a option * HL.Expr)>()
     while env.Pending.Count > 0 do
         let spec = env.Pending.Dequeue()
+        if Environment.GetEnvironmentVariable "JS_FSHARP_TYPED_TRACE_SPECS" = "1" then
+            eprintfn "[typed-lower-spec] %s" (Ident.toLabel spec.Ident)
         env.TypeInst <- spec.Inst
         // Curried groups are flattened; the `unit` parameter is kept (call sites are lined up
         // with the declaration by `corpusCallArgs`).
