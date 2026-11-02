@@ -5464,6 +5464,29 @@ let private testGridColumnByLineName () =
         | _ -> false, "boxes not found"
     )
 
+let private testAutoTableFitsTheAvailableWidth () =
+    test "table width:auto: fits the available width (inside its margins); a percentage column fills it" (fun () ->
+        // Wikipedia's citation notice: table.ambox { margin: 0 10% } with td.mbox-text { width: 100% }
+        // was as wide as its text on one line, past the page.
+        let long = String.replicate 40 "word "
+        let html =
+            sprintf """<html><head><style>body { margin: 0; font-family: sans-serif; font-size: 16px; }
+            .wrap { width: 500px; } table { margin: 0 10%%; border-spacing: 0; } td { padding: 0; }
+            </style></head><body><div class="wrap">
+            <table id="p"><tr><td style="width: 50px">i</td><td style="width: 100%%">%s</td></tr></table>
+            <table id="l"><tr><td>%s</td></tr></table>
+            <table id="s"><tr><td>short</td></tr></table></div></body></html>""" long long
+        let root = layoutFor html 1000.0
+        let rec find (id: string) (ox: float) (b: Browser.IncrementalLayout.MLayoutBox) : (float * Browser.IncrementalLayout.MLayoutBox) option =
+            let x = ox + b.x
+            if b.attrs.TryFind "id" = Some id then Some (x, b) else b.children |> List.tryPick (find id x)
+        match find "p" 0.0 root, find "l" 0.0 root, find "s" 0.0 root with
+        | Some (px, p), Some (lx, l), Some (_, sm) ->
+            (px = 50.0 && p.width = 400.0 && lx = 50.0 && l.width = 400.0 && sm.width < 100.0),
+            sprintf "percent=%.1f+%.1f long=%.1f+%.1f short=%.1f" px p.width lx l.width sm.width
+        | _ -> false, "boxes not found"
+    )
+
 let private testSvgGroupClipPathIsRestored () =
     test "paint: an SVG <g clip-path> restores its clip" (fun () ->
         // Wikipedia's wordmark: <g clip-path="url(#a)"> ... <defs><clipPath id="a">...</clipPath></defs>
@@ -8004,6 +8027,7 @@ let runAll () =
     testTemplateStylesDoNotApplyToTheDocument()
     testLinkedStylesheetMediaIsKept()
     testGridColumnByLineName()
+    testAutoTableFitsTheAvailableWidth()
     testRealTableDeepInsideDoesNotTableTheAncestors()
     testFlexFractionSizesShrinkToFitRow()
     testSvgTitleEndTagCloses()

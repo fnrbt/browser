@@ -3742,10 +3742,33 @@ let rec private layoutNodeInContext
                             | Some w -> w
                             | None -> cellMaxContentWidth caption
                         | None -> 0.0
+                    // An auto-width table is max(min-content, min(max-content, available)) wide, and
+                    // fills the available width when a column has a percentage width (CSS 2.1 17.5.2.2).
+                    // It took its max-content: Wikipedia's citation notice (margin: 0 10%, a
+                    // width: 100% text cell) ran 1300px past the page. The available width is the
+                    // table's own, inside its margins; while measuring it is the 100000 sentinel.
+                    let hasPercentColumn =
+                        Seq.exists id (seq {
+                            for col in 0 .. numCols - 1 do
+                                if (colWidthPercentAt col).IsSome then yield true
+                                for rowIdx in 0 .. numRows - 1 do
+                                    match grid.[rowIdx, col] with
+                                    | Some (cell, colspan, _, _, originCol) when originCol = col && colspan = 1 ->
+                                        if (specifiedWidthPercent cell).IsSome then yield true
+                                    | _ -> () })
                     let tableWidth =
                         match style.Width with
                         | Some w -> min w maxWConstraint
-                        | None -> min (max (sumMax + spacingWidth + inset.Left + inset.Right) captionWidthContribution) maxWConstraint
+                        | None ->
+                            let maxContent = max (sumMax + spacingWidth + inset.Left + inset.Right) captionWidthContribution
+                            let minContent = sumMin + spacingWidth + inset.Left + inset.Right
+                            let fitted =
+                                if ownWidth < 50000.0 then
+                                    let available = ownWidth + inset.Left + inset.Right
+                                    if hasPercentColumn then max minContent available
+                                    else max minContent (min maxContent available)
+                                else maxContent
+                            min fitted maxWConstraint
                     let availableForCols = tableWidth - spacingWidth - inset.Left - inset.Right
                     let percentColumnWidths =
                         Array.init numCols (fun col ->
