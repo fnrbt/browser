@@ -5107,15 +5107,7 @@ let private checkFSharpMapOps () =
     requireFSharpMap
         (exprContains (function | HL.Set(_, HL.Op(IAdd W64, [_; HL.Lit(HL.LInt 1L)])) -> true | _ -> false) countExpr)
         "Map.Count must count private list-backed map entries"
-    let keyValue = { Expr = HL.Var(sourceIdent "__fsharp_map_key"); Shape = StringValue }
-    let addedValue = { Expr = HL.Var(sourceIdent "__fsharp_map_added_value"); Shape = StringValue }
-    let addedExpr = lowerMapAddValue keyValue addedValue mapValue
-    requireFSharpMap
-        (addedExpr.Shape = TypedMapValue(StringValue, StringValue))
-        "Map.add must preserve typed map shape"
-    requireFSharpMap
-        (exprContains (isBuiltinNamed "str_eq") addedExpr.Expr)
-        "Map.add must remove any existing key before adding the replacement"
+
     printfn "fsharp-map-ops=ok"
     0
 

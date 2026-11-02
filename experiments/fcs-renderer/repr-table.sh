@@ -55,7 +55,7 @@ while [[ ${#remaining[@]} -gt 0 ]]; do
         if [[ "$line" == repr-cell-start* ]]; then started="$name"
         elif [[ "$line" == *" checksum="* ]]; then GOT["$name"]="${line##* checksum=}"; started=""
         else GOT["$name"]=""; WHY["$name"]="${line#* refused=}"; started=""; fi
-    done < <(env -u JS_FSHARP_TYPED_FRONTEND timeout 3000 dotnet "$DLL" --repr-cells-compiled "$ITERS" "$pattern" "$SRC" 2>/dev/null | grep -a '^repr-cell')
+    done < <(timeout 3000 dotnet "$DLL" --repr-cells-compiled "$ITERS" "$pattern" "$SRC" 2>/dev/null | grep -a '^repr-cell')
     # A cell that was started and never reported took the process down with it.
     if [[ -n "$started" ]]; then GOT["$started"]=""; WHY["$started"]="crashed the process (no checksum)"; fi
     next=()
@@ -70,7 +70,7 @@ for c in "${containers[@]}"; do
         name="cell$c$t"
         [[ "$name" =~ $FILTER ]] || continue
         if [[ -z "${GOT[$name]+x}" ]]; then
-            out="$(env -u JS_FSHARP_TYPED_FRONTEND timeout 300 dotnet "$DLL" --benchmark-fsharp-layout-entry-many "$name" "$ITERS" "$SRC" 2>&1)"
+            out="$(timeout 300 dotnet "$DLL" --benchmark-fsharp-layout-entry-many "$name" "$ITERS" "$SRC" 2>&1)"
             GOT["$name"]="$(printf '%s' "$out" | sed -n 's/.*checksum=\([-0-9][0-9]*\).*/\1/p' | tail -n 1)"
             WHY["$name"]="$(printf '%s' "$out" | grep -aoE "typed-lower: [^\`]{0,200}|FSharpLayoutCompiler failed: [^\`]{0,200}|ClosureConvert[^\`]{0,160}|System\.[A-Za-z.]*Exception[^\n]{0,120}" | tail -n 1)"
             [[ -z "${GOT[$name]}" && -z "${WHY[$name]}" ]] && WHY["$name"]="crashed (no output)"

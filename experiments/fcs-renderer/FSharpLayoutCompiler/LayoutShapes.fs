@@ -1,10 +1,4 @@
-/// The ValueShape lattice, shared by the legacy (untyped) front-end in Program.fs and
-/// the typed FCS front-end in TypedLower.fs.
-///
-/// These types used to live at the top of Program.fs. They were moved out verbatim so
-/// that TypedLower.fs - which must be compiled BEFORE Program.fs in order for
-/// buildHighLangEntry to call into it - can still produce the same shapes the rest of
-/// the pipeline consumes. No case was added, removed or reordered.
+/// The ValueShape lattice of the typed FCS front-end (TypedLower.fs) and its emitters.
 module FSharpLayoutCompiler.LayoutShapes
 
 open Js.IR.Types

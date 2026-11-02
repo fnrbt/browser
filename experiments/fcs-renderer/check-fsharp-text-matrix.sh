@@ -26,12 +26,6 @@ esac
 
 cd "$ROOT"
 
-# FRONT-END: the DEFAULT one (typed). All eleven rows equal .NET on it (2026-10-04, after the
-# typed front-end gained structural equality for unions with fields, exact integers in every
-# container, and one LetRec group for the module's functions - the four shaper rows needed all
-# three). The legacy front-end (JS_FSHARP_TYPED_FRONTEND=0) passes none: loud failures and 300 s
-# timeouts.
-#
 # Every row is run and reported; the script exits non-zero if any row failed or mismatched.
 
 dotnet build "$COMPILER_PROJECT" --no-restore --no-dependencies >/dev/null

@@ -1,22 +1,14 @@
-/// The intrinsic EMITTER bodies, shared by BOTH F# front-ends (the legacy untyped one in
-/// Program.fs and the typed FCS one in TypedLower.fs).
-///
-/// This is a PURE EXTRACTION from Program.fs - every definition below was moved verbatim out of
-/// Program.fs's lowering chain, and Program.fs now calls these rather than keeping copies. The
-/// extracted set is exactly the closure of the chain members that do NOT depend on `LowerEnv`
-/// (i.e. that need neither the untyped syntax tree nor the legacy name-resolution environment):
-/// they take LoweredExpr / ValueShape / HL.Expr and return LoweredExpr, so the typed front-end
-/// can call them with the shapes `shapeOfFSharpType` reads off the checker.
+/// The intrinsic EMITTER bodies of the typed FCS front-end (TypedLower.fs). They take LoweredExpr
+/// / ValueShape / HL.Expr and return LoweredExpr, so TypedLower calls them with the shapes
+/// `shapeOfFSharpType` reads off the checker.
 ///
 /// The operation DUs (FSharpListModuleOperation, FSharpMapOperation, FSharpCoreScalarOperator,
 /// ...) live here too: SymbolKeys.fs maps a checker-resolved (entity, compiledName) pair onto
-/// them, which is what replaces the legacy name-based identity gates.
+/// them.
 ///
 /// The higher-order emitters (List.map & co) do not take a function EXPRESSION - they take an
 /// `Applier`: given the expected result shape and the already-lowered arguments, produce the
-/// applied result. The legacy front-end passes a closure over (env, synExpr); the typed one
-/// passes a closure over the FSharpExpr lambda. That callback is the ONE seam that used to make
-/// these emitters untyped-AST-only.
+/// applied result. TypedLower passes a closure over the FSharpExpr lambda.
 module FSharpLayoutCompiler.LayoutIntrinsics
 
 open System
@@ -599,13 +591,11 @@ type LoweredExpr = {
 }
 
 // ---------------------------------------------------------------------------
-// HOOKS the typed front-end installs for the duration of a lowering (TypedLower: STRUCTURAL
-// EQUALITY AND COMPARISON). The emitters in this file decide equality and order from the
-// ValueShape alone, which is not enough for a record or a union (their fields are in the
-// checker's type) - they compared records and lists by reference, unions by tag, strings by
-// address. With a hook installed, `eqExpr`, the ordering emitters, `Set.add` and `Map.add` ask
-// it first; `None` (and the legacy front-end, which installs nothing) means the shape-driven
-// code below.
+// HOOKS TypedLower installs for the duration of a lowering (STRUCTURAL EQUALITY AND COMPARISON).
+// The emitters in this file decide equality and order from the ValueShape alone, which is not
+// enough for a record or a union (their fields are in the checker's type). `eqExpr` and the
+// ordering emitters ask the hook first; `None` means a scalar shape, handled by the shape-driven
+// code below. `Set.add` and `Map.add` are the hook: Set and Map are kept in that order.
 // ---------------------------------------------------------------------------
 
 /// `left = right` as a raw bool.
@@ -615,10 +605,10 @@ let mutable structuralEqualityHook : LoweredExpr -> LoweredExpr -> HL.Expr optio
 let mutable structuralCompareHook : LoweredExpr -> LoweredExpr -> HL.Expr option = fun _ _ -> None
 
 /// `Set.add item set`.
-let mutable sortedSetAddHook : LoweredExpr -> LoweredExpr -> LoweredExpr option = fun _ _ -> None
+let mutable sortedSetAddHook : LoweredExpr -> LoweredExpr -> LoweredExpr = fun _ _ -> failwith "Set.add outside a typed lowering"
 
 /// `Map.add key value map`.
-let mutable sortedMapAddHook : LoweredExpr -> LoweredExpr -> LoweredExpr -> LoweredExpr option = fun _ _ _ -> None
+let mutable sortedMapAddHook : LoweredExpr -> LoweredExpr -> LoweredExpr -> LoweredExpr = fun _ _ _ -> failwith "Map.add outside a typed lowering"
 
 type FSharpCharPredicateOperation =
     | FSharpCharIsDigit
@@ -978,7 +968,7 @@ let tryFSharpStringOfValue (value: LoweredExpr) =
     match value.Shape with
     | StringValue -> Some value.Expr
     | CharValue -> Some(call "fsharp_char_to_string" [value.Expr])
-    | IntValue(W64, Unsigned) when LayoutEmit.exactIntegerSlots () ->
+    | IntValue(W64, Unsigned) ->
         // The integer formatter is signed. A uint64 with its top bit set is printed as
         // (v / 10) followed by (v % 10), both of which fit a signed 64-bit integer.
         let valueId = freshIdent "uint64_to_string"
@@ -1479,7 +1469,7 @@ and fsharpArraySetValueForShape elemShape arrayExpr indexExpr (value: LoweredExp
     else
         let stored =
             match elemShape, value.Shape with
-            | IntValue(W64, _), _ when LayoutEmit.exactIntegerSlots () ->
+            | IntValue(W64, _), _ ->
                 aggregateSlotExprForShape elemShape (coerceIntExpr W64 value.Expr value.Shape)
             | _, RawFloat64Value -> boxRawFloat64Bits value.Expr
             | RawFloat64Value, FloatValue -> value.Expr
@@ -1492,7 +1482,7 @@ and fsharpArraySetRawForShape elemShape arrayExpr indexExpr valueExpr =
         call (fsharpByteArrayWriteBuiltinName BuiltinMetadata.ByteArrayWriteU8) [arrayExpr; indexExpr; byteArrayValueExpr valueExpr]
     elif elemShape = RawFloat64Value then
         fsharpArraySetRaw arrayExpr indexExpr (boxRawFloat64Bits valueExpr)
-    elif LayoutEmit.exactIntegerSlots () && LayoutEmit.isInt64Shape elemShape then
+    elif LayoutEmit.isInt64Shape elemShape then
         fsharpArraySetRaw arrayExpr indexExpr (aggregateSlotExprForShape elemShape valueExpr)
     else
         fsharpArraySetRaw arrayExpr indexExpr valueExpr
@@ -1550,15 +1540,10 @@ and jsArrayStoreValue elemShape valueExpr =
     // Every slot of a JS-array-backed collection is scanned by the collector.
     | IntValue _
     | EnumValue _
-    | CharValue when LayoutEmit.exactIntegerSlots () ->
+    | CharValue ->
         LayoutEmit.scannedSlotIntStore elemShape valueExpr
     | RawFloat64Value ->
         boxRawFloat64Bits valueExpr
-    | IntValue(width, sign) ->
-        let raw = coerceIntExpr W64 valueExpr (IntValue(width, sign))
-        HL.Op(IOr W64, [HL.Op(IShl W64, [raw; intLit 3L]); intLit Js.IR.Types.Tag.Smi])
-    | CharValue ->
-        HL.Op(IOr W64, [HL.Op(IShl W64, [coerceIntExpr W64 valueExpr CharValue; intLit 3L]); intLit Js.IR.Types.Tag.Smi])
     | _ ->
         valueExpr
 
@@ -1566,18 +1551,10 @@ and jsArrayLoadValue elemShape valueExpr =
     match elemShape with
     | IntValue _
     | EnumValue _
-    | CharValue when LayoutEmit.exactIntegerSlots () ->
+    | CharValue ->
         LayoutEmit.scannedSlotIntLoad elemShape valueExpr
     | RawFloat64Value ->
         fsharpValueToRawFloat64BitsExpr valueExpr
-    | IntValue(width, sign) ->
-        let shifted =
-            match sign with
-            | Signed -> HL.Op(IShr W64, [valueExpr; intLit 3L])
-            | Unsigned -> HL.Op(IShrU W64, [valueExpr; intLit 3L])
-        coerceIntExpr width shifted (IntValue(W64, sign))
-    | CharValue ->
-        coerceIntExpr W32 (HL.Op(IShrU W64, [valueExpr; intLit 3L])) (IntValue(W64, Unsigned))
     | _ ->
         valueExpr
 
@@ -3409,37 +3386,7 @@ and lowerMapRemoveKeyValue (key: LoweredExpr) (source: LoweredExpr) =
     }
 
 and lowerMapAddValue (key: LoweredExpr) (value: LoweredExpr) (source: LoweredExpr) =
-    match sortedMapAddHook key value source with
-    | Some lowered -> lowered
-    | None -> lowerMapAddUnorderedValue key value source
-
-and lowerMapAddUnorderedValue (key: LoweredExpr) (value: LoweredExpr) (source: LoweredExpr) =
-    let sourceId = freshIdent "map_add_source"
-    let keyId = freshIdent "map_add_key"
-    let valueId = freshIdent "map_add_value"
-    let keyValue = { key with Expr = HL.Var keyId }
-    let valueValue = { value with Expr = HL.Var valueId }
-    let sourceValue = { source with Expr = HL.Var sourceId }
-    let withoutKey = lowerMapRemoveKeyValue keyValue sourceValue
-    let entryShape = TupleValue [key.Shape; value.Shape]
-    let entry =
-        fsharpTupleNewWithMask
-            [aggregateSlotExpr keyValue; aggregateSlotExpr valueValue]
-            [aggregateSlotIsGcRoot keyValue.Shape; aggregateSlotIsGcRoot valueValue.Shape]
-    {
-        Expr =
-            HL.Let(
-                [sourceId],
-                source.Expr,
-                HL.Let(
-                    [keyId],
-                    key.Expr,
-                    HL.Let(
-                        [valueId],
-                        value.Expr,
-                        fsharpListConsWithMask entry withoutKey.Expr true)))
-        Shape = TypedMapValue(key.Shape, value.Shape)
-    }
+    sortedMapAddHook key value source
 
 and lowerListContainsValue (item: LoweredExpr) (source: LoweredExpr) =
     let itemId = freshIdent "set_contains_item"
@@ -3479,31 +3426,7 @@ and lowerListContainsValue (item: LoweredExpr) (source: LoweredExpr) =
     }
 
 and lowerSetAddValue (item: LoweredExpr) (source: LoweredExpr) =
-    match sortedSetAddHook item source with
-    | Some lowered -> lowered
-    | None -> lowerSetAddUnorderedValue item source
-
-and lowerSetAddUnorderedValue (item: LoweredExpr) (source: LoweredExpr) =
-    let itemId = freshIdent "set_add_item"
-    let sourceId = freshIdent "set_add_source"
-    let elemShape = mergeValueShape item.Shape (arrayElementShape source.Shape)
-    let itemValue = { item with Expr = HL.Var itemId; Shape = elemShape }
-    let sourceValue = { source with Expr = HL.Var sourceId; Shape = ListValue elemShape }
-    let contains = lowerListContainsValue itemValue sourceValue
-    {
-        Expr =
-            HL.Let(
-                [itemId],
-                item.Expr,
-                HL.Let(
-                    [sourceId],
-                    lowerToListValue source,
-                    HL.IfRawBool(
-                        contains.Expr,
-                        HL.Var sourceId,
-                        listConsWithHeadShape (HL.Var itemId) (HL.Var sourceId) elemShape)))
-        Shape = ListValue elemShape
-    }
+    sortedSetAddHook item source
 
 and lowerArrayContainsValue sourceShape sourceExpr (item: LoweredExpr) =
     let elemShape = mergeValueShape (arrayElementShape sourceShape) item.Shape
@@ -3636,41 +3559,36 @@ and lowerDictionarySetValue keyShape valueShape dictExpr (key: LoweredExpr) (val
             [aggregateSlotExprForShape keyShape (HL.Var keyId); aggregateSlotExprForShape valueShape (HL.Var valueId)]
             [aggregateSlotIsGcRoot keyShape; aggregateSlotIsGcRoot valueShape]
     let store =
-        if not (LayoutEmit.exactIntegerSlots ()) then
-            // Legacy: every write appends; lookups scan from the end, so the latest entry wins,
-            // but `Count` counts writes, not keys.
-            emitIgnored (fsharpResizeArrayPush (HL.Var dictId) entry) (intLit 0L)
-        else
-            // One entry per key: overwrite the entry that already has this key, append otherwise.
-            let indexId = freshIdent "dict_set_i"
-            let foundId = freshIdent "dict_set_found"
-            let entryId = freshIdent "dict_set_entry"
-            let i = HL.Var indexId
-            let existingKey =
-                { Expr = aggregateSlotLoadExprForShape keyShape (fsharpPackedFieldGet (HL.Var entryId) 0L); Shape = keyShape }
-            let keyValue = { Expr = HL.Var keyId; Shape = keyShape }
+        // One entry per key: overwrite the entry that already has this key, append otherwise.
+        let indexId = freshIdent "dict_set_i"
+        let foundId = freshIdent "dict_set_found"
+        let entryId = freshIdent "dict_set_entry"
+        let i = HL.Var indexId
+        let existingKey =
+            { Expr = aggregateSlotLoadExprForShape keyShape (fsharpPackedFieldGet (HL.Var entryId) 0L); Shape = keyShape }
+        let keyValue = { Expr = HL.Var keyId; Shape = keyShape }
+        HL.Let(
+            [indexId],
+            HL.Op(ISub W64, [fsharpResizeArrayLengthRaw (HL.Var dictId); intLit 1L]),
             HL.Let(
-                [indexId],
-                HL.Op(ISub W64, [fsharpResizeArrayLengthRaw (HL.Var dictId); intLit 1L]),
-                HL.Let(
-                    [foundId],
-                    intLit -1L,
-                    HL.Seq(
-                        HL.rawBoolWhileLoop
-                            (HL.Op(IAnd W64, [
-                                HL.Op(ICmp(W64, Ge), [i; intLit 0L])
-                                HL.Op(ICmp(W64, Lt), [HL.Var foundId; intLit 0L])
-                            ]))
-                            (HL.Let(
-                                [entryId],
-                                fsharpResizeArrayGetRaw (HL.Var dictId) i,
-                                HL.Seq(
-                                    HL.IfRawBool(eqExpr existingKey keyValue, HL.Set(foundId, i), intLit 0L),
-                                    HL.Set(indexId, HL.Op(ISub W64, [i; intLit 1L]))))),
-                        HL.IfRawBool(
-                            HL.Op(ICmp(W64, Lt), [HL.Var foundId; intLit 0L]),
-                            emitIgnored (fsharpResizeArrayPush (HL.Var dictId) entry) (intLit 0L),
-                            emitIgnored (fsharpResizeArraySetRaw (HL.Var dictId) (HL.Var foundId) entry) (intLit 0L)))))
+                [foundId],
+                intLit -1L,
+                HL.Seq(
+                    HL.rawBoolWhileLoop
+                        (HL.Op(IAnd W64, [
+                            HL.Op(ICmp(W64, Ge), [i; intLit 0L])
+                            HL.Op(ICmp(W64, Lt), [HL.Var foundId; intLit 0L])
+                        ]))
+                        (HL.Let(
+                            [entryId],
+                            fsharpResizeArrayGetRaw (HL.Var dictId) i,
+                            HL.Seq(
+                                HL.IfRawBool(eqExpr existingKey keyValue, HL.Set(foundId, i), intLit 0L),
+                                HL.Set(indexId, HL.Op(ISub W64, [i; intLit 1L]))))),
+                    HL.IfRawBool(
+                        HL.Op(ICmp(W64, Lt), [HL.Var foundId; intLit 0L]),
+                        emitIgnored (fsharpResizeArrayPush (HL.Var dictId) entry) (intLit 0L),
+                        emitIgnored (fsharpResizeArraySetRaw (HL.Var dictId) (HL.Var foundId) entry) (intLit 0L)))))
     HL.Let(
         [dictId],
         dictExpr,
@@ -4443,13 +4361,8 @@ and tryLowerCollectionMinMaxValue intCmp floatCmp (source: LoweredExpr) =
 // ---------------------------------------------------------------------------------------
 // HIGHER-ORDER intrinsic emitters (List.map & co).
 //
-// These used to be reachable only from the untyped front-end, because they took the function
-// ARGUMENT as a raw syntax node plus the LowerEnv needed to lower it. They now take an
-// `Applier` instead: "given the expected result shape and these already-lowered arguments,
-// give me the applied result". The legacy front-end passes a closure over (env, synExpr);
-// the typed front-end passes a closure over the FSharpExpr lambda (inlining it, so the
-// emitted loop body is identical). That callback is the ONE seam that made these
-// untyped-AST-only; nothing else in them ever needed the environment.
+// They take an `Applier`: "given the expected result shape and these already-lowered arguments,
+// give me the applied result". TypedLower passes a closure over the FSharpExpr lambda, inlining it.
 // ---------------------------------------------------------------------------------------
 type Applier = ValueShape -> LoweredExpr list -> LoweredExpr
 
@@ -5825,8 +5738,6 @@ and lowerListMinMaxByValue (apply: Applier) intCmp floatCmp (source: LoweredExpr
     }
 
 /// Char.ToUpper / Char.ToLower (and their Invariant forms): ASCII-range case folding.
-/// Lifted out of the legacy front-end's local helpers so that both front-ends emit exactly the
-/// same thing rather than each keeping a copy.
 let lowerResolvedFSharpCharCaseConversionValue operation (value: LoweredExpr) : LoweredExpr =
     let raw = coerceIntExpr W64 value.Expr value.Shape
     let asciiRange low high =

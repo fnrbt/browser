@@ -4,9 +4,7 @@
 /// `FSharpExpr.Type`, so shapes are READ off the checker instead of being inferred by the
 /// legacy 43-case fixpoint (Program.fs `inferExprShape`, ~996 lines, iteration limit 4).
 ///
-/// This is the DEFAULT front-end for every entry-based path (Program.fs `buildHighLangEntry`).
-/// The legacy untyped front-end stays reachable only through the explicit opt-out
-/// JS_FSHARP_TYPED_FRONTEND=0 (see `isEnabled`), until it is deleted (plan step T8).
+/// This is the front-end of every path (Program.fs `buildHighLangEntry`, `buildTypedWholeFile`).
 ///
 /// Anything not handled raises `failwithf "typed-lower: unsupported ..."` - there are NO silent
 /// fallbacks, because a silent fallback is exactly the bug factory this migration exists to
@@ -37,12 +35,7 @@ open FSharpLayoutCompiler.LayoutIntrinsics
 
 module HL = Js.IR.HighLang
 
-// ---------------------------------------------------------------------------
-// Flag
-// ---------------------------------------------------------------------------
-
-/// The source paths of the corpus currently being compiled. Recorded by the legacy
-/// parse entry point so the typed front-end can re-run the checker over the same inputs.
+/// The source paths of the corpus currently being compiled (Program.fs `setFSharpSources`).
 let mutable private sourcePaths: string list = []
 
 let setSourcePaths (paths: string list) = sourcePaths <- paths
@@ -1501,8 +1494,8 @@ let private withStructuralHooks (f: unit -> 'T) : 'T =
             if claimed left.Shape || claimed right.Shape then
                 commonShape "comparison" left right |> Option.map (fun shape -> structuralCompare shape left.Expr right.Expr)
             else None
-    sortedSetAddHook <- fun item set -> Some(setAddValue item set)
-    sortedMapAddHook <- fun key value map -> Some(mapAddValue key value map)
+    sortedSetAddHook <- setAddValue
+    sortedMapAddHook <- mapAddValue
     try f ()
     finally
         structuralEqualityHook <- savedEq
@@ -6162,12 +6155,10 @@ let private buildEntryMainCore (entryName: string) (args: HL.Expr list) : HL.Exp
         fsharpRecordNewNamed "__FSharpModule" (List.replicate slotCount (intLit 0L)) (List.replicate slotCount true),
         body)
 
-/// Entry point used by Program.fs `buildHighLangEntry` (the default; see `isEnabled`). The whole
-/// lowering runs with the exact integer representation and the structural equality / comparison
-/// hooks switched on - they are what distinguishes this front-end's output from the legacy one's
-/// in the emitters the two share.
+/// Entry point used by Program.fs `buildHighLangEntry`. The whole lowering runs with the structural
+/// equality / comparison hooks of the shared emitters installed.
 let buildEntryMain (entryName: string) (args: HL.Expr list) : HL.Expr =
-    withExactIntegerSlots (fun () -> withStructuralHooks (fun () -> buildEntryMainCore entryName args))
+    withStructuralHooks (fun () -> buildEntryMainCore entryName args)
 
 // ---------------------------------------------------------------------------
 // The whole-file harness (Program.fs WHOLE-FILE PATHS) needs two facts about the corpus besides

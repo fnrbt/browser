@@ -1,8 +1,7 @@
 # selector	entry	iterations	source-group
 # The 70-row sweep: every managed selector that dispatches to Browser.FSharpSetConstructorBench.
 # Plus boxmodel, the perf row, whose corpus is the real engine project.
-# Plus textlayout, engine/TextLayout.fs line-breaking (legacy leg loudly refuses - see
-# BASELINE_LEGACY_FAIL in sweep.sh; typed must match .NET = 8079794 at 100 iters).
+# Plus textlayout, engine/TextLayout.fs line-breaking (typed must match .NET = 8079794 at 100 iters).
 boxmodel	boxModelBench	1000	boxmodel
 textlayout	textLayoutBench	100	textlayout
 set-constructor	setConstructorBench	1000	setctor
@@ -80,7 +79,6 @@ live-cons-head-sum	liveConsHeadSumBench	1000	setctor
 textlayout-segments0-count	textLayoutSegments0CountBench	100	textlayout
 # Constructs the typed front-end gained for plan step T8 (src/FSharpTypedConstructsBench.fs):
 # try/with, try/finally, classes, lazy, Array.init/List.init, layered module-level values.
-# The legacy front-end refuses or miscounts most of them - see BASELINE_LEGACY_FAIL in sweep.sh.
 try-with-failwith	tryWithFailwithBench	1000	constructs
 try-with-float-state	tryWithFloatStateBench	1000	constructs
 try-with-message-rethrow	tryWithMessageRethrowBench	1000	constructs
@@ -96,7 +94,7 @@ string-case	stringCaseBench	1000	constructs
 array-bounds	arrayBoundsBench	1000	constructs
 # Integer representation (src/FSharpReprBench.fs): every F# integer type, with boundary values,
 # in every container. One row per container; experiments/fcs-renderer/repr-table.sh breaks a
-# row down by type. The legacy front-end is not held to these - see sweep.sh.
+# row down by type.
 repr-record	reprRecordBench	200	repr
 repr-union	reprUnionBench	200	repr
 repr-class	reprClassBench	200	repr
