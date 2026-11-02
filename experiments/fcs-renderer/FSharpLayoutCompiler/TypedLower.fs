@@ -1163,17 +1163,39 @@ let private stringEqFn () : Ident.Ident =
         let id = freshIdent "string_eq_fn"
         structural.TextFns["string_eq"] <- id
         let aId, bId = freshIdent "streq_a", freshIdent "streq_b"
-        let a, b = HL.Var aId, HL.Var bId
+        let lenId, iId, sameId = freshIdent "streq_len", freshIdent "streq_i", freshIdent "streq_same"
+        let a, b, len, i, same = HL.Var aId, HL.Var bId, HL.Var lenId, HL.Var iId, HL.Var sameId
         let body =
             HL.IfRawBool(
                 rawSame a b,
                 intLit 1L,
                 HL.IfRawBool(
                     rawAnd (rawNe a dwJsNullLit) (rawNe b dwJsNullLit),
-                    HL.IfRawBool(
-                        rawSame (fsharpStringLengthValue a) (fsharpStringLengthValue b),
-                        rawSame (sharedAbiBuiltin "str_eq" [ a; b ]) (intLit 5L),
-                        intLit 0L),
+                    HL.Let(
+                        [ lenId ],
+                        fsharpStringLengthValue a,
+                        HL.IfRawBool(
+                            rawSame len (fsharpStringLengthValue b),
+                            // Short strings (tags, keywords, attribute names) are compared here:
+                            // the unit-by-unit loop costs less than a runtime call.
+                            HL.IfRawBool(
+                                rawLt len (intLit 17L),
+                                HL.Let(
+                                    [ iId ],
+                                    intLit 0L,
+                                    HL.Let(
+                                        [ sameId ],
+                                        intLit 1L,
+                                        HL.Seq(
+                                            HL.rawBoolWhileLoop
+                                                (rawAnd (rawLt i len) (rawNonZero same))
+                                                (HL.IfRawBool(
+                                                    rawSame (lowerStringCharCodeAtValue a i) (lowerStringCharCodeAtValue b i),
+                                                    HL.Set(iId, rawAdd i (intLit 1L)),
+                                                    HL.Set(sameId, intLit 0L))),
+                                            same))),
+                                rawSame (sharedAbiBuiltin "str_eq" [ a; b ]) (intLit 5L)),
+                            intLit 0L)),
                     intLit 0L))
         structural.Defs.Add(id, HL.Params.plain [ aId; bId ], None, body)
         id
@@ -1393,14 +1415,19 @@ and private cmpBodyOf (shape: ValueShape) (a: HL.Expr) (b: HL.Expr) : HL.Expr =
 // parameter is passed on before anything is allocated.
 // ---------------------------------------------------------------------------
 
+/// The bits of a slot of `shape`, unconverted. The getter is chosen from the same bit as the root
+/// mask: a raw integer read with a getter the backend may root is rewritten by the collector
+/// whenever it equals the offset of a young object.
+let private slotBitsOf (shape: ValueShape) (record: HL.Expr) (slot: int64) =
+    if aggregateSlotIsGcRoot shape then fsharpFieldGet HL.FSharpPrivateImmutableFieldGet record slot
+    else fsharpFieldGet HL.FSharpPrivateImmutableFieldGetSmi record slot
+
 let private treeNodeShape = UnknownValue
 /// The value "shape" of a Set's tree: a raw 0, and not any type a Map could have, so a Set and a
 /// Map<_, int> over one key type do not share functions (they enumerate differently).
 let private TreeSetValueShape = EnumValue "__FSharpSetNoValue"
 let private treeLeft (node: HL.Expr) = compactRecordFieldGet treeNodeShape false node 2L
 let private treeRight (node: HL.Expr) = compactRecordFieldGet treeNodeShape false node 3L
-let private treeKeySlot (node: HL.Expr) = fsharpPackedFieldGetUnchecked node 0L
-let private treeValueSlot (node: HL.Expr) = fsharpPackedFieldGetUnchecked node 1L
 let private treeHeightOfNode (node: HL.Expr) = compactRecordFieldGet hashTableCountShape false node 4L
 /// The height of a tree, 0 for the empty one. `tree` is read several times: a variable.
 let private treeHeight (tree: HL.Expr) = HL.IfRawBool(rawNonZero tree, treeHeightOfNode tree, intLit 0L)
@@ -1419,6 +1446,8 @@ let private avlFnsOf (keyShape: ValueShape) (valueShape: ValueShape) : AvlFns =
         let mkId, balId, removeMinId = freshIdent "tree_mk", freshIdent "tree_bal", freshIdent "tree_remove_min"
         let mk k v l r = HL.PlainClosureCall(HL.Var mkId, [ k; v; l; r ])
         let bal k v l r = HL.PlainClosureCall(HL.Var balId, [ k; v; l; r ])
+        let treeKeySlot (node: HL.Expr) = slotBitsOf keyShape node 0L
+        let treeValueSlot (node: HL.Expr) = slotBitsOf valueShape node 1L
         let keyValue (slot: HL.Expr) = aggregateSlotLoadExprForShape keyShape slot
         let rawGt (a: HL.Expr) (b: HL.Expr) = HL.Op(ICmp(W64, Gt), [ a; b ])
         let let1 (id: Ident.Ident) value body = HL.Let([ id ], value, body)
@@ -1643,7 +1672,7 @@ let private mapTryFindValue (key: LoweredExpr) (map: LoweredExpr) : LoweredExpr 
             mapFindNode key map,
             HL.IfRawBool(
                 rawNonZero (HL.Var nodeId),
-                lowerOptionSome valueShape (aggregateSlotLoadExprForShape valueShape (treeValueSlot (HL.Var nodeId))),
+                lowerOptionSome valueShape (aggregateSlotLoadExprForShape valueShape (slotBitsOf valueShape (HL.Var nodeId) 1L)),
                 lowerOptionNone ()))
       Shape = OptionValue valueShape }
 
@@ -1657,7 +1686,7 @@ let private mapFindValue (key: LoweredExpr) (map: LoweredExpr) : LoweredExpr =
             mapFindNode key map,
             HL.IfRawBool(
                 rawNonZero (HL.Var nodeId),
-                aggregateSlotLoadExprForShape valueShape (treeValueSlot (HL.Var nodeId)),
+                aggregateSlotLoadExprForShape valueShape (slotBitsOf valueShape (HL.Var nodeId) 1L),
                 throwExn KeyNotFoundChain (stringLit "The given key was not present in the dictionary.")))
       Shape = valueShape }
 
@@ -1741,7 +1770,7 @@ let private withStructuralHooks (f: unit -> 'T) : 'T =
             if claimed left.Shape || claimed right.Shape then
                 commonShape "comparison" left right |> Option.map (fun shape -> structuralCompare shape left.Expr right.Expr)
             else None
-    stringEqualHook <- fun left right -> HL.FSharpCall(HL.Var(stringEqFn ()), [ left; right ])
+    stringEqualHook <- fun left right -> HL.PlainClosureCall(HL.Var(stringEqFn ()), [ left; right ])
     treeToListHook <- treeToList
     try f ()
     finally
@@ -1975,6 +2004,13 @@ and private hashBodyOf (shape: ValueShape) (v: HL.Expr) : HL.Expr =
 // that a table keeps working and its chains lengthen (about 3 at 10^5 entries, 30 at 10^6).
 // ---------------------------------------------------------------------------
 
+/// Store the bits of a slot of `shape`. The store, like the load (`slotBitsOf`), is chosen from the
+/// root bit: a raw integer stored with the reference store makes the backend treat the value, and
+/// every caller's argument it came from, as a reference, which the collector then rewrites.
+let private slotSetOf (shape: ValueShape) (record: HL.Expr) (slot: int64) (bits: HL.Expr) =
+    if aggregateSlotIsGcRoot shape then fsharpPackedFieldSet record slot bits
+    else HL.fsharpFieldSet HL.FSharpPrivateFieldSetSmiUnchecked record (intLit slot) bits
+
 let private hashEntrySlotShape = UnknownValue
 let private hashBucketsShape = ArrayValue UnknownValue
 let private hashTableShapes =
@@ -2134,14 +2170,14 @@ let private hashTableFnsOf (keyShape: ValueShape) (valueShape: ValueShape) : Has
             let table, slot, free, entry, bucket, dead =
                 HL.Var tableId, HL.Var slotId, HL.Var freeId, HL.Var entryId, HL.Var bucketId, HL.Var deadId
             let grow =
-                // One bucket per entry, until the bucket array can grow no further.
+                // One bucket per entry (after this one), until the bucket array can grow no further.
                 HL.Let(
                     [ shiftId ],
                     cellGet hashTableShapes 4 table,
                     HL.IfRawBool(
                         rawAnd
                             (HL.Op(ICmp(W64, Gt), [ HL.Var shiftId; intLit 17L ]))
-                            (rawGe (hashTableCount table) (HL.Op(IShl W64, [ intLit 1L; rawSub (intLit 32L) (HL.Var shiftId) ]))),
+                            (HL.Op(ICmp(W64, Gt), [ hashTableCount table; HL.Op(IShl W64, [ intLit 1L; rawSub (intLit 32L) (HL.Var shiftId) ]) ])),
                         emitIgnored (HL.PlainClosureCall(HL.Var(hashTableRehashFn ()), [ table; rawSub (HL.Var shiftId) (intLit 1L) ])) (intLit 0L),
                         intLit 0L))
             let newEntry =
@@ -2149,12 +2185,18 @@ let private hashTableFnsOf (keyShape: ValueShape) (valueShape: ValueShape) : Has
                     [ aggregateSlotExprForShape keyShape (HL.Var keyId)
                       aggregateSlotExprForShape valueShape (HL.Var valueId)
                       HL.Var hashId
-                      bucketHead table (HL.Var hashId)
-                      slot ]
+                      intLit 0L
+                      intLit 0L ]
                     [ aggregateSlotIsGcRoot keyShape; aggregateSlotIsGcRoot valueShape; false; true; false ]
+            // GC: no raw integer is carried across an allocation in a variable. The entry is
+            // allocated first, from the parameters; everything after it reads what it needs from
+            // the entry or the table again; growing, which allocates, comes last. (A raw key or
+            // hash that the backend takes for a reference is rewritten by the collector whenever
+            // it equals the offset of a young object: keys like 0, 7, 14 did exactly that.)
             let body =
-                HL.Seq(
-                    grow,
+                HL.Let(
+                    [ entryId ],
+                    newEntry,
                     HL.Let(
                         [ freeId ],
                         cellGet hashTableShapes 3 table,
@@ -2164,25 +2206,28 @@ let private hashTableFnsOf (keyShape: ValueShape) (valueShape: ValueShape) : Has
                                 rawGe free (intLit 0L),
                                 free,
                                 fsharpResizeArrayLengthRaw (hashTableEntries table)),
-                            HL.Let(
-                                [ entryId ],
-                                newEntry,
-                                HL.Seq(
-                                    HL.IfRawBool(
-                                        rawGe free (intLit 0L),
-                                        HL.Let(
-                                            [ deadId ],
-                                            fsharpResizeArrayGetRaw (hashTableEntries table) slot,
-                                            HL.Seq(
-                                                cellSet hashTableShapes 3 table (hashEntryIndex dead),
-                                                emitIgnored (fsharpResizeArraySetRaw (hashTableEntries table) slot entry) (intLit 0L))),
-                                        emitIgnored (fsharpResizeArrayPush (hashTableEntries table) entry) (intLit 0L)),
-                                    HL.Let(
-                                        [ bucketId ],
-                                        hashBucketOf (HL.Var hashId) (cellGet hashTableShapes 4 table),
+                            HL.Seq(
+                                hashEntrySetInt entry 4L slot,
+                                HL.Let(
+                                    [ bucketId ],
+                                    hashBucketOf (hashEntryHash entry) (cellGet hashTableShapes 4 table),
+                                    HL.Seq(
+                                        hashEntrySetNext entry (arrayGetForShape hashBucketsShape (cellGet hashTableShapes 1 table) bucket),
                                         HL.Seq(
                                             emitIgnored (fsharpArraySetRawForShape UnknownValue (cellGet hashTableShapes 1 table) bucket entry) (intLit 0L),
-                                            HL.Seq(cellSet hashTableShapes 2 table (rawAdd (hashTableCount table) (intLit 1L)), intLit 0L))))))))
+                                            HL.Seq(
+                                                cellSet hashTableShapes 2 table (rawAdd (hashTableCount table) (intLit 1L)),
+                                                HL.Seq(
+                                                    HL.IfRawBool(
+                                                        rawGe free (intLit 0L),
+                                                        HL.Let(
+                                                            [ deadId ],
+                                                            fsharpResizeArrayGetRaw (hashTableEntries table) slot,
+                                                            HL.Seq(
+                                                                cellSet hashTableShapes 3 table (hashEntryIndex dead),
+                                                                emitIgnored (fsharpResizeArraySetRaw (hashTableEntries table) slot entry) (intLit 0L))),
+                                                        emitIgnored (fsharpResizeArrayPush (hashTableEntries table) entry) (intLit 0L)),
+                                                    grow)))))))))
             structural.Defs.Add(fns.AddNew, HL.Params.plain [ tableId; keyId; valueId; hashId ], None, body)
 
         // Set (table, key, value)
@@ -2200,7 +2245,7 @@ let private hashTableFnsOf (keyShape: ValueShape) (valueShape: ValueShape) : Has
                         HL.IfRawBool(
                             rawNonZero (HL.Var foundId),
                             HL.Seq(
-                                fsharpPackedFieldSet (HL.Var foundId) 1L (aggregateSlotExprForShape valueShape (HL.Var valueId)),
+                                slotSetOf valueShape (HL.Var foundId) 1L (aggregateSlotExprForShape valueShape (HL.Var valueId)),
                                 intLit 0L),
                             emitIgnored (HL.PlainClosureCall(HL.Var fns.AddNew, args)) (intLit 0L))))
             structural.Defs.Add(fns.Set, HL.Params.plain [ tableId; keyId; valueId ], None, body)
@@ -2352,7 +2397,7 @@ let private dictionaryTryGetTuple (keyShape: ValueShape) (valueShape: ValueShape
         HL.IfRawBool(
             rawNonZero entry,
             fsharpTupleNewWithMask
-                [ intLit 1L; fsharpPackedFieldGetUnchecked entry 1L ]
+                [ intLit 1L; slotBitsOf valueShape entry 1L ]
                 [ false; aggregateSlotIsGcRoot valueShape ],
             fsharpTupleNewWithMask
                 [ intLit 0L; aggregateSlotExprForShape valueShape (zeroValueForShape valueShape) ]
@@ -2397,7 +2442,7 @@ let private physicalHashBody (cell: HL.Expr) (objId: Ident.Ident) =
                                 [ entryId ],
                                 fsharpResizeArrayGetRaw entries i,
                                 HL.Seq(
-                                    hashEntrySetInt entry 2L (HL.Op(IAnd W64, [ fsharpPackedFieldGetUnchecked entry 0L; intLit 0x7FFFFFFFL ])),
+                                    hashEntrySetInt entry 2L (HL.Op(IAnd W64, [ slotBitsOf UnknownValue entry 0L; intLit 0x7FFFFFFFL ])),
                                     HL.Set(iId, rawAdd i (intLit 1L))))),
                         emitIgnored
                             (HL.PlainClosureCall(HL.Var(hashTableRehashFn ()), [ table; cellGet hashTableShapes 4 table ]))
@@ -2422,7 +2467,7 @@ let private physicalHashBody (cell: HL.Expr) (objId: Ident.Ident) =
                     HL.PlainClosureCall(HL.Var fns.FindHashed, [ table; obj; hash ]),
                     HL.IfRawBool(
                         rawNonZero found,
-                        fsharpPackedFieldGetUnchecked found 1L,
+                        slotBitsOf int32Shape found 1L,
                         // The answer is taken before the table can move anything.
                         HL.Let(
                             [ iId ],
@@ -4221,7 +4266,7 @@ and private topValueRead (env: Env) (v: FSharpMemberOrFunctionOrValue) (slot: in
 and private recordLayoutOf (e: FSharpExpr) (ty: FSharpType) =
     if not ty.HasTypeDefinition then
         unsupported "record type has no definition" e |> ignore
-    if DomSchema.SharedContract.isSharedRecordType ty.TypeDefinition.CompiledName then
+    if isSharedDomRecordType ty then
         unsupported (sprintf "shared DOM record '%s' here (only construction, field get / set and identity are modelled)" ty.TypeDefinition.CompiledName) e |> ignore
     recordLayoutOfType ty
 

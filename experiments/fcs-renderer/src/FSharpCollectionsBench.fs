@@ -265,3 +265,16 @@ let stopwatchBench (iterations: int) : int64 =
     if sw.ElapsedMilliseconds < stopped + 60000L then sum <- sum + 1L
     if Diagnostics.Stopwatch.GetTimestamp() > 0L then sum <- sum + 1L
     sum
+
+/// A record that happens to share its name with the DOM harness's shared record is an ordinary one.
+type private DomNode = { Tag: string; mutable Width: int; Children: DomNode list }
+
+let recordNamedDomNodeBench (iterations: int) : int64 =
+    let mutable sum = 0L
+    for i in 1 .. iterations do
+        let leaf = { Tag = "b"; Width = i; Children = [] }
+        let parent = { Tag = "div"; Width = 2; Children = [ leaf; leaf ] }
+        parent.Width <- parent.Width + 1
+        if parent = { parent with Width = 3 } then sum <- sum + 1L
+        sum <- sum + int64 parent.Width + int64 (List.sumBy (fun c -> c.Width) parent.Children)
+    sum

@@ -21,8 +21,9 @@ wherever they differ. The collector measurement, FCS text throughput and the FCS
 - **FCS** (`docs/FCS-TYPED-FRONTEND-PLAN.md`, dated status section). The legacy untyped front-end is deleted (branch
   `fcs-legacy-delete`, B4); `sweep.sh` compares .NET with the typed front-end. Two rows are refused, loudly, as they
   always were: `environment-default` (Stopwatch) and `regex-replace` (Regex is JavaScript-domain builtins); the old
-  sweep never counted them. Throughput below target: opentype-binary-reader 26%, unicode-mini 34% (table directory
-  rescanned per lookup), shaper rows (Dictionary is a linear scan).
+  sweep never counted them. `environment-default` is fixed (`fcs-text-speed`). Dictionary, HashSet and PhysicalHash are
+  hash tables, Set and Map balanced trees; unicode-mini 79%, full-stack 28%, shaper parse rows 65%. Below target:
+  bidi 28%, opentype-binary-reader 24%, opentype-font-load 17%.
 - **Packages.** Rbt.EventLoop 0.1.0 and Rbt.Wisp 0.1.0 come from Forge. The rename of `Composit.*` to
   `Rbt.EventLoop.*` (and the package id `Wisp`) needs new versions published with a publisher credential, which this
   machine does not have; that in turn needs a new Rbt.Widgets.Platform.
@@ -32,8 +33,7 @@ wherever they differ. The collector measurement, FCS text throughput and the FCS
 ## Queue (known bugs and next work, roughly by priority)
 
 1. GC gaps 3, 4, 5 (above).
-2. FCS: decide `Regex` / `Stopwatch` on the typed leg (the two refused rows); hash-table `Dictionary` / `HashSet`,
-   balanced-tree `Set` / `Map`.
+2. FCS: decide `Regex` on the typed leg (the refused row); inline `ResizeArray` allocation and reads.
 3. Cleanup: the remaining items in docs/ENV-FLAGS.md Status; `__forceMinorGC` is matched by name in BaselineV4.fs
    (against the names-opaque rule): replace it with a runtime builtin that collects.
 4. Correctness, found and not fixed:

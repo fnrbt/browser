@@ -2271,6 +2271,7 @@ let private benchmarkDotnetLayoutComponent componentName iterations =
         | "array-bounds" -> Browser.FSharpTypedConstructsBench.arrayBoundsBench
         | "string-bounds" -> Browser.FSharpTypedConstructsBench.stringBoundsBench
         | "list-empty-head-tail" -> Browser.FSharpTypedConstructsBench.listEmptyHeadTailBench
+        | "recursive-capture-self-call" -> Browser.FSharpTypedConstructsBench.recursiveCaptureSelfCallBench
         | "repr-record" -> Browser.FSharpReprBench.reprRecordBench
         | "repr-union" -> Browser.FSharpReprBench.reprUnionBench
         | "repr-class" -> Browser.FSharpReprBench.reprClassBench
@@ -2324,6 +2325,7 @@ let private benchmarkDotnetLayoutComponent componentName iterations =
         | "map-big" -> Browser.FSharpCollectionsBench.mapBigBench
         | "map-ops" -> Browser.FSharpCollectionsBench.mapOpsBench
         | "stopwatch" -> Browser.FSharpCollectionsBench.stopwatchBench
+        | "record-named-domnode" -> Browser.FSharpCollectionsBench.recordNamedDomNodeBench
         | "eq-record" -> Browser.FSharpExactBench.eqRecordBench
         | "eq-union" -> Browser.FSharpExactBench.eqUnionBench
         | "eq-collections" -> Browser.FSharpExactBench.eqCollectionsBench
@@ -5081,9 +5083,6 @@ let private checkFSharpMapOps () =
     requireFSharpMap
         (not (exprContains (isBuiltinNamed "arr_len_smi") countExpr))
         "Map.Count must not use JS array length"
-    requireFSharpMap
-        (exprContains (function | HL.Set(_, HL.Op(IAdd W64, [_; HL.Lit(HL.LInt 1L)])) -> true | _ -> false) countExpr)
-        "Map.Count must count private list-backed map entries"
 
     printfn "fsharp-map-ops=ok"
     0
