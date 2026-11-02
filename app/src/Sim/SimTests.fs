@@ -5641,6 +5641,29 @@ let private testGridSpanningItemDoesNotGrowItsFirstRow () =
         | _ -> false, "boxes not found"
     )
 
+let private testShorthandWithVarIsExpandedAfterSubstitution () =
+    test "a shorthand with var() is expanded after substitution (border: var(--w) solid var(--c))" (fun () ->
+        // GitHub's product frame: border: var(--brand-borderWidth-thin) solid var(--product-border-color)
+        // was split by position first; the width var landed in the colour and the frame drew dark.
+        let html = """<html><head><style>body { margin: 0; color: rgb(10, 10, 10); }
+            .b { --w: 2px; --c: rgb(0, 200, 0); border: var(--w) solid var(--c); height: 10px; }
+            .d { --bw: 1px; --gray2: #d1d9e0; --sub: var(--gray2); --pc: var(--sub); border: var(--bw) solid var(--pc); height: 10px; }
+            .m { --m: 7px; margin: var(--m); height: 10px; }
+            .x { border: var(--missing) solid red; height: 10px; }
+            </style></head><body><div class="b" id="b"></div><div class="d" id="d"></div><div class="m" id="m"></div><div class="x" id="x"></div></body></html>"""
+        let root = layoutFor html 400.0
+        let rec find (id: string) (b: Browser.IncrementalLayout.MLayoutBox) : Browser.IncrementalLayout.MLayoutBox option =
+            if b.attrs.TryFind "id" = Some id then Some b else b.children |> List.tryPick (find id)
+        let top id = find id root |> Option.map (fun b -> b.style.BoxModel.Border.Top)
+        let margin = find "m" root |> Option.map (fun b -> b.style.BoxModel.Margin)
+        match top "b", top "d", margin, top "x" with
+        | Some b, Some d, Some m, Some x ->
+            (b.Width = 2.0 && b.Color.G = 200uy && d.Width = 1.0 && d.Color.R = 0xd1uy && d.Color.B = 0xe0uy
+             && m.Top = 7.0 && m.Left = 7.0 && x.Width = 0.0),
+            sprintf "b=%A d=%A margin=%A missing=%A" b d m x
+        | _ -> false, "boxes not found"
+    )
+
 let private testGridItemMarginsAreInItsRow () =
     test "grid: an item's margins are part of its row (they do not collapse with the grid)" (fun () ->
         // MDN: the body grid item starts with an h2 whose top margin collapses through the item; the
@@ -8208,6 +8231,7 @@ let runAll () =
     testGridEmptyAutoColumnIsEmpty()
     testClampedInlineBlockWrapsItsText()
     testGridSpanningItemDoesNotGrowItsFirstRow()
+    testShorthandWithVarIsExpandedAfterSubstitution()
     testGridItemMarginsAreInItsRow()
     testRealTableDeepInsideDoesNotTableTheAncestors()
     testFlexFractionSizesShrinkToFitRow()

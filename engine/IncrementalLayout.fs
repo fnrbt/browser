@@ -1585,7 +1585,7 @@ let rec private layoutNodeInContext
                     let mergedCascaded = Map.fold (fun acc k v -> Map.add k v acc) computedMap hostCascaded
                     let hostComputed =
                         Cascade.computeStyle mergedCascaded parentComputed (Dom.Node.tagName elem) (Some elem)
-                        |> Cascade.canonicalizeFontSize ctx |> Cascade.canonicalizeLineHeight ctx
+                        |> Cascade.resolvePendingShorthands parentComputed |> Cascade.canonicalizeFontSize ctx |> Cascade.canonicalizeLineHeight ctx
                     let hostStyle = Cascade.valueToStyle ctx hostComputed
                     (hostStyle, hostComputed)
             | None -> (style, computedMap)
