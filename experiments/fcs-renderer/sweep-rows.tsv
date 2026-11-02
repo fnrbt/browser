@@ -94,7 +94,7 @@ string-case	stringCaseBench	1000	constructs
 array-bounds	arrayBoundsBench	1000	constructs
 string-bounds	stringBoundsBench	1000	constructs
 list-empty-head-tail	listEmptyHeadTailBench	1000	constructs
-recursive-capture-self-call	recursiveCaptureSelfCallBench	1000	constructs
+recursive-capture-self-call	recursiveCaptureSelfCallBench	1000	constructs	stress
 # Integer representation (src/FSharpReprBench.fs): every F# integer type, with boundary values,
 # in every container. One row per container; experiments/fcs-renderer/repr-table.sh breaks a
 # row down by type.
@@ -174,20 +174,20 @@ render:textPiecesGluedBench	textPiecesGluedBench	100	render
 render:inlineMaxContentBench	inlineMaxContentBench	100	render
 render:flexCacheBench	flexCacheBench	3	render
 render:cssUrlRewriteBench	cssUrlRewriteBench	100	render
-dictionary-order	dictionaryOrderBench	200	collections
+dictionary-order	dictionaryOrderBench	200	collections	stress
 hashset-order	hashSetOrderBench	200	collections
 dictionary-keys-values	dictionaryKeysValuesBench	200	collections
 dictionary-exceptions	dictionaryExceptionsBench	100	collections
 dictionary-patterned-keys	dictionaryPatternedKeysBench	100000	collections
-dictionary-float-keys	dictionaryFloatKeysBench	200	collections
+dictionary-float-keys	dictionaryFloatKeysBench	200	collections	stress
 dictionary-big	dictionaryBigBench	20000	collections
-physical-hash	physicalHashBench	2000	collections
-dictionary-class-keys	dictionaryClassKeysBench	300	collections
+physical-hash	physicalHashBench	2000	collections	stress
+dictionary-class-keys	dictionaryClassKeysBench	300	collections	stress
 set-big	setBigBench	5000	collections
-set-ops	setOpsBench	100	collections
+set-ops	setOpsBench	100	collections	stress
 set-as-seq	setAsSeqBench	500	collections
 map-big	mapBigBench	5000	collections
-map-ops	mapOpsBench	100	collections
+map-ops	mapOpsBench	100	collections	stress
 stopwatch	stopwatchBench	1000	collections
 record-named-domnode	recordNamedDomNodeBench	200	collections
 render-surface	renderSurfaceBench	300	collections

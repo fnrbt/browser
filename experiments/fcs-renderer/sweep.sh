@@ -18,6 +18,9 @@
 # Rows run one after the other: at most one compile or run at a time. Run the script through
 # tools/heavy.sh.
 #
+# A fifth column `stress` in sweep-rows.tsv also runs that row's typed leg under
+# JS_GC_STRESS=65536 JS_GC_POISON=1 (counted as a row of its own, `<row> [gc-stress]`).
+#
 # usage:
 #   sweep.sh                     # all rows, both legs
 #   sweep.sh --row <selector>    # one row
@@ -161,7 +164,7 @@ printf '%.0s-' {1..84}; printf '\n'
 n_green=0; n_typed_fail=0; n_wrong=0; n_total=0
 declare -a WRONG_ROWS=() TYPED_FAIL_ROWS=()
 
-while IFS=$'\t' read -r selector entry iters group; do
+while IFS=$'\t' read -r selector entry iters group flags; do
     [[ -z "${selector:-}" || "$selector" == \#* ]] && continue
     [[ -n "$FILTER_ROW" && "$selector" != "$FILTER_ROW" ]] && continue
     [[ -n "$FILTER_GROUP" && "$group" != "$FILTER_GROUP" ]] && continue
@@ -198,6 +201,25 @@ while IFS=$'\t' read -r selector entry iters group; do
     fi
 
     printf '%-52s %-14s %-14s %s\n' "$selector" "$MANAGED" "$TYPED" "$verdict"
+
+    # A row whose fifth column is `stress` runs the typed leg a second time with a collection
+    # every 64 KB of allocation and the evacuated space poisoned: what it guards went wrong only
+    # when objects moved, and an ordinary run allocates too little to collect at the wrong place.
+    if [[ "${flags:-}" == *stress* ]] && want_leg typed && [[ "$verdict" == "green" ]]; then
+        OUT="$(JS_GC_STRESS=65536 JS_GC_POISON=1 timeout "$TIMEOUT_COMPILED" dotnet "$DLL" \
+                 --benchmark-fsharp-layout-entry-many "$entry" "$iters" "${SOURCES[@]}" 2>&1)"
+        STRESSED="$(printf '%s' "$OUT" | csum)"
+        n_total=$((n_total + 1))
+        if [[ -z "$STRESSED" ]]; then
+            verdict="typed-fail"; n_typed_fail=$((n_typed_fail + 1)); STRESSED="FAIL"
+            TYPED_FAIL_ROWS+=("$selector [gc-stress]: $(reason "$OUT")")
+        elif [[ "$STRESSED" != "$MANAGED" ]]; then
+            verdict="WRONG"; n_wrong=$((n_wrong + 1)); WRONG_ROWS+=("$selector [gc-stress]: managed=$MANAGED typed=$STRESSED")
+        else
+            verdict="green"; n_green=$((n_green + 1))
+        fi
+        printf '%-52s %-14s %-14s %s\n' "$selector [gc-stress]" "$MANAGED" "$STRESSED" "$verdict"
+    fi
 done < "$ROWS"
 
 printf '%.0s-' {1..84}; printf '\n'
