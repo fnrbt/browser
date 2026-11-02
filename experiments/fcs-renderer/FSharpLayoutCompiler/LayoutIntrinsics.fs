@@ -4024,7 +4024,11 @@ and tryLowerCollectionMinMaxValue intCmp floatCmp (source: LoweredExpr) =
     else
         match tryLowerListToListConversionValue source with
         | Some _ -> Some(lowerListMinMaxValue intCmp floatCmp source)
-        | None -> None
+        | None ->
+            // Any other sequence (a ResizeArray, a set, a table): over the list of its elements.
+            match tryLowerSeqToListConversionValue source with
+            | Some list -> Some(lowerListMinMaxValue intCmp floatCmp list)
+            | None -> None
 
 // ---------------------------------------------------------------------------------------
 // HIGHER-ORDER intrinsic emitters (List.map & co).

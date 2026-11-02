@@ -405,9 +405,30 @@ type private Env =
 // heap-corrupter if we guessed. It fails LOUDLY.
 // ---------------------------------------------------------------------------
 
+/// The type variables a type mentions.
+let rec private typeVariablesOf (ty: FSharpType) : FSharpGenericParameter list =
+    let ty = ty.StripAbbreviations()
+    if ty.IsGenericParameter then [ ty.GenericParameter ]
+    else ty.GenericArguments |> Seq.collect typeVariablesOf |> List.ofSeq
+
 /// Apply the current instantiation to a type read off the checker.
+///
+/// FCS does not always hand out one generic-parameter object per type variable: in the body of an
+/// inferred generic function (`let expect (state: ParserState<'Token>) tok = ... matchTok state tok`)
+/// the type argument of an inner call can be a variable that is not the very object the function's
+/// GenericParameters list holds, and Instantiate leaves it alone. A variable left over is mapped
+/// by its name, which is the function's own: two type variables of one function have two names.
 let private instantiate (env: Env) (ty: FSharpType) =
-    if List.isEmpty env.TypeInst then ty else ty.Instantiate env.TypeInst
+    if List.isEmpty env.TypeInst then ty else
+    let first = ty.Instantiate env.TypeInst
+    match typeVariablesOf first with
+    | [] -> first
+    | leftovers ->
+        let byName =
+            leftovers
+            |> List.choose (fun gp ->
+                env.TypeInst |> List.tryFind (fun (p, _) -> p.Name = gp.Name) |> Option.map (fun (_, t) -> gp, t))
+        if byName.IsEmpty then first else first.Instantiate byName
 
 // ---------------------------------------------------------------------------
 // Entities and generic instantiation.
@@ -3284,6 +3305,10 @@ let private convertScalar (fromShape: ValueShape) (target: unit -> ValueShape) (
         convertIntegerRawToShape toShape (HL.FSharpOp(HL.FSharpFloatToInt64, [ bits ]))
     | (FloatValue | RawFloat64Value), RawFloat64Value -> rawFloat64BitsExprForShape fromShape expr
     | (FloatValue | RawFloat64Value), FloatValue -> boxRawFloat64Bits (rawFloat64BitsExprForShape fromShape expr)
+    // `int s` / `int64 s` / `float s` of a string: parsing, culture-invariant, a malformed number
+    // throws (FormatException), as F#'s ParseInt32 / Double.Parse do.
+    | StringValue, IntValue _ -> lowerIntegerParseValue toShape expr None
+    | StringValue, RawFloat64Value -> fsharpValueToRawFloat64BitsExpr expr
     | _ -> failwithf "typed-lower: unsupported scalar conversion %A -> %A" fromShape toShape
 
 /// A member call whose compiled name is exactly `name`. Asked of the resolved symbol, never
@@ -6085,7 +6110,8 @@ and private lowerCollectionOp env (e: FSharpExpr) (op: FSharpCollectionOperation
     | FSharpCollectionRev, [ source ] -> expect (tryLowerCollectionRevValue (valueOf env source)) "rev"
     | FSharpCollectionDistinct, [ source ] -> expect (tryLowerCollectionDistinctValue (valueOf env source)) "distinct"
     | FSharpCollectionContains, [ item; source ] ->
-        expect (tryLowerCollectionContainsValue false true (valueOf env item) (valueOf env source)) "contains"
+        // List.contains, Array.contains and Seq.contains: the emitter dispatches on the source.
+        expect (tryLowerCollectionContainsValue false false (valueOf env item) (valueOf env source)) "contains"
     | FSharpCollectionAppend, [ left; right ] ->
         let l = valueOf env left
         let r = valueOf env right
