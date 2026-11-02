@@ -40,10 +40,12 @@ hashes() {
         sed -E 's/.*code=([0-9]+) labels=([0-9]+).*codeHash=([0-9A-F]+).*/\1 \2 \3/;s/.*bytes=([0-9]+) labels=([0-9]+) hash=([0-9A-F]+).*/\1 \2 \3/'
 }
 
-SUSPEND_FILTER=__no_case__ run dotnet "$APP" --suspend-conformance-test > "$OUT/runtime.log" 2>&1
-hashes "$OUT/runtime.log" > "$OUT/runtime.hashes"
-SUSPEND_TIER=hl run dotnet "$APP" --suspend-conformance-test > "$OUT/hl.log" 2>&1
-hashes "$OUT/hl.log" > "$OUT/hl.hashes"
+if [[ "${2:-}" != "--fcs-only" ]]; then
+    SUSPEND_FILTER=__no_case__ run dotnet "$APP" --suspend-conformance-test > "$OUT/runtime.log" 2>&1
+    hashes "$OUT/runtime.log" > "$OUT/runtime.hashes"
+    SUSPEND_TIER=hl run dotnet "$APP" --suspend-conformance-test > "$OUT/hl.log" 2>&1
+    hashes "$OUT/hl.log" > "$OUT/hl.hashes"
+fi
 : > "$OUT/fcs.log"
 fcs_row() {
     run dotnet "$FCS" --benchmark-fsharp-layout-entry-many "$@" >> "$OUT/fcs.log" 2>&1
@@ -52,5 +54,7 @@ while IFS=$'\t' read -r entry iters sources; do
     # shellcheck disable=SC2086
     fcs_row "$entry" "$iters" $sources
 done < tools/output-hash-rows.tsv
-hashes "$OUT/fcs.log" > "$OUT/fcs.hashes"
+# Only the FCS compiles: the runtime batch in these processes is the runtime leg's, at an address malloc moves. The
+# process is multi-threaded, so malloc'd addresses in the code move between runs: the hash has them masked out.
+grep -E '\[compile-ir\].*maskedHash=' "$OUT/fcs.log" | sed -E 's/.*code=([0-9]+) labels=([0-9]+).*maskedHash=([0-9A-F]+).*/\1 \2 \3/' > "$OUT/fcs.hashes"
 wc -l "$OUT"/*.hashes
