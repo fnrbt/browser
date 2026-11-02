@@ -81,12 +81,40 @@ let private packageCompileItems (directory: string) : string list =
 /// One restored package: its directory and the ids it depends on.
 type private RestoredPackage = { Directory: string; Dependencies: string list }
 
+/// Packages that must stay assemblies even when they ship sources: the dependencies, direct or
+/// not, of every package of the compilation (reachable from `roots`) that is referenced as an
+/// assembly. Such a package's assembly refers to their types by assembly identity, so the same
+/// types compiled from source would be different types to it (FS0074 "defined in an assembly
+/// that is not referenced").
+let private assemblyPinnedPackages (packages: IDictionary<string, RestoredPackage>) (roots: string list) : HashSet<string> =
+    let reachable = HashSet<string>(StringComparer.OrdinalIgnoreCase)
+    let rec reach (id: string) =
+        if reachable.Add id then
+            match packages.TryGetValue id with
+            | true, pkg -> for dep in pkg.Dependencies do reach dep
+            | _ -> ()
+    for root in roots do reach root
+    let pinned = HashSet<string>(StringComparer.OrdinalIgnoreCase)
+    let rec pin (id: string) =
+        if pinned.Add id then
+            match packages.TryGetValue id with
+            | true, pkg -> for dep in pkg.Dependencies do pin dep
+            | _ -> ()
+    for id in reachable do
+        match packages.TryGetValue id with
+        | true, pkg when not (isVmSourcePackage id pkg.Directory) -> for dep in pkg.Dependencies do pin dep
+        | _ -> ()
+    pinned
+
 /// The source packages reachable from `roots` through source packages, dependencies first.
 let private sourcePackageClosure (packages: IDictionary<string, RestoredPackage>) (roots: string list) : SourcePackage list =
     let visited = HashSet<string>(StringComparer.OrdinalIgnoreCase)
+    let pinned = assemblyPinnedPackages packages roots
     let result = ResizeArray<SourcePackage>()
     let rec visit (id: string) =
         match packages.TryGetValue id with
+        | true, pkg when isVmSourcePackage id pkg.Directory && pinned.Contains id && visited.Add id ->
+            eprintfn "[project-resolve] %s is referenced as its assembly: a package referenced as an assembly depends on it" id
         | true, pkg when isVmSourcePackage id pkg.Directory && visited.Add id ->
             for dep in pkg.Dependencies do visit dep
             result.Add { Id = id; Directory = pkg.Directory; Sources = packageCompileItems pkg.Directory }
