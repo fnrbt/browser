@@ -5022,6 +5022,23 @@ let private testFlexFractionSizesShrinkToFitRow () =
         sprintf "slots=%A community=%.1f" (List.ofSeq slots) community
     )
 
+let private testRealTableDeepInsideDoesNotTableTheAncestors () =
+    test "a table deep inside a block does not wrap its ancestors in anonymous table rows" (fun () ->
+        let html = """<html><head><style>body { margin: 0; font-family: sans-serif; }</style></head><body>
+            <div id="header">Header</div>
+            <div id="main"><div><table><tr><td>cell</td></tr></table></div></div>
+            </body></html>"""
+        let root = layoutFor html 800.0
+        let rec find (id: string) (ox: float) (oy: float) (b: Browser.IncrementalLayout.MLayoutBox) : (float * float * Browser.IncrementalLayout.MLayoutBox) option =
+            let x, y = ox + b.x, oy + b.y
+            if b.attrs.TryFind "id" = Some id then Some (x, y, b) else b.children |> List.tryPick (find id x y)
+        match find "header" 0.0 0.0 root, find "main" 0.0 0.0 root with
+        | Some (hx, hy, header), Some (mx, my, main) ->
+            let blocks = header.style.Display = Browser.Style.Block && main.style.Display = Browser.Style.Block
+            blocks && abs (hx - mx) < 0.5 && my > hy, sprintf "header=(%.0f,%.0f %A) main=(%.0f,%.0f %A)" hx hy header.style.Display mx my main.style.Display
+        | _ -> false, "boxes not found"
+    )
+
 let private testTabSizeAffectsPreservedWhitespace () =
     test "tab-size affects preserved whitespace width" (fun () ->
         let widthFor tabSize =
@@ -7530,6 +7547,7 @@ let runAll () =
     testTabSizeAffectsPreservedWhitespace()
     testInlineBoxesUseDrawnWidths()
     testHyphenPiecesHaveNoGap()
+    testRealTableDeepInsideDoesNotTableTheAncestors()
     testFlexFractionSizesShrinkToFitRow()
     testSvgTitleEndTagCloses()
     testPercentWidthInIntrinsicMeasureIsAuto()

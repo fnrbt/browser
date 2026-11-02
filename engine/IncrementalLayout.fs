@@ -4158,13 +4158,17 @@ let rec private layoutNodeInContext
                         let isCollapsed (box: MLayoutBox) =
                             box.style.Visibility = Some Browser.Style.VisibilityCollapse
 
+                        // Anonymous table boxes wrap table-internal boxes whose parent is wrong (CSS 2.1
+                        // §17.2.1): the box's own children, seen through display:contents. Looking at all
+                        // descendants made a <td> inside any real table turn the whole page into one
+                        // anonymous table row (Wikipedia rendered blank, its columns side by side off-screen).
                         let rec hasTableInternalRowContent (box: MLayoutBox) =
                             box.children
                             |> List.exists (fun child ->
                                 child.style.Display = TableCell
                                 || child.style.Display = TableRow
                                 || child.style.Display = TableRowGroup
-                                || hasTableInternalRowContent child)
+                                || (child.style.Display = Contents && hasTableInternalRowContent child))
 
                         let canSynthesizeAnonymousTableWrapper (box: MLayoutBox) =
                             not (isCollapsed box)
