@@ -37,7 +37,7 @@ verdicts() {
 status=0
 for suite in $SUITES; do
   run 1800 dotnet run --no-build --project app/App.fsproj -- "--$suite" > "$OUT/$suite.plain.log" 2>&1; p=$?
-  JS_GC_STRESS="$INTERVAL" JS_GC_POISON="$POISON" JS_BASELINE_EXEC_TIMEOUT_MS=300000 \
+  JS_GC_VERIFY="${GC_STRESS_VERIFY:-1}" JS_GC_STRESS="$INTERVAL" JS_GC_POISON="$POISON" JS_BASELINE_EXEC_TIMEOUT_MS=300000 \
     run 3000 dotnet run --no-build --project app/App.fsproj -- "--$suite" > "$OUT/$suite.stress.log" 2>&1; s=$?
   verdicts "$OUT/$suite.plain.log" > "$OUT/$suite.plain.verdicts"
   verdicts "$OUT/$suite.stress.log" > "$OUT/$suite.stress.verdicts"

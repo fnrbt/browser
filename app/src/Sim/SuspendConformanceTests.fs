@@ -1727,7 +1727,7 @@ let runAll () : bool =
             | Failure m -> printfn "PROBE error: %s" m
             tryRun restoreScript
             tryRun restoreGpScript
-        printfn "PROBE minor-gcs: %d" (Js.Runtime.Builtins.gcMinorCount())
+        printfn "PROBE minor-gcs: %d full: %d" (Js.Runtime.Builtins.gcMinorCount()) (Js.Runtime.Builtins.gcFullCount())
         System.Console.Out.Flush()
         System.Console.SetError originalStderr
         restoreTier ()

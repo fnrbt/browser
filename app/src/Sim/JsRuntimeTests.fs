@@ -664,10 +664,12 @@ let private testHighOffsetAfterMinorGc () =
     System.Console.Out.Flush()
     try
         Js.Program.ensureJitInitialized() |> ignore
+        // Objects live in old space after a collection; the second old space starts above
+        // 512 MiB with the default heap. A full collection moves everything there.
         let crossesHighOffsetGuard () =
-            int64 (Js.Runtime.Heap.get().FromSpaceBase() - Js.Value.Tagged.heapBase) >= 0x20000000L
-        if crossesHighOffsetGuard() then
-            Js.Compile.Compile.forceMinorGcForTesting() |> ignore
+            Js.Runtime.Context.readCtx64 (int Js.Runtime.Context.ContextOffsets.OldAllocPtr) - int64 Js.Value.Tagged.heapBase >= 0x20000000L
+        if not (crossesHighOffsetGuard()) then
+            Js.Compile.Compile.forceFullCollection() |> ignore
         Js.Program.runPageScriptForEffects """
             globalThis.__highObj = {
                 x: 41,
