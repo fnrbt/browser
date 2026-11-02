@@ -3489,6 +3489,67 @@ let run (argv: string array) =
             if facesRequested > 0 && familiesApplied = 0 then
                 eprintfn "[browse] WARNING: %d webfont face(s) requested but no family applied — screenshot is using fallback fonts" facesRequested
 
+            // BROWSE_GC_CENSUS=<file>: docs/GC-RENDERING-MEASUREMENT.md (measurement hook).
+            match System.Environment.GetEnvironmentVariable "BROWSE_GC_CENSUS" with
+            | null | "" -> ()
+            | censusPath ->
+                let tab = getActiveTab state
+                // BROWSE_GC_CENSUS_LITE=1: a page too big to price the layout cache or to relayout.
+                let lite = System.Environment.GetEnvironmentVariable "BROWSE_GC_CENSUS_LITE" = "1"
+                let rec walkDom (n: Browser.MutableDom.DomNode) (acc: ResizeArray<Browser.MutableDom.DomNode>) =
+                    acc.Add n
+                    for c in n.children do walkDom c acc
+                let nodes = ResizeArray<Browser.MutableDom.DomNode>()
+                tab.DomRoot |> Option.iter (fun r -> walkDom r nodes)
+                let elements = nodes |> Seq.filter (fun n -> match n.kind with Browser.MutableDom.ElementNode _ -> true | _ -> false) |> Seq.toArray
+                let textNodes = nodes |> Seq.filter (fun n -> match n.kind with Browser.MutableDom.TextNode _ -> true | _ -> false) |> Seq.length
+                let rec countBoxes (b: Browser.IncrementalLayout.MLayoutBox) (boxes: int64 ref) (texts: int64 ref) =
+                    boxes.Value <- boxes.Value + 1L
+                    if b.text.IsSome then texts.Value <- texts.Value + 1L
+                    for c in b.children do countBoxes c boxes texts
+                let boxes, texts = ref 0L, ref 0L
+                tab.LayoutRoot |> Option.iter (fun b -> countBoxes b boxes texts)
+                let mutable scrollAt = 0.0
+                let repaintScroll (_: int) =
+                    scrollAt <- (scrollAt + 120.0) % (max 1.0 (tab.ContentHeight - float height))
+                    tab.ContentScrollY.Value <- scrollAt
+                    markContentRepaintDirty tab
+                    paintExistingLayout state height
+                let restyle (count: int) (i: int) =
+                    if elements.Length > 0 then
+                        for k in 0 .. count - 1 do
+                            Browser.MutableDom.markDirty elements.[(i * 7919 + k * 104729) % elements.Length]
+                    tab.ContentDirty <- true
+                    updateContent state width height
+                GcMeasure.VmCensus.report censusPath url
+                    [ "dom", (tab.DomRoot :> obj)
+                      "stylesheet", (tab.Stylesheet :> obj)
+                      "layout", (tab.LayoutRoot :> obj)
+                      "layout-cache", (if lite then null else (tab.LayoutCache :> obj))
+                      "layout-boxmap", (tab.LayoutBoxMap :> obj)
+                      "display-list", (tab.ContentCmds :> obj)
+                      "source-text", ([ tab.CurrentHtml; tab.CurrentCss ] :> obj) ]
+                    [ "dom_nodes", int64 nodes.Count
+                      "elements", int64 elements.Length
+                      "text_nodes", int64 textNodes
+                      "layout_boxes", boxes.Value
+                      "text_boxes", texts.Value
+                      "content_height", int64 tab.ContentHeight ]
+                    [ "index-stylesheet", 3, (fun _ ->
+                        Browser.Cascade.indexStylesheetWithOrigins tab.Stylesheet Browser.Cascade.documentUaRuleCount Browser.Cascade.documentUserRuleCount |> ignore)
+                      "full-relayout", (if lite then 0 elif elements.Length > 5000 then 1 else 3), (fun _ ->
+                        tab.LayoutCache <- Map.empty
+                        tab.ContentDirty <- true
+                        updateContent state width height)
+                      "scroll-repaint", (if lite then 1 else 10), repaintScroll
+                      "restyle-1-node", (if lite then 0 elif elements.Length > 5000 then 1 else 6), restyle 1
+                      "restyle-20-nodes", (if lite then 0 elif elements.Length > 5000 then 1 else 6), restyle 20 ]
+                    (fun () ->
+                        let before = Js.Runtime.Context.readCtx (int Js.Runtime.Context.ContextOffsets.AllocPtr)
+                                     - Js.Runtime.Context.readCtx (int Js.Runtime.Context.ContextOffsets.YoungFromBase)
+                        int64 before, Js.Compile.Compile.forceMinorGcForTesting ())
+                printfn "GC-CENSUS written to %s" censusPath
+
             // Process optional scroll commands
             let mutable scrollSteps = 0
             match argv |> Array.tryFindIndex (fun a -> a = "--scroll") with

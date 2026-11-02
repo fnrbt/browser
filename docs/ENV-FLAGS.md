@@ -62,6 +62,8 @@ Counts on master: 370 names; KEEP-DOC 72, KEEP 178, DELETE 120. Now read: 250.
 | `BROWSER_HTTP_TRACE_LOG` | HttpFetch.fs | KEEP | kept | Log HTTP requests. |
 | `BROWSER_HTTP_TRACE_MODE` | HttpFetch.fs | KEEP | kept | HTTP record/replay mode (docs). |
 | `BROWSER_NAVIGATION_REFERER` | BrowserDomBridge.fs ChromeTests.fs HttpFetch.fs | KEEP | kept | Referer for the initial navigation (tests set it). |
+| `BROWSE_GC_CENSUS` | BrowserApp.fs | KEEP-DOC | kept | `--browse`: census of engine data in VM bytes, allocation per pass (docs/GC-RENDERING-MEASUREMENT.md). |
+| `BROWSE_GC_CENSUS_LITE` | BrowserApp.fs | KEEP-DOC | kept | Census for a page too big to price the layout cache or to relayout. |
 | `BROWSER_TRACE_BROWSE_TIMING` | BrowserApp.fs BrowserDomBridge.fs ImageLoader.fs | KEEP | kept | --browse stage timings (docs). |
 | `BROWSER_TRACE_BUILTIN_PERF` | BrowserDomBridge.fs | DELETE | removed | Per-script builtin perf-counter summary with property-name counters (YouTube perf era). |
 | `BROWSER_TRACE_CMD_STATS` | BrowserApp.fs | KEEP | kept | Paint command statistics. |
@@ -308,6 +310,7 @@ Counts on master: 370 names; KEEP-DOC 72, KEEP 178, DELETE 120. Now read: 250.
 | `JS_GC_FAULT_LIB` | Heap.fs | KEEP-DOC | kept | Fault handler library for GC trap mode (tools/gc-trap.sh). |
 | `JS_GC_HEAPNODE_REFS` | LowCodeGen.fs | KEEP-DOC | kept | GC rule switch (CLAUDE.md). |
 | `JS_GC_KNOWNREFS` | LowCodeGen.fs | KEEP-DOC | kept | GC rule switch (CLAUDE.md). |
+| `JS_GC_PAUSE_LOG` | Builtins.fs Heap.fs | KEEP-DOC | kept | `<file>[,young=<MB>]`: per-collection phase timings as TSV; `young` runs the dormant promotion path (docs/GC-RENDERING-MEASUREMENT.md). |
 | `JS_GC_POISON` | Builtins.fs Heap.fs | KEEP-DOC | kept | Poison / protect the evacuated semispace (CLAUDE.md, gates). |
 | `JS_GC_RAWINT` | LowCodeGen.fs | KEEP-DOC | kept | GC rule switch (CLAUDE.md). |
 | `JS_GC_RAWPTR_LINT` | LowCodeGen.fs | KEEP-DOC | kept | Raw-pointer / unrooted lint (CLAUDE.md). |

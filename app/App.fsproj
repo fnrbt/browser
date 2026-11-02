@@ -30,6 +30,7 @@
     <!-- Browser DOM/JS bridge -->
     <Compile Include="src/BrowserDomBridge.fs" />
     <!-- Main browser application -->
+    <Compile Include="../experiments/gc-measure/VmCensus.fs" />
     <Compile Include="src/BrowserApp.fs" />
     <!-- DOM fixture tests (needs BrowserApp helpers) -->
     <Compile Include="src/Sim/DomFixtureTests.fs" />

@@ -1,0 +1,42 @@
+heavy: waiting for a slot and 10 GiB (have 18 GiB): experiments/gc-measure/run-matrix.sh /tmp/claude-1000/-home-dave-Dev-browser/10b1340c-0c84-47d1-95fc-eb29f0e0a758/scratchpad/matrix 5
+heavy: slot 0, 19 GiB available: experiments/gc-measure/run-matrix.sh /tmp/claude-1000/-home-dave-Dev-browser/10b1340c-0c84-47d1-95fc-eb29f0e0a758/scratchpad/matrix 5
+copier-text1 run 1 exit=0 elapsedMs=154339.471 checksum=1514932502975  04:35:48
+copier-text1 run 2 exit=0 elapsedMs=154483.310 checksum=1514932502975  04:40:02
+copier-text1 run 3 exit=0 elapsedMs=152763.589 checksum=1514932502975  04:44:17
+copier-text1 run 4 exit=0 elapsedMs=153399.263 checksum=1514932502975  04:48:39
+copier-text1 run 5 exit=0 elapsedMs=153174.090 checksum=1514932502975  04:52:55
+copier-text0 run 1 exit=0 elapsedMs=160654.468 checksum=1631231131587  04:57:09
+copier-text0 run 2 exit=0 elapsedMs=162612.979 checksum=1631231131587  05:01:26
+copier-text0 run 3 exit=0 elapsedMs=161207.062 checksum=1631231131587  05:05:49
+copier-text0 run 4 exit=0 elapsedMs=164236.472 checksum=1631231131587  05:10:08
+copier-text0 run 5 exit=0 elapsedMs=161985.397 checksum=1631231131587  05:14:27
+copier-text8 run 1 exit=0 elapsedMs=103908.102 checksum=1183030222809  05:17:53
+copier-text8 run 2 exit=0 elapsedMs=103430.041 checksum=1183030222809  05:21:25
+copier-text8 run 3 exit=0 elapsedMs=101389.647 checksum=1183030222809  05:24:52
+copier-text8 run 4 exit=0 elapsedMs=101945.166 checksum=1183030222809  05:28:17
+copier-text8 run 5 exit=0 elapsedMs=105135.033 checksum=1183030222809  05:32:01
+copier-int64 run 1 exit=0 elapsedMs=80092.391 checksum=2514927506560  05:35:06
+copier-int64 run 2 exit=0 elapsedMs=78312.367 checksum=2514927506560  05:38:01
+copier-int64 run 3 exit=0 elapsedMs=80378.913 checksum=2514927506560  05:41:05
+copier-int64 run 4 exit=0 elapsedMs=80092.773 checksum=2514927506560  05:44:04
+copier-int64 run 5 exit=0 elapsedMs=80415.111 checksum=2514927506560  05:47:03
+gen-young16 run 1 exit=0 elapsedMs=19822.163 checksum=2514927506560  05:49:02
+gen-young16 run 2 exit=0 elapsedMs=22947.819 checksum=2514927506560  05:51:06
+gen-young16 run 3 exit=0 elapsedMs=20316.278 checksum=2514927506560  05:53:11
+gen-young16 run 4 exit=0 elapsedMs=20482.613 checksum=2514927506560  05:55:11
+gen-young16 run 5 exit=0 elapsedMs=19590.953 checksum=2514927506560  05:57:09
+experiments/gc-measure/run-matrix.sh: line 13: 2726537 Segmentation fault         (core dumped) JS_HEAP_SIZE_MB=$heap JS_GC_STRESS=$stress JS_GC_PAUSE_LOG=$log.tsv$young timeout 900 dotnet "$DLL" --benchmark-fsharp-layout-entry-many gcGraphBench "$n" "$SRC" > "$log.log" 2>&1
+gen-young4 run 1 exit=139  05:59:00
+experiments/gc-measure/run-matrix.sh: line 13: 2733667 Segmentation fault         (core dumped) JS_HEAP_SIZE_MB=$heap JS_GC_STRESS=$stress JS_GC_PAUSE_LOG=$log.tsv$young timeout 900 dotnet "$DLL" --benchmark-fsharp-layout-entry-many gcGraphBench "$n" "$SRC" > "$log.log" 2>&1
+gen-young4 run 2 exit=139  06:00:47
+experiments/gc-measure/run-matrix.sh: line 13: 2738676 Segmentation fault         (core dumped) JS_HEAP_SIZE_MB=$heap JS_GC_STRESS=$stress JS_GC_PAUSE_LOG=$log.tsv$young timeout 900 dotnet "$DLL" --benchmark-fsharp-layout-entry-many gcGraphBench "$n" "$SRC" > "$log.log" 2>&1
+gen-young4 run 3 exit=139  06:02:37
+experiments/gc-measure/run-matrix.sh: line 13: 2755468 Segmentation fault         (core dumped) JS_HEAP_SIZE_MB=$heap JS_GC_STRESS=$stress JS_GC_PAUSE_LOG=$log.tsv$young timeout 900 dotnet "$DLL" --benchmark-fsharp-layout-entry-many gcGraphBench "$n" "$SRC" > "$log.log" 2>&1
+gen-young4 run 4 exit=139  06:04:28
+experiments/gc-measure/run-matrix.sh: line 13: 2762283 Segmentation fault         (core dumped) JS_HEAP_SIZE_MB=$heap JS_GC_STRESS=$stress JS_GC_PAUSE_LOG=$log.tsv$young timeout 900 dotnet "$DLL" --benchmark-fsharp-layout-entry-many gcGraphBench "$n" "$SRC" > "$log.log" 2>&1
+gen-young4 run 5 exit=139  06:06:12
+gen-young64 run 1 exit=0 elapsedMs=18007.784 checksum=2514927506560  06:08:04
+gen-young64 run 2 exit=0 elapsedMs=18750.376 checksum=2514927506560  06:10:03
+gen-young64 run 3 exit=0 elapsedMs=20635.730 checksum=2514927506560  06:12:10
+gen-young64 run 4 exit=0 elapsedMs=18219.507 checksum=2514927506560  06:14:20
+gen-young64 run 5 exit=0 elapsedMs=19972.848 checksum=2514927506560  06:16:26

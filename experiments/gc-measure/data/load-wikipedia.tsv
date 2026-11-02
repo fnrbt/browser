@@ -1,0 +1,2 @@
+index	t_roots_us	t_copy_us	t_weak_us	t_ic_us	t_cards_us	t_tail_us	total_us	cpu_us	from_used	live	dirty_cards	old_used	t_entry_ns
+0	555.5	589.8	87.6	2.2	0.5	0.4	1235.9	1234.8	302472	152456	0	0	158807584161926

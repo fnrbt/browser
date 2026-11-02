@@ -1,0 +1,296 @@
+# Can the JS collector carry the rendering engine?
+
+Roadmap step 1 of `docs/ARCHITECTURE-BOUNDARY.md`. Measured 2026-11-02 on branch `gc-pause-measure`, on a shared
+10-core machine with 25 GiB of memory.
+
+## Result
+
+**No, not as a two-space copier.** It costs about 3 ms per MiB of live data, so a 16 ms frame holds 5 MiB of live data
+at most, and a 4 ms share of a frame holds 1.2 MiB. A long Wikipedia article needs 17 to 271 MiB, depending on how lean
+the engine's records become. A tuned copier would still take 1 ms/MiB.
+
+**Recommendation: option (b), a nursery plus an old space, before DOM, style and layout move (roadmap step 5).** The
+collector's dormant promotion path already gives 0.33 ms median nursery pauses with 500 MiB in old space, and it runs the
+same graph 14 times faster overall. It is not ready to ship: it crashes with a 4 MB nursery (5 of 5 runs), and its dirty
+card scan walks the old space linearly. Details under [Recommendation](#recommendation).
+
+Two engine problems must be fixed before the move as well, whatever the collector: live data is 7 to 15 times what lean
+records would need, and every layout pass reallocates everything.
+
+## Method
+
+| Part | How |
+|---|---|
+| Pause times | `JS_GC_PAUSE_LOG=<file>[,young=<MB>]` in `gc_collect_minor`. Clock stamps at each phase end, from a raw `clock_gettime` system call (`gc_clock`). One load per site when off. |
+| Object graph | **FCS path**, not JS objects: `experiments/gc-measure/FSharpGcGraphBench.fs`. Packed records with root masks, cons cells, options and JS strings, in the shapes of the DOM, style and layout records. Maps are written as the sorted pair lists the VM's `Map` is. |
+| Graph integrity | A checksum over the whole graph after the last collection. It was identical in all runs of a configuration, and identical between the copier and the promoting collector at 20 frames. |
+| Collection frequency | `JS_GC_STRESS` sets the bytes between collections (16 and 64 MiB tested; pause does not depend on it). |
+| Churn | Per round, 200,000 short-lived layout records, plus one mutated node spread across the heap. |
+| Real pages | `BROWSE_GC_CENSUS` on `--browse`, .NET build. `experiments/gc-measure/VmCensus.fs` walks the live .NET objects by reflection and prices each one at its FCS layout. |
+| Allocation | .NET bytes on the engine thread for one pass (`GC.GetAllocatedBytesForCurrentThread`). |
+
+Pause results are 5 runs per configuration, median over all collections in a bin, plus the worst. Wall and thread CPU
+time agree within about 1%, so machine noise is small; run-to-run spread of the top-bin median was under 2% (3.8% for one
+text-heavy configuration).
+
+The VM prices are a **model**: 8 bytes header plus 4 per slot (float and int64 take 2 slots), 16 per cons or `Some`, 32 per
+`Map` entry, 4 + 2 per UTF-16 unit for strings. Immediates cost nothing. Objects are counted once, by identity. No real
+page has run through the FCS build yet.
+
+### Reproduce
+
+Everything goes through `tools/heavy.sh`, in the background.
+
+```
+tools/heavy.sh -m 8 dotnet build app/App.fsproj
+tools/heavy.sh -m 8 dotnet build experiments/fcs-renderer/FSharpLayoutCompiler/FSharpLayoutCompiler.fsproj
+python3 experiments/gc-measure/gen-spec-page.py 5000 /tmp/spec.html
+tools/heavy.sh -t 3000 -m 16 experiments/gc-measure/run-census.sh /tmp/gc-data /tmp/spec.html
+tools/heavy.sh -t 10000 -m 8 experiments/gc-measure/run-matrix.sh /tmp/gc-matrix 5     # about 2 hours
+python3 experiments/gc-measure/analyze.py /tmp/gc-matrix copier-text1 copier-text0 copier-text8 copier-int64 gen-young16 gen-young64
+gcc -O2 -o /tmp/copier experiments/gc-measure/copier.c && tools/heavy.sh -m 4 /tmp/copier 100 6
+```
+
+Raw data is in `experiments/gc-measure/data/`: censuses, `matrix-tables.txt`, `matrix-runs.txt`, `pause-logs.tar.xz`.
+
+## 1. Data volume
+
+Counts are real; bytes are modelled in MiB. "VM" is everything the engine holds on the proposed heap: DOM, style sheet,
+layout tree, layout cache and box map. "Lean" drops the layout cache and the computed-style Maps from layout, which is
+roughly what packed style records would leave.
+
+| Page | DOM nodes | Elements | Text nodes | Layout boxes | Text boxes | Distinct `Style` | VM | Lean | VM bytes per DOM node | Lean |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| lobste.rs | 2,207 | 833 | 1,374 | 1,481 | 847 | 132 | 8.9 | 1.1 | 4,232 | 509 |
+| react.dev | 2,580 | 1,844 | 711 | 3,683 | 2,337 | 453 | 20.8 | 3.0 | 8,441 | 1,225 |
+| Wikipedia, World War II | 32,805 | 16,865 | 15,922 | 44,952 | 33,596 | 1,644 | 270.6 | 17.5 | 8,650 | 560 |
+| Synthetic spec, 13.8 MB | 590,610 | 277,548 | 313,062 | 2,933,331 | 2,683,213 | 39,971 | 761 or more | 445 | 1,351 or more | 790 |
+
+The spec row leaves out the layout cache, because pricing it ran out of memory at a 14 GiB cap. With Wikipedia's ratio of
+cache to layout it would add about 1.2 GiB.
+
+Text runs: `InlineBox.TextRun` is not retained. It survives as the text boxes above, and as glyph runs in the display list
+(1.4 million `DrawGlyphs` on the spec page). The display list is priced separately because it leaves the VM: 0.2, 1.0 and
+573 MiB on lobste.rs, react.dev and spec. Wikipedia's priced at 0.0 in both census runs; I did not find out why, so
+ignore that figure.
+
+Where the bytes go:
+
+- **`Map` entries dominate.** On Wikipedia 6.5 million entries take 208.6 of 288 MB (model bytes before the off-VM roots
+  are removed). Every box carries its computed style as a `Map<string, Value>`.
+- **The layout cache holds about 15 times the tree.** lobste.rs: 14,977 `MLayoutBox` for 1,481 in the tree. Wikipedia:
+  682,132 for 44,952.
+- **The DOM itself is small**: 9.1 MiB on Wikipedia, 3% of the VM total.
+- **JS is small on these pages**: 0.13 MiB live on lobste.rs, 1.2 on react.dev, 0.15 on Wikipedia. It allocated 0.3 to
+  4 MB during the load. JS-heavy applications were not measured.
+
+## 2. Collection cost
+
+### Pause against live set: the current copier
+
+Median of 5 runs, milliseconds. Every collection in every bin exceeded both 4 ms and 16 ms.
+
+| Live MiB | p50 | p95 | Worst | ms/MiB |
+|---:|---:|---:|---:|---:|
+| 10 | 30.7 | 40.0 | 62.9 | 2.98 |
+| 51 | 152.8 | 182.3 | 259.9 | 2.99 |
+| 102 | 309.5 | 367.9 | 510.9 | 3.03 |
+| 204 | 614.1 | 772.3 | 861.7 | 3.01 |
+| 510 | 1,502.5 | 1,566.9 | 1,633.7 | 2.94 |
+
+It is linear: **pause = 0.3 ms + about 3 ms/MiB.**
+
+| Effect | Measured |
+|---|---|
+| Records only, short ids as text | 3.16 ms/MiB (1,608 ms at 510 MiB) |
+| Default text, 62 characters per node | 2.95 ms/MiB |
+| Text-heavy, about 500 characters per node | 1.98 ms/MiB |
+| 64 MiB between collections instead of 16 | Same (1,520 ms at 510 MiB) |
+| First touch of to-space | Twice the warm pause (61.8 against about 31 ms at 10 MiB, page faults) |
+| Empty heap | 0.3 ms: roots, nearly all the shape table |
+| Real pages, forced collection | Roots 0.55 ms (lobste.rs) and 1.16 ms (react.dev); weak table 0.09 to 0.15; inline caches 0.2 on react.dev |
+| Hand-written C copier, same kind of mix, -O2 (`copier.c`) | 1.0 ms/MiB at 100 and 500 MiB, 0.4 at 10. A bound for tuning, not this project's code |
+
+The collector is compiled through QuoteLang and is 3 times slower than the C reference. Tuning is worthwhile but
+cannot change the conclusion.
+
+### Card table
+
+The table exists but does nothing in this configuration. The old generation is empty (the heap is split into two
+semispaces), so barriers filter every store and `dirty_cards` stayed 0 in copier runs. Card cost today is the barrier's
+range check, which I did not measure separately.
+
+With the promotion path on, across 5 runs of each nursery size:
+
+| Item | Measured |
+|---|---|
+| Clearing cards | p50 0.5 µs, worst 3.5 ms (a dirty range of about 400,000 cards) |
+| Dirty scan | **Linear in the old generation up to the highest dirty card.** There is no table of object starts, so one dirty card costs a walk of every older object |
+| Dirty scan, one dirty card, 500 MiB old, 64 MiB nursery | 51 ms median |
+| Dirty scan, 500 MiB old, 16 MiB nursery | p99 136 ms, worst 149 ms |
+
+### How often collections occur
+
+Bytes per pass on .NET. VM figures assume half the .NET size, because references are 4 bytes instead of 8 and headers
+are 8 instead of 16; that factor is derived from the layouts, not measured.
+
+| Pass | lobste.rs | react.dev | Wikipedia |
+|---|---:|---:|---:|
+| Full relayout, MB | 522 | 27,322 | 50,306 |
+| Restyle 1 node, MB | 522 | 27,194 | 47,632 |
+| Restyle 20 nodes, MB | 522 | 27,194 | 47,632 |
+| Repaint on scroll, MB | 9.2 | 717 | 3,695 |
+| Time of one relayout on .NET, ms | 524 | 32,849 | 68,684 |
+| Time of one repaint on .NET, ms | 11 | 575 | 3,223 |
+
+Repetitions: 3 relayouts, 6 of each restyle, 10 repaints in one process. Spec page: one repaint, 23.8 GB and 30.6 s.
+
+- **Plain scrolling allocates next to nothing.** It only changes a transform; only pages with sticky elements or fixed
+  backgrounds repaint.
+- **The incremental layout cache never hits in the app.** The layout profile shows `cacheHits=0` with `layoutCacheIn=1779`,
+  so restyling one node costs a full layout. Style takes 450 of 524 ms on lobste.rs. This is why the first two rows match.
+  The cause is not investigated here.
+- **No page used a real animation.** Restyle passes stand in for animation frames, and they are not representative
+  until the cache works.
+
+## 3. Frame budget
+
+The copier, with the default 512 MiB semispace. Pause comes from the linear fit, scaled to each page's live set; collections
+per pass come from the VM allocation above.
+
+| Page | Live MiB | Pause | Collections per relayout | GC per relayout | Repaint: frames between collections |
+|---|---:|---:|---:|---:|---:|
+| lobste.rs | 8.9 | 27 ms | 0.5 | 13 ms | 114 |
+| react.dev | 20.8 | 63 ms | 27 | 1.7 s | 1.4 |
+| Wikipedia | 270.6 | 812 ms | 100 | 81 s | 0.14 (7 per frame) |
+| Spec | 761 or more | 2.3 s or more | - | - | **Does not fit** |
+
+The spec page's live data exceeds the 512 MiB semispace, so it ends the process (`FATAL: JS heap out of memory`). The heap
+size is an `int`, which caps a semispace near 1 GiB; with the layout cache spec data cannot fit in that either.
+
+If the records were lean, with no other change:
+
+| Page | Lean MiB | Copier today | C-quality copier |
+|---|---:|---:|---:|
+| lobste.rs | 1.1 | 3.6 ms | about 1 ms |
+| react.dev | 3.0 | 9 ms | about 3 ms |
+| Wikipedia | 17.5 | 53 ms | about 17 ms |
+| Spec | 445 | 1.3 s | about 445 ms |
+
+**Largest acceptable live set with the copier: 5 MiB to use a whole 16 ms frame, 1.2 MiB to stay within a 4 ms share.**
+The 4 ms share is my choice of "acceptable", since layout and paint need the rest of the frame. No page in the test set
+qualifies today. Only lobste.rs would after slimming, and only if JS stays near zero.
+
+## 4. Options
+
+Pause figures are measured unless marked as estimates. Effort figures are my judgement, not measurements.
+
+| | Pause | Cost in this codebase | Risk |
+|---|---|---|---|
+| **(a) Keep the copier** | 3 ms/MiB; 1 ms/MiB if tuned to the C reference. Wikipedia lean 17 ms at best; spec 445 ms | Lowest: days to weeks of collector tuning | Low risk, but it does not reach the budget on large pages |
+| **(b) Nursery + old space** | Churn: **0.33 ms p50 at 500 MiB old**, unchanged from 10 MiB. Promotion 2.2 ms/MiB of survivors. Full old collection: copier cost, 3 ms/MiB, unless made incremental | Medium: see below | Medium: barrier coverage is unproven, and a crash exists |
+| **(c) Non-moving old space** | Same nursery as (b). Old marking estimated around 1 ms/MiB, not measured; incremental marking could bound it | Highest: free-list allocation, a sweeper, fragmentation, a new marking barrier if incremental, and a different promotion path | High. It gives up the "everything moves" model that the rooting rules and gates are built on |
+| **(d) Arena for layout data** | Removes layout from tracing. Wikipedia lean keeps 10 MiB of DOM and style: 30 ms under the copier, so not enough alone. Largest gain is avoiding promotion of replaced trees | High: layout is ordinary F#, so the compiler needs an allocation context and an escape check, and references out of the arena must stay valid | High: a reference escaping a reset arena corrupts memory, and nothing checks for it today |
+
+### What (b) needs here
+
+Rooting rules do not change: young objects still move and every root is still found the same way.
+
+| Work | Why |
+|---|---|
+| Find and fix the 4 MB nursery crash, then gate on it | See below |
+| Object-start table for cards | The linear dirty scan costs up to 149 ms |
+| Old-space collection | The old space is never collected today. Start with the existing copy, at idle or on navigation |
+| Stop clearing every inline cache per collection | Frequent nursery collections would keep ICs cold. Refill cost is not measured |
+| Runtime image layout | A snapshot holds the default layout, so these runs needed `JS_SNAPSHOT_AUTO=0`, about 95 s of start-up |
+| Heap sizing | The heap size is an `int`; the spec page needs more |
+| Side tables | The dyn-prop table and shape table are scanned at each collection. 0.28 ms per nursery collection is acceptable; they should not grow |
+
+### Measured promotion path
+
+`JS_GC_PAUSE_LOG=<file>,young=<MB>` makes the existing path run: all survivors promote at first copy, and the old space is
+never collected. Median of 5 runs.
+
+| Nursery | Old MiB | Churn p50 | Churn p95 | Churn p99 | Worst churn | Promoting p50 | Worst promoting |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| 16 MiB | 10 | 0.33 | 0.43 | 0.52 | 3.41 | | |
+| 16 MiB | 104 | 0.34 | 20.0 | 24.8 | 35.4 | | |
+| 16 MiB | 515 | 0.33 | 109.4 | 136.2 | 149.4 | 130 ms for 13.8 MiB | 268 ms |
+| 64 MiB | 515 | 51.3 | 125.1 | 134.9 | 178.6 | 370 ms for 51.3 MiB | 561 ms |
+
+- Pauses above the p50 come from the linear dirty scan. Each churn round dirties one node.
+- Pure promotion is 2.2 ms/MiB (the first 20.6 MiB promoted in 44.8 ms, when the old space is still small). The 8 to 10
+  ms/MiB of the "promoting" column includes the scan, because appending to the graph's array dirties a card at the end of old space.
+- The 16 MiB nursery beats 64 MiB here because fewer of its collections find a dirty card, so most skip the scan.
+- Total run: 20 s against 80 s for the 64 MiB copier and 153 s for the 16 MiB copier at half the frames, about **14 times
+  faster** at equal frames in the pilot (19 s against 276 s).
+
+**Open bug.** `young=4` crashes in 5 of 5 runs. Under `JS_GC_POISON=2` the fault is a read in `blockChecksum` through a
+reference left pointing into the evacuated nursery, from an object in old space. So an old-to-young store went unrecorded,
+or a dirty object was not rescanned. The F# field store does have its barrier; the root cause is not found. The 16 and 64 MiB
+runs passing is not proof of safety, since they make fewer collections while a block is built.
+
+### A warning about (b) on the current engine
+
+The churn scenario has low survival. A relayout that replaces the tree does not: the new tree survives the nursery and
+promotes, and the old one becomes garbage in old space. With 92 MiB of layout tree on Wikipedia, that is 200 ms of promotion
+per relayout, and regular old-space collections. So (b) depends on working incremental layout and lean records.
+
+### Off-heap text and images
+
+| Measure | lobste.rs | react.dev | Wikipedia | Spec |
+|---|---:|---:|---:|---:|
+| Strings, MiB | 0.25 | 0.94 | 5.1 | 55 |
+| Share of VM data | 3% | 5% | 2% | 7% |
+| Share of lean data | 23% | 31% | 29% | 12% |
+
+Strings copy at about two-thirds of the record cost per byte, so moving all text off-heap saves at most 20% of a pause on lean
+data, and only under a copier. Under (b), old strings are not copied at all. **Text can stay on the heap for now.** It has
+a real cost elsewhere: JS strings and DOM text would need a shared representation off-heap. Image and font bytes must stay off-heap, as
+`docs/ARCHITECTURE-BOUNDARY.md` already says; the census confirms that decoded font tables otherwise appear in the graph
+(3.0 MB of byte arrays on lobste.rs before they were excluded).
+
+## Recommendation
+
+**Build option (b) before DOM, style and layout move. Keep the copying old space for now, and leave (c) and (d) out.**
+
+It must come first because the move would put 20 to 800 MiB behind a collector whose pause is 60 ms to 2.4 s, and it cannot
+fit the largest case at all. Step 5 of the roadmap should depend on these exit conditions:
+
+1. The promotion path passes with 4 MiB and 1 MiB nurseries, the conformance gate, and stress under promotion.
+2. Dirty scan cost depends on dirty cards, not old-space size: under 1 ms with 500 MiB old.
+3. Churn p99 is under 4 ms at 500 MiB old.
+4. The engine fixes below are done, so survivors per frame are small.
+
+Engine work that is required whichever collector is used, and can start now under the rules in
+`docs/ARCHITECTURE-BOUNDARY.md`:
+
+1. Make the incremental layout cache hit in the app path.
+2. Stop the cache holding 15 times the tree.
+3. Replace per-box computed `Map`s with shared packed records.
+
+Revisit (d) if promotion stays above about 1.6 MiB per frame, which is the survivor volume a 4 ms pause allows at 2.2 ms/MiB.
+Revisit (c) if old-space collections at idle prove too long or too frequent.
+
+## What could not be measured
+
+- **A real page through the FCS build.** It doesn't run yet, so all VM bytes are a model, and the 0.5 allocation factor is
+  derived from layouts.
+- **FCS allocation behaviour.** The .NET numbers contain all of today's inefficiencies, which the destination should not keep.
+- **Real animation or JS-heavy pages.** No CSS animation scenario; no application-scale JS heap. JS live sets here are at
+  most 1.2 MiB and any real one adds directly.
+- **Lean allocation rates.** The lean sizes are computed by subtraction. No engine with these fixes exists.
+- **Spec page**: layout cache size and relayout cost. Census limited by memory.
+- **Page repetition.** Each census ran once per page. lobste.rs and Wikipedia were also run a second time, with the same
+  allocation and similar times. Pass timings are repetitions in one process, not 5 separate runs: the 5-run rule was applied to the
+  pause matrix and not to the censuses.
+- **Costs of (b) on the mutator**: the barrier's cost per store and the inline-cache refill cost after each collection.
+- **Old-space collection, (c) and (d).** Neither exists. Their figures are estimates.
+- **Root cause of the 4 MiB crash.**
+- **Real pause data during page load.** At 512 MiB per semispace no natural collection occurred on these pages; the only
+  collection was the forced one at the end.
+
+Status of the checks on this branch, with the hook off: `--test` sim 259/262, chrome 51/51, dom-fixture 10/13, storage 44/44,
+jsruntime 434/436 (the known failures, exit 1); conformance total=857 pass=813 xfail=44, exit 0. Not run: GC stress gates, the
+small-heap gate, HL tier conformance, the FCS sweep. The conformance summary printed `accessor-setter overflow=0`, where CLAUDE.md
+says 2; this change does not touch that table, and it was not compared with master.
