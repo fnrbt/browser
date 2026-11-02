@@ -1,0 +1,1 @@
+var pad='x'; for (var i=0;i<11;i++) pad=pad+pad; var r=[]; var keep=null; for (var i=0;i<3000;i++){ var re=new RegExp('a'+i); re.big=pad+i; keep=re } r.push(keep.big.length); var a=new RegExp('zz'); var b=new RegExp('zz'); a.p=1; r.push(b.p===undefined); log(r.join(':'))

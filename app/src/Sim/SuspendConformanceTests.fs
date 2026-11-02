@@ -866,6 +866,14 @@ let cases : Case list =
     c "gc-stress" "map-with-string-keys-then-pushes" """var m=new Map(); for(var i=0;i<40;i=i+1){ m.set('s'+i,i) } gc(); var junk=[]; for(var i=0;i<4096;i=i+1) junk.push({v:i}); log(junk.length+':'+m.get('s39')+':'+m.size)""" "4096:39:40"
     // The string literal ")" was held as a raw address across the to_string and
     // concat calls and turned into a reference only afterwards.
+    // Own storage instead of the process-wide tables: a RegExp's expandos (its expando
+    // slot), the index tables of a Map / Set with 8 keys or more (the table's dyn map), a
+    // dyn map that grows across collections (a checked allocation in objDictInsert), and
+    // a symbol as a key (its id, not its address: the collector moves the symbol).
+    c "gc-stress" "regexp-expandos-across-collections" """var res=[]; for(var i=0;i<200;i++){ var r=new RegExp('a'+i); r.tag={i:i}; r.name2='n'+i; res.push(r) } var bad=0; for(var k=0;k<200;k++){ if(res[k].tag.i!==k||res[k].name2!=='n'+k) bad++ } var a=new RegExp('zz'); var b=new RegExp('zz'); a.p=1; res[0].lastIndex=3; log(bad+':'+(b.p===undefined)+':'+res[0].lastIndex+':'+res[3].test('a3'))""" "0:true:3:true"
+    c "gc-stress" "map-and-set-index-tables-across-collections" """var m=new Map(); var s=new Set(); var ks=[]; for(var i=0;i<300;i++){ var o={i:i}; ks.push(o); m.set('s'+i,i); m.set(o,i); s.add('t'+i); s.add(o) } var bad=0; for(var j=0;j<300;j++){ if(m.get('s'+j)!==j||m.get(ks[j])!==j||!s.has('t'+j)||!s.has(ks[j])) bad++ } m.delete('s5'); log(bad+':'+m.size+':'+s.size+':'+m.has('s5')+':'+m.has('__proto__'))""" "0:599:600:false:false"
+    c "gc-stress" "object-dictionary-grows-across-collections" """var o={}; for(var i=0;i<2000;i++){ o['k'+i]={v:i} } var bad=0; for(var j=0;j<2000;j++){ if(o['k'+j].v!==j) bad++ } var ks=Object.keys(o); log(bad+':'+ks.length+':'+ks[0]+':'+ks[1999])""" "0:2000:k0:k1999"
+    c "gc-stress" "symbol-keys-across-collections" """var o={}; var ss=[]; for(var i=0;i<300;i++){ var y=Symbol('s'+i); ss.push(y); o[y]=i } var g=[]; for(var k=0;k<3000;k++){ g=['k'+k] } var c=0; for(var j=0;j<300;j++){ if(o[ss[j]]===j) c++ } log(c+':'+Object.getOwnPropertySymbols(o).length+':'+Object.keys(o).length)""" "300:300:0"
     c "gc-stress" "symbol-tostring-literal-across-a-call" """var s=[]; for(var i=0;i<600;i++){ s.push(Symbol('d'+i).toString()) } var bad=0; for(var k=0;k<600;k++){ if(s[k]!=='Symbol(d'+k+')') bad++ } log(s[0]+s[599]+':'+bad)""" "Symbol(d0)Symbol(d599):0"
     // The generic computed get / set / delete words called obj_get_by_val / obj_set_by_val
     // with no root frame.
@@ -1806,10 +1814,9 @@ let runAll () : bool =
     // How hard the run exercised the collector (JS_B4_SUSPEND_GC_STRESS=1 forces one
     // collection at every suspend and every resume).
     printfn " minor collections during the run: %d" (Js.Runtime.Builtins.gcMinorCount() - gcCountAtStart)
-    // Entries of the two process-wide side tables at the end of the run (their entries
-    // are GC roots that nothing removes: an ordinary object must not need them).
-    printfn " side tables at the end: accessor-setter overflow=%d dyn-prop=%d"
+    // Entries of the process-wide accessor-setter overflow table at the end of the run
+    // (they are GC roots that nothing removes: an ordinary object must not need them).
+    printfn " side tables at the end: accessor-setter overflow=%d"
         (Js.Runtime.Context.readCtx64 (int Js.Runtime.Context.ContextOffsets.AccessorSetterOverflowCount))
-        (Js.Runtime.Context.readCtx64 (int Js.Runtime.Context.ContextOffsets.DynPropCount))
     printfn "=========================================="
     unexpected = 0 && fail = 0
