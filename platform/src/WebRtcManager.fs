@@ -336,7 +336,7 @@ let private handleSrtpPacket (pc: PeerConnection) (data: byte array) =
                     Platform.AudioPlayback.writePcm pc.AudioPlayback pcmBuf (samples * 2)
 
         elif isVideo then
-            // Lazy-init vid-decoder session
+            // Lazy-init the video session
             if pc.VideoSessionId = 0 then
                 pc.VideoSessionId <- 9000 + pc.Id
                 Platform.VideoDecode.openVideoWebRtc pc.VideoSessionId pc.VideoNodeId
@@ -378,7 +378,7 @@ let private handleSrtpPacket (pc: PeerConnection) (data: byte array) =
                         let isKf = annexB.Length > 4 && (annexB.[4] &&& 0x1Fuy) = 5uy
                         if n % 100 = 0 || isKf then
                             eprintfn "[WebRTC] H.264 frame %d bytes kf=%b ts=%d" annexB.Length isKf rtpPacket.Header.Timestamp
-                        // Feed to vid-decoder asynchronously to not block the rx loop
+                        // Feed to the video session asynchronously to not block the rx loop
                         let sid = pc.VideoSessionId
                         let ts = rtpPacket.Header.Timestamp
                         if n <= 3 then eprintfn "[WebRTC] queueing H264 frame %d bytes to session %d" annexB.Length sid
@@ -489,7 +489,7 @@ let private startConnection (pc: PeerConnection) =
     if pc.WantMedia then
         try pc.AudioDecoder <- Platform.OpusCodec.createDecoder() with _ -> ()
         try pc.AudioPlayback <- Platform.AudioPlayback.openPlayback() with _ -> ()
-        // Video: use existing vid-decoder subprocess via IVF streaming
+        // Video: a VideoDecode session for the remote track (no decoder yet: frames are dropped)
         pc.VideoSessionId <- 9000 + pc.Id  // unique session ID in VideoDecode space
         Platform.VideoDecode.openVideoWebRtc pc.VideoSessionId pc.VideoNodeId
         pc.Vp8Depkt <- Some (Sfu.Protocols.Rtp.Vp8Depacketizer())

@@ -200,3 +200,5 @@ unicode-char-case	charCaseBench	1	unicode
 unicode-string-case	stringCaseBench	1	unicode
 unicode-string-trim	stringTrimBench	1	unicode
 unicode-ignore-case	ignoreCaseBench	1	unicode
+render:emptyStringMatchBench	emptyStringMatchBench	100	render
+render:emptyStringPatternVariantsBench	emptyStringPatternVariantsBench	100	render

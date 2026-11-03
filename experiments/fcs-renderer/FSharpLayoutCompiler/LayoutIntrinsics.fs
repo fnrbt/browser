@@ -912,6 +912,12 @@ let emitIgnored value body =
 let dwJsNullLit =
     intLit (int64 Js.Value.Tagged.jsNull)
 
+/// An integer literal where a string is expected: the null reference (dwJsNullLit).
+let isNullStringLiteral (expr: HL.Expr) =
+    match expr with
+    | HL.Lit(HL.LInt bits) -> bits = int64 Js.Value.Tagged.jsNull
+    | _ -> false
+
 let dwTaggedInt value =
     tagForHiddenSlot "int64" value
 
@@ -1573,9 +1579,17 @@ and eqExprShapeDriven (left: LoweredExpr) (right: LoweredExpr) =
             HL.IfRawBool(privateOptionSomeTest right.Expr, eqExpr leftValue rightValue, intLit 0L),
             HL.IfRawBool(privateOptionSomeTest right.Expr, intLit 0L, intLit 1L))
     | StringValue, StringValue ->
+        // A null string literal (`Unchecked.defaultof<string>`, `null`) is compared by
+        // reference: `s = null` is `isNull s`. The F# compiler emits exactly that for a pattern
+        // against the empty literal, `match s with "" -> ...`, which it compiles to
+        // `s <> null && s.Length = 0`; str_eq reads its operands as strings and must never see null.
         match tryStringLiteral left.Expr, tryStringLiteral right.Expr with
+        | _ when isNullStringLiteral left.Expr || isNullStringLiteral right.Expr ->
+            HL.Op(ICmp(W64, Eq), [left.Expr; right.Expr])
         | Some leftLiteral, Some rightLiteral ->
             if leftLiteral = rightLiteral then intLit 1L else intLit 0L
+        // Against a non-literal, which may be null at run time: the literal tests reject a
+        // non-string (null) operand, and stringEqualHook checks for one; bare str_eq does not.
         | Some literal, None ->
             match tryStringToLowerInput right.Expr with
             | Some source when useFSharpStringEqLowerLiteralBuiltin() ->
@@ -1583,7 +1597,7 @@ and eqExprShapeDriven (left: LoweredExpr) (right: LoweredExpr) =
             | _ when shouldUseStringEqLiteralBuiltin literal ->
                 stringEqLiteralExpr right.Expr literal
             | _ ->
-                HL.Op(ICmp(W64, Eq), [sharedAbiBuiltin "str_eq" [left.Expr; right.Expr]; intLit 5L])
+                stringEqualHook left.Expr right.Expr
         | None, Some literal ->
             match tryStringToLowerInput left.Expr with
             | Some source when useFSharpStringEqLowerLiteralBuiltin() ->
@@ -1591,9 +1605,9 @@ and eqExprShapeDriven (left: LoweredExpr) (right: LoweredExpr) =
             | _ when shouldUseStringEqLiteralBuiltin literal ->
                 stringEqLiteralExpr left.Expr literal
             | _ ->
-                HL.Op(ICmp(W64, Eq), [sharedAbiBuiltin "str_eq" [left.Expr; right.Expr]; intLit 5L])
+                stringEqualHook left.Expr right.Expr
         | _ ->
-            HL.Op(ICmp(W64, Eq), [sharedAbiBuiltin "str_eq" [left.Expr; right.Expr]; intLit 5L])
+            stringEqualHook left.Expr right.Expr
     | StringValue, _
     | _, StringValue ->
         stringEqualHook left.Expr right.Expr

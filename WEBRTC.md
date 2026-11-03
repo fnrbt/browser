@@ -20,8 +20,8 @@
 │                        │                             │
 │                   UDP socket                         │
 │                                                      │
-│  Video: vid-decoder subprocess (VID_OP_DECODE_RAW)   │
-│         FFmpeg avcodec → BGRA in shared memfd slots  │
+│  Video: VideoDecode session, no decoder: frames are  │
+│         dropped (video is unsupported until VA-API)  │
 │  Audio: PipeWire ◄─► Opus codec (libopus P/Invoke)   │
 └──────────────────────────────────────────────────────┘
 ```
@@ -51,20 +51,13 @@ Generic WebRTC protocol code shared between browser and SFU server:
 | `LiveKitSignaling.fs` | Minimal LiveKit protobuf signaling — JWT token gen (HS256), WS connection, join/offer/answer/trickle/ping-pong message encode/decode |
 | `OpusCodec.fs` | P/Invoke wrapper for libopus.so.0 (48kHz stereo decode) |
 | `AudioPlayback.fs` | P/Invoke wrapper for libpulse-simple.so.0 (PulseAudio output) |
-| `VideoDecode.fs` | Extended with `VID_OP_DECODE_RAW` — sends raw H.264/VP8 frames to vid-decoder subprocess for direct avcodec decode (no container demux) |
+| `VideoDecode.fs` | Video sessions without a decoder: `feedWebRtcFrame` counts and drops the depacketized H.264/VP8 frames. The vid-decoder subprocess that decoded them was removed on 2026-11-03 (video is unsupported until a VA-API decoder) |
 
 ### Browser app (`app/src/`)
 
 | File | Purpose |
 |---|---|
 | `BrowserDomBridge.fs` | WebRTC builtins ($bc_rtc_*), JS prelude (RTCPeerConnection, RTCDataChannel, RTCSessionDescription, RTCIceCandidate, MediaStream, MediaStreamTrack), LiveKit join builtin ($bc_rtc_lk_join), event sweep + __Tick dispatch |
-
-### Vid-decoder subprocess (`decoder/vid-decoder/`)
-
-| File | Purpose |
-|---|---|
-| `protocol.h` | Added `VID_OP_DECODE_RAW` (op=5) — raw frame decode without container demux |
-| `main.zig` | Added DECODE_RAW handler: lazy-init avcodec by codec_id, decode frame, sws_scale to BGRA in shared memfd slot |
 
 ### SFU server changes (`../sfu/`)
 
@@ -89,8 +82,7 @@ Connected to LiveKit running in podman container as an ACTIVE participant:
 `lk --publish-demo` (H.264) → LiveKit → our browser:
 - **14,500+ SRTP packets** received and decrypted over 60+ seconds
 - **H.264 video frames** depacketized from RTP (FU-A fragmentation reassembly)
-- **320×180 BGRA frame decoded** by vid-decoder subprocess via `VID_OP_DECODE_RAW`
-- Zero-copy output to shared memfd framebuffer slot
+- **320×180 BGRA frame decoded** by the vid-decoder subprocess (historical: removed 2026-11-03; frames are now dropped)
 
 ### Media Receive (our SFU, Chrome sender)
 Chrome (headless, fake media) → our SFU → browser:
@@ -112,8 +104,6 @@ curl -sSL https://get.livekit.io/cli | bash
 # Xvfb (for headed browser on headless machine)
 Xvfb :50 -screen 0 1024x768x24 &
 
-# Vid-decoder (build in parent project)
-cd ../browser/decoder/vid-decoder && zig build
 ```
 
 ### DataChannel echo test (our SFU)
@@ -134,15 +124,14 @@ dotnet fsi tools/browser-ctl.fsx screenshot /tmp/shot.png
 curl -s http://127.0.0.1:7880/ # should return "OK"
 
 # Terminal 1: start browser (connects to LiveKit automatically)
-DISPLAY=:50 BROWSER_VID_DECODER_PATH=../browser/decoder/vid-decoder/zig-out/bin/vid-decoder \
-  dotnet run --project app/App.fsproj -- file:///path/to/.tmp/livekit-test.html
+DISPLAY=:50 dotnet run --project app/App.fsproj -- file:///path/to/.tmp/livekit-test.html
 
 # Terminal 2: start demo publisher (after browser connects)
 lk room join --api-key devkey --api-secret secret --identity sender1 \
   --publish-demo --url http://127.0.0.1:7880 test
 
-# Check logs for decoded frames
-grep "first decoded\|H.264 frame\|ICE rx loop" /path/to/browser.log
+# Check logs for received frames (there is no video decoder: they are not shown)
+grep "H.264 frame\|ICE rx loop" /path/to/browser.log
 ```
 
 ### Run existing tests (verify no regressions)
