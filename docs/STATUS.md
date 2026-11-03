@@ -34,7 +34,14 @@ wherever they differ. The collector measurement, FCS text throughput and the FCS
 
 ## Queue (known bugs and next work, roughly by priority)
 
-1. GC: make the collector generational (top priority, branch `gc-generational`; see docs/GC-RENDERING-MEASUREMENT.md).
+0. In flight 2026-11-03 (branches not yet merged): gc-promotion (promotion 5.4 -> 3.3 ms/MiB), fcs-text-speed (backend
+   scaling: CpsOptimize trampoline, closure conversion 609 s -> 13 s), render-fixes-3, fcs-renderer-split (renderer
+   types out of the VM corpus), thin-dom-startup (first page load spends ~4 min compiling the thin DOM), gc-stress-2048,
+   image-fsharp (Rbt.Image replaces the Zig decoders; video unsupported until VA-API; docs/ARCHITECTURE-BOUNDARY.md).
+   After image-fsharp: the browser's platform/ duplicates Rbt.Widgets.Platform's windowing (X11/Wayland window and
+   client, ShmBuffer; near-identical): take windowing from the package, keep only browser-specific media/WebRTC here.
+   Then the heap-layout audit and unification (docs/HEAP-LAYOUTS.md, one layout per purpose).
+1. GC: generational collector merged (e375b126), raw-data payloads (5b01dcc6). Next: incremental or idle full collection.
    Found and not fixed (all also on master before the gap work):
    - stress 2048: `function-length-with-defaults-and-rest` and `Map backed module registration stores derived class
      expression` fail with `Cannot read properties of undefined`; trap mode: a stale callee in `fn_apply` (CLAUDE.md).
