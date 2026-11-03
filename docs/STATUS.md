@@ -55,9 +55,7 @@ wherever they differ. The collector measurement, FCS text throughput and the FCS
 
 ## Queue (known bugs and next work, roughly by priority)
 
-0. Finish the branches in the handoff table above. After image-fsharp: the browser's platform/ duplicates
-   Rbt.Widgets.Platform's windowing (X11/Wayland window and client, ShmBuffer; near-identical): take windowing from the
-   package, keep only browser-specific media/WebRTC here. After stress-2048: the heap-layout audit and unification
+0. Finish the branches in the handoff table above. (Done: platform/ takes windowing from Rbt.Widgets.Platform.) After stress-2048: the heap-layout audit and unification
    (docs/HEAP-LAYOUTS.md, one layout per purpose), which also lifts the 65,534-element array limit the VM engine hits on
    docs.python.org. Engine-in-VM continues per docs/ARCHITECTURE-BOUNDARY.md (agreed: script-free pages first; cutover
    at 1.25x of .NET).
