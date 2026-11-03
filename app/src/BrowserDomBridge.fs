@@ -1484,6 +1484,7 @@ type WsEventKind =
 
 type MediaEventKind = {
     Handle: int
+    Generation: int
     EventCode: int
     ReadyState: int
     NetworkState: int
@@ -1501,6 +1502,17 @@ let mutable private wsConnections = System.Collections.Generic.Dictionary<int, W
 let mutable private wsEvents = System.Collections.Concurrent.ConcurrentQueue<int * WsEventKind>()
 let mutable private nextWsId = 1
 let mutable private mediaEvents = System.Collections.Concurrent.ConcurrentQueue<MediaEventKind>()
+// Media element handle -> load generation. A new src load or MediaSource attach starts a new
+// generation; queued events of an earlier one are dropped (the browser aborts that load).
+let private mediaLoadGenerations = System.Collections.Concurrent.ConcurrentDictionary<int, int>()
+
+let private mediaLoadGeneration handle =
+    match mediaLoadGenerations.TryGetValue(handle) with
+    | true, generation -> generation
+    | _ -> 0
+
+let private startMediaLoadGeneration handle =
+    mediaLoadGenerations.AddOrUpdate(handle, 1, fun _ generation -> generation + 1) |> ignore
 
 // WebRTC state — events come from Platform.WebRtcManager, consumed by JS builtins
 let mutable private rtcEvents = System.Collections.Concurrent.ConcurrentQueue<int * Platform.WebRtcManager.RtcEventKind>()
@@ -1512,6 +1524,7 @@ let private enqueueWsEvent id kind =
 let private enqueueMediaEvent handle eventCode readyState networkState errorCode message =
     mediaEvents.Enqueue({
         Handle = handle
+        Generation = mediaLoadGeneration handle
         EventCode = eventCode
         ReadyState = readyState
         NetworkState = networkState
@@ -2301,6 +2314,248 @@ let sweepWsEventsToRing () : bool =
                         keepWriting <- false
             wrote
 
+// ============================================================================
+// <img> load / error events
+// ============================================================================
+// An <img> starts its load when it gets a src: the parsed tree when the page's
+// DOM is installed, and the ring's src set / remove, innerHTML and cloneNode
+// after that (DomCommandRing.setImageSourceHook). The fetch and decode run on
+// background threads (ImageLoader / Platform.ImageDecode); when the URL's result
+// is final, every element waiting on it gets its state (loaded or broken, natural
+// size) and a queued event, which sweepImageEventsToRing hands to JS on the event
+// loop thread as a media-channel event (code 8 = load, 9 = error). A new src starts
+// a new generation; events of an earlier one are dropped, so each src value fires
+// load or error at most once.
+
+type private ImageElementState() =
+    member val Url = "" with get, set
+    member val Generation = 0 with get, set
+    /// 0 = no src, 1 = loading, 2 = loaded, 3 = broken.
+    member val Status = 0 with get, set
+    member val Width = 0 with get, set
+    member val Height = 0 with get, set
+
+type private ImageElementEvent = {
+    Node: Browser.MutableDom.DomNode
+    Generation: int
+    Loaded: bool
+}
+
+let private imageLock = obj()
+let private imageStates = System.Runtime.CompilerServices.ConditionalWeakTable<Browser.MutableDom.DomNode, ImageElementState>()
+let private imageWaiters = Dictionary<string, ResizeArray<Browser.MutableDom.DomNode * int>>(StringComparer.Ordinal)
+let private imageEvents = System.Collections.Concurrent.ConcurrentQueue<ImageElementEvent>()
+let mutable private nextImageGeneration = 0
+let mutable private imageEventHandles : Browser.NativeBridge.HandleTable option = None
+let mutable private imageListenersInstalled = false
+
+let private imageUrlHasScheme (url: string) =
+    url.Length > 1
+    && Char.IsLetter url.[0]
+    && (let colon = url.IndexOf(':')
+        colon > 0
+        && Seq.forall (fun c -> Char.IsLetterOrDigit c || c = '+' || c = '-' || c = '.') (url.Substring(0, colon)))
+
+/// The URL an <img> src loads: an absolute src as written (the key layout and
+/// paint load it under), a relative one against the page URL.
+let private resolveImageElementUrl (raw: string) =
+    let text = raw.Trim()
+    if text = "" || imageUrlHasScheme text then text
+    else
+        match Uri.TryCreate(fetchBaseUrl, UriKind.Absolute) with
+        | true, baseUri ->
+            match Uri.TryCreate(baseUri, text) with
+            | true, resolved -> resolved.AbsoluteUri
+            | _ -> text
+        | _ -> text
+
+/// The final outcome of a URL's load, or None while it is still loading:
+/// (status, width, height), status 2 = loaded, 3 = broken, 4 = blocked (broken, no event).
+let private imageUrlOutcome (url: string) : (int * int * int) option =
+    if Browser.ImageLoader.isSvgUrl url then
+        match Browser.ImageLoader.loadSvgContent url with
+        | Ok _ ->
+            let w, h = Browser.ImageLoader.getImageSizeForLayout url |> Option.defaultValue (0, 0)
+            Some (2, w, h)
+        | Error _ -> Some (3, 0, 0)
+    else
+        match Browser.ImageLoader.loadImage url with
+        | Ok fb -> Some (2, fb.W, fb.H)
+        | Error "loading" -> None
+        | Error "blocked" -> Some (4, 0, 0)
+        | Error _ -> Some (3, 0, 0)
+
+let private settleImageUrl (url: string) (status: int, width: int, height: int) =
+    let waiting =
+        lock imageLock (fun () ->
+            match imageWaiters.TryGetValue url with
+            | true, list ->
+                imageWaiters.Remove url |> ignore
+                list.ToArray()
+            | _ -> [||])
+    let mutable queued = false
+    for node, generation in waiting do
+        let fire =
+            lock imageLock (fun () ->
+                match imageStates.TryGetValue node with
+                | true, state when state.Generation = generation && state.Status = 1 ->
+                    state.Status <- (if status = 2 then 2 else 3)
+                    state.Width <- (if status = 2 then width else 0)
+                    state.Height <- (if status = 2 then height else 0)
+                    status <> 4
+                | _ -> false)
+        if fire then
+            imageEvents.Enqueue { Node = node; Generation = generation; Loaded = (status = 2) }
+            queued <- true
+    if queued then wakeHostWait ()
+
+/// A background load of `url` ended (decode done, download failed): settle the
+/// elements waiting on it. Called on decode / download threads.
+let private onImageUrlFinished (url: string) =
+    let waited = lock imageLock (fun () -> imageWaiters.ContainsKey url)
+    if waited then
+        try
+            match imageUrlOutcome url with
+            | Some outcome -> settleImageUrl url outcome
+            | None -> ()
+        with _ -> settleImageUrl url (3, 0, 0)
+
+/// Ask for a URL's outcome off the JS thread. A few dedicated threads, not the thread
+/// pool: in synchronous (headless) mode loadImage blocks on the download.
+let private imageLoadQueue = new System.Collections.Concurrent.BlockingCollection<string>()
+
+let private imageLoadWorker () =
+    for url in imageLoadQueue.GetConsumingEnumerable() do
+        try
+            match imageUrlOutcome url with
+            | Some outcome -> settleImageUrl url outcome
+            | None ->
+                // A load that cannot finish asynchronously (decoder not started) is
+                // final on the second ask; otherwise the decode / download listener settles it.
+                match imageUrlOutcome url with
+                | Some outcome -> settleImageUrl url outcome
+                | None -> ()
+        with _ -> settleImageUrl url (3, 0, 0)
+
+do
+    for i in 1 .. 4 do
+        let thread = System.Threading.Thread(imageLoadWorker)
+        thread.IsBackground <- true
+        thread.Name <- sprintf "img-element-load-%d" i
+        thread.Start()
+
+/// Start (or re-arm) the load of an <img>'s current src. JS / event loop thread.
+let private startImageElementLoad (node: Browser.MutableDom.DomNode) =
+    let src = Browser.MutableDomService.getAttribute node "src"
+    let started =
+        lock imageLock (fun () ->
+            let state = imageStates.GetValue(node, fun _ -> ImageElementState())
+            match src with
+            | None ->
+                // No src: nothing to load; a pending load of an earlier src is abandoned.
+                nextImageGeneration <- nextImageGeneration + 1
+                state.Url <- ""
+                state.Generation <- nextImageGeneration
+                state.Status <- 0
+                state.Width <- 0
+                state.Height <- 0
+                None
+            | Some raw ->
+                let url = resolveImageElementUrl raw
+                if state.Generation > 0 && state.Status <> 0 && state.Url = url then
+                    None
+                else
+                    nextImageGeneration <- nextImageGeneration + 1
+                    state.Url <- url
+                    state.Generation <- nextImageGeneration
+                    state.Status <- 1
+                    state.Width <- 0
+                    state.Height <- 0
+                    match imageWaiters.TryGetValue url with
+                    | true, list -> list.Add((node, state.Generation))
+                    | _ ->
+                        let list = ResizeArray<Browser.MutableDom.DomNode * int>()
+                        list.Add((node, state.Generation))
+                        imageWaiters.[url] <- list
+                    Some url)
+    match started with
+    | Some "" ->
+        // An empty src fails at once, as in a browser.
+        settleImageUrl "" (3, 0, 0)
+    | Some url -> imageLoadQueue.Add url
+    | None -> ()
+
+/// complete / naturalWidth / naturalHeight of an <img>, packed as
+/// (status <<< 40) ||| (width <<< 20) ||| height (DomCommandRing.imageStateFlush).
+let private imageElementState (node: Browser.MutableDom.DomNode) : int64 =
+    let read () =
+        lock imageLock (fun () ->
+            match imageStates.TryGetValue node with
+            | true, state when state.Generation > 0 -> Some (state.Status, state.Width, state.Height)
+            | _ -> None)
+    let current =
+        match read () with
+        | Some s -> Some s
+        | None ->
+            // An <img> no hook has seen (inserted by a path without one): start it now.
+            match node.kind with
+            | Browser.MutableDom.ElementNode("img", _, _, _) when (Browser.MutableDomService.getAttribute node "src").IsSome ->
+                startImageElementLoad node
+                read ()
+            | _ -> None
+    match current with
+    | Some (status, width, height) ->
+        (int64 status <<< 40) ||| (int64 (min width 0xFFFFF) <<< 20) ||| int64 (min height 0xFFFFF)
+    | None -> 0L
+
+/// Bind image loads to a newly installed page: drop the previous page's state and
+/// queued events, and start the load of every parsed <img> that has a src.
+let private resetImageElementLoads (handles: Browser.NativeBridge.HandleTable) (root: Browser.MutableDom.DomNode) =
+    if not imageListenersInstalled then
+        imageListenersInstalled <- true
+        Platform.ImageDecode.setDecodedListener onImageUrlFinished
+        Browser.ImageLoader.onLoadSettled <- onImageUrlFinished
+    lock imageLock (fun () ->
+        imageWaiters.Clear()
+        imageStates.Clear())
+    imageEvents.Clear()
+    imageEventHandles <- Some handles
+    let rec walk (node: Browser.MutableDom.DomNode) =
+        match node.kind with
+        | Browser.MutableDom.ElementNode("img", _, _, _) when (Browser.MutableDomService.getAttribute node "src").IsSome ->
+            startImageElementLoad node
+        | _ -> ()
+        for child in node.children do walk child
+    walk root
+
+let sweepImageEventsToRing () : bool =
+    match currentRegion, imageEventHandles with
+    | Some region, Some handles when not imageEvents.IsEmpty ->
+        let mutable wrote = false
+        let mutable keepWriting = true
+        while keepWriting do
+            match imageEvents.TryPeek() with
+            | false, _ -> keepWriting <- false
+            | true, ev ->
+                let current =
+                    lock imageLock (fun () ->
+                        match imageStates.TryGetValue ev.Node with
+                        | true, state -> state.Generation = ev.Generation
+                        | _ -> false)
+                if not current then
+                    let mutable dropped = Unchecked.defaultof<ImageElementEvent>
+                    imageEvents.TryDequeue(&dropped) |> ignore
+                else
+                    let handle = handles.GetOrAllocate ev.Node
+                    if Browser.NativeBridge.sendMediaEvent region handle (if ev.Loaded then 8us else 9us) 0 0 0 "" then
+                        let mutable dequeued = Unchecked.defaultof<ImageElementEvent>
+                        imageEvents.TryDequeue(&dequeued) |> ignore
+                        wrote <- true
+                    else
+                        keepWriting <- false
+        wrote
+    | _ -> false
+
 let sweepMediaEventsToRing () : bool =
     match currentRegion with
     | None -> false
@@ -2312,6 +2567,9 @@ let sweepMediaEventsToRing () : bool =
             while keepWriting do
                 match mediaEvents.TryPeek() with
                 | false, _ -> keepWriting <- false
+                | true, ev when ev.Generation <> mediaLoadGeneration ev.Handle ->
+                    let mutable dropped = Unchecked.defaultof<MediaEventKind>
+                    mediaEvents.TryDequeue(&dropped) |> ignore
                 | true, ev ->
                     if Browser.NativeBridge.sendMediaEvent region ev.Handle (uint16 ev.EventCode) ev.ReadyState ev.NetworkState ev.ErrorCode ev.Message then
                         let mutable dequeued = Unchecked.defaultof<MediaEventKind>
@@ -2410,8 +2668,9 @@ let sweepAsyncToRing () : bool =
     let f = sweepFetchesToRing ()
     let w = sweepWsEventsToRing ()
     let m = sweepMediaEventsToRing ()
+    let i = sweepImageEventsToRing ()
     let r = sweepRtcEventsToRing ()
-    t || f || w || m || r
+    t || f || w || m || i || r
 
 /// Check if there is any pending async work that might produce events.
 let hasPendingWork () : bool =
@@ -2420,6 +2679,7 @@ let hasPendingWork () : bool =
     || completedFetches.Count > 0
     || not wsEvents.IsEmpty
     || not mediaEvents.IsEmpty
+    || not imageEvents.IsEmpty
     || Platform.WebRtcManager.hasPendingEvents()
     || not rtcEvents.IsEmpty
 
@@ -2818,15 +3078,12 @@ let private dispatchLifecycleEventPrimitive (targetKind: int) (eventCode: int) (
 
 let private mediaStateLock = obj()
 let mutable private videoSessionByHandle = System.Collections.Generic.Dictionary<int, int>()
-let mutable private directSourceByHandle = System.Collections.Generic.Dictionary<int, int * Platform.VideoDecode.DataBuffer>()
 let mutable private nextVideoSessionId = 0
-let mutable private mseBuffers = System.Collections.Generic.Dictionary<int, Platform.VideoDecode.DataBuffer>()
+// MediaSource id -> bytes appended. There is no decoder: bytes are counted, not kept.
+let mutable private mseAppendedBytes = System.Collections.Generic.Dictionary<int, int64>()
 let mutable private mseSessionById = System.Collections.Generic.Dictionary<int, int>()
 let mutable private mseNodeHandleById = System.Collections.Generic.Dictionary<int, int>()
 let mutable private mseOpenStarted = System.Collections.Generic.HashSet<int>()
-let mutable private mseMetadataNotified = System.Collections.Generic.HashSet<int>()
-let mutable private mseDataNotified = System.Collections.Generic.HashSet<int>()
-let mutable private mediaPlayRequestedHandles = System.Collections.Generic.HashSet<int>()
 let mutable private nextMseId = 1
 
 type MediaBridgeTestStats = {
@@ -2880,17 +3137,15 @@ let private traceMedia (message: string) =
 
 let private resetVideoState () =
     lock mediaStateLock (fun () ->
+        for sessionId in videoSessionByHandle.Values do Platform.VideoDecode.closeSession sessionId
         videoSessionByHandle.Clear()
-        directSourceByHandle.Clear()
         nextVideoSessionId <- 0
-        mseBuffers.Clear()
+        mseAppendedBytes.Clear()
         mseSessionById.Clear()
         mseNodeHandleById.Clear()
         mseOpenStarted.Clear()
-        mseMetadataNotified.Clear()
-        mseDataNotified.Clear()
-        mediaPlayRequestedHandles.Clear()
         nextMseId <- 1)
+    mediaLoadGenerations.Clear()
     mediaEvents <- System.Collections.Concurrent.ConcurrentQueue<MediaEventKind>()
 
 let private nextVideoSession () =
@@ -2922,40 +3177,25 @@ let private triggerMseOpenIfNeeded (mseId: int) (sessionId: int) =
         traceMedia (sprintf "mse-open mse=%d session=%d" mseId sessionId)
         Platform.VideoDecode.triggerDeferredOpen sessionId
 
-let private mseBufferedCanPlayBytes = 64L * 1024L
-
-let private notifyMseBufferedProgress (mseId: int) (dataBuf: Platform.VideoDecode.DataBuffer) =
-    match mseNodeHandleById.TryGetValue(mseId) with
-    | true, nodeHandle ->
-        if mseMetadataNotified.Add(mseId) then
-            traceMedia (sprintf "mse-loadedmetadata mse=%d handle=%d bytes=%d" mseId nodeHandle dataBuf.WriteOffset)
-            enqueueMediaEvent nodeHandle 3 1 2 0 ""
-        if dataBuf.WriteOffset >= mseBufferedCanPlayBytes && mseDataNotified.Add(mseId) then
-            traceMedia (sprintf "mse-canplay mse=%d handle=%d bytes=%d" mseId nodeHandle dataBuf.WriteOffset)
-            enqueueMediaEvent nodeHandle 4 2 2 0 ""
-            enqueueMediaEvent nodeHandle 5 4 2 0 ""
-            if mediaPlayRequestedHandles.Contains(nodeHandle) then
-                enqueueMediaEvent nodeHandle 6 4 2 0 ""
-    | false, _ -> ()
+let private mseBytes (mseId: int) =
+    match mseAppendedBytes.TryGetValue(mseId) with
+    | true, bytes -> bytes
+    | _ -> 0L
 
 let private mediaMseCreateFromPrimitive () : int =
-    try
-        let id = nextMseId
-        nextMseId <- nextMseId + 1
-        let dataBuf = Platform.VideoDecode.createDataBuffer (128 * 1024 * 1024)
-        mseBuffers.[id] <- dataBuf
-        mediaBridgeCreates <- mediaBridgeCreates + 1
-        mediaBridgeLastMseId <- id
-        traceMedia (sprintf "mse-create mse=%d" id)
-        id
-    with ex ->
-        traceMedia (sprintf "mse-create failed: %s" ex.Message)
-        0
+    let id = nextMseId
+    nextMseId <- nextMseId + 1
+    mseAppendedBytes.[id] <- 0L
+    mediaBridgeCreates <- mediaBridgeCreates + 1
+    mediaBridgeLastMseId <- id
+    traceMedia (sprintf "mse-create mse=%d" id)
+    id
 
 let private mediaMseAttachFromPrimitive (nodeHandle: int) (mseId: int) : int =
-    match mseBuffers.TryGetValue(mseId) with
-    | true, dataBuf when nodeHandle > 0 ->
+    if nodeHandle > 0 && mseAppendedBytes.ContainsKey(mseId) then
         let nodeId = mediaNodeIdForHandle nodeHandle
+        startMediaLoadGeneration nodeHandle
+        let bytes = mseBytes mseId
         let sessionId =
             lock mediaStateLock (fun () ->
                 match mseSessionById.TryGetValue(mseId) with
@@ -2966,17 +3206,18 @@ let private mediaMseAttachFromPrimitive (nodeHandle: int) (mseId: int) : int =
                     let created = nextVideoSession()
                     mseSessionById.[mseId] <- created
                     videoSessionByHandle.[nodeHandle] <- created
-                    Platform.VideoDecode.openVideoDeferred created nodeId dataBuf
+                    Platform.VideoDecode.openVideoDeferred created nodeId
+                    if bytes > 0L then Platform.VideoDecode.appendStreamBytes created bytes
                     created)
         mediaBridgeAttaches <- mediaBridgeAttaches + 1
         mediaBridgeLastNodeHandle <- nodeId
         mediaBridgeLastMseId <- mseId
         mseNodeHandleById.[mseId] <- nodeHandle
-        traceMedia (sprintf "mse-attach handle=%d node=%d mse=%d session=%d bytes=%d" nodeHandle nodeId mseId sessionId dataBuf.WriteOffset)
-        if dataBuf.WriteOffset > 0L then
+        traceMedia (sprintf "mse-attach handle=%d node=%d mse=%d session=%d bytes=%d" nodeHandle nodeId mseId sessionId bytes)
+        if bytes > 0L then
             triggerMseOpenIfNeeded mseId sessionId
         1
-    | _ ->
+    else
         traceMedia (sprintf "mse-attach miss node=%d mse=%d" nodeHandle mseId)
         0
 
@@ -2985,26 +3226,21 @@ let private mediaMseAppendFromPrimitive (mseId: int) (chainId: int) : int =
         if chainId > 0 then
             Browser.SharedMemory.releaseImmutableBufferChain chainId |> ignore
     try
-        match mseBuffers.TryGetValue(mseId), Browser.SharedMemory.immutableBufferChainSegments chainId with
-        | (true, dataBuf), Some segments ->
+        match mseAppendedBytes.TryGetValue(mseId), Browser.SharedMemory.immutableBufferChainSegments chainId with
+        | (true, total), Some segments ->
             let mutable bytesWritten = 0
             for segment in segments do
-                match segment.Array with
-                | null when segment.Count <> 0 -> invalidOp "immutable buffer chain segment has no backing array"
-                | null -> ()
-                | bytes ->
-                    if segment.Count > 0 then
-                        Platform.VideoDecode.writeDataBuffer dataBuf bytes segment.Offset segment.Count
-                    bytesWritten <- bytesWritten + segment.Count
+                bytesWritten <- bytesWritten + segment.Count
             release()
+            mseAppendedBytes.[mseId] <- total + int64 bytesWritten
             mediaBridgeAppends <- mediaBridgeAppends + 1
             mediaBridgeAppendBytes <- mediaBridgeAppendBytes + int64 bytesWritten
             mediaBridgeLastMseId <- mseId
-            traceMedia (sprintf "mse-append mse=%d chain=%d bytes=%d total=%d" mseId chainId bytesWritten dataBuf.WriteOffset)
-            if bytesWritten > 0 then
-                notifyMseBufferedProgress mseId dataBuf
+            traceMedia (sprintf "mse-append mse=%d chain=%d bytes=%d total=%d" mseId chainId bytesWritten (total + int64 bytesWritten))
             match mseSessionById.TryGetValue(mseId) with
-            | true, sessionId -> triggerMseOpenIfNeeded mseId sessionId
+            | true, sessionId ->
+                Platform.VideoDecode.appendStreamBytes sessionId (int64 bytesWritten)
+                triggerMseOpenIfNeeded mseId sessionId
             | false, _ -> ()
             1
         | _ ->
@@ -3017,17 +3253,17 @@ let private mediaMseAppendFromPrimitive (mseId: int) (chainId: int) : int =
         0
 
 let private mediaMseEndFromPrimitive (mseId: int) : int =
-    match mseBuffers.TryGetValue(mseId) with
-    | true, dataBuf ->
-        Platform.VideoDecode.finishDataBuffer dataBuf
+    if mseAppendedBytes.ContainsKey(mseId) then
         mediaBridgeEnds <- mediaBridgeEnds + 1
         mediaBridgeLastMseId <- mseId
-        traceMedia (sprintf "mse-end mse=%d bytes=%d" mseId dataBuf.WriteOffset)
+        traceMedia (sprintf "mse-end mse=%d bytes=%d" mseId (mseBytes mseId))
         match mseSessionById.TryGetValue(mseId) with
-        | true, sessionId -> triggerMseOpenIfNeeded mseId sessionId
+        | true, sessionId ->
+            Platform.VideoDecode.endStream sessionId
+            triggerMseOpenIfNeeded mseId sessionId
         | false, _ -> ()
         1
-    | _ ->
+    else
         traceMedia (sprintf "mse-end miss mse=%d" mseId)
         0
 
@@ -3037,106 +3273,31 @@ let private mediaDirectSrcShouldSkip (url: string) =
     || url.StartsWith("javascript:", System.StringComparison.OrdinalIgnoreCase)
     || url.StartsWith("about:", System.StringComparison.OrdinalIgnoreCase)
 
-let private mediaDirectContentTypeSupported (contentType: string option) =
-    match contentType with
-    | None -> true
-    | Some value ->
-        let mediaType = value.Split(';').[0].Trim().ToLowerInvariant()
-        mediaType.StartsWith("video/", StringComparison.Ordinal)
-        || mediaType = "image/gif"
-        || mediaType = "application/octet-stream"
-        || mediaType = "binary/octet-stream"
-        || mediaType = "application/mp4"
-        || mediaType = "application/webm"
-
-let private removeDirectSourceSession nodeHandle sessionId =
-    lock mediaStateLock (fun () ->
-        match directSourceByHandle.TryGetValue(nodeHandle) with
-        | true, (currentSessionId, _) when currentSessionId = sessionId ->
-            directSourceByHandle.Remove(nodeHandle) |> ignore
-            match videoSessionByHandle.TryGetValue(nodeHandle) with
-            | true, currentVideoSessionId when currentVideoSessionId = sessionId ->
-                videoSessionByHandle.Remove(nodeHandle) |> ignore
-            | _ -> ()
-        | _ -> ())
-
-let private failDirectSource nodeHandle sessionId (dataBuf: Platform.VideoDecode.DataBuffer) readyState networkState errorCode message =
-    try Platform.VideoDecode.errorDataBuffer dataBuf with _ -> ()
-    try Platform.VideoDecode.triggerDeferredOpen sessionId with _ -> ()
-    removeDirectSourceSession nodeHandle sessionId
-    enqueueMediaEvent nodeHandle 1 readyState networkState errorCode message
-
+/// A src load on a media element. There is no decoder, so the resource is not
+/// fetched: the load ends as in a browser without the codec, with loadstart, then
+/// error (MEDIA_ERR_SRC_NOT_SUPPORTED, NETWORK_NO_SOURCE, HAVE_NOTHING).
 let private mediaLoadSrcFromPrimitive (nodeHandle: int) (urlChainId: int) : int =
     let url = takeUtf8ChainString urlChainId
     if nodeHandle <= 0 || mediaDirectSrcShouldSkip url then
         traceMedia (sprintf "direct-src skip node=%d url=%s" nodeHandle (if url.Length > 160 then url.Substring(0, 160) else url))
         0
-    elif
-        match mediaTagForHandle nodeHandle with
-        | Some tag -> not (tag.Equals("video", StringComparison.OrdinalIgnoreCase))
-        | None -> false
-    then
-        let tag = mediaTagForHandle nodeHandle |> Option.defaultValue "unknown"
-        traceMedia (sprintf "direct-src skip-non-video handle=%d tag=%s url=%s" nodeHandle tag (if url.Length > 160 then url.Substring(0, 160) else url))
-        0
     else
-        try
-            let oldSession =
-                lock mediaStateLock (fun () ->
-                    match directSourceByHandle.TryGetValue(nodeHandle) with
-                    | true, (oldSessionId, _) ->
-                        directSourceByHandle.Remove(nodeHandle) |> ignore
-                        videoSessionByHandle.Remove(nodeHandle) |> ignore
-                        Some oldSessionId
-                    | false, _ -> None)
-            match oldSession with
-            | Some oldSessionId -> Platform.VideoDecode.closeSession oldSessionId
-            | None -> ()
-
-            let nodeId = mediaNodeIdForHandle nodeHandle
-            let sessionId = nextVideoSession()
-            let dataBuf = Platform.VideoDecode.createDataBuffer (128 * 1024 * 1024)
+        let oldSession =
             lock mediaStateLock (fun () ->
-                directSourceByHandle.[nodeHandle] <- (sessionId, dataBuf)
-                videoSessionByHandle.[nodeHandle] <- sessionId)
-            Platform.VideoDecode.openVideoDeferred sessionId nodeId dataBuf
-            traceMedia (sprintf "direct-src attach handle=%d node=%d session=%d url=%s" nodeHandle nodeId sessionId (if url.Length > 220 then url.Substring(0, 220) else url))
-
-            System.Threading.Tasks.Task.Run(fun () ->
-                try
-                    traceMedia (sprintf "direct-src fetch session=%d" sessionId)
-                    let status, segments, contentType = Browser.HttpFetch.fetchByteSegmentsWithOptions url "GET" [] None
-                    if status < 200 || status >= 300 then
-                        failDirectSource nodeHandle sessionId dataBuf 0 3 4 (sprintf "media fetch failed with HTTP %d" status)
-                        traceMedia (sprintf "direct-src status session=%d status=%d" sessionId status)
-                    elif not (mediaDirectContentTypeSupported contentType) then
-                        let message = sprintf "unsupported media content type %s" (contentType |> Option.defaultValue "")
-                        failDirectSource nodeHandle sessionId dataBuf 0 3 4 message
-                        traceMedia (sprintf "direct-src unsupported session=%d status=%d ct=%A" sessionId status contentType)
-                    else
-                        let mutable total = 0L
-                        for segment in segments do
-                            if not (isNull segment.Array) && segment.Count > 0 then
-                                Platform.VideoDecode.writeDataBuffer dataBuf segment.Array segment.Offset segment.Count
-                                total <- total + int64 segment.Count
-                        Platform.VideoDecode.finishDataBuffer dataBuf
-                        Platform.VideoDecode.triggerDeferredOpen sessionId
-                        traceMedia (sprintf "direct-src-loadedmetadata handle=%d bytes=%d" nodeHandle total)
-                        enqueueMediaEvent nodeHandle 3 1 2 0 ""
-                        traceMedia (sprintf "direct-src-canplay handle=%d bytes=%d" nodeHandle total)
-                        enqueueMediaEvent nodeHandle 4 2 2 0 ""
-                        enqueueMediaEvent nodeHandle 5 4 2 0 ""
-                        if mediaPlayRequestedHandles.Contains(nodeHandle) then
-                            enqueueMediaEvent nodeHandle 6 4 2 0 ""
-                        traceMedia (sprintf "direct-src ready session=%d status=%d bytes=%d ct=%A" sessionId status total contentType)
-                with ex ->
-                    failDirectSource nodeHandle sessionId dataBuf 0 3 4 ex.Message
-                    traceMedia (sprintf "direct-src failed session=%d: %s" sessionId ex.Message)
-            ) |> ignore
-            1
-        with ex ->
-            traceMedia (sprintf "direct-src attach failed node=%d: %s" nodeHandle ex.Message)
-            0
+                match videoSessionByHandle.TryGetValue(nodeHandle) with
+                | true, sessionId ->
+                    videoSessionByHandle.Remove(nodeHandle) |> ignore
+                    Some sessionId
+                | false, _ -> None)
+        // A session shared with a MediaSource stays open for that MediaSource.
+        match oldSession with
+        | Some sessionId when not (mseSessionById.ContainsValue sessionId) -> Platform.VideoDecode.closeSession sessionId
+        | _ -> ()
+        startMediaLoadGeneration nodeHandle
+        traceMedia (sprintf "direct-src unsupported handle=%d url=%s" nodeHandle (if url.Length > 220 then url.Substring(0, 220) else url))
+        enqueueMediaEvent nodeHandle 2 0 2 0 ""
+        enqueueMediaEvent nodeHandle 1 0 3 4 "MEDIA_ELEMENT_ERROR: Format error"
+        1
 
 let private mediaPlayFromPrimitive (nodeHandle: int) : int =
     let session =
@@ -3146,14 +3307,10 @@ let private mediaPlayFromPrimitive (nodeHandle: int) : int =
             | false, _ -> None)
     match session with
     | Some sessionId ->
-        mediaPlayRequestedHandles.Add(nodeHandle) |> ignore
         mediaBridgePlays <- mediaBridgePlays + 1
         mediaBridgeLastNodeHandle <- nodeHandle
         traceMedia (sprintf "play node=%d session=%d" nodeHandle sessionId)
         Platform.VideoDecode.play sessionId
-        for kv in mseNodeHandleById do
-            if kv.Value = nodeHandle && mseDataNotified.Contains(kv.Key) then
-                enqueueMediaEvent nodeHandle 6 4 2 0 ""
         1
     | None ->
         traceMedia (sprintf "play miss node=%d" nodeHandle)
@@ -3167,7 +3324,6 @@ let private mediaPauseFromPrimitive (nodeHandle: int) : int =
             | false, _ -> None)
     match session with
     | Some sessionId ->
-        mediaPlayRequestedHandles.Remove(nodeHandle) |> ignore
         mediaBridgePauses <- mediaBridgePauses + 1
         mediaBridgeLastNodeHandle <- nodeHandle
         traceMedia (sprintf "pause node=%d session=%d" nodeHandle sessionId)
@@ -4545,6 +4701,8 @@ let private registerThinDomPrimitiveBuiltins (jit: Js.Asm.Jit.JitCompiler) : uni
         (Js.Compile.Compile.DomBinaryDelegate(fun node other -> Browser.DomCommandRing.containsFlush node other))
     Js.Compile.Compile.registerManagedPrimitiveI64ArgI64ResultBuiltin1 jit "dom_thin_is_connected"
         (Js.Compile.Compile.DomUnaryDelegate(fun node -> Browser.DomCommandRing.isConnectedFlush node))
+    Js.Compile.Compile.registerManagedPrimitiveI64ArgI64ResultBuiltin1 jit "dom_thin_image_state"
+        (Js.Compile.Compile.DomUnaryDelegate(fun node -> Browser.DomCommandRing.imageStateFlush node))
     Js.Compile.Compile.registerManagedPrimitiveI64ArgI64ResultBuiltin2 jit "dom_thin_has_attribute"
         (Js.Compile.Compile.DomBinaryDelegate(fun node chain -> Browser.DomCommandRing.hasAttributeFlush node chain))
     // Reverse of handleToId: registry id -> HandleTable handle, so LEGACY
@@ -4600,6 +4758,10 @@ let private installThinDomSurfaceWithRegisteredBuiltins
     Browser.DomCommandRing.setScriptAttachedHook (fun node ->
         withModernDomContext () (fun ctx ->
             queueDynamicScript ctx (ctx.Handles.GetOrAllocate node)))
+    // <img> loads: parsed images start now, later ones when they get a src.
+    Browser.DomCommandRing.setImageSourceHook startImageElementLoad
+    Browser.DomCommandRing.setImageStateQuery imageElementState
+    withModernDomContext () (fun ctx -> resetImageElementLoads ctx.Handles root)
     // Enable the collector's weak-table cleaner pass for this page.
     Browser.DomCommandRing.activate ()
 
@@ -4708,6 +4870,35 @@ let private envInt64 (name: string) (defaultValue: int64) =
         match Int64.TryParse raw with
         | true, value -> value
         | _ -> defaultValue
+
+// Event handler content attributes (`<img onerror="...">`, `onclick`, ...) of the parsed
+// document. There is no runtime compilation of source text (the Function constructor is
+// inert), so each one is compiled as a small page script that sets the element's handler
+// property to function (event) { <attribute text> } before the page's own scripts run. The
+// element is found by the attribute selector and its index in document order; its wrapper is
+// kept in a global array so the property stays on it. Attributes set later (setAttribute,
+// innerHTML) are not compiled.
+let private inlineHandlerAttributeScripts (root: Browser.MutableDom.DomNode) : string list =
+    let counts = Dictionary<string, int>(StringComparer.Ordinal)
+    let scripts = ResizeArray<string>()
+    let isHandlerName (name: string) =
+        name.Length > 2 && name.StartsWith("on", StringComparison.Ordinal)
+        && name |> Seq.forall (fun c -> c >= 'a' && c <= 'z')
+    let rec walk (node: Browser.MutableDom.DomNode) =
+        match node.kind with
+        | Browser.MutableDom.ElementNode(_, attrs, _, _) ->
+            for KeyValue(name, value) in attrs do
+                if isHandlerName name then
+                    let index = match counts.TryGetValue name with | true, n -> n | _ -> 0
+                    counts.[name] <- index + 1
+                    if scripts.Count < 256 && not (String.IsNullOrWhiteSpace value) then
+                        scripts.Add(
+                            sprintf "(function(){var e=document.querySelectorAll('[%s]')[%d];if(e){e.%s=function(event){\n%s\n};(window.__browserInlineHandlerTargets||(window.__browserInlineHandlerTargets=[])).push(e);}})();"
+                                name index name value)
+        | _ -> ()
+        for child in node.children do walk child
+    walk root
+    List.ofSeq scripts
 
 let applyInlineScripts
     (mutableRoot: Browser.MutableDom.DomNode)
@@ -5009,6 +5200,9 @@ let applyInlineScripts
             let mutable jsShapeCompileDelta = 0L
             let mutable jsShapeExecDelta = 0L
             let mutable jsShapeTransitionDelta = 0L
+            for handlerScript in inlineHandlerAttributeScripts mutableRoot do
+                try Js.Program.runPageScriptForEffectsTimed handlerScript |> ignore
+                with ex -> eprintfn "[inline-handler] compile/run failed: %s" ex.Message
             for i, (script, isModule, sourceUrl, scriptAttrs) in scripts |> List.indexed do
                 let mutable restoreBuiltinPerfEnabled : bool option = None
                 let restoreBuiltinPerf () =

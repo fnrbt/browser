@@ -443,6 +443,136 @@ let private testCreatedElementDomSurfaceOnly () =
         value = expected, sprintf "expected %s, got %s" expected value
     )
 
+// <img> load / error: fixtures copied next to the binary (app/assets/test-images).
+let private testImageUrl (name: string) =
+    "file://" + System.IO.Path.Combine(System.AppContext.BaseDirectory, "test-images", name)
+
+let private withImageDecoder (f: unit -> bool * string) =
+    let oldSyncMode = Browser.ImageLoader.syncMode
+    try
+        Browser.ImageLoader.syncMode <- false
+        Platform.ImageDecode.init ignore
+        f ()
+    finally
+        Browser.ImageLoader.syncMode <- oldSyncMode
+
+let private testImageLoadAndErrorEventsOnly () =
+    test "img fires load for a JPEG and error for AVIF (attr handler)" (fun () ->
+        withImageDecoder (fun () ->
+            resetBrowserTestReports()
+            let html = """<html><body>
+            <img id="good" src="__JPG__">
+            <img id="avif" src="__AVIF__" alt="kimono" onerror="window.__attrErr = (window.__attrErr || 0) + 1; window.__attrInfo = String(this === document.getElementById('avif')) + ':' + event.type">
+            <picture><source srcset="__AVIF__" type="image/avif"><img id="pic" src="__JPG__"></picture>
+            <script>
+            var seen = {};
+            var bubbled = 0;
+            document.addEventListener('load', function() { bubbled++; });
+            document.addEventListener('error', function() { bubbled++; });
+            ['good', 'avif', 'pic'].forEach(function(id) {
+              var el = document.getElementById(id);
+              el.addEventListener('load', function(ev) { seen[id] = (seen[id] ? seen[id] + ',' : '') + 'load:' + ev.bubbles; check(); });
+              el.addEventListener('error', function(ev) { seen[id] = (seen[id] ? seen[id] + ',' : '') + 'error:' + ev.bubbles; check(); });
+            });
+            var done = false;
+            function report() {
+              if (done) return;
+              done = true;
+              var g = document.getElementById('good'), a = document.getElementById('avif'), p = document.getElementById('pic');
+              var value = [
+                seen.good, g.complete, g.naturalWidth, g.naturalHeight,
+                seen.avif, a.complete, a.naturalWidth, a.naturalHeight, window.__attrErr, window.__attrInfo,
+                seen.pic, p.complete, p.naturalWidth, bubbled, g instanceof HTMLImageElement
+              ].join('|');
+              var expected = 'load:false|true|480|360|error:false|true|0|0|1|true:error|load:false|true|480|0|true';
+              __browserTestReport(4100, value === expected, 'expected ' + expected + ', got ' + value);
+            }
+            function check() { if (seen.good && seen.avif && seen.pic) setTimeout(report, 50); }
+            setTimeout(report, 4000);
+            </script></body></html>"""
+                        .Replace("__JPG__", testImageUrl "thumb-480x360.jpg")
+                        .Replace("__AVIF__", testImageUrl "kimono.avif")
+            let state = TestHelpers.createTestBrowserWithUrl 400 300 "https://example.test/img-events" html
+            let tab = TestHelpers.getActiveTab state
+            waitForTestReport tab 4100 6000)
+    )
+
+let private testScriptImageLoadStateOnly () =
+    test "img via new Image(): complete, size, decode(), re-arm" (fun () ->
+        withImageDecoder (fun () ->
+            resetBrowserTestReports()
+            let html = """<html><body><script>
+            var log = [];
+            var img = new Image();
+            var initial = [img.tagName, img.complete, img.naturalWidth, img.isConnected].join(',');
+            var loads = 0;
+            img.onload = function(ev) {
+              loads++;
+              log.push('load' + loads + ':' + img.complete + ':' + img.naturalWidth + 'x' + img.naturalHeight);
+              if (loads === 1) {
+                img.src = '__JPG__?second';
+                log.push('rearmed:' + img.complete);
+              } else {
+                bad.src = '__AVIF__?script';
+                bad.decode().then(function() { log.push('bad-decoded'); finish(); },
+                                  function(e) { log.push('bad-rejected:' + (e && e.name)); finish(); });
+              }
+            };
+            img.onerror = function() { log.push('img-error'); finish(); };
+            img.src = '__JPG__?first';
+            var pending = [img.complete, img.naturalWidth].join(',');
+            var decoded = img.decode().then(function() { log.push('decode-resolved'); });
+            var bad = document.createElement('img');
+            bad.addEventListener('error', function(ev) { log.push('bad-error:' + bad.complete + ':' + bad.naturalWidth); });
+            var done = false;
+            function finish() {
+              if (done) return;
+              done = true;
+              setTimeout(function() {
+                var value = initial + '|' + pending + '|' + log.join(',');
+                var expected = 'IMG,true,0,false|false,0|load1:true:480x360,rearmed:false,decode-resolved,load2:true:480x360,bad-error:true:0,bad-rejected:EncodingError';
+                __browserTestReport(4101, value === expected, 'expected ' + expected + ', got ' + value);
+              }, 50);
+            }
+            setTimeout(function() { log.push('timeout'); finish(); }, 4000);
+            </script></body></html>"""
+                        .Replace("__JPG__", testImageUrl "thumb-480x360.jpg")
+                        .Replace("__AVIF__", testImageUrl "kimono.avif")
+            let state = TestHelpers.createTestBrowserWithUrl 400 300 "https://example.test/img-script" html
+            let tab = TestHelpers.getActiveTab state
+            waitForTestReport tab 4101 6000)
+    )
+
+let private testImageHttpNotFoundErrorOnly () =
+    test "img fires error for an HTTP 404" (fun () ->
+        withImageDecoder (fun () ->
+            resetBrowserTestReports()
+            withOneShotHttpNotFound (fun missingUrl ->
+                let html = """<html><body><script>
+                var log = [];
+                var img = document.createElement('img');
+                img.addEventListener('load', function() { log.push('load'); report(); });
+                img.onerror = function(ev) { log.push('error:' + ev.type + ':' + img.complete + ':' + img.naturalWidth); report(); };
+                img.src = '__MISSING__';
+                document.body.appendChild(img);
+                var pending = String(img.complete);
+                var done = false;
+                function report() {
+                  if (done) return;
+                  done = true;
+                  setTimeout(function() {
+                    var value = pending + '|' + log.join(',');
+                    var expected = 'false|error:error:true:0';
+                    __browserTestReport(4102, value === expected, 'expected ' + expected + ', got ' + value);
+                  }, 50);
+                }
+                setTimeout(function() { log.push('timeout'); report(); }, 4000);
+                </script></body></html>""".Replace("__MISSING__", missingUrl.Replace("missing.js", "missing.png"))
+                let state = TestHelpers.createTestBrowserWithUrl 400 300 "https://example.test/img-404" html
+                let tab = TestHelpers.getActiveTab state
+                waitForTestReport tab 4102 6000))
+    )
+
 let private testElementInterfacesAreDistinct () =
     test "DOM element interfaces are distinct: <head> is not an HTMLIFrameElement" (fun () ->
         // BBC (webpack style-loader): insert: document.querySelector("head"), then
@@ -3145,7 +3275,8 @@ let private testMediaElementBootstrapSurfaceOnly () =
         root.appendChild(container);
         player.appendChild(root);
         var value = out.join('|');
-        var expected = 'true|true|function|true|maybe|true|true|true|true|true|maybe|player-test|player-test|function';
+        // No decoder: every type is unsupported (canPlayType '', isTypeSupported false).
+        var expected = 'true|true|function|true||false|true|true|true|true||player-test|player-test|function';
         __browserTestReport(1214, value === expected, 'expected ' + expected + ', got ' + value);
         </script></body></html>"""
         let state = TestHelpers.createTestBrowserWithUrl 400 300 "https://www.youtube.com/embed/test" html
@@ -3175,23 +3306,33 @@ let private testMediaElementStateAndEventsOnly () =
         let html = """<html><body><video id="v"></video><script>
         var v = document.getElementById('v');
         var events = [];
-        ['loadstart','loadedmetadata','loadeddata','canplay','play','playing','pause'].forEach(function(t) { v.addEventListener(t, function(ev) { events.push(ev.type); }); });
+        ['loadstart','loadedmetadata','loadeddata','canplay','play','playing','pause','error'].forEach(function(t) { v.addEventListener(t, function(ev) { events.push(ev.type); }); });
+        // No decoder: the source fails with MEDIA_ERR_SRC_NOT_SUPPORTED and play() rejects.
+        v.addEventListener('error', function() { setTimeout(report, 0); });
         v.src = 'https://cdn.example.test/video.mp4';
         v.load();
         var p = v.play();
-        if (p && typeof p.then === 'function') p.then(function(){ events.push('play-promise'); });
+        if (p && typeof p.then === 'function') p.then(function(){ events.push('play-promise'); }, function(e) { events.push('play-rejected:' + (e && e.name)); });
         v.pause();
-        setTimeout(function() {
+        var reported = false;
+        function report() {
+        if (reported) return;
+        reported = true;
+        var err = v.error;
         var value = String(String(v.src).indexOf('video.mp4') >= 0) + '|' +
             String(typeof v.currentTime === 'number') + '|' +
             String(typeof v.duration === 'number') + '|' +
-            String(typeof v.paused === 'boolean') + '|' +
-            String(v.readyState === HTMLMediaElement.HAVE_ENOUGH_DATA) + '|' +
-            String(v.networkState === HTMLMediaElement.NETWORK_IDLE) + '|' +
+            String(v.paused) + '|' +
+            String(v.readyState === HTMLMediaElement.HAVE_NOTHING) + '|' +
+            String(v.networkState === HTMLMediaElement.NETWORK_NO_SOURCE) + '|' +
+            String(err instanceof MediaError) + '|' +
+            String(err && err.code === MediaError.MEDIA_ERR_SRC_NOT_SUPPORTED) + '|' +
+            String(err && err.MEDIA_ERR_DECODE) + '|' +
             v.canPlayType('video/mp4') + '|' + events.join(',');
-        var expected = 'true|true|true|true|true|true|maybe|loadstart,loadedmetadata,loadeddata,canplay,play,playing,pause,play-promise';
+        var expected = 'true|true|true|true|true|true|true|true|3||play-rejected:NotSupportedError,loadstart,error';
         __browserTestReport(1215, value === expected, 'expected ' + expected + ', got ' + value);
-        }, 0);
+        }
+        setTimeout(function() { if (!v.error) report(); }, 1000);
         </script></body></html>"""
         let state = TestHelpers.createTestBrowserWithUrl 400 300 "https://example.test/media-state" html
         let tab = TestHelpers.getActiveTab state
@@ -3208,10 +3349,11 @@ let private testMediaElementAutoplayBridgeSurfaceOnly () =
             var v = document.createElement('video');
             document.body.appendChild(v);
             var events = [];
-            ['loadstart','loadedmetadata','loadeddata','canplay','play','playing','pause'].forEach(function(t) {
+            ['loadstart','loadedmetadata','loadeddata','canplay','play','playing','pause','error'].forEach(function(t) {
               v.addEventListener(t, function(ev) { events.push(ev.type); });
             });
             v.onplaying = function() { events.push('inline-playing'); };
+            v.onerror = function() { events.push('inline-error'); setTimeout(report, 0); };
             step = 'surface';
             var stringPolicy = navigator.getAutoplayPolicy('mediaelement');
             var audioPolicy = navigator.getAutoplayPolicy('audiocontext');
@@ -3224,10 +3366,14 @@ let private testMediaElementAutoplayBridgeSurfaceOnly () =
             v.load();
             var playPromise = v.play();
             if (playPromise && typeof playPromise.then === 'function') {
-              playPromise.then(function() { events.push('play-promise'); });
+              playPromise.then(function() { events.push('play-promise'); }, function(e) { events.push('play-rejected:' + (e && e.name)); });
             }
             v.pause();
-            setTimeout(function() {
+            var reported = false;
+            setTimeout(function() { if (!reported) report(); }, 1000);
+            function report() {
+              if (reported) return;
+              reported = true;
               var value = [
                 typeof navigator.getAutoplayPolicy,
                 stringPolicy,
@@ -3251,14 +3397,16 @@ let private testMediaElementAutoplayBridgeSurfaceOnly () =
                 String(v.webkitPlaysInline),
                 String(v.muted),
                 String(v.paused),
-                String(v.readyState === HTMLMediaElement.HAVE_ENOUGH_DATA),
-                String(v.networkState === HTMLMediaElement.NETWORK_IDLE),
+                String(v.readyState === HTMLMediaElement.HAVE_NOTHING),
+                String(v.networkState === HTMLMediaElement.NETWORK_NO_SOURCE),
+                String(v.error && v.error.code),
                 typeof v.onplaying,
                 events.join(',')
               ].join('|');
-              var expected = 'function|allowed-muted|allowed|allowed|true|true|true|0|1|2|3|0|1|2|3|4|2|4|true|true|true|true|true|true|function|loadstart,loadedmetadata,loadeddata,canplay,play,playing,inline-playing,pause,play-promise';
+              // No decoder: the source fails (MEDIA_ERR_SRC_NOT_SUPPORTED) and play() rejects.
+              var expected = 'function|allowed-muted|allowed|allowed|true|true|true|0|1|2|3|0|1|2|3|4|2|4|true|true|true|true|true|true|4|function|play-rejected:NotSupportedError,loadstart,error,inline-error';
               __browserTestReport(1247, value === expected, 'expected ' + expected + ', got ' + value);
-            }, 0);
+            }
           } catch (e) {
             __browserTestReport(1247, false, 'step=' + step + ' error=' + (e && e.name) + ':' + (e && e.message));
           }
@@ -3270,7 +3418,7 @@ let private testMediaElementAutoplayBridgeSurfaceOnly () =
     )
 
 let private testMediaSourceYoutubeCapabilityMatrixOnly () =
-    test "MediaSource YouTube capability matrix is selective" (fun () ->
+    test "MediaSource YouTube capability matrix reports no supported type" (fun () ->
         resetBrowserTestReports()
         let html = """<html><body><video id="v"></video><script>
         (function() {
@@ -3284,35 +3432,44 @@ let private testMediaSourceYoutubeCapabilityMatrixOnly () =
             function expectBool(name, actual, expected) {
               if (!!actual !== expected) failures.push(name + '=' + actual + ' expected ' + expected);
             }
+            // No decoder: every type is unsupported, with or without codecs.
             step = 'canPlayType matrix';
-            expectText('can-avc', v.canPlayType('video/mp4; codecs="avc1.42001E"'), 'maybe');
-            expectText('can-youtube-avc-high', v.canPlayType('video/mp4; codecs="avc1.640028"'), 'maybe');
-            expectText('can-aac', v.canPlayType('audio/mp4; codecs="mp4a.40.2"'), 'maybe');
-            expectText('can-aac-he', v.canPlayType('audio/mp4; codecs="mp4a.40.5"'), 'maybe');
-            expectText('can-hls', v.canPlayType('application/x-mpegURL'), 'maybe');
+            expectText('can-avc', v.canPlayType('video/mp4; codecs="avc1.42001E"'), '');
+            expectText('can-youtube-avc-high', v.canPlayType('video/mp4; codecs="avc1.640028"'), '');
+            expectText('can-aac', v.canPlayType('audio/mp4; codecs="mp4a.40.2"'), '');
+            expectText('can-aac-he', v.canPlayType('audio/mp4; codecs="mp4a.40.5"'), '');
+            expectText('can-hls', v.canPlayType('application/x-mpegURL'), '');
             expectText('can-empty', v.canPlayType(''), '');
             expectText('can-bogus', v.canPlayType('video/mp4; codecs="bogus"'), '');
-            expectText('can-av1', v.canPlayType('video/mp4; codecs="av01.0.08M.08"'), 'maybe');
+            expectText('can-av1', v.canPlayType('video/mp4; codecs="av01.0.08M.08"'), '');
             expectText('can-vp9-bad-profile', v.canPlayType('video/webm; codecs="vp09.02.51.10.01.09.99.99.00"'), '');
+            expectText('can-mp4', v.canPlayType('video/mp4'), '');
+            expectText('can-webm', v.canPlayType('video/webm'), '');
+            expectText('can-gif', v.canPlayType('video/gif'), '');
             step = 'mse matrix';
-            expectBool('mse-avc', MediaSource.isTypeSupported('video/mp4; codecs="avc1.42001E"'), true);
-            expectBool('mse-aac', MediaSource.isTypeSupported('audio/mp4; codecs="mp4a.40.2"'), true);
-            expectBool('mse-vp9', MediaSource.isTypeSupported('video/webm; codecs="vp9"'), true);
-            expectBool('mse-vp09-baseline', MediaSource.isTypeSupported('video/webm; codecs="vp09.00.51.08.01.01.01.01.00"'), true);
-            expectBool('mse-youtube-vp09', MediaSource.isTypeSupported('video/webm; codecs="vp09.00.51.08"'), true);
+            expectBool('mse-avc', MediaSource.isTypeSupported('video/mp4; codecs="avc1.42001E"'), false);
+            expectBool('mse-aac', MediaSource.isTypeSupported('audio/mp4; codecs="mp4a.40.2"'), false);
+            expectBool('mse-vp9', MediaSource.isTypeSupported('video/webm; codecs="vp9"'), false);
+            expectBool('mse-vp09-baseline', MediaSource.isTypeSupported('video/webm; codecs="vp09.00.51.08.01.01.01.01.00"'), false);
+            expectBool('mse-youtube-vp09', MediaSource.isTypeSupported('video/webm; codecs="vp09.00.51.08"'), false);
             expectBool('mse-vp09-profile2', MediaSource.isTypeSupported('video/webm; codecs="vp09.02.51.10.01.09.16.09.00"'), false);
             expectBool('mse-vp09-invalid', MediaSource.isTypeSupported('video/webm; codecs="vp09.02.51.10.01.09.99.99.00"'), false);
-            expectBool('mse-vp9-params-valid', MediaSource.isTypeSupported('video/webm; codecs="vp9"; width=3840; height=2160; bitrate=2000000'), true);
+            expectBool('mse-vp9-params-valid', MediaSource.isTypeSupported('video/webm; codecs="vp9"; width=3840; height=2160; bitrate=2000000'), false);
             expectBool('mse-vp9-bitrate-invalid', MediaSource.isTypeSupported('video/webm; codecs="vp9"; width=3840; height=2160; bitrate=20000000'), false);
             expectBool('mse-vp9-width-invalid', MediaSource.isTypeSupported('video/webm; codecs="vp9"; width=16384; height=2160; bitrate=2000000'), false);
-            expectBool('mse-av1-valid', MediaSource.isTypeSupported('video/mp4; codecs="av01.0.08M.08"'), true);
+            expectBool('mse-av1-valid', MediaSource.isTypeSupported('video/mp4; codecs="av01.0.08M.08"'), false);
             var rejectedName = '';
             try { (new MediaSource()).addSourceBuffer('video/mp4; codecs="av01.0.08M.08"'); }
             catch (e) { rejectedName = e && e.name; }
-            expectText('mse-av1-addSourceBuffer', rejectedName, '');
-            expectBool('mse-youtube-av1', MediaSource.isTypeSupported('video/mp4; codecs="av01.0.05M.08"'), true);
+            expectText('mse-av1-addSourceBuffer', rejectedName, 'NotSupportedError');
+            var emptyName = '';
+            try { (new MediaSource()).addSourceBuffer(''); }
+            catch (e) { emptyName = e && e.name; }
+            expectText('mse-empty-addSourceBuffer', emptyName, 'TypeError');
+            expectBool('mse-youtube-av1', MediaSource.isTypeSupported('video/mp4; codecs="av01.0.05M.08"'), false);
             expectBool('mse-av1-invalid', MediaSource.isTypeSupported('video/mp4; codecs="av01.0.99M.99"'), false);
             expectBool('mse-hls', MediaSource.isTypeSupported('application/x-mpegURL'), false);
+            expectBool('mse-gif', MediaSource.isTypeSupported('video/gif'), false);
             step = 'media element surface';
             var quality = v.getVideoPlaybackQuality();
             v.webkitSetPresentationMode('picture-in-picture');
@@ -3347,10 +3504,10 @@ let private testMediaSourceYoutubeCapabilityMatrixOnly () =
               navigator.mediaCapabilities.decodingInfo(avcAacConfig),
               navigator.mediaCapabilities.decodingInfo(badConfig)
             ]).then(function(infos) {
-              expectBool('mc-vp9-supported', infos[0].supported, true);
-              expectBool('mc-vp9-smooth', infos[0].smooth, true);
-              expectBool('mc-avc-aac-supported', infos[1].supported, true);
-              expectBool('mc-avc-aac-efficient', infos[1].powerEfficient, true);
+              expectBool('mc-vp9-supported', infos[0].supported, false);
+              expectBool('mc-vp9-smooth', infos[0].smooth, false);
+              expectBool('mc-avc-aac-supported', infos[1].supported, false);
+              expectBool('mc-avc-aac-efficient', infos[1].powerEfficient, false);
               expectBool('mc-bad-supported', infos[2].supported, false);
               expectBool('mc-bad-smooth', infos[2].smooth, false);
               var ok = failures.length === 0 && surface === expectedSurface;
@@ -3404,7 +3561,7 @@ let private testMediaCapabilitiesTimerMicrotaskOnly () =
               setTimeout(function() {
                 log.push('next-timer');
                 var actual = log.join('|');
-                var expected = 'timer|wrapper|after-call|wrapped:true|then:true:true:true|next-timer';
+                var expected = 'timer|wrapper|after-call|wrapped:false|then:false:false:false|next-timer';
                 __browserTestReport(1270, actual === expected, 'expected ' + expected + ', got ' + actual);
               }, 0);
             }, 0);
@@ -3462,38 +3619,28 @@ let private testMediaElementPrototypeSplitOnly () =
     )
 
 let private testMediaSourceSourceBufferOnly () =
-    test "MediaSource SourceBuffer event surface works" (fun () ->
+    test "MediaSource addSourceBuffer rejects every type without a decoder" (fun () ->
         resetBrowserTestReports()
         let html = """<html><body><script>
         var step = 'start';
         var ms;
-        var sb;
         try {
         step = 'construct MediaSource';
         ms = new MediaSource();
         var log = [];
-        step = 'add sourceended listener';
-        ms.addEventListener('sourceended', function(ev) { log.push(ev.type + ':' + ms.readyState); });
         step = 'isTypeSupported';
         var supported = MediaSource.isTypeSupported('video/mp4; codecs="avc1.42001E"');
         step = 'addSourceBuffer';
-        sb = ms.addSourceBuffer('video/mp4; codecs="avc1.42001E"');
-        step = 'add updateend listener';
-        ['updatestart','update','updateend'].forEach(function(t) {
-          sb.addEventListener(t, function(ev) { log.push(ev.type + ':' + String(sb.updating)); });
+        ['video/mp4; codecs="avc1.42001E"', 'audio/mp4; codecs="mp4a.40.2"', 'video/webm; codecs="vp9"', 'video/gif'].forEach(function(t) {
+          try { ms.addSourceBuffer(t); log.push('added'); }
+          catch (e) { log.push(e && e.name); }
         });
-        step = 'appendBuffer';
-        sb.appendBuffer(new Uint8Array([1,2,3]));
-        step = 'endOfStream';
-        ms.endOfStream();
-        step = 'removeSourceBuffer';
-        ms.removeSourceBuffer(sb);
         step = 'check';
-        var value = String(supported) + '|' + String(sb instanceof SourceBuffer) + '|' +
+        var value = String(supported) + '|' + typeof SourceBuffer + '|' + ms.readyState + '|' +
             String(ms.sourceBuffers.length) + '|' + String(ms.activeSourceBuffers.length) + '|' + log.join(',');
-        var expected = 'true|true|0|0|updatestart:true,update:true,updateend:false,sourceended:ended';
+        var expected = 'false|function|closed|0|0|NotSupportedError,NotSupportedError,NotSupportedError,NotSupportedError';
         __browserTestReport(1216, value === expected, 'expected ' + expected + ', got ' + value);
-        } catch (e) { __browserTestReport(1216, false, 'step:' + step + ':MediaSource=' + typeof MediaSource + ':ms=' + typeof ms + ':ms.add=' + (ms ? typeof ms.addEventListener : 'no-ms') + ':sb=' + typeof sb + ':error:' + (e && e.name) + ':' + (e && e.message)); }
+        } catch (e) { __browserTestReport(1216, false, 'step:' + step + ':MediaSource=' + typeof MediaSource + ':ms=' + typeof ms + ':error:' + (e && e.name) + ':' + (e && e.message)); }
         </script></body></html>"""
         let state = TestHelpers.createTestBrowserWithUrl 400 300 "https://example.test/mse" html
         let tab = TestHelpers.getActiveTab state
@@ -3501,7 +3648,7 @@ let private testMediaSourceSourceBufferOnly () =
     )
 
 let private testMediaSourceControlSurfaceOnly () =
-    test "MediaSource bridge control surface does not forward bytes" (fun () ->
+    test "MediaSource attaches and opens but accepts no source buffer" (fun () ->
         resetBrowserTestReports()
         App.BrowserDomBridge.resetMediaBridgeTestStats()
         let html = """<html><body><video id="v"></video><script>
@@ -3515,40 +3662,20 @@ let private testMediaSourceControlSurfaceOnly () =
             ms.addEventListener('sourceopen', function() {
               log.push('open:' + ms.readyState);
               step = 'addSourceBuffer';
-              var sb = ms.addSourceBuffer('video/gif');
-              sb.addEventListener('updateend', function() { log.push('updateend:' + String(sb.updating)); });
-              step = 'properties';
-              sb.timestampOffset = 3;
-              sb.appendWindowStart = 1;
-              sb.appendWindowEnd = 9;
-              sb.mode = 'sequence';
-              step = 'abort';
-              sb.abort();
-              step = 'remove';
-              var removeResult = sb.remove(0, 1);
+              var rejected = '';
+              try { ms.addSourceBuffer('video/gif'); } catch (e) { rejected = e && e.name; }
               setTimeout(function() {
-                var buffered = sb.buffered;
                 var value = [
                   ms.readyState,
                   String(ms.duration),
                   String(ms.sourceBuffers.length),
                   String(ms.activeSourceBuffers.length),
-                  String(sb instanceof SourceBuffer),
-                  typeof sb.appendBuffer,
-                  typeof sb.abort,
-                  typeof sb.remove,
-                  String(sb.updating),
-                  String(sb.timestampOffset),
-                  String(sb.appendWindowStart),
-                  String(sb.appendWindowEnd),
-                  sb.mode,
-                  String(buffered.length),
-                  String(buffered.start(0)),
-                  String(buffered.end(0)),
-                  String(removeResult === undefined),
+                  rejected,
+                  String(v.readyState),
+                  String(v.error === null),
                   log.join(',')
                 ].join('|');
-                var expected = 'open|42|1|1|true|function|function|function|false|3|1|9|sequence|0|0|0|true|open:open';
+                var expected = 'open|42|0|0|NotSupportedError|0|true|open:open';
                 __browserTestReport(1245, value === expected, 'expected ' + expected + ', got ' + value);
               }, 0);
             });
@@ -3801,7 +3928,7 @@ let private redGreenGifBytesLiteral =
     "71,73,70,56,57,97,32,0,32,0,240,0,0,255,0,0,0,0,0,33,255,11,78,69,84,83,67,65,80,69,50,46,48,3,1,0,0,0,33,249,4,0,0,0,0,0,44,0,0,0,0,32,0,32,0,0,2,30,132,143,169,203,237,15,163,156,180,218,139,179,222,188,251,15,134,226,72,150,230,137,166,234,202,182,238,11,155,5,0,33,249,4,0,100,0,0,0,44,0,0,0,0,32,0,32,0,128,0,255,0,0,0,0,2,30,132,143,169,203,237,15,163,156,180,218,139,179,222,188,251,15,134,226,72,150,230,137,166,234,202,182,238,11,155,5,0,59"
 
 let private testMediaSourceMediaBridgeOnly () =
-    test "MediaSource bridge feeds video bytes to decoder host" (fun () ->
+    test "MediaSource bridge gets no video bytes without a supported type" (fun () ->
         resetBrowserTestReports()
         App.BrowserDomBridge.resetMediaBridgeTestStats()
         let html = sprintf """<html><body><video id="v"></video><script>
@@ -3814,16 +3941,11 @@ let private testMediaSourceMediaBridgeOnly () =
         ms.addEventListener('sourceopen', function() {
           log.push('sourceopen:' + ms.readyState);
           step = 'audio source buffer';
-          var audio = ms.addSourceBuffer('audio/mp4; codecs="mp4a.40.2"');
-          audio.addEventListener('updateend', function() { log.push('audio-update:' + String(audio.updating)); });
-          audio.appendBuffer(new Uint8Array([91,92,93,94]));
+          try { ms.addSourceBuffer('audio/mp4; codecs="mp4a.40.2"'); log.push('audio-added'); }
+          catch (e) { log.push('audio:' + (e && e.name)); }
           step = 'video source buffer';
-          var video = ms.addSourceBuffer('video/gif');
-          video.addEventListener('updateend', function() { log.push('video-update:' + String(video.updating)); });
-          var first = gifBytes.subarray(0, 73);
-          video.appendBuffer(first);
-          var second = gifBytes.subarray(73);
-          video.appendBuffer(second);
+          try { ms.addSourceBuffer('video/gif'); log.push('video-added'); }
+          catch (e) { log.push('video:' + (e && e.name)); }
           ms.endOfStream();
           log.push('ended:' + ms.readyState);
           var p = v.play();
@@ -3838,7 +3960,7 @@ let private testMediaSourceMediaBridgeOnly () =
             String(ms.activeSourceBuffers.length) + '|' +
             String(v.paused) + '|' +
             log.join(',');
-          var expected = 'true|2|2|true|sourceopen:open,audio-update:false,video-update:false,video-update:false,ended:ended,play-promise';
+          var expected = 'true|0|0|true|sourceopen:open,audio:NotSupportedError,video:NotSupportedError,ended:ended,play-promise';
           __browserTestReport(1230, value === expected, 'expected ' + expected + ', got ' + value);
         }, 0);
         } catch (e) {
@@ -3852,8 +3974,8 @@ let private testMediaSourceMediaBridgeOnly () =
         let statsPassed =
             stats.Creates = 1
             && stats.Attaches = 1
-            && stats.Appends = 2
-            && stats.AppendBytes = 147L
+            && stats.Appends = 0
+            && stats.AppendBytes = 0L
             && stats.Ends = 1
             && stats.Plays = 1
             && stats.Pauses = 1
@@ -3874,7 +3996,7 @@ let private testMediaSourceMediaBridgeOnly () =
     )
 
 let private testMediaSourceBridgeByteFormsOnly () =
-    test "MediaSource bridge preserves ArrayBuffer and typed-array byte forms" (fun () ->
+    test "MediaSource bridge forwards no bytes when every video type is unsupported" (fun () ->
         resetBrowserTestReports()
         App.BrowserDomBridge.resetMediaBridgeTestStats()
         let html = sprintf """<html><body><video id="v"></video><script>
@@ -3887,22 +4009,11 @@ let private testMediaSourceBridgeByteFormsOnly () =
         ms.addEventListener('sourceopen', function() {
           step = 'sourceopen';
           log.push('sourceopen:' + ms.readyState);
-          var sb = ms.addSourceBuffer('video/gif');
-          sb.addEventListener('updateend', function() { log.push('updateend:' + String(sb.updating)); });
-
-          step = 'arraybuffer append';
-          var first = new ArrayBuffer(37);
-          var firstView = new Uint8Array(first);
-          for (var i = 0; i < 37; i++) firstView[i] = bytes[i];
-          sb.appendBuffer(first);
-
-          step = 'offset typed array append';
-          var backing = new Uint8Array(96);
-          for (var j = 37; j < 115; j++) backing[j - 29] = bytes[j];
-          sb.appendBuffer(backing.subarray(8, 86));
-
-          step = 'tail typed array append';
-          sb.appendBuffer(bytes.subarray(115));
+          ['video/gif', 'video/mp4; codecs="avc1.42001E"', 'video/webm; codecs="vp9"'].forEach(function(t) {
+            try { ms.addSourceBuffer(t); log.push('added'); }
+            catch (e) { log.push(e && e.name); }
+          });
+          step = 'endOfStream';
           ms.endOfStream();
           log.push('ended:' + ms.readyState);
 
@@ -3910,8 +4021,9 @@ let private testMediaSourceBridgeByteFormsOnly () =
             var value = String(v.src.indexOf('blob:') === 0) + '|' +
               String(ms.sourceBuffers.length) + '|' +
               String(ms.activeSourceBuffers.length) + '|' +
+              String(bytes.byteLength) + '|' +
               log.join(',');
-            var expected = 'true|1|1|sourceopen:open,updateend:false,updateend:false,updateend:false,ended:ended';
+            var expected = 'true|0|0|147|sourceopen:open,NotSupportedError,NotSupportedError,NotSupportedError,ended:ended';
             __browserTestReport(1233, value === expected, 'expected ' + expected + ', got ' + value);
           }, 0);
         });
@@ -3928,8 +4040,8 @@ let private testMediaSourceBridgeByteFormsOnly () =
         let statsPassed =
             stats.Creates = 1
             && stats.Attaches = 1
-            && stats.Appends = 3
-            && stats.AppendBytes = 147L
+            && stats.Appends = 0
+            && stats.AppendBytes = 0L
             && stats.Ends = 1
             && stats.LastNodeHandle > 0
             && stats.LastMseId > 0
@@ -3948,7 +4060,7 @@ let private testMediaSourceBridgeByteFormsOnly () =
     )
 
 let private testMediaSourceAppendBeforeAttachDecodeOnly () =
-    test "MediaSource bridge opens appended bytes after later video attach" (fun () ->
+    test "MediaSource rejects a source buffer before attach and paints no frame" (fun () ->
         resetBrowserTestReports()
         App.BrowserDomBridge.resetMediaBridgeTestStats()
         VideoDecode.resetDebugStats()
@@ -3967,13 +4079,9 @@ let private testMediaSourceAppendBeforeAttachDecodeOnly () =
                 var ms = new MediaSource();
                 var log = [];
                 step = 'sourcebuffer-before-attach';
-                var sb = ms.addSourceBuffer('video/gif');
-                sb.addEventListener('updateend', function() { log.push('updateend:' + String(sb.updating)); });
-                step = 'append-before-attach';
-                sb.appendBuffer(bytes);
-                step = 'end-before-attach';
-                ms.endOfStream();
-                log.push('ended:' + ms.readyState);
+                try { ms.addSourceBuffer('video/gif'); log.push('added'); }
+                catch (e) { log.push('rejected:' + (e && e.name)); }
+                log.push('state:' + ms.readyState);
                 ms.addEventListener('sourceopen', function() {
                   log.push('sourceopen:' + ms.readyState);
                   var p = v.play();
@@ -3982,8 +4090,8 @@ let private testMediaSourceAppendBeforeAttachDecodeOnly () =
                     var events = log.join(',');
                     var ok = bytes.byteLength === 147 &&
                       v.src.indexOf('blob:') === 0 &&
-                      events.indexOf('updateend:false') >= 0 &&
-                      events.indexOf('ended:ended') >= 0 &&
+                      events.indexOf('rejected:NotSupportedError') >= 0 &&
+                      events.indexOf('state:closed') >= 0 &&
                       events.indexOf('sourceopen:open') >= 0;
                     __browserTestReport(1234, ok, events + '|src=' + v.src + '|bytes=' + bytes.byteLength);
                   }, 0);
@@ -4000,7 +4108,7 @@ let private testMediaSourceAppendBeforeAttachDecodeOnly () =
             let reportPassed, reportText = waitForTestReport tab 1234 120
             let mutable redPixels = 0
             let mutable greenPixels = 0
-            for _ in 1 .. 20 do
+            for _ in 1 .. 3 do
                 Browser.RenderService.setVideoFramebuffers (Browser.VideoService.getFramebuffers())
                 tab.ContentDirty <- true
                 let fb = TestHelpers.renderContentToFb state
@@ -4014,21 +4122,19 @@ let private testMediaSourceAppendBeforeAttachDecodeOnly () =
             let bridgePassed =
                 bridge.Creates = 1
                 && bridge.Attaches = 1
-                && bridge.Appends = 1
-                && bridge.AppendBytes = 147L
-                && bridge.Ends = 1
+                && bridge.Appends = 0
+                && bridge.AppendBytes = 0L
+                && bridge.Ends = 0
                 && bridge.Plays = 1
                 && bridge.LastNodeHandle > 0
                 && bridge.LastMseId > 0
+            // No decoder: no stream gets metadata and no frame is decoded.
             let decodePassed =
-                decode.OpenStreamAttempts >= 1
-                && decode.StreamMetadata >= 1
-                && decode.DecodeFrames >= 1
-                && decode.Errors = 0
-                && decode.LastWidth = 32
-                && decode.LastHeight = 32
-                && decode.LastNodeId > 0
-            let paintPassed = max redPixels greenPixels >= 1000
+                decode.StreamMetadata = 0
+                && decode.DecodeFrames = 0
+                && decode.LastWidth = 0
+                && decode.LastHeight = 0
+            let paintPassed = max redPixels greenPixels = 0
             reportPassed && bridgePassed && decodePassed && paintPassed,
                 sprintf "%s bridge=create:%d attach:%d append:%d bytes:%d end:%d play:%d node:%d mse:%d decode=open:%d metadata:%d frames:%d errors:%d size:%dx%d node:%d redPixels:%d greenPixels:%d"
                     reportText
@@ -4054,7 +4160,7 @@ let private testMediaSourceAppendBeforeAttachDecodeOnly () =
     )
 
 let private testMediaSourceDecodeFrameOnly () =
-    test "MediaSource bridge decodes and paints video frame" (fun () ->
+    test "MediaSource video paints no frame without a decoder" (fun () ->
         resetBrowserTestReports()
         App.BrowserDomBridge.resetMediaBridgeTestStats()
         VideoDecode.resetDebugStats()
@@ -4073,9 +4179,8 @@ let private testMediaSourceDecodeFrameOnly () =
               function has(s) { return log.join(',').indexOf(s) >= 0; }
               ms.addEventListener('sourceopen', function() {
                 log.push('sourceopen:' + ms.readyState);
-                var sb = ms.addSourceBuffer('video/gif');
-                sb.addEventListener('updateend', function() { log.push('updateend:' + String(sb.updating)); });
-                sb.appendBuffer(bytes);
+                try { ms.addSourceBuffer('video/gif'); log.push('added'); }
+                catch (e) { log.push('rejected:' + (e && e.name)); }
                 ms.endOfStream();
                 log.push('ended:' + ms.readyState);
                 var p = v.play();
@@ -4084,7 +4189,7 @@ let private testMediaSourceDecodeFrameOnly () =
                   var ok = bytes.byteLength === 147 &&
                     v.src.indexOf('blob:') === 0 &&
                     has('sourceopen:open') &&
-                    has('updateend:false') &&
+                    has('rejected:NotSupportedError') &&
                     has('ended:ended');
                   __browserTestReport(1231, ok, log.join(',') + '|src=' + v.src + '|bytes=' + bytes.byteLength);
                 }, 0);
@@ -4097,7 +4202,7 @@ let private testMediaSourceDecodeFrameOnly () =
             let reportPassed, reportText = waitForTestReport tab 1231 120
             let mutable redPixels = 0
             let mutable greenPixels = 0
-            for _ in 1 .. 20 do
+            for _ in 1 .. 3 do
                 Browser.RenderService.setVideoFramebuffers (Browser.VideoService.getFramebuffers())
                 tab.ContentDirty <- true
                 let fb = TestHelpers.renderContentToFb state
@@ -4111,21 +4216,19 @@ let private testMediaSourceDecodeFrameOnly () =
             let bridgePassed =
                 bridge.Creates = 1
                 && bridge.Attaches = 1
-                && bridge.Appends = 1
-                && bridge.AppendBytes = 147L
+                && bridge.Appends = 0
+                && bridge.AppendBytes = 0L
                 && bridge.Ends = 1
                 && bridge.Plays = 1
                 && bridge.LastNodeHandle > 0
                 && bridge.LastMseId > 0
+            // No decoder: no stream gets metadata and no frame is decoded.
             let decodePassed =
-                decode.OpenStreamAttempts >= 1
-                && decode.StreamMetadata >= 1
-                && decode.DecodeFrames >= 1
-                && decode.Errors = 0
-                && decode.LastWidth = 32
-                && decode.LastHeight = 32
-                && decode.LastNodeId > 0
-            let paintPassed = max redPixels greenPixels >= 1000
+                decode.StreamMetadata = 0
+                && decode.DecodeFrames = 0
+                && decode.LastWidth = 0
+                && decode.LastHeight = 0
+            let paintPassed = max redPixels greenPixels = 0
             reportPassed && bridgePassed && decodePassed && paintPassed,
                 sprintf "%s bridge=create:%d attach:%d append:%d bytes:%d end:%d play:%d node:%d mse:%d decode=open:%d metadata:%d frames:%d errors:%d size:%dx%d node:%d redPixels:%d greenPixels:%d"
                     reportText
@@ -4151,7 +4254,7 @@ let private testMediaSourceDecodeFrameOnly () =
     )
 
 let private testFetchArrayBufferMseBridgeOnly () =
-    test "Fetch Response.arrayBuffer feeds MediaSource without JS byte assembly" (fun () ->
+    test "Fetch Response.arrayBuffer works but MediaSource accepts no video buffer" (fun () ->
         resetBrowserTestReports()
         App.BrowserDomBridge.resetMediaBridgeTestStats()
         VideoDecode.resetDebugStats()
@@ -4187,9 +4290,8 @@ let private testFetchArrayBufferMseBridgeOnly () =
                     return resp.arrayBuffer().then(function(buf) {
                       log.push('arrayBuffer:' + buf.byteLength + ':' + resp.bodyUsed);
                       step = 'append';
-                      var sb = ms.addSourceBuffer('video/gif');
-                      sb.addEventListener('updateend', function() { log.push('updateend:' + String(sb.updating)); });
-                      sb.appendBuffer(buf);
+                      try { ms.addSourceBuffer('video/gif'); log.push('added'); }
+                      catch (e) { log.push('rejected:' + (e && e.name)); }
                       step = 'end';
                       ms.endOfStream();
                       log.push('ended:' + ms.readyState);
@@ -4204,7 +4306,7 @@ let private testFetchArrayBufferMseBridgeOnly () =
                           events.indexOf('sourceopen:open') >= 0 &&
                           events.indexOf('fetch:200:true:false') >= 0 &&
                           events.indexOf('arrayBuffer:147:true') >= 0 &&
-                          events.indexOf('updateend:false') >= 0 &&
+                          events.indexOf('rejected:NotSupportedError') >= 0 &&
                           events.indexOf('ended:ended') >= 0;
                         __browserTestReport(1238, ok, events + '|src=' + v.src + '|bytes=' + buf.byteLength);
                       }, 0);
@@ -4227,7 +4329,7 @@ let private testFetchArrayBufferMseBridgeOnly () =
             let reportPassed, reportText = waitForTestReport tab 1238 180
             let mutable redPixels = 0
             let mutable greenPixels = 0
-            for _ in 1 .. 20 do
+            for _ in 1 .. 3 do
                 Browser.RenderService.setVideoFramebuffers (Browser.VideoService.getFramebuffers())
                 tab.ContentDirty <- true
                 let fb = TestHelpers.renderContentToFb state
@@ -4241,21 +4343,19 @@ let private testFetchArrayBufferMseBridgeOnly () =
             let bridgePassed =
                 bridge.Creates = 1
                 && bridge.Attaches = 1
-                && bridge.Appends = 1
-                && bridge.AppendBytes = 147L
+                && bridge.Appends = 0
+                && bridge.AppendBytes = 0L
                 && bridge.Ends = 1
                 && bridge.Plays = 1
                 && bridge.LastNodeHandle > 0
                 && bridge.LastMseId > 0
+            // No decoder: no stream gets metadata and no frame is decoded.
             let decodePassed =
-                decode.OpenStreamAttempts >= 1
-                && decode.StreamMetadata >= 1
-                && decode.DecodeFrames >= 1
-                && decode.Errors = 0
-                && decode.LastWidth = 32
-                && decode.LastHeight = 32
-                && decode.LastNodeId > 0
-            let paintPassed = max redPixels greenPixels >= 1000
+                decode.StreamMetadata = 0
+                && decode.DecodeFrames = 0
+                && decode.LastWidth = 0
+                && decode.LastHeight = 0
+            let paintPassed = max redPixels greenPixels = 0
             reportPassed && bridgePassed && decodePassed && paintPassed,
                 sprintf "%s bridge=create:%d attach:%d append:%d bytes:%d end:%d play:%d node:%d mse:%d decode=open:%d metadata:%d frames:%d errors:%d size:%dx%d node:%d redPixels:%d greenPixels:%d"
                     reportText
@@ -4281,7 +4381,7 @@ let private testFetchArrayBufferMseBridgeOnly () =
     )
 
 let private testMediaElementDirectSrcDecodeOnly () =
-    test "HTMLMediaElement direct src decodes and paints video frame" (fun () ->
+    test "HTMLMediaElement direct src is unsupported and paints nothing" (fun () ->
         resetBrowserTestReports()
         App.BrowserDomBridge.resetMediaBridgeTestStats()
         VideoDecode.resetDebugStats()
@@ -4289,7 +4389,9 @@ let private testMediaElementDirectSrcDecodeOnly () =
         let gifBytes =
             redGreenGifBytesLiteral.Split(',')
             |> Array.map (fun s -> byte (System.Int32.Parse(s.Trim())))
+        let requests = ref 0
         server.AddHandler("/direct.gif", fun ctx ->
+            System.Threading.Interlocked.Increment(&requests.contents) |> ignore
             ctx.Response.ContentType <- "image/gif"
             ctx.Response.ContentLength64 <- int64 gifBytes.Length
             ctx.Response.OutputStream.Write(gifBytes, 0, gifBytes.Length)
@@ -4299,9 +4401,10 @@ let private testMediaElementDirectSrcDecodeOnly () =
             VideoDecode.init ignore
             Browser.RenderService.setVideoFramebuffers None
             let mediaUrl = server.BaseUrl + "/direct.gif"
+            // No background on the video: with no frame and no poster it must paint nothing (no black box).
             let html = ("""<html><head><style>
             body { margin: 0; background: white; }
-            video { width: 240px; height: 240px; background: black; border: 8px solid black; image-rendering: pixelated; display: block; }
+            video { width: 240px; height: 240px; border: 8px solid black; image-rendering: pixelated; display: block; }
             </style></head><body><video id="v" muted playsinline></video><script>
             (function() {
               var step = 'start';
@@ -4310,20 +4413,28 @@ let private testMediaElementDirectSrcDecodeOnly () =
                 var log = [];
                 v.addEventListener('play', function() { log.push('play:' + String(v.paused)); });
                 v.addEventListener('playing', function() { log.push('playing:' + String(v.readyState)); });
+                v.addEventListener('loadstart', function() { log.push('loadstart:' + v.networkState); });
+                v.addEventListener('error', function() {
+                  log.push('error:' + v.networkState + ':' + v.readyState + ':' + (v.error && v.error.code));
+                  setTimeout(report, 0);
+                });
                 step = 'set-src';
                 v.src = '__MEDIA_URL__';
                 step = 'play';
                 var p = v.play();
-                if (p && typeof p.then === 'function') p.then(function() { log.push('play-resolved'); });
-                setTimeout(function() {
+                if (p && typeof p.then === 'function') p.then(function() { log.push('play-resolved'); }, function(e) { log.push('play-rejected:' + (e && e.name)); });
+                var reported = false;
+                function report() {
+                  if (reported) return;
+                  reported = true;
                   var events = log.join(',');
                   var ok = v.src === '__MEDIA_URL__' &&
                     v.currentSrc === '__MEDIA_URL__' &&
-                    v.paused === false &&
-                    events.indexOf('play:false') >= 0 &&
-                    events.indexOf('playing:4') >= 0;
+                    v.paused === true &&
+                    events === 'play-rejected:NotSupportedError,loadstart:2,error:3:0:4';
                   __browserTestReport(1239, ok, events + '|src=' + v.src + '|currentSrc=' + v.currentSrc + '|paused=' + v.paused);
-                }, 0);
+                }
+                setTimeout(function() { if (!v.error) report(); }, 1000);
               } catch (e) {
                 __browserTestReport(1239, false, 'step=' + step + ' error=' + (e && e.name) + ':' + (e && e.message));
               }
@@ -4332,15 +4443,14 @@ let private testMediaElementDirectSrcDecodeOnly () =
             let state = TestHelpers.createTestBrowserWithUrl 320 320 "https://example.test/media-direct-src-decode" html
             let tab = TestHelpers.getActiveTab state
             let reportPassed, reportText = waitForTestReport tab 1239 180
-            let mutable coloredPixels = 0
-            for _ in 1 .. 30 do
-                Browser.RenderService.setVideoFramebuffers (Browser.VideoService.getFramebuffers())
-                tab.ContentDirty <- true
-                let fb = TestHelpers.renderContentToFb state
-                let redPixels = countColor fb 0 0 260 260 (Color.rgba 255uy 0uy 0uy 255uy) 35
-                let greenPixels = countColor fb 0 0 260 260 (Color.rgba 0uy 255uy 0uy 255uy) 35
-                coloredPixels <- max coloredPixels (max redPixels greenPixels)
-                if coloredPixels < 1000 then System.Threading.Thread.Sleep(25)
+            Browser.RenderService.setVideoFramebuffers (Browser.VideoService.getFramebuffers())
+            tab.ContentDirty <- true
+            let fb = TestHelpers.renderContentToFb state
+            // Content box of the video (inside the 8px border).
+            let redPixels = countColor fb 8 8 240 240 (Color.rgba 255uy 0uy 0uy 255uy) 35
+            let greenPixels = countColor fb 8 8 240 240 (Color.rgba 0uy 255uy 0uy 255uy) 35
+            let blackPixels = countColor fb 8 8 240 240 (Color.rgba 0uy 0uy 0uy 255uy) 35
+            let whitePixels = countColor fb 8 8 240 240 (Color.rgba 255uy 255uy 255uy 255uy) 35
             let bridge = App.BrowserDomBridge.getMediaBridgeTestStats()
             let decode = VideoDecode.getDebugStats()
             let bridgePassed =
@@ -4348,40 +4458,34 @@ let private testMediaElementDirectSrcDecodeOnly () =
                 && bridge.Attaches = 0
                 && bridge.Appends = 0
                 && bridge.Ends = 0
-                && bridge.Plays = 1
-                && bridge.LastNodeHandle > 0
+                && bridge.Plays = 0
+            // No decoder: nothing is fetched, opened or decoded.
             let decodePassed =
-                decode.OpenStreamAttempts >= 1
-                && decode.StreamMetadata >= 1
-                && decode.DecodeFrames >= 1
-                && decode.Errors = 0
-                && decode.LastWidth = 32
-                && decode.LastHeight = 32
-                && decode.LastNodeId > 0
-            let paintPassed = coloredPixels >= 1000
+                decode.OpenStreamAttempts = 0
+                && decode.DecodeFrames = 0
+                && requests.Value = 0
+            let paintPassed = redPixels = 0 && greenPixels = 0 && blackPixels = 0 && whitePixels >= 240 * 240 * 9 / 10
             reportPassed && bridgePassed && decodePassed && paintPassed,
-                sprintf "%s bridge=create:%d attach:%d append:%d end:%d play:%d node:%d decode=open:%d metadata:%d frames:%d errors:%d size:%dx%d node:%d coloredPixels:%d"
+                sprintf "%s bridge=create:%d attach:%d append:%d end:%d play:%d decode=open:%d frames:%d requests:%d pixels=red:%d green:%d black:%d white:%d"
                     reportText
                     bridge.Creates
                     bridge.Attaches
                     bridge.Appends
                     bridge.Ends
                     bridge.Plays
-                    bridge.LastNodeHandle
                     decode.OpenStreamAttempts
-                    decode.StreamMetadata
                     decode.DecodeFrames
-                    decode.Errors
-                    decode.LastWidth
-                    decode.LastHeight
-                    decode.LastNodeId
-                    coloredPixels
+                    requests.Value
+                    redPixels
+                    greenPixels
+                    blackPixels
+                    whitePixels
         finally
             Browser.RenderService.setVideoFramebuffers None
     )
 
 let private testMediaElementDirectSrcErrorOnly () =
-    test "HTMLMediaElement direct src reports fetch failure" (fun () ->
+    test "HTMLMediaElement direct src reports an unsupported source" (fun () ->
         resetBrowserTestReports()
         App.BrowserDomBridge.resetMediaBridgeTestStats()
         use server = new App.Sim.SimTests.TestHttpServer()
@@ -4410,7 +4514,7 @@ let private testMediaElementDirectSrcErrorOnly () =
                 String(v.paused),
                 String(!!err),
                 String(err && err.code),
-                String(err && err.message && err.message.indexOf('403') >= 0),
+                String(err && err.message === 'MEDIA_ELEMENT_ERROR: Format error'),
                 log.join(',')
               ].join('|');
               var expectedPrefix = 'error|true|3|0|true|true|4|true|';
@@ -4422,7 +4526,7 @@ let private testMediaElementDirectSrcErrorOnly () =
             v.src = '__MEDIA_URL__';
             step = 'play';
             var p = v.play();
-            if (p && typeof p.then === 'function') p.then(function() { log.push('play-resolved'); });
+            if (p && typeof p.then === 'function') p.then(function() { log.push('play-resolved'); }, function(e) { log.push('play-rejected:' + (e && e.name)); });
             setTimeout(function() {
               if (!v.error) report('timeout');
             }, 1000);
@@ -4460,9 +4564,8 @@ let private testMediaSourcePlayBeforeAttachDecodeOnly () =
                 var ms = new MediaSource();
                 ms.addEventListener('sourceopen', function() {
                   log.push('sourceopen:' + ms.readyState);
-                  var sb = ms.addSourceBuffer('video/gif');
-                  sb.addEventListener('updateend', function() { log.push('updateend:' + String(sb.updating)); });
-                  sb.appendBuffer(bytes);
+                  try { ms.addSourceBuffer('video/gif'); log.push('added'); }
+                  catch (e) { log.push('rejected:' + (e && e.name)); }
                   ms.endOfStream();
                   log.push('ended:' + ms.readyState);
                   setTimeout(function() {
@@ -4473,7 +4576,7 @@ let private testMediaSourcePlayBeforeAttachDecodeOnly () =
                       events.indexOf('play-event:false') >= 0 &&
                       events.indexOf('play-resolved') >= 0 &&
                       events.indexOf('sourceopen:open') >= 0 &&
-                      events.indexOf('updateend:false') >= 0 &&
+                      events.indexOf('rejected:NotSupportedError') >= 0 &&
                       events.indexOf('ended:ended') >= 0;
                     __browserTestReport(1236, ok, events + '|src=' + v.src + '|paused=' + v.paused);
                   }, 0);
@@ -4489,7 +4592,7 @@ let private testMediaSourcePlayBeforeAttachDecodeOnly () =
             let tab = TestHelpers.getActiveTab state
             let reportPassed, reportText = waitForTestReport tab 1236 120
             let mutable coloredPixels = 0
-            for _ in 1 .. 20 do
+            for _ in 1 .. 3 do
                 Browser.RenderService.setVideoFramebuffers (Browser.VideoService.getFramebuffers())
                 tab.ContentDirty <- true
                 let fb = TestHelpers.renderContentToFb state
@@ -4502,22 +4605,20 @@ let private testMediaSourcePlayBeforeAttachDecodeOnly () =
             let bridgePassed =
                 bridge.Creates = 1
                 && bridge.Attaches = 1
-                && bridge.Appends = 1
-                && bridge.AppendBytes = 147L
+                && bridge.Appends = 0
+                && bridge.AppendBytes = 0L
                 && bridge.Ends = 1
                 && bridge.Plays = 1
                 && bridge.Pauses = 0
                 && bridge.LastNodeHandle > 0
                 && bridge.LastMseId > 0
+            // No decoder: no stream gets metadata and no frame is decoded.
             let decodePassed =
-                decode.OpenStreamAttempts >= 1
-                && decode.StreamMetadata >= 1
-                && decode.DecodeFrames >= 1
-                && decode.Errors = 0
-                && decode.LastWidth = 32
-                && decode.LastHeight = 32
-                && decode.LastNodeId > 0
-            reportPassed && bridgePassed && decodePassed && coloredPixels >= 1000,
+                decode.StreamMetadata = 0
+                && decode.DecodeFrames = 0
+                && decode.LastWidth = 0
+                && decode.LastHeight = 0
+            reportPassed && bridgePassed && decodePassed && coloredPixels = 0,
                 sprintf "%s bridge=create:%d attach:%d append:%d bytes:%d end:%d play:%d pause:%d node:%d mse:%d decode=open:%d metadata:%d frames:%d errors:%d size:%dx%d node:%d coloredPixels:%d"
                     reportText
                     bridge.Creates
@@ -4542,7 +4643,7 @@ let private testMediaSourcePlayBeforeAttachDecodeOnly () =
     )
 
 let private testMediaSourceMultipleVideoIsolationOnly () =
-    test "MediaSource bridge keeps independent video sessions isolated" (fun () ->
+    test "MediaSource bridge keeps independent video sessions isolated without frames" (fun () ->
         resetBrowserTestReports()
         App.BrowserDomBridge.resetMediaBridgeTestStats()
         VideoDecode.resetDebugStats()
@@ -4562,9 +4663,8 @@ let private testMediaSourceMultipleVideoIsolationOnly () =
                 var ms = new MediaSource();
                 ms.addEventListener('sourceopen', function() {
                   log.push(label + ':sourceopen:' + ms.readyState);
-                  var sb = ms.addSourceBuffer('video/gif');
-                  sb.addEventListener('updateend', function() { log.push(label + ':updateend:' + String(sb.updating)); });
-                  sb.appendBuffer(bytes);
+                  try { ms.addSourceBuffer('video/gif'); log.push(label + ':added'); }
+                  catch (e) { log.push(label + ':rejected:' + (e && e.name)); }
                   ms.endOfStream();
                   log.push(label + ':ended:' + ms.readyState);
                   var p = v.play();
@@ -4579,7 +4679,7 @@ let private testMediaSourceMultipleVideoIsolationOnly () =
               function has(s) { return log.join(',').indexOf(s) >= 0; }
               function report() {
                 var ok = has('a:sourceopen:open') && has('b:sourceopen:open') &&
-                  has('a:updateend:false') && has('b:updateend:false') &&
+                  has('a:rejected:NotSupportedError') && has('b:rejected:NotSupportedError') &&
                   has('a:ended:ended') && has('b:ended:ended') &&
                   has('a:play-resolved') && has('b:play-resolved') &&
                   document.getElementById('v1').src.indexOf('blob:') === 0 &&
@@ -4600,7 +4700,7 @@ let private testMediaSourceMultipleVideoIsolationOnly () =
             let reportPassed, reportText = waitForTestReport tab 1237 120
             let mutable topPixels = 0
             let mutable bottomPixels = 0
-            for _ in 1 .. 24 do
+            for _ in 1 .. 3 do
                 Browser.RenderService.setVideoFramebuffers (Browser.VideoService.getFramebuffers())
                 tab.ContentDirty <- true
                 let fb = TestHelpers.renderContentToFb state
@@ -4616,22 +4716,20 @@ let private testMediaSourceMultipleVideoIsolationOnly () =
             let bridgePassed =
                 bridge.Creates = 2
                 && bridge.Attaches = 2
-                && bridge.Appends = 2
-                && bridge.AppendBytes = 294L
+                && bridge.Appends = 0
+                && bridge.AppendBytes = 0L
                 && bridge.Ends = 2
                 && bridge.Plays = 2
                 && bridge.Pauses = 0
                 && bridge.LastNodeHandle > 0
                 && bridge.LastMseId > 0
+            // No decoder: no stream gets metadata and no frame is decoded.
             let decodePassed =
-                decode.OpenStreamAttempts >= 2
-                && decode.StreamMetadata >= 2
-                && decode.DecodeFrames >= 2
-                && decode.Errors = 0
-                && decode.LastWidth = 32
-                && decode.LastHeight = 32
-                && decode.LastNodeId > 0
-            reportPassed && bridgePassed && decodePassed && topPixels >= 700 && bottomPixels >= 700,
+                decode.StreamMetadata = 0
+                && decode.DecodeFrames = 0
+                && decode.LastWidth = 0
+                && decode.LastHeight = 0
+            reportPassed && bridgePassed && decodePassed && topPixels = 0 && bottomPixels = 0,
                 sprintf "%s bridge=create:%d attach:%d append:%d bytes:%d end:%d play:%d pause:%d node:%d mse:%d decode=open:%d metadata:%d frames:%d errors:%d size:%dx%d node:%d topPixels:%d bottomPixels:%d"
                     reportText
                     bridge.Creates
@@ -4761,7 +4859,7 @@ let private testIntersectionObserverNativeSurfaceOnly () =
     )
 
 let private testMediaSourceLifecycleDetachOnly () =
-    test "MediaSource bridge ignores removed and stale source buffers" (fun () ->
+    test "MediaSource bridge lifecycle without source buffers" (fun () ->
         let runRemovedBufferCase () =
             resetBrowserTestReports()
             App.BrowserDomBridge.resetMediaBridgeTestStats()
@@ -4776,17 +4874,13 @@ let private testMediaSourceLifecycleDetachOnly () =
                 ms.addEventListener('sourceopen', function() {
                   log.push('open:' + ms.readyState);
                   step = 'addSourceBuffer';
-                  var sb = ms.addSourceBuffer('video/gif');
-                  sb.addEventListener('updateend', function() { log.push('removed-update:' + String(sb.updating)); });
-                  step = 'removeSourceBuffer';
-                  ms.removeSourceBuffer(sb);
-                  step = 'appendRemoved';
-                  sb.appendBuffer(bytes);
+                  try { ms.addSourceBuffer('video/gif'); log.push('added'); }
+                  catch (e) { log.push('rejected:' + (e && e.name)); }
                   step = 'endOfStream';
                   ms.endOfStream();
                   setTimeout(function() {
                     var value = ms.readyState + '|' + ms.sourceBuffers.length + '|' + ms.activeSourceBuffers.length + '|' + log.join(',');
-                    var expected = 'ended|0|0|open:open,removed-update:false';
+                    var expected = 'ended|0|0|open:open,rejected:NotSupportedError';
                     __browserTestReport(1240, value === expected, 'expected ' + expected + ', got ' + value);
                   }, 0);
                 });
@@ -4841,18 +4935,14 @@ let private testMediaSourceLifecycleDetachOnly () =
                 oldMs.addEventListener('sourceopen', function() { log.push('old-open:' + oldMs.readyState); });
                 step = 'old attach';
                 v.src = URL.createObjectURL(oldMs);
-                var oldBuffer = oldMs.addSourceBuffer('video/gif');
-                oldBuffer.addEventListener('updateend', function() { log.push('old-update:' + String(oldBuffer.updating) + ':' + oldMs.readyState); });
+                try { oldMs.addSourceBuffer('video/gif'); log.push('old-added'); }
+                catch (e) { log.push('old-rejected:' + (e && e.name)); }
 
                 var newMs = new MediaSource();
                 newMs.addEventListener('sourceopen', function() {
                   log.push('new-open:' + newMs.readyState);
-                  var newBuffer = newMs.addSourceBuffer('video/gif');
-                  newBuffer.addEventListener('updateend', function() { log.push('new-update:' + String(newBuffer.updating) + ':' + newMs.readyState); });
-                  step = 'append stale';
-                  oldBuffer.appendBuffer(new Uint8Array([9,9,9,9]));
-                  step = 'append current';
-                  newBuffer.appendBuffer(bytes);
+                  try { newMs.addSourceBuffer('video/gif'); log.push('new-added'); }
+                  catch (e) { log.push('new-rejected:' + (e && e.name)); }
                   newMs.endOfStream();
                   log.push('new-ended:' + newMs.readyState);
                   var p = v.play();
@@ -4864,9 +4954,9 @@ let private testMediaSourceLifecycleDetachOnly () =
                       oldMs.readyState === 'closed' &&
                       newMs.readyState === 'ended' &&
                       joined.indexOf('revoked:closed') >= 0 &&
-                      joined.indexOf('old-update:false:closed') >= 0 &&
+                      joined.indexOf('old-rejected:NotSupportedError') >= 0 &&
                       joined.indexOf('new-open:open') >= 0 &&
-                      joined.indexOf('new-update:false:open') >= 0 &&
+                      joined.indexOf('new-rejected:NotSupportedError') >= 0 &&
                       joined.indexOf('new-ended:ended') >= 0 &&
                       joined.indexOf('play-promise') >= 0;
                     __browserTestReport(1241, ok, joined + '|old=' + oldMs.readyState + '|new=' + newMs.readyState);
@@ -4886,8 +4976,8 @@ let private testMediaSourceLifecycleDetachOnly () =
             let statsPassed =
                 stats.Creates = 3
                 && stats.Attaches = 2
-                && stats.Appends = 1
-                && stats.AppendBytes = 147L
+                && stats.Appends = 0
+                && stats.AppendBytes = 0L
                 && stats.Ends = 1
                 && stats.Plays = 1
                 && stats.Pauses = 0
@@ -4912,7 +5002,7 @@ let private testMediaSourceLifecycleDetachOnly () =
     )
 
 let private testMediaSourceYoutubeLikeBridgeLifecycleOnly () =
-    test "MediaSource bridge keeps only the live YouTube-like stream active" (fun () ->
+    test "MediaSource bridge YouTube-like lifecycle without a supported type" (fun () ->
         resetBrowserTestReports()
         App.BrowserDomBridge.resetMediaBridgeTestStats()
         VideoDecode.resetDebugStats()
@@ -4944,27 +5034,20 @@ let private testMediaSourceYoutubeLikeBridgeLifecycleOnly () =
                 step = 'old attach';
                 v.src = URL.createObjectURL(oldMs);
                 step = 'old buffer';
-                var oldBuffer = oldMs.addSourceBuffer('video/gif');
-                oldBuffer.addEventListener('updateend', function() { log.push('old-update:' + String(oldBuffer.updating) + ':' + oldMs.readyState); });
+                try { oldMs.addSourceBuffer('video/gif'); log.push('old-added'); }
+                catch (e) { log.push('old-rejected:' + (e && e.name)); }
 
                 var newMs = new MediaSource();
                 newMs.addEventListener('sourceopen', function() {
                   log.push('new-open:' + newMs.readyState);
                   step = 'audio buffer';
-                  var audio = newMs.addSourceBuffer('audio/mp4; codecs="mp4a.40.2"');
-                  audio.addEventListener('updateend', function() { log.push('audio-update:' + String(audio.updating)); });
-                  audio.appendBuffer(new Uint8Array([7,8,9,10]));
+                  try { newMs.addSourceBuffer('audio/mp4; codecs="mp4a.40.2"'); log.push('audio-added'); }
+                  catch (e) { log.push('audio-rejected:' + (e && e.name)); }
 
                   step = 'video buffer';
-                  var video = newMs.addSourceBuffer('video/gif');
-                  video.addEventListener('updateend', function() { log.push('video-update:' + String(video.updating) + ':' + newMs.readyState); });
+                  try { newMs.addSourceBuffer('video/gif'); log.push('video-added'); }
+                  catch (e) { log.push('video-rejected:' + (e && e.name)); }
 
-                  step = 'append stale';
-                  oldBuffer.appendBuffer(bytes.subarray(0, 8));
-                  step = 'append live head';
-                  video.appendBuffer(bytes.subarray(0, 73));
-                  step = 'append live tail';
-                  video.appendBuffer(bytes.subarray(73));
                   step = 'end live';
                   newMs.endOfStream();
                   log.push('new-ended:' + newMs.readyState);
@@ -4980,14 +5063,14 @@ let private testMediaSourceYoutubeLikeBridgeLifecycleOnly () =
                     var ok =
                       oldMs.readyState === 'closed' &&
                       newMs.readyState === 'ended' &&
-                      newMs.sourceBuffers.length === 2 &&
-                      newMs.activeSourceBuffers.length === 2 &&
+                      newMs.sourceBuffers.length === 0 &&
+                      newMs.activeSourceBuffers.length === 0 &&
                       v.src.indexOf('blob:') === 0 &&
                       has('old-close:closed') &&
-                      has('old-update:false:closed') &&
+                      has('old-rejected:NotSupportedError') &&
                       has('new-open:open') &&
-                      has('audio-update:false') &&
-                      count('video-update:false:open') === 2 &&
+                      count('audio-rejected:NotSupportedError') === 1 &&
+                      count('video-rejected:NotSupportedError') === 1 &&
                       has('new-ended:ended') &&
                       has('play1') &&
                       has('play2');
@@ -5005,7 +5088,7 @@ let private testMediaSourceYoutubeLikeBridgeLifecycleOnly () =
             let tab = TestHelpers.getActiveTab state
             let reportPassed, reportText = waitForTestReport tab 1244 160
             let mutable coloredPixels = 0
-            for _ in 1 .. 24 do
+            for _ in 1 .. 3 do
                 Browser.RenderService.setVideoFramebuffers (Browser.VideoService.getFramebuffers())
                 tab.ContentDirty <- true
                 let fb = TestHelpers.renderContentToFb state
@@ -5018,22 +5101,20 @@ let private testMediaSourceYoutubeLikeBridgeLifecycleOnly () =
             let bridgePassed =
                 bridge.Creates = 2
                 && bridge.Attaches = 2
-                && bridge.Appends = 2
-                && bridge.AppendBytes = 147L
+                && bridge.Appends = 0
+                && bridge.AppendBytes = 0L
                 && bridge.Ends = 1
                 && bridge.Plays = 2
                 && bridge.Pauses = 1
                 && bridge.LastNodeHandle > 0
                 && bridge.LastMseId > 0
+            // No decoder: no stream gets metadata and no frame is decoded.
             let decodePassed =
-                decode.OpenStreamAttempts >= 1
-                && decode.StreamMetadata >= 1
-                && decode.DecodeFrames >= 1
-                && decode.Errors = 0
-                && decode.LastWidth = 32
-                && decode.LastHeight = 32
-                && decode.LastNodeId > 0
-            reportPassed && bridgePassed && decodePassed && coloredPixels >= 1000,
+                decode.StreamMetadata = 0
+                && decode.DecodeFrames = 0
+                && decode.LastWidth = 0
+                && decode.LastHeight = 0
+            reportPassed && bridgePassed && decodePassed && coloredPixels = 0,
                 sprintf "%s bridge=create:%d attach:%d append:%d bytes:%d end:%d play:%d pause:%d node:%d mse:%d decode=open:%d metadata:%d frames:%d errors:%d size:%dx%d node:%d coloredPixels:%d"
                     reportText
                     bridge.Creates
@@ -9961,6 +10042,12 @@ let runAll () =
     testAdblockShouldFetchResource()
     testAdblockParsesFilterString()
     testElementInterfacesAreDistinct()
+
+    printfn ""
+    printfn "--- Images ---"
+    testImageLoadAndErrorEventsOnly()
+    testScriptImageLoadStateOnly()
+    testImageHttpNotFoundErrorOnly()
 
     // Summary
     let passed = results |> List.filter (fun r -> r.Passed) |> List.length

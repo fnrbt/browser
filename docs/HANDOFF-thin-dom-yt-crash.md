@@ -1,5 +1,7 @@
 # Handoff: thin-DOM YouTube playback (thin DOM + MSE)
 
+> Note (2026-11-03): historical. `decoder/vid-decoder` was removed; video is unsupported (no decoder), so `--wait-video-frame` always times out. See docs/ARCHITECTURE-BOUNDARY.md.
+
 **Date:** 2026-06-10. **Branch:** `wip-thin-dom` (WIP commit at HEAD; linear extension of local `master`, no divergence).
 **Current status:** YouTube playback works under `JS_THIN_DOM=1` in headless
 `--browse`: MSE appends, the persistent decoder returns metadata, decoded frames

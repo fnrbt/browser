@@ -3198,7 +3198,7 @@ let run (argv: string array) =
 
         // Init image decoder for browse mode (sync so images load before render)
         try Platform.ImageDecode.init ignore
-        with ex -> eprintfn "[img-decoder] init failed: %s" ex.Message
+        with ex -> eprintfn "[image-decode] init failed: %s" ex.Message
         Browser.ImageService.setSyncMode true
         // Headless single-shot: render animations at their final state.
         Browser.Transition.jumpToEndForHeadless <- true
@@ -3210,9 +3210,7 @@ let run (argv: string array) =
 
         let controlMode = argv |> Array.exists (fun a -> a = "--control")
         let window = App.Sim.SimWindow.SimWindow(width, height)
-        try Platform.VideoDecode.init (fun () ->
-                markContentRepaintDirty (getActiveTab state))
-        with ex -> eprintfn "[vid-decoder] init failed: %s (video decode disabled)" ex.Message
+        Platform.VideoDecode.init (fun () -> markContentRepaintDirty (getActiveTab state))
         let mutable pendingNavigate : string option = None
         let performNavigate (nextUrl: string) =
             navigate state nextUrl
@@ -3593,7 +3591,7 @@ let run (argv: string array) =
         (controlServer :> System.IDisposable).Dispose()
         0
 
-    // Smoke-test the Zig decoder: --decode-test image.png
+    // Smoke-test image decoding (Rbt.Image): --decode-test image.png
     elif argv.Length > 1 && argv.[0] = "--decode-test" then
         let path = argv.[1]
         eprintfn "[decode-test] Initializing decoder..."
@@ -3618,7 +3616,7 @@ let run (argv: string array) =
     elif argv.Length > 1 && argv.[0] = "--render" then
         // Init image decoder for render mode (sync so images load before render)
         try Platform.ImageDecode.init ignore
-        with ex -> eprintfn "[img-decoder] init failed: %s" ex.Message
+        with ex -> eprintfn "[image-decode] init failed: %s" ex.Message
         Browser.ImageService.setSyncMode true
 
         for i = 1 to argv.Length - 1 do
@@ -3762,16 +3760,12 @@ let run (argv: string array) =
     try Platform.ImageDecode.init (fun () ->
             (getActiveTab state).ContentDirty <- true
             window.RequestRedraw())
-    with ex -> eprintfn "[img-decoder] init failed: %s (image decode disabled)" ex.Message
+    with ex -> eprintfn "[image-decode] init failed: %s (image decode disabled)" ex.Message
 
-    // Start persistent video decoder worker
-    try Platform.VideoDecode.init (fun () ->
-            markContentRepaintDirty (getActiveTab state)
-            window.RequestRedraw())
-    with ex -> eprintfn "[vid-decoder] init failed: %s (video decode disabled)" ex.Message
-    // Ensure redraw after video init (sessions may have been queued before init)
-    if Platform.VideoDecode.hasPlayingSession() then
+    // Video sessions repaint through this callback once a decoder delivers frames (there is none yet).
+    Platform.VideoDecode.init (fun () ->
         markContentRepaintDirty (getActiveTab state)
+        window.RequestRedraw())
 
     let mutable pendingNavigate : string option =
         if initialUrl <> "" then Some initialUrl else None

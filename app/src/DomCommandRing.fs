@@ -186,6 +186,32 @@ let private notifyIfScript (node: DomNode) =
     | Some hook, ElementNode("script", _, _, _) -> hook node
     | _ -> ()
 
+/// Invoked when an <img> element's src attribute is set or removed through the
+/// ring, and for every <img> in a subtree that innerHTML inserted or cloneNode
+/// made, so the bridge can start (or re-arm) the element's image load.
+let mutable private imageSourceHook : (DomNode -> unit) option = None
+let setImageSourceHook (hook: DomNode -> unit) = imageSourceHook <- Some hook
+
+let private notifyIfImageSource (node: DomNode) (attrName: string) =
+    match imageSourceHook, node.kind with
+    | Some hook, ElementNode("img", _, _, _) when attrName = "src" -> hook node
+    | _ -> ()
+
+let private notifyImagesIn (node: DomNode) =
+    match imageSourceHook with
+    | Some hook ->
+        let rec walk (n: DomNode) =
+            match n.kind with
+            | ElementNode("img", _, _, _) -> hook n
+            | _ -> ()
+            for child in n.children do walk child
+        walk node
+    | None -> ()
+
+/// The bridge's image state of an <img> (packed; see imageStateFlush).
+let mutable private imageStateQuery : (DomNode -> int64) option = None
+let setImageStateQuery (query: DomNode -> int64) = imageStateQuery <- Some query
+
 /// JS_DOM_RING_TRACE=1: log every applied command and every flush.
 let private traceEnabled =
     System.Environment.GetEnvironmentVariable("JS_DOM_RING_TRACE") = "1"
@@ -245,12 +271,18 @@ let drain (factory: NodeFactory) : int =
             r <- r + 16L
         | L.OP_SET_ATTR ->
             (match tryGet (rdRing (r + 8L)) with
-             | Some n -> setAttribute n (takeChainString (rdRing (r + 16L))) (takeChainString (rdRing (r + 24L)))
+             | Some n ->
+                 let name = takeChainString (rdRing (r + 16L))
+                 setAttribute n name (takeChainString (rdRing (r + 24L)))
+                 notifyIfImageSource n name
              | None -> ())
             r <- r + 32L
         | L.OP_REMOVE_ATTR ->
             (match tryGet (rdRing (r + 8L)) with
-             | Some n -> removeAttribute n (takeChainString (rdRing (r + 16L)))
+             | Some n ->
+                 let name = takeChainString (rdRing (r + 16L))
+                 removeAttribute n name
+                 notifyIfImageSource n name
              | None -> ())
             r <- r + 24L
         | L.OP_SET_TEXT ->
@@ -603,6 +635,7 @@ let cloneNodeFlush (nodeId: int64) (deep: int64) : int64 =
     match nodeOf nodeId, applierFactory with
     | Some n, Some factory ->
         let clone = cloneNode factory n (deep <> 0L)
+        notifyImagesIn clone
         let kind =
             match clone.kind with
             | ElementNode _ -> 1L
@@ -688,6 +721,18 @@ let innerHtmlSetFlush (nodeId: int64) (htmlChain: int64) : int64 =
     | Some n, Some factory ->
         clearChildren n
         for parsed in Browser.HtmlParser.parseFragment html do
-            appendChild n (fromDomNode factory parsed)
+            let child = fromDomNode factory parsed
+            appendChild n child
+            notifyImagesIn child
         1L
+    | _ -> 0L
+
+/// <img> load state for complete / naturalWidth / naturalHeight / decode():
+/// (status <<< 40) ||| (naturalWidth <<< 20) ||| naturalHeight, status 0 = no src,
+/// 1 = loading, 2 = loaded, 3 = broken. Flushes first, so a src just set from
+/// script reads as loading.
+let imageStateFlush (nodeId: int64) : int64 =
+    flushIfDirty ()
+    match nodeOf nodeId, imageStateQuery with
+    | Some n, Some query -> query n
     | _ -> 0L
