@@ -50,7 +50,7 @@ Work status, open branches and the queue of known bugs: `docs/STATUS.md`.
   A change must not lower any of these. Known failures: 3 DOM fixtures for surface the thin DOM dropped
   (TextEncoder & co, getComputedStyle property access, canvas 2D); 2 named-write IC counter tests.
 - JS runtime only: `-- --jsruntime-test` (434/436). Await: `-- --await-deferred-body-test` (16), `-- --await-behaviour-test` (23).
-- Suspension conformance (generators, async, finally, ordinary JS): `-- --suspend-conformance-test` — 862 cases checked against Node
+- Suspension conformance (generators, async, finally, ordinary JS): `-- --suspend-conformance-test` — 863 cases checked against Node
   (`tools/suspend-conformance-oracle.sh`). Baseline 2026-11-03: pass=819 xfail=44 skipped=0, exit 0, about 20 s. Cases of category
   `gc-stress` run with a collection every 4 KB and poisoning in the ordinary gate; before each of them the gate releases the globals
   earlier cases created (every stress collection copies the whole live set). `JS_B4_SUSPEND_GC_STRESS=1` forces a collection at every
