@@ -54,4 +54,26 @@
     <ProjectReference Include="../engine/Engine.fsproj" />
     <PackageReference Include="Sfu.Signaling" Version="0.1.1" />
   </ItemGroup>
+  <!-- The runtime snapshot ships next to the binaries: the JS runtime and the browser's
+       QuoteLang installers, compiled here so a first launch compiles nothing
+       (docs/ARCHITECTURE-BOUNDARY.md). It is keyed on the build's assemblies
+       (js/Runtime/Snapshot.fs), so it is rebuilt whenever one of them changes; the
+       Inputs/Outputs skip it otherwise. -p:RuntimeSnapshot=false skips the step (a launch
+       then compiles the runtime and says so). -->
+  <PropertyGroup>
+    <RuntimeSnapshot Condition="'$(RuntimeSnapshot)' == ''">true</RuntimeSnapshot>
+  </PropertyGroup>
+  <Target Name="RuntimeSnapshot" AfterTargets="Build"
+          Condition="'$(RuntimeSnapshot)' == 'true' And '$(DesignTimeBuild)' != 'true'"
+          Inputs="@(RuntimeSnapshotInputs)" Outputs="$(OutDir)js-runtime-blv4.snap"
+          DependsOnTargets="CollectRuntimeSnapshotInputs">
+    <Exec Command="&quot;$(DOTNET_HOST_PATH)&quot; &quot;$(TargetPath)&quot; --build-runtime-snapshot"
+          WorkingDirectory="$(OutDir)" ContinueOnError="WarnAndContinue" IgnoreStandardErrorWarningFormat="true" />
+    <Touch Files="$(OutDir)js-runtime-blv4.snap" Condition="Exists('$(OutDir)js-runtime-blv4.snap')" />
+  </Target>
+  <Target Name="CollectRuntimeSnapshotInputs">
+    <ItemGroup>
+      <RuntimeSnapshotInputs Include="$(OutDir)*.dll" />
+    </ItemGroup>
+  </Target>
 </Project>

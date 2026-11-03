@@ -82,9 +82,8 @@ let private testSnapshotRelocatesWhenSavedExecBaseOccupied () =
                     |> Seq.head
                     |> fun seg -> int64 seg.ExecPtr
                 let snapPath = System.IO.Path.Combine(tempDir, "runtime.snap")
-                let repoRoot = System.IO.Directory.GetCurrentDirectory()
-                Js.Runtime.Snapshot.save snapPath jit repoRoot |> ignore
-                let loaded = Js.Runtime.Snapshot.load snapPath repoRoot
+                Js.Runtime.Snapshot.save snapPath jit |> ignore
+                let loaded = Js.Runtime.Snapshot.load snapPath
                 let loadedBase =
                     loaded.Jit.Segments
                     |> Seq.head

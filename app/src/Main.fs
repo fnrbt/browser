@@ -33,6 +33,19 @@ let main argv =
         printfn " Gate: %s" (if allPassed then "PASS (exit 0)" else "FAIL (exit 1)")
         System.Console.Out.Flush()
         if allPassed then 0 else 1
+    elif argv.Length > 0 && argv.[0] = "--build-runtime-snapshot" then
+        // The build's RuntimeSnapshot target (app/App.fsproj). The snapshot it writes is the
+        // one a normal launch loads, so knobs that change its key or its image (heap
+        // geometry, collection stress, snapshot paths) are cleared first.
+        for var in [ "JS_HEAP_SIZE_MB"; "JS_GC_NURSERY_KB"; "JS_GC_STRESS"; "JS_GC_POISON"
+                     "JS_SNAPSHOT_LOAD"; "JS_SNAPSHOT_SAVE"; "JS_SNAPSHOT_AUTO"; "JS_SNAPSHOT_ALLOW_STALE" ] do
+            System.Environment.SetEnvironmentVariable(var, null)
+        let sw = System.Diagnostics.Stopwatch.StartNew()
+        let path, thunks = App.BrowserDomBridge.prepareRuntimeSnapshot ()
+        let ok = System.IO.File.Exists path && thunks > 0
+        printfn "[runtime-snapshot] %s %s: %d browser runtime thunks, %d ms"
+            (if ok then "ready" else "FAILED") path thunks sw.ElapsedMilliseconds
+        if ok then 0 else 1
     elif argv.Length > 0 && argv.[0] = "--suspend-conformance-test" then
         if App.Sim.SuspendConformanceTests.runAll() then 0 else 1
     elif argv.Length > 1 && argv.[0] = "--suspend-conformance-dump" then
