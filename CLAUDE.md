@@ -116,6 +116,13 @@ Work status, open branches and the queue of known bugs: `docs/STATUS.md`.
   itself and no object size is read from a header (array lengths change in old space). A nursery collection keeps the
   inline caches unless one caches a young value; a full one empties them. Any reference or address that is not in a
   root set is still a bug, and so is every old-to-young store without the barrier.
+  Promotion and a full collection cost about 3.3 ms/MiB (graph bench, "Promotion speed" in the measurement doc). The code
+  generator spills every intermediate to the frame, so the collector's hot loops are partly hand-assembled
+  (js/Compile/Compile.fs `compileNativeGcTrampoline`: `gc_next_ref`, `gc_copy`, `gc_prefetch_range`, with the same conventions
+  as `gc_protect_range`) and its Cheney walk handles the common kinds inline. All of it runs only with `JS_GC_VERIFY` off:
+  run `GC_STRESS_VERIFY=0 tools/gc-stress-gate.sh` too (4096 and 16384), the verified runs use the general path. The heap
+  is `madvise(MADV_HUGEPAGE)` (`JS_HEAP_THP=0` off). No `perf` here: `tools/gcsample` (an LD_PRELOAD SIGPROF sampler and a
+  report that names JIT functions and annotates their disassembly; usage in its header) profiles JIT code.
   Write barrier: a card byte per 512 bytes and a summary byte per 2 MiB, set when a store puts a value that may be a young
   reference (tag 0, offset below `YoungLimit`) into old space. Rules:
   * Every 32- and 64-bit LowIR `Store` / `HeapStore` gets it from the code generator (`LowCodeGen.storeBarrierAfter`):

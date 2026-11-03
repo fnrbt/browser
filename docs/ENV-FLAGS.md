@@ -320,6 +320,7 @@ Counts on master: 370 names; KEEP-DOC 72, KEEP 178, DELETE 120. Now read: 250.
 | `JS_GC_SITE_TRACE` | LowCodeGen.fs | DELETE | removed | Recorded GC site ids; its only reader was the deleted JIT heap trace. |
 | `JS_GC_STRESS` | Builtins.fs | KEEP-DOC | kept | Collection every N bytes (CLAUDE.md, gates). |
 | `JS_HEAP_SIZE_MB` | Heap.fs Program.fs | KEEP-DOC | kept | Heap size (small-heap gate). |
+| `JS_HEAP_THP` | Heap.fs | KEEP-DOC | kept | `0`: no `madvise(MADV_HUGEPAGE)` on the heap (default on: promotion into fresh old space faults 512 times less). |
 | `JS_HL_INLINE_MAX_NODES` | HighLangOptimize.fs HighLangOptimizeTests.fs | KEEP-DOC | kept | HL inliner limit (test-cps). |
 | `JS_HL_LOWERCASE_LITERAL_TESTS` | HighLangOptimize.fs HighLangOptimizeTests.fs | KEEP-DOC | kept | HL pass toggle (test-cps). |
 | `JS_HL_OPT_MAX_PASSES` | HighLangOptimize.fs | KEEP | kept | HL optimizer passes (F# fast-run script). |
