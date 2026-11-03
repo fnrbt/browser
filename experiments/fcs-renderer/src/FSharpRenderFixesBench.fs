@@ -242,3 +242,85 @@ let staticRenderBench (iterations: int) =
             h <- h * 31L + int64 c
         total <- total * 7L + h + int64 i
     total
+
+/// A string pattern against the empty literal, and the unitless zero it decides (`margin: 0` is
+/// Length (0.0, "")). Found by App --engine-diff on the sim suite: `match s with "" -> ...` never
+/// took that branch on the typed leg.
+let emptyStringMatchBench (iterations: int) =
+    let classify (u: string) =
+        match u with
+        | "px" | "" -> 1L
+        | "em" -> 2L
+        | _ -> 3L
+    let alone (u: string) = match u with | "" -> 5L | _ -> 7L
+    let mutable total = 0L
+    for i in 1 .. iterations do
+        let made = "8px".Substring(3)
+        for u in [ "px"; ""; "em"; made; "e" ] do
+            total <- total * 7L + classify u * 3L + alone u
+        let resolved = Browser.Units.resolve Browser.Units.Context.defaults (Browser.CssParser.Length (0.0, ""))
+        total <- total * 11L + (match resolved with Some v -> int64 v + 1L | None -> 0L) + int64 i
+    total
+
+/// The empty literal in other places, and strings that are null at run time: tuple and union
+/// patterns, `when` guards, `null` and "" patterns together, `=` / `<>` / String.Equals against
+/// "" and a longer literal, and `compare` / `=` on null strings (a null sorts first). Before the
+/// fix the typed leg compared a null-or-empty test with str_eq, which reads its operands as strings.
+type EmptyPatternTok =
+    | Word of string
+    | Pair of string * int
+    | Eof
+
+let emptyStringPatternVariantsBench (iterations: int) =
+    let tupled (a: string, b: string) =
+        match a, b with
+        | "", "" -> 1L
+        | "", _ -> 2L
+        | _, "" -> 3L
+        | "ab", "cd" -> 4L
+        | _ -> 5L
+    let ofTok (t: EmptyPatternTok) =
+        match t with
+        | Word "" -> 10L
+        | Word "longer-word" -> 11L
+        | Word _ -> 12L
+        | Pair ("", n) -> 20L + int64 n
+        | Pair (_, n) -> 30L + int64 n
+        | Eof -> 40L
+    let guarded (s: string) =
+        match s with
+        | x when x = "" -> 1L
+        | x when x.Length = 1 -> 2L
+        | _ -> 3L
+    let nullable (s: string) =
+        match s with
+        | null -> 1L
+        | "" -> 2L
+        | "a-long-literal" -> 3L
+        | _ -> 4L
+    let ops (s: string) =
+        (if s = "" then 1L else 0L)
+        + (if "" = s then 2L else 0L)
+        + (if s <> "" then 4L else 0L)
+        + (if s = null then 8L else 0L)
+        + (if isNull s then 16L else 0L)
+        + (if System.String.IsNullOrEmpty s then 32L else 0L)
+        + (if s = "a-long-literal" then 64L else 0L)
+        + (if System.String.Equals(s, "") then 128L else 0L)
+        + (if s = String.replicate 0 "x" then 256L else 0L)
+    let mutable total = 0L
+    for i in 1 .. iterations do
+        let empty = "8px".Substring(3)
+        let longer = "a-long-literal!".Substring(0, 14)
+        let values : string list = [ ""; empty; "a"; "ab"; longer; null ]
+        for a in values do
+            total <- total * 3L + nullable a + ops a * 5L
+            if not (isNull a) then total <- total * 7L + guarded a
+            for b in [ ""; empty; "cd"; "ab" ] do
+                total <- total * 5L + tupled (a, b)
+            for b in values do
+                total <- total * 13L + (let c = compare a b in if c < 0 then 1L elif c > 0 then 2L else 0L) + (if a = b then 100L else 0L)
+        for t in [ Word ""; Word empty; Word "longer-word"; Word "x"; Pair ("", 3); Pair (empty, 4); Pair ("q", 5); Eof ] do
+            total <- total * 11L + ofTok t
+        total <- total + int64 i
+    total

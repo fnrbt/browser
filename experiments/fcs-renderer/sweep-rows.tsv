@@ -195,3 +195,5 @@ render:fontSizeCanonicalBench	fontSizeCanonicalBench	100	render
 render:mediaQueryBench	mediaQueryBench	100	render
 string-overloads	stringOverloadsBench	300	collections
 render:staticRenderBench	staticRenderBench	3	render
+render:emptyStringMatchBench	emptyStringMatchBench	100	render
+render:emptyStringPatternVariantsBench	emptyStringPatternVariantsBench	100	render
