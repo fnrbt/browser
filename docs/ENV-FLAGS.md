@@ -74,7 +74,7 @@ Counts on master: 370 names; KEEP-DOC 72, KEEP 178, DELETE 120. Now read: 250.
 | `BROWSER_TRACE_IMAGE_TIMING` | ImageLoader.fs | KEEP | kept | Image load timings. |
 | `BROWSER_TRACE_JS_METRICS` | BrowserDomBridge.fs | KEEP | kept | Per-script JS compile/exec/shape metrics. |
 | `BROWSER_TRACE_LAYOUT_PROFILE` | IncrementalLayout.fs | KEEP | kept | Incremental layout profile (docs). |
-| `BROWSER_VID_DECODER_PATH` | VideoDecode.fs | KEEP | kept | Path of the external video decoder helper. |
+| `BROWSER_VID_DECODER_PATH` | VideoDecode.fs | DELETE | removed | Path of the external video decoder helper; the helper (decoder/vid-decoder) is gone, video is unsupported (2026-11-03). |
 | `BROWSER_WAIT_EVENT_LOOP_BUDGET_MS` | BrowserApp.fs | KEEP | kept | --browse wait: page timer budget per pump (docs). |
 | `BROWSER_WAIT_SETTLE_TICKS` | BrowserApp.fs | KEEP | kept | --browse wait: settle ticks. |
 | `BROWSER_WAIT_SOON_TIMER_MS` | BrowserApp.fs | KEEP | kept | --browse wait: horizon for timers due soon. |
@@ -420,6 +420,6 @@ Counts on master: 370 names; KEEP-DOC 72, KEEP 178, DELETE 120. Now read: 250.
 | `TRACE_CC_PROGRESS` | ClosureConvert.fs | KEEP | kept | Closure conversion progress. |
 | `TRACE_CC_TIMING` | ClosureConvert.fs | KEEP | kept | Closure conversion timings. |
 | `TRACE_CC_TIMING_MS` | ClosureConvert.fs | KEEP | kept | Threshold of the closure conversion timings. |
-| `VID_TRACE_DECODE` | VideoDecode.fs | KEEP | kept | Video decode trace. |
+| `VID_TRACE_DECODE` | VideoDecode.fs | DELETE | removed | Video decode trace; there is no video decoder (2026-11-03). |
 | `WAYLAND_DISPLAY` | BrowserApp.fs Main.fs WaylandClient.fs | KEEP | kept | Wayland display (system). |
 | `XDG_RUNTIME_DIR` | WaylandClient.fs | KEEP | kept | Wayland socket dir (system). |
