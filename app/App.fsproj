@@ -40,6 +40,7 @@
     <Compile Include="src/Sim/JsRuntimeTests.fs" />
     <Compile Include="src/Sim/SuspendConformanceTests.fs" />
     <!-- Entry point -->
+    <Compile Include="src/EngineVm.fs" />
     <Compile Include="src/Main.fs" />
   </ItemGroup>
   <ItemGroup>
@@ -54,6 +55,62 @@
     <PackageReference Include="Rbt.Wisp" Version="0.1.1" />
     <ProjectReference Include="../platform/Platform.fsproj" />
     <ProjectReference Include="../engine/Engine.fsproj" />
+    <ProjectReference Include="../engine/host/Engine.Host.fsproj" />
+    <!-- The F# language pack and its runtime builtins (no FCS): the VM engine runs under it. -->
+    <ProjectReference Include="../js/FSharpRuntime/Js.FSharpRuntime.fsproj" />
     <PackageReference Include="Sfu.Signaling" Version="0.1.1" />
   </ItemGroup>
+  <!-- The runtime snapshot ships next to the binaries: the JS runtime and the browser's
+       QuoteLang installers, compiled here so a first launch compiles nothing
+       (docs/ARCHITECTURE-BOUNDARY.md). It is keyed on the build's assemblies
+       (js/Runtime/Snapshot.fs), so it is rebuilt whenever one of them changes; the
+       Inputs/Outputs skip it otherwise. -p:RuntimeSnapshot=false skips the step (a launch
+       then compiles the runtime and says so). -->
+  <PropertyGroup>
+    <RuntimeSnapshot Condition="'$(RuntimeSnapshot)' == ''">true</RuntimeSnapshot>
+  </PropertyGroup>
+  <Target Name="RuntimeSnapshot" AfterTargets="Build"
+          Condition="'$(RuntimeSnapshot)' == 'true' And '$(DesignTimeBuild)' != 'true'"
+          Inputs="@(RuntimeSnapshotInputs)" Outputs="$(OutDir)js-runtime-blv4.snap"
+          DependsOnTargets="CollectRuntimeSnapshotInputs">
+    <Exec Command="&quot;$(DOTNET_HOST_PATH)&quot; &quot;$(TargetPath)&quot; --build-runtime-snapshot"
+          WorkingDirectory="$(OutDir)" ContinueOnError="WarnAndContinue" IgnoreStandardErrorWarningFormat="true" />
+    <Touch Files="$(OutDir)js-runtime-blv4.snap" Condition="Exists('$(OutDir)js-runtime-blv4.snap')" />
+  </Target>
+  <!-- The VM engine's snapshot (app/src/EngineVm.fs): the runtime and the browser installers under
+       both language packs, plus the engine's entry points (engine/vm/VmEntry.fs) compiled by the FCS
+       front-end, which this step builds and loads; the app never references it. The snapshot's key
+       sees the app's assemblies, so the inputs here add what it cannot see: the compiler and the
+       entry points' sources. Opt-in while it is slow (the FCS compile of the corpus takes minutes,
+       and the key sees App.dll, so any app change reruns it): -p:EngineSnapshot=true. Without it
+       the engine-diff mode reports the missing snapshot; the app never compiles the engine at
+       run time. -->
+  <PropertyGroup>
+    <EngineSnapshot Condition="'$(EngineSnapshot)' == ''">false</EngineSnapshot>
+    <EngineCompilerProject>$(MSBuildProjectDirectory)/../experiments/fcs-renderer/FSharpLayoutCompiler/FSharpLayoutCompiler.fsproj</EngineCompilerProject>
+  </PropertyGroup>
+  <Target Name="BuildEngineCompiler">
+    <MSBuild Projects="$(EngineCompilerProject)" Targets="Build">
+      <Output TaskParameter="TargetOutputs" PropertyName="EngineCompilerDll" />
+    </MSBuild>
+    <PropertyGroup>
+      <EngineCompilerDir>$([System.IO.Path]::GetDirectoryName('$(EngineCompilerDll)'))</EngineCompilerDir>
+    </PropertyGroup>
+    <ItemGroup>
+      <EngineSnapshotInputs Include="$(OutDir)*.dll;$(EngineCompilerDir)/*.dll;$(MSBuildProjectDirectory)/../engine/vm/*.fs" />
+    </ItemGroup>
+  </Target>
+  <Target Name="EngineSnapshot" AfterTargets="RuntimeSnapshot"
+          Condition="'$(EngineSnapshot)' == 'true' And '$(DesignTimeBuild)' != 'true'"
+          DependsOnTargets="BuildEngineCompiler"
+          Inputs="@(EngineSnapshotInputs)" Outputs="$(OutDir)js-runtime-blv4.fsharp+javascript.snap">
+    <Exec Command="&quot;$(DOTNET_HOST_PATH)&quot; &quot;$(TargetPath)&quot; --build-engine-snapshot &quot;$(EngineCompilerDll)&quot; &quot;$(MSBuildProjectDirectory)/..&quot;"
+          WorkingDirectory="$(OutDir)" ContinueOnError="WarnAndContinue" IgnoreStandardErrorWarningFormat="true" />
+    <Touch Files="$(OutDir)js-runtime-blv4.fsharp+javascript.snap" Condition="Exists('$(OutDir)js-runtime-blv4.fsharp+javascript.snap')" />
+  </Target>
+  <Target Name="CollectRuntimeSnapshotInputs">
+    <ItemGroup>
+      <RuntimeSnapshotInputs Include="$(OutDir)*.dll" />
+    </ItemGroup>
+  </Target>
 </Project>

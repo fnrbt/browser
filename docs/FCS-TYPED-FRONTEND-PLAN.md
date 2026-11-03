@@ -807,6 +807,87 @@ the rebase, same script, ratios within noise of the second table above (unicode-
 28.8%, shaper rows 60.6-68.9%, opentype-binary-reader 27.5%).
 
 
+### Status, 2026-11-02, backend scaling (branch `fcs-text-speed`): render:flexCacheBench
+
+**Measured on the whole layout engine** (render:flexCacheBench, 1011 functions), with the bidi
+package compiled from source. Before: closure conversion 609 s, then "Stack overflow." in
+`CpsOptimize.cleanupExprs` on the 1 GB compile thread. After: closure conversion 13 s, total
+compile 119 s (CPS passes and SSA 53 s, codegen 46 s), and the row runs with .NET's checksum
+(1148347339272503033, 190 runs/s).
+
+- `cleanupExprs` runs on a trampoline (explicit continuations), so its stack depth no longer depends
+  on the size of a function. Output hashes identical.
+- Closure conversion: `Set.difference` walks its second set (the large one here), so the free-variable
+  walk was quadratic in the length of a body; the sibling pre-replacement rewrote the rest of a function
+  at every nested local function; and the per-group analyses of the whole remaining body were recomputed
+  at every nesting level. Now: a linear `setMinus`, untouched terms returned as they are, analyses
+  memoized per term. Output hashes identical.
+- The structural hash of a record or tuple held 2^n copies of its first field's hash (`hashCombine` used
+  its accumulator twice): 300 000 nodes for 18 fields, which overflowed the stack of the F# linear pass
+  `optimizeLinearFSharpAggregates`. The accumulator is let-bound. That pass, and the other recursive
+  passes after CPS, still recurse once per node; no row reaches their limit now.
+
+**Why the sweep row still refuses.** On master the engine also references Rbt.Renderer 0.1.4, which ships
+no sources and depends on all of the rbt-text Core packages. Its assembly names their types by assembly,
+so those packages cannot be compiled from source in the same compilation (FS0074 on RendererBackend.fs).
+ProjectResolve now keeps every package an assembly-only package depends on as an assembly, and so
+`Rbt.Bidi.Algorithm.resolveWith` has no body for the typed lowering. The way out is a design decision:
+compile such packages as separate units checked against the same assemblies and link their bodies by
+symbol (not by declaration site, which TopKey uses today), or take the renderer's text types out of the
+engine's VM corpus.
+
+### Status, 2026-11-02, second round (branch `fcs-text-speed`): GC, package sources, the layout engine
+
+**The closure fault under GC stress, fixed.** Trap mode (`JS_GC_POISON=2`) put the stale access in the
+closure-converted `go` of `languageRangeMatches`: its capture slot held a pointer into the evacuated
+space. The parameter-root inference of LowCodeGen did not count the value of a 32-bit `HeapStore` as a
+reference use, so a parameter whose only use was to be captured was no root across the allocations
+before `make_closure`, and the closure captured its copy from before a collection. A 32-bit heap-node
+store puts a JS value in a traced slot (a capture, a box), so its value is a reference by use now. The UCD resource stream's raw position is read and
+written with the raw field accesses. `sweep.sh`: a row with `stress` in a fifth column runs its typed
+leg again under `JS_GC_STRESS=65536 JS_GC_POISON=1`; seven rows are marked, the closure row among them.
+
+**Package sources** (ProjectResolve, PACKAGE SOURCES). The VM compilation takes a referenced Rbt.*
+package that ships its sources (the rbt-text Core packages, under `fable/`) from them, as ordinary .NET
+F# (FABLE_COMPILER is not defined), and drops its assembly: the project's restore output
+(project.assets.json) gives its direct packages; `package:<Id>` inputs use this application's .deps.json.
+The engine references `Rbt.Bidi.Core` instead of `Rbt.Bidi` (same modules; `Rbt.Bidi` ships no sources).
+The text rows read `package:Rbt.Text.Engine`, `package:Rbt.Shaper.Core`, `package:Rbt.OpenType.Core`: no
+sibling checkout is needed; the text matrix is 11 rows equal to .NET on them.
+
+**The layout engine on the typed leg** (`render:flexCacheBench`). The remaining refusals are supported:
+Trim / TrimStart / TrimEnd with characters, the String instance Equals, StartsWith / EndsWith / IndexOf
+with a StringComparison, Insert / Remove, String.map, integer Parse with NumberStyles, StringBuilder
+Append(char, n) and Append(s, start, count), SortedSet (a cell over a Set's tree), user-defined
+equality and hash ([<CustomEquality>]: the type's Equals and GetHashCode are called; the `:? T` test of
+the Equals argument is decided because the lowering only passes a T, KNOWN ARGUMENT TYPES), and
+HashCode.Combine / RuntimeHelpers.GetHashCode. Sweep row `string-overloads`. HighLang's semantic
+validation formatted a path and a `%A` node name for every node; on the whole engine it did not finish in
+20 minutes, now about a minute (formatted only for a warning). It then refused, correctly, the
+JavaScript-domain array accessors the F# lowering used for String.Split results; they use the F# names.
+The row now gets through the front-end and validation and stops with a STACK OVERFLOW in the CPS
+optimizer (`CpsOptimize.cleanupExprs`, the recursive `go`), on its 1 GB compile thread: the next blocker.
+
+**bidi.** `ResizeArray()` is the inline allocation of `[]` (LetJsNewArray) instead of a runtime call
+(12.7% of bidi; it is gone from the profile), and an element read is a no-safepoint builtin. The
+ratios move with the machine's load more than with this: one session gave bidi-ucd-sample 35.3%,
+textlayout 73.6%, full-stack-smoke 32.4%; the gate run on the rebased tip 30.3%, 60.6%, 29.7% (the .NET
+leg of textlayout ran at 60.6k and at 96.7k runs/s in the two). Bidi is still under 40%; its profile is
+flat now (resize-array reads 2.7%, compact-array allocation 3.3%).
+
+**Gates** (rebased onto master e539dc28): `sweep.sh` rows=189 green=187 typed-FAIL=2 WRONG=0
+(`regex-replace`, refused on purpose; `render:flexCacheBench`, above; the seven `[gc-stress]` rows green);
+`repr-table.sh` ok=304; text matrix 11 rows equal .NET (package sources); the `--check-fsharp-*` suites
+pass; test-cps exit 0; `--test` sim 275/275, chrome 51/51, dom-fixture 10/13, storage 44/44, jsruntime
+434/436; `--suspend-conformance-test` total=861 pass=817 xfail=44; exact and repr green under
+`JS_GC_STRESS=65536 JS_GC_POISON=1`. Throughput (same script): boxmodel 103%, unicode-mini 75%, shaper
+rows 64-68%, opentype-full-smoke 34%, opentype-font-load 19%, opentype-binary-reader 24%, tokenizeHtml
+75%, tokenizeCss 86%.
+
+**Shared files this round:** compiler/CodeGen/LowCodeGen.fs (the heap-store rule and its switch),
+compiler/IR/HighLang.fs (validateSemantics), compiler/IR/LowerToLowIR.fs (one line, ResizeArray
+construction).
+
 ## Scope: what dies
 
 | Bucket | Lines |

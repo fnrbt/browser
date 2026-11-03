@@ -1361,6 +1361,9 @@ let private cachedQuoteLangThunkAddresses (jit: Js.Asm.Jit.JitCompiler) =
 let private prepareAllBrowserQuoteLangRuntimeThunks (jit: Js.Asm.Jit.JitCompiler) : unit =
     let mutable compiledAny = false
     for (label, quotation) in allBrowserQuoteLangRuntimeThunks do
+        hydrateQuoteLangThunkCacheFromSnapshot jit
+        if not compiledAny && shouldPersistQuoteLangThunk label && not (quoteLangThunkCache.ContainsKey label) then
+            eprintfn "[snapshot] WARNING: the runtime snapshot has no browser runtime (%s and the other QuoteLang installers): compiling them now, before the first page." label
         let _, compiledNow = getQuoteLangThunk jit label quotation
         if compiledNow then
             compiledAny <- true
@@ -4767,15 +4770,9 @@ let installThinDomSurface (root: Browser.MutableDom.DomNode) (factory: Browser.M
     registerThinDomPrimitiveBuiltins jit
     installThinDomSurfaceWithRegisteredBuiltins root factory
 
-let installModernDomCore
-    (region: Browser.SharedMemory.SharedRegion)
-    (handles: Browser.NativeBridge.HandleTable)
-    (root: Browser.MutableDom.DomNode)
-    (location: ModernDomLocation)
-    (enableTestReportRuntime: bool)
-    =
-    setModernDomContext region handles root location
-    let jit = Js.Program.ensureJitInitialized()
+/// The primitive builtins the browser's QuoteLang runtime calls, registered before its
+/// installers are compiled or run.
+let private registerBrowserPrimitiveBuiltins (jit: Js.Asm.Jit.JitCompiler) (enableTestReportRuntime: bool) =
     registerSharedBufferPrimitiveBuiltins jit
     registerModernDomPrimitiveBuiltins jit
     registerModernCanvasPrimitiveBuiltins jit
@@ -4787,6 +4784,39 @@ let installModernDomCore
         registerTestReportPrimitiveBuiltins jit
     registerRingEventPrimitiveBuiltins jit
     registerThinDomPrimitiveBuiltins jit
+
+/// Build-time step (App --build-runtime-snapshot): the JS runtime and every browser
+/// QuoteLang installer compiled into the runtime snapshot next to the binaries, as the
+/// first page load would, so a user's first launch compiles nothing. Returns the
+/// snapshot's path and how many installer thunks the loaded or written snapshot holds.
+let prepareRuntimeSnapshot () : string * int =
+    let parsed = Browser.DomService.parseHtml "<html><head></head><body></body></html>"
+    let factory = Browser.MutableDomService.createFactory()
+    let root = Browser.MutableDomService.fromDomNode factory parsed
+    let region = Browser.SharedMemory.create Browser.SharedMemory.DEFAULT_RING_SIZE
+    let handles = Browser.NativeBridge.HandleTable()
+    handles.AllocateTree root
+    let jit = Js.Program.ensureJitInitialized()
+    Js.Program.newWorldFromRuntimeImage()
+    setModernDomContext region handles root defaultModernDomLocation
+    registerBrowserPrimitiveBuiltins jit false
+    prepareAllBrowserQuoteLangRuntimeThunks jit
+    let thunks =
+        match Js.Program.tryGetLoadedRuntimeThunkAddresses() with
+        | Some entries -> entries.Length
+        | None -> 0
+    Js.Program.runtimeSnapshotPath (), thunks
+
+let installModernDomCore
+    (region: Browser.SharedMemory.SharedRegion)
+    (handles: Browser.NativeBridge.HandleTable)
+    (root: Browser.MutableDom.DomNode)
+    (location: ModernDomLocation)
+    (enableTestReportRuntime: bool)
+    =
+    setModernDomContext region handles root location
+    let jit = Js.Program.ensureJitInitialized()
+    registerBrowserPrimitiveBuiltins jit enableTestReportRuntime
     prepareAllBrowserQuoteLangRuntimeThunks jit
     installEventLoopQuoteLangRuntimeGlobals jit
     registerRingEventBuiltins jit
@@ -4816,16 +4846,7 @@ let installModernDomCoreForTest (root: Browser.MutableDom.DomNode) : PageJsBridg
     let jit = Js.Program.ensureJitInitialized()
     Js.Program.newWorldFromRuntimeImage()
     setModernDomContext region handles root defaultModernDomLocation
-    registerSharedBufferPrimitiveBuiltins jit
-    registerModernDomPrimitiveBuiltins jit
-    registerModernCanvasPrimitiveBuiltins jit
-    registerEventLoopPrimitiveBuiltins jit
-    registerFetchAndXhrPrimitiveBuiltins jit
-    registerWebSocketPrimitiveBuiltins jit
-    registerWebRtcPrimitiveBuiltins jit
-    registerTestReportPrimitiveBuiltins jit
-    registerRingEventPrimitiveBuiltins jit
-    registerThinDomPrimitiveBuiltins jit
+    registerBrowserPrimitiveBuiltins jit true
     prepareAllBrowserQuoteLangRuntimeThunks jit
     installEventLoopQuoteLangRuntimeGlobals jit
     registerRingEventBuiltins jit

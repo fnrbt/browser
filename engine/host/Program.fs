@@ -9,7 +9,7 @@ open Browser.RendererBackend
 
 [<EntryPoint>]
 let main args =
-    Browser.FontCache.installLayoutMeasurer ()
+    Browser.EngineHost.install ()
     // Read HTML from file or use demo
     let (html, css) =
         if args.Length > 0 && System.IO.File.Exists(args.[0]) then

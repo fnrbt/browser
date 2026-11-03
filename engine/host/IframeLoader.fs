@@ -3,11 +3,8 @@ module Browser.IframeLoader
 
 open System.Collections.Concurrent
 
-/// Result of loading an iframe document
-type IframeDocument = {
-    Dom: Dom.Node
-    Css: string
-}
+/// Result of loading an iframe document (defined on the VM side, where paint reads it)
+type IframeDocument = Browser.PaintHost.IframeDocument
 
 type IframeCache = ConcurrentDictionary<string, Result<IframeDocument, string>>
 
@@ -17,28 +14,7 @@ let private cache = IframeCache()
 let maxNestingDepth = 3
 
 /// Extract CSS text from <style> elements in a DOM tree
-let rec extractStyleText (node: Dom.Node) : string list =
-    match node with
-    | Dom.Text _ -> []
-    | Dom.Comment _ -> []
-    | Dom.Element (tag, _, _, children) ->
-        if tag = "style" then
-            // Get text content from style element
-            let styleText =
-                children
-                |> List.choose (function
-                    | Dom.Text t -> Some t
-                    | _ -> None)
-                |> String.concat "\n"
-            [styleText]
-        elif tag = "template" then
-            // A template's contents are inert; a <style> in a declarative shadow root
-            // (<template shadowrootmode>) styles that root only. Applied to the document, MDN's
-            // component styles (:host { display: contents }, *, :after, :before { ... }) hid its
-            // home page below the header.
-            []
-        else
-            children |> List.collect extractStyleText
+let extractStyleText (node: Dom.Node) : string list = Browser.StaticRender.extractStyleText node
 
 /// Extract href values from <link rel="stylesheet"> elements in a DOM tree.
 /// Skips links with the `disabled` attribute (per the HTML5 spec, a disabled

@@ -39,16 +39,17 @@ cd "$ROOT"
 
 S="experiments/fcs-renderer/src"
 ENG="engine/Engine.fsproj"
-TE="../rbt-text/unicode/src/Rbt.Unicode/Rbt.Unicode.Core.fsproj ../rbt-text/bidi/Rbt.Bidi.Core.fsproj ../rbt-text/shaper/Rbt.Shaper.Core.fsproj ../rbt-text/engine/Rbt.Text.Engine.fsproj $S/FSharpTextEngineBench.fs"
-SP="../rbt-text/unicode/src/Rbt.Unicode/Rbt.Unicode.fsproj ../rbt-text/shaper/Rbt.Shaper.fsproj $S/FSharpShaperPublicBench.fs"
-SC="../rbt-text/unicode/src/Rbt.Unicode/Rbt.Unicode.Core.fsproj ../rbt-text/shaper/Rbt.Shaper.Core.fsproj $S/FSharpShaperLooseBench.fs"
-OC="../rbt-text/opentype/Rbt.OpenType.Core.fsproj $S/FSharpOpenTypeCoreBench.fs"
+TE="package:Rbt.Text.Engine $S/FSharpTextEngineBench.fs"
+SP="package:Rbt.Shaper.Core $S/FSharpShaperPublicBench.fs"
+SC="package:Rbt.Shaper.Core $S/FSharpShaperLooseBench.fs"
+OC="package:Rbt.OpenType.Core $S/FSharpOpenTypeCoreBench.fs"
 OF="$OC $S/FSharpOpenTypeCharStringBench.fs"
 
 # label | managed selector | compiled entry | iterations | sources
 ROWS="
 boxmodel|boxmodel|boxModelBench|10000000|$ENG $S/FSharpBoxModelBench.fs
 textlayout|textlayout|textLayoutBench|150000|$ENG $S/FSharpTextLayoutBench.fs
+flex-cache|render:flexCacheBench|flexCacheBench|300|$ENG $S/FSharpRenderFixesBench.fs
 unicode-mini|textengine-unicode-mini-conformance-failures|textEngineUnicodeMiniConformanceFailuresBench|2000000|$TE
 bidi-ucd-sample|textengine-bidi-ucd-sample-conformance-failures|textEngineBidiUcdSampleConformanceFailuresBench|60000|$TE
 full-stack-smoke|textengine-full-stack-smoke|textEngineFullStackSmokeBench|3000|$TE

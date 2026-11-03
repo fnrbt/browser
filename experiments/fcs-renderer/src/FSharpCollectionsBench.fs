@@ -309,3 +309,55 @@ let renderSurfaceBench (iterations: int) : int64 =
         sum <- sum + (Diagnostics.Stopwatch.Frequency / 1000000000L)
         sum <- sum + int64 (Seq.toList (seq { 1 .. i % 5 }) |> List.length)
     sum
+
+/// A key type with its own equality and hash: tables and `=` use them (the user's Equals tests its
+/// argument with `:? T`, decided because the lowering only ever passes a T).
+[<CustomEquality; NoComparison>]
+type private CaseInsensitiveName =
+    { Name: string; Weight: int }
+    override this.Equals(other: obj) =
+        match other with
+        | :? CaseInsensitiveName as o -> this.Name.ToLowerInvariant() = o.Name.ToLowerInvariant()
+        | _ -> false
+    override this.GetHashCode() = System.HashCode.Combine(this.Name.ToLowerInvariant().Length, this.Name.ToLowerInvariant())
+
+/// The string and builder overloads the layout engine uses.
+let stringOverloadsBench (iterations: int) : int64 =
+    let mutable sum = 0L
+    let d = Dictionary<CaseInsensitiveName, int>()
+    for i in 1 .. iterations do
+        let s = "  ((12px%)) " + string i
+        sum <- mix sum (int64 (s.Trim().TrimStart('(').TrimEnd([| '0'; '1'; '5' |])).Length)
+        sum <- mix sum (int64 (s.TrimEnd().Length + s.TrimStart().Length))
+        sum <- mix sum (int64 ("abc".Insert(1, "XY")).Length + int64 ("abcdef".Remove(2)).Length + int64 ("abcdef".Remove(1, 3)).[1])
+        if "Tag".Equals("tAG", StringComparison.OrdinalIgnoreCase) then sum <- sum + 1L
+        if "Tag".Equals("Tag") then sum <- sum + 2L
+        if ("file.PNG").EndsWith(".png", StringComparison.OrdinalIgnoreCase) then sum <- sum + 3L
+        if ("file.PNG").StartsWith("FILE", StringComparison.Ordinal) then sum <- sum + 100L
+        sum <- mix sum (int64 ("a-b-c".IndexOf("B", StringComparison.OrdinalIgnoreCase)))
+        sum <- mix sum (int64 (Byte.Parse("ff", Globalization.NumberStyles.HexNumber)) + int64 (Byte.Parse("12")))
+        sum <- mix sum (int64 (String.map (fun c -> if c = 'a' then 'b' else c) "banana").[1])
+        let sb = Text.StringBuilder()
+        sb.Append('x', i % 4).Append("|") |> ignore
+        sum <- mix sum (int64 sb.Length)
+        d.[{ Name = (if i % 2 = 0 then "Key" else "KEY"); Weight = i }] <- i
+        if { Name = "a"; Weight = 1 } = { Name = "A"; Weight = 2 } then sum <- sum + 5L
+        try
+            sum <- sum + int64 ("abc".Remove(5)).Length
+        with :? ArgumentOutOfRangeException -> sum <- sum + 7L
+        let sorted = SortedSet<int>()
+        for x in [ i % 7; 3; i % 5; 3 ] do sorted.Add x |> ignore
+        if sorted.Remove 3 then sum <- sum + 11L
+        for x in sorted do sum <- mix sum (int64 x)
+        sum <- mix sum (int64 sorted.Count + (if sorted.Contains 2 then 13L else 0L))
+        let part = Text.StringBuilder()
+        part.Append("abcdef", 2, 3) |> ignore
+        // .NET's text of a double: fixed from 1e-4 to below 1e17, the exponent form ("1E-07",
+        // "1.5E+20") outside, -0 kept; the same through string, ToString() and ToString(invariant).
+        for x in [ float i * 1.5; 1e20 * float i * 1.5; -0.25 / float i; 1e-7; 1e-6 * float i; 0.00012; 1e15 * float i
+                   123456789012345.0; 1e16; 1e17; 123456789012345678.0; 0.0001; 1e-5 * float i
+                   -0.0; 0.0; nan; infinity; -infinity; 5e-324; 1.7976931348623157e308 ] do
+            let text = x.ToString(Globalization.CultureInfo.InvariantCulture) + "|" + string x + "|" + x.ToString()
+            for c in text do sum <- mix sum (int64 c)
+        sum <- mix sum (int64 (part.ToString()).[0] + int64 ("x-LIGHT-dark(".IndexOf("light-", 1, StringComparison.OrdinalIgnoreCase)))
+    sum + int64 d.Count * 1000L

@@ -371,10 +371,9 @@ Counts on master: 370 names; KEEP-DOC 72, KEEP 178, DELETE 120. Now read: 250.
 | `JS_RUN_TRACE_TYPEERROR_DIAG` | Program.fs | KEEP | kept | TypeError diagnostic for --run. |
 | `JS_SHAPE_STATS` | Compile.fs | KEEP | kept | Shape table statistics. |
 | `JS_SNAPSHOT_ALLOW_STALE` | Snapshot.fs | KEEP | kept | Load a snapshot whose key does not match (perf A/B harness, F# fast-run). |
-| `JS_SNAPSHOT_AUTO` | Program.fs | KEEP-DOC | kept | Automatic runtime snapshot (CLAUDE.md, gates). |
+| `JS_SNAPSHOT_AUTO` | Program.fs | KEEP-DOC | kept | Automatic runtime snapshot next to the binaries, written by the build (CLAUDE.md, gates); 0 compiles cold. |
 | `JS_SNAPSHOT_LOAD` | Program.fs | KEEP | kept | Explicit snapshot to load (perf harness). |
 | `JS_SNAPSHOT_RELOC_DEBUG` | Snapshot.fs | KEEP | kept | Snapshot relocation report. |
-| `JS_SNAPSHOT_REPO_ROOT` | Program.fs | KEEP | kept | Repository root for the snapshot source key. |
 | `JS_SNAPSHOT_SAVE` | Program.fs | KEEP | kept | Explicit snapshot path to save (perf harness). |
 | `JS_SSA_LIVE_PHI_MIN_BLOCKS` | SSA.fs | DELETE | removed | Tunable nothing set; constant 20000. |
 | `JS_STUB_CACHE_OFF` | Builtins.fs | DELETE | removed | Kill switch of the global read stub cache; the stub cache itself was deleted (task 3). |

@@ -897,6 +897,7 @@ let private startControlThread (state: BrowserState) (window: IWindow) (onNaviga
 
 [<EntryPoint>]
 let main argv =
+    Browser.EngineHost.install ()
     let args = argv |> Array.toList
 
     // Headless control mode: --control --headless

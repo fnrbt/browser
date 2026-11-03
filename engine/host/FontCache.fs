@@ -1,20 +1,10 @@
 /// Font loading, caching, and measurement
 module Browser.FontCache
 
-/// Scaled font metrics in pixel units
-type ScaledMetrics = {
-    Ascender: float
-    Descender: float
-    LineGap: float
-    UnitsPerEm: float
-}
-
-/// Per-glyph position for caret/selection
-type GlyphPosition = {
-    XOffset: float
-    Advance: float
-    Cluster: int
-}
+// The types paint sees are defined on the VM side (PaintHost).
+type ScaledMetrics = Browser.PaintHost.ScaledMetrics
+type GlyphPosition = Browser.PaintHost.GlyphPosition
+type ShapedGlyphRun = Browser.PaintHost.ShapedGlyphRun
 
 #if !FABLE_COMPILER
 
@@ -371,15 +361,6 @@ let glyphsForStyle (style: Browser.Style.Style) (text: string) : GlyphPosition[]
         text.ToCharArray()
         |> Array.mapi (fun i _ -> { XOffset = float i * charWidth; Advance = charWidth; Cluster = i })
 
-/// Shaped glyph run with absolute positions for rendering
-type ShapedGlyphRun = {
-    GlyphIds: uint16[]
-    Positions: (float * float)[]
-    TotalAdvance: float
-    UsedFontFamily: string
-    /// Bold was requested but only a lighter face exists; caller should faux-bold.
-    SyntheticBold: bool
-}
 
 /// Shape text for rendering: returns glyph IDs + absolute pixel positions
 let shapeForRendering (families: string list) (size: float) (weight: int) (italic: bool) (text: string) (x: float) (y: float) : ShapedGlyphRun option =
