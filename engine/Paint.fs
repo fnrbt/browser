@@ -1003,6 +1003,25 @@ let drawPlaceholder (ops: ResizeArray<DrawOp>) x y w h =
     ops.Add(SetLineWidth 1.0)
     ops.Add(StrokeRect(x, y, w, h))
 
+/// Rendered (width, height, x, y) of a replaced element's imgW x imgH content in
+/// its content box under object-fit.
+let objectFitRect (fit: Style.ObjectFit) (imgW: float) (imgH: float) contentX contentY contentW contentH =
+    let centered w h = (w, h, contentX + (contentW - w) / 2.0, contentY + (contentH - h) / 2.0)
+    match fit with
+    | Style.ObjContain ->
+        let scale = min (contentW / imgW) (contentH / imgH)
+        centered (imgW * scale) (imgH * scale)
+    | Style.ObjCover ->
+        let scale = max (contentW / imgW) (contentH / imgH)
+        centered (imgW * scale) (imgH * scale)
+    | Style.ObjNone -> centered imgW imgH
+    | Style.ObjScaleDown ->
+        if imgW <= contentW && imgH <= contentH then centered imgW imgH
+        else
+            let scale = min (contentW / imgW) (contentH / imgH)
+            centered (imgW * scale) (imgH * scale)
+    | Style.ObjFill -> (contentW, contentH, contentX, contentY)
+
 /// Parse an SVG attribute as a float, with a default value
 let getSvgFloat (attrs: Map<string, string>) name def =
     getSvgAttr attrs name |> Option.bind (fun s -> try Some (float s) with _ -> None) |> Option.defaultValue def
@@ -2053,37 +2072,9 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
                     let imgW = float bitmap.W
                     let imgH = float bitmap.H
 
-                    // Calculate rendered dimensions based on object-fit
-                    // All calculations use content area (inside borders/padding)
+                    // Calculate rendered dimensions based on object-fit (default fill)
                     let (renderW, renderH, renderX, renderY) =
-                        match style.ObjectFit with
-                        | Some Style.ObjContain ->
-                            // Scale to fit within content area, maintaining aspect ratio
-                            let scale = min (contentW / imgW) (contentH / imgH)
-                            let w = imgW * scale
-                            let h = imgH * scale
-                            (w, h, contentX + (contentW - w) / 2.0, contentY + (contentH - h) / 2.0)
-                        | Some Style.ObjCover ->
-                            // Scale to cover content area, maintaining aspect ratio (may crop)
-                            let scale = max (contentW / imgW) (contentH / imgH)
-                            let w = imgW * scale
-                            let h = imgH * scale
-                            (w, h, contentX + (contentW - w) / 2.0, contentY + (contentH - h) / 2.0)
-                        | Some Style.ObjNone ->
-                            // Display at natural size, centered in content area
-                            (imgW, imgH, contentX + (contentW - imgW) / 2.0, contentY + (contentH - imgH) / 2.0)
-                        | Some Style.ObjScaleDown ->
-                            // Like contain, but never scales up
-                            if imgW <= contentW && imgH <= contentH then
-                                (imgW, imgH, contentX + (contentW - imgW) / 2.0, contentY + (contentH - imgH) / 2.0)
-                            else
-                                let scale = min (contentW / imgW) (contentH / imgH)
-                                let w = imgW * scale
-                                let h = imgH * scale
-                                (w, h, contentX + (contentW - w) / 2.0, contentY + (contentH - h) / 2.0)
-                        | Some Style.ObjFill | None ->
-                            // Stretch to fill content area (default)
-                            (contentW, contentH, contentX, contentY)
+                        objectFitRect (defaultArg style.ObjectFit Style.ObjFill) imgW imgH contentX contentY contentW contentH
 
                     ops.Add(DrawImage(renderX, renderY, renderW, renderH, bitmap))
                 | Error err ->
@@ -2109,7 +2100,9 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
             | None -> ()
 
         | "video", _ ->
-            // Video element: blit the latest decoded frame if available, else poster or black
+            // Video element: the latest decoded frame if there is one, else the poster
+            // (object-fit, contain by default as in the UA stylesheet), else nothing:
+            // a video with no frame and no poster is transparent.
             let border = style.BoxModel.Border
             let pad = style.BoxModel.Padding
             let contentX = x + border.Left.Width + pad.Left
@@ -2126,20 +2119,15 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
                 | _ -> ()
             | None -> ()
             if not drawn then
-                // Try poster image
                 match box.attrs.TryFind "poster" with
                 | Some posterUrl when posterUrl <> "" ->
                     match Browser.ImageLoader.loadImage posterUrl with
-                    | Ok fb ->
-                        ops.Add(DrawImage(contentX, contentY, contentW, contentH, fb))
-                    | _ ->
-                        // Black background placeholder
-                        ops.Add(SetFillColor (Color.rgb 0uy 0uy 0uy))
-                        ops.Add(FillRect(contentX, contentY, contentW, contentH))
-                | _ ->
-                    // Black background placeholder
-                    ops.Add(SetFillColor (Color.rgb 0uy 0uy 0uy))
-                    ops.Add(FillRect(contentX, contentY, contentW, contentH))
+                    | Ok fb when fb.W > 0 && fb.H > 0 ->
+                        let (w, h, px, py) =
+                            objectFitRect (defaultArg style.ObjectFit Style.ObjContain) (float fb.W) (float fb.H) contentX contentY contentW contentH
+                        ops.Add(DrawImage(px, py, w, h, fb))
+                    | _ -> ()
+                | _ -> ()
 
         | "hr", _ ->
             // Horizontal rule - draw a line
