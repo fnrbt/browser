@@ -81,11 +81,13 @@ Work status, open branches and the queue of known bugs: `docs/STATUS.md`.
   the gate is the difference). Green at 65536. At 4096 one difference, also on master before the GC gap work (90f8efca), in two suites:
   `Scheduler-style timer callback drains hot job records within budget` gets the right values but exceeds its inline-cache
   slow-path bound (`icSlow < 512`; a collection empties every inline cache). `CHROME_TEST_FILTER=<substring>` runs one test of such a suite.
-  NEVER let the first run after a build be a stressed one: the snapshot is keyed on the sources and on the module version ids
-  of every assembly in the application directory (js/Runtime/Snapshot.fs, binaryIdentity: a rebuild of any assembly
-  invalidates it), so that run would build it
-  under the knob (run `SUSPEND_FILTER=__no_case__ ... --suspend-conformance-test` once first; the gate scripts do).
-  Do not edit a snapshot-keyed source file (js/Runtime, js/Compile/Compile.fs, compiler/...) while the gate runs.
+  The runtime snapshot (the JS runtime and the browser's 14 QuoteLang installers) is built by `dotnet build app/App.fsproj`
+  (target RuntimeSnapshot, `App --build-runtime-snapshot`, about a minute when an assembly changed) and lives next to the
+  binaries (`app/bin/Debug/net10.0/js-runtime-blv4.snap`). Its key is the module version id of every assembly there plus
+  the heap geometry (js/Runtime/Snapshot.fs), not the sources or the working directory. A launch without a usable one
+  compiles the runtime and prints `[snapshot] WARNING`. `-p:RuntimeSnapshot=false` skips the step: then NEVER let the
+  first run after the build be a stressed one (it would write the snapshot under the knob); run
+  `SUSPEND_FILTER=__no_case__ ... --suspend-conformance-test` once first (the gate scripts do).
 - GC trap mode: `tools/gc-trap.sh <interval> <app args>` (e.g. `SUSPEND_PROBE=x.js tools/gc-trap.sh 1024 --suspend-conformance-test`;
   interval 0 = no forced collections, natural ones only).
   `JS_GC_POISON=2` makes the evacuated nursery (and old space) inaccessible (mprotect from the collector, Linux only; copies then start at

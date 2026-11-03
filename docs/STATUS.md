@@ -61,8 +61,6 @@ wherever they differ. The collector measurement, FCS text throughput and the FCS
      `keyword-named-methods-and-properties` (an accessor named `get`) is an HL xfail.
    - repros still failing: `tests/repro/array-expando-lost-on-push-relocation.js`,
      `number-wrapper-object-valueof-crashes.js` (hangs), `string-to-number-long-digit-strings.js`.
-   - `js/Runtime/Snapshot.fs` hashes source paths relative to the working directory: run from outside the repo, a
-     stale runtime snapshot is reused.
 5. Performance: primitive-receiver method calls about 12-20% slower than before the iterator work (cause not found);
    `concat` +18%, `'' + n` +7%; layout of react.dev (about 30 s).
 6. Rendering: lobste.rs story titles overlap their tag badges and inline words run together (also on master before
