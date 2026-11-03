@@ -1961,7 +1961,7 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
 
                     // Text decorations for full line
                     let lineStartX = x + indent
-                    let lineEndX = x + indent + (line.Words |> List.last |> fun (w, pos) -> pos + w.Width)
+                    let lineEndX = x + indent + (line.Words |> List.rev |> List.head |> fun (w, pos) -> pos + w.Width)
                     renderTextDecoration ops style.TextDecoration style.Color style.FontSize baselineY lineStartX lineEndX
                 else
                     let lineWidth = line.Width
@@ -2604,7 +2604,7 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
                 let displayText =
                     if value.Length > 0 then
                         if inputType = "password" then
-                            System.String('\u2022', value.Length)  // Bullet chars
+                            String.replicate value.Length "\u2022"  // Bullet chars
                         else value
                     else placeholder
                 let textColor =

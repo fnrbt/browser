@@ -194,3 +194,4 @@ render-surface	renderSurfaceBench	300	collections
 render:fontSizeCanonicalBench	fontSizeCanonicalBench	100	render
 render:mediaQueryBench	mediaQueryBench	100	render
 string-overloads	stringOverloadsBench	300	collections
+render:staticRenderBench	staticRenderBench	3	render
