@@ -49,6 +49,7 @@ OF="$OC $S/FSharpOpenTypeCharStringBench.fs"
 ROWS="
 boxmodel|boxmodel|boxModelBench|10000000|$ENG $S/FSharpBoxModelBench.fs
 textlayout|textlayout|textLayoutBench|150000|$ENG $S/FSharpTextLayoutBench.fs
+flex-cache|render:flexCacheBench|flexCacheBench|300|$ENG $S/FSharpRenderFixesBench.fs
 unicode-mini|textengine-unicode-mini-conformance-failures|textEngineUnicodeMiniConformanceFailuresBench|2000000|$TE
 bidi-ucd-sample|textengine-bidi-ucd-sample-conformance-failures|textEngineBidiUcdSampleConformanceFailuresBench|60000|$TE
 full-stack-smoke|textengine-full-stack-smoke|textEngineFullStackSmokeBench|3000|$TE
