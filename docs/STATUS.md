@@ -74,7 +74,7 @@ wherever they differ. The collector measurement, FCS text throughput and the FCS
    - `o[array] = v` stores under the key "" (and `Object.keys` of `{[[1,'b',true]]: 1}` is `[""]`, not `["1,b,true"]`).
    - Bounded raw bumps kept on purpose (their callers do not expect a collection): an object's first dyn map, a function's
      lazy `.prototype`. Hundreds in a row with no checked allocation between them eat into the 64 KB reserve.
-2. FCS: the typed front-end refusals blocking IncrementalLayout (`render:flexCacheBench`); inline `ResizeArray` allocation
+2. FCS: (`render:flexCacheBench`, the whole layout engine, is green on master: about 5 minutes a run, most of a sweep's time.) Inline `ResizeArray` allocation
    and reads; `regex-replace` stays refused on purpose.
 3. Cleanup: the remaining items in docs/ENV-FLAGS.md Status; `__forceMinorGC` is matched by name in BaselineV4.fs
    (against the names-opaque rule): replace it with a runtime builtin that collects.
