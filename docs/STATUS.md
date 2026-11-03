@@ -14,13 +14,17 @@ Unmerged branches, each with its next step (WIP commits say more in their messag
 | Branch (worktree) | Tip | State and next step |
 |---|---|---|
 | `engine-vm-oracle` (browser-pkgs) | 0aee8a2e WIP | Oracle tooling done (`tools/engine-oracle-gate.sh`, page recorder; corpus in `~/Dev/engine-corpus`). Unbuilt change: 24 engine catch-alls let the VM's array-size error through (the CSS parser was silently dropping big stylesheets). Next: run `td/or/run3.sh` per the WIP message, fill allowlists, write the corpus hash manifest, isolate the Wikipedia stack overflow (223 KB CSS), then plan step 2 (script-free pages in the VM). Last run: sim 76/82 cases differ, lobste.rs 0 diffs, others differ. |
-| `fcs-unicode-char` (browser-fcs) | d5d3603c WIP | Unfinished, unbuilt: Char/String classification and case functions Unicode-correct in the typed front-end (cause of all 152 Wikipedia `--engine-diff` diffs). Next: finish, BMP-wide sweep rows vs .NET, audit LayoutIntrinsics.fs for ASCII shortcuts. Based on c05a98cf: rebase onto master first. |
-| `fcs-js-sep-2` (branch only) | be5846cc | FCS/JS separation families 6 and 7 done, not verified or merged; plan for 8-19 in docs/FCS-JS-SEPARATION-AUDIT.md. ClosureConvert.fs is this stream's file. |
 | `gc-stress-2048` (browser-raw) | 04523810 WIP | Diagnostics only, do not merge. Repro `x2.js` fails at JS_GC_STRESS=1400; stale callee after one collection requested from `B_microtask_enqueue+0x369`. Next: run `pl.sh` with x2.js, disassemble the requesting call site. |
 
 Merged 2026-11-03 after the handoff: `fcs-empty-string-match` (8096afba: the F# compiler lowers `match s with "" ->` to
 `s <> null && s.Length = 0`, and the typed front-end compared with null through str_eq; null strings in `=` and `compare`
-fixed too); `image-fsharp` (d7f780b7, on Rbt.Widgets 0.2.5 / Rbt.Pdf 0.1.8, both released). Open from the empty-string
+fixed too); `image-fsharp` (d7f780b7, on Rbt.Widgets 0.2.5 / Rbt.Pdf 0.1.8, both released); `platform-dedupe` (1fa4f9b2); `fcs-js-sep-2`
+(5ddf0b10, separation families 6-7; families 8-11 in progress on `fcs-js-sep-3`, worktree browser-sep3); `fcs-unicode-char`
+(bc51d7db: Wikipedia Flexbox `--engine-diff` 0 of 10722 ops differ, VM 1.07x .NET; tokenizeHtml about 10% slower, cause
+String.ToLowerInvariant: needs an ASCII-only loop that drops to the Unicode path at the first char >= U+0080). Still
+divergent from .NET: culture ignore-case compares fold to lower case (no collation); two off-by-default ASCII
+`s.ToLower() = "lit"` rewrites (JS_FSHARP_STRING_EQ_LOWER_LIT_BUILTIN, JS_HL_LOWERCASE_LITERAL_TESTS); `s.Split()` with
+no separators unverified. Open from the empty-string
 work: typed `compare` of two strings where one is a proper prefix gives the right sign but not .NET's exact value.
 
 Per-area detail lives in the documents named here; this file is the index and the queue.
