@@ -5,6 +5,7 @@ open System
 open Rbt.Pdf
 open Rbt.Renderer
 open Platform
+open Rbt.Widgets.Platform
 open Rbt.Widgets.Composit.Ui.Reactive
 open Rbt.Widgets.Composit.Ui.Widget
 open Rbt.Widgets.Composit.Ui.Layout

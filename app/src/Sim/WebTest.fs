@@ -7,6 +7,7 @@ open App.Sim.SimWindow
 open App.Sim.SimRunner
 open App.Sim.ImageCompare
 open Platform
+open Rbt.Widgets.Platform
 
 let private defaultCss = Browser.UserAgentCss.css
 
