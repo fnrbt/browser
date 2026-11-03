@@ -3210,9 +3210,7 @@ let run (argv: string array) =
 
         let controlMode = argv |> Array.exists (fun a -> a = "--control")
         let window = App.Sim.SimWindow.SimWindow(width, height)
-        try Platform.VideoDecode.init (fun () ->
-                markContentRepaintDirty (getActiveTab state))
-        with ex -> eprintfn "[vid-decoder] init failed: %s (video decode disabled)" ex.Message
+        Platform.VideoDecode.init (fun () -> markContentRepaintDirty (getActiveTab state))
         let mutable pendingNavigate : string option = None
         let performNavigate (nextUrl: string) =
             navigate state nextUrl
@@ -3764,14 +3762,10 @@ let run (argv: string array) =
             window.RequestRedraw())
     with ex -> eprintfn "[img-decoder] init failed: %s (image decode disabled)" ex.Message
 
-    // Start persistent video decoder worker
-    try Platform.VideoDecode.init (fun () ->
-            markContentRepaintDirty (getActiveTab state)
-            window.RequestRedraw())
-    with ex -> eprintfn "[vid-decoder] init failed: %s (video decode disabled)" ex.Message
-    // Ensure redraw after video init (sessions may have been queued before init)
-    if Platform.VideoDecode.hasPlayingSession() then
+    // Video sessions repaint through this callback once a decoder delivers frames (there is none yet).
+    Platform.VideoDecode.init (fun () ->
         markContentRepaintDirty (getActiveTab state)
+        window.RequestRedraw())
 
     let mutable pendingNavigate : string option =
         if initialUrl <> "" then Some initialUrl else None

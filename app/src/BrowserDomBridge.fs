@@ -1481,6 +1481,7 @@ type WsEventKind =
 
 type MediaEventKind = {
     Handle: int
+    Generation: int
     EventCode: int
     ReadyState: int
     NetworkState: int
@@ -1498,6 +1499,17 @@ let mutable private wsConnections = System.Collections.Generic.Dictionary<int, W
 let mutable private wsEvents = System.Collections.Concurrent.ConcurrentQueue<int * WsEventKind>()
 let mutable private nextWsId = 1
 let mutable private mediaEvents = System.Collections.Concurrent.ConcurrentQueue<MediaEventKind>()
+// Media element handle -> load generation. A new src load or MediaSource attach starts a new
+// generation; queued events of an earlier one are dropped (the browser aborts that load).
+let private mediaLoadGenerations = System.Collections.Concurrent.ConcurrentDictionary<int, int>()
+
+let private mediaLoadGeneration handle =
+    match mediaLoadGenerations.TryGetValue(handle) with
+    | true, generation -> generation
+    | _ -> 0
+
+let private startMediaLoadGeneration handle =
+    mediaLoadGenerations.AddOrUpdate(handle, 1, fun _ generation -> generation + 1) |> ignore
 
 // WebRTC state — events come from Platform.WebRtcManager, consumed by JS builtins
 let mutable private rtcEvents = System.Collections.Concurrent.ConcurrentQueue<int * Platform.WebRtcManager.RtcEventKind>()
@@ -1509,6 +1521,7 @@ let private enqueueWsEvent id kind =
 let private enqueueMediaEvent handle eventCode readyState networkState errorCode message =
     mediaEvents.Enqueue({
         Handle = handle
+        Generation = mediaLoadGeneration handle
         EventCode = eventCode
         ReadyState = readyState
         NetworkState = networkState
@@ -2309,6 +2322,9 @@ let sweepMediaEventsToRing () : bool =
             while keepWriting do
                 match mediaEvents.TryPeek() with
                 | false, _ -> keepWriting <- false
+                | true, ev when ev.Generation <> mediaLoadGeneration ev.Handle ->
+                    let mutable dropped = Unchecked.defaultof<MediaEventKind>
+                    mediaEvents.TryDequeue(&dropped) |> ignore
                 | true, ev ->
                     if Browser.NativeBridge.sendMediaEvent region ev.Handle (uint16 ev.EventCode) ev.ReadyState ev.NetworkState ev.ErrorCode ev.Message then
                         let mutable dequeued = Unchecked.defaultof<MediaEventKind>
@@ -2815,15 +2831,12 @@ let private dispatchLifecycleEventPrimitive (targetKind: int) (eventCode: int) (
 
 let private mediaStateLock = obj()
 let mutable private videoSessionByHandle = System.Collections.Generic.Dictionary<int, int>()
-let mutable private directSourceByHandle = System.Collections.Generic.Dictionary<int, int * Platform.VideoDecode.DataBuffer>()
 let mutable private nextVideoSessionId = 0
-let mutable private mseBuffers = System.Collections.Generic.Dictionary<int, Platform.VideoDecode.DataBuffer>()
+// MediaSource id -> bytes appended. There is no decoder: bytes are counted, not kept.
+let mutable private mseAppendedBytes = System.Collections.Generic.Dictionary<int, int64>()
 let mutable private mseSessionById = System.Collections.Generic.Dictionary<int, int>()
 let mutable private mseNodeHandleById = System.Collections.Generic.Dictionary<int, int>()
 let mutable private mseOpenStarted = System.Collections.Generic.HashSet<int>()
-let mutable private mseMetadataNotified = System.Collections.Generic.HashSet<int>()
-let mutable private mseDataNotified = System.Collections.Generic.HashSet<int>()
-let mutable private mediaPlayRequestedHandles = System.Collections.Generic.HashSet<int>()
 let mutable private nextMseId = 1
 
 type MediaBridgeTestStats = {
@@ -2877,17 +2890,15 @@ let private traceMedia (message: string) =
 
 let private resetVideoState () =
     lock mediaStateLock (fun () ->
+        for sessionId in videoSessionByHandle.Values do Platform.VideoDecode.closeSession sessionId
         videoSessionByHandle.Clear()
-        directSourceByHandle.Clear()
         nextVideoSessionId <- 0
-        mseBuffers.Clear()
+        mseAppendedBytes.Clear()
         mseSessionById.Clear()
         mseNodeHandleById.Clear()
         mseOpenStarted.Clear()
-        mseMetadataNotified.Clear()
-        mseDataNotified.Clear()
-        mediaPlayRequestedHandles.Clear()
         nextMseId <- 1)
+    mediaLoadGenerations.Clear()
     mediaEvents <- System.Collections.Concurrent.ConcurrentQueue<MediaEventKind>()
 
 let private nextVideoSession () =
@@ -2919,40 +2930,25 @@ let private triggerMseOpenIfNeeded (mseId: int) (sessionId: int) =
         traceMedia (sprintf "mse-open mse=%d session=%d" mseId sessionId)
         Platform.VideoDecode.triggerDeferredOpen sessionId
 
-let private mseBufferedCanPlayBytes = 64L * 1024L
-
-let private notifyMseBufferedProgress (mseId: int) (dataBuf: Platform.VideoDecode.DataBuffer) =
-    match mseNodeHandleById.TryGetValue(mseId) with
-    | true, nodeHandle ->
-        if mseMetadataNotified.Add(mseId) then
-            traceMedia (sprintf "mse-loadedmetadata mse=%d handle=%d bytes=%d" mseId nodeHandle dataBuf.WriteOffset)
-            enqueueMediaEvent nodeHandle 3 1 2 0 ""
-        if dataBuf.WriteOffset >= mseBufferedCanPlayBytes && mseDataNotified.Add(mseId) then
-            traceMedia (sprintf "mse-canplay mse=%d handle=%d bytes=%d" mseId nodeHandle dataBuf.WriteOffset)
-            enqueueMediaEvent nodeHandle 4 2 2 0 ""
-            enqueueMediaEvent nodeHandle 5 4 2 0 ""
-            if mediaPlayRequestedHandles.Contains(nodeHandle) then
-                enqueueMediaEvent nodeHandle 6 4 2 0 ""
-    | false, _ -> ()
+let private mseBytes (mseId: int) =
+    match mseAppendedBytes.TryGetValue(mseId) with
+    | true, bytes -> bytes
+    | _ -> 0L
 
 let private mediaMseCreateFromPrimitive () : int =
-    try
-        let id = nextMseId
-        nextMseId <- nextMseId + 1
-        let dataBuf = Platform.VideoDecode.createDataBuffer (128 * 1024 * 1024)
-        mseBuffers.[id] <- dataBuf
-        mediaBridgeCreates <- mediaBridgeCreates + 1
-        mediaBridgeLastMseId <- id
-        traceMedia (sprintf "mse-create mse=%d" id)
-        id
-    with ex ->
-        traceMedia (sprintf "mse-create failed: %s" ex.Message)
-        0
+    let id = nextMseId
+    nextMseId <- nextMseId + 1
+    mseAppendedBytes.[id] <- 0L
+    mediaBridgeCreates <- mediaBridgeCreates + 1
+    mediaBridgeLastMseId <- id
+    traceMedia (sprintf "mse-create mse=%d" id)
+    id
 
 let private mediaMseAttachFromPrimitive (nodeHandle: int) (mseId: int) : int =
-    match mseBuffers.TryGetValue(mseId) with
-    | true, dataBuf when nodeHandle > 0 ->
+    if nodeHandle > 0 && mseAppendedBytes.ContainsKey(mseId) then
         let nodeId = mediaNodeIdForHandle nodeHandle
+        startMediaLoadGeneration nodeHandle
+        let bytes = mseBytes mseId
         let sessionId =
             lock mediaStateLock (fun () ->
                 match mseSessionById.TryGetValue(mseId) with
@@ -2963,17 +2959,18 @@ let private mediaMseAttachFromPrimitive (nodeHandle: int) (mseId: int) : int =
                     let created = nextVideoSession()
                     mseSessionById.[mseId] <- created
                     videoSessionByHandle.[nodeHandle] <- created
-                    Platform.VideoDecode.openVideoDeferred created nodeId dataBuf
+                    Platform.VideoDecode.openVideoDeferred created nodeId
+                    if bytes > 0L then Platform.VideoDecode.appendStreamBytes created bytes
                     created)
         mediaBridgeAttaches <- mediaBridgeAttaches + 1
         mediaBridgeLastNodeHandle <- nodeId
         mediaBridgeLastMseId <- mseId
         mseNodeHandleById.[mseId] <- nodeHandle
-        traceMedia (sprintf "mse-attach handle=%d node=%d mse=%d session=%d bytes=%d" nodeHandle nodeId mseId sessionId dataBuf.WriteOffset)
-        if dataBuf.WriteOffset > 0L then
+        traceMedia (sprintf "mse-attach handle=%d node=%d mse=%d session=%d bytes=%d" nodeHandle nodeId mseId sessionId bytes)
+        if bytes > 0L then
             triggerMseOpenIfNeeded mseId sessionId
         1
-    | _ ->
+    else
         traceMedia (sprintf "mse-attach miss node=%d mse=%d" nodeHandle mseId)
         0
 
@@ -2982,26 +2979,21 @@ let private mediaMseAppendFromPrimitive (mseId: int) (chainId: int) : int =
         if chainId > 0 then
             Browser.SharedMemory.releaseImmutableBufferChain chainId |> ignore
     try
-        match mseBuffers.TryGetValue(mseId), Browser.SharedMemory.immutableBufferChainSegments chainId with
-        | (true, dataBuf), Some segments ->
+        match mseAppendedBytes.TryGetValue(mseId), Browser.SharedMemory.immutableBufferChainSegments chainId with
+        | (true, total), Some segments ->
             let mutable bytesWritten = 0
             for segment in segments do
-                match segment.Array with
-                | null when segment.Count <> 0 -> invalidOp "immutable buffer chain segment has no backing array"
-                | null -> ()
-                | bytes ->
-                    if segment.Count > 0 then
-                        Platform.VideoDecode.writeDataBuffer dataBuf bytes segment.Offset segment.Count
-                    bytesWritten <- bytesWritten + segment.Count
+                bytesWritten <- bytesWritten + segment.Count
             release()
+            mseAppendedBytes.[mseId] <- total + int64 bytesWritten
             mediaBridgeAppends <- mediaBridgeAppends + 1
             mediaBridgeAppendBytes <- mediaBridgeAppendBytes + int64 bytesWritten
             mediaBridgeLastMseId <- mseId
-            traceMedia (sprintf "mse-append mse=%d chain=%d bytes=%d total=%d" mseId chainId bytesWritten dataBuf.WriteOffset)
-            if bytesWritten > 0 then
-                notifyMseBufferedProgress mseId dataBuf
+            traceMedia (sprintf "mse-append mse=%d chain=%d bytes=%d total=%d" mseId chainId bytesWritten (total + int64 bytesWritten))
             match mseSessionById.TryGetValue(mseId) with
-            | true, sessionId -> triggerMseOpenIfNeeded mseId sessionId
+            | true, sessionId ->
+                Platform.VideoDecode.appendStreamBytes sessionId (int64 bytesWritten)
+                triggerMseOpenIfNeeded mseId sessionId
             | false, _ -> ()
             1
         | _ ->
@@ -3014,17 +3006,17 @@ let private mediaMseAppendFromPrimitive (mseId: int) (chainId: int) : int =
         0
 
 let private mediaMseEndFromPrimitive (mseId: int) : int =
-    match mseBuffers.TryGetValue(mseId) with
-    | true, dataBuf ->
-        Platform.VideoDecode.finishDataBuffer dataBuf
+    if mseAppendedBytes.ContainsKey(mseId) then
         mediaBridgeEnds <- mediaBridgeEnds + 1
         mediaBridgeLastMseId <- mseId
-        traceMedia (sprintf "mse-end mse=%d bytes=%d" mseId dataBuf.WriteOffset)
+        traceMedia (sprintf "mse-end mse=%d bytes=%d" mseId (mseBytes mseId))
         match mseSessionById.TryGetValue(mseId) with
-        | true, sessionId -> triggerMseOpenIfNeeded mseId sessionId
+        | true, sessionId ->
+            Platform.VideoDecode.endStream sessionId
+            triggerMseOpenIfNeeded mseId sessionId
         | false, _ -> ()
         1
-    | _ ->
+    else
         traceMedia (sprintf "mse-end miss mse=%d" mseId)
         0
 
@@ -3034,106 +3026,31 @@ let private mediaDirectSrcShouldSkip (url: string) =
     || url.StartsWith("javascript:", System.StringComparison.OrdinalIgnoreCase)
     || url.StartsWith("about:", System.StringComparison.OrdinalIgnoreCase)
 
-let private mediaDirectContentTypeSupported (contentType: string option) =
-    match contentType with
-    | None -> true
-    | Some value ->
-        let mediaType = value.Split(';').[0].Trim().ToLowerInvariant()
-        mediaType.StartsWith("video/", StringComparison.Ordinal)
-        || mediaType = "image/gif"
-        || mediaType = "application/octet-stream"
-        || mediaType = "binary/octet-stream"
-        || mediaType = "application/mp4"
-        || mediaType = "application/webm"
-
-let private removeDirectSourceSession nodeHandle sessionId =
-    lock mediaStateLock (fun () ->
-        match directSourceByHandle.TryGetValue(nodeHandle) with
-        | true, (currentSessionId, _) when currentSessionId = sessionId ->
-            directSourceByHandle.Remove(nodeHandle) |> ignore
-            match videoSessionByHandle.TryGetValue(nodeHandle) with
-            | true, currentVideoSessionId when currentVideoSessionId = sessionId ->
-                videoSessionByHandle.Remove(nodeHandle) |> ignore
-            | _ -> ()
-        | _ -> ())
-
-let private failDirectSource nodeHandle sessionId (dataBuf: Platform.VideoDecode.DataBuffer) readyState networkState errorCode message =
-    try Platform.VideoDecode.errorDataBuffer dataBuf with _ -> ()
-    try Platform.VideoDecode.triggerDeferredOpen sessionId with _ -> ()
-    removeDirectSourceSession nodeHandle sessionId
-    enqueueMediaEvent nodeHandle 1 readyState networkState errorCode message
-
+/// A src load on a media element. There is no decoder, so the resource is not
+/// fetched: the load ends as in a browser without the codec, with loadstart, then
+/// error (MEDIA_ERR_SRC_NOT_SUPPORTED, NETWORK_NO_SOURCE, HAVE_NOTHING).
 let private mediaLoadSrcFromPrimitive (nodeHandle: int) (urlChainId: int) : int =
     let url = takeUtf8ChainString urlChainId
     if nodeHandle <= 0 || mediaDirectSrcShouldSkip url then
         traceMedia (sprintf "direct-src skip node=%d url=%s" nodeHandle (if url.Length > 160 then url.Substring(0, 160) else url))
         0
-    elif
-        match mediaTagForHandle nodeHandle with
-        | Some tag -> not (tag.Equals("video", StringComparison.OrdinalIgnoreCase))
-        | None -> false
-    then
-        let tag = mediaTagForHandle nodeHandle |> Option.defaultValue "unknown"
-        traceMedia (sprintf "direct-src skip-non-video handle=%d tag=%s url=%s" nodeHandle tag (if url.Length > 160 then url.Substring(0, 160) else url))
-        0
     else
-        try
-            let oldSession =
-                lock mediaStateLock (fun () ->
-                    match directSourceByHandle.TryGetValue(nodeHandle) with
-                    | true, (oldSessionId, _) ->
-                        directSourceByHandle.Remove(nodeHandle) |> ignore
-                        videoSessionByHandle.Remove(nodeHandle) |> ignore
-                        Some oldSessionId
-                    | false, _ -> None)
-            match oldSession with
-            | Some oldSessionId -> Platform.VideoDecode.closeSession oldSessionId
-            | None -> ()
-
-            let nodeId = mediaNodeIdForHandle nodeHandle
-            let sessionId = nextVideoSession()
-            let dataBuf = Platform.VideoDecode.createDataBuffer (128 * 1024 * 1024)
+        let oldSession =
             lock mediaStateLock (fun () ->
-                directSourceByHandle.[nodeHandle] <- (sessionId, dataBuf)
-                videoSessionByHandle.[nodeHandle] <- sessionId)
-            Platform.VideoDecode.openVideoDeferred sessionId nodeId dataBuf
-            traceMedia (sprintf "direct-src attach handle=%d node=%d session=%d url=%s" nodeHandle nodeId sessionId (if url.Length > 220 then url.Substring(0, 220) else url))
-
-            System.Threading.Tasks.Task.Run(fun () ->
-                try
-                    traceMedia (sprintf "direct-src fetch session=%d" sessionId)
-                    let status, segments, contentType = Browser.HttpFetch.fetchByteSegmentsWithOptions url "GET" [] None
-                    if status < 200 || status >= 300 then
-                        failDirectSource nodeHandle sessionId dataBuf 0 3 4 (sprintf "media fetch failed with HTTP %d" status)
-                        traceMedia (sprintf "direct-src status session=%d status=%d" sessionId status)
-                    elif not (mediaDirectContentTypeSupported contentType) then
-                        let message = sprintf "unsupported media content type %s" (contentType |> Option.defaultValue "")
-                        failDirectSource nodeHandle sessionId dataBuf 0 3 4 message
-                        traceMedia (sprintf "direct-src unsupported session=%d status=%d ct=%A" sessionId status contentType)
-                    else
-                        let mutable total = 0L
-                        for segment in segments do
-                            if not (isNull segment.Array) && segment.Count > 0 then
-                                Platform.VideoDecode.writeDataBuffer dataBuf segment.Array segment.Offset segment.Count
-                                total <- total + int64 segment.Count
-                        Platform.VideoDecode.finishDataBuffer dataBuf
-                        Platform.VideoDecode.triggerDeferredOpen sessionId
-                        traceMedia (sprintf "direct-src-loadedmetadata handle=%d bytes=%d" nodeHandle total)
-                        enqueueMediaEvent nodeHandle 3 1 2 0 ""
-                        traceMedia (sprintf "direct-src-canplay handle=%d bytes=%d" nodeHandle total)
-                        enqueueMediaEvent nodeHandle 4 2 2 0 ""
-                        enqueueMediaEvent nodeHandle 5 4 2 0 ""
-                        if mediaPlayRequestedHandles.Contains(nodeHandle) then
-                            enqueueMediaEvent nodeHandle 6 4 2 0 ""
-                        traceMedia (sprintf "direct-src ready session=%d status=%d bytes=%d ct=%A" sessionId status total contentType)
-                with ex ->
-                    failDirectSource nodeHandle sessionId dataBuf 0 3 4 ex.Message
-                    traceMedia (sprintf "direct-src failed session=%d: %s" sessionId ex.Message)
-            ) |> ignore
-            1
-        with ex ->
-            traceMedia (sprintf "direct-src attach failed node=%d: %s" nodeHandle ex.Message)
-            0
+                match videoSessionByHandle.TryGetValue(nodeHandle) with
+                | true, sessionId ->
+                    videoSessionByHandle.Remove(nodeHandle) |> ignore
+                    Some sessionId
+                | false, _ -> None)
+        // A session shared with a MediaSource stays open for that MediaSource.
+        match oldSession with
+        | Some sessionId when not (mseSessionById.ContainsValue sessionId) -> Platform.VideoDecode.closeSession sessionId
+        | _ -> ()
+        startMediaLoadGeneration nodeHandle
+        traceMedia (sprintf "direct-src unsupported handle=%d url=%s" nodeHandle (if url.Length > 220 then url.Substring(0, 220) else url))
+        enqueueMediaEvent nodeHandle 2 0 2 0 ""
+        enqueueMediaEvent nodeHandle 1 0 3 4 "MEDIA_ELEMENT_ERROR: Format error"
+        1
 
 let private mediaPlayFromPrimitive (nodeHandle: int) : int =
     let session =
@@ -3143,14 +3060,10 @@ let private mediaPlayFromPrimitive (nodeHandle: int) : int =
             | false, _ -> None)
     match session with
     | Some sessionId ->
-        mediaPlayRequestedHandles.Add(nodeHandle) |> ignore
         mediaBridgePlays <- mediaBridgePlays + 1
         mediaBridgeLastNodeHandle <- nodeHandle
         traceMedia (sprintf "play node=%d session=%d" nodeHandle sessionId)
         Platform.VideoDecode.play sessionId
-        for kv in mseNodeHandleById do
-            if kv.Value = nodeHandle && mseDataNotified.Contains(kv.Key) then
-                enqueueMediaEvent nodeHandle 6 4 2 0 ""
         1
     | None ->
         traceMedia (sprintf "play miss node=%d" nodeHandle)
@@ -3164,7 +3077,6 @@ let private mediaPauseFromPrimitive (nodeHandle: int) : int =
             | false, _ -> None)
     match session with
     | Some sessionId ->
-        mediaPlayRequestedHandles.Remove(nodeHandle) |> ignore
         mediaBridgePauses <- mediaBridgePauses + 1
         mediaBridgeLastNodeHandle <- nodeHandle
         traceMedia (sprintf "pause node=%d session=%d" nodeHandle sessionId)
