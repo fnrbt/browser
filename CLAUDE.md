@@ -128,7 +128,7 @@ Work status, open branches and the queue of known bugs: `docs/STATUS.md`.
   * Every 32- and 64-bit LowIR `Store` / `HeapStore` gets it from the code generator (`LowCodeGen.storeBarrierAfter`):
     runtime builtins, QuoteLang, the optimizing tier, the F# pack. Nothing to do in new code of those. It is left out only
     where no reference can be stored (8/16-bit, literal value or address, an address taken from the allocation pointer in
-    the same node) and in the collector (`declareNoStoreBarrier`). `JS_GC_STORE_BARRIER=0` switches it off (measurement only).
+    the same node) and in the collector (`declareNoStoreBarrier`).
   * Hand-assembled code (BaselineV4, the adapters in js/Compile/Compile.fs) calls `LowCodeGen.storeBarrierBytes slot value
     tmp` after a store into a heap object, or marks the store `// gc-store: fresh` (an object it bump-allocated, no
     safepoint since), `native` (not the JS heap) or `smi`. `tools/gc-store-lint.sh` fails on any 32-bit store that does
