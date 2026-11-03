@@ -843,8 +843,7 @@ closure-converted `go` of `languageRangeMatches`: its capture slot held a pointe
 space. The parameter-root inference of LowCodeGen did not count the value of a 32-bit `HeapStore` as a
 reference use, so a parameter whose only use was to be captured was no root across the allocations
 before `make_closure`, and the closure captured its copy from before a collection. A 32-bit heap-node
-store puts a JS value in a traced slot (a capture, a box), so its value is a reference by use now
-(`JS_GC_HEAPSTORE_VALUE_REFS=0` switches it off). The UCD resource stream's raw position is read and
+store puts a JS value in a traced slot (a capture, a box), so its value is a reference by use now. The UCD resource stream's raw position is read and
 written with the raw field accesses. `sweep.sh`: a row with `stress` in a fifth column runs its typed
 leg again under `JS_GC_STRESS=65536 JS_GC_POISON=1`; seven rows are marked, the closure row among them.
 
