@@ -32,6 +32,8 @@ open FSharpLayoutCompiler.LayoutShapes
 open FSharpLayoutCompiler.LayoutEmit
 
 module HL = Js.IR.HighLang
+module Ops = Js.FSharpBackend.Ops
+module StringOps = Js.FSharpBackend.StringOps
 
 // IntSign and ValueShape now live in LayoutShapes.fs (moved verbatim) so that the
 // typed front-end, which is compiled before this file, can produce the same shapes.
@@ -220,9 +222,9 @@ let useFSharpStringEqLiteralValueBuiltin () =
 
 let fSharpStringEqLiteralTestOp () =
     if useFSharpStringEqLiteralValueBuiltin() then
-        HL.FSharpStringEqLitValue
+        StringOps.FSharpStringEqLitValue
     else
-        HL.FSharpStringEqLit
+        StringOps.FSharpStringEqLit
 
 let useFSharpStringEqLowerLiteralBuiltin () =
     match Environment.GetEnvironmentVariable("JS_FSHARP_STRING_EQ_LOWER_LIT_BUILTIN") with
@@ -240,8 +242,7 @@ let asciiLowerString (literalText: string) =
 
 let tryStringToLowerInput (expr: HL.Expr) =
     let isFSharpLowercaseBuiltin (builtin: HL.SemanticBuiltinRef) =
-        builtin.Domain = FSharpSemantics
-        && BuiltinMetadata.tryFSharpStringCaseConversionBuiltinName builtin.Name = Some BuiltinMetadata.StringToLower
+        StringOps.tryCaseConversionBuiltin builtin = Some StringOps.FSharpStringToLower
 
     match expr with
     | HL.SemanticBuiltin(builtin, [source]) when isFSharpLowercaseBuiltin builtin ->
@@ -249,10 +250,10 @@ let tryStringToLowerInput (expr: HL.Expr) =
     | _ -> None
 
 let fsharpStringLiteralTestExpr op args =
-    HL.SemanticBuiltin(HL.fsharpStringLiteralTestBuiltinRef op, args)
+    HL.SemanticBuiltin(StringOps.literalTestBuiltinRef op, args)
 
 let fsharpLowercaseStringLiteralTestExpr op args =
-    match HL.fsharpLowercaseStringLiteralTestBuiltinRef op with
+    match StringOps.lowercaseLiteralTestBuiltinRef op with
     | Some builtin ->
         HL.SemanticBuiltin(builtin, args)
     | None ->
@@ -263,7 +264,7 @@ let stringEqLiteralExpr valueExpr literal =
 
 let stringEqLowerLiteralExpr valueExpr literal =
     fsharpLowercaseStringLiteralTestExpr
-        HL.FSharpStringEqLit
+        StringOps.FSharpStringEqLit
         (stringLiteralBuiltinArgs valueExpr (asciiLowerString literal))
 
 let optionValue value =
@@ -375,20 +376,20 @@ let fsharpIntCompareForShape shape cmp left right =
         match shape with
         | IntValue(width, sign) -> width, sign
         | _ -> W64, Signed
-    HL.FSharpOp(HL.FSharpIntCompare(width, (sign = Unsigned), cmp), [left; right])
+    Ops.op(Ops.FSharpIntCompare(width, (sign = Unsigned), cmp), [left; right])
 
 let fsharpIntBinaryOp op =
     match op with
-    | IAdd _ -> HL.IntAdd
-    | ISub _ -> HL.IntSub
-    | IMul _ -> HL.IntMul
-    | IDiv _ | IDivU _ -> HL.IntDiv
-    | IRem _ | IRemU _ -> HL.IntRem
-    | IAnd _ -> HL.IntAnd
-    | IOr _ -> HL.IntOr
-    | IXor _ -> HL.IntXor
-    | IShl _ -> HL.IntShl
-    | IShr _ | IShrU _ -> HL.IntShr
+    | IAdd _ -> Ops.IntAdd
+    | ISub _ -> Ops.IntSub
+    | IMul _ -> Ops.IntMul
+    | IDiv _ | IDivU _ -> Ops.IntDiv
+    | IRem _ | IRemU _ -> Ops.IntRem
+    | IAnd _ -> Ops.IntAnd
+    | IOr _ -> Ops.IntOr
+    | IXor _ -> Ops.IntXor
+    | IShl _ -> Ops.IntShl
+    | IShr _ | IShrU _ -> Ops.IntShr
     | other -> failwithf "Unsupported F# integer binary op %A" other
 
 let fsharpIntBinaryForShape shape op left right =
@@ -396,7 +397,7 @@ let fsharpIntBinaryForShape shape op left right =
         match shape with
         | IntValue(width, sign) -> width, sign
         | _ -> W64, Signed
-    HL.FSharpOp(HL.FSharpIntBinary(width, (sign = Unsigned), fsharpIntBinaryOp op), [left; right])
+    Ops.op(Ops.FSharpIntBinary(width, (sign = Unsigned), fsharpIntBinaryOp op), [left; right])
 
 let fsharpIntMinMaxForShape shape intCmp left right =
     let width, sign =
@@ -406,11 +407,11 @@ let fsharpIntMinMaxForShape shape intCmp left right =
     let op =
         match intCmp with
         | ICmp(_, Lt)
-        | ICmpU(_, Lt) -> HL.IntMin
+        | ICmpU(_, Lt) -> Ops.IntMin
         | ICmp(_, Gt)
-        | ICmpU(_, Gt) -> HL.IntMax
+        | ICmpU(_, Gt) -> Ops.IntMax
         | other -> failwithf "Unsupported F# integer min/max comparison op %A" other
-    HL.FSharpOp(HL.FSharpIntMinMax(width, (sign = Unsigned), op), [left; right])
+    Ops.op(Ops.FSharpIntMinMax(width, (sign = Unsigned), op), [left; right])
 
 let isUnitType typeName =
     typeName = "unit"
@@ -1658,7 +1659,7 @@ and eqExprShapeDriven (left: LoweredExpr) (right: LoweredExpr) =
         HL.Op(ICmp(W64, Eq), [left.Expr; right.Expr])
 
 and neqExpr left right =
-    HL.FSharpOp(HL.FSharpBoolUnary HL.BoolNot, [eqExpr left right])
+    Ops.op(Ops.FSharpBoolUnary Ops.BoolNot, [eqExpr left right])
 
 and lowerHtmlDecodeValue (value: LoweredExpr) =
     let probeId = freshIdent "html_decode_probe"
@@ -3448,7 +3449,7 @@ and tryParseOkRawExpr explicitOkExpr isFloatTryParse valueShape parsed =
                     parsed
                 else
                     fsharpBuiltin "fsharp_float_unbox_raw" [parsed]
-            HL.Op(ICmp(W64, Eq), [HL.FSharpOp(HL.FSharpFloatPredicate HL.FloatIsNaN, [raw]); intLit 0L])
+            HL.Op(ICmp(W64, Eq), [Ops.op(Ops.FSharpFloatPredicate Ops.FloatIsNaN, [raw]); intLit 0L])
     else
         let syntaxOk = explicitOkExpr |> Option.defaultValue (intLit 0L)
         match integerParseRangeOkExpr valueShape parsed with
@@ -3514,7 +3515,7 @@ and taggedNumberToRawInt (value: LoweredExpr) =
     | CharValue
     | EnumValue _ -> value.Expr
     | RawFloat64Value
-    | FloatValue -> HL.FSharpOp(HL.FSharpFloatToInt64, [toRawFloat64Value value])
+    | FloatValue -> Ops.op(Ops.FSharpFloatToInt64, [toRawFloat64Value value])
     | _ -> dwUntagInt value.Expr
 
 and toFloatValue (value: LoweredExpr) =
@@ -3529,16 +3530,16 @@ and toRawFloat64Value (value: LoweredExpr) =
     rawFloat64BitsExprForShape value.Shape value.Expr
 
 and lowerMathRoundValue (value: LoweredExpr) =
-    { Expr = HL.FSharpOp(HL.FSharpFloatUnaryMath HL.FloatMathRound, [toRawFloat64Value value]); Shape = RawFloat64Value }
+    { Expr = Ops.op(Ops.FSharpFloatUnaryMath Ops.FloatMathRound, [toRawFloat64Value value]); Shape = RawFloat64Value }
 
 and lowerMathTruncateValue (value: LoweredExpr) =
-    { Expr = HL.FSharpOp(HL.FSharpFloatUnaryMath HL.FloatMathTrunc, [toRawFloat64Value value]); Shape = RawFloat64Value }
+    { Expr = Ops.op(Ops.FSharpFloatUnaryMath Ops.FloatMathTrunc, [toRawFloat64Value value]); Shape = RawFloat64Value }
 
 and lowerUnaryFloatMathValue operation (value: LoweredExpr) =
-    { Expr = HL.FSharpOp(HL.FSharpFloatUnaryMath operation, [toRawFloat64Value value]); Shape = RawFloat64Value }
+    { Expr = Ops.op(Ops.FSharpFloatUnaryMath operation, [toRawFloat64Value value]); Shape = RawFloat64Value }
 
 and lowerBinaryFloatMathValue operation (left: LoweredExpr) (right: LoweredExpr) =
-    { Expr = HL.FSharpOp(HL.FSharpFloatBinaryMath operation, [toRawFloat64Value left; toRawFloat64Value right]); Shape = RawFloat64Value }
+    { Expr = Ops.op(Ops.FSharpFloatBinaryMath operation, [toRawFloat64Value left; toRawFloat64Value right]); Shape = RawFloat64Value }
 
 and adaptCallArgumentForParamShape expectedShape (value: LoweredExpr) =
     match expectedShape with
@@ -3550,10 +3551,10 @@ and adaptCallArgumentForParamShape expectedShape (value: LoweredExpr) =
 
 and fsharpFloatBinaryOpForCode floatOp =
     match floatOp with
-    | 0L -> Some HL.FloatAdd
-    | 1L -> Some HL.FloatSub
-    | 2L -> Some HL.FloatMul
-    | 3L -> Some HL.FloatDiv
+    | 0L -> Some Ops.FloatAdd
+    | 1L -> Some Ops.FloatSub
+    | 2L -> Some Ops.FloatMul
+    | 3L -> Some Ops.FloatDiv
     | _ -> None
 
 and fsharpFloatCompareOpForCode floatCmp =
@@ -3598,14 +3599,14 @@ and checkNumericComparePair (site: string) intCmp floatCmp =
             (fsharpFloatCompareOpForCode floatCmp)
 
 and lowerFloatIsNaNValue value =
-    { Expr = HL.FSharpOp(HL.FSharpFloatPredicate HL.FloatIsNaN, [toRawFloat64Value value]); Shape = int32Shape }
+    { Expr = Ops.op(Ops.FSharpFloatPredicate Ops.FloatIsNaN, [toRawFloat64Value value]); Shape = int32Shape }
 
 and lowerFloatIsInfinityValue value =
-    { Expr = HL.FSharpOp(HL.FSharpFloatPredicate HL.FloatIsInfinity, [toRawFloat64Value value]); Shape = int32Shape }
+    { Expr = Ops.op(Ops.FSharpFloatPredicate Ops.FloatIsInfinity, [toRawFloat64Value value]); Shape = int32Shape }
 
 and rawFloatCompareBool floatCmp aBits bBits =
     match fsharpFloatCompareOpForCode floatCmp with
-    | Some cmp -> HL.FSharpOp(HL.FSharpFloatCompare cmp, [aBits; bBits])
+    | Some cmp -> Ops.op(Ops.FSharpFloatCompare cmp, [aBits; bBits])
     | None -> intLit 0L
 
 and integerOperationShape (values: LoweredExpr list) =
@@ -3642,7 +3643,7 @@ and numericBinary intOp floatOp (values: LoweredExpr list) : LoweredExpr =
                         HL.Let(
                             [bId],
                             toRawFloat64Value b,
-                            HL.FSharpOp(HL.FSharpFloatBinary op, [HL.Var aId; HL.Var bId])))
+                            Ops.op(Ops.FSharpFloatBinary op, [HL.Var aId; HL.Var bId])))
                 Shape = RawFloat64Value
             }
         | None ->
@@ -3667,7 +3668,7 @@ and numericBinary intOp floatOp (values: LoweredExpr list) : LoweredExpr =
 and numericPow (values: LoweredExpr list) : LoweredExpr =
     match values with
     | [a; b] ->
-        { Expr = HL.FSharpOp(HL.FSharpFloatBinaryMath HL.FloatMathPow, [toRawFloat64Value a; toRawFloat64Value b]); Shape = RawFloat64Value }
+        { Expr = Ops.op(Ops.FSharpFloatBinaryMath Ops.FloatMathPow, [toRawFloat64Value a; toRawFloat64Value b]); Shape = RawFloat64Value }
     | [a; b] ->
         { Expr = call "fsharp_float_pow" [toFloatValue a; toFloatValue b]; Shape = FloatValue }
     | _ -> failwithf "op_Exponentiation expected two arguments, got %d" values.Length
@@ -3820,21 +3821,21 @@ and numericMinMax intCmp floatCmp (values: LoweredExpr list) : LoweredExpr =
 and numericUnaryNeg (value: LoweredExpr) : LoweredExpr =
     match value.Shape with
     | RawFloat64Value ->
-        { Expr = HL.FSharpOp(HL.FSharpFloatUnary HL.FloatNeg, [value.Expr]); Shape = RawFloat64Value }
+        { Expr = Ops.op(Ops.FSharpFloatUnary Ops.FloatNeg, [value.Expr]); Shape = RawFloat64Value }
     | FloatValue ->
-        { Expr = HL.FSharpOp(HL.FSharpFloatUnary HL.FloatNeg, [toRawFloat64Value value]); Shape = RawFloat64Value }
+        { Expr = Ops.op(Ops.FSharpFloatUnary Ops.FloatNeg, [toRawFloat64Value value]); Shape = RawFloat64Value }
     | IntValue(width, _) ->
         let shape = IntValue(width, Signed)
-        { Expr = HL.FSharpOp(HL.FSharpIntUnary(width, false, HL.IntNeg), [coerceIntExpr width value.Expr value.Shape]); Shape = shape }
+        { Expr = Ops.op(Ops.FSharpIntUnary(width, false, Ops.IntNeg), [coerceIntExpr width value.Expr value.Shape]); Shape = shape }
     | _ ->
         let shape = IntValue(W64, Signed)
-        { Expr = HL.FSharpOp(HL.FSharpIntUnary(W64, false, HL.IntNeg), [coerceIntExpr W64 value.Expr value.Shape]); Shape = shape }
+        { Expr = Ops.op(Ops.FSharpIntUnary(W64, false, Ops.IntNeg), [coerceIntExpr W64 value.Expr value.Shape]); Shape = shape }
 
 and numericAbs (value: LoweredExpr) : LoweredExpr =
     match value.Shape with
     | RawFloat64Value
     | FloatValue ->
-        lowerUnaryFloatMathValue HL.FloatMathAbs value
+        lowerUnaryFloatMathValue Ops.FloatMathAbs value
     | _ ->
         let shape =
             match value.Shape with
@@ -3842,7 +3843,7 @@ and numericAbs (value: LoweredExpr) : LoweredExpr =
             | _ -> int64Shape
         let width = intShapeWidth shape |> Option.defaultValue W64
         {
-            Expr = HL.FSharpOp(HL.FSharpIntUnary(width, false, HL.IntAbs), [coerceIntExpr width value.Expr value.Shape])
+            Expr = Ops.op(Ops.FSharpIntUnary(width, false, Ops.IntAbs), [coerceIntExpr width value.Expr value.Shape])
             Shape = shape
         }
 

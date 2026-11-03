@@ -17,6 +17,7 @@ open FSharpLayoutCompiler.LayoutEmit
 open FSharpLayoutCompiler.LayoutIntrinsics
 
 module HL = Js.IR.HighLang
+module Ops = Js.FSharpBackend.Ops
 
 module Artifact =
     let magic = [| byte 'F'; byte 'S'; byte 'H'; byte 'R'; byte 'N'; byte 'D'; byte '3'; 0uy |]
@@ -4857,7 +4858,7 @@ let private requireFSharpSignedness condition message =
 
 let private requireFSharpIntCompare expectedWidth expectedUnsigned expectedCmp expr message =
     match expr with
-    | HL.FSharpOp(HL.FSharpIntCompare(actualWidth, actualUnsigned, actualCmp), _) ->
+    | Ops.FSharpOp(Ops.FSharpIntCompare(actualWidth, actualUnsigned, actualCmp), _) ->
         requireFSharpSignedness
             ((actualWidth, actualUnsigned, actualCmp) = (expectedWidth, expectedUnsigned, expectedCmp))
             (sprintf
@@ -4874,7 +4875,7 @@ let private requireFSharpIntCompare expectedWidth expectedUnsigned expectedCmp e
 
 let private requireFSharpIntBinary expectedWidth expectedUnsigned expectedOp expr message =
     match expr with
-    | HL.FSharpOp(HL.FSharpIntBinary(actualWidth, actualUnsigned, actualOp), _) ->
+    | Ops.FSharpOp(Ops.FSharpIntBinary(actualWidth, actualUnsigned, actualOp), _) ->
         requireFSharpSignedness
             ((actualWidth, actualUnsigned, actualOp) = (expectedWidth, expectedUnsigned, expectedOp))
             (sprintf
@@ -4891,7 +4892,7 @@ let private requireFSharpIntBinary expectedWidth expectedUnsigned expectedOp exp
 
 let private requireFSharpIntUnary expectedWidth expectedUnsigned expectedOp expr message =
     match expr with
-    | HL.FSharpOp(HL.FSharpIntUnary(actualWidth, actualUnsigned, actualOp), _) ->
+    | Ops.FSharpOp(Ops.FSharpIntUnary(actualWidth, actualUnsigned, actualOp), _) ->
         requireFSharpSignedness
             ((actualWidth, actualUnsigned, actualOp) = (expectedWidth, expectedUnsigned, expectedOp))
             (sprintf
@@ -4908,7 +4909,7 @@ let private requireFSharpIntUnary expectedWidth expectedUnsigned expectedOp expr
 
 let private requireFSharpIntMinMax expectedWidth expectedUnsigned expectedOp expr message =
     match expr with
-    | HL.FSharpOp(HL.FSharpIntMinMax(actualWidth, actualUnsigned, actualOp), _) ->
+    | Ops.FSharpOp(Ops.FSharpIntMinMax(actualWidth, actualUnsigned, actualOp), _) ->
         requireFSharpSignedness
             ((actualWidth, actualUnsigned, actualOp) = (expectedWidth, expectedUnsigned, expectedOp))
             (sprintf
@@ -4933,12 +4934,12 @@ let private checkFSharpSignedness () =
 
     requireFSharpIntCompare W32 false Lt (numericCompare (ICmp(W64, Lt)) 0L [signedA; signedB]).Expr "signed comparison"
     requireFSharpIntCompare W32 true Lt (numericCompare (ICmp(W64, Lt)) 0L [unsignedA; unsignedB]).Expr "unsigned comparison"
-    requireFSharpIntBinary W32 true HL.IntDiv (numericBinary (IDiv W64) 3L [unsignedA; unsignedB]).Expr "unsigned division"
-    requireFSharpIntBinary W32 true HL.IntRem (numericBinary (IRem W64) 4L [unsignedA; unsignedB]).Expr "unsigned remainder"
-    requireFSharpIntUnary W32 false HL.IntNeg (numericUnaryNeg signedA).Expr "signed unary negation"
-    requireFSharpIntUnary W32 false HL.IntAbs (numericAbs signedA).Expr "signed absolute value"
-    requireFSharpIntMinMax W32 false HL.IntMin (numericMinMax (ICmp(W64, Lt)) 0L [signedA; signedB]).Expr "signed minimum"
-    requireFSharpIntMinMax W32 true HL.IntMax (numericMinMax (ICmp(W64, Gt)) 2L [unsignedA; unsignedB]).Expr "unsigned maximum"
+    requireFSharpIntBinary W32 true Ops.IntDiv (numericBinary (IDiv W64) 3L [unsignedA; unsignedB]).Expr "unsigned division"
+    requireFSharpIntBinary W32 true Ops.IntRem (numericBinary (IRem W64) 4L [unsignedA; unsignedB]).Expr "unsigned remainder"
+    requireFSharpIntUnary W32 false Ops.IntNeg (numericUnaryNeg signedA).Expr "signed unary negation"
+    requireFSharpIntUnary W32 false Ops.IntAbs (numericAbs signedA).Expr "signed absolute value"
+    requireFSharpIntMinMax W32 false Ops.IntMin (numericMinMax (ICmp(W64, Lt)) 0L [signedA; signedB]).Expr "signed minimum"
+    requireFSharpIntMinMax W32 true Ops.IntMax (numericMinMax (ICmp(W64, Gt)) 2L [unsignedA; unsignedB]).Expr "unsigned maximum"
     match coerceIntExpr W64 signedA.Expr signedA.Shape with
     | HL.Op(IShr W64, [HL.Op(IShl W64, [_; HL.Lit(HL.LInt 32L)]); HL.Lit(HL.LInt 32L)]) -> ()
     | other -> failwithf "F# signedness check failed: signed int32 widening used %A" other
@@ -4955,7 +4956,7 @@ let private checkFSharpSignedness () =
     requireFSharpSignedness
         (shapeOfIntLiteral displayBaseLiteral = int64Shape)
         "large integer literals must keep int64 shape"
-    requireFSharpIntBinary W64 false HL.IntAdd (numericBinary (IAdd W64) 0L [displayBaseValue; signedValue 64L]).Expr "large literal address arithmetic"
+    requireFSharpIntBinary W64 false Ops.IntAdd (numericBinary (IAdd W64) 0L [displayBaseValue; signedValue 64L]).Expr "large literal address arithmetic"
 
     printfn "fsharp-signedness=ok"
     0
@@ -4993,7 +4994,7 @@ let rec private exprContains predicate expr =
     | HL.JsPropSetDyn(obj, key, value) ->
         exprContains predicate obj || exprContains predicate key || exprContains predicate value
     | HL.Op(_, args)
-    | HL.FSharpOp(_, args)
+    | Ops.FSharpOp(_, args)
     | HL.JsOp(_, args)
         | HL.SemanticBuiltin(_, args)
     | HL.Intrinsic(_, args)
@@ -5052,7 +5053,7 @@ let sourceNot (value: bool) =
         requireEntry "sourceOr"
         let notHl = buildHighLangEntry "sourceNot" []
         requireFSharpSemanticBoundary "condition-entry:sourceNot" notHl.Main |> ignore
-        if not (exprContains (function | HL.FSharpOp(HL.FSharpBoolUnary HL.BoolNot, _) -> true | _ -> false) notHl.Main) then
+        if not (exprContains (function | Ops.FSharpOp(Ops.FSharpBoolUnary Ops.BoolNot, _) -> true | _ -> false) notHl.Main) then
             failwith "sourceNot should preserve F# bool unary semantics in HighLang"
     finally
         try File.Delete(path) with _ -> ()
@@ -5073,7 +5074,7 @@ let private checkFSharpEquality () =
         (exprContains (isBuiltinNamed "str_eq") rawTupleEq)
         "raw tuple string fields must use string equality"
     requireFSharpEquality
-        (exprContains (function | HL.FSharpOp(HL.FSharpFloatCompare Eq, _) -> true | _ -> false) rawTupleEq)
+        (exprContains (function | Ops.FSharpOp(Ops.FSharpFloatCompare Eq, _) -> true | _ -> false) rawTupleEq)
         "tuple raw float fields must preserve typed F# float comparison semantics"
 
     let signedLeft =
@@ -5090,10 +5091,10 @@ let private checkFSharpEquality () =
 
     let signedInequality = neqExpr signedLeft signedRight
     requireFSharpEquality
-        (exprContains (function | HL.FSharpOp(HL.FSharpBoolUnary HL.BoolNot, _) -> true | _ -> false) signedInequality)
+        (exprContains (function | Ops.FSharpOp(Ops.FSharpBoolUnary Ops.BoolNot, _) -> true | _ -> false) signedInequality)
         "integer inequality must preserve explicit F# bool negation semantics"
     requireFSharpEquality
-        (exprContains (function | HL.FSharpOp(HL.FSharpIntCompare(W32, false, Eq), _) -> true | _ -> false) signedInequality)
+        (exprContains (function | Ops.FSharpOp(Ops.FSharpIntCompare(W32, false, Eq), _) -> true | _ -> false) signedInequality)
         "integer inequality must preserve typed F# equality comparison semantics"
 
     printfn "fsharp-equality=ok"
@@ -5137,7 +5138,7 @@ let private checkFSharpFloatOps () =
         }
     let intToFloat = toRawFloat64Value intValue
     requireFSharpFloat
-        (exprContains (function | HL.FSharpOp(HL.FSharpIntToFloat64(W32, false), _) -> true | _ -> false) intToFloat)
+        (exprContains (function | Ops.FSharpOp(Ops.FSharpIntToFloat64(W32, false), _) -> true | _ -> false) intToFloat)
         "typed int-to-float conversion must preserve F# conversion semantics in HighLang"
     requireFSharpFloat
         (not (exprContains (function | HL.Intrinsic(FloatFromInt, _) -> true | _ -> false) intToFloat))
@@ -5146,7 +5147,7 @@ let private checkFSharpFloatOps () =
     let negated = numericUnaryNeg rawValue
     requireFSharpFloat (negated.Shape = RawFloat64Value) "raw float unary negation must preserve RawFloat64Value shape"
     requireFSharpFloat
-        (exprContains (function | HL.FSharpOp(HL.FSharpFloatUnary HL.FloatNeg, _) -> true | _ -> false) negated.Expr)
+        (exprContains (function | Ops.FSharpOp(Ops.FSharpFloatUnary Ops.FloatNeg, _) -> true | _ -> false) negated.Expr)
         "raw float unary negation must preserve typed F# unary semantics in HighLang"
     requireFSharpFloat
         (not (exprContains (function | HL.Op(ISub _, _) -> true | _ -> false) negated.Expr))
@@ -5155,7 +5156,7 @@ let private checkFSharpFloatOps () =
     let sum = numericBinary (IAdd W64) 0L [rawValue; rawValue]
     requireFSharpFloat (sum.Shape = RawFloat64Value) "raw float addition must produce RawFloat64Value shape"
     requireFSharpFloat
-        (exprContains (function | HL.FSharpOp(HL.FSharpFloatBinary HL.FloatAdd, _) -> true | _ -> false) sum.Expr)
+        (exprContains (function | Ops.FSharpOp(Ops.FSharpFloatBinary Ops.FloatAdd, _) -> true | _ -> false) sum.Expr)
         "raw float addition must preserve typed F# float semantics in HighLang"
 
     let rem = numericBinary (IRem W64) 4L [rawValue; rawValue]
@@ -5164,23 +5165,23 @@ let private checkFSharpFloatOps () =
         (exprContains (isBuiltinNamed "fsharp_float_arith") rem.Expr)
         "raw float remainder must fall back to the tagged F# float helper instead of using an unrelated raw intrinsic"
     requireFSharpFloat
-        (not (exprContains (function | HL.FSharpOp(HL.FSharpFloatBinary HL.FloatSub, _) -> true | _ -> false) rem.Expr))
+        (not (exprContains (function | Ops.FSharpOp(Ops.FSharpFloatBinary Ops.FloatSub, _) -> true | _ -> false) rem.Expr))
         "raw float remainder must not accidentally lower as subtraction"
 
     for label, expected in [
-        ("abs", HL.FloatMathAbs)
-        ("asin", HL.FloatMathAsin)
-        ("acos", HL.FloatMathAcos)
-        ("atan", HL.FloatMathAtan)
-        ("floor", HL.FloatMathFloor)
-        ("ceil", HL.FloatMathCeil)
+        ("abs", Ops.FloatMathAbs)
+        ("asin", Ops.FloatMathAsin)
+        ("acos", Ops.FloatMathAcos)
+        ("atan", Ops.FloatMathAtan)
+        ("floor", Ops.FloatMathFloor)
+        ("ceil", Ops.FloatMathCeil)
     ] do
         let lowered = lowerUnaryFloatMathValue expected rawValue
         requireFSharpFloat
             (lowered.Shape = RawFloat64Value)
             (sprintf "raw float %s must preserve RawFloat64Value shape" label)
         requireFSharpFloat
-            (exprContains (function | HL.FSharpOp(HL.FSharpFloatUnaryMath op, _) when op = expected -> true | _ -> false) lowered.Expr)
+            (exprContains (function | Ops.FSharpOp(Ops.FSharpFloatUnaryMath op, _) when op = expected -> true | _ -> false) lowered.Expr)
             (sprintf "raw float %s must preserve typed F# float math semantics in HighLang" label)
 
     let rawRound = lowerMathRoundValue rawValue
@@ -5188,7 +5189,7 @@ let private checkFSharpFloatOps () =
         (rawRound.Shape = RawFloat64Value)
         "raw float round must preserve RawFloat64Value shape"
     requireFSharpFloat
-        (exprContains (function | HL.FSharpOp(HL.FSharpFloatUnaryMath HL.FloatMathRound, _) -> true | _ -> false) rawRound.Expr)
+        (exprContains (function | Ops.FSharpOp(Ops.FSharpFloatUnaryMath Ops.FloatMathRound, _) -> true | _ -> false) rawRound.Expr)
         "raw float round must preserve typed F# float math semantics in HighLang"
 
     let rawTruncate = lowerMathTruncateValue rawValue
@@ -5196,23 +5197,23 @@ let private checkFSharpFloatOps () =
         (rawTruncate.Shape = RawFloat64Value)
         "raw float truncate must preserve RawFloat64Value shape"
     requireFSharpFloat
-        (exprContains (function | HL.FSharpOp(HL.FSharpFloatUnaryMath HL.FloatMathTrunc, _) -> true | _ -> false) rawTruncate.Expr)
+        (exprContains (function | Ops.FSharpOp(Ops.FSharpFloatUnaryMath Ops.FloatMathTrunc, _) -> true | _ -> false) rawTruncate.Expr)
         "raw float truncate must preserve typed F# float math semantics in HighLang"
 
-    let rawSqrt = lowerUnaryFloatMathValue HL.FloatMathSqrt rawValue
+    let rawSqrt = lowerUnaryFloatMathValue Ops.FloatMathSqrt rawValue
     requireFSharpFloat
         (rawSqrt.Shape = RawFloat64Value)
         "raw float sqrt must preserve RawFloat64Value shape"
     requireFSharpFloat
-        (exprContains (function | HL.FSharpOp(HL.FSharpFloatUnaryMath HL.FloatMathSqrt, _) -> true | _ -> false) rawSqrt.Expr)
+        (exprContains (function | Ops.FSharpOp(Ops.FSharpFloatUnaryMath Ops.FloatMathSqrt, _) -> true | _ -> false) rawSqrt.Expr)
         "raw float sqrt must preserve typed F# float math semantics in HighLang"
 
-    let rawAtan2 = lowerBinaryFloatMathValue HL.FloatMathAtan2 rawValue rawValue
+    let rawAtan2 = lowerBinaryFloatMathValue Ops.FloatMathAtan2 rawValue rawValue
     requireFSharpFloat
         (rawAtan2.Shape = RawFloat64Value)
         "raw float atan2 must preserve RawFloat64Value shape"
     requireFSharpFloat
-        (exprContains (function | HL.FSharpOp(HL.FSharpFloatBinaryMath HL.FloatMathAtan2, _) -> true | _ -> false) rawAtan2.Expr)
+        (exprContains (function | Ops.FSharpOp(Ops.FSharpFloatBinaryMath Ops.FloatMathAtan2, _) -> true | _ -> false) rawAtan2.Expr)
         "raw float atan2 must preserve typed F# float math semantics in HighLang"
 
     let rawPow = numericPow [rawValue; rawValue]
@@ -5220,30 +5221,30 @@ let private checkFSharpFloatOps () =
         (rawPow.Shape = RawFloat64Value)
         "raw float pow must preserve RawFloat64Value shape"
     requireFSharpFloat
-        (exprContains (function | HL.FSharpOp(HL.FSharpFloatBinaryMath HL.FloatMathPow, _) -> true | _ -> false) rawPow.Expr)
+        (exprContains (function | Ops.FSharpOp(Ops.FSharpFloatBinaryMath Ops.FloatMathPow, _) -> true | _ -> false) rawPow.Expr)
         "raw float pow must preserve typed F# float math semantics in HighLang"
 
     let cmp = numericCompare (ICmp(W64, Eq)) 4L [rawValue; rawValue]
     requireFSharpFloat (cmp.Shape = int32Shape) "raw float comparison must produce raw boolean int32 shape"
     requireFSharpFloat
-        (exprContains (function | HL.FSharpOp(HL.FSharpFloatCompare Eq, _) -> true | _ -> false) cmp.Expr)
+        (exprContains (function | Ops.FSharpOp(Ops.FSharpFloatCompare Eq, _) -> true | _ -> false) cmp.Expr)
         "raw float comparison must preserve typed F# float comparison semantics in HighLang"
 
     let isNaN = lowerFloatIsNaNValue rawValue
     requireFSharpFloat (isNaN.Shape = int32Shape) "raw float IsNaN must produce raw boolean int32 shape"
     requireFSharpFloat
-        (exprContains (function | HL.FSharpOp(HL.FSharpFloatPredicate HL.FloatIsNaN, _) -> true | _ -> false) isNaN.Expr)
+        (exprContains (function | Ops.FSharpOp(Ops.FSharpFloatPredicate Ops.FloatIsNaN, _) -> true | _ -> false) isNaN.Expr)
         "raw float IsNaN must preserve typed F# predicate semantics in HighLang"
 
     let isInfinity = lowerFloatIsInfinityValue rawValue
     requireFSharpFloat (isInfinity.Shape = int32Shape) "raw float IsInfinity must produce raw boolean int32 shape"
     requireFSharpFloat
-        (exprContains (function | HL.FSharpOp(HL.FSharpFloatPredicate HL.FloatIsInfinity, _) -> true | _ -> false) isInfinity.Expr)
+        (exprContains (function | Ops.FSharpOp(Ops.FSharpFloatPredicate Ops.FloatIsInfinity, _) -> true | _ -> false) isInfinity.Expr)
         "raw float IsInfinity must preserve typed F# predicate semantics in HighLang"
 
     let rawToInt = taggedNumberToRawInt rawValue
     requireFSharpFloat
-        (exprContains (function | HL.FSharpOp(HL.FSharpFloatToInt64, _) -> true | _ -> false) rawToInt)
+        (exprContains (function | Ops.FSharpOp(Ops.FSharpFloatToInt64, _) -> true | _ -> false) rawToInt)
         "raw float-to-int conversion must preserve typed F# conversion semantics in HighLang"
     requireFSharpFloat
         (not (exprContains (function | HL.Intrinsic(FloatToInt, _) -> true | _ -> false) rawToInt))
@@ -5349,7 +5350,7 @@ let private findHighLangFreeVar entryName targetName paths =
         | HL.Return values
         | HL.Break(_, values)
         | HL.Op(_, values)
-        | HL.FSharpOp(_, values)
+        | Ops.FSharpOp(_, values)
         | HL.JsOp(_, values)
         | HL.SemanticBuiltin(_, values)
         | HL.Intrinsic(_, values)
@@ -5433,7 +5434,7 @@ let private listHighLangFunctions entryName filter paths =
         | HL.Return values
         | HL.Break(_, values)
         | HL.Op(_, values)
-        | HL.FSharpOp(_, values)
+        | Ops.FSharpOp(_, values)
         | HL.JsOp(_, values)
         | HL.SemanticBuiltin(_, values)
         | HL.Intrinsic(_, values)

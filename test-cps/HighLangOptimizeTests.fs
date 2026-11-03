@@ -7,6 +7,8 @@ open Js.IR.Ident
 open Js.IR.SemanticDomains
 
 module HL = Js.IR.HighLang
+module StringOps = Js.FSharpBackend.StringOps
+module Ops = Js.FSharpBackend.Ops
 module C = Js.IR.Core
 module Cfg = Js.IR.CfgIR
 module CPS = Js.IR.CpsConvert
@@ -53,7 +55,7 @@ let rec private containsBuiltin name expr =
     | HL.Block body | HL.Loop body -> containsBuiltin name body
     | HL.Break(_, values) | HL.Return values -> many values
     | HL.Op(_, args)
-    | HL.FSharpOp(_, args)
+    | Ops.FSharpOp(_, args)
     | HL.JsOp(_, args)
     | HL.Intrinsic(_, args) -> many args
     | HL.RuntimeCall(func, args)
@@ -211,7 +213,7 @@ let private testWhileHelpersRequireExplicitConditionSemantics () =
     let body = HL.Set(idx, HL.Op(IAdd W64, [HL.Var idx; intLit 8L]))
     let jsBoolCond = HL.JsOp(JsLt, [HL.Var idx; HL.Var len])
     let rawCond = HL.Op(ICmp(W64, Lt), [HL.Var idx; HL.Var len])
-    let fsharpCond = HL.FSharpOp(HL.FSharpIntCompare(W32, false, Lt), [HL.Var idx; HL.Var len])
+    let fsharpCond = Ops.op(Ops.FSharpIntCompare(W32, false, Lt), [HL.Var idx; HL.Var len])
     let jsBoolLoop = HL.taggedBoolWhileLoop jsBoolCond body
     let rawLoop = HL.rawBoolWhileLoop rawCond body
     let fsharpLoop = HL.rawBoolWhileLoop fsharpCond body
@@ -312,7 +314,7 @@ let private testWhileHelpersRequireExplicitConditionSemantics () =
         |> List.exists (fun warning ->
             warning.Kind = HL.DisallowedSemanticDomain
             && warning.Domain = Some FSharpSemantics
-            && warning.Node.StartsWith("FSharpOp", StringComparison.Ordinal))
+            && warning.Node.StartsWith("SemanticBuiltin(fsharp,fsharp_op_", StringComparison.Ordinal))
     expect
         "while helpers require explicit condition semantics"
         (HL.conditionSemantics (match jsBoolLoop with HL.Loop inner -> inner | other -> other) = Some HL.TaggedBoolCondition
@@ -338,27 +340,27 @@ let private testSemanticDomainClassifierKeepsLanguageBoundariesVisible () =
                             HL.Seq(
                                 HL.PlainClosureCall(HL.Var (src "sourceHelper"), [HL.Var value]),
                                 HL.Seq(
-                                    HL.FSharpOp(HL.FSharpIntBinary(W32, false, HL.IntAdd), [intLit 1L; intLit 2L]),
+                                    Ops.op(Ops.FSharpIntBinary(W32, false, Ops.IntAdd), [intLit 1L; intLit 2L]),
                                     HL.Seq(
-                                        HL.FSharpOp(HL.FSharpIntUnary(W32, false, HL.IntNeg), [intLit 1L]),
+                                        Ops.op(Ops.FSharpIntUnary(W32, false, Ops.IntNeg), [intLit 1L]),
                                         HL.Seq(
-                                            HL.FSharpOp(HL.FSharpBoolUnary HL.BoolNot, [intLit 1L]),
+                                            Ops.op(Ops.FSharpBoolUnary Ops.BoolNot, [intLit 1L]),
                                             HL.Seq(
-                                                HL.FSharpOp(HL.FSharpIntToFloat64(W32, false), [intLit 1L]),
+                                                Ops.op(Ops.FSharpIntToFloat64(W32, false), [intLit 1L]),
                                                 HL.Seq(
-                                                    HL.FSharpOp(HL.FSharpFloatUnary HL.FloatNeg, [intLit 1L]),
+                                                    Ops.op(Ops.FSharpFloatUnary Ops.FloatNeg, [intLit 1L]),
                                                     HL.Seq(
-                                                        HL.FSharpOp(HL.FSharpFloatBinary HL.FloatAdd, [intLit 1L; intLit 2L]),
+                                                        Ops.op(Ops.FSharpFloatBinary Ops.FloatAdd, [intLit 1L; intLit 2L]),
                                                         HL.Seq(
-                                                            HL.FSharpOp(HL.FSharpFloatCompare Eq, [intLit 1L; intLit 2L]),
+                                                            Ops.op(Ops.FSharpFloatCompare Eq, [intLit 1L; intLit 2L]),
                                                             HL.Seq(
-                                                                HL.FSharpOp(HL.FSharpFloatPredicate HL.FloatIsNaN, [intLit 1L]),
+                                                                Ops.op(Ops.FSharpFloatPredicate Ops.FloatIsNaN, [intLit 1L]),
                                                                 HL.Seq(
-                                                                    HL.FSharpOp(HL.FSharpFloatToInt64, [intLit 1L]),
+                                                                    Ops.op(Ops.FSharpFloatToInt64, [intLit 1L]),
                                                                     HL.Seq(
-                                                                        HL.FSharpOp(HL.FSharpFloatUnaryMath HL.FloatMathFloor, [intLit 1L]),
+                                                                        Ops.op(Ops.FSharpFloatUnaryMath Ops.FloatMathFloor, [intLit 1L]),
                                                                         HL.Seq(
-                                                                            HL.FSharpOp(HL.FSharpFloatBinaryMath HL.FloatMathPow, [intLit 1L; intLit 2L]),
+                                                                            Ops.op(Ops.FSharpFloatBinaryMath Ops.FloatMathPow, [intLit 1L; intLit 2L]),
                                                                             HL.Op(IAdd W64, [intLit 1L; intLit 2L])))))))))))))))))
     let domains = HL.collectSemanticDomains expr
     let throws f =
@@ -442,9 +444,9 @@ let private testSemanticDomainClassifierKeepsLanguageBoundariesVisible () =
          && Js.IR.BuiltinMetadata.semanticDomain "browser_timer_not_real" = Js.IR.SemanticDomains.UnknownSemantics
          && Js.IR.BuiltinMetadata.semanticDomain "unknown_scalar_helper" = Js.IR.SemanticDomains.UnknownSemantics
          && Js.IR.BuiltinMetadata.isFSharpCharPredicateName "fsharp_char_is_html_attr_name_ascii"
-         && Js.IR.BuiltinMetadata.tryFSharpStringCaseConversionBuiltinName "fsharp_string_to_lower" = Some Js.IR.BuiltinMetadata.StringToLower
+         && StringOps.tryCaseConversionBuiltin (semanticBuiltinRef FSharpSemantics "fsharp_string_to_lower") = Some StringOps.FSharpStringToLower
          && Js.IR.BuiltinMetadata.tryJavaScriptStringCaseConversionBuiltinName "method_str_toLowerCase" = Some Js.IR.BuiltinMetadata.StringToLower
-         && Js.IR.BuiltinMetadata.tryFSharpStringCaseConversionBuiltinName "method_str_toLowerCase" = None
+         && StringOps.tryCaseConversionBuiltin (semanticBuiltinRef JavaScriptSemantics "method_str_toLowerCase") = None
          && Js.IR.BuiltinMetadata.isLinearCseBuiltinName "fsharp_string_length_unchecked_value"
          && not (Js.IR.BuiltinMetadata.isLinearCseBuiltinName "arr_get_index")
          && Js.IR.BuiltinMetadata.isLowIrCseBuiltinName "arr_get_index"
@@ -543,22 +545,22 @@ let private testSemanticDomainClassifierKeepsLanguageBoundariesVisible () =
          && HL.exprNodeSemanticDomain (HL.sharedAbiBuiltin "hidden_slot_get" [intLit 0L; intLit 0L]) = SharedAbiSemantics
              && HL.exprNodeSemanticDomain (HL.runtimeBuiltin "runtime_scratch_root0" []) = RuntimeSemantics
              && HL.exprNodeSemanticDomain (HL.PlainClosureCall(HL.Var (src "helper"), [])) = FSharpSemantics
-             && HL.exprNodeSemanticDomain (HL.FSharpOp(HL.FSharpIntCompare(W32, false, Eq), [intLit 0L; intLit 1L])) = FSharpSemantics
-             && HL.exprNodeSemanticDomain (HL.FSharpOp(HL.FSharpIntUnary(W32, false, HL.IntNeg), [intLit 0L])) = FSharpSemantics
-             && HL.exprNodeSemanticDomain (HL.FSharpOp(HL.FSharpIntUnary(W32, false, HL.IntAbs), [intLit 0L])) = FSharpSemantics
-             && HL.exprNodeSemanticDomain (HL.FSharpOp(HL.FSharpIntMinMax(W32, false, HL.IntMin), [intLit 0L; intLit 1L])) = FSharpSemantics
-             && HL.exprNodeSemanticDomain (HL.FSharpOp(HL.FSharpBoolUnary HL.BoolNot, [intLit 0L])) = FSharpSemantics
-             && HL.exprNodeSemanticDomain (HL.FSharpOp(HL.FSharpIntToFloat64(W32, false), [intLit 0L])) = FSharpSemantics
-             && HL.exprNodeSemanticDomain (HL.FSharpOp(HL.FSharpFloatUnary HL.FloatNeg, [intLit 0L])) = FSharpSemantics
-             && HL.exprNodeSemanticDomain (HL.FSharpOp(HL.FSharpFloatBinary HL.FloatAdd, [intLit 0L; intLit 1L])) = FSharpSemantics
-             && HL.exprNodeSemanticDomain (HL.FSharpOp(HL.FSharpFloatCompare Eq, [intLit 0L; intLit 1L])) = FSharpSemantics
-             && HL.exprNodeSemanticDomain (HL.FSharpOp(HL.FSharpFloatPredicate HL.FloatIsInfinity, [intLit 0L])) = FSharpSemantics
-             && HL.exprNodeSemanticDomain (HL.FSharpOp(HL.FSharpFloatToInt64, [intLit 0L])) = FSharpSemantics
-             && HL.exprNodeSemanticDomain (HL.FSharpOp(HL.FSharpFloatUnaryMath HL.FloatMathAcos, [intLit 0L])) = FSharpSemantics
-             && HL.exprNodeSemanticDomain (HL.FSharpOp(HL.FSharpFloatUnaryMath HL.FloatMathRound, [intLit 0L])) = FSharpSemantics
-             && HL.exprNodeSemanticDomain (HL.FSharpOp(HL.FSharpFloatUnaryMath HL.FloatMathAbs, [intLit 0L])) = FSharpSemantics
-             && HL.exprNodeSemanticDomain (HL.FSharpOp(HL.FSharpFloatBinaryMath HL.FloatMathAtan2, [intLit 0L; intLit 1L])) = FSharpSemantics
-             && HL.exprNodeSemanticDomain (HL.FSharpOp(HL.FSharpFloatBinaryMath HL.FloatMathPow, [intLit 0L; intLit 1L])) = FSharpSemantics
+             && HL.exprNodeSemanticDomain (Ops.op(Ops.FSharpIntCompare(W32, false, Eq), [intLit 0L; intLit 1L])) = FSharpSemantics
+             && HL.exprNodeSemanticDomain (Ops.op(Ops.FSharpIntUnary(W32, false, Ops.IntNeg), [intLit 0L])) = FSharpSemantics
+             && HL.exprNodeSemanticDomain (Ops.op(Ops.FSharpIntUnary(W32, false, Ops.IntAbs), [intLit 0L])) = FSharpSemantics
+             && HL.exprNodeSemanticDomain (Ops.op(Ops.FSharpIntMinMax(W32, false, Ops.IntMin), [intLit 0L; intLit 1L])) = FSharpSemantics
+             && HL.exprNodeSemanticDomain (Ops.op(Ops.FSharpBoolUnary Ops.BoolNot, [intLit 0L])) = FSharpSemantics
+             && HL.exprNodeSemanticDomain (Ops.op(Ops.FSharpIntToFloat64(W32, false), [intLit 0L])) = FSharpSemantics
+             && HL.exprNodeSemanticDomain (Ops.op(Ops.FSharpFloatUnary Ops.FloatNeg, [intLit 0L])) = FSharpSemantics
+             && HL.exprNodeSemanticDomain (Ops.op(Ops.FSharpFloatBinary Ops.FloatAdd, [intLit 0L; intLit 1L])) = FSharpSemantics
+             && HL.exprNodeSemanticDomain (Ops.op(Ops.FSharpFloatCompare Eq, [intLit 0L; intLit 1L])) = FSharpSemantics
+             && HL.exprNodeSemanticDomain (Ops.op(Ops.FSharpFloatPredicate Ops.FloatIsInfinity, [intLit 0L])) = FSharpSemantics
+             && HL.exprNodeSemanticDomain (Ops.op(Ops.FSharpFloatToInt64, [intLit 0L])) = FSharpSemantics
+             && HL.exprNodeSemanticDomain (Ops.op(Ops.FSharpFloatUnaryMath Ops.FloatMathAcos, [intLit 0L])) = FSharpSemantics
+             && HL.exprNodeSemanticDomain (Ops.op(Ops.FSharpFloatUnaryMath Ops.FloatMathRound, [intLit 0L])) = FSharpSemantics
+             && HL.exprNodeSemanticDomain (Ops.op(Ops.FSharpFloatUnaryMath Ops.FloatMathAbs, [intLit 0L])) = FSharpSemantics
+             && HL.exprNodeSemanticDomain (Ops.op(Ops.FSharpFloatBinaryMath Ops.FloatMathAtan2, [intLit 0L; intLit 1L])) = FSharpSemantics
+             && HL.exprNodeSemanticDomain (Ops.op(Ops.FSharpFloatBinaryMath Ops.FloatMathPow, [intLit 0L; intLit 1L])) = FSharpSemantics
              && Set.contains JavaScriptSemantics domains
          && Set.contains FSharpSemantics domains
          && Set.contains SharedAbiSemantics domains
@@ -614,10 +616,10 @@ let private testFSharpSemanticOpsSurviveHighLangOptimization () =
             HL.PlainClosureCall(
                 HL.Var helper,
                 [HL.SemanticBuiltin({ Domain = FSharpSemantics; Name = "fsharp_array_len_smi" }, [HL.Var arg])]),
-            HL.FSharpOp(HL.FSharpIntCompare(W32, false, Lt), [intLit 1L; intLit 2L]))
+            Ops.op(Ops.FSharpIntCompare(W32, false, Lt), [intLit 1L; intLit 2L]))
     let optimized = HighLangOptimize.optimizeExpr expr
     match optimized with
-    | HL.Seq(HL.PlainClosureCall(HL.Var helper', [HL.SemanticBuiltin({ Domain = FSharpSemantics; Name = "fsharp_array_len_smi" }, [HL.Var arg'])]), HL.FSharpOp(HL.FSharpIntCompare(W32, false, Lt), [HL.Lit(HL.LInt 1L); HL.Lit(HL.LInt 2L)])) ->
+    | HL.Seq(HL.PlainClosureCall(HL.Var helper', [HL.SemanticBuiltin({ Domain = FSharpSemantics; Name = "fsharp_array_len_smi" }, [HL.Var arg'])]), Ops.FSharpOp(Ops.FSharpIntCompare(W32, false, Lt), [HL.Lit(HL.LInt 1L); HL.Lit(HL.LInt 2L)])) ->
         expect
             "F# semantic call/op nodes survive HighLang optimization with explicit semantic builtin children"
             (helper' = helper && arg' = arg)
@@ -2552,8 +2554,8 @@ let private testFSharpBoolConditionLowersToRawCoreBoundary () =
 
 let private testFSharpBoolUnarySemanticsLowerAtCoreBoundary () =
     let expr =
-        HL.FSharpOp(
-            HL.FSharpBoolUnary HL.BoolNot,
+        Ops.op(
+            Ops.FSharpBoolUnary Ops.BoolNot,
             [HL.Var(src "value")])
     let optimized = Js.IR.HighLangOptimize.optimizeExpr expr
     let fsharpWarnings =
@@ -2565,7 +2567,7 @@ let private testFSharpBoolUnarySemanticsLowerAtCoreBoundary () =
         |> List.exists (fun warning ->
             warning.Kind = HL.DisallowedSemanticDomain
             && warning.Domain = Some FSharpSemantics
-            && warning.Node.StartsWith("FSharpOp", StringComparison.Ordinal))
+            && warning.Node.StartsWith("SemanticBuiltin(fsharp,fsharp_op_", StringComparison.Ordinal))
     let core =
         Js.IR.HLToCore.convert { HL.Module.Main = optimized }
     expect
@@ -2577,12 +2579,12 @@ let private testFSharpBoolUnarySemanticsLowerAtCoreBoundary () =
 
 let private testFSharpIntUnarySemanticsLowerAtCoreBoundary () =
     let negExpr =
-        HL.FSharpOp(
-            HL.FSharpIntUnary(W32, false, HL.IntNeg),
+        Ops.op(
+            Ops.FSharpIntUnary(W32, false, Ops.IntNeg),
             [HL.Var(src "value")])
     let absExpr =
-        HL.FSharpOp(
-            HL.FSharpIntUnary(W32, false, HL.IntAbs),
+        Ops.op(
+            Ops.FSharpIntUnary(W32, false, Ops.IntAbs),
             [HL.Var(src "value")])
     let negOptimized = Js.IR.HighLangOptimize.optimizeExpr negExpr
     let absOptimized = Js.IR.HighLangOptimize.optimizeExpr absExpr
@@ -2595,7 +2597,7 @@ let private testFSharpIntUnarySemanticsLowerAtCoreBoundary () =
         |> List.exists (fun warning ->
             warning.Kind = HL.DisallowedSemanticDomain
             && warning.Domain = Some FSharpSemantics
-            && warning.Node.StartsWith("FSharpOp", StringComparison.Ordinal))
+            && warning.Node.StartsWith("SemanticBuiltin(fsharp,fsharp_op_", StringComparison.Ordinal))
     let negCore =
         Js.IR.HLToCore.convert { HL.Module.Main = negOptimized }
     let absCore =
@@ -2614,12 +2616,12 @@ let private testFSharpIntUnarySemanticsLowerAtCoreBoundary () =
 
 let private testFSharpIntMinMaxSemanticsLowerAtCoreBoundary () =
     let signedMin =
-        HL.FSharpOp(
-            HL.FSharpIntMinMax(W32, false, HL.IntMin),
+        Ops.op(
+            Ops.FSharpIntMinMax(W32, false, Ops.IntMin),
             [HL.Var(src "left"); HL.Var(src "right")])
     let unsignedMax =
-        HL.FSharpOp(
-            HL.FSharpIntMinMax(W32, true, HL.IntMax),
+        Ops.op(
+            Ops.FSharpIntMinMax(W32, true, Ops.IntMax),
             [HL.Var(src "left"); HL.Var(src "right")])
     let signedMinOptimized = Js.IR.HighLangOptimize.optimizeExpr signedMin
     let unsignedMaxOptimized = Js.IR.HighLangOptimize.optimizeExpr unsignedMax
@@ -2632,7 +2634,7 @@ let private testFSharpIntMinMaxSemanticsLowerAtCoreBoundary () =
         |> List.exists (fun warning ->
             warning.Kind = HL.DisallowedSemanticDomain
             && warning.Domain = Some FSharpSemantics
-            && warning.Node.StartsWith("FSharpOp", StringComparison.Ordinal))
+            && warning.Node.StartsWith("SemanticBuiltin(fsharp,fsharp_op_", StringComparison.Ordinal))
     let signedCore =
         Js.IR.HLToCore.convert { HL.Module.Main = signedMinOptimized }
     let unsignedCore =
@@ -2683,8 +2685,8 @@ let private testFSharpFieldAccessSemanticsAreExplicit () =
 
 let private testFSharpFloatUnarySemanticsLowerAtCoreBoundary () =
     let expr =
-        HL.FSharpOp(
-            HL.FSharpFloatUnary HL.FloatNeg,
+        Ops.op(
+            Ops.FSharpFloatUnary Ops.FloatNeg,
             [HL.Var(src "value")])
     let optimized = Js.IR.HighLangOptimize.optimizeExpr expr
     let fsharpWarnings =
@@ -2696,7 +2698,7 @@ let private testFSharpFloatUnarySemanticsLowerAtCoreBoundary () =
         |> List.exists (fun warning ->
             warning.Kind = HL.DisallowedSemanticDomain
             && warning.Domain = Some FSharpSemantics
-            && warning.Node.StartsWith("FSharpOp", StringComparison.Ordinal))
+            && warning.Node.StartsWith("SemanticBuiltin(fsharp,fsharp_op_", StringComparison.Ordinal))
     let core =
         Js.IR.HLToCore.convert { HL.Module.Main = optimized }
     expect
@@ -2708,8 +2710,8 @@ let private testFSharpFloatUnarySemanticsLowerAtCoreBoundary () =
 
 let private testFSharpFloatBinarySemanticsLowerAtCoreBoundary () =
     let expr =
-        HL.FSharpOp(
-            HL.FSharpFloatBinary HL.FloatMul,
+        Ops.op(
+            Ops.FSharpFloatBinary Ops.FloatMul,
             [HL.Var(src "left"); HL.Var(src "right")])
     let optimized = Js.IR.HighLangOptimize.optimizeExpr expr
     let fsharpWarnings =
@@ -2721,7 +2723,7 @@ let private testFSharpFloatBinarySemanticsLowerAtCoreBoundary () =
         |> List.exists (fun warning ->
             warning.Kind = HL.DisallowedSemanticDomain
             && warning.Domain = Some FSharpSemantics
-            && warning.Node.StartsWith("FSharpOp", StringComparison.Ordinal))
+            && warning.Node.StartsWith("SemanticBuiltin(fsharp,fsharp_op_", StringComparison.Ordinal))
     let core =
         Js.IR.HLToCore.convert { HL.Module.Main = optimized }
     expect
@@ -2733,8 +2735,8 @@ let private testFSharpFloatBinarySemanticsLowerAtCoreBoundary () =
 
 let private testFSharpIntToFloatSemanticsLowerAtCoreBoundary () =
     let expr =
-        HL.FSharpOp(
-            HL.FSharpIntToFloat64(W32, false),
+        Ops.op(
+            Ops.FSharpIntToFloat64(W32, false),
             [HL.Var(src "value")])
     let optimized = Js.IR.HighLangOptimize.optimizeExpr expr
     let fsharpWarnings =
@@ -2746,7 +2748,7 @@ let private testFSharpIntToFloatSemanticsLowerAtCoreBoundary () =
         |> List.exists (fun warning ->
             warning.Kind = HL.DisallowedSemanticDomain
             && warning.Domain = Some FSharpSemantics
-            && warning.Node.StartsWith("FSharpOp", StringComparison.Ordinal))
+            && warning.Node.StartsWith("SemanticBuiltin(fsharp,fsharp_op_", StringComparison.Ordinal))
     let core =
         Js.IR.HLToCore.convert { HL.Module.Main = optimized }
     expect
@@ -2758,8 +2760,8 @@ let private testFSharpIntToFloatSemanticsLowerAtCoreBoundary () =
 
 let private testFSharpFloatCompareSemanticsLowerAtCoreBoundary () =
     let expr =
-        HL.FSharpOp(
-            HL.FSharpFloatCompare Eq,
+        Ops.op(
+            Ops.FSharpFloatCompare Eq,
             [HL.Var(src "left"); HL.Var(src "right")])
     let optimized = Js.IR.HighLangOptimize.optimizeExpr expr
     let fsharpWarnings =
@@ -2771,7 +2773,7 @@ let private testFSharpFloatCompareSemanticsLowerAtCoreBoundary () =
         |> List.exists (fun warning ->
             warning.Kind = HL.DisallowedSemanticDomain
             && warning.Domain = Some FSharpSemantics
-            && warning.Node.StartsWith("FSharpOp", StringComparison.Ordinal))
+            && warning.Node.StartsWith("SemanticBuiltin(fsharp,fsharp_op_", StringComparison.Ordinal))
     let core =
         Js.IR.HLToCore.convert { HL.Module.Main = optimized }
     expect
@@ -2783,12 +2785,12 @@ let private testFSharpFloatCompareSemanticsLowerAtCoreBoundary () =
 
 let private testFSharpFloatPredicateSemanticsLowerAtCoreBoundary () =
     let isNaN =
-        HL.FSharpOp(
-            HL.FSharpFloatPredicate HL.FloatIsNaN,
+        Ops.op(
+            Ops.FSharpFloatPredicate Ops.FloatIsNaN,
             [HL.Var(src "value")])
     let isInfinity =
-        HL.FSharpOp(
-            HL.FSharpFloatPredicate HL.FloatIsInfinity,
+        Ops.op(
+            Ops.FSharpFloatPredicate Ops.FloatIsInfinity,
             [HL.Var(src "value")])
     let expr = HL.Seq(isNaN, isInfinity)
     let optimized = Js.IR.HighLangOptimize.optimizeExpr expr
@@ -2801,7 +2803,7 @@ let private testFSharpFloatPredicateSemanticsLowerAtCoreBoundary () =
         |> List.exists (fun warning ->
             warning.Kind = HL.DisallowedSemanticDomain
             && warning.Domain = Some FSharpSemantics
-            && warning.Node.StartsWith("FSharpOp", StringComparison.Ordinal))
+            && warning.Node.StartsWith("SemanticBuiltin(fsharp,fsharp_op_", StringComparison.Ordinal))
     let core =
         Js.IR.HLToCore.convert { HL.Module.Main = optimized }
     expect
@@ -2816,8 +2818,8 @@ let private testFSharpFloatPredicateSemanticsLowerAtCoreBoundary () =
 
 let private testFSharpFloatToIntSemanticsLowerAtCoreBoundary () =
     let expr =
-        HL.FSharpOp(
-            HL.FSharpFloatToInt64,
+        Ops.op(
+            Ops.FSharpFloatToInt64,
             [HL.Var(src "value")])
     let optimized = Js.IR.HighLangOptimize.optimizeExpr expr
     let fsharpWarnings =
@@ -2829,7 +2831,7 @@ let private testFSharpFloatToIntSemanticsLowerAtCoreBoundary () =
         |> List.exists (fun warning ->
             warning.Kind = HL.DisallowedSemanticDomain
             && warning.Domain = Some FSharpSemantics
-            && warning.Node.StartsWith("FSharpOp", StringComparison.Ordinal))
+            && warning.Node.StartsWith("SemanticBuiltin(fsharp,fsharp_op_", StringComparison.Ordinal))
     let core =
         Js.IR.HLToCore.convert { HL.Module.Main = optimized }
     expect
@@ -2841,32 +2843,32 @@ let private testFSharpFloatToIntSemanticsLowerAtCoreBoundary () =
 
 let private testFSharpFloatMathSemanticsLowerAtCoreBoundary () =
     let unaryAcos =
-        HL.FSharpOp(
-            HL.FSharpFloatUnaryMath HL.FloatMathAcos,
+        Ops.op(
+            Ops.FSharpFloatUnaryMath Ops.FloatMathAcos,
             [HL.Var(src "value")])
     let unaryFloor =
-        HL.FSharpOp(
-            HL.FSharpFloatUnaryMath HL.FloatMathFloor,
+        Ops.op(
+            Ops.FSharpFloatUnaryMath Ops.FloatMathFloor,
             [HL.Var(src "value")])
     let unaryRound =
-        HL.FSharpOp(
-            HL.FSharpFloatUnaryMath HL.FloatMathRound,
+        Ops.op(
+            Ops.FSharpFloatUnaryMath Ops.FloatMathRound,
             [HL.Var(src "value")])
     let unaryTrunc =
-        HL.FSharpOp(
-            HL.FSharpFloatUnaryMath HL.FloatMathTrunc,
+        Ops.op(
+            Ops.FSharpFloatUnaryMath Ops.FloatMathTrunc,
             [HL.Var(src "value")])
     let unaryAbs =
-        HL.FSharpOp(
-            HL.FSharpFloatUnaryMath HL.FloatMathAbs,
+        Ops.op(
+            Ops.FSharpFloatUnaryMath Ops.FloatMathAbs,
             [HL.Var(src "value")])
     let binaryAtan2 =
-        HL.FSharpOp(
-            HL.FSharpFloatBinaryMath HL.FloatMathAtan2,
+        Ops.op(
+            Ops.FSharpFloatBinaryMath Ops.FloatMathAtan2,
             [HL.Var(src "left"); HL.Var(src "right")])
     let binaryPow =
-        HL.FSharpOp(
-            HL.FSharpFloatBinaryMath HL.FloatMathPow,
+        Ops.op(
+            Ops.FSharpFloatBinaryMath Ops.FloatMathPow,
             [HL.Var(src "left"); HL.Var(src "right")])
     let expr =
         HL.Seq(
@@ -2888,7 +2890,7 @@ let private testFSharpFloatMathSemanticsLowerAtCoreBoundary () =
         |> List.exists (fun warning ->
             warning.Kind = HL.DisallowedSemanticDomain
             && warning.Domain = Some FSharpSemantics
-            && warning.Node.StartsWith("FSharpOp", StringComparison.Ordinal))
+            && warning.Node.StartsWith("SemanticBuiltin(fsharp,fsharp_op_", StringComparison.Ordinal))
     let core =
         Js.IR.HLToCore.convert { HL.Module.Main = optimized }
     expect
@@ -2916,7 +2918,7 @@ let private testJavaScriptSemanticValidationFlagsFSharpNodes () =
                     HL.PlainClosureCall(
                         HL.Var helper,
                         [HL.fsharpBuiltin "fsharp_array_len_smi" [HL.Var obj]]),
-                    HL.FSharpOp(HL.FSharpIntBinary(W32, false, HL.IntAdd), [intLit 1L; intLit 2L]))),
+                    Ops.op(Ops.FSharpIntBinary(W32, false, Ops.IntAdd), [intLit 1L; intLit 2L]))),
             intLit 0L)
     let warnings = HL.validateSemantics HL.javaScriptSemanticValidationOptions expr
     let hasFSharpWarning =

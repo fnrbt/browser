@@ -12,6 +12,7 @@ open Js.IR.Types
 open FSharpLayoutCompiler.LayoutShapes
 
 module HL = Js.IR.HighLang
+module Ops = Js.FSharpBackend.Ops
 module FieldOps = Js.FSharpBackend.FieldOps
 
 // ---------------------------------------------------------------------------
@@ -369,7 +370,7 @@ let fsharpIntToRawFloat64BitsExpr width sign expr =
         // lost bit back in keeps the rounding of the final doubling correct.
         let valueId = exactIdent "u64_to_float"
         let v = HL.Var valueId
-        let toFloat bits = HL.FSharpOp(HL.FSharpIntToFloat64(W64, false), [ bits ])
+        let toFloat bits = Ops.op(Ops.FSharpIntToFloat64(W64, false), [ bits ])
         let half = toFloat (HL.Op(IOr W64, [ HL.Op(IShrU W64, [ v; intLit 1L ]); HL.Op(IAnd W64, [ v; intLit 1L ]) ]))
         HL.Let(
             [ valueId ],
@@ -377,9 +378,9 @@ let fsharpIntToRawFloat64BitsExpr width sign expr =
             HL.IfRawBool(
                 HL.Op(ICmp(W64, Ge), [ v; intLit 0L ]),
                 toFloat v,
-                HL.FSharpOp(HL.FSharpFloatBinary HL.FloatAdd, [ half; half ])))
+                Ops.op(Ops.FSharpFloatBinary Ops.FloatAdd, [ half; half ])))
     | _ ->
-    HL.FSharpOp(HL.FSharpIntToFloat64(width, sign = Unsigned), [ coerceIntExpr W64 expr (IntValue(width, sign)) ])
+    Ops.op(Ops.FSharpIntToFloat64(width, sign = Unsigned), [ coerceIntExpr W64 expr (IntValue(width, sign)) ])
 
 let fsharpValueToRawFloat64BitsExpr value = fsharpBuiltin "fsharp_float_from_value_raw" [ value ]
 
@@ -388,8 +389,8 @@ let rawFloat64BitsExprForShape shape expr =
     | RawFloat64Value -> expr
     | FloatValue -> unboxRawFloat64Bits expr
     | IntValue(width, sign) -> fsharpIntToRawFloat64BitsExpr width sign expr
-    | CharValue -> HL.FSharpOp(HL.FSharpIntToFloat64(W16, true), [ coerceIntExpr W64 expr CharValue ])
-    | EnumValue _ -> HL.FSharpOp(HL.FSharpIntToFloat64(W32, false), [ coerceIntExpr W64 expr shape ])
+    | CharValue -> Ops.op(Ops.FSharpIntToFloat64(W16, true), [ coerceIntExpr W64 expr CharValue ])
+    | EnumValue _ -> Ops.op(Ops.FSharpIntToFloat64(W32, false), [ coerceIntExpr W64 expr shape ])
     | _ -> fsharpValueToRawFloat64BitsExpr expr
 
 /// Value -> aggregate slot, for the RAW-int aggregates (tuple / list / option / result).

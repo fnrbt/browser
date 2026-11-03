@@ -1,5 +1,5 @@
 # file  fsharp-names  js-names (tools/lang-name-gate.py). This file only ever goes down.
-compiler/IR/BuiltinMetadata.fs 533 251
+compiler/IR/BuiltinMetadata.fs 530 251
 compiler/IR/CFG.fs 0 5
 compiler/IR/CfgIR.fs 0 23
 compiler/IR/ClosureConvert.fs 0 122
@@ -10,9 +10,9 @@ compiler/IR/CpsConvert.fs 0 22
 compiler/IR/CpsEmit.fs 0 58
 compiler/IR/CpsOptimize.fs 0 234
 compiler/IR/Dominators.fs 0 0
-compiler/IR/HLToCore.fs 26 57
-compiler/IR/HLUniquify.fs 3 21
-compiler/IR/HighLang.fs 106 73
+compiler/IR/HLToCore.fs 0 57
+compiler/IR/HLUniquify.fs 0 21
+compiler/IR/HighLang.fs 13 73
 compiler/IR/Ident.fs 0 0
 compiler/IR/Linearity.fs 0 70
 compiler/IR/LowIR.fs 3 41
