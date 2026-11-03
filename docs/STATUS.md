@@ -1,8 +1,32 @@
 # Work status and queue
 
-Handoff note, 2026-10-21. Work was wound down at the user's request; every branch listed below is merged into master
-and every gate in CLAUDE.md was green on the merged result. Per-area detail lives in the documents named here;
-this file is the index and the queue.
+## Handoff, 2026-11-03 (paused at the user's request)
+
+Master is green at 36a742dc + docs (every gate in CLAUDE.md; baselines there). All verification was done in clean
+worktrees (`~/Dev/browser-verify`, `~/Dev/browser-verify2`), never in an agent's worktree. Merged 2026-11-02/03:
+generational GC, raw-data payloads, faster promotion (3.3 ms/MiB), render batches 2-3, FCS backend scaling, thin-DOM
+front-end fix, linear closure conversion, runtime snapshot built by the app build (first launch: seconds), the renderer
+split (engine/ = VM corpus, host in engine/host; the whole layout engine on FCS at 97% of .NET), engine-in-VM step 1
+(opt-in engine snapshot `-p:EngineSnapshot=true`, `App --engine-diff`), Rbt.Widgets 0.2.4 (PDF via Rbt.Pdf.Render).
+
+Unmerged branches, each with its next step (WIP commits say more in their messages):
+
+| Branch (worktree) | Tip | State and next step |
+|---|---|---|
+| `engine-vm-oracle` (browser-pkgs) | 0aee8a2e WIP | Oracle tooling done (`tools/engine-oracle-gate.sh`, page recorder; corpus in `~/Dev/engine-corpus`). Unbuilt change: 24 engine catch-alls let the VM's array-size error through (the CSS parser was silently dropping big stylesheets). Next: run `td/or/run3.sh` per the WIP message, fill allowlists, write the corpus hash manifest, isolate the Wikipedia stack overflow (223 KB CSS), then plan step 2 (script-free pages in the VM). Last run: sim 76/82 cases differ, lobste.rs 0 diffs, others differ. |
+| `fcs-unicode-char` (browser-fcs) | d5d3603c WIP | Unfinished, unbuilt: Char/String classification and case functions Unicode-correct in the typed front-end (cause of all 152 Wikipedia `--engine-diff` diffs). Next: finish, BMP-wide sweep rows vs .NET, audit LayoutIntrinsics.fs for ASCII shortcuts. Based on c05a98cf: rebase onto master first. |
+| (FCS, not started) | | `match s with "" -> ...` never matches in the VM (repro `emptyStringMatchBench`, kept out of the sweep table): most of the sim-suite oracle diffs. Wrong answer: priority with the Unicode fix. |
+| `fcs-js-sep-2` (branch only) | be5846cc | FCS/JS separation families 6 and 7 done, not verified or merged; plan for 8-19 in docs/FCS-JS-SEPARATION-AUDIT.md. ClosureConvert.fs is this stream's file. |
+| `gc-stress-2048` (browser-raw) | 04523810 WIP | Diagnostics only, do not merge. Repro `x2.js` fails at JS_GC_STRESS=1400; stale callee after one collection requested from `B_microtask_enqueue+0x369`. Next: run `pl.sh` with x2.js, disassemble the requesting call site. |
+| `image-fsharp` (browser-img) | 4768a7ac | Rbt.Image replaces the Zig decoders; `decoder/` deleted, video unsupported until VA-API. Needs Rbt.Widgets 0.2.5 (below), then verification in a clean worktree (include stress gates and the full sweep) and merge. |
+
+Package releases ready, in order (publish = tag push; confirm each on the feed before the next):
+1. Rbt.Image 0.1.0 is on the feed (the user added rbt-image's Forge ref-action policy, 2026-11-03).
+2. rbt-pdf branch `image-fsharp` (59bd55c): merge to master, tag v0.1.8 (Rbt.Pdf + Rbt.Pdf.Render on Rbt.Image, no native client).
+3. rbt-widgets branch `image-fsharp` (3f34b3f): merge, tag v0.2.5 (depends on Rbt.Pdf.Render 0.1.8; Platform's decoder copy removed).
+4. Browser `image-fsharp`: bump to Rbt.Widgets 0.2.5 (one line), build with `-p:RestoreNoHttpCache=true`.
+
+Per-area detail lives in the documents named here; this file is the index and the queue.
 
 The destination and the roadmap toward it are in `docs/ARCHITECTURE-BOUNDARY.md`; the roadmap's order overrides the queue below
 wherever they differ. The collector measurement, FCS text throughput and the FCS / JS separation come before rendering fixes.
@@ -34,13 +58,12 @@ wherever they differ. The collector measurement, FCS text throughput and the FCS
 
 ## Queue (known bugs and next work, roughly by priority)
 
-0. In flight 2026-11-03 (branches not yet merged): gc-promotion (promotion 5.4 -> 3.3 ms/MiB), fcs-text-speed (backend
-   scaling: CpsOptimize trampoline, closure conversion 609 s -> 13 s), render-fixes-3, fcs-renderer-split (renderer
-   types out of the VM corpus), thin-dom-startup (first page load spends ~4 min compiling the thin DOM), gc-stress-2048,
-   image-fsharp (Rbt.Image replaces the Zig decoders; video unsupported until VA-API; docs/ARCHITECTURE-BOUNDARY.md).
-   After image-fsharp: the browser's platform/ duplicates Rbt.Widgets.Platform's windowing (X11/Wayland window and
-   client, ShmBuffer; near-identical): take windowing from the package, keep only browser-specific media/WebRTC here.
-   Then the heap-layout audit and unification (docs/HEAP-LAYOUTS.md, one layout per purpose).
+0. Finish the branches in the handoff table above. After image-fsharp: the browser's platform/ duplicates
+   Rbt.Widgets.Platform's windowing (X11/Wayland window and client, ShmBuffer; near-identical): take windowing from the
+   package, keep only browser-specific media/WebRTC here. After stress-2048: the heap-layout audit and unification
+   (docs/HEAP-LAYOUTS.md, one layout per purpose), which also lifts the 65,534-element array limit the VM engine hits on
+   docs.python.org. Engine-in-VM continues per docs/ARCHITECTURE-BOUNDARY.md (agreed: script-free pages first; cutover
+   at 1.25x of .NET).
    Rendering gap found by the image work: `<picture>` and `srcset`/`sizes` are not implemented (the `<img src>` is
    always used), so responsive images never pick a source and AVIF-first pages work only by accident.
 1. GC: generational collector merged (e375b126), raw-data payloads (5b01dcc6). Next: incremental or idle full collection.
