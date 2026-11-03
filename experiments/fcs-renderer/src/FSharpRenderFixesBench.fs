@@ -221,3 +221,24 @@ let mediaQueryBench (iterations: int) =
             total <- total * 3L + (if Browser.Cascade.evaluateMediaQuery q width 768.0 then 1L else 2L)
         total <- total + int64 i
     total
+
+/// The static document path of the engine in the VM (docs/ARCHITECTURE-BOUNDARY.md, plan for item
+/// 5): HTML to display list through Browser.StaticRender under the oracle's host, scored on the
+/// canonical text form the oracle compares.
+let staticRenderBench (iterations: int) =
+    let html =
+        "<html><head><style>body{margin:8px;font-family:sans-serif} .box{display:flex;gap:6px;padding:4px;border:2px solid #369;background:#eef}"
+        + " .box div{flex:1;padding:3px;background:rgb(200,220,240)} h1{font-size:24px;color:#a00} ul{margin:4px 0} a{color:#06c;text-decoration:underline}</style></head>"
+        + "<body><h1>Static render</h1><p>The engine in the VM renders <a href='#'>this page</a> without scripts, from its HTML to the display list.</p>"
+        + "<div class='box'><div>one</div><div>two two</div><div>three three three</div></div>"
+        + "<ul><li>first item</li><li>second, a longer item that wraps across the line at this width</li></ul>"
+        + "<table border='1'><tr><td>a</td><td>bb</td></tr><tr><td colspan='2'>wide cell</td></tr></table></body></html>"
+    Browser.StaticRender.installOracleHost ()
+    let mutable total = 0L
+    for i in 1 .. iterations do
+        let text = Browser.StaticRender.toText (Browser.StaticRender.render html 480.0 360.0)
+        let mutable h = int64 text.Length
+        for c in text do
+            h <- h * 31L + int64 c
+        total <- total * 7L + h + int64 i
+    total

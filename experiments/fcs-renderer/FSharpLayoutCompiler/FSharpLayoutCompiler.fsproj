@@ -53,4 +53,24 @@
     <Compile Include="Program.fs" />
   </ItemGroup>
 
+  <!-- The runtime snapshot under the F# pack, next to the binaries, so a harness run (the sweep)
+       loads it instead of compiling the runtime first; rebuilt when an assembly here changes
+       (the app's RuntimeSnapshot target does the same: app/App.fsproj). -p:RuntimeSnapshot=false
+       skips it. -->
+  <PropertyGroup>
+    <RuntimeSnapshot Condition="'$(RuntimeSnapshot)' == ''">true</RuntimeSnapshot>
+  </PropertyGroup>
+  <Target Name="RuntimeSnapshot" AfterTargets="Build"
+          Condition="'$(RuntimeSnapshot)' == 'true' And '$(DesignTimeBuild)' != 'true'"
+          Inputs="@(RuntimeSnapshotInputs)" Outputs="$(OutDir)js-runtime-blv4.fsharp+javascript.snap"
+          DependsOnTargets="CollectRuntimeSnapshotInputs">
+    <Exec Command="&quot;$(DOTNET_HOST_PATH)&quot; &quot;$(TargetPath)&quot; --build-runtime-snapshot"
+          WorkingDirectory="$(OutDir)" ContinueOnError="WarnAndContinue" IgnoreStandardErrorWarningFormat="true" />
+    <Touch Files="$(OutDir)js-runtime-blv4.fsharp+javascript.snap" Condition="Exists('$(OutDir)js-runtime-blv4.fsharp+javascript.snap')" />
+  </Target>
+  <Target Name="CollectRuntimeSnapshotInputs">
+    <ItemGroup>
+      <RuntimeSnapshotInputs Include="$(OutDir)*.dll" />
+    </ItemGroup>
+  </Target>
 </Project>

@@ -2590,6 +2590,34 @@ let private benchmarkFSharpLayoutEntrySources inputs entryName iterations =
         checksum
     0
 
+/// The app's build step (App --build-engine-snapshot, app/App.fsproj target EngineSnapshot): an
+/// entry of the corpus compiled into the running process's JIT, to be saved in the runtime
+/// snapshot and called by the app with no compiler present. The entry gets 1 as its argument. An
+/// exception nothing caught makes the thunk return -1; the harness's guard writes to a native cell
+/// instead, whose address would not survive the snapshot.
+let compileEntryForSnapshot (inputs: string[]) (entryName: string) : int64 =
+    setFSharpSources (List.ofArray inputs)
+    let hl = buildHighLangEntry entryName [ intLit 1L ]
+    let exnId = Js.IR.Ident.src "__uncaught_exception"
+    let resultId = Js.IR.Ident.src "__entry_result"
+    let guarded =
+        HL.Let(
+            [ resultId ],
+            intLit 0L,
+            HL.Seq(
+                HL.Try(
+                    HL.Seq(HL.Set(resultId, hl.Main), intLit 0L),
+                    [ 0, [ exnId ], HL.Seq(HL.Set(resultId, intLit -1L), intLit 0L) ],
+                    None),
+                HL.Var resultId))
+    let jit = Js.Program.ensureJitInitialized()
+    let backend = X64Backend() :> IBackend
+    let addr =
+        withFSharpWholeProgramGate (fun wholeProgram ->
+            let optimizationContract = fsharpOptimizationContract wholeProgram
+            Js.Compile.Compile.compileIRToMachineCodeWithOptimizationContractAndConvention optimizationContract backend jit true guarded)
+    int64 addr
+
 let private timeFSharpLayoutEntryLower inputs entryName iterations =
     let swTotal = System.Diagnostics.Stopwatch.StartNew()
     let swParse = System.Diagnostics.Stopwatch.StartNew()
@@ -5617,6 +5645,17 @@ let main argv =
     Js.Runtime.FSharpRuntimeBuiltins.install ()
     try
         match argv with
+        | [| "--build-runtime-snapshot" |] ->
+            // The build step of this project (FSharpLayoutCompiler.fsproj, target RuntimeSnapshot):
+            // the runtime under the F# pack, compiled once into the snapshot next to the binaries,
+            // so a harness run loads it instead of compiling the runtime.
+            for var in [ "JS_HEAP_SIZE_MB"; "JS_GC_NURSERY_KB"; "JS_GC_STRESS"; "JS_GC_POISON"
+                         "JS_SNAPSHOT_LOAD"; "JS_SNAPSHOT_SAVE"; "JS_SNAPSHOT_AUTO"; "JS_SNAPSHOT_ALLOW_STALE" ] do
+                Environment.SetEnvironmentVariable(var, null)
+            Js.Program.ensureJitInitialized () |> ignore
+            let path = Js.Program.runtimeSnapshotPath ()
+            printfn "[runtime-snapshot] %s %s" (if IO.File.Exists path then "ready" else "FAILED") path
+            if IO.File.Exists path then 0 else 1
         | args when args.Length >= 4 && args.[0] = "--find-hl-freevar-entry-many" ->
             let entryName = args.[1]
             let targetName = args.[2]

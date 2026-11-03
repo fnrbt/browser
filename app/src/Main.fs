@@ -46,6 +46,10 @@ let main argv =
         printfn "[runtime-snapshot] %s %s: %d browser runtime thunks, %d ms"
             (if ok then "ready" else "FAILED") path thunks sw.ElapsedMilliseconds
         if ok then 0 else 1
+    elif argv.Length = 3 && argv.[0] = "--build-engine-snapshot" then
+        App.EngineVm.buildEngineSnapshot argv.[1] argv.[2]
+    elif argv.Length > 0 && argv.[0] = "--engine-diff" then
+        App.EngineVm.engineDiff (argv |> Array.toList |> List.tail)
     elif argv.Length > 0 && argv.[0] = "--suspend-conformance-test" then
         if App.Sim.SuspendConformanceTests.runAll() then 0 else 1
     elif argv.Length > 1 && argv.[0] = "--suspend-conformance-dump" then

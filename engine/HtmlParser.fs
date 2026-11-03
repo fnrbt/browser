@@ -735,6 +735,20 @@ type private TbNode(kind: TbKind, name: string, ns: Namespace, attrs: (string * 
     member val Text = System.Text.StringBuilder()
 
 let private tbElem name ns attrs = TbNode(TbKind.Elem, name, ns, attrs)
+
+/// The index of a node in a node list, or -1 (TbNode compares by reference, as List.IndexOf would).
+let private tbIndexOf (nodes: ResizeArray<TbNode>) (node: TbNode) =
+    let mutable i = 0
+    while i < nodes.Count && not (System.Object.ReferenceEquals(nodes.[i], node)) do
+        i <- i + 1
+    if i < nodes.Count then i else -1
+
+/// Removes a node from a child list (TbNode compares by reference, as List.Remove would).
+let private tbRemoveChild (children: ResizeArray<TbNode>) (node: TbNode) =
+    let mutable i = 0
+    while i < children.Count && not (System.Object.ReferenceEquals(children.[i], node)) do
+        i <- i + 1
+    if i < children.Count then children.RemoveAt i
 let private tbText (s: string) =
     let n = TbNode(TbKind.Txt, "#text", HTML, [])
     n.Text.Append(s: string) |> ignore
@@ -848,7 +862,7 @@ let private appropriatePlace (b: Builder) : TbNode * int =
             let table = b.Stack.[lastTable]
             if not (isNull table.Parent) then
                 let p = table.Parent
-                let idx = p.Children.IndexOf(table)
+                let idx = (tbIndexOf p.Children table)
                 (p, idx)
             else
                 let prev = b.Stack.[lastTable - 1]
@@ -987,7 +1001,7 @@ let private adoptionAgency (b: Builder) (subject: string) =
             ()
         else
             let fe = b.Afe.[feIdx]
-            let stackIdx = b.Stack.IndexOf fe
+            let stackIdx = (tbIndexOf b.Stack fe)
             if stackIdx < 0 then
                 b.Afe.RemoveAt feIdx; doneOuter <- true
             elif not (hasInScope b (ln fe.Name)) then
@@ -1017,7 +1031,7 @@ let private adoptionAgency (b: Builder) (subject: string) =
                         if nodeStackIdx <= stackIdx then innerDone <- true
                         else
                             node <- b.Stack.[nodeStackIdx]
-                            let nodeAfeIdx = b.Afe.IndexOf node
+                            let nodeAfeIdx = (tbIndexOf b.Afe node)
                             if inner > 3 && nodeAfeIdx >= 0 then
                                 b.Afe.RemoveAt nodeAfeIdx
                                 if nodeAfeIdx < bookmark then bookmark <- bookmark - 1
@@ -1033,12 +1047,12 @@ let private adoptionAgency (b: Builder) (subject: string) =
                                 if System.Object.ReferenceEquals(lastNode, furthestBlock) then
                                     bookmark <- nodeAfeIdx + 1
                                 // append lastNode to node
-                                if not (isNull lastNode.Parent) then lastNode.Parent.Children.Remove lastNode |> ignore
+                                if not (isNull lastNode.Parent) then tbRemoveChild lastNode.Parent.Children lastNode
                                 lastNode.Parent <- node
                                 node.Children.Add lastNode
                                 lastNode <- node
                     // place lastNode at the appropriate place (foster-aware) for commonAncestor
-                    if not (isNull lastNode.Parent) then lastNode.Parent.Children.Remove lastNode |> ignore
+                    if not (isNull lastNode.Parent) then tbRemoveChild lastNode.Parent.Children lastNode
                     let caFoster = commonAncestor.Ns = HTML && Set.contains (ln commonAncestor.Name) fosterTargets
                     if caFoster then
                         // foster parent lastNode relative to commonAncestor (a table-ish ancestor)
@@ -1047,7 +1061,7 @@ let private adoptionAgency (b: Builder) (subject: string) =
                         // (simplest: insert before the table if commonAncestor is a table; else append)
                         if not (isNull commonAncestor.Parent) && ln commonAncestor.Name = "table" then
                             let p = commonAncestor.Parent
-                            insertNodeAt p (p.Children.IndexOf commonAncestor) lastNode
+                            insertNodeAt p ((tbIndexOf p.Children commonAncestor)) lastNode
                         else
                             lastNode.Parent <- commonAncestor; commonAncestor.Children.Add lastNode
                     else
@@ -1059,16 +1073,16 @@ let private adoptionAgency (b: Builder) (subject: string) =
                     for c in moved do c.Parent <- feClone; feClone.Children.Add c
                     feClone.Parent <- furthestBlock; furthestBlock.Children.Add feClone
                     // remove fe from Afe, insert feClone at bookmark
-                    let feAfe = b.Afe.IndexOf fe
+                    let feAfe = (tbIndexOf b.Afe fe)
                     if feAfe >= 0 then
                         b.Afe.RemoveAt feAfe
                         if feAfe < bookmark then bookmark <- bookmark - 1
                     let bm = max 0 (min bookmark b.Afe.Count)
                     b.Afe.Insert(bm, feClone)
                     // remove fe from stack, insert feClone below furthestBlock
-                    let feStack = b.Stack.IndexOf fe
+                    let feStack = (tbIndexOf b.Stack fe)
                     if feStack >= 0 then b.Stack.RemoveAt feStack
-                    let fbNew = b.Stack.IndexOf furthestBlock
+                    let fbNew = (tbIndexOf b.Stack furthestBlock)
                     b.Stack.Insert(fbNew + 1, feClone)
 
 // ---- reset the insertion mode appropriately -------------------------------
@@ -1383,7 +1397,9 @@ and private mAfterHead (b: Builder) (tok: Token) =
         // current node at this point" (script/style/title push themselves and switch to text mode). Leaving it
         // there made the following <body> a child of <head>.
         if not (isNull b.Head) then
-            let hi = b.Stack.FindLastIndex(fun n -> System.Object.ReferenceEquals(n, b.Head))
+            let mutable hi = b.Stack.Count - 1
+            while hi >= 0 && not (System.Object.ReferenceEquals(b.Stack.[hi], b.Head)) do
+                hi <- hi - 1
             if hi >= 0 then b.Stack.RemoveAt hi
     | TCloseTag "template" -> mInHead b tok
     | TCloseTag ("body"|"html"|"br") -> insertBodyImplicitly b; reprocess b tok
@@ -1426,7 +1442,7 @@ and private mInBody (b: Builder) (tok: Token) =
             // remove body, switch to frameset
             let body = b.Stack |> Seq.tryFind (fun n -> isHtml n "body")
             match body with
-            | Some bd when not (isNull bd.Parent) -> bd.Parent.Children.Remove bd |> ignore
+            | Some bd when not (isNull bd.Parent) -> tbRemoveChild bd.Parent.Children bd
             | _ -> ()
             while b.Stack.Count > 1 do popStack b
             insertHtmlElement b "frameset" attrs |> ignore
@@ -1479,9 +1495,9 @@ and private mInBody (b: Builder) (tok: Token) =
             else i <- i - 1
          if not (isNull found) then
             adoptionAgency b "a"
-            let fi = b.Afe.IndexOf found
+            let fi = (tbIndexOf b.Afe found)
             if fi >= 0 then b.Afe.RemoveAt fi
-            let si = b.Stack.IndexOf found
+            let si = (tbIndexOf b.Stack found)
             if si >= 0 then b.Stack.RemoveAt si)
         reconstructFormatting b
         let node = insertHtmlElement b "a" attrs
@@ -1576,7 +1592,7 @@ and private mInBody (b: Builder) (tok: Token) =
             b.Form <- null
             if not (isNull node) && hasInScope b (ln node.Name) then
                 generateImpliedEndTags b ""
-                let si = b.Stack.IndexOf node
+                let si = (tbIndexOf b.Stack node)
                 if si >= 0 then b.Stack.RemoveAt si
         else
             if hasInScope b "form" then (generateImpliedEndTags b ""; popUntilHtml b "form")
@@ -2015,7 +2031,6 @@ let parse (html: string) : Node =
             tbFreeze htmlNode
     with ex ->
         printfn "HTML parse (SM) error: %s" ex.Message
-        eprintfn "%s" (ex.ToString())
         ensureDocumentStructure [] |> fosterParent
 
 /// Parse a document, returning the tree plus the detected quirks mode

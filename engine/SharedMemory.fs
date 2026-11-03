@@ -659,6 +659,26 @@ let immutableBufferChainSegments (id: int) : ArraySegment<byte> list option =
     | Some (segments, _) -> Some (segments |> Array.toList)
     | None -> None
 
+/// The buffer chain the engine's VM entry points read their input from (engine/vm/VmEntry.fs):
+/// a fixed id, outside the range chain ids are allocated from (they count up from 1), that the
+/// host replaces before each call. It crosses into the VM as a small integer (28 bits).
+[<Literal>]
+let EngineInputChainId = 0x0FFFFF01
+
+/// Replaces the engine's input chain with `bytes`.
+let setEngineInput (bytes: byte[]) : unit =
+    releaseImmutableBufferChain EngineInputChainId |> ignore
+    if bytes.Length > 0 then
+        let segment = createImmutableBuffer bytes
+        immutableBufferChains.[EngineInputChainId] <-
+            {
+                Node = SegmentList [| segment |]
+                Length = bytes.Length
+                RefCount = 1
+                SegmentCache = None
+                SegmentPrefixCache = None
+            }
+
 let readImmutableBufferChain (id: int) : byte[] option =
     match immutableBufferChains.TryGetValue(id), immutableBufferChainSegments id with
     | (true, entry), Some segments ->
