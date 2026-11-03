@@ -2079,7 +2079,7 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
                     drawPlaceholder ops contentX contentY contentW contentH
                     match box.attrs.TryFind "alt" with
                     | Some alt when alt.Trim() <> "" && contentW > 2.0 && contentH > 2.0 ->
-                        let metrics = Browser.FontCache.metricsForStyle style
+                        let metrics = Browser.PaintHost.metricsForStyle style
                         ops.Add(SaveClip(contentX, contentY, contentW, contentH))
                         ops.Add(SetFillColor style.Color)
                         emitShapedText ops (alt.Trim()) (contentX + 2.0) (contentY + 2.0 + metrics.Ascender)
