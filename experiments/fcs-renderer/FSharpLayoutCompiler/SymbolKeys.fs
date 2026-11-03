@@ -359,6 +359,11 @@ let private charOps : (string * Intrinsic) list =
       "IsWhiteSpace", OpCharIs FSharpCharIsWhiteSpace
       "IsUpper", OpCharIs FSharpCharIsUpper
       "IsLower", OpCharIs FSharpCharIsLower
+      "IsNumber", OpCharIs FSharpCharIsNumber
+      "IsPunctuation", OpCharIs FSharpCharIsPunctuation
+      "IsSeparator", OpCharIs FSharpCharIsSeparator
+      "IsSymbol", OpCharIs FSharpCharIsSymbol
+      "IsControl", OpCharIs FSharpCharIsControl
       "IsHighSurrogate", OpCharIs FSharpCharIsHighSurrogate
       "IsLowSurrogate", OpCharIs FSharpCharIsLowSurrogate
       "ToLower", OpCharCase FSharpCharToLower

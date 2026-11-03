@@ -1849,6 +1849,16 @@ let private withStructuralHooks (f: unit -> 'T) : 'T =
 // identity) hashes as PhysicalHash does, which is what makes such a value a Dictionary key.
 // ---------------------------------------------------------------------------
 
+/// The case fold of an IgnoreCase comparison (StringComparison mode: 1 CurrentCultureIgnoreCase,
+/// 3 InvariantCultureIgnoreCase, 5 OrdinalIgnoreCase). Ordinal ignore-case is .NET's: both sides
+/// upper-cased with the invariant simple mapping, except U+017F and U+16EBB..16ED3 (the Kelvin sign is not 'k'
+/// there, nor long s 'S'): fsharp_string_ordinal_ignore_case_fold. The culture modes compare by
+/// collation in .NET, which this does not implement; folding to lower case is the closer
+/// approximation (the Kelvin sign IS 'k' there) and the known divergence.
+let private ignoreCaseFold (mode: int64) (e: HL.Expr) : HL.Expr =
+    if mode = 5L then call "fsharp_string_ordinal_ignore_case_fold" [ e ]
+    else HL.fsharpStringCaseConversion HL.FSharpStringToLower e
+
 let private hashCombine (acc: HL.Expr) (item: HL.Expr) : HL.Expr =
     // acc * 33 ^ item, kept non-negative in 31 bits. `acc` is used twice, so a compound one is
     // bound first: folded over n parts, the expression would otherwise have 2^n copies of the
@@ -6611,8 +6621,8 @@ and private tryLowerTypedStaticMethod env (entity: string) (name: string) (args:
         match comparison.Shape, comparison.Expr with
         | EnumValue "System.StringComparison", HL.Lit(HL.LInt mode) when mode &&& 1L = 0L ->
             Some { Expr = eqExpr left right; Shape = int32Shape }
-        | EnumValue "System.StringComparison", HL.Lit(HL.LInt _) ->
-            let lower (v: LoweredExpr) = { v with Expr = HL.fsharpStringCaseConversion HL.FSharpStringToLower v.Expr }
+        | EnumValue "System.StringComparison", HL.Lit(HL.LInt mode) ->
+            let lower (v: LoweredExpr) = { v with Expr = ignoreCaseFold mode v.Expr }
             Some { Expr = eqExpr (lower left) (lower right); Shape = int32Shape }
         | _ -> None
     // `Object.ReferenceEquals(a, b)`: the same object.
@@ -6962,19 +6972,19 @@ and private tryLowerTypedInstanceMethod env (receiver: LoweredExpr) (name: strin
     | "Equals", StringValue, [ other; { Expr = HL.Lit(HL.LInt mode); Shape = EnumValue "System.StringComparison" } ] when other.Shape = StringValue ->
         if mode &&& 1L = 0L then Some { Expr = eqExpr receiver other; Shape = int32Shape }
         else
-            let lower (v: LoweredExpr) = { v with Expr = HL.fsharpStringCaseConversion HL.FSharpStringToLower v.Expr }
+            let lower (v: LoweredExpr) = { v with Expr = ignoreCaseFold mode v.Expr }
             Some { Expr = eqExpr (lower receiver) (lower other); Shape = int32Shape }
     // StartsWith / EndsWith / IndexOf with a StringComparison: the ordinal ones are the plain
     // calls; the IgnoreCase ones (odd values) compare lower-cased.
     | ("StartsWith" | "EndsWith" | "IndexOf"), StringValue, [ needle; { Expr = HL.Lit(HL.LInt mode); Shape = EnumValue "System.StringComparison" } ] ->
-        let lower (e: HL.Expr) = if mode &&& 1L = 1L then HL.fsharpStringCaseConversion HL.FSharpStringToLower e else e
+        let lower (e: HL.Expr) = if mode &&& 1L = 1L then ignoreCaseFold mode e else e
         let r, n = lower receiver.Expr, lower (charOrString needle)
         match name with
         | "StartsWith" -> Some { Expr = call "fsharp_string_starts_with" [ r; n ]; Shape = int32Shape }
         | "EndsWith" -> Some { Expr = call "fsharp_string_ends_with" [ r; n ]; Shape = int32Shape }
         | _ -> Some { Expr = untagFromHiddenSlot "int64" (call "fsharp_string_index_of" [ r; n; dwTaggedInt (intLit 0L) ]); Shape = int32Shape }
     | "IndexOf", StringValue, [ needle; start; { Expr = HL.Lit(HL.LInt mode); Shape = EnumValue "System.StringComparison" } ] ->
-        let lower (e: HL.Expr) = if mode &&& 1L = 1L then HL.fsharpStringCaseConversion HL.FSharpStringToLower e else e
+        let lower (e: HL.Expr) = if mode &&& 1L = 1L then ignoreCaseFold mode e else e
         Some
             { Expr = untagFromHiddenSlot "int64" (call "fsharp_string_index_of" [ lower receiver.Expr; lower (charOrString needle); dwTaggedInt (idx start) ])
               Shape = int32Shape }
