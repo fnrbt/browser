@@ -445,7 +445,6 @@ let private testSemanticDomainClassifierKeepsLanguageBoundariesVisible () =
          && Js.IR.BuiltinMetadata.semanticDomain "unknown_scalar_helper" = Js.IR.SemanticDomains.UnknownSemantics
          && Js.IR.BuiltinMetadata.isFSharpCharPredicateName "fsharp_char_is_html_attr_name_ascii"
          && StringOps.tryCaseConversionBuiltin (semanticBuiltinRef FSharpSemantics "fsharp_string_to_lower") = Some StringOps.FSharpStringToLower
-         && Js.IR.BuiltinMetadata.tryJavaScriptStringCaseConversionBuiltinName "method_str_toLowerCase" = Some Js.IR.BuiltinMetadata.StringToLower
          && StringOps.tryCaseConversionBuiltin (semanticBuiltinRef JavaScriptSemantics "method_str_toLowerCase") = None
          && Js.IR.BuiltinMetadata.isLinearCseBuiltinName "fsharp_string_length_unchecked_value"
          && not (Js.IR.BuiltinMetadata.isLinearCseBuiltinName "arr_get_index")
