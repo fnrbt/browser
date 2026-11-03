@@ -50,7 +50,7 @@ Counts on master: 370 names; KEEP-DOC 72, KEEP 178, DELETE 120. Now read: 250.
 |---|---|---|---|---|
 | `BROWSER_BROWSE_DISPATCH_LIFECYCLE` | BrowserApp.fs | DELETE | removed | --browse dispatched DOMContentLoaded/load; default on, nothing set it off. Always on now. |
 | `BROWSER_DEBUG_DOM_SUMMARY` | BrowserApp.fs | KEEP | kept | --browse: print DOM/body summary and network log after the wait. |
-| `BROWSER_DECODER_PATH` | ImageDecode.fs | KEEP | kept | Path of the external image decoder helper. |
+| `BROWSER_DECODER_PATH` | ImageDecode.fs | DELETE | removed | Path of the external image decoder helper; images are decoded by Rbt.Image in-process, the helper (decoder/img-decoder) is gone (2026-11-03). |
 | `BROWSER_EVENT_LOOP_HOT_MS` | BrowserDomBridge.fs | KEEP | kept | Threshold (ms) above which bridge event traces report a slow event. |
 | `BROWSER_FONT_DEBUG` | FontCache.fs | KEEP | kept | Font cache debug prints. |
 | `BROWSER_HOT_SCRIPT_MS` | BrowserDomBridge.fs | DELETE | removed | Threshold of the per-script builtin-counter summary (YouTube perf era); summary removed. |

@@ -14,7 +14,7 @@ let private cache = ImageCache()
 /// When true, loadImage blocks until the image is decoded (for headless rendering)
 let mutable syncMode = false
 
-let private maxDecodeDim = 2048
+let private maxDecodeDim = 4096
 let private httpLoadsInFlight = ConcurrentDictionary<string, byte>()
 
 let private traceTimingEnabled () =
@@ -87,7 +87,7 @@ let private startHttpLoad (url: string) =
                             else
                                 let mutable removed = Unchecked.defaultof<Result<Framebuffer, string>>
                                 cache.TryRemove(url, &removed) |> ignore
-                                eprintfn "[img-decoder] no slot available for %s" (trimUrlForLog url)
+                                eprintfn "[image-decode] no slot available for %s" (trimUrlForLog url)
                     with ex ->
                         cache.[url] <- Error (sprintf "download failed: %s" ex.Message)
                         logStage "failed"
