@@ -34,6 +34,7 @@ open FSharpLayoutCompiler.LayoutEmit
 open FSharpLayoutCompiler.LayoutIntrinsics
 
 module HL = Js.IR.HighLang
+module FieldOps = Js.FSharpBackend.FieldOps
 
 /// The source paths of the corpus currently being compiled (Program.fs `setFSharpSources`).
 let mutable private sourcePaths: string list = []
@@ -1469,8 +1470,8 @@ and private cmpBodyOf (shape: ValueShape) (a: HL.Expr) (b: HL.Expr) : HL.Expr =
 /// mask: a raw integer read with a getter the backend may root is rewritten by the collector
 /// whenever it equals the offset of a young object.
 let private slotBitsOf (shape: ValueShape) (record: HL.Expr) (slot: int64) =
-    if aggregateSlotIsGcRoot shape then fsharpFieldGet HL.FSharpPrivateImmutableFieldGet record slot
-    else fsharpFieldGet HL.FSharpPrivateImmutableFieldGetSmi record slot
+    if aggregateSlotIsGcRoot shape then fsharpFieldGet FieldOps.FSharpPrivateImmutableFieldGet record slot
+    else fsharpFieldGet FieldOps.FSharpPrivateImmutableFieldGetSmi record slot
 
 let private treeNodeShape = UnknownValue
 /// The value "shape" of a Set's tree: a raw 0, and not any type a Map could have, so a Set and a
@@ -2081,7 +2082,7 @@ and private hashBodyOf (shape: ValueShape) (v: HL.Expr) : HL.Expr =
 /// every caller's argument it came from, as a reference, which the collector then rewrites.
 let private slotSetOf (shape: ValueShape) (record: HL.Expr) (slot: int64) (bits: HL.Expr) =
     if aggregateSlotIsGcRoot shape then fsharpPackedFieldSet record slot bits
-    else HL.fsharpFieldSet HL.FSharpPrivateFieldSetSmiUnchecked record (intLit slot) bits
+    else FieldOps.fieldSet FieldOps.FSharpPrivateFieldSetSmiUnchecked record (intLit slot) bits
 
 let private hashEntrySlotShape = UnknownValue
 let private hashBucketsShape = ArrayValue UnknownValue
@@ -3272,7 +3273,7 @@ let private isPropertyGetter (mfv: FSharpMemberOrFunctionOrValue) =
 /// intLit / stringLit / the aggregate ctors / the GC-root-mask derivation all come from the
 /// SHARED LayoutEmit module, so the two front-ends cannot drift apart on them.
 let private unitLit = HL.Lit(HL.LInt 0L)
-let private fsharpBoolIf cond thn els = HL.IfFSharpBool(cond, thn, els)
+let private fsharpBoolIf cond thn els = HL.IfRawBool(cond, thn, els)
 let private fsharpBoolWhile cond body =
     HL.Loop(fsharpBoolIf cond (HL.Seq(body, HL.Continue 0)) (HL.Break(0, [])))
 
@@ -4351,10 +4352,10 @@ and private closureCaptures (env: Env) (groupIds: Ident.Ident list) (fns: (Ident
 /// field (an "immutable" read in the block that built the record would be forwarded to the
 /// constructor's zero).
 and private moduleSlotGet (env: Env) (slot: int) : HL.Expr =
-    HL.fsharpFieldGet HL.FSharpCompactFieldGet (HL.Var env.Globals) (intLit (int64 slot))
+    FieldOps.fieldGet FieldOps.FSharpCompactFieldGet (HL.Var env.Globals) (intLit (int64 slot))
 
 and private moduleSlotSet (env: Env) (slot: int) (value: HL.Expr) : HL.Expr =
-    HL.fsharpFieldSet HL.FSharpPrivateFieldSetUnchecked (HL.Var env.Globals) (intLit (int64 slot)) value
+    FieldOps.fieldSet FieldOps.FSharpPrivateFieldSetUnchecked (HL.Var env.Globals) (intLit (int64 slot)) value
 
 /// Read a module-level value: its slot of the module record, and - for a scalar - the one-field
 /// cell that slot holds (see CAPTURES).

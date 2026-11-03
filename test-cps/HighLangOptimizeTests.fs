@@ -48,19 +48,14 @@ let rec private containsBuiltin name expr =
         containsBuiltin name body || (bindings |> List.exists (fun (_, _, _, body) -> containsBuiltin name body))
     | HL.Lambda(_, _, body) -> containsBuiltin name body
     | HL.Seq(a, b) -> containsBuiltin name a || containsBuiltin name b
-    | HL.IfJsBool(c, t, e)
-    | HL.IfFSharpBool(c, t, e)
-    | HL.IfRawBool(c, t, e)
-    | HL.IfJsTruthy(c, t, e) -> containsBuiltin name c || containsBuiltin name t || containsBuiltin name e
+    | HL.IfTaggedBool(c, t, e)
+    | HL.IfRawBool(c, t, e) -> containsBuiltin name c || containsBuiltin name t || containsBuiltin name e
     | HL.Block body | HL.Loop body -> containsBuiltin name body
     | HL.Break(_, values) | HL.Return values -> many values
     | HL.Op(_, args)
     | HL.FSharpOp(_, args)
     | HL.JsOp(_, args)
     | HL.Intrinsic(_, args) -> many args
-    | HL.FSharpFieldGet(_, receiver, slot) -> containsBuiltin name receiver || containsBuiltin name slot
-    | HL.FSharpFieldSet(_, receiver, slot, value) ->
-        containsBuiltin name receiver || containsBuiltin name slot || containsBuiltin name value
     | HL.RuntimeCall(func, args)
     | HL.JsCall(func, args)
     | HL.PlainClosureCall(func, args)
@@ -116,15 +111,15 @@ let private testShortCircuitAndPreservesFSharpConditionSemantics () =
     let loop =
         HL.Loop(
             HL.IfRawBool(
-                HL.IfFSharpBool(HL.Var a, HL.Var b, HL.lit 0L),
+                HL.IfRawBool(HL.Var a, HL.Var b, HL.lit 0L),
                 HL.Seq(loopStep, HL.Continue 0),
                 HL.Break(0, [])))
 
     match HighLangOptimize.optimizeExpr loop with
     | HL.Loop(
-        HL.IfFSharpBool(
+        HL.IfRawBool(
             HL.Var a',
-            HL.IfFSharpBool(
+            HL.IfRawBool(
                 HL.Var b',
                 HL.Seq(HL.Set(x', _), HL.Continue 0),
                 HL.Break(0, [])),
@@ -175,19 +170,19 @@ let private testLowercaseLiteralTestRewrite () =
 
 let private testIntegerIfFoldKeepsSemanticsBounded () =
     let taggedFalse =
-        HighLangOptimize.optimizeExpr (HL.IfJsBool(intLit Tag.False, intLit 10L, intLit 20L))
+        HighLangOptimize.optimizeExpr (HL.IfTaggedBool(intLit Tag.False, intLit 10L, intLit 20L))
     let taggedTrue =
-        HighLangOptimize.optimizeExpr (HL.IfJsBool(intLit Tag.True, intLit 10L, intLit 20L))
+        HighLangOptimize.optimizeExpr (HL.IfTaggedBool(intLit Tag.True, intLit 10L, intLit 20L))
     let rawFalse =
-        HighLangOptimize.optimizeExpr (HL.IfJsBool(intLit 0L, intLit 10L, intLit 20L))
+        HighLangOptimize.optimizeExpr (HL.IfTaggedBool(intLit 0L, intLit 10L, intLit 20L))
     let rawTrue =
-        HighLangOptimize.optimizeExpr (HL.IfJsBool(intLit 1L, intLit 10L, intLit 20L))
+        HighLangOptimize.optimizeExpr (HL.IfTaggedBool(intLit 1L, intLit 10L, intLit 20L))
 
     let ok =
         taggedFalse = intLit 20L
         && taggedTrue = intLit 10L
-        && rawFalse = HL.IfJsBool(intLit 0L, intLit 10L, intLit 20L)
-        && rawTrue = HL.IfJsBool(intLit 1L, intLit 10L, intLit 20L)
+        && rawFalse = HL.IfTaggedBool(intLit 0L, intLit 10L, intLit 20L)
+        && rawTrue = HL.IfTaggedBool(intLit 1L, intLit 10L, intLit 20L)
 
     expect
         "JS-bool If folding is limited to tagged JS booleans"
@@ -200,15 +195,15 @@ let private testExplicitConditionFormsFoldOnlyCanonicalRawBoolLiterals () =
         HighLangOptimize.optimizeExpr (HL.IfRawBool(intLit 1L, intLit 10L, intLit 20L))
     let rawTaggedJsFalse =
         HighLangOptimize.optimizeExpr (HL.IfRawBool(intLit 4L, intLit 10L, intLit 20L))
-    let jsTruthyTaggedFalse =
-        HighLangOptimize.optimizeExpr (HL.IfJsTruthy(intLit 4L, intLit 10L, intLit 20L))
+    let taggedFalse =
+        HighLangOptimize.optimizeExpr (HL.IfTaggedBool(intLit 4L, intLit 10L, intLit 20L))
 
     expect
         "explicit HighLang condition forms fold only their canonical literals"
         (rawFalse = intLit 20L
          && rawTrue = intLit 10L
          && rawTaggedJsFalse = HL.IfRawBool(intLit 4L, intLit 10L, intLit 20L)
-         && jsTruthyTaggedFalse = intLit 20L)
+         && taggedFalse = intLit 20L)
 
 let private testWhileHelpersRequireExplicitConditionSemantics () =
     let idx = src "idx"
@@ -217,14 +212,11 @@ let private testWhileHelpersRequireExplicitConditionSemantics () =
     let jsBoolCond = HL.JsOp(JsLt, [HL.Var idx; HL.Var len])
     let rawCond = HL.Op(ICmp(W64, Lt), [HL.Var idx; HL.Var len])
     let fsharpCond = HL.FSharpOp(HL.FSharpIntCompare(W32, false, Lt), [HL.Var idx; HL.Var len])
-    let jsBoolLoop = HL.jsBoolValueWhileLoop jsBoolCond body
-    let jsTruthyLoop = HL.jsTruthyWhileLoop (HL.Var idx) body
+    let jsBoolLoop = HL.taggedBoolWhileLoop jsBoolCond body
     let rawLoop = HL.rawBoolWhileLoop rawCond body
-    let fsharpLoop = HL.fsharpBoolWhileLoop fsharpCond body
+    let fsharpLoop = HL.rawBoolWhileLoop fsharpCond body
     let coreJsBool =
         Js.IR.HLToCore.convert { HL.Module.Main = jsBoolLoop }
-    let coreJsTruthy =
-        Js.IR.HLToCore.convert { HL.Module.Main = jsTruthyLoop }
     let coreRaw =
         Js.IR.HLToCore.convert { HL.Module.Main = rawLoop }
     let rec coreTermContainsSemanticBuiltin domain name term =
@@ -309,13 +301,6 @@ let private testWhileHelpersRequireExplicitConditionSemantics () =
         match coreJsBool.Main with
         | C.TLoop(C.TIfTaggedBool(C.EJsPrim(JsLt, _), _, _)) -> true
         | _ -> false
-    let jsTruthyBranch =
-        match coreJsTruthy.Main with
-        | C.TLoop(C.TSeq(_, C.TIfTaggedBool(_, _, _))) ->
-            coreTermContainsSemanticBuiltin JavaScriptSemantics "js_not" coreJsTruthy.Main
-        | C.TLoop(C.TIfTaggedBool(_, _, _)) ->
-            coreTermContainsSemanticBuiltin JavaScriptSemantics "js_not" coreJsTruthy.Main
-        | _ -> false
     let rawBranch =
         match coreRaw.Main with
         | C.TLoop(C.TIfRawBool(C.EPrim(ICmp(W64, Lt), _), _, _)) -> true
@@ -327,15 +312,13 @@ let private testWhileHelpersRequireExplicitConditionSemantics () =
         |> List.exists (fun warning ->
             warning.Kind = HL.DisallowedSemanticDomain
             && warning.Domain = Some FSharpSemantics
-            && warning.Node = "IfFSharpBool")
+            && warning.Node.StartsWith("FSharpOp", StringComparison.Ordinal))
     expect
         "while helpers require explicit condition semantics"
-        (HL.conditionSemantics (match jsBoolLoop with HL.Loop inner -> inner | other -> other) = Some HL.JsBoolValueCondition
-         && HL.conditionSemantics (match jsTruthyLoop with HL.Loop inner -> inner | other -> other) = Some HL.JsTruthyCondition
+        (HL.conditionSemantics (match jsBoolLoop with HL.Loop inner -> inner | other -> other) = Some HL.TaggedBoolCondition
          && HL.conditionSemantics (match rawLoop with HL.Loop inner -> inner | other -> other) = Some HL.RawBoolCondition
-         && HL.conditionSemantics (match fsharpLoop with HL.Loop inner -> inner | other -> other) = Some HL.FSharpBoolCondition
+         && HL.conditionSemantics (match fsharpLoop with HL.Loop inner -> inner | other -> other) = Some HL.RawBoolCondition
          && jsBoolBranch
-         && jsTruthyBranch
          && rawBranch
          && List.isEmpty fsharpWarnings
          && jsRejectsFSharpLoop)
@@ -2449,7 +2432,7 @@ let private testFSharpCallKeepsFSharpSemanticsUntilClosureConversion () =
 let private testFSharpSemanticValidationFlagsJsStructuralAndJsBoolIf () =
     let obj = src "obj"
     let expr =
-        HL.IfJsBool(
+        HL.IfTaggedBool(
             HL.JsPropGet(HL.Var obj, "slice"),
             HL.Seq(
                 HL.JsCall(HL.Var (src "jsHelper"), [HL.Var obj]),
@@ -2464,10 +2447,8 @@ let private testFSharpSemanticValidationFlagsJsStructuralAndJsBoolIf () =
     let hasJsBoolIfWarning =
         warnings
         |> List.exists (fun warning ->
-            warning.Kind = HL.JsBoolValueConditionWarning
-            && warning.Message.Contains("IfFSharpBool", StringComparison.Ordinal)
-            && warning.Message.Contains("IfRawBool", StringComparison.Ordinal)
-            && warning.Message.Contains("IfJsTruthy", StringComparison.Ordinal))
+            warning.Kind = HL.TaggedBoolConditionWarning
+            && warning.Message.Contains("IfRawBool", StringComparison.Ordinal))
     expect
         "F# semantic validation flags JS structural nodes and JS-bool If"
         (hasJsWarning && hasJsBoolIfWarning)
@@ -2521,7 +2502,7 @@ let private testStrictFSharpSemanticValidationFlagsForeignCalls () =
 let private testFSharpBoolConditionSemanticsAreExplicit () =
     let cond = src "cond"
     let expr =
-        HL.IfFSharpBool(
+        HL.IfRawBool(
             HL.Var cond,
             HL.fsharpBuiltin "fsharp_array_len_smi" [intLit 0L],
             intLit 0L)
@@ -2534,19 +2515,18 @@ let private testFSharpBoolConditionSemanticsAreExplicit () =
         jsWarnings
         |> List.exists (fun warning ->
             warning.Kind = HL.DisallowedSemanticDomain
-            && warning.Domain = Some FSharpSemantics
-            && warning.Node = "IfFSharpBool")
+            && warning.Domain = Some FSharpSemantics)
     expect
-        "F# bool condition is explicit F# semantics and survives HighLang optimization"
-        (HL.conditionSemantics optimized = Some HL.FSharpBoolCondition
-         && HL.exprNodeSemanticDomain optimized = FSharpSemantics
+        "F# bool condition is a raw-bool branch and survives HighLang optimization"
+        (HL.conditionSemantics optimized = Some HL.RawBoolCondition
+         && HL.exprNodeSemanticDomain optimized = SourceNeutralSemantics
          && List.isEmpty fsharpWarnings
          && jsRejects)
 
 let private testFSharpBoolConditionLowersToRawCoreBoundary () =
     let cond = src "cond"
     let expr =
-        HL.IfFSharpBool(
+        HL.IfRawBool(
             HL.Var cond,
             intLit 10L,
             intLit 20L)
@@ -2565,29 +2545,10 @@ let private testFSharpBoolConditionLowersToRawCoreBoundary () =
         | _ -> true
     expect
         "F# bool condition lowers to raw Core branch only at HighLang-to-Core boundary"
-        (HL.conditionSemantics optimized = Some HL.FSharpBoolCondition
-         && HL.exprNodeSemanticDomain optimized = FSharpSemantics
+        (HL.conditionSemantics optimized = Some HL.RawBoolCondition
+         && HL.exprNodeSemanticDomain optimized = SourceNeutralSemantics
          && lowersToRawCoreBranch
          && doesNotBecomeJsBoolBranch)
-
-let private testJsTruthyConditionNormalizesBeforeCoreJsBoolBranch () =
-    let expr =
-        HL.IfJsTruthy(
-            intLit 0L,
-            intLit 10L,
-            intLit 20L)
-    let core =
-        Js.IR.HLToCore.convert { HL.Module.Main = expr }
-    let hasJsBoolBranchWithExplicitToBoolean =
-        match core.Main with
-        | C.TIfTaggedBool(C.ESemanticBuiltin({ Domain = domain; Name = "js_not" }, [C.ESemanticBuiltin({ Domain = innerDomain; Name = "js_not" }, _)]), _, _) ->
-            domain = JavaScriptSemantics && innerDomain = JavaScriptSemantics
-        | _ ->
-            false
-    expect
-        "JS truthy condition normalizes to explicit JS bool before Core branch"
-        (hasJsBoolBranchWithExplicitToBoolean
-         && coreTermHasSemanticBuiltin JavaScriptSemantics "js_not" core.Main)
 
 let private testFSharpBoolUnarySemanticsLowerAtCoreBoundary () =
     let expr =
@@ -2692,10 +2653,10 @@ let private testFSharpIntMinMaxSemanticsLowerAtCoreBoundary () =
 let private testFSharpFieldAccessSemanticsAreExplicit () =
     let receiver = src "record"
     let expr =
-        HL.FSharpFieldGet(
-            HL.FSharpPrivateImmutableFieldGetUnchecked,
-            HL.Var receiver,
-            intLit 1L)
+        Js.FSharpBackend.FieldOps.fieldGet
+            Js.FSharpBackend.FieldOps.FSharpPrivateImmutableFieldGetUnchecked
+            (HL.Var receiver)
+            (intLit 1L)
     let optimized = Js.IR.HighLangOptimize.optimizeExpr expr
     let fsharpWarnings =
         HL.validateSemantics HL.strictFSharpSemanticValidationOptions optimized
@@ -2706,7 +2667,8 @@ let private testFSharpFieldAccessSemanticsAreExplicit () =
         |> List.exists (fun warning ->
             warning.Kind = HL.DisallowedSemanticDomain
             && warning.Domain = Some FSharpSemantics
-            && warning.Node.StartsWith("FSharpFieldGet", StringComparison.Ordinal))
+            && warning.Node.StartsWith("SemanticBuiltin(", StringComparison.Ordinal)
+            && warning.Node.Contains("fsharp_private_immutable_field_get_unchecked"))
     let core =
         Js.IR.HLToCore.convert { HL.Module.Main = optimized }
     expect
@@ -2946,7 +2908,7 @@ let private testJavaScriptSemanticValidationFlagsFSharpNodes () =
     let obj = src "obj"
     let helper = src "helper"
     let expr =
-        HL.IfJsBool(
+        HL.IfTaggedBool(
             HL.JsPropGet(HL.Var obj, "slice"),
             HL.Seq(
                 HL.JsCall(HL.Var (src "jsHelper"), [HL.Var obj]),
@@ -2965,7 +2927,7 @@ let private testJavaScriptSemanticValidationFlagsFSharpNodes () =
     let hasJsBoolIfWarning =
         warnings
         |> List.exists (fun warning ->
-            warning.Kind = HL.JsBoolValueConditionWarning)
+            warning.Kind = HL.TaggedBoolConditionWarning)
     let requireFails =
         try
             HL.requireSemantics HL.javaScriptSemanticValidationOptions "js-boundary-test" expr |> ignore
@@ -3055,7 +3017,6 @@ let runAll () =
       testStrictFSharpSemanticValidationFlagsForeignCalls
       testFSharpBoolConditionSemanticsAreExplicit
       testFSharpBoolConditionLowersToRawCoreBoundary
-      testJsTruthyConditionNormalizesBeforeCoreJsBoolBranch
       testFSharpBoolUnarySemanticsLowerAtCoreBoundary
       testFSharpIntUnarySemanticsLowerAtCoreBoundary
       testFSharpIntMinMaxSemanticsLowerAtCoreBoundary

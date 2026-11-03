@@ -167,15 +167,11 @@ let caseName value =
 let sourceIdent name = Js.IR.Ident.src name
 
 let fsharpBoolIf cond thn els =
-    HL.IfFSharpBool(cond, thn, els)
+    HL.IfRawBool(cond, thn, els)
 
 let builtinRef = function
     | HL.SemanticBuiltin(builtin, _) ->
         Some builtin
-    | HL.FSharpFieldGet(op, _, _) ->
-        Some(HL.semanticBuiltinRef FSharpSemantics (HL.fsharpFieldGetBuiltinName op))
-    | HL.FSharpFieldSet(op, _, _, _) ->
-        Some(HL.semanticBuiltinRef FSharpSemantics (HL.fsharpFieldSetBuiltinName op))
     | _ -> None
 
 let builtinName expr =

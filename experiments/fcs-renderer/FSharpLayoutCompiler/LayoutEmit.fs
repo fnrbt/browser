@@ -12,6 +12,7 @@ open Js.IR.Types
 open FSharpLayoutCompiler.LayoutShapes
 
 module HL = Js.IR.HighLang
+module FieldOps = Js.FSharpBackend.FieldOps
 
 // ---------------------------------------------------------------------------
 // Literals and builtin wrappers
@@ -29,8 +30,8 @@ let javaScriptInteropBuiltin name args = HL.javaScriptFrontendBuiltin name args
 let sharedAbiBuiltin name args = HL.sharedAbiBuiltin name args
 let runtimeBuiltin name args = HL.runtimeBuiltin name args
 
-let fsharpFieldGet op receiver index = HL.fsharpFieldGet op receiver (intLit index)
-let fsharpFieldSet op receiver index value = HL.fsharpFieldSet op receiver (intLit index) value
+let fsharpFieldGet op receiver index = FieldOps.fieldGet op receiver (intLit index)
+let fsharpFieldSet op receiver index value = FieldOps.fieldSet op receiver (intLit index) value
 
 // ---------------------------------------------------------------------------
 // Hidden-slot access (inline-cache indices are allocated from one global counter)
@@ -177,7 +178,7 @@ let scannedSlotIntLoad shape (slotValue: HL.Expr) : HL.Expr =
         let wordId = exactIdent "int_word"
         let word = HL.Var wordId
         // The halves are raw bits: read them with the getter whose result is never a root.
-        let half index = HL.fsharpFieldGet HL.FSharpPrivateImmutableFieldGetSmi word (intLit index)
+        let half index = FieldOps.fieldGet FieldOps.FSharpPrivateImmutableFieldGetSmi word (intLit index)
         HL.Let(
             [ wordId ],
             slotValue,
@@ -309,7 +310,7 @@ let fsharpUnionNewNamed (unionName: string) (caseName: string) elems fieldIsRoot
 
 /// Packed (index-addressed) field read - how tuple elements are projected.
 let fsharpPackedFieldGetUnchecked value index =
-    fsharpFieldGet HL.FSharpPrivateImmutableFieldGetUnchecked value index
+    fsharpFieldGet FieldOps.FSharpPrivateImmutableFieldGetUnchecked value index
 
 // ---------------------------------------------------------------------------
 // SLOT REPRESENTATION.
@@ -406,8 +407,8 @@ let aggregateSlotExprForShape shape expr =
 /// the one place every tuple / list / option slot read meets its shape.
 let private rawIntSlotRead (slotRead: HL.Expr) =
     match slotRead with
-    | HL.FSharpFieldGet(HL.FSharpPrivateImmutableFieldGetUnchecked, receiver, slot) ->
-        HL.FSharpFieldGet(HL.FSharpPrivateImmutableFieldGetSmi, receiver, slot)
+    | FieldOps.FieldGet(FieldOps.FSharpPrivateImmutableFieldGetUnchecked, receiver, slot) ->
+        FieldOps.fieldGet FieldOps.FSharpPrivateImmutableFieldGetSmi receiver slot
     | other -> other
 
 /// Aggregate slot -> value, for the same family.
@@ -452,13 +453,13 @@ let arraySetRaw arrayExpr indexExpr valueExpr =
     call "fsharp_resize_array_set" [ arrayExpr; tagInt64ForHiddenSlot indexExpr; valueExpr ]
 
 let fsharpPackedFieldGet value index =
-    fsharpFieldGet HL.FSharpPrivateImmutableFieldGetUnchecked value index
+    fsharpFieldGet FieldOps.FSharpPrivateImmutableFieldGetUnchecked value index
 
 let fsharpPackedFieldGetSmi value index =
-    fsharpFieldGet HL.FSharpPrivateImmutableFieldGetSmi value index
+    fsharpFieldGet FieldOps.FSharpPrivateImmutableFieldGetSmi value index
 
 let fsharpPackedFieldSet value index storedValue =
-    fsharpFieldSet HL.FSharpPrivateFieldSetUnchecked value index storedValue
+    fsharpFieldSet FieldOps.FSharpPrivateFieldSetUnchecked value index storedValue
 
 // ---------------------------------------------------------------------------
 // Compact unions (every ordinary F# DU) and F# lists.
@@ -604,35 +605,35 @@ let compactRecordFieldLoadedValue fieldShape (raw: HL.Expr) =
 let compactRecordFieldGet fieldShape fieldIsMutable receiver index =
     if exactRawIntField fieldShape then
         let op =
-            if fieldIsMutable then HL.FSharpPrivateFieldGetSmiUnchecked
-            else HL.FSharpPrivateImmutableFieldGetSmi
+            if fieldIsMutable then FieldOps.FSharpPrivateFieldGetSmiUnchecked
+            else FieldOps.FSharpPrivateImmutableFieldGetSmi
         narrowIntAfterRawLoad fieldShape (fsharpFieldGet op receiver index)
     else
     let op =
         if compactRecordFieldStoresRaw fieldShape then
-            HL.FSharpPrivateImmutableFieldGet
+            FieldOps.FSharpPrivateImmutableFieldGet
         else
             match fieldShape with
             | IntValue _ ->
-                if not fieldIsMutable then HL.FSharpPrivateImmutableFieldGetSmi
-                else HL.FSharpPrivateFieldGetSmiUnchecked
+                if not fieldIsMutable then FieldOps.FSharpPrivateImmutableFieldGetSmi
+                else FieldOps.FSharpPrivateFieldGetSmiUnchecked
             | _ ->
-                if aggregateSlotIsGcRoot fieldShape then HL.FSharpPrivateImmutableFieldGet
-                else HL.FSharpPrivateImmutableFieldGetUnchecked
+                if aggregateSlotIsGcRoot fieldShape then FieldOps.FSharpPrivateImmutableFieldGet
+                else FieldOps.FSharpPrivateImmutableFieldGetUnchecked
     compactRecordFieldLoadedValue fieldShape (fsharpFieldGet op receiver index)
 
 let compactRecordFieldSet fieldShape receiver index storedValue =
     if exactRawIntField fieldShape then
-        fsharpFieldSet HL.FSharpPrivateFieldSetSmiUnchecked receiver index storedValue
+        fsharpFieldSet FieldOps.FSharpPrivateFieldSetSmiUnchecked receiver index storedValue
     else
     let op =
         if compactRecordFieldStoresRaw fieldShape then
-            HL.FSharpPrivateFieldSetUnchecked
+            FieldOps.FSharpPrivateFieldSetUnchecked
         else
             match fieldShape with
             | IntValue _ ->
-                HL.FSharpPrivateFieldSetSmiUnchecked
-            | _ -> HL.FSharpPrivateFieldSetUnchecked
+                FieldOps.FSharpPrivateFieldSetSmiUnchecked
+            | _ -> FieldOps.FSharpPrivateFieldSetUnchecked
     fsharpFieldSet op receiver index storedValue
 
 // ---------------------------------------------------------------------------
@@ -728,8 +729,8 @@ let compactRecordTwoSlotGet fieldShape (fieldIsMutable: bool) (receiver: HL.Expr
         compactRecordInlineFloatGet receiver slot
     else
         let op =
-            if fieldIsMutable then HL.FSharpPrivateFieldGetSmiUnchecked
-            else HL.FSharpPrivateImmutableFieldGetSmi
+            if fieldIsMutable then FieldOps.FSharpPrivateFieldGetSmiUnchecked
+            else FieldOps.FSharpPrivateImmutableFieldGetSmi
         let recvId = inlineF64Ident "get2_recv"
         let recv = HL.Var recvId
         HL.Let(
@@ -753,8 +754,8 @@ let compactRecordTwoSlotSet (receiver: HL.Expr) (slot: int64) (bitsExpr: HL.Expr
             [ bitsId ],
             bitsExpr,
             HL.Seq(
-                fsharpFieldSet HL.FSharpPrivateFieldSetSmiUnchecked recv slot bits,
-                fsharpFieldSet HL.FSharpPrivateFieldSetSmiUnchecked recv (slot + 1L) (HL.Op(IShrU W64, [ bits; intLit 32L ])))))
+                fsharpFieldSet FieldOps.FSharpPrivateFieldSetSmiUnchecked recv slot bits,
+                fsharpFieldSet FieldOps.FSharpPrivateFieldSetSmiUnchecked recv (slot + 1L) (HL.Op(IShrU W64, [ bits; intLit 32L ])))))
 
 // ---------------------------------------------------------------------------
 // SLOT ORDER, and the 32-bit mask.
@@ -816,14 +817,14 @@ let scannedFieldStoredValue fieldShape valueShape (valueExpr: HL.Expr) =
 
 /// Read a field in the every-slot-scanned layout.
 let scannedFieldGet fieldShape (receiver: HL.Expr) (slot: int64) =
-    let word = fsharpFieldGet HL.FSharpPrivateImmutableFieldGet receiver slot
+    let word = fsharpFieldGet FieldOps.FSharpPrivateImmutableFieldGet receiver slot
     if isRawIntegerShape fieldShape then scannedSlotIntLoad fieldShape word
     else compactRecordFieldLoadedValue fieldShape word
 
 /// Write a field in the every-slot-scanned layout (`storedValue` from `scannedFieldStoredValue`).
 /// The store carries the write barrier: the slot may now hold a reference.
 let scannedFieldSet (receiver: HL.Expr) (slot: int64) (storedValue: HL.Expr) =
-    fsharpFieldSet HL.FSharpPrivateFieldSetUnchecked receiver slot storedValue
+    fsharpFieldSet FieldOps.FSharpPrivateFieldSetUnchecked receiver slot storedValue
 
 // ---------------------------------------------------------------------------
 // Runtime errors as exception values (exact mode).
