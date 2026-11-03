@@ -4966,10 +4966,6 @@ let rec private exprContains predicate expr =
         exprContains predicate ptr || exprContains predicate value
     | HL.JsPropSetDyn(obj, key, value) ->
         exprContains predicate obj || exprContains predicate key || exprContains predicate value
-    | HL.FSharpFieldGet(_, receiver, slot) ->
-        exprContains predicate receiver || exprContains predicate slot
-    | HL.FSharpFieldSet(_, receiver, slot, value) ->
-        exprContains predicate receiver || exprContains predicate slot || exprContains predicate value
     | HL.Op(_, args)
     | HL.FSharpOp(_, args)
     | HL.JsOp(_, args)
@@ -5350,13 +5346,6 @@ let private findHighLangFreeVar entryName targetName paths =
         | HL.Store(_, address, value) ->
             scan path address
             scan path value
-        | HL.FSharpFieldGet(_, receiver, slot) ->
-            scan path receiver
-            scan path slot
-        | HL.FSharpFieldSet(_, receiver, slot, value) ->
-            scan path receiver
-            scan path slot
-            scan path value
         | HL.JsPropGet(obj, _)
         | HL.ICGet(obj, _, _) ->
             scan path obj
@@ -5442,13 +5431,6 @@ let private listHighLangFunctions entryName filter paths =
             scan path value
         | HL.Store(_, address, value) ->
             scan path address
-            scan path value
-        | HL.FSharpFieldGet(_, receiver, slot) ->
-            scan path receiver
-            scan path slot
-        | HL.FSharpFieldSet(_, receiver, slot, value) ->
-            scan path receiver
-            scan path slot
             scan path value
         | HL.JsPropGet(obj, _)
         | HL.ICGet(obj, _, _) ->

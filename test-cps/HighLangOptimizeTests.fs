@@ -58,9 +58,6 @@ let rec private containsBuiltin name expr =
     | HL.FSharpOp(_, args)
     | HL.JsOp(_, args)
     | HL.Intrinsic(_, args) -> many args
-    | HL.FSharpFieldGet(_, receiver, slot) -> containsBuiltin name receiver || containsBuiltin name slot
-    | HL.FSharpFieldSet(_, receiver, slot, value) ->
-        containsBuiltin name receiver || containsBuiltin name slot || containsBuiltin name value
     | HL.RuntimeCall(func, args)
     | HL.JsCall(func, args)
     | HL.PlainClosureCall(func, args)
@@ -2692,10 +2689,10 @@ let private testFSharpIntMinMaxSemanticsLowerAtCoreBoundary () =
 let private testFSharpFieldAccessSemanticsAreExplicit () =
     let receiver = src "record"
     let expr =
-        HL.FSharpFieldGet(
-            HL.FSharpPrivateImmutableFieldGetUnchecked,
-            HL.Var receiver,
-            intLit 1L)
+        Js.FSharpBackend.FieldOps.fieldGet
+            Js.FSharpBackend.FieldOps.FSharpPrivateImmutableFieldGetUnchecked
+            (HL.Var receiver)
+            (intLit 1L)
     let optimized = Js.IR.HighLangOptimize.optimizeExpr expr
     let fsharpWarnings =
         HL.validateSemantics HL.strictFSharpSemanticValidationOptions optimized
@@ -2706,7 +2703,8 @@ let private testFSharpFieldAccessSemanticsAreExplicit () =
         |> List.exists (fun warning ->
             warning.Kind = HL.DisallowedSemanticDomain
             && warning.Domain = Some FSharpSemantics
-            && warning.Node.StartsWith("FSharpFieldGet", StringComparison.Ordinal))
+            && warning.Node.StartsWith("SemanticBuiltin(", StringComparison.Ordinal)
+            && warning.Node.Contains("fsharp_private_immutable_field_get_unchecked"))
     let core =
         Js.IR.HLToCore.convert { HL.Module.Main = optimized }
     expect
