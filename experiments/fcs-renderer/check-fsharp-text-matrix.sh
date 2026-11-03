@@ -103,32 +103,27 @@ run_row() {
 }
 
 TEXT_ENGINE_SOURCES=(
-    ../rbt-text/unicode/src/Rbt.Unicode/Rbt.Unicode.Core.fsproj
-    ../rbt-text/bidi/Rbt.Bidi.Core.fsproj
-    ../rbt-text/shaper/Rbt.Shaper.Core.fsproj
-    ../rbt-text/engine/Rbt.Text.Engine.fsproj
+    package:Rbt.Text.Engine
     "$SCRIPT_DIR/src/FSharpTextEngineBench.fs"
 )
 
 SHAPER_PUBLIC_SOURCES=(
-    ../rbt-text/unicode/src/Rbt.Unicode/Rbt.Unicode.fsproj
-    ../rbt-text/shaper/Rbt.Shaper.fsproj
+    package:Rbt.Shaper.Core
     "$SCRIPT_DIR/src/FSharpShaperPublicBench.fs"
 )
 
 SHAPER_CORE_SOURCES=(
-    ../rbt-text/unicode/src/Rbt.Unicode/Rbt.Unicode.Core.fsproj
-    ../rbt-text/shaper/Rbt.Shaper.Core.fsproj
+    package:Rbt.Shaper.Core
     "$SCRIPT_DIR/src/FSharpShaperLooseBench.fs"
 )
 
 OPENTYPE_CORE_SOURCES=(
-    ../rbt-text/opentype/Rbt.OpenType.Core.fsproj
+    package:Rbt.OpenType.Core
     "$SCRIPT_DIR/src/FSharpOpenTypeCoreBench.fs"
 )
 
 OPENTYPE_FULL_SOURCES=(
-    ../rbt-text/opentype/Rbt.OpenType.Core.fsproj
+    package:Rbt.OpenType.Core
     "$SCRIPT_DIR/src/FSharpOpenTypeCoreBench.fs"
     "$SCRIPT_DIR/src/FSharpOpenTypeCharStringBench.fs"
 )

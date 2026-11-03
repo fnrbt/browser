@@ -32,6 +32,166 @@ open System.Diagnostics
 open System.IO
 open System.Text.Json
 
+// ---------------------------------------------------------------------------
+// PACKAGE SOURCES.
+//
+// The rendering engine's dependencies run in the VM too (docs/ARCHITECTURE-BOUNDARY.md: text
+// shaping is in the VM), so the FCS compilation takes them from source, not from their package
+// assembly. The rbt-text Core packages ship their F# sources and project file inside the package;
+// they are compiled here as ordinary .NET F#, with FABLE_COMPILER NOT defined (their
+// `#if FABLE_COMPILER` branches are for a different target). Which packages, and where their
+// sources are, is decided here and nowhere else.
+// ---------------------------------------------------------------------------
+
+/// Where a package ships its sources: under `fable/` (that is only the folder the Fable library
+/// convention puts them in; nothing here is Fable).
+let packageSourcesFolder (packageDirectory: string) = Path.Combine(packageDirectory, "fable")
+
+/// A package whose sources the VM compilation uses instead of its assembly.
+type SourcePackage =
+    { Id: string
+      /// The restored package's directory (`<packages>/<id>/<version>`).
+      Directory: string
+      /// Its sources, in the compile order of the project file it ships.
+      Sources: string list }
+
+/// The packages the VM runs from source: the rendering engine's own family, when the restored
+/// package ships its sources.
+let private isVmSourcePackage (id: string) (directory: string) =
+    id.StartsWith("Rbt.", StringComparison.Ordinal)
+    && Directory.Exists(packageSourcesFolder directory)
+    && not (Seq.isEmpty (Directory.EnumerateFiles(packageSourcesFolder directory, "*.fsproj")))
+
+/// The compile list of the project file a package ships. Its conditional items are not
+/// evaluated, so a project with one is refused rather than guessed at.
+let private packageCompileItems (directory: string) : string list =
+    let folder = packageSourcesFolder directory
+    let fsproj = Directory.EnumerateFiles(folder, "*.fsproj") |> Seq.head
+    let doc = System.Xml.Linq.XDocument.Load fsproj
+    let local (e: System.Xml.Linq.XElement) = e.Name.LocalName
+    let hasCondition (e: System.Xml.Linq.XElement) = not (isNull (e.Attribute(System.Xml.Linq.XName.Get "Condition")))
+    [ for item in doc.Descendants() do
+        if local item = "Compile" then
+            if hasCondition item || hasCondition item.Parent then
+                failwithf "project-resolve: %s has a conditional Compile item; package sources are not evaluated by MSBuild" fsproj
+            match item.Attribute(System.Xml.Linq.XName.Get "Include") with
+            | null -> ()
+            | inc -> yield Path.GetFullPath(Path.Combine(folder, inc.Value.Replace('\\', Path.DirectorySeparatorChar))) ]
+
+/// One restored package: its directory and the ids it depends on.
+type private RestoredPackage = { Directory: string; Dependencies: string list }
+
+/// Packages that must stay assemblies even when they ship sources: the dependencies, direct or
+/// not, of every package of the compilation (reachable from `roots`) that is referenced as an
+/// assembly. Such a package's assembly refers to their types by assembly identity, so the same
+/// types compiled from source would be different types to it (FS0074 "defined in an assembly
+/// that is not referenced").
+let private assemblyPinnedPackages (packages: IDictionary<string, RestoredPackage>) (roots: string list) : HashSet<string> =
+    let reachable = HashSet<string>(StringComparer.OrdinalIgnoreCase)
+    let rec reach (id: string) =
+        if reachable.Add id then
+            match packages.TryGetValue id with
+            | true, pkg -> for dep in pkg.Dependencies do reach dep
+            | _ -> ()
+    for root in roots do reach root
+    let pinned = HashSet<string>(StringComparer.OrdinalIgnoreCase)
+    let rec pin (id: string) =
+        if pinned.Add id then
+            match packages.TryGetValue id with
+            | true, pkg -> for dep in pkg.Dependencies do pin dep
+            | _ -> ()
+    for id in reachable do
+        match packages.TryGetValue id with
+        | true, pkg when not (isVmSourcePackage id pkg.Directory) -> for dep in pkg.Dependencies do pin dep
+        | _ -> ()
+    pinned
+
+/// The source packages reachable from `roots` through source packages, dependencies first.
+let private sourcePackageClosure (packages: IDictionary<string, RestoredPackage>) (roots: string list) : SourcePackage list =
+    let visited = HashSet<string>(StringComparer.OrdinalIgnoreCase)
+    let pinned = assemblyPinnedPackages packages roots
+    let result = ResizeArray<SourcePackage>()
+    let rec visit (id: string) =
+        match packages.TryGetValue id with
+        | true, pkg when isVmSourcePackage id pkg.Directory && pinned.Contains id && visited.Add id ->
+            eprintfn "[project-resolve] %s is referenced as its assembly: a package referenced as an assembly depends on it" id
+        | true, pkg when isVmSourcePackage id pkg.Directory && visited.Add id ->
+            for dep in pkg.Dependencies do visit dep
+            result.Add { Id = id; Directory = pkg.Directory; Sources = packageCompileItems pkg.Directory }
+        | _ -> ()
+    for root in roots do visit root
+    List.ofSeq result
+
+let private packageRoot () =
+    match Environment.GetEnvironmentVariable "NUGET_PACKAGES" with
+    | null | "" -> Path.Combine(Environment.GetFolderPath Environment.SpecialFolder.UserProfile, ".nuget", "packages")
+    | dir -> dir
+
+/// The packages of a project's restore output (`obj/project.assets.json`), and its direct ones.
+let private restoredFromAssets (assetsPath: string) : IDictionary<string, RestoredPackage> * string list =
+    use doc = JsonDocument.Parse(File.ReadAllText assetsPath)
+    let root = doc.RootElement
+    let folder =
+        root.GetProperty("packageFolders").EnumerateObject() |> Seq.map (fun p -> p.Name) |> Seq.tryHead
+        |> Option.defaultWith packageRoot
+    let libraries = root.GetProperty "libraries"
+    let packages = Dictionary<string, RestoredPackage>(StringComparer.OrdinalIgnoreCase)
+    for target in root.GetProperty("targets").EnumerateObject() do
+        if not (target.Name.Contains "/") then
+            for lib in target.Value.EnumerateObject() do
+                let id = lib.Name.Substring(0, lib.Name.IndexOf '/')
+                match lib.Value.TryGetProperty "type" with
+                | true, t when t.GetString() = "package" && not (packages.ContainsKey id) ->
+                    let deps =
+                        match lib.Value.TryGetProperty "dependencies" with
+                        | true, d -> d.EnumerateObject() |> Seq.map (fun p -> p.Name) |> List.ofSeq
+                        | _ -> []
+                    let path = libraries.GetProperty(lib.Name).GetProperty("path").GetString()
+                    packages[id] <- { Directory = Path.Combine(folder, path); Dependencies = deps }
+                | _ -> ()
+    let direct =
+        [ for fw in root.GetProperty("project").GetProperty("frameworks").EnumerateObject() do
+            match fw.Value.TryGetProperty "dependencies" with
+            | true, d -> for p in d.EnumerateObject() do yield p.Name
+            | _ -> () ]
+    packages :> IDictionary<_, _>, List.distinct direct
+
+/// The packages of this application's own restore output (its .deps.json), for inputs that name
+/// a package rather than a project (`package:Rbt.Text.Engine`).
+let private restoredFromDeps () : IDictionary<string, RestoredPackage> =
+    let depsPath =
+        Path.Combine(AppContext.BaseDirectory, Path.GetFileNameWithoutExtension(Reflection.Assembly.GetEntryAssembly().Location) + ".deps.json")
+    use doc = JsonDocument.Parse(File.ReadAllText depsPath)
+    let root = doc.RootElement
+    let libraries = root.GetProperty "libraries"
+    let packages = Dictionary<string, RestoredPackage>(StringComparer.OrdinalIgnoreCase)
+    for target in root.GetProperty("targets").EnumerateObject() do
+        for lib in target.Value.EnumerateObject() do
+            let id = lib.Name.Substring(0, lib.Name.IndexOf '/')
+            match libraries.TryGetProperty lib.Name with
+            | true, info when info.GetProperty("type").GetString() = "package" && not (packages.ContainsKey id) ->
+                let deps =
+                    match lib.Value.TryGetProperty "dependencies" with
+                    | true, d -> d.EnumerateObject() |> Seq.map (fun p -> p.Name) |> List.ofSeq
+                    | _ -> []
+                packages[id] <- { Directory = Path.Combine(packageRoot (), info.GetProperty("path").GetString()); Dependencies = deps }
+            | _ -> ()
+    packages :> IDictionary<_, _>
+
+/// The source packages behind a `package:<id>` input, dependencies first.
+let sourcePackagesOf (id: string) : SourcePackage list =
+    let packages = restoredFromDeps ()
+    if not (packages.ContainsKey id) then failwithf "project-resolve: package %s is not in this application's restore output" id
+    match sourcePackageClosure packages [ id ] with
+    | [] -> failwithf "project-resolve: package %s ships no sources (%s)" id (packageSourcesFolder packages[id].Directory)
+    | pkgs -> pkgs
+
+/// Packages compiled from source in the current compilation: their assemblies are not referenced.
+let private sourcePackageDirectories = HashSet<string>(StringComparer.OrdinalIgnoreCase)
+
+let recordSourcePackages (pkgs: SourcePackage list) =
+    for p in pkgs do sourcePackageDirectories.Add(Path.GetFullPath p.Directory) |> ignore
+
 /// The compile list and reference closure of one project, as MSBuild evaluates it.
 type ResolvedProject =
     { /// Absolute path of the .fsproj.
@@ -43,7 +203,10 @@ type ResolvedProject =
       /// An Exe project's application entry-point file, if it has an implicit module.
       AppEntryPoint: string option
       /// Absolute assembly paths: project references, package references, framework ref pack.
-      References: string list }
+      References: string list
+      /// The project's direct package references that the VM compiles from source, with their
+      /// source dependencies, dependencies first (see PACKAGE SOURCES).
+      SourcePackages: SourcePackage list }
 
 [<Literal>]
 let private Configuration = "Debug"
@@ -70,6 +233,7 @@ let private runMsbuild (projectPath: string) =
               "-getItem:ReferencePath"
               "-getProperty:TargetPath"
               "-getProperty:OutputType"
+              "-getProperty:ProjectAssetsFile"
               "-getResultOutputFile:" + resultFile
               "-p:Configuration=" + Configuration
               "-p:TargetFramework=" + TargetFramework
@@ -166,8 +330,15 @@ let resolve (projectPath: string) : ResolvedProject =
         let sources, appEntryPoint =
             if isAppEntryPoint then allSources |> List.take (allSources.Length - 1), Some last
             else allSources, None
+        let assetsFile = property "ProjectAssetsFile"
+        let sourcePackages =
+            if String.IsNullOrWhiteSpace assetsFile || not (File.Exists assetsFile) then []
+            else
+                let packages, direct = restoredFromAssets assetsFile
+                sourcePackageClosure packages direct
         let resolved =
-            { ProjectPath = full
+            { SourcePackages = sourcePackages
+              ProjectPath = full
               TargetPath = (if String.IsNullOrWhiteSpace targetPath then "" else Path.GetFullPath targetPath)
               Sources = sources
               AppEntryPoint = appEntryPoint
@@ -193,8 +364,11 @@ let corpusReferences () : string list =
         |> Seq.map (fun p -> p.TargetPath)
         |> Seq.filter (String.IsNullOrWhiteSpace >> not)
         |> fun xs -> HashSet<string>(xs, StringComparer.OrdinalIgnoreCase)
+    let fromSourcePackage (r: string) =
+        sourcePackageDirectories
+        |> Seq.exists (fun dir -> r.StartsWith(dir.TrimEnd(Path.DirectorySeparatorChar) + string Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase))
     inputProjects
     |> Seq.collect (fun p -> p.References)
-    |> Seq.filter (fun r -> not (selfOutputs.Contains r))
+    |> Seq.filter (fun r -> not (selfOutputs.Contains r) && not (fromSourcePackage r))
     |> Seq.distinctBy (fun r -> r.ToLowerInvariant())
     |> List.ofSeq

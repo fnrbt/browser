@@ -1235,7 +1235,7 @@ and tryLowerTypedFSharpPropertyGet (receiver: LoweredExpr) prop =
         None
 
 and arrayLengthRaw arrayExpr =
-    untagFromHiddenSlot "int64" (javaScriptInteropBuiltin "arr_len_smi" [arrayExpr])
+    untagFromHiddenSlot "int64" (call "fsharp_resize_array_len_smi" [arrayExpr])
 
 and fsharpResizeArrayLengthRaw arrayExpr =
     untagFromHiddenSlot "int64" (call "fsharp_resize_array_len_smi" [arrayExpr])
@@ -1486,7 +1486,9 @@ and lowerUcdResourceStreamRead (receiver: LoweredExpr) (target: LoweredExpr) (of
                 receiver.Expr,
                 HL.Let(
                     [positionId],
-                    fsharpPackedFieldGet stream 0L,
+                    // The position is a raw integer in a slot the collector does not trace: read
+                    // and written with the raw field access, never the reference one.
+                    compactRecordFieldGet (IntValue(W32, Signed)) true stream 0L,
                     HL.Let(
                         [remainingId],
                         positiveRemaining,
@@ -1499,7 +1501,7 @@ and lowerUcdResourceStreamRead (receiver: LoweredExpr) (target: LoweredExpr) (of
                             emitIgnored
                                 (call "fsharp_ucd_copy_to_byte_array" [target.Expr; targetOffset; position; actual])
                                 (emitIgnored
-                                    (fsharpPackedFieldSet stream 0L (HL.Op(IAdd W64, [position; actual])))
+                                    (compactRecordFieldSet (IntValue(W32, Signed)) stream 0L (HL.Op(IAdd W64, [position; actual])))
                                     actual)))))
         Shape = int32Shape
     }

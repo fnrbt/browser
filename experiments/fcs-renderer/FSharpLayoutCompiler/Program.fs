@@ -438,7 +438,15 @@ let private expandFSharpInputPaths paths =
         let fullPath = Path.GetFullPath path
         if seenSources.Add fullPath then
             expanded.Add fullPath
-    let rec expandPath path =
+    let addSourcePackages (pkgs: ProjectResolve.SourcePackage list) =
+        ProjectResolve.recordSourcePackages pkgs
+        for pkg in pkgs do
+            for source in pkg.Sources do
+                addSource source
+    let rec expandPath (path: string) =
+        if path.StartsWith("package:", StringComparison.Ordinal) then
+            addSourcePackages (ProjectResolve.sourcePackagesOf (path.Substring 8))
+        else
         let fullPath = Path.GetFullPath path
         if fullPath.EndsWith(".fsproj", StringComparison.OrdinalIgnoreCase) then
             expandProject fullPath
@@ -467,6 +475,7 @@ let private expandFSharpInputPaths paths =
             // typed front-end needs; see ProjectResolve.
             let resolved = ProjectResolve.resolve fullProjectPath
             ProjectResolve.recordInputProject resolved
+            addSourcePackages resolved.SourcePackages
             for source in resolved.Sources do
                 addSource source
     paths |> List.iter expandPath
@@ -2327,6 +2336,7 @@ let private benchmarkDotnetLayoutComponent componentName iterations =
         | "stopwatch" -> Browser.FSharpCollectionsBench.stopwatchBench
         | "record-named-domnode" -> Browser.FSharpCollectionsBench.recordNamedDomNodeBench
         | "render-surface" -> Browser.FSharpCollectionsBench.renderSurfaceBench
+        | "string-overloads" -> Browser.FSharpCollectionsBench.stringOverloadsBench
         | "eq-record" -> Browser.FSharpExactBench.eqRecordBench
         | "eq-union" -> Browser.FSharpExactBench.eqUnionBench
         | "eq-collections" -> Browser.FSharpExactBench.eqCollectionsBench
