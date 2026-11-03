@@ -443,6 +443,136 @@ let private testCreatedElementDomSurfaceOnly () =
         value = expected, sprintf "expected %s, got %s" expected value
     )
 
+// <img> load / error: fixtures copied next to the binary (app/assets/test-images).
+let private testImageUrl (name: string) =
+    "file://" + System.IO.Path.Combine(System.AppContext.BaseDirectory, "test-images", name)
+
+let private withImageDecoder (f: unit -> bool * string) =
+    let oldSyncMode = Browser.ImageLoader.syncMode
+    try
+        Browser.ImageLoader.syncMode <- false
+        Platform.ImageDecode.init ignore
+        f ()
+    finally
+        Browser.ImageLoader.syncMode <- oldSyncMode
+
+let private testImageLoadAndErrorEventsOnly () =
+    test "img fires load for a JPEG and error for AVIF (attr handler)" (fun () ->
+        withImageDecoder (fun () ->
+            resetBrowserTestReports()
+            let html = """<html><body>
+            <img id="good" src="__JPG__">
+            <img id="avif" src="__AVIF__" alt="kimono" onerror="window.__attrErr = (window.__attrErr || 0) + 1; window.__attrInfo = String(this === document.getElementById('avif')) + ':' + event.type">
+            <picture><source srcset="__AVIF__" type="image/avif"><img id="pic" src="__JPG__"></picture>
+            <script>
+            var seen = {};
+            var bubbled = 0;
+            document.addEventListener('load', function() { bubbled++; });
+            document.addEventListener('error', function() { bubbled++; });
+            ['good', 'avif', 'pic'].forEach(function(id) {
+              var el = document.getElementById(id);
+              el.addEventListener('load', function(ev) { seen[id] = (seen[id] ? seen[id] + ',' : '') + 'load:' + ev.bubbles; check(); });
+              el.addEventListener('error', function(ev) { seen[id] = (seen[id] ? seen[id] + ',' : '') + 'error:' + ev.bubbles; check(); });
+            });
+            var done = false;
+            function report() {
+              if (done) return;
+              done = true;
+              var g = document.getElementById('good'), a = document.getElementById('avif'), p = document.getElementById('pic');
+              var value = [
+                seen.good, g.complete, g.naturalWidth, g.naturalHeight,
+                seen.avif, a.complete, a.naturalWidth, a.naturalHeight, window.__attrErr, window.__attrInfo,
+                seen.pic, p.complete, p.naturalWidth, bubbled, g instanceof HTMLImageElement
+              ].join('|');
+              var expected = 'load:false|true|480|360|error:false|true|0|0|1|true:error|load:false|true|480|0|true';
+              __browserTestReport(4100, value === expected, 'expected ' + expected + ', got ' + value);
+            }
+            function check() { if (seen.good && seen.avif && seen.pic) setTimeout(report, 50); }
+            setTimeout(report, 4000);
+            </script></body></html>"""
+                        .Replace("__JPG__", testImageUrl "thumb-480x360.jpg")
+                        .Replace("__AVIF__", testImageUrl "kimono.avif")
+            let state = TestHelpers.createTestBrowserWithUrl 400 300 "https://example.test/img-events" html
+            let tab = TestHelpers.getActiveTab state
+            waitForTestReport tab 4100 6000)
+    )
+
+let private testScriptImageLoadStateOnly () =
+    test "img via new Image(): complete, size, decode(), re-arm" (fun () ->
+        withImageDecoder (fun () ->
+            resetBrowserTestReports()
+            let html = """<html><body><script>
+            var log = [];
+            var img = new Image();
+            var initial = [img.tagName, img.complete, img.naturalWidth, img.isConnected].join(',');
+            var loads = 0;
+            img.onload = function(ev) {
+              loads++;
+              log.push('load' + loads + ':' + img.complete + ':' + img.naturalWidth + 'x' + img.naturalHeight);
+              if (loads === 1) {
+                img.src = '__JPG__?second';
+                log.push('rearmed:' + img.complete);
+              } else {
+                bad.src = '__AVIF__?script';
+                bad.decode().then(function() { log.push('bad-decoded'); finish(); },
+                                  function(e) { log.push('bad-rejected:' + (e && e.name)); finish(); });
+              }
+            };
+            img.onerror = function() { log.push('img-error'); finish(); };
+            img.src = '__JPG__?first';
+            var pending = [img.complete, img.naturalWidth].join(',');
+            var decoded = img.decode().then(function() { log.push('decode-resolved'); });
+            var bad = document.createElement('img');
+            bad.addEventListener('error', function(ev) { log.push('bad-error:' + bad.complete + ':' + bad.naturalWidth); });
+            var done = false;
+            function finish() {
+              if (done) return;
+              done = true;
+              setTimeout(function() {
+                var value = initial + '|' + pending + '|' + log.join(',');
+                var expected = 'IMG,true,0,false|false,0|load1:true:480x360,rearmed:false,decode-resolved,load2:true:480x360,bad-error:true:0,bad-rejected:EncodingError';
+                __browserTestReport(4101, value === expected, 'expected ' + expected + ', got ' + value);
+              }, 50);
+            }
+            setTimeout(function() { log.push('timeout'); finish(); }, 4000);
+            </script></body></html>"""
+                        .Replace("__JPG__", testImageUrl "thumb-480x360.jpg")
+                        .Replace("__AVIF__", testImageUrl "kimono.avif")
+            let state = TestHelpers.createTestBrowserWithUrl 400 300 "https://example.test/img-script" html
+            let tab = TestHelpers.getActiveTab state
+            waitForTestReport tab 4101 6000)
+    )
+
+let private testImageHttpNotFoundErrorOnly () =
+    test "img fires error for an HTTP 404" (fun () ->
+        withImageDecoder (fun () ->
+            resetBrowserTestReports()
+            withOneShotHttpNotFound (fun missingUrl ->
+                let html = """<html><body><script>
+                var log = [];
+                var img = document.createElement('img');
+                img.addEventListener('load', function() { log.push('load'); report(); });
+                img.onerror = function(ev) { log.push('error:' + ev.type + ':' + img.complete + ':' + img.naturalWidth); report(); };
+                img.src = '__MISSING__';
+                document.body.appendChild(img);
+                var pending = String(img.complete);
+                var done = false;
+                function report() {
+                  if (done) return;
+                  done = true;
+                  setTimeout(function() {
+                    var value = pending + '|' + log.join(',');
+                    var expected = 'false|error:error:true:0';
+                    __browserTestReport(4102, value === expected, 'expected ' + expected + ', got ' + value);
+                  }, 50);
+                }
+                setTimeout(function() { log.push('timeout'); report(); }, 4000);
+                </script></body></html>""".Replace("__MISSING__", missingUrl.Replace("missing.js", "missing.png"))
+                let state = TestHelpers.createTestBrowserWithUrl 400 300 "https://example.test/img-404" html
+                let tab = TestHelpers.getActiveTab state
+                waitForTestReport tab 4102 6000))
+    )
+
 let private testElementInterfacesAreDistinct () =
     test "DOM element interfaces are distinct: <head> is not an HTMLIFrameElement" (fun () ->
         // BBC (webpack style-loader): insert: document.querySelector("head"), then
@@ -9912,6 +10042,12 @@ let runAll () =
     testAdblockShouldFetchResource()
     testAdblockParsesFilterString()
     testElementInterfacesAreDistinct()
+
+    printfn ""
+    printfn "--- Images ---"
+    testImageLoadAndErrorEventsOnly()
+    testScriptImageLoadStateOnly()
+    testImageHttpNotFoundErrorOnly()
 
     // Summary
     let passed = results |> List.filter (fun r -> r.Passed) |> List.length

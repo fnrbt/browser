@@ -2030,6 +2030,50 @@ let private testGradientBarePercentageHint () =
         passed, sprintf "hintPreserved=%b midpointEmitted=%b" hintPreserved midpointEmitted
     )
 
+let private testBrokenImageAltAndPictureFallbackPaint () =
+    test "img: AVIF paints alt text, <picture> paints the img's JPEG" (fun () ->
+        let oldSyncMode = Browser.ImageLoader.syncMode
+        try
+            Browser.ImageLoader.syncMode <- true
+            Platform.ImageDecode.init ignore
+            let fixture name = "file://" + System.IO.Path.Combine(System.AppContext.BaseDirectory, "test-images", name)
+            let jpg = fixture "thumb-480x360.jpg"
+            let avif = fixture "kimono.avif"
+            let html =
+                sprintf """<html><head><style>body { margin: 0; } img { display: block; }</style></head><body>
+                    <img id="broken" src="%s" alt="kimono" width="120" height="40">
+                    <picture><source srcset="%s" type="image/avif"><img id="pic" src="%s" width="48" height="36"></picture>
+                    </body></html>""" avif avif jpg
+            let dom = Browser.HtmlParser.parse html
+            let factory = Browser.MutableDom.createFactory()
+            let mutableRoot = Browser.MutableDom.fromDomNode factory dom
+            let styleCss = Browser.IframeLoader.extractStyleText dom |> String.concat "\n"
+            let defaultCss = "body { font-family: sans-serif; font-size: 16px; color: black; background: white; }"
+            let stylesheet = Browser.CssParser.parse (defaultCss + "\n" + styleCss)
+            Browser.Interactive.clearRegistry()
+            Browser.Interactive.registerNode mutableRoot
+            let stats = Browser.IncrementalLayout.createStats()
+            let (layoutBox, _) =
+                Browser.IncrementalLayout.layoutIncremental
+                    mutableRoot 400.0 Map.empty stylesheet Browser.Units.Context.defaults Map.empty stats None None None [] [] [] []
+            let ops = Browser.Paint.paint layoutBox
+            let altPainted =
+                ops |> List.exists (function
+                    | Browser.DrawOp.FillText (text, _, _) -> text.Contains "kimono"
+                    | Browser.DrawOp.DrawGlyphs (_, _, _, _, _, _, text) -> text.Contains "kimono"
+                    | _ -> false)
+            let jpegPainted =
+                ops |> List.exists (function
+                    | Browser.DrawOp.DrawImage (_, _, w, h, fb) -> fb.W = 480 && fb.H = 360 && abs (w - 48.0) < 0.5 && abs (h - 36.0) < 0.5
+                    | _ -> false)
+            let images = ops |> List.filter (function Browser.DrawOp.DrawImage _ -> true | _ -> false) |> List.length
+            let avifResult = match Browser.ImageLoader.loadImage avif with Ok _ -> "ok" | Error e -> e
+            (altPainted && jpegPainted && images = 1 && avifResult = "unsupported format: avif"),
+            sprintf "altPainted=%b jpegPainted=%b images=%d avif=%s" altPainted jpegPainted images avifResult
+        finally
+            Browser.ImageLoader.syncMode <- oldSyncMode
+    )
+
 let private testBackgroundMixedUrlGradientLayerOrder () =
     test "background mixed url/gradient layers keep source order" (fun () ->
         let oldSyncMode = Browser.ImageLoader.syncMode
@@ -8348,6 +8392,7 @@ let runAll () =
     testBackgroundShorthandMultiLayerBoxes()
     testGradientBarePercentageHint()
     testBackgroundMixedUrlGradientLayerOrder()
+    testBrokenImageAltAndPictureFallbackPaint()
     testBackgroundPositionEdgeOffsets()
     testBackgroundSizePercentResolvesAgainstOrigin()
     testBackgroundRepeatSpaceRound()
