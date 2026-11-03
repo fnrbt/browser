@@ -2077,9 +2077,21 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
                         objectFitRect (defaultArg style.ObjectFit Style.ObjFill) imgW imgH contentX contentY contentW contentH
 
                     ops.Add(DrawImage(renderX, renderY, renderW, renderH, bitmap))
-                | Error err ->
-                    printfn "Image load failed: %s" err
+                | Error "loading" ->
                     drawPlaceholder ops contentX contentY contentW contentH
+                | Error _ ->
+                    // A broken image (undecodable, unsupported format such as AVIF,
+                    // failed download): the outline and the alt text, clipped to the box.
+                    drawPlaceholder ops contentX contentY contentW contentH
+                    match box.attrs.TryFind "alt" with
+                    | Some alt when alt.Trim() <> "" && contentW > 2.0 && contentH > 2.0 ->
+                        let metrics = Browser.FontCache.metricsForStyle style
+                        ops.Add(SaveClip(contentX, contentY, contentW, contentH))
+                        ops.Add(SetFillColor style.Color)
+                        emitShapedText ops (alt.Trim()) (contentX + 2.0) (contentY + 2.0 + metrics.Ascender)
+                            style.FontFamily style.FontSize (fontWeightToInt style.FontWeight) (fontStyleToItalic style.FontStyle) 0.0
+                        ops.Add(RestoreClip)
+                    | _ -> ()
             | None ->
                 drawPlaceholder ops x y box.width box.height
 
