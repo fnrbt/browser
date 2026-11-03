@@ -14,6 +14,11 @@ let private cache = ImageCache()
 /// When true, loadImage blocks until the image is decoded (for headless rendering)
 let mutable syncMode = false
 
+/// Called (from a background thread) with the URL when a background load ends
+/// without a decode, e.g. a failed download: loadImage now gives the final result.
+/// Completed decodes are reported by Platform.ImageDecode's decoded listener.
+let mutable onLoadSettled : string -> unit = ignore
+
 let private maxDecodeDim = 4096
 let private httpLoadsInFlight = ConcurrentDictionary<string, byte>()
 
@@ -81,6 +86,7 @@ let private startHttpLoad (url: string) =
                         logStage "fetch"
                         if String.IsNullOrEmpty(filePath) then
                             cache.[url] <- Error "download failed"
+                            onLoadSettled url
                         else
                             if requestDecodeWhenSlotAvailable url filePath then
                                 logStage "decodeQueued"
@@ -88,9 +94,11 @@ let private startHttpLoad (url: string) =
                                 let mutable removed = Unchecked.defaultof<Result<Framebuffer, string>>
                                 cache.TryRemove(url, &removed) |> ignore
                                 eprintfn "[image-decode] no slot available for %s" (trimUrlForLog url)
+                                onLoadSettled url
                     with ex ->
                         cache.[url] <- Error (sprintf "download failed: %s" ex.Message)
                         logStage "failed"
+                        onLoadSettled url
                 finally
                     let mutable ignored = 0uy
                     httpLoadsInFlight.TryRemove(url, &ignored) |> ignore)

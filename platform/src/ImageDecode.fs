@@ -28,6 +28,7 @@ let private cache = ConcurrentDictionary<string, Result<Framebuffer, string>>()
 let private pending = ConcurrentDictionary<string, byte>()
 let private queue = new BlockingCollection<Request>(ConcurrentQueue<Request>())
 let mutable private onReady: unit -> unit = ignore
+let mutable private onDecoded: string -> unit = ignore
 let mutable private started = 0
 
 let private describe (e: DecodeError) =
@@ -81,6 +82,7 @@ let private worker () =
         cache.[req.Url] <- result
         let mutable ignored = 0uy
         pending.TryRemove(req.Url, &ignored) |> ignore
+        try onDecoded req.Url with ex -> eprintfn "[image-decode] onDecoded failed: %s" ex.Message
         try onReady () with ex -> eprintfn "[image-decode] onImageReady failed: %s" ex.Message
 
 /// Start the decode workers. Call once at startup. onImageReady is called from a
@@ -94,6 +96,10 @@ let init (onImageReady: unit -> unit) =
             t.IsBackground <- true
             t.Name <- sprintf "image-decode-%d" i
             t.Start()
+
+/// Called from a decode worker with the request URL each time a decode completes
+/// (result in the cache, Ok or Error). One listener: the image-element load tracker.
+let setDecodedListener (listener: string -> unit) = onDecoded <- listener
 
 /// Start an async decode. Returns immediately.
 /// `fit`: 0=fill 1=contain 2=cover 3=none 4=scale_down. cropX/cropY are accepted for
