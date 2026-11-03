@@ -1191,6 +1191,16 @@ let private stringCompareFn () : Ident.Ident =
                                             HL.Let([ caId ], lowerStringCharCodeAtValue a (intLit 0L),
                                                 HL.IfRawBool(rawNonZero ca, ca, HL.Op(ISub W64, [ lenA; lenB ]))),
                                             HL.Op(ISub W64, [ lenA; lenB ])))))))))
+        // A null string sorts before every string (String.CompareOrdinal): -1 or 1, and 0 for
+        // two nulls. The length reads above must not see one.
+        let body =
+            HL.IfRawBool(
+                rawSame a b,
+                intLit 0L,
+                HL.IfRawBool(
+                    rawSame a dwJsNullLit,
+                    intLit -1L,
+                    HL.IfRawBool(rawSame b dwJsNullLit, intLit 1L, body)))
         structural.Defs.Add(id, HL.Params.plain [ aId; bId ], None, body)
         id
 
