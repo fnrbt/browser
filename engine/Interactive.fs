@@ -70,7 +70,7 @@ let rec hitTestText (x: float) (y: float) (box: MLayoutBox) (absX: float) (absY:
                 match box.text with
                 | Some text ->
                     let relativeX = x - boxX
-                    let glyphs : Browser.FontCache.GlyphPosition[] = Browser.FontCache.glyphsForStyle box.style text
+                    let glyphs : Browser.PaintHost.GlyphPosition[] = Browser.PaintHost.glyphsForStyle box.style text
                     let letterSpacing = box.style.LetterSpacing |> Option.defaultValue 0.0
                     // Find which character the click falls on using glyph positions
                     let mutable charOffset = text.Length

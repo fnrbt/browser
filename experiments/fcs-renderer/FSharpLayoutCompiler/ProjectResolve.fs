@@ -114,7 +114,9 @@ let private sourcePackageClosure (packages: IDictionary<string, RestoredPackage>
     let rec visit (id: string) =
         match packages.TryGetValue id with
         | true, pkg when isVmSourcePackage id pkg.Directory && pinned.Contains id && visited.Add id ->
-            eprintfn "[project-resolve] %s is referenced as its assembly: a package referenced as an assembly depends on it" id
+            // A safety net, not a configuration: the VM corpus should not reference a package that
+            // only ships an assembly and depends on the text stack (engine/Engine.fsproj does not).
+            eprintfn "[project-resolve] warning: %s ships sources but is referenced as its assembly: a package of this compilation that ships no sources depends on it (its types would differ from the source build's)" id
         | true, pkg when isVmSourcePackage id pkg.Directory && visited.Add id ->
             for dep in pkg.Dependencies do visit dep
             result.Add { Id = id; Directory = pkg.Directory; Sources = packageCompileItems pkg.Directory }

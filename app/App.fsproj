@@ -52,6 +52,7 @@
     <PackageReference Include="Rbt.Wisp" Version="0.1.1" />
     <ProjectReference Include="../platform/Platform.fsproj" />
     <ProjectReference Include="../engine/Engine.fsproj" />
+    <ProjectReference Include="../engine/host/Engine.Host.fsproj" />
     <PackageReference Include="Sfu.Signaling" Version="0.1.1" />
   </ItemGroup>
   <!-- The runtime snapshot ships next to the binaries: the JS runtime and the browser's

@@ -352,5 +352,12 @@ let stringOverloadsBench (iterations: int) : int64 =
         sum <- mix sum (int64 sorted.Count + (if sorted.Contains 2 then 13L else 0L))
         let part = Text.StringBuilder()
         part.Append("abcdef", 2, 3) |> ignore
+        // .NET's text of a double: fixed from 1e-4 to below 1e17, the exponent form ("1E-07",
+        // "1.5E+20") outside, -0 kept; the same through string, ToString() and ToString(invariant).
+        for x in [ float i * 1.5; 1e20 * float i * 1.5; -0.25 / float i; 1e-7; 1e-6 * float i; 0.00012; 1e15 * float i
+                   123456789012345.0; 1e16; 1e17; 123456789012345678.0; 0.0001; 1e-5 * float i
+                   -0.0; 0.0; nan; infinity; -infinity; 5e-324; 1.7976931348623157e308 ] do
+            let text = x.ToString(Globalization.CultureInfo.InvariantCulture) + "|" + string x + "|" + x.ToString()
+            for c in text do sum <- mix sum (int64 c)
         sum <- mix sum (int64 (part.ToString()).[0] + int64 ("x-LIGHT-dark(".IndexOf("light-", 1, StringComparison.OrdinalIgnoreCase)))
     sum + int64 d.Count * 1000L

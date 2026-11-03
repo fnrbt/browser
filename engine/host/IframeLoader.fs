@@ -3,11 +3,8 @@ module Browser.IframeLoader
 
 open System.Collections.Concurrent
 
-/// Result of loading an iframe document
-type IframeDocument = {
-    Dom: Dom.Node
-    Css: string
-}
+/// Result of loading an iframe document (defined on the VM side, where paint reads it)
+type IframeDocument = Browser.PaintHost.IframeDocument
 
 type IframeCache = ConcurrentDictionary<string, Result<IframeDocument, string>>
 
