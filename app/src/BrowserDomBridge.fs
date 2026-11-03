@@ -4850,6 +4850,35 @@ let private envInt64 (name: string) (defaultValue: int64) =
         | true, value -> value
         | _ -> defaultValue
 
+// Event handler content attributes (`<img onerror="...">`, `onclick`, ...) of the parsed
+// document. There is no runtime compilation of source text (the Function constructor is
+// inert), so each one is compiled as a small page script that sets the element's handler
+// property to function (event) { <attribute text> } before the page's own scripts run. The
+// element is found by the attribute selector and its index in document order; its wrapper is
+// kept in a global array so the property stays on it. Attributes set later (setAttribute,
+// innerHTML) are not compiled.
+let private inlineHandlerAttributeScripts (root: Browser.MutableDom.DomNode) : string list =
+    let counts = Dictionary<string, int>(StringComparer.Ordinal)
+    let scripts = ResizeArray<string>()
+    let isHandlerName (name: string) =
+        name.Length > 2 && name.StartsWith("on", StringComparison.Ordinal)
+        && name |> Seq.forall (fun c -> c >= 'a' && c <= 'z')
+    let rec walk (node: Browser.MutableDom.DomNode) =
+        match node.kind with
+        | Browser.MutableDom.ElementNode(_, attrs, _, _) ->
+            for KeyValue(name, value) in attrs do
+                if isHandlerName name then
+                    let index = match counts.TryGetValue name with | true, n -> n | _ -> 0
+                    counts.[name] <- index + 1
+                    if scripts.Count < 256 && not (String.IsNullOrWhiteSpace value) then
+                        scripts.Add(
+                            sprintf "(function(){var e=document.querySelectorAll('[%s]')[%d];if(e){e.%s=function(event){\n%s\n};(window.__browserInlineHandlerTargets||(window.__browserInlineHandlerTargets=[])).push(e);}})();"
+                                name index name value)
+        | _ -> ()
+        for child in node.children do walk child
+    walk root
+    List.ofSeq scripts
+
 let applyInlineScripts
     (mutableRoot: Browser.MutableDom.DomNode)
     (scripts: (string * bool * string * string) list)
@@ -5150,6 +5179,9 @@ let applyInlineScripts
             let mutable jsShapeCompileDelta = 0L
             let mutable jsShapeExecDelta = 0L
             let mutable jsShapeTransitionDelta = 0L
+            for handlerScript in inlineHandlerAttributeScripts mutableRoot do
+                try Js.Program.runPageScriptForEffectsTimed handlerScript |> ignore
+                with ex -> eprintfn "[inline-handler] compile/run failed: %s" ex.Message
             for i, (script, isModule, sourceUrl, scriptAttrs) in scripts |> List.indexed do
                 let mutable restoreBuiltinPerfEnabled : bool option = None
                 let restoreBuiltinPerf () =
