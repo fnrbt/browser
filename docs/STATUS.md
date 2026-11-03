@@ -41,6 +41,8 @@ wherever they differ. The collector measurement, FCS text throughput and the FCS
    After image-fsharp: the browser's platform/ duplicates Rbt.Widgets.Platform's windowing (X11/Wayland window and
    client, ShmBuffer; near-identical): take windowing from the package, keep only browser-specific media/WebRTC here.
    Then the heap-layout audit and unification (docs/HEAP-LAYOUTS.md, one layout per purpose).
+   Rendering gap found by the image work: `<picture>` and `srcset`/`sizes` are not implemented (the `<img src>` is
+   always used), so responsive images never pick a source and AVIF-first pages work only by accident.
 1. GC: generational collector merged (e375b126), raw-data payloads (5b01dcc6). Next: incremental or idle full collection.
    Found and not fixed (all also on master before the gap work):
    - stress 2048: `function-length-with-defaults-and-rest` and `Map backed module registration stores derived class
