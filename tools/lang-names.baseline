@@ -10,9 +10,9 @@ compiler/IR/CpsConvert.fs 0 22
 compiler/IR/CpsEmit.fs 0 58
 compiler/IR/CpsOptimize.fs 0 234
 compiler/IR/Dominators.fs 0 0
-compiler/IR/HLToCore.fs 33 77
-compiler/IR/HLUniquify.fs 6 27
-compiler/IR/HighLang.fs 121 112
+compiler/IR/HLToCore.fs 26 57
+compiler/IR/HLUniquify.fs 3 21
+compiler/IR/HighLang.fs 106 73
 compiler/IR/Ident.fs 0 0
 compiler/IR/Linearity.fs 0 70
 compiler/IR/LowIR.fs 3 41

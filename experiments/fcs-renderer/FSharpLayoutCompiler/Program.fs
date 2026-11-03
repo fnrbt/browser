@@ -4956,10 +4956,8 @@ let rec private exprContains predicate expr =
         || exprContains predicate body
     | HL.Lambda(_, _, body) ->
         exprContains predicate body
-    | HL.IfJsBool(cond, thn, els)
-    | HL.IfFSharpBool(cond, thn, els)
-    | HL.IfRawBool(cond, thn, els)
-    | HL.IfJsTruthy(cond, thn, els) ->
+    | HL.IfTaggedBool(cond, thn, els)
+    | HL.IfRawBool(cond, thn, els) ->
         exprContains predicate cond || exprContains predicate thn || exprContains predicate els
     | HL.Store(_, ptr, value)
     | HL.JsPropSet(ptr, _, value) ->
@@ -5019,8 +5017,8 @@ let sourceNot (value: bool) =
         let requireEntry entryName =
             let hl = buildHighLangEntry entryName []
             requireFSharpSemanticBoundary (sprintf "condition-entry:%s" entryName) hl.Main |> ignore
-            if not (exprContains (function HL.IfFSharpBool _ -> true | _ -> false) hl.Main) then
-                failwithf "%s should preserve F# bool condition semantics in HighLang" entryName
+            if not (exprContains (function HL.IfRawBool _ -> true | _ -> false) hl.Main) then
+                failwithf "%s should branch on its F# bool condition with IfRawBool in HighLang" entryName
         requireEntry "sourceIf"
         requireEntry "sourceAnd"
         requireEntry "sourceOr"
@@ -5312,10 +5310,8 @@ let private findHighLangFreeVar entryName targetName paths =
         | HL.Seq(left, right) ->
             scan path left
             scan path right
-        | HL.IfJsBool(cond, thn, els)
-        | HL.IfFSharpBool(cond, thn, els)
-        | HL.IfRawBool(cond, thn, els)
-        | HL.IfJsTruthy(cond, thn, els) ->
+        | HL.IfTaggedBool(cond, thn, els)
+        | HL.IfRawBool(cond, thn, els) ->
             scan path cond
             scan path thn
             scan path els
@@ -5398,10 +5394,8 @@ let private listHighLangFunctions entryName filter paths =
         | HL.Seq(left, right) ->
             scan path left
             scan path right
-        | HL.IfJsBool(cond, thn, els)
-        | HL.IfFSharpBool(cond, thn, els)
-        | HL.IfRawBool(cond, thn, els)
-        | HL.IfJsTruthy(cond, thn, els) ->
+        | HL.IfTaggedBool(cond, thn, els)
+        | HL.IfRawBool(cond, thn, els) ->
             scan path cond
             scan path thn
             scan path els

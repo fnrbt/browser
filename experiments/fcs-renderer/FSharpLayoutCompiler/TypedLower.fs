@@ -3263,7 +3263,7 @@ let private isPropertyGetter (mfv: FSharpMemberOrFunctionOrValue) =
 /// intLit / stringLit / the aggregate ctors / the GC-root-mask derivation all come from the
 /// SHARED LayoutEmit module, so the two front-ends cannot drift apart on them.
 let private unitLit = HL.Lit(HL.LInt 0L)
-let private fsharpBoolIf cond thn els = HL.IfFSharpBool(cond, thn, els)
+let private fsharpBoolIf cond thn els = HL.IfRawBool(cond, thn, els)
 let private fsharpBoolWhile cond body =
     HL.Loop(fsharpBoolIf cond (HL.Seq(body, HL.Continue 0)) (HL.Break(0, [])))
 
