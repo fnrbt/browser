@@ -51,7 +51,7 @@ Work status, open branches and the queue of known bugs: `docs/STATUS.md`.
   (TextEncoder & co, getComputedStyle property access, canvas 2D); 2 named-write IC counter tests.
 - JS runtime only: `-- --jsruntime-test` (434/436). Await: `-- --await-deferred-body-test` (16), `-- --await-behaviour-test` (23).
 - Suspension conformance (generators, async, finally, ordinary JS): `-- --suspend-conformance-test` — 862 cases checked against Node
-  (`tools/suspend-conformance-oracle.sh`). Baseline 2026-11-02: pass=818 xfail=44 skipped=0, exit 0, about 20 s. Cases of category
+  (`tools/suspend-conformance-oracle.sh`). Baseline 2026-11-03: pass=819 xfail=44 skipped=0, exit 0, about 20 s. Cases of category
   `gc-stress` run with a collection every 4 KB and poisoning in the ordinary gate; before each of them the gate releases the globals
   earlier cases created (every stress collection copies the whole live set). `JS_B4_SUSPEND_GC_STRESS=1` forces a collection at every
   suspend and resume. An xfail that starts passing fails the gate until its xfail mark is removed; see `docs/SUSPENSION-DESIGN.md`.
@@ -59,7 +59,7 @@ Work status, open branches and the queue of known bugs: `docs/STATUS.md`.
   has no entry, `JS_RUNTIME_IMAGE_STATS=1` prints the count at capture; a case must not add one).
 - Tiers: page JS and every `--jsruntime-test` test run on the baseline tier. The HL/CPS tier compiles the runtime (QuoteLang) and
   is exercised for JS only by `SUSPEND_TIER=hl -- --suspend-conformance-test` (each case proved HL-compiled from the compile log;
-  expectations in `HlTierExpectations`: pass=404 xfail=453 skipped=5, exit 0, about 60 s). Generators and async functions are
+  expectations in `HlTierExpectations`: pass=405 xfail=453 skipped=5, exit 0, about 60 s). Generators and async functions are
   baseline-only: the HL front-end rejects them ("suspendable function on HL tier: unsupported").
 - GC stress gate: `tools/gc-stress-gate.sh [interval]` (default 4096, about 5.5 minutes; 16384 about 2, 65536 about 1.5).
   It makes sure a runtime snapshot exists WITHOUT the knob, then runs the conformance gate (`SUSPEND_RESET=1`) and
