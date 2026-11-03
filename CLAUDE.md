@@ -46,7 +46,7 @@ Work status, open branches and the queue of known bugs: `docs/STATUS.md`.
 
 - Build: `dotnet build app/App.fsproj`
 - Run tests: `dotnet run --project app/App.fsproj -- --test` — runs every suite and prints a gate summary; exit 0 only when all pass.
-  Baseline as of 2026-11-02 (exit 1): sim 311/311, chrome 52/52, dom-fixture 10/13, storage 44/44, jsruntime 434/436.
+  Baseline as of 2026-11-03 (exit 1): sim 312/312, chrome 55/55, dom-fixture 10/13, storage 44/44, jsruntime 434/436.
   A change must not lower any of these. Known failures: 3 DOM fixtures for surface the thin DOM dropped
   (TextEncoder & co, getComputedStyle property access, canvas 2D); 2 named-write IC counter tests.
 - JS runtime only: `-- --jsruntime-test` (434/436). Await: `-- --await-deferred-body-test` (16), `-- --await-behaviour-test` (23).

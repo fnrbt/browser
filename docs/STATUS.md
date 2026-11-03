@@ -15,16 +15,13 @@ Unmerged branches, each with its next step (WIP commits say more in their messag
 |---|---|---|
 | `engine-vm-oracle` (browser-pkgs) | 0aee8a2e WIP | Oracle tooling done (`tools/engine-oracle-gate.sh`, page recorder; corpus in `~/Dev/engine-corpus`). Unbuilt change: 24 engine catch-alls let the VM's array-size error through (the CSS parser was silently dropping big stylesheets). Next: run `td/or/run3.sh` per the WIP message, fill allowlists, write the corpus hash manifest, isolate the Wikipedia stack overflow (223 KB CSS), then plan step 2 (script-free pages in the VM). Last run: sim 76/82 cases differ, lobste.rs 0 diffs, others differ. |
 | `fcs-unicode-char` (browser-fcs) | d5d3603c WIP | Unfinished, unbuilt: Char/String classification and case functions Unicode-correct in the typed front-end (cause of all 152 Wikipedia `--engine-diff` diffs). Next: finish, BMP-wide sweep rows vs .NET, audit LayoutIntrinsics.fs for ASCII shortcuts. Based on c05a98cf: rebase onto master first. |
-| (FCS, not started) | | `match s with "" -> ...` never matches in the VM (repro `emptyStringMatchBench`, kept out of the sweep table): most of the sim-suite oracle diffs. Wrong answer: priority with the Unicode fix. |
 | `fcs-js-sep-2` (branch only) | be5846cc | FCS/JS separation families 6 and 7 done, not verified or merged; plan for 8-19 in docs/FCS-JS-SEPARATION-AUDIT.md. ClosureConvert.fs is this stream's file. |
 | `gc-stress-2048` (browser-raw) | 04523810 WIP | Diagnostics only, do not merge. Repro `x2.js` fails at JS_GC_STRESS=1400; stale callee after one collection requested from `B_microtask_enqueue+0x369`. Next: run `pl.sh` with x2.js, disassemble the requesting call site. |
-| `image-fsharp` (browser-img) | 4768a7ac | Rbt.Image replaces the Zig decoders; `decoder/` deleted, video unsupported until VA-API. Needs Rbt.Widgets 0.2.5 (below), then verification in a clean worktree (include stress gates and the full sweep) and merge. |
 
-Package releases ready, in order (publish = tag push; confirm each on the feed before the next):
-1. Rbt.Image 0.1.0 is on the feed (the user added rbt-image's Forge ref-action policy, 2026-11-03).
-2. rbt-pdf branch `image-fsharp` (59bd55c): merge to master, tag v0.1.8 (Rbt.Pdf + Rbt.Pdf.Render on Rbt.Image, no native client).
-3. rbt-widgets branch `image-fsharp` (3f34b3f): merge, tag v0.2.5 (depends on Rbt.Pdf.Render 0.1.8; Platform's decoder copy removed).
-4. Browser `image-fsharp`: bump to Rbt.Widgets 0.2.5 (one line), build with `-p:RestoreNoHttpCache=true`.
+Merged 2026-11-03 after the handoff: `fcs-empty-string-match` (8096afba: the F# compiler lowers `match s with "" ->` to
+`s <> null && s.Length = 0`, and the typed front-end compared with null through str_eq; null strings in `=` and `compare`
+fixed too); `image-fsharp` (d7f780b7, on Rbt.Widgets 0.2.5 / Rbt.Pdf 0.1.8, both released). Open from the empty-string
+work: typed `compare` of two strings where one is a proper prefix gives the right sign but not .NET's exact value.
 
 Per-area detail lives in the documents named here; this file is the index and the queue.
 
