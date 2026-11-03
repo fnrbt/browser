@@ -49,7 +49,7 @@
     <Content Include="assets/test-images/*" Link="test-images/%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
   <ItemGroup>
-    <PackageReference Include="Rbt.Widgets" Version="0.2.4" />
+    <PackageReference Include="Rbt.Widgets" Version="0.2.5" />
     <PackageReference Include="Rbt.Renderer" Version="0.1.4" />
     <PackageReference Include="Rbt.Wisp" Version="0.1.1" />
     <ProjectReference Include="../platform/Platform.fsproj" />
