@@ -4505,7 +4505,9 @@ and private tryDocumentWorldNative (mfv: FSharpMemberOrFunctionOrValue) : string
     | Some ent when ent.IsFSharpModule && ent.DisplayName = "Native" ->
         match mfv.CompiledName with
         | "store64" | "dwIndexOf" | "dwSubstring" | "dwStringEquals" | "dwObjectStringEquals"
-        | "dwCreateElement" | "dwCreateTextNode" | "dwAppendChild" | "dwIsNull" as name -> Some name
+        | "dwCreateElement" | "dwCreateTextNode" | "dwAppendChild" | "dwIsNull"
+        | "hostBufferLength" | "hostBufferByte" | "hostBuilderBegin" | "hostBuilderCodeUnit"
+        | "hostBuilderCommit" as name -> Some name
         | _ -> None
     | _ -> None
 
@@ -4555,6 +4557,18 @@ and private lowerDocumentWorldNative env (e: FSharpExpr) (name: string) (args: F
                 IOr W64,
                 [ rawEq v (intLit (int64 Js.Value.Tagged.jsNull))
                   HL.Op(IOr W64, [ rawEq v (intLit (int64 Js.Value.Tagged.jsUndefined)); rawEq v (intLit 0L) ]) ]))
+    // The engine's VM entry points (engine/vm/VmEntry.fs) read their input from a host buffer chain
+    // and write their output into one: the host's buffer primitives (shared ABI; small integers in
+    // and out, tagged as JS Smis).
+    | "hostBufferLength", [ chain ] ->
+        dwUntagInt (sharedAbiBuiltin "browser_buffer_length" [ dwTaggedInt (int64Of chain) ])
+    | "hostBufferByte", [ chain; offset ] ->
+        dwUntagInt (sharedAbiBuiltin "browser_buffer_u8" [ dwTaggedInt (int64Of chain); dwTaggedInt (int64Of offset) ])
+    | "hostBuilderBegin", ([] | [ _ ]) -> dwUntagInt (sharedAbiBuiltin "browser_buffer_builder_begin" [])
+    | "hostBuilderCodeUnit", [ builder; codeUnit ] ->
+        dwUntagInt (sharedAbiBuiltin "browser_buffer_builder_code_unit" [ dwTaggedInt (int64Of builder); dwTaggedInt (int64Of codeUnit) ])
+    | "hostBuilderCommit", [ builder ] ->
+        dwUntagInt (sharedAbiBuiltin "browser_buffer_builder_commit" [ dwTaggedInt (int64Of builder) ])
     | _ -> unsupported (sprintf "Native.%s with %d argument(s)" name args.Length) e
 
 and private lowerNewRecord env (e: FSharpExpr) (ty: FSharpType) (args: FSharpExpr list) =
