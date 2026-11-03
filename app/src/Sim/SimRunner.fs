@@ -3,6 +3,7 @@ module App.Sim.SimRunner
 
 open Rbt.Renderer
 open Platform
+open Rbt.Widgets.Platform
 open App.Sim.SimWindow
 open App.Sim.ImageCompare
 

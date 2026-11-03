@@ -3,6 +3,7 @@ module App.Sim.SimWindow
 
 open Rbt.Renderer
 open Platform
+open Rbt.Widgets.Platform
 
 /// A headless window that renders to a framebuffer without a display server
 type SimWindow(width: int, height: int) =

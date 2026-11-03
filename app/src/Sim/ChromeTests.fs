@@ -3,6 +3,7 @@ module App.Sim.ChromeTests
 
 open Rbt.Renderer
 open Platform
+open Rbt.Widgets.Platform
 open App.Sim.SimWindow
 open App.Sim.ImageCompare
 open App.BrowserApp
