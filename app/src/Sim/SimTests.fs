@@ -5039,23 +5039,38 @@ let private testRealTableDeepInsideDoesNotTableTheAncestors () =
         | _ -> false, "boxes not found"
     )
 
+/// Layout under the real UA stylesheet (layoutFor puts its own defaults on body and has no UA
+/// sheet, so e.g. a <br> is not the inline element it is in a page).
+let private layoutWithUaSheet (html: string) (width: float) =
+    let dom = Browser.HtmlParser.parse html
+    let root = Browser.MutableDom.fromDomNode (Browser.MutableDom.createFactory()) dom
+    let css = Browser.UserAgentCss.css + "\n" + (Browser.IframeLoader.extractStyleText dom |> String.concat "\n")
+    let sheet = Browser.CssParser.parse css
+    let stats = Browser.IncrementalLayout.createStats()
+    let (box, _) =
+        Browser.IncrementalLayout.layoutIncremental
+            root width Map.empty sheet Browser.Units.Context.defaults Map.empty stats None
+            (Some (Browser.Cascade.indexStylesheet sheet)) (Some (Browser.Cascade.createStyleCache ())) [] [] [] []
+    box
+
 let private testInheritedEmFontSizeDoesNotCompound () =
     test "font-size: an inherited em / % size is the parent's absolute size, not re-resolved" (fun () ->
         // Wikipedia's title: .mw-body h1 { font-size: 1.8em } around <span><span>Flexbox</span></span>
         // drew at 16 * 1.8^4 = 168px: each span and the text re-resolved the inherited 1.8em.
         let html = """<html><head><style>body { margin: 0; font-size: 16px; } h1 { font-size: 1.8em; } .pct { font-size: 150%; }</style></head><body>
             <h1><span><span id="title">Flexbox</span></span></h1>
-            <div class="pct"><p><b id="pct">Flexbox</b></p></div>
+            <div class="pct"><p><b id="pct">Percent</b></p></div>
             </body></html>"""
         let root = layoutFor html 800.0
+        // By text: an inline element's text is flattened into the line, out of its element.
         let sizes = ResizeArray<string * float>()
-        let rec collect (owner: string option) (b: Browser.IncrementalLayout.MLayoutBox) =
-            let owner = match b.attrs.TryFind "id" with Some id -> Some id | None -> owner
-            match owner, b.text with
-            | Some id, Some t when t.Trim() <> "" -> sizes.Add((id, b.style.FontSize))
+        let rec collect (b: Browser.IncrementalLayout.MLayoutBox) =
+            match b.text with
+            | Some t when t.Trim() = "Flexbox" -> sizes.Add(("title", b.style.FontSize))
+            | Some t when t.Trim() = "Percent" -> sizes.Add(("pct", b.style.FontSize))
             | _ -> ()
-            for c in b.children do collect owner c
-        collect None root
+            for c in b.children do collect c
+        collect root
         let sizeOf id = sizes |> Seq.filter (fun (i, _) -> i = id) |> Seq.map snd |> List.ofSeq
         let ok (expected: float) (xs: float list) = not xs.IsEmpty && xs |> List.forall (fun s -> abs (s - expected) < 0.01)
         ok 28.8 (sizeOf "title") && ok 24.0 (sizeOf "pct"),
@@ -5461,6 +5476,253 @@ let private testGridColumnByLineName () =
             (ax = 20.0 && a.width = 100.0 && bx = 20.0 && b.width = 100.0 && by > ay
              && wx = 0.0 && w.width = 400.0 && wy > by),
             sprintf "a=(%.0f,%.0f %.0f) b=(%.0f,%.0f %.0f) w=(%.0f,%.0f %.0f)" ax ay a.width bx by b.width wx wy w.width
+        | _ -> false, "boxes not found"
+    )
+
+let private testAutoTableFitsTheAvailableWidth () =
+    test "table width:auto: fits the available width (inside its margins); a percentage column fills it" (fun () ->
+        // Wikipedia's citation notice: table.ambox { margin: 0 10% } with td.mbox-text { width: 100% }
+        // was as wide as its text on one line, past the page.
+        let long = String.replicate 40 "word "
+        let html =
+            sprintf """<html><head><style>body { margin: 0; font-family: sans-serif; font-size: 16px; }
+            .wrap { width: 500px; } table { margin: 0 10%%; border-spacing: 0; } td { padding: 0; }
+            </style></head><body><div class="wrap">
+            <table id="p"><tr><td style="width: 50px">i</td><td style="width: 100%%">%s</td></tr></table>
+            <table id="l"><tr><td>%s</td></tr></table>
+            <table id="s"><tr><td>short</td></tr></table></div></body></html>""" long long
+        let root = layoutFor html 1000.0
+        let rec find (id: string) (ox: float) (b: Browser.IncrementalLayout.MLayoutBox) : (float * Browser.IncrementalLayout.MLayoutBox) option =
+            let x = ox + b.x
+            if b.attrs.TryFind "id" = Some id then Some (x, b) else b.children |> List.tryPick (find id x)
+        match find "p" 0.0 root, find "l" 0.0 root, find "s" 0.0 root with
+        | Some (px, p), Some (lx, l), Some (_, sm) ->
+            (px = 50.0 && p.width = 400.0 && lx = 50.0 && l.width = 400.0 && sm.width < 100.0),
+            sprintf "percent=%.1f+%.1f long=%.1f+%.1f short=%.1f" px p.width lx l.width sm.width
+        | _ -> false, "boxes not found"
+    )
+
+let private testNoBreakSpaceInASpanIsNotCollapsible () =
+    test "a no-break space alone in a span gets no collapsible spaces around it" (fun () ->
+        // Wikipedia's dates: 23<span>&nbsp;</span>July<span>&nbsp;</span>2009 drew "23  July  2009".
+        let html = """<html><head><style>body { margin: 0; font-family: sans-serif; font-size: 16px; }</style></head>
+            <body><div id="d">23<span>&nbsp;</span>July<span>&nbsp;</span>2009</div></body></html>"""
+        let root = layoutFor html 400.0
+        let texts = ResizeArray<float * float * string>()
+        let rec walk (ox: float) (b: Browser.IncrementalLayout.MLayoutBox) =
+            let x = ox + b.x
+            match b.tag, b.text with
+            | "text", Some t when t <> "" -> texts.Add((x, b.width, t))
+            | _ -> ()
+            for c in b.children do walk x c
+        walk 0.0 root
+        let pieces = texts |> List.ofSeq
+        // Each piece starts where the previous one ends.
+        let touching = pieces |> List.pairwise |> List.forall (fun ((x1, w1, _), (x2, _, _)) -> abs (x2 - (x1 + w1)) < 0.6)
+        pieces.Length = 5 && touching, sprintf "%A" pieces
+    )
+
+let private testBrSurvivesTableCellRelayout () =
+    test "a <br> in a table cell still breaks after the cell is laid out at its column width" (fun () ->
+        // Wikipedia's infobox: Level 1<sup>[2]</sup><br>November 9, 2018 lost its break.
+        let html = """<html><head><style>body { margin: 0; font-family: sans-serif; font-size: 16px; }</style></head>
+            <body><table><tr><td>a</td><td id="c">Level 1<sup>[2]</sup><br>November 9, 2018</td></tr></table></body></html>"""
+        let root = layoutWithUaSheet html 600.0
+        let texts = ResizeArray<string * float>()
+        let rec walk (oy: float) (b: Browser.IncrementalLayout.MLayoutBox) =
+            let y = oy + b.y
+            match b.tag, b.text with
+            | "text", Some t when t.Trim() <> "" -> texts.Add((t.Trim(), y))
+            | _ -> ()
+            for c in b.children do walk y c
+        walk 0.0 root
+        let yOf (word: string) = texts |> Seq.tryFind (fun (t, _) -> t.StartsWith word) |> Option.map snd
+        match yOf "Level", yOf "November" with
+        | Some ly, Some ny -> ny > ly + 5.0, sprintf "Level y=%.1f November y=%.1f" ly ny
+        | _ -> false, sprintf "texts=%A" (List.ofSeq texts)
+    )
+
+let private testInlineElementWrapsAcrossLines () =
+    test "an inline element (span, link) flows across lines with the text around it" (fun () ->
+        // Wikipedia's citation notice: a plain span (border-radius is 0 on every element and was
+        // counted as decoration) was laid out as one box; text after it went below it.
+        let html = """<html><head><style>body { margin: 0; font-family: sans-serif; font-size: 16px; }</style></head>
+            <body><div id="d" style="width: 160px">aa <span><a>one two three four five six</a>.<br>x</span> bb</div></body></html>"""
+        let root = layoutFor html 400.0
+        let pieces = ResizeArray<string * float * float>()
+        let rec walk (ox: float) (oy: float) (b: Browser.IncrementalLayout.MLayoutBox) =
+            let x, y = ox + b.x, oy + b.y
+            match b.tag, b.text with
+            | "text", Some t when t.Trim() <> "" -> pieces.Add((t.Trim(), x, y))
+            | _ -> ()
+            for c in b.children do walk x y c
+        walk 0.0 0.0 root
+        let find (w: string) = pieces |> Seq.tryFind (fun (t, _, _) -> t = w || t.StartsWith (w + " "))
+        match find "aa", find "one", find "six", find "x", find "bb" with
+        | Some (_, _, aaY), Some (_, oneX, oneY), Some (_, _, sixY), Some (_, _, xY), Some (_, bbX, bbY) ->
+            // "one" follows "aa" on the first line; the link wraps; "bb" follows "x" on its line.
+            (oneY = aaY && oneX > 10.0 && sixY > oneY && xY > sixY && bbY = xY && bbX > 5.0),
+            sprintf "%A" (List.ofSeq pieces)
+        | _ -> false, sprintf "%A" (List.ofSeq pieces)
+    )
+
+let private testGridPlacedItemDoesNotMoveTheCursor () =
+    test "grid: an item with a definite row and column does not push an auto-row item to the next row" (fun () ->
+        // BBC's lead story: image at grid-row: 1, grid-column: 9/span 16; headline at 1/span 8 with an
+        // auto row went to row 2, under an empty column.
+        let html = """<html><head><style>body { margin: 0; }
+            .g { display: grid; grid-template-columns: repeat(4, 100px); width: 400px; }
+            </style></head><body><div class="g"><div id="img" style="grid-row: 1/span 1; grid-column: 3/span 2; height: 50px">img</div>
+            <div id="text" style="grid-column: 1/span 2">text</div></div></body></html>"""
+        let root = layoutFor html 800.0
+        let rec find (id: string) (oy: float) (b: Browser.IncrementalLayout.MLayoutBox) : (float * Browser.IncrementalLayout.MLayoutBox) option =
+            let y = oy + b.y
+            if b.attrs.TryFind "id" = Some id then Some (y, b) else b.children |> List.tryPick (find id y)
+        match find "img" 0.0 root, find "text" 0.0 root with
+        | Some (iy, _), Some (ty, t) -> (iy = ty && t.x = 0.0 && t.width = 200.0), sprintf "img y=%.1f text y=%.1f x=%.1f w=%.1f" iy ty t.x t.width
+        | _ -> false, "boxes not found"
+    )
+
+let private testGridEmptyAutoColumnIsEmpty () =
+    test "grid: an auto column with no items has no width" (fun () ->
+        // BBC's play-icon label: float: left; display: grid; grid-template-columns: auto auto with
+        // one item; the empty column was 100px and pushed the headline after it to the right.
+        let html = """<html><head><style>body { margin: 0; }
+            .f { float: left; display: grid; grid-template-columns: auto auto; }
+            </style></head><body><div class="f" id="f"><span style="display: block; width: 20px; height: 20px"></span></div>text</body></html>"""
+        let root = layoutFor html 800.0
+        let rec find (id: string) (b: Browser.IncrementalLayout.MLayoutBox) : Browser.IncrementalLayout.MLayoutBox option =
+            if b.attrs.TryFind "id" = Some id then Some b else b.children |> List.tryPick (find id)
+        match find "f" root with
+        | Some f -> f.width = 20.0, sprintf "float width=%.1f" f.width
+        | None -> false, "box not found"
+    )
+
+let private testClampedInlineBlockWrapsItsText () =
+    test "a shrink-to-fit box clamped to the available width wraps its text inside it" (fun () ->
+        // MDN's contents links: a { display: inline-block; padding: 0 8px } in a 240px column kept their
+        // text on one line, past the column, and were clipped.
+        let html = """<html><head><style>body { margin: 0; font-family: sans-serif; font-size: 16px; line-height: 20px; }</style></head>
+            <body><div style="width: 200px"><a id="a" style="display: inline-block; padding: 0 8px">Alignment, justification and distribution of free space between items</a></div>
+            <div style="width: 200px"><div id="f" style="float: left">Alignment, justification and distribution of free space between items</div></div></body></html>"""
+        let root = layoutFor html 800.0
+        let rec find (id: string) (ox: float) (b: Browser.IncrementalLayout.MLayoutBox) : (float * Browser.IncrementalLayout.MLayoutBox) option =
+            let x = ox + b.x
+            if b.attrs.TryFind "id" = Some id then Some (x, b) else b.children |> List.tryPick (find id x)
+        let rightmost (ox: float) (b: Browser.IncrementalLayout.MLayoutBox) =
+            let rec go (ox: float) (b: Browser.IncrementalLayout.MLayoutBox) : float =
+                let x = ox + b.x
+                let own = if b.tag = "text" && b.width > 0.0 then x + b.width else 0.0
+                b.children |> List.fold (fun m c -> max m (go x c)) own
+            go ox b
+        match find "a" 0.0 root, find "f" 0.0 root with
+        | Some (ax, a), Some (fx, f) ->
+            let aRight = rightmost (ax - a.x) a
+            let fRight = rightmost (fx - f.x) f
+            (a.width <= 200.0 && a.height > 40.0 && aRight <= 200.5 && f.width <= 200.0 && f.height > 40.0 && fRight <= 200.5),
+            sprintf "a w=%.1f h=%.1f right=%.1f; float w=%.1f h=%.1f right=%.1f" a.width a.height aRight f.width f.height fRight
+        | _ -> false, "boxes not found"
+    )
+
+let private testGridSpanningItemDoesNotGrowItsFirstRow () =
+    test "grid: an item spanning two rows grows only what they lack, not its first row" (fun () ->
+        // MDN: the contents column spans the header and body rows ("sidebar . header" / "sidebar . body");
+        // the header row became as tall as the contents list and left a gap above the article.
+        let html = """<html><head><style>body { margin: 0; }
+            .g { display: grid; grid-template-columns: 100px 200px; grid-template-areas: "side head" "side body"; }
+            .s { grid-area: side; height: 300px; } .h { grid-area: head; height: 20px; } .b { grid-area: body; height: 50px; }
+            </style></head><body><div class="g"><div class="s" id="s"></div><div class="h" id="h"></div><div class="b" id="b"></div></div></body></html>"""
+        let root = layoutFor html 800.0
+        let rec find (id: string) (oy: float) (b: Browser.IncrementalLayout.MLayoutBox) : float option =
+            let y = oy + b.y
+            if b.attrs.TryFind "id" = Some id then Some y else b.children |> List.tryPick (find id y)
+        match find "h" 0.0 root, find "b" 0.0 root with
+        | Some hy, Some by -> (by - hy = 20.0), sprintf "head y=%.1f body y=%.1f" hy by
+        | _ -> false, "boxes not found"
+    )
+
+let private testShorthandWithVarIsExpandedAfterSubstitution () =
+    test "a shorthand with var() is expanded after substitution (border: var(--w) solid var(--c))" (fun () ->
+        // GitHub's product frame: border: var(--brand-borderWidth-thin) solid var(--product-border-color)
+        // was split by position first; the width var landed in the colour and the frame drew dark.
+        let html = """<html><head><style>body { margin: 0; color: rgb(10, 10, 10); }
+            .b { --w: 2px; --c: rgb(0, 200, 0); border: var(--w) solid var(--c); height: 10px; }
+            .d { --bw: 1px; --gray2: #d1d9e0; --sub: var(--gray2); --pc: var(--sub); border: var(--bw) solid var(--pc); height: 10px; }
+            .m { --m: 7px; margin: var(--m); height: 10px; }
+            .x { border: var(--missing) solid red; height: 10px; }
+            </style></head><body><div class="b" id="b"></div><div class="d" id="d"></div><div class="m" id="m"></div><div class="x" id="x"></div></body></html>"""
+        let root = layoutFor html 400.0
+        let rec find (id: string) (b: Browser.IncrementalLayout.MLayoutBox) : Browser.IncrementalLayout.MLayoutBox option =
+            if b.attrs.TryFind "id" = Some id then Some b else b.children |> List.tryPick (find id)
+        let top id = find id root |> Option.map (fun b -> b.style.BoxModel.Border.Top)
+        let margin = find "m" root |> Option.map (fun b -> b.style.BoxModel.Margin)
+        match top "b", top "d", margin, top "x" with
+        | Some b, Some d, Some m, Some x ->
+            (b.Width = 2.0 && b.Color.G = 200uy && d.Width = 1.0 && d.Color.R = 0xd1uy && d.Color.B = 0xe0uy
+             && m.Top = 7.0 && m.Left = 7.0 && x.Width = 0.0),
+            sprintf "b=%A d=%A margin=%A missing=%A" b d m x
+        | _ -> false, "boxes not found"
+    )
+
+let private testBorderShorthandTakesAMathFunctionAsWidth () =
+    test "border shorthand: a math function is its width (border: max(1px, .0625rem) solid red)" (fun () ->
+        // GitHub's frame width is --brand-borderWidth-thin: max(1px, .0625rem); the border shorthand
+        // took only plain lengths, so the width was dropped and the frame had none.
+        let html = """<html><head><style>body { margin: 0; }
+            .a { border: max(1px, .0625rem) solid red; height: 10px; }
+            .b { border: calc(1px + 2px) dashed blue; height: 10px; }
+            .c { --t: max(1px, .0625rem); border: var(--t) solid red; height: 10px; }
+            </style></head><body><div class="a" id="a"></div><div class="b" id="b"></div><div class="c" id="c"></div></body></html>"""
+        let root = layoutFor html 400.0
+        let rec find (id: string) (b: Browser.IncrementalLayout.MLayoutBox) : Browser.IncrementalLayout.MLayoutBox option =
+            if b.attrs.TryFind "id" = Some id then Some b else b.children |> List.tryPick (find id)
+        let top id = find id root |> Option.map (fun b -> b.style.BoxModel.Border.Top)
+        match top "a", top "b", top "c" with
+        | Some a, Some b, Some c ->
+            (a.Width = 1.0 && a.Color.R = 255uy && b.Width = 3.0 && b.Color.B = 255uy && c.Width = 1.0),
+            sprintf "a=%A b=%A c=%A" a b c
+        | _ -> false, "boxes not found"
+    )
+
+let private testInlineCustomPropertyReferenceChains () =
+    test "a custom property set in a style attribute to var() substitutes as that reference" (fun () ->
+        // GitHub's frame: style="--product-border-color: var(--brand-color-border-subtle)" on the
+        // element, used by border: ... var(--product-border-color). The inline value is stored
+        // parsed (a Var), which substituted as "unset", and the frame drew in currentColor.
+        let html = """<html><head><style>:root { --g2: #d2d9d4; --subtle: var(--g2); }
+            body { margin: 0; color: rgb(10, 10, 10); }
+            .c { border: 1px solid var(--pc); height: 10px; }
+            .f { border: 1px solid var(--pc, red); height: 10px; }
+            </style></head><body><div style="--pc: var(--subtle)"><div class="c" id="a"></div></div>
+            <div class="c" id="b" style="--pc: var(--g2)"></div>
+            <div style="--pc: var(--nothing, rgb(0, 0, 200))"><div class="c" id="c"></div></div></body></html>"""
+        let root = layoutFor html 400.0
+        let rec find (id: string) (b: Browser.IncrementalLayout.MLayoutBox) : Browser.IncrementalLayout.MLayoutBox option =
+            if b.attrs.TryFind "id" = Some id then Some b else b.children |> List.tryPick (find id)
+        let color id = find id root |> Option.map (fun b -> b.style.BoxModel.Border.Top.Color)
+        match color "a", color "b", color "c" with
+        | Some a, Some b, Some c ->
+            (a.R = 0xd2uy && a.G = 0xd9uy && b.R = 0xd2uy && b.B = 0xd4uy && c.B = 200uy && c.R = 0uy),
+            sprintf "a=%A b=%A c=%A" a b c
+        | _ -> false, "boxes not found"
+    )
+
+let private testGridItemMarginsAreInItsRow () =
+    test "grid: an item's margins are part of its row (they do not collapse with the grid)" (fun () ->
+        // MDN: the body grid item starts with an h2 whose top margin collapses through the item; the
+        // grid ignored item margins and the heading sat on the paragraph above it.
+        let html = """<html><head><style>body { margin: 0; }
+            .g { display: grid; grid-template-columns: 200px; }
+            .a { height: 30px; margin: 20px 0; } .b { height: 10px; }
+            .c h2 { margin: 15px 0 0 0; height: 10px; font-size: 10px; }
+            </style></head><body><div class="g"><div class="a" id="a"></div><div class="b" id="b"></div><div class="c"><h2 id="h">x</h2></div></div></body></html>"""
+        let root = layoutFor html 800.0
+        let rec find (id: string) (oy: float) (b: Browser.IncrementalLayout.MLayoutBox) : (float * Browser.IncrementalLayout.MLayoutBox) option =
+            let y = oy + b.y
+            if b.attrs.TryFind "id" = Some id then Some (y, b) else b.children |> List.tryPick (find id y)
+        match find "a" 0.0 root, find "b" 0.0 root, find "h" 0.0 root with
+        | Some (ay, a), Some (by, _), Some (hy, _) ->
+            (ay = 20.0 && a.height = 30.0 && by = 70.0 && hy = 95.0), sprintf "a=%.1f+%.1f b=%.1f h=%.1f" ay a.height by hy
         | _ -> false, "boxes not found"
     )
 
@@ -8004,6 +8266,18 @@ let runAll () =
     testTemplateStylesDoNotApplyToTheDocument()
     testLinkedStylesheetMediaIsKept()
     testGridColumnByLineName()
+    testAutoTableFitsTheAvailableWidth()
+    testNoBreakSpaceInASpanIsNotCollapsible()
+    testBrSurvivesTableCellRelayout()
+    testInlineElementWrapsAcrossLines()
+    testGridPlacedItemDoesNotMoveTheCursor()
+    testGridEmptyAutoColumnIsEmpty()
+    testClampedInlineBlockWrapsItsText()
+    testGridSpanningItemDoesNotGrowItsFirstRow()
+    testShorthandWithVarIsExpandedAfterSubstitution()
+    testGridItemMarginsAreInItsRow()
+    testBorderShorthandTakesAMathFunctionAsWidth()
+    testInlineCustomPropertyReferenceChains()
     testRealTableDeepInsideDoesNotTableTheAncestors()
     testFlexFractionSizesShrinkToFitRow()
     testSvgTitleEndTagCloses()

@@ -583,6 +583,8 @@ let breakIntoLines (items: BreakItem<'p> list)
             if List.isEmpty currentLine then
                 lineAscent <- max lineAscent item.BrAscent
                 lineDescent <- max lineDescent (max 0.0 (item.BrDefaultHeight - item.BrAscent))
+            // The break's payload ends the line it breaks (zero size), so the line boxes keep it.
+            currentLine <- (item.Payload, currentX) :: currentLine
             finishLine ()
             pendingSpace <- 0.0
         else

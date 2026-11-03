@@ -3236,7 +3236,20 @@ let expandShorthand (decl: MatchedDecl) : MatchedDecl list =
             | None -> None
 
         let parseComponents (s: string) =
-            let parts = s.Split([|' '|], System.StringSplitOptions.RemoveEmptyEntries)
+            // Split at spaces outside parentheses: a colour from a custom property keeps its
+            // author's spacing (rgb(0, 200, 0)) and must stay one component.
+            let parts =
+                let result = ResizeArray<string>()
+                let sb = System.Text.StringBuilder()
+                let mutable depth = 0
+                for ch in s do
+                    if ch = '(' then depth <- depth + 1
+                    elif ch = ')' then depth <- depth - 1
+                    if (ch = ' ' || ch = '\t' || ch = '\n') && depth = 0 then
+                        if sb.Length > 0 then result.Add(sb.ToString()); sb.Clear() |> ignore
+                    else sb.Append(ch) |> ignore
+                if sb.Length > 0 then result.Add(sb.ToString())
+                result.ToArray()
             let mutable width = None
             let mutable style = None
             let mutable color = None
@@ -3247,6 +3260,10 @@ let expandShorthand (decl: MatchedDecl) : MatchedDecl list =
             let varParts = ResizeArray<string>()
             for part in parts do
                 if part.Contains("var(") then varParts.Add(part)
+                elif (let p = part.ToLowerInvariant()
+                      p.StartsWith("calc(") || p.StartsWith("min(") || p.StartsWith("max(") || p.StartsWith("clamp(")) then
+                    // A math function is a length: GitHub's frame border is max(1px, .0625rem) solid ...
+                    width <- Some (CssParser.parseValue part)
                 else
                     match parseLengthFromString part with
                     | Some len -> width <- Some len
@@ -3559,7 +3576,48 @@ let private leafShorthandLonghands (prop: string) : string list option =
                            "animation-play-state"; "animation-timeline"; "animation-range"]
     | _ -> None
 
+/// A shorthand whose value holds var() is expanded after substitution, per element (CSS Variables
+/// 3.2): each of its longhands holds this marker, the shorthand's name and its text, until
+/// resolvePendingShorthands. Split by position first, GitHub's border: var(--w) solid var(--c) put
+/// var(--w) in the border colour and drew a dark frame where the page has a light grey one.
+let pendingShorthandMarker = "\u0002pending-shorthand:"
+
+let rec private valueSourceText (v: Value) : string option =
+    match v with
+    | Keyword s -> Some s
+    | Var (name, None) -> Some ("var(" + name + ")")
+    | Var (name, Some fallback) -> valueSourceText fallback |> Option.map (fun fb -> "var(" + name + ", " + fb + ")")
+    | _ -> None
+
+/// The longhands a shorthand with var() is held for until substitution (background and animation
+/// keep their own handling).
+let private varShorthandLonghands (prop: string) : string list option =
+    let sides (suffix: string) = [ "border-top-" + suffix; "border-right-" + suffix; "border-bottom-" + suffix; "border-left-" + suffix ]
+    match prop with
+    | "border" -> Some (sides "width" @ sides "style" @ sides "color")
+    | "border-top" | "border-right" | "border-bottom" | "border-left" ->
+        Some [ prop + "-width"; prop + "-style"; prop + "-color" ]
+    | "border-width" -> Some (sides "width")
+    | "border-style" -> Some (sides "style")
+    | "border-color" -> Some (sides "color")
+    | "outline" -> Some [ "outline-width"; "outline-style"; "outline-color" ]
+    | "margin" -> Some [ "margin-top"; "margin-right"; "margin-bottom"; "margin-left" ]
+    | "padding" -> Some [ "padding-top"; "padding-right"; "padding-bottom"; "padding-left" ]
+    | "gap" -> Some [ "row-gap"; "column-gap" ]
+    | "flex" -> Some [ "flex-grow"; "flex-shrink"; "flex-basis" ]
+    | "flex-flow" -> Some [ "flex-direction"; "flex-wrap" ]
+    | "overflow" -> Some [ "overflow-x"; "overflow-y" ]
+    | "text-decoration" -> Some [ "text-decoration-line"; "text-decoration-style"; "text-decoration-color" ]
+    | "place-items" -> Some [ "align-items"; "justify-items" ]
+    | "place-content" -> Some [ "align-content"; "justify-content" ]
+    | "font" | "list-style" -> leafShorthandLonghands prop
+    | _ -> None
+
 let expandShorthandWithReset (decl: MatchedDecl) : MatchedDecl list =
+    match varShorthandLonghands decl.Property, valueSourceText decl.Value with
+    | Some longhands, Some text when text.Contains("var(") ->
+        longhands |> List.map (fun lh -> { decl with Property = lh; Value = Keyword (pendingShorthandMarker + decl.Property + "\u0003" + text) })
+    | _ ->
     let expanded = expandShorthand decl
     match leafShorthandLonghands decl.Property with
     // Only reset when expansion actually produced longhands (not the unparsed
@@ -4276,12 +4334,16 @@ let computeStyle (cascaded: Map<string, Value>) (parentStyle: Map<string, Value>
     computeStyleWithRegistrations Units.Context.defaults Map.empty cascaded parentStyle tagName elem
 
 /// Convert a CSS Value to its string representation for var() substitution
-let valueToString (v: Value) : string =
+let rec valueToString (v: Value) : string =
     match v with
     | Keyword s -> s
     | Length (n, u) -> sprintf "%g%s" n u
     | Color (r, g, b, a) -> if a < 255uy then sprintf "rgba(%d, %d, %d, %g)" r g b (float a / 255.0) else sprintf "rgb(%d, %d, %d)" r g b
-    | Var _ -> "unset"
+    // A custom property from a style attribute is stored parsed: `--c: var(--d)` is Var, and it
+    // substitutes as the reference it is, so the chain goes on (it was "unset": GitHub's frame
+    // border, var(--product-border-color) set inline to var(--brand-color-border-subtle), lost its colour).
+    | Var (name, None) -> "var(" + name + ")"
+    | Var (name, Some fallback) -> "var(" + name + ", " + valueToString fallback + ")"
     | _ -> ""
 
 /// What a var() with no value and no fallback substitutes: the value that holds it is invalid at
@@ -6800,6 +6862,50 @@ let valueToStyle (ctx: Units.Context) (computed: Map<string, Value>) : Style.Sty
             | _ -> None
     }
 
+/// The longhands of a shorthand that held var() (see pendingShorthandMarker): substitute the
+/// element's custom properties into the shorthand's text and expand it. A value that is invalid
+/// after substitution makes the longhand unset (inherited, or its initial value).
+let resolvePendingShorthands (parentComputed: Map<string, Value>) (computed: Map<string, Value>) : Map<string, Value> =
+    let pending =
+        computed |> Map.filter (fun _ v -> match v with Keyword s -> s.StartsWith(pendingShorthandMarker) | _ -> false)
+    if pending.IsEmpty then computed
+    else
+        let expansions = System.Collections.Generic.Dictionary<string, MatchedDecl list>()
+        let mutable result = computed
+        for KeyValue(prop, value) in pending do
+            let text = match value with Keyword s -> s.Substring(pendingShorthandMarker.Length) | _ -> ""
+            let sep = text.IndexOf('\u0003')
+            let shorthand, source = text.Substring(0, sep), text.Substring(sep + 1)
+            let longhands =
+                match expansions.TryGetValue text with
+                | true, ds -> ds
+                | _ ->
+                    let substituted = substituteVars computed source
+                    let ds =
+                        if substituted.Contains(invalidVarMarker) then []
+                        else
+                            let decl = { Property = shorthand; Value = CssParser.parseValue substituted; Specificity = (0, 0, 0, 0)
+                                         Order = 0; Important = false; LayerOrder = -1; Origin = Author }
+                            expandShorthandWithReset decl |> List.collect expandShorthand
+                    expansions.[text] <- ds
+                    ds
+            let unset () =
+                if Set.contains prop inheritedProperties then Map.tryFind prop parentComputed
+                else Map.tryFind prop initialValues
+            let resolved =
+                match longhands |> List.tryFind (fun d -> d.Property = prop) with
+                | Some d ->
+                    match d.Value with
+                    | Keyword "initial" -> Map.tryFind prop initialValues
+                    | Keyword "inherit" -> Map.tryFind prop parentComputed
+                    | v -> Some v
+                | None -> unset ()
+            result <-
+                match resolved with
+                | Some v -> Map.add prop v result
+                | None -> Map.remove prop result
+        result
+
 /// CSS Fonts 4 §2.5: the computed value of `font-size` is an absolute length, and that is what
 /// descendants inherit. Left as specified (`1.8em`, `150%`), every descendant re-resolved it
 /// against its parent's already scaled size: h1 > span > span drew at 16 * 1.8^4 px.
@@ -6863,7 +6969,7 @@ let computeElementStyle (ctx: Units.Context) (stylesheet: StyleSheet) (elem: Ele
     let tagName = Dom.Node.tagName elem
     let registrations = extractCustomPropertyRegistrations stylesheet
     computeStyleWithRegistrations ctx registrations cascaded parentComputed tagName (Some elem)
-    |> canonicalizeFontSize ctx |> canonicalizeLineHeight ctx
+    |> resolvePendingShorthands parentComputed |> canonicalizeFontSize ctx |> canonicalizeLineHeight ctx
 
 /// Compute style with unit resolution
 let computeElementStyleResolved (ctx: Units.Context) (stylesheet: StyleSheet) (elem: Element) (parentComputed: Map<string, Value>) (interactiveState: MutableDom.InteractiveState option) (siblingCtx: SiblingContext option) (matchCtx: MatchContext option) : Style.Style * Map<string, Value> =
@@ -6967,7 +7073,7 @@ let computePseudoElementStyle (ctx: Units.Context) (stylesheet: StyleSheet) (ele
     else
         let cascaded = cascade pseudoDecls
         // Pseudo-elements are inline by default (like span)
-        let computed = computeStyle cascaded parentComputed "span" None
+        let computed = computeStyle cascaded parentComputed "span" None |> resolvePendingShorthands parentComputed
         let style = valueToStyle ctx computed
         // Only generate pseudo-element if content property is set
         match style.Content with
@@ -7116,7 +7222,7 @@ let computePseudoElementStyleIndexed (ctx: Units.Context) (indexed: IndexedStyle
         None
     else
         let cascaded = cascade pseudoDecls
-        let computed = computeStyle cascaded parentComputed "span" None
+        let computed = computeStyle cascaded parentComputed "span" None |> resolvePendingShorthands parentComputed
         let style = valueToStyle ctx computed
         match style.Content with
         | Some Style.ContentNone | None -> None
@@ -7141,7 +7247,7 @@ let computeElementStyleIndexed (ctx: Units.Context) (indexed: IndexedStylesheet)
     // 4. Apply inheritance and initial values
     let tagName = Dom.Node.tagName elem
     computeStyleWithRegistrations ctx indexed.CustomProperties cascaded parentComputed tagName (Some elem)
-    |> canonicalizeFontSize ctx |> canonicalizeLineHeight ctx
+    |> resolvePendingShorthands parentComputed |> canonicalizeFontSize ctx |> canonicalizeLineHeight ctx
 
 /// Compute style with indexed matching and unit resolution
 let computeElementStyleIndexedResolved (ctx: Units.Context) (indexed: IndexedStylesheet) (elem: Element) (parentComputed: Map<string, Value>) (interactiveState: MutableDom.InteractiveState option) (siblingCtx: SiblingContext option) (matchCtx: MatchContext option) (containers: ContainerInfo list) : Style.Style * Map<string, Value> =
@@ -7161,7 +7267,7 @@ let computeElementStyleIndexedCached (ctx: Units.Context) (indexed: IndexedStyle
     let computeShared () =
         let computed =
             computeStyleWithRegistrations ctx indexed.CustomProperties cascaded parentComputed tagName (Some elem)
-            |> canonicalizeFontSize ctx |> canonicalizeLineHeight ctx
+            |> resolvePendingShorthands parentComputed |> canonicalizeFontSize ctx |> canonicalizeLineHeight ctx
         styleCacheIntern cache ctx computed (fun () -> valueToStyle ctx computed)
     let (shared, style) =
         // Presentational attributes are also an input; such elements are computed every time.

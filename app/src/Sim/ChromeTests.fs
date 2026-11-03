@@ -443,6 +443,23 @@ let private testCreatedElementDomSurfaceOnly () =
         value = expected, sprintf "expected %s, got %s" expected value
     )
 
+let private testElementInterfacesAreDistinct () =
+    test "DOM element interfaces are distinct: <head> is not an HTMLIFrameElement" (fun () ->
+        // BBC (webpack style-loader): insert: document.querySelector("head"), then
+        // `t instanceof window.HTMLIFrameElement` read the head as an iframe (every HTML*Element was
+        // HTMLElement itself), took its contentDocument and threw "Couldn't find a style target".
+        let html = """<html><head><title>x</title></head><body><div id="d"></div><iframe id="f"></iframe>
+        <script>var head=document.querySelector('head'), div=document.getElementById('d'), frame=document.getElementById('f'), span=document.createElement('span');
+        function styleTarget(sel){ var t=document.querySelector(sel); if(window.HTMLIFrameElement && t instanceof window.HTMLIFrameElement){ try{ t=t.contentDocument.head }catch(e){ t=null } } return t }
+        window.__elementKinds=[head instanceof HTMLIFrameElement, div instanceof HTMLIFrameElement, frame instanceof HTMLIFrameElement, head instanceof HTMLHeadElement, div instanceof HTMLDivElement, span instanceof HTMLDivElement, span instanceof HTMLSpanElement, div instanceof HTMLElement, frame instanceof Element, head===document.head, styleTarget('head')===head].join('|');</script>
+        </body></html>"""
+        let state = TestHelpers.createTestBrowser 400 300 html
+        let _ = TestHelpers.getActiveTab state
+        let value = globalString "__elementKinds"
+        let expected = "false|false|true|true|true|false|true|true|true|true|true"
+        value = expected, sprintf "expected %s, got %s" expected value
+    )
+
 let private testLookupWrapperDomSurfaceOnly () =
     test "DOM bridge lookup wrappers expose core APIs" (fun () ->
         let html = """<html><head><title>x</title></head><body><div id="by-id"></div><div class="by-class"></div>
@@ -9943,6 +9960,7 @@ let runAll () =
     printfn "--- Adblock ---"
     testAdblockShouldFetchResource()
     testAdblockParsesFilterString()
+    testElementInterfacesAreDistinct()
 
     // Summary
     let passed = results |> List.filter (fun r -> r.Passed) |> List.length

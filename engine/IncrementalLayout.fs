@@ -23,6 +23,13 @@ let mutable private parentGridRows: float[] option = None
 let mutable private parentGridGap: float = 0.0
 /// Container query context: list of ancestor containers (nearest first)
 let mutable private containerStack: Cascade.ContainerInfo list = []
+/// A collapsible space in the sense of CSS Text 4.1: space, tab, line feed, carriage return, form
+/// feed. Not U+00A0 (Char.IsWhiteSpace is true for it): Wikipedia's dates are
+/// 23<span>&nbsp;</span>July, and each lone no-break space got a collapsible space drawn on both
+/// sides of it ("23  July  2009").
+let private isCollapsibleSpace (c: char) =
+    c = ' ' || c = '\t' || c = '\n' || c = '\r' || c = '\012'
+
 let private queryContainerWidth () =
     containerStack
     |> List.tryFind (fun c -> c.ContainerType = "inline-size" || c.ContainerType = "size")
@@ -249,7 +256,7 @@ let isInlineLevel (box: MLayoutBox) : bool =
 let isWhitespaceOnly (box: MLayoutBox) : bool =
     box.tag = "text" &&
     (match box.text with
-     | Some t -> t.Trim().Length = 0
+     | Some t -> t |> Seq.forall isCollapsibleSpace   // a no-break space is content
      | None -> true)
 
 let private anonymousTableRowFromCells (source: MLayoutBox) (cells: MLayoutBox list) =
@@ -492,8 +499,8 @@ let rec flattenInlineContent (children: MLayoutBox list) : MLayoutBox list =
                     elif child.width > 0.0 then [child]
                     else []
                 else
-                    let hasLeadingSpace = text.Length > 0 && System.Char.IsWhiteSpace(text.[0])
-                    let hasTrailingSpace = text.Length > 0 && System.Char.IsWhiteSpace(text.[text.Length - 1])
+                    let hasLeadingSpace = text.Length > 0 && isCollapsibleSpace text.[0]
+                    let hasTrailingSpace = text.Length > 0 && isCollapsibleSpace text.[text.Length - 1]
                     let collapsed = System.String.Join(" ", words)
                     let (mw, mh) = measureText child.style collapsed 100000.0
                     let result = ResizeArray<MLayoutBox>()
@@ -509,8 +516,8 @@ let rec flattenInlineContent (children: MLayoutBox list) : MLayoutBox list =
                     elif child.width > 0.0 then [child]  // Preserve margin spacer nodes
                     else []
                 else
-                    let hasLeadingSpace = text.Length > 0 && System.Char.IsWhiteSpace(text.[0])
-                    let hasTrailingSpace = text.Length > 0 && System.Char.IsWhiteSpace(text.[text.Length - 1])
+                    let hasLeadingSpace = text.Length > 0 && isCollapsibleSpace text.[0]
+                    let hasTrailingSpace = text.Length > 0 && isCollapsibleSpace text.[text.Length - 1]
                     let result = ResizeArray<MLayoutBox>()
                     if hasLeadingSpace then result.Add(spaceSignal child)
                     for i in 0 .. words.Length - 1 do
@@ -618,7 +625,11 @@ let rec flattenInlineContent (children: MLayoutBox list) : MLayoutBox list =
             // keep it as a unit so Paint can render its background/border correctly.
             // Exception: in white-space:pre mode, always flatten so newlines produce line breaks.
             let hasBorder = child.style.BoxModel.Border.Top.Width > 0.0 || child.style.BoxModel.Border.Left.Width > 0.0
-            let hasBoxDecoration = child.style.BackgroundColor.IsSome || child.style.BorderRadius.IsSome || hasBorder || child.style.BackgroundImage.IsSome
+            // A border radius alone draws nothing (it rounds a background or border, counted
+            // here already); it is Some 0.0 on every element, so counting it kept every span and
+            // link as one box: Wikipedia's citation notice, a span with a <br>, was laid out as a
+            // block of its own and its links lost the words they wrapped.
+            let hasBoxDecoration = child.style.BackgroundColor.IsSome || hasBorder || child.style.BackgroundImage.IsSome
             let isPreFormatted = match child.style.WhiteSpace with Some "pre" | Some "pre-wrap" | Some "pre-line" | Some "break-spaces" -> true | _ -> false
             if hasBoxDecoration && not isPreFormatted then
                 [child]  // Keep as inline box to preserve background/border styling
@@ -995,7 +1006,7 @@ let buildLineBoxesWithFloatsAndLast
                     let originalText = child.text |> Option.defaultValue ""
                     let whiteSpace = child.style.WhiteSpace |> Option.defaultValue ""
                     let isNormal = whiteSpace = "" || whiteSpace = "normal"
-                    if isNormal && originalText.Length > 0 && System.Char.IsWhiteSpace(originalText.[0]) then
+                    if isNormal && originalText.Length > 0 && isCollapsibleSpace originalText.[0] then
                         inlineSpaceAdvance child.style
                     else 0.0
                 elif child.style.Display = Inline then
@@ -1007,7 +1018,7 @@ let buildLineBoxesWithFloatsAndLast
                         let originalText = textNode.text |> Option.defaultValue ""
                         let whiteSpace = textNode.style.WhiteSpace |> Option.defaultValue ""
                         let isNormal = whiteSpace = "" || whiteSpace = "normal"
-                        if isNormal && originalText.Length > 0 && System.Char.IsWhiteSpace(originalText.[0]) then
+                        if isNormal && originalText.Length > 0 && isCollapsibleSpace originalText.[0] then
                             inlineSpaceAdvance textNode.style
                         else 0.0
                     | None -> 0.0
@@ -1019,7 +1030,7 @@ let buildLineBoxesWithFloatsAndLast
                     let originalText = child.text |> Option.defaultValue ""
                     let whiteSpace = child.style.WhiteSpace |> Option.defaultValue ""
                     let isNormal = whiteSpace = "" || whiteSpace = "normal"
-                    if isNormal && originalText.Length > 0 && System.Char.IsWhiteSpace(originalText.[originalText.Length - 1]) then
+                    if isNormal && originalText.Length > 0 && isCollapsibleSpace originalText.[originalText.Length - 1] then
                         inlineSpaceAdvance child.style
                     else 0.0
                 elif child.style.Display = Inline then
@@ -1031,7 +1042,7 @@ let buildLineBoxesWithFloatsAndLast
                         let originalText = textNode.text |> Option.defaultValue ""
                         let whiteSpace = textNode.style.WhiteSpace |> Option.defaultValue ""
                         let isNormal = whiteSpace = "" || whiteSpace = "normal"
-                        if isNormal && originalText.Length > 0 && System.Char.IsWhiteSpace(originalText.[originalText.Length - 1]) then
+                        if isNormal && originalText.Length > 0 && isCollapsibleSpace originalText.[originalText.Length - 1] then
                             inlineSpaceAdvance textNode.style
                         else 0.0
                     | None -> 0.0
@@ -1041,7 +1052,11 @@ let buildLineBoxesWithFloatsAndLast
                 // Forced line break. An otherwise-empty <br> line still reserves a
                 // line-height's worth of space (BrAscent/BrDefaultHeight).
                 let defaultH = child.style.FontSize * (child.style.LineHeight |> Option.defaultValue 1.15)
-                Some { TextLayout.breakItem 0.0 0.0 0.0 (TextRun ("", child.style, 0.0, 0.0, childBaseline, child.nodeId)) with
+                // The break stays in the output as a zero-size br box, so laying the line boxes out
+                // again (a table cell at its column width) breaks there again: Wikipedia's
+                // "Level 1<sup>[2]</sup><br>November 9, 2018" lost its break in the infobox.
+                let brBox = { child with tag = "br"; text = None; width = 0.0; height = 0.0; children = []; style = { child.style with Display = Inline } }
+                Some { TextLayout.breakItem 0.0 0.0 0.0 (InlineElement (brBox, childBaseline)) with
                          IsBr = true; BrAscent = textBaseline child.style; BrDefaultHeight = defaultH }
             elif child.tag = "text" && childWidth = 0.0 && leadingSpace > 0.0 then
                 // Whitespace-only text node that collapsed to zero width: keep it as a
@@ -1570,7 +1585,7 @@ let rec private layoutNodeInContext
                     let mergedCascaded = Map.fold (fun acc k v -> Map.add k v acc) computedMap hostCascaded
                     let hostComputed =
                         Cascade.computeStyle mergedCascaded parentComputed (Dom.Node.tagName elem) (Some elem)
-                        |> Cascade.canonicalizeFontSize ctx |> Cascade.canonicalizeLineHeight ctx
+                        |> Cascade.resolvePendingShorthands parentComputed |> Cascade.canonicalizeFontSize ctx |> Cascade.canonicalizeLineHeight ctx
                     let hostStyle = Cascade.valueToStyle ctx hostComputed
                     (hostStyle, hostComputed)
             | None -> (style, computedMap)
@@ -2873,7 +2888,10 @@ let rec private layoutNodeInContext
                                                   | None -> i % numCols + 1
                                     itemCol - 1 = col)
                                 |> List.map (fun (_, c) -> c.width)
-                                |> (fun ws -> if ws.IsEmpty then 100.0 else List.max ws)
+                                // An auto column with no items is empty (0), not 100px: BBC's play-icon
+                                // label (a float, grid-template-columns: auto auto, the second column
+                                // empty) pushed the headline after it 100px to the right.
+                                |> (fun ws -> if ws.IsEmpty then 0.0 else List.max ws)
                             else w)
 
                     // Re-layout subgrid children: now that we know this grid's column widths,
@@ -3061,9 +3079,14 @@ let rec private layoutNodeInContext
                         while rowHeights.Count <= rowIdx do
                             rowHeights.Add(0.0)
 
-                        // Update row height based on content (skip for subgrid rows — inherited)
-                        if not useSubgridRows then
-                            rowHeights.[rowIdx] <- max rowHeights.[rowIdx] childBox.height
+                        // Update row height based on content (skip for subgrid rows — inherited). An item
+                        // that spans rows is sized against all of them after the loop.
+                        // A grid item's margins are part of what its row holds (they do not collapse
+                        // with the grid): MDN's body section starts with an h2 whose top margin
+                        // collapses through the item, and the article lost the space above that heading.
+                        if not useSubgridRows && rowSpan <= 1 then
+                            let m = childBox.style.BoxModel.Margin
+                            rowHeights.[rowIdx] <- max rowHeights.[rowIdx] (childBox.height + m.Top + m.Bottom)
 
                         // Calculate y position (sum of row heights + gaps before this row)
                         let yPos = inset.Top +
@@ -3085,9 +3108,34 @@ let rec private layoutNodeInContext
                         let positioned = { childBox with x = xPos + xOffset; y = yPos; width = itemWidth }
                         positionedItems.Add(positioned)
 
-                        // Update auto-placement cursor
-                        currentCol <- (colIdx + colSpan) % numCols
-                        if currentCol = 0 then currentRow <- currentRow + 1
+                        // Update auto-placement cursor. An item with a definite row and column is placed
+                        // before the auto-placed ones and does not move the cursor (CSS Grid 8.5 step 1): BBC's lead
+                        // story has its image at grid-row: 1, columns 9-24, and its headline at columns
+                        // 1-8 with an auto row; the cursor passed the image and sent the headline to row 2.
+                        let definiteRow =
+                            areaRow.IsSome || (childBox.style.GridRow |> Option.bind (fun gr -> gr.Start)).IsSome
+                        // (Only an item fixed in both axes: one with a definite row and an auto column
+                        // takes its column from the cursor, which then has to move on.)
+                        if not (definiteRow && definiteColumn) then
+                            currentCol <- (colIdx + colSpan) % numCols
+                            if currentCol = 0 then currentRow <- currentRow + 1
+
+                    // An item spanning several rows adds only what those rows lack together, to the last
+                    // of them. It set the height of its first row: MDN's contents column spans the header
+                    // and body rows, and the header row became as tall as the contents list.
+                    if not useSubgridRows then
+                        for (idx, item) in positionedItems |> Seq.indexed do
+                            let (_, _, gridRow, rowSpan) = gridPositions.[idx]
+                            if rowSpan > 1 then
+                                let first = max 0 (gridRow - 1)
+                                let last = first + rowSpan - 1
+                                while rowHeights.Count <= last do rowHeights.Add(0.0)
+                                let mutable spanned = gap * float (rowSpan - 1)
+                                for r in first .. last do spanned <- spanned + rowHeights.[r]
+                                let m = item.style.BoxModel.Margin
+                                let outer = item.height + m.Top + m.Bottom
+                                if outer > spanned then
+                                    rowHeights.[last] <- rowHeights.[last] + (outer - spanned)
 
                     // Resolve fr-based row tracks: distribute remaining height among fr rows
                     do
@@ -3195,16 +3243,19 @@ let rec private layoutNodeInContext
                         // within the cell.
                         let gridAlign = style.AlignItems |> Option.defaultValue AlignStretch
                         let itemAlign = childList.[idx].style.AlignSelf |> Option.defaultValue gridAlign
+                        // The item's margin box sits in the cell.
+                        let m = item.style.BoxModel.Margin
                         match itemAlign with
                         | AlignStretch ->
-                            finalItems.Add({ item with y = yPos + verticalOffset; height = cellHeight })
+                            finalItems.Add({ item with y = yPos + m.Top + verticalOffset; height = cellHeight - m.Top - m.Bottom })
                         | _ ->
+                            let outerHeight = item.height + m.Top + m.Bottom
                             let alignOff =
                                 match itemAlign with
-                                | AlignFlexEnd -> max 0.0 (cellHeight - item.height)
-                                | AlignCenter -> max 0.0 ((cellHeight - item.height) / 2.0)
+                                | AlignFlexEnd -> max 0.0 (cellHeight - outerHeight)
+                                | AlignCenter -> max 0.0 ((cellHeight - outerHeight) / 2.0)
                                 | _ -> 0.0  // start / baseline: top of the cell
-                            finalItems.Add({ item with y = yPos + alignOff })
+                            finalItems.Add({ item with y = yPos + m.Top + alignOff })
 
                     let totalWidth = (columnWidths |> Array.sum) + colGapsTotal + inset.Left + inset.Right
                     let totalHeight = (rowHeights |> Seq.sum) + gap * float (max 0 (rowHeights.Count - 1)) + inset.Top + inset.Bottom
@@ -3507,7 +3558,7 @@ let rec private layoutNodeInContext
                     // (the line breaker's LeadingSpace), not inside its width.
                     and leadingTextSpace (box: MLayoutBox) : float =
                         match box.tag, box.text with
-                        | "text", Some t when box.width > 0.0 && t.Length > 0 && System.Char.IsWhiteSpace t.[0] ->
+                        | "text", Some t when box.width > 0.0 && t.Length > 0 && isCollapsibleSpace t.[0] ->
                             let whiteSpace = box.style.WhiteSpace |> Option.defaultValue ""
                             if whiteSpace = "" || whiteSpace = "normal" || whiteSpace = "nowrap" then inlineSpaceAdvance box.style else 0.0
                         | _ -> 0.0
@@ -3742,10 +3793,33 @@ let rec private layoutNodeInContext
                             | Some w -> w
                             | None -> cellMaxContentWidth caption
                         | None -> 0.0
+                    // An auto-width table is max(min-content, min(max-content, available)) wide, and
+                    // fills the available width when a column has a percentage width (CSS 2.1 17.5.2.2).
+                    // It took its max-content: Wikipedia's citation notice (margin: 0 10%, a
+                    // width: 100% text cell) ran 1300px past the page. The available width is the
+                    // table's own, inside its margins; while measuring it is the 100000 sentinel.
+                    let hasPercentColumn =
+                        Seq.exists id (seq {
+                            for col in 0 .. numCols - 1 do
+                                if (colWidthPercentAt col).IsSome then yield true
+                                for rowIdx in 0 .. numRows - 1 do
+                                    match grid.[rowIdx, col] with
+                                    | Some (cell, colspan, _, _, originCol) when originCol = col && colspan = 1 ->
+                                        if (specifiedWidthPercent cell).IsSome then yield true
+                                    | _ -> () })
                     let tableWidth =
                         match style.Width with
                         | Some w -> min w maxWConstraint
-                        | None -> min (max (sumMax + spacingWidth + inset.Left + inset.Right) captionWidthContribution) maxWConstraint
+                        | None ->
+                            let maxContent = max (sumMax + spacingWidth + inset.Left + inset.Right) captionWidthContribution
+                            let minContent = sumMin + spacingWidth + inset.Left + inset.Right
+                            let fitted =
+                                if ownWidth < 50000.0 then
+                                    let available = ownWidth + inset.Left + inset.Right
+                                    if hasPercentColumn then max minContent available
+                                    else max minContent (min maxContent available)
+                                else maxContent
+                            min fitted maxWConstraint
                     let availableForCols = tableWidth - spacingWidth - inset.Left - inset.Right
                     let percentColumnWidths =
                         Array.init numCols (fun col ->
@@ -5073,6 +5147,23 @@ let rec private layoutNodeInContext
                     | None -> System.Double.MaxValue
                 // max(minW, min(maxW, w)) — min-width wins when min > max (CSS 2.1 §10.4)
                 rawWidth |> min maxW |> max minW
+
+            // A shrink-to-fit box (inline-block, float, absolutely positioned) lays its content out
+            // with no width limit, then takes min(max-content, available). When that clamps it, its
+            // inline content wraps at the box's width: lay the lines out again there. MDN's contents
+            // links (inline-block, one line each) ran past the 240px column and were clipped.
+            let (positionedBoxes, contentHeight) =
+                let contentBoxWidth = width - padding.Left - padding.Right - borderH
+                let clamped =
+                    childAvailWidth >= 50000.0 && availWidth < 50000.0 && style.Width.IsNone
+                    && style.Display <> Inline && contentWidth > width + 0.5 && contentBoxWidth > 0.0
+                if clamped && not positionedBoxes.IsEmpty && hasOnlyInlineChildren positionedBoxes then
+                    let textAlign = parseTextAlignDir style.TextAlign (style.Direction = Some "rtl")
+                    let textAlignLast = TextLayout.parseTextAlignLastDir style.TextAlignLast (style.Direction = Some "rtl")
+                    let (_, relaidHeight, relaid) =
+                        layoutInlineFormattingContextWithLast (flattenInlineContent positionedBoxes) contentBoxWidth inset textAlign textAlignLast
+                    (relaid, relaidHeight)
+                else (positionedBoxes, contentHeight)
 
             // Calculate final height based on box-sizing and aspect-ratio
             // SVG, iframe, and input elements get intrinsic size from width/height attributes
