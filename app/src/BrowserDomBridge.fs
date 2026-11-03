@@ -2311,6 +2311,248 @@ let sweepWsEventsToRing () : bool =
                         keepWriting <- false
             wrote
 
+// ============================================================================
+// <img> load / error events
+// ============================================================================
+// An <img> starts its load when it gets a src: the parsed tree when the page's
+// DOM is installed, and the ring's src set / remove, innerHTML and cloneNode
+// after that (DomCommandRing.setImageSourceHook). The fetch and decode run on
+// background threads (ImageLoader / Platform.ImageDecode); when the URL's result
+// is final, every element waiting on it gets its state (loaded or broken, natural
+// size) and a queued event, which sweepImageEventsToRing hands to JS on the event
+// loop thread as a media-channel event (code 8 = load, 9 = error). A new src starts
+// a new generation; events of an earlier one are dropped, so each src value fires
+// load or error at most once.
+
+type private ImageElementState() =
+    member val Url = "" with get, set
+    member val Generation = 0 with get, set
+    /// 0 = no src, 1 = loading, 2 = loaded, 3 = broken.
+    member val Status = 0 with get, set
+    member val Width = 0 with get, set
+    member val Height = 0 with get, set
+
+type private ImageElementEvent = {
+    Node: Browser.MutableDom.DomNode
+    Generation: int
+    Loaded: bool
+}
+
+let private imageLock = obj()
+let private imageStates = System.Runtime.CompilerServices.ConditionalWeakTable<Browser.MutableDom.DomNode, ImageElementState>()
+let private imageWaiters = Dictionary<string, ResizeArray<Browser.MutableDom.DomNode * int>>(StringComparer.Ordinal)
+let private imageEvents = System.Collections.Concurrent.ConcurrentQueue<ImageElementEvent>()
+let mutable private nextImageGeneration = 0
+let mutable private imageEventHandles : Browser.NativeBridge.HandleTable option = None
+let mutable private imageListenersInstalled = false
+
+let private imageUrlHasScheme (url: string) =
+    url.Length > 1
+    && Char.IsLetter url.[0]
+    && (let colon = url.IndexOf(':')
+        colon > 0
+        && Seq.forall (fun c -> Char.IsLetterOrDigit c || c = '+' || c = '-' || c = '.') (url.Substring(0, colon)))
+
+/// The URL an <img> src loads: an absolute src as written (the key layout and
+/// paint load it under), a relative one against the page URL.
+let private resolveImageElementUrl (raw: string) =
+    let text = raw.Trim()
+    if text = "" || imageUrlHasScheme text then text
+    else
+        match Uri.TryCreate(fetchBaseUrl, UriKind.Absolute) with
+        | true, baseUri ->
+            match Uri.TryCreate(baseUri, text) with
+            | true, resolved -> resolved.AbsoluteUri
+            | _ -> text
+        | _ -> text
+
+/// The final outcome of a URL's load, or None while it is still loading:
+/// (status, width, height), status 2 = loaded, 3 = broken, 4 = blocked (broken, no event).
+let private imageUrlOutcome (url: string) : (int * int * int) option =
+    if Browser.ImageLoader.isSvgUrl url then
+        match Browser.ImageLoader.loadSvgContent url with
+        | Ok _ ->
+            let w, h = Browser.ImageLoader.getImageSizeForLayout url |> Option.defaultValue (0, 0)
+            Some (2, w, h)
+        | Error _ -> Some (3, 0, 0)
+    else
+        match Browser.ImageLoader.loadImage url with
+        | Ok fb -> Some (2, fb.W, fb.H)
+        | Error "loading" -> None
+        | Error "blocked" -> Some (4, 0, 0)
+        | Error _ -> Some (3, 0, 0)
+
+let private settleImageUrl (url: string) (status: int, width: int, height: int) =
+    let waiting =
+        lock imageLock (fun () ->
+            match imageWaiters.TryGetValue url with
+            | true, list ->
+                imageWaiters.Remove url |> ignore
+                list.ToArray()
+            | _ -> [||])
+    let mutable queued = false
+    for node, generation in waiting do
+        let fire =
+            lock imageLock (fun () ->
+                match imageStates.TryGetValue node with
+                | true, state when state.Generation = generation && state.Status = 1 ->
+                    state.Status <- (if status = 2 then 2 else 3)
+                    state.Width <- (if status = 2 then width else 0)
+                    state.Height <- (if status = 2 then height else 0)
+                    status <> 4
+                | _ -> false)
+        if fire then
+            imageEvents.Enqueue { Node = node; Generation = generation; Loaded = (status = 2) }
+            queued <- true
+    if queued then wakeHostWait ()
+
+/// A background load of `url` ended (decode done, download failed): settle the
+/// elements waiting on it. Called on decode / download threads.
+let private onImageUrlFinished (url: string) =
+    let waited = lock imageLock (fun () -> imageWaiters.ContainsKey url)
+    if waited then
+        try
+            match imageUrlOutcome url with
+            | Some outcome -> settleImageUrl url outcome
+            | None -> ()
+        with _ -> settleImageUrl url (3, 0, 0)
+
+/// Ask for a URL's outcome off the JS thread. A few dedicated threads, not the thread
+/// pool: in synchronous (headless) mode loadImage blocks on the download.
+let private imageLoadQueue = new System.Collections.Concurrent.BlockingCollection<string>()
+
+let private imageLoadWorker () =
+    for url in imageLoadQueue.GetConsumingEnumerable() do
+        try
+            match imageUrlOutcome url with
+            | Some outcome -> settleImageUrl url outcome
+            | None ->
+                // A load that cannot finish asynchronously (decoder not started) is
+                // final on the second ask; otherwise the decode / download listener settles it.
+                match imageUrlOutcome url with
+                | Some outcome -> settleImageUrl url outcome
+                | None -> ()
+        with _ -> settleImageUrl url (3, 0, 0)
+
+do
+    for i in 1 .. 4 do
+        let thread = System.Threading.Thread(imageLoadWorker)
+        thread.IsBackground <- true
+        thread.Name <- sprintf "img-element-load-%d" i
+        thread.Start()
+
+/// Start (or re-arm) the load of an <img>'s current src. JS / event loop thread.
+let private startImageElementLoad (node: Browser.MutableDom.DomNode) =
+    let src = Browser.MutableDomService.getAttribute node "src"
+    let started =
+        lock imageLock (fun () ->
+            let state = imageStates.GetValue(node, fun _ -> ImageElementState())
+            match src with
+            | None ->
+                // No src: nothing to load; a pending load of an earlier src is abandoned.
+                nextImageGeneration <- nextImageGeneration + 1
+                state.Url <- ""
+                state.Generation <- nextImageGeneration
+                state.Status <- 0
+                state.Width <- 0
+                state.Height <- 0
+                None
+            | Some raw ->
+                let url = resolveImageElementUrl raw
+                if state.Generation > 0 && state.Status <> 0 && state.Url = url then
+                    None
+                else
+                    nextImageGeneration <- nextImageGeneration + 1
+                    state.Url <- url
+                    state.Generation <- nextImageGeneration
+                    state.Status <- 1
+                    state.Width <- 0
+                    state.Height <- 0
+                    match imageWaiters.TryGetValue url with
+                    | true, list -> list.Add((node, state.Generation))
+                    | _ ->
+                        let list = ResizeArray<Browser.MutableDom.DomNode * int>()
+                        list.Add((node, state.Generation))
+                        imageWaiters.[url] <- list
+                    Some url)
+    match started with
+    | Some "" ->
+        // An empty src fails at once, as in a browser.
+        settleImageUrl "" (3, 0, 0)
+    | Some url -> imageLoadQueue.Add url
+    | None -> ()
+
+/// complete / naturalWidth / naturalHeight of an <img>, packed as
+/// (status <<< 40) ||| (width <<< 20) ||| height (DomCommandRing.imageStateFlush).
+let private imageElementState (node: Browser.MutableDom.DomNode) : int64 =
+    let read () =
+        lock imageLock (fun () ->
+            match imageStates.TryGetValue node with
+            | true, state when state.Generation > 0 -> Some (state.Status, state.Width, state.Height)
+            | _ -> None)
+    let current =
+        match read () with
+        | Some s -> Some s
+        | None ->
+            // An <img> no hook has seen (inserted by a path without one): start it now.
+            match node.kind with
+            | Browser.MutableDom.ElementNode("img", _, _, _) when (Browser.MutableDomService.getAttribute node "src").IsSome ->
+                startImageElementLoad node
+                read ()
+            | _ -> None
+    match current with
+    | Some (status, width, height) ->
+        (int64 status <<< 40) ||| (int64 (min width 0xFFFFF) <<< 20) ||| int64 (min height 0xFFFFF)
+    | None -> 0L
+
+/// Bind image loads to a newly installed page: drop the previous page's state and
+/// queued events, and start the load of every parsed <img> that has a src.
+let private resetImageElementLoads (handles: Browser.NativeBridge.HandleTable) (root: Browser.MutableDom.DomNode) =
+    if not imageListenersInstalled then
+        imageListenersInstalled <- true
+        Platform.ImageDecode.setDecodedListener onImageUrlFinished
+        Browser.ImageLoader.onLoadSettled <- onImageUrlFinished
+    lock imageLock (fun () ->
+        imageWaiters.Clear()
+        imageStates.Clear())
+    imageEvents.Clear()
+    imageEventHandles <- Some handles
+    let rec walk (node: Browser.MutableDom.DomNode) =
+        match node.kind with
+        | Browser.MutableDom.ElementNode("img", _, _, _) when (Browser.MutableDomService.getAttribute node "src").IsSome ->
+            startImageElementLoad node
+        | _ -> ()
+        for child in node.children do walk child
+    walk root
+
+let sweepImageEventsToRing () : bool =
+    match currentRegion, imageEventHandles with
+    | Some region, Some handles when not imageEvents.IsEmpty ->
+        let mutable wrote = false
+        let mutable keepWriting = true
+        while keepWriting do
+            match imageEvents.TryPeek() with
+            | false, _ -> keepWriting <- false
+            | true, ev ->
+                let current =
+                    lock imageLock (fun () ->
+                        match imageStates.TryGetValue ev.Node with
+                        | true, state -> state.Generation = ev.Generation
+                        | _ -> false)
+                if not current then
+                    let mutable dropped = Unchecked.defaultof<ImageElementEvent>
+                    imageEvents.TryDequeue(&dropped) |> ignore
+                else
+                    let handle = handles.GetOrAllocate ev.Node
+                    if Browser.NativeBridge.sendMediaEvent region handle (if ev.Loaded then 8us else 9us) 0 0 0 "" then
+                        let mutable dequeued = Unchecked.defaultof<ImageElementEvent>
+                        imageEvents.TryDequeue(&dequeued) |> ignore
+                        wrote <- true
+                    else
+                        keepWriting <- false
+        wrote
+    | _ -> false
+
 let sweepMediaEventsToRing () : bool =
     match currentRegion with
     | None -> false
@@ -2423,8 +2665,9 @@ let sweepAsyncToRing () : bool =
     let f = sweepFetchesToRing ()
     let w = sweepWsEventsToRing ()
     let m = sweepMediaEventsToRing ()
+    let i = sweepImageEventsToRing ()
     let r = sweepRtcEventsToRing ()
-    t || f || w || m || r
+    t || f || w || m || i || r
 
 /// Check if there is any pending async work that might produce events.
 let hasPendingWork () : bool =
@@ -2433,6 +2676,7 @@ let hasPendingWork () : bool =
     || completedFetches.Count > 0
     || not wsEvents.IsEmpty
     || not mediaEvents.IsEmpty
+    || not imageEvents.IsEmpty
     || Platform.WebRtcManager.hasPendingEvents()
     || not rtcEvents.IsEmpty
 
@@ -4454,6 +4698,8 @@ let private registerThinDomPrimitiveBuiltins (jit: Js.Asm.Jit.JitCompiler) : uni
         (Js.Compile.Compile.DomBinaryDelegate(fun node other -> Browser.DomCommandRing.containsFlush node other))
     Js.Compile.Compile.registerManagedPrimitiveI64ArgI64ResultBuiltin1 jit "dom_thin_is_connected"
         (Js.Compile.Compile.DomUnaryDelegate(fun node -> Browser.DomCommandRing.isConnectedFlush node))
+    Js.Compile.Compile.registerManagedPrimitiveI64ArgI64ResultBuiltin1 jit "dom_thin_image_state"
+        (Js.Compile.Compile.DomUnaryDelegate(fun node -> Browser.DomCommandRing.imageStateFlush node))
     Js.Compile.Compile.registerManagedPrimitiveI64ArgI64ResultBuiltin2 jit "dom_thin_has_attribute"
         (Js.Compile.Compile.DomBinaryDelegate(fun node chain -> Browser.DomCommandRing.hasAttributeFlush node chain))
     // Reverse of handleToId: registry id -> HandleTable handle, so LEGACY
@@ -4509,6 +4755,10 @@ let private installThinDomSurfaceWithRegisteredBuiltins
     Browser.DomCommandRing.setScriptAttachedHook (fun node ->
         withModernDomContext () (fun ctx ->
             queueDynamicScript ctx (ctx.Handles.GetOrAllocate node)))
+    // <img> loads: parsed images start now, later ones when they get a src.
+    Browser.DomCommandRing.setImageSourceHook startImageElementLoad
+    Browser.DomCommandRing.setImageStateQuery imageElementState
+    withModernDomContext () (fun ctx -> resetImageElementLoads ctx.Handles root)
     // Enable the collector's weak-table cleaner pass for this page.
     Browser.DomCommandRing.activate ()
 
