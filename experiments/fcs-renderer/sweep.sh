@@ -24,7 +24,7 @@
 # usage:
 #   sweep.sh                     # all rows, both legs
 #   sweep.sh --row <selector>    # one row
-#   sweep.sh --group <name>      # one source group (setctor | boxmodel | textlayout | constructs | repr | exact | libops | render | collections)
+#   sweep.sh --group <name>      # one source group (setctor | boxmodel | textlayout | constructs | repr | exact | libops | render | collections | unicode)
 #   sweep.sh --legs managed      # skip the typed leg
 #   sweep.sh --iters <n>         # override the per-row iteration count
 #   sweep.sh --verify-table      # check sweep-rows.tsv still matches Program.fs, then exit
@@ -72,6 +72,11 @@ sources_for_group() {
             # repr-table.sh breaks a row down by type).
             echo "experiments/fcs-renderer/src/FSharpReprBench.fs"
             ;;
+        unicode)
+            # Self-contained: FSharpUnicodeBench.fs opens System. Every BMP code point through the
+            # Char predicates and case mappings, String.ToUpper / ToLower / Trim, ignore-case.
+            echo "experiments/fcs-renderer/src/FSharpUnicodeBench.fs"
+            ;;
         collections)
             # Self-contained: FSharpCollectionsBench.fs opens System and System.Collections.Generic.
             # The hash tables and balanced trees: enumeration order, exceptions, big tables, GC.
@@ -106,7 +111,7 @@ sources_for_group() {
 # ---------------------------------------------------------------------------
 verify_table() {
     local group module derived expected status=0
-    for pair in setctor:FSharpSetConstructorBench constructs:FSharpTypedConstructsBench repr:FSharpReprBench exact:FSharpExactBench libops:FSharpLibraryOpsBench collections:FSharpCollectionsBench; do
+    for pair in setctor:FSharpSetConstructorBench constructs:FSharpTypedConstructsBench repr:FSharpReprBench exact:FSharpExactBench libops:FSharpLibraryOpsBench collections:FSharpCollectionsBench unicode:FSharpUnicodeBench; do
         group="${pair%%:*}"; module="${pair##*:}"
         derived="$(paste -d'	' \
             <(grep -oP '^\s*\| "\K[a-z0-9-]+(?=" -> Browser\.'"$module"'\.)' "$PROGRAM_FS") \
