@@ -201,7 +201,7 @@ let stringLiteralBuiltinArgs (valueExpr: HL.Expr) (literalText: string) =
 let fsharpStringScalarBoundsMode = LayoutEmit.fsharpStringScalarBoundsMode
 
 let fsharpStringCharCodeAtBuiltinName () =
-    BuiltinMetadata.fSharpStringCharCodeAtBuiltinName (fsharpStringScalarBoundsMode())
+    Js.FSharpBackend.BuiltinNames.fSharpStringCharCodeAtBuiltinName (fsharpStringScalarBoundsMode())
 
 let fsharpStringLengthValue value =
     LayoutEmit.fsharpStringLengthValue value
@@ -580,10 +580,10 @@ type FSharpCharPredicateOperation =
 
 let fsharpCharPredicateBuiltinSemantics =
     function
-    | FSharpCharIsDigit -> Some BuiltinMetadata.CharIsDigitAscii
-    | FSharpCharIsLetter -> Some BuiltinMetadata.CharIsLetterAscii
-    | FSharpCharIsLetterOrDigit -> Some BuiltinMetadata.CharIsLetterOrDigitAscii
-    | FSharpCharIsWhiteSpace -> Some BuiltinMetadata.CharIsWhitespaceAscii
+    | FSharpCharIsDigit -> Some Js.FSharpBackend.BuiltinNames.CharIsDigitAscii
+    | FSharpCharIsLetter -> Some Js.FSharpBackend.BuiltinNames.CharIsLetterAscii
+    | FSharpCharIsLetterOrDigit -> Some Js.FSharpBackend.BuiltinNames.CharIsLetterOrDigitAscii
+    | FSharpCharIsWhiteSpace -> Some Js.FSharpBackend.BuiltinNames.CharIsWhitespaceAscii
     | FSharpCharIsUpper
     | FSharpCharIsLower
     | FSharpCharIsHighSurrogate
@@ -591,7 +591,7 @@ let fsharpCharPredicateBuiltinSemantics =
 
 let fsharpCharPredicateBuiltinName operation =
     fsharpCharPredicateBuiltinSemantics operation
-    |> Option.map BuiltinMetadata.fSharpCharPredicateBuiltinName
+    |> Option.map Js.FSharpBackend.BuiltinNames.fSharpCharPredicateBuiltinName
 
 type FSharpCharCaseConversionOperation =
     | FSharpCharToUpper
@@ -1281,10 +1281,10 @@ and fsharpByteArrayReadBuiltinName width bounds =
     |> Option.defaultWith (fun () -> failwith "unsupported F# byte-array read semantics")
 
 and fsharpArrayWriteBuiltinName semantics =
-    BuiltinMetadata.fSharpArrayWriteBuiltinName semantics
+    Js.FSharpBackend.BuiltinNames.fSharpArrayWriteBuiltinName semantics
 
 and fsharpByteArrayWriteBuiltinName semantics =
-    BuiltinMetadata.fSharpByteArrayWriteBuiltinName semantics
+    Js.FSharpBackend.BuiltinNames.fSharpByteArrayWriteBuiltinName semantics
 
 and fsharpArrayGetRaw elemShape arrayExpr indexExpr =
     let builtin =
@@ -1447,11 +1447,11 @@ and fsharpResizeArraySetRaw arrayExpr indexExpr valueExpr =
     call "fsharp_resize_array_set" [arrayExpr; tagForHiddenSlot "int64" indexExpr; valueExpr]
 
 and fsharpArraySetRaw arrayExpr indexExpr valueExpr =
-    call (fsharpArrayWriteBuiltinName BuiltinMetadata.ArrayWriteValue) [arrayExpr; tagForHiddenSlot "int64" indexExpr; valueExpr]
+    call (fsharpArrayWriteBuiltinName Js.FSharpBackend.BuiltinNames.ArrayWriteValue) [arrayExpr; tagForHiddenSlot "int64" indexExpr; valueExpr]
 
 and fsharpArraySetValueForShape elemShape arrayExpr indexExpr (value: LoweredExpr) =
     if isFSharpByteArrayElementShape elemShape then
-        call (fsharpByteArrayWriteBuiltinName BuiltinMetadata.ByteArrayWriteU8) [arrayExpr; indexExpr; byteArrayElementExpr value]
+        call (fsharpByteArrayWriteBuiltinName Js.FSharpBackend.BuiltinNames.ByteArrayWriteU8) [arrayExpr; indexExpr; byteArrayElementExpr value]
     else
         let stored =
             match elemShape, value.Shape with
@@ -1465,7 +1465,7 @@ and fsharpArraySetValueForShape elemShape arrayExpr indexExpr (value: LoweredExp
 
 and fsharpArraySetRawForShape elemShape arrayExpr indexExpr valueExpr =
     if isFSharpByteArrayElementShape elemShape then
-        call (fsharpByteArrayWriteBuiltinName BuiltinMetadata.ByteArrayWriteU8) [arrayExpr; indexExpr; byteArrayValueExpr valueExpr]
+        call (fsharpByteArrayWriteBuiltinName Js.FSharpBackend.BuiltinNames.ByteArrayWriteU8) [arrayExpr; indexExpr; byteArrayValueExpr valueExpr]
     elif elemShape = RawFloat64Value then
         fsharpArraySetRaw arrayExpr indexExpr (boxRawFloat64Bits valueExpr)
     elif LayoutEmit.isInt64Shape elemShape then

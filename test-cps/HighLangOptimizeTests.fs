@@ -443,7 +443,7 @@ let private testSemanticDomainClassifierKeepsLanguageBoundariesVisible () =
          && Js.IR.BuiltinMetadata.semanticDomain "browser_event_not_real" = Js.IR.SemanticDomains.UnknownSemantics
          && Js.IR.BuiltinMetadata.semanticDomain "browser_timer_not_real" = Js.IR.SemanticDomains.UnknownSemantics
          && Js.IR.BuiltinMetadata.semanticDomain "unknown_scalar_helper" = Js.IR.SemanticDomains.UnknownSemantics
-         && Js.IR.BuiltinMetadata.isFSharpCharPredicateName "fsharp_char_is_html_attr_name_ascii"
+         && Js.FSharpBackend.BuiltinNames.isFSharpCharPredicateName "fsharp_char_is_html_attr_name_ascii"
          && StringOps.tryCaseConversionBuiltin (semanticBuiltinRef FSharpSemantics "fsharp_string_to_lower") = Some StringOps.FSharpStringToLower
          && StringOps.tryCaseConversionBuiltin (semanticBuiltinRef JavaScriptSemantics "method_str_toLowerCase") = None
          && Js.IR.BuiltinMetadata.isLinearCseBuiltinName "fsharp_string_length_unchecked_value"

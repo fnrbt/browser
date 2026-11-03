@@ -528,10 +528,10 @@ let listIsConsRaw listValue = HL.Op(ICmp(W64, Ne), [ listValue; listNilValue ])
 // Length. Both front-ends need these and neither should own a private copy.
 // ---------------------------------------------------------------------------
 
-let fsharpStringScalarBoundsMode () = BuiltinMetadata.StringUncheckedBounds
+let fsharpStringScalarBoundsMode () = Js.FSharpBackend.BuiltinNames.StringUncheckedBounds
 
 let fsharpStringLengthBuiltinName () =
-    BuiltinMetadata.fSharpStringLengthBuiltinName (fsharpStringScalarBoundsMode ())
+    Js.FSharpBackend.BuiltinNames.fSharpStringLengthBuiltinName (fsharpStringScalarBoundsMode ())
 
 let fsharpStringLengthValue value =
     call (fsharpStringLengthBuiltinName ()) [ value ]
