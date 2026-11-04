@@ -4963,7 +4963,9 @@ let valueToStyle (ctx: Units.Context) (computed: Map<string, Value>) : Style.Sty
                 let a = System.Convert.ToByte(hex.Substring(6, 2), 16)
                 Some (DrawOp.Color.rgba r g b a)
             | _ -> None
-        with _ -> None
+        with
+        | :? System.OutOfMemoryException -> reraise ()  // a VM capacity limit is no recoverable error: fail loudly
+        | _ -> None
 
     let parseColor = function
         | Color (r, g, b, a) ->
@@ -6077,7 +6079,9 @@ let valueToStyle (ctx: Units.Context) (computed: Map<string, Value>) : Style.Sty
                                 Color = color
                                 Inset = inset
                             }
-                        with _ -> None
+                        with
+                        | :? System.OutOfMemoryException -> reraise ()  // a VM capacity limit is no recoverable error: fail loudly
+                        | _ -> None
                     else None
 
                 // Split by comma, respecting parentheses (for rgba/rgb functions)
@@ -6149,7 +6153,9 @@ let valueToStyle (ctx: Units.Context) (computed: Map<string, Value>) : Style.Sty
                                 BlurRadius = blur
                                 Color = color
                             }
-                        with _ -> None
+                        with
+                        | :? System.OutOfMemoryException -> reraise ()  // a VM capacity limit is no recoverable error: fail loudly
+                        | _ -> None
                     else None
 
                 // Split by comma, respecting parentheses (for rgba/rgb functions)
