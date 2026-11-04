@@ -231,14 +231,9 @@ let useFSharpStringEqLowerLiteralBuiltin () =
     | "1" | "true" | "TRUE" -> true
     | _ -> false
 
+/// A literal lower-cased as `s.ToLower()` would lower it at run time (.NET's invariant mapping).
 let asciiLowerString (literalText: string) =
-    literalText.ToCharArray()
-    |> Array.map (fun ch ->
-        if ch >= 'A' && ch <= 'Z' then
-            char (int ch + 32)
-        else
-            ch)
-    |> System.String
+    literalText.ToLowerInvariant()
 
 let tryStringToLowerInput (expr: HL.Expr) =
     let isFSharpLowercaseBuiltin (builtin: HL.SemanticBuiltinRef) =
@@ -568,6 +563,12 @@ let treeCount (tree: HL.Expr) =
         intLit 0L)
 
 
+let mutable freshCounter = 0
+
+let freshIdent prefix =
+    freshCounter <- freshCounter + 1
+    sourceIdent (sprintf "__fsharp_%s_%d" prefix freshCounter)
+
 type FSharpCharPredicateOperation =
     | FSharpCharIsDigit
     | FSharpCharIsLetter
@@ -575,23 +576,13 @@ type FSharpCharPredicateOperation =
     | FSharpCharIsWhiteSpace
     | FSharpCharIsUpper
     | FSharpCharIsLower
+    | FSharpCharIsNumber
+    | FSharpCharIsPunctuation
+    | FSharpCharIsSeparator
+    | FSharpCharIsSymbol
+    | FSharpCharIsControl
     | FSharpCharIsHighSurrogate
     | FSharpCharIsLowSurrogate
-
-let fsharpCharPredicateBuiltinSemantics =
-    function
-    | FSharpCharIsDigit -> Some Js.FSharpBackend.BuiltinNames.CharIsDigitAscii
-    | FSharpCharIsLetter -> Some Js.FSharpBackend.BuiltinNames.CharIsLetterAscii
-    | FSharpCharIsLetterOrDigit -> Some Js.FSharpBackend.BuiltinNames.CharIsLetterOrDigitAscii
-    | FSharpCharIsWhiteSpace -> Some Js.FSharpBackend.BuiltinNames.CharIsWhitespaceAscii
-    | FSharpCharIsUpper
-    | FSharpCharIsLower
-    | FSharpCharIsHighSurrogate
-    | FSharpCharIsLowSurrogate -> None
-
-let fsharpCharPredicateBuiltinName operation =
-    fsharpCharPredicateBuiltinSemantics operation
-    |> Option.map Js.FSharpBackend.BuiltinNames.fSharpCharPredicateBuiltinName
 
 type FSharpCharCaseConversionOperation =
     | FSharpCharToUpper
@@ -602,73 +593,73 @@ type FSharpCharCaseConversionOperation =
 let charPredicateAsciiRange value low high =
     HL.Op(IAnd W64, [HL.Op(ICmp(W64, Ge), [value; intLit low]); HL.Op(ICmp(W64, Le), [value; intLit high])])
 
+/// The general categories (UCD numbering: Lu 0, Ll 1, Lt 2, Lm 3, Lo 4, Mn 5, Mc 6, Me 7, Nd 8, Nl 9,
+/// No 10, Pc 11 .. Po 17, Sm 18 .. So 21, Zs 22, Zl 23, Zp 24, Cc 25 ...) a Char predicate is true for.
+/// Checked against .NET over the whole BMP: each of these predicates is exactly its categories
+/// (IsWhiteSpace also takes U+0009..U+000D and U+0085).
+let private charPredicateCategoryMask =
+    function
+    | FSharpCharIsUpper -> 1L
+    | FSharpCharIsLower -> 2L
+    | FSharpCharIsLetter -> 0x1FL
+    | FSharpCharIsDigit -> 0x100L
+    | FSharpCharIsLetterOrDigit -> 0x11FL
+    | FSharpCharIsNumber -> 0x700L
+    | FSharpCharIsPunctuation -> 0x3F800L
+    | FSharpCharIsSymbol -> 0x3C0000L
+    | FSharpCharIsSeparator
+    | FSharpCharIsWhiteSpace -> 0x1C00000L
+    | FSharpCharIsControl -> 0x2000000L
+    | FSharpCharIsHighSurrogate
+    | FSharpCharIsLowSurrogate -> 0L
+
+/// Char.IsUpper & co, as .NET answers them for every char: an inline rule below U+0080 where the
+/// rule is short, the general category (`fsharp_ucd_general_category`) above it.
 let lowerResolvedFSharpCharPredicateValue operation (value: LoweredExpr) =
-    let code = coerceIntExpr W64 value.Expr value.Shape
+    let codeId = freshIdent "char_code"
+    let code = HL.Var codeId
     let charEq expected = HL.Op(ICmp(W64, Eq), [code; intLit expected])
-    match operation with
-    | FSharpCharIsHighSurrogate ->
-        {
-            Expr =
-                HL.Op(IAnd W64, [
-                    HL.Op(ICmp(W64, Ge), [code; intLit 0xD800L])
-                    HL.Op(ICmp(W64, Le), [code; intLit 0xDBFFL])
-                ])
-            Shape = int32Shape
-        }
-    | FSharpCharIsLowSurrogate ->
-        {
-            Expr =
-                HL.Op(IAnd W64, [
-                    HL.Op(ICmp(W64, Ge), [code; intLit 0xDC00L])
-                    HL.Op(ICmp(W64, Le), [code; intLit 0xDFFFL])
-                ])
-            Shape = int32Shape
-        }
-    | FSharpCharIsUpper ->
-        { Expr = charPredicateAsciiRange code 65L 90L; Shape = int32Shape }
-    | FSharpCharIsLower ->
-        { Expr = charPredicateAsciiRange code 97L 122L; Shape = int32Shape }
-    | FSharpCharIsDigit ->
-        let expr =
-            match fsharpCharPredicateBuiltinName operation with
-            | Some builtin -> call builtin [code]
-            | None -> charPredicateAsciiRange code 48L 57L
-        { Expr = expr; Shape = int32Shape }
-    | FSharpCharIsLetter ->
-        let expr =
-            match fsharpCharPredicateBuiltinName operation with
-            | Some builtin ->
-                call builtin [code]
-            | None ->
-                HL.Op(IOr W64, [charPredicateAsciiRange code 65L 90L; charPredicateAsciiRange code 97L 122L])
-        { Expr = expr; Shape = int32Shape }
-    | FSharpCharIsLetterOrDigit ->
-        let expr =
-            match fsharpCharPredicateBuiltinName operation with
-            | Some builtin ->
-                call builtin [code]
-            | None ->
-                HL.Op(
-                    IOr W64,
-                    [
-                        charPredicateAsciiRange code 48L 57L
-                        HL.Op(IOr W64, [charPredicateAsciiRange code 65L 90L; charPredicateAsciiRange code 97L 122L])
-                    ])
-        { Expr = expr; Shape = int32Shape }
-    | FSharpCharIsWhiteSpace ->
-        let expr =
-            match fsharpCharPredicateBuiltinName operation with
-            | Some builtin ->
-                call builtin [code]
-            | None ->
-                HL.Op(IOr W64, [charEq 32L; HL.Op(IOr W64, [charEq 9L; HL.Op(IOr W64, [charEq 10L; charEq 13L])])])
-        { Expr = expr; Shape = int32Shape }
-
-let mutable freshCounter = 0
-
-let freshIdent prefix =
-    freshCounter <- freshCounter + 1
-    sourceIdent (sprintf "__fsharp_%s_%d" prefix freshCounter)
+    let anyOf (parts: HL.Expr list) = parts |> List.reduce (fun a b -> HL.Op(IOr W64, [a; b]))
+    let inCategories () =
+        let category = call "fsharp_ucd_general_category" [code]
+        HL.Op(ICmp(W64, Ne), [HL.Op(IAnd W64, [HL.Op(IShl W64, [intLit 1L; category]); intLit (charPredicateCategoryMask operation)]); intLit 0L])
+    let asciiOrCategory (ascii: HL.Expr) =
+        HL.IfRawBool(HL.Op(ICmp(W64, Lt), [code; intLit 0x80L]), ascii, inCategories ())
+    let asciiBuiltin semantics = call (Js.FSharpBackend.BuiltinNames.fSharpCharPredicateBuiltinName semantics) [code]
+    let asciiFirst semantics (otherAscii: HL.Expr) =
+        HL.IfRawBool(
+            asciiBuiltin semantics,
+            intLit 1L,
+            HL.IfRawBool(HL.Op(ICmp(W64, Lt), [code; intLit 0x80L]), otherAscii, inCategories ()))
+    let upper = charPredicateAsciiRange code 65L 90L
+    let lower = charPredicateAsciiRange code 97L 122L
+    let expr =
+        match operation with
+        | FSharpCharIsHighSurrogate -> charPredicateAsciiRange code 0xD800L 0xDBFFL
+        | FSharpCharIsLowSurrogate -> charPredicateAsciiRange code 0xDC00L 0xDFFFL
+        | FSharpCharIsUpper -> asciiOrCategory upper
+        | FSharpCharIsLower -> asciiOrCategory lower
+        // These test the pack's inline-emitted ASCII class first (the code generator fuses it
+        // into a branch), so an ASCII member costs what it did when these were ASCII-only.
+        | FSharpCharIsLetter -> asciiFirst Js.FSharpBackend.BuiltinNames.CharIsLetterAscii (intLit 0L)
+        | FSharpCharIsDigit
+        | FSharpCharIsNumber -> asciiFirst Js.FSharpBackend.BuiltinNames.CharIsDigitAscii (intLit 0L)
+        | FSharpCharIsLetterOrDigit -> asciiFirst Js.FSharpBackend.BuiltinNames.CharIsLetterOrDigitAscii (intLit 0L)
+        | FSharpCharIsControl -> asciiOrCategory (anyOf [ charPredicateAsciiRange code 0L 31L; charEq 127L ])
+        | FSharpCharIsWhiteSpace ->
+            // The ASCII test takes U+0020, U+0009, U+000A, U+000D; .NET also U+000B, U+000C
+            // and, above ASCII, U+0085 and the separators.
+            HL.IfRawBool(
+                asciiBuiltin Js.FSharpBackend.BuiltinNames.CharIsWhitespaceAscii,
+                intLit 1L,
+                HL.IfRawBool(
+                    HL.Op(ICmp(W64, Lt), [code; intLit 0x80L]),
+                    charPredicateAsciiRange code 11L 12L,
+                    HL.IfRawBool(charEq 0x85L, intLit 1L, inCategories ())))
+        | FSharpCharIsPunctuation
+        | FSharpCharIsSeparator
+        | FSharpCharIsSymbol -> inCategories ()
+    { Expr = HL.Let([ codeId ], coerceIntExpr W64 value.Expr value.Shape, expr); Shape = int32Shape }
 
 let fsharpValueToRawFloat64BitsExpr value =
     LayoutEmit.fsharpValueToRawFloat64BitsExpr value
@@ -957,7 +948,7 @@ let tryFSharpStringOfValue (value: LoweredExpr) =
                               call "fsharp_int64_to_string" [HL.Op(ISub W64, [v; HL.Op(IMul W64, [q; intLit 10L])])] ]))))
     | IntValue(width, sign) -> Some(call "fsharp_int64_to_string" [coerceIntExpr W64 value.Expr (IntValue(width, sign))])
     // .NET's text of a double: the JavaScript text of the number, put in .NET's form (-0, and the
-    // exponent form outside 1e-5 .. 1e15) by fsharp_float_text_dotnet.
+    // exponent form below 1e-4 and from 1e17) by fsharp_float_text_dotnet.
     | RawFloat64Value | FloatValue ->
         let boxed = match value.Shape with RawFloat64Value -> boxRawFloat64Bits value.Expr | _ -> value.Expr
         let numId = freshIdent "float_text_num"
@@ -5404,15 +5395,26 @@ and lowerListMinMaxByValue (apply: Applier) intCmp floatCmp (source: LoweredExpr
         Shape = elemShape
     }
 
-/// Char.ToUpper / Char.ToLower (and their Invariant forms): ASCII-range case folding.
+/// Char.ToUpper / Char.ToLower (and their Invariant forms; this runtime's culture is the invariant
+/// one, and .NET agrees for every char): inline below U+0080, the runtime's .NET case mapping above.
 let lowerResolvedFSharpCharCaseConversionValue operation (value: LoweredExpr) : LoweredExpr =
-    let raw = coerceIntExpr W64 value.Expr value.Shape
+    let rawId = freshIdent "char_case"
+    let raw = HL.Var rawId
     let asciiRange low high =
         HL.Op(IAnd W64, [HL.Op(ICmp(W64, Ge), [raw; intLit low]); HL.Op(ICmp(W64, Le), [raw; intLit high])])
+    let belowAscii = HL.Op(ICmp(W64, Lt), [raw; intLit 0x80L])
     let expr =
         match operation with
         | FSharpCharToUpper
-        | FSharpCharToUpperInvariant -> HL.IfRawBool(asciiRange 97L 122L, HL.Op(ISub W64, [raw; intLit 32L]), raw)
+        | FSharpCharToUpperInvariant ->
+            HL.IfRawBool(
+                belowAscii,
+                HL.IfRawBool(asciiRange 97L 122L, HL.Op(ISub W64, [raw; intLit 32L]), raw),
+                call "fsharp_char_to_upper_dotnet" [ raw ])
         | FSharpCharToLower
-        | FSharpCharToLowerInvariant -> HL.IfRawBool(asciiRange 65L 90L, HL.Op(IAdd W64, [raw; intLit 32L]), raw)
-    { Expr = expr; Shape = CharValue }
+        | FSharpCharToLowerInvariant ->
+            HL.IfRawBool(
+                belowAscii,
+                HL.IfRawBool(asciiRange 65L 90L, HL.Op(IAdd W64, [raw; intLit 32L]), raw),
+                call "fsharp_char_to_lower_dotnet" [ raw ])
+    { Expr = HL.Let([ rawId ], coerceIntExpr W64 value.Expr value.Shape, expr); Shape = CharValue }
