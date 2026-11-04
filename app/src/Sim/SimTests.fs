@@ -4279,7 +4279,22 @@ let private testTransformMatrix () =
 // =============================================================================
 
 /// Helper: layout HTML, return layout box tree for inspection
+/// ENGINE_DIFF_DUMP=<dir>: every document a layout test lays out is also written there as an
+/// engine-oracle case (app/src/EngineVm.fs), named by its content, so the sim suite's documents
+/// can be run through both engines (`App --engine-diff-batch <dir>`).
+let private dumpEngineDiffCase (html: string) (width: float) =
+    match System.Environment.GetEnvironmentVariable "ENGINE_DIFF_DUMP" with
+    | null | "" -> ()
+    | root ->
+        let key = sprintf "%d\n%s" (int width) html
+        let hash = System.Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes key))
+        let dir = System.IO.Path.Combine(root, "sim-" + hash.Substring(0, 12).ToLowerInvariant())
+        System.IO.Directory.CreateDirectory dir |> ignore
+        System.IO.File.WriteAllText(System.IO.Path.Combine(dir, "page.html"), html)
+        System.IO.File.WriteAllText(System.IO.Path.Combine(dir, "viewport"), sprintf "%d 600" (int width))
+
 let private layoutFor (html: string) (width: float) =
+    dumpEngineDiffCase html width
     let dom = Browser.HtmlParser.parse html
     let factory = Browser.MutableDom.createFactory()
     let mutableRoot = Browser.MutableDom.fromDomNode factory dom
@@ -5086,6 +5101,7 @@ let private testRealTableDeepInsideDoesNotTableTheAncestors () =
 /// Layout under the real UA stylesheet (layoutFor puts its own defaults on body and has no UA
 /// sheet, so e.g. a <br> is not the inline element it is in a page).
 let private layoutWithUaSheet (html: string) (width: float) =
+    dumpEngineDiffCase html width
     let dom = Browser.HtmlParser.parse html
     let root = Browser.MutableDom.fromDomNode (Browser.MutableDom.createFactory()) dom
     let css = Browser.UserAgentCss.css + "\n" + (Browser.IframeLoader.extractStyleText dom |> String.concat "\n")
