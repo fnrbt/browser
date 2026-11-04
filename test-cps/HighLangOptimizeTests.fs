@@ -1252,8 +1252,8 @@ let rec private lowExprHasSemanticBuiltin domain name expr =
     | Low.SetAllocPtr(_, body)
     | Low.LetICGet(_, _, _, _, body)
     | Low.LetFuncAddr(_, _, body)
-    | Low.LetJsArgCount(_, body)
-    | Low.LetJsArgsBase(_, body)
+    | Low.LetArgCount(_, body)
+    | Low.LetArgsBase(_, body)
     | Low.PushCatch(_, body)
     | Low.PopCatch body
     | Low.Label(_, body)
@@ -1858,8 +1858,8 @@ let rec private lowExprHasDirectJsCall funcLabel expr =
     | Low.SetAllocPtr(_, body)
     | Low.LetICGet(_, _, _, _, body)
     | Low.LetFuncAddr(_, _, body)
-    | Low.LetJsArgCount(_, body)
-    | Low.LetJsArgsBase(_, body)
+    | Low.LetArgCount(_, body)
+    | Low.LetArgsBase(_, body)
     | Low.PushCatch(_, body)
     | Low.PopCatch body
     | Low.Label(_, body)
@@ -1902,8 +1902,8 @@ let rec private lowExprHasJsCallIndirect expr =
     | Low.SetAllocPtr(_, body)
     | Low.LetICGet(_, _, _, _, body)
     | Low.LetFuncAddr(_, _, body)
-    | Low.LetJsArgCount(_, body)
-    | Low.LetJsArgsBase(_, body)
+    | Low.LetArgCount(_, body)
+    | Low.LetArgsBase(_, body)
     | Low.PushCatch(_, body)
     | Low.PopCatch body
     | Low.Label(_, body)
@@ -1943,8 +1943,8 @@ let rec private lowExprHasCallIndirectWithArgCount expected expr =
     | Low.SetAllocPtr(_, body)
     | Low.LetICGet(_, _, _, _, body)
     | Low.LetFuncAddr(_, _, body)
-    | Low.LetJsArgCount(_, body)
-    | Low.LetJsArgsBase(_, body)
+    | Low.LetArgCount(_, body)
+    | Low.LetArgsBase(_, body)
     | Low.PushCatch(_, body)
     | Low.PopCatch body
     | Low.Label(_, body)

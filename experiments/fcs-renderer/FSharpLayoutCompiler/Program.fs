@@ -641,8 +641,8 @@ let private countLowExpr (expr: LowIR.Expr) =
         | LowIR.HeapStore(_, _, _, _, body)
         | LowIR.LetICGet(_, _, _, _, body)
         | LowIR.LetFuncAddr(_, _, body)
-        | LowIR.LetJsArgCount(_, body)
-        | LowIR.LetJsArgsBase(_, body)
+        | LowIR.LetArgCount(_, body)
+        | LowIR.LetArgsBase(_, body)
         | LowIR.PushCatch(_, body)
         | LowIR.PopCatch body
         | LowIR.LetJsNewArray(_, _, body)
@@ -800,8 +800,8 @@ let private countLowBuiltinsAndCallsExpr (expr: LowIR.Expr) =
         | LowIR.HeapStore(_, _, _, _, body)
         | LowIR.LetICGet(_, _, _, _, body)
         | LowIR.LetFuncAddr(_, _, body)
-        | LowIR.LetJsArgCount(_, body)
-        | LowIR.LetJsArgsBase(_, body)
+        | LowIR.LetArgCount(_, body)
+        | LowIR.LetArgsBase(_, body)
         | LowIR.PushCatch(_, body)
         | LowIR.PopCatch body
         | LowIR.LetJsNewArray(_, _, body)
