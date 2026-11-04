@@ -1,31 +1,46 @@
 # Work status and queue
 
-## Handoff, 2026-11-03 (paused at the user's request)
+## Handoff, 2026-11-04 (paused at the user's request)
 
-Master is green at 36a742dc + docs (every gate in CLAUDE.md; baselines there). All verification was done in clean
-worktrees (`~/Dev/browser-verify`, `~/Dev/browser-verify2`), never in an agent's worktree. Merged 2026-11-02/03:
-generational GC, raw-data payloads, faster promotion (3.3 ms/MiB), render batches 2-3, FCS backend scaling, thin-DOM
-front-end fix, linear closure conversion, runtime snapshot built by the app build (first launch: seconds), the renderer
-split (engine/ = VM corpus, host in engine/host; the whole layout engine on FCS at 97% of .NET), engine-in-VM step 1
-(opt-in engine snapshot `-p:EngineSnapshot=true`, `App --engine-diff`), Rbt.Widgets 0.2.4 (PDF via Rbt.Pdf.Render).
+Master (this commit) is green: every gate in CLAUDE.md at its baseline, and after the last merges the combined master
+was checked again (sweep rows=199 WRONG=0, repr 304 ok, test-cps 158). All verification is done in clean worktrees
+(`~/Dev/browser-verify`, `~/Dev/browser-verify2`, both left detached at master), never in an agent's worktree. No job,
+agent or headed browser of this stream is running.
 
-Unmerged branches, each with its next step (WIP commits say more in their messages):
+Merged 2026-11-03/04: `image-fsharp` (d7f780b7: images decoded in-process by Rbt.Image, Zig decoders and video decoder
+removed, img load/error events, broken-image alt text; on Rbt.Pdf 0.1.8 and Rbt.Widgets 0.2.5, both released);
+`fcs-empty-string-match` (8096afba: FCS lowers `match s with "" ->` to `s <> null && s.Length = 0`, and the typed
+front-end compared with null through str_eq; null strings in `=` and `compare` fixed too); `platform-dedupe` (1fa4f9b2:
+windowing from Rbt.Widgets.Platform, platform/ keeps media and WebRTC); `fcs-js-sep-2` (5ddf0b10, separation families
+6-7); `fcs-unicode-char` (bc51d7db: Char/String classification, case, Trim and ignore-case Unicode-correct; Wikipedia
+Flexbox `--engine-diff` 0 of 10722 ops differ, VM 1.07x .NET).
+
+Unmerged branches, each with its next step:
 
 | Branch (worktree) | Tip | State and next step |
 |---|---|---|
-| `engine-vm-oracle` (browser-pkgs) | 0aee8a2e WIP | Oracle tooling done (`tools/engine-oracle-gate.sh`, page recorder; corpus in `~/Dev/engine-corpus`). Unbuilt change: 24 engine catch-alls let the VM's array-size error through (the CSS parser was silently dropping big stylesheets). Next: run `td/or/run3.sh` per the WIP message, fill allowlists, write the corpus hash manifest, isolate the Wikipedia stack overflow (223 KB CSS), then plan step 2 (script-free pages in the VM). Last run: sim 76/82 cases differ, lobste.rs 0 diffs, others differ. |
+| `fcs-js-sep-3` (browser-sep3) | fd06504e | Separation families 8-11 (F# 803 -> 214, JS 1945 -> 1661 names in compiler/IR + CodeGen), master 84537dd6 merged in. Agent's checks: output-hash identical to master on all three legs, per-name builtin-query equivalence (759 names), conformance, HL, --test, test-cps 158, unicode + render sweep groups. My independent verification was stopped at the build: rerun `scratchpad v-sep3/run.sh` equivalent (output-hash vs master, gates, full sweep -t 10800, repr), then merge. After merging, other worktrees may need `compiler/obj/Debug/net10.0/ref` and `refint` deleted (stale reference assembly after the LowIR renames). Next family: 12 (F# CSE rules in LowIROptimize). |
+| `engine-vm-oracle` (browser-pkgs) | e6ffffce | Rebased on master; the oracle gate passes (`tools/heavy.sh -t 5400 -m 12 tools/engine-oracle-gate.sh`): sim 82/82 equal, corpus bbc / lobsters / mdn / wikipedia 0 ops differ (VM/.NET 0.6-1.1, cold .NET), react 2627 ops (compiler bug 2 below), github and python-docs allowlisted (65,534-element limit, fail loudly). Fixed: Wikipedia stack overflow (`@supports` split on a string array, see bug 1), catch-alls rethrow the VM capacity error. Agent ran --test and the full sweep (201 rows WRONG=0). My verification was stopped at the build: rerun build, conformance, --test, sweep, oracle gate in a clean worktree, then merge. Then step 2 (script-free pages in the VM). |
+| `fcs-lower-ascii` (browser-low) | ce4997e9 WIP | String.ToLower/ToUpper(Invariant): one ASCII scan, 4 units at a time, unchanged string returned as is, else the Unicode path. tokenizeHtml typed/.NET 79.9% (master 71.1%, before the Unicode fix 76.4%; noisy machine). Verified: builds, unicode sweep group, lang gate. Next: full sweep, then merge. |
 | `gc-stress-2048` (browser-raw) | 04523810 WIP | Diagnostics only, do not merge. Repro `x2.js` fails at JS_GC_STRESS=1400; stale callee after one collection requested from `B_microtask_enqueue+0x369`. Next: run `pl.sh` with x2.js, disassemble the requesting call site. |
 
-Merged 2026-11-03 after the handoff: `fcs-empty-string-match` (8096afba: the F# compiler lowers `match s with "" ->` to
-`s <> null && s.Length = 0`, and the typed front-end compared with null through str_eq; null strings in `=` and `compare`
-fixed too); `image-fsharp` (d7f780b7, on Rbt.Widgets 0.2.5 / Rbt.Pdf 0.1.8, both released); `platform-dedupe` (1fa4f9b2); `fcs-js-sep-2`
-(5ddf0b10, separation families 6-7; families 8-11 in progress on `fcs-js-sep-3`, worktree browser-sep3); `fcs-unicode-char`
-(bc51d7db: Wikipedia Flexbox `--engine-diff` 0 of 10722 ops differ, VM 1.07x .NET; tokenizeHtml about 10% slower, cause
-String.ToLowerInvariant: needs an ASCII-only loop that drops to the Unicode path at the first char >= U+0080). Still
-divergent from .NET: culture ignore-case compares fold to lower case (no collation); two off-by-default ASCII
+FCS compiler bugs found by the oracle (repros in experiments/fcs-renderer/src/FSharpRenderFixesBench.fs on
+`engine-vm-oracle`, WRONG today, kept out of the sweep table; each has the row line to add once fixed). Fix after
+`fcs-js-sep-3` is merged (same TypedLower code):
+1. `stringArraySeparatorSplitBench`: `String.Split(string[], options)` returns the input whole (TypedLower's Split passes
+   the array where the helper expects a string, `charOrString args.Head`).
+2. `floatParseInvalidBench`: float parsing is JS parseFloat-like: `Double.TryParse "100%"` is true with 100, `float ""` is
+   NaN instead of throwing. react.dev: `<svg height="100%">` gets 100px.
+3. `mathRoundMidpointBench`: `Math.Round(x, MidpointRounding.AwayFromZero)` compiles as `Math.Round(x, 1)` (the enum
+   constant taken as digits): rgba alpha 0.7 gives 178, not 179.
+Also open: typed `compare` of two strings where one is a proper prefix of the other gives the right sign, not .NET's
+exact value; culture ignore-case compares fold to lower case (no collation); two off-by-default ASCII
 `s.ToLower() = "lit"` rewrites (JS_FSHARP_STRING_EQ_LOWER_LIT_BUILTIN, JS_HL_LOWERCASE_LITERAL_TESTS); `s.Split()` with
-no separators unverified. Open from the empty-string
-work: typed `compare` of two strings where one is a proper prefix gives the right sign but not .NET's exact value.
+no separators unverified. The VM's 65,534-element fixed-array limit (github CSS tokens, python-docs display list) goes
+with the heap-layout unification (queue item 0).
+
+Order when resuming: verify + merge `fcs-js-sep-3`, `engine-vm-oracle`, `fcs-lower-ascii` (each in a clean worktree,
+each on top of the previous merge); then the three compiler bugs; then engine-in-VM step 2.
 
 Per-area detail lives in the documents named here; this file is the index and the queue.
 
@@ -59,7 +74,7 @@ wherever they differ. The collector measurement, FCS text throughput and the FCS
 
 ## Queue (known bugs and next work, roughly by priority)
 
-0. Finish the branches in the handoff table above. (Done: platform/ takes windowing from Rbt.Widgets.Platform.) After stress-2048: the heap-layout audit and unification
+0. Finish the branches in the handoff table above. After stress-2048: the heap-layout audit and unification
    (docs/HEAP-LAYOUTS.md, one layout per purpose), which also lifts the 65,534-element array limit the VM engine hits on
    docs.python.org. Engine-in-VM continues per docs/ARCHITECTURE-BOUNDARY.md (agreed: script-free pages first; cutover
    at 1.25x of .NET).
