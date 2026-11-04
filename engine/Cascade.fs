@@ -2180,10 +2180,10 @@ let rec evaluateSupportsCondition (condition: string) : bool =
         not (evaluateSupportsCondition (c.Substring(3).Trim().TrimStart('(').TrimEnd(')')))
     // Handle "(...) and (...)" / "(...) or (...)"
     elif c.Contains(") and (") then
-        c.Split([| ") and (" |], System.StringSplitOptions.RemoveEmptyEntries)
+        c.Split(") and (", System.StringSplitOptions.RemoveEmptyEntries)
         |> Array.forall (fun part -> evaluateSupportsCondition (part.Trim().TrimStart('(').TrimEnd(')')))
     elif c.Contains(") or (") then
-        c.Split([| ") or (" |], System.StringSplitOptions.RemoveEmptyEntries)
+        c.Split(") or (", System.StringSplitOptions.RemoveEmptyEntries)
         |> Array.exists (fun part -> evaluateSupportsCondition (part.Trim().TrimStart('(').TrimEnd(')')))
     elif evaluateSupportsSelectorFunction c then
         true
@@ -2296,7 +2296,7 @@ let evaluateContainerQuery (query: string) (containers: ContainerInfo list) : bo
     | Some c ->
         // Split on " and " to handle multiple conditions
         if condPart.Contains(") and (") then
-            condPart.Split([| ") and (" |], System.StringSplitOptions.RemoveEmptyEntries)
+            condPart.Split(") and (", System.StringSplitOptions.RemoveEmptyEntries)
             |> Array.forall (fun part -> parseContainerCondition part c.Width c.Height)
         else
             parseContainerCondition condPart c.Width c.Height

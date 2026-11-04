@@ -324,3 +324,99 @@ let emptyStringPatternVariantsBench (iterations: int) =
             total <- total * 11L + ofTok t
         total <- total + int64 i
     total
+
+/// `String.Split` with string separators, as Cascade.evaluateSupportsCondition used it on
+/// `@supports ((a:none) or (b:none))`. NOT a sweep row: the typed leg computes a wrong number today
+/// (found by App --engine-diff on Wikipedia: the VM stack overflowed). The `string[]` overload
+/// never splits: TypedLower's `Split` passes the separator ARRAY where the helper takes a string
+/// (`charOrString args.Head`), so the result is the whole input and the recursion that expects
+/// shorter parts never ends. Add the row with the fix:
+///     render:stringArraySeparatorSplitBench	stringArraySeparatorSplitBench	100	render
+let stringArraySeparatorSplitBench (iterations: int) =
+    let shape (parts: string[]) =
+        let mutable h = int64 parts.Length
+        for p in parts do h <- h * 31L + int64 p.Length + (if p.Length > 0 then int64 p.[0] else 0L)
+        h
+    let mutable total = 0L
+    for i in 1 .. iterations do
+        let c = (" ((-webkit-mask-image:none) or (mask-image:none)) ").Trim()
+        total <- total * 7L + shape (c.Split([| ") or (" |], System.StringSplitOptions.RemoveEmptyEntries))
+        total <- total * 7L + shape (c.Split([| ") or (" |], System.StringSplitOptions.None))
+        total <- total * 7L + shape ("a, b,, c".Split([| ", " |], System.StringSplitOptions.None))
+        total <- total * 7L + shape ("a, b;; c, ".Split([| ", "; ";; " |], System.StringSplitOptions.RemoveEmptyEntries))
+        total <- total + int64 i
+    total
+
+/// The single-string overload the engine uses instead (a sweep row: green).
+let stringSeparatorSplitBench (iterations: int) =
+    let shape (parts: string[]) =
+        let mutable h = int64 parts.Length
+        for p in parts do h <- h * 31L + int64 p.Length + (if p.Length > 0 then int64 p.[0] else 0L)
+        h
+    let mutable total = 0L
+    for i in 1 .. iterations do
+        let c = (" ((-webkit-mask-image:none) or (mask-image:none)) ").Trim()
+        total <- total * 7L + shape (c.Split(") or (", System.StringSplitOptions.RemoveEmptyEntries))
+        total <- total * 7L + shape (c.Split(") or (", System.StringSplitOptions.None))
+        total <- total * 7L + shape ("(a) and (b) and ((c))".Split(") and (", System.StringSplitOptions.RemoveEmptyEntries))
+        total <- total * 7L + shape ("x) and () and (y".Split(") and (", System.StringSplitOptions.RemoveEmptyEntries))
+        total <- total * 7L + shape ("a, b,, c".Split(", "))
+        total <- total + int64 i
+    total
+
+/// Trim / TrimStart / TrimEnd with several characters (a `params char[]`), as IncrementalLayout's
+/// parseAttrFloat strips units (`"100%".TrimEnd('p', 'x', 'e', 'm', '%')`).
+let trimCharsParamsBench (iterations: int) =
+    let units (s: string) = s.TrimEnd('p', 'x', 'e', 'm', '%')
+    let mutable total = 0L
+    for i in 1 .. iterations do
+        for s in [ "100%"; "300px"; "2em"; "12"; "x%"; ""; "pxp" ] do
+            let t = units s
+            total <- total * 7L + int64 t.Length + (if t.Length > 0 then int64 t.[t.Length - 1] else 0L)
+        total <- total * 7L + int64 ("xx  abc  xx".TrimStart(' ', 'x').Length)
+        total <- total * 7L + int64 ("ab-cd-ba".Trim('a', 'b').Length)
+        total <- total * 7L + int64 ("100%".TrimEnd([| '%'; 'p' |]).Length)
+        total <- total + int64 i
+    total
+
+/// `float s` (Double.Parse) on text that is not a number must throw FormatException, and
+/// `Double.TryParse` must return false; the engine relies on both (`try Some (float s) with _ ->
+/// None` in IncrementalLayout's parseAttrFloat; `Double.TryParse(h.TrimEnd('p','x'))` in
+/// Cascade.applyPresentationalAttributes, where `height="100%"` must NOT parse). NOT a sweep row:
+/// the typed leg computes a wrong number today. Its float parse reads a numeric PREFIX (JS
+/// parseFloat): `float ""` returns NaN instead of throwing, and `Double.TryParse "100%"` returns
+/// true with 100. Found by App --engine-diff on react.dev: <svg width="100%" height="100%"> got
+/// height 100px in the VM (the logo 112x100 instead of 112x112, the page 12px shorter).
+/// Add the row with the fix:
+///     render:floatParseInvalidBench	floatParseInvalidBench	100	render
+let floatParseInvalidBench (iterations: int) =
+    let num (s: string) = try Some (float s) with _ -> None
+    let mutable total = 0L
+    for i in 1 .. iterations do
+        for s in [ ""; " "; "x"; "-"; "."; "1e"; "12"; " 7 "; "1.5"; "-0.25"; "1e3" ] do
+            total <- total * 7L + (match num s with Some v when System.Double.IsNaN v -> 3L | Some v -> 5L + int64 (v * 4.0) | None -> 1L)
+        for s in [ "100%"; "12px"; ""; "1.5"; "-3"; "4 5"; "7e" ] do
+            match System.Double.TryParse s with
+            | true, v -> total <- total * 11L + 2L + int64 (v * 4.0)
+            | _ -> total <- total * 11L + 1L
+        total <- total + int64 i
+    total
+
+/// `Math.Round(x, MidpointRounding.AwayFromZero)` (CssParser.roundByte: rgba alpha and color
+/// channels). NOT a sweep row: the typed leg computes a wrong number today: TypedLower lowers the
+/// two-argument Round as `Math.Round(x, digits)` and the MidpointRounding constant
+/// (AwayFromZero = 1) reaches it as one decimal digit, so 221.85 stays 221.9 and `byte` truncates
+/// it to 221 (.NET 222). Found by App --engine-diff on docs.python.org: rgba(255,255,255,0.7)
+/// gave alpha 178 instead of 179. Add the row with the fix:
+///     render:mathRoundMidpointBench	mathRoundMidpointBench	100	render
+let mathRoundMidpointBench (iterations: int) =
+    let mutable total = 0L
+    for i in 1 .. iterations do
+        for x in [ 0.7 * 255.0; 0.87 * 255.0; 2.5; -2.5; 3.5; 0.49; 127.5; 1.25 ] do
+            let away = System.Math.Round(x, System.MidpointRounding.AwayFromZero)
+            let even = System.Math.Round(x, System.MidpointRounding.ToEven)
+            let digits = System.Math.Round(x, 1)
+            total <- total * 7L + int64 (away * 8.0) + int64 (even * 8.0) * 3L + int64 (digits * 8.0) * 5L
+            total <- total * 3L + int64 (byte (min 255.0 (max 0.0 away)))
+        total <- total + int64 i
+    total
