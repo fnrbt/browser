@@ -19,7 +19,7 @@ Unmerged branches, each with its next step:
 
 | Branch (worktree) | Tip | State and next step |
 |---|---|---|
-| `fcs-js-sep-3` (browser-sep3) | fd06504e | Separation families 8-11 (F# 803 -> 214, JS 1945 -> 1661 names in compiler/IR + CodeGen), master 84537dd6 merged in. Agent's checks: output-hash identical to master on all three legs, per-name builtin-query equivalence (759 names), conformance, HL, --test, test-cps 158, unicode + render sweep groups. My independent verification was stopped at the build: rerun `scratchpad v-sep3/run.sh` equivalent (output-hash vs master, gates, full sweep -t 10800, repr), then merge. After merging, other worktrees may need `compiler/obj/Debug/net10.0/ref` and `refint` deleted (stale reference assembly after the LowIR renames). Next family: 12 (F# CSE rules in LowIROptimize). |
+| `fcs-js-sep-3` (browser-sep3) | fd06504e | Separation families 8-11 (F# 803 -> 214, JS 1945 -> 1661 names in compiler/IR + CodeGen), master 84537dd6 merged in. Agent's checks: output-hash identical to master on all three legs, per-name builtin-query equivalence (759 names), conformance, HL, --test, test-cps 158, unicode + render sweep groups. My independent verification was stopped at the build: run the recipe below plus output-hash (master vs the test merge, identical on all three legs) and `repr-table.sh`, then merge. After merging, other worktrees may need `compiler/obj/Debug/net10.0/ref` and `refint` deleted (stale reference assembly after the LowIR renames). Next family: 12 (F# CSE rules in LowIROptimize). |
 | `engine-vm-oracle` (browser-pkgs) | e6ffffce | Rebased on master; the oracle gate passes (`tools/heavy.sh -t 5400 -m 12 tools/engine-oracle-gate.sh`): sim 82/82 equal, corpus bbc / lobsters / mdn / wikipedia 0 ops differ (VM/.NET 0.6-1.1, cold .NET), react 2627 ops (compiler bug 2 below), github and python-docs allowlisted (65,534-element limit, fail loudly). Fixed: Wikipedia stack overflow (`@supports` split on a string array, see bug 1), catch-alls rethrow the VM capacity error. Agent ran --test and the full sweep (201 rows WRONG=0). My verification was stopped at the build: rerun build, conformance, --test, sweep, oracle gate in a clean worktree, then merge. Then step 2 (script-free pages in the VM). |
 | `fcs-lower-ascii` (browser-low) | ce4997e9 WIP | String.ToLower/ToUpper(Invariant): one ASCII scan, 4 units at a time, unchanged string returned as is, else the Unicode path. tokenizeHtml typed/.NET 79.9% (master 71.1%, before the Unicode fix 76.4%; noisy machine). Verified: builds, unicode sweep group, lang gate. Next: full sweep, then merge. |
 | `gc-stress-2048` (browser-raw) | 04523810 WIP | Diagnostics only, do not merge. Repro `x2.js` fails at JS_GC_STRESS=1400; stale callee after one collection requested from `B_microtask_enqueue+0x369`. Next: run `pl.sh` with x2.js, disassemble the requesting call site. |
@@ -38,6 +38,18 @@ exact value; culture ignore-case compares fold to lower case (no collation); two
 `s.ToLower() = "lit"` rewrites (JS_FSHARP_STRING_EQ_LOWER_LIT_BUILTIN, JS_HL_LOWERCASE_LITERAL_TESTS); `s.Split()` with
 no separators unverified. The VM's 65,534-element fixed-array limit (github CSS tokens, python-docs display list) goes
 with the heap-layout unification (queue item 0).
+
+Verification recipe (what each merge above went through). In `~/Dev/browser-verify` (or `-verify2`): `git checkout
+--detach master && git merge --no-ff <branch>` (a test merge; never verify in the agent's worktree), print head and dirty
+count at start and end, every step through `tools/heavy.sh` in the background, and STOP if the app build has an error
+(otherwise the gates run stale binaries and look green). Steps: `dotnet build app/App.fsproj`; `python3
+tools/lang-name-gate.py`; `--suspend-conformance-test` (and `SUSPEND_TIER=hl`); `--test`; `tools/gc-stress-gate.sh 16384`;
+test-cps (build test-cps/Test.fsproj, then `JS_SNAPSHOT_AUTO=0 dotnet run --no-build --project test-cps/Test.fsproj`);
+build experiments/fcs-renderer/FSharpLayoutCompiler, then `experiments/fcs-renderer/sweep.sh` (heavy.sh -t 10800 -m 10;
+about 95 minutes, render:flexCacheBench alone about 5); `--browse` a page or two without script errors. For a mechanical
+compiler change also `tools/output-hash.sh` on master and on the test merge, then `--compare`. For engine/ changes also
+`dotnet build app/App.fsproj -p:EngineSnapshot=true` and `tools/engine-oracle-gate.sh` (once merged). For a visual change, a
+headed screenshot (Xvfb :97, CLAUDE.md "Visual Bug Workflow"). Merge with `--no-ff`, results in the merge message.
 
 Order when resuming: verify + merge `fcs-js-sep-3`, `engine-vm-oracle`, `fcs-lower-ascii` (each in a clean worktree,
 each on top of the previous merge); then the three compiler bugs; then engine-in-VM step 2.
