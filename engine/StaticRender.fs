@@ -50,17 +50,21 @@ let installOracleHost () =
           CanvasFrame = fun _ -> None
           VideoFrame = fun _ -> None }
 
-/// HTML to display list: parse, the user-agent and <style> sheets, cascade and layout at the
-/// viewport's size, paint. No scripts, no external resources.
-let render (html: string) (width: float) (height: float) : DrawOp list =
+/// HTML to display list: parse, the user-agent sheet, `linkedCss` (the text of the document's
+/// linked stylesheets, which the host fetched), the <style> sheets, cascade and layout at the
+/// viewport's size, paint. No scripts; no other external resources.
+let renderDocument (html: string) (linkedCss: string) (width: float) (height: float) : DrawOp list =
     let dom = Browser.HtmlParser.parse html
     let root = Browser.MutableDom.fromDomNode (Browser.MutableDom.createFactory ()) dom
-    let sheetText = Browser.UserAgentCss.css + "\n" + String.concat "\n" (extractStyleText dom)
+    let sheetText = Browser.UserAgentCss.css + "\n" + linkedCss + "\n" + String.concat "\n" (extractStyleText dom)
     let sheet = Browser.CssParser.parse sheetText
     let ctx = { Browser.Units.Context.defaults with ViewportWidth = width; ViewportHeight = height }
     let stats = Browser.IncrementalLayout.createStats ()
     let (box, _, _, _) = Browser.IncrementalLayout.layoutRootOptimized root width height sheet ctx Map.empty stats
     Browser.Paint.paint box
+
+/// `renderDocument` with no linked stylesheets.
+let render (html: string) (width: float) (height: float) : DrawOp list = renderDocument html "" width height
 
 // ---------------------------------------------------------------------------
 // Canonical text form: one line per op, coordinates in px quantized to 1/64, so that two

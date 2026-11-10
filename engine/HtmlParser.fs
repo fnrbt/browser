@@ -164,7 +164,9 @@ let private decodeEntities (text: string) : string =
                                     else
                                         System.Int32.Parse(entity.Substring(1))
                                 Some (numericRefToString codePoint)
-                            with _ -> None
+                            with
+                            | :? System.OutOfMemoryException -> reraise ()  // a VM capacity limit is no recoverable error: fail loudly
+                            | _ -> None
                         else lookupEntity entity
                     match decoded with
                     | Some s ->
@@ -404,7 +406,9 @@ let rec private nextToken (state: LexerState) =
             match tok with
             | TText "" -> nextToken state  // Skip empty tokens (e.g. from comments)
             | _ -> tok
-        with _ ->
+        with
+        | :? System.OutOfMemoryException -> reraise ()  // a VM capacity limit is no recoverable error: fail loudly
+        | _ ->
             // HTML is error-tolerant; malformed tag-like text must not abort DOM mutation handling.
             state.Pos <- min state.Input.Length (start + 1)
             TText "<"
@@ -2029,7 +2033,9 @@ let parse (html: string) : Node =
             if not hasHead then htmlNode.Children.Insert(0, tbElem "head" HTML [])
             if not hasBody then htmlNode.Children.Add(tbElem "body" HTML [])
             tbFreeze htmlNode
-    with ex ->
+    with
+    | :? System.OutOfMemoryException -> reraise ()  // a VM capacity limit is no recoverable error: fail loudly
+    | ex ->
         printfn "HTML parse (SM) error: %s" ex.Message
         ensureDocumentStructure [] |> fosterParent
 
@@ -2044,7 +2050,9 @@ let parseDocumentWithQuirks (html: string) : Node * int =
             if isNull htmlNode then ensureDocumentStructure [] |> fosterParent
             else tbFreeze htmlNode
         (node, b.Quirks)
-    with _ -> (ensureDocumentStructure [] |> fosterParent, 1)
+    with
+    | :? System.OutOfMemoryException -> reraise ()  // a VM capacity limit is no recoverable error: fail loudly
+    | _ -> (ensureDocumentStructure [] |> fosterParent, 1)
 
 /// Parse an HTML fragment (innerHTML) in a body context.
 let parseFragment (html: string) : Node list =
@@ -2056,6 +2064,8 @@ let parseFragment (html: string) : Node list =
         match documentHtml b with
         | n when not (isNull n) -> n.Children |> Seq.map tbFreeze |> List.ofSeq
         | _ -> []
-    with ex ->
+    with
+    | :? System.OutOfMemoryException -> reraise ()  // a VM capacity limit is no recoverable error: fail loudly
+    | ex ->
         printfn "HTML parseFragment (SM) error: %s" ex.Message
         []

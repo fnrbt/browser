@@ -220,7 +220,9 @@ module Style =
                     let b = System.Convert.ToByte(hex.Substring(4, 2), 16)
                     Some (Color.rgb r g b)
                 else None
-            with _ -> None
+            with
+            | :? System.OutOfMemoryException -> reraise ()  // a VM capacity limit is no recoverable error: fail loudly
+            | _ -> None
         | _ when s.StartsWith("rgb(") ->
             let inner = s.Substring(4, s.Length - 5)
             let parts = inner.Split(',') |> Array.map (fun p -> p.Trim())
@@ -230,7 +232,9 @@ module Style =
                     let g = byte (int parts.[1])
                     let b = byte (int parts.[2])
                     Some (Color.rgb r g b)
-                with _ -> None
+                with
+                | :? System.OutOfMemoryException -> reraise ()  // a VM capacity limit is no recoverable error: fail loudly
+                | _ -> None
             else None
         | _ -> None
 
@@ -304,13 +308,17 @@ module Gradient =
                     let b = System.Convert.ToByte(hex.Substring(4, 2), 16)
                     Color.rgb r g b
                 else Color.black
-            with _ -> Color.black
+            with
+            | :? System.OutOfMemoryException -> reraise ()  // a VM capacity limit is no recoverable error: fail loudly
+            | _ -> Color.black
         | _ when s.StartsWith("rgb(") ->
             let inner = s.Substring(4, s.Length - 5)
             let parts = inner.Split(',') |> Array.map (fun p -> p.Trim())
             if parts.Length = 3 then
                 try Color.rgb (byte (int parts.[0])) (byte (int parts.[1])) (byte (int parts.[2]))
-                with _ -> Color.black
+                with
+                | :? System.OutOfMemoryException -> reraise ()  // a VM capacity limit is no recoverable error: fail loudly
+                | _ -> Color.black
             else Color.black
         | _ -> Color.black
 

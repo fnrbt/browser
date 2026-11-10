@@ -4067,7 +4067,9 @@ and private parseSelectorTokens tokens =
             match selectors with
             | [selector] when cssParserAtEnd st || cssAtEof st -> Some selector
             | _ -> None
-        with _ ->
+        with
+        | :? System.OutOfMemoryException -> reraise ()  // a VM capacity limit is no recoverable error: fail loudly
+        | _ ->
             None
 
 and private parseSelectorArgumentList state =
@@ -4462,7 +4464,9 @@ and private parseRuleAllowNesting state : Rule * StyleSheetItem list =
             let st = create tokens
             let sels = parseSelectorList st
             sels
-        with _ -> []
+        with
+        | :? System.OutOfMemoryException -> reraise ()  // a VM capacity limit is no recoverable error: fail loudly
+        | _ -> []
     // Lift nested at-rules and nested selector rules to top-level items.
     let liftedItems =
         nested |> List.collect (fun item ->
@@ -4583,7 +4587,9 @@ and private parseMediaRule state =
             match parseStyleSheetItem state with
             | Some item -> items.Add(item)
             | None -> ()
-        with _ ->
+        with
+        | :? System.OutOfMemoryException -> reraise ()  // a VM capacity limit is no recoverable error: fail loudly
+        | _ ->
             // Error recovery: skip one rule
             cssRecoverRule state false
         // Ensure progress
@@ -4607,7 +4613,9 @@ and private parseBlockItems state =
             if pendingNestedItems.Count > 0 then
                 for n in pendingNestedItems do items.Add(n)
                 pendingNestedItems.Clear()
-        with _ ->
+        with
+        | :? System.OutOfMemoryException -> reraise ()  // a VM capacity limit is no recoverable error: fail loudly
+        | _ ->
             cssRecoverRule state false
         if state.Pos = posBefore then
             cssAdvanceToken state |> ignore
@@ -4964,7 +4972,9 @@ let tryParseSelectorList (selectorText: string) : Selector list option =
         let selectors = parseSelectorList state
         skipWS state
         if selectors.IsEmpty || not (cssParserAtEnd state || cssAtEof state) then None else Some selectors
-    with _ ->
+    with
+    | :? System.OutOfMemoryException -> reraise ()  // a VM capacity limit is no recoverable error: fail loudly
+    | _ ->
         None
 
 let isValidSelectorList (selectorText: string) : bool =
@@ -5281,7 +5291,9 @@ let parse (css: string) : StyleSheet =
                 if pendingNestedItems.Count > 0 then
                     for n in pendingNestedItems do items.Add(n)
                     pendingNestedItems.Clear()
-            with _ ->
+            with
+            | :? System.OutOfMemoryException -> reraise ()  // a VM capacity limit is no recoverable error: fail loudly
+            | _ ->
                 // Error recovery: skip the current rule.
                 // If the error happened before '{' was consumed, we need to
                 // skip the selector tokens, the '{', and the block body.
@@ -5292,6 +5304,8 @@ let parse (css: string) : StyleSheet =
             if state.Pos = posBefore then
                 cssAdvanceToken state |> ignore
         items |> List.ofSeq
-    with ex ->
+    with
+    | :? System.OutOfMemoryException -> reraise ()  // a VM capacity limit is no recoverable error: fail loudly
+    | ex ->
         eprintfn "CSS parse error: %s" ex.Message
         []
