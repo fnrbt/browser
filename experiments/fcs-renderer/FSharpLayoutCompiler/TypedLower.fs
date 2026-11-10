@@ -5360,7 +5360,8 @@ and private lowerCall env (e: FSharpExpr) (objOpt: FSharpExpr option) (mfv: FSha
         let receiver = valueOf env receiverExpr
         let realArgs = args |> List.filter (isUnitExpr >> not)
         let loweredArgs = realArgs |> List.map (valueOf env)
-        match tryLowerTypedInstanceMethod env receiver name loweredArgs realArgs with
+        let parameterTypes = parameterTypeNames mfv |> List.filter (fun t -> t <> "Microsoft.FSharp.Core.Unit")
+        match tryLowerTypedInstanceMethod env receiver name parameterTypes loweredArgs realArgs with
         | Some lowered -> lowered.Expr
         | None when name.StartsWith "get_" ->
             match tryLowerTypedFSharpPropertyGet receiver (name.Substring 4) with
@@ -6740,7 +6741,9 @@ and private tryLowerTypedStaticMethod env (entity: string) (name: string) (args:
     | "System.String", "IsNullOrWhiteSpace", [ s ] -> Some { Expr = lowerStringIsNullOrWhiteSpaceValue { s with Shape = StringValue }; Shape = int32Shape }
     | _ -> None
 
-and private tryLowerTypedInstanceMethod env (receiver: LoweredExpr) (name: string) (args: LoweredExpr list) (rawArgExprs: FSharpExpr list) : LoweredExpr option =
+/// `parameterTypes`: the resolved method's parameter types (typeDefinitionName), which tell its
+/// overloads apart.
+and private tryLowerTypedInstanceMethod env (receiver: LoweredExpr) (name: string) (parameterTypes: string list) (args: LoweredExpr list) (rawArgExprs: FSharpExpr list) : LoweredExpr option =
     let idx (v: LoweredExpr) = coerceIntExpr W64 v.Expr v.Shape
     // char -> string coercion for the methods that accept "char or string" (Split / Replace /
     // Contains / IndexOf), exactly as the legacy front-end's local `charOrString`.
@@ -6761,14 +6764,6 @@ and private tryLowerTypedInstanceMethod env (receiver: LoweredExpr) (name: strin
             if not elems.IsEmpty && codes.Length = elems.Length then Some codes else None
         | Const((:? char as c), _) -> Some [ int64 (uint16 c) ]
         | _ -> None
-    // StringSplitOptions.RemoveEmptyEntries is the flag whose bit 0 is set. Read off the lowered
-    // enum-valued option arguments.
-    let removeEmpty =
-        args
-        |> List.exists (fun a ->
-            match a.Shape, a.Expr with
-            | EnumValue "System.StringSplitOptions", HL.Lit(HL.LInt n) -> n &&& 1L <> 0L
-            | _ -> false)
     let stringBuilderAppendPart (v: LoweredExpr) =
         match v.Shape with
         | StringValue -> v.Expr
@@ -7140,12 +7135,64 @@ and private tryLowerTypedInstanceMethod env (receiver: LoweredExpr) (name: strin
         match tryFSharpStringOfValue receiver with
         | Some expr -> Some { Expr = expr; Shape = StringValue }
         | None -> None
+    // String.Split, every overload: the separator is a char, a char[], a string or a string[]
+    // (the resolved overload's first parameter), then an optional count and StringSplitOptions.
+    // fsharp_string_split_dotnet does what .NET does; a constant char set with neither a count nor
+    // TrimEntries keeps the inline loop of lowerStringSplitCharsValue.
     | "Split", StringValue, _ when not rawArgExprs.IsEmpty ->
-        match tryCharSeparatorCodes rawArgExprs.Head with
-        | Some codes -> Some(lowerStringSplitCharsValue receiver codes removeEmpty)
-        | None ->
-            let helper = if removeEmpty then "fsharp_string_split_parts_remove_empty" else "fsharp_string_split_parts"
-            Some(copyStringArrayResultToFSharpArrayValue (call helper [ receiver.Expr; charOrString args.Head ]) (JsArrayValue StringValue))
+        let types =
+            if parameterTypes.Length = args.Length then parameterTypes
+            else rawArgExprs |> List.map (fun a -> typeDefinitionName a.Type)
+        let typed = List.zip types (List.zip args rawArgExprs)
+        let argOf (typeName: string) = typed |> List.tryPick (fun (t, a) -> if t = typeName then Some a else None)
+        let count = argOf "System.Int32" |> Option.map fst
+        let options = argOf "System.StringSplitOptions" |> Option.map fst
+        let optionsLit =
+            match options with
+            | None -> Some 0L
+            | Some { Expr = HL.Lit(HL.LInt n) } -> Some n
+            | Some _ -> None
+        let separator =
+            match types, rawArgExprs with
+            | ("System.Char[]" | "System.Char") :: _, sepExpr :: _ ->
+                match tryCharSeparatorCodes sepExpr with
+                | Some codes when count.IsNone && (optionsLit = Some 0L || optionsLit = Some 1L) -> Choice1Of2 codes
+                | Some codes ->
+                    let text = String(codes |> List.map (fun c -> char c) |> Array.ofList)
+                    Choice2Of2(Some(2L, stringLit text))
+                | None when types.Head = "System.Char" -> Choice2Of2(Some(2L, charOrString args.Head))
+                | None -> Choice2Of2(Some(2L, call "fsharp_string_from_char_array" [ args.Head.Expr ]))
+            | "System.String" :: _, _ -> Choice2Of2(Some(0L, args.Head.Expr))
+            | "System.String[]" :: _, _ when args.Head.Shape = ArrayValue StringValue -> Choice2Of2(Some(1L, args.Head.Expr))
+            | _ -> Choice2Of2 None
+        match separator with
+        | Choice1Of2 codes -> Some(lowerStringSplitCharsValue receiver codes (optionsLit = Some 1L))
+        | Choice2Of2 None -> None
+        | Choice2Of2(Some(mode, sepExpr)) ->
+            let countId, optionsId = freshIdent "split_count", freshIdent "split_options"
+            let countExpr = count |> Option.map idx |> Option.defaultValue (intLit (int64 Int32.MaxValue))
+            let optionsExpr = options |> Option.map (fun o -> o.Expr) |> Option.defaultValue (intLit 0L)
+            let split =
+                copyStringArrayResultToFSharpArrayValue
+                    (call "fsharp_string_split_dotnet"
+                        [ receiver.Expr
+                          sepExpr
+                          HL.Op(IOr W64, [ intLit (mode <<< 4); HL.Var optionsId ])
+                          HL.Var countId ])
+                    (JsArrayValue StringValue)
+            // .NET's argument checks: a negative count, options other than None /
+            // RemoveEmptyEntries / TrimEntries.
+            let checkedSplit =
+                HL.IfRawBool(
+                    rawLt (HL.Var countId) (intLit 0L),
+                    throwExn ArgumentOutOfRangeChain (stringLit "Count cannot be less than zero. (Parameter 'count')"),
+                    HL.IfRawBool(
+                        HL.Op(ICmp(W64, Ne), [ HL.Op(IAnd W64, [ HL.Var optionsId; intLit -4L ]); intLit 0L ]),
+                        throwExn ArgumentChain (stringLit "Value of flags is invalid. (Parameter 'options')"),
+                        split.Expr))
+            Some
+                { Expr = HL.Let([ countId ], countExpr, HL.Let([ optionsId ], optionsExpr, checkedSplit))
+                  Shape = split.Shape }
     | _ -> None
 
 /// `System.{Int32,Int64,Double,...}.TryParse s` used in a tuple context. F#'s auto-tupling of the

@@ -326,12 +326,11 @@ let emptyStringPatternVariantsBench (iterations: int) =
     total
 
 /// `String.Split` with string separators, as Cascade.evaluateSupportsCondition used it on
-/// `@supports ((a:none) or (b:none))`. NOT a sweep row: the typed leg computes a wrong number today
-/// (found by App --engine-diff on Wikipedia: the VM stack overflowed). The `string[]` overload
-/// never splits: TypedLower's `Split` passes the separator ARRAY where the helper takes a string
-/// (`charOrString args.Head`), so the result is the whole input and the recursion that expects
-/// shorter parts never ends. Add the row with the fix:
-///     render:stringArraySeparatorSplitBench	stringArraySeparatorSplitBench	100	render
+/// `@supports ((a:none) or (b:none))` (found by App --engine-diff on Wikipedia: the VM stack
+/// overflowed, because the `string[]` overload returned the input whole). Every overload: several
+/// separators (the first that matches at a position wins), a count, RemoveEmptyEntries and
+/// TrimEntries, the whitespace split of an empty separator array, an empty separator string, char
+/// separators with a count (Cascade's unicode-range `Split([|'-'|], 2, TrimEntries)`).
 let stringArraySeparatorSplitBench (iterations: int) =
     let shape (parts: string[]) =
         let mutable h = int64 parts.Length
@@ -344,6 +343,29 @@ let stringArraySeparatorSplitBench (iterations: int) =
         total <- total * 7L + shape (c.Split([| ") or (" |], System.StringSplitOptions.None))
         total <- total * 7L + shape ("a, b,, c".Split([| ", " |], System.StringSplitOptions.None))
         total <- total * 7L + shape ("a, b;; c, ".Split([| ", "; ";; " |], System.StringSplitOptions.RemoveEmptyEntries))
+        let none = System.StringSplitOptions.None
+        let remove = System.StringSplitOptions.RemoveEmptyEntries
+        let trim = System.StringSplitOptions.TrimEntries
+        let both = remove ||| trim
+        for text in [ ""; " "; "a"; "a, ,b,,c"; " a - b - c "; ",,x,,"; "abab"; "a\tb  c\n"; "one; two ;three" ] do
+            for options in [ none; remove; trim; both ] do
+                total <- total * 7L + shape (text.Split([| ","; ";" |], options))
+                total <- total * 7L + shape (text.Split([| ", "; "," |], 2, options))
+                total <- total * 7L + shape (text.Split([| "b"; "ab" |], 3, options))
+                total <- total * 7L + shape (text.Split(([||]: string[]), options))
+                total <- total * 7L + shape (text.Split([| ""; "-" |], options))
+                total <- total * 7L + shape (text.Split("", options))
+                total <- total * 7L + shape (text.Split(",", 2, options))
+                total <- total * 7L + shape (text.Split([| '-'; ',' |], 2, options))
+                total <- total * 7L + shape (text.Split([| ','; ' ' |], options))
+                total <- total * 7L + shape (text.Split(',', options))
+                total <- total * 7L + shape (text.Split(' ', 2, options))
+            total <- total * 7L + shape (text.Split([| ","; ";" |], 0, none))
+            total <- total * 7L + shape (text.Split([| ","; ";" |], 1, trim))
+            total <- total * 7L + shape (text.Split())
+            let seps = text.ToCharArray() |> Array.filter (fun c -> c = ',' || c = ' ')
+            total <- total * 7L + shape (text.Split(seps, remove))
+        total <- total * 7L + (try shape ("a,b".Split([| "," |], -1, none)) with :? System.ArgumentOutOfRangeException -> 99L)
         total <- total + int64 i
     total
 
