@@ -34,6 +34,8 @@ open FSharpLayoutCompiler.LayoutEmit
 open FSharpLayoutCompiler.LayoutIntrinsics
 
 module HL = Js.IR.HighLang
+module Ops = Js.FSharpBackend.Ops
+module StringOps = Js.FSharpBackend.StringOps
 module FieldOps = Js.FSharpBackend.FieldOps
 
 /// The source paths of the corpus currently being compiled (Program.fs `setFSharpSources`).
@@ -945,9 +947,9 @@ let private bindOperands (prefix: string) (a: HL.Expr) (b: HL.Expr) (body: HL.Ex
 
 let private intCompareFor (shape: ValueShape) (cmp: CmpOp) (a: HL.Expr) (b: HL.Expr) =
     match shape with
-    | IntValue(w, sign) -> HL.FSharpOp(HL.FSharpIntCompare(w, (sign = Unsigned), cmp), [ a; b ])
-    | CharValue -> HL.FSharpOp(HL.FSharpIntCompare(W32, true, cmp), [ a; b ])
-    | _ -> HL.FSharpOp(HL.FSharpIntCompare(W32, false, cmp), [ a; b ])
+    | IntValue(w, sign) -> Ops.op(Ops.FSharpIntCompare(w, (sign = Unsigned), cmp), [ a; b ])
+    | CharValue -> Ops.op(Ops.FSharpIntCompare(W32, true, cmp), [ a; b ])
+    | _ -> Ops.op(Ops.FSharpIntCompare(W32, false, cmp), [ a; b ])
 
 // --- equality -----------------------------------------------------------------------------
 
@@ -1868,7 +1870,7 @@ let private withStructuralHooks (f: unit -> 'T) : 'T =
 /// approximation (the Kelvin sign IS 'k' there) and the known divergence.
 let private ignoreCaseFold (mode: int64) (e: HL.Expr) : HL.Expr =
     if mode = 5L then call "fsharp_string_ordinal_ignore_case_fold" [ e ]
-    else HL.fsharpStringCaseConversion HL.FSharpStringToLower e
+    else StringOps.caseConversion StringOps.FSharpStringToLower e
 
 let private hashCombine (acc: HL.Expr) (item: HL.Expr) : HL.Expr =
     // acc * 33 ^ item, kept non-negative in 31 bits. `acc` is used twice, so a compound one is
@@ -2796,7 +2798,7 @@ let private fixedFn () =
         let low32 a = band a (intLit 0xFFFFFFFFL)
         let negative = rawNonZero (shr bits (intLit 63L))
         let signed (body: HL.Expr) = HL.IfRawBool(negative, strConcat (stringLit "-") body, body)
-        let floatOf (x: HL.Expr) = HL.FSharpOp(HL.FSharpIntToFloat64(W64, false), [ x ])
+        let floatOf (x: HL.Expr) = Ops.op(Ops.FSharpIntToFloat64(W64, false), [ x ])
         // 10^decimals, by repeated multiplication (decimals <= 15, so it stays below 2^50).
         let powLoop =
             HL.Seq(
@@ -2884,14 +2886,14 @@ let private fixedFn () =
                 band bits (intLit 0x7FFFFFFFFFFFFFFFL),
                 HL.IfRawBool(
                     // |v| >= 2^63: the integer part does not fit the integer formatter.
-                    HL.FSharpOp(HL.FSharpBoolUnary HL.BoolNot, [ ltU abs' (rawFloat64BitsLit 9223372036854775808.0) ]),
+                    Ops.op(Ops.FSharpBoolUnary Ops.BoolNot, [ ltU abs' (rawFloat64BitsLit 9223372036854775808.0) ]),
                     throwExn NotSupportedChain (stringLit "fixed-point formatting of a float of magnitude 2^63 or more is not supported by this runtime"),
                     HL.Let(
                         [ intId ],
-                        HL.FSharpOp(HL.FSharpFloatToInt64, [ abs' ]),
+                        Ops.op(Ops.FSharpFloatToInt64, [ abs' ]),
                         HL.Let(
                             [ fracId ],
-                            HL.FSharpOp(HL.FSharpFloatBinary HL.FloatSub, [ abs'; floatOf int' ]),
+                            Ops.op(Ops.FSharpFloatBinary Ops.FloatSub, [ abs'; floatOf int' ]),
                             HL.Let([ powId ], intLit 1L, HL.Let([ pId ], intLit 0L, HL.Seq(powLoop, withDigits)))))))
         HL.IfRawBool(
             rawSame (band (shr bits (intLit 52L)) (intLit 0x7FFL)) (intLit 0x7FFL),
@@ -2945,7 +2947,7 @@ let private generalFn () =
                     HL.IfRawBool(
                         // Below 1e-5 (0.0000099999995 already rounds up to it) or at / above
                         // 999999.5 (which rounds to 1e+06): exponent notation.
-                        HL.Op(IOr W64, [ below 0.0000099999995; HL.FSharpOp(HL.FSharpBoolUnary HL.BoolNot, [ below 999999.5 ]) ]),
+                        HL.Op(IOr W64, [ below 0.0000099999995; Ops.op(Ops.FSharpBoolUnary Ops.BoolNot, [ below 999999.5 ]) ]),
                         unsupported',
                         HL.Let(
                             [ decimalsId ],
@@ -3302,16 +3304,16 @@ let private isUnsignedShape shape =
 /// primitive table is unavoidable: `i + 1` arrives as a Call to
 /// Microsoft.FSharp.Core.Operators.op_Addition, which has no corpus body to call.
 let private intBinaryOps =
-    dict [ "op_Addition", HL.IntAdd
-           "op_Subtraction", HL.IntSub
-           "op_Multiply", HL.IntMul
-           "op_Division", HL.IntDiv
-           "op_Modulus", HL.IntRem
-           "op_BitwiseAnd", HL.IntAnd
-           "op_BitwiseOr", HL.IntOr
-           "op_ExclusiveOr", HL.IntXor
-           "op_LeftShift", HL.IntShl
-           "op_RightShift", HL.IntShr ]
+    dict [ "op_Addition", Ops.IntAdd
+           "op_Subtraction", Ops.IntSub
+           "op_Multiply", Ops.IntMul
+           "op_Division", Ops.IntDiv
+           "op_Modulus", Ops.IntRem
+           "op_BitwiseAnd", Ops.IntAnd
+           "op_BitwiseOr", Ops.IntOr
+           "op_ExclusiveOr", Ops.IntXor
+           "op_LeftShift", Ops.IntShl
+           "op_RightShift", Ops.IntShr ]
 
 /// The SHARED numeric emitters take (raw int op, float op CODE). This is the general path:
 /// boxed floats, raw floats, mixed int/float - numericBinary sorts it out, once, for both
@@ -3364,7 +3366,7 @@ let private convertScalar (fromShape: ValueShape) (target: unit -> ValueShape) (
         boxRawFloat64Bits (rawFloat64BitsExprForShape fromShape expr)
     | (FloatValue | RawFloat64Value), IntValue _ ->
         let bits = rawFloat64BitsExprForShape fromShape expr
-        convertIntegerRawToShape toShape (HL.FSharpOp(HL.FSharpFloatToInt64, [ bits ]))
+        convertIntegerRawToShape toShape (Ops.op(Ops.FSharpFloatToInt64, [ bits ]))
     | (FloatValue | RawFloat64Value), RawFloat64Value -> rawFloat64BitsExprForShape fromShape expr
     | (FloatValue | RawFloat64Value), FloatValue -> boxRawFloat64Bits (rawFloat64BitsExprForShape fromShape expr)
     // `int s` / `int64 s` / `float s` of a string: parsing, culture-invariant, a malformed number
@@ -3414,11 +3416,11 @@ let private (|ForEachIdiom|_|) (e: FSharpExpr) =
 /// An integer operation at the width and sign of `shape`. The 8- and 16-bit types are computed
 /// at 32 bits and narrowed afterwards: locals hold them canonical (sign- or zero-extended), and
 /// `100y + 100y` has to wrap to -56y, which a wider add does not do by itself.
-let private intBinaryForShape (shape: ValueShape) (op: HL.FSharpIntBinaryOp) (left: HL.Expr) (right: HL.Expr) : HL.Expr =
+let private intBinaryForShape (shape: ValueShape) (op: Ops.FSharpIntBinaryOp) (left: HL.Expr) (right: HL.Expr) : HL.Expr =
     match shape with
     | IntValue((W8 | W16), sign) ->
-        convertIntegerRawToShape shape (HL.FSharpOp(HL.FSharpIntBinary(W32, (sign = Unsigned), op), [ left; right ]))
-    | IntValue(width, sign) -> HL.FSharpOp(HL.FSharpIntBinary(width, (sign = Unsigned), op), [ left; right ])
+        convertIntegerRawToShape shape (Ops.op(Ops.FSharpIntBinary(W32, (sign = Unsigned), op), [ left; right ]))
+    | IntValue(width, sign) -> Ops.op(Ops.FSharpIntBinary(width, (sign = Unsigned), op), [ left; right ])
     | other -> failwithf "typed-lower: integer operation on a value of shape %A" other
 
 // ---------------------------------------------------------------------------
@@ -3723,12 +3725,12 @@ let rec private lower (env: Env) (expr: FSharpExpr) : HL.Expr =
             let i = HL.Var iId
             // `for i = a to b` evaluates the limit exactly once, and the bound is inclusive.
             let cmp =
-                HL.FSharpOp(
-                    HL.FSharpIntCompare(W32, false, (if isUp then Le else Ge)),
+                Ops.op(
+                    Ops.FSharpIntCompare(W32, false, (if isUp then Le else Ge)),
                     [ i; HL.Var limId ])
             let step =
-                HL.FSharpOp(
-                    HL.FSharpIntBinary(W32, false, (if isUp then HL.IntAdd else HL.IntSub)),
+                Ops.op(
+                    Ops.FSharpIntBinary(W32, false, (if isUp then Ops.IntAdd else Ops.IntSub)),
                     [ i; intLit 1L ])
             HL.Let(
                 [ iId ],
@@ -5178,7 +5180,7 @@ and private lowerCall env (e: FSharpExpr) (objOpt: FSharpExpr option) (mfv: FSha
     /// int/float pair, an unknown - goes to the SHARED numeric emitters, which is what the legacy
     /// front-end always does. That matters for correctness, not just for sharing: with the
     /// raw-float intrinsics off (the default), a float VALUE is a boxed heap reference, and
-    /// HL.FSharpFloatBinary is the RAW-bits instruction. Emitting it on boxed operands - which is
+    /// Ops.FSharpFloatBinary is the RAW-bits instruction. Emitting it on boxed operands - which is
     /// what T3 did whenever the FIRST argument happened to be a float - is a miscompile.
     let allSameWidthInts =
         match argShapes with
@@ -5203,7 +5205,7 @@ and private lowerCall env (e: FSharpExpr) (objOpt: FSharpExpr option) (mfv: FSha
         | _ -> false
     if isCoreOperators && isBitwise && bothSameEnum then
         // Flags enums: an enum value is its underlying integer.
-        HL.FSharpOp(HL.FSharpIntBinary(W32, false, intBinaryOps[name]), args |> List.map (lower env))
+        Ops.op(Ops.FSharpIntBinary(W32, false, intBinaryOps[name]), args |> List.map (lower env))
     else
     if isCoreOperators && isShift && not allSameWidthInts then
         // `value <<< count`: the count is always an int32, whatever the value's type, so the two
@@ -5225,11 +5227,11 @@ and private lowerCall env (e: FSharpExpr) (objOpt: FSharpExpr option) (mfv: FSha
         match args |> List.map (valueOf env) with
         | [ value ] ->
             match value.Shape with
-            | IntValue _ -> intBinaryForShape value.Shape HL.IntXor value.Expr (intLit -1L)
+            | IntValue _ -> intBinaryForShape value.Shape Ops.IntXor value.Expr (intLit -1L)
             | other -> unsupported (sprintf "'~~~' on a value of shape %A" other) e
         | _ -> unsupported "'~~~' expects one argument" e
     elif isCoreOperators && compareOps.ContainsKey name && allIntish then
-        HL.FSharpOp(HL.FSharpIntCompare(widthOf argShape, isUnsignedShape argShape, compareOps[name]), args |> List.map (lower env))
+        Ops.op(Ops.FSharpIntCompare(widthOf argShape, isUnsignedShape argShape, compareOps[name]), args |> List.map (lower env))
     elif isCoreOperators && name = "op_Addition" && argShapes |> List.contains StringValue then
         // String concatenation. It used to fall into the numeric emitter below, which has no
         // string case and ADDED THE TWO REFERENCES AS INTEGERS - a wild pointer, not a refusal.
@@ -5435,7 +5437,7 @@ and private lowerIntrinsic env (e: FSharpExpr) (op: SymbolKeys.Intrinsic) (objOp
     // --check-fsharp-condition-semantics asserts.
     | SymbolKeys.OpNot, [ x ] ->
         let v = valueOf env x
-        { Expr = HL.FSharpOp(HL.FSharpBoolUnary HL.BoolNot, [ v.Expr ]); Shape = int32Shape }
+        { Expr = Ops.op(Ops.FSharpBoolUnary Ops.BoolNot, [ v.Expr ]); Shape = int32Shape }
     // Tuple slots hold RAW ints and BOXED raw floats, so the projection has to go back through
     // the slot-load transform - exactly as the TupleGet node does.
     | SymbolKeys.OpFst, [ x ] ->
@@ -5504,7 +5506,7 @@ and private lowerIntrinsic env (e: FSharpExpr) (op: SymbolKeys.Intrinsic) (objOp
         // The sign bit is flipped: `0.0 - x` is +0.0 for x = 0.0, and `-x` is -0.0.
         | FloatValue
         | RawFloat64Value -> numericUnaryNeg v
-        | IntValue _ -> { Expr = intBinaryForShape v.Shape HL.IntSub (intLit 0L) v.Expr; Shape = v.Shape }
+        | IntValue _ -> { Expr = intBinaryForShape v.Shape Ops.IntSub (intLit 0L) v.Expr; Shape = v.Shape }
         | _ -> bad "unary negation on a non-numeric shape"
 
     | SymbolKeys.OpCharIs p, [ x ] -> lowerResolvedFSharpCharPredicateValue p (valueOf env x)
@@ -5514,9 +5516,9 @@ and private lowerIntrinsic env (e: FSharpExpr) (op: SymbolKeys.Intrinsic) (objOp
     | SymbolKeys.OpBinaryFloatMath m, [ x; y ] -> lowerBinaryFloatMathValue m (valueOf env x) (valueOf env y)
     | SymbolKeys.OpSqrt, [ x ] ->
         let v = valueOf env x
-        lowerUnaryFloatMathValue HL.FloatMathSqrt v
-    | SymbolKeys.OpFloor, [ x ] -> lowerUnaryFloatMathValue HL.FloatMathFloor (valueOf env x)
-    | SymbolKeys.OpCeiling, [ x ] -> lowerUnaryFloatMathValue HL.FloatMathCeil (valueOf env x)
+        lowerUnaryFloatMathValue Ops.FloatMathSqrt v
+    | SymbolKeys.OpFloor, [ x ] -> lowerUnaryFloatMathValue Ops.FloatMathFloor (valueOf env x)
+    | SymbolKeys.OpCeiling, [ x ] -> lowerUnaryFloatMathValue Ops.FloatMathCeil (valueOf env x)
     | SymbolKeys.OpRound, [ x ] -> lowerMathRoundValue (valueOf env x)
     // `Math.Round(x, digits)`: as .NET does it - scale by 10^digits, round to even, scale back.
     | SymbolKeys.OpRound, [ x; digits ] ->
@@ -5531,7 +5533,7 @@ and private lowerIntrinsic env (e: FSharpExpr) (op: SymbolKeys.Intrinsic) (objOp
     | SymbolKeys.OpTruncate, [ x ] -> lowerMathTruncateValue (valueOf env x)
     | SymbolKeys.OpAbs, [ x ] ->
         let v = valueOf env x
-        if isFloatShape v.Shape then lowerUnaryFloatMathValue HL.FloatMathAbs v else numericAbs v
+        if isFloatShape v.Shape then lowerUnaryFloatMathValue Ops.FloatMathAbs v else numericAbs v
 
     // `failwith message`: throw the message. (The legacy front-end lowers failwith to the
     // constant 0 without evaluating the message, i.e. it carries on with a wrong value; a
@@ -5816,7 +5818,7 @@ and private lowerIntrinsic env (e: FSharpExpr) (op: SymbolKeys.Intrinsic) (objOp
             fun _ args ->
                 match args with
                 | [ x ] when op = SymbolKeys.SetDifference ->
-                    { Expr = HL.FSharpOp(HL.FSharpBoolUnary HL.BoolNot, [ (inRight x).Expr ]); Shape = int32Shape }
+                    { Expr = Ops.op(Ops.FSharpBoolUnary Ops.BoolNot, [ (inRight x).Expr ]); Shape = int32Shape }
                 | [ x ] -> inRight x
                 | _ -> bad "set operation step"
         let l = treeToList (valueOf env left)
@@ -7041,9 +7043,9 @@ and private tryLowerTypedInstanceMethod env (receiver: LoweredExpr) (name: strin
         Some { Expr = call "fsharp_string_substring" [ receiver.Expr; dwTaggedInt start.Expr; dwTaggedInt endIndex ]; Shape = StringValue }
     | "ToCharArray", StringValue, [] -> Some { Expr = lowerStringToArrayValue receiver; Shape = ArrayValue CharValue }
     | ("ToLower" | "ToLowerInvariant"), StringValue, [] ->
-        Some { Expr = HL.fsharpStringCaseConversion HL.FSharpStringToLower receiver.Expr; Shape = StringValue }
+        Some { Expr = StringOps.caseConversion StringOps.FSharpStringToLower receiver.Expr; Shape = StringValue }
     | ("ToUpper" | "ToUpperInvariant"), StringValue, [] ->
-        Some { Expr = HL.fsharpStringCaseConversion HL.FSharpStringToUpper receiver.Expr; Shape = StringValue }
+        Some { Expr = StringOps.caseConversion StringOps.FSharpStringToUpper receiver.Expr; Shape = StringValue }
     | "Trim", StringValue, [] -> Some { Expr = call "fsharp_string_trim" [ receiver.Expr ]; Shape = StringValue }
     | "TrimStart", StringValue, [] -> Some { Expr = call "fsharp_string_trim_start" [ receiver.Expr ]; Shape = StringValue }
     | "TrimEnd", StringValue, [] -> Some { Expr = call "fsharp_string_trim_end" [ receiver.Expr ]; Shape = StringValue }

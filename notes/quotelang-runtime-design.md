@@ -382,7 +382,7 @@ the final runtime model. Direct call safepoints need to be designed for the
 JIT-owned ABI after managed semantic wrappers are removed, not patched around
 the existing wrapper shape.
 
-Baseline V4's `__forceMinorGC()` now uses the same native GC trampoline as the
+`__forceMinorGC()` (the runtime builtin `force_minor_gc`, an ordinary global function) uses the same native GC trampoline as the
 CPS/optimizing path when it is available, then reloads the allocation pointer
 from context. The targeted B4 forced-GC probes now keep locals and object
 properties alive across collection.

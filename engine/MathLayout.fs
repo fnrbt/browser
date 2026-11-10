@@ -295,14 +295,18 @@ let private tryParseColor (s: string) : Color option =
             let g = System.Convert.ToByte(s.Substring(3, 2), 16)
             let b = System.Convert.ToByte(s.Substring(5, 2), 16)
             Some (Color.rgb r g b)
-        with _ -> None
+        with
+        | :? System.OutOfMemoryException -> reraise ()  // a VM capacity limit is no recoverable error: fail loudly
+        | _ -> None
     elif s.StartsWith("#") && s.Length = 4 then
         try
             let r = System.Convert.ToByte(string s.[1] + string s.[1], 16)
             let g = System.Convert.ToByte(string s.[2] + string s.[2], 16)
             let b = System.Convert.ToByte(string s.[3] + string s.[3], 16)
             Some (Color.rgb r g b)
-        with _ -> None
+        with
+        | :? System.OutOfMemoryException -> reraise ()  // a VM capacity limit is no recoverable error: fail loudly
+        | _ -> None
     else
         match s with
         | "black" -> Some Color.black

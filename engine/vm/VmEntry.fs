@@ -39,8 +39,9 @@ let private inputText (start: int) (count: int) : string =
 /// The number of code units in the input chain.
 let private inputLength () : int = Native.hostBufferLength Browser.SharedMemory.EngineInputChainId / 2
 
-/// The oracle's static render (`App --engine-diff`). Input chain: the viewport's width and height
-/// as the first two code units, then the document's HTML. The document is rendered under the
+/// The oracle's static render (`App --engine-diff`). Input chain: the viewport's width and height,
+/// the HTML's length in code units (low 16 bits, then high), then the HTML, then the text of its
+/// linked stylesheets. The document is rendered under the
 /// oracle's host and its canonical display-list text written to a new host buffer, whose chain
 /// is the result. `iterations` is the compiler's entry argument (1).
 let renderStaticOracle (iterations: int) : int64 =
@@ -50,11 +51,13 @@ let renderStaticOracle (iterations: int) : int64 =
         let text =
             try
                 Browser.StaticRender.installOracleHost ()
-                let header = inputText 0 2
+                let header = inputText 0 4
                 let width = float (int header.[0])
                 let height = float (int header.[1])
-                let html = inputText 2 (inputLength () - 2)
-                Browser.StaticRender.toText (Browser.StaticRender.render html width height)
+                let htmlLength = int header.[2] ||| (int header.[3] <<< 16)
+                let html = inputText 4 htmlLength
+                let css = inputText (4 + htmlLength) (inputLength () - 4 - htmlLength)
+                Browser.StaticRender.toText (Browser.StaticRender.renderDocument html css width height)
             with ex -> "!exception " + ex.Message
         let builder = Native.hostBuilderBegin ()
         for c in text do

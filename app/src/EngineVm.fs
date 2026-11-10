@@ -61,7 +61,8 @@ let buildEngineSnapshot (compilerDll: string) (repoRoot: string) : int =
     Js.Program.saveRuntimeSnapshotWithQuoteLangExtension jit thunks
     // Self-test after the snapshot is written: the entry run once in this process on a small document.
     let selfTest =
-        Browser.SharedMemory.setEngineInput (Text.Encoding.Unicode.GetBytes(string (char 200) + string (char 100) + "<p>self test</p>"))
+        let html = "<p>self test</p>"
+        Browser.SharedMemory.setEngineInput (Text.Encoding.Unicode.GetBytes(String [| char 200; char 100; char html.Length; char 0 |] + html))
         let thunk = Marshal.GetDelegateForFunctionPointer<Js.Compile.Compile.CompiledFuncWithHeap>(nativeint addr)
         let chain = Js.Compile.Compile.runWithHeapNamed renderStaticOracleLabel thunk
         Browser.SharedMemory.setEngineInput [||]
@@ -82,45 +83,71 @@ let buildEngineSnapshot (compilerDll: string) (repoRoot: string) : int =
     if saved then 0 else 1
 
 // ---------------------------------------------------------------------------
-// The oracle: one document through both engines, display lists compared.
+// The oracle: documents through both engines, display lists compared.
+//
+// A case is a directory: page.html, optional page.css (the text of its linked stylesheets, in
+// order), optional viewport ("width height"), optional source.url. The recorder writes cases from
+// live pages (`--engine-record`); the sim suite writes its documents as cases (`--sim-test` with
+// ENGINE_DIFF_DUMP=<dir>).
 // ---------------------------------------------------------------------------
 
-let private readInput (source: string) : string =
-    if source.StartsWith("http://") || source.StartsWith("https://") then
-        use client = new Net.Http.HttpClient()
-        client.DefaultRequestHeaders.UserAgent.ParseAdd("Mozilla/5.0 (X11; Linux x86_64) browser-engine-diff")
-        client.GetStringAsync(source).GetAwaiter().GetResult()
-    else
-        File.ReadAllText source
+type private Case = { Name: string; Html: string; Css: string; Width: int; Height: int }
 
-let private renderDotNet (html: string) (width: int) (height: int) : string * float =
+let private loadCase (dir: string) (defaultWidth: int) (defaultHeight: int) : Case =
+    let file name = Path.Combine(dir, name)
+    let width, height =
+        if File.Exists(file "viewport") then
+            match File.ReadAllText(file "viewport").Split([| ' '; '\n' |], StringSplitOptions.RemoveEmptyEntries) with
+            | [| w; h |] -> int w, int h
+            | _ -> defaultWidth, defaultHeight
+        else defaultWidth, defaultHeight
+    { Name = Path.GetFileName(Path.GetFullPath(dir).TrimEnd('/'))
+      Html = File.ReadAllText(file "page.html")
+      Css = if File.Exists(file "page.css") then File.ReadAllText(file "page.css") else ""
+      Width = width
+      Height = height }
+
+let private userAgent = "Mozilla/5.0 (X11; Linux x86_64) browser-engine-oracle"
+
+let private fetchText (client: Net.Http.HttpClient) (url: string) : string =
+    client.GetStringAsync(url).GetAwaiter().GetResult()
+
+let private renderDotNet (case: Case) : string * float =
     Browser.StaticRender.installOracleHost ()
     let sw = Diagnostics.Stopwatch.StartNew()
-    let text = Browser.StaticRender.toText (Browser.StaticRender.render html (float width) (float height))
+    let text =
+        try Browser.StaticRender.toText (Browser.StaticRender.renderDocument case.Html case.Css (float case.Width) (float case.Height))
+        with ex -> "!exception " + ex.Message
     text, sw.Elapsed.TotalMilliseconds
+
+let mutable private vmReady = false
 
 /// The VM engine's static render, from the snapshot. Never compiles the engine: without the
 /// snapshot's entry it fails and says why. The document goes in through the engine's input chain
-/// (viewport size, then the HTML, as UTF-16 code units) and the display list comes back as a host
-/// buffer (UTF-8), whose chain the entry returns.
-let private renderVm (html: string) (width: int) (height: int) : Result<string * float, string> =
-    installPacks ()
-    // The host primitives the entry calls (and the browser installers, from the snapshot).
-    App.BrowserDomBridge.prepareRuntimeSnapshot () |> ignore
+/// and the display list comes back as a host buffer (UTF-8), whose chain the entry returns.
+let private renderVm (case: Case) : Result<string * float, string> =
+    if not vmReady then
+        installPacks ()
+        // The host primitives the entry calls (and the browser installers, from the snapshot).
+        App.BrowserDomBridge.prepareRuntimeSnapshot () |> ignore
+        vmReady <- true
     match Js.Program.tryGetLoadedRuntimeThunkAddresses () |> Option.bind (Array.tryFind (fun (l, _) -> l = renderStaticOracleLabel)) with
     | None ->
-        Error (sprintf "the VM engine's snapshot (%s) has no %s entry: build the app (target EngineSnapshot)"
+        Error (sprintf "the VM engine's snapshot (%s) has no %s entry: build the app with -p:EngineSnapshot=true"
                    (Js.Program.runtimeSnapshotPath ()) renderStaticOracleLabel)
     | Some (_, addr) ->
-        let input = Text.Encoding.Unicode.GetBytes(string (char width) + string (char height) + html)
-        Browser.SharedMemory.setEngineInput input
+        Js.Program.newWorldFromRuntimeImage ()
+        let header =
+            String [| char case.Width; char case.Height; char (case.Html.Length &&& 0xFFFF); char (case.Html.Length >>> 16) |]
+        Browser.SharedMemory.setEngineInput (Text.Encoding.Unicode.GetBytes(header + case.Html + case.Css))
         let thunk = Marshal.GetDelegateForFunctionPointer<Js.Compile.Compile.CompiledFuncWithHeap>(nativeint addr)
         let sw = Diagnostics.Stopwatch.StartNew()
         let chain = Js.Compile.Compile.runWithHeapNamed renderStaticOracleLabel thunk
         let ms = sw.Elapsed.TotalMilliseconds
         Browser.SharedMemory.setEngineInput [||]
         if chain < 0L then Error "the VM engine threw an exception that nothing caught"
-        elif chain = 0L then Error "the VM engine returned no display list"
+        // An empty display list: the host buffer of no bytes is no chain.
+        elif chain = 0L then Ok ("", ms)
         else
             match Browser.SharedMemory.readImmutableBufferChain (int chain) with
             | Some bytes ->
@@ -128,49 +155,223 @@ let private renderVm (html: string) (width: int) (height: int) : Result<string *
                 Ok (Text.Encoding.UTF8.GetString bytes, ms)
             | None -> Error (sprintf "the VM engine's display list (chain %d) is missing" chain)
 
-/// `App --engine-diff <file|url> [width height] [--out dir]`: the document rendered statically by
-/// the .NET engine and by the VM engine, under the same host (StaticRender.installOracleHost),
-/// and the display lists compared in canonical form. Exit 0 when they are equal.
-let engineDiff (args: string list) : int =
-    let rec parse (acc: string list) (out: string option) (rest: string list) =
+type private Outcome =
+    { Name: string
+      NetOps: int
+      VmOps: int
+      Differing: int
+      NetMs: float
+      VmMs: float
+      Samples: (int * string * string) list
+      NetText: string
+      VmText: string }
+
+let private compareCase (case: Case) : Result<Outcome, string> =
+    let netText, netMs = renderDotNet case
+    match renderVm case with
+    | Error why -> Error why
+    | Ok (vmText, vmMs) ->
+        let a = netText.Split('\n')
+        let b = vmText.Split('\n')
+        let n = min a.Length b.Length
+        let differing = [ for i in 0 .. n - 1 do if a.[i] <> b.[i] then yield i ]
+        Ok { Name = case.Name
+             NetOps = a.Length
+             VmOps = b.Length
+             Differing = differing.Length + abs (a.Length - b.Length)
+             NetMs = netMs
+             VmMs = vmMs
+             Samples = differing |> List.truncate 20 |> List.map (fun i -> i, a.[i], b.[i])
+             NetText = netText
+             VmText = vmText }
+
+let private printOutcome (o: Outcome) (detail: bool) =
+    printfn "[engine-diff] %s: .NET %d ops in %.1f ms, VM %d ops in %.1f ms, %d differing"
+        o.Name o.NetOps o.NetMs o.VmOps o.VmMs o.Differing
+    if detail then
+        for (i, a, b) in o.Samples do
+            printfn "  op %d" i
+            printfn "    .NET %s" a
+            printfn "    VM   %s" b
+        if o.NetOps <> o.VmOps then
+            printfn "  lengths differ: .NET %d ops, VM %d ops" o.NetOps o.VmOps
+
+let private writeOutcome (dir: string) (o: Outcome) =
+    Directory.CreateDirectory dir |> ignore
+    File.WriteAllText(Path.Combine(dir, o.Name + ".dotnet.displaylist"), o.NetText)
+    File.WriteAllText(Path.Combine(dir, o.Name + ".vm.displaylist"), o.VmText)
+
+let private splitOptions (args: string list) =
+    let rec go (positional: string list) (options: Map<string, string>) (rest: string list) =
         match rest with
-        | "--out" :: dir :: tail -> parse acc (Some dir) tail
-        | x :: tail -> parse (acc @ [ x ]) out tail
-        | [] -> acc, out
-    let positional, outDir = parse [] None args
+        | ("--out" | "--allowlist") as k :: v :: tail -> go positional (Map.add k v options) tail
+        | ("--update-allowlist" | "--summary") as k :: tail -> go positional (Map.add k "" options) tail
+        | x :: tail -> go (positional @ [ x ]) options tail
+        | [] -> positional, options
+    go [] Map.empty args
+
+/// `App --engine-diff <case dir|file|url> [width height] [--out dir]`: one document through the
+/// .NET engine and the VM engine (from the snapshot) under the same host
+/// (StaticRender.installOracleHost), the canonical display lists compared. Exit 0 when equal.
+let engineDiff (args: string list) : int =
+    let positional, options = splitOptions args
     match positional with
     | [] ->
-        eprintfn "usage: App --engine-diff <file|url> [width height] [--out dir]"
+        eprintfn "usage: App --engine-diff <case dir|file|url> [width height] [--out dir]"
         2
     | source :: rest ->
         let width, height =
             match rest with
             | w :: h :: _ -> int w, int h
             | _ -> 1024, 768
-        let html = readInput source
-        let netText, netMs = renderDotNet html width height
-        match renderVm html width height with
+        let case =
+            if Directory.Exists source then loadCase source width height
+            elif source.StartsWith("http://") || source.StartsWith("https://") then
+                use client = new Net.Http.HttpClient()
+                client.DefaultRequestHeaders.UserAgent.ParseAdd userAgent
+                { Name = source; Html = fetchText client source; Css = ""; Width = width; Height = height }
+            else { Name = source; Html = File.ReadAllText source; Css = ""; Width = width; Height = height }
+        match compareCase case with
         | Error why ->
             eprintfn "[engine-diff] VM engine: %s" why
+            if options.ContainsKey "--summary" then printfn "[engine-diff-summary] error %s" why
             2
-        | Ok (vmText, vmMs) ->
-            match outDir with
-            | Some dir ->
-                Directory.CreateDirectory dir |> ignore
-                File.WriteAllText(Path.Combine(dir, "dotnet.displaylist"), netText)
-                File.WriteAllText(Path.Combine(dir, "vm.displaylist"), vmText)
-            | None -> ()
-            let a = netText.Split('\n')
-            let b = vmText.Split('\n')
-            let n = min a.Length b.Length
-            let differing = [ for i in 0 .. n - 1 do if a.[i] <> b.[i] then yield i ]
-            let total = differing.Length + abs (a.Length - b.Length)
-            printfn "[engine-diff] %s at %dx%d: .NET %d ops in %.1f ms, VM %d ops in %.1f ms, %d differing"
-                source width height a.Length netMs b.Length vmMs total
-            for i in differing |> List.truncate 20 do
-                printfn "  op %d" i
-                printfn "    .NET %s" a.[i]
-                printfn "    VM   %s" b.[i]
-            if a.Length <> b.Length then
-                printfn "  lengths differ: .NET %d ops, VM %d ops" a.Length b.Length
-            if total = 0 then 0 else 1
+        | Ok o ->
+            options |> Map.tryFind "--out" |> Option.iter (fun dir ->
+                writeOutcome dir (if Directory.Exists source then o else { o with Name = "case" }))
+            printOutcome o true
+            if options.ContainsKey "--summary" then
+                printfn "[engine-diff-summary] ok %d %d %d %.1f %.1f" o.Differing o.NetOps o.VmOps o.NetMs o.VmMs
+            if o.Differing = 0 then 0 else 1
+
+/// The allowlist: one line per case, `name differing-ops`; a case not listed may differ in none.
+let private readAllowlist (path: string) : Map<string, int> =
+    if File.Exists path then
+        File.ReadAllLines path
+        |> Array.choose (fun line ->
+            let line = line.Trim()
+            if line = "" || line.StartsWith "#" then None
+            else
+                match line.Split([| ' '; '\t' |], StringSplitOptions.RemoveEmptyEntries) with
+                | [| name; count |] -> Some (name, int count)
+                | _ -> failwithf "allowlist %s: bad line '%s'" path line)
+        |> Map.ofArray
+    else Map.empty
+
+/// `App --engine-diff-batch <dir> [--allowlist file] [--update-allowlist] [--out dir]`: every case
+/// directory under <dir> (a directory with page.html), each compared as --engine-diff does. A case
+/// may differ in as many ops as its allowlist line says and no more; one that differs in fewer
+/// fails until its line is lowered (`--update-allowlist` lowers lines; it never raises one, and
+/// never adds one). Exit 0 when every case is within its allowance and none can be lowered.
+let engineDiffBatch (args: string list) : int =
+    let positional, options = splitOptions args
+    match positional with
+    | [ root ] when Directory.Exists root ->
+        let allowlistPath = options |> Map.tryFind "--allowlist"
+        let allow = allowlistPath |> Option.map readAllowlist |> Option.defaultValue Map.empty
+        let cases =
+            Directory.GetDirectories root
+            |> Array.filter (fun d -> File.Exists(Path.Combine(d, "page.html")))
+            |> Array.sort
+        let mutable failures = 0
+        let lowered = Collections.Generic.Dictionary<string, int>()
+        // Each case in its own process: a case that ends the process (a stack overflow in the VM
+        // engine cannot be caught) fails that case only.
+        let self = Path.Combine(AppContext.BaseDirectory, "App.dll")
+        for dir in cases do
+            let name = Path.GetFileName dir
+            let psi = Diagnostics.ProcessStartInfo("dotnet")
+            for a in [ self; "--engine-diff"; dir; "--summary" ] @ (match options.TryFind "--out" with Some o -> [ "--out"; o ] | None -> []) do
+                psi.ArgumentList.Add a
+            psi.RedirectStandardOutput <- true
+            psi.RedirectStandardError <- true
+            use proc = Diagnostics.Process.Start psi
+            let stderrTask = proc.StandardError.ReadToEndAsync()
+            let stdout = proc.StandardOutput.ReadToEnd()
+            proc.WaitForExit()
+            let stderr = stderrTask.Result
+            let summary =
+                stdout.Split('\n') |> Array.tryFind (fun l -> l.StartsWith "[engine-diff-summary]")
+            let detail () =
+                stdout.Split('\n') |> Array.filter (fun l -> l.StartsWith "  ") |> Array.truncate 24 |> Array.iter (printfn "%s")
+            let allowed = allow |> Map.tryFind name |> Option.defaultValue 0
+            match summary |> Option.map (fun l -> l.Split(' ', StringSplitOptions.RemoveEmptyEntries)) with
+            | Some [| _; "ok"; differing; netOps; vmOps; netMs; vmMs |] ->
+                let differing = int differing
+                printfn "[engine-diff] %s: .NET %s ops in %s ms, VM %s ops in %s ms, %d differing" name netOps netMs vmOps vmMs differing
+                if differing > allowed then
+                    failures <- failures + 1
+                    detail ()
+                    printfn "  FAIL: %d differing, allowed %d" differing allowed
+                elif differing < allowed then
+                    printfn "  the allowlist can be lowered: %s %d (was %d)" name differing allowed
+                    lowered.[name] <- differing
+                    if not (options.ContainsKey "--update-allowlist") then failures <- failures + 1
+            | Some parts ->
+                failures <- failures + 1
+                printfn "[engine-diff] %s: FAIL: %s" name (String.concat " " parts.[1..])
+            | None ->
+                failures <- failures + 1
+                let lastErr = stderr.Split('\n') |> Array.filter (fun l -> l.Trim() <> "") |> Array.truncate 3 |> String.concat " | "
+                printfn "[engine-diff] %s: FAIL: the case's process ended with exit code %d (%s)" name proc.ExitCode lastErr
+        match allowlistPath with
+        | Some path when options.ContainsKey "--update-allowlist" && lowered.Count > 0 ->
+            // Lines are rewritten in place, so the reasons (comments) above them stay; a line
+            // lowered to 0 goes.
+            let lines =
+                File.ReadAllLines path
+                |> Array.choose (fun line ->
+                    let trimmed = line.Trim()
+                    if trimmed = "" || trimmed.StartsWith "#" then Some line
+                    else
+                        match trimmed.Split([| ' '; '\t' |], StringSplitOptions.RemoveEmptyEntries) with
+                        | [| name; _ |] ->
+                            match lowered.TryGetValue name with
+                            | true, 0 -> None
+                            | true, n -> Some (sprintf "%s %d" name n)
+                            | _ -> Some line
+                        | _ -> Some line)
+            File.WriteAllLines(path, lines)
+            printfn "[engine-diff] allowlist %s lowered for %d case(s)" path lowered.Count
+        | _ -> ()
+        printfn "[engine-diff] %d case(s), %d failing" cases.Length failures
+        if failures = 0 then 0 else 1
+    | _ ->
+        eprintfn "usage: App --engine-diff-batch <dir> [--allowlist file] [--update-allowlist] [--out dir]"
+        2
+
+/// `App --engine-record <url> <case dir> [width height]`: records a page as a case: its HTML and
+/// the text of its linked stylesheets (fetched now, in document order), so the oracle runs on it
+/// offline and the same every time. Prints the files' SHA-256.
+let engineRecord (args: string list) : int =
+    match args with
+    | url :: dir :: rest ->
+        let width, height =
+            match rest with
+            | w :: h :: _ -> int w, int h
+            | _ -> 1024, 768
+        use client = new Net.Http.HttpClient()
+        client.DefaultRequestHeaders.UserAgent.ParseAdd userAgent
+        let html = fetchText client url
+        let baseUri = Uri url
+        let sheets =
+            Browser.IframeLoader.extractLinkedStylesheets (Browser.HtmlParser.parse html)
+            |> List.choose (fun href ->
+                let resolved = Uri(baseUri, href).ToString()
+                try Some (fetchText client resolved)
+                with ex ->
+                    eprintfn "[engine-record] stylesheet %s: %s (left out)" resolved ex.Message
+                    None)
+        Directory.CreateDirectory dir |> ignore
+        File.WriteAllText(Path.Combine(dir, "page.html"), html)
+        File.WriteAllText(Path.Combine(dir, "page.css"), String.concat "\n" sheets)
+        File.WriteAllText(Path.Combine(dir, "viewport"), sprintf "%d %d" width height)
+        File.WriteAllText(Path.Combine(dir, "source.url"), url)
+        for name in [ "page.html"; "page.css" ] do
+            let bytes = File.ReadAllBytes(Path.Combine(dir, name))
+            printfn "%s  %s/%s" (Convert.ToHexString(Security.Cryptography.SHA256.HashData bytes).ToLowerInvariant()) (Path.GetFileName(dir.TrimEnd('/'))) name
+        printfn "[engine-record] %s: %d chars of HTML, %d stylesheet(s), %d chars of CSS" url html.Length sheets.Length (sheets |> List.sumBy (fun s -> s.Length))
+        0
+    | _ ->
+        eprintfn "usage: App --engine-record <url> <case dir> [width height]"
+        2

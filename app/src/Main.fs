@@ -50,6 +50,13 @@ let main argv =
         App.EngineVm.buildEngineSnapshot argv.[1] argv.[2]
     elif argv.Length > 0 && argv.[0] = "--engine-diff" then
         App.EngineVm.engineDiff (argv |> Array.toList |> List.tail)
+    elif argv.Length > 0 && argv.[0] = "--engine-diff-batch" then
+        App.EngineVm.engineDiffBatch (argv |> Array.toList |> List.tail)
+    elif argv.Length > 0 && argv.[0] = "--engine-record" then
+        App.EngineVm.engineRecord (argv |> Array.toList |> List.tail)
+    elif argv.Length > 0 && argv.[0] = "--sim-test" then
+        // The sim suite alone (ENGINE_DIFF_DUMP=<dir> also writes its documents as oracle cases).
+        if App.Sim.SimTests.runAll () then 0 else 1
     elif argv.Length > 0 && argv.[0] = "--suspend-conformance-test" then
         if App.Sim.SuspendConformanceTests.runAll() then 0 else 1
     elif argv.Length > 1 && argv.[0] = "--suspend-conformance-dump" then
