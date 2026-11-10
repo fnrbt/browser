@@ -25,8 +25,8 @@ type Case =
 let prefix =
     "globalThis.__log = []; function log(x) { __log.push(String(x)); } "
     + "function all(it) { var o = []; var s = it.next(); while (!s.done) { o.push(s.value); s = it.next(); } return o.join('+'); } "
-    // gc(): force a minor collection. `__forceMinorGC()` is the baseline tier's test hook
-    // (it compiles to the force-GC word); under Node it is a ReferenceError and gc() is a no-op.
+    // gc(): force a minor collection. `__forceMinorGC()` is a runtime global function
+    // (builtin force_minor_gc, every tier calls it like any function); under Node it is a ReferenceError and gc() is a no-op.
     + "function gc() { try { __forceMinorGC() } catch (e) {} }\n"
 
 let private c cat name script expected =

@@ -103,8 +103,8 @@ wherever they differ. The collector measurement, FCS text throughput and the FCS
      lazy `.prototype`. Hundreds in a row with no checked allocation between them eat into the 64 KB reserve.
 2. FCS: (`render:flexCacheBench`, the whole layout engine, is green on master: about 5 minutes a run, most of a sweep's time.) Inline `ResizeArray` allocation
    and reads; `regex-replace` stays refused on purpose.
-3. Cleanup: the remaining items in docs/ENV-FLAGS.md Status; `__forceMinorGC` is matched by name in BaselineV4.fs
-   (against the names-opaque rule): replace it with a runtime builtin that collects.
+3. Cleanup: the remaining items in docs/ENV-FLAGS.md Status. (`__forceMinorGC` is no longer matched by name: it is
+   the global function `force_minor_gc` of the runtime bootstrap, js/Compile/Compile.fs `initializeGC`.)
 4. Correctness, found and not fixed:
    - baseline: `-x` is computed as `0 - x` (so `-0` is `+0`); Proxy get traps ignored on named reads.
    - HL: arithmetic on an object calls `toString` but never `valueOf`; `-"1.25"` gives `-1` (`js_mul_slow` parses
