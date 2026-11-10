@@ -32,8 +32,8 @@
   (tied to suspension invariant I6), DataView getUint8 fast path (tested; its miss counters double as control
   flow), dyn-map IC caches (IC counter tests). Not reviewed: the remaining 2026-05-26..06-08 commits
   (DOM selector caches, custom-element caches, typed-array metadata skips, string-add fast paths).
-  Left alone: `ECall(EVar "__forceMinorGC")` in BaselineV4.fs matches an identifier name (against the
-  CLAUDE.md rule) but is the GC test hook many tests use; replacing it needs a runtime builtin that collects.
+  `__forceMinorGC` is an ordinary global function now (builtin `force_minor_gc`, js/Compile/Compile.fs `initializeGC`,
+  published by the bootstrap in js/Runtime/ObjectDef.fs); BaselineV4 no longer matches the name.
 - **Gates, last run on 52d4351c (the commit before this doc-only commit):** --suspend-conformance-test
   total=855 pass=811 xfail=44 fail=0 exit 0; --jsruntime-test 434/436 (the two named-write IC counter tests,
   same as master); test-cps exit 0.
