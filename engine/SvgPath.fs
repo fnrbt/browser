@@ -51,7 +51,9 @@ let private number p : float option =
             if not (eof p) && (peek p = '-' || peek p = '+') then advance p
             while not (eof p) && isDigit (peek p) do advance p
         try Some (float (p.Input.Substring(start, p.Pos - start)))
-        with _ -> None
+        with
+        | :? System.OutOfMemoryException -> reraise ()  // a VM capacity limit is no recoverable error: fail loudly
+        | _ -> None
 
 let private flag p : bool option =
     skipWs p

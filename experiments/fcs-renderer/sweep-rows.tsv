@@ -202,3 +202,5 @@ unicode-string-trim	stringTrimBench	1	unicode
 unicode-ignore-case	ignoreCaseBench	1	unicode
 render:emptyStringMatchBench	emptyStringMatchBench	100	render
 render:emptyStringPatternVariantsBench	emptyStringPatternVariantsBench	100	render
+render:stringSeparatorSplitBench	stringSeparatorSplitBench	100	render
+render:trimCharsParamsBench	trimCharsParamsBench	100	render

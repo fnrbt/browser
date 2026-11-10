@@ -167,7 +167,9 @@ let parseSvgColor (currentColor: Color) (s: string) : Color =
                 let g = byte (int parts.[1])
                 let b = byte (int parts.[2])
                 Color.rgb r g b
-            with _ -> Color.black
+            with
+            | :? System.OutOfMemoryException -> reraise ()  // a VM capacity limit is no recoverable error: fail loudly
+            | _ -> Color.black
         else Color.black
     | _ -> Color.black
 
@@ -3265,4 +3267,6 @@ do renderSvgImageImpl <- Some (fun svgText x y w h ->
                 [Save; Translate(x, y)] @ ops @ [Restore]
             | None -> []
         | None -> []
-    with _ -> [])
+    with
+    | :? System.OutOfMemoryException -> reraise ()  // a VM capacity limit is no recoverable error: fail loudly
+    | _ -> [])
