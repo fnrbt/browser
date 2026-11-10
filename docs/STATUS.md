@@ -105,9 +105,9 @@ wherever they differ. The collector measurement, FCS text throughput and the FCS
 3. Cleanup: the remaining items in docs/ENV-FLAGS.md Status; `__forceMinorGC` is matched by name in BaselineV4.fs
    (against the names-opaque rule): replace it with a runtime builtin that collects.
 4. Correctness, found and not fixed:
-   - baseline: `-x` is computed as `0 - x` (so `-0` is `+0`); Proxy get traps ignored on named reads.
+   - baseline: Proxy get traps ignored on named reads.
    - HL: arithmetic on an object calls `toString` but never `valueOf`; `-"1.25"` gives `-1` (`js_mul_slow` parses
-     integers only); `Object.is` wrong for a computed `-0`; a getter read in a top-level loop gives `undefined`;
+     integers only); a getter read in a top-level loop gives `undefined`;
      `keyword-named-methods-and-properties` (an accessor named `get`) is an HL xfail.
    - repros still failing: `tests/repro/array-expando-lost-on-push-relocation.js`,
      `number-wrapper-object-valueof-crashes.js` (hangs), `string-to-number-long-digit-strings.js`.
