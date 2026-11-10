@@ -204,4 +204,5 @@ render:emptyStringMatchBench	emptyStringMatchBench	100	render
 render:emptyStringPatternVariantsBench	emptyStringPatternVariantsBench	100	render
 render:stringSeparatorSplitBench	stringSeparatorSplitBench	100	render
 render:trimCharsParamsBench	trimCharsParamsBench	100	render
+render:floatParseInvalidBench	floatParseInvalidBench	100	render
 render:mathRoundMidpointBench	mathRoundMidpointBench	100	render

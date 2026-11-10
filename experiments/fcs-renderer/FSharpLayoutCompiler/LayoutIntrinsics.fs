@@ -1127,6 +1127,16 @@ let mapTryFindResultShape shape =
     let _, valueShape = mapKeyValueShapes shape
     OptionValue valueShape
 
+/// What fsharp_float_parse_dotnet_raw returns for text that is not a number: a NaN no parse
+/// produces.
+let floatParseInvalidBits = 0x7FF0000000000BADL
+
+/// NumberStyles.Float ||| NumberStyles.AllowThousands: Double.Parse(s) and Double.TryParse(s, &v).
+let floatParseDefaultStyles = 231L
+
+/// NumberStyles.Float: F#'s `float s` (FSharp.Core's ParseDouble, after it drops every '_').
+let floatParseFloatStyles = 167L
+
 let rec array2DDataExpr elemShape arrayExpr =
     aggregateSlotLoadExprForShape (ArrayValue elemShape) (fsharpPackedFieldGet arrayExpr 1L)
 
@@ -3453,6 +3463,41 @@ and lowerIntegerParseFailureExpr () =
         [ LayoutEmit.runtimeExceptionValue
               "|System.FormatException|System.SystemException|System.Exception|"
               "invalid numeric parse" ])
+
+/// Double.Parse / TryParse / `float s` (fsharp_float_parse_dotnet_raw): `styles` is the
+/// NumberStyles value (a raw integer expression); the result is the double's bits, or
+/// `floatParseInvalidBits` when the text is not a number.
+and fsharpFloatParseDotnetRawExpr valueExpr stylesExpr =
+    fsharpBuiltin "fsharp_float_parse_dotnet_raw" [valueExpr; stylesExpr]
+
+/// `Double.Parse`: the bits (RawFloat64Value); text that is not a number throws FormatException.
+and lowerFloatParseValue valueExpr stylesExpr =
+    let bitsId = freshIdent "float_parse_bits"
+    let bits = HL.Var bitsId
+    HL.Let(
+        [bitsId],
+        fsharpFloatParseDotnetRawExpr valueExpr stylesExpr,
+        HL.IfRawBool(
+            HL.Op(ICmp(W64, Eq), [bits; intLit floatParseInvalidBits]),
+            lowerIntegerParseFailureExpr (),
+            bits))
+
+/// `Double.TryParse`: `finish ok value` gets the raw success flag and the value (0.0 on failure)
+/// in `valueShape` (RawFloat64Value or a boxed FloatValue).
+and lowerFloatTryParseValue valueExpr stylesExpr valueShape (finish: HL.Expr -> HL.Expr -> HL.Expr) =
+    let bitsId = freshIdent "float_try_parse_bits"
+    let okId = freshIdent "float_try_parse_ok"
+    let bits = HL.Var bitsId
+    let ok = HL.Var okId
+    let onSuccess = if valueShape = RawFloat64Value then bits else boxRawFloat64Bits bits
+    let _, onFailure = tryParsePayloadExprs true valueShape bits
+    HL.Let(
+        [bitsId],
+        fsharpFloatParseDotnetRawExpr valueExpr stylesExpr,
+        HL.Let(
+            [okId],
+            HL.Op(ICmp(W64, Ne), [bits; intLit floatParseInvalidBits]),
+            finish ok (HL.IfRawBool(ok, onSuccess, onFailure))))
 
 and lowerIntegerParseValue targetShape valueExpr radix =
     let sourceId = freshIdent "parse_source"

@@ -3119,6 +3119,17 @@ let private unsupported (what: string) (e: FSharpExpr) : HL.Expr =
     else
         failwith message
 
+/// The NumberStyles of a Double.Parse / TryParse call from the arguments after the text: the
+/// first one of type NumberStyles (raw, as every enum value is), else the default
+/// Float ||| AllowThousands. A format provider is not read: number text is culture-invariant here.
+let private floatParseStylesOf (rest: LoweredExpr list) : HL.Expr =
+    rest
+    |> List.tryPick (fun a ->
+        match a.Shape with
+        | EnumValue "System.Globalization.NumberStyles" -> Some a.Expr
+        | _ -> None)
+    |> Option.defaultValue (intLit floatParseDefaultStyles)
+
 /// The full name of a type's definition after abbreviations ("System.Int32" for `int`), with
 /// "[]" after the element type's for an array; "" for a type variable.
 let rec private typeDefinitionName (ty: FSharpType) : string =
@@ -3140,6 +3151,9 @@ let private parameterTypeNames (mfv: FSharpMemberOrFunctionOrValue) : string lis
         |> Seq.map (fun p -> typeDefinitionName p.Type)
         |> List.ofSeq
     with _ -> []
+
+let private isNumberStylesExpr (e: FSharpExpr) =
+    typeDefinitionName e.Type = "System.Globalization.NumberStyles"
 
 let private isUnitType (ty: FSharpType) =
     let ty = ty.StripAbbreviations()
@@ -3394,7 +3408,12 @@ let private convertScalar (fromShape: ValueShape) (target: unit -> ValueShape) (
     // `int s` / `int64 s` / `float s` of a string: parsing, culture-invariant, a malformed number
     // throws (FormatException), as F#'s ParseInt32 / Double.Parse do.
     | StringValue, IntValue _ -> lowerIntegerParseValue toShape expr None
-    | StringValue, RawFloat64Value -> fsharpValueToRawFloat64BitsExpr expr
+    // `float s` is FSharp.Core's ParseDouble: every '_' dropped, then Double.Parse with
+    // NumberStyles.Float in the invariant culture (no thousands separators).
+    | StringValue, RawFloat64Value ->
+        lowerFloatParseValue
+            (call "fsharp_string_replace" [ expr; stringLit "_"; stringLit "" ])
+            (intLit floatParseFloatStyles)
     | _ -> failwithf "typed-lower: unsupported scalar conversion %A -> %A" fromShape toShape
 
 /// A member call whose compiled name is exactly `name`. Asked of the resolved symbol, never
@@ -6574,6 +6593,14 @@ and private tryLowerByrefOutParamCall env (objOpt: FSharpExpr option) (name: str
                                 HL.Seq(HL.Set(outId, zeroValueForShape valueShape), intLit 0L)))
                       Shape = int32Shape }
             | _ -> None
+        | "TryParse", None, (strExpr :: rest) when outShape = FloatValue || outShape = RawFloat64Value ->
+            let strArg = valueOf env strExpr
+            let styles = floatParseStylesOf (rest |> List.filter isNumberStylesExpr |> List.map (valueOf env))
+            Some
+                { Expr =
+                    lowerFloatTryParseValue strArg.Expr styles outShape (fun ok value ->
+                        HL.Seq(HL.Set(outId, value), ok))
+                  Shape = int32Shape }
         | "TryParse", None, (strExpr :: _) ->
             let strArg = valueOf env strExpr
             let isFloat = (outShape = FloatValue || outShape = RawFloat64Value)
@@ -6681,9 +6708,10 @@ and private tryLowerTypedStaticMethod env (entity: string) (name: string) (args:
     | "Microsoft.FSharp.Core.Operators", "get_NaN", [] -> Some { Expr = floatLit nan; Shape = RawFloat64Value }
     | "Microsoft.FSharp.Core.Operators", "NaN", [] -> Some { Expr = floatLit nan; Shape = RawFloat64Value }
     | "Microsoft.FSharp.Core.Operators", ("get_Infinity" | "Infinity"), [] -> Some { Expr = floatLit infinity; Shape = RawFloat64Value }
-    | "System.Double", "Parse", (text :: _) when text.Shape = StringValue ->
-        let raw = fsharpValueToRawFloat64BitsExpr text.Expr
-        Some { Expr = raw; Shape = RawFloat64Value }
+    // `Double.Parse(s)` / `(s, provider)` / `(s, styles)` / `(s, styles, provider)`: .NET's rules
+    // (fsharp_float_parse_dotnet_raw), text that is not a number throws FormatException.
+    | "System.Double", "Parse", (text :: rest) when text.Shape = StringValue ->
+        Some { Expr = lowerFloatParseValue text.Expr (floatParseStylesOf rest); Shape = RawFloat64Value }
     // Array.Copy(source, target, count) / Array.Copy(source, sourceIndex, target, targetIndex, count)
     | "System.Array", "Copy", [ source; target; count ] ->
         let n = coerceIntExpr W64 count.Expr count.Shape
@@ -7129,6 +7157,16 @@ and private tryLowerTypedNumericTryParse env (e: FSharpExpr) (name: string) (arg
     match shapeOf env e with
     | TupleValue [ okShape; valueShape ] when okShape = int32Shape ->
         match args |> List.filter (isUnitExpr >> not) with
+        | strExpr :: rest when valueShape = FloatValue || valueShape = RawFloat64Value ->
+            let strArg = valueOf env strExpr
+            let styles = floatParseStylesOf (rest |> List.filter isNumberStylesExpr |> List.map (valueOf env))
+            Some
+                { Expr =
+                    lowerFloatTryParseValue strArg.Expr styles valueShape (fun ok value ->
+                        fsharpTupleNewWithMask
+                            [ ok; aggregateSlotExprForShape valueShape value ]
+                            [ false; aggregateSlotIsGcRoot valueShape ])
+                  Shape = TupleValue [ int32Shape; valueShape ] }
         | (strExpr :: _) as realArgs ->
             let strArg = valueOf env strExpr
             let isFloat = (valueShape = FloatValue || valueShape = RawFloat64Value)

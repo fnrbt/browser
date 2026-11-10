@@ -382,13 +382,12 @@ let trimCharsParamsBench (iterations: int) =
 /// `float s` (Double.Parse) on text that is not a number must throw FormatException, and
 /// `Double.TryParse` must return false; the engine relies on both (`try Some (float s) with _ ->
 /// None` in IncrementalLayout's parseAttrFloat; `Double.TryParse(h.TrimEnd('p','x'))` in
-/// Cascade.applyPresentationalAttributes, where `height="100%"` must NOT parse). NOT a sweep row:
-/// the typed leg computes a wrong number today. Its float parse reads a numeric PREFIX (JS
-/// parseFloat): `float ""` returns NaN instead of throwing, and `Double.TryParse "100%"` returns
-/// true with 100. Found by App --engine-diff on react.dev: <svg width="100%" height="100%"> got
-/// height 100px in the VM (the logo 112x100 instead of 112x112, the page 12px shorter).
-/// Add the row with the fix:
-///     render:floatParseInvalidBench	floatParseInvalidBench	100	render
+/// Cascade.applyPresentationalAttributes, where `height="100%"` must NOT parse). Found by App
+/// --engine-diff on react.dev: <svg width="100%" height="100%"> got height 100px in the VM (the
+/// logo 112x100 instead of 112x112, the page 12px shorter), because the parse read a numeric
+/// prefix as JS parseFloat does. Also the NumberStyles: TryParse(s) and Double.Parse(s) accept
+/// thousands separators, `float s` and TryParse(s, NumberStyles.Float, ..) do not (but `float`
+/// drops every '_'); the NaN / Infinity symbols in any case, with a sign.
 let floatParseInvalidBench (iterations: int) =
     let num (s: string) = try Some (float s) with _ -> None
     let mutable total = 0L
@@ -399,6 +398,29 @@ let floatParseInvalidBench (iterations: int) =
             match System.Double.TryParse s with
             | true, v -> total <- total * 11L + 2L + int64 (v * 4.0)
             | _ -> total <- total * 11L + 1L
+        let code (v: float) =
+            if System.Double.IsNaN v then 3L
+            elif v > 1e308 then 4L
+            elif v < -1e308 then 6L
+            elif abs v >= 1e15 then 7L + int64 (v / 1e12)
+            else 8L + int64 (v * 16.0) + (if v = 0.0 && 1.0 / v < 0.0 then 1L else 0L)
+        for s in [ "1,000"; ",5"; "1,"; "1,,5"; "1.5,3"; "1e+"; " - 1"; "-0"; "1."; ".5e-2"; "1E+05"; "0x10"
+                   "nan"; " NaN "; "+Infinity"; "-infinity"; "-NaN"; "Infinityx"; "\u00A0NaN"; "\u00A01"; "(1)"
+                   "1-"; "+-1"; "1 e5"; "00012.5000"; "\t7\r\n"; "1e1000"; "-1e1000"; "1e-400"; "1_000"; "_1"
+                   "0.1"; "0.3"; "2.675"; "123.456"; "1e22"; "1e23"; "9007199254740993"; "0.30000000000000004" ] do
+            total <- total * 13L + (try code (float s) with :? System.FormatException -> 1L)
+            total <- total * 13L + (try code (System.Double.Parse s) with :? System.FormatException -> 1L)
+            total <- total * 13L + (match System.Double.TryParse s with | true, v -> code v | _ -> 2L)
+            total <- total * 13L
+                     + (match System.Double.TryParse(s, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture) with
+                        | true, v -> code v
+                        | _ -> 2L)
+            let mutable parsed = 0.0
+            total <- total * 13L + (if System.Double.TryParse(s, &parsed) then code parsed else 5L + code parsed)
+        // Correctly rounded (the literals are the compiler's own parse).
+        for s, v in [ "0.1", 0.1; "0.3", 0.3; "2.675", 2.675; "1e23", 1e23; "0.30000000000000004", 0.30000000000000004
+                      "123.456", 123.456; "33.333333333333336", 33.333333333333336; "1.5e-10", 1.5e-10; "-7.25E+3", -7250.0 ] do
+            total <- total * 3L + (if float s = v then 1L else 0L) + (if System.Double.Parse s = v then 1L else 0L)
         total <- total + int64 i
     total
 
