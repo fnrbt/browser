@@ -3523,6 +3523,64 @@ and toRawFloat64Value (value: LoweredExpr) =
 and lowerMathRoundValue (value: LoweredExpr) =
     { Expr = Ops.op(Ops.FSharpFloatUnaryMath Ops.FloatMathRound, [toRawFloat64Value value]); Shape = RawFloat64Value }
 
+/// `Math.Round(x, digits, mode)` on a double, as .NET's Math.Round(double, int, MidpointRounding):
+/// when |x| < 1e16, x * 10^digits is rounded by the MidpointRounding `mode` (0 ToEven, 1
+/// AwayFromZero, 2 ToZero, 3 ToNegativeInfinity, 4 ToPositiveInfinity) and divided by 10^digits
+/// again; otherwise (NaN included) x is the result. AwayFromZero is .NET's
+/// Truncate(v + CopySign(BitDecrement(0.5), v)). `digits` is 0..15 (with 0 the scaling is the
+/// identity, so it is left out). `mode` is a raw integer expression; a constant one selects its
+/// rounding statically, any other is tested at run time (a value outside 0..4 throws
+/// ArgumentException, as in .NET).
+and lowerMathRoundModeValue (value: LoweredExpr) (digits: int) (mode: HL.Expr) =
+    let xId = freshIdent "round_x"
+    let vId = freshIdent "round_v"
+    let modeId = freshIdent "round_mode"
+    let x = HL.Var xId
+    let v = HL.Var vId
+    let unary operation operand = Ops.op(Ops.FSharpFloatUnaryMath operation, [operand])
+    let binary operation a b = Ops.op(Ops.FSharpFloatBinary operation, [a; b])
+    let roundBy m =
+        match m with
+        | 0L -> unary Ops.FloatMathRound v
+        | 1L ->
+            let almostHalf = BitConverter.DoubleToInt64Bits 0.49999999999999994
+            let signed = HL.Op(IOr W64, [intLit almostHalf; HL.Op(IAnd W64, [v; intLit Int64.MinValue])])
+            unary Ops.FloatMathTrunc (binary Ops.FloatAdd v signed)
+        | 2L -> unary Ops.FloatMathTrunc v
+        | 3L -> unary Ops.FloatMathFloor v
+        | _ -> unary Ops.FloatMathCeil v
+    let rounded =
+        match mode with
+        | HL.Lit(HL.LInt m) when m >= 0L && m <= 4L -> roundBy m
+        | _ ->
+            let invalid =
+                HL.Throw(
+                    0,
+                    [ LayoutEmit.runtimeExceptionValue
+                          "|System.ArgumentException|System.SystemException|System.Exception|"
+                          "The value '' is not a valid MidpointRounding value. (Parameter 'mode')" ])
+            [ 4L; 3L; 2L; 1L; 0L ]
+            |> List.fold
+                (fun rest m -> HL.IfRawBool(HL.Op(ICmp(W64, Eq), [HL.Var modeId; intLit m]), roundBy m, rest))
+                invalid
+    let expr =
+        if digits = 0 then
+            HL.Let([vId], toRawFloat64Value value, rounded)
+        else
+            let power = rawFloat64BitsLit (Math.Pow(10.0, float digits))
+            HL.Let(
+                [xId],
+                toRawFloat64Value value,
+                HL.IfRawBool(
+                    Ops.op(Ops.FSharpFloatCompare Lt, [unary Ops.FloatMathAbs x; rawFloat64BitsLit 1e16]),
+                    HL.Let([vId], binary Ops.FloatMul x power, binary Ops.FloatDiv rounded power),
+                    x))
+    let expr =
+        match mode with
+        | HL.Lit _ -> expr
+        | _ -> HL.Let([modeId], mode, expr)
+    { Expr = expr; Shape = RawFloat64Value }
+
 and lowerMathTruncateValue (value: LoweredExpr) =
     { Expr = Ops.op(Ops.FSharpFloatUnaryMath Ops.FloatMathTrunc, [toRawFloat64Value value]); Shape = RawFloat64Value }
 

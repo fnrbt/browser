@@ -403,12 +403,11 @@ let floatParseInvalidBench (iterations: int) =
     total
 
 /// `Math.Round(x, MidpointRounding.AwayFromZero)` (CssParser.roundByte: rgba alpha and color
-/// channels). NOT a sweep row: the typed leg computes a wrong number today: TypedLower lowers the
-/// two-argument Round as `Math.Round(x, digits)` and the MidpointRounding constant
-/// (AwayFromZero = 1) reaches it as one decimal digit, so 221.85 stays 221.9 and `byte` truncates
-/// it to 221 (.NET 222). Found by App --engine-diff on docs.python.org: rgba(255,255,255,0.7)
-/// gave alpha 178 instead of 179. Add the row with the fix:
-///     render:mathRoundMidpointBench	mathRoundMidpointBench	100	render
+/// channels). TypedLower used to lower the two-argument Round as `Math.Round(x, digits)`, so the
+/// MidpointRounding constant (AwayFromZero = 1) reached it as one decimal digit: 221.85 stayed
+/// 221.9 and `byte` truncated it to 221 (.NET 222). Found by App --engine-diff on
+/// docs.python.org: rgba(255,255,255,0.7) gave alpha 178 instead of 179. Every mode, with and
+/// without digits.
 let mathRoundMidpointBench (iterations: int) =
     let mutable total = 0L
     for i in 1 .. iterations do
@@ -418,5 +417,15 @@ let mathRoundMidpointBench (iterations: int) =
             let digits = System.Math.Round(x, 1)
             total <- total * 7L + int64 (away * 8.0) + int64 (even * 8.0) * 3L + int64 (digits * 8.0) * 5L
             total <- total * 3L + int64 (byte (min 255.0 (max 0.0 away)))
+        for x in [ 2.5; -2.5; 0.5; -0.5; 1.5; 0.49999999999999994; -0.2; 1.005; 2.675; -2.675; 0.125; 1e16 + 2.0; 4503599627370495.5 ] do
+            let f (v: float) =
+                (if abs v >= 1e15 then int64 (v - 4e15) else int64 (v * 1000.0))
+                + (if v = 0.0 && 1.0 / v < 0.0 then 7L else 0L)
+            for mode in [ System.MidpointRounding.ToEven; System.MidpointRounding.AwayFromZero; System.MidpointRounding.ToZero
+                          System.MidpointRounding.ToNegativeInfinity; System.MidpointRounding.ToPositiveInfinity ] do
+                total <- total * 5L + f (System.Math.Round(x, mode))
+                total <- total * 5L + f (System.Math.Round(x, 2, mode))
+            total <- total * 5L + f (System.Math.Round(x, 2)) + f (System.Math.Round x) + f (round x)
+            total <- total * 5L + f (System.Math.Round(x, 1, System.MidpointRounding.AwayFromZero))
         total <- total + int64 i
     total

@@ -3119,6 +3119,28 @@ let private unsupported (what: string) (e: FSharpExpr) : HL.Expr =
     else
         failwith message
 
+/// The full name of a type's definition after abbreviations ("System.Int32" for `int`), with
+/// "[]" after the element type's for an array; "" for a type variable.
+let rec private typeDefinitionName (ty: FSharpType) : string =
+    let ty = ty.StripAbbreviations()
+    if ty.IsGenericParameter || not ty.HasTypeDefinition then ""
+    elif ty.TypeDefinition.IsArrayType then
+        (match List.ofSeq ty.GenericArguments with
+         | [ elem ] -> typeDefinitionName elem
+         | _ -> "")
+        + "[]"
+    else
+        try ty.TypeDefinition.FullName with _ -> ""
+
+/// The parameter types of a resolved method or function, flattened over its groups.
+let private parameterTypeNames (mfv: FSharpMemberOrFunctionOrValue) : string list =
+    try
+        mfv.CurriedParameterGroups
+        |> Seq.collect id
+        |> Seq.map (fun p -> typeDefinitionName p.Type)
+        |> List.ofSeq
+    with _ -> []
+
 let private isUnitType (ty: FSharpType) =
     let ty = ty.StripAbbreviations()
     (not ty.IsGenericParameter)
@@ -5520,14 +5542,27 @@ and private lowerIntrinsic env (e: FSharpExpr) (op: SymbolKeys.Intrinsic) (objOp
     | SymbolKeys.OpFloor, [ x ] -> lowerUnaryFloatMathValue Ops.FloatMathFloor (valueOf env x)
     | SymbolKeys.OpCeiling, [ x ] -> lowerUnaryFloatMathValue Ops.FloatMathCeil (valueOf env x)
     | SymbolKeys.OpRound, [ x ] -> lowerMathRoundValue (valueOf env x)
-    // `Math.Round(x, digits)`: as .NET does it - scale by 10^digits, round to even, scale back.
-    | SymbolKeys.OpRound, [ x; digits ] ->
-        match stripWrappers digits with
-        | Const((:? int as d), _) when d >= 0 && d <= 15 ->
-            let scale = floatLit (Math.Pow(10.0, float d))
-            let scaled = numericBinary (IMul W64) 2L [ valueOf env x; { Expr = scale; Shape = floatShape () } ]
-            numericBinary (IDiv W64) 3L [ lowerMathRoundValue scaled; { Expr = scale; Shape = floatShape () } ]
-        | _ -> bad "Math.Round with a digits argument that is not a constant 0..15"
+    // `Math.Round(x, digits)` / `(x, mode)` / `(x, digits, mode)` on a double. The overload is the
+    // one the checker resolved, told apart by its parameter types (an int digits argument and a
+    // MidpointRounding constant are both small integers). As .NET's Math.Round(double, int,
+    // MidpointRounding): below 1e16 in magnitude, scale by 10^digits, round by the mode, scale back.
+    | SymbolKeys.OpRound, x :: more when not more.IsEmpty ->
+        let parameterTypes =
+            match stripWrappers e with
+            | Call(_, mfv, _, _, callArgs) when callArgs.Length = args.Length -> parameterTypeNames mfv
+            | _ -> args |> List.map (fun a -> typeDefinitionName a.Type)
+        let digitsOf (d: FSharpExpr) =
+            match stripWrappers d with
+            | Const((:? int as n), _) when n >= 0 && n <= 15 -> n
+            | _ -> bad "Math.Round with a digits argument that is not a constant 0..15"
+        let modeOf (m: FSharpExpr) = (valueOf env m).Expr
+        let digits, mode =
+            match parameterTypes, more with
+            | [ "System.Double"; "System.Int32" ], [ d ] -> digitsOf d, intLit 0L
+            | [ "System.Double"; "System.MidpointRounding" ], [ m ] -> 0, modeOf m
+            | [ "System.Double"; "System.Int32"; "System.MidpointRounding" ], [ d; m ] -> digitsOf d, modeOf m
+            | _ -> bad (sprintf "Math.Round overload (%s)" (String.concat ", " parameterTypes))
+        lowerMathRoundModeValue (valueOf env x) digits mode
     | SymbolKeys.OpFloatIsNaN, [ x ] -> lowerFloatIsNaNValue (valueOf env x)
     | SymbolKeys.OpFloatIsInfinity, [ x ] -> lowerFloatIsInfinityValue (valueOf env x)
     | SymbolKeys.OpTruncate, [ x ] -> lowerMathTruncateValue (valueOf env x)
