@@ -21,6 +21,7 @@ open Js.IR
 open FSharpLayoutCompiler.LayoutIntrinsics
 
 module HL = Js.IR.HighLang
+module Ops = Js.FSharpBackend.Ops
 
 /// Which FSharp.Core collection module a call came from. The emitters need this because the
 /// SOURCE module decides the result representation (List.map gives a cons list, Array.map an
@@ -87,8 +88,8 @@ type Intrinsic =
     | OpRange
     // `Seq.delay (fun () -> body)`: our seqs are eager, so this forces the thunk immediately.
     | SeqDelay
-    | OpUnaryFloatMath of HL.FSharpFloatUnaryMathOp
-    | OpBinaryFloatMath of HL.FSharpFloatBinaryMathOp
+    | OpUnaryFloatMath of Ops.FSharpFloatUnaryMathOp
+    | OpBinaryFloatMath of Ops.FSharpFloatBinaryMathOp
     | OpFloor
     | OpCeiling
     | OpRound
@@ -339,18 +340,18 @@ let private operatorOps : (string * Intrinsic) list =
       // `seq expr`: the identity coercion the F# `seq { }` / comprehension desugaring inserts.
       "CreateSequence", OpIdentity
       "op_UnaryNegation", OpUnaryNegation
-      "Sin", OpUnaryFloatMath HL.FloatMathSin
-      "Cos", OpUnaryFloatMath HL.FloatMathCos
-      "Tan", OpUnaryFloatMath HL.FloatMathTan
-      "Asin", OpUnaryFloatMath HL.FloatMathAsin
-      "Acos", OpUnaryFloatMath HL.FloatMathAcos
-      "Atan", OpUnaryFloatMath HL.FloatMathAtan
-      "Log", OpUnaryFloatMath HL.FloatMathLog
-      "Log10", OpUnaryFloatMath HL.FloatMathLog10
-      "Exp", OpUnaryFloatMath HL.FloatMathExp
-      "Atan2", OpBinaryFloatMath HL.FloatMathAtan2
-      "PowInteger", OpBinaryFloatMath HL.FloatMathPow
-      "op_Exponentiation", OpBinaryFloatMath HL.FloatMathPow ]
+      "Sin", OpUnaryFloatMath Ops.FloatMathSin
+      "Cos", OpUnaryFloatMath Ops.FloatMathCos
+      "Tan", OpUnaryFloatMath Ops.FloatMathTan
+      "Asin", OpUnaryFloatMath Ops.FloatMathAsin
+      "Acos", OpUnaryFloatMath Ops.FloatMathAcos
+      "Atan", OpUnaryFloatMath Ops.FloatMathAtan
+      "Log", OpUnaryFloatMath Ops.FloatMathLog
+      "Log10", OpUnaryFloatMath Ops.FloatMathLog10
+      "Exp", OpUnaryFloatMath Ops.FloatMathExp
+      "Atan2", OpBinaryFloatMath Ops.FloatMathAtan2
+      "PowInteger", OpBinaryFloatMath Ops.FloatMathPow
+      "op_Exponentiation", OpBinaryFloatMath Ops.FloatMathPow ]
 
 let private charOps : (string * Intrinsic) list =
     [ "IsDigit", OpCharIs FSharpCharIsDigit
@@ -454,19 +455,19 @@ let private table : Dictionary<struct (string * string), Intrinsic> =
     // System.Math / System.Double: the same operations as the F# operators. `Math.Round` with a
     // digits argument is told apart by its arity at the call site.
     for name, op in
-        [ "Pow", OpBinaryFloatMath HL.FloatMathPow
-          "Atan2", OpBinaryFloatMath HL.FloatMathAtan2
-          "Log2", OpUnaryFloatMath HL.FloatMathLog2
-          "Cbrt", OpUnaryFloatMath HL.FloatMathCbrt
-          "Sin", OpUnaryFloatMath HL.FloatMathSin
-          "Cos", OpUnaryFloatMath HL.FloatMathCos
-          "Tan", OpUnaryFloatMath HL.FloatMathTan
-          "Asin", OpUnaryFloatMath HL.FloatMathAsin
-          "Acos", OpUnaryFloatMath HL.FloatMathAcos
-          "Atan", OpUnaryFloatMath HL.FloatMathAtan
-          "Exp", OpUnaryFloatMath HL.FloatMathExp
-          "Log10", OpUnaryFloatMath HL.FloatMathLog10
-          "Log", OpUnaryFloatMath HL.FloatMathLog
+        [ "Pow", OpBinaryFloatMath Ops.FloatMathPow
+          "Atan2", OpBinaryFloatMath Ops.FloatMathAtan2
+          "Log2", OpUnaryFloatMath Ops.FloatMathLog2
+          "Cbrt", OpUnaryFloatMath Ops.FloatMathCbrt
+          "Sin", OpUnaryFloatMath Ops.FloatMathSin
+          "Cos", OpUnaryFloatMath Ops.FloatMathCos
+          "Tan", OpUnaryFloatMath Ops.FloatMathTan
+          "Asin", OpUnaryFloatMath Ops.FloatMathAsin
+          "Acos", OpUnaryFloatMath Ops.FloatMathAcos
+          "Atan", OpUnaryFloatMath Ops.FloatMathAtan
+          "Exp", OpUnaryFloatMath Ops.FloatMathExp
+          "Log10", OpUnaryFloatMath Ops.FloatMathLog10
+          "Log", OpUnaryFloatMath Ops.FloatMathLog
           "Sqrt", OpSqrt
           "Floor", OpFloor
           "Ceiling", OpCeiling
