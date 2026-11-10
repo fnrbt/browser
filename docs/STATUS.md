@@ -97,7 +97,6 @@ wherever they differ. The collector measurement, FCS text throughput and the FCS
    - stress 2048: `function-length-with-defaults-and-rest` and `Map backed module registration stores derived class
      expression` fail with `Cannot read properties of undefined`; trap mode: a stale callee in `fn_apply` (CLAUDE.md).
    - DOM leg at 4096: `Scheduler-style timer callback drains hot job records within budget` exceeds `icSlow < 512`.
-   - `js_add_slow_runtime` holds `pa` (a JS value) across `coerce_toPrimitive b`, which can call user code that collects.
    - `o[array] = v` stores under the key "" (and `Object.keys` of `{[[1,'b',true]]: 1}` is `[""]`, not `["1,b,true"]`).
    - Bounded raw bumps kept on purpose (their callers do not expect a collection): an object's first dyn map, a function's
      lazy `.prototype`. Hundreds in a row with no checked allocation between them eat into the 64 KB reserve.

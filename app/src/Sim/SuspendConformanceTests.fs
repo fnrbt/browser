@@ -845,6 +845,9 @@ let cases : Case list =
     // caller. A callee that reads it after a collection must have made it a root of
     // its own frame; two collections with allocation in between reuse the old address.
     c "gc-roots" "this-across-two-collections" """function fill(n){ var a=[]; for(var i=0;i<n;i++) a[i]={i:i}; return a } var o={v:41}; o.m=function(){ gc(); fill(50); gc(); fill(50); return this.v+1 }; log(o.m())""" "42"
+    // The first operand of a binary operator (after its own conversion) is held while the second
+    // one's valueOf runs and collects: js_add_slow_runtime and the other coercing operators.
+    c "gc-roots" "operators-hold-first-operand-across-valueof-collection" """var junk; function churn(){ gc(); junk = []; for (var i = 0; i < 400; i++) junk.push('j' + i + 'x' + i); } var n = 3; var o = {valueOf(){ churn(); return n }}; var s = 'ab'.repeat(n); var d = n * 0.5; var e = {valueOf(){ return 'ef'.repeat(n) }}; var f = {valueOf(){ return d * 3 }}; log(s + o); log(e + o); log(d + o); log(f + o); log(d - o); log(f - o); log(d * o); log(d / o); log(d % o); log(d ** o); log((d * 3) | o); log((d * 3) & o); log((d * 3) ^ o); log((d * 5) << o); log((d * 5) >> o); log((d * 5) >>> o); log(s < o); log(d < o); log(f <= o); log(d > o); log(f >= o); log(e < o); log(s == o); log(('' + n) == o); log(d == o); log(f != o); var cnt = 0; for (var k = 0; k < 50; k++) { if ((s + o) !== 'ababab3') cnt++; if ((d - o) !== -1.5) cnt++; } log(cnt);""" "ababab3,efefef3,4.5,7.5,-1.5,1.5,4.5,0.5,1.5,3.375,7,0,7,56,0,0,false,true,false,false,true,false,false,true,false,true,0"
     c "gc-roots" "constructor-this-across-two-collections" """function fill(n){ var a=[]; for(var i=0;i<n;i++) a[i]={i:i}; return a } function K(){ gc(); fill(50); gc(); fill(50); this.z=7 } log(new K().z)""" "7"
     c "gc-roots" "rest-index-read-across-two-collections" """function fill(n){ var a=[]; for(var i=0;i<n;i++) a[i]={i:i}; return a } function fr(x,...r){ gc(); fill(50); gc(); fill(50); return r[0].n+r[1].n+r.length+r[2] } log(fr(1,{n:'a'},{n:'b'}))""" "ab2undefined"
     // A raw integer captured by a runtime closure sat in a traced environment slot:
@@ -1194,6 +1197,8 @@ module HlTierExpectations =
     /// Cases outside those categories, by name.
     let table : (string * HlStatus) list =
       [
+        yield! [ "operators-hold-first-operand-across-valueof-collection" ]
+               |> List.map (fun name -> name, HlXfail "this tier's arithmetic does not reach a user valueOf (observed: `s + o` 'ababab[object Object]'); the case is about the baseline's coercing builtins")
         yield! [ "object-rest-key-order"
                  "assignment-to-members-and-object-rest"
                  "delete-in-instanceof" ]
