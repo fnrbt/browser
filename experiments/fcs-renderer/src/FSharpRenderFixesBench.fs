@@ -222,6 +222,36 @@ let mediaQueryBench (iterations: int) =
         total <- total + int64 i
     total
 
+/// Responsive image selection (engine/ImageSource.fs): srcset parsing with commas in URLs and
+/// malformed entries, sizes with media conditions and calc(), x and w descriptors across device
+/// pixel ratios, and <picture> sources by type and media.
+let imageSourceBench (iterations: int) =
+    let srcsets =
+        [ "a.jpg 1x, b.jpg 2x, c.jpg 3x"; "a.jpg?x=1,2 480w, b.jpg 800w, c.jpg 1600w"; "bad 1y, ok.jpg, 2w 3x"
+          "data:image/png;base64,AAAA 2x"; ",, a.jpg 1.5x ,b.jpg (x) 2x" ]
+    let sizes = [ None; Some "(max-width: 600px) 480px, 800px"; Some "calc(50vw + 100px)"; Some "bogus, min(50vw, 300px)" ]
+    let mutable total = 0L
+    for i in 1 .. iterations do
+        let vw = 400.0 + float (i % 7) * 150.0
+        let dpr = 1.0 + float (i % 4) * 0.5
+        let env : Browser.ImageSource.Environment =
+            { ViewportWidth = vw; ViewportHeight = 800.0; DevicePixelRatio = dpr
+              MediaMatches = fun q -> Browser.Cascade.evaluateMediaQuery q vw 800.0 }
+        for ss in srcsets do
+            let parsed = Browser.ImageSource.parseSrcset ss
+            total <- total * 31L + int64 parsed.Length
+            for sz in sizes do
+                let img = Map.ofList [ "src", "s.jpg"; "srcset", ss ]
+                let img2 = match sz with Some z -> Map.add "sizes" z img | None -> img
+                let sources =
+                    [ Map.ofList [ "type", "image/avif"; "srcset", "x.avif" ]
+                      Map.ofList [ "media", "(min-width: 1000px)"; "type", "image/webp"; "srcset", ss ] ]
+                let picked = Browser.ImageSource.selectSource env img2 sources
+                let len = match picked with Some u -> int64 u.Length * 7L + int64 (u.[0]) | None -> 1L
+                total <- total * 31L + len
+        total <- total + int64 (Browser.ImageSource.sourceSize env (Some "calc(100vw - 2em)") |> int) + int64 i
+    total
+
 /// The static document path of the engine in the VM (docs/ARCHITECTURE-BOUNDARY.md, plan for item
 /// 5): HTML to display list through Browser.StaticRender under the oracle's host, scored on the
 /// canonical text form the oracle compares.

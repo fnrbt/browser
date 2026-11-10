@@ -1468,6 +1468,7 @@ let private updateContent (state: BrowserState) (width: int) (height: int) =
             let ctx = { Browser.StyleService.defaultsContext with QuirksMode = tab.QuirksMode }
             let stats = Browser.LayoutService.createStats()
             let layoutWidth = float width / state.ZoomLevel
+            Browser.ImageSource.setDevicePixelRatio state.ZoomLevel
             let now = animClock.Elapsed.TotalMilliseconds
 
             // Pre-layout: compute overrides from already-active animations/transitions

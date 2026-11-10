@@ -1,0 +1,14 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><title>picture / srcset</title>
+<style>body{font:14px sans-serif;margin:12px} img{border:1px solid #000;margin:4px} div{margin:6px 0}</style></head>
+<body>
+<div>1. srcset x (1x red, 2x green): at zoom 1 expect RED, 100 wide<br>
+<img srcset="picture-srcset/red-1x.png 1x, picture-srcset/green-2x.png 2x" alt="x"></div>
+<div>2. picture: AVIF first, then PNG, fallback img is blue: expect GREEN (AVIF skipped)<br>
+<picture><source type="image/avif" srcset="../../app/bin/Debug/net10.0/test-images/kimono.avif">
+<source type="image/png" srcset="picture-srcset/green-2x.png"><img src="picture-srcset/blue-fallback.png" width="100" alt="p"></picture></div>
+<div>3. picture media (min-width: 5000px) never matches: expect BLUE fallback<br>
+<picture><source media="(min-width: 5000px)" srcset="picture-srcset/red-1x.png"><img src="picture-srcset/blue-fallback.png" alt="m"></picture></div>
+<div>4. w descriptors, sizes 100px: yellow 100w, green 200w (dpr 1): expect YELLOW<br>
+<img src="picture-srcset/blue-fallback.png" srcset="picture-srcset/yellow-small.png 100w, picture-srcset/green-2x.png 200w" sizes="100px" alt="w"></div>
+</body></html>

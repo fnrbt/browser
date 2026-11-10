@@ -90,8 +90,12 @@ wherever they differ. The collector measurement, FCS text throughput and the FCS
    (docs/HEAP-LAYOUTS.md, one layout per purpose), which also lifts the 65,534-element array limit the VM engine hits on
    docs.python.org. Engine-in-VM continues per docs/ARCHITECTURE-BOUNDARY.md (agreed: script-free pages first; cutover
    at 1.25x of .NET).
-   Rendering gap found by the image work: `<picture>` and `srcset`/`sizes` are not implemented (the `<img src>` is
-   always used), so responsive images never pick a source and AVIF-first pages work only by accident.
+   Responsive images (branch picture-srcset): `<img srcset sizes>` and `<picture><source>` select their source in
+   `engine/ImageSource.fs` (x and w descriptors, `sizes` with media conditions and calc(), `type` support = what Rbt.Image
+   decodes plus SVG, so AVIF sources are skipped). Selection runs when the box tree is built (the box's `src` is the
+   chosen URL, so layout, paint and the DOM bridge's load all agree), with the layout viewport and the zoom as the device
+   pixel ratio; a resize or zoom re-selects only where layout rebuilds the img box (no dedicated re-selection hook).
+   `img.currentSrc` is not exposed.
 1. GC: generational collector merged (e375b126), raw-data payloads (5b01dcc6). Next: incremental or idle full collection.
    Found and not fixed (all also on master before the gap work):
    - stress 2048: `function-length-with-defaults-and-rest` and `Map backed module registration stores derived class

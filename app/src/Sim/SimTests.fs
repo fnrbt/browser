@@ -893,6 +893,109 @@ let private testExternalStylesheet () =
         passed, sprintf "External CSS loaded, blue pixels=%d, hrefs=%A" count linkedHrefs
     )
 
+// Responsive images: srcset / sizes / <picture> (engine/ImageSource.fs)
+let private responsiveEnv (vw: float) (dpr: float) : Browser.ImageSource.Environment =
+    { ViewportWidth = vw; ViewportHeight = 800.0; DevicePixelRatio = dpr
+      MediaMatches = fun q -> Browser.Cascade.evaluateMediaQuery q vw 800.0 }
+
+let private pickImg (env: Browser.ImageSource.Environment) (attrs: (string * string) list) (sources: (string * string) list list) =
+    Browser.ImageSource.selectSource env (Map.ofList attrs) (sources |> List.map Map.ofList)
+
+let private testResponsiveSelection () =
+    test "srcset x descriptors pick by device pixel ratio" (fun () ->
+        let a = [ "src", "s.jpg"; "srcset", "a.jpg 1x, b.jpg 2x, c.jpg 3x" ]
+        let r1 = pickImg (responsiveEnv 800.0 1.0) a []
+        let r2 = pickImg (responsiveEnv 800.0 2.0) a []
+        let r25 = pickImg (responsiveEnv 800.0 2.5) a []
+        let r9 = pickImg (responsiveEnv 800.0 9.0) a []
+        let only = pickImg (responsiveEnv 800.0 1.0) [ "src", "s.jpg" ] []
+        (r1 = Some "a.jpg" && r2 = Some "b.jpg" && r25 = Some "c.jpg" && r9 = Some "c.jpg" && only = Some "s.jpg"),
+        sprintf "%A %A %A %A %A" r1 r2 r25 r9 only)
+    test "srcset w descriptors with sizes" (fun () ->
+        let a = [ "src", "s.jpg"; "srcset", "a.jpg 480w, b.jpg 800w, c.jpg 1600w"; "sizes", "(max-width: 600px) 480px, 800px" ]
+        let narrow = pickImg (responsiveEnv 500.0 1.0) a []
+        let wide = pickImg (responsiveEnv 1000.0 1.0) a []
+        let wide2 = pickImg (responsiveEnv 1000.0 2.0) a []
+        let vw = pickImg (responsiveEnv 1000.0 1.0) [ "srcset", "a.jpg 480w, b.jpg 800w, c.jpg 1600w"; "sizes", "calc(50vw + 100px)" ] []
+        let nosizes = pickImg (responsiveEnv 700.0 1.0) [ "srcset", "a.jpg 480w, b.jpg 800w, c.jpg 1600w" ] []
+        (narrow = Some "a.jpg" && wide = Some "b.jpg" && wide2 = Some "c.jpg" && vw = Some "b.jpg" && nosizes = Some "b.jpg"),
+        sprintf "%A %A %A %A %A" narrow wide wide2 vw nosizes)
+    test "picture: AVIF source, then WebP, then img fallback picks WebP" (fun () ->
+        let env = responsiveEnv 800.0 1.0
+        let sources = [ [ "type", "image/avif"; "srcset", "a.avif" ]; [ "type", "image/webp"; "srcset", "a.webp" ] ]
+        let img = [ "src", "a.jpg" ]
+        let r = pickImg env img sources
+        let onlyAvif = pickImg env img [ [ "type", "image/avif"; "srcset", "a.avif" ] ]
+        let jxl = pickImg env img [ [ "type", "image/jxl"; "srcset", "a.jxl" ] ]
+        (r = Some "a.webp" && onlyAvif = Some "a.jpg" && jxl = Some "a.jpg"), sprintf "%A %A %A" r onlyAvif jxl)
+    test "picture: media-conditioned sources" (fun () ->
+        let sources = [ [ "media", "(min-width: 1000px)"; "srcset", "wide.jpg" ]; [ "media", "(min-width: 600px)"; "srcset", "mid.jpg" ] ]
+        let img = [ "src", "small.jpg" ]
+        let w = pickImg (responsiveEnv 1200.0 1.0) img sources
+        let m = pickImg (responsiveEnv 700.0 1.0) img sources
+        let s = pickImg (responsiveEnv 400.0 1.0) img sources
+        (w = Some "wide.jpg" && m = Some "mid.jpg" && s = Some "small.jpg"), sprintf "%A %A %A" w m s)
+    test "srcset parsing: commas in URLs, malformed entries" (fun () ->
+        let urls (s: string) = Browser.ImageSource.parseSrcset s |> List.map (fun c -> c.Url)
+        let a = urls "a.jpg?x=1,2 1x, b.jpg 2x"
+        let b = urls "a.jpg,b.jpg 2x"
+        let c = urls "a.jpg 1x 2w, b.jpg 2x, c.jpg 0w, d.jpg -1x, e.jpg 12q, f.jpg 3x"
+        let d = urls ",, ,"
+        let e = urls "data:image/png;base64,AAAA 2x"
+        let f = pickImg (responsiveEnv 800.0 1.0) [ "srcset", "bad 1y, bad2 2w 3x"; "src", "ok.jpg" ] []
+        (a = [ "a.jpg?x=1,2"; "b.jpg" ] && b = [ "a.jpg,b.jpg" ] && c = [ "b.jpg"; "f.jpg" ] && d = []
+         && e = [ "data:image/png;base64,AAAA" ] && f = Some "ok.jpg"),
+        sprintf "%A %A %A %A %A %A" a b c d e f)
+    test "sizes: invalid entries skipped, default 100vw, supported types" (fun () ->
+        let env = responsiveEnv 640.0 1.0
+        let v1 = Browser.ImageSource.sourceSize env (Some "bogus, 300px")
+        let v2 = Browser.ImageSource.sourceSize env None
+        let v3 = Browser.ImageSource.sourceSize env (Some "(min-width: 1000px) 500px, calc(100vw - 2em)")
+        let v4 = Browser.ImageSource.sourceSize env (Some "min(50vw, 200px)")
+        let t = Browser.ImageSource.isSupportedImageType "image/webp; q=1" && not (Browser.ImageSource.isSupportedImageType "image/avif")
+        (v1 = 300.0 && v2 = 640.0 && v3 = 608.0 && v4 = 200.0 && t), sprintf "%f %f %f %f %b" v1 v2 v3 v4 t)
+
+let private testResponsiveLayout () =
+    test "layout: x-descriptor image has intrinsic size natural / density" (fun () ->
+        let saved = Browser.IncrementalLayout.imageSizeLookup
+        try
+            Browser.IncrementalLayout.imageSizeLookup <- Some (fun url -> if url = "b.png" then Some (200, 100) else None)
+            let dom = Browser.HtmlParser.parse """<html><body><img src="a.png" srcset="a.png 1x, b.png 2x"></body></html>"""
+            let root = Browser.MutableDom.fromDomNode (Browser.MutableDom.createFactory()) dom
+            let stats = Browser.IncrementalLayout.createStats()
+            Browser.ImageSource.setDevicePixelRatio 2.0
+            let (box, _) =
+                Browser.IncrementalLayout.layoutRoot root 1024.0 768.0 (Browser.CssParser.parse "") Browser.Units.Context.defaults Map.empty stats
+            let rec find (b: Browser.IncrementalLayout.MLayoutBox) =
+                if b.tag = "img" then Some b else b.children |> List.tryPick find
+            match find box with
+            | Some img -> (Map.tryFind "src" img.attrs = Some "b.png" && img.width = 100.0), sprintf "width=%f" img.width
+            | None -> false, "no img box"
+        finally
+            Browser.ImageSource.setDevicePixelRatio 1.0
+            Browser.IncrementalLayout.imageSizeLookup <- saved)
+    test "layout: <picture> intrinsic size follows the selected source" (fun () ->
+        let saved = Browser.IncrementalLayout.imageSizeLookup
+        try
+            Browser.IncrementalLayout.imageSizeLookup <-
+                Some (fun url -> if url = "a.webp" then Some (120, 60) elif url = "a.jpg" then Some (40, 20) elif url = "a.avif" then Some (999, 999) else None)
+            let html = """<html><body><picture><source type="image/avif" srcset="a.avif"><source type="image/webp" srcset="a.webp"><img src="a.jpg"></picture></body></html>"""
+            let dom = Browser.HtmlParser.parse html
+            let factory = Browser.MutableDom.createFactory()
+            let root = Browser.MutableDom.fromDomNode factory dom
+            let stats = Browser.IncrementalLayout.createStats()
+            let (box, _) =
+                Browser.IncrementalLayout.layoutRoot root 1024.0 768.0 (Browser.CssParser.parse "") Browser.Units.Context.defaults Map.empty stats
+            let rec find (b: Browser.IncrementalLayout.MLayoutBox) =
+                if b.tag = "img" then Some b else b.children |> List.tryPick find
+            match find box with
+            | Some img ->
+                let src = Map.tryFind "src" img.attrs
+                (src = Some "a.webp" && img.width = 120.0), sprintf "src=%A width=%f" src img.width
+            | None -> false, "no img box"
+        finally
+            Browser.IncrementalLayout.imageSizeLookup <- saved)
+
 let private testRelativeImageUrl () =
     test "Relative image URLs resolved in DOM" (fun () ->
         let html = """<html><body><img src="images/logo.png"><a href="about.html">Link</a></body></html>"""
@@ -8261,6 +8364,8 @@ let runAll () =
     testHttpPageFetch()
     testExternalStylesheet()
     testRelativeImageUrl()
+    testResponsiveSelection()
+    testResponsiveLayout()
 
     printfn ""
     printfn "--- Navigation ---"
