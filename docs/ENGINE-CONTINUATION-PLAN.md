@@ -586,6 +586,6 @@ runtime repairs were needed during verification. Separate representation-table, 
 and headed checks were not repeated. The language-name script was not rerun: shared compiler/IR and
 codegen inputs are unchanged, and no Python was launched.
 
-Next: merge candidate `96b3cd6d` (not just branch tip `9fec77e8`, which lacks the allowance update).
-That completes the four-branch verification queue; the next implementation stage is engine-in-VM step 2
-for script-free pages, with the remaining array-capacity failures kept explicit.
+Verified candidate `96b3cd6d` was merged as `b9b4c3ad`, including the allowance update; sources and
+allowances match the verified candidate. This completes the four-branch verification queue. Next:
+engine-in-VM step 2 for script-free pages, with remaining array-capacity failures kept explicit.
