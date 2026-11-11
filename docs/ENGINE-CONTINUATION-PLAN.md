@@ -545,5 +545,6 @@ No source changes or allowlist updates were needed. Separate representation-tabl
 stress-4096 runs were not repeated. The language-name script was not rerun: shared compiler inputs
 are unchanged, and no Python was launched.
 
-`picture-srcset` remains unmerged. Next: integrate this verified candidate, update the sim baseline to
-320/320, then verify `fcs-oracle-bugs` against the resulting master before changing its oracle allowlists.
+`picture-srcset` was merged as `b8fca222`; its sources match verified candidate `2132a47b`.
+The sim baseline is now 320/320. Next: verify `fcs-oracle-bugs` against the resulting master before
+changing its oracle allowlists. The prior headed verification browser was closed before the next heavy run.
