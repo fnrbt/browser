@@ -2449,7 +2449,7 @@ do
 
 /// Start (or re-arm) the load of an <img>'s current src. JS / event loop thread.
 let private startImageElementLoad (node: Browser.MutableDom.DomNode) =
-    let src = Browser.MutableDomService.getAttribute node "src"
+    let src = Browser.ImageSource.selectForNode node
     let started =
         lock imageLock (fun () ->
             let state = imageStates.GetValue(node, fun _ -> ImageElementState())
@@ -2502,7 +2502,7 @@ let private imageElementState (node: Browser.MutableDom.DomNode) : int64 =
         | None ->
             // An <img> no hook has seen (inserted by a path without one): start it now.
             match node.kind with
-            | Browser.MutableDom.ElementNode("img", _, _, _) when (Browser.MutableDomService.getAttribute node "src").IsSome ->
+            | Browser.MutableDom.ElementNode("img", _, _, _) when (Browser.ImageSource.selectForNode node).IsSome ->
                 startImageElementLoad node
                 read ()
             | _ -> None
@@ -2525,7 +2525,7 @@ let private resetImageElementLoads (handles: Browser.NativeBridge.HandleTable) (
     imageEventHandles <- Some handles
     let rec walk (node: Browser.MutableDom.DomNode) =
         match node.kind with
-        | Browser.MutableDom.ElementNode("img", _, _, _) when (Browser.MutableDomService.getAttribute node "src").IsSome ->
+        | Browser.MutableDom.ElementNode("img", _, _, _) when (Browser.ImageSource.selectForNode node).IsSome ->
             startImageElementLoad node
         | _ -> ()
         for child in node.children do walk child

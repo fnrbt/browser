@@ -194,7 +194,7 @@ let setImageSourceHook (hook: DomNode -> unit) = imageSourceHook <- Some hook
 
 let private notifyIfImageSource (node: DomNode) (attrName: string) =
     match imageSourceHook, node.kind with
-    | Some hook, ElementNode("img", _, _, _) when attrName = "src" -> hook node
+    | Some hook, ElementNode("img", _, _, _) when attrName = "src" || attrName = "srcset" || attrName = "sizes" -> hook node
     | _ -> ()
 
 let private notifyImagesIn (node: DomNode) =

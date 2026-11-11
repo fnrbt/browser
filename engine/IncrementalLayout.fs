@@ -1714,6 +1714,14 @@ let rec private layoutNodeInContext
                     match chosen with
                     | Some (_, optNode) -> Map.add "value" ((optionText optNode).Trim()) attrs
                     | None -> attrs
+                elif tag = "img" then
+                    // Responsive images: the layout, the paint and the loader all read "src", so
+                    // the box carries the source chosen from srcset / sizes / <picture>.
+                    match ImageSource.selectWithDensityForNode node with
+                    | Some (url, density) ->
+                        let withSrc = if Map.tryFind "src" attrs <> Some url then Map.add "src" url attrs else attrs
+                        if density <> 1.0 then Map.add ImageSource.densityAttr (string density) withSrc else withSrc
+                    | None -> attrs
                 else attrs
             let padding = style.BoxModel.Padding
             let border = style.BoxModel.Border
@@ -5070,7 +5078,19 @@ let rec private layoutNodeInContext
                                 | None ->
                                     let natural =
                                         match attrs.TryFind "src", imageSizeLookup with
-                                        | Some url, Some lookup -> lookup url
+                                        | Some url, Some lookup ->
+                                            // the natural size of an image chosen at density d is natural / d
+                                            let density =
+                                                match attrs.TryFind ImageSource.densityAttr with
+                                                | Some t ->
+                                                    match System.Double.TryParse(t) with
+                                                    | (true, d) when d > 0.0 -> d
+                                                    | _ -> 1.0
+                                                | None -> 1.0
+                                            lookup url
+                                            |> Option.map (fun (nw, nh) ->
+                                                if density = 1.0 then (nw, nh)
+                                                else (int (System.Math.Round(float nw / density)), int (System.Math.Round(float nh / density))))
                                         | _ -> None
                                     let givenHeight =
                                         match style.Height with
@@ -5529,6 +5549,7 @@ let layoutRoot
 
     // First pass: normal flow layout (no optimization)
     docUsesDisplayContents <- Cascade.stylesheetUsesDisplayContents stylesheet
+    ImageSource.setViewport viewportWidth viewportHeight
     let metricsCtx = { ctx with ViewportWidth = viewportWidth; ViewportHeight = viewportHeight }
     let (rootFontSize, rootLineHeight) = rootFontAndLineHeight metricsCtx stylesheet None root
     let rootCtx =
@@ -5585,6 +5606,7 @@ let layoutRootOptimized
     let cacheCreateMs = phase()
 
     // Resolve root metrics so `rem` and `rlh` use the root element's computed values.
+    ImageSource.setViewport viewportWidth viewportHeight
     let metricsCtx = { ctx with ViewportWidth = viewportWidth; ViewportHeight = viewportHeight }
     let (rootFontSize, rootLineHeight) = rootFontAndLineHeight metricsCtx stylesheet (Some indexed) root
     // First pass: normal flow layout with indexed matching and style caching

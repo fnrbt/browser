@@ -25,6 +25,14 @@ module PageResourceService =
                         newAttrs <- Map.add "src" (Browser.UrlResolver.resolve baseUrl src) newAttrs
                         changed <- true
                     | _ -> ()
+                if tag = "img" || tag = "source" then
+                    match Map.tryFind "srcset" newAttrs with
+                    | Some ss ->
+                        let resolved = Browser.ImageSource.mapSrcsetUrls (fun u -> if Browser.UrlResolver.isAbsoluteUrl u then u else Browser.UrlResolver.resolve baseUrl u) ss
+                        if resolved <> ss then
+                            newAttrs <- Map.add "srcset" resolved newAttrs
+                            changed <- true
+                    | None -> ()
                 if tag = "a" then
                     match Map.tryFind "href" attrs with
                     | Some href when not (Browser.UrlResolver.isAbsoluteUrl href) && not (href.StartsWith("#")) ->
