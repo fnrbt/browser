@@ -139,8 +139,6 @@ wherever they differ. The collector measurement, FCS text throughput and the FCS
    - stress 2048: `function-length-with-defaults-and-rest` and `Map backed module registration stores derived class
      expression` fail with `Cannot read properties of undefined`; trap mode: a stale callee in `fn_apply` (CLAUDE.md).
    - DOM leg at 4096: `Scheduler-style timer callback drains hot job records within budget` exceeds `icSlow < 512`.
-   - `js_add_slow_runtime` holds `pa` (a JS value) across `coerce_toPrimitive b`, which can call user code that collects.
-   - `o[array] = v` stores under the key "" (and `Object.keys` of `{[[1,'b',true]]: 1}` is `[""]`, not `["1,b,true"]`).
    - Bounded raw bumps kept on purpose (their callers do not expect a collection): an object's first dyn map, a function's
      lazy `.prototype`. Hundreds in a row with no checked allocation between them eat into the 64 KB reserve.
 2. FCS: (`render:flexCacheBench`, the whole layout engine, is green on master: about 5 minutes a run, most of a sweep's time.) Inline `ResizeArray` allocation
@@ -148,9 +146,9 @@ wherever they differ. The collector measurement, FCS text throughput and the FCS
 3. Cleanup: the remaining items in docs/ENV-FLAGS.md Status. (`__forceMinorGC` is no longer matched by name: it is
    the global function `force_minor_gc` of the runtime bootstrap, js/Compile/Compile.fs `initializeGC`.)
 4. Correctness, found and not fixed:
-   - baseline: `-x` is computed as `0 - x` (so `-0` is `+0`); Proxy get traps ignored on named reads.
+   - baseline: Proxy get traps ignored on named reads.
    - HL: arithmetic on an object calls `toString` but never `valueOf`; `-"1.25"` gives `-1` (`js_mul_slow` parses
-     integers only); `Object.is` wrong for a computed `-0`; a getter read in a top-level loop gives `undefined`;
+     integers only); a getter read in a top-level loop gives `undefined`;
      `keyword-named-methods-and-properties` (an accessor named `get`) is an HL xfail.
    - repros still failing: `tests/repro/array-expando-lost-on-push-relocation.js`,
      `number-wrapper-object-valueof-crashes.js` (hangs), `string-to-number-long-digit-strings.js`.
