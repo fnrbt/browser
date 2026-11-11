@@ -1,32 +1,28 @@
 # Work status and queue
 
-## Handoff, 2026-11-04 (paused at the user's request)
+## State, 2026-11-11
 
-Master (this commit) is green: every gate in CLAUDE.md at its baseline, and after the last merges the combined master
-was checked again (sweep rows=199 WRONG=0, repr 304 ok, test-cps 158). All verification is done in clean worktrees
-(`~/Dev/browser-verify`, `~/Dev/browser-verify2`, both left detached at master), never in an agent's worktree. No job,
-agent or headed browser of this stream is running.
+Merged since the 2026-11-04 handoff (each verified in a clean worktree with the recipe below): `fcs-js-sep-3`
+(9a68ec0f: separation families 8-11, F# names in compiler/IR + CodeGen 803 -> 214, JS 1945 -> 1661),
+`engine-vm-oracle` (1e7b2042: `tools/engine-oracle-gate.sh`, sim suite and recorded corpus VM against .NET; VM
+capacity errors fail loudly; `@supports` split fix), `js-forcegc-builtin` (27e14ebe: `__forceMinorGC` is a runtime
+global, no name match in BaselineV4). Earlier: `image-fsharp` (d7f780b7), `fcs-empty-string-match` (8096afba),
+`platform-dedupe` (1fa4f9b2), `fcs-js-sep-2` (5ddf0b10), `fcs-unicode-char` (bc51d7db). Combined master 9a68ec0f
+checked: build, conformance 819/44, HL 405, --test at baseline, stress 16384, test-cps 158, sweep groups render 13/13
+and unicode 5/5; repr group and the oracle gate are being rerun (the first run was killed by the system for low memory).
 
-Merged 2026-11-03/04: `image-fsharp` (d7f780b7: images decoded in-process by Rbt.Image, Zig decoders and video decoder
-removed, img load/error events, broken-image alt text; on Rbt.Pdf 0.1.8 and Rbt.Widgets 0.2.5, both released);
-`fcs-empty-string-match` (8096afba: FCS lowers `match s with "" ->` to `s <> null && s.Length = 0`, and the typed
-front-end compared with null through str_eq; null strings in `=` and `compare` fixed too); `platform-dedupe` (1fa4f9b2:
-windowing from Rbt.Widgets.Platform, platform/ keeps media and WebRTC); `fcs-js-sep-2` (5ddf0b10, separation families
-6-7); `fcs-unicode-char` (bc51d7db: Char/String classification, case, Trim and ignore-case Unicode-correct; Wikipedia
-Flexbox `--engine-diff` 0 of 10722 ops differ, VM 1.07x .NET).
-
-Unmerged branches, each with its next step:
+Verification queue, one at a time (see the note on parallel runs at the end of the recipe):
 
 | Branch (worktree) | Tip | State and next step |
 |---|---|---|
-| `fcs-js-sep-3` (browser-sep3) | fd06504e | Separation families 8-11 (F# 803 -> 214, JS 1945 -> 1661 names in compiler/IR + CodeGen), master 84537dd6 merged in. Agent's checks: output-hash identical to master on all three legs, per-name builtin-query equivalence (759 names), conformance, HL, --test, test-cps 158, unicode + render sweep groups. My independent verification was stopped at the build: run the recipe below plus output-hash (master vs the test merge, identical on all three legs) and `repr-table.sh`, then merge. After merging, other worktrees may need `compiler/obj/Debug/net10.0/ref` and `refint` deleted (stale reference assembly after the LowIR renames). Next family: 12 (F# CSE rules in LowIROptimize). |
-| `engine-vm-oracle` (browser-pkgs) | e6ffffce | Rebased on master; the oracle gate passes (`tools/heavy.sh -t 5400 -m 12 tools/engine-oracle-gate.sh`): sim 82/82 equal, corpus bbc / lobsters / mdn / wikipedia 0 ops differ (VM/.NET 0.6-1.1, cold .NET), react 2627 ops (compiler bug 2 below), github and python-docs allowlisted (65,534-element limit, fail loudly). Fixed: Wikipedia stack overflow (`@supports` split on a string array, see bug 1), catch-alls rethrow the VM capacity error. Agent ran --test and the full sweep (201 rows WRONG=0). My verification was stopped at the build: rerun build, conformance, --test, sweep, oracle gate in a clean worktree, then merge. Then step 2 (script-free pages in the VM). |
-| `fcs-lower-ascii` (browser-low) | ce4997e9 WIP | String.ToLower/ToUpper(Invariant): one ASCII scan, 4 units at a time, unchanged string returned as is, else the Unicode path. tokenizeHtml typed/.NET 79.9% (master 71.1%, before the Unicode fix 76.4%; noisy machine). Verified: builds, unicode sweep group, lang gate. Next: full sweep, then merge. |
-| `gc-stress-2048` (browser-raw) | 04523810 WIP | Diagnostics only, do not merge. Repro `x2.js` fails at JS_GC_STRESS=1400; stale callee after one collection requested from `B_microtask_enqueue+0x369`. Next: run `pl.sh` with x2.js, disassemble the requesting call site. |
+| `js-correctness-1` (browser-jsfix) | 6a89b5fb | GC rooting made explicit, `-0`, ToPropertyKey. Test merge passed build, conformance 870 total pass=827 xfail=43, HL pass=410 xfail=455 skipped=5, --test, stress 4096 and 16384, DOM leg, test-cps 158. Still: full sweep (CpsEmit.floatToSmiConst is shared IR), repr, --browse. Updates the CLAUDE.md conformance baselines. Parser gaps found: class `static [k]` fields, computed accessors. |
+| `fcs-lower-ascii` (browser-low) | db055439 | String.ToLower/ToUpper(Invariant) ASCII fast path; tokenizeHtml typed/.NET 79.9% (master 71.1%). Passed build, --test, FCS build. Still: unicode group, full sweep. |
+| `picture-srcset` (browser-pic) | 2e9b9fc9 | `<picture>` / srcset. Agent: --test sim 320/320, render group, EngineSnapshot build, headed check. Still: full recipe plus oracle gate; then the CLAUDE.md sim baseline becomes 320. |
+| `fcs-oracle-bugs` (browser-bugs) | 9fec77e8 | Fixes compiler bugs 1-3 below (Split, float parse, Round). Agent: full sweep 204 rows WRONG=0, --test. Still: oracle gate (react 2627 and python-docs counts should drop; rewrite the allowlist reasons). |
+| `gc-stress-2048` (browser-raw) | 04523810 WIP | Diagnostics only, do not merge. Repro `x2.js` fails at JS_GC_STRESS=1400; stale callee after one collection requested from `B_microtask_enqueue+0x369`. |
 
-FCS compiler bugs found by the oracle (repros in experiments/fcs-renderer/src/FSharpRenderFixesBench.fs on
-`engine-vm-oracle`, WRONG today, kept out of the sweep table; each has the row line to add once fixed). Fix after
-`fcs-js-sep-3` is merged (same TypedLower code):
+FCS compiler bugs found by the oracle (repros in experiments/fcs-renderer/src/FSharpRenderFixesBench.fs, fixed on
+`fcs-oracle-bugs`, pending its verification):
 1. `stringArraySeparatorSplitBench`: `String.Split(string[], options)` returns the input whole (TypedLower's Split passes
    the array where the helper expects a string, `charOrString args.Head`).
 2. `floatParseInvalidBench`: float parsing is JS parseFloat-like: `Double.TryParse "100%"` is true with 100, `float ""` is
@@ -50,9 +46,12 @@ about 95 minutes, render:flexCacheBench alone about 5); `--browse` a page or two
 compiler change also `tools/output-hash.sh` on master and on the test merge, then `--compare`. For engine/ changes also
 `dotnet build app/App.fsproj -p:EngineSnapshot=true` and `tools/engine-oracle-gate.sh` (once merged). For a visual change, a
 headed screenshot (Xvfb :97, CLAUDE.md "Visual Bug Workflow"). Merge with `--no-ff`, results in the merge message.
+Run one verification at a time on the default 4 heavy slots: other sessions on this machine have their own heavy.sh
+whose jobs these slots do not count, and on 2026-11-10 three runs with `HEAVY_SLOTS=6` beside their builds ran the
+machine out of memory and the system killed them all.
 
-Order when resuming: verify + merge `fcs-js-sep-3`, `engine-vm-oracle`, `fcs-lower-ascii` (each in a clean worktree,
-each on top of the previous merge); then the three compiler bugs; then engine-in-VM step 2.
+Order: the verification queue above, top to bottom, each on top of the previous merge; then engine-in-VM step 2
+(script-free pages), separation family 12 (F# CSE rules in LowIROptimize), gc-stress-2048.
 
 Per-area detail lives in the documents named here; this file is the index and the queue.
 
