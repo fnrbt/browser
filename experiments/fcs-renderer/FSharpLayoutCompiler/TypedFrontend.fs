@@ -96,19 +96,30 @@ let private projectOptionsFor (checker: FSharpChecker) (paths: string list) =
             UseScriptResolutionRules = false
             IsIncompleteTypeCheckEnvironment = false }
 
-/// Type-check the corpus. FAILS LOUDLY on any type error.
-/// One type-check per corpus per process: a driver that compiles several entries of the same
-/// sources (repr-table, the check suites) would otherwise re-check the project for each.
-let private checkedProjects = Dictionary<string, FSharpCheckProjectResults>()
+/// A checked project is an FCS object graph (implementation bodies, symbols and checker
+/// state), not a reusable piece of representation metadata. Keep it only inside callers
+/// deliberately lowering several entries of the same corpus in one operation.
+let mutable private checkedProjects: Dictionary<string, FSharpCheckProjectResults> option = None
+
+let withCachedProjects (f: unit -> 'T) : 'T =
+    match checkedProjects with
+    | Some _ -> f () // Nested uses share their outer scope; only its owner releases the graph.
+    | None ->
+        checkedProjects <- Some(Dictionary<_, _>())
+        try f ()
+        finally checkedProjects <- None
 
 let rec parseAndCheckFSharpMany (paths: string list) =
-    let key = String.concat "\n" paths
-    match checkedProjects.TryGetValue key with
-    | true, results -> results
-    | _ ->
-        let results = parseAndCheckFSharpManyUncached paths
-        checkedProjects[key] <- results
-        results
+    match checkedProjects with
+    | None -> parseAndCheckFSharpManyUncached paths
+    | Some cache ->
+        let key = String.concat "\n" paths
+        match cache.TryGetValue key with
+        | true, results -> results
+        | _ ->
+            let results = parseAndCheckFSharpManyUncached paths
+            cache[key] <- results
+            results
 
 and private parseAndCheckFSharpManyUncached (paths: string list) =
     let checker = FSharpChecker.Create(keepAssemblyContents = true)

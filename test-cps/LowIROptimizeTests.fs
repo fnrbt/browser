@@ -504,6 +504,58 @@ let private testLowIRRejectsSemanticBuiltinDomainMismatchBeforeNormalization () 
         "LowIR rejects mismatched semantic builtin domains before codegen normalization"
         (mismatchRejected && validNormalized)
 
+let private testSemanticDomainValidationDeepValidChain () =
+    let mutable expr = Return(Lit 0L)
+    for i in 1 .. 30000 do
+        expr <- LetPrim(i, LowSemanticBuiltin({ Domain = FSharpSemantics; Name = "fsharp_array_len_smi" }), [Vreg 0], expr)
+    expect "semantic domain validation accepts a deep valid LetPrim chain"
+        (validateSemanticBuiltinDomains expr |> List.isEmpty)
+
+let private testSemanticDomainValidationDeepInvalidChain () =
+    let name = "fsharp_array_len_smi"
+    let mutable expr =
+        LetPrim(0, LowSemanticBuiltin({ Domain = JavaScriptSemantics; Name = name }), [Vreg 0], Return(Lit 0L))
+    for i in 1 .. 30000 do
+        expr <- LetPrim(i, LowSemanticBuiltin({ Domain = FSharpSemantics; Name = name }), [Vreg 0], expr)
+    let errors = validateSemanticBuiltinDomains expr
+    let rejected =
+        try
+            requireSemanticBuiltinDomains "deep chain" expr |> ignore
+            false
+        with _ -> true
+    expect "semantic domain validation rejects a mismatch at the end of a deep chain"
+        (match errors with
+         | [error] -> error.Contains(name) && rejected
+         | _ -> false)
+
+let private testSemanticDomainValidationTraversalOrder () =
+    let names =
+        [ "fsharp_array_len_smi"
+          "fsharp_byte_array_len_smi"
+          "fsharp_resize_array_len_smi"
+          "fsharp_array_get_index_raw"
+          "fsharp_array_set"
+          "fsharp_byte_array_set_u8"
+          "fsharp_resize_array_set"
+          "fsharp_float_to_string" ]
+    let invalid name body =
+        LetPrim(0, LowSemanticBuiltin({ Domain = JavaScriptSemantics; Name = name }), [], body)
+    let leaf name = invalid name (Return(Lit 0L))
+    let expr =
+        invalid names[0]
+            (CaseRawBool(Lit 1L,
+                MultiLabel [
+                    "first", [], leaf names[1]
+                    "second", [], Loop([], [], Lit 1L, leaf names[2], leaf names[3])
+                ],
+                PushCatchFrame(Lit 0L, "handler",
+                    CaseTaggedBool(Lit 1L, leaf names[4], leaf names[5]),
+                    PushCatch("handler", PopCatch(invalid names[6] (leaf names[7]))))))
+    let errors = validateSemanticBuiltinDomains expr
+    expect "semantic domain validation visits branches, labels, loops and catch continuations in order"
+        (List.length errors = List.length names
+         && List.forall2 (fun (name: string) (error: string) -> error.Contains(name)) names errors)
+
 let private testLinearSemanticBuiltinMismatchRejectedBeforeLowIR () =
     let mismatchRejected =
         try
@@ -1888,6 +1940,9 @@ let runAll () =
     printfn "=========================================="
     [ testLowBuiltinRewriteUsesExplicitFSharpReplacementDomain
       testLowIRRejectsSemanticBuiltinDomainMismatchBeforeNormalization
+      testSemanticDomainValidationDeepValidChain
+      testSemanticDomainValidationDeepInvalidChain
+      testSemanticDomainValidationTraversalOrder
       testLinearSemanticBuiltinMismatchRejectedBeforeLowIR
       testPurePrimitiveCse
       testEffectBoundary

@@ -41,11 +41,13 @@ let main argv =
                      "JS_SNAPSHOT_LOAD"; "JS_SNAPSHOT_SAVE"; "JS_SNAPSHOT_AUTO"; "JS_SNAPSHOT_ALLOW_STALE" ] do
             System.Environment.SetEnvironmentVariable(var, null)
         let sw = System.Diagnostics.Stopwatch.StartNew()
-        let path, thunks = App.BrowserDomBridge.prepareRuntimeSnapshot ()
-        let ok = System.IO.File.Exists path && thunks > 0
-        printfn "[runtime-snapshot] %s %s: %d browser runtime thunks, %d ms"
-            (if ok then "ready" else "FAILED") path thunks sw.ElapsedMilliseconds
-        if ok then 0 else 1
+        Js.IR.Backend.install Js.JavaScriptBackend.Pack.pack
+        let path, (_, thunks) =
+            Js.Program.buildRuntimeSnapshotAtomically App.BrowserDomBridge.browserRuntimeThunkLabels
+                App.BrowserDomBridge.prepareRuntimeSnapshot
+        printfn "[runtime-snapshot] ready %s: %d browser runtime thunks, %d ms"
+            path thunks sw.ElapsedMilliseconds
+        0
     elif argv.Length = 3 && argv.[0] = "--build-engine-snapshot" then
         App.EngineVm.buildEngineSnapshot argv.[1] argv.[2]
     elif argv.Length > 0 && argv.[0] = "--engine-diff" then

@@ -7,6 +7,7 @@
   </PropertyGroup>
 
   <ItemGroup>
+    <Compile Include="StructuredAsmTests.fs" />
     <Compile Include="LowCodeGenGcBitmapTests.fs" />
     <Compile Include="LowCodeGenSafepointPassTests.fs" />
     <Compile Include="LowCodeGenStringBuiltinTests.fs" />

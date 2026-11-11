@@ -1346,6 +1346,9 @@ let private allBrowserQuoteLangRuntimeThunks =
        "quotelang-timer-browser-task-tick", Js.QuoteLang.BrowserTimerRuntime.timerBrowserTaskTickQuotation
        "browser-ring-event", Js.QuoteLang.BrowserNetworkRuntime.ringEventDispatchQuotation |]
 
+/// Every browser thunk that a complete build-time snapshot must contain.
+let browserRuntimeThunkLabels = allBrowserQuoteLangRuntimeThunks |> Array.map fst
+
 let private cachedQuoteLangThunkAddresses (jit: Js.Asm.Jit.JitCompiler) =
     let activeLabels =
         HashSet<string>(allBrowserQuoteLangRuntimeThunks |> Array.map fst)

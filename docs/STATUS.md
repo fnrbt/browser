@@ -11,11 +11,31 @@ global, no name match in BaselineV4). Earlier: `image-fsharp` (d7f780b7), `fcs-e
 checked: build, conformance 819/44, HL 405, --test at baseline, stress 16384, test-cps 158, sweep groups render 13/13
 unicode 5/5 and repr 38/38, oracle gate sim 82/82 and corpus at its allowlist (2026-11-11).
 
-Build bug found doing it: `-p:EngineSnapshot=true` (App.fsproj target EngineSnapshot) runs with ContinueOnError and then
-touches the output, so a failed or killed `--build-engine-snapshot` leaves a snapshot without the engine entry that
-later builds treat as up to date (every oracle case then fails with "has no engine-render-static-oracle entry").
-Workaround: delete `app/bin/Debug/net10.0/js-runtime-blv4.fsharp+javascript.snap`. Fix: write to a temporary file and
-rename on success, and do not touch a file after a failed step.
+Snapshot publication repair: previously the build warned and touched
+the output after failure, and engine initialization published a base image before the engine entry was ready.
+All three producers now use `Js.Program.buildRuntimeSnapshotAtomically`: cold staging, on-disk key/structure/required
+thunk validation, then atomic publication; the engine self-test must match the .NET oracle before publication.
+Build targets no longer continue on error or touch outputs. App and FCS runtime snapshot builds passed at
+2 GiB/no swap. Bounded probes verified failed writes/callbacks/validation and forced interruption preserve published
+bytes/timestamps; actual MSBuild failure propagation and successful retry passed; a fresh app restored all 14 thunks.
+The full engine snapshot build now passes at 2 GiB/no swap (4m05s). Earlier attempts exposed validator path
+allocation, a redundant immutable label map, the final emitted-code copy, and retained frontend/IR-stage graphs.
+The validator is iterative; emission writes directly into its checked final array; lowering-only FCS roots are
+cleared in finally; checked-project reuse is operation-scoped; backend stages have explicit non-inlined lifetime
+boundaries. No unconditional production collections or cap increase were added.
+Focused LowIR checks (including valid/invalid 30,000-node chains), six emitter cases, failure recovery,
+custom equality/hash and repeated-entry .NET-oracle checks passed. Diagnostic collections confirm substantially
+less retained managed memory; measurements and ownership evidence are in `docs/ENGINE-CONTINUATION-PLAN.md`.
+The uninstrumented full build compiled all 1,434 functions and published the 15-thunk engine image only after its
+self-test matched the .NET oracle (10 ops). A fresh process restored all 15 thunks and rendered a different fixture:
+16 ops on each engine, zero differences. Temporary probes were removed. Broad queued gates have not been rerun.
+The old workaround (delete a stale partial engine snapshot) is only for pre-fix builds.
+
+JS array fix (2026-11-11): invalid constructor lengths and callbacks,
+present-undefined/inherited elements and getter reads, length/index coercion, and Array.from mapper validation.
+Build + runtime snapshot passed; 13 new cases match Node; focused baseline 17 pass, HL 16 pass / 1 existing xfail,
+baseline stress 4096 + poison + verify 17 pass (4 minor collections). No whole-suite baseline change.
+Details and next steps: `docs/ENGINE-CONTINUATION-PLAN.md`, "Stage 0 verification result".
 
 Verification queue, one at a time (see the note on parallel runs at the end of the recipe):
 
@@ -60,6 +80,10 @@ Order: the verification queue above, top to bottom, each on top of the previous 
 (script-free pages), separation family 12 (F# CSE rules in LowIROptimize), gc-stress-2048.
 
 Per-area detail lives in the documents named here; this file is the index and the queue.
+
+Concrete continuation plan from the 2026-11-11 JS/runtime review:
+`docs/ENGINE-CONTINUATION-PLAN.md`. It preserves the verification queue above, then orders semantic contracts,
+checked GC/call effects, backend separation, storage unification, and the document-world cutover with exit gates.
 
 The destination and the roadmap toward it are in `docs/ARCHITECTURE-BOUNDARY.md`; the roadmap's order overrides the queue below
 wherever they differ. The collector measurement, FCS text throughput and the FCS / JS separation come before rendering fixes.

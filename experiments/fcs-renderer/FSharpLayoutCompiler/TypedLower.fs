@@ -876,10 +876,12 @@ let private hasCustomEquality (ent: FSharpEntity) =
 /// USER-DEFINED EQUALITY. `a = b` over a type with its own Equals calls it, and its hash calls the
 /// type's GetHashCode. Both are corpus members; the lowering installs these (they need its
 /// environment) for the entry being compiled.
-let mutable private customEqualityCall : FSharpType -> HL.Expr -> HL.Expr -> HL.Expr =
-    fun ty _ _ -> failwithf "typed-lower: user-defined equality of '%s' outside a lowering" (entityName ty.TypeDefinition)
-let mutable private customHashCall : FSharpType -> HL.Expr -> HL.Expr =
-    fun ty _ -> failwithf "typed-lower: user-defined hash of '%s' outside a lowering" (entityName ty.TypeDefinition)
+let private equalityOutsideLowering (ty: FSharpType) (_: HL.Expr) (_: HL.Expr) : HL.Expr =
+    failwithf "typed-lower: user-defined equality of '%s' outside a lowering" (entityName ty.TypeDefinition)
+let private hashOutsideLowering (ty: FSharpType) (_: HL.Expr) : HL.Expr =
+    failwithf "typed-lower: user-defined hash of '%s' outside a lowering" (entityName ty.TypeDefinition)
+let mutable private customEqualityCall = equalityOutsideLowering
+let mutable private customHashCall = hashOutsideLowering
 
 /// Is equality on this record / union type reference identity ([<ReferenceEquality>])? Refuses
 /// the equality attributes that are not lowered.
@@ -7201,7 +7203,7 @@ let private referencedTops (tops: HashSet<TopKey>) (expr: FSharpExpr) =
 
 let private buildEntryMainCore (entryName: string) (args: HL.Expr list) : HL.Expr =
     let results = TypedFrontend.parseAndCheckFSharpMany (getSourcePaths ())
-    structural <- newStructuralState ()
+    // Entry-local shape metadata and generated functions are owned by buildEntryMain.
     let env = { Vars = Dictionary<_, _>(symbolIdentity)
                 TopValues = Dictionary<_, _>(HashIdentity.Structural)
                 Globals = freshIdent "module_values"
@@ -7346,7 +7348,7 @@ let private buildEntryMainCore (entryName: string) (args: HL.Expr list) : HL.Exp
             | Const(value, ty) -> not (isNull value) && isRawIntegerShape (shapeOfFSharpType ty)
             | _ -> false)
     let constantValues, liveValues = liveValues |> List.partition isLiteralConstant
-    topConstantBodies.Clear()
+    // The slot-to-body map is reset at the entry boundary, including after a failed lowering.
     constantValues
     |> List.iteri (fun i (mfv, _, body) ->
         env.TopValues[topKey mfv] <- -1 - i
@@ -7454,10 +7456,24 @@ let private buildEntryMainCore (entryName: string) (args: HL.Expr list) : HL.Exp
         fsharpRecordNewNamed "__FSharpModule" (List.replicate slotCount (intLit 0L)) (List.replicate slotCount true),
         body)
 
-/// Entry point used by Program.fs `buildHighLangEntry`. The whole lowering runs with the structural
-/// equality / comparison hooks of the shared emitters installed.
+/// Entry point used by Program.fs `buildHighLangEntry`. Generated functions, FCS type
+/// metadata, and custom-method dispatch are only needed while building the returned HL tree.
+/// The shared emitter hooks restore themselves in withStructuralHooks, even on failure.
 let buildEntryMain (entryName: string) (args: HL.Expr list) : HL.Expr =
-    withStructuralHooks (fun () -> buildEntryMainCore entryName args)
+    nominalTypes.Clear()
+    topConstantBodies.Clear()
+    gaps.Clear()
+    structural <- newStructuralState ()
+    customEqualityCall <- equalityOutsideLowering
+    customHashCall <- hashOutsideLowering
+    try withStructuralHooks (fun () -> buildEntryMainCore entryName args)
+    finally
+        customEqualityCall <- equalityOutsideLowering
+        customHashCall <- hashOutsideLowering
+        nominalTypes.Clear()
+        topConstantBodies.Clear()
+        gaps.Clear()
+        structural <- newStructuralState ()
 
 // ---------------------------------------------------------------------------
 // The whole-file harness (Program.fs WHOLE-FILE PATHS) needs two facts about the corpus besides

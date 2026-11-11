@@ -535,9 +535,10 @@ let private displayConstants () =
 
 /// `render ()` of a whole file, and the display list it writes to.
 let private buildWholeFileRender (input: string) =
-    let module' = buildTypedWholeFile input "render" [ intLit 0L ] false
-    let displayBase, displayBytes = displayConstants ()
-    module', displayBase, displayBytes
+    TypedFrontend.withCachedProjects (fun () ->
+        let module' = buildTypedWholeFile input "render" [ intLit 0L ] false
+        let displayBase, displayBytes = displayConstants ()
+        module', displayBase, displayBytes)
 
 /// `layout node` over the object the shared-DOM-API smoke created as `globalThis.__domRoot`.
 let private buildWholeFileSharedDomApi (input: string) =
@@ -3596,13 +3597,14 @@ let private readCssTraceParsedScriptTextWithHighLang jit label =
 
 /// `documentTick body` (or `layout body`) over the document body the smoke created.
 let private buildWholeFileDocumentWorld (input: string) =
-    TypedLower.setSourcePaths [ Path.GetFullPath input ]
-    let entryName = if TypedLower.hasTopLevelFunction "documentTick" then "documentTick" else "layout"
-    let root =
-        javaScriptInteropBuiltin "obj_get_by_val" [ javaScriptInteropBuiltin "load_global_this" []; stringLit DomSchema.Globals.domRoot ]
-    let module' = buildTypedWholeFile input entryName [ root ] true
-    let displayBase, displayBytes = displayConstants ()
-    module', displayBase, displayBytes
+    TypedFrontend.withCachedProjects (fun () ->
+        TypedLower.setSourcePaths [ Path.GetFullPath input ]
+        let entryName = if TypedLower.hasTopLevelFunction "documentTick" then "documentTick" else "layout"
+        let root =
+            javaScriptInteropBuiltin "obj_get_by_val" [ javaScriptInteropBuiltin "load_global_this" []; stringLit DomSchema.Globals.domRoot ]
+        let module' = buildTypedWholeFile input entryName [ root ] true
+        let displayBase, displayBytes = displayConstants ()
+        module', displayBase, displayBytes)
 
 let private benchmarkDocumentWorld input iterations =
     let sw = System.Diagnostics.Stopwatch.StartNew()
@@ -5047,19 +5049,20 @@ let sourceNot (value: bool) =
             sprintf "fsharp-condition-semantic-regression-%s.fs" (Guid.NewGuid().ToString("N")))
     File.WriteAllText(path, source)
     try
-        setFSharpSources [path]
-        let requireEntry entryName =
-            let hl = buildHighLangEntry entryName []
-            requireFSharpSemanticBoundary (sprintf "condition-entry:%s" entryName) hl.Main |> ignore
-            if not (exprContains (function HL.IfRawBool _ -> true | _ -> false) hl.Main) then
-                failwithf "%s should branch on its F# bool condition with IfRawBool in HighLang" entryName
-        requireEntry "sourceIf"
-        requireEntry "sourceAnd"
-        requireEntry "sourceOr"
-        let notHl = buildHighLangEntry "sourceNot" []
-        requireFSharpSemanticBoundary "condition-entry:sourceNot" notHl.Main |> ignore
-        if not (exprContains (function | Ops.FSharpOp(Ops.FSharpBoolUnary Ops.BoolNot, _) -> true | _ -> false) notHl.Main) then
-            failwith "sourceNot should preserve F# bool unary semantics in HighLang"
+        TypedFrontend.withCachedProjects (fun () ->
+            setFSharpSources [path]
+            let requireEntry entryName =
+                let hl = buildHighLangEntry entryName []
+                requireFSharpSemanticBoundary (sprintf "condition-entry:%s" entryName) hl.Main |> ignore
+                if not (exprContains (function HL.IfRawBool _ -> true | _ -> false) hl.Main) then
+                    failwithf "%s should branch on its F# bool condition with IfRawBool in HighLang" entryName
+            requireEntry "sourceIf"
+            requireEntry "sourceAnd"
+            requireEntry "sourceOr"
+            let notHl = buildHighLangEntry "sourceNot" []
+            requireFSharpSemanticBoundary "condition-entry:sourceNot" notHl.Main |> ignore
+            if not (exprContains (function | Ops.FSharpOp(Ops.FSharpBoolUnary Ops.BoolNot, _) -> true | _ -> false) notHl.Main) then
+                failwith "sourceNot should preserve F# bool unary semantics in HighLang")
     finally
         try File.Delete(path) with _ -> ()
     printfn "fsharp-condition-semantics=ok"
@@ -5634,10 +5637,12 @@ let main argv =
             for var in [ "JS_HEAP_SIZE_MB"; "JS_GC_NURSERY_KB"; "JS_GC_STRESS"; "JS_GC_POISON"
                          "JS_SNAPSHOT_LOAD"; "JS_SNAPSHOT_SAVE"; "JS_SNAPSHOT_AUTO"; "JS_SNAPSHOT_ALLOW_STALE" ] do
                 Environment.SetEnvironmentVariable(var, null)
-            Js.Program.ensureJitInitialized () |> ignore
-            let path = Js.Program.runtimeSnapshotPath ()
-            printfn "[runtime-snapshot] %s %s" (if IO.File.Exists path then "ready" else "FAILED") path
-            if IO.File.Exists path then 0 else 1
+            Js.IR.Backend.install Js.JavaScriptBackend.Pack.pack
+            let path, () =
+                Js.Program.buildRuntimeSnapshotAtomically [||] (fun () ->
+                    Js.Program.ensureJitInitialized () |> ignore)
+            printfn "[runtime-snapshot] ready %s" path
+            0
         | args when args.Length >= 4 && args.[0] = "--find-hl-freevar-entry-many" ->
             let entryName = args.[1]
             let targetName = args.[2]
@@ -5798,24 +5803,25 @@ let main argv =
             let moduleType = typeof<Browser.FSharpReprBench.ReprModuleMarker>.DeclaringType
             setFSharpSources inputs
             let jit = Js.Program.ensureJitInitialized()
-            for m in moduleType.GetMethods(System.Reflection.BindingFlags.Public ||| System.Reflection.BindingFlags.Static) do
-                if m.Name.StartsWith "cell" && filter.IsMatch m.Name then
-                    printfn "repr-cell-start name=%s" m.Name
-                    System.Console.Out.Flush()
-                    try
-                        let hl = buildHighLangEntry m.Name [ intLit (int64 n) ] |> guardUncaughtException
-                        let backend = X64Backend() :> IBackend
-                        let addr, _ =
-                            withFSharpWholeProgramGate (fun wholeProgram ->
-                                let optimizationContract = fsharpOptimizationContract wholeProgram
-                                Js.Compile.Compile.compileIRToMachineCodeWithOptimizationContractAndConvention optimizationContract backend jit true hl.Main, wholeProgram)
-                        let func = Marshal.GetDelegateForFunctionPointer<Js.Compile.Compile.CompiledFuncWithHeap>(addr)
-                        let checksum = Js.Compile.Compile.runWithHeapNamed "fsharp-layout-entry-benchmark" func
-                        failIfUncaughtException m.Name
-                        printfn "repr-cell name=%s checksum=%d" m.Name checksum
-                    with ex ->
-                        printfn "repr-cell name=%s refused=%s" m.Name (ex.Message.Replace('\n', ' '))
-                    System.Console.Out.Flush()
+            TypedFrontend.withCachedProjects (fun () ->
+                for m in moduleType.GetMethods(System.Reflection.BindingFlags.Public ||| System.Reflection.BindingFlags.Static) do
+                    if m.Name.StartsWith "cell" && filter.IsMatch m.Name then
+                        printfn "repr-cell-start name=%s" m.Name
+                        System.Console.Out.Flush()
+                        try
+                            let hl = buildHighLangEntry m.Name [ intLit (int64 n) ] |> guardUncaughtException
+                            let backend = X64Backend() :> IBackend
+                            let addr, _ =
+                                withFSharpWholeProgramGate (fun wholeProgram ->
+                                    let optimizationContract = fsharpOptimizationContract wholeProgram
+                                    Js.Compile.Compile.compileIRToMachineCodeWithOptimizationContractAndConvention optimizationContract backend jit true hl.Main, wholeProgram)
+                            let func = Marshal.GetDelegateForFunctionPointer<Js.Compile.Compile.CompiledFuncWithHeap>(addr)
+                            let checksum = Js.Compile.Compile.runWithHeapNamed "fsharp-layout-entry-benchmark" func
+                            failIfUncaughtException m.Name
+                            printfn "repr-cell name=%s checksum=%d" m.Name checksum
+                        with ex ->
+                            printfn "repr-cell name=%s refused=%s" m.Name (ex.Message.Replace('\n', ' '))
+                        System.Console.Out.Flush())
             0
         // Every `cell*` function of FSharpReprBench on .NET, one line each: the oracle column of
         // experiments/fcs-renderer/repr-table.sh.

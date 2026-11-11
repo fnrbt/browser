@@ -37,50 +37,57 @@ let buildEngineSnapshot (compilerDll: string) (repoRoot: string) : int =
                  "JS_SNAPSHOT_LOAD"; "JS_SNAPSHOT_SAVE"; "JS_SNAPSHOT_AUTO"; "JS_SNAPSHOT_ALLOW_STALE" ] do
         Environment.SetEnvironmentVariable(var, null)
     installPacks ()
-    // A snapshot written by an earlier build would be loaded and kept: this step is run because an
-    // input changed (the compiler or the engine's sources, which the key does not see), so start cold.
-    let snapPath = Js.Program.runtimeSnapshotPath ()
-    if File.Exists snapPath then File.Delete snapPath
-    let _, installerThunks = App.BrowserDomBridge.prepareRuntimeSnapshot ()
-    let tRuntime = sw.ElapsedMilliseconds
-    // The compiler's own dependencies (FCS) resolve from its directory; the ones the app shares
-    // (the backend, the runtime, the engine, FSharp.Core) are the app's, already loaded.
-    let compilerDir = Path.GetDirectoryName(Path.GetFullPath compilerDll)
-    AppDomain.CurrentDomain.add_AssemblyResolve(ResolveEventHandler(fun _ args ->
-        let candidate = Path.Combine(compilerDir, AssemblyName(args.Name).Name + ".dll")
-        if File.Exists candidate then Assembly.LoadFrom candidate else null))
-    let compiler = Assembly.LoadFrom(Path.GetFullPath compilerDll)
-    let compileEntry = compiler.GetType("FSharpLayoutCompiler.Program").GetMethod("compileEntryForSnapshot")
-    let addr = compileEntry.Invoke(null, [| box (engineSources repoRoot); box "renderStaticOracle" |]) :?> int64
-    let tEngine = sw.ElapsedMilliseconds - tRuntime
-    Js.Program.recaptureRuntimeImageForCurrentWorld ()
-    let thunks =
-        let existing = Js.Program.tryGetLoadedRuntimeThunkAddresses () |> Option.defaultValue [||]
-        Array.append (existing |> Array.filter (fun (label, _) -> label <> renderStaticOracleLabel)) [| renderStaticOracleLabel, addr |]
-    let jit = Js.Program.ensureJitInitialized ()
-    Js.Program.saveRuntimeSnapshotWithQuoteLangExtension jit thunks
-    // Self-test after the snapshot is written: the entry run once in this process on a small document.
-    let selfTest =
-        let html = "<p>self test</p>"
-        Browser.SharedMemory.setEngineInput (Text.Encoding.Unicode.GetBytes(String [| char 200; char 100; char html.Length; char 0 |] + html))
-        let thunk = Marshal.GetDelegateForFunctionPointer<Js.Compile.Compile.CompiledFuncWithHeap>(nativeint addr)
-        let chain = Js.Compile.Compile.runWithHeapNamed renderStaticOracleLabel thunk
-        Browser.SharedMemory.setEngineInput [||]
-        if chain <= 0L then sprintf "returned %d" chain
-        else
-            match Browser.SharedMemory.readImmutableBufferChain (int chain) with
-            | Some bytes ->
-                Browser.SharedMemory.releaseImmutableBufferChain (int chain) |> ignore
-                let text = Text.Encoding.UTF8.GetString bytes
-                sprintf "%d ops, first: %s" (text.Split('\n').Length) (text.Split('\n').[0])
-            | None -> sprintf "chain %d missing" chain
-    printfn "[engine-snapshot] self-test (in this process): %s" selfTest
-    let saved =
-        Js.Program.tryGetLoadedRuntimeThunkAddresses ()
-        |> Option.exists (Array.exists (fun (label, _) -> label = renderStaticOracleLabel))
-    printfn "[engine-snapshot] %s %s: %d installer thunks, engine entry 0x%X; runtime+installers %d ms, engine (FCS) %d ms"
-        (if saved then "ready" else "FAILED") snapPath installerThunks addr tRuntime tEngine
-    if saved then 0 else 1
+    let requiredLabels =
+        Array.append App.BrowserDomBridge.browserRuntimeThunkLabels [| renderStaticOracleLabel |]
+    let snapPath, (installerThunks, addr, tRuntime, tEngine) =
+        Js.Program.buildRuntimeSnapshotAtomically requiredLabels (fun () ->
+            let _, installerThunks = App.BrowserDomBridge.prepareRuntimeSnapshot ()
+            let tRuntime = sw.ElapsedMilliseconds
+            // Resolve the compiler's own dependencies from its directory; shared assemblies
+            // are the app's, already loaded.
+            let compilerDir = Path.GetDirectoryName(Path.GetFullPath compilerDll)
+            AppDomain.CurrentDomain.add_AssemblyResolve(ResolveEventHandler(fun _ args ->
+                let candidate = Path.Combine(compilerDir, AssemblyName(args.Name).Name + ".dll")
+                if File.Exists candidate then Assembly.LoadFrom candidate else null))
+            let compiler = Assembly.LoadFrom(Path.GetFullPath compilerDll)
+            let compileEntry = compiler.GetType("FSharpLayoutCompiler.Program").GetMethod("compileEntryForSnapshot")
+            let addr = compileEntry.Invoke(null, [| box (engineSources repoRoot); box "renderStaticOracle" |]) :?> int64
+            let tEngine = sw.ElapsedMilliseconds - tRuntime
+            Js.Program.recaptureRuntimeImageForCurrentWorld ()
+            let thunks =
+                let existing = Js.Program.tryGetLoadedRuntimeThunkAddresses () |> Option.defaultValue [||]
+                Array.append (existing |> Array.filter (fun (label, _) -> label <> renderStaticOracleLabel)) [| renderStaticOracleLabel, addr |]
+            let jit = Js.Program.ensureJitInitialized ()
+            // Save before running the entry: the self-test must not change the image being published.
+            Js.Program.saveRuntimeSnapshotWithQuoteLangExtension jit thunks
+            let html = "<p>self test</p>"
+            Browser.StaticRender.installOracleHost ()
+            let expected = Browser.StaticRender.toText (Browser.StaticRender.renderDocument html "" 200.0 100.0)
+            if String.IsNullOrWhiteSpace expected || expected.StartsWith("!exception", StringComparison.Ordinal) then
+                failwithf "engine snapshot self-test: invalid .NET oracle output: %s" expected
+            Browser.SharedMemory.setEngineInput (Text.Encoding.Unicode.GetBytes(String [| char 200; char 100; char html.Length; char 0 |] + html))
+            let chain =
+                try
+                    let thunk = Marshal.GetDelegateForFunctionPointer<Js.Compile.Compile.CompiledFuncWithHeap>(nativeint addr)
+                    Js.Compile.Compile.runWithHeapNamed renderStaticOracleLabel thunk
+                finally
+                    Browser.SharedMemory.setEngineInput [||]
+            if chain <= 0L then failwithf "engine snapshot self-test: entry returned %d" chain
+            let text =
+                match Browser.SharedMemory.readImmutableBufferChain (int chain) with
+                | Some bytes ->
+                    Browser.SharedMemory.releaseImmutableBufferChain (int chain) |> ignore
+                    Text.Encoding.UTF8.GetString bytes
+                | None -> failwithf "engine snapshot self-test: chain %d missing" chain
+            if String.IsNullOrWhiteSpace text || text.StartsWith("!exception", StringComparison.Ordinal) then
+                failwithf "engine snapshot self-test: invalid VM output: %s" text
+            if text <> expected then
+                failwithf "engine snapshot self-test: VM output differs from .NET oracle\nVM: %s\n.NET: %s" text expected
+            printfn "[engine-snapshot] self-test matched .NET oracle (%d ops)" (text.Split('\n').Length)
+            installerThunks, addr, tRuntime, tEngine)
+    printfn "[engine-snapshot] ready %s: %d installer thunks, engine entry 0x%X; runtime+installers %d ms, engine (FCS) %d ms"
+        snapPath installerThunks addr tRuntime tEngine
+    0
 
 // ---------------------------------------------------------------------------
 // The oracle: documents through both engines, display lists compared.

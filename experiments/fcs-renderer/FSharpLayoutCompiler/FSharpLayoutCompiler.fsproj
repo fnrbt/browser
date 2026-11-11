@@ -66,8 +66,7 @@
           Inputs="@(RuntimeSnapshotInputs)" Outputs="$(OutDir)js-runtime-blv4.fsharp+javascript.snap"
           DependsOnTargets="CollectRuntimeSnapshotInputs">
     <Exec Command="&quot;$(DOTNET_HOST_PATH)&quot; &quot;$(TargetPath)&quot; --build-runtime-snapshot"
-          WorkingDirectory="$(OutDir)" ContinueOnError="WarnAndContinue" IgnoreStandardErrorWarningFormat="true" />
-    <Touch Files="$(OutDir)js-runtime-blv4.fsharp+javascript.snap" Condition="Exists('$(OutDir)js-runtime-blv4.fsharp+javascript.snap')" />
+          WorkingDirectory="$(OutDir)" IgnoreStandardErrorWarningFormat="true" />
   </Target>
   <Target Name="CollectRuntimeSnapshotInputs">
     <ItemGroup>

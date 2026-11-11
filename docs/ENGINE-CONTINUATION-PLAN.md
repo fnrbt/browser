@@ -1,0 +1,352 @@
+# Engine continuation plan
+
+2026-11-11. Starting revision: `368886a9`. This plan follows the investigation of five array-runtime bugs and the shared-backend / document-world architecture review. It supplements [STATUS](STATUS.md), not a new competing merge queue.
+
+## Decision
+
+Keep the baseline JS engine, shared CPS/backend, moving generational collector, and the planned shared document heap. Do not rewrite the engine, fork the generic IR, or make HL page-JS completeness a prerequisite for the browser.
+
+Change the priority: establish semantic and memory-safety contracts before expanding the interactive VM surface. A language-name count is a guardrail, not evidence of semantic separation. Static render equality is a prerequisite, not evidence of a correct interactive document lifecycle.
+
+## Starting evidence and limits
+
+- Five baseline runtime bugs reproduced against Node: invalid numeric Array lengths accepted; invalid array callbacks ignored; present `undefined` elements skipped; numeric string lengths/indices not coerced; invalid `Array.from` mappers accepted.
+- The five bugs are fixed in the working tree in `compiler/QuoteLang/ArrayRuntime.fs`, its `JsHeap` bindings, and `app/src/Sim/SuspendConformanceTests.fs`. Stage 0's focused verification is complete; no commit or merge was made.
+- The first build used stale restore assets and failed in `platform/src/ImageDecode.fs` with missing `Rbt.Image` types. A normal restoring build resolved this; the final app build and runtime snapshot succeeded. Existing FSharp.Core downgrade warnings remain.
+- `compiler/JavaScript/JavaScriptPack.fs` currently registers only its name/source inputs. JS backend extraction is still ahead, despite the substantive F# pack work.
+- QuoteLang's `CompileOptions.Allocation` has no enforcement found in the review. `defineBuiltinsNoGc` records a caller-visible promise that baseline trusts when deciding to publish roots. This is an enforcement gap, not a proven incorrectly annotated builtin.
+- `engine/vm/VmEntry.fs` supplies a static-render oracle entry. The persistent document world remains a destination.
+- Recorded GC measurements, not remeasured here: about 44 ms to promote 13.8 MiB and about 1.5 seconds for a large full collection. Low-survival churn results alone do not establish interactive latency.
+
+## Execution rules
+
+1. One integration owner and one verification job at a time. Use `tools/heavy.sh` in the background with explicit time/memory caps; do not bypass the memory gate or increase parallelism to clear the queue.
+2. Preserve the existing verification queue order. No unrequested merges from an implementation worktree. Verify each candidate on its actual integration base in a clean verification worktree.
+3. Every source change states its semantic invariant and narrow regression. Mechanical extraction must not also change behavior, representation, or optimization policy.
+4. Compiler names remain opaque. Runtime semantics belong in runtime/pack operations, not special cases for JS property/global names.
+5. Stop after a build failure. Record the failing stage; never continue tests on stale assemblies or a partial snapshot.
+6. Existing known failures remain explicitly identified. No broadened xfails, deleted failing behavioral assertions, or new allowlist entries to make a change appear green.
+
+## 0. Close the current array fix
+
+**Files:** `compiler/QuoteLang/ArrayRuntime.fs`, `JsHeap.fs`, `Compile.fs`; `app/src/Sim/SuspendConformanceTests.fs`.
+
+- Validate numeric constructor lengths before allocation; do not reinterpret an invalid number as an element or silently truncate an unsupported capacity.
+- Validate callbacks before iteration, including empty receivers, in the affected array methods. Validate a supplied non-undefined `Array.from` mapper before fast-copy dispatch.
+- Separate property existence from value reads. Preserve present undefined values, holes, inherited indices, getter receiver identity, and one getter invocation per actual read.
+- Implement coercion and integer/infinity bounds consistently for lengths and indices. Retain dense-array fast paths and avoid allocating a string character just to test whether a string index exists.
+- Check regression expected values against Node, then run focused baseline and HL cases plus the same baseline cases under GC stress/poisoning. Include existing holes and Array.from iterator-invalidation cases.
+
+**Exit:** fresh app build and runtime snapshot succeed; focused results recorded; remaining unrelated engine limitations named. Update STATUS without claiming an unrun full gate. Do not conflate this patch with `js-correctness-1`'s -0, ToPropertyKey, or coercion-root changes.
+
+## 1. Establish a trustworthy integration base
+
+**Existing merge order:** `js-correctness-1`, `fcs-lower-ascii`, `picture-srcset`, `fcs-oracle-bugs`, as recorded in STATUS. Recheck tips before acting; this plan does not authorize merging them automatically.
+
+**Snapshot repair, separate commit:** `app/App.fsproj`, `app/src/EngineVm.fs`, `js/Runtime/Snapshot.fs`, and the actual writer entrypoints identified from those files.
+
+- Generate into a unique temporary file beside the destination.
+- Validate the finished image and its required entrypoints before publication.
+- Rename atomically only after success. A failed producer must fail the build, not touch the prior output.
+- Apply the failure/publication contract to the app runtime, engine, and FCS runtime snapshot targets; remove warning-and-continue/touch logic.
+- Keep the previous valid image intact on failure. Verify that the next build retries instead of considering the failed generation current.
+
+**Proof:** successful generation/load; deliberately failed generation with an existing image; interrupted generation; missing engine entry rejection. Use throwaway failure injection, not production failure knobs.
+
+**Implementation update:** source changes now cover all three producers. `Js.Program.buildRuntimeSnapshotAtomically`
+redirects intermediate images to a unique same-directory staging file, propagates build-time save errors, validates
+the staged bytes without mapping a second JIT/heap, and renames only on success. Required browser labels come from
+the installer table; the engine also requires its render entry and a matching .NET self-test. Ordinary cache writes
+remain best-effort. An abrupt kill may leave a uniquely named staging/temporary file, never the final output;
+ordinary exceptions clean up only this attempt's files.
+
+**Safety restriction:** after reporting swap exhaustion, the user first authorized one 2 GiB app build and then
+authorized continuation of snapshot verification. Run every check serially through `tools/heavy.sh`, with swap
+disabled, at most 2 GiB, explicit timeouts, and no Python orchestration. Do not raise the cap on failure.
+Do not mark acceptance gates complete from source review or a successful app build alone.
+
+
+**Exit:** queue verification is attached to exact revisions; build artifacts cannot falsely claim success; conformance baselines updated only from exercised gates.
+
+## 2. Make JS semantics a shared runtime contract
+
+**Start with:** `compiler/QuoteLang/ArrayRuntime.fs`, `SpecGapsRuntime.fs`, `ForOfRuntime.fs`, `JsHeap.fs`; runtime coercion builtins; baseline and HL operator slow paths.
+
+- Inventory existing implementations of ToPrimitive, numeric conversion, ToIntegerOrInfinity, ToLength, property-key conversion, HasProperty, accessor-invoking Get, and callable validation.
+- Choose the existing canonical implementation where correct. Migrate consumers and delete obsolete alternatives; do not add a second helper family beside the first.
+- Name raw representation reads distinctly from observable JS property reads. A getter, proxy trap, or coercion can throw, call user code, mutate the receiver, or collect.
+- Keep primitive fast paths. Consolidate the observable/coercing slow paths first; do not rewrite the whole baseline compiler.
+- Extend Node/Test262 differential cases around operation order, abrupt completion, holes versus undefined, prototypes, and reentrant callbacks. Report baseline and HL separately.
+
+**Proof per operation family:** expected outputs and side-effect order match Node; baseline/HL agree where both support the syntax; user callbacks that collect preserve values. No new compiler branches on JS names.
+
+**Exit:** the affected APIs use one semantic contract. HL remains experimental for page JS; the shared backend still serves runtime and F# compilation.
+
+## 3. Enforce call effects and rooting promises
+
+**Files:** `compiler/QuoteLang/Compile.fs`, `js/Runtime/BuiltinRegistry.fs`, `compiler/IR/BuiltinMetadata.fs`, pack fact registrations, `compiler/CodeGen/LowCodeGen.fs`, and baseline call emission.
+
+- Enumerate caller-visible no-GC declarations and the actual bodies/direct-call edges behind them.
+- Check no-GC claims transitively; reject checked allocation or calls to collecting/unknown targets. An indirect call is conservatively collecting unless its contract proves otherwise.
+- Make reference parameters/results and relevant effects explicit in the existing builtin/pack descriptor mechanism. Avoid another parallel metadata registry.
+- Add diagnostics for missing or inconsistent safepoint/root metadata before removing conservative inference. Preserve node-keyed root lookup and raw-address rematerialization.
+- Centralize duplicated call-state handling only after the contract is expressed: operand homes, root publication, allocation-pointer synchronization, and restoration.
+- Diagnose and fix the known stress-2048 stale-callee failure using trap mode. Do not merge `gc-stress-2048` diagnostics as a fix.
+
+**Proof:** a deliberately invalid no-GC declaration is rejected; valid leaf operations remain unrooted where safe; affected conformance cases pass under trap/poison and small heaps. Exercise verifier-on and verifier-off collector paths.
+
+**Exit:** the reviewed declaration class cannot silently suppress a required safepoint. The known stale-reference failure is resolved before shared-world JS cutover.
+
+## 4. Simplify the backend without changing behavior
+
+**Order:** continue the family plan in `FCS-JS-SEPARATION-AUDIT.md`; extract common emitter safety machinery opportunistically before moving its callers.
+
+- Move family 12 CSE rules through a narrow state interface, not a pack-owned copy of the optimizer.
+- Move builtin facts/operations to their owning pack; keep storage layouts, tracing, calls, and control flow generic.
+- Share root/call/store helpers across the two LowCodeGen emission paths. Do not attempt a wholesale emitter merge in the same patch.
+- Move JS operator/IC emission only once its rooting contract is covered. Preserve the pack-independent backend dependency boundary.
+
+**Proof:** output hashes unchanged for mechanical moves; language-name gate does not rise; focused behavior and GC gates cover moved emission. Inspect dependencies and semantic ownership in addition to token counts.
+
+**Exit:** each extracted family has one owner and no duplicated fallback implementation.
+
+## 5. Unify storage before loading larger document worlds
+
+**Scope:** array allocation/layout, byte backing stores, packed aggregates, tracing/object maps, snapshot serialization, both language packs.
+
+- Write the actual layout inventory; `docs/HEAP-LAYOUTS.md` is referenced but absent at this starting point.
+- Define backend primitives for untraced bytes, traced slots, and root-masked records, with checked size arithmetic and one allocation/scanning contract per storage purpose.
+- Remove the 65,534-element F# array limitation. Test boundary sizes, growth, overflow, large allocation, dirty-card scanning, and snapshot round trips.
+- Migrate one storage family per change. JS array holes/prototypes/length and F# fixed-array semantics remain language-owned.
+- Preserve compact internal F# records. Shared DOM identity does not require every layout/style/DU value to acquire JS shape machinery.
+
+**Exit:** previously capacity-blocked recorded corpus inputs run without truncation; FCS sweep has zero wrong results; JS array and GC gates retain their baseline.
+
+## 6. Deliver the VM by complete document lifecycle slices
+
+Follow `ARCHITECTURE-BOUNDARY.md`'s lifecycle order, not one subsystem at a time:
+
+1. **Persistent static world:** real HTML/CSS, fonts/images, viewport updates, host requests, display-list output, and teardown. No temporary host DOM mirror.
+2. **Interaction without JS:** hit testing, scrolling, focus/hover/selection, incremental invalidation, clean-frame behavior.
+3. **JS in the same world:** shared node identity and direct DOM behavior; remove the DOM ring/handle path for VM pages at cutover.
+4. **Document driver:** parser suspension/resumption, tasks, microtask checkpoints, fetch completion, timers, and input under deterministic scheduling.
+
+At step 3, prove inherited/prototype behavior, callback reentrancy, synchronous layout queries, parser-blocking scripts, mutation delivery, navigation disposal, and no retained references to a dead world.
+
+Representation obligations: projected DU values must retain F# value semantics if they escape; CSSOM objects must have their proper identity rather than reuse the element object; shared host buffers must not violate JS copying/mutation semantics.
+
+**Proof:** recorded bytes/fonts/clock for differential runs; persistent multi-frame scenarios, not only static snapshots; GC stress/trap/small-heap VM legs; actual headed verification of rendering changes.
+
+## 7. Cut over on measured behavior and containment
+
+- Retain the existing VM target of at most 1.25x .NET first-frame and relayout time, measured on the same corpus and resources.
+- Add actual interactive allocation/survival, promotion, full-GC pause, and peak-live-memory measurements. Choose explicit tail-latency limits from the frame budget before declaring readiness.
+- Reduce duplicated retained layout/style data and unnecessary promotion first. If full collections remain unacceptable, choose incremental old-generation work from those measurements; do not assume nursery tuning solves it.
+- Isolate untrusted document worlds in processes before broad use. A shared heap deliberately places renderer state in the JIT's failure domain; process isolation is not itself a complete OS sandbox.
+- Make VM mode default only with no unexplained oracle differences, passing relevant safety gates, and lifecycle/performance criteria met. Keep .NET as a test oracle, not a permanent second product path.
+
+## Next-session handoff
+
+1. Read STATUS, this plan, and current worktree changes; do not assume the starting revision or queue tips still hold.
+2. Finish and record stage 0 verification if pending. Never use a pre-fix binary to close it.
+3. Complete the existing integration queue and snapshot publication repair before starting another large feature branch.
+4. Then take one semantic/effect/storage family at a time. Attach changed invariant, precise repro, exercised command, and result to each handoff.
+
+## Stage 0 verification result
+
+Completed 2026-11-11 against freshly built assemblies and runtime snapshot:
+
+- Build: `tools/heavy.sh -t 600 -m 4 dotnet build app/App.fsproj --no-restore`, after a successful restoring build; zero errors.
+- Node 24.22.2: all 13 `array-runtime-contract-*` expected outputs matched.
+- Focused baseline: 17 pass, zero failures.
+- Focused HL: 16 pass, one existing xfail (`pristine-spread-destructure-from-observe-patch`, undefined `arguments` in the HL function), zero failures. All 13 new cases pass.
+- Same baseline selection with `JS_GC_STRESS=4096 JS_GC_POISON=1 JS_GC_VERIFY=16`: 17 pass, four minor collections, zero failures.
+- Accessor-setter overflow table: zero in all three runs.
+
+The selection was the 13 new cases plus `array-literal-holes`, `array-literal-holes-methods`, `pristine-spread-destructure-from-observe-patch`, and `corejs-concat-spreadable`, using `SUSPEND_ONLY` and `--suspend-conformance-test`. HL used `SUSPEND_TIER=hl`. Checks ran serially through `heavy.sh` at 3 GiB. Full conformance, full GC gates, FCS sweep, and browser checks were not run; published whole-suite baselines are unchanged.
+
+Two separate syntax/lowering limitations surfaced while constructing the regressions: numeric getter literals (`get 0(){...}`) are rejected by the parser, and HL computed `delete` reports `Invalid primop: LowBuiltin "obj_delete_by_key" with 2 args`. The tests now express the same getter and cleanup semantics using `Object.defineProperty` / `Reflect.deleteProperty`; those limitations are not fixed by this patch.
+
+Next action: integrate this verified working-tree patch through the existing queue discipline, then stage 1. Do not restart stage 0 unless the patch or its integration base changes.
+
+## Snapshot repair verification result
+
+The single approved command completed successfully:
+`tools/heavy.sh -t 300 -m 2 dotnet build app/App.fsproj -p:EngineSnapshot=false`.
+It reported zero errors (existing warnings remain). Its output showed the base image and then the 14-thunk browser
+image written to the same uniquely named `.staging` path; the producer then validated and published the final
+`js-runtime-blv4.snap` and reported ready. No Python orchestration was used.
+
+Continued verification after user approval (serial, no Python, 1 GiB for in-process F# probes and reloads,
+2 GiB for real producers/builds):
+
+- A throwaway F# probe called the real publication transaction and validator without initializing a second JIT/heap.
+  Callback failure after a complete stage write, an exclusive-file-lock write failure, and required engine-entry
+  validation failure all preserved the published image's SHA-256 and exact last-write timestamp. Environment settings
+  were restored and each ordinary failure cleaned up its own staging file.
+- The validator rejected a truncated image and a wrong build key. A subsequent transaction published a valid image.
+- A process was killed after reporting its staged image ready. A new process confirmed the final image's bytes and
+  timestamp were unchanged, then published successfully using a different stage without consuming the orphan.
+- The actual app `RuntimeSnapshot` MSBuild target was forced out of date by temporarily advancing `App.dll`'s timestamp.
+  With `DOTNET_HOST_PATH=/bin/false`, it returned error MSB3073/exit 1 and left snapshot bytes and timestamp unchanged.
+  The next invocation with the real host regenerated and published the complete image. The assembly timestamp was restored.
+- A fresh app process loaded that published image and restored all 14 thunks (`SUSPEND_FILTER=__no_case__`):
+  a loader smoke check, not a conformance-suite result.
+- `tools/heavy.sh -t 300 -m 2 dotnet build experiments/fcs-renderer/FSharpLayoutCompiler/FSharpLayoutCompiler.fsproj -m:1`
+  passed with zero errors and published its validated base runtime extension.
+
+Before the validator repair, the full engine build was attempted once:
+`tools/heavy.sh -t 900 -m 2 dotnet build app/App.fsproj -p:EngineSnapshot=true -m:1 --no-restore`.
+It failed after 3m41s with `OutOfMemoryException` in `LowIR.validateSemanticBuiltinDomains`, reached during engine
+code generation; the producer exited 134 and MSBuild returned error MSB3073. The cap was not raised and the build
+was not retried. After failure there was no published engine snapshot and no leftover engine staging file:
+only the previously published JS runtime snapshot remained in the app output directory.
+
+At that point engine publication success, its .NET-oracle self-test, and fresh-process engine reload remained
+blocked/unverified. No broad suites were run for that snapshot change.
+
+## Validator memory repair
+
+`compiler/IR/LowIR.fs` now validates iteratively. Consecutive `.body` edges are counted rather than allocated;
+branch breadcrumbs are retained only where needed, and diagnostic strings are materialized only for mismatches.
+This removes quadratic copying along valid binding chains and avoids recursive traversal. Domain rejection rules,
+diagnostic paths and depth-first error order are unchanged.
+
+`test-cps/LowIROptimizeTests.fs` adds valid and invalid 30,000-node chains plus ordered rejection across both
+branch forms, multiple labels, loops and catch continuations. After fixing two compile-time annotation/pattern
+issues, `tools/heavy.sh -t 300 -m 2 dotnet build test-cps/Test.fsproj -m:1 --no-restore` passed. A throwaway FSI
+runner installed the F# pack and invoked only `LowIROptimizeTests.runAll` under a 1 GiB/no-swap cap; all cases,
+including the three regressions, passed. This was not a full test-cps run.
+
+The full engine snapshot build was retried once, serially at the unchanged 2 GiB/no-swap cap:
+`tools/heavy.sh -t 900 -m 2 dotnet build app/App.fsproj -p:EngineSnapshot=true -m:1 --no-restore`.
+The app and FCS compiler rebuilt, runtime snapshots were regenerated, and engine compilation passed the repaired
+validator. All 1,434 engine functions compiled; emission reported 839,886 blocks and 19,090,685 code bytes.
+
+The next allocation failed with `OutOfMemoryException` at `StructuredAsm.fs:806`: `Map.map` creates the label-to-byte-offset
+map from the label-to-block map. The producer exited 134, MSBuild failed, and the overall command took 6m06s.
+No engine snapshot or engine stage remained afterward; the normal JS runtime snapshot remained published.
+The cap was not raised and no further run was started. Engine publication success, self-test and fresh-process
+oracle reload remain **blocked/unverified**. Temporary probe files were removed.
+
+The next repair targeted label-map ownership at the LowCodeGen/StructuredAsm boundary. The failure site was
+established; the full retained-memory contribution of each representation was not measured.
+
+## Label map memory repair
+
+`CFunc.LabelMap` is now `IReadOnlyDictionary<string, int>`. Both `StructuredAsm.lowerToCfg` and LowCodeGen pass
+their existing owned dictionary rather than copying it into an immutable map before emission. Emission reads
+block indices without mutation and materializes only the final immutable label-to-byte-offset map, preserving
+the downstream API. Labels sharing a block and unreachable labels (offset -1) are retained. Placement roots
+remain separate from diagnostic labels.
+
+`test-cps/StructuredAsmTests.fs` is registered in the normal runner. The test project built at 2 GiB/no swap;
+a throwaway FSI runner invoked only `StructuredAsmTests.runAll` at 1 GiB/no swap. All three cases passed:
+exact emitted bytes/placement roots/independent output mapping; internal call and LEA displacements plus
+external address-patch offsets, kinds and targets; and 30,000 labels retaining original block indices and
+correct output offsets.
+
+The full engine snapshot build was retried once, serially at the unchanged 2 GiB/no-swap cap:
+`tools/heavy.sh -t 900 -m 2 dotnet build app/App.fsproj -p:EngineSnapshot=true -m:1 --no-restore`.
+App and FCS runtime snapshots regenerated successfully. Engine code generation again compiled all 1,434 functions
+and emitted 19,090,685 bytes. This time final label-map construction completed; the next allocation,
+`code.ToArray()` at `StructuredAsm.fs:808`, threw `OutOfMemoryException`. The producer exited 134, MSBuild returned
+MSB3073, and the overall command took 6m02s. This establishes progress through the previous failing operation,
+not a measurement of the peak-memory reduction.
+
+No engine snapshot or staging file remained afterward; only the normal JS runtime snapshot was published in the
+app output directory. Engine publication success, self-test and fresh-process oracle reload remain **blocked**.
+The cap was not raised, no further run was started, and temporary probe files were removed.
+
+## Exact-size emission repair
+
+`StructuredAsm.emitWithAddrPatches` now uses the final relaxed block offsets and size to allocate its returned
+`byte[]` once, writes through a checked cursor, and patches that array in place. There is no final `ToArray`,
+trimming or buffer copy. Size arithmetic rejects overflow; block-start, encoding-length and final-cursor checks
+reject inconsistencies. Return bytes are encoded once and their actual length is shared by sizing and emission.
+
+The test project built at 2 GiB/no swap. All six `StructuredAsmTests.runAll` cases passed in a focused FSI run at
+1 GiB/no swap: previous placement/label/relocation checks plus forward/backward short/near branches, conditional
+fallthrough and explicit false jumps, seven-byte condition encoding, and implicit returns. One initial fixture
+used an empty return target that branch folding legitimately eliminated; it now has a real instruction so it
+exercises a near jump rather than expecting an optimization not to run.
+
+The full engine snapshot build was attempted serially at the unchanged 2 GiB/no-swap cap:
+`tools/heavy.sh -t 900 -m 2 dotnet build app/App.fsproj -p:EngineSnapshot=true -m:1 --no-restore`.
+It exited 143 after 4m57s, during LowIR lowering and before the large engine emitter ran. The user journal identified
+`run-p171108-i173118.scope` as `oom-kill`, with a 2 GiB peak. Kernel accounting at 2026-11-11 06:59:52 reported
+usage/limit 2,097,152 KiB and swap usage/limit zero. The engine process had 1,907,832 KiB anonymous RSS; the build
+host had 65,276 KiB anonymous RSS. This was a cgroup kill, not another managed `ToArray` exception or the 900s timeout.
+The killed attempt's uniquely named stage was removed; no engine snapshot was published.
+
+### Retained compiler-state measurement
+
+A temporary C# reflection host invoked the existing app engine-snapshot entry point, with the app's base directory
+and dependency resolver. It watched existing stage log lines only after the 14-thunk browser image was staged,
+forced full managed collections at the engine stage boundaries, and recorded `GC.GetTotalMemory(true)`,
+`GC.GetGCMemoryInfo()` and process RSS. It deliberately threw a controlled exception before code generation;
+the snapshot transaction cleaned up its own stage. No production instrumentation or forced collections were added.
+The host built at 1 GiB and ran at 2 GiB/no swap; it completed successfully in about 3m40s including its build.
+
+| Before stage | Live managed MiB | Committed managed MiB | Process RSS MiB |
+| --- | ---: | ---: | ---: |
+| CPS conversion | 582.34 | 893.25 | 1570.33 |
+| Linearization | 837.94 | 1250.91 | 1710.23 |
+| LowIR lowering | 882.00 | 1116.37 | 1574.84 |
+| Code generation | 926.96 | 1227.24 | 1739.09 |
+
+These are retained-state observations after diagnostic collections, not the unmodified build's peak, and the
+measurement host does not include a concurrent MSBuild parent. They do not identify individual object owners.
+At this measurement point the six emitter regressions passed, but full engine publication, self-test and
+fresh-process oracle reload were still blocked/unverified. Those temporary hosts and fixtures were removed.
+
+### Compiler ownership repair
+
+A second bounded baseline probe stopped before CPS and inspected frontend static roots. It found one cached
+`FSharpCheckProjectResults`, 199 `nominalTypes` entries, four `topConstantBodies` entries, generated structural
+helpers, and custom equality/hash callbacks retaining the lowering `Env`. Live managed memory was again 582.34 MiB.
+
+The working-tree repair gives those roots explicit owners:
+
+- `TypedLower.buildEntryMain` clears entry-local type/body/helper state and resets custom callbacks in `finally`.
+  The returned HighLang tree owns its generated functions; shared emitter hooks still restore on failure.
+- `TypedFrontend` retains checked projects only inside `withCachedProjects`. Nested scopes share the outer owner;
+  its `finally` drops the cache. Whole-file metadata lookups and explicit multi-entry callers use this scope.
+  Ordinary engine-entry lowering does not cache checked projects. The checker itself is already local; internal
+  FCS caches are not claimed to be eliminated.
+- `Js.Compile.Compile` separates CPS/linearity, LowIR lowering, and code generation with non-inlined helpers.
+  Completed stages no longer keep their local predecessor graphs alive through downstream work. The original
+  HighLang argument is still owned by the caller/worker closure; no claim is made that it has been released.
+
+App and FCS compiler builds, including their runtime snapshots, passed serially at 2 GiB/no swap. No production
+collections, cap increases, or changes to compiler output contracts were added.
+
+The same temporary host then inspected the repaired binaries and collected at the same stage boundaries:
+
+| Before stage | Live managed MiB | Committed managed MiB | Process RSS MiB |
+| --- | ---: | ---: | ---: |
+| CPS conversion | 125.67 | 492.38 | 1025.66 |
+| Linearization | 380.88 | 1181.77 | 1662.22 |
+| LowIR lowering | 383.06 | 934.98 | 1414.45 |
+| Code generation | 360.97 | 875.63 | 1407.14 |
+
+The inspected nominal-type/body/helper collections were empty, the checked-project cache was null, and the custom
+callbacks no longer captured the lowering environment. The probe completed in 3m26s at 2 GiB and deliberately
+stopped before codegen; its transaction removed the stage. These remain post-collection measurements, not peak
+build memory or proof of engine publication.
+
+A separate temporary host checked behavior in one process at 2 GiB: a missing entry failed, then
+`stringOverloadsBench` compiled and executed with custom equality/hash; `cellRecordI8` and `cellUnionI8` compiled
+through the explicit multi-entry cache scope. All three checksums matched their .NET implementations at eight
+iterations (`-6326183813851408538`, `6889604776462267878`, `8518567337496351314`, respectively).
+
+The uninstrumented full engine snapshot build then passed under the unchanged 2 GiB/no-swap cap in 4m05s:
+`tools/heavy.sh -t 900 -m 2 dotnet build app/App.fsproj -p:EngineSnapshot=true -m:1 --no-restore`.
+It compiled all 1,434 functions, emitted 19,090,685 bytes, staged a 26,300,919-byte image with 15 thunks, and
+matched the .NET self-test (10 display operations) before atomic publication. This resolves the capped-build
+blocker above without unconditional production collections.
+
+A fresh app process loaded the published image, restored all 15 thunks and rendered a different paragraph fixture:
+`tools/heavy.sh -t 90 -m 2 dotnet app/bin/Debug/net10.0/App.dll --engine-diff /tmp/compiler-ownership-reload.html 200 100 --summary`.
+The .NET and VM display lists each contained 16 operations, with zero differences (exit 0, 1.89s).
+Temporary measurement/smoke hosts and the reload fixture were removed. No broad gates were rerun.

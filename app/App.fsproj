@@ -74,8 +74,7 @@
           Inputs="@(RuntimeSnapshotInputs)" Outputs="$(OutDir)js-runtime-blv4.snap"
           DependsOnTargets="CollectRuntimeSnapshotInputs">
     <Exec Command="&quot;$(DOTNET_HOST_PATH)&quot; &quot;$(TargetPath)&quot; --build-runtime-snapshot"
-          WorkingDirectory="$(OutDir)" ContinueOnError="WarnAndContinue" IgnoreStandardErrorWarningFormat="true" />
-    <Touch Files="$(OutDir)js-runtime-blv4.snap" Condition="Exists('$(OutDir)js-runtime-blv4.snap')" />
+          WorkingDirectory="$(OutDir)" IgnoreStandardErrorWarningFormat="true" />
   </Target>
   <!-- The VM engine's snapshot (app/src/EngineVm.fs): the runtime and the browser installers under
        both language packs, plus the engine's entry points (engine/vm/VmEntry.fs) compiled by the FCS
@@ -105,8 +104,7 @@
           DependsOnTargets="BuildEngineCompiler"
           Inputs="@(EngineSnapshotInputs)" Outputs="$(OutDir)js-runtime-blv4.fsharp+javascript.snap">
     <Exec Command="&quot;$(DOTNET_HOST_PATH)&quot; &quot;$(TargetPath)&quot; --build-engine-snapshot &quot;$(EngineCompilerDll)&quot; &quot;$(MSBuildProjectDirectory)/..&quot;"
-          WorkingDirectory="$(OutDir)" ContinueOnError="WarnAndContinue" IgnoreStandardErrorWarningFormat="true" />
-    <Touch Files="$(OutDir)js-runtime-blv4.fsharp+javascript.snap" Condition="Exists('$(OutDir)js-runtime-blv4.fsharp+javascript.snap')" />
+          WorkingDirectory="$(OutDir)" IgnoreStandardErrorWarningFormat="true" />
   </Target>
   <Target Name="CollectRuntimeSnapshotInputs">
     <ItemGroup>
