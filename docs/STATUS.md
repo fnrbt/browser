@@ -9,7 +9,13 @@ capacity errors fail loudly; `@supports` split fix), `js-forcegc-builtin` (27e14
 global, no name match in BaselineV4). Earlier: `image-fsharp` (d7f780b7), `fcs-empty-string-match` (8096afba),
 `platform-dedupe` (1fa4f9b2), `fcs-js-sep-2` (5ddf0b10), `fcs-unicode-char` (bc51d7db). Combined master 9a68ec0f
 checked: build, conformance 819/44, HL 405, --test at baseline, stress 16384, test-cps 158, sweep groups render 13/13
-and unicode 5/5; repr group and the oracle gate are being rerun (the first run was killed by the system for low memory).
+unicode 5/5 and repr 38/38, oracle gate sim 82/82 and corpus at its allowlist (2026-11-11).
+
+Build bug found doing it: `-p:EngineSnapshot=true` (App.fsproj target EngineSnapshot) runs with ContinueOnError and then
+touches the output, so a failed or killed `--build-engine-snapshot` leaves a snapshot without the engine entry that
+later builds treat as up to date (every oracle case then fails with "has no engine-render-static-oracle entry").
+Workaround: delete `app/bin/Debug/net10.0/js-runtime-blv4.fsharp+javascript.snap`. Fix: write to a temporary file and
+rename on success, and do not touch a file after a failed step.
 
 Verification queue, one at a time (see the note on parallel runs at the end of the recipe):
 
