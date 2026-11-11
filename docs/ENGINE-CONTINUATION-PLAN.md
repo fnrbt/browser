@@ -548,3 +548,44 @@ are unchanged, and no Python was launched.
 `picture-srcset` was merged as `b8fca222`; its sources match verified candidate `2132a47b`.
 The sim baseline is now 320/320. Next: verify `fcs-oracle-bugs` against the resulting master before
 changing its oracle allowlists. The prior headed verification browser was closed before the next heavy run.
+
+## Current-master candidate for fcs-oracle-bugs
+
+Detached candidate `74ffc80901f62c3b0ca382055da953c5852536e2` combines master `a4ff9547` with
+`fcs-oracle-bugs` (`9fec77e8`) in `/home/dave/Dev/browser-verify-codex-oracle`. It began clean.
+The branch changes the F# runtime and typed lowering for string splitting, floating-point parsing and
+midpoint rounding, with three corresponding FCS sweep rows. Shared compiler/IR and codegen are unchanged.
+Verification runs remain serial, backgrounded through `heavy.sh`, capped at 2 GiB with swap disabled.
+Oracle allowances will only be lowered against observed candidate output; remaining reasons must still apply.
+
+Fresh FCS harness and engine-enabled app builds passed, including their runtime snapshots. The engine
+snapshot's 10-op self-test matched .NET. The existing new sweep rows cover split overloads/counts/options,
+parse rejection and NumberStyles, and every midpoint-rounding mode with and without digits.
+
+| Candidate check | Observed result |
+| --- | --- |
+| Baseline conformance | 884 total: 841 pass, 43 xfail, no failures; accessor-setter overflow 0 |
+| HL conformance | 884 total: 424 pass, 455 xfail, 5 skipped, no failures; accessor-setter overflow 0 |
+| Aggregate tests | sim 320/320, chrome 55/55, DOM 10/13, storage 44/44, JS runtime 434/436; only the three known DOM failures and two named-write IC counter failures |
+| GC stress 16384 | Gate exit 0; conformance 841/43, runtime 434/436; log `/tmp/tmp.kKwMkJkkPD` |
+| CPS | Fresh build and run with `JS_SNAPSHOT_AUTO=0` passed |
+| Updated corpus allowance | Seven cases, zero failing with React removed; output `/tmp/oracle-candidate-lowered`. Five pages match exactly; GitHub and Python docs retain capacity refusals |
+| Full FCS sweep | 205 rows: 204 green, one known unsupported `Regex.Replace` refusal, zero WRONG. All three new Split/parse/rounding rows match .NET |
+| Headless browse | `lobste.rs` and `react.dev` reached `RENDER-COMPLETE`; all logged page scripts completed without script errors |
+| Initial engine oracle | Sim 82/82 matched. React 12,337 ops matched exactly (previously 2,627 differing); corpus gate failed only because its allowance could be removed. Logs `/tmp/engine-oracle.48qeZT` |
+
+Candidate follow-up `96b3cd6d5884f142f6c3cb084ec0a570ef4839e5` removes React's resolved allowance and
+updates the remaining Python-docs explanation. The GitHub and Python-docs VM display lists both still
+contain only `!exception array length exceeds what this runtime can allocate (65534 elements)`;
+their 6,708 and 84,064 allowances remain unchanged. The full Python-docs comparison therefore cannot
+measure the rounding improvement hidden behind that capacity failure. No allowance was raised.
+
+Final candidate HEAD is `96b3cd6d5884f142f6c3cb084ec0a570ef4839e5`, with a clean worktree. The only
+follow-up change to the test merge is the reduced corpus allowlist and its explanations. No compiler or
+runtime repairs were needed during verification. Separate representation-table, DOM-stress, stress-4096
+and headed checks were not repeated. The language-name script was not rerun: shared compiler/IR and
+codegen inputs are unchanged, and no Python was launched.
+
+Next: merge candidate `96b3cd6d` (not just branch tip `9fec77e8`, which lacks the allowance update).
+That completes the four-branch verification queue; the next implementation stage is engine-in-VM step 2
+for script-free pages, with the remaining array-capacity failures kept explicit.

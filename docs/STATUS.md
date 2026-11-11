@@ -57,11 +57,11 @@ Verification queue, one at a time (see the note on parallel runs at the end of t
 | `js-correctness-1` (browser-jsfix) | 6a89b5fb | Merged as `f8376828`; source matches verified candidate `e4366681`. Fresh build, conformance 841/43, HL 424/455/5 skipped, aggregate suites at baseline, stress 16384 and CPS passed. Full FCS sweep: 200 green / 1 known Regex refusal / 0 WRONG; repr 304/304; both browse checks completed without script errors. Baselines updated. Details in ENGINE-CONTINUATION-PLAN.md. |
 | `fcs-lower-ascii` (browser-low) | db055439 | Merged as `fab9ba6`; source matches verified candidate `ef94cd29`. Fresh app/FCS builds, conformance 841/43, HL 424/455/5 skipped, aggregate suites at baseline, stress 16384 and CPS passed. Full sweep: 200 green / 1 known Regex refusal / 0 WRONG, including all five Unicode rows. Both browse checks completed without script errors. Details and exclusions in ENGINE-CONTINUATION-PLAN.md. |
 | `picture-srcset` (browser-pic) | 2e9b9fc9 | Merged as `b8fca222`; source matches verified candidate `2132a47b`. Fresh app/FCS/engine-snapshot builds; conformance 841/43, HL 424/455/5 skipped; sim 320/320, other suites at baseline; stress 16384 and CPS passed. Full sweep 201 green / 1 known Regex refusal / 0 WRONG. Engine oracle sim 82/82 and corpus at unchanged allowlists. Both browse checks and headed fixture at 1x/2x passed. Sim baseline updated to 320. Details in ENGINE-CONTINUATION-PLAN.md. |
-| `fcs-oracle-bugs` (browser-bugs) | 9fec77e8 | Fixes compiler bugs 1-3 below (Split, float parse, Round). Agent: full sweep 204 rows WRONG=0, --test. Still: oracle gate (react 2627 and python-docs counts should drop; rewrite the allowlist reasons). |
+| `fcs-oracle-bugs` (browser-bugs) | 9fec77e8 | Unmerged; verified candidate `96b3cd6d` includes the branch plus React allowance removal. Fresh app/FCS/engine snapshots; conformance 841/43, HL 424/455/5 skipped; aggregate suites at baseline; stress 16384 and CPS passed. Full sweep 204 green / 1 known Regex refusal / 0 WRONG, including all three new regressions. Oracle sim 82/82; corpus passes with React differences 2627 -> 0. GitHub/Python docs still refuse at 65534 elements, unchanged allowances. Both browse checks completed. Merge the candidate, not only the original branch. |
 | `gc-stress-2048` (browser-raw) | 04523810 WIP | Diagnostics only, do not merge. Repro `x2.js` fails at JS_GC_STRESS=1400; stale callee after one collection requested from `B_microtask_enqueue+0x369`. |
 
 FCS compiler bugs found by the oracle (repros in experiments/fcs-renderer/src/FSharpRenderFixesBench.fs, fixed on
-`fcs-oracle-bugs`, pending its verification):
+`fcs-oracle-bugs`, verified in candidate `96b3cd6d` but not yet merged):
 1. `stringArraySeparatorSplitBench`: `String.Split(string[], options)` returns the input whole (TypedLower's Split passes
    the array where the helper expects a string, `charOrString args.Head`).
 2. `floatParseInvalidBench`: float parsing is JS parseFloat-like: `Double.TryParse "100%"` is true with 100, `float ""` is
@@ -70,9 +70,9 @@ FCS compiler bugs found by the oracle (repros in experiments/fcs-renderer/src/FS
    constant taken as digits): rgba alpha 0.7 gives 178, not 179.
 Also open: typed `compare` of two strings where one is a proper prefix of the other gives the right sign, not .NET's
 exact value; culture ignore-case compares fold to lower case (no collation); two off-by-default ASCII
-`s.ToLower() = "lit"` rewrites (JS_FSHARP_STRING_EQ_LOWER_LIT_BUILTIN, JS_HL_LOWERCASE_LITERAL_TESTS); `s.Split()` with
-no separators unverified. The VM's 65,534-element fixed-array limit (github CSS tokens, python-docs display list) goes
-with the heap-layout unification (queue item 0).
+`s.ToLower() = "lit"` rewrites (JS_FSHARP_STRING_EQ_LOWER_LIT_BUILTIN, JS_HL_LOWERCASE_LITERAL_TESTS).
+Parameterless `s.Split()` is covered by the verified candidate's split row. The VM's 65,534-element
+fixed-array limit (github CSS tokens, python-docs display list) remains for heap-layout unification (queue item 0).
 
 Verification recipe (what each merge above went through). In `~/Dev/browser-verify` (or `-verify2`): `git checkout
 --detach master && git merge --no-ff <branch>` (a test merge; never verify in the agent's worktree), print head and dirty
