@@ -3121,6 +3121,42 @@ let private unsupported (what: string) (e: FSharpExpr) : HL.Expr =
     else
         failwith message
 
+/// The NumberStyles of a Double.Parse / TryParse call from the arguments after the text: the
+/// first one of type NumberStyles (raw, as every enum value is), else the default
+/// Float ||| AllowThousands. A format provider is not read: number text is culture-invariant here.
+let private floatParseStylesOf (rest: LoweredExpr list) : HL.Expr =
+    rest
+    |> List.tryPick (fun a ->
+        match a.Shape with
+        | EnumValue "System.Globalization.NumberStyles" -> Some a.Expr
+        | _ -> None)
+    |> Option.defaultValue (intLit floatParseDefaultStyles)
+
+/// The full name of a type's definition after abbreviations ("System.Int32" for `int`), with
+/// "[]" after the element type's for an array; "" for a type variable.
+let rec private typeDefinitionName (ty: FSharpType) : string =
+    let ty = ty.StripAbbreviations()
+    if ty.IsGenericParameter || not ty.HasTypeDefinition then ""
+    elif ty.TypeDefinition.IsArrayType then
+        (match List.ofSeq ty.GenericArguments with
+         | [ elem ] -> typeDefinitionName elem
+         | _ -> "")
+        + "[]"
+    else
+        try ty.TypeDefinition.FullName with _ -> ""
+
+/// The parameter types of a resolved method or function, flattened over its groups.
+let private parameterTypeNames (mfv: FSharpMemberOrFunctionOrValue) : string list =
+    try
+        mfv.CurriedParameterGroups
+        |> Seq.collect id
+        |> Seq.map (fun p -> typeDefinitionName p.Type)
+        |> List.ofSeq
+    with _ -> []
+
+let private isNumberStylesExpr (e: FSharpExpr) =
+    typeDefinitionName e.Type = "System.Globalization.NumberStyles"
+
 let private isUnitType (ty: FSharpType) =
     let ty = ty.StripAbbreviations()
     (not ty.IsGenericParameter)
@@ -3374,7 +3410,12 @@ let private convertScalar (fromShape: ValueShape) (target: unit -> ValueShape) (
     // `int s` / `int64 s` / `float s` of a string: parsing, culture-invariant, a malformed number
     // throws (FormatException), as F#'s ParseInt32 / Double.Parse do.
     | StringValue, IntValue _ -> lowerIntegerParseValue toShape expr None
-    | StringValue, RawFloat64Value -> fsharpValueToRawFloat64BitsExpr expr
+    // `float s` is FSharp.Core's ParseDouble: every '_' dropped, then Double.Parse with
+    // NumberStyles.Float in the invariant culture (no thousands separators).
+    | StringValue, RawFloat64Value ->
+        lowerFloatParseValue
+            (call "fsharp_string_replace" [ expr; stringLit "_"; stringLit "" ])
+            (intLit floatParseFloatStyles)
     | _ -> failwithf "typed-lower: unsupported scalar conversion %A -> %A" fromShape toShape
 
 /// A member call whose compiled name is exactly `name`. Asked of the resolved symbol, never
@@ -5321,7 +5362,8 @@ and private lowerCall env (e: FSharpExpr) (objOpt: FSharpExpr option) (mfv: FSha
         let receiver = valueOf env receiverExpr
         let realArgs = args |> List.filter (isUnitExpr >> not)
         let loweredArgs = realArgs |> List.map (valueOf env)
-        match tryLowerTypedInstanceMethod env receiver name loweredArgs realArgs with
+        let parameterTypes = parameterTypeNames mfv |> List.filter (fun t -> t <> "Microsoft.FSharp.Core.Unit")
+        match tryLowerTypedInstanceMethod env receiver name parameterTypes loweredArgs realArgs with
         | Some lowered -> lowered.Expr
         | None when name.StartsWith "get_" ->
             match tryLowerTypedFSharpPropertyGet receiver (name.Substring 4) with
@@ -5522,14 +5564,27 @@ and private lowerIntrinsic env (e: FSharpExpr) (op: SymbolKeys.Intrinsic) (objOp
     | SymbolKeys.OpFloor, [ x ] -> lowerUnaryFloatMathValue Ops.FloatMathFloor (valueOf env x)
     | SymbolKeys.OpCeiling, [ x ] -> lowerUnaryFloatMathValue Ops.FloatMathCeil (valueOf env x)
     | SymbolKeys.OpRound, [ x ] -> lowerMathRoundValue (valueOf env x)
-    // `Math.Round(x, digits)`: as .NET does it - scale by 10^digits, round to even, scale back.
-    | SymbolKeys.OpRound, [ x; digits ] ->
-        match stripWrappers digits with
-        | Const((:? int as d), _) when d >= 0 && d <= 15 ->
-            let scale = floatLit (Math.Pow(10.0, float d))
-            let scaled = numericBinary (IMul W64) 2L [ valueOf env x; { Expr = scale; Shape = floatShape () } ]
-            numericBinary (IDiv W64) 3L [ lowerMathRoundValue scaled; { Expr = scale; Shape = floatShape () } ]
-        | _ -> bad "Math.Round with a digits argument that is not a constant 0..15"
+    // `Math.Round(x, digits)` / `(x, mode)` / `(x, digits, mode)` on a double. The overload is the
+    // one the checker resolved, told apart by its parameter types (an int digits argument and a
+    // MidpointRounding constant are both small integers). As .NET's Math.Round(double, int,
+    // MidpointRounding): below 1e16 in magnitude, scale by 10^digits, round by the mode, scale back.
+    | SymbolKeys.OpRound, x :: more when not more.IsEmpty ->
+        let parameterTypes =
+            match stripWrappers e with
+            | Call(_, mfv, _, _, callArgs) when callArgs.Length = args.Length -> parameterTypeNames mfv
+            | _ -> args |> List.map (fun a -> typeDefinitionName a.Type)
+        let digitsOf (d: FSharpExpr) =
+            match stripWrappers d with
+            | Const((:? int as n), _) when n >= 0 && n <= 15 -> n
+            | _ -> bad "Math.Round with a digits argument that is not a constant 0..15"
+        let modeOf (m: FSharpExpr) = (valueOf env m).Expr
+        let digits, mode =
+            match parameterTypes, more with
+            | [ "System.Double"; "System.Int32" ], [ d ] -> digitsOf d, intLit 0L
+            | [ "System.Double"; "System.MidpointRounding" ], [ m ] -> 0, modeOf m
+            | [ "System.Double"; "System.Int32"; "System.MidpointRounding" ], [ d; m ] -> digitsOf d, modeOf m
+            | _ -> bad (sprintf "Math.Round overload (%s)" (String.concat ", " parameterTypes))
+        lowerMathRoundModeValue (valueOf env x) digits mode
     | SymbolKeys.OpFloatIsNaN, [ x ] -> lowerFloatIsNaNValue (valueOf env x)
     | SymbolKeys.OpFloatIsInfinity, [ x ] -> lowerFloatIsInfinityValue (valueOf env x)
     | SymbolKeys.OpTruncate, [ x ] -> lowerMathTruncateValue (valueOf env x)
@@ -6541,6 +6596,14 @@ and private tryLowerByrefOutParamCall env (objOpt: FSharpExpr option) (name: str
                                 HL.Seq(HL.Set(outId, zeroValueForShape valueShape), intLit 0L)))
                       Shape = int32Shape }
             | _ -> None
+        | "TryParse", None, (strExpr :: rest) when outShape = FloatValue || outShape = RawFloat64Value ->
+            let strArg = valueOf env strExpr
+            let styles = floatParseStylesOf (rest |> List.filter isNumberStylesExpr |> List.map (valueOf env))
+            Some
+                { Expr =
+                    lowerFloatTryParseValue strArg.Expr styles outShape (fun ok value ->
+                        HL.Seq(HL.Set(outId, value), ok))
+                  Shape = int32Shape }
         | "TryParse", None, (strExpr :: _) ->
             let strArg = valueOf env strExpr
             let isFloat = (outShape = FloatValue || outShape = RawFloat64Value)
@@ -6648,9 +6711,10 @@ and private tryLowerTypedStaticMethod env (entity: string) (name: string) (args:
     | "Microsoft.FSharp.Core.Operators", "get_NaN", [] -> Some { Expr = floatLit nan; Shape = RawFloat64Value }
     | "Microsoft.FSharp.Core.Operators", "NaN", [] -> Some { Expr = floatLit nan; Shape = RawFloat64Value }
     | "Microsoft.FSharp.Core.Operators", ("get_Infinity" | "Infinity"), [] -> Some { Expr = floatLit infinity; Shape = RawFloat64Value }
-    | "System.Double", "Parse", (text :: _) when text.Shape = StringValue ->
-        let raw = fsharpValueToRawFloat64BitsExpr text.Expr
-        Some { Expr = raw; Shape = RawFloat64Value }
+    // `Double.Parse(s)` / `(s, provider)` / `(s, styles)` / `(s, styles, provider)`: .NET's rules
+    // (fsharp_float_parse_dotnet_raw), text that is not a number throws FormatException.
+    | "System.Double", "Parse", (text :: rest) when text.Shape = StringValue ->
+        Some { Expr = lowerFloatParseValue text.Expr (floatParseStylesOf rest); Shape = RawFloat64Value }
     // Array.Copy(source, target, count) / Array.Copy(source, sourceIndex, target, targetIndex, count)
     | "System.Array", "Copy", [ source; target; count ] ->
         let n = coerceIntExpr W64 count.Expr count.Shape
@@ -6679,7 +6743,9 @@ and private tryLowerTypedStaticMethod env (entity: string) (name: string) (args:
     | "System.String", "IsNullOrWhiteSpace", [ s ] -> Some { Expr = lowerStringIsNullOrWhiteSpaceValue { s with Shape = StringValue }; Shape = int32Shape }
     | _ -> None
 
-and private tryLowerTypedInstanceMethod env (receiver: LoweredExpr) (name: string) (args: LoweredExpr list) (rawArgExprs: FSharpExpr list) : LoweredExpr option =
+/// `parameterTypes`: the resolved method's parameter types (typeDefinitionName), which tell its
+/// overloads apart.
+and private tryLowerTypedInstanceMethod env (receiver: LoweredExpr) (name: string) (parameterTypes: string list) (args: LoweredExpr list) (rawArgExprs: FSharpExpr list) : LoweredExpr option =
     let idx (v: LoweredExpr) = coerceIntExpr W64 v.Expr v.Shape
     // char -> string coercion for the methods that accept "char or string" (Split / Replace /
     // Contains / IndexOf), exactly as the legacy front-end's local `charOrString`.
@@ -6700,14 +6766,6 @@ and private tryLowerTypedInstanceMethod env (receiver: LoweredExpr) (name: strin
             if not elems.IsEmpty && codes.Length = elems.Length then Some codes else None
         | Const((:? char as c), _) -> Some [ int64 (uint16 c) ]
         | _ -> None
-    // StringSplitOptions.RemoveEmptyEntries is the flag whose bit 0 is set. Read off the lowered
-    // enum-valued option arguments.
-    let removeEmpty =
-        args
-        |> List.exists (fun a ->
-            match a.Shape, a.Expr with
-            | EnumValue "System.StringSplitOptions", HL.Lit(HL.LInt n) -> n &&& 1L <> 0L
-            | _ -> false)
     let stringBuilderAppendPart (v: LoweredExpr) =
         match v.Shape with
         | StringValue -> v.Expr
@@ -7079,12 +7137,64 @@ and private tryLowerTypedInstanceMethod env (receiver: LoweredExpr) (name: strin
         match tryFSharpStringOfValue receiver with
         | Some expr -> Some { Expr = expr; Shape = StringValue }
         | None -> None
+    // String.Split, every overload: the separator is a char, a char[], a string or a string[]
+    // (the resolved overload's first parameter), then an optional count and StringSplitOptions.
+    // fsharp_string_split_dotnet does what .NET does; a constant char set with neither a count nor
+    // TrimEntries keeps the inline loop of lowerStringSplitCharsValue.
     | "Split", StringValue, _ when not rawArgExprs.IsEmpty ->
-        match tryCharSeparatorCodes rawArgExprs.Head with
-        | Some codes -> Some(lowerStringSplitCharsValue receiver codes removeEmpty)
-        | None ->
-            let helper = if removeEmpty then "fsharp_string_split_parts_remove_empty" else "fsharp_string_split_parts"
-            Some(copyStringArrayResultToFSharpArrayValue (call helper [ receiver.Expr; charOrString args.Head ]) (JsArrayValue StringValue))
+        let types =
+            if parameterTypes.Length = args.Length then parameterTypes
+            else rawArgExprs |> List.map (fun a -> typeDefinitionName a.Type)
+        let typed = List.zip types (List.zip args rawArgExprs)
+        let argOf (typeName: string) = typed |> List.tryPick (fun (t, a) -> if t = typeName then Some a else None)
+        let count = argOf "System.Int32" |> Option.map fst
+        let options = argOf "System.StringSplitOptions" |> Option.map fst
+        let optionsLit =
+            match options with
+            | None -> Some 0L
+            | Some { Expr = HL.Lit(HL.LInt n) } -> Some n
+            | Some _ -> None
+        let separator =
+            match types, rawArgExprs with
+            | ("System.Char[]" | "System.Char") :: _, sepExpr :: _ ->
+                match tryCharSeparatorCodes sepExpr with
+                | Some codes when count.IsNone && (optionsLit = Some 0L || optionsLit = Some 1L) -> Choice1Of2 codes
+                | Some codes ->
+                    let text = String(codes |> List.map (fun c -> char c) |> Array.ofList)
+                    Choice2Of2(Some(2L, stringLit text))
+                | None when types.Head = "System.Char" -> Choice2Of2(Some(2L, charOrString args.Head))
+                | None -> Choice2Of2(Some(2L, call "fsharp_string_from_char_array" [ args.Head.Expr ]))
+            | "System.String" :: _, _ -> Choice2Of2(Some(0L, args.Head.Expr))
+            | "System.String[]" :: _, _ when args.Head.Shape = ArrayValue StringValue -> Choice2Of2(Some(1L, args.Head.Expr))
+            | _ -> Choice2Of2 None
+        match separator with
+        | Choice1Of2 codes -> Some(lowerStringSplitCharsValue receiver codes (optionsLit = Some 1L))
+        | Choice2Of2 None -> None
+        | Choice2Of2(Some(mode, sepExpr)) ->
+            let countId, optionsId = freshIdent "split_count", freshIdent "split_options"
+            let countExpr = count |> Option.map idx |> Option.defaultValue (intLit (int64 Int32.MaxValue))
+            let optionsExpr = options |> Option.map (fun o -> o.Expr) |> Option.defaultValue (intLit 0L)
+            let split =
+                copyStringArrayResultToFSharpArrayValue
+                    (call "fsharp_string_split_dotnet"
+                        [ receiver.Expr
+                          sepExpr
+                          HL.Op(IOr W64, [ intLit (mode <<< 4); HL.Var optionsId ])
+                          HL.Var countId ])
+                    (JsArrayValue StringValue)
+            // .NET's argument checks: a negative count, options other than None /
+            // RemoveEmptyEntries / TrimEntries.
+            let checkedSplit =
+                HL.IfRawBool(
+                    rawLt (HL.Var countId) (intLit 0L),
+                    throwExn ArgumentOutOfRangeChain (stringLit "Count cannot be less than zero. (Parameter 'count')"),
+                    HL.IfRawBool(
+                        HL.Op(ICmp(W64, Ne), [ HL.Op(IAnd W64, [ HL.Var optionsId; intLit -4L ]); intLit 0L ]),
+                        throwExn ArgumentChain (stringLit "Value of flags is invalid. (Parameter 'options')"),
+                        split.Expr))
+            Some
+                { Expr = HL.Let([ countId ], countExpr, HL.Let([ optionsId ], optionsExpr, checkedSplit))
+                  Shape = split.Shape }
     | _ -> None
 
 /// `System.{Int32,Int64,Double,...}.TryParse s` used in a tuple context. F#'s auto-tupling of the
@@ -7096,6 +7206,16 @@ and private tryLowerTypedNumericTryParse env (e: FSharpExpr) (name: string) (arg
     match shapeOf env e with
     | TupleValue [ okShape; valueShape ] when okShape = int32Shape ->
         match args |> List.filter (isUnitExpr >> not) with
+        | strExpr :: rest when valueShape = FloatValue || valueShape = RawFloat64Value ->
+            let strArg = valueOf env strExpr
+            let styles = floatParseStylesOf (rest |> List.filter isNumberStylesExpr |> List.map (valueOf env))
+            Some
+                { Expr =
+                    lowerFloatTryParseValue strArg.Expr styles valueShape (fun ok value ->
+                        fsharpTupleNewWithMask
+                            [ ok; aggregateSlotExprForShape valueShape value ]
+                            [ false; aggregateSlotIsGcRoot valueShape ])
+                  Shape = TupleValue [ int32Shape; valueShape ] }
         | (strExpr :: _) as realArgs ->
             let strArg = valueOf env strExpr
             let isFloat = (valueShape = FloatValue || valueShape = RawFloat64Value)

@@ -4,12 +4,8 @@
 # github.com: its 6.5 MB of CSS tokenizes into more than 65,534 tokens, past the VM's array limit
 # (CssParser's token array); the VM side fails loudly with the capacity error (one op, the exception).
 github 6708
-# docs.python.org: its display list has more than 65,534 ops; an array in layout or paint that grows with
-# the document passes the VM's limit and the VM side fails loudly (a cut at 75% of the page renders).
-# Below it: rgba alpha rounding, Math.Round(x, MidpointRounding.AwayFromZero) lowered as Math.Round(x, 1)
-# (repro: mathRoundMidpointBench in FSharpRenderFixesBench.fs, 4035 ops at 25% of the page).
+# docs.python.org: the VM still refuses the full page with
+# "array length exceeds what this runtime can allocate (65534 elements)".
+# The .NET display list has 84,064 ops; the VM output is only that exception.
+# Midpoint-rounding is fixed separately; it does not remove this capacity blocker.
 python-docs 84064
-# react.dev: Double.TryParse "100%" returns true with 100 in the VM (a numeric-prefix parse), so
-# <svg width="100%" height="100%"> gets the presentational height 100px (logo 112x100, not 112x112)
-# and everything below moves 12px (repro: floatParseInvalidBench in FSharpRenderFixesBench.fs).
-react 2627
