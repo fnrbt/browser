@@ -440,3 +440,36 @@ failures returned the correct values; only their known named-write IC counter bo
 
 **Next:** resume the first queued branch's remaining verification on an updated integration candidate.
 Do not carry historical gate results forward as verification of a new merge.
+
+## Current-master candidate for js-correctness-1
+
+Runtime repairs were committed as `4ca7b7e4`. Detached test merge `e4366681dc46345500fcd0af8df51d61645f7e7b`
+combines that master with `js-correctness-1` (`6a89b5fb`) in
+`/home/dave/Dev/browser-verify-codex-js1`. It merged without conflicts and began verification with a clean
+worktree. This is not a merge into master.
+
+All runs use heavy.sh in the background, serially, with a 2 GiB cap and swap disabled:
+
+| Candidate check | Observed result |
+| --- | --- |
+| Fresh app build and JS runtime snapshot | Passed; engine snapshot excluded |
+| Baseline conformance | 884 total: 841 pass, 43 xfail, no failures |
+| HL conformance | 884 total: 424 pass, 455 xfail, 5 skipped, no failures |
+| Aggregate tests | sim 312/312, chrome 55/55, DOM 10/13, storage 44/44, JS runtime 434/436; only known failures |
+| GC stress 16384 | Gate exit 0; conformance 841/43, runtime 434/436; log `/tmp/tmp.be54SYaHzs` |
+| CPS | Fresh build and run with `JS_SNAPSHOT_AUTO=0` passed |
+| FCS harness | Fresh build and runtime snapshot passed |
+| Full FCS sweep | 201 rows: 200 green, 1 existing `Regex.Replace` refusal, zero wrong answers; exit 0; 29m53s |
+| Representation table | 304 cells ok, zero wrong or refused; `/tmp/js1-repr-results.tsv` |
+| Language-name failure predicates | Throwaway Node translation: 27 shared-compiler files, zero violations; no Python executed |
+| Headless browse | lobste.rs and react.dev rendered to completion, all reported script runs completed without errors |
+
+The candidate ended at the same commit with a clean worktree. The Node check implemented the existing
+language-name gate's comment/string stripping, token counts, namespace exclusion, pack-reference prohibition
+and baseline comparisons; it did not update the baseline. Its temporary script was removed.
+The Python gate itself was not executed. Headless browsing is not a visual-correctness claim.
+
+The outstanding sweep, representation and browse checks from the original handoff are now complete on this
+updated candidate. Master has not incorporated `js-correctness-1`. Next: integrate the verified branch,
+update the conformance baselines, then prepare `fcs-lower-ascii` on that result. Engine oracle, DOM stress leg
+and stress 4096 were not rerun on this candidate; their older results must remain labeled historical.
