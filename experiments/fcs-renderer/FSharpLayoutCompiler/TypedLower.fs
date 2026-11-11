@@ -3466,6 +3466,18 @@ let private intBinaryForShape (shape: ValueShape) (op: Ops.FSharpIntBinaryOp) (l
     | IntValue(width, sign) -> Ops.op(Ops.FSharpIntBinary(width, (sign = Unsigned), op), [ left; right ])
     | other -> failwithf "typed-lower: integer operation on a value of shape %A" other
 
+/// Tell the backend that typed F# references are roots even when a function only
+/// forwards them through locals or callbacks. Raw integers and float bits must
+/// never be put in this slot. This is the same rooting hint used by QuoteLang.
+let private markReferenceValues (values: (Ident.Ident * ValueShape) list) (body: HL.Expr) =
+    let slot =
+        HL.Op(IAdd W64,
+            [ HL.CtxPtr
+              intLit (Js.IR.RuntimeContextLayout.RuntimeContextHeapSlotsBase
+                      + Js.IR.RuntimeContextLayout.ReferenceParameterMarkSlot * 8L) ])
+    List.foldBack (fun (id, shape) rest ->
+        if shapeIsGcRoot shape then HL.Seq(HL.Store(W64, slot, HL.Var id), rest) else rest) values body
+
 // ---------------------------------------------------------------------------
 // Expression lowering
 //
@@ -3619,7 +3631,10 @@ let rec private lower (env: Env) (expr: FSharpExpr) : HL.Expr =
                 | None ->
                     match tryPartialApplicationOfMaterialisedFunction env f args with
                     | Some lowered -> lowered
-                    | None -> HL.PlainClosureCall(lower env f, args |> List.map (lower env))
+                    | None ->
+                        match tryApplyUnknownFunctionValue env f args with
+                        | Some lowered -> lowered
+                        | None -> HL.PlainClosureCall(lower env f, args |> List.map (lower env))
 
     | ValueSet(v, value) when env.Cells.Contains v && env.Vars.ContainsKey v ->
         let valueId = freshIdent (v.CompiledName + "_new")
@@ -4193,30 +4208,32 @@ and private hasFurtherLambda (e: FSharpExpr) =
 /// The `unit` parameter of `fun () -> ...` is KEPT: the call site passes a unit literal, so
 /// dropping it here would silently desynchronise the arity.
 and private peelLambdas (env: Env) (expr: FSharpExpr) : (Ident.Ident list * HL.Expr) option =
-    let rec peel (paramIds: Ident.Ident list) (lets: (Ident.Ident * HL.Expr) list) e =
+    let rec peel (paramIds: Ident.Ident list) (paramShapes: (Ident.Ident * ValueShape) list)
+                 (lets: (Ident.Ident * HL.Expr) list) e =
         match stripDebugPoints e with
         // A generic local function abstracts its type parameters in a TypeLambda before the value
         // lambdas; we monomorphise, so the type abstraction is erased and we peel straight through.
-        | TypeLambda(_, inner) -> peel paramIds lets inner
+        | TypeLambda(_, inner) -> peel paramIds paramShapes lets inner
         | Lambda(p, body) ->
             let id = freshIdent p.CompiledName
             env.Vars[p] <- id
-            peel (paramIds @ [ id ]) lets body
+            peel (paramIds @ [ id ]) (paramShapes @ [ id, shapeOfIn env p.FullType ]) lets body
         | Let((v, bind, _), body) when hasFurtherLambda body ->
             let bound = lower env bind
             let id = freshIdent v.CompiledName
             env.Vars[v] <- id
-            peel paramIds (lets @ [ (id, bound) ]) body
+            peel paramIds paramShapes (lets @ [ (id, bound) ]) body
         | body ->
             let loweredBody = lower env body
-            Some(paramIds, List.foldBack (fun (id, value) acc -> HL.Let([ id ], value, acc)) lets loweredBody)
+            let loweredBody = List.foldBack (fun (id, value) acc -> HL.Let([ id ], value, acc)) lets loweredBody
+            Some(paramIds, markReferenceValues paramShapes loweredBody)
     match stripDebugPoints expr with
-    | Lambda _ -> peel [] [] expr
+    | Lambda _ -> peel [] [] [] expr
     // Generic local function: a TypeLambda wrapping the value lambdas. Peel only when it actually
     // wraps a function - a generic VALUE binding (TypeLambda over a non-lambda) is not peelable.
     | TypeLambda _ ->
         match stripWrappers expr with
-        | Lambda _ -> peel [] [] expr
+        | Lambda _ -> peel [] [] [] expr
         | _ -> None
     | _ -> None
 
@@ -4310,6 +4327,108 @@ and private tryPartialApplicationOfMaterialisedFunction env (f: FSharpExpr) (arg
                 captures
             |> Some
         | _ -> None
+    | _ -> None
+
+/// A function type describes the logical arrow chain, not the number of arguments accepted by
+/// its current closure. A closure may run effects and return another closure after any arrow.
+/// Unknown function values therefore use the closure's physical arity in call metadata.
+and private knownFunctionArity env (f: FSharpExpr) =
+    match stripWrappers f with
+    | Value v ->
+        match env.Lambdas.TryGetValue v, env.Arities.TryGetValue v with
+        | (true, (lambda, _)), _ -> Some (curriedArity lambda)
+        | _, (true, arity) -> Some arity
+        | _ -> None
+    | _ -> None
+
+and private applyUnknownFunctionValue env (fn: LoweredExpr) (args: LoweredExpr list) : HL.Expr =
+    let shapes, resultShape = flattenCurriedFunctionShape fn.Shape
+    let fnId = freshIdent "apply_function"
+    env.CaptureShapes[fnId] <- fn.Shape
+    // An FCS Application evaluates all its supplied arguments before entering its callee.
+    // A separately written partial application is a separate Application and returns sooner.
+    let boundArgs =
+        args |> List.map (fun value ->
+            let id = freshIdent "apply_argument"
+            env.CaptureShapes[id] <- value.Shape
+            id, value)
+    let argValues =
+        boundArgs |> List.map (fun (id, value) -> { Expr = HL.Var id; Shape = value.Shape })
+    // There is one shared continuation for each remaining argument suffix. The old recursive
+    // expression builder expanded every partition of an arity-n call (2^(n-1) copies). Passing
+    // the remaining values as parameters keeps those continuations direct and allocation-free.
+    let suffixIds = Array.init args.Length (fun _ -> freshIdent "apply_suffix")
+    let dispatch start (callee: Ident.Ident) (parameters: ValueShape list) (supplied: LoweredExpr list) =
+        let count = List.length supplied
+        let arityId = freshIdent "closure_arity"
+        // Modern closures store a negative Smi: -(2*arity + hasEnv + 1).
+        let meta =
+            HL.Load(W32,
+                HL.Op(IAdd W64,
+                    [ HL.Op(IAdd W64, [ HL.HeapBase; HL.Var callee ])
+                      intLit Js.IR.LowerToLowIR.ClosureLayout.CallMetaOffset ]))
+        let signedMeta = signExtend32 meta
+        let payload = HL.Op(ISub W64, [ intLit -1L; HL.Op(IShr W64, [ signedMeta; intLit 3L ]) ])
+        let arity = HL.Op(IShrU W64, [ payload; intLit 1L ])
+        let case physical =
+            let takeCount = min count physical
+            let prefixArgs, laterArgs = List.splitAt takeCount supplied
+            let makeCall values =
+                let expected = parameters |> List.take physical
+                let adapted = List.map2 adaptCallArgumentForParamShape expected values
+                HL.PlainClosureCall(HL.Var callee, adapted)
+            let body =
+                if physical > count then
+                    let remaining =
+                        parameters |> List.skip count |> List.take (physical - count)
+                        |> List.map (fun shape -> freshIdent "apply_remaining", shape)
+                    let restValues = remaining |> List.map (fun (id, shape) -> { Expr = HL.Var id; Shape = shape })
+                    let partialId = freshIdent "partial_value"
+                    materialiseClosure env partialId (remaining |> List.map fst)
+                        (makeCall (prefixArgs @ restValues)) (HL.Var partialId)
+                else
+                    let call = makeCall prefixArgs
+                    if laterArgs.IsEmpty then call
+                    else
+                        HL.PlainClosureCall(
+                            HL.Var suffixIds.[start + physical],
+                            call :: (laterArgs |> List.map (fun value -> value.Expr)))
+            body
+        let invalid = throwExn PlainExceptionChain (stringLit "Invalid F# function arity")
+        let cases =
+            List.foldBack (fun physical rest ->
+                HL.IfRawBool(rawEq (HL.Var arityId) (intLit (int64 physical)), case physical, rest))
+                [ 1 .. List.length parameters ] invalid
+        HL.Let([ arityId ], arity, cases)
+    let suffixes =
+        [ for start in 1 .. args.Length - 1 do
+            let parameters = List.skip start shapes
+            let callee = freshIdent "apply_suffix_function"
+            let calleeShape = FunctionValue(parameters, resultShape)
+            env.CaptureShapes[callee] <- calleeShape
+            let suffixArgs =
+                argValues |> List.skip start |> List.map (fun value ->
+                    let id = freshIdent "apply_suffix_argument"
+                    env.CaptureShapes[id] <- value.Shape
+                    id, value.Shape)
+            let supplied = suffixArgs |> List.map (fun (id, shape) -> { Expr = HL.Var id; Shape = shape })
+            let body = dispatch start callee parameters supplied
+            let body = markReferenceValues ((callee, calleeShape) :: suffixArgs) body
+            yield suffixIds.[start], HL.Params.plain (callee :: (suffixArgs |> List.map fst)), None, body ]
+    let body = dispatch 0 fnId shapes argValues
+    let body = if suffixes.IsEmpty then body else HL.LetRec(suffixes, body)
+    let body = markReferenceValues ((fnId, fn.Shape) :: (boundArgs |> List.map (fun (id, value) -> id, value.Shape))) body
+    let body = List.foldBack (fun (id, value) rest -> HL.Let([ id ], value.Expr, rest)) boundArgs body
+    HL.Let([ fnId ], fn.Expr, body)
+
+and private tryApplyUnknownFunctionValue env (f: FSharpExpr) (args: FSharpExpr list) : HL.Expr option =
+    let shape = shapeOf env f
+    match shape with
+    | FunctionValue _ ->
+        let parameters, _ = flattenCurriedFunctionShape shape
+        let knownExact = knownFunctionArity env f = Some args.Length
+        if args.IsEmpty || parameters.Length <= 1 || args.Length > parameters.Length || knownExact then None
+        else Some (applyUnknownFunctionValue env (valueOf env f) (args |> List.map (valueOf env)))
     | _ -> None
 
 /// Materialise a local closure (`fnId`, `paramIds`, `body`) followed by `cont`, BOXING every
@@ -4573,7 +4692,8 @@ and private tryDocumentWorldNative (mfv: FSharpMemberOrFunctionOrValue) : string
         | "store64" | "dwIndexOf" | "dwSubstring" | "dwStringEquals" | "dwObjectStringEquals"
         | "dwCreateElement" | "dwCreateTextNode" | "dwAppendChild" | "dwIsNull"
         | "hostBufferLength" | "hostBufferByte" | "hostBuilderBegin" | "hostBuilderCodeUnit"
-        | "hostBuilderCommit" as name -> Some name
+        | "hostBuilderCommit" | "hostBuilderAbort" | "hostBuilderByte" | "hostBufferRelease" | "hostQuery"
+        | "loadDocumentState" | "storeDocumentState" as name -> Some name
         | _ -> None
     | _ -> None
 
@@ -4635,6 +4755,28 @@ and private lowerDocumentWorldNative env (e: FSharpExpr) (name: string) (args: F
         dwUntagInt (sharedAbiBuiltin "browser_buffer_builder_code_unit" [ dwTaggedInt (int64Of builder); dwTaggedInt (int64Of codeUnit) ])
     | "hostBuilderCommit", [ builder ] ->
         dwUntagInt (sharedAbiBuiltin "browser_buffer_builder_commit" [ dwTaggedInt (int64Of builder) ])
+    | "hostBuilderByte", [ builder; value ] ->
+        dwUntagInt (sharedAbiBuiltin "browser_buffer_builder_byte" [ dwTaggedInt (int64Of builder); dwTaggedInt (int64Of value) ])
+    | "hostBuilderAbort", [ builder ] ->
+        dwUntagInt (sharedAbiBuiltin "browser_buffer_builder_abort" [ dwTaggedInt (int64Of builder) ])
+    | "hostBufferRelease", [ chain ] ->
+        dwUntagInt (sharedAbiBuiltin "browser_buffer_release" [ dwTaggedInt (int64Of chain) ])
+    | "hostQuery", [ chain ] ->
+        dwUntagInt (sharedAbiBuiltin "browser_engine_query" [ dwTaggedInt (int64Of chain) ])
+    | "loadDocumentState", ([] | [ _ ]) ->
+        // The empty native slot is zero; F# None is a tagged immediate.
+        let slot = HL.Op(IAdd W64, [ runtimeBuiltin "CtxPtr" []; intLit Js.IR.RuntimeContextLayout.EmbedderStateRoot ])
+        let id = freshIdent "embedder_state"
+        HL.Let([ id ], HL.Load(W32, slot),
+            HL.IfRawBool(rawEq (HL.Var id) (intLit 0L), lowerOptionNone (), HL.Var id))
+    | "storeDocumentState", [ state ] ->
+        let slot = HL.Op(IAdd W64, [ runtimeBuiltin "CtxPtr" []; intLit Js.IR.RuntimeContextLayout.EmbedderStateRoot ])
+        let id = freshIdent "embedder_state"
+        HL.Let([ id ], lower env state,
+            HL.Seq(
+                HL.Store(W64, slot,
+                    HL.IfRawBool(rawEq (HL.Var id) (lowerOptionNone ()), intLit 0L, HL.Var id)),
+                intLit 0L))
     | _ -> unsupported (sprintf "Native.%s with %d argument(s)" name args.Length) e
 
 and private lowerNewRecord env (e: FSharpExpr) (ty: FSharpType) (args: FSharpExpr list) =
@@ -5075,11 +5217,23 @@ and private applierOf env (fnExpr: FSharpExpr) : Applier =
             { Expr = List.foldBack (fun (id, value) acc -> HL.Let([ id ], value, acc)) steps bodyExpr
               Shape = shapeOf env body }
         | None ->
-            // A function VALUE, not a lambda. Applying it is NOT just an HL.PlainClosureCall: the
-            // arguments must be adapted to the callee's parameter shapes (a raw float boxed, a
-            // value moved into its aggregate-slot representation). lowerApplyLoweredFunctionValue
-            // is that adaptation, and it is the shared one.
-            lowerApplyLoweredFunctionValue () (valueOf env fnExpr) args
+            let fn = valueOf env fnExpr
+            match fn.Shape with
+            | FunctionValue _ ->
+                let parameters, result = flattenCurriedFunctionShape fn.Shape
+                if not args.IsEmpty && args.Length <= parameters.Length then
+                    let remaining = List.skip args.Length parameters
+                    let shape = if remaining.IsEmpty then result else FunctionValue(remaining, result)
+                    let knownExact = knownFunctionArity env fnExpr = Some args.Length
+                    let call =
+                        if parameters.Length > 1 && not knownExact then
+                            applyUnknownFunctionValue env fn args
+                        else
+                            let adapted = List.map2 adaptCallArgumentForParamShape (List.take args.Length parameters) args
+                            HL.PlainClosureCall(fn.Expr, adapted)
+                    { Expr = call; Shape = shape }
+                else lowerApplyLoweredFunctionValue () fn args
+            | _ -> lowerApplyLoweredFunctionValue () fn args
 
 /// The identifier of the specialization of `mfv` at `typeArgs`, minting (and queueing) it if this
 /// instantiation has not been seen. `typeArgs` are the call site's, so they are instantiated
@@ -6643,6 +6797,11 @@ and private tryLowerTypedStaticMethod env (entity: string) (name: string) (args:
     // reachable-through-Regex (e.g. cascade-value-style's valueToStyle) cannot be brought up in
     // this harness at all; it fails loudly instead of miscompiling.
     match entity, name, (args |> List.filter (isUnitExpr >> not) |> List.map (valueOf env)) with
+    // F# floats already travel as raw IEEE-754 bits in this front-end.
+    | "System.BitConverter", "DoubleToInt64Bits", [ value ] ->
+        Some { Expr = rawFloat64BitsExprForShape value.Shape value.Expr; Shape = IntValue(W64, Signed) }
+    | "System.BitConverter", "Int64BitsToDouble", [ value ] ->
+        Some { Expr = coerceIntExpr W64 value.Expr value.Shape; Shape = RawFloat64Value }
     // The executing assembly is only ever asked for its embedded resources, so it has no
     // representation of its own (legacy: the same constant).
     | "System.Reflection.Assembly", "GetExecutingAssembly", [] -> Some { Expr = intLit 0L; Shape = AssemblyValue }
@@ -7533,6 +7692,14 @@ let private buildEntryMainCore (entryName: string) (args: HL.Expr list) : HL.Exp
         let flatParams = spec.Params |> List.collect id
         for (i, t) in spec.KnownParams do env.KnownTypes[flatParams[i]] <- t
         let body = lowerWithCells spec.Body
+        let sourceIds = if spec.Mfv.IsConstructor then List.tail paramIds else paramIds
+        let parameterShapes =
+            List.map2 (fun (p: FSharpMemberOrFunctionOrValue) id -> id, shapeOfIn env p.FullType) flatParams sourceIds
+        let parameterShapes =
+            match env.This with
+            | Some thisId -> (thisId, ClassValue("", [])) :: parameterShapes
+            | None -> parameterShapes
+        let body = markReferenceValues parameterShapes body
         env.This <- None
         env.KnownTypes.Clear()
         loweredFns.Add(spec, (spec.Ident, HL.Params.plain paramIds, None, body))

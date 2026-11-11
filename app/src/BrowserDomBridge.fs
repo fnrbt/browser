@@ -1226,7 +1226,7 @@ let tryGetTestReport (id: int) : BrowserTestReport option =
     | true, report -> Some report
     | false, _ -> None
 
-let private registerSharedBufferPrimitiveBuiltins (jit: Js.Asm.Jit.JitCompiler) : unit =
+let registerSharedBufferPrimitiveBuiltins (jit: Js.Asm.Jit.JitCompiler) : unit =
     Js.Compile.Compile.registerManagedPrimitiveI32ArgI32ResultBuiltin1 jit "browser_buffer_length"
         (Js.Compile.Compile.DomUnaryDelegate(fun chainId ->
             let id = int chainId

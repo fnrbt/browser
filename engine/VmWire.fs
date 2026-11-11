@@ -1,0 +1,328 @@
+/// Lossless, streaming wire format shared by the VM painter and its .NET host.
+/// Integers and lengths are signed little-endian 32-bit; floating point values are raw
+/// IEEE-754 little-endian bits. Tags below are fixed protocol numbers, not union indexes.
+module Browser.VmWire
+
+open Browser.DrawOp
+
+type Writer = { Byte: int -> unit }
+type Reader = { Byte: unit -> int }
+
+let private byteFrom (reader: Reader) =
+    let value = reader.Byte ()
+    if value < 0 || value > 255 then failwith "Invalid wire byte"
+    value
+
+let writeInt (writer: Writer) (value: int) =
+    writer.Byte (value &&& 255)
+    writer.Byte ((value >>> 8) &&& 255)
+    writer.Byte ((value >>> 16) &&& 255)
+    writer.Byte ((value >>> 24) &&& 255)
+
+let readInt (reader: Reader) =
+    let a = byteFrom reader
+    let b = byteFrom reader
+    let c = byteFrom reader
+    let d = byteFrom reader
+    a ||| (b <<< 8) ||| (c <<< 16) ||| (d <<< 24)
+
+let writeFloat (writer: Writer) (value: float) =
+    let bits = System.BitConverter.DoubleToInt64Bits value
+    for shift in 0 .. 7 do
+        writer.Byte (int ((bits >>> (shift * 8)) &&& 255L))
+
+let readFloat (reader: Reader) =
+    let mutable bits = 0L
+    for shift in 0 .. 7 do
+        bits <- bits ||| (int64 (byteFrom reader) <<< (shift * 8))
+    System.BitConverter.Int64BitsToDouble bits
+
+let writeString (writer: Writer) (value: string) =
+    writeInt writer value.Length
+    for c in value do
+        let codeUnit = int c
+        writer.Byte (codeUnit &&& 255)
+        writer.Byte (codeUnit >>> 8)
+
+let private length (reader: Reader) =
+    let count = readInt reader
+    if count < 0 then failwith "Negative wire length"
+    count
+
+let readString (reader: Reader) =
+    let count = length reader
+    if count = 0 then ""
+    else
+        // FCS compact arrays cannot hold 65535 elements; chunk without truncating the text.
+        let pieces = ResizeArray<string>()
+        let mutable remaining = count
+        while remaining > 0 do
+            let n = min remaining 32768
+            let units: char[] = Array.zeroCreate n
+            for i in 0 .. n - 1 do
+                let lo = byteFrom reader
+                let hi = byteFrom reader
+                units.[i] <- char (lo ||| (hi <<< 8))
+            pieces.Add(System.String(units))
+            remaining <- remaining - n
+        String.concat "" pieces
+
+let writeBool (writer: Writer) (value: bool) = writer.Byte (if value then 1 else 0)
+let readBool (reader: Reader) =
+    match byteFrom reader with
+    | 0 -> false
+    | 1 -> true
+    | _ -> failwith "Invalid wire boolean"
+
+let private writeList writer writeValue values =
+    writeInt writer (List.length values)
+    for value in values do writeValue value
+
+let private readList reader readValue =
+    let count = length reader
+    let mutable reversed = []
+    for _ in 1 .. count do
+        reversed <- readValue () :: reversed
+    List.rev reversed
+
+let private writeColor (writer: Writer) (c: Color) =
+    writer.Byte (int c.R)
+    writer.Byte (int c.G)
+    writer.Byte (int c.B)
+    writer.Byte (int c.A)
+
+let private readColor reader : Color =
+    { R = byte (byteFrom reader); G = byte (byteFrom reader)
+      B = byte (byteFrom reader); A = byte (byteFrom reader) }
+
+let private writeStyle (writer: Writer) style =
+    writer.Byte (match style with Solid -> 0 | Dashed -> 1 | Dotted -> 2 | Double -> 3 | Wavy -> 4)
+let private readStyle reader =
+    match byteFrom reader with
+    | 0 -> Solid | 1 -> Dashed | 2 -> Dotted | 3 -> Double | 4 -> Wavy
+    | _ -> failwith "Invalid line style tag"
+
+let private writeRule (writer: Writer) rule = writer.Byte (match rule with NonZero -> 0 | EvenOdd -> 1)
+let private readRule reader =
+    match byteFrom reader with
+    | 0 -> NonZero | 1 -> EvenOdd
+    | _ -> failwith "Invalid fill rule tag"
+
+let private writeRadius writer radius =
+    match radius with
+    | None -> writeBool writer false
+    | Some value -> writeBool writer true; writeFloat writer value
+let private readRadius reader = if readBool reader then Some (readFloat reader) else None
+
+let private writePoint writer (x, y) = writeFloat writer x; writeFloat writer y
+let private readPoint reader = readFloat reader, readFloat reader
+let private writePoints writer points = writeList writer (writePoint writer) points
+let private readPoints reader = readList reader (fun () -> readPoint reader)
+let private writeStop writer (position, color) = writeFloat writer position; writeColor writer color
+let private readStop reader = readFloat reader, readColor reader
+let private writeStops writer stops = writeList writer (writeStop writer) stops
+let private readStops reader = readList reader (fun () -> readStop reader)
+let private writeFamilies writer families = writeList writer (writeString writer) families
+let private readFamilies reader = readList reader (fun () -> readString reader)
+
+let private writeFilter (writer: Writer) filter =
+    let tag, value =
+        match filter with
+        | FilterGrayscale v -> 0, v | FilterSepia v -> 1, v
+        | FilterBrightness v -> 2, v | FilterContrast v -> 3, v
+        | FilterSaturate v -> 4, v | FilterInvert v -> 5, v
+        | FilterOpacity v -> 6, v | FilterBlur v -> 7, v
+        | FilterHueRotate v -> 8, v
+    writer.Byte tag
+    writeFloat writer value
+let private readFilter reader =
+    let tag = byteFrom reader
+    if tag > 8 then failwith "Invalid filter tag"
+    let value = readFloat reader
+    match tag with
+    | 0 -> FilterGrayscale value | 1 -> FilterSepia value
+    | 2 -> FilterBrightness value | 3 -> FilterContrast value
+    | 4 -> FilterSaturate value | 5 -> FilterInvert value
+    | 6 -> FilterOpacity value | 7 -> FilterBlur value
+    | 8 -> FilterHueRotate value
+    | _ -> failwith "Invalid filter tag"
+
+let private writeImage writer imageHandle (image: ImageBitmap) =
+    writeInt writer image.W
+    writeInt writer image.H
+    writeInt writer (imageHandle image.Pixels)
+let private readImage reader resolveImage : ImageBitmap =
+    let width = readInt reader
+    let height = readInt reader
+    let handle = readInt reader
+    { W = width; H = height; Pixels = resolveImage handle }
+
+let private writeGlyphData writer (ids: uint16[]) (positions: (float * float)[]) families size weight italic =
+    writeInt writer ids.Length
+    for glyph in ids do
+        writer.Byte (int glyph &&& 255)
+        writer.Byte (int glyph >>> 8)
+    writeInt writer positions.Length
+    for point in positions do writePoint writer point
+    writeFamilies writer families
+    writeFloat writer size
+    writeInt writer weight
+    writeBool writer italic
+let private readGlyphData reader =
+    let ids: uint16[] = Array.zeroCreate (length reader)
+    for i in 0 .. ids.Length - 1 do
+        let lo = byteFrom reader
+        let hi = byteFrom reader
+        ids.[i] <- uint16 (lo ||| (hi <<< 8))
+    let positions: (float * float)[] = Array.zeroCreate (length reader)
+    for i in 0 .. positions.Length - 1 do positions.[i] <- readPoint reader
+    let families = readFamilies reader
+    let size = readFloat reader
+    let weight = readInt reader
+    let italic = readBool reader
+    ids, positions, families, size, weight, italic
+
+let rec private writeOp (writer: Writer) imageHandle op =
+    let tag n = writer.Byte n
+    let f = writeFloat writer
+    let s = writeString writer
+    match op with
+    | Save -> tag 0
+    | Restore -> tag 1
+    | Translate(x, y) -> tag 2; f x; f y
+    | Rotate degrees -> tag 3; f degrees
+    | Scale(x, y) -> tag 4; f x; f y
+    | Skew(x, y) -> tag 5; f x; f y
+    | ConcatMatrix(a, b, c, d, e, g) -> tag 6; f a; f b; f c; f d; f e; f g
+    | SetFillColor c -> tag 7; writeColor writer c
+    | SetStrokeColor c -> tag 8; writeColor writer c
+    | SetLineWidth width -> tag 9; f width
+    | SetStrokeCap cap -> tag 10; s cap
+    | SetStrokeJoin join -> tag 11; s join
+    | SetStrokeDashArray(pattern, offset) -> tag 12; writeList writer f pattern; f offset
+    | SetOpacity opacity -> tag 13; f opacity
+    | SaveClip(x, y, w, h) -> tag 14; f x; f y; f w; f h
+    | SaveClipPath path -> tag 15; s path
+    | RestoreClip -> tag 16
+    | FillRect(x, y, w, h) -> tag 17; f x; f y; f w; f h
+    | StrokeRect(x, y, w, h) -> tag 18; f x; f y; f w; f h
+    | FillRoundRect(x, y, w, h, radius) -> tag 19; f x; f y; f w; f h; f radius
+    | FillRoundRectPerCorner(x, y, w, h, tl, tr, br, bl) -> tag 20; f x; f y; f w; f h; f tl; f tr; f br; f bl
+    | StrokeRoundRect(x, y, w, h, radius) -> tag 21; f x; f y; f w; f h; f radius
+    | DrawLine(x1, y1, x2, y2, style) -> tag 22; f x1; f y1; f x2; f y2; writeStyle writer style
+    | FillCircle(x, y, radius) -> tag 23; f x; f y; f radius
+    | StrokeCircle(x, y, radius) -> tag 24; f x; f y; f radius
+    | FillEllipse(cx, cy, rx, ry) -> tag 25; f cx; f cy; f rx; f ry
+    | StrokeEllipse(cx, cy, rx, ry) -> tag 26; f cx; f cy; f rx; f ry
+    | FillPolygon points -> tag 27; writePoints writer points
+    | StrokePolygon points -> tag 28; writePoints writer points
+    | StrokePolyline points -> tag 29; writePoints writer points
+    | FillPath(path, rule) -> tag 30; s path; writeRule writer rule
+    | FillPathWithLinearGradient(path, rule, x1, y1, x2, y2, stops, repeating) ->
+        tag 31; s path; writeRule writer rule; f x1; f y1; f x2; f y2; writeStops writer stops; writeBool writer repeating
+    | FillPathWithRadialGradient(path, rule, cx, cy, radius, fx, fy, stops, repeating) ->
+        tag 32; s path; writeRule writer rule; f cx; f cy; f radius; f fx; f fy; writeStops writer stops; writeBool writer repeating
+    | FillPathWithConicGradient(path, rule, angle, cx, cy, stops, repeating) ->
+        tag 33; s path; writeRule writer rule; f angle; f cx; f cy; writeStops writer stops; writeBool writer repeating
+    | StrokePath path -> tag 34; s path
+    | FillText(text, x, y) -> tag 35; s text; f x; f y
+    | DrawGlyphs(ids, positions, families, size, weight, italic, fallback) ->
+        tag 36; writeGlyphData writer ids positions families size weight italic; s fallback
+    | SetFont(families, size, weight, italic) ->
+        tag 37; writeFamilies writer families; f size; writeInt writer weight; writeBool writer italic
+    | DrawImage(x, y, w, h, bitmap) -> tag 38; f x; f y; f w; f h; writeImage writer imageHandle bitmap
+    | DrawImageNearest(x, y, w, h, bitmap) -> tag 39; f x; f y; f w; f h; writeImage writer imageHandle bitmap
+    | DrawImageRegion(dx, dy, dw, dh, sx, sy, sw, sh, bitmap) ->
+        tag 40; f dx; f dy; f dw; f dh; f sx; f sy; f sw; f sh; writeImage writer imageHandle bitmap
+    | DrawBoxShadow(x, y, w, h, ox, oy, blur, spread, color, inset, radius) ->
+        tag 41; f x; f y; f w; f h; f ox; f oy; f blur; f spread; writeColor writer color; writeBool writer inset; writeRadius writer radius
+    | DrawTextShadow(text, x, y, ox, oy, blur, color) ->
+        tag 42; s text; f x; f y; f ox; f oy; f blur; writeColor writer color
+    | DrawTextShadowGlyphs(ids, positions, families, size, weight, italic, ox, oy, blur, color) ->
+        tag 43; writeGlyphData writer ids positions families size weight italic; f ox; f oy; f blur; writeColor writer color
+    | FillLinearGradient(x, y, w, h, angle, stops, radius, repeating) ->
+        tag 44; f x; f y; f w; f h; f angle; writeStops writer stops; writeRadius writer radius; writeBool writer repeating
+    | FillRadialGradient(x, y, w, h, cx, cy, r, stops, radius, repeating) ->
+        tag 45; f x; f y; f w; f h; f cx; f cy; f r; writeStops writer stops; writeRadius writer radius; writeBool writer repeating
+    | FillConicGradient(x, y, w, h, angle, atX, atY, stops, radius, repeating) ->
+        tag 46; f x; f y; f w; f h; f angle; f atX; f atY; writeStops writer stops; writeRadius writer radius; writeBool writer repeating
+    | SaveLayerWithFilters(x, y, w, h, filters) ->
+        tag 47; f x; f y; f w; f h; writeList writer (writeFilter writer) filters
+    | SaveLayerWithBlur radius -> tag 48; f radius
+    | FillPathWithPattern(path, rule, ops, width, height) ->
+        tag 49; s path; writeRule writer rule; writeList writer (writeOp writer imageHandle) ops; f width; f height
+    | RestoreLayer -> tag 50
+
+let rec private readOp reader resolveImage =
+    let f () = readFloat reader
+    let s () = readString reader
+    let color () = readColor reader
+    let rule () = readRule reader
+    let points () = readPoints reader
+    let stops () = readStops reader
+    let radius () = readRadius reader
+    let image () = readImage reader resolveImage
+    let glyphs () = readGlyphData reader
+    match byteFrom reader with
+    | 0 -> Save
+    | 1 -> Restore
+    | 2 -> Translate(f (), f ())
+    | 3 -> Rotate(f ())
+    | 4 -> Scale(f (), f ())
+    | 5 -> Skew(f (), f ())
+    | 6 -> ConcatMatrix(f (), f (), f (), f (), f (), f ())
+    | 7 -> SetFillColor(color ())
+    | 8 -> SetStrokeColor(color ())
+    | 9 -> SetLineWidth(f ())
+    | 10 -> SetStrokeCap(s ())
+    | 11 -> SetStrokeJoin(s ())
+    | 12 -> SetStrokeDashArray(readList reader f, f ())
+    | 13 -> SetOpacity(f ())
+    | 14 -> SaveClip(f (), f (), f (), f ())
+    | 15 -> SaveClipPath(s ())
+    | 16 -> RestoreClip
+    | 17 -> FillRect(f (), f (), f (), f ())
+    | 18 -> StrokeRect(f (), f (), f (), f ())
+    | 19 -> FillRoundRect(f (), f (), f (), f (), f ())
+    | 20 -> FillRoundRectPerCorner(f (), f (), f (), f (), f (), f (), f (), f ())
+    | 21 -> StrokeRoundRect(f (), f (), f (), f (), f ())
+    | 22 -> DrawLine(f (), f (), f (), f (), readStyle reader)
+    | 23 -> FillCircle(f (), f (), f ())
+    | 24 -> StrokeCircle(f (), f (), f ())
+    | 25 -> FillEllipse(f (), f (), f (), f ())
+    | 26 -> StrokeEllipse(f (), f (), f (), f ())
+    | 27 -> FillPolygon(points ())
+    | 28 -> StrokePolygon(points ())
+    | 29 -> StrokePolyline(points ())
+    | 30 -> FillPath(s (), rule ())
+    | 31 -> FillPathWithLinearGradient(s (), rule (), f (), f (), f (), f (), stops (), readBool reader)
+    | 32 -> FillPathWithRadialGradient(s (), rule (), f (), f (), f (), f (), f (), stops (), readBool reader)
+    | 33 -> FillPathWithConicGradient(s (), rule (), f (), f (), f (), stops (), readBool reader)
+    | 34 -> StrokePath(s ())
+    | 35 -> FillText(s (), f (), f ())
+    | 36 ->
+        let ids, positions, families, size, weight, italic = glyphs ()
+        DrawGlyphs(ids, positions, families, size, weight, italic, s ())
+    | 37 -> SetFont(readFamilies reader, f (), readInt reader, readBool reader)
+    | 38 -> DrawImage(f (), f (), f (), f (), image ())
+    | 39 -> DrawImageNearest(f (), f (), f (), f (), image ())
+    | 40 -> DrawImageRegion(f (), f (), f (), f (), f (), f (), f (), f (), image ())
+    | 41 -> DrawBoxShadow(f (), f (), f (), f (), f (), f (), f (), f (), color (), readBool reader, radius ())
+    | 42 -> DrawTextShadow(s (), f (), f (), f (), f (), f (), color ())
+    | 43 ->
+        let ids, positions, families, size, weight, italic = glyphs ()
+        DrawTextShadowGlyphs(ids, positions, families, size, weight, italic, f (), f (), f (), color ())
+    | 44 -> FillLinearGradient(f (), f (), f (), f (), f (), stops (), radius (), readBool reader)
+    | 45 -> FillRadialGradient(f (), f (), f (), f (), f (), f (), f (), stops (), radius (), readBool reader)
+    | 46 -> FillConicGradient(f (), f (), f (), f (), f (), f (), f (), stops (), radius (), readBool reader)
+    | 47 -> SaveLayerWithFilters(f (), f (), f (), f (), readList reader (fun () -> readFilter reader))
+    | 48 -> SaveLayerWithBlur(f ())
+    | 49 -> FillPathWithPattern(s (), rule (), readList reader (fun () -> readOp reader resolveImage), f (), f ())
+    | 50 -> RestoreLayer
+    | _ -> failwith "Invalid draw operation tag"
+
+let writeDrawOps (writer: Writer) (imageHandle: obj -> int) (ops: DrawOp list) =
+    writeList writer (writeOp writer imageHandle) ops
+
+let readDrawOps (reader: Reader) (resolveImage: int -> obj) : DrawOp list =
+    readList reader (fun () -> readOp reader resolveImage)

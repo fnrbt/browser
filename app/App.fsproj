@@ -29,7 +29,9 @@
     <Compile Include="src/DomCommandRing.fs" />
     <!-- Browser DOM/JS bridge -->
     <Compile Include="src/BrowserDomBridge.fs" />
-    <!-- Main browser application -->
+    <!-- VM host query and persistent document API precede browser shell consumers. -->
+    <Compile Include="src/EngineVmHost.fs" />
+    <Compile Include="src/EngineVm.fs" />
     <Compile Include="../experiments/gc-measure/VmCensus.fs" />
     <Compile Include="src/BrowserApp.fs" />
     <!-- DOM fixture tests (needs BrowserApp helpers) -->
@@ -39,8 +41,8 @@
     <!-- JS runtime regression tests -->
     <Compile Include="src/Sim/JsRuntimeTests.fs" />
     <Compile Include="src/Sim/SuspendConformanceTests.fs" />
+    <Compile Include="src/Sim/EngineVmTests.fs" />
     <!-- Entry point -->
-    <Compile Include="src/EngineVm.fs" />
     <Compile Include="src/Main.fs" />
   </ItemGroup>
   <ItemGroup>

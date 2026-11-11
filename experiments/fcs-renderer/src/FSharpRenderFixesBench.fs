@@ -503,3 +503,54 @@ let mathRoundMidpointBench (iterations: int) =
             total <- total * 5L + f (System.Math.Round(x, 1, System.MidpointRounding.AwayFromZero))
         total <- total + int64 i
     total
+
+/// An iframe re-enters the engine's static HTML tokenizer while VmDocument.create
+/// is still building its parent document. The child must retain the tokenizer's
+/// module-level raw-text sets and produce an accessible, parsed iframe document.
+let vmNestedIframeBench (iterations: int) =
+    let iframeUrl = "file:///child.html"
+    let bodyStyle = "margin:8px;background:#b4edbc;font:20px sans-serif"
+    let bodyText = "VM iframe content"
+    let childHtml =
+        "<!doctype html><html><body style='" + bodyStyle + "'>" + bodyText + "</body></html>"
+    let parentHtml =
+        "<!doctype html><html><body><iframe src='" + iframeUrl + "'></iframe></body></html>"
+    let host: Browser.VmDocument.Host =
+        { Resolve = fun _ target -> target
+          Fetch = fun url -> Ok (childHtml, url)
+          FontFace = fun _ _ _ _ -> () }
+    let rec scoreDom node =
+        match node with
+        | Browser.Dom.Text text -> scoreText text * 3L + 1L
+        | Browser.Dom.Comment text -> scoreText text * 5L + 2L
+        | Browser.Dom.Element (tag, _, attrs, children) ->
+            let mutable score = scoreText tag * 7L + int64 attrs.Length * 11L + int64 children.Length * 13L
+            for key, value in attrs do
+                score <- score + scoreText key * 17L + scoreText value * 19L
+            for child in children do
+                score <- score + scoreDom child * 23L
+            score
+    let rec findBody node =
+        match node with
+        | Browser.Dom.Element ("body", _, attrs, children) -> Some (attrs, children)
+        | Browser.Dom.Element (_, _, _, children) -> children |> List.tryPick findBody
+        | _ -> None
+    let mutable checksum = 0L
+    for _ in 1 .. iterations do
+        match Browser.VmDocument.create host "file:///parent.html" parentHtml with
+        | Error reason -> failwith reason
+        | Ok document ->
+            if document.Iframes.Count <> 1 then failwith "missing iframe cache entry"
+            match Map.tryFind iframeUrl document.Iframes with
+            | Some (Ok frame) ->
+                match findBody frame.Dom with
+                | Some (attrs, children) ->
+                    let style = attrs |> List.tryPick (fun (key, value) -> if key = "style" then Some value else None)
+                    let text = children |> List.choose (function Browser.Dom.Text value -> Some value | _ -> None) |> String.concat ""
+                    if style <> Some bodyStyle || text <> bodyText then failwith "incorrect iframe body"
+                    checksum <- checksum + scoreDom frame.Dom + scoreText text * 29L
+                                + scoreText bodyStyle * 31L + int64 document.Iframes.Count * 37L
+                | None -> failwith "missing iframe body"
+            | Some (Error reason) -> failwith reason
+            | None -> failwith "missing iframe document"
+    checksum

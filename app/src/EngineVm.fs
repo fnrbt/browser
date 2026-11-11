@@ -16,6 +16,7 @@ open System.Runtime.InteropServices
 
 /// The snapshot thunk label of the oracle's static render (VmEntry.renderStaticOracle).
 let private renderStaticOracleLabel = "engine-render-static-oracle"
+let private documentDispatchLabel = "engine-document-dispatch"
 
 /// The VM engine's sources, relative to the repository: the corpus, then its entry points.
 let private engineSources (repoRoot: string) =
@@ -38,10 +39,15 @@ let buildEngineSnapshot (compilerDll: string) (repoRoot: string) : int =
         Environment.SetEnvironmentVariable(var, null)
     installPacks ()
     let requiredLabels =
-        Array.append App.BrowserDomBridge.browserRuntimeThunkLabels [| renderStaticOracleLabel |]
+        Array.append App.BrowserDomBridge.browserRuntimeThunkLabels
+            [| renderStaticOracleLabel; documentDispatchLabel |]
     let snapPath, (installerThunks, addr, tRuntime, tEngine) =
         Js.Program.buildRuntimeSnapshotAtomically requiredLabels (fun () ->
             let _, installerThunks = App.BrowserDomBridge.prepareRuntimeSnapshot ()
+            App.EngineVmHost.install ()
+            // The VM uses the same immutable-chain builder as the browser's runtime,
+            // but never creates a managed DOM to service document queries.
+            App.BrowserDomBridge.registerSharedBufferPrimitiveBuiltins (Js.Program.ensureJitInitialized())
             let tRuntime = sw.ElapsedMilliseconds
             // Resolve the compiler's own dependencies from its directory; shared assemblies
             // are the app's, already loaded.
@@ -51,12 +57,15 @@ let buildEngineSnapshot (compilerDll: string) (repoRoot: string) : int =
                 if File.Exists candidate then Assembly.LoadFrom candidate else null))
             let compiler = Assembly.LoadFrom(Path.GetFullPath compilerDll)
             let compileEntry = compiler.GetType("FSharpLayoutCompiler.Program").GetMethod("compileEntryForSnapshot")
-            let addr = compileEntry.Invoke(null, [| box (engineSources repoRoot); box "renderStaticOracle" |]) :?> int64
+            let oracleAddr = compileEntry.Invoke(null, [| box (engineSources repoRoot); box "renderStaticOracle" |]) :?> int64
+            let documentAddr = compileEntry.Invoke(null, [| box (engineSources repoRoot); box "documentMain" |]) :?> int64
             let tEngine = sw.ElapsedMilliseconds - tRuntime
             Js.Program.recaptureRuntimeImageForCurrentWorld ()
             let thunks =
                 let existing = Js.Program.tryGetLoadedRuntimeThunkAddresses () |> Option.defaultValue [||]
-                Array.append (existing |> Array.filter (fun (label, _) -> label <> renderStaticOracleLabel)) [| renderStaticOracleLabel, addr |]
+                let labels = [| renderStaticOracleLabel; documentDispatchLabel |]
+                let prior = existing |> Array.filter (fun (label, _) -> not (Array.contains label labels))
+                Array.append prior [| renderStaticOracleLabel, oracleAddr; documentDispatchLabel, documentAddr |]
             let jit = Js.Program.ensureJitInitialized ()
             // Save before running the entry: the self-test must not change the image being published.
             Js.Program.saveRuntimeSnapshotWithQuoteLangExtension jit thunks
@@ -68,7 +77,7 @@ let buildEngineSnapshot (compilerDll: string) (repoRoot: string) : int =
             Browser.SharedMemory.setEngineInput (Text.Encoding.Unicode.GetBytes(String [| char 200; char 100; char html.Length; char 0 |] + html))
             let chain =
                 try
-                    let thunk = Marshal.GetDelegateForFunctionPointer<Js.Compile.Compile.CompiledFuncWithHeap>(nativeint addr)
+                    let thunk = Marshal.GetDelegateForFunctionPointer<Js.Compile.Compile.CompiledFuncWithHeap>(nativeint oracleAddr)
                     Js.Compile.Compile.runWithHeapNamed renderStaticOracleLabel thunk
                 finally
                     Browser.SharedMemory.setEngineInput [||]
@@ -84,10 +93,238 @@ let buildEngineSnapshot (compilerDll: string) (repoRoot: string) : int =
             if text <> expected then
                 failwithf "engine snapshot self-test: VM output differs from .NET oracle\nVM: %s\n.NET: %s" text expected
             printfn "[engine-snapshot] self-test matched .NET oracle (%d ops)" (text.Split('\n').Length)
-            installerThunks, addr, tRuntime, tEngine)
-    printfn "[engine-snapshot] ready %s: %d installer thunks, engine entry 0x%X; runtime+installers %d ms, engine (FCS) %d ms"
+            installerThunks, oracleAddr, tRuntime, tEngine)
+    printfn "[engine-snapshot] ready %s: %d installer thunks, engine oracle 0x%X; runtime+installers %d ms, engine (FCS) %d ms"
         snapPath installerThunks addr tRuntime tEngine
     0
+// A VM document owns a full, checkpointed JIT world. Native callbacks see only
+// this document's host resource session, never DOM/layout objects or VM pointers.
+type Frame =
+    { Ops: Browser.DrawOp.DrawOp list
+      ContentWidth: float
+      ContentHeight: float
+      Title: string
+      Background: Browser.DrawOp.Color
+      Ready: bool }
+
+let mutable isRequested = false
+let mutable private unavailable: string option = None
+
+/// Validate the build-time engine image before any path that could initialize
+/// the JS runtime and compile a missing engine. Script pages may still use .NET.
+let configureVm () =
+    isRequested <- true
+    let configuredPath =
+        match Environment.GetEnvironmentVariable("JS_SNAPSHOT_LOAD") with
+        | null | "" ->
+            let suffix =
+                [ "JS_HEAP_SIZE_MB", "heap"; "JS_GC_NURSERY_KB", "nursery" ]
+                |> List.choose (fun (key, label) ->
+                    match Environment.GetEnvironmentVariable(key) with
+                    | null | "" -> None
+                    | value -> Some (sprintf ".%s%s" label (value |> String.filter Char.IsLetterOrDigit)))
+                |> String.concat ""
+            Path.Combine(AppContext.BaseDirectory, sprintf "js-runtime-blv4.fsharp+javascript%s.snap" suffix)
+        | path -> path
+    let reason =
+        if Environment.GetEnvironmentVariable("JS_SNAPSHOT_AUTO") = "0"
+           && String.IsNullOrEmpty(Environment.GetEnvironmentVariable("JS_SNAPSHOT_LOAD")) then
+            Some "snapshot loading is disabled (JS_SNAPSHOT_AUTO=0)"
+        elif not (File.Exists configuredPath) then
+            Some (sprintf "engine image missing: %s (build with -p:EngineSnapshot=true)" configuredPath)
+        else
+            installPacks ()
+            try
+                Js.Runtime.Snapshot.validateForPublication configuredPath
+                    (Array.append App.BrowserDomBridge.browserRuntimeThunkLabels
+                        [| renderStaticOracleLabel; documentDispatchLabel |])
+                None
+            with ex ->
+                // A cold .NET fallback may compile browser installers, but must not
+                // replace this engine image with a newer runtime-only snapshot.
+                Environment.SetEnvironmentVariable("JS_SNAPSHOT_AUTO", "0")
+                Some (sprintf "engine image unusable: %s (%s)" configuredPath ex.Message)
+    unavailable <- reason
+    match reason with
+    | Some why -> eprintfn "[engine-vm] WARNING: %s; using .NET engine" why
+    | None -> eprintfn "[engine-vm] ready: %s" configuredPath
+
+type Document private (session: App.EngineVmHost.Session) as this =
+    static let mutable active: Document option = None
+    static let mutable dotNetCheckpoint: Js.Program.WorldCheckpoint option = None
+    static let mutable entryThunk: Js.Compile.Compile.CompiledFuncWithHeap option = None
+    let mutable checkpoint: Js.Program.WorldCheckpoint option = None
+    let mutable disposed = false
+    let mutable refresh: (float * string) option = None
+
+    static member private EnsureEntry() =
+        match entryThunk with
+        | Some thunk -> thunk
+        | None ->
+            let jit = Js.Program.ensureJitInitialized()
+            App.BrowserDomBridge.registerSharedBufferPrimitiveBuiltins jit
+            App.EngineVmHost.install()
+            let addr =
+                Js.Program.tryGetLoadedRuntimeThunkAddresses()
+                |> Option.bind (Array.tryFind (fun (label, _) -> label = documentDispatchLabel))
+                |> Option.map snd
+                |> Option.defaultWith (fun () -> failwith "Validated engine image lacks document entry")
+            let thunk =
+                Marshal.GetDelegateForFunctionPointer<Js.Compile.Compile.CompiledFuncWithHeap>(nativeint addr)
+            entryThunk <- Some thunk
+            thunk
+
+    static member private SuspendActive() =
+        match active with
+        | Some owner ->
+            owner.Checkpoint <- Some (Js.Program.captureWorldCheckpoint())
+            active <- None
+        | None when entryThunk.IsSome && dotNetCheckpoint.IsNone ->
+            dotNetCheckpoint <- Some (Js.Program.captureWorldCheckpoint())
+        | None -> ()
+
+    member private _.Checkpoint
+        with get () = checkpoint
+        and set value = checkpoint <- value
+
+    static member private Activate(owner: Document) =
+        if owner.Disposed then invalidOp "VM document is disposed"
+        if not (active |> Option.exists (fun current -> Object.ReferenceEquals(current, owner))) then
+            Document.SuspendActive()
+            match owner.Checkpoint with
+            | Some saved ->
+                Js.Program.restoreWorldCheckpoint saved
+                owner.Checkpoint <- None
+            | None -> Js.Program.newWorldFromRuntimeImage()
+            active <- Some owner
+
+    member private _.Disposed = disposed
+    member _.Refresh = refresh
+
+    /// Leave any current VM world and restore the managed script world before
+    /// invoking a browser JS callback. Never called inside a native query.
+    static member ActivateDotNet() =
+        match active with
+        | None -> ()
+        | Some _ ->
+            Document.SuspendActive()
+            match dotNetCheckpoint with
+            | Some saved ->
+                Js.Program.restoreWorldCheckpoint saved
+                dotNetCheckpoint <- None
+            | None -> Js.Program.newWorldFromRuntimeImage()
+
+    static member private Call(owner: Document, writeRequest: Browser.VmWire.Writer -> unit) =
+        let thunk = Document.EnsureEntry()
+        Document.Activate owner
+        let bytes = ResizeArray<byte>()
+        let writer: Browser.VmWire.Writer = { Byte = fun value -> bytes.Add(byte value) }
+        writeRequest writer
+        App.EngineVmHost.withSession owner.Session (fun () ->
+            Browser.SharedMemory.setEngineInput (bytes.ToArray())
+            let chain =
+                try Js.Compile.Compile.runWithHeapNamed documentDispatchLabel thunk
+                finally Browser.SharedMemory.setEngineInput [||]
+            if chain <= 0L || chain > int64 Int32.MaxValue then
+                failwithf "VM document entry returned invalid chain %d" chain
+            try
+                match Browser.SharedMemory.readImmutableBufferChain (int chain) with
+                | Some response -> response
+                | None -> failwithf "VM document response chain %d disappeared" chain
+            finally Browser.SharedMemory.releaseImmutableBufferChain (int chain) |> ignore)
+
+    member private _.Session = session
+    member private _.RefreshDirective
+        with get () = refresh
+        and set value = refresh <- value
+
+    static member private ReadEnvelope(owner: Document, bytes: byte[], readSuccess: Browser.VmWire.Reader -> 'T) : Result<'T, bool * string> =
+        let mutable position = 0
+        let reader: Browser.VmWire.Reader =
+            { Byte = fun () ->
+                if position >= bytes.Length then failwith "Truncated VM document response"
+                let value = int bytes.[position]
+                position <- position + 1
+                value }
+        let result =
+            match reader.Byte() with
+            | 0 -> Ok (readSuccess reader)
+            | 1 -> Error (true, Browser.VmWire.readString reader)
+            | 2 -> Error (false, Browser.VmWire.readString reader)
+            | tag -> failwithf "Unknown VM document response tag %d" tag
+        if position <> bytes.Length then failwith "Trailing VM document response bytes"
+        result
+
+    static member TryCreate(url: string, html: string) : Result<Document, string> =
+        match unavailable with
+        | Some reason -> Error reason
+        | None ->
+            Document.EnsureEntry() |> ignore
+            let owner = Document(new App.EngineVmHost.Session())
+            let response =
+                try
+                    Document.Call(owner, fun w ->
+                        w.Byte 1
+                        Browser.VmWire.writeString w url
+                        Browser.VmWire.writeString w html)
+                    |> fun bytes ->
+                        Document.ReadEnvelope(owner, bytes, fun r ->
+                            if Browser.VmWire.readBool r then
+                                Some (Browser.VmWire.readFloat r, Browser.VmWire.readString r)
+                            else None)
+                with _ ->
+                    owner.Dispose()
+                    reraise()
+            match response with
+            | Ok refreshDirective ->
+                owner.RefreshDirective <- refreshDirective
+                Ok owner
+            | Error (true, why) ->
+                owner.Dispose()
+                Error why
+            | Error (false, why) ->
+                owner.Dispose()
+                failwithf "VM document open failed: %s" why
+
+    member _.Tick(width: float, height: float, scale: float, scrollX: float, scrollY: float) : Frame =
+        let response =
+            Document.Call(this, fun w ->
+                w.Byte 2
+                for value in [ width; height; scale; scrollX; scrollY ] do
+                    Browser.VmWire.writeFloat w value)
+        match Document.ReadEnvelope(this, response, fun r ->
+            let w = Browser.VmWire.readFloat r
+            let h = Browser.VmWire.readFloat r
+            let title = Browser.VmWire.readString r
+            let color: Browser.DrawOp.Color =
+                { R = byte (r.Byte()); G = byte (r.Byte()); B = byte (r.Byte()); A = byte (r.Byte()) }
+            let ready = Browser.VmWire.readBool r
+            let ops = Browser.VmWire.readDrawOps r session.ResolveImage
+            { Ops = ops; ContentWidth = w; ContentHeight = h
+              Title = title; Background = color; Ready = ready }) with
+        | Ok frame -> frame
+        | Error (_, why) -> failwithf "VM document tick failed: %s" why
+
+    member _.Dispose() =
+        if not disposed then
+            try
+                if active |> Option.exists (fun current -> Object.ReferenceEquals(current, this)) then
+                    try
+                        let response = Document.Call(this, fun w -> w.Byte 3)
+                        match Document.ReadEnvelope(this, response, fun _ -> ()) with
+                        | Ok () -> ()
+                        | Error (_, why) -> failwithf "VM document dispose failed: %s" why
+                    finally Document.ActivateDotNet()
+            finally
+                checkpoint <- None
+                (session :> IDisposable).Dispose()
+                disposed <- true
+
+let tryOpenDocument (url: string, html: string) : Result<Document, string> =
+    Document.TryCreate(url, html)
+
+let activateDotNetWorld () = Document.ActivateDotNet()
+
 
 // ---------------------------------------------------------------------------
 // The oracle: documents through both engines, display lists compared.

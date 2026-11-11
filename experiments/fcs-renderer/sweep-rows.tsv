@@ -30,6 +30,9 @@ option-bind-map-tryfind	optionBindMapTryFindBench	1000	setctor
 string-byte-tuple-map-tryfind	stringByteTupleMapTryFindBench	1000	setctor
 array-to-list-pipe	arrayToListPipeBench	1000	setctor
 local-qualified-max-fold	localQualifiedMaxFoldBench	1000	setctor
+partial-record-field	partialRecordFieldBench	1000	setctor
+physical-arity-record-field	physicalArityRecordFieldBench	1000	setctor
+twelve-arg-record-field	twelveArgRecordFieldBench	1000	setctor	stress
 resize-array-to-array	resizeArrayToArrayBench	1000	setctor
 box-option-cast	boxOptionCastBench	1000	setctor
 map-change-update-remove	mapChangeUpdateRemoveBench	1000	setctor
@@ -72,6 +75,7 @@ collection-sortwith	collectionSortWithBench	1000	setctor
 collection-sumby	collectionSumByBench	1000	setctor
 local-rec-function-value-sumby	localRecFunctionValueSumByBench	1000	setctor
 function-arg-root-preservation	functionArgRootPreservationBench	1000	setctor
+function-arg-list-before-read	functionArgListBeforeReadBench	200	setctor	stress
 function-arg-record-field-after-helper	functionArgRecordFieldAfterHelperBench	1000	setctor
 function-arg-escaped-local-direct-call	functionArgEscapedLocalDirectCallBench	1000	setctor
 dead-cons-head-count	deadConsHeadCountBench	1000	setctor
@@ -208,3 +212,4 @@ render:trimCharsParamsBench	trimCharsParamsBench	100	render
 render:stringArraySeparatorSplitBench	stringArraySeparatorSplitBench	100	render
 render:floatParseInvalidBench	floatParseInvalidBench	100	render
 render:mathRoundMidpointBench	mathRoundMidpointBench	100	render
+render:vmNestedIframeBench	vmNestedIframeBench	1	render

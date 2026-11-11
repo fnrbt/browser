@@ -10,6 +10,7 @@
 
   <ItemGroup>
     <Compile Include="DrawOp.fs" />
+    <Compile Include="VmWire.fs" Condition="'$(FABLE_COMPILER)' != 'true'" />
     <Compile Include="SvgPath.fs" />
     <Compile Include="Svg.fs" />
     <Compile Include="Dom.fs" />
@@ -42,6 +43,7 @@
   <ItemGroup Condition="'$(FABLE_COMPILER)' != 'true'">
     <Compile Include="Paint.fs" />
     <Compile Include="StaticRender.fs" />
+    <Compile Include="VmDocument.fs" />
   </ItemGroup>
 
   <!-- Fable-only files (Canvas backend + BrowserApp) -->

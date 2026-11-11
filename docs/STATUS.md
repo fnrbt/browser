@@ -50,6 +50,23 @@ Gate safety repairs are committed in `2892d5e6`: GC runs reuse heavy.sh instead 
 and the oracle build uses `-m:1`. Evidence and next steps are in `docs/ENGINE-CONTINUATION-PLAN.md`,
 "Typed-array reads and configurable deletion repair".
 
+Static-document VM continuation is implemented on `engine-vm-static-codex` (not merged, not the
+default engine). `--engine=vm` retains each script-free document's DOM/styles/layout in its own
+checkpointed VM world, with byte/scalar host queries and numeric decoded-image handles. Scripts,
+`srcdoc` and unusable images take explicit .NET fallback; no JS-in-VM DOM driver is claimed.
+Production image build/self-test, focused FCS regressions, CPS, both JS conformance tiers,
+aggregate suites at baseline and ordinary/poison/trap VM lifecycle checks passed as recorded in
+`ENGINE-CONTINUATION-PLAN.md`. The aggregate exit remains 1 for the five established failures.
+Integration found and repaired collector card-cover clearing, physical closure arity, typed
+reference-parameter rooting and mixed direct/closure lambda lifting. Full sweep/corpus integration
+gates have not been repeated for this branch.
+Headed screenshots verified decoded images, fonts, iframe content, zoom/media-query reflow,
+scrolling and VM → .NET script fallback → VM navigation; the bounded browser remains running.
+
+New shared-host finding: HTTP images with `Cache-Control: no-store` render as placeholders in
+both VM and .NET paths. `HttpFetch.fetchToFile` returns a cache path that was not populated.
+Cacheable HTTP images render correctly through the VM host. This transport defect remains open.
+
 Verification queue, one at a time (see the note on parallel runs at the end of the recipe):
 
 | Branch (worktree) | Tip | State and next step |

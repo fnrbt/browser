@@ -414,7 +414,7 @@ let rec private nextToken (state: LexerState) =
             TText "<"
     else parseText state
 
-let private tokenizeResizeArray input =
+let private tokenizeResizeArray keepScript input =
     let state = { Input = input; Pos = 0 }
     let tokens = ResizeArray<Token>()
     let mutable finished = false
@@ -452,7 +452,7 @@ let private tokenizeResizeArray input =
                         else rawContent
                     else rawContent
                 if content.Length > 0 then tokens.Add (TText (decodeEntities content))
-            elif lname <> "script" && lname <> "noscript" && rawContent.Length > 0 then
+            elif lname <> "noscript" && (lname <> "script" || keepScript) && rawContent.Length > 0 then
                 tokens.Add (TText rawContent)
             tokens.Add (TCloseTag name)
         | _ ->
@@ -460,10 +460,10 @@ let private tokenizeResizeArray input =
     tokens
 
 let private tokenizeArray input =
-    tokenizeResizeArray input |> Seq.toArray
+    tokenizeResizeArray false input |> Seq.toArray
 
 let tokenize input =
-    tokenizeResizeArray input |> List.ofSeq
+    tokenizeResizeArray false input |> List.ofSeq
 
 let htmlLexerProgressShape (input: string) (limit: int) =
     let state = { Input = input; Pos = 0 }
@@ -2052,6 +2052,20 @@ let parseDocumentWithQuirks (html: string) : Node * int =
         (node, b.Quirks)
     with
     | :? System.OutOfMemoryException -> reraise ()  // a VM capacity limit is no recoverable error: fail loudly
+    | _ -> (ensureDocumentStructure [] |> fosterParent, 1)
+
+/// Preserve script source only for the static VM's executable-content classification.
+let parseStaticVmDocument (html: string) : Node * int =
+    try
+        let tokens = tokenizeResizeArray true html |> Seq.toArray
+        let b = buildDocument tokens null
+        let htmlNode = documentHtml b
+        let node =
+            if isNull htmlNode then ensureDocumentStructure [] |> fosterParent
+            else tbFreeze htmlNode
+        node, b.Quirks
+    with
+    | :? System.OutOfMemoryException -> reraise ()
     | _ -> (ensureDocumentStructure [] |> fosterParent, 1)
 
 /// Parse an HTML fragment (innerHTML) in a body context.
