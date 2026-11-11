@@ -503,5 +503,47 @@ The full sweep includes representation rows; the separate 304-cell representatio
 Engine oracle/snapshot, DOM stress, stress 4096 and the language-name script were not rerun for this
 one-file F# runtime change. Browse results are execution checks, not headed visual verification.
 
-`fcs-lower-ascii` remains unmerged. Next: integrate this verified candidate, then verify `picture-srcset`
-in isolation against the resulting master, including its engine oracle and headed visual checks.
+`fcs-lower-ascii` was merged as `fab9ba6`; its sources match verified candidate `ef94cd29`.
+
+## Current-master candidate for picture-srcset
+
+Detached candidate `2132a47baa871096b4dfa25b49261d3cec1af795` combines master `fab9ba6` with
+`picture-srcset` (`2e9b9fc9`) in `/home/dave/Dev/browser-verify-codex-picture`. It began clean.
+Verification remains serial, backgrounded through `heavy.sh`, capped at 2 GiB with swap disabled.
+This candidate includes engine changes, so verification includes the engine snapshot, oracle and a
+headed check of `tests/rendering/picture-srcset.html`.
+
+Fresh app and FCS harness builds passed, including JS/runtime and engine snapshots. The engine snapshot's
+10-op self-test matched .NET. The first engine-enabled build stopped because this new worktree had no
+FCS harness restore assets; building that prerequisite first resolved it. No gates ran after the failed build
+until the engine-enabled build succeeded.
+
+| Candidate check | Observed result |
+| --- | --- |
+| Baseline conformance | 884 total: 841 pass, 43 xfail, no failures; accessor-setter overflow 0 |
+| HL conformance | 884 total: 424 pass, 455 xfail, 5 skipped, no failures; accessor-setter overflow 0 |
+| Aggregate tests | sim 320/320, chrome 55/55, DOM 10/13, storage 44/44, JS runtime 434/436; only the three known DOM failures and two named-write IC counter failures |
+| GC stress 16384 | Gate exit 0; conformance 841/43, runtime 434/436; log `/tmp/tmp.mi166wKD8m` |
+| CPS | Fresh build and run with `JS_SNAPSHOT_AUTO=0` passed |
+| Engine oracle | Sim 82/82, corpus 7/7 within unchanged allowlists; logs `/tmp/engine-oracle.kW2kMP` |
+| Full FCS sweep | 202 rows: 201 green, one known unsupported `Regex.Replace` refusal, zero WRONG; `render:imageSourceBench` matched .NET |
+| Headless browse | `lobste.rs` and `react.dev` reached `RENDER-COMPLETE`; all logged page scripts completed without script errors |
+| Headed picture fixture | At 1x: red, green, blue, yellow. At 2x: green, green, blue, green; density-selected images retain their CSS size. Screenshots inspected at `/tmp/picture-candidate-1x.png` and `/tmp/picture-candidate-2x.png` |
+
+Corpus mismatches remain the previously allowlisted github (6,708), python-docs (84,064) and react (2,627);
+the other four recorded pages matched exactly. Passing the oracle gate does not mean those three pages
+match .NET. No allowlist was relaxed.
+
+Headed verification used Xvfb without TCP listening, with access control disabled for the local test
+display because the native X11 client could not connect to the Xauthority-protected display.
+The first launcher also stalled in `stty size` under a pseudo-terminal; launching without a PTY resolved that.
+The headed browser was left running with a one-hour deadline and 1 GiB cap; each control client had a
+separate 1 GiB cap, keeping this interactive scenario's combined cap at 2 GiB.
+
+Candidate HEAD remained `2132a47baa871096b4dfa25b49261d3cec1af795`, with a clean worktree after verification.
+No source changes or allowlist updates were needed. Separate representation-table, DOM-stress and
+stress-4096 runs were not repeated. The language-name script was not rerun: shared compiler inputs
+are unchanged, and no Python was launched.
+
+`picture-srcset` remains unmerged. Next: integrate this verified candidate, update the sim baseline to
+320/320, then verify `fcs-oracle-bugs` against the resulting master before changing its oracle allowlists.
