@@ -474,3 +474,34 @@ updated candidate. `js-correctness-1` was merged into master as `f8376828`; comp
 showed no differences outside the two verification documents. Conformance baselines were updated to
 841/43 (baseline) and 424/455/5 skipped (HL). Next: verify `fcs-lower-ascii` on this merged state.
 Engine oracle, DOM stress leg and stress 4096 were not rerun on this candidate; their older results remain historical.
+
+## Current-master candidate for fcs-lower-ascii
+
+Detached candidate `ef94cd2992359c85926bd86bdd54a57f91c8fc6d` combines master `51bccb61` with
+`fcs-lower-ascii` (`db055439`) in `/home/dave/Dev/browser-verify-codex-ascii`. It began clean and changes only
+`js/FSharpRuntime/FSharpRuntimeBuiltins.fs`: four-code-unit ASCII scans/rewrites for lower/upper casing,
+with the existing .NET-backed fallback for any non-ASCII code unit. Shared compiler and JS engine sources
+are unchanged from the verified JS integration.
+
+Fresh app and FCS harness builds, including their runtime snapshots, passed. The engine snapshot was excluded.
+All verification runs remain serial, backgrounded through heavy.sh, capped at 2 GiB with swap disabled.
+The existing Unicode string-case row covers every BMP code point, astral pairs, lone surrogates and
+non-ASCII units at each position modulo four; the full sweep includes that row and the four other Unicode rows.
+
+| Candidate check | Observed result |
+| --- | --- |
+| Baseline conformance | 884 total: 841 pass, 43 xfail, no failures |
+| HL conformance | 884 total: 424 pass, 455 xfail, 5 skipped, no failures |
+| Aggregate tests | sim 312/312, chrome 55/55, DOM 10/13, storage 44/44, JS runtime 434/436; only known failures |
+| GC stress 16384 | Gate exit 0; conformance 841/43, runtime 434/436; log `/tmp/tmp.SB5TlmLrvh` |
+| CPS | Fresh build and run with `JS_SNAPSHOT_AUTO=0` passed |
+| Full FCS sweep | 201 rows: 200 green, one known unsupported `Regex.Replace` refusal, zero WRONG; all five Unicode rows green |
+| Headless browse | `lobste.rs` and `react.dev` reached `RENDER-COMPLETE`; all logged page scripts completed without script errors |
+
+Candidate HEAD remained `ef94cd2992359c85926bd86bdd54a57f91c8fc6d`, with a clean worktree after verification.
+The full sweep includes representation rows; the separate 304-cell representation table was not rerun.
+Engine oracle/snapshot, DOM stress, stress 4096 and the language-name script were not rerun for this
+one-file F# runtime change. Browse results are execution checks, not headed visual verification.
+
+`fcs-lower-ascii` remains unmerged. Next: integrate this verified candidate, then verify `picture-srcset`
+in isolation against the resulting master, including its engine oracle and headed visual checks.
