@@ -469,7 +469,8 @@ language-name gate's comment/string stripping, token counts, namespace exclusion
 and baseline comparisons; it did not update the baseline. Its temporary script was removed.
 The Python gate itself was not executed. Headless browsing is not a visual-correctness claim.
 
-The outstanding sweep, representation and browse checks from the original handoff are now complete on this
-updated candidate. Master has not incorporated `js-correctness-1`. Next: integrate the verified branch,
-update the conformance baselines, then prepare `fcs-lower-ascii` on that result. Engine oracle, DOM stress leg
-and stress 4096 were not rerun on this candidate; their older results must remain labeled historical.
+The outstanding sweep, representation and browse checks from the original handoff completed on this
+updated candidate. `js-correctness-1` was merged into master as `f8376828`; comparison against `e4366681`
+showed no differences outside the two verification documents. Conformance baselines were updated to
+841/43 (baseline) and 424/455/5 skipped (HL). Next: verify `fcs-lower-ascii` on this merged state.
+Engine oracle, DOM stress leg and stress 4096 were not rerun on this candidate; their older results remain historical.

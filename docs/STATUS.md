@@ -45,7 +45,7 @@ Stress at both 4096 and 16384: 833 pass / 44 xfail; gates exit 0. JS runtime rem
 two known named-write IC counter failures and correct values. Twenty affected contracts match Node.
 No xfail/expectation changes. Direct inherited hasOwnProperty calls still have their existing HL failure.
 Build and the 14-thunk JS runtime snapshot passed; the engine snapshot was explicitly excluded.
-CPS and engine oracle passed on `3e179a35`, not rerun for this repair. Queued branches remain unintegrated.
+CPS and engine oracle passed on `3e179a35`, not rerun for this repair. Subsequent JS branch integration is recorded below.
 Gate safety repairs are committed in `2892d5e6`: GC runs reuse heavy.sh instead of separate 8 GiB scopes,
 and the oracle build uses `-m:1`. Evidence and next steps are in `docs/ENGINE-CONTINUATION-PLAN.md`,
 "Typed-array reads and configurable deletion repair".
@@ -54,7 +54,7 @@ Verification queue, one at a time (see the note on parallel runs at the end of t
 
 | Branch (worktree) | Tip | State and next step |
 |---|---|---|
-| `js-correctness-1` (browser-jsfix) | 6a89b5fb | Updated detached candidate `e4366681` on master `4ca7b7e4` in `browser-verify-codex-js1`: fresh build, conformance 841 pass / 43 xfail, HL 424 pass / 455 xfail / 5 skipped, aggregate suites at baseline, stress 16384 and CPS passed. Full FCS sweep: 200 green / 1 known Regex refusal / 0 WRONG; repr 304/304; lobste.rs and react.dev browse completed without script errors. Python-free name-gate predicates passed. All serial at 2 GiB/no swap; candidate clean. Not merged. Next: integrate and update conformance baselines; details in ENGINE-CONTINUATION-PLAN.md. |
+| `js-correctness-1` (browser-jsfix) | 6a89b5fb | Merged as `f8376828`; source matches verified candidate `e4366681`. Fresh build, conformance 841/43, HL 424/455/5 skipped, aggregate suites at baseline, stress 16384 and CPS passed. Full FCS sweep: 200 green / 1 known Regex refusal / 0 WRONG; repr 304/304; both browse checks completed without script errors. Baselines updated. Details in ENGINE-CONTINUATION-PLAN.md. |
 | `fcs-lower-ascii` (browser-low) | db055439 | String.ToLower/ToUpper(Invariant) ASCII fast path; tokenizeHtml typed/.NET 79.9% (master 71.1%). Passed build, --test, FCS build. Still: unicode group, full sweep. |
 | `picture-srcset` (browser-pic) | 2e9b9fc9 | `<picture>` / srcset. Agent: --test sim 320/320, render group, EngineSnapshot build, headed check. Still: full recipe plus oracle gate; then the CLAUDE.md sim baseline becomes 320. |
 | `fcs-oracle-bugs` (browser-bugs) | 9fec77e8 | Fixes compiler bugs 1-3 below (Split, float parse, Round). Agent: full sweep 204 rows WRONG=0, --test. Still: oracle gate (react 2627 and python-docs counts should drop; rewrite the allowlist reasons). |
