@@ -356,12 +356,11 @@ let emptyStringPatternVariantsBench (iterations: int) =
     total
 
 /// `String.Split` with string separators, as Cascade.evaluateSupportsCondition used it on
-/// `@supports ((a:none) or (b:none))`. NOT a sweep row: the typed leg computes a wrong number today
-/// (found by App --engine-diff on Wikipedia: the VM stack overflowed). The `string[]` overload
-/// never splits: TypedLower's `Split` passes the separator ARRAY where the helper takes a string
-/// (`charOrString args.Head`), so the result is the whole input and the recursion that expects
-/// shorter parts never ends. Add the row with the fix:
-///     render:stringArraySeparatorSplitBench	stringArraySeparatorSplitBench	100	render
+/// `@supports ((a:none) or (b:none))` (found by App --engine-diff on Wikipedia: the VM stack
+/// overflowed, because the `string[]` overload returned the input whole). Every overload: several
+/// separators (the first that matches at a position wins), a count, RemoveEmptyEntries and
+/// TrimEntries, the whitespace split of an empty separator array, an empty separator string, char
+/// separators with a count (Cascade's unicode-range `Split([|'-'|], 2, TrimEntries)`).
 let stringArraySeparatorSplitBench (iterations: int) =
     let shape (parts: string[]) =
         let mutable h = int64 parts.Length
@@ -374,6 +373,29 @@ let stringArraySeparatorSplitBench (iterations: int) =
         total <- total * 7L + shape (c.Split([| ") or (" |], System.StringSplitOptions.None))
         total <- total * 7L + shape ("a, b,, c".Split([| ", " |], System.StringSplitOptions.None))
         total <- total * 7L + shape ("a, b;; c, ".Split([| ", "; ";; " |], System.StringSplitOptions.RemoveEmptyEntries))
+        let none = System.StringSplitOptions.None
+        let remove = System.StringSplitOptions.RemoveEmptyEntries
+        let trim = System.StringSplitOptions.TrimEntries
+        let both = remove ||| trim
+        for text in [ ""; " "; "a"; "a, ,b,,c"; " a - b - c "; ",,x,,"; "abab"; "a\tb  c\n"; "one; two ;three" ] do
+            for options in [ none; remove; trim; both ] do
+                total <- total * 7L + shape (text.Split([| ","; ";" |], options))
+                total <- total * 7L + shape (text.Split([| ", "; "," |], 2, options))
+                total <- total * 7L + shape (text.Split([| "b"; "ab" |], 3, options))
+                total <- total * 7L + shape (text.Split(([||]: string[]), options))
+                total <- total * 7L + shape (text.Split([| ""; "-" |], options))
+                total <- total * 7L + shape (text.Split("", options))
+                total <- total * 7L + shape (text.Split(",", 2, options))
+                total <- total * 7L + shape (text.Split([| '-'; ',' |], 2, options))
+                total <- total * 7L + shape (text.Split([| ','; ' ' |], options))
+                total <- total * 7L + shape (text.Split(',', options))
+                total <- total * 7L + shape (text.Split(' ', 2, options))
+            total <- total * 7L + shape (text.Split([| ","; ";" |], 0, none))
+            total <- total * 7L + shape (text.Split([| ","; ";" |], 1, trim))
+            total <- total * 7L + shape (text.Split())
+            let seps = text.ToCharArray() |> Array.filter (fun c -> c = ',' || c = ' ')
+            total <- total * 7L + shape (text.Split(seps, remove))
+        total <- total * 7L + (try shape ("a,b".Split([| "," |], -1, none)) with :? System.ArgumentOutOfRangeException -> 99L)
         total <- total + int64 i
     total
 
@@ -412,13 +434,12 @@ let trimCharsParamsBench (iterations: int) =
 /// `float s` (Double.Parse) on text that is not a number must throw FormatException, and
 /// `Double.TryParse` must return false; the engine relies on both (`try Some (float s) with _ ->
 /// None` in IncrementalLayout's parseAttrFloat; `Double.TryParse(h.TrimEnd('p','x'))` in
-/// Cascade.applyPresentationalAttributes, where `height="100%"` must NOT parse). NOT a sweep row:
-/// the typed leg computes a wrong number today. Its float parse reads a numeric PREFIX (JS
-/// parseFloat): `float ""` returns NaN instead of throwing, and `Double.TryParse "100%"` returns
-/// true with 100. Found by App --engine-diff on react.dev: <svg width="100%" height="100%"> got
-/// height 100px in the VM (the logo 112x100 instead of 112x112, the page 12px shorter).
-/// Add the row with the fix:
-///     render:floatParseInvalidBench	floatParseInvalidBench	100	render
+/// Cascade.applyPresentationalAttributes, where `height="100%"` must NOT parse). Found by App
+/// --engine-diff on react.dev: <svg width="100%" height="100%"> got height 100px in the VM (the
+/// logo 112x100 instead of 112x112, the page 12px shorter), because the parse read a numeric
+/// prefix as JS parseFloat does. Also the NumberStyles: TryParse(s) and Double.Parse(s) accept
+/// thousands separators, `float s` and TryParse(s, NumberStyles.Float, ..) do not (but `float`
+/// drops every '_'); the NaN / Infinity symbols in any case, with a sign.
 let floatParseInvalidBench (iterations: int) =
     let num (s: string) = try Some (float s) with _ -> None
     let mutable total = 0L
@@ -429,16 +450,38 @@ let floatParseInvalidBench (iterations: int) =
             match System.Double.TryParse s with
             | true, v -> total <- total * 11L + 2L + int64 (v * 4.0)
             | _ -> total <- total * 11L + 1L
+        let code (v: float) =
+            if System.Double.IsNaN v then 3L
+            elif v > 1e308 then 4L
+            elif v < -1e308 then 6L
+            elif abs v >= 1e15 then 7L + int64 (v / 1e12)
+            else 8L + int64 (v * 16.0) + (if v = 0.0 && 1.0 / v < 0.0 then 1L else 0L)
+        for s in [ "1,000"; ",5"; "1,"; "1,,5"; "1.5,3"; "1e+"; " - 1"; "-0"; "1."; ".5e-2"; "1E+05"; "0x10"
+                   "nan"; " NaN "; "+Infinity"; "-infinity"; "-NaN"; "Infinityx"; "\u00A0NaN"; "\u00A01"; "(1)"
+                   "1-"; "+-1"; "1 e5"; "00012.5000"; "\t7\r\n"; "1e1000"; "-1e1000"; "1e-400"; "1_000"; "_1"
+                   "0.1"; "0.3"; "2.675"; "123.456"; "1e22"; "1e23"; "9007199254740993"; "0.30000000000000004" ] do
+            total <- total * 13L + (try code (float s) with :? System.FormatException -> 1L)
+            total <- total * 13L + (try code (System.Double.Parse s) with :? System.FormatException -> 1L)
+            total <- total * 13L + (match System.Double.TryParse s with | true, v -> code v | _ -> 2L)
+            total <- total * 13L
+                     + (match System.Double.TryParse(s, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture) with
+                        | true, v -> code v
+                        | _ -> 2L)
+            let mutable parsed = 0.0
+            total <- total * 13L + (if System.Double.TryParse(s, &parsed) then code parsed else 5L + code parsed)
+        // Correctly rounded (the literals are the compiler's own parse).
+        for s, v in [ "0.1", 0.1; "0.3", 0.3; "2.675", 2.675; "1e23", 1e23; "0.30000000000000004", 0.30000000000000004
+                      "123.456", 123.456; "33.333333333333336", 33.333333333333336; "1.5e-10", 1.5e-10; "-7.25E+3", -7250.0 ] do
+            total <- total * 3L + (if float s = v then 1L else 0L) + (if System.Double.Parse s = v then 1L else 0L)
         total <- total + int64 i
     total
 
 /// `Math.Round(x, MidpointRounding.AwayFromZero)` (CssParser.roundByte: rgba alpha and color
-/// channels). NOT a sweep row: the typed leg computes a wrong number today: TypedLower lowers the
-/// two-argument Round as `Math.Round(x, digits)` and the MidpointRounding constant
-/// (AwayFromZero = 1) reaches it as one decimal digit, so 221.85 stays 221.9 and `byte` truncates
-/// it to 221 (.NET 222). Found by App --engine-diff on docs.python.org: rgba(255,255,255,0.7)
-/// gave alpha 178 instead of 179. Add the row with the fix:
-///     render:mathRoundMidpointBench	mathRoundMidpointBench	100	render
+/// channels). TypedLower used to lower the two-argument Round as `Math.Round(x, digits)`, so the
+/// MidpointRounding constant (AwayFromZero = 1) reached it as one decimal digit: 221.85 stayed
+/// 221.9 and `byte` truncated it to 221 (.NET 222). Found by App --engine-diff on
+/// docs.python.org: rgba(255,255,255,0.7) gave alpha 178 instead of 179. Every mode, with and
+/// without digits.
 let mathRoundMidpointBench (iterations: int) =
     let mutable total = 0L
     for i in 1 .. iterations do
@@ -448,5 +491,15 @@ let mathRoundMidpointBench (iterations: int) =
             let digits = System.Math.Round(x, 1)
             total <- total * 7L + int64 (away * 8.0) + int64 (even * 8.0) * 3L + int64 (digits * 8.0) * 5L
             total <- total * 3L + int64 (byte (min 255.0 (max 0.0 away)))
+        for x in [ 2.5; -2.5; 0.5; -0.5; 1.5; 0.49999999999999994; -0.2; 1.005; 2.675; -2.675; 0.125; 1e16 + 2.0; 4503599627370495.5 ] do
+            let f (v: float) =
+                (if abs v >= 1e15 then int64 (v - 4e15) else int64 (v * 1000.0))
+                + (if v = 0.0 && 1.0 / v < 0.0 then 7L else 0L)
+            for mode in [ System.MidpointRounding.ToEven; System.MidpointRounding.AwayFromZero; System.MidpointRounding.ToZero
+                          System.MidpointRounding.ToNegativeInfinity; System.MidpointRounding.ToPositiveInfinity ] do
+                total <- total * 5L + f (System.Math.Round(x, mode))
+                total <- total * 5L + f (System.Math.Round(x, 2, mode))
+            total <- total * 5L + f (System.Math.Round(x, 2)) + f (System.Math.Round x) + f (round x)
+            total <- total * 5L + f (System.Math.Round(x, 1, System.MidpointRounding.AwayFromZero))
         total <- total + int64 i
     total
