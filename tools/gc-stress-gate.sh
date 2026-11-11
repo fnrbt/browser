@@ -38,7 +38,9 @@ POISON="${GC_STRESS_POISON:-1}"
 OUT="${GC_STRESS_OUT:-$(mktemp -d)}"
 if [ -n "${GC_STRESS_NURSERY_KB:-}" ]; then export JS_GC_NURSERY_KB="$GC_STRESS_NURSERY_KB"; fi
 tools/gc-store-lint.sh || exit 2
-run() { systemd-run --user --scope -q -p MemoryMax=8G -p MemorySwapMax=0 timeout "$@"; }
+# Reuse an enclosing heavy.sh scope instead of escaping its cap into a sibling scope.
+# Keep the per-command timeout when heavy.sh detects a nested invocation.
+run() { tools/heavy.sh -t "$1" -m 2 timeout "$@"; }
 app() { run "$1" dotnet run --no-build --project app/App.fsproj -- "${@:2}"; }
 
 # 1. A valid snapshot, built WITHOUT the knob.

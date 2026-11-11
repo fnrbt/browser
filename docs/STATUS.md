@@ -28,14 +28,27 @@ custom equality/hash and repeated-entry .NET-oracle checks passed. Diagnostic co
 less retained managed memory; measurements and ownership evidence are in `docs/ENGINE-CONTINUATION-PLAN.md`.
 The uninstrumented full build compiled all 1,434 functions and published the 15-thunk engine image only after its
 self-test matched the .NET oracle (10 ops). A fresh process restored all 15 thunks and rendered a different fixture:
-16 ops on each engine, zero differences. Temporary probes were removed. Broad queued gates have not been rerun.
+16 ops on each engine, zero differences. Temporary probes were removed. Broad verification results follow.
 The old workaround (delete a stale partial engine snapshot) is only for pre-fix builds.
 
 JS array fix (2026-11-11): invalid constructor lengths and callbacks,
 present-undefined/inherited elements and getter reads, length/index coercion, and Array.from mapper validation.
 Build + runtime snapshot passed; 13 new cases match Node; focused baseline 17 pass, HL 16 pass / 1 existing xfail,
-baseline stress 4096 + poison + verify 17 pass (4 minor collections). No whole-suite baseline change.
+baseline stress 4096 + poison + verify 17 pass (4 minor collections). These were focused checks, not a full gate.
 Details and next steps: `docs/ENGINE-CONTINUATION-PLAN.md`, "Stage 0 verification result".
+
+Regression verification of `3e179a35` (serial, 2 GiB/no swap): **RED; do not integrate queued branches yet**.
+Baseline conformance: 827 pass / 44 xfail / 5 fail; HL: 413 pass / 453 xfail / 5 fail / 5 skipped.
+Both fail `typedarray-iter`, `typedarray-iter-kinds`, `gc-array-iter-kinds`, `array-length-assignment` and
+`array-of-and-concat`. JS runtime stays at 434/436 (only the two known named-write IC counters); CPS passed.
+Stress at both 4096 and 16384: 829 pass / 44 xfail / 3 fail, the same three typed-array cases; JS runtime stays
+at baseline. These gates reset between cases. A separate Node comparison isolates the sparse-array issue:
+after defining a configurable getter at `Array.prototype[1]`, Reflect.deleteProperty returns true but leaves
+the property/descriptor present, corrupting later indexOf/concat results. Node removes it.
+The engine oracle gate passed: sim 312/312, 82 sim comparisons and all seven corpus cases at existing allowlists.
+Gate safety repairs are in the working tree: GC runs reuse heavy.sh rather than escaping into separate 8 GiB
+scopes, and the oracle build uses `-m:1`. Evidence, logs and the logging warning are recorded in
+`docs/ENGINE-CONTINUATION-PLAN.md`, "Regression verification of 3e179a35".
 
 Verification queue, one at a time (see the note on parallel runs at the end of the recipe):
 

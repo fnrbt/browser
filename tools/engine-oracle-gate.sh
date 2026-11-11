@@ -2,7 +2,7 @@
 # The engine oracle gate (docs/ARCHITECTURE-BOUNDARY.md, plan for item 5): documents through the .NET
 # engine and the VM engine, display lists compared (App --engine-diff-batch).
 #
-#   tools/heavy.sh -t 3600 -m 12 tools/engine-oracle-gate.sh
+#   tools/heavy.sh -t 1800 -m 2 tools/engine-oracle-gate.sh
 #
 #   1. builds the app with the VM engine's snapshot (-p:EngineSnapshot=true; minutes when the engine changed);
 #   2. the sim suite's documents (written as cases while it runs, ENGINE_DIFF_DUMP): zero differing ops,
@@ -21,7 +21,7 @@ CORPUS="${ENGINE_CORPUS_DIR:-$HOME/Dev/engine-corpus}"
 OUT="$(mktemp -d /tmp/engine-oracle.XXXXXX)"
 APP="$ROOT/app/bin/Debug/net10.0/App.dll"
 
-dotnet build app/App.fsproj -p:EngineSnapshot=true > "$OUT/build.log" 2>&1 || { echo "engine-oracle: build failed ($OUT/build.log)"; exit 2; }
+dotnet build app/App.fsproj -p:EngineSnapshot=true -m:1 > "$OUT/build.log" 2>&1 || { echo "engine-oracle: build failed ($OUT/build.log)"; exit 2; }
 grep -E "engine-snapshot\]" "$OUT/build.log" | sed 's/^ *//'
 
 ENGINE_DIFF_DUMP="$OUT/sim" dotnet "$APP" --sim-test > "$OUT/sim-test.log" 2>&1

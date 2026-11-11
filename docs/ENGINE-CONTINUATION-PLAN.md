@@ -349,4 +349,54 @@ blocker above without unconditional production collections.
 A fresh app process loaded the published image, restored all 15 thunks and rendered a different paragraph fixture:
 `tools/heavy.sh -t 90 -m 2 dotnet app/bin/Debug/net10.0/App.dll --engine-diff /tmp/compiler-ownership-reload.html 200 100 --summary`.
 The .NET and VM display lists each contained 16 operations, with zero differences (exit 0, 1.89s).
-Temporary measurement/smoke hosts and the reload fixture were removed. No broad gates were rerun.
+Temporary measurement/smoke hosts and the reload fixture were removed. At that point no broad gates had been rerun.
+
+## Regression verification of 3e179a35
+
+All runs were serial, in the background through `tools/heavy.sh`, capped at 2 GiB with swap disabled.
+No Python sweeps, branch integrations or failure-allowlist changes were performed.
+
+| Check | Result |
+| --- | --- |
+| Baseline suspension conformance | 876 total: 827 pass, 44 xfail, 5 fail; exit 1 |
+| HL suspension conformance | 876 total: 413 pass, 453 xfail, 5 fail, 5 skipped; exit 1 |
+| JS runtime | 434/436; only the two known named-write IC counter failures, correct values; exit 1 |
+| CPS | Fresh build and suite passed with `JS_SNAPSHOT_AUTO=0`; exit 0 |
+| GC stress 4096 | 829 pass, 44 xfail, 3 fail; JS runtime 434/436; gate exit 1 |
+| GC stress 16384 | 829 pass, 44 xfail, 3 fail; JS runtime 434/436; gate exit 1 |
+| Engine oracle | Build/self-test passed; sim suite 312/312; 82 sim comparisons and 7 corpus cases passed existing allowlists; exit 0 |
+
+Both ordinary conformance tiers fail the same cases:
+`typedarray-iter`, `typedarray-iter-kinds`, `gc-array-iter-kinds`, `array-length-assignment`, and
+`array-of-and-concat`. Stress gates use `SUSPEND_RESET=1`; only the three typed-array cases fail there.
+Typed-array iterators yield undefined instead of their stored values. The indexed-read path to investigate is
+`ArrayRuntime.itemAt` -> `JsHeap.getByStringInvokingAccessors` -> `baseline_named_get`; that mapping is source
+evidence, not yet a proved root cause.
+
+A separate bounded Node/engine probe isolated the sparse-array behavior without stress: define a configurable
+getter at `Array.prototype[1]`, then call `Reflect.deleteProperty(Array.prototype, '1')`. Both report successful
+deletion, but this engine still reports membership, an own property, and a descriptor; Node reports none.
+For a length-three array containing only element zero, the engine then finds undefined at index one and concat
+materializes that index. Node returns index -1 and preserves the hole. The temporary probe was removed.
+
+The requested runs required two gate-safety repairs:
+
+- `gc-stress-gate.sh` previously launched a sibling systemd scope capped at 8 GiB, escaping the outer cap.
+  Its command runner now uses heavy.sh and preserves per-command timeouts inside an enclosing scope.
+  Both full stress runs exercised this change (including the write-barrier lint).
+- `engine-oracle-gate.sh` now builds with `-m:1`; its usage example uses the tested 2 GiB cap.
+
+The oracle run took 9m48s. While its build was running I edited the usage comment; the shell later emitted
+`rep: command not found` at the build-log display line. The current file contains the correct `grep` command.
+The raw build log independently confirms zero build errors, the 10-op .NET self-test, and snapshot publication;
+the following sim and corpus comparisons ran successfully. This warning was not a comparison failure.
+
+Retained logs:
+
+- 4096 stress: `/tmp/tmp.Z2b5CVV9aq`
+- 16384 stress: `/tmp/tmp.4YReL2yLCr`
+- Engine oracle: `/tmp/engine-oracle.XS0855`
+
+**Next:** fix typed-array indexed reads and configurable indexed-accessor deletion before resuming integrations.
+Keep the existing expectations; make the inherited-index fixture verify cleanup so it cannot silently contaminate
+later cases. Recheck the affected paths on both tiers, then rerun the red conformance/stress gates under the same cap.
