@@ -37,18 +37,18 @@ Build + runtime snapshot passed; 13 new cases match Node; focused baseline 17 pa
 baseline stress 4096 + poison + verify 17 pass (4 minor collections). These were focused checks, not a full gate.
 Details and next steps: `docs/ENGINE-CONTINUATION-PLAN.md`, "Stage 0 verification result".
 
-Regression verification of `3e179a35` (serial, 2 GiB/no swap): **RED; do not integrate queued branches yet**.
-Baseline conformance: 827 pass / 44 xfail / 5 fail; HL: 413 pass / 453 xfail / 5 fail / 5 skipped.
-Both fail `typedarray-iter`, `typedarray-iter-kinds`, `gc-array-iter-kinds`, `array-length-assignment` and
-`array-of-and-concat`. JS runtime stays at 434/436 (only the two known named-write IC counters); CPS passed.
-Stress at both 4096 and 16384: 829 pass / 44 xfail / 3 fail, the same three typed-array cases; JS runtime stays
-at baseline. These gates reset between cases. A separate Node comparison isolates the sparse-array issue:
-after defining a configurable getter at `Array.prototype[1]`, Reflect.deleteProperty returns true but leaves
-the property/descriptor present, corrupting later indexOf/concat results. Node removes it.
-The engine oracle gate passed: sim 312/312, 82 sim comparisons and all seven corpus cases at existing allowlists.
-Gate safety repairs are in the working tree: GC runs reuse heavy.sh rather than escaping into separate 8 GiB
-scopes, and the oracle build uses `-m:1`. Evidence, logs and the logging warning are recorded in
-`docs/ENGINE-CONTINUATION-PLAN.md`, "Regression verification of 3e179a35".
+Typed-array/deletion repair after `2892d5e6` (serial, 2 GiB/no swap): **previously red JS gates now pass**.
+Typed-array iterators use indexed runtime lookup; Reflect.deleteProperty removes configurable accessors
+without invoking them. The inherited-index fixture verifies cleanup and restores descriptors, not just values.
+Baseline conformance: 833 pass / 44 xfail; HL: 419 pass / 453 xfail / 5 skipped; no unexpected failures.
+Stress at both 4096 and 16384: 833 pass / 44 xfail; gates exit 0. JS runtime remains 434/436, with only the
+two known named-write IC counter failures and correct values. Twenty affected contracts match Node.
+No xfail/expectation changes. Direct inherited hasOwnProperty calls still have their existing HL failure.
+Build and the 14-thunk JS runtime snapshot passed; the engine snapshot was explicitly excluded.
+CPS and engine oracle passed on `3e179a35`, not rerun for this repair. Queued branches remain unintegrated.
+Gate safety repairs are committed in `2892d5e6`: GC runs reuse heavy.sh instead of separate 8 GiB scopes,
+and the oracle build uses `-m:1`. Evidence and next steps are in `docs/ENGINE-CONTINUATION-PLAN.md`,
+"Typed-array reads and configurable deletion repair".
 
 Verification queue, one at a time (see the note on parallel runs at the end of the recipe):
 

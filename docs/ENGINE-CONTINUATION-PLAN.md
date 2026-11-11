@@ -397,6 +397,46 @@ Retained logs:
 - 16384 stress: `/tmp/tmp.4YReL2yLCr`
 - Engine oracle: `/tmp/engine-oracle.XS0855`
 
-**Next:** fix typed-array indexed reads and configurable indexed-accessor deletion before resuming integrations.
-Keep the existing expectations; make the inherited-index fixture verify cleanup so it cannot silently contaminate
-later cases. Recheck the affected paths on both tiers, then rerun the red conformance/stress gates under the same cap.
+## Typed-array reads and configurable deletion repair
+
+`JsHeap.getByStringInvokingAccessors` now uses `baseline_indexed_get`: proxy dispatch followed by
+`obj_get_by_val`, with accessor invocation preserved. The previous named-only lookup bypassed typed-array
+indexed storage. Root arguments and the result classification are declared in the JavaScript language pack;
+the shared compiler still treats JavaScript names as opaque.
+
+`reflect_delete_property` now checks own-property flags and configurability, clears dense array slots where
+applicable, and removes dynamic-map or hidden-shape properties without invoking their getters or setters.
+Accessor metadata is cleared on a private shape before its slot is tombstoned. Compilation follows its
+property-flag dependency; symbol keys use the existing runtime dispatch cell.
+
+The inherited-index fixture asserts that deletion removed both ownership and the descriptor, then restores
+the original index and length descriptors (including absence). Restoring length with assignment was caught
+by `builtin-prototype-methods-not-enumerable`: it created an enumerable property on this runtime's prototype.
+The added deletion contract covers inherited versus own accessors, nonconfigurable accessors, numeric keys,
+array holes and unchanged length, and verifies that no accessor runs.
+
+The contract uses `Object.prototype.hasOwnProperty.call`, as the neighboring fixture does. Direct inherited
+`o.hasOwnProperty(...)` still hits the existing HL failure recorded for `keys-undefined-valued` and
+`in-and-hasown-with-accessors`; this repair does not claim to fix it. No xfail or expected-output changes.
+
+Verification of the repair (serial, background, heavy.sh, 2 GiB/no swap):
+
+| Check | Result |
+| --- | --- |
+| Build and JS runtime snapshot | Passed; 14 browser runtime thunks; engine snapshot explicitly excluded |
+| Fixture followed by prototype-enumerability check | 2/2 passed |
+| Baseline suspension conformance | 877 total: 833 pass, 44 xfail, no failures; exit 0 |
+| HL suspension conformance | 877 total: 419 pass, 453 xfail, 5 skipped, no failures; exit 0 |
+| GC stress 4096 | 833 pass / 44 xfail; JS runtime 434/436 with only known IC counter failures; gate exit 0 |
+| GC stress 16384 | 833 pass / 44 xfail; JS runtime 434/436 with only known IC counter failures; gate exit 0 |
+| Node affected-contract oracle | 20 cases, zero mismatches |
+
+Both full conformance runs ended with zero accessor-setter overflow entries. Engine oracle and CPS results
+above are historical verification of `3e179a35`, not reruns of this repair.
+
+Both stress gates passed write-barrier lint and used poisoning plus heap verification. The two runtime
+failures returned the correct values; only their known named-write IC counter bounds failed. Logs:
+`/tmp/tmp.pSX3fWZt2v` (4096), `/tmp/tmp.JyyGB05nt7` (16384). Temporary diagnostic scripts were removed.
+
+**Next:** resume the first queued branch's remaining verification on an updated integration candidate.
+Do not carry historical gate results forward as verification of a new merge.
