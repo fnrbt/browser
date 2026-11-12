@@ -376,6 +376,32 @@ let private testQuoteLangTransitiveHelperCaptures () =
     let result = Js.Compile.Compile.runWithHeapNamed "cps-transitive-helper-captures" fn
     expect (sprintf "QuoteLang: nested callbacks retain helper captures and receiver identity (expected tagged 73, got 0x%X)" result) (result = ((73L <<< 3) ||| 1L))
 
+let private testNestedLateBoxCapture () =
+    for updateAfterCapture, expected in [false, 73L; true, 83L] do
+        let outer, inner = gen "lateBoxOuter", gen "lateBoxInner"
+        let arg, value, callback = gen "lateBoxArg", gen "lateBoxValue", gen "lateBoxCallback"
+        let tagged n = intLit ((n <<< 3) ||| 1L)
+        let finish =
+            if updateAfterCapture then HL.Seq(HL.Set(value, tagged 83L), HL.Return [HL.Var inner])
+            else HL.Return [HL.Var inner]
+        let main =
+            HL.LetRec(
+                [outer, HL.Params.plain [arg], None,
+                    HL.Let([value], tagged 0L,
+                        HL.Seq(HL.Set(value, HL.Var arg),
+                            HL.LetRec(
+                                [inner, HL.Params.plain [], None, HL.Return [HL.Var value]],
+                                finish)))],
+                HL.Let([callback], HL.PlainClosureCall(HL.Var outer, [tagged 73L]),
+                    HL.PlainClosureCall(HL.Var callback, [])))
+        let jit = Js.Program.ensureJitInitialized ()
+        let backend = Js.Asm.Backend.X64Backend() :> Js.Asm.BackendInterface.IBackend
+        let code = Js.Compile.Compile.compileProgramToMachineCode backend jit { HL.Module.Main = main }
+        let fn = System.Runtime.InteropServices.Marshal.GetDelegateForFunctionPointer<Js.Compile.Compile.CompiledFuncWithHeap>(code)
+        let result = Js.Compile.Compile.runWithHeapNamed "cps-nested-late-box-capture" fn
+        expect (sprintf "a returned closure retains nested initialization/update (update=%b)" updateAfterCapture)
+            (result = ((expected <<< 3) ||| 1L))
+
 let runAll () =
     printfn "FunConv tests"
     failures <- 0
@@ -390,6 +416,7 @@ let runAll () =
     testQuoteLangReceiverComesFromRegistration ()
     testUnusedCapturingHelper ()
     testQuoteLangTransitiveHelperCaptures ()
+    testNestedLateBoxCapture ()
     testQuoteLangRejectsUndeclaredReceiver ()
     testQuoteLangRejectsMethodAsFunctionValue ()
     failures

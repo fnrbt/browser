@@ -30,6 +30,13 @@ and an initialized reference retains its identity. The `exception-values` row ma
 with both null and non-null guard inputs, normally and at `JS_GC_STRESS=16384` with
 trap mode (`JS_GC_POISON=2`) and heap verification.
 
+Nested closure boxing repair: a later closure could require a box after an earlier assignment
+had already been rewritten inside a function body. Sequence prefixes now share the tail's
+box, and bodies with nested functions bypass the expression-only closure fast path.
+Executable regressions cover both captured initialization and a later update; `test-cps`
+passes. Closure validation reports the statement and function rather than repeatedly printing
+enclosing IR trees, which previously exhausted the capped diagnostic process.
+
 Snapshot publication repair: previously the build warned and touched
 the output after failure, and engine initialization published a base image before the engine entry was ready.
 All three producers now use `Js.Program.buildRuntimeSnapshotAtomically`: cold staging, on-disk key/structure/required
