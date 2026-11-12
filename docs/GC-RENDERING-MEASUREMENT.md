@@ -390,6 +390,22 @@ an old array). On the verifier-only commit (98a68ea8) under promotion it fails w
 | Inline caches | Cached inherited values: a nursery collection empties a cache that holds a young one | `holdsYoung` in the collector |
 | Snapshot / runtime image | Captured after a full collection: no young objects, no dirty card | |
 
+### Reference-preserving 32-bit conversions
+
+The raw-integer analysis must propagate reference use through both `(x << 32) >> 32`
+and `(x << 32) >>> 32` in 64-bit LowIR. The conversion result preserves the reference's
+low 32 bits; the left-shifted intermediate does not. Propagation therefore connects
+the result directly to the original input, not to that intermediate. Integer-only
+uses and unrelated shifts remain raw.
+
+This omission surfaced in `proxy_prepare_set_call`: target and handler loads were
+recognized references but excluded from the final bitmap as raw integers. Collection
+while allocating the call package left stale arguments for the style setter.
+The signed and unsigned regressions in `LowCodeGenGcBitmapTests.fs` force collection,
+then compare the converted reference against a separately rooted original before
+reading its payload. Both pass, as does the full `test-cps` run. Production lifecycle
+revalidation is tracked separately in `docs/STATUS.md`.
+
 ### Other places that assumed a two-space heap
 
 Found and fixed, each with the case that showed it:

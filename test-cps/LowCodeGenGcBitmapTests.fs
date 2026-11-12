@@ -179,6 +179,60 @@ let private testLiveRegisterRoot () =
     require (run.Diag.MaxRootSlots = 1) (sprintf "%s: expected exactly one live root, max=%d" name run.Diag.MaxRootSlots)
     require (run.Diag.MaxBitmapWords = 1) (sprintf "%s: expected one bitmap word, max=%d" name run.Diag.MaxBitmapWords)
     printOk name run
+// A value loaded from a proxy-like object is only used after collection by
+// narrowing it to a 32-bit slot, as in proxy_prepare_set_call.
+let private test32CastRootAcrossCollection name rightShift =
+    let readAndCompare =
+        LetPrim(10, LowOp (ICmp(W64, Eq)), [Vreg 8; Vreg 0],
+            CaseRawBool(Vreg 10,
+                LetHeapLoad(9, W32, Vreg 8, 8L, Return(Vreg 9)),
+                Return(Lit (smi -1L))))
+    let main =
+        LetJsNewArray(0, [Lit (smi 41L)],
+            LetJsNewArray(1, [Vreg 0],
+                LetPrim(2, LowBuiltin "heap_abs_from_ref", [Vreg 1],
+                    LetPtrAdd(3, Vreg 2, Lit 8L,
+                        LetLoad(4, W32, Vreg 3,
+                            setAllocEndToCurrent
+                                (LetJsNewArray(5, [Lit 3L],
+                                    LetPrim(6, LowOp (IShl W64), [Vreg 4; Lit 32L],
+                                        LetPrim(7, LowOp (rightShift W64), [Vreg 6; Lit 32L],
+                                            HeapStore(W32, Vreg 5, 8L, Vreg 7,
+                                                LetHeapLoad(8, W32, Vreg 5, 8L,
+                                                    readAndCompare)))))))))))
+    let raw = Js.IR.LowCodeGen.rawIntegerVRegsForTesting 0 main
+    require (not (Set.contains 4 raw)) (sprintf "%s: loaded reference must not be raw" name)
+    require (Set.contains 6 raw) (sprintf "%s: shifted intermediate must remain raw" name)
+    let run = runLow name main
+    requireEq name (smi 41L) run.Result
+    requireGc name run
+    printOk name run
+
+let private testSigned32CastIntegerControls () =
+    let classify rightShift amount useResult =
+        let body =
+            LetLoad(0, W32, Lit 0L,
+                LetPrim(1, LowOp (IShl W64), [Vreg 0; Lit 32L],
+                    LetPrim(2, LowOp (rightShift W64), [Vreg 1; Lit amount],
+                        useResult)))
+        Js.IR.LowCodeGen.rawIntegerVRegsForTesting 0 body
+    let integerOnly =
+        classify IShr 32L (LetPrim(3, LowOp (ICmp(W64, Lt)), [Vreg 2; Lit 100L], Return(Lit 0L)))
+    require (Set.contains 0 integerOnly && Set.contains 1 integerOnly && Set.contains 2 integerOnly)
+        "a signed cast used only as an integer must remain raw"
+    let ordinaryShift = classify IShrU 31L (Store(W32, Lit 0L, Vreg 2, Return(Lit 0L)))
+    require (Set.contains 0 ordinaryShift && Set.contains 1 ordinaryShift)
+        "an unrelated shift must not make its input or intermediate a root"
+    let rebound =
+        LetLoad(0, W32, Lit 0L,
+            LetPrim(1, LowOp (IShl W64), [Vreg 0; Lit 32L],
+                LetAtom(1, Lit 0L,
+                    LetPrim(2, LowOp (IShr W64), [Vreg 1; Lit 32L],
+                        Store(W32, Lit 0L, Vreg 2, Return(Lit 0L))))))
+    let reboundRaw = Js.IR.LowCodeGen.rawIntegerVRegsForTesting 0 rebound
+    require (Set.contains 0 reboundRaw) "a rebound shift temporary must not connect unrelated values"
+    printfn "  [gc-bitmap] %-34s ok" "signed32-cast-integer-controls"
+
 
 let private testDeadValueNotRooted () =
     let name = "dead-value-not-rooted"
@@ -744,6 +798,9 @@ let runAll () =
     try
         testEmptyRootFrame ()
         testLiveRegisterRoot ()
+        test32CastRootAcrossCollection "signed32-cast-root-across-gc" IShr
+        test32CastRootAcrossCollection "unsigned32-cast-root-across-gc" IShrU
+        testSigned32CastIntegerControls ()
         testDeadValueNotRooted ()
         testMultiwordStackBitmap ()
         testMayGcBuiltinCall ()
