@@ -133,27 +133,25 @@ let extractText (root: DomNode) (norm: NormalizedSelection) : string =
     let endOrd = Map.tryFind norm.End.NodeId order |> Option.defaultValue -1
     let sb = System.Text.StringBuilder()
     let rec walk (node: DomNode) =
-        match Map.tryFind node.id order with
-        | Some nodeOrd when nodeOrd >= startOrd && nodeOrd <= endOrd ->
-            match node.kind with
-            | TextNode text ->
+        match node.kind with
+        | TextNode text ->
+            match Map.tryFind node.id order with
+            | Some nodeOrd when nodeOrd >= startOrd && nodeOrd <= endOrd ->
                 if node.id = norm.Start.NodeId && node.id = norm.End.NodeId then
                     let s = max 0 norm.Start.CharOffset
                     let e = min text.Length norm.End.CharOffset
-                    if s < e then sb.Append(text.[s..e-1]) |> ignore
+                    if s < e then sb.Append(text.Substring(s, e - s)) |> ignore
                 elif node.id = norm.Start.NodeId then
                     let s = max 0 norm.Start.CharOffset
-                    if s < text.Length then sb.Append(text.[s..]) |> ignore
+                    if s < text.Length then sb.Append(text.Substring(s)) |> ignore
                 elif node.id = norm.End.NodeId then
                     let e = min text.Length norm.End.CharOffset
-                    if e > 0 then sb.Append(text.[..e-1]) |> ignore
-                else
-                    sb.Append(text) |> ignore
-            | ElementNode _ ->
-                for child in node.children do
-                    walk child
-            | CommentNode _ -> ()
-        | _ -> ()
+                    if e > 0 then sb.Append(text.Substring(0, e)) |> ignore
+                else sb.Append(text) |> ignore
+            | _ -> ()
+        | ElementNode _ ->
+            for child in node.children do walk child
+        | CommentNode _ -> ()
     walk root
     sb.ToString()
 

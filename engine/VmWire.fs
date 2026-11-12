@@ -73,6 +73,69 @@ let readBool (reader: Reader) =
     | 0 -> false
     | 1 -> true
     | _ -> failwith "Invalid wire boolean"
+type InputEvent =
+    | PointerMove of float * float
+    | PointerDown of float * float
+    | PointerUp of float * float
+    | PointerLeave
+    | Blur
+    | KeyDown of string * bool * bool
+    | CopySelection
+    | LinkAt of float * float
+
+type InputResult = {
+    Handled: bool
+    LayoutDirty: bool
+    PaintDirty: bool
+    HoveredLink: string
+    Navigate: string option
+    ScrollY: float option
+    Clipboard: string option
+}
+
+let writeInputEvent (w: Writer) event =
+    match event with
+    | PointerMove (x, y) -> w.Byte 0; writeFloat w x; writeFloat w y
+    | PointerDown (x, y) -> w.Byte 1; writeFloat w x; writeFloat w y
+    | PointerUp (x, y) -> w.Byte 2; writeFloat w x; writeFloat w y
+    | PointerLeave -> w.Byte 3
+    | Blur -> w.Byte 4
+    | KeyDown (key, shift, ctrl) -> w.Byte 5; writeString w key; writeBool w shift; writeBool w ctrl
+    | CopySelection -> w.Byte 6
+    | LinkAt (x, y) -> w.Byte 7; writeFloat w x; writeFloat w y
+
+let readInputEvent (r: Reader) =
+    match byteFrom r with
+    | 0 -> PointerMove (readFloat r, readFloat r)
+    | 1 -> PointerDown (readFloat r, readFloat r)
+    | 2 -> PointerUp (readFloat r, readFloat r)
+    | 3 -> PointerLeave
+    | 4 -> Blur
+    | 5 -> KeyDown (readString r, readBool r, readBool r)
+    | 6 -> CopySelection
+    | 7 -> LinkAt (readFloat r, readFloat r)
+    | _ -> failwith "Invalid input event"
+
+let writeInputResult w (r: InputResult) =
+    writeBool w r.Handled
+    writeBool w r.LayoutDirty
+    writeBool w r.PaintDirty
+    writeString w r.HoveredLink
+    match r.Navigate with None -> writeBool w false | Some s -> writeBool w true; writeString w s
+    match r.ScrollY with None -> writeBool w false | Some y -> writeBool w true; writeFloat w y
+    match r.Clipboard with None -> writeBool w false | Some s -> writeBool w true; writeString w s
+
+let readInputResult r : InputResult =
+    let handled = readBool r
+    let layout = readBool r
+    let paint = readBool r
+    let link = readString r
+    let navigate = if readBool r then Some (readString r) else None
+    let scroll = if readBool r then Some (readFloat r) else None
+    let clipboard = if readBool r then Some (readString r) else None
+    { Handled = handled; LayoutDirty = layout; PaintDirty = paint; HoveredLink = link
+      Navigate = navigate; ScrollY = scroll; Clipboard = clipboard }
+
 
 let private writeList writer writeValue values =
     writeInt writer (List.length values)

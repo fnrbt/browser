@@ -562,6 +562,8 @@ type BrowserState = {
     mutable UILayout: LayoutNode option
     mutable LastUiHover: (bool -> unit) option
     mutable LastMouse: float * float
+    mutable VmPointerDown: bool
+    mutable VmPointerInside: bool
     mutable Callbacks: ChromeCallbacks
     // Keyboard modifier state
     mutable ShiftDown: bool
@@ -606,6 +608,8 @@ let private createBrowserState width height =
         UILayout = None
         LastUiHover = None
         LastMouse = (0.0, 0.0)
+        VmPointerDown = false
+        VmPointerInside = false
         Callbacks = defaultCallbacks
         ShiftDown = false
         CtrlDown = false
@@ -1167,6 +1171,9 @@ let private loadContent (state: BrowserState) (baseUrl: string) (html: string) =
 /// The VM owns the live DOM, stylesheet, and layout; the shell keeps only source
 /// bytes, opaque document ownership, and decoded display commands.
 let private loadDocumentContent (state: BrowserState) (baseUrl: string) (html: string) =
+    state.VmPointerDown <- false
+    state.VmPointerInside <- false
+    state.HoveredLink.Value <- ""
     if not App.EngineVm.isRequested then loadContent state baseUrl html
     else
         match App.EngineVm.tryOpenDocument(baseUrl, html) with
@@ -1218,6 +1225,9 @@ let private loadDocumentContent (state: BrowserState) (baseUrl: string) (html: s
 
 let private loadPdfContent (state: BrowserState) (url: string) (bytes: byte[]) =
     let tab = getActiveTab state
+    state.VmPointerDown <- false
+    state.VmPointerInside <- false
+    state.HoveredLink.Value <- ""
     match tab.VmDocument with
     | Some document ->
         tab.VmDocument <- None
@@ -1868,25 +1878,74 @@ let private dispatchFocusChangeToJs (state: BrowserState) (nextFocus: Browser.Mu
             BrowserDomBridge.dispatchFocusChangeToJs bridge tab.FocusedHandle nextFocus (fun () ->
                 tab.ContentDirty <- true)
 
+
+/// The VM receives viewport CSS coordinates. It owns hit testing, interaction
+/// state and selection; only the resulting shell effects cross this boundary.
+let private sendVmInput (state: BrowserState) (tab: TabState) (input: Browser.VmWire.InputEvent) =
+    match tab.VmDocument with
+    | None -> false
+    | Some document ->
+        let zoom = state.ZoomLevel
+        let width = state.Width
+        let height = state.Height - int Chrome.chromeHeight
+        let view = width, height, zoom, tab.ContentScrollX.Peek(), tab.ContentScrollY.Peek()
+        if tab.VmView <> Some view || tab.ContentDirty || tab.ContentRepaintDirty then
+            updateContent state width height
+        let result = document.Input input
+        if result.LayoutDirty then tab.ContentDirty <- true
+        elif result.PaintDirty then markContentRepaintDirty tab
+        state.HoveredLink.Value <- result.HoveredLink
+        result.Clipboard |> Option.iter App.Shell.TextField.clipboardSet
+        result.ScrollY |> Option.iter (fun y ->
+            let viewport = float height
+            let maxOffset = max 0.0 (tab.ContentHeight * zoom - viewport)
+            tab.ContentScrollY.Value <- max 0.0 (min maxOffset (y * zoom)))
+        result.Navigate |> Option.iter (fun url ->
+            state.HoveredLink.Value <- ""
+            navigateRef state url)
+        result.Handled || result.Navigate.IsSome
+
+let private vmContentPoint (state: BrowserState) (x: float) (y: float) =
+    x / state.ZoomLevel, (y - Chrome.chromeHeight) / state.ZoomLevel
+
+/// A synthetic content click uses the same VM down/up lifecycle as the window.
+let private vmClickContentAt (state: BrowserState) (x: float) (y: float) =
+    let tab = getActiveTab state
+    let px, py = x / state.ZoomLevel, y / state.ZoomLevel
+    ignore (sendVmInput state tab (Browser.VmWire.PointerDown(px, py)))
+    sendVmInput state tab (Browser.VmWire.PointerUp(px, py))
+
 let private pressKeyInPage (state: BrowserState) (key: string) : bool =
     let tab = getActiveTab state
-    // Tab key: cycle focus through focusable elements
-    if key = "Tab" then
-        let focusables = collectFocusableNodes state
-        match Browser.InteractionService.nextFocusTarget state.ShiftDown (Browser.SelectionService.focusedEditableId ()) focusables with
-        | Some nextNode ->
-            dispatchFocusChangeToJs state (Some nextNode)
-            if Browser.FormDomService.isTextInputNode nextNode then
-                Browser.SelectionService.setEditFocus nextNode.id
-            else
-                Browser.SelectionService.clearEditFocus ()
-            true
-        | None -> false
-    else
-    let keyDownAllowed = defaultArg (dispatchKeyToJs state "keydown" key state.CtrlDown state.ShiftDown) true
-    let edited = if keyDownAllowed then applyTextInputEdit state key else false
-    ignore (dispatchKeyToJs state "keyup" key state.CtrlDown state.ShiftDown)
-    keyDownAllowed || edited || tab.PageJsBridge.IsSome || Browser.SelectionService.hasEditFocus ()
+    match tab.VmDocument with
+    | Some _ ->
+        // Control clients can name modifiers; real key events use the tracked state.
+        let vmKey, shift, ctrl =
+            if key = "Shift+Tab" then "Tab", true, state.CtrlDown
+            elif key.Equals("Ctrl+c", StringComparison.OrdinalIgnoreCase) then "c", state.ShiftDown, true
+            else key, state.ShiftDown, state.CtrlDown
+        if ctrl && vmKey.Equals("c", StringComparison.OrdinalIgnoreCase) then
+            sendVmInput state tab Browser.VmWire.CopySelection
+        else
+            sendVmInput state tab (Browser.VmWire.KeyDown(vmKey, shift, ctrl))
+    | None ->
+        // Tab key: cycle focus through focusable elements
+        if key = "Tab" then
+            let focusables = collectFocusableNodes state
+            match Browser.InteractionService.nextFocusTarget state.ShiftDown (Browser.SelectionService.focusedEditableId ()) focusables with
+            | Some nextNode ->
+                dispatchFocusChangeToJs state (Some nextNode)
+                if Browser.FormDomService.isTextInputNode nextNode then
+                    Browser.SelectionService.setEditFocus nextNode.id
+                else
+                    Browser.SelectionService.clearEditFocus ()
+                true
+            | None -> false
+        else
+            let keyDownAllowed = defaultArg (dispatchKeyToJs state "keydown" key state.CtrlDown state.ShiftDown) true
+            let edited = if keyDownAllowed then applyTextInputEdit state key else false
+            ignore (dispatchKeyToJs state "keyup" key state.CtrlDown state.ShiftDown)
+            keyDownAllowed || edited || tab.PageJsBridge.IsSome || Browser.SelectionService.hasEditFocus ()
 
 /// Build tab list for chrome from current tabs map
 let private buildChromeTabList (state: BrowserState) : TabInfo list =
@@ -2199,8 +2258,8 @@ do submitFormRef <- submitForm
 do resetFormRef <- resetForm
 do navigateRef <- navigate
 
-/// Click content at viewport coordinates (x, y). Returns true if a link was followed.
-let private clickContentAt (state: BrowserState) (x: float) (y: float) : bool =
+/// Legacy managed layout click path, preserving the .NET/script fallback.
+let private clickManagedContentAt (state: BrowserState) (x: float) (y: float) : bool =
     let tab = getActiveTab state
     let scrollY = tab.ContentScrollY.Peek()
     match tab.LayoutRoot with
@@ -2296,6 +2355,11 @@ let private clickContentAt (state: BrowserState) (x: float) (y: float) : bool =
         | None -> false
     | None -> false
 
+/// Content-only coordinates in physical pixels (the control and headless convention).
+let private clickContentAt (state: BrowserState) (x: float) (y: float) : bool =
+    if (getActiveTab state).VmDocument.IsSome then vmClickContentAt state x y
+    else clickManagedContentAt state x y
+
 /// Go back in history
 let private goBack (state: BrowserState) () =
     let tab = getActiveTab state
@@ -2339,6 +2403,13 @@ let private switchToTab (state: BrowserState) (newTabId: int) =
     if newTabId <> state.ActiveTabId && Map.containsKey newTabId state.Tabs then
         // Save current tab's bridge state
         let curTab = getActiveTab state
+        if curTab.VmDocument.IsSome then
+            if state.VmPointerDown then
+                ignore (sendVmInput state curTab (Browser.VmWire.PointerUp(-1.0, -1.0)))
+            ignore (sendVmInput state curTab Browser.VmWire.PointerLeave)
+        state.VmPointerDown <- false
+        state.VmPointerInside <- false
+        state.HoveredLink.Value <- ""
         curTab.BridgeState <- BrowserDomBridge.saveBridgeState()
         // Switch
         state.ActiveTabId <- newTabId
@@ -2385,6 +2456,9 @@ let private closeTab (state: BrowserState) (tabId: int) =
             tab.VmDocument <- None
         | None -> ()
         state.Tabs <- Map.remove tabId state.Tabs
+        state.VmPointerDown <- false
+        state.VmPointerInside <- false
+        state.HoveredLink.Value <- ""
         if state.ActiveTabId = tabId then
             // Switch to an adjacent tab
             let remaining = state.Tabs |> Map.toList |> List.map fst
@@ -2875,27 +2949,52 @@ let private handleInput (state: BrowserState) (window: IWindow) (ev: InputEvent)
         elif Chrome.pointerDown state.Chrome x y then uiHandled <- true
         if inContent x y && not hasPdf then
             Focus.clear()
-            if not uiHandled then
-                ignore (clickContentAt state x (y - chromeH))
+            let currentTab = getActiveTab state
+            if uiHandled then
+                if currentTab.VmDocument.IsSome then
+                    ignore (sendVmInput state currentTab Browser.VmWire.Blur)
+                    state.VmPointerDown <- false
+                    state.VmPointerInside <- false
+            else
+                match currentTab.VmDocument with
+                | Some _ ->
+                    Chrome.blur state.Chrome
+                    let px, py = vmContentPoint state x y
+                    state.VmPointerDown <- true
+                    state.VmPointerInside <- true
+                    ignore (sendVmInput state currentTab (Browser.VmWire.PointerDown(px, py)))
+                | None ->
+                    ignore (clickContentAt state x (y - chromeH))
         else
-            Browser.SelectionService.clearSelection()
-            Browser.SelectionService.clearEditFocus()
-            dispatchFocusChangeToJs state None
+            let currentTab = getActiveTab state
+            if currentTab.VmDocument.IsSome then
+                ignore (sendVmInput state currentTab Browser.VmWire.Blur)
+                state.VmPointerDown <- false
+                state.VmPointerInside <- false
+            else
+                Browser.SelectionService.clearSelection()
+                Browser.SelectionService.clearEditFocus()
+                dispatchFocusChangeToJs state None
         window.RequestRedraw()
 
     // Right-click — context menu
     | MouseButton(2, true, x, y) ->
         state.LastMouse <- (x, y)
         if inContent x y && not hasPdf then
-            let scrollY = tab.ContentScrollY.Peek()
-            let contentY = y - chromeH + scrollY
             let linkHref =
-                match tab.LayoutRoot with
-                | Some layoutRoot ->
-                    match Browser.InteractiveService.hitTest x contentY layoutRoot 0.0 0.0 with
-                    | Some nodeId -> findLinkHref nodeId
+                match tab.VmDocument with
+                | Some _ ->
+                    let px, py = vmContentPoint state x y
+                    ignore (sendVmInput state tab (Browser.VmWire.LinkAt(px, py)))
+                    if state.HoveredLink.Value = "" then None else Some state.HoveredLink.Value
+                | None ->
+                    let contentY = y - chromeH + tab.ContentScrollY.Peek()
+                    match tab.LayoutRoot with
+                    | Some layoutRoot ->
+                        match Browser.InteractiveService.hitTest x contentY layoutRoot 0.0 0.0 with
+                        | Some nodeId -> findLinkHref nodeId
+                        | None -> None
                     | None -> None
-                | None -> None
             openContextMenu state x y linkHref
         else
             // Context menu in chrome area — just basic nav
@@ -2911,6 +3010,14 @@ let private handleInput (state: BrowserState) (window: IWindow) (ev: InputEvent)
             | None -> ()
         | None -> ()
         Chrome.pointerUp state.Chrome x y
+        if state.VmPointerDown then
+            state.VmPointerDown <- false
+            if tab.VmDocument.IsSome then
+                let px, py = vmContentPoint state x y
+                ignore (sendVmInput state tab (Browser.VmWire.PointerUp(px, py)))
+                if not (inContent x y) then
+                    state.VmPointerInside <- false
+                    ignore (sendVmInput state tab Browser.VmWire.PointerLeave)
         window.RequestRedraw()
 
     | MouseMove(x, y) ->
@@ -2926,7 +3033,19 @@ let private handleInput (state: BrowserState) (window: IWindow) (ev: InputEvent)
             | None -> ()
         | None -> ()
         Chrome.pointerMove state.Chrome x y
-        if inContent x y && not hasPdf then
+        if tab.VmDocument.IsSome then
+            if inContent x y && not hasPdf then
+                let px, py = vmContentPoint state x y
+                state.VmPointerInside <- true
+                ignore (sendVmInput state tab (Browser.VmWire.PointerMove(px, py)))
+            elif state.VmPointerDown then
+                let px, py = vmContentPoint state x y
+                ignore (sendVmInput state tab (Browser.VmWire.PointerMove(px, py)))
+                state.VmPointerInside <- false
+            elif state.VmPointerInside then
+                state.VmPointerInside <- false
+                ignore (sendVmInput state tab Browser.VmWire.PointerLeave)
+        elif inContent x y && not hasPdf then
             let scrollY = tab.ContentScrollY.Peek()
             match tab.LayoutRoot, tab.DomRoot with
             | Some layoutRoot, Some domRoot ->
@@ -2963,7 +3082,11 @@ let private handleInput (state: BrowserState) (window: IWindow) (ev: InputEvent)
         state.LastUiHover <- None
         Chrome.pointerMove state.Chrome -1.0 -1.0
         state.HoveredLink.Value <- ""
-        if not hasPdf then
+        if tab.VmDocument.IsSome then
+            state.VmPointerInside <- false
+            ignore (sendVmInput state tab Browser.VmWire.PointerLeave)
+            window.RequestRedraw()
+        elif not hasPdf then
             let prevStyles = snapshotTransitionStyles tab.LayoutBoxMap
             match tab.LayoutRoot, tab.DomRoot with
             | Some layoutRoot, Some domRoot ->
@@ -2977,6 +3100,7 @@ let private handleInput (state: BrowserState) (window: IWindow) (ev: InputEvent)
 
     | MouseScroll(_dx, dy) ->
         let (mx, my) = state.LastMouse
+        let oldScroll = tab.ContentScrollY.Peek()
         match state.UILayout with
         | Some root ->
             match scrollHitTestAll root mx my with
@@ -2985,6 +3109,9 @@ let private handleInput (state: BrowserState) (window: IWindow) (ev: InputEvent)
             | None -> ()
         | None when not hasPdf -> scrollBy (dy * 60.0)
         | None -> ()
+        if tab.VmDocument.IsSome && tab.ContentScrollY.Peek() <> oldScroll && inContent mx my then
+            let px, py = vmContentPoint state mx my
+            ignore (sendVmInput state tab (Browser.VmWire.PointerMove(px, py)))
         window.RequestRedraw()
 
     | Close ->
@@ -3013,6 +3140,10 @@ let private handleInput (state: BrowserState) (window: IWindow) (ev: InputEvent)
         // Ctrl+L — focus URL bar
         if state.CtrlDown && keycode = 46 (* l *) then
             Focus.clear()
+            if tab.VmDocument.IsSome then
+                ignore (sendVmInput state tab Browser.VmWire.Blur)
+                state.VmPointerDown <- false
+                state.VmPointerInside <- false
             Chrome.focusUrlBar state.Chrome
             globalHandled <- true
         // Ctrl+T — new tab
@@ -3076,9 +3207,32 @@ let private handleInput (state: BrowserState) (window: IWindow) (ev: InputEvent)
                     | None -> false
                 | None -> false
 
-        if widgetHandled then
+        let shellFocused =
+            Chrome.urlBarFocused state.Chrome
+            || state.ContextMenu.IsSome
+            || (state.Settings |> Option.exists (fun settings -> settings.IsOpen.Peek()))
+        if widgetHandled || (tab.VmDocument.IsSome && shellFocused) then
             window.RequestRedraw()
         elif hasPdf then
+            window.RequestRedraw()
+        elif tab.VmDocument.IsSome && not (state.CtrlDown && (keycode = 21 || keycode = 20 || keycode = 19)) then
+            let handled =
+                match domKeyName keycode state.ShiftDown with
+                | Some key -> pressKeyInPage state key
+                | None -> false
+            if not handled && not state.CtrlDown then
+                let viewportH = float state.Height - chromeH
+                match keycode with
+                | 111 -> scrollBy -40.0
+                | 116 -> scrollBy 40.0
+                | 112 -> scrollBy (-viewportH * 0.9)
+                | 117 -> scrollBy (viewportH * 0.9)
+                | 65 -> scrollBy (if state.ShiftDown then -viewportH * 0.9 else viewportH * 0.9)
+                | 110 -> tab.ContentScrollY.Value <- 0.0
+                | 115 ->
+                    let maxOffset = max 0.0 (tab.ContentHeight * state.ZoomLevel - viewportH)
+                    tab.ContentScrollY.Value <- maxOffset
+                | _ -> ()
             window.RequestRedraw()
         else
             let keyDefaultAllowed =
@@ -3146,7 +3300,7 @@ let private handleInput (state: BrowserState) (window: IWindow) (ev: InputEvent)
             | _ -> false
         let keyUpShift = state.ShiftDown && not releasedShift
         let keyUpCtrl = state.CtrlDown && not releasedCtrl
-        if not hasPdf then
+        if not hasPdf && tab.VmDocument.IsNone then
             match domKeyName keycode keyUpShift with
             | Some key ->
                 let _ = dispatchKeyToJs state "keyup" key keyUpCtrl keyUpShift
@@ -4023,14 +4177,26 @@ let run (argv: string array) =
     controlServer.KeyPressHandler <- Some (fun key ->
         let contentH = state.Height - int Chrome.chromeHeight
         let tab = getActiveTab state
-        let keyDownAllowed = defaultArg (dispatchKeyToJs state "keydown" key state.CtrlDown state.ShiftDown) true
-        let edited = if keyDownAllowed then applyTextInputEdit state key else false
-        ignore (dispatchKeyToJs state "keyup" key state.CtrlDown state.ShiftDown)
-        let handled = keyDownAllowed || edited || tab.PageJsBridge.IsSome || Browser.SelectionService.hasEditFocus ()
+        let handled =
+            if tab.VmDocument.IsSome then pressKeyInPage state key
+            else
+                let keyDownAllowed = defaultArg (dispatchKeyToJs state "keydown" key state.CtrlDown state.ShiftDown) true
+                let edited = if keyDownAllowed then applyTextInputEdit state key else false
+                ignore (dispatchKeyToJs state "keyup" key state.CtrlDown state.ShiftDown)
+                keyDownAllowed || edited || tab.PageJsBridge.IsSome || Browser.SelectionService.hasEditFocus ()
         if tab.ContentDirty then updateContent state state.Width contentH
         elif tab.ContentRepaintDirty then paintExistingLayout state contentH
         window.RequestRedraw()
         handled)
+    controlServer.PointerHandler <- Some (fun (cmdId, x, y) ->
+        let event =
+            match cmdId with
+            | 14 -> MouseMove(x, y)
+            | 15 -> MouseButton(0, true, x, y)
+            | 16 -> MouseButton(0, false, x, y)
+            | 17 -> MouseLeave
+            | _ -> invalidArg "cmdId" "Unknown pointer control command"
+        handleInput state window event)
     controlServer.OnCommandReceived <- Some (fun () -> window.RequestRedraw())
     controlServer.Start()
 

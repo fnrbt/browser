@@ -68,6 +68,19 @@ Headed screenshots verified decoded images, fonts, iframe content, zoom/media-qu
 scrolling and VM → .NET script fallback → VM navigation. The browser subsequently stopped at
 its one-hour deadline; no verification failed.
 
+VM-owned interaction now extends that static-document path: hit testing, hover/active ancestors,
+focus traversal, text selection/copy, link activation and fragment scrolling remain in the VM.
+The shell exchanges input/results through byte chains, without a managed DOM/layout mirror.
+The app build, typed-front-end check, fresh image/.NET self-test and expanded lifecycle gate pass;
+the lifecycle gate also passes `JS_GC_STRESS=16384 JS_GC_POISON=2 JS_GC_VERIFY=1`.
+Headed screenshots verify hover, focus, drag selection without navigation, fragment scrolling,
+fixed-link navigation and zoom-adjusted pointer navigation. The browser was left running under
+a one-hour deadline. Compilation remains serial at 2 GiB/no swap; image production now uses
+`DOTNET_GCHeapHardLimit=0x50000000` inside that cap. Broader suites were not rerun for this slice.
+Details and evidence: `ENGINE-CONTINUATION-PLAN.md`, “VM-owned interaction”.
+Next is same-world JS/direct VM DOM access; script-bearing pages still use explicit .NET fallback.
+The shared cascade's ignored custom `transform-origin` is an existing renderer limitation.
+
 New shared-host finding: HTTP images with `Cache-Control: no-store` render as placeholders in
 both VM and .NET paths. `HttpFetch.fetchToFile` returns a cache path that was not populated.
 Cacheable HTTP images render correctly through the VM host. This transport defect remains open.

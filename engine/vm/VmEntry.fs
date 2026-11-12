@@ -312,13 +312,19 @@ module private DocumentRuntime =
         html, body
 
     let frame (doc: VmDocument.Document) width height scale scrollX scrollY =
-        if doc.LastScale <> scale || doc.AwaitingResources then doc.Cache <- Map.empty
+        let invalidated = doc.LastScale <> scale || doc.AwaitingResources
+        if invalidated then doc.Cache <- Map.empty
         doc.LastScale <- scale
         pending <- false
         install doc.Iframes
         ImageSource.setDevicePixelRatio scale
-        Paint.setViewportPaintContext scrollX scrollY width height
-        let root = VmDocument.layout doc width height
+        let root =
+            match doc.Layout with
+            | Some previous when not invalidated && width = doc.ViewWidth && height = doc.ViewHeight && not doc.Root.subtreeDirty -> previous
+            | _ -> VmDocument.layout doc width height
+        doc.Layout <- Some root
+        doc.ViewWidth <- width; doc.ViewHeight <- height
+        doc.ScrollX <- scrollX; doc.ScrollY <- scrollY
         let html, body = canvasBox root
         let background =
             match html.style.BackgroundColor with
@@ -340,7 +346,33 @@ module private DocumentRuntime =
                 | _ -> []
             | None -> []
         let w, h = extent root
-        let ops = bgOps @ Paint.paint root
+        // The persistent selection and DOM live in the traced document root.
+        // Paint's legacy globals are borrowed only for this synchronous call.
+        let oldSelection = Browser.Selection.currentSelection
+        let oldRoot = Browser.Selection.domRoot
+        let oldEditable = Browser.Selection.focusedEditableId
+        let oldScroll = Paint.scrollState
+        let oldViewport = Paint.viewportPaintContext
+        let oldTextNodes = Paint.selectionTextNodes
+        let oldTextOffsets = Paint.selectionTextOffsets
+        let ops =
+            try
+                Browser.Selection.currentSelection <- doc.Selection
+                Browser.Selection.domRoot <- Some doc.Root
+                Browser.Selection.focusedEditableId <- None
+                Paint.scrollState <- Map.empty
+                Paint.setViewportPaintContext scrollX scrollY width height
+                Paint.selectionTextNodes <- Some doc.Nodes
+                Paint.selectionTextOffsets <- Map.empty
+                bgOps @ Paint.paint root
+            finally
+                Browser.Selection.currentSelection <- oldSelection
+                Browser.Selection.domRoot <- oldRoot
+                Browser.Selection.focusedEditableId <- oldEditable
+                Paint.scrollState <- oldScroll
+                Paint.viewportPaintContext <- oldViewport
+                Paint.selectionTextNodes <- oldTextNodes
+                Paint.selectionTextOffsets <- oldTextOffsets
         doc.AwaitingResources <- pending
         max width w, max height h, background, ops
 
@@ -390,6 +422,15 @@ let documentMain (iterations: int) : int64 =
             | 3 ->
                 Native.storeDocumentState<Browser.VmDocument.Document> None
                 output.Byte 0
+            | 4 ->
+                let event = Browser.VmWire.readInputEvent input
+                match Native.loadDocumentState<Browser.VmDocument.Document> () with
+                | None -> failwith "No VM document"
+                | Some doc ->
+                    DocumentRuntime.install doc.Iframes
+                    let response = Browser.VmDocument.input doc event
+                    output.Byte 0
+                    Browser.VmWire.writeInputResult output response
             | _ -> failwith "Unknown VM document request"
         with ex ->
             Native.hostBuilderAbort builder |> ignore

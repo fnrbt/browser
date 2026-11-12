@@ -305,6 +305,15 @@ type Document private (session: App.EngineVmHost.Session) as this =
         | Ok frame -> frame
         | Error (_, why) -> failwithf "VM document tick failed: %s" why
 
+    member _.Input(input: Browser.VmWire.InputEvent) : Browser.VmWire.InputResult =
+        let response =
+            Document.Call(this, fun w ->
+                w.Byte 4
+                Browser.VmWire.writeInputEvent w input)
+        match Document.ReadEnvelope(this, response, Browser.VmWire.readInputResult) with
+        | Ok result -> result
+        | Error (_, why) -> failwithf "VM document input failed: %s" why
+
     member _.Dispose() =
         if not disposed then
             try

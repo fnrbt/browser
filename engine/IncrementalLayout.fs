@@ -132,6 +132,11 @@ let private maxCachedWidthsPerNode = 4
 
 let mutable private layoutPass = 0
 
+/// A persistent document keeps this epoch with its cache: VM entry initialization
+/// otherwise restarts the counter and makes last tick's dirty entries look current.
+let captureLayoutPass () = layoutPass
+let restoreLayoutPass pass = layoutPass <- pass
+
 let private layoutContextKey (ctx: Units.Context) : Units.Context =
     { ctx with ContainingWidth = None }
 

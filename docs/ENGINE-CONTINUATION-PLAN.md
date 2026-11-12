@@ -756,5 +756,61 @@ conformance, aggregate, CPS, poison-mode and headed results above remain separat
 they were not rerun wholesale for the exact-arity guard repair. The headed process has since
 reached its one-hour deadline and exited normally through the supervisor's timeout.
 
-Next lifecycle slice: VM-owned hit testing, hover/focus/selection and invalidation. The later
-same-world JS slice removes the managed DOM command/handle path; it does not port that bridge.
+## VM-owned interaction
+
+The retained document now owns hit testing, hovered/active ancestors, focus, drag selection and
+fragment targeting. `VmWire.InputEvent` carries pointer movement/down/up/leave, blur, focus keys,
+copy and link queries through the existing byte-chain dispatch. The shell converts physical
+window coordinates to viewport CSS coordinates and applies returned navigation, scroll and
+clipboard requests. It does not create a managed DOM/layout mirror.
+
+Tab and Shift+Tab honor positive `tabindex` before DOM order, exclude hidden/disabled nodes,
+and retain negative-tabindex click focus. Enter activates focused links. A text drag suppresses
+link activation; copy extracts the selected source text through ancestor containers. Selection
+painting accounts for split layout fragments. Hit testing accounts for fixed positioning,
+transforms, stacking order and rectangular overflow clips.
+
+Verification exposed two persistence/geometry defects:
+
+- Module initialization restarts the layout-pass counter on each VM dispatch. Retaining dirty
+  cache entries without their epoch made them look newly computed, so hover/focus styles did
+  not repaint. `VmDocument` now saves and restores the epoch with its layout cache.
+- Global nearest-text distance could choose an unrelated fixed-position link while the pointer
+  remained in another link's blank area. Drag caret selection now prefers text descended from
+  the hit element before falling back to the global nearest candidate.
+
+The newly reached selection extraction path also used F# string-slice syntax unsupported by
+the typed front end; equivalent `Substring` operations keep the engine source shared with .NET.
+Clipboard output uses the shell's existing process-local clipboard. Rounded hit clips,
+per-element scrolling, editable controls and JavaScript event dispatch remain outside this slice.
+The shared cascade currently ignores custom `transform-origin` and always uses the center.
+The transformed-hit regression uses the CSS default center, matching both paint and hit geometry;
+custom origins remain an existing renderer defect, not a completed feature.
+
+Image production stays outside MSBuild, serially under `tools/heavy.sh -m 2`, with
+`DOTNET_GCHeapHardLimit=0x50000000` (1.25 GiB managed heap). The default managed-heap sizing hit
+the 2 GiB cgroup limit during code generation, with zero swapped pages; a 1 GiB managed cap
+instead threw `OutOfMemoryException`. The 1.25 GiB setting produced the full image and passed
+its 10-operation .NET oracle self-test without increasing the outer limit.
+
+The app build, typed semantic-boundary check and fresh 16-thunk image passed. The expanded
+`--engine-vm-lifecycle-test` passed normally and with
+`JS_GC_STRESS=16384 JS_GC_POISON=2 JS_GC_VERIFY=1`: VM/.NET frame parity, resize, document
+switching, managed JS preservation, refusal/disposal, hover/focus/active repaint, forward/reverse
+focus order, link release/cancellation, selected text, transformed/fixed/scrolled hits and fragment
+scrolling. Focus and selected text survive a world switch and forced full collection.
+The final serial build/image/ordinary/trap chain completed in 581 seconds under the 2 GiB cap.
+The broader JS conformance, CPS, FCS sweep and corpus oracle gates were not rerun for this slice.
+
+Headed X11 verification used the real shell input path via `browser-ctl.fsx` pointer/key commands.
+Inspected `/tmp/vm-interaction-hover.png`, `-focus.png`, `-selection.png`, `-fragment.png`,
+`-fixed-nav.png`, `-zoom.png` and `-zoom-nav.png` (each sharing the `vm-interaction` prefix):
+orange hover, green keyboard focus, highlighted text with no drag navigation, keyboard fragment
+scrolling, fixed-link hover/navigation after scrolling, and pointer navigation at 125% zoom.
+The fragment request correctly clamps to scroll 694 for the fixture's viewport; navigation reaches
+`/fixed` and `/next`. The browser was returned to the fixture at 100% zoom and left running
+(PID 3267210) under a one-hour/2 GiB/no-swap limit. Temporary diagnostic scripts were removed.
+
+Next: same-world JavaScript and direct access to the VM-owned DOM. Remove the managed DOM
+command/handle path for VM pages rather than porting that bridge. Script-bearing pages still
+take the explicit .NET fallback until that cutover is implemented and verified.

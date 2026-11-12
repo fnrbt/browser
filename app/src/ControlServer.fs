@@ -33,6 +33,10 @@ type CommandId =
     | GetViewport = 11
     | Click = 12
     | KeyPress = 13
+    | PointerMove = 14
+    | PointerDown = 15
+    | PointerUp = 16
+    | PointerLeave = 17
 
 type private PendingCommand = {
     CmdId: int
@@ -115,6 +119,9 @@ type ControlServer() =
 
     /// Callback to inject a key press into the browser/page.
     member val KeyPressHandler: (string -> bool) option = None with get, set
+    /// Inject a full-window pointer event through the shell input handler.
+    /// Command ID identifies move/down/up/leave; coordinates are physical window pixels.
+    member val PointerHandler: (int * float * float -> unit) option = None with get, set
 
     /// Called when a command is enqueued — wire this to window.RequestRedraw()
     /// so the render loop wakes up and calls ProcessCommands.
@@ -331,6 +338,26 @@ type ControlServer() =
                         this.WriteResponse cmd.CmdId 0 (Text.Encoding.UTF8.GetBytes(if handled then "1" else "0"))
                     | None ->
                         this.WriteResponse cmd.CmdId 1 (Text.Encoding.UTF8.GetBytes("No keypress handler"))
+
+                | CommandId.PointerMove | CommandId.PointerDown | CommandId.PointerUp | CommandId.PointerLeave ->
+                    match this.PointerHandler with
+                    | Some handler ->
+                        if cmd.CmdId = int CommandId.PointerLeave then
+                            handler (cmd.CmdId, 0.0, 0.0)
+                            this.WriteResponse cmd.CmdId 0 Array.empty
+                        else
+                            let parts = Text.Encoding.UTF8.GetString(cmd.Payload).Split(',', StringSplitOptions.RemoveEmptyEntries)
+                            if parts.Length <> 2 then
+                                this.WriteResponse cmd.CmdId 1 (Text.Encoding.UTF8.GetBytes("Invalid pointer payload (expected x,y)"))
+                            else
+                                match Double.TryParse(parts.[0].Trim()), Double.TryParse(parts.[1].Trim()) with
+                                | (true, x), (true, y) ->
+                                    handler (cmd.CmdId, x, y)
+                                    this.WriteResponse cmd.CmdId 0 Array.empty
+                                | _ ->
+                                    this.WriteResponse cmd.CmdId 1 (Text.Encoding.UTF8.GetBytes("Invalid pointer coordinates"))
+                    | None ->
+                        this.WriteResponse cmd.CmdId 1 (Text.Encoding.UTF8.GetBytes("No pointer handler"))
 
                 | _ ->
                     this.WriteResponse cmd.CmdId 1

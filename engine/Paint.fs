@@ -10,6 +10,12 @@ open Browser.IncrementalLayout
 /// Scroll state per node (set by InteractiveWindow before painting)
 let mutable scrollState: Map<Browser.MutableDom.NodeId, float * float> = Map.empty
 let setScrollState s = scrollState <- s
+// Optional VM paint context: inline layout can split one DOM text node into
+// several boxes. The cursor tracks each fragment's position in the source text.
+let mutable selectionTextNodes: Map<int, Browser.MutableDom.DomNode> option = None
+let mutable selectionTextOffsets: Map<int, int> = Map.empty
+let mutable private fixedDepth = 0
+
 
 type ViewportPaintContext = {
     ScrollX: float
@@ -1084,6 +1090,16 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
     // - Relative: offsets applied in first pass (block + flex layout)
     // - Absolute/Fixed: positions set in second pass (positionAbsoluteElements)
     let (x, y) = (baseX, baseY)
+    // Fixed boxes are laid out against the viewport but the display list is in
+    // document coordinates; keep them in the viewport when the host scrolls.
+    let isFixed = style.Position = Style.Fixed
+    let appliedFixed = isFixed && fixedDepth = 0 &&
+                       (viewportPaintContext.ScrollX <> 0.0 || viewportPaintContext.ScrollY <> 0.0)
+    if isFixed then fixedDepth <- fixedDepth + 1
+    if appliedFixed then
+        ops.Add(Save)
+        ops.Add(Translate(viewportPaintContext.ScrollX, viewportPaintContext.ScrollY))
+
 
     // position:sticky — shift the box back toward the scrollport edge as the nearest
     // scrolling ancestor scrolls, then clamp the visual translation inside the sticky
@@ -1885,16 +1901,33 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
                 else whiteSpace
             let lines = TextLayout.layoutSegmentsWithBreak measuredSegments box.width textAlign paintWhiteSpace style.WordSpacing defaultHeight wordBreak overflowWrap (Some style)
 
-            // Check selection for this text node
+            // Map each inline fragment back to its source node before applying
+            // the selection. The legacy managed path keeps its original behavior.
             let selectionRange =
-                match Browser.Selection.getSelection() with
-                | Some sel ->
-                    match Browser.Selection.getDomRoot() with
-                    | Some root ->
-                        let norm = Browser.Selection.normalize root sel
-                        Browser.Selection.getSelectionForNode norm box.nodeId transformedText.Length root
-                    | None -> None
-                | None -> None
+                match Browser.Selection.getSelection(), Browser.Selection.getDomRoot() with
+                | Some sel, Some root ->
+                    let norm = Browser.Selection.normalize root sel
+                    match selectionTextNodes with
+                    | Some nodes ->
+                        match Map.tryFind box.nodeId nodes with
+                        | Some node ->
+                            match node.kind with
+                            | Browser.MutableDom.TextNode original ->
+                                let previous = Map.tryFind box.nodeId selectionTextOffsets |> Option.defaultValue 0
+                                let mutable start = previous
+                                if text.Length > 0 && previous <= original.Length then
+                                    let found = original.Substring(previous).IndexOf(text, System.StringComparison.Ordinal)
+                                    if found >= 0 then start <- previous + found
+                                selectionTextOffsets <- Map.add box.nodeId (min original.Length (start + text.Length)) selectionTextOffsets
+                                match Browser.Selection.getSelectionForNode norm box.nodeId original.Length root with
+                                | Some (a, b) ->
+                                    let a, b = max 0 (a - start), min transformedText.Length (b - start)
+                                    if a < b then Some (a, b) else None
+                                | None -> None
+                            | _ -> None
+                        | None -> None
+                    | None -> Browser.Selection.getSelectionForNode norm box.nodeId transformedText.Length root
+                | _ -> None
 
             // Set font once for all lines
             ops.Add(SetFillColor style.Color)
@@ -3218,6 +3251,9 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
     // Restore the position:sticky translate (outermost, so restored last).
     if appliedSticky then
         ops.Add(Restore)
+    if appliedFixed then
+        ops.Add(Restore)
+    if isFixed then fixedDepth <- fixedDepth - 1
 
     ops |> List.ofSeq
 
@@ -3229,6 +3265,7 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
 let rec paintBox (absX: float) (absY: float) (box: MLayoutBox) : DrawOp list =
     stickyScrollCtx.Clear()
     stickyContainingBlockCtx.Clear()
+    fixedDepth <- 0
     let docSymbols = collectSymbols box
     let ctx =
         if Map.isEmpty docSymbols then emptySvgCtx

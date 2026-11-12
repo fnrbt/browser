@@ -195,6 +195,23 @@ let key (inPath: string) (respPath: string) (value: string) =
         failwithf "Key failed: %s" (Text.Encoding.UTF8.GetString(payload))
     printfn "Key handled: %s" (Text.Encoding.UTF8.GetString(payload))
 
+/// Pointer coordinates are full-window physical pixels, including browser chrome.
+let pointer (inPath: string) (respPath: string) (command: string) (x: string) (y: string) =
+    let cmdId =
+        match command with
+        | "pointer-move" -> 14
+        | "pointer-down" -> 15
+        | "pointer-up" -> 16
+        | "pointer-leave" -> 17
+        | _ -> failwithf "Unknown pointer command: %s" command
+    let payload =
+        if cmdId = 17 then Array.empty
+        else Text.Encoding.UTF8.GetBytes(sprintf "%s,%s" x y)
+    let (_cmdId, status, response) = sendAndReceive inPath respPath cmdId payload
+    if status <> 0 then
+        failwithf "Pointer command failed: %s" (Text.Encoding.UTF8.GetString(response))
+    printfn "Pointer %s sent." command
+
 // =============================================================================
 // CLI
 // =============================================================================
@@ -246,6 +263,10 @@ match filteredArgs with
     click inPath respPath x y
 | "key" :: value :: _ ->
     key inPath respPath value
+| (("pointer-move" | "pointer-down" | "pointer-up") as command) :: x :: y :: _ ->
+    pointer inPath respPath command x y
+| "pointer-leave" :: _ ->
+    pointer inPath respPath "pointer-leave" "" ""
 | _ ->
     eprintfn "Usage:"
     eprintfn "  dotnet fsi tools/browser-ctl.fsx screenshot /tmp/shot.png [--viewport] [--pid PID]"
@@ -261,4 +282,6 @@ match filteredArgs with
     eprintfn "  dotnet fsi tools/browser-ctl.fsx viewport [--pid PID]"
     eprintfn "  dotnet fsi tools/browser-ctl.fsx click <x> <y> [--pid PID]"
     eprintfn "  dotnet fsi tools/browser-ctl.fsx key <value> [--pid PID]"
+    eprintfn "  dotnet fsi tools/browser-ctl.fsx pointer-move|pointer-down|pointer-up <window-x> <window-y> [--pid PID]"
+    eprintfn "  dotnet fsi tools/browser-ctl.fsx pointer-leave [--pid PID]"
     exit 1
