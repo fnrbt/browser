@@ -856,3 +856,16 @@ The fragment request correctly clamps to scroll 694 for the fixture's viewport; 
 Next: same-world JavaScript and direct access to the VM-owned DOM. Remove the managed DOM
 command/handle path for VM pages rather than porting that bridge. Script-bearing pages still
 take the explicit .NET fallback until that cutover is implemented and verified.
+
+## Same-world image diagnostic memory repair
+
+After the 32-bit conversion rooting repair, image generation emitted the document's
+33,695,692 code bytes but hit the 1.25 GiB managed cap in `maskNativeAddresses`:
+the diagnostic hash cloned the entire code array. The process exited 134 after
+10m50s, peak RSS 2,044,496 KiB, zero swap. No lifecycle checks ran on that failed image.
+
+The hash now streams unchanged ranges and eight zero bytes for each masked immediate,
+without copying the code buffer. A throwaway probe compared the actual compiled helper
+against the previous algorithm over 853 boundary/random inputs and checked input
+preservation; all passed. App and FCS compiler builds pass. Full image production is
+being retried under the unchanged caps; this is not yet a successful publication claim.
