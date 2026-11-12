@@ -710,3 +710,31 @@ All builds and probes are serial background `tools/heavy.sh` jobs, capped at 2 G
 Every `dotnet build` also uses `-m:1`: the production image build exceeded the cap with parallel
 MSBuild, then completed within the same cap with serial MSBuild.
 No Python, memory-cap increases, swap allowance, stale-image overrides or disabled bootstrap collection guard.
+
+## Static-world integration candidate
+
+Candidate `a6ae39a10b36325c28ad0c637977419f05a7504a` is a clean test merge of feature
+`4e2d1ccc` onto master `36d83801`, in `browser-verify-codex-vm-static`.
+
+The first oracle build stopped because the clean worktree lacked the FCS harness's restore assets.
+A restoring serial harness build succeeded. The subsequent nested engine image build hit its
+2 GiB cgroup cap during document-dispatch code generation: systemd recorded `oom-kill`,
+`MemoryPeak=2147483648`, `MemorySwapMax=0`. No tests were run against either failed build.
+The existing atomic image producer then succeeded outside the resident MSBuild process at the same
+cap: runtime/installers 36.9 seconds, FCS engine 555.6 seconds, 16 thunks, and matching 10-op
+self-test before publication. The normal oracle gate subsequently built successfully and passed:
+82/82 simulation cases and all seven corpus cases within unchanged allowances. BBC, Lobsters, MDN,
+React and Wikipedia had zero differing operations; GitHub and Python docs retained their existing
+array-capacity refusals. Logs: `/tmp/engine-oracle.jjs0yU`. No limit or publication checks were bypassed.
+
+The full FCS sweep completed serially at 2 GiB/no swap in 2,186 seconds:
+212 rows, 210 green, two refusals, zero wrong answers. Besides the known `Regex.Replace` refusal,
+`textlayout-segments0-count` newly failed with "not a named type"; this blocks integration despite
+the sweep script's zero exit status.
+
+The diagnostic stack identifies `tryApplyUnknownFunctionValue` querying the erased generic callee's
+type before checking its already-known exact physical arity. Saturated local calls now take that
+existing direct-call path before shape inspection; unknown closure values still dispatch by
+physical metadata. The existing text-layout row is the regression check.
+The rebuilt harness passes that row again (managed/typed checksum 500) and retains the unknown
+physical-arity regression's checksum 125687108868. No new test or expectation change was needed.

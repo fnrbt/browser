@@ -4422,14 +4422,17 @@ and private applyUnknownFunctionValue env (fn: LoweredExpr) (args: LoweredExpr l
     HL.Let([ fnId ], fn.Expr, body)
 
 and private tryApplyUnknownFunctionValue env (f: FSharpExpr) (args: FSharpExpr list) : HL.Expr option =
-    let shape = shapeOf env f
-    match shape with
-    | FunctionValue _ ->
-        let parameters, _ = flattenCurriedFunctionShape shape
-        let knownExact = knownFunctionArity env f = Some args.Length
-        if args.IsEmpty || parameters.Length <= 1 || args.Length > parameters.Length || knownExact then None
-        else Some (applyUnknownFunctionValue env (valueOf env f) (args |> List.map (valueOf env)))
-    | _ -> None
+    // A saturated local call already has an exact physical signature. In particular,
+    // its erased generic callee need not have an inspectable monomorphic FCS type.
+    if args.IsEmpty || knownFunctionArity env f = Some args.Length then None
+    else
+        let shape = shapeOf env f
+        match shape with
+        | FunctionValue _ ->
+            let parameters, _ = flattenCurriedFunctionShape shape
+            if parameters.Length <= 1 || args.Length > parameters.Length then None
+            else Some (applyUnknownFunctionValue env (valueOf env f) (args |> List.map (valueOf env)))
+        | _ -> None
 
 /// Materialise a local closure (`fnId`, `paramIds`, `body`) followed by `cont`, BOXING every
 /// raw-f64 free variable it captures.
