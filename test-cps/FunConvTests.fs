@@ -413,13 +413,34 @@ let private testNestedClassicScriptEntry () =
     addSource 101 "'use strict'; var __nestedStrictGlobal=17; let __nestedLexical=23; globalThis.__nestedEffect=41; globalThis.SyntaxError=function FakeSyntaxError() {}; __forceMinorGC(); globalThis.__nestedEffect+=1;"
     addSource 102 "throw 'nested boom'; globalThis.__nestedEffect=999;"
     addSource 103 "function {"
-    addSource 104 "globalThis.__nestedEffect+=1;"
+    addSource 104 "globalThis.__nestedInvoke(); globalThis.__nestedEffect+=1;"
+    addSource 105 "function {"
+    addSource 106 "globalThis.__nestedEffect+=1;"
+    let active = System.Collections.Generic.Stack<int64>()
+    active.Push 777L // An enclosing watchdog must outlive every nested scope.
+    let mutable nextToken = 0L
+    let mutable peakDepth = 1
+    let mutable deadlineOrderValid = true
+    let mutable compiledWithDeadline = 0
     Js.Compile.Compile.registerClassicScriptSourceProvider jit (fun id ->
         match sources.TryGetValue id with
         | true, bytes ->
             sources.Remove id |> ignore
             Some (System.Text.Encoding.UTF8.GetString bytes)
         | false, _ -> None)
+        (fun source ->
+            if active.Count < 2 then deadlineOrderValid <- false
+            compiledWithDeadline <- compiledWithDeadline + 1
+            Js.Program.compilePageScriptForNativeExecution jit source)
+        (fun () ->
+            nextToken <- nextToken + 1L
+            active.Push nextToken
+            peakDepth <- max peakDepth active.Count
+            nextToken)
+        (fun token ->
+            if active.Count <= 1 || active.Peek() <> token then
+                deadlineOrderValid <- false
+            else active.Pop() |> ignore)
     // Compile the unresolved global read BEFORE the nested declaration exists.
     let previouslyCompiled =
         Js.Compile.Compile.compilePageScript jit
@@ -434,6 +455,12 @@ let private testNestedClassicScriptEntry () =
                 JsHeap.defineOwnData error (JsHeap.nameLiteral "message") (JsHeap.stringLiteral "Classic script compilation failed") |> ignore
                 error
             let errorFactory = JsHeap.functionValue makeSyntaxError (JsHeap.nameLiteral "nested-classic-syntax-error")
+            let invokeNested (_receiver: JsHeap.Value) =
+                let unusedFactory (_this: JsHeap.Value) = JsHeap.undefined ()
+                let factory = JsHeap.functionValue unusedFactory (JsHeap.nameLiteral "nested-unused-factory")
+                JsHeap.executeClassicScript 106L factory
+            JsHeap.set (JsHeap.globalThis ()) (JsHeap.nameLiteral "__nestedInvoke")
+                (JsHeap.functionValue invokeNested (JsHeap.nameLiteral "nested-invoke")) |> ignore
             let outer = JsHeap.newObject ()
             JsHeap.set outer (JsHeap.nameLiteral "value") (JsHeap.int 73L) |> ignore
             JsHeap.executeClassicScript 101L errorFactory |> ignore
@@ -455,13 +482,20 @@ let private testNestedClassicScriptEntry () =
                     && JsHeap.prototypeOf syntaxError = syntaxPrototype
                     && JsHeap.strictEquals (JsHeap.get syntaxError (JsHeap.nameLiteral "name")) (JsHeap.stringLiteral "SyntaxError") = JsHeap.bool true)
             JsHeap.executeClassicScript 104L errorFactory |> ignore
+            let throwFactory (_receiver: JsHeap.Value) = JsHeap.throwValue (JsHeap.stringLiteral "factory boom")
+            let throwingFactory = JsHeap.functionValue throwFactory (JsHeap.nameLiteral "throwing-factory")
+            JsHeap.executeClassicScript 105L throwingFactory |> ignore
+            let factoryThrown =
+                JsHeap.hasException ()
+                && JsHeap.strictEquals (JsHeap.takeException ()) (JsHeap.stringLiteral "factory boom") = JsHeap.bool true
             let checks =
                 (if first then 1L else 0L)
                 ||| (if survived then 2L else 0L)
                 ||| (if thrown then 4L else 0L)
                 ||| (if invalid then 8L else 0L)
                 ||| (if not (JsHeap.hasException ()) then 16L else 0L)
-                ||| (if JsHeap.get (JsHeap.globalThis ()) (JsHeap.nameLiteral "__nestedEffect") = JsHeap.int 43L then 32L else 0L)
+                ||| (if JsHeap.get (JsHeap.globalThis ()) (JsHeap.nameLiteral "__nestedEffect") = JsHeap.int 44L then 32L else 0L)
+                ||| (if factoryThrown then 64L else 0L)
             JsHeap.int checks
         @>
     let main = compileQuotation quotation
@@ -469,12 +503,15 @@ let private testNestedClassicScriptEntry () =
     let code = Js.Compile.Compile.compileProgramToMachineCode backend jit { HL.Module.Main = main }
     let fn = System.Runtime.InteropServices.Marshal.GetDelegateForFunctionPointer<Js.Compile.Compile.CompiledFuncWithHeap>(code)
     let result = Js.Compile.Compile.runWithHeapNamed "cps-classic-script-nested-entry" fn
-    expect (sprintf "nested scripts: entry/root/throw/syntax/continuation/effect checks = %d (expected 63)" (result >>> 3))
-        (result = ((63L <<< 3) ||| 1L))
+    expect (sprintf "nested scripts: entry/root/throw/syntax/factory/continuation/effect checks = %d (expected 127)" (result >>> 3))
+        (result = ((127L <<< 3) ||| 1L))
     Js.Compile.Compile.runWithHeapNamed "cps-classic-script-lexical-read" previouslyCompiled |> ignore
     expect "previously compiled global reads see nested lexical binding without a window property"
         (Js.Program.globalPropertyToString "__nestedLexicalSeen" = "23:false:17")
     expect "primitive source chains are consumed exactly once" (sources.Count = 0)
+    expect "classic execution disarms every owned deadline and preserves enclosing scopes"
+        (deadlineOrderValid && nextToken = 6L && compiledWithDeadline = 6
+         && peakDepth = 3 && active.Count = 1 && active.Peek() = 777L)
 
 let private testHlLiteralsAcrossWorldResets () =
     let keys = [| "JS_BASELINE_V4"; "JS_BASELINE_V4_FAIL_UNSUPPORTED" |]

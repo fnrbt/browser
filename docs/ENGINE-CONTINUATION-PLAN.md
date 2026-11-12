@@ -147,6 +147,10 @@ For the document-driver cutover:
   inside synchronous nested script execution. For module parity, resolution remains outside
   the existing compile/execution watchdog; compilation and the script-boundary checkpoint stay
   inside it.
+  The native classic-entry prerequisite now shares managed compilation preparation and owns
+  independent deadline tokens. CPS covers protected cleanup and nesting; a timer-inserted
+  infinite script exits 124 at its configured 1 s deadline after snapshot restoration.
+  Module execution still needs the corresponding current-stack entry at driver cutover.
 - Move timer deadline selection into the VM as well. Callbacks already live there, but
   `BrowserTimerRuntime.runFor` currently asks the managed `HostTimer.takeDueTimer` to select
   work. Merely calling that loop from `documentTick` does not complete the ownership move.
