@@ -504,9 +504,9 @@ let mathRoundMidpointBench (iterations: int) =
         total <- total + int64 i
     total
 
-/// An iframe re-enters the engine's static HTML tokenizer while VmDocument.create
-/// is still building its parent document. The child must retain the tokenizer's
-/// module-level raw-text sets and produce an accessible, parsed iframe document.
+/// An iframe re-enters the engine's static HTML tokenizer while the mutable
+/// parent parser is advancing. The child must retain its raw-text settings and
+/// produce an accessible, parsed iframe document.
 let vmNestedIframeBench (iterations: int) =
     let iframeUrl = "file:///child.html"
     let bodyStyle = "margin:8px;background:#b4edbc;font:20px sans-serif"
@@ -518,6 +518,7 @@ let vmNestedIframeBench (iterations: int) =
     let host: Browser.VmDocument.Host =
         { Resolve = fun _ target -> target
           Fetch = fun url -> Ok (childHtml, url)
+          FetchScript = fun url -> Ok (Some (childHtml, url))
           FontFace = fun _ _ _ _ -> () }
     let rec scoreDom node =
         match node with
@@ -540,6 +541,10 @@ let vmNestedIframeBench (iterations: int) =
         match Browser.VmDocument.create host "file:///parent.html" parentHtml with
         | Error reason -> failwith reason
         | Ok document ->
+            match Browser.VmDocument.advance document with
+            | Browser.VmDocument.ParsingComplete -> ()
+            | Browser.VmDocument.WaitingResource when document.ParserFinished -> ()
+            | _ -> failwith "Script-free iframe fixture did not finish parsing"
             if document.Iframes.Count <> 1 then failwith "missing iframe cache entry"
             match Map.tryFind iframeUrl document.Iframes with
             | Some (Ok frame) ->
@@ -553,4 +558,30 @@ let vmNestedIframeBench (iterations: int) =
                 | None -> failwith "missing iframe body"
             | Some (Error reason) -> failwith reason
             | None -> failwith "missing iframe document"
+    checksum
+
+/// Exercise the mutable parser's real bound-node insertion path and resulting DOM.
+let mutableParserDocumentBench (iterations: int) =
+    let mutable checksum = 0L
+    for _ in 1 .. iterations do
+        let factory = Browser.MutableDom.createFactory ()
+        let state = Browser.HtmlParser.startMutableDocument factory "<!doctype html><html><head></head><body><div>hello</div></body></html>"
+        match Browser.HtmlParser.advanceMutableDocument state with
+        | Browser.HtmlParser.Complete -> ()
+        | _ -> failwith "script-free mutable document did not complete"
+        match state.DocumentElement, state.Head, state.Body with
+        | Some html, Some head, Some body ->
+            match body.children with
+            | [ div ] ->
+                match div.kind, div.children with
+                | Browser.MutableDom.ElementNode ("div", _, _, _), [ text ] ->
+                    match text.kind, text.parent, div.parent, body.parent, head.parent with
+                    | Browser.MutableDom.TextNode "hello", Some textParent, Some divParent, Some bodyParent, Some headParent
+                        when obj.ReferenceEquals(textParent, div) && obj.ReferenceEquals(divParent, body)
+                             && obj.ReferenceEquals(bodyParent, html) && obj.ReferenceEquals(headParent, html) ->
+                        checksum <- checksum + int64 factory.nextId
+                    | _ -> failwith "incorrect mutable document text or parent links"
+                | _ -> failwith "incorrect mutable document body"
+            | _ -> failwith "incorrect mutable document children"
+        | _ -> failwith "missing mutable document elements"
     checksum

@@ -21,6 +21,7 @@ let private documentDispatchLabel = "engine-document-dispatch"
 /// The VM engine's sources, relative to the repository: the corpus, then its entry points.
 let private engineSources (repoRoot: string) =
     [| Path.Combine(repoRoot, "engine", "Engine.fsproj")
+       Path.Combine(repoRoot, "engine", "vm", "VmDom.fs")
        Path.Combine(repoRoot, "engine", "vm", "VmEntry.fs") |]
 
 /// Both packs, before the runtime is initialized: the VM engine's snapshot is keyed on them (the
@@ -34,7 +35,9 @@ let private installPacks () =
 /// `compilerDll`, all saved in the VM engine's snapshot.
 let buildEngineSnapshot (compilerDll: string) (repoRoot: string) : int =
     let sw = Diagnostics.Stopwatch.StartNew()
-    for var in [ "JS_HEAP_SIZE_MB"; "JS_GC_NURSERY_KB"; "JS_GC_STRESS"; "JS_GC_POISON"
+    // Geometry has its own snapshot filename/key; keep explicit small-heap settings.
+    // Only collection stress and snapshot overrides must be absent during capture.
+    for var in [ "JS_GC_STRESS"; "JS_GC_POISON"
                  "JS_SNAPSHOT_LOAD"; "JS_SNAPSHOT_SAVE"; "JS_SNAPSHOT_AUTO"; "JS_SNAPSHOT_ALLOW_STALE" ] do
         Environment.SetEnvironmentVariable(var, null)
     installPacks ()
@@ -45,6 +48,7 @@ let buildEngineSnapshot (compilerDll: string) (repoRoot: string) : int =
         Js.Program.buildRuntimeSnapshotAtomically requiredLabels (fun () ->
             let _, installerThunks = App.BrowserDomBridge.prepareRuntimeSnapshot ()
             App.EngineVmHost.install ()
+            Js.Compile.Compile.compileCurriedCallbackExport (Js.Program.ensureJitInitialized()) "fsharp_js_export"
             // The VM uses the same immutable-chain builder as the browser's runtime,
             // but never creates a managed DOM to service document queries.
             App.BrowserDomBridge.registerSharedBufferPrimitiveBuiltins (Js.Program.ensureJitInitialized())
@@ -149,12 +153,18 @@ let configureVm () =
     | Some why -> eprintfn "[engine-vm] WARNING: %s; using .NET engine" why
     | None -> eprintfn "[engine-vm] ready: %s" configuredPath
 
-type Document private (session: App.EngineVmHost.Session) as this =
+type Document private (initialUrl: string, initialWidth: float, initialHeight: float, initialScale: float) as this =
     static let mutable active: Document option = None
     static let mutable dotNetCheckpoint: Js.Program.WorldCheckpoint option = None
+    static let mutable dotNetBridge: (App.BrowserDomBridge.BridgeTabState * Browser.SharedMemory.SharedRegion option) option = None
     static let mutable entryThunk: Js.Compile.Compile.CompiledFuncWithHeap option = None
     let mutable checkpoint: Js.Program.WorldCheckpoint option = None
     let mutable disposed = false
+    let mutable url = initialUrl
+    let mutable session = new App.EngineVmHost.Session()
+    let mutable region = Browser.SharedMemory.create Browser.SharedMemory.DEFAULT_RING_SIZE
+    let mutable viewport = initialWidth, initialHeight, initialScale
+    let mutable bridge = App.BrowserDomBridge.freshBridgeState()
     let mutable refresh: (float * string) option = None
 
     static member private EnsureEntry() =
@@ -164,6 +174,7 @@ type Document private (session: App.EngineVmHost.Session) as this =
             let jit = Js.Program.ensureJitInitialized()
             App.BrowserDomBridge.registerSharedBufferPrimitiveBuiltins jit
             App.EngineVmHost.install()
+            Js.Compile.Compile.compileCurriedCallbackExport jit "fsharp_js_export"
             let addr =
                 Js.Program.tryGetLoadedRuntimeThunkAddresses()
                 |> Option.bind (Array.tryFind (fun (label, _) -> label = documentDispatchLabel))
@@ -178,14 +189,21 @@ type Document private (session: App.EngineVmHost.Session) as this =
         match active with
         | Some owner ->
             owner.Checkpoint <- Some (Js.Program.captureWorldCheckpoint())
+            owner.Bridge <- App.BrowserDomBridge.saveBridgeState()
             active <- None
         | None when entryThunk.IsSome && dotNetCheckpoint.IsNone ->
             dotNetCheckpoint <- Some (Js.Program.captureWorldCheckpoint())
+            dotNetBridge <- Some (App.BrowserDomBridge.saveBridgeState(), App.BrowserDomBridge.currentBridgeRegion())
         | None -> ()
 
     member private _.Checkpoint
         with get () = checkpoint
         and set value = checkpoint <- value
+
+    member private _.Bridge
+        with get () = bridge
+        and set value = bridge <- value
+    member private _.Region = region
 
     static member private Activate(owner: Document) =
         if owner.Disposed then invalidOp "VM document is disposed"
@@ -196,6 +214,8 @@ type Document private (session: App.EngineVmHost.Session) as this =
                 Js.Program.restoreWorldCheckpoint saved
                 owner.Checkpoint <- None
             | None -> Js.Program.newWorldFromRuntimeImage()
+            App.BrowserDomBridge.restoreBridgeState owner.Bridge
+            App.BrowserDomBridge.setCurrentRegion owner.Region
             active <- Some owner
 
     member private _.Disposed = disposed
@@ -213,6 +233,12 @@ type Document private (session: App.EngineVmHost.Session) as this =
                 Js.Program.restoreWorldCheckpoint saved
                 dotNetCheckpoint <- None
             | None -> Js.Program.newWorldFromRuntimeImage()
+            match dotNetBridge with
+            | Some (saved, savedRegion) ->
+                App.BrowserDomBridge.restoreBridgeState saved
+                App.BrowserDomBridge.restoreBridgeRegion savedRegion
+                dotNetBridge <- None
+            | None -> ()
 
     static member private Call(owner: Document, writeRequest: Browser.VmWire.Writer -> unit) =
         let thunk = Document.EnsureEntry()
@@ -234,9 +260,6 @@ type Document private (session: App.EngineVmHost.Session) as this =
             finally Browser.SharedMemory.releaseImmutableBufferChain (int chain) |> ignore)
 
     member private _.Session = session
-    member private _.RefreshDirective
-        with get () = refresh
-        and set value = refresh <- value
 
     static member private ReadEnvelope(owner: Document, bytes: byte[], readSuccess: Browser.VmWire.Reader -> 'T) : Result<'T, bool * string> =
         let mutable position = 0
@@ -255,38 +278,108 @@ type Document private (session: App.EngineVmHost.Session) as this =
         if position <> bytes.Length then failwith "Trailing VM document response bytes"
         result
 
-    static member TryCreate(url: string, html: string) : Result<Document, string> =
+    member private _.Initialize(html: string) : Result<unit, string> =
+        let width, height, scale = viewport
+        let response =
+            try
+                Document.Call(this, fun w ->
+                    w.Byte 1
+                    Browser.VmWire.writeString w url
+                    Browser.VmWire.writeString w html
+                    Browser.VmWire.writeFloat w width
+                    Browser.VmWire.writeFloat w height
+                    Browser.VmWire.writeFloat w scale)
+                |> fun bytes ->
+                    Document.ReadEnvelope(this, bytes, fun r ->
+                        if Browser.VmWire.readBool r then
+                            Some (Browser.VmWire.readFloat r, Browser.VmWire.readString r)
+                        else None)
+            with _ ->
+                this.Dispose()
+                reraise()
+        match response with
+        | Ok refreshDirective ->
+            try
+                App.EngineVmHost.withSession session (fun () ->
+                    App.BrowserDomBridge.installVmBrowserRuntime region url (width / scale) (height / scale))
+                this.RequestUnit 5
+                this.PumpScripts()
+            with _ ->
+                this.Dispose()
+                reraise()
+            refresh <- refreshDirective
+            Ok ()
+        | Error (true, why) ->
+            this.Dispose()
+            Error why
+        | Error (false, why) ->
+            this.Dispose()
+            failwithf "VM document open failed: %s" why
+
+    static member TryCreate(url: string, html: string, width: float, height: float, scale: float) : Result<Document, string> =
         match unavailable with
         | Some reason -> Error reason
         | None ->
             Document.EnsureEntry() |> ignore
-            let owner = Document(new App.EngineVmHost.Session())
-            let response =
+            let owner = Document(url, width, height, scale)
+            match owner.Initialize html with
+            | Ok () -> Ok owner
+            | Error why -> Error why
+
+    member private _.RequestUnit(tag: int) =
+        let response = Document.Call(this, fun w -> w.Byte tag)
+        match Document.ReadEnvelope(this, response, fun _ -> ()) with
+        | Ok () -> ()
+        | Error (_, why) -> failwithf "VM document request %d failed: %s" tag why
+
+    member private _.PumpScripts() =
+        let mutable running = true
+        while running && not (App.BrowserDomBridge.vmWindowHasNavigation()) do
+            let response = Document.Call(this, fun w -> w.Byte 6)
+            let action =
+                match Document.ReadEnvelope(this, response, fun r ->
+                    let kind = r.Byte()
+                    if kind = 1 || kind = 2 then
+                        kind, Browser.VmWire.readString r, Browser.VmWire.readString r
+                    else kind, "", "") with
+                | Ok value -> value
+                | Error (_, why) -> failwithf "VM document parser failed: %s" why
+            match action with
+            | kind, source, url when kind = 1 || kind = 2 ->
+                let mutable succeeded = false
                 try
-                    Document.Call(owner, fun w ->
-                        w.Byte 1
-                        Browser.VmWire.writeString w url
-                        Browser.VmWire.writeString w html)
-                    |> fun bytes ->
-                        Document.ReadEnvelope(owner, bytes, fun r ->
-                            if Browser.VmWire.readBool r then
-                                Some (Browser.VmWire.readFloat r, Browser.VmWire.readString r)
-                            else None)
-                with _ ->
-                    owner.Dispose()
-                    reraise()
-            match response with
-            | Ok refreshDirective ->
-                owner.RefreshDirective <- refreshDirective
-                Ok owner
-            | Error (true, why) ->
-                owner.Dispose()
-                Error why
-            | Error (false, why) ->
-                owner.Dispose()
-                failwithf "VM document open failed: %s" why
+                    try
+                        App.EngineVmHost.withSession session (fun () ->
+                            if kind = 2 then
+                                let modules = Js.Compile.ModuleLoader.resolveModulesFromUrl url source Browser.NetworkService.fetchString
+                                Js.Program.runModuleGraphForEffects modules
+                            else Js.Program.runPageScriptForEffects source)
+                        succeeded <- true
+                    with ex -> eprintfn "[engine-vm] script %s failed: %O" url ex
+                finally
+                    let finished = Document.Call(this, fun w ->
+                        w.Byte 7
+                        Browser.VmWire.writeBool w succeeded)
+                    match Document.ReadEnvelope(this, finished, fun _ -> ()) with
+                    | Ok () -> ()
+                    | Error (_, why) -> failwithf "VM script completion failed: %s" why
+            | (0 | 3), _, _ -> running <- false
+            | kind, _, _ -> failwithf "Unknown VM parser action %d" kind
+
+    member _.Pump() =
+        Document.Activate this
+        App.EngineVmHost.withSession session (fun () -> App.BrowserDomBridge.runVmTick())
+        this.RequestUnit 8
+        this.PumpScripts()
+
+    member _.TakeWindowCommands() =
+        Document.Activate this
+        App.BrowserDomBridge.takeVmWindowCommands()
 
     member _.Tick(width: float, height: float, scale: float, scrollX: float, scrollY: float) : Frame =
+        viewport <- width, height, scale
+        Document.Activate this
+        App.BrowserDomBridge.updateVmWindowViewport (int (width / scale)) (int (height / scale))
         let response =
             Document.Call(this, fun w ->
                 w.Byte 2
@@ -305,32 +398,65 @@ type Document private (session: App.EngineVmHost.Session) as this =
         | Ok frame -> frame
         | Error (_, why) -> failwithf "VM document tick failed: %s" why
 
+    member _.NavigateJavascript(scriptUrl: string) =
+        Document.Activate this
+        let source = Uri.UnescapeDataString(scriptUrl.Substring("javascript:".Length))
+        let completion =
+            try
+                App.EngineVmHost.withSession session (fun () ->
+                    Js.Program.runPageScriptStringCompletion source)
+            with ex ->
+                eprintfn "[engine-vm] javascript URL failed: %O" ex
+                None
+        match completion with
+        | Some html ->
+            url <- App.BrowserDomBridge.currentVmWindowUrl() |> Option.defaultValue url
+            this.Dispose()
+            session <- new App.EngineVmHost.Session()
+            region <- Browser.SharedMemory.create Browser.SharedMemory.DEFAULT_RING_SIZE
+            bridge <- App.BrowserDomBridge.freshBridgeState()
+            refresh <- None
+            disposed <- false
+            match this.Initialize html with
+            | Ok () -> ()
+            | Error why -> failwithf "VM javascript URL replacement failed: %s" why
+        | None -> this.RequestUnit 8
+
     member _.Input(input: Browser.VmWire.InputEvent) : Browser.VmWire.InputResult =
         let response =
             Document.Call(this, fun w ->
                 w.Byte 4
                 Browser.VmWire.writeInputEvent w input)
         match Document.ReadEnvelope(this, response, Browser.VmWire.readInputResult) with
-        | Ok result -> result
+        | Ok result ->
+            match result.Navigate with
+            | Some url when url.StartsWith("javascript:", StringComparison.OrdinalIgnoreCase) ->
+                this.NavigateJavascript url
+                { result with Navigate = None; Handled = true; LayoutDirty = true }
+            | _ -> result
         | Error (_, why) -> failwithf "VM document input failed: %s" why
 
     member _.Dispose() =
         if not disposed then
             try
-                if active |> Option.exists (fun current -> Object.ReferenceEquals(current, this)) then
-                    try
-                        let response = Document.Call(this, fun w -> w.Byte 3)
-                        match Document.ReadEnvelope(this, response, fun _ -> ()) with
-                        | Ok () -> ()
-                        | Error (_, why) -> failwithf "VM document dispose failed: %s" why
+                try
+                    let response = Document.Call(this, fun w -> w.Byte 3)
+                    match Document.ReadEnvelope(this, response, fun _ -> ()) with
+                    | Ok () -> ()
+                    | Error (_, why) -> failwithf "VM document dispose failed: %s" why
+                finally
+                    try (session :> IDisposable).Dispose()
                     finally Document.ActivateDotNet()
             finally
                 checkpoint <- None
-                (session :> IDisposable).Dispose()
+                App.BrowserDomBridge.disposeBridgeState bridge
                 disposed <- true
 
 let tryOpenDocument (url: string, html: string) : Result<Document, string> =
-    Document.TryCreate(url, html)
+    Document.TryCreate(url, html, 800.0, 600.0, 1.0)
+
+let tryOpenDocumentWithViewport (url: string, html: string, width: float, height: float, scale: float) =
+    Document.TryCreate(url, html, width, height, scale)
 
 let activateDotNetWorld () = Document.ActivateDotNet()
 

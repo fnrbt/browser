@@ -1264,6 +1264,17 @@ let registerSharedBufferPrimitiveBuiltins (jit: Js.Asm.Jit.JitCompiler) : unit =
     Js.Compile.Compile.registerManagedPrimitiveI32ArgI32ResultBuiltin1 jit "browser_buffer_builder_abort"
         (Js.Compile.Compile.DomUnaryDelegate(fun builderId ->
             int64 (bufferBuilderAbortFromPrimitives (int builderId))))
+    Js.Compile.Compile.registerClassicScriptSourceProvider jit (fun chainId ->
+        if chainId <= 0 then None
+        else
+            try
+                Browser.SharedMemory.readImmutableBufferChain chainId
+                |> Option.map System.Text.Encoding.UTF8.GetString
+            finally
+                Browser.SharedMemory.releaseImmutableBufferChain chainId |> ignore)
+        (Js.Program.compilePageScriptForNativeExecution jit)
+        (fun () -> Js.Program.beginBaselineExecutionTimeout "native-classic-script")
+        Js.Program.endBaselineExecutionTimeout
 
 let private compileQuoteLangThunk
     (jit: Js.Asm.Jit.JitCompiler)
@@ -1341,6 +1352,7 @@ let private allBrowserQuoteLangRuntimeThunks =
        "quotelang-promise-restore-timer-reactions", Js.QuoteLang.BrowserPromiseRuntime.promiseRestoreTimerReactionsQuotation
        "quotelang-webrtc-install", Js.QuoteLang.BrowserWebRtcRuntime.webRtcGlobalsQuotation
        "quotelang-thin-dom-install", Js.QuoteLang.ThinDomRuntime.thinDomGlobalsQuotation
+       "quotelang-vm-dom-install", Js.QuoteLang.ThinDomRuntime.vmDomGlobalsQuotation
        "quotelang-element-interfaces-install", Js.QuoteLang.ThinDomRuntime.elementInterfacesQuotation
        "quotelang-timer-tick", Js.QuoteLang.BrowserTimerRuntime.timerTickQuotation
        "quotelang-timer-browser-task-tick", Js.QuoteLang.BrowserTimerRuntime.timerBrowserTaskTickQuotation
@@ -1520,9 +1532,6 @@ let private startMediaLoadGeneration handle =
 // WebRTC state — events come from Platform.WebRtcManager, consumed by JS builtins
 let mutable private rtcEvents = System.Collections.Concurrent.ConcurrentQueue<int * Platform.WebRtcManager.RtcEventKind>()
 
-let private enqueueWsEvent id kind =
-    wsEvents.Enqueue((id, kind))
-    wakeHostWait()
 
 let private enqueueMediaEvent handle eventCode readyState networkState errorCode message =
     mediaEvents.Enqueue({
@@ -1623,7 +1632,16 @@ let private startWebSocketConnectionFromChains (id: int) (urlChainId: int) (prot
                 let p = p.Trim()
                 if p <> "" then ws.Options.AddSubProtocol(p)
         let conn = { Socket = ws; Url = url; CancelSource = cts }
-        wsConnections.[id] <- conn
+        lock wsConnections (fun () -> wsConnections.[id] <- conn)
+        // Keep asynchronous events in the originating document's queue.
+        let ownerEvents = wsEvents
+        let ownerConnections = wsConnections
+        let enqueueWsEvent eventId kind =
+            lock ownerEvents (fun () ->
+                if cts.IsCancellationRequested then releaseWsEventBuffers kind
+                else
+                    ownerEvents.Enqueue((eventId, kind))
+                    wakeHostWait())
         let receiveWork =
             System.Func<System.Threading.Tasks.Task<unit>>(fun () ->
                 task {
@@ -1666,26 +1684,28 @@ let private startWebSocketConnectionFromChains (id: int) (urlChainId: int) (prot
                                 segments.Clear()
                                 enqueueErrorClose ex.Message
                                 running <- false
+                        for segmentId in segments do Browser.SharedMemory.releaseImmutableBuffer segmentId |> ignore
                     with
                     | :? System.Threading.Tasks.TaskCanceledException ->
-                        wsConnections.Remove(id) |> ignore
+                        lock ownerConnections (fun () -> ownerConnections.Remove(id) |> ignore)
                         try ws.Dispose() with _ -> ()
                     | :? System.OperationCanceledException ->
-                        wsConnections.Remove(id) |> ignore
+                        lock ownerConnections (fun () -> ownerConnections.Remove(id) |> ignore)
                         try ws.Dispose() with _ -> ()
                     | ex ->
                         enqueueErrorClose ex.Message
-                        wsConnections.Remove(id) |> ignore
+                        lock ownerConnections (fun () -> ownerConnections.Remove(id) |> ignore)
                         try ws.Dispose() with _ -> ()
-                    wsConnections.Remove(id) |> ignore
+                    lock ownerConnections (fun () -> ownerConnections.Remove(id) |> ignore)
                     try ws.Dispose() with _ -> ()
+                    cts.Dispose()
                 })
         let _ = System.Threading.Tasks.Task.Run<unit>(receiveWork)
         1
     | _ -> 0
 
 let private sendWsChainFromPrimitives (id: int) (opcode: int) (chainId: int) : int =
-    match wsConnections.TryGetValue(id), Browser.SharedMemory.immutableBufferChainSegments chainId with
+    match lock wsConnections (fun () -> wsConnections.TryGetValue(id)), Browser.SharedMemory.immutableBufferChainSegments chainId with
     | (true, conn), Some segments when chainId > 0 ->
         let messageType =
             if opcode = 2 then System.Net.WebSockets.WebSocketMessageType.Binary
@@ -1713,7 +1733,7 @@ let private sendWsChainFromPrimitives (id: int) (opcode: int) (chainId: int) : i
     | _ -> 0
 
 let private wsCloseFromPrimitives (id: int) (code: int) : int =
-    match wsConnections.TryGetValue(id) with
+    match lock wsConnections (fun () -> wsConnections.TryGetValue(id)) with
     | true, conn ->
         System.Threading.Tasks.Task.Run(fun () ->
             task {
@@ -1816,6 +1836,29 @@ let mutable private hostAsyncReadyProbe : (unit -> bool) = fun () -> false
 /// Set to true by JS when an event's default is prevented (reset before each dispatch)
 let mutable private lastEventDefaultPrevented = false
 
+let private mediaStateLock = obj()
+let mutable private videoSessionByHandle = System.Collections.Generic.Dictionary<int, int>()
+let mutable private nextVideoSessionId = 0
+// MediaSource id -> bytes appended. There is no decoder: bytes are counted, not kept.
+let mutable private mseAppendedBytes = System.Collections.Generic.Dictionary<int, int64>()
+let mutable private mseSessionById = System.Collections.Generic.Dictionary<int, int>()
+let mutable private mseNodeHandleById = System.Collections.Generic.Dictionary<int, int>()
+let mutable private mseOpenStarted = System.Collections.Generic.HashSet<int>()
+let mutable private nextMseId = 1
+
+type VmWindowCommand =
+    | VmNavigate of int * string
+    | VmHistory of int * int * string
+    | VmScroll of bool * float * float
+
+type VmWindowState =
+    { mutable Url: string
+      mutable Width: int
+      mutable Height: int
+      Commands: System.Collections.Generic.Queue<VmWindowCommand> }
+
+let mutable private vmWindowState: VmWindowState option = None
+
 /// Per-tab bridge state snapshot
 type BridgeTabState = {
     CanvasByCtxBits: System.Collections.Generic.Dictionary<int64, CanvasState>
@@ -1823,6 +1866,8 @@ type BridgeTabState = {
     HostTimerDeadlines: System.Collections.Generic.Dictionary<int, int64>
     HostTimerKinds: System.Collections.Generic.Dictionary<int, int>
     HostTimerCursor: int
+    HostTimerBaseTimestamp: int64
+    TimerFetchYieldDeadline: int64
     FetchTasks: System.Collections.Generic.Dictionary<int, System.Threading.Tasks.Task<FetchResult>>
     CompletedFetches: System.Collections.Generic.Queue<FetchResult>
     AnnouncedFetchResponses: System.Collections.Generic.HashSet<int>
@@ -1833,7 +1878,14 @@ type BridgeTabState = {
     WsConnections: System.Collections.Generic.Dictionary<int, WsConnection>
     WsEvents: System.Collections.Concurrent.ConcurrentQueue<int * WsEventKind>
     NextWsId: int
+    VideoSessions: System.Collections.Generic.Dictionary<int, int>
+    MseBytes: System.Collections.Generic.Dictionary<int, int64>
+    MseSessions: System.Collections.Generic.Dictionary<int, int>
+    MseNodes: System.Collections.Generic.Dictionary<int, int>
+    MseOpen: System.Collections.Generic.HashSet<int>
+    NextMseId: int
     MediaEvents: System.Collections.Concurrent.ConcurrentQueue<MediaEventKind>
+    VmWindow: VmWindowState option
     RtcState: Platform.WebRtcManager.RtcTabState
 }
 
@@ -1844,6 +1896,8 @@ let saveBridgeState () : BridgeTabState = {
     HostTimerDeadlines = lock hostTimerLock (fun () -> System.Collections.Generic.Dictionary<int, int64>(hostTimerDeadlines))
     HostTimerKinds = lock hostTimerLock (fun () -> System.Collections.Generic.Dictionary<int, int>(hostTimerKinds))
     HostTimerCursor = lock hostTimerLock (fun () -> hostTimerCursor)
+    HostTimerBaseTimestamp = hostTimerBaseTimestamp
+    TimerFetchYieldDeadline = timerCallbackFetchYieldDeadlineMs
     FetchTasks = fetchTasks
     CompletedFetches = completedFetches
     AnnouncedFetchResponses = announcedFetchResponses
@@ -1852,8 +1906,15 @@ let saveBridgeState () : BridgeTabState = {
     TotalFetchesStarted = totalFetchesStarted
     TotalFetchesCompleted = totalFetchesCompleted
     WsConnections = wsConnections
+    VideoSessions = videoSessionByHandle
+    MseBytes = mseAppendedBytes
+    MseSessions = mseSessionById
+    MseNodes = mseNodeHandleById
+    MseOpen = mseOpenStarted
+    NextMseId = nextMseId
     WsEvents = wsEvents
     NextWsId = nextWsId
+    VmWindow = vmWindowState
     MediaEvents = mediaEvents
     RtcState = Platform.WebRtcManager.saveState()
 }
@@ -1862,6 +1923,8 @@ let saveBridgeState () : BridgeTabState = {
 let restoreBridgeState (s: BridgeTabState) =
     canvasByCtxBits <- s.CanvasByCtxBits
     canvasFBsByNodeId <- s.CanvasFBsByNodeId
+    hostTimerBaseTimestamp <- s.HostTimerBaseTimestamp
+    timerCallbackFetchYieldDeadlineMs <- s.TimerFetchYieldDeadline
     lock hostTimerLock (fun () ->
         hostTimerDeadlines <- s.HostTimerDeadlines
         hostTimerKinds <- s.HostTimerKinds
@@ -1878,6 +1941,13 @@ let restoreBridgeState (s: BridgeTabState) =
     totalFetchesCompleted <- s.TotalFetchesCompleted
     wsConnections <- s.WsConnections
     wsEvents <- s.WsEvents
+    videoSessionByHandle <- s.VideoSessions
+    mseAppendedBytes <- s.MseBytes
+    mseSessionById <- s.MseSessions
+    vmWindowState <- s.VmWindow
+    mseNodeHandleById <- s.MseNodes
+    mseOpenStarted <- s.MseOpen
+    nextMseId <- s.NextMseId
     nextWsId <- s.NextWsId
     mediaEvents <- s.MediaEvents
     Platform.WebRtcManager.restoreState s.RtcState
@@ -1889,6 +1959,8 @@ let freshBridgeState () : BridgeTabState = {
     HostTimerDeadlines = System.Collections.Generic.Dictionary<int, int64>()
     HostTimerKinds = System.Collections.Generic.Dictionary<int, int>()
     HostTimerCursor = 0
+    HostTimerBaseTimestamp = System.Diagnostics.Stopwatch.GetTimestamp()
+    TimerFetchYieldDeadline = 0L
     FetchTasks = System.Collections.Generic.Dictionary<int, System.Threading.Tasks.Task<FetchResult>>()
     CompletedFetches = System.Collections.Generic.Queue<FetchResult>()
     AnnouncedFetchResponses = System.Collections.Generic.HashSet<int>()
@@ -1898,12 +1970,37 @@ let freshBridgeState () : BridgeTabState = {
     TotalFetchesCompleted = 0
     WsConnections = System.Collections.Generic.Dictionary<int, WsConnection>()
     WsEvents = System.Collections.Concurrent.ConcurrentQueue<int * WsEventKind>()
+    VideoSessions = System.Collections.Generic.Dictionary<int, int>()
+    MseBytes = System.Collections.Generic.Dictionary<int, int64>()
+    MseSessions = System.Collections.Generic.Dictionary<int, int>()
+    MseNodes = System.Collections.Generic.Dictionary<int, int>()
+    MseOpen = System.Collections.Generic.HashSet<int>()
+    NextMseId = 1
     NextWsId = 1
+    VmWindow = None
     MediaEvents = System.Collections.Concurrent.ConcurrentQueue<MediaEventKind>()
     RtcState = Platform.WebRtcManager.freshState()
 }
 
 let disposeBridgeState (s: BridgeTabState) : unit =
+    for task in s.FetchTasks.Values do
+        task.ContinueWith(System.Action<System.Threading.Tasks.Task<FetchResult>>(fun finished ->
+            if finished.Status = System.Threading.Tasks.TaskStatus.RanToCompletion then
+                releaseFetchResultBuffer finished.Result)) |> ignore
+    s.FetchTasks.Clear()
+    let connections =
+        lock s.WsConnections (fun () ->
+            let values = s.WsConnections.Values |> Seq.toArray
+            s.WsConnections.Clear()
+            values)
+    for connection in connections do
+        try connection.CancelSource.Cancel() with :? ObjectDisposedException -> ()
+        connection.Socket.Dispose()
+    s.HostTimerDeadlines.Clear()
+    s.HostTimerKinds.Clear()
+    lock s.WsEvents (fun () ->
+        for _, kind in s.WsEvents.ToArray() do releaseWsEventBuffers kind
+        s.WsEvents.Clear())
     for result in s.CompletedFetches do
         releaseFetchResultBuffer result
     s.CompletedFetches.Clear()
@@ -2583,12 +2680,17 @@ let sweepMediaEventsToRing () : bool =
             wrote
 
 let resetWebSockets () =
-    for kv in wsConnections do
-        try kv.Value.CancelSource.Cancel() with _ -> ()
-        try kv.Value.Socket.Dispose() with _ -> ()
-    for _, kind in wsEvents.ToArray() do
-        releaseWsEventBuffers kind
-    wsConnections.Clear()
+    let connections =
+        lock wsConnections (fun () ->
+            let values = wsConnections.Values |> Seq.toArray
+            wsConnections.Clear()
+            values)
+    for connection in connections do
+        try connection.CancelSource.Cancel() with _ -> ()
+        try connection.Socket.Dispose() with _ -> ()
+    lock wsEvents (fun () ->
+        for _, kind in wsEvents.ToArray() do releaseWsEventBuffers kind
+        wsEvents.Clear())
     wsEvents <- System.Collections.Concurrent.ConcurrentQueue<int * WsEventKind>()
     nextWsId <- 1
 
@@ -2663,6 +2765,8 @@ let sweepRtcEventsToRing () : bool =
 // Ring buffer event polling builtins + sweep/tick infrastructure
 // ============================================================================
 
+let mutable private vmEventLoop = false
+
 /// Sweep all async completions into the Browser→JS ring buffer.
 let sweepAsyncToRing () : bool =
     // Timers are owned by the JS runtime loop. The host only waits; it does not
@@ -2670,8 +2774,8 @@ let sweepAsyncToRing () : bool =
     let t = false
     let f = sweepFetchesToRing ()
     let w = sweepWsEventsToRing ()
-    let m = sweepMediaEventsToRing ()
-    let i = sweepImageEventsToRing ()
+    let m = if vmEventLoop then false else sweepMediaEventsToRing ()
+    let i = if vmEventLoop then false else sweepImageEventsToRing ()
     let r = sweepRtcEventsToRing ()
     t || f || w || m || i || r
 
@@ -2754,6 +2858,9 @@ let pendingWorkSummary () : string =
 /// Set the current shared region (called during bridge setup).
 let setCurrentRegion (region: Browser.SharedMemory.SharedRegion) =
     currentRegion <- Some region
+
+let currentBridgeRegion () = currentRegion
+let restoreBridgeRegion region = currentRegion <- region
 
 let mutable private bridgeMicrotaskCheckpointActive = false
 let mutable private bridgeMicrotaskCheckpointRequested = false
@@ -2867,7 +2974,7 @@ let runTickWithBudget (runtimeEventLoopBudgetMs: int) =
             eprintfn "[bridge-tick] skip microtask-checkpoint for timer fetch yield pending=%s" (pendingWorkSummary())
         logAsyncTypeErrorDiagIfChanged "runTick"
         // Thin-DOM: turn boundary — apply pending command-ring mutations + drops.
-        Browser.DomCommandRing.flushIfPending ()
+        if not vmEventLoop then Browser.DomCommandRing.flushIfPending ()
         if traceTick then
             eprintfn "[bridge-tick] run done elapsed=%dms pending=%s" (elapsedMs tickStart) (pendingWorkSummary())
     with ex ->
@@ -2877,6 +2984,11 @@ let runTickWithBudget (runtimeEventLoopBudgetMs: int) =
 /// Default short pump used by interactive/event-dispatch paths.
 let runTick () =
     runTickWithBudget 5
+
+let runVmTick () =
+    vmEventLoop <- true
+    try runTickWithBudget 5
+    finally vmEventLoop <- false
 
 let private readCurrentPayloadI32 (offset: int) =
     if offset >= 0 && offset + 4 <= currentPayload.Length then
@@ -3079,15 +3191,6 @@ let private dispatchLifecycleEventPrimitive (targetKind: int) (eventCode: int) (
 // performance/crypto runtime state
 // ============================================================================
 
-let private mediaStateLock = obj()
-let mutable private videoSessionByHandle = System.Collections.Generic.Dictionary<int, int>()
-let mutable private nextVideoSessionId = 0
-// MediaSource id -> bytes appended. There is no decoder: bytes are counted, not kept.
-let mutable private mseAppendedBytes = System.Collections.Generic.Dictionary<int, int64>()
-let mutable private mseSessionById = System.Collections.Generic.Dictionary<int, int>()
-let mutable private mseNodeHandleById = System.Collections.Generic.Dictionary<int, int>()
-let mutable private mseOpenStarted = System.Collections.Generic.HashSet<int>()
-let mutable private nextMseId = 1
 
 type MediaBridgeTestStats = {
     Creates: int
@@ -3142,7 +3245,6 @@ let private resetVideoState () =
     lock mediaStateLock (fun () ->
         for sessionId in videoSessionByHandle.Values do Platform.VideoDecode.closeSession sessionId
         videoSessionByHandle.Clear()
-        nextVideoSessionId <- 0
         mseAppendedBytes.Clear()
         mseSessionById.Clear()
         mseNodeHandleById.Clear()
@@ -3336,6 +3438,33 @@ let private mediaPauseFromPrimitive (nodeHandle: int) : int =
         traceMedia (sprintf "pause miss node=%d" nodeHandle)
         0
 
+/// MSE sessions for VM documents are keyed by opaque resources, never DOM handles.
+let attachVmMediaResource (resourceId: int) (mseId: int) =
+    if not (mseAppendedBytes.ContainsKey mseId) then
+        invalidOp (sprintf "Unknown MediaSource %d" mseId)
+    let sessionId =
+        match mseSessionById.TryGetValue mseId with
+        | true, existing -> existing
+        | _ ->
+            let created = nextVideoSession()
+            mseSessionById.[mseId] <- created
+            Platform.VideoDecode.openVideoDeferred created resourceId
+            let bytes = mseBytes mseId
+            if bytes > 0L then
+                Platform.VideoDecode.appendStreamBytes created bytes
+                triggerMseOpenIfNeeded mseId created
+            created
+    sessionId
+
+let releaseVmMediaResource (sessionId: int) =
+    if sessionId > 0 then
+        let ids = mseSessionById |> Seq.choose (fun kv -> if kv.Value = sessionId then Some kv.Key else None) |> Seq.toArray
+        for id in ids do
+            mseSessionById.Remove id |> ignore
+            mseAppendedBytes.Remove id |> ignore
+            mseOpenStarted.Remove id |> ignore
+        Platform.VideoDecode.closeSession sessionId
+
 type private ModernDomContext = {
     ContextId: int
     Region: Browser.SharedMemory.SharedRegion
@@ -3518,49 +3647,72 @@ let private modernDomDocumentElementHandle () =
             handle)
 
 let private modernDomLocationComponentChain (part: int) =
-    withModernDomContext 0 (fun ctx ->
+    match vmWindowState with
+    | Some state ->
         let value =
-            match part with
-            | 1 -> ctx.Location.Href
-            | 2 -> ctx.Location.Protocol
-            | 3 -> ctx.Location.Host
-            | 4 -> ctx.Location.Hostname
-            | 5 -> ctx.Location.Port
-            | 6 -> ctx.Location.Pathname
-            | 7 -> ctx.Location.Search
-            | 8 -> ctx.Location.Hash
-            | 9 -> ctx.Location.Origin
-            | _ -> ""
-        traceModernDom (sprintf "location part=%d value=%s" part value)
-        modernDomStringChain value)
+            if part = 1 then state.Url
+            else
+                match Uri.TryCreate(state.Url, UriKind.Absolute) with
+                | true, uri ->
+                    match part with
+                    | 2 -> uri.Scheme + ":"
+                    | 3 -> uri.Authority
+                    | 4 -> uri.Host
+                    | 5 -> if uri.IsDefaultPort then "" else string uri.Port
+                    | 6 -> uri.AbsolutePath
+                    | 7 -> uri.Query
+                    | 8 -> uri.Fragment
+                    | 9 -> uri.GetLeftPart(UriPartial.Authority)
+                    | _ -> ""
+                | _ -> ""
+        modernDomStringChain value
+    | None ->
+        withModernDomContext 0 (fun ctx ->
+            let value =
+                match part with
+                | 1 -> ctx.Location.Href
+                | 2 -> ctx.Location.Protocol
+                | 3 -> ctx.Location.Host
+                | 4 -> ctx.Location.Hostname
+                | 5 -> ctx.Location.Port
+                | 6 -> ctx.Location.Pathname
+                | 7 -> ctx.Location.Search
+                | 8 -> ctx.Location.Hash
+                | 9 -> ctx.Location.Origin
+                | _ -> ""
+            modernDomStringChain value)
 
 let private finiteOrZero value =
     if Double.IsFinite value then value else 0.0
 
 let private modernDomViewportWidth () =
-    match getViewportWidthCallback with
-    | Some cb -> cb()
-    | None -> 1280
+    match vmWindowState, getViewportWidthCallback with
+    | Some state, _ -> state.Width
+    | None, Some cb -> cb()
+    | None, None -> 1280
 
 let private modernDomViewportHeight () =
-    match getViewportHeightCallback with
-    | Some cb -> cb()
-    | None -> 800
+    match vmWindowState, getViewportHeightCallback with
+    | Some state, _ -> state.Height
+    | None, Some cb -> cb()
+    | None, None -> 800
 
 let private modernDomScrollTo (xBits: int64) (yBits: int64) =
     let x = System.BitConverter.Int64BitsToDouble xBits |> finiteOrZero
     let y = System.BitConverter.Int64BitsToDouble yBits |> finiteOrZero
-    match scrollToCallback with
-    | Some cb -> cb x y
-    | None -> ()
+    match vmWindowState, scrollToCallback with
+    | Some state, _ -> state.Commands.Enqueue(VmScroll(false, x, y))
+    | None, Some cb -> cb x y
+    | None, None -> ()
     1
 
 let private modernDomScrollBy (xBits: int64) (yBits: int64) =
     let x = System.BitConverter.Int64BitsToDouble xBits |> finiteOrZero
     let y = System.BitConverter.Int64BitsToDouble yBits |> finiteOrZero
-    match scrollByCallback with
-    | Some cb -> cb x y
-    | None -> ()
+    match vmWindowState, scrollByCallback with
+    | Some state, _ -> state.Commands.Enqueue(VmScroll(true, x, y))
+    | None, Some cb -> cb x y
+    | None, None -> ()
     1
 
 let private modernDomMatchMedia (queryChainId: int) =
@@ -3571,49 +3723,49 @@ let private modernDomMatchMedia (queryChainId: int) =
 
 let private modernDomNavigate (mode: int) (urlChainId: int) =
     let url = takeUtf8ChainString urlChainId
-    match mode with
-    | 1 ->
-        match navigateCallback with
-        | Some cb -> cb url
-        | None -> ()
-    | 2 ->
-        match navigateCallback with
-        | Some cb -> cb url
-        | None -> ()
-    | 3 ->
-        match reloadCallback with
-        | Some cb -> cb()
-        | None -> ()
-    | _ -> ()
-    1
-
-let private modernDomHistory (mode: int) (delta: int) (urlChainId: int) =
-    let url = takeUtf8ChainString urlChainId
-    match mode with
-    | 1 ->
-        match pushStateCallback with
-        | Some cb when not (String.IsNullOrEmpty url) -> cb url
-        | _ -> ()
-    | 2 ->
-        match replaceStateCallback with
-        | Some cb when not (String.IsNullOrEmpty url) -> cb url
-        | _ -> ()
-    | 3 ->
-        match delta with
-        | -1 ->
-            match goBackCallback with
-            | Some cb -> cb()
+    match vmWindowState with
+    | Some state -> state.Commands.Enqueue(VmNavigate(mode, url))
+    | None ->
+        match mode with
+        | 1 | 2 ->
+            match navigateCallback with
+            | Some cb -> cb url
             | None -> ()
-        | 1 ->
-            match goForwardCallback with
-            | Some cb -> cb()
-            | None -> ()
-        | 0 ->
+        | 3 ->
             match reloadCallback with
             | Some cb -> cb()
             | None -> ()
         | _ -> ()
-    | _ -> ()
+    1
+
+let private modernDomHistory (mode: int) (delta: int) (urlChainId: int) =
+    let url = takeUtf8ChainString urlChainId
+    match vmWindowState with
+    | Some state ->
+        let resolved =
+            if String.IsNullOrEmpty url then url
+            else Browser.UrlService.resolve state.Url url
+        if (mode = 1 || mode = 2) && not (String.IsNullOrEmpty resolved) then
+            state.Url <- resolved
+            fetchBaseUrl <- resolved
+        state.Commands.Enqueue(VmHistory(mode, delta, resolved))
+    | None ->
+        match mode with
+        | 1 ->
+            match pushStateCallback with
+            | Some cb when not (String.IsNullOrEmpty url) -> cb url
+            | _ -> ()
+        | 2 ->
+            match replaceStateCallback with
+            | Some cb when not (String.IsNullOrEmpty url) -> cb url
+            | _ -> ()
+        | 3 ->
+            match delta with
+            | -1 -> goBackCallback |> Option.iter (fun cb -> cb())
+            | 1 -> goForwardCallback |> Option.iter (fun cb -> cb())
+            | 0 -> reloadCallback |> Option.iter (fun cb -> cb())
+            | _ -> ()
+        | _ -> ()
     1
 
 let private modernDomCreateElement (tagChainId: int) =
@@ -4505,17 +4657,7 @@ let private registerModernCanvasPrimitiveBuiltins (jit: Js.Asm.Jit.JitCompiler) 
     Js.Compile.Compile.registerManagedPrimitiveI64ArgI64ResultBuiltin3 jit "browser_canvas_set_style_f64"
         (Js.Compile.Compile.DomTernaryDelegate(fun ctx style bits -> modernCanvasSetStyleF64 ctx style bits))
 
-let private registerModernDomPrimitiveBuiltins (jit: Js.Asm.Jit.JitCompiler) =
-    Js.Compile.Compile.registerManagedPrimitiveI32ResultBuiltin0 jit "browser_dom_body_handle"
-        (Js.Compile.Compile.DomNullaryDelegate(fun () -> int64 (modernDomBodyHandle())))
-    Js.Compile.Compile.registerManagedPrimitiveI32ResultBuiltin0 jit "browser_dom_head_handle"
-        (Js.Compile.Compile.DomNullaryDelegate(fun () -> int64 (modernDomHeadHandle())))
-    Js.Compile.Compile.registerManagedPrimitiveI32ResultBuiltin0 jit "browser_dom_document_element_handle"
-        (Js.Compile.Compile.DomNullaryDelegate(fun () -> int64 (modernDomDocumentElementHandle())))
-    Js.Compile.Compile.registerManagedPrimitiveI32ResultBuiltin0 jit "browser_dom_current_script_handle"
-        (Js.Compile.Compile.DomNullaryDelegate(fun () -> int64 modernDomCurrentScriptHandle))
-    Js.Compile.Compile.registerManagedPrimitiveI32ResultBuiltin0 jit "browser_dom_ready_state"
-        (Js.Compile.Compile.DomNullaryDelegate(fun () -> int64 modernDomReadyState))
+let private registerWindowPrimitiveBuiltins (jit: Js.Asm.Jit.JitCompiler) =
     Js.Compile.Compile.registerManagedPrimitiveI32ArgI32ResultBuiltin1 jit "browser_dom_location_component_chain"
         (Js.Compile.Compile.DomUnaryDelegate(fun part -> int64 (modernDomLocationComponentChain (int part))))
     Js.Compile.Compile.registerManagedPrimitiveI32ResultBuiltin0 jit "browser_dom_viewport_width"
@@ -4532,6 +4674,18 @@ let private registerModernDomPrimitiveBuiltins (jit: Js.Asm.Jit.JitCompiler) =
         (Js.Compile.Compile.DomBinaryDelegate(fun mode urlChain -> int64 (modernDomNavigate (int mode) (int urlChain))))
     Js.Compile.Compile.registerManagedPrimitiveI32ArgI32ResultBuiltin3 jit "browser_dom_history"
         (Js.Compile.Compile.DomTernaryDelegate(fun mode delta urlChain -> int64 (modernDomHistory (int mode) (int delta) (int urlChain))))
+let private registerModernDomPrimitiveBuiltins (jit: Js.Asm.Jit.JitCompiler) =
+    registerWindowPrimitiveBuiltins jit
+    Js.Compile.Compile.registerManagedPrimitiveI32ResultBuiltin0 jit "browser_dom_body_handle"
+        (Js.Compile.Compile.DomNullaryDelegate(fun () -> int64 (modernDomBodyHandle())))
+    Js.Compile.Compile.registerManagedPrimitiveI32ResultBuiltin0 jit "browser_dom_head_handle"
+        (Js.Compile.Compile.DomNullaryDelegate(fun () -> int64 (modernDomHeadHandle())))
+    Js.Compile.Compile.registerManagedPrimitiveI32ResultBuiltin0 jit "browser_dom_document_element_handle"
+        (Js.Compile.Compile.DomNullaryDelegate(fun () -> int64 (modernDomDocumentElementHandle())))
+    Js.Compile.Compile.registerManagedPrimitiveI32ResultBuiltin0 jit "browser_dom_current_script_handle"
+        (Js.Compile.Compile.DomNullaryDelegate(fun () -> int64 modernDomCurrentScriptHandle))
+    Js.Compile.Compile.registerManagedPrimitiveI32ResultBuiltin0 jit "browser_dom_ready_state"
+        (Js.Compile.Compile.DomNullaryDelegate(fun () -> int64 modernDomReadyState))
     Js.Compile.Compile.registerManagedPrimitiveI32ArgI32ResultBuiltin1 jit "browser_dom_create_element"
         (Js.Compile.Compile.DomUnaryDelegate(fun tagChain -> int64 (modernDomCreateElement (int tagChain))))
     Js.Compile.Compile.registerManagedPrimitiveI32ArgI32ResultBuiltin1 jit "browser_dom_create_text_node"
@@ -4809,6 +4963,56 @@ let prepareRuntimeSnapshot () : string * int =
         | Some entries -> entries.Length
         | None -> 0
     Js.Program.runtimeSnapshotPath (), thunks
+
+let updateVmWindowViewport width height =
+    match vmWindowState with
+    | Some state -> state.Width <- int width; state.Height <- int height
+    | None -> ()
+
+let takeVmWindowCommands () =
+    match vmWindowState with
+    | None -> []
+    | Some state ->
+        let commands = state.Commands |> Seq.toList
+        state.Commands.Clear()
+        commands
+
+let currentVmWindowUrl () = vmWindowState |> Option.map (fun state -> state.Url)
+
+let vmWindowHasNavigation () =
+    match vmWindowState with
+    | Some state ->
+        state.Commands |> Seq.exists (function VmNavigate _ | VmHistory (3, _, _) -> true | _ -> false)
+    | None -> false
+
+/// Install shared browser surfaces in the active VM document world.
+let installVmBrowserRuntime (region: Browser.SharedMemory.SharedRegion) (url: string) (width: float) (height: float) =
+    let jit = Js.Program.ensureJitInitialized()
+    setCurrentRegion region
+    fetchBaseUrl <- url
+    vmWindowState <- Some { Url = url; Width = int width; Height = int height; Commands = System.Collections.Generic.Queue() }
+    registerSharedBufferPrimitiveBuiltins jit
+    registerWindowPrimitiveBuiltins jit
+    registerEventLoopPrimitiveBuiltins jit
+    registerFetchAndXhrPrimitiveBuiltins jit
+    registerWebSocketPrimitiveBuiltins jit
+    registerWebRtcPrimitiveBuiltins jit
+    Js.Compile.Compile.registerManagedPrimitiveI32ResultBuiltin0 jit "browser_media_mse_create"
+        (Js.Compile.Compile.DomNullaryDelegate(fun () -> int64 (mediaMseCreateFromPrimitive())))
+    Js.Compile.Compile.registerManagedPrimitiveI32ArgI32ResultBuiltin2 jit "browser_media_mse_append"
+        (Js.Compile.Compile.DomBinaryDelegate(fun id chain -> int64 (mediaMseAppendFromPrimitive (int id) (int chain))))
+    Js.Compile.Compile.registerManagedPrimitiveI32ArgI32ResultBuiltin1 jit "browser_media_mse_end"
+        (Js.Compile.Compile.DomUnaryDelegate(fun id -> int64 (mediaMseEndFromPrimitive (int id))))
+    installEventLoopQuoteLangRuntimeGlobals jit
+    registerRingEventBuiltins jit
+    installCoreQuoteLangRuntimeGlobals jit
+    runQuoteLangInstaller jit "quotelang-vm-dom-install" Js.QuoteLang.ThinDomRuntime.vmDomGlobalsQuotation
+    runQuoteLangInstaller jit "quotelang-element-interfaces-install" Js.QuoteLang.ThinDomRuntime.elementInterfacesQuotation
+    installFetchQuoteLangRuntimeGlobals jit
+    installWebSocketQuoteLangRuntimeGlobals jit
+    installWebRtcQuoteLangRuntimeGlobals jit
+    Js.Compile.Compile.dynamicImportFetcher <- Some Browser.NetworkService.fetchString
+    Js.Compile.BaselineV4.invalidateAllICSlots()
 
 let installModernDomCore
     (region: Browser.SharedMemory.SharedRegion)

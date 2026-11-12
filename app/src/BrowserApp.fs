@@ -639,6 +639,46 @@ let mutable private goBackRef : (BrowserState -> unit -> unit) = fun _ _ -> ()
 let mutable private goForwardRef : (BrowserState -> unit -> unit) = fun _ _ -> ()
 let mutable private reloadRef : (BrowserState -> unit -> unit) = fun _ _ -> ()
 
+/// Window operations emitted by a VM document are applied only after returning
+/// from JIT code, so navigation cannot reenter an active document call.
+let private processVmWindowCommands (state: BrowserState) (tab: TabState) (document: App.EngineVm.Document) =
+    let mutable navigating = false
+    let commands = document.TakeWindowCommands()
+    BrowserDomBridge.flushAndCollectConsole() |> ignore
+    for command in commands do
+        if not navigating then
+            match command with
+            | BrowserDomBridge.VmNavigate (mode, url) ->
+                navigating <- true
+                if mode = 3 then reloadRef state ()
+                elif url.StartsWith("javascript:", System.StringComparison.OrdinalIgnoreCase) then
+                    document.NavigateJavascript url
+                    tab.ContentDirty <- true
+                else navigateRef state url
+            | BrowserDomBridge.VmHistory (mode, delta, url) ->
+                if mode = 1 || mode = 2 then
+                    if url <> "" then
+                        tab.History <-
+                            if mode = 1 then NavigationHistory.push url tab.History
+                            else { tab.History with Current = url }
+                        state.Chrome.Url.Value <- url
+                        state.Chrome.UrlInput.Value <- url
+                        state.Chrome.CanGoBack.Value <- NavigationHistory.canGoBack tab.History
+                        state.Chrome.CanGoForward.Value <- NavigationHistory.canGoForward tab.History
+                elif mode = 3 then
+                    navigating <- true
+                    if delta < 0 then goBackRef state ()
+                    elif delta > 0 then goForwardRef state ()
+                    else reloadRef state ()
+            | BrowserDomBridge.VmScroll (relative, x, y) ->
+                let zoom = state.ZoomLevel
+                let viewportH = float (state.Height - int Chrome.chromeHeight)
+                let maxY = max 0.0 (tab.ContentHeight * zoom - viewportH)
+                let baseX = if relative then tab.ContentScrollX.Peek() else 0.0
+                let baseY = if relative then tab.ContentScrollY.Peek() else 0.0
+                tab.ContentScrollX.Value <- max 0.0 (baseX + x * zoom)
+                tab.ContentScrollY.Value <- max 0.0 (min maxY (baseY + y * zoom))
+
 /// Shared clock for CSS animation/transition timing
 let private animClock = System.Diagnostics.Stopwatch.StartNew()
 
@@ -1176,7 +1216,7 @@ let private loadDocumentContent (state: BrowserState) (baseUrl: string) (html: s
     state.HoveredLink.Value <- ""
     if not App.EngineVm.isRequested then loadContent state baseUrl html
     else
-        match App.EngineVm.tryOpenDocument(baseUrl, html) with
+        match App.EngineVm.tryOpenDocumentWithViewport(baseUrl, html, float state.Width, float (state.Height - int Chrome.chromeHeight), state.ZoomLevel) with
         | Error reason ->
             eprintfn "[engine-vm] .NET fallback for %s: %s" baseUrl reason
             App.EngineVm.activateDotNetWorld()
@@ -1903,6 +1943,8 @@ let private sendVmInput (state: BrowserState) (tab: TabState) (input: Browser.Vm
         result.Navigate |> Option.iter (fun url ->
             state.HoveredLink.Value <- ""
             navigateRef state url)
+        if tab.VmDocument |> Option.exists (fun current -> obj.ReferenceEquals(current, document)) then
+            processVmWindowCommands state tab document
         result.Handled || result.Navigate.IsSome
 
 let private vmContentPoint (state: BrowserState) (x: float) (y: float) =
@@ -3642,6 +3684,11 @@ let run (argv: string array) =
                     consumeBridgeMutationDirty tab |> ignore
                     processBridgeMessages tab |> ignore
                     syncDevTools state
+                else
+                    let document = tab.VmDocument.Value
+                    document.Pump()
+                    processVmWindowCommands state tab document
+                    tab.ContentDirty <- true
                 if Platform.VideoDecode.hasPlayingSession() then
                     markContentRepaintDirty tab
                 if tab.ContentDirty then updateContent state width height
@@ -3688,8 +3735,12 @@ let run (argv: string array) =
             let pumpBrowseWaitOnce () =
                 let tab = getActiveTab state
                 if tab.VmDocument.IsSome then
-                    if tab.ContentDirty then updateContent state width height
-                    false
+                    let document = tab.VmDocument.Value
+                    document.Pump()
+                    processVmWindowCommands state tab document
+                    tab.ContentDirty <- true
+                    updateContent state width height
+                    true
                 else
                     App.EngineVm.activateDotNetWorld()
                     let asyncChanged = BrowserDomBridge.sweepAsyncToRing()
@@ -4240,6 +4291,11 @@ let run (argv: string array) =
                     consumeBridgeMutationDirty tab |> ignore
                     processBridgeMessages tab |> ignore
                     syncDevTools state
+            else
+                let document = tab.VmDocument.Value
+                document.Pump()
+                processVmWindowCommands state tab document
+                tab.ContentDirty <- true
             // Tick CSS animations/transitions
             let animNow = animClock.Elapsed.TotalMilliseconds
             let tab = getActiveTab state

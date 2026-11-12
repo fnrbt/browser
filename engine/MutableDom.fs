@@ -23,22 +23,33 @@ type InteractiveState = {
     mutable IsActive: bool
 }
 
-/// A mutable DOM node with dirty tracking
-type DomNode = {
+/// A single document world's mutation observer hook, shared by its factory and nodes.
+/// Clearing the callback releases the world without retaining detached nodes.
+type MutationHooks = {
+    mutable record: (string -> DomNode -> string option -> string option -> DomNode list -> DomNode list -> DomNode option -> DomNode option -> unit) option
+    mutable attributeChanged: (DomNode -> string -> string option -> unit) option
+}
+
+and [<Browser.SharedJsObject>] DomNode = {
     id: NodeId
     mutable kind: NodeKind
+    mutable namespaceKind: Dom.Namespace
+    /// Exact DOM namespace URI; namespaceKind only selects the renderer's known dialect.
+    mutable namespaceUri: string option
     mutable children: DomNode list
     mutable parent: DomNode option
-    /// This node's own content or style changed
+    mutable ownerDocument: DomNode option
     mutable dirty: bool
-    /// This node or something in its subtree is dirty
     mutable subtreeDirty: bool
-    /// Interactive state for :hover, :focus, :active
     mutable interactiveState: InteractiveState
-    /// Shadow root attached to this element (if any)
     mutable shadowRoot: DomNode option
-    /// Shadow-scoped stylesheet (only set on #shadow-root nodes)
     mutable shadowStyles: obj option
+    mutable templateContent: DomNode option
+    mutable mediaResource: int
+    mutable imageSource: string option
+    mutable imageStatus: int
+    mutable inertScript: bool
+    hooks: MutationHooks
 }
 
 // --- Dirty tracking ---
@@ -73,14 +84,25 @@ let rec clearFlags (node: DomNode) =
 // --- Node creation ---
 
 /// Factory for allocating unique node IDs
-type NodeFactory = { mutable nextId: int }
+type NodeFactory = {
+    mutable nextId: int
+    mutable ownerDocument: DomNode option
+    mutable created: (DomNode -> unit) option
+    hooks: MutationHooks
+}
 
-let createFactory () = { nextId = 1 }
+let createFactory () = { nextId = 1; ownerDocument = None; created = None; hooks = { record = None; attributeChanged = None } }
 
 let private allocId (f: NodeFactory) =
     let id = f.nextId
     f.nextId <- f.nextId + 1
     id
+
+let private finishNode (factory: NodeFactory) (node: DomNode) =
+    match factory.created with
+    | Some created -> created node
+    | None -> ()
+    node
 
 let private normalizeCssPropertyName (prop: string) =
     let text = prop.Trim()
@@ -114,55 +136,117 @@ let private formatStyleAttr (styles: Map<string, string>) : string =
 let createText (f: NodeFactory) (text: string) : DomNode =
     { id = allocId f
       kind = TextNode text
+      namespaceKind = Dom.HTML
+      namespaceUri = None
       children = []
       parent = None
+      ownerDocument = f.ownerDocument
       dirty = true
       subtreeDirty = true
       interactiveState = { IsHovered = false; IsFocused = false; IsActive = false }
       shadowRoot = None
-      shadowStyles = None }
+      shadowStyles = None
+      templateContent = None
+      mediaResource = 0
+      imageSource = None
+      imageStatus = 0
+      inertScript = false
+      hooks = f.hooks }
+    |> finishNode f
 
-let createElement (f: NodeFactory) (tag: string) (attrs: (string * string) list) : DomNode =
+let rec createElementWithNamespace (f: NodeFactory) (tag: string) (ns: Dom.Namespace) (namespaceUri: string option) (attrs: (string * string) list) : DomNode =
     let attrMap = Map.ofList attrs
     let styles =
         attrMap
         |> Map.tryFind "style"
         |> Option.map parseStyleAttr
         |> Option.defaultValue Map.empty
-    { id = allocId f
-      kind = ElementNode (tag, attrMap, styles, [])
-      children = []
-      parent = None
-      dirty = true
-      subtreeDirty = true
-      interactiveState = { IsHovered = false; IsFocused = false; IsActive = false }
-      shadowRoot = None
-      shadowStyles = None }
+    let node =
+        { id = allocId f
+          kind = ElementNode (tag, attrMap, styles, [])
+          namespaceKind = ns
+          namespaceUri = namespaceUri
+          children = []
+          parent = None
+          ownerDocument = f.ownerDocument
+          dirty = true
+          subtreeDirty = true
+          interactiveState = { IsHovered = false; IsFocused = false; IsActive = false }
+          shadowRoot = None
+          shadowStyles = None
+          templateContent = None
+          mediaResource = 0
+          imageSource = None
+          imageStatus = 0
+          inertScript = false
+          hooks = f.hooks }
+    if namespaceUri = Some "http://www.w3.org/1999/xhtml"
+       && tag.Equals("template", System.StringComparison.OrdinalIgnoreCase) then
+        node.templateContent <- Some (createElementWithNamespace f "#fragment" Dom.HTML None [])
+    finishNode f node
+
+let createElementNs (f: NodeFactory) (tag: string) (ns: Dom.Namespace) (attrs: (string * string) list) : DomNode =
+    let uri =
+        if tag.StartsWith("#", System.StringComparison.Ordinal) then None
+        else Some (match ns with
+                   | Dom.HTML -> "http://www.w3.org/1999/xhtml"
+                   | Dom.SVG -> "http://www.w3.org/2000/svg"
+                   | Dom.MathML -> "http://www.w3.org/1998/Math/MathML")
+    createElementWithNamespace f tag ns uri attrs
+
+let createElement (f: NodeFactory) (tag: string) (attrs: (string * string) list) : DomNode =
+    createElementNs f tag Dom.HTML attrs
+
+/// A document has no ownerDocument even during its creation callback.
+let createDocument (f: NodeFactory) : DomNode =
+    let previous = f.ownerDocument
+    f.ownerDocument <- None
+    try createElement f "#document" []
+    finally f.ownerDocument <- previous
 
 let createComment (f: NodeFactory) (text: string) : DomNode =
     { id = allocId f
       kind = CommentNode text
+      namespaceKind = Dom.HTML
+      namespaceUri = None
       children = []
       parent = None
+      ownerDocument = f.ownerDocument
       dirty = true
       subtreeDirty = true
       interactiveState = { IsHovered = false; IsFocused = false; IsActive = false }
       shadowRoot = None
-      shadowStyles = None }
+      shadowStyles = None
+      templateContent = None
+      mediaResource = 0
+      imageSource = None
+      imageStatus = 0
+      inertScript = false
+      hooks = f.hooks }
+    |> finishNode f
 
 let createShadowRoot (f: NodeFactory) (host: DomNode) (mode: string) : DomNode =
     let sr = { id = allocId f
                kind = ElementNode ("#shadow-root", Map.ofList [("mode", mode)], Map.empty, [])
+               namespaceKind = host.namespaceKind
+               namespaceUri = None
                children = []
                parent = Some host
+               ownerDocument = host.ownerDocument
                dirty = true
                subtreeDirty = true
                interactiveState = { IsHovered = false; IsFocused = false; IsActive = false }
                shadowRoot = None
-               shadowStyles = None }
+               shadowStyles = None
+               templateContent = None
+               mediaResource = 0
+               imageSource = None
+               imageStatus = 0
+               inertScript = false
+               hooks = f.hooks }
     host.shadowRoot <- Some sr
     markDirty host
-    sr
+    finishNode f sr
 
 /// Get effective children for layout (shadow root children if shadow DOM attached)
 let effectiveChildren (node: DomNode) =
@@ -172,29 +256,65 @@ let effectiveChildren (node: DomNode) =
 
 // --- Mutations ---
 
+let private notify (node: DomNode) kind attr oldValue added removed prev next =
+    match node.hooks.record with
+    | Some record -> record kind node attr oldValue added removed prev next
+    | None -> ()
+
+let private siblingsAround (parent: DomNode) (child: DomNode) =
+    let rec walk prev = function
+        | [] -> None, None
+        | x :: rest when obj.ReferenceEquals(x, child) -> prev, List.tryHead rest
+        | x :: rest -> walk (Some x) rest
+    walk None parent.children
+
+let setCharacterData (node: DomNode) (text: string) =
+    match node.kind with
+    | TextNode previous ->
+        node.kind <- TextNode text
+        markDirty node
+        if node.hooks.record.IsSome then
+            notify node "characterData" None (Some previous) [] [] None None
+    | CommentNode previous ->
+        node.kind <- CommentNode text
+        markDirty node
+        if node.hooks.record.IsSome then
+            notify node "characterData" None (Some previous) [] [] None None
+    | _ -> ()
+
 let setText (node: DomNode) (text: string) =
-    node.kind <- TextNode text
-    markDirty node
+    setCharacterData node text
 
 let setAttribute (node: DomNode) (key: string) (value: string) =
     match node.kind with
     | ElementNode (tag, attrs, styles, listeners) ->
         let nextStyles =
-            if key.Equals("style", System.StringComparison.OrdinalIgnoreCase) then
-                parseStyleAttr value
-            else
-                styles
+            if key.Equals("style", System.StringComparison.OrdinalIgnoreCase) then parseStyleAttr value
+            else styles
         node.kind <- ElementNode (tag, Map.add key value attrs, nextStyles, listeners)
         markDirty node
-    | _ -> ()  // Silently ignore on text nodes
+        if node.hooks.record.IsSome then
+            notify node "attributes" (Some key) (Map.tryFind key attrs) [] [] None None
+        match node.hooks.attributeChanged with
+        | Some changed -> changed node key (Some value)
+        | None -> ()
+    | _ -> ()
 
 let removeAttribute (node: DomNode) (key: string) =
     match node.kind with
     | ElementNode (tag, attrs, styles, listeners) ->
-        let nextStyles =
-            if key.Equals("style", System.StringComparison.OrdinalIgnoreCase) then Map.empty else styles
-        node.kind <- ElementNode (tag, Map.remove key attrs, nextStyles, listeners)
-        markDirty node
+        match Map.tryFind key attrs with
+        | None -> ()
+        | Some previous ->
+            let nextStyles =
+                if key.Equals("style", System.StringComparison.OrdinalIgnoreCase) then Map.empty else styles
+            node.kind <- ElementNode (tag, Map.remove key attrs, nextStyles, listeners)
+            markDirty node
+            if node.hooks.record.IsSome then
+                notify node "attributes" (Some key) (Some previous) [] [] None None
+            match node.hooks.attributeChanged with
+            | Some changed -> changed node key None
+            | None -> ()
     | _ -> ()
 
 let setStyle (node: DomNode) (prop: string) (value: string) =
@@ -203,14 +323,17 @@ let setStyle (node: DomNode) (prop: string) (value: string) =
         let normProp = normalizeCssPropertyName prop
         let mergedStyles =
             match Map.tryFind "style" attrs with
-            | Some inlineStyle ->
-                parseStyleAttr inlineStyle
-                |> Map.add normProp value
-            | None ->
-                Map.add normProp value styles
-        let attrsWithStyle = Map.add "style" (formatStyleAttr mergedStyles) attrs
+            | Some inlineStyle -> parseStyleAttr inlineStyle |> Map.add normProp value
+            | None -> Map.add normProp value styles
+        let styleText = formatStyleAttr mergedStyles
+        let attrsWithStyle = Map.add "style" styleText attrs
         node.kind <- ElementNode (tag, attrsWithStyle, mergedStyles, listeners)
         markDirty node
+        if node.hooks.record.IsSome then
+            notify node "attributes" (Some "style") (Map.tryFind "style" attrs) [] [] None None
+        match node.hooks.attributeChanged with
+        | Some changed -> changed node "style" (Some styleText)
+        | None -> ()
     | _ -> ()
 
 let addEventListener (node: DomNode) (eventType: string) (callbackId: int) =
@@ -228,90 +351,83 @@ let removeEventListener (node: DomNode) (eventType: string) (callbackId: int) =
         node.kind <- ElementNode (tag, attrs, styles, filtered)
     | _ -> ()
 
-let appendChild (parent: DomNode) (child: DomNode) =
-    // DocumentFragment: move its children instead of appending the fragment itself
-    match child.kind with
-    | ElementNode ("#fragment", _, _, _) ->
-        let fragmentChildren = child.children
-        child.children <- []
-        for fc in fragmentChildren do
-            fc.parent <- Some parent
-            parent.children <- parent.children @ [fc]
-            markDirty fc
-        markDirty parent
-    | _ ->
-    // Remove from old parent if reparenting
-    match child.parent with
-    | Some oldParent ->
-        oldParent.children <- oldParent.children |> List.filter (fun c -> c.id <> child.id)
-        markDirty oldParent
-    | None -> ()
-    // Attach to new parent
-    child.parent <- Some parent
-    parent.children <- parent.children @ [child]
-    parent.shadowStyles <- None  // Invalidate cached shadow stylesheet if shadow root
-    markDirty parent
-    markDirty child  // Context changed (new parent = new available width)
+let private same (a: DomNode) (b: DomNode) = obj.ReferenceEquals(a, b)
+
+let private isAncestor (ancestor: DomNode) (node: DomNode) =
+    let mutable current = Some node
+    let mutable found = false
+    while current.IsSome && not found do
+        let n = current.Value
+        found <- same ancestor n
+        current <- n.parent
+    found
 
 let removeChild (parent: DomNode) (child: DomNode) =
-    parent.children <- parent.children |> List.filter (fun c -> c.id <> child.id)
-    parent.shadowStyles <- None  // Invalidate cached shadow stylesheet if shadow root
+    if not (child.parent |> Option.exists (same parent)) then
+        invalidArg "child" "Node is not a child of this parent"
+    let prev, next =
+        if parent.hooks.record.IsSome then siblingsAround parent child
+        else None, None
+    parent.children <- parent.children |> List.filter (fun n -> not (same n child))
+    parent.shadowStyles <- None
     child.parent <- None
-
-    // Clean up event listeners (avoid circular dependency - will be called from Events module)
-    // Events.removeAllListenersRecursive child
-
     markDirty parent
+    notify parent "childList" None None [] [child] prev next
 
-let insertBefore (parent: DomNode) (newChild: DomNode) (refChild: DomNode) =
-    // DocumentFragment: insert all its children before refChild
-    match newChild.kind with
-    | ElementNode ("#fragment", _, _, _) ->
-        let fragmentChildren = newChild.children
-        newChild.children <- []
-        let rec insertMany acc remaining toInsert =
-            match remaining with
-            | [] -> List.rev acc @ toInsert
-            | c :: rest when c.id = refChild.id -> List.rev acc @ toInsert @ (c :: rest)
-            | c :: rest -> insertMany (c :: acc) rest toInsert
-        for fc in fragmentChildren do fc.parent <- Some parent; markDirty fc
-        parent.children <- insertMany [] parent.children fragmentChildren
-        markDirty parent
-    | _ ->
-    match newChild.parent with
-    | Some oldParent ->
-        oldParent.children <- oldParent.children |> List.filter (fun c -> c.id <> newChild.id)
-        markDirty oldParent
-    | None -> ()
-    newChild.parent <- Some parent
-    let rec insert acc remaining =
-        match remaining with
-        | [] -> List.rev (newChild :: acc)
-        | c :: rest when c.id = refChild.id -> List.rev acc @ [newChild; c] @ rest
-        | c :: rest -> insert (c :: acc) rest
-    parent.children <- insert [] parent.children
-    markDirty parent
-    markDirty newChild
+let insertBeforeOption (parent: DomNode) (child: DomNode) (reference: DomNode option) =
+    match reference with
+    | Some next when not (next.parent |> Option.exists (same parent)) ->
+        invalidArg "reference" "Reference node is not a child of this parent"
+    | _ -> ()
+    if reference |> Option.exists (same child) then ()
+    else
+        let toInsert =
+            match child.kind with
+            | ElementNode ("#fragment", _, _, _) -> child.children
+            | _ -> [child]
+        for node in toInsert do
+            if isAncestor node parent then invalidArg "child" "Cannot insert an ancestor into its descendant"
+        for node in toInsert do
+            match node.parent with
+            | Some oldParent -> removeChild oldParent node
+            | None -> ()
+        if not toInsert.IsEmpty then
+            let rec place previous remaining =
+                match remaining with
+                | [] -> List.rev previous, []
+                | n :: rest when reference |> Option.exists (same n) -> List.rev previous, n :: rest
+                | n :: rest -> place (n :: previous) rest
+            let before, after = place [] parent.children
+            let previousSibling, nextSibling =
+                if parent.hooks.record.IsSome then List.tryLast before, List.tryHead after
+                else None, None
+            parent.children <- before @ toInsert @ after
+            parent.shadowStyles <- None
+            for node in toInsert do
+                node.parent <- Some parent
+                markDirty node
+            markDirty parent
+            notify parent "childList" None None toInsert [] previousSibling nextSibling
+
+let appendChild (parent: DomNode) (child: DomNode) =
+    insertBeforeOption parent child None
+
+let insertBefore (parent: DomNode) (child: DomNode) (reference: DomNode) =
+    insertBeforeOption parent child (Some reference)
 
 let replaceChild (parent: DomNode) (newChild: DomNode) (oldChild: DomNode) =
-    match newChild.parent with
-    | Some oldParent ->
-        oldParent.children <- oldParent.children |> List.filter (fun c -> c.id <> newChild.id)
-        markDirty oldParent
-    | None -> ()
-    newChild.parent <- Some parent
-    oldChild.parent <- None
-    parent.children <- parent.children |> List.map (fun c ->
-        if c.id = oldChild.id then newChild else c)
-    markDirty parent
-    markDirty newChild
+    if not (same newChild oldChild) then
+        insertBefore parent newChild oldChild
+        removeChild parent oldChild
 
 let clearChildren (node: DomNode) =
-    for child in node.children do
-        child.parent <- None
-    node.children <- []
-    node.shadowStyles <- None  // Invalidate cached shadow stylesheet
-    markDirty node
+    let removed = node.children
+    if not removed.IsEmpty then
+        for child in removed do child.parent <- None
+        node.children <- []
+        node.shadowStyles <- None
+        markDirty node
+        notify node "childList" None None [] removed None None
 
 // --- Query and Event Integration (forward declarations for use from other modules) ---
 
@@ -393,11 +509,12 @@ let rec fromDomNode (factory: NodeFactory) (elem: Dom.Node) : DomNode =
     match elem with
     | Dom.Text text -> createText factory text
     | Dom.Comment text -> createComment factory text
-    | Dom.Element (tag, _, attrs, children) ->
-        let node = createElement factory tag attrs
+    | Dom.Element (tag, ns, attrs, children) ->
+        let node = createElementNs factory tag ns attrs
+        let container = node.templateContent |> Option.defaultValue node
         for child in children do
             let childNode = fromDomNode factory child
-            appendChild node childNode
+            appendChild container childNode
         node
 
 // --- Tree traversal helpers ---
@@ -438,8 +555,8 @@ let getPreviousSibling (node: DomNode) : DomNode option =
 
 /// Check if ancestor contains descendant
 let rec contains (ancestor: DomNode) (descendant: DomNode) : bool =
-    ancestor.children |> List.exists (fun c ->
-        c.id = descendant.id || contains c descendant)
+    ancestor.children |> List.exists (fun child ->
+        obj.ReferenceEquals(child, descendant) || contains child descendant)
 
 // --- cloneNode ---
 
@@ -449,13 +566,18 @@ let rec cloneNode (factory: NodeFactory) (node: DomNode) (deep: bool) : DomNode 
     | TextNode text -> createText factory text
     | CommentNode text -> createComment factory text
     | ElementNode (tag, attrs, styles, _listeners) ->
-        let clone = createElement factory tag (Map.toList attrs)
+        let clone = createElementWithNamespace factory tag node.namespaceKind node.namespaceUri (Map.toList attrs)
+        clone.inertScript <- node.inertScript
         // Copy styles but don't clone listeners (matches DOM spec)
         clone.kind <- ElementNode (tag, attrs, styles, [])
         if deep then
             for child in node.children do
-                let childClone = cloneNode factory child true
-                appendChild clone childClone
+                appendChild clone (cloneNode factory child true)
+            match node.templateContent, clone.templateContent with
+            | Some content, Some fragment ->
+                for child in content.children do
+                    appendChild fragment (cloneNode factory child true)
+            | _ -> ()
         clone
 
 // --- className helpers ---
@@ -505,7 +627,13 @@ let private voidElements =
 
 /// Serialize a node's children to HTML string
 let rec serializeInnerHTML (node: DomNode) : string =
-    node.children |> List.map serializeNode |> String.concat ""
+    let content = node.templateContent |> Option.defaultValue node
+    match node.kind with
+    | ElementNode (("script" | "style"), _, _, _) ->
+        content.children
+        |> List.map (fun child -> match child.kind with TextNode text -> text | _ -> serializeNode child)
+        |> String.concat ""
+    | _ -> content.children |> List.map serializeNode |> String.concat ""
 
 /// Serialize a single node to HTML string
 and serializeNode (node: DomNode) : string =

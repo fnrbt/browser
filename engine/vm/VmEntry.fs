@@ -184,6 +184,21 @@ module private DocumentRuntime =
                     finally Native.hostBufferRelease chain |> ignore
             | _ -> failwith "Unexpected fetch response")
 
+    let fetchScript url =
+        query (fun w -> w.Byte 15; writeString w url) (fun r ->
+            match r.Byte () with
+            | 12 -> Ok None
+            | 2 -> Error (failure r)
+            | 10 ->
+                let chain = readInt r
+                let effective = readString r
+                if chain < 0 then Error "Missing script resource"
+                elif chain = 0 then Ok (Some ("", effective))
+                else
+                    try Ok (Some (utf8 chain, effective))
+                    finally Native.hostBufferRelease chain |> ignore
+            | _ -> failwith "Unexpected script resource response")
+
     let fontTuple w families size weight italic =
         writeInt w (List.length families)
         for family in families do writeString w family
@@ -266,7 +281,8 @@ module private DocumentRuntime =
         query (fun w -> w.Byte 9; writeString w url; writeString w family; writeInt w weight; writeBool w italic) (fun r ->
             match r.Byte () with 9 -> () | 2 -> ignore (failure r) | _ -> failwith "Unexpected font response")
 
-    let host : VmDocument.Host = { Resolve = resolve; Fetch = fetch; FontFace = fontFace }
+    let host : VmDocument.Host =
+        { Resolve = resolve; Fetch = fetch; FetchScript = fetchScript; FontFace = fontFace }
 
     let isSvgUrl (url: string) =
         let lower = url.ToLowerInvariant()
@@ -279,13 +295,13 @@ module private DocumentRuntime =
             if fragment >= 0 then finish <- min finish fragment
             lower.Substring(0, finish).EndsWith(".svg")
 
-    let install (iframes: Map<string, Result<PaintHost.IframeDocument, string>>) =
+    let install baseUrl (iframes: Map<string, Result<PaintHost.IframeDocument, string>>) =
         TextMetrics.installMeasurer
             { MeasureWidth = measure
               Metrics = fun style ->
                   let a, d, g, u = metrics style
                   { TextMetrics.ScaledMetrics.Ascender = a; Descender = d; LineGap = g; UnitsPerEm = u } }
-        IncrementalLayout.imageSizeLookup <- Some imageSize
+        IncrementalLayout.imageSizeLookup <- Some (fun url -> imageSize (resolve baseUrl url))
         PaintHost.install
             { MeasureTextForStyle = measure
               MetricsForStyle = fun style ->
@@ -294,10 +310,14 @@ module private DocumentRuntime =
               GlyphsForStyle = glyphs
               ShapeForRendering = shape
               IsSvgUrl = isSvgUrl
-              LoadSvgContent = fun url -> match fetch url with Ok (text, _) -> Ok text | Error e -> Error e
-              LoadImage = image
-              GetImageSizeForLayout = imageSize
-              LoadIframeDocument = fun url -> match Map.tryFind url iframes with Some frame -> frame | None -> Error ("Iframe unavailable: " + url)
+              LoadSvgContent = fun url -> match fetch (resolve baseUrl url) with Ok (text, _) -> Ok text | Error e -> Error e
+              LoadImage = fun url -> image (resolve baseUrl url)
+              GetImageSizeForLayout = fun url -> imageSize (resolve baseUrl url)
+              LoadIframeDocument = fun url ->
+                  let absolute = resolve baseUrl url
+                  match Map.tryFind absolute iframes with
+                  | Some frame -> frame
+                  | None -> Error ("Iframe unavailable: " + absolute)
               CanvasFrame = fun _ -> None
               VideoFrame = fun _ -> None }
 
@@ -312,11 +332,12 @@ module private DocumentRuntime =
         html, body
 
     let frame (doc: VmDocument.Document) width height scale scrollX scrollY =
+        VmDocument.refreshResources doc
         let invalidated = doc.LastScale <> scale || doc.AwaitingResources
         if invalidated then doc.Cache <- Map.empty
         doc.LastScale <- scale
         pending <- false
-        install doc.Iframes
+        install doc.BaseUrl doc.Iframes
         ImageSource.setDevicePixelRatio scale
         let root =
             match doc.Layout with
@@ -337,7 +358,7 @@ module private DocumentRuntime =
         let bgOps =
             match imageUrl with
             | Some url ->
-                match image url with
+                match image (resolve doc.BaseUrl url) with
                 | Ok bitmap when bitmap.W > 0 && bitmap.H > 0 ->
                     let iw, ih = float bitmap.W, float bitmap.H
                     let s = max (width / iw) (height / ih)
@@ -376,6 +397,261 @@ module private DocumentRuntime =
         doc.AwaitingResources <- pending
         max width w, max height h, background, ops
 
+module private DocumentJs =
+    let private table (doc: VmDocument.Document) =
+        match doc.Operations with
+        | Some operations -> operations
+        | None -> failwith "VM document runtime is not installed"
+
+    let private invoke doc name arguments =
+        let operations = table doc
+        JsInterop.invoke (JsInterop.get operations name) operations arguments
+
+    let private invoke0 doc name =
+        invoke doc name (JsInterop.get (table doc) "emptyArguments") |> ignore
+
+    let private executeScript doc source =
+        let arguments = JsInterop.newArray 1
+        JsInterop.setIndex arguments 0 (JsInterop.ofString source)
+        invoke doc "executeScript" arguments |> JsInterop.toBoolean
+
+    let private lifecycle doc target eventType bubbles =
+        let arguments = JsInterop.newArray 3
+        JsInterop.setIndex arguments 0 target
+        JsInterop.setIndex arguments 1 (JsInterop.ofString eventType)
+        JsInterop.setIndex arguments 2 (JsInterop.ofBoolean bubbles)
+        invoke doc "dispatchLifecycle" arguments |> ignore
+
+    let rec private containsNode id nodes =
+        match nodes with
+        | [] -> false
+        | (node: MutableDom.DomNode) :: rest -> node.id = id || containsNode id rest
+
+    let private rememberImage (doc: VmDocument.Document) (node: MutableDom.DomNode) =
+        match node.kind with
+        | MutableDom.ElementNode ("img", _, _, _) when not (containsNode node.id doc.PendingImages) ->
+            doc.PendingImages <- node :: doc.PendingImages
+        | _ -> ()
+
+    let private invalidate (doc: VmDocument.Document) node =
+        VmDocument.invalidate doc node
+        rememberImage doc node
+        match node.parent with
+        | Some parent ->
+            match parent.kind with
+            | MutableDom.ElementNode ("picture", _, _, _) ->
+                for child in parent.children do rememberImage doc child
+            | _ -> ()
+        | None -> ()
+
+    let private prepareLayout (doc: VmDocument.Document) =
+        VmDocument.refreshResources doc
+        DocumentRuntime.install doc.BaseUrl doc.Iframes
+        ImageSource.setViewport doc.ViewWidth doc.ViewHeight
+        ImageSource.setDevicePixelRatio doc.LastScale
+
+    let private selectedImage doc node =
+        prepareLayout doc
+        ImageSource.selectWithDensityForNode node
+        |> Option.map (fun (url, density) -> DocumentRuntime.resolve doc.BaseUrl url, density)
+
+    let private imageStateFor source =
+        match source with
+        | None -> 0L
+        | Some (url, density) ->
+            DocumentRuntime.query
+                (fun w -> w.Byte 8; VmWire.writeString w url)
+                (fun r ->
+                    match r.Byte () with
+                    | 8 ->
+                        let width = VmWire.readInt r
+                        let height = VmWire.readInt r
+                        let width = int64 (float width / density) |> min 1048575L |> max 0L
+                        let height = int64 (float height / density) |> min 1048575L |> max 0L
+                        (2L <<< 40) ||| (width <<< 20) ||| height
+                    | 2 ->
+                        let error = VmWire.readString r
+                        (if error = "loading" then 1L else 3L) <<< 40
+                    | _ -> failwith "Unexpected image state response")
+
+    let private mediaResource (node: MutableDom.DomNode) =
+        if node.mediaResource = 0 then
+            node.mediaResource <-
+                DocumentRuntime.query (fun w -> w.Byte 10) (fun r ->
+                    match r.Byte () with
+                    | 11 ->
+                        let resource = VmWire.readInt r
+                        if resource <= 0 then failwith "Invalid media resource"
+                        resource
+                    | 2 -> failwith (VmWire.readString r)
+                    | _ -> failwith "Unexpected media allocation response")
+        node.mediaResource
+
+    let private mediaCommand (doc: VmDocument.Document) node tag payload =
+        let resource = mediaResource node
+        DocumentRuntime.query
+            (fun w -> w.Byte tag; VmWire.writeInt w resource; payload w)
+            (fun r ->
+                match r.Byte () with
+                | 9 -> ()
+                | 2 -> failwith (VmWire.readString r)
+                | _ -> failwith "Unexpected media command response")
+        if not (containsNode node.id doc.PendingMedia) then
+            doc.PendingMedia <- node :: doc.PendingMedia
+
+    let context (doc: VmDocument.Document) : VmDom.Context =
+        { Document = doc.DocumentNode
+          Factory = doc.Factory
+          CurrentScript = fun () -> doc.CurrentScript
+          ReadyState = fun () -> doc.ReadyState
+          Write = VmDocument.writeDocument doc
+          Invalidate = invalidate doc
+          Layout = fun node -> prepareLayout doc; VmDocument.layoutNode doc node
+          ComputedStyle = fun node name -> prepareLayout doc; VmDocument.computedStyle doc node name
+          ImageState = fun node -> imageStateFor (selectedImage doc node)
+          ScriptAttached = VmDocument.scriptAttached doc (executeScript doc)
+          ScriptReadyState = VmDocument.scriptReadyState doc
+          UrlChanged = VmDocument.updateUrl doc
+          ResolveUrl = fun url ->
+              VmDocument.refreshResources doc
+              DocumentRuntime.resolve doc.BaseUrl url
+          MediaLoadSrc = fun node url ->
+              mediaCommand doc node 11 (fun w -> VmWire.writeString w (DocumentRuntime.resolve doc.BaseUrl url))
+          MediaPlay = fun node -> mediaCommand doc node 12 (fun _ -> ())
+          MediaPause = fun node -> mediaCommand doc node 13 (fun _ -> ())
+          MediaMseAttach = fun node resource -> mediaCommand doc node 14 (fun w -> VmWire.writeInt w resource) }
+
+    let initialize doc =
+        let operations = VmDom.createOperations (context doc)
+        JsInterop.set operations "emptyArguments" (JsInterop.newArray 0)
+        doc.Operations <- Some operations
+        JsInterop.set (JsInterop.globalThis()) "__browserVmDomOperations" operations
+
+    let finishInstall doc =
+        VmDom.finishInstall (context doc) (table doc)
+        JsInterop.delete (JsInterop.globalThis()) "__browserVmDomOperations" |> ignore
+
+    let lifecycleEvents (doc: VmDocument.Document) =
+        let currentScript = doc.CurrentScript
+        doc.CurrentScript <- None
+        try
+            for event in VmDocument.drainLifecycleEvents doc do
+                let target =
+                    match event.Target with
+                    | Some node -> JsInterop.ofShared node
+                    | None -> JsInterop.globalThis()
+                lifecycle doc target event.EventType event.Bubbles
+        finally doc.CurrentScript <- currentScript
+
+    let private pollImages (doc: VmDocument.Document) =
+        let pending = doc.PendingImages
+        doc.PendingImages <- []
+        for node in pending do
+            let source = selectedImage doc node
+            let url = source |> Option.map fst
+            if node.imageSource <> url then
+                node.imageSource <- url
+                node.imageStatus <- if url.IsSome then 1 else 0
+            if node.imageStatus = 1 then
+                let status = int (imageStateFor source >>> 40)
+                if status = 1 then rememberImage doc node
+                else
+                    node.imageStatus <- status
+                    VmDocument.invalidate doc node
+                    lifecycle doc (JsInterop.ofShared node) (if status = 2 then "load" else "error") false
+
+    let private pollMedia (doc: VmDocument.Document) =
+        let pending = doc.PendingMedia
+        doc.PendingMedia <- []
+        for node in pending do
+            let mutable polling = true
+            let mutable terminal = false
+            while polling && not terminal do
+                let state =
+                    DocumentRuntime.query
+                        (fun w -> w.Byte 16; VmWire.writeInt w node.mediaResource)
+                        (fun r ->
+                            match r.Byte () with
+                            | 12 -> None
+                            | 13 ->
+                                let eventType = VmWire.readString r
+                                let readyState = VmWire.readInt r
+                                let networkState = VmWire.readInt r
+                                let errorCode = VmWire.readInt r
+                                let message = VmWire.readString r
+                                Some (eventType, readyState, networkState, errorCode, message)
+                            | 2 -> failwith (VmWire.readString r)
+                            | _ -> failwith "Unexpected media event response")
+                match state with
+                | None -> polling <- false
+                | Some (eventType, readyState, networkState, errorCode, message) ->
+                    let arguments = JsInterop.newArray 5
+                    JsInterop.setIndex arguments 0 (JsInterop.ofShared node)
+                    JsInterop.setIndex arguments 1 (JsInterop.ofInt readyState)
+                    JsInterop.setIndex arguments 2 (JsInterop.ofInt networkState)
+                    JsInterop.setIndex arguments 3 (JsInterop.ofInt errorCode)
+                    JsInterop.setIndex arguments 4 (JsInterop.ofString message)
+                    invoke doc "applyMediaState" arguments |> ignore
+                    terminal <- eventType = "error" || eventType = "ended" || eventType = "emptied"
+                    lifecycle doc (JsInterop.ofShared node) eventType false
+            if not terminal && not (containsNode node.id doc.PendingMedia) then
+                doc.PendingMedia <- node :: doc.PendingMedia
+
+    let microtaskCheckpoint doc =
+        invoke0 doc "checkpoint"
+        lifecycleEvents doc
+
+    let checkpoint doc =
+        pollImages doc
+        pollMedia doc
+        for event in VmDocument.drainResourceEvents doc do
+            let target =
+                match event.Target with
+                | Some node -> JsInterop.ofShared node
+                | None -> JsInterop.globalThis()
+            lifecycle doc target event.EventType event.Bubbles
+        VmDocument.resourceCheckpoint doc
+        microtaskCheckpoint doc
+
+    let input doc event =
+        let dispatch (target: MutableDom.DomNode) (related: MutableDom.DomNode option) eventType bubbles cancelable =
+            let details = JsInterop.newObject()
+            JsInterop.set details "type" (JsInterop.ofString eventType)
+            JsInterop.set details "bubbles" (JsInterop.ofBoolean bubbles)
+            JsInterop.set details "cancelable" (JsInterop.ofBoolean cancelable)
+            JsInterop.set details "relatedTarget"
+                (match related with Some node -> JsInterop.ofShared node | None -> JsInterop.nullValue())
+            match event with
+            | VmWire.PointerMove (x, y) | VmWire.PointerDown (x, y) | VmWire.PointerUp (x, y) ->
+                JsInterop.set details "clientX" (JsInterop.ofNumber x)
+                JsInterop.set details "clientY" (JsInterop.ofNumber y)
+                JsInterop.set details "button" (JsInterop.ofInt 0)
+            | VmWire.KeyDown (key, shift, ctrl) ->
+                JsInterop.set details "key" (JsInterop.ofString key)
+                JsInterop.set details "shiftKey" (JsInterop.ofBoolean shift)
+                JsInterop.set details "ctrlKey" (JsInterop.ofBoolean ctrl)
+            | _ -> ()
+            let arguments = JsInterop.newArray 2
+            JsInterop.setIndex arguments 0 (JsInterop.ofShared target)
+            JsInterop.setIndex arguments 1 details
+            invoke doc "dispatchInput" arguments |> JsInterop.toBoolean
+        prepareLayout doc
+        VmDocument.layoutNode doc doc.Root |> ignore
+        let result = VmDocument.inputWithEvents doc dispatch event
+        invoke0 doc "checkpoint"
+        result
+
+    let dispose (doc: VmDocument.Document) =
+        try
+            match doc.Operations with
+            | Some _ -> invoke0 doc "teardown"
+            | None -> ()
+        finally
+            VmDom.detach (context doc)
+            doc.PendingImages <- []
+            doc.PendingMedia <- []
+            doc.Operations <- None
+
 let documentMain (iterations: int) : int64 =
     let mutable result = 0
     for _ in 1 .. iterations do
@@ -388,10 +664,17 @@ let documentMain (iterations: int) : int64 =
             | 1 ->
                 let url = Browser.VmWire.readString input
                 let html = Browser.VmWire.readString input
-                DocumentRuntime.install Map.empty
+                let width = Browser.VmWire.readFloat input
+                let height = Browser.VmWire.readFloat input
+                let scale = Browser.VmWire.readFloat input
+                DocumentRuntime.install url Map.empty
                 match Browser.VmDocument.create DocumentRuntime.host url html with
                 | Ok doc ->
                     Native.storeDocumentState (Some doc)
+                    doc.ViewWidth <- width
+                    doc.ViewHeight <- height
+                    doc.LastScale <- scale
+                    DocumentJs.initialize doc
                     output.Byte 0
                     match doc.Refresh with
                     | None -> Browser.VmWire.writeBool output false
@@ -400,7 +683,7 @@ let documentMain (iterations: int) : int64 =
                         Browser.VmWire.writeFloat output delay
                         Browser.VmWire.writeString output url
                 | Error e ->
-                    output.Byte (if e.StartsWith("executable script") || e.StartsWith("unsupported iframe srcdoc") then 1 else 2)
+                    output.Byte 2
                     Browser.VmWire.writeString output e
             | 2 ->
                 let width = Browser.VmWire.readFloat input
@@ -417,20 +700,60 @@ let documentMain (iterations: int) : int64 =
                     Browser.VmWire.writeFloat output h
                     Browser.VmWire.writeString output doc.Title
                     output.Byte (int color.R); output.Byte (int color.G); output.Byte (int color.B); output.Byte (int color.A)
-                    Browser.VmWire.writeBool output (not DocumentRuntime.pending)
+                    Browser.VmWire.writeBool output
+                        (not DocumentRuntime.pending && doc.ReadyState = "complete" && doc.PendingImages.IsEmpty)
                     Browser.VmWire.writeDrawOps output (fun pixels -> unbox<int> pixels) ops
             | 3 ->
-                Native.storeDocumentState<Browser.VmDocument.Document> None
+                try
+                    match Native.loadDocumentState<Browser.VmDocument.Document> () with
+                    | Some doc -> DocumentJs.dispose doc
+                    | None -> ()
+                finally Native.storeDocumentState<Browser.VmDocument.Document> None
                 output.Byte 0
             | 4 ->
                 let event = Browser.VmWire.readInputEvent input
                 match Native.loadDocumentState<Browser.VmDocument.Document> () with
                 | None -> failwith "No VM document"
                 | Some doc ->
-                    DocumentRuntime.install doc.Iframes
-                    let response = Browser.VmDocument.input doc event
+                    DocumentRuntime.install doc.BaseUrl doc.Iframes
+                    let response = DocumentJs.input doc event
                     output.Byte 0
                     Browser.VmWire.writeInputResult output response
+            | 5 ->
+                match Native.loadDocumentState<Browser.VmDocument.Document> () with
+                | None -> failwith "No VM document"
+                | Some doc ->
+                    DocumentJs.finishInstall doc
+                    output.Byte 0
+            | 6 ->
+                match Native.loadDocumentState<Browser.VmDocument.Document> () with
+                | None -> failwith "No VM document"
+                | Some doc ->
+                    DocumentRuntime.install doc.BaseUrl doc.Iframes
+                    let step = Browser.VmDocument.advance doc
+                    DocumentJs.lifecycleEvents doc
+                    output.Byte 0
+                    match step with
+                    | Browser.VmDocument.RunScript (isModule, source, url) ->
+                        output.Byte (if isModule then 2 else 1)
+                        Browser.VmWire.writeString output source
+                        Browser.VmWire.writeString output url
+                    | Browser.VmDocument.WaitingResource -> output.Byte 3
+                    | Browser.VmDocument.ParsingComplete -> output.Byte 0
+            | 7 ->
+                let succeeded = Browser.VmWire.readBool input
+                match Native.loadDocumentState<Browser.VmDocument.Document> () with
+                | None -> failwith "No VM document"
+                | Some doc ->
+                    Browser.VmDocument.finishScript doc succeeded
+                    DocumentJs.microtaskCheckpoint doc
+                    output.Byte 0
+            | 8 ->
+                match Native.loadDocumentState<Browser.VmDocument.Document> () with
+                | None -> failwith "No VM document"
+                | Some doc ->
+                    DocumentJs.checkpoint doc
+                    output.Byte 0
             | _ -> failwith "Unknown VM document request"
         with ex ->
             Native.hostBuilderAbort builder |> ignore

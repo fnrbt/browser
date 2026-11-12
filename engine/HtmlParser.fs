@@ -16,7 +16,7 @@ type Token =
     | TEof
 
 type LexerState = {
-    Input: string
+    mutable Input: string
     mutable Pos: int
 }
 
@@ -414,22 +414,23 @@ let rec private nextToken (state: LexerState) =
             TText "<"
     else parseText state
 
-let private tokenizeResizeArray keepScript input =
-    let state = { Input = input; Pos = 0 }
-    let tokens = ResizeArray<Token>()
-    let mutable finished = false
-    while not finished do
+type private PendingTokens = {
+    mutable First: Token
+    mutable Second: Token
+}
+
+/// Pull one tree-construction token, buffering raw-text content and its closing
+/// tag. In particular, the lexer does not inspect anything after a script close
+/// until the caller resumes it.
+let private nextTreeToken keepScript (state: LexerState) (pending: PendingTokens) =
+    match pending.First with
+    | TEof ->
         let tok = nextToken state
         match tok with
-        | TEof ->
-            tokens.Add tok
-            finished <- true
         | TOpenTag (name, _, false) when
             (let l = name.ToLowerInvariant() in Set.contains l rawTextElements || Set.contains l rcdataElements) ->
-            // Raw/RCDATA element: read content as text (don't parse nested tags as HTML).
             let lname = name.ToLowerInvariant()
             let rawContent = readRawUntilClose state lname
-            // Skip past the close tag that readRawUntilClose stopped at
             if not (lexAtEnd state) then
                 let closeTag = "</" + lname
                 let lowerInput = state.Input.ToLowerInvariant()
@@ -438,25 +439,35 @@ let private tokenizeResizeArray keepScript input =
                     state.Pos <- state.Pos + closeTag.Length
                     let endIndex = state.Input.IndexOf(">", state.Pos)
                     state.Pos <- if endIndex >= 0 then endIndex + 1 else state.Input.Length
-            tokens.Add tok
-            // RCDATA (title/textarea): keep content as a text node with entities decoded.
-            // RAWTEXT: <style>/<xmp>/<iframe>/<noembed>/<noframes> kept verbatim;
-            // <script>/<noscript> discarded (scripting is on, so noscript fallback
-            // markup must not become renderable/script-visible content).
             if Set.contains lname rcdataElements then
-                // A single newline immediately after <textarea> is ignored (spec).
                 let content =
                     if lname = "textarea" then
                         if rawContent.StartsWith("\r\n") then rawContent.Substring(2)
                         elif rawContent.StartsWith("\n") then rawContent.Substring(1)
                         else rawContent
                     else rawContent
-                if content.Length > 0 then tokens.Add (TText (decodeEntities content))
+                if content.Length > 0 then pending.First <- TText (decodeEntities content)
             elif lname <> "noscript" && (lname <> "script" || keepScript) && rawContent.Length > 0 then
-                tokens.Add (TText rawContent)
-            tokens.Add (TCloseTag name)
-        | _ ->
-            tokens.Add tok
+                pending.First <- TText rawContent
+            match pending.First with
+            | TEof -> pending.First <- TCloseTag name
+            | _ -> pending.Second <- TCloseTag name
+            tok
+        | _ -> tok
+    | token ->
+        pending.First <- pending.Second
+        pending.Second <- TEof
+        token
+
+let private tokenizeResizeArray keepScript input =
+    let state = { Input = input; Pos = 0 }
+    let pending = { First = TEof; Second = TEof }
+    let tokens = ResizeArray<Token>()
+    let mutable finished = false
+    while not finished do
+        let tok = nextTreeToken keepScript state pending
+        tokens.Add tok
+        if tok = TEof then finished <- true
     tokens
 
 let private tokenizeArray input =
@@ -725,51 +736,172 @@ let private adjustSvgAttrs attrs =
         | Some adjusted -> (adjusted, value)
         | None -> (name, value))
 
-/// Internal mutable build-tree node.
+/// The tree builder retains only open-element/formatting metadata. Its children
+/// are views of the actual mutable DOM, not a second tree of parsed content.
 type private TbKind = Document | Elem | Txt | Cmt | Marker
 
-[<AllowNullLiteral>]
-type private TbNode(kind: TbKind, name: string, ns: Namespace, attrs: (string * string) list) =
+type private TreeContext = {
+    Factory: Browser.MutableDom.NodeFactory
+    Nodes: System.Collections.Generic.Dictionary<int, TbNode>
+}
+
+and [<AllowNullLiteral>] private TbNode(kind: TbKind, name: string, ns: Namespace, attrs: (string * string) list) as self =
+    let mutable backing : Browser.MutableDom.DomNode option = None
+    let mutable context : TreeContext option = None
+    let mutable parent : TbNode = null
+    let mutable attributes = attrs
+    let children = TbChildren(self)
     member val Kind = kind
     member val Name : string = name with get, set
     member val Ns : Namespace = ns with get, set
-    member val Attrs : (string * string) list = attrs with get, set
-    member val Children = ResizeArray<TbNode>()
-    member val Parent : TbNode = null with get, set
+    member _.Attrs
+        with get () =
+            match backing with
+            | Some n ->
+                match n.kind with
+                | Browser.MutableDom.ElementNode (_, values, _, _) -> Map.toList values
+                | _ -> attributes
+            | None -> attributes
+        and set value =
+            attributes <- value
+            match backing with
+            | Some n ->
+                for (key, v) in value do Browser.MutableDom.setAttribute n key v
+            | None -> ()
+    member _.Children = children
+    member _.Parent
+        with get () =
+            match backing, context with
+            | Some n, Some ctx ->
+                match n.parent with
+                | Some p ->
+                    match ctx.Nodes.TryGetValue p.id with
+                    | true, wrapped -> wrapped
+                    | _ -> self.Wrap p
+                | None -> null
+            | _ -> parent
+        and set value = parent <- value
     member val Text = System.Text.StringBuilder()
+    member _.Backing = backing
+    member _.Context = context
+    member _.Bind(ctx: TreeContext) =
+        match context with
+        | Some old when not (obj.ReferenceEquals(old, ctx)) -> invalidOp "Cannot move parser nodes between documents"
+        | Some _ -> ()
+        | None ->
+            let node =
+                match kind with
+                | Txt -> Browser.MutableDom.createText ctx.Factory (self.Text.ToString())
+                | Cmt -> Browser.MutableDom.createComment ctx.Factory (self.Text.ToString())
+                | _ -> Browser.MutableDom.createElementNs ctx.Factory name ns attrs
+            backing <- Some node
+            context <- Some ctx
+            ctx.Nodes.Add(node.id, self)
+            for child in children.DetachedChildren do children.Add child
+            children.ClearDetached()
+    member _.Wrap(n: Browser.MutableDom.DomNode) =
+        match context with
+        | None -> invalidOp "Unbound parser node"
+        | Some ctx ->
+            match ctx.Nodes.TryGetValue n.id with
+            | true, wrapped -> wrapped
+            | _ ->
+                let kind, name, attrs =
+                    match n.kind with
+                    | Browser.MutableDom.TextNode _ -> Txt, "#text", []
+                    | Browser.MutableDom.CommentNode _ -> Cmt, "#comment", []
+                    | Browser.MutableDom.ElementNode (tag, values, _, _) -> Elem, tag, Map.toList values
+                let wrapped = TbNode(kind, name, n.namespaceKind, attrs)
+                wrapped.Attach(ctx, n)
+                wrapped
+    member _.Attach(ctx: TreeContext, n: Browser.MutableDom.DomNode) =
+        backing <- Some n
+        context <- Some ctx
+        ctx.Nodes.Add(n.id, self)
+    member _.TextValue =
+        match backing with
+        | Some { kind = Browser.MutableDom.TextNode text } -> text
+        | Some { kind = Browser.MutableDom.CommentNode text } -> text
+        | _ -> self.Text.ToString()
+    member _.AppendText(s: string) =
+        match backing with
+        | Some n -> Browser.MutableDom.setText n (self.TextValue + s)
+        | None -> self.Text.Append(s) |> ignore
+
+and private TbChildren(owner: TbNode) =
+    let local = ResizeArray<TbNode>()
+    member _.DetachedChildren = local
+    member _.ClearDetached() = local.Clear()
+    member _.Container =
+        match owner.Backing with
+        | Some n when n.namespaceKind = HTML && owner.Name = "template" ->
+            match n.templateContent with
+            | Some content -> Some content
+            | None -> invalidOp "HTML template has no content fragment"
+        | Some n -> Some n
+        | None -> None
+    member self.Count =
+        match self.Container with
+        | Some n -> n.children.Length
+        | None -> local.Count
+    member self.Item
+        with get (index: int) =
+            match self.Container with
+            | Some n -> owner.Wrap(List.item index n.children)
+            | None -> local.[index]
+    member self.Add(child: TbNode) = self.Insert(self.Count, child)
+    member self.Insert(index: int, child: TbNode) =
+        match owner.Context, self.Container with
+        | Some ctx, Some parent ->
+            child.Bind(ctx)
+            let node = child.Backing.Value
+            match List.tryItem index parent.children with
+            | Some next -> Browser.MutableDom.insertBefore parent node next
+            | None -> Browser.MutableDom.appendChild parent node
+        | _ -> local.Insert(index, child)
+    member self.RemoveAt(index: int) =
+        match self.Container with
+        | Some parent -> Browser.MutableDom.removeChild parent (List.item index parent.children)
+        | None -> local.RemoveAt index
+    member self.Clear() =
+        match self.Container with
+        | Some n -> Browser.MutableDom.clearChildren n
+        | None -> local.Clear()
+    member self.Items : seq<TbNode> =
+        seq { for i in 0 .. self.Count - 1 do yield self.[i] }
 
 let private tbElem name ns attrs = TbNode(TbKind.Elem, name, ns, attrs)
 
-/// The index of a node in a node list, or -1 (TbNode compares by reference, as List.IndexOf would).
-let private tbIndexOf (nodes: ResizeArray<TbNode>) (node: TbNode) =
-    let mutable i = 0
-    while i < nodes.Count && not (System.Object.ReferenceEquals(nodes.[i], node)) do
-        i <- i + 1
-    if i < nodes.Count then i else -1
+let private tbIndexOf (nodes: seq<TbNode>) (node: TbNode) =
+    nodes |> Seq.tryFindIndex (fun n -> obj.ReferenceEquals(n, node)) |> Option.defaultValue -1
 
-/// Removes a node from a child list (TbNode compares by reference, as List.Remove would).
-let private tbRemoveChild (children: ResizeArray<TbNode>) (node: TbNode) =
-    let mutable i = 0
-    while i < children.Count && not (System.Object.ReferenceEquals(children.[i], node)) do
-        i <- i + 1
-    if i < children.Count then children.RemoveAt i
+let private tbArrayIndexOf (nodes: ResizeArray<TbNode>) (node: TbNode) =
+    let mutable index = 0
+    let mutable found = -1
+    while found < 0 && index < nodes.Count do
+        if obj.ReferenceEquals(nodes.[index], node) then found <- index
+        index <- index + 1
+    found
+
+let private tbRemoveChild (children: TbChildren) (node: TbNode) =
+    let i = tbIndexOf children.Items node
+    if i >= 0 then children.RemoveAt i
 let private tbText (s: string) =
     let n = TbNode(TbKind.Txt, "#text", HTML, [])
-    n.Text.Append(s: string) |> ignore
+    n.AppendText s
     n
 let private tbComment (s: string) =
     let n = TbNode(TbKind.Cmt, "#comment", HTML, [])
     n.Text.Append(s: string) |> ignore
     n
 
-/// Freeze an internal element subtree into the immutable engine Node.
 let rec private tbFreeze (n: TbNode) : Node =
     match n.Kind with
-    | TbKind.Txt -> Text (n.Text.ToString())
-    | TbKind.Cmt -> Comment (n.Text.ToString())
+    | TbKind.Txt -> Text n.TextValue
+    | TbKind.Cmt -> Comment n.TextValue
     | _ ->
         let kids = ResizeArray<Node>()
-        for c in n.Children do kids.Add(tbFreeze c)
+        for c in n.Children.Items do kids.Add(tbFreeze c)
         Element (n.Name, n.Ns, n.Attrs, List.ofSeq kids)
 
 /// Insertion modes (HTML §13.2.4.1).
@@ -780,7 +912,7 @@ type private Mode =
     | AfterBody | InFrameset | AfterFrameset | AfterAfterBody | AfterAfterFrameset
 
 type private Builder = {
-    Toks: Token[]
+    mutable Toks: Token[]
     mutable Pos: int
     Doc: TbNode
     Stack: ResizeArray<TbNode>            // open elements; last = current node
@@ -866,7 +998,7 @@ let private appropriatePlace (b: Builder) : TbNode * int =
             let table = b.Stack.[lastTable]
             if not (isNull table.Parent) then
                 let p = table.Parent
-                let idx = (tbIndexOf p.Children table)
+                let idx = (tbIndexOf p.Children.Items table)
                 (p, idx)
             else
                 let prev = b.Stack.[lastTable - 1]
@@ -884,7 +1016,7 @@ let private insertChars (b: Builder) (s: string) =
         // merge with the text node immediately before the insertion point
         let prevIdx = idx - 1
         if prevIdx >= 0 && prevIdx < parent.Children.Count && parent.Children.[prevIdx].Kind = TbKind.Txt then
-            parent.Children.[prevIdx].Text.Append(s) |> ignore
+            parent.Children.[prevIdx].AppendText s
         else
             insertNodeAt parent idx (tbText s)
 
@@ -896,6 +1028,15 @@ let private insertComment (b: Builder) (data: string) =
 let private insertElementNs (b: Builder) (name: string) (ns: Namespace) (attrs: (string * string) list) : TbNode =
     let attrs = if ns = SVG then adjustSvgAttrs attrs else attrs
     let node = tbElem name ns attrs
+    // Script-created notifications run when the node is inserted. A script
+    // parsed inside template.content must be marked inert before that insert,
+    // and stays inert even if script later moves into the document tree.
+    if ns = HTML && name = "script" && stackHas b "template" then
+        match b.Doc.Context with
+        | Some ctx ->
+            node.Bind ctx
+            node.Backing.Value.inertScript <- true
+        | None -> ()
     let (parent, idx) = appropriatePlace b
     insertNodeAt parent idx node
     push b node
@@ -1005,7 +1146,7 @@ let private adoptionAgency (b: Builder) (subject: string) =
             ()
         else
             let fe = b.Afe.[feIdx]
-            let stackIdx = (tbIndexOf b.Stack fe)
+            let stackIdx = tbArrayIndexOf b.Stack fe
             if stackIdx < 0 then
                 b.Afe.RemoveAt feIdx; doneOuter <- true
             elif not (hasInScope b (ln fe.Name)) then
@@ -1035,7 +1176,7 @@ let private adoptionAgency (b: Builder) (subject: string) =
                         if nodeStackIdx <= stackIdx then innerDone <- true
                         else
                             node <- b.Stack.[nodeStackIdx]
-                            let nodeAfeIdx = (tbIndexOf b.Afe node)
+                            let nodeAfeIdx = tbArrayIndexOf b.Afe node
                             if inner > 3 && nodeAfeIdx >= 0 then
                                 b.Afe.RemoveAt nodeAfeIdx
                                 if nodeAfeIdx < bookmark then bookmark <- bookmark - 1
@@ -1065,28 +1206,28 @@ let private adoptionAgency (b: Builder) (subject: string) =
                         // (simplest: insert before the table if commonAncestor is a table; else append)
                         if not (isNull commonAncestor.Parent) && ln commonAncestor.Name = "table" then
                             let p = commonAncestor.Parent
-                            insertNodeAt p ((tbIndexOf p.Children commonAncestor)) lastNode
+                            insertNodeAt p ((tbIndexOf p.Children.Items commonAncestor)) lastNode
                         else
                             lastNode.Parent <- commonAncestor; commonAncestor.Children.Add lastNode
                     else
                         lastNode.Parent <- commonAncestor; commonAncestor.Children.Add lastNode
                     // create a clone of fe, move furthestBlock's children into it, append to furthestBlock
                     let feClone = tbElem fe.Name fe.Ns fe.Attrs
-                    let moved = ResizeArray<TbNode>(furthestBlock.Children)
+                    let moved = ResizeArray<TbNode>(furthestBlock.Children.Items)
                     furthestBlock.Children.Clear()
                     for c in moved do c.Parent <- feClone; feClone.Children.Add c
                     feClone.Parent <- furthestBlock; furthestBlock.Children.Add feClone
                     // remove fe from Afe, insert feClone at bookmark
-                    let feAfe = (tbIndexOf b.Afe fe)
+                    let feAfe = tbArrayIndexOf b.Afe fe
                     if feAfe >= 0 then
                         b.Afe.RemoveAt feAfe
                         if feAfe < bookmark then bookmark <- bookmark - 1
                     let bm = max 0 (min bookmark b.Afe.Count)
                     b.Afe.Insert(bm, feClone)
                     // remove fe from stack, insert feClone below furthestBlock
-                    let feStack = (tbIndexOf b.Stack fe)
+                    let feStack = tbArrayIndexOf b.Stack fe
                     if feStack >= 0 then b.Stack.RemoveAt feStack
-                    let fbNew = (tbIndexOf b.Stack furthestBlock)
+                    let fbNew = tbArrayIndexOf b.Stack furthestBlock
                     b.Stack.Insert(fbNew + 1, feClone)
 
 // ---- reset the insertion mode appropriately -------------------------------
@@ -1183,6 +1324,16 @@ let private detectQuirks (name: string) (pub: string option) (sys: string option
 // ---------------------------------------------------------------------------
 let rec private dispatch (b: Builder) (tok: Token) =
     let acn = adjustedCurrent b
+    // HTML tag names are ASCII-case-insensitive; keep foreign-content element
+    // spelling for SVG/MathML while applying the same tree rules to either
+    // spelling of an HTML script tag.
+    let tok =
+        if isNull acn || acn.Ns = HTML then
+            match tok with
+            | TOpenTag (name, attrs, selfClosing) -> TOpenTag (ln name, attrs, selfClosing)
+            | TCloseTag name -> TCloseTag (ln name)
+            | _ -> tok
+        else tok
     let useForeign =
         b.Stack.Count > 0 && not (isNull acn) && acn.Ns <> HTML &&
         (match tok with
@@ -1499,9 +1650,9 @@ and private mInBody (b: Builder) (tok: Token) =
             else i <- i - 1
          if not (isNull found) then
             adoptionAgency b "a"
-            let fi = (tbIndexOf b.Afe found)
+            let fi = tbArrayIndexOf b.Afe found
             if fi >= 0 then b.Afe.RemoveAt fi
-            let si = (tbIndexOf b.Stack found)
+            let si = tbArrayIndexOf b.Stack found
             if si >= 0 then b.Stack.RemoveAt si)
         reconstructFormatting b
         let node = insertHtmlElement b "a" attrs
@@ -1596,7 +1747,7 @@ and private mInBody (b: Builder) (tok: Token) =
             b.Form <- null
             if not (isNull node) && hasInScope b (ln node.Name) then
                 generateImpliedEndTags b ""
-                let si = (tbIndexOf b.Stack node)
+                let si = tbArrayIndexOf b.Stack node
                 if si >= 0 then b.Stack.RemoveAt si
         else
             if hasInScope b "form" then (generateImpliedEndTags b ""; popUntilHtml b "form")
@@ -1986,8 +2137,11 @@ and private mAfterAfterFrameset (b: Builder) (tok: Token) =
 // ---------------------------------------------------------------------------
 // Driver
 // ---------------------------------------------------------------------------
-let private buildDocument (tokens: Token[]) (fragmentContext: TbNode) : Builder =
+let private createBuilder (tokens: Token[]) (fragmentContext: TbNode) (tree: TreeContext option) : Builder =
     let doc = TbNode(TbKind.Document, "#document", HTML, [])
+    match tree with
+    | Some ctx -> doc.Bind ctx
+    | None -> ()
     let b =
         { Toks = tokens; Pos = 0; Doc = doc
           Stack = ResizeArray<TbNode>(); Afe = ResizeArray<TbNode>()
@@ -1998,12 +2152,15 @@ let private buildDocument (tokens: Token[]) (fragmentContext: TbNode) : Builder 
           FosterParenting = false
           PendingChars = System.Text.StringBuilder() }
     if b.Fragment then
-        // fragment: html root on stack, reset mode from context
         let html = tbElem "html" HTML []
         html.Parent <- doc; doc.Children.Add html
         push b html
         b.Mode <- InBody
         resetInsertionMode b
+    b
+
+let private buildDocument (tokens: Token[]) (fragmentContext: TbNode) : Builder =
+    let b = createBuilder tokens fragmentContext None
     let mutable stop = false
     while not stop && b.Pos < b.Toks.Length do
         let tok = b.Toks.[b.Pos]
@@ -2015,7 +2172,7 @@ let private buildDocument (tokens: Token[]) (fragmentContext: TbNode) : Builder 
 /// Find the <html> element under the document (guaranteed by the modes).
 let private documentHtml (b: Builder) : TbNode =
     let mutable res : TbNode = null
-    for c in b.Doc.Children do
+    for c in b.Doc.Children.Items do
         if c.Kind = TbKind.Elem && ln c.Name = "html" then res <- c
     res
 
@@ -2028,8 +2185,8 @@ let parse (html: string) : Node =
         if isNull htmlNode then ensureDocumentStructure [] |> fosterParent
         else
             // ensure head + body exist (modes guarantee, but be defensive)
-            let hasHead = htmlNode.Children |> Seq.exists (fun c -> c.Kind = TbKind.Elem && ln c.Name = "head")
-            let hasBody = htmlNode.Children |> Seq.exists (fun c -> c.Kind = TbKind.Elem && ln c.Name = "body")
+            let hasHead = htmlNode.Children.Items |> Seq.exists (fun c -> c.Kind = TbKind.Elem && ln c.Name = "head")
+            let hasBody = htmlNode.Children.Items |> Seq.exists (fun c -> c.Kind = TbKind.Elem && ln c.Name = "body")
             if not hasHead then htmlNode.Children.Insert(0, tbElem "head" HTML [])
             if not hasBody then htmlNode.Children.Add(tbElem "body" HTML [])
             tbFreeze htmlNode
@@ -2068,18 +2225,195 @@ let parseStaticVmDocument (html: string) : Node * int =
     | :? System.OutOfMemoryException -> reraise ()
     | _ -> (ensureDocumentStructure [] |> fosterParent, 1)
 
+let private parseFragmentTokens (tokens: Token[]) : Node list =
+    let context = tbElem "body" HTML []
+    let b = buildDocument tokens context
+    // The fragment's nodes are the children of the html root created by the
+    // same tree-construction modes used for whole documents.
+    match documentHtml b with
+    | n when not (isNull n) -> n.Children.Items |> Seq.map tbFreeze |> List.ofSeq
+    | _ -> []
+
 /// Parse an HTML fragment (innerHTML) in a body context.
 let parseFragment (html: string) : Node list =
     try
-        let tokens = tokenizeArray html
-        let context = tbElem "body" HTML []
-        let b = buildDocument tokens context
-        // the fragment's nodes are the children of the html root we created
-        match documentHtml b with
-        | n when not (isNull n) -> n.Children |> Seq.map tbFreeze |> List.ofSeq
-        | _ -> []
+        parseFragmentTokens (tokenizeArray html)
     with
-    | :? System.OutOfMemoryException -> reraise ()  // a VM capacity limit is no recoverable error: fail loudly
+    | :? System.OutOfMemoryException -> reraise ()
     | ex ->
         printfn "HTML parseFragment (SM) error: %s" ex.Message
         []
+
+/// Inert fragment parsing for VM innerHTML/DOMParser: script text survives
+/// tokenization but is never executed by the fragment parser.
+let parseFragmentPreservingScripts (html: string) : Node list =
+    parseFragmentTokens (tokenizeResizeArray true html |> Seq.toArray)
+
+/// A script reached in source order; Source is the script element's exact raw
+/// text (not entity-decoded), and Node is the node already inserted in the DOM.
+type PendingScript = {
+    Node: Browser.MutableDom.DomNode
+    Source: string
+    Src: string option
+    Type: string option
+    Async: bool
+    Defer: bool
+}
+
+type MutableParseStep =
+    | PausedScript of PendingScript
+    | QueuedScript of PendingScript
+    | ModuleScript of PendingScript
+    | Complete
+
+/// Per-document parser state: the only tree is DocumentNode's mutable DOM
+/// subtree. Open-element/formatting entries hold identities in that tree.
+type MutableParseState = private {
+    Builder: Builder
+    Lexer: LexerState
+    Pending: PendingTokens
+    FactoryValue: Browser.MutableDom.NodeFactory
+    mutable Lookahead: Token option
+    mutable Waiting: bool
+    mutable Done: bool
+    mutable WritePosition: int option
+} with
+    member this.Factory = this.FactoryValue
+    member this.DocumentNode = this.Builder.Doc.Backing.Value
+    member this.DocumentElement =
+        this.DocumentNode.children
+        |> List.tryFind (fun n ->
+            match n.kind with
+            | Browser.MutableDom.ElementNode (name, _, _, _) -> name = "html"
+            | _ -> false)
+    member this.Head =
+        this.DocumentElement
+        |> Option.bind (fun html ->
+            html.children |> List.tryFind (fun n ->
+                match n.kind with Browser.MutableDom.ElementNode ("head", _, _, _) -> true | _ -> false))
+    member this.Body =
+        this.DocumentElement
+        |> Option.bind (fun html ->
+            html.children |> List.tryFind (fun n ->
+                match n.kind with Browser.MutableDom.ElementNode ("body", _, _, _) -> true | _ -> false))
+    member this.Quirks = this.Builder.Quirks
+
+let startMutableDocument (factory: Browser.MutableDom.NodeFactory) (html: string) : MutableParseState =
+    let tree = { Factory = factory; Nodes = System.Collections.Generic.Dictionary<int, TbNode>() }
+    let builder = createBuilder [||] null (Some tree)
+    let document = builder.Doc.Backing.Value
+    document.ownerDocument <- None
+    factory.ownerDocument <- Some document
+    { Builder = builder
+      Lexer = { Input = html; Pos = 0 }
+      Pending = { First = TEof; Second = TEof }
+      FactoryValue = factory
+      Lookahead = None
+      Waiting = false
+      Done = false
+      WritePosition = None }
+
+let private scriptAttr key (attrs: Map<string, string>) =
+    Map.fold (fun found (name: string) value ->
+        match found with
+        | Some _ -> found
+        | None when name.Equals(key, System.StringComparison.OrdinalIgnoreCase) -> Some value
+        | None -> None) None attrs
+
+let private pendingScript (node: Browser.MutableDom.DomNode) =
+    match node.kind with
+    | Browser.MutableDom.ElementNode (_, attrs, _, _) ->
+        { Node = node
+          Source =
+            node.children |> List.choose (fun n ->
+                match n.kind with Browser.MutableDom.TextNode text -> Some text | _ -> None)
+            |> String.concat ""
+          Src = scriptAttr "src" attrs
+          Type = scriptAttr "type" attrs
+          Async = Option.isSome (scriptAttr "async" attrs)
+          Defer = Option.isSome (scriptAttr "defer" attrs) }
+    | _ -> invalidOp "Parser script is not an element"
+
+let private classicScriptType (kind: string option) =
+    match kind with
+    | None -> true
+    | Some value ->
+        let mime = value.Trim().Split(';').[0].Trim().ToLowerInvariant()
+        List.contains mime [
+            ""; "text/javascript"; "application/javascript"; "text/ecmascript";
+            "application/ecmascript"; "application/x-javascript"; "text/x-javascript";
+            "text/jscript"; "text/livescript";
+            "text/javascript1.0"; "text/javascript1.1"; "text/javascript1.2";
+            "text/javascript1.3"; "text/javascript1.4"; "text/javascript1.5"
+        ]
+
+/// Advance until the next executable script boundary or the end of input.
+/// Non-blocking external scripts are reported in encounter order without
+/// stopping the tokenizer; the caller schedules them and calls advance again.
+let advanceMutableDocument (state: MutableParseState) : MutableParseStep =
+    if state.Waiting then invalidOp "Resume the pending parser-blocking script before advancing"
+    elif state.Done then Complete
+    else
+        let b = state.Builder
+        let mutable result : MutableParseStep option = None
+        while result.IsNone do
+            let tok =
+                match state.Lookahead with
+                | Some next -> state.Lookahead <- None; next
+                | None -> nextTreeToken true state.Lexer state.Pending
+            // <pre>/<listing> strip the first newline through the builder's
+            // existing one-token lookahead rule.
+            let lookahead =
+                match tok with
+                | TOpenTag (name, _, _) when
+                    name.Equals("pre", System.StringComparison.OrdinalIgnoreCase) ||
+                    name.Equals("listing", System.StringComparison.OrdinalIgnoreCase) ->
+                    Some (nextTreeToken true state.Lexer state.Pending)
+                | _ -> None
+            b.Toks <- match lookahead with Some next -> [|tok; next|] | None -> [|tok|]
+            b.Pos <- 1
+            let endingScript =
+                match tok with
+                | TCloseTag name when name.Equals("script", System.StringComparison.OrdinalIgnoreCase) &&
+                                      b.Mode = TextMode && isHtml (current b) "script" ->
+                    (current b).Backing
+                | TEof when b.Mode = TextMode && isHtml (current b) "script" ->
+                    (current b).Backing
+                | _ -> None
+            let inTemplate = stackHas b "template"
+            dispatch b tok
+            match lookahead with
+            | Some _ -> state.Lookahead <- Some b.Toks.[1]
+            | None -> ()
+            match endingScript with
+            | Some script when not inTemplate ->
+                let info = pendingScript script
+                match info.Type with
+                | Some kind when kind.Trim().Equals("module", System.StringComparison.OrdinalIgnoreCase) ->
+                    result <- Some (ModuleScript info)
+                | _ when not (classicScriptType info.Type) -> ()
+                | _ when info.Src.IsSome && (info.Async || info.Defer) ->
+                    result <- Some (QueuedScript info)
+                | _ ->
+                    state.Waiting <- true
+                    result <- Some (PausedScript info)
+            | _ -> ()
+            if tok = TEof && not state.Waiting then
+                state.Done <- true
+                if result.IsNone then result <- Some Complete
+        result.Value
+
+let resumeMutableDocument (state: MutableParseState) : MutableParseStep =
+    if not state.Waiting then invalidOp "No parser-blocking script is pending"
+    state.Waiting <- false
+    state.WritePosition <- None
+    advanceMutableDocument state
+
+/// Insert markup at the tokenizer's current insertion point while a classic
+/// parser-blocking script runs. Sequential writes keep their call order.
+let writeMutableDocument (state: MutableParseState) (html: string) =
+    if not state.Waiting then invalidOp "document.write requires a running parser-blocking script"
+    let lexer = state.Lexer
+    let at = defaultArg state.WritePosition lexer.Pos
+    lexer.Input <- lexer.Input.Insert(at, html)
+    state.WritePosition <- Some (at + html.Length)

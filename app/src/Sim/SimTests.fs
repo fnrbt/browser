@@ -3293,6 +3293,237 @@ let private testDisplayOverridesTableInternalTagFallback () =
         passed, sprintf "display=%A red=%d" computed.Display redCount
     )
 
+let private testHtmlParserInertFragmentPreservesScripts () =
+    test "HtmlParser: inert fragment retains script source without changing legacy fragment parsing" (fun () ->
+        let html = "<p id='before'>before</p><script>let x = '<&amp;';</script><p id='after'>after</p>"
+        let preserved = Browser.HtmlParser.parseFragmentPreservingScripts html
+        let ordinary = Browser.HtmlParser.parseFragment html
+        let rec findScript nodes =
+            nodes |> List.tryPick (function
+                | Browser.Dom.Element ("script", _, _, children) -> Some children
+                | Browser.Dom.Element (_, _, _, children) -> findScript children
+                | _ -> None)
+        let scriptText nodes =
+            findScript nodes
+            |> Option.map (List.choose (function Browser.Dom.Text text -> Some text | _ -> None) >> String.concat "")
+        let tagName node = Browser.Dom.Node.tagName node
+        let passed =
+            scriptText preserved = Some "let x = '<&amp;';"
+            && scriptText ordinary = Some ""
+            && (preserved |> List.map tagName) = ["p"; "script"; "p"]
+        passed, sprintf "preserved=%A ordinary=%A tags=%A" (scriptText preserved)
+                    (scriptText ordinary) (preserved |> List.map tagName)
+    )
+
+let private testHtmlParserMutablePauseAndResume () =
+    test "HtmlParser: executable script pauses before later nodes, then resumes on the mutated tree" (fun () ->
+        let factory = Browser.MutableDom.createFactory()
+        let parser =
+            Browser.HtmlParser.startMutableDocument factory
+                "<!doctype html><html><head><meta id='before'><script src='loader.js'>a<&amp;</script><title>later</title></head><body><p id='after'>ok</p></body></html>"
+        match Browser.HtmlParser.advanceMutableDocument parser with
+        | Browser.HtmlParser.PausedScript script ->
+            let head = parser.Head.Value
+            let root = parser.DocumentElement.Value
+            let before = Browser.MutableDom.getElementById root "before"
+            let notYet =
+                parser.Body.IsNone &&
+                (Browser.MutableDom.getElementById root "after" |> Option.isNone)
+            let sameParent =
+                script.Node.parent |> Option.exists (fun node -> obj.ReferenceEquals(node, head))
+            Browser.MutableDom.setAttribute head "data-script-ran" "yes"
+            let inserted = Browser.MutableDom.createElement factory "meta" ["id", "written-by-script"]
+            Browser.MutableDom.appendChild head inserted
+            let outcome = Browser.HtmlParser.resumeMutableDocument parser
+            let body = parser.Body
+            let after = Browser.MutableDom.getElementById parser.DocumentNode "after"
+            let headChildren = head.children
+            let insertedIndex = headChildren |> List.findIndex (fun n -> obj.ReferenceEquals(n, inserted))
+            let titleIndex = headChildren |> List.findIndex (fun n ->
+                match n.kind with Browser.MutableDom.ElementNode ("title", _, _, _) -> true | _ -> false)
+            let passed =
+                notYet && sameParent && before.IsSome && script.Source = "a<&amp;"
+                && script.Src = Some "loader.js" && script.Type.IsNone
+                && not script.Async && not script.Defer
+                && (match outcome with Browser.HtmlParser.Complete -> true | _ -> false)
+                && parser.Quirks = 0
+                && body.IsSome && after.IsSome
+                && (after.Value.parent |> Option.exists (fun node -> obj.ReferenceEquals(node, body.Value)))
+                && (Browser.MutableDom.getElementById head "written-by-script"
+                    |> Option.exists (fun node -> obj.ReferenceEquals(node, inserted)))
+                && insertedIndex < titleIndex
+                && (body.Value.parent |> Option.exists (fun node -> obj.ReferenceEquals(node, root)))
+                && Browser.MutableDom.getAttribute head "data-script-ran" = Some "yes"
+                && (root.parent |> Option.exists (fun node -> obj.ReferenceEquals(node, parser.DocumentNode)))
+                && (script.Node.ownerDocument |> Option.exists (fun node -> obj.ReferenceEquals(node, parser.DocumentNode)))
+                && (inserted.ownerDocument |> Option.exists (fun node -> obj.ReferenceEquals(node, parser.DocumentNode)))
+                && parser.DocumentNode.ownerDocument.IsNone
+                && obj.ReferenceEquals(parser.Factory, factory)
+            passed, sprintf "pause=%b parent=%b source=%A result=%A body=%b after=%b" notYet sameParent script.Source outcome body.IsSome after.IsSome
+        | result -> false, sprintf "Expected parser-blocking script, got %A" result
+    )
+
+let private testHtmlParserMutableWriteAndScriptOrdering () =
+    test "HtmlParser: document.write inserts before subsequent scripts and preserves callback mutations" (fun () ->
+        let factory = Browser.MutableDom.createFactory()
+        let parser = Browser.HtmlParser.startMutableDocument factory
+                         "<body><script>first()</script><script defer src='later.js'></script><script>last()</script><p id='tail'></p>"
+        match Browser.HtmlParser.advanceMutableDocument parser with
+        | Browser.HtmlParser.PausedScript first ->
+            Browser.HtmlParser.writeMutableDocument parser "<b id='one'>1</b>"
+            Browser.HtmlParser.writeMutableDocument parser "<script>middle()</script><i id='two'>2</i>"
+            match Browser.HtmlParser.resumeMutableDocument parser with
+            | Browser.HtmlParser.PausedScript middle ->
+                let one = Browser.MutableDom.getElementById parser.DocumentNode "one"
+                let twoBefore = Browser.MutableDom.getElementById parser.DocumentNode "two"
+                let tailBefore = Browser.MutableDom.getElementById parser.DocumentNode "tail"
+                match Browser.HtmlParser.resumeMutableDocument parser with
+                | Browser.HtmlParser.QueuedScript deferred ->
+                    let two = Browser.MutableDom.getElementById parser.DocumentNode "two"
+                    match Browser.HtmlParser.advanceMutableDocument parser with
+                    | Browser.HtmlParser.PausedScript last ->
+                        let tailStillAbsent = Browser.MutableDom.getElementById parser.DocumentNode "tail" |> Option.isNone
+                        let completed = Browser.HtmlParser.resumeMutableDocument parser
+                        let passed =
+                            first.Source = "first()" && middle.Source = "middle()" && last.Source = "last()"
+                            && one.IsSome && twoBefore.IsNone && tailBefore.IsNone && two.IsSome
+                            && deferred.Src = Some "later.js" && deferred.Defer && not deferred.Async
+                            && tailStillAbsent && (match completed with Browser.HtmlParser.Complete -> true | _ -> false)
+                            && (Browser.MutableDom.getElementById parser.DocumentNode "tail").IsSome
+                        passed, sprintf "sources=%A/%A/%A deferred=%A tailBefore=%A" first.Source middle.Source last.Source deferred.Src tailBefore
+                    | other -> false, sprintf "Expected final blocking script, got %A" other
+                | other -> false, sprintf "Expected deferred script, got %A" other
+            | other -> false, sprintf "Expected document.write script, got %A" other
+        | other -> false, sprintf "Expected first blocking script, got %A" other
+    )
+
+let private testHtmlParserMutableScriptModes () =
+    test "HtmlParser: asynchronous scripts are queued; module scripts are distinct from classic JS" (fun () ->
+        let parser = Browser.HtmlParser.startMutableDocument (Browser.MutableDom.createFactory())
+                         "<head><script src='a.js' async></script><script type='module' src='m.js'></script></head><body><p id='tail'></p>"
+        match Browser.HtmlParser.advanceMutableDocument parser with
+        | Browser.HtmlParser.QueuedScript asyncScript ->
+            let absentAtAsync = parser.Body.IsNone
+            match Browser.HtmlParser.advanceMutableDocument parser with
+            | Browser.HtmlParser.ModuleScript moduleScript ->
+                let absentAtModule = parser.Body.IsNone
+                let completed = Browser.HtmlParser.advanceMutableDocument parser
+                let passed =
+                    asyncScript.Src = Some "a.js" && asyncScript.Async && not asyncScript.Defer
+                    && absentAtAsync && absentAtModule
+                    && moduleScript.Src = Some "m.js" && moduleScript.Type = Some "module"
+                    && (match completed with Browser.HtmlParser.Complete -> true | _ -> false)
+                    && (Browser.MutableDom.getElementById parser.DocumentNode "tail").IsSome
+                passed, sprintf "async=%A module=%A completed=%A" asyncScript.Src moduleScript.Type completed
+            | other -> false, sprintf "Expected explicit module script, got %A" other
+        | other -> false, sprintf "Expected queued async script, got %A" other
+    )
+
+let private testHtmlParserMutableLegacyScriptTypes () =
+    test "HtmlParser: legacy JavaScript MIME types still block the parser" (fun () ->
+        let parser = Browser.HtmlParser.startMutableDocument (Browser.MutableDom.createFactory())
+                         "<script type='text/x-javascript'>first()</script><script type='application/x-javascript'>second()</script><p id='later'></p>"
+        match Browser.HtmlParser.advanceMutableDocument parser with
+        | Browser.HtmlParser.PausedScript first ->
+            match Browser.HtmlParser.resumeMutableDocument parser with
+            | Browser.HtmlParser.PausedScript second ->
+                let absent = Browser.MutableDom.getElementById parser.DocumentNode "later" |> Option.isNone
+                let completed = Browser.HtmlParser.resumeMutableDocument parser
+                let passed =
+                    first.Type = Some "text/x-javascript" && first.Source = "first()"
+                    && second.Type = Some "application/x-javascript" && second.Source = "second()"
+                    && absent && (match completed with Browser.HtmlParser.Complete -> true | _ -> false)
+                    && (Browser.MutableDom.getElementById parser.DocumentNode "later").IsSome
+                passed, sprintf "types=%A/%A absent=%b completed=%A" first.Type second.Type absent completed
+            | other -> false, sprintf "Expected second legacy MIME script, got %A" other
+        | other -> false, sprintf "Expected first legacy MIME script, got %A" other
+    )
+
+let private testHtmlParserMutableAfterHeadScript () =
+    test "HtmlParser: a script between head and body belongs to head without trapping the body" (fun () ->
+        let parser = Browser.HtmlParser.startMutableDocument (Browser.MutableDom.createFactory())
+                         "<HTML><HEAD></HEAD><SCRIPT>head()</SCRIPT><BODY><div id='body-child'></div></BODY></HTML>"
+        match Browser.HtmlParser.advanceMutableDocument parser with
+        | Browser.HtmlParser.PausedScript script ->
+            let head = parser.Head.Value
+            let inHead = script.Node.parent |> Option.exists (fun node -> obj.ReferenceEquals(node, head))
+            let beforeBody = parser.Body.IsNone
+            let completed = Browser.HtmlParser.resumeMutableDocument parser
+            let body = parser.Body
+            let bodyChild = Browser.MutableDom.getElementById parser.DocumentNode "body-child"
+            let passed =
+                script.Source = "head()" && inHead && beforeBody
+                && (match completed with Browser.HtmlParser.Complete -> true | _ -> false)
+                && body.IsSome && bodyChild.IsSome
+                && (body.Value.parent |> Option.exists (fun node ->
+                    obj.ReferenceEquals(node, parser.DocumentElement.Value)))
+                && (bodyChild.Value.parent |> Option.exists (fun node -> obj.ReferenceEquals(node, body.Value)))
+            passed, sprintf "scriptHead=%b beforeBody=%b body=%b child=%b" inHead beforeBody body.IsSome bodyChild.IsSome
+        | other -> false, sprintf "Expected after-head blocking script, got %A" other
+    )
+
+let private testHtmlParserMutableTemplateInertness () =
+    test "HtmlParser: template content is detached and its scripts never block" (fun () ->
+        let parser = Browser.HtmlParser.startMutableDocument (Browser.MutableDom.createFactory())
+                         "<body><template id='tpl'><p id='hidden'>inside</p><script>inert()</script></template><script>live()</script><p id='tail'>after</p>"
+        match Browser.HtmlParser.advanceMutableDocument parser with
+        | Browser.HtmlParser.PausedScript live ->
+            let template = Browser.MutableDom.getElementById parser.DocumentNode "tpl"
+            let fragment = template |> Option.bind (fun node -> node.templateContent)
+            let hiddenInFragment =
+                fragment |> Option.bind (fun node -> Browser.MutableDom.getElementById node "hidden")
+            let inertScript =
+                fragment |> Option.bind (fun node ->
+                    node.children |> List.tryFind (fun child ->
+                        match child.kind with
+                        | Browser.MutableDom.ElementNode ("script", _, _, _) -> true
+                        | _ -> false))
+            let inertSource =
+                inertScript |> Option.map (fun node ->
+                    node.children |> List.choose (fun child ->
+                        match child.kind with Browser.MutableDom.TextNode text -> Some text | _ -> None)
+                    |> String.concat "")
+            let hiddenFromDocument =
+                Browser.MutableDom.getElementById parser.DocumentNode "hidden" |> Option.isNone
+            let tailAbsent = Browser.MutableDom.getElementById parser.DocumentNode "tail" |> Option.isNone
+            let completed = Browser.HtmlParser.resumeMutableDocument parser
+            let staysInertAfterMove =
+                match inertScript, parser.Body with
+                | Some node, Some body ->
+                    Browser.MutableDom.appendChild body node
+                    node.inertScript &&
+                    (node.parent |> Option.exists (fun parent -> obj.ReferenceEquals(parent, body)))
+                | _ -> false
+            let passed =
+                template.IsSome && template.Value.children.IsEmpty
+                && fragment.IsSome && fragment.Value.parent.IsNone
+                && hiddenInFragment.IsSome && hiddenFromDocument
+                && inertSource = Some "inert()" && live.Source = "live()"
+                && not live.Node.inertScript && staysInertAfterMove
+                && tailAbsent && (match completed with Browser.HtmlParser.Complete -> true | _ -> false)
+                && (Browser.MutableDom.getElementById parser.DocumentNode "tail").IsSome
+            passed, sprintf "template=%b fragment=%b inert=%A hidden=%b tail=%b" template.IsSome fragment.IsSome inertSource hiddenFromDocument tailAbsent
+        | other -> false, sprintf "Expected only live script to pause, got %A" other
+    )
+
+let private testHtmlParserMutableStaticEquivalence () =
+    test "HtmlParser: incremental no-script tree matches the ordinary parser" (fun () ->
+        let html = "<!doctype html><title>Hi &amp; bye</title><p><b>one</b><i>two</i><ul><li>a<li>b</ul><table><tr><td>cell</td></tr></table><svg><text id='svg-text'>ok</text></svg>"
+        let parsed = Browser.HtmlParser.parse html
+        let factory = Browser.MutableDom.createFactory()
+        let parser = Browser.HtmlParser.startMutableDocument factory html
+        let outcome = Browser.HtmlParser.advanceMutableDocument parser
+        let expected = Browser.MutableDom.fromDomNode (Browser.MutableDom.createFactory()) parsed
+        let actual = parser.DocumentElement.Value
+        let passed =
+            (match outcome with Browser.HtmlParser.Complete -> true | _ -> false)
+            && Browser.MutableDom.serializeOuterHTML expected = Browser.MutableDom.serializeOuterHTML actual
+            && (Browser.MutableDom.getElementById actual "svg-text"
+                |> Option.exists (fun n -> n.namespaceKind = Browser.Dom.SVG))
+        passed, sprintf "result=%A expected=%A actual=%A" outcome
+                    (Browser.MutableDom.serializeOuterHTML expected) (Browser.MutableDom.serializeOuterHTML actual)
+    )
+
 let private testHtmlParserNullAndDuplicateAttrCase () =
     test "HtmlParser: NULL replacement and duplicate attrs are case-insensitive" (fun () ->
         let html = "<div ID=\"first\" id=\"second\" ClAsS=\"hot\">a" + string (char 0) + "b</div>"
@@ -8551,6 +8782,14 @@ let runAll () =
     testDisplayContentsChildrenParticipateInline()
     testDisplayOverridesSemanticListMarker()
     testDisplayOverridesTableInternalTagFallback()
+    testHtmlParserInertFragmentPreservesScripts()
+    testHtmlParserMutablePauseAndResume()
+    testHtmlParserMutableWriteAndScriptOrdering()
+    testHtmlParserMutableScriptModes()
+    testHtmlParserMutableLegacyScriptTypes()
+    testHtmlParserMutableAfterHeadScript()
+    testHtmlParserMutableTemplateInertness()
+    testHtmlParserMutableStaticEquivalence()
     testHtmlParserNullAndDuplicateAttrCase()
     testHtmlParserImpliedEndTags()
     testHtmlParserRawTextElements()

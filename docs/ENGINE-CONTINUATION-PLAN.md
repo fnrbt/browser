@@ -867,5 +867,32 @@ the diagnostic hash cloned the entire code array. The process exited 134 after
 The hash now streams unchanged ranges and eight zero bytes for each masked immediate,
 without copying the code buffer. A throwaway probe compared the actual compiled helper
 against the previous algorithm over 853 boundary/random inputs and checked input
-preservation; all passed. App and FCS compiler builds pass. Full image production is
-being retried under the unchanged caps; this is not yet a successful publication claim.
+preservation; all passed. App and FCS compiler builds pass. The full 17-thunk image
+then published successfully and matched the 10-op .NET self-test in 13m11s, with
+zero swap under the unchanged caps. Both the normal and stress-16384/trap/verifier
+production lifecycle and interaction checks pass.
+
+## Same-world DOM cutover verification
+
+VM pages now share the renderer's mutable nodes directly with JavaScript; typed DOM
+operations and JS callbacks execute in the same document world. Managed handles and
+mutation commands are not the VM DOM path. The .NET engine remains the default/oracle.
+
+The full lifecycle verifies parser-prefix visibility, shared identity/prototypes,
+reentrant inline scripts and lexical state, synchronous geometry, mutation observers,
+errors and continuation, event cancellation and rendering, script ordering, timers,
+navigation replacement, world switching and disposal. It passes normally and with
+`JS_GC_STRESS=16384 JS_GC_POISON=2 JS_GC_VERIFY=1`.
+The separately produced `.heap4.snap` also passes its .NET self-test and that complete
+stressed lifecycle with `JS_HEAP_SIZE_MB=4`; its build took 11m16s with zero swap.
+
+Headed verification used actual pointer down/up input on
+`file:///tmp/browser-shared-dom-proof.html`. The blue 120 px node became green and
+240 px wide, with updated text and two style mutation records. Both screenshots retain
+true node identity, synchronous reentry and HTMLElement identity:
+`/tmp/browser-shared-dom-before.png`, `/tmp/browser-shared-dom-after.png`.
+PID 518940 is left running under a one-hour, 1 GiB/no-swap cap; control clients were
+serial and separately capped at 1 GiB. No broad suites or corpus sweep were rerun.
+
+Next is section 6's VM timer selection and compiled document driver. Managed script
+orchestration still exists; removing the DOM bridge does not by itself move scheduling.

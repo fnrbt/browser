@@ -9,12 +9,27 @@ open Rbt.Renderer.Types
 
 module Wire = Browser.VmWire
 module Buffers = Browser.SharedMemory
+type MediaResource =
+    { mutable DecoderSession: int
+      mutable DecoderErrorReported: bool
+      Events: Queue<int * int * int * int * string> }
+
+let mutable private nextMediaId = 0
+
 
 type Session() =
     let images = Dictionary<int, Framebuffer>()
     let imageUrls = Dictionary<string, int>(StringComparer.Ordinal)
+    let scriptFetches = Dictionary<string, Threading.Tasks.Task<byte[] * string>>(StringComparer.Ordinal)
+    let media = Dictionary<int, MediaResource>()
     member _.Images = images
     member _.ImageUrls = imageUrls
+    member _.ScriptFetches = scriptFetches
+    member _.Media = media
+    member _.GetMedia(id: int) =
+        match media.TryGetValue id with
+        | true, resource -> resource
+        | _ -> failwithf "VM media resource %d does not belong to this document" id
     member _.ResolveImage(handle: int) : obj =
         match images.TryGetValue handle with
         | true, framebuffer -> box framebuffer
@@ -22,6 +37,9 @@ type Session() =
     interface IDisposable with
         member _.Dispose() =
             imageUrls.Clear()
+            scriptFetches.Clear()
+            for resource in media.Values do App.BrowserDomBridge.releaseVmMediaResource resource.DecoderSession
+            media.Clear()
             images.Clear()
 
 let mutable private current: Session option = None
@@ -186,6 +204,76 @@ let private query (requestChain: int) : int =
             let bytes, _ = Browser.NetworkService.fetchBytesWithContentType url
             Browser.FontCache.registerWebFont family weight italic bytes
             success()
+        | 10 ->
+            let id = Threading.Interlocked.Increment(&nextMediaId)
+            if id <= 0 then failwith "VM media resource space exhausted"
+            (session()).Media.[id] <- { DecoderSession = 0; DecoderErrorReported = false; Events = Queue() }
+            writer.Byte 11
+            Wire.writeInt writer id
+        | 11 ->
+            let resource = (session()).GetMedia(Wire.readInt reader)
+            let url = Wire.readString reader
+            App.BrowserDomBridge.releaseVmMediaResource resource.DecoderSession
+            resource.DecoderSession <- 0
+            resource.Events.Clear()
+            if not (String.IsNullOrWhiteSpace url) && not (url.StartsWith("blob:", StringComparison.OrdinalIgnoreCase)) then
+                resource.Events.Enqueue(2, 0, 2, 0, "")
+                resource.Events.Enqueue(1, 0, 3, 4, "MEDIA_ELEMENT_ERROR: Format error")
+            success()
+        | 12 ->
+            let resource = (session()).GetMedia(Wire.readInt reader)
+            if resource.DecoderSession > 0 then Platform.VideoDecode.play resource.DecoderSession
+            success()
+        | 13 ->
+            let resource = (session()).GetMedia(Wire.readInt reader)
+            if resource.DecoderSession > 0 then Platform.VideoDecode.pause resource.DecoderSession
+            success()
+        | 14 ->
+            let id = Wire.readInt reader
+            let mseId = Wire.readInt reader
+            let resource = (session()).GetMedia id
+            App.BrowserDomBridge.releaseVmMediaResource resource.DecoderSession
+            resource.Events.Clear()
+            resource.DecoderSession <- App.BrowserDomBridge.attachVmMediaResource id mseId
+            resource.DecoderErrorReported <- false
+            success()
+        | 16 ->
+            let resource = (session()).GetMedia(Wire.readInt reader)
+            if resource.DecoderSession > 0 && not resource.DecoderErrorReported then
+                match Platform.VideoDecode.getSessionState resource.DecoderSession with
+                | Some (Platform.VideoDecode.ErrorState, _) ->
+                    resource.DecoderErrorReported <- true
+                    resource.Events.Enqueue(1, 0, 3, 4, "MEDIA_ELEMENT_ERROR: Format error")
+                | _ -> ()
+            if resource.Events.Count = 0 then writer.Byte 12
+            else
+                let code, readyState, networkState, errorCode, message = resource.Events.Dequeue()
+                writer.Byte 13
+                Wire.writeString writer (if code = 2 then "loadstart" else "error")
+                Wire.writeInt writer readyState
+                Wire.writeInt writer networkState
+                Wire.writeInt writer errorCode
+                Wire.writeString writer message
+        | 15 ->
+            let url = Wire.readString reader
+            let owner = session()
+            let task =
+                match owner.ScriptFetches.TryGetValue url with
+                | true, task -> task
+                | _ ->
+                    let task =
+                        Threading.Tasks.Task.Run<byte[] * string>(fun () ->
+                            let bytes, _, effectiveUrl = Browser.NetworkService.fetchBytesWithContentTypeAndEffectiveUrl url
+                            bytes, effectiveUrl)
+                    owner.ScriptFetches.[url] <- task
+                    task
+            if not task.IsCompleted then writer.Byte 12
+            else
+                owner.ScriptFetches.Remove url |> ignore
+                let bytes, effectiveUrl = task.GetAwaiter().GetResult()
+                writer.Byte 10
+                Wire.writeInt writer (makeChain bytes)
+                Wire.writeString writer effectiveUrl
         | tag -> failwithf "Unknown VM host query tag %d" tag
         if offset <> bytes.Length then failwith "Trailing VM query bytes"
     with ex ->

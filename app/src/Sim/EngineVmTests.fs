@@ -141,16 +141,203 @@ let run () =
                 App.EngineVm.activateDotNetWorld()
                 check "managed JS mutation retained" "42" (Js.Program.runPageScriptToString "__vmLifecycle.value")
             finally second.Dispose()
-            for html in [ "<script>globalThis.executed = true;</script>";
-                          "<img onerror='globalThis.executed = true'>";
-                          "<a href='javascript:void(0)'>link</a>" ] do
-                printfn "CASE engine-vm: refuse executable content"
-                match App.EngineVm.tryOpenDocument("https://example.invalid/script", html) with
-                | Error _ -> ()
-                | Ok unexpected -> unexpected.Dispose(); failwith "Executable content was accepted as script-free"
+            printfn "CASE engine-vm: parser prefix, shared mutations and events"
+            let scripted = openDocument """<!doctype html><html><head><title>initial</title></head><body>
+                <a id="link" href="/next" style="display:block;width:200px;height:40px;background:#112233">link</a>
+                <script>
+                window.prefix = document.getElementById('later') === null;
+                document.getElementById('link').addEventListener('click', function(e) {
+                    e.preventDefault(); document.title = 'clicked';
+                    this.style.backgroundColor = '#cc3300';
+                });
+                </script><div id="later"></div>
+                <script>document.title = window.prefix && document.getElementById('later') ? 'prefix' : 'bad';</script>
+                </body></html>"""
+            try
+                let frame () = scripted.Tick(400.0, 300.0, 1.0, 0.0, 0.0)
+                check "parser prefix visibility" "prefix" (frame()).Title
+                scripted.Input(Browser.VmWire.PointerDown(20.0, 20.0)) |> ignore
+                let result = scripted.Input(Browser.VmWire.PointerUp(20.0, 20.0))
+                check "preventDefault suppresses navigation" None result.Navigate
+                let clicked = frame()
+                check "event callback shares document world" "clicked" clicked.Title
+                check "event mutation reaches layout" true
+                    (clicked.Ops |> List.exists (function
+                        | Browser.DrawOp.SetFillColor c -> c.R = 204uy && c.G = 51uy && c.B = 0uy
+                        | _ -> false))
+                let timerDoc = openDocument """<html><head><title>before</title></head><body>
+                    <script>setTimeout(function(){document.title='timer';}, 0);</script></body></html>"""
+                try
+                    timerDoc.Pump()
+                    check "timer executes in its owning document" "timer"
+                        (timerDoc.Tick(400.0, 300.0, 1.0, 0.0, 0.0)).Title
+                    check "another document keeps its own world" "clicked" (frame()).Title
+                finally timerDoc.Dispose()
+            finally scripted.Dispose()
+            let keyMutation = openDocument """<!doctype html><html><body>
+                <div id="keyboard-panel" style="width:60px;height:40px;background:#112233"></div>
+                <script>
+                document.addEventListener('keydown', function(e) {
+                    var panel = document.getElementById('keyboard-panel');
+                    panel.style.width = '120px';
+                    panel.style.backgroundColor = '#cc3300';
+                    if (panel.getBoundingClientRect().width === 120) e.preventDefault();
+                });
+                </script></body></html>"""
+            try
+                let frame () = keyMutation.Tick(400.0, 300.0, 1.0, 0.0, 0.0)
+                let hasColor r g b (painted: App.EngineVm.Frame) =
+                    painted.Ops |> List.exists (function
+                        | Browser.DrawOp.SetFillColor c -> c.R = r && c.G = g && c.B = b
+                        | _ -> false)
+                check "keyboard mutation starts unpainted" false (frame () |> hasColor 204uy 51uy 0uy)
+                let result = keyMutation.Input(Browser.VmWire.KeyDown("x", false, false))
+                check "keydown callback geometry followed by preventDefault is handled" true result.Handled
+                check "keydown callback mutation requests layout after synchronous geometry" true result.LayoutDirty
+                check "keydown callback mutation requests paint after synchronous geometry" true result.PaintDirty
+                check "keydown callback mutation reaches next painted frame" true (frame () |> hasColor 204uy 51uy 0uy)
+            finally keyMutation.Dispose()
+            let reentrant = openDocument """<!doctype html><html><head><title>pending</title></head><body><script>
+                var outerScript = document.currentScript;
+                window.sharedTarget = document.createElement('div');
+                sharedTarget.id = 'shared:literal id';
+                sharedTarget.setAttribute('data-value', 'before');
+                var inherited = Object.create(Object.getPrototypeOf(sharedTarget));
+                inherited.marker = 41;
+                Object.setPrototypeOf(sharedTarget, inherited);
+                document.body.appendChild(sharedTarget);
+                var observer = new MutationObserver(function(records) {
+                    var valid = window.inlineSeen && window.nestedSeen && window.callbackWidth === 120
+                        && document.getElementById('shared:literal id') === sharedTarget
+                        && sharedTarget.ownerDocument === document && sharedTarget.marker === 41
+                        && sharedTarget instanceof HTMLElement
+                        && records.length === 1 && records[0].target === sharedTarget
+                        && records[0].attributeName === 'data-value' && records[0].oldValue === 'before';
+                    document.title = valid ? 'same-world' : 'bad-shared-state';
+                });
+                observer.observe(sharedTarget, {attributes:true, attributeOldValue:true, attributeFilter:['data-value']});
+                sharedTarget.addEventListener('probe', function() {
+                    this.style.width = '120px';
+                    window.callbackWidth = this.getBoundingClientRect().width;
+                    this.appendChild(document.createTextNode('reentrant'));
+                });
+                window.inserted = document.createElement('script');
+                inserted.textContent = "'use strict'; var nestedStrictGlobal = 17; let nestedLexical = 23; __forceMinorGC(); window.nestedSeen = document.currentScript === inserted; sharedTarget.setAttribute('data-value','after'); sharedTarget.dispatchEvent(new Event('probe'));";
+                document.body.appendChild(inserted);
+                window.inlineSeen = nestedSeen && document.currentScript === outerScript
+                    && window.nestedStrictGlobal === 17 && nestedLexical === 23
+                    && !Object.prototype.hasOwnProperty.call(window, 'nestedLexical');
+                </script></body></html>"""
+            try
+                check "shared identity, prototype, synchronous reentry, geometry and mutation records"
+                    "same-world" (reentrant.Tick(400.0, 300.0, 1.0, 0.0, 0.0)).Title
+            finally reentrant.Dispose()
+            let scriptFailures = openDocument """<!doctype html><html><head><title>pending</title></head><body><script>
+                var outer = {value: 19};
+                var OriginalSyntaxError = SyntaxError;
+                window.SyntaxError = function FakeSyntaxError() {};
+                window.thrownReported = false;
+                window.syntaxReported = false;
+                window.reportError = function(error) {
+                    if (error === 'nested-failure') window.thrownReported = true;
+                    else if (error instanceof OriginalSyntaxError && error.name === 'SyntaxError')
+                        window.syntaxReported = true;
+                };
+                function insert(source) {
+                    var script = document.createElement('script');
+                    script.textContent = source;
+                    document.body.appendChild(script);
+                }
+                insert("throw 'nested-failure'; window.unreachableAfterThrow = true;");
+                insert("function {");
+                insert("window.afterFailedScripts = true;");
+                document.title = window.thrownReported && window.syntaxReported
+                    && !window.unreachableAfterThrow && window.afterFailedScripts
+                    && outer.value === 19 ? 'contained' : 'bad-containment';
+                </script></body></html>"""
+            try
+                check "nested throw and syntax failure leave the outer script running"
+                    "contained" (scriptFailures.Tick(400.0, 300.0, 1.0, 0.0, 0.0)).Title
+            finally scriptFailures.Dispose()
+            let inlineHandler = openDocument """<!doctype html><html><head><title>pending</title></head><body>
+                <a id="inline" href="/should-not-navigate" style="display:block;width:200px;height:40px"
+                   onclick="document.title = this.id + ':' + event.type; return false;">link</a>
+                </body></html>"""
+            try
+                inlineHandler.Tick(400.0, 300.0, 1.0, 0.0, 0.0) |> ignore
+                inlineHandler.Input(Browser.VmWire.PointerDown(20.0, 20.0)) |> ignore
+                let clicked = inlineHandler.Input(Browser.VmWire.PointerUp(20.0, 20.0))
+                check "inline handler return false cancels navigation" None clicked.Navigate
+                check "inline handler receives element this and event argument" "inline:click"
+                    (inlineHandler.Tick(400.0, 300.0, 1.0, 0.0, 0.0)).Title
+            finally inlineHandler.Dispose()
+            let scriptsDirectory = System.IO.Directory.CreateTempSubdirectory("browser-vm-parser-")
+            try
+                System.IO.File.WriteAllText(System.IO.Path.Combine(scriptsDirectory.FullName, "blocking.js"),
+                    "order.push(document.getElementById('later') === null ? 'blocking' : 'bad-prefix'); document.write(\"<span id='written'>written</span>\");")
+                System.IO.File.WriteAllText(System.IO.Path.Combine(scriptsDirectory.FullName, "defer.js"),
+                    "order.push('defer'); document.title = order.join(',') + '|' + document.readyState;")
+                let url = System.Uri(System.IO.Path.Combine(scriptsDirectory.FullName, "page.html")).AbsoluteUri
+                let html = """<!doctype html><html><head><title>waiting</title></head><body>
+                    <script>window.order = [];</script>
+                    <script defer src="defer.js"></script>
+                    <script src="blocking.js"></script><div id="later"></div>
+                    <script>order.push(document.getElementById('written') ? 'write' : 'missing-write'); order.push('body');</script>
+                    </body></html>"""
+                let parserDocument =
+                    match App.EngineVm.tryOpenDocument(url, html) with
+                    | Ok document -> document
+                    | Error reason -> failwith reason
+                try
+                    let timeout = System.Diagnostics.Stopwatch.StartNew()
+                    let mutable title = "waiting"
+                    while title = "waiting" && timeout.ElapsedMilliseconds < 30000L do
+                        parserDocument.Pump()
+                        title <- (parserDocument.Tick(400.0, 300.0, 1.0, 0.0, 0.0)).Title
+                        if title = "waiting" then System.Threading.Thread.Sleep 1
+                    check "external parser barrier, document.write insertion and defer order"
+                        "blocking,write,body,defer|interactive" title
+                finally parserDocument.Dispose()
+            finally System.IO.Directory.Delete(scriptsDirectory.FullName, true)
+            let javascriptUrl = openDocument """<!doctype html><html><head><title>before</title></head><body>
+                <a href="javascript:document.title%3D%27ran%27%3Bvoid%200"
+                   style="display:block;width:200px;height:40px">effects</a>
+                <a href="javascript:setTimeout(function()%7Bdocument.title%3D%27stale%27%7D%2C0)%3B%27%3Ctitle%3Ereplaced%3C/title%3E%3Cp%3Enew%3C/p%3E%27"
+                   style="display:block;width:200px;height:40px">replace</a>
+                </body></html>"""
+            try
+                javascriptUrl.Tick(400.0, 300.0, 1.0, 0.0, 0.0) |> ignore
+                javascriptUrl.Input(Browser.VmWire.PointerDown(20.0, 20.0)) |> ignore
+                let effects = javascriptUrl.Input(Browser.VmWire.PointerUp(20.0, 20.0))
+                check "javascript URL never navigates to network" None effects.Navigate
+                check "non-string completion preserves document" "ran"
+                    (javascriptUrl.Tick(400.0, 300.0, 1.0, 0.0, 0.0)).Title
+                javascriptUrl.Input(Browser.VmWire.PointerDown(20.0, 60.0)) |> ignore
+                let replacement = javascriptUrl.Input(Browser.VmWire.PointerUp(20.0, 60.0))
+                check "javascript string completion stays in document" None replacement.Navigate
+                check "javascript string completion replaces document" "replaced"
+                    (javascriptUrl.Tick(400.0, 300.0, 1.0, 0.0, 0.0)).Title
+                javascriptUrl.Pump()
+                check "replacement discards old timers" "replaced"
+                    (javascriptUrl.Tick(400.0, 300.0, 1.0, 0.0, 0.0)).Title
+            finally javascriptUrl.Dispose()
+            let windowDoc = openDocument """<html><head><title>initial</title></head><body><script>
+                document.title = document.URL + '|' + location.host + '|' + innerWidth;
+                setTimeout(function(){ location.assign('/next'); }, 0);
+                </script></body></html>"""
+            try
+                check "VM window URL and initial viewport"
+                    "https://example.invalid/static|example.invalid|800"
+                    (windowDoc.Tick(400.0, 300.0, 1.0, 0.0, 0.0)).Title
+                windowDoc.Pump()
+                check "VM navigation is queued outside the JIT"
+                    [App.BrowserDomBridge.VmNavigate(1, "/next")] (windowDoc.TakeWindowCommands())
+            finally windowDoc.Dispose()
             printfn "CASE engine-vm: open inert content"
-            let inert = openDocument "<!doctype html><template><script>throw 1</script></template><script type='application/json'>{}</script><p>inert</p>"
-            try inert.Tick(400.0, 300.0, 1.0, 0.0, 0.0) |> ignore
+            let inert = openDocument "<!doctype html><title>inert</title><template><script>document.title='template-ran'</script></template><script type='application/json'>document.title='data-ran'</script><p>inert</p>"
+            try
+                check "template and non-JavaScript data remain inert" "inert"
+                    (inert.Tick(400.0, 300.0, 1.0, 0.0, 0.0)).Title
             finally inert.Dispose()
             Js.Compile.Compile.forceFullCollection() |> ignore
             assertFrame "first survives refusals and disposal" firstHtml first 800.0 |> ignore

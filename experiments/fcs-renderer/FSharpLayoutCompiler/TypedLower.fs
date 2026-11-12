@@ -211,13 +211,9 @@ let rec shapeOfFSharpType (ty: FSharpType) : ValueShape =
     // A bare `seq<'T>` / IEnumerable (after StripAbbreviations `seq` IS IEnumerable`1) is
     // represented as a CONS LIST, because the Seq module's transforming emitters (Seq.map, mapi,
     // filter, choose, ...) all build cons lists, and op_Range / the list-comprehension desugaring
-    // do too. Keeping seq = ResizeArrayValue while those emitters returned cons lists made every
-    // `Seq.map ... |> List.ofSeq` / `[ for i in a..b -> e ]` silently misread the cons list as an
-    // array-backed collection (wrong length slot, wrong element loads). A value that is GENUINELY
-    // array-backed and merely widened to seq arrives through a Coerce, which stripWrappers removes,
-    // so its shape still comes from the underlying array - this only governs values whose STATIC
-    // type is exactly seq (Seq-op results, seq-typed parameters). IReadOnlyList/ICollection keep
-    // their indexed (ResizeArray) representation.
+    // do too. An array-backed value can be consumed directly where its shape is known. An
+    // escaping coercion to seq is refused: a cons-list snapshot would lose the live view of
+    // the array. IReadOnlyList/ICollection keep their indexed (ResizeArray) representation.
     | "System.Collections.Generic.IReadOnlyList`1"
     | "System.Collections.Generic.ICollection`1" -> ResizeArrayValue(arg0 ())
     | "System.Collections.Generic.IEnumerable`1"
@@ -3494,6 +3490,14 @@ let private (|ForEachIdiom|_|) (e: FSharpExpr) =
             | _ -> None
         | _ -> None
     | _ -> None
+/// The compiler-generated inputSequence binding of a foreach must not be observable in
+/// the loop body before we substitute the original collection expression for it.
+let rec private usesValue (v: FSharpMemberOrFunctionOrValue) (e: FSharpExpr) =
+    match stripDebugPoints e with
+    | Value other when other = v -> true
+    | ValueSet(other, _) when other = v -> true
+    | other -> other.ImmediateSubExpressions |> Seq.exists (usesValue v)
+
 
 /// An integer operation at the width and sign of `shape`. The 8- and 16-bit types are computed
 /// at 32 bits and narrowed afterwards: locals hold them canonical (sign- or zero-extended), and
@@ -3529,6 +3533,14 @@ let private markReferenceValues (values: (Ident.Ident * ValueShape) list) (body:
 let rec private lower (env: Env) (expr: FSharpExpr) : HL.Expr =
     let e = stripDebugPoints expr
     match e with
+    // FCS first binds an enumerable input to a synthetic local, then gets its enumerator.
+    // Keep this a direct collection traversal only when that local cannot escape the loop.
+    | Let((v, bind, _), ForEachIdiom(source, loopVar, body))
+        when isArrayToSeqCoercion env bind
+             && (match stripWrappers source with Value sourceVar -> sourceVar = v | _ -> false)
+             && not (usesValue v body) ->
+        lowerForEachLoop env e bind loopVar body
+
     // `for x in xs do body`. Placed first so its `Let(enum, GetEnumerator ...)` shape is caught
     // before the generic Let arms below try to emit the enumerator object we do not model.
     | ForEachIdiom(source, loopVar, body) -> lowerForEachLoop env e source loopVar body
@@ -3712,6 +3724,8 @@ let rec private lower (env: Env) (expr: FSharpExpr) : HL.Expr =
     | Coerce(_, inner) when isSeqOfNonListCollection env e ->
         let v = valueOf env inner
         lowerToListValue (if (sortedSetElementShape v.Shape).IsSome then sortedSetTree v else v)
+    | Coerce(_, _) when isArrayToSeqCoercion env e ->
+        unsupported "escaping array-backed collection coerced to seq (live sequence views are not supported)" e
     | Coerce(_, inner) -> lower env inner
     | TypeLambda(_, body) -> lower env body
 
@@ -4038,7 +4052,7 @@ and private lowerNewObject env (e: FSharpExpr) (ctor: FSharpMemberOrFunctionOrVa
             | _ -> Some a)
     match shapeOfIn env e.Type, collectionSource with
     | (ResizeArrayValue elemShape | HashSetValue elemShape | StackValue elemShape) as shape, Some source ->
-        match tryLowerSeqToListConversionValue (valueOf env source) with
+        match tryLowerSeqToListConversionValue (immediateSequenceValue env source) with
         | None -> unsupported (sprintf "constructor of %A from an argument of shape %A" shape (shapeOf env source)) e
         | Some list when arrayElementShape list.Shape <> elemShape ->
             unsupported (sprintf "constructor of %A from %A (an equality comparer or another element type)" shape list.Shape) e
@@ -4152,7 +4166,7 @@ and private corpusCallArgs env (e: FSharpExpr) (mfv: FSharpMemberOrFunctionOrVal
 /// front-ends iterate identically. `loopVar` is bound to a per-iteration item ident (which the
 /// body reads through env.Vars), re-Let inside the loop exactly once per element.
 and private lowerForEachLoop env (e: FSharpExpr) (source: FSharpExpr) (loopVar: FSharpMemberOrFunctionOrValue) (body: FSharpExpr) : HL.Expr =
-    let src = valueOf env source
+    let src = immediateSequenceValue env source
     let itemId = freshIdent loopVar.CompiledName
     env.Vars[loopVar] <- itemId
     // The body is lowered ONCE, after itemId is bound, so every `Value loopVar` in it resolves.
@@ -5054,6 +5068,21 @@ and private shapeOf (env: Env) (e: FSharpExpr) =
     | _ when isSeqOfNonListCollection env e -> shapeOfIn env e.Type
     | _ -> shapeOfIn env inner.Type
 
+/// A seq-typed value is represented as a list, but an array-backed collection is not.
+/// Converting it eagerly would also discard subsequent mutations through the original array.
+and private isArrayToSeqCoercion (env: Env) (e: FSharpExpr) =
+    match stripDebugPoints e with
+    | Coerce(ty, inner) ->
+        match shapeOfIn env ty, shapeOfIn env (stripWrappers inner).Type with
+        | ListValue _, (ArrayValue _ | JsArrayValue _ | ResizeArrayValue _) -> true
+        | _ -> false
+    | _ -> false
+
+/// Only use for a source whose concrete representation is consumed by the selected emitter.
+and private immediateSequenceValue env (e: FSharpExpr) =
+    if isArrayToSeqCoercion env e then valueOf env (stripWrappers e)
+    else valueOf env e
+
 /// Is `e` a tree or hash table widened to `seq`? A value whose static type is `seq` is a cons list
 /// (see `shapeOfFSharpType`), and these are not, so the widening is a conversion.
 and private isSeqOfNonListCollection (env: Env) (e: FSharpExpr) =
@@ -5694,7 +5723,7 @@ and private lowerIntrinsic env (e: FSharpExpr) (op: SymbolKeys.Intrinsic) (objOp
         | Some lowered -> lowered
         | None -> bad "(@) on a non-list"
 
-    | SymbolKeys.ListIndexed, [ source ] -> lowerListIndexedValue (valueOf env source)
+    | SymbolKeys.ListIndexed, [ source ] -> lowerListIndexedValue (immediateSequenceValue env source)
 
     // The empty collections. F# Set and Map are cons lists here, so both are the immediate 0 -
     // exactly what the legacy front-end emits for Set.empty / Map.empty.
@@ -6031,7 +6060,7 @@ and private lowerIntrinsic env (e: FSharpExpr) (op: SymbolKeys.Intrinsic) (objOp
     // Building a Set from a sequence adds its elements one by one (see SETS AND MAPS).
     | SymbolKeys.CreateSet, [ source ]
     | SymbolKeys.SetOp FSharpSetOfList, [ source ]
-    | SymbolKeys.SetOfSeq, [ source ] -> setOfSequence resultShape (valueOf env source)
+    | SymbolKeys.SetOfSeq, [ source ] -> setOfSequence resultShape (immediateSequenceValue env source)
     // `Set.toList s` / `Set.toSeq s`: the sorted list.
     | SymbolKeys.SetToList, [ source ] -> { treeToList (valueOf env source) with Shape = resultShape }
     | SymbolKeys.SetToArray, [ source ] ->
@@ -6201,7 +6230,7 @@ and private lowerIntrinsic env (e: FSharpExpr) (op: SymbolKeys.Intrinsic) (objOp
         { Expr = lowerIsEmptyValue (valueOf env source); Shape = int32Shape }
     // A Map is a balanced tree (see SETS AND MAPS).
     | SymbolKeys.MapOp FSharpMapOfList, [ source ]
-    | SymbolKeys.MapOfSeq, [ source ] -> mapOfSequence resultShape (valueOf env source)
+    | SymbolKeys.MapOfSeq, [ source ] -> mapOfSequence resultShape (immediateSequenceValue env source)
     | SymbolKeys.MapCount, [ source ] -> { Expr = lowerLengthValue (valueOf env source); Shape = int32Shape }
     | SymbolKeys.MapToList, [ source ] -> { mapAsEntryList (valueOf env source) with Shape = resultShape }
     | SymbolKeys.MapToArray, [ source ] ->
@@ -6244,7 +6273,7 @@ and private lowerIntrinsic env (e: FSharpExpr) (op: SymbolKeys.Intrinsic) (objOp
 
     // --- string module ------------------------------------------------------------------------
     | SymbolKeys.StringModuleOp FSharpStringConcat, [ sep; source ] ->
-        match tryLowerStringConcatValue (valueOf env sep) (valueOf env source) with
+        match tryLowerStringConcatValue (valueOf env sep) (immediateSequenceValue env source) with
         | Some lowered -> lowered
         | None -> bad "String.concat"
     // `String.map f s`: each unit mapped, the results joined (a builder: linear in the length).
@@ -6280,13 +6309,13 @@ and private lowerIntrinsic env (e: FSharpExpr) (op: SymbolKeys.Intrinsic) (objOp
     | SymbolKeys.CollectionToList _, [ source ]
     | SymbolKeys.CollectionOfSeq SymbolKeys.ListModule, [ source ]
     | SymbolKeys.CollectionOfArray SymbolKeys.ListModule, [ source ] ->
-        match tryLowerSeqToListConversionValue (valueOf env source) with
+        match tryLowerSeqToListConversionValue (immediateSequenceValue env source) with
         | Some lowered -> lowered
         | None -> bad "toList"
     | SymbolKeys.CollectionToArray _, [ source ]
     | SymbolKeys.CollectionOfSeq SymbolKeys.ArrayModule, [ source ]
     | SymbolKeys.CollectionOfList SymbolKeys.ArrayModule, [ source ] ->
-        match tryLowerSeqToArrayConversionValue (valueOf env source) with
+        match tryLowerSeqToArrayConversionValue (immediateSequenceValue env source) with
         | Some expr -> { Expr = expr; Shape = resultShape }
         | None -> bad "toArray"
     // Seq.ofList / Seq.ofArray / Seq.ofSeq: a seq IS a cons list here, so materialise the source
@@ -6294,7 +6323,7 @@ and private lowerIntrinsic env (e: FSharpExpr) (op: SymbolKeys.Intrinsic) (objOp
     | SymbolKeys.CollectionOfList SymbolKeys.SeqModule, [ source ]
     | SymbolKeys.CollectionOfArray SymbolKeys.SeqModule, [ source ]
     | SymbolKeys.CollectionOfSeq SymbolKeys.SeqModule, [ source ] ->
-        match tryLowerSeqToListConversionValue (valueOf env source) with
+        match tryLowerSeqToListConversionValue (immediateSequenceValue env source) with
         | Some lowered -> lowered
         | None -> bad "Seq.ofX"
     // List.ofList / Array.ofArray: genuine no-ops.
@@ -6331,7 +6360,7 @@ and private lowerIntrinsic env (e: FSharpExpr) (op: SymbolKeys.Intrinsic) (objOp
         lowerArrayCreateValue (arrayElementShape resultShape) (valueOf env length) (valueOf env value)
 
     | SymbolKeys.CollectionConcat _, [ source ] ->
-        let src = valueOf env source
+        let src = immediateSequenceValue env source
         match resultShape with
         | ArrayValue _ ->
             match tryLowerArrayConcatValue src with
@@ -6414,7 +6443,7 @@ and private lowerIntrinsic env (e: FSharpExpr) (op: SymbolKeys.Intrinsic) (objOp
         { Expr = HL.Let([ arrayId ], a.Expr, body); Shape = int32Shape }
     // `dict pairs`: a Dictionary filled from the (key, value) pairs, later keys replacing earlier.
     | SymbolKeys.CreateDictionary, [ pairs ] ->
-        match resultShape, tryLowerSeqToListConversionValue (valueOf env pairs) with
+        match resultShape, tryLowerSeqToListConversionValue (immediateSequenceValue env pairs) with
         | DictionaryValue(keyShape, valueShape), Some list ->
             let pairShape = TupleValue [ keyShape; valueShape ]
             let dictId = freshIdent "dict_result"
@@ -6488,55 +6517,55 @@ and private lowerCollectionOp env (e: FSharpExpr) (op: FSharpCollectionOperation
     let resultElem = arrayElementShape resultShape
 
     match op, args with
-    | FSharpCollectionLength, [ source ] -> { Expr = lowerLengthValue (valueOf env source); Shape = int32Shape }
-    | FSharpCollectionIsEmpty, [ source ] -> { Expr = lowerIsEmptyValue (valueOf env source); Shape = int32Shape }
-    | FSharpCollectionHead, [ source ] -> expect (tryLowerCollectionHeadValue (valueOf env source)) "head"
-    | FSharpCollectionTryHead, [ source ] -> expect (tryLowerCollectionTryHeadValue (valueOf env source)) "tryHead"
-    | FSharpCollectionTryLast, [ source ] -> expect (tryLowerCollectionTryLastValue (valueOf env source)) "tryLast"
-    | FSharpCollectionRev, [ source ] -> expect (tryLowerCollectionRevValue (valueOf env source)) "rev"
-    | FSharpCollectionDistinct, [ source ] -> expect (tryLowerCollectionDistinctValue (valueOf env source)) "distinct"
+    | FSharpCollectionLength, [ source ] -> { Expr = lowerLengthValue (immediateSequenceValue env source); Shape = int32Shape }
+    | FSharpCollectionIsEmpty, [ source ] -> { Expr = lowerIsEmptyValue (immediateSequenceValue env source); Shape = int32Shape }
+    | FSharpCollectionHead, [ source ] -> expect (tryLowerCollectionHeadValue (immediateSequenceValue env source)) "head"
+    | FSharpCollectionTryHead, [ source ] -> expect (tryLowerCollectionTryHeadValue (immediateSequenceValue env source)) "tryHead"
+    | FSharpCollectionTryLast, [ source ] -> expect (tryLowerCollectionTryLastValue (immediateSequenceValue env source)) "tryLast"
+    | FSharpCollectionRev, [ source ] -> expect (tryLowerCollectionRevValue (immediateSequenceValue env source)) "rev"
+    | FSharpCollectionDistinct, [ source ] -> expect (tryLowerCollectionDistinctValue (immediateSequenceValue env source)) "distinct"
     | FSharpCollectionContains, [ item; source ] ->
         // List.contains, Array.contains and Seq.contains: the emitter dispatches on the source.
-        expect (tryLowerCollectionContainsValue false false (valueOf env item) (valueOf env source)) "contains"
+        expect (tryLowerCollectionContainsValue false false (valueOf env item) (immediateSequenceValue env source)) "contains"
     | FSharpCollectionAppend, [ left; right ] ->
-        let l = valueOf env left
-        let r = valueOf env right
+        let l = immediateSequenceValue env left
+        let r = immediateSequenceValue env right
         if wantsArray then expect (tryLowerArrayAppendValue l r) "Array.append" else lowerListAppendValues l r
-    | FSharpCollectionSum, [ source ] -> expect (tryLowerCollectionSumValue (valueOf env source)) "sum"
+    | FSharpCollectionSum, [ source ] -> expect (tryLowerCollectionSumValue (immediateSequenceValue env source)) "sum"
     | FSharpCollectionMax, [ source ] ->
-        expect (tryLowerCollectionMinMaxValue (ICmp(W64, Gt)) 2L (valueOf env source)) "max"
+        expect (tryLowerCollectionMinMaxValue (ICmp(W64, Gt)) 2L (immediateSequenceValue env source)) "max"
     | FSharpCollectionMin, [ source ] ->
-        expect (tryLowerCollectionMinMaxValue (ICmp(W64, Lt)) (floatCompareCodeForIntCmp (ICmp(W64, Lt))) (valueOf env source)) "min"
+        expect (tryLowerCollectionMinMaxValue (ICmp(W64, Lt)) (floatCompareCodeForIntCmp (ICmp(W64, Lt))) (immediateSequenceValue env source)) "min"
     | FSharpCollectionTake, [ count; source ] ->
         let c = valueOf env count
-        let src = valueOf env source
+        let src = immediateSequenceValue env source
         if wantsArray then expect (tryLowerArrayTruncateValue c src) "truncate" else expect (tryLowerListTakeValue c src) "take"
     | FSharpCollectionSkip, [ count; source ] ->
-        expect (tryLowerListSkipValue (valueOf env count) (valueOf env source)) "skip"
+        expect (tryLowerListSkipValue (valueOf env count) (immediateSequenceValue env source)) "skip"
     // `sort` is F#'s structural order - signed / unsigned as the element type says, strings
     // ordinal, records field by field (see STRUCTURAL EQUALITY AND COMPARISON) - through the
     // same stable insertion sort `sortWith` uses.
     | FSharpCollectionSort, [ source ] ->
         let compare : Applier = fun _ pair -> numericCompare3Way pair
-        lowerSortWith compare (valueOf env source) wantsArray
+        lowerSortWith compare (immediateSequenceValue env source) wantsArray
 
     // --- higher-order: the function argument arrives as an Applier ---------------------------
     | FSharpCollectionMap, [ f; source ] ->
-        let src = valueOf env source
+        let src = immediateSequenceValue env source
         if wantsArray then lowerArrayMapValueWithResultShape (applierOf env f) resultElem src
         else lowerListMapValueWithResultShape (applierOf env f) resultElem src
     | FSharpCollectionMapi, [ f; source ] ->
-        let src = valueOf env source
+        let src = immediateSequenceValue env source
         if wantsArray then lowerArrayMapiValueWithResultShape (applierOf env f) resultElem src
         else lowerListMapiValueWithResultShape (applierOf env f) resultElem src
     | FSharpCollectionMap2, [ f; left; right ] ->
-        lowerListMap2Value (applierOf env f) (valueOf env left) (valueOf env right)
+        lowerListMap2Value (applierOf env f) (immediateSequenceValue env left) (immediateSequenceValue env right)
     | FSharpCollectionFilter, [ f; source ] ->
-        let src = valueOf env source
+        let src = immediateSequenceValue env source
         if wantsArray then lowerArrayFilterValue (applierOf env f) src
         else lowerListFilterValue (applierOf env f) src false
     | FSharpCollectionChoose, [ f; source ] ->
-        let src = valueOf env source
+        let src = immediateSequenceValue env source
         if wantsArray then lowerArrayFilterToListValue (applierOf env f) src true
         else lowerListFilterValue (applierOf env f) src true
     | FSharpCollectionFold, [ f; state; source ] ->
@@ -6545,13 +6574,13 @@ and private lowerCollectionOp env (e: FSharpExpr) (op: FSharpCollectionOperation
         // inferred GENERIC, and a generic body's shapes are UnknownValue, whose GC-root bit is
         // set, so the tuple it rebuilds was allocated with an all-roots mask over raw ints.
         // Monomorphisation (see the note on Env) fixes it at the root, so the guard is gone.
-        lowerCollectionFoldValue (applierOf env f) (valueOf env state) (valueOf env source)
-    | FSharpCollectionIter, [ f; source ] -> lowerCollectionIterValue (applierOf env f) (valueOf env source)
-    | FSharpCollectionIteri, [ f; source ] -> lowerCollectionIteriValue (applierOf env f) (valueOf env source)
-    | FSharpCollectionExists, [ f; source ] -> lowerListPredicateFoldValue (applierOf env f) (valueOf env source) true
-    | FSharpCollectionForall, [ f; source ] -> lowerListPredicateFoldValue (applierOf env f) (valueOf env source) false
-    | FSharpCollectionCollect, [ f; source ] -> lowerListCollectValue (applierOf env f) (valueOf env source)
-    | FSharpCollectionCountBy, [ f; source ] -> lowerListCountByValue (applierOf env f) (valueOf env source)
+        lowerCollectionFoldValue (applierOf env f) (valueOf env state) (immediateSequenceValue env source)
+    | FSharpCollectionIter, [ f; source ] -> lowerCollectionIterValue (applierOf env f) (immediateSequenceValue env source)
+    | FSharpCollectionIteri, [ f; source ] -> lowerCollectionIteriValue (applierOf env f) (immediateSequenceValue env source)
+    | FSharpCollectionExists, [ f; source ] -> lowerListPredicateFoldValue (applierOf env f) (immediateSequenceValue env source) true
+    | FSharpCollectionForall, [ f; source ] -> lowerListPredicateFoldValue (applierOf env f) (immediateSequenceValue env source) false
+    | FSharpCollectionCollect, [ f; source ] -> lowerListCollectValue (applierOf env f) (immediateSequenceValue env source)
+    | FSharpCollectionCountBy, [ f; source ] -> lowerListCountByValue (applierOf env f) (immediateSequenceValue env source)
     | FSharpCollectionSortBy, [ f; source ] ->
         let keyOf = applierOf env f
         let compare : Applier =
@@ -6559,26 +6588,26 @@ and private lowerCollectionOp env (e: FSharpExpr) (op: FSharpCollectionOperation
                 match pair with
                 | [ left; right ] -> numericCompare3Way [ keyOf UnknownValue [ left ]; keyOf UnknownValue [ right ] ]
                 | _ -> bad "sortBy comparison"
-        lowerSortWith compare (valueOf env source) wantsArray
-    | FSharpCollectionSortWith, [ f; source ] -> lowerCollectionSortWithApplier env f (valueOf env source) wantsArray
-    | FSharpCollectionFind, [ f; source ] -> lowerListFindValue (applierOf env f) (valueOf env source) false
-    | FSharpCollectionTryFind, [ f; source ] -> lowerListFindValue (applierOf env f) (valueOf env source) true
-    | FSharpCollectionTryFindBack, [ f; source ] -> lowerListTryFindBackValue (applierOf env f) (valueOf env source)
-    | FSharpCollectionTryFindIndex, [ f; source ] -> lowerListTryFindIndexValue (applierOf env f) (valueOf env source)
-    | FSharpCollectionTryPick, [ f; source ] -> lowerListTryPickValue (applierOf env f) (valueOf env source)
-    | FSharpCollectionSkipWhile, [ f; source ] -> lowerListSkipWhileValue (applierOf env f) (valueOf env source)
+        lowerSortWith compare (immediateSequenceValue env source) wantsArray
+    | FSharpCollectionSortWith, [ f; source ] -> lowerCollectionSortWithApplier env f (immediateSequenceValue env source) wantsArray
+    | FSharpCollectionFind, [ f; source ] -> lowerListFindValue (applierOf env f) (immediateSequenceValue env source) false
+    | FSharpCollectionTryFind, [ f; source ] -> lowerListFindValue (applierOf env f) (immediateSequenceValue env source) true
+    | FSharpCollectionTryFindBack, [ f; source ] -> lowerListTryFindBackValue (applierOf env f) (immediateSequenceValue env source)
+    | FSharpCollectionTryFindIndex, [ f; source ] -> lowerListTryFindIndexValue (applierOf env f) (immediateSequenceValue env source)
+    | FSharpCollectionTryPick, [ f; source ] -> lowerListTryPickValue (applierOf env f) (immediateSequenceValue env source)
+    | FSharpCollectionSkipWhile, [ f; source ] -> lowerListSkipWhileValue (applierOf env f) (immediateSequenceValue env source)
     | FSharpCollectionSumBy, [ f; source ] ->
-        let src = valueOf env source
+        let src = immediateSequenceValue env source
         match src.Shape with
         | ListValue _ -> lowerListSumByValue (applierOf env f) src
         | _ -> lowerIndexedCollectionSumByValue (applierOf env f) src
     | FSharpCollectionMinBy, [ f; source ] ->
-        let src = valueOf env source
+        let src = immediateSequenceValue env source
         match src.Shape with
         | ListValue _ -> lowerListMinMaxByValue (applierOf env f) (ICmp(W64, Lt)) (floatCompareCodeForIntCmp (ICmp(W64, Lt))) src
         | _ -> lowerIndexedCollectionMinMaxByValue (applierOf env f) (ICmp(W64, Lt)) (floatCompareCodeForIntCmp (ICmp(W64, Lt))) src
     | FSharpCollectionMaxBy, [ f; source ] ->
-        let src = valueOf env source
+        let src = immediateSequenceValue env source
         match src.Shape with
         | ListValue _ -> lowerListMinMaxByValue (applierOf env f) (ICmp(W64, Gt)) 2L src
         | _ -> lowerIndexedCollectionMinMaxByValue (applierOf env f) (ICmp(W64, Gt)) 2L src

@@ -214,3 +214,4 @@ render:stringArraySeparatorSplitBench	stringArraySeparatorSplitBench	100	render
 render:floatParseInvalidBench	floatParseInvalidBench	100	render
 render:mathRoundMidpointBench	mathRoundMidpointBench	100	render
 render:vmNestedIframeBench	vmNestedIframeBench	1	render
+render:mutableParserDocumentBench	mutableParserDocumentBench	1	render

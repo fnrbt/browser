@@ -11,18 +11,31 @@ global, no name match in BaselineV4). Earlier: `image-fsharp` (d7f780b7), `fcs-e
 checked: build, conformance 819/44, HL 405, --test at baseline, stress 16384, test-cps 158, sweep groups render 13/13
 unicode 5/5 and repr 38/38, oracle gate sim 82/82 and corpus at its allowlist (2026-11-11).
 
+Same-world DOM cutover is verified: VM pages execute scripts against the actual mutable
+nodes used by the typed renderer, without managed DOM handles or a mutation-command ring.
+The .NET engine remains the default/oracle. Complete production lifecycle/interaction
+checks pass normally, at GC stress 16384 with trap poisoning/verifier 1, and with the
+same stress settings on a separately built 4 MB heap image.
+Headed pointer input changed the original node from a blue 120 px box to a green
+240 px box; identity, synchronous nested execution and HTMLElement identity stayed true,
+and two style mutation records were delivered. Screenshots:
+`/tmp/browser-shared-dom-before.png`, `/tmp/browser-shared-dom-after.png`.
+Browser PID 518940 remains running under a one-hour, 1 GiB/no-swap cap.
+Next: VM-owned timer selection and the compiled document driver; script scheduling
+still has managed orchestration, distinct from the removed DOM bridge.
+
 Closure lowering repair: an unused capturing helper was classified as a closure entry even
 though it had neither an environment nor capture parameters. This made the production DOM
 quotation fail with an undefined generated sibling-closure variable. CoreToCFG now lambda-lifts
 non-environment functions that are not closure-value targets, including dead recursive groups.
 Focused executable FunConv checks and a fresh browser runtime snapshot (15 installers) pass
-at 2 GiB/no swap. This does not yet verify the same-world browser DOM cutover.
+at 2 GiB/no swap. Production cutover verification is recorded above.
 
 Shared-record/callback prerequisites are committed: explicitly annotated F# records are ordinary
 JS objects with hidden typed fields; callbacks cross directly between the two language packs.
 The shared-object row matches .NET normally and under GC stress, nested allocating callbacks
 pass trap mode, and all three existing document-world trace modes pass their renderer checks.
-These are component proofs, not the production browser cutover.
+These component proofs preceded the production cutover verification above.
 
 The typed frontend now lowers `invalidOp` and the compiler-generated `CheckThis` guard.
 Both preserve `InvalidOperationException` type/message behavior; messages are evaluated once,
@@ -40,9 +53,45 @@ enclosing IR trees, which previously exhausted the capped diagnostic process.
 Assembler memory reduction: adjacent raw encodings are compacted in place after each
 function, block references no longer allocate an empty growable array per block, and
 placement/relaxation use dense arrays. All seven focused assembler regressions pass,
-including byte/relocation equivalence before and after compaction. The full engine image
-still needs to prove that this fits the 1.25 GiB managed cap; the preceding attempt reached
-final assembly emission and exhausted that cap without publishing an image.
+including byte/relocation equivalence before and after compaction. The full same-world
+engine image now builds and matches the .NET oracle (10 operations): 17 thunks,
+66,136,960 bytes, 13m11s, peak RSS 2,120,596 KiB, zero swap under the 2 GiB process /
+1.25 GiB managed caps. An earlier production lifecycle run exposed an array-backed
+collection widened to `seq` and then read as cons cells by the mutable parser.
+The parser now retains its concrete detached-child collection and uses indexed
+identity searches for its open-element/formatting arrays. Its new typed regression
+checks the DOM and parent identities and matches .NET (checksum 7).
+
+The typed front-end now refuses escaping array/ResizeArray-to-seq coercions rather
+than corrupting their representation. General live sequence views remain unsupported;
+copying a mutable collection at cast time would be incorrect. Direct foreach and
+immediate scalar consumers remain supported (focused smoke checksum 1232116);
+both array and ResizeArray escaping-view probes fail with the intended diagnostic.
+Existing materializing sequence operations retain their concrete source handling
+(`Seq.collect` followed by `Seq.toList` smoke checksum 66).
+Content comparisons now replace raw-value comparisons in mutation-record and
+HTML-namespace dispatch. The complete unstressed production lifecycle and interaction
+checks pass, including shared identity/prototypes, nested execution, lexical state,
+geometry, mutation records, script failure recovery, navigation, and world isolation.
+Hover URLs resolve without rewriting DOM attributes; fragment-only targets stay local.
+The full lifecycle under GC trap/verification at 16384 exposed a style proxy setter
+fault: target and handler were omitted from the final root bitmap after integer cast
+analysis, despite being recognized references. Commit `51dad994` propagates reference
+use through signed and unsigned 32-bit conversions without rooting shifted intermediates.
+Forced-collection identity regressions and the full `test-cps` run pass. The rebuilt
+production image passes the complete lifecycle and interaction checks both normally
+and with stress 16384, trap poisoning and verifier 1, including the 4 MB heap image.
+Headed rendering and pointer-driven mutation also pass as recorded above.
+
+The inserted-inline-script native entry also bypassed compilation preparation and its
+own watchdog: insertion from a timer with a 1 s configured deadline ran until the
+external 10 s cap killed it. Native and managed entries now share compilation preparation;
+protected native exits release independently owned deadline tokens. Full `test-cps`
+passes, including nested ownership, script/compiler/error-factory failures and cleanup.
+The rebuilt production image passes the normal lifecycle. The real inserted-script
+watchdog reports `native-classic-script timeout=1000ms` and exits 124 in 2.99 s,
+instead of reaching the external cap. A focused shared-DOM diagnostic also passes
+with trap/verification at 16384; the complete lifecycle subsequently passed too.
 
 Classic-script execution now has a protected same-stack JIT entry: the host consumes
 UTF-8 source and compiles it, but never receives JS references or executes the script
@@ -57,7 +106,7 @@ restoring globals. Baseline conformance is 843 pass / 42 xfail / 0 unexpected fa
 (885 total); configurable deletion uses the existing object-key coercion layer, and
 the non-configurable-property case no longer needs an xfail. The JS runtime gate is
 439/441 with only the two established named-write IC counter failures. These are
-script-runtime component proofs; production VM lifecycle/headed proof remains pending.
+script-runtime component baselines; broad gates were not rerun for the DOM cutover.
 
 Full-world isolation exposed stale HL inline-cache property-name offsets and permanent
 number-cache entries after heap rewind. Both caches now follow the world lifetime.
