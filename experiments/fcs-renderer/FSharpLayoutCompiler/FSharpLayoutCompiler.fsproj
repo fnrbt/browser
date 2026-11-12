@@ -38,6 +38,7 @@
     <Compile Include="..\src\FSharpSetConstructorBench.fs" />
     <Compile Include="..\src\FSharpTypedConstructsBench.fs" />
     <Compile Include="..\src\FSharpReprBench.fs" />
+    <Compile Include="..\src\FSharpSharedObjectBench.fs" />
     <Compile Include="..\src\FSharpExactBench.fs" />
     <Compile Include="..\src\FSharpCollectionsBench.fs" />
     <Compile Include="..\src\FSharpUnicodeBench.fs" />

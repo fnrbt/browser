@@ -37,16 +37,18 @@ Current artifact/display ABI:
 `src/SharedDomLowering.fs` is the first normal-F# shared-heap lowering smoke. It
 uses a mutable `DomNode` record with a `NodeKind` DU field:
 
-- record construction allocates one ordinary JS heap object with `obj_create_default`
-- scalar F# fields store JS Smis in hidden slots and untag on field reads
-- a DU-valued record field projects the DU tag/case fields onto that same object
-- `node.width <- ...` lowers to hidden-slot mutation
-- `match node.kind with ...` lowers to hidden tag reads and branch checks
+- `[<Browser.SharedJsObject>]` selects ordinary JS object storage; unannotated records
+  keep their compact F# representation.
+- Record fields are hidden slots. Integers use scanned-slot encoding (including exact
+  boxed values outside the Smi range); references retain their normal representations.
+- A DU-valued field stores its ordinary immutable DU value, so a saved value remains
+  unchanged after the record field is mutated.
+- Field mutation and matching use the same typed record and union semantics as other F# code.
 
-This is still a narrow slice: record type selection is field-name based, DU field
-projection handles direct case construction, and match lowering currently targets
-union-valued record fields. It is enough to prove the compiler can own the
-representation instead of hand-written HighLang doing it.
+`src/FSharpSharedObjectBench.fs` checks typed storage, record copy, equality and
+escaping DU values against .NET. `src/FSharpJsInteropRegression.fs` exercises checked
+shared identity, JS properties and arrays, wide numbers, exported closures, nested
+calls and exception propagation through the JavaScript call protocol.
 
 `src/SharedDomApiLayout.fs` is the next smoke for the intended browser shape:
 

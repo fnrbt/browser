@@ -24,7 +24,7 @@
 # usage:
 #   sweep.sh                     # all rows, both legs
 #   sweep.sh --row <selector>    # one row
-#   sweep.sh --group <name>      # one source group (setctor | boxmodel | textlayout | constructs | repr | exact | libops | render | collections | unicode)
+#   sweep.sh --group <name>      # one source group (setctor | boxmodel | textlayout | constructs | repr | shared-object | exact | libops | render | collections | unicode)
 #   sweep.sh --legs managed      # skip the typed leg
 #   sweep.sh --iters <n>         # override the per-row iteration count
 #   sweep.sh --verify-table      # check sweep-rows.tsv still matches Program.fs, then exit
@@ -65,6 +65,9 @@ sources_for_group() {
             # constructs the typed front-end gained for plan step T8 (try/with, try/finally,
             # classes, lazy, Array.init, layered module-level values).
             echo "experiments/fcs-renderer/src/FSharpTypedConstructsBench.fs"
+            ;;
+        shared-object)
+            echo "engine/SharedJsObject.fs experiments/fcs-renderer/src/FSharpSharedObjectBench.fs"
             ;;
         repr)
             # Self-contained: FSharpReprBench.fs opens System and System.Collections.Generic.

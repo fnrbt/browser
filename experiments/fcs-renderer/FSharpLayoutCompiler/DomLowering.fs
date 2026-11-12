@@ -7,6 +7,7 @@ open Js.IR
 open Js.IR.Types
 open FSharpLayoutCompiler.LayoutEmit
 open FSharpLayoutCompiler.LayoutIntrinsics
+open FSharpLayoutCompiler.LayoutShapes
 
 module HL = Js.IR.HighLang
 
@@ -18,55 +19,45 @@ let dwObjectSet obj (name: string) value = javaScriptInteropBuiltin "obj_set_by_
 
 let dwSeqEffects effects result = List.foldBack emitIgnored effects result
 
+/// Encode the fixture's numeric defaults using the same representation as typed
+/// shared-record fields. The literal fast path is the constant form of that encoder.
+let numericDefaultEffects node =
+    DomSchema.DomNode.numericDefaults
+    |> List.map (fun (slot, value) ->
+        let stored =
+            if value >= -0x10000000L && value < 0x10000000L then dwSmiLit value
+            else scannedSlotIntStore (IntValue(W64, Signed)) (intLit value)
+        dwHiddenSet node slot stored)
+
 let dwEq left right = HL.Op(ICmp(W64, Eq), [ left; right ])
 
-/// A fresh DOM node: an object of `prototypeGlobal`'s prototype carrying the DomNode view - every
-/// hidden slot initialised, `kind` projected onto the node (`kindCase` is "ElementNode" or
-/// "TextNode").
+let kindValue tag caseName payload =
+    fsharpUnionNewNamed DomSchema.NodeKind.typeName caseName [ dwSmiLit tag; payload ] [ true ]
+
+/// A fresh fixture node with an ordinary immutable compact union in its hidden kind field.
 let createNode (prototypeGlobal: string) (nodeType: int64) (kindCase: string) (tagName: HL.Expr) (textValue: HL.Expr) =
     let nodeId = freshIdent "document_world_node"
     let globalId = freshIdent "document_world_global"
     let protoId = freshIdent "document_world_proto"
     let node = HL.Var nodeId
-    let caseTag, caseFieldSlot =
-        match kindCase with
-        | "ElementNode" -> DomSchema.NodeKind.elementTag, DomSchema.NodeKind.elementTagNameSlot
-        | "TextNode" -> DomSchema.NodeKind.textTag, DomSchema.NodeKind.textTextSlot
-        | _ -> failwithf "Unknown document-world node kind '%s'" kindCase
+    let isText = nodeType = 3L
+    let kindPayload = if isText then textValue else tagName
+    let caseTag = if isText then DomSchema.NodeKind.textTag else DomSchema.NodeKind.elementTag
     let publicDataEffects =
-        if kindCase = "TextNode" then [ dwObjectSet node DomSchema.DomNode.data textValue ] else []
+        if isText then [ dwObjectSet node DomSchema.DomNode.data textValue ] else []
     let baseEffects =
         [ dwObjectSet node "nodeType" (dwSmiLit nodeType)
           dwObjectSet node DomSchema.DomNode.localName tagName ]
     let hiddenEffects =
-        [ dwHiddenSet node DomSchema.NodeKind.tagSlot (dwSmiLit caseTag)
-          dwHiddenSet node caseFieldSlot (if kindCase = "TextNode" then textValue else tagName)
+        [ dwHiddenSet node DomSchema.NodeKind.fieldSlot (kindValue caseTag kindCase kindPayload)
           dwHiddenSet node DomSchema.DomNode.parentSlot dwJsNullLit
           dwHiddenSet node DomSchema.DomNode.firstChildSlot dwJsNullLit
           dwHiddenSet node DomSchema.DomNode.lastChildSlot dwJsNullLit
           dwHiddenSet node DomSchema.DomNode.nextSiblingSlot dwJsNullLit
           dwHiddenSet node DomSchema.DomNode.textSlot textValue
           dwHiddenSet node DomSchema.DomNode.classNameSlot (stringLit "")
-          dwHiddenSet node DomSchema.DomNode.xSlot (dwSmiLit 0L)
-          dwHiddenSet node DomSchema.DomNode.ySlot (dwSmiLit 0L)
-          dwHiddenSet node DomSchema.DomNode.widthSlot (dwSmiLit 0L)
-          dwHiddenSet node DomSchema.DomNode.heightSlot (dwSmiLit 0L)
-          dwHiddenSet node DomSchema.DomNode.styleWidthSlot (dwSmiLit 0L)
-          dwHiddenSet node DomSchema.DomNode.styleHeightSlot (dwSmiLit 0L)
-          dwHiddenSet node DomSchema.DomNode.styleRSlot (dwSmiLit 0L)
-          dwHiddenSet node DomSchema.DomNode.styleGSlot (dwSmiLit 0L)
-          dwHiddenSet node DomSchema.DomNode.styleBSlot (dwSmiLit 0L)
-          dwHiddenSet node DomSchema.DomNode.inlineStyleWidthSlot (dwSmiLit 0L)
-          dwHiddenSet node DomSchema.DomNode.inlineStyleHeightSlot (dwSmiLit 0L)
-          dwHiddenSet node DomSchema.DomNode.inlineStyleRSlot (dwSmiLit 0L)
-          dwHiddenSet node DomSchema.DomNode.inlineStyleGSlot (dwSmiLit 0L)
-          dwHiddenSet node DomSchema.DomNode.inlineStyleBSlot (dwSmiLit 0L)
-          dwHiddenSet node DomSchema.DomNode.dirtySlot (dwSmiLit 1L)
-          dwHiddenSet node DomSchema.DomNode.pendingInputSlot (dwSmiLit 0L)
-          dwHiddenSet node DomSchema.DomNode.pendingFetchSlot (dwSmiLit 0L)
-          dwHiddenSet node DomSchema.DomNode.pendingScriptSlot (stringLit "")
-          dwHiddenSet node DomSchema.DomNode.inputDispatchCountSlot (dwSmiLit 0L)
-          dwHiddenSet node DomSchema.DomNode.fetchDispatchCountSlot (dwSmiLit 0L) ]
+          dwHiddenSet node DomSchema.DomNode.pendingScriptSlot (stringLit "") ]
+        @ numericDefaultEffects node
     HL.Let(
         [ globalId ],
         javaScriptInteropBuiltin "load_global_this" [],

@@ -1550,11 +1550,6 @@ and jsArrayLoadValue elemShape valueExpr =
 and resizeArrayPushValue elemShape arrayExpr valueExpr =
     fsharpResizeArrayPush arrayExpr (jsArrayStoreValue elemShape valueExpr)
 
-and isCompactPrivateUnion unionName =
-    // Ordinary F# DUs are private compiler values and should not use the shared
-    // DOM hidden-slot object model.
-    true
-
 and compactUnionTag value =
     LayoutEmit.compactUnionTag value
 
@@ -1641,13 +1636,9 @@ and eqExprShapeDriven (left: LoweredExpr) (right: LoweredExpr) =
                 [rightId],
                 toRawFloat64Value right,
                 rawFloatCompareBool 4L (HL.Var leftId) (HL.Var rightId)))
-    | UnionValue unionName, _
-    | _, UnionValue unionName ->
-        if isCompactPrivateUnion unionName then
-            HL.Op(ICmp(W64, Eq), [compactUnionTag left.Expr; compactUnionTag right.Expr])
-        else
-            let tagSlot = DomSchema.unionTagSlot unionName
-            HL.Op(ICmp(W64, Eq), [hiddenSlotGet left.Expr tagSlot; hiddenSlotGet right.Expr tagSlot])
+    | UnionValue _, _
+    | _, UnionValue _ ->
+        HL.Op(ICmp(W64, Eq), [compactUnionTag left.Expr; compactUnionTag right.Expr])
     | IntValue _, IntValue _ ->
         let shape = integerOperationShape [left; right]
         let width = intShapeWidth shape |> Option.defaultValue W64

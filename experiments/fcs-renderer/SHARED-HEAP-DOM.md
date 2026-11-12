@@ -6,43 +6,27 @@ Goal: compiled F# layout/rendering code and JavaScript DOM code operate on the s
 
 - A DOM node is one heap object and one pointer.
 - JavaScript sees the normal DOM/Web API surface through prototypes, accessors, methods, and public properties.
-- Compiled F# sees that exact same pointer as its `DomNode` value, or as a DU/record view when the compiler has proved that view.
-- F#-only representation metadata lives as hidden fields on that same object. It is not a pointer to another F# object.
+- Compiled F# sees that exact same pointer as its `DomNode` value.
+- F# fields live in hidden slots on that object. JS property lookup remains ordinary JS
+  property lookup; the DOM surface accesses the fields through typed F# behavior.
 
-This keeps semantics separated without copying data. JS property lookup remains JS property lookup. F# DU/tag/field operations are representation operations against hidden slots on the same object.
-
-The object must still talk the normal JS shape/map protocol. Hidden F# fields are entries owned by the object's representation/shape, not a parallel allocation.
+Hidden storage is an implementation detail, not an additional DOM-node identity.
 
 ## Records
 
-F# records lower to objects with a compiler-known layout descriptor.
+An F# record annotated with `[<Browser.SharedJsObject>]` uses an ordinary JS object with
+hidden field slots. Unannotated records keep the compact F# representation. Mutable fields
+write their slots; record copy/update allocates a fresh record object. Scalar values use
+GC-safe scanned-slot encoding and reference fields retain their ordinary F# values.
 
-- Fields that are part of the public Web API may be represented as ordinary properties when that is the desired JS-visible behavior.
-- Internal fields lower to hidden slots.
-- Mutable F# fields compile to writes to those slots.
-- Record copy/update compiles to either mutation or object allocation according to the source semantics.
-
-For `MutableDom.DomNode`, likely hidden fields include `children`, `parent`, `dirty`, `subtreeDirty`, `interactiveState`, `shadowRoot`, and `shadowStyles`. Public DOM API properties can be accessors backed by the same fields where appropriate.
-
-`kind` needs special care because it is a DU-valued F# record field. It should not force every JS DOM node to point at a separate `NodeKind` DU object. The preferred lowering is a view/projection on the node object itself: `node.kind <- ElementNode(...)` writes the node object's hidden DU tag and case fields; `match node.kind with ...` reads those same hidden fields. If a `NodeKind` value escapes as an independent immutable F# value, the compiler can materialize a standalone DU object at that escape point.
+`kind` stores an ordinary immutable `NodeKind` value. A previously read value therefore
+survives a later mutation of the node's field. It is not a projection alias onto the node.
 
 ## Discriminated Unions
 
-DUs need a stable representation that F# pattern matching and JS interop can both understand. A DU object should itself be a JS heap object that participates in the shape/map protocol, not a non-JS object behind a wrapper.
-
-Recommended shape:
-
-- DU value is one heap object unless the case is a singleton/nullary case that can be represented as an interned singleton.
-- That same object has the JS object header/shape metadata.
-- Hidden fields on that same object store the case tag and case fields.
-- Optional debug/public metadata can be exposed through a common helper API, but normal JS property enumeration should not see compiler tags.
-
-For example, `NodeKind` can use:
-
-- hidden `fs.du.tag`: `TextNode`, `ElementNode`, or `CommentNode`
-- hidden `fs.du.field0..n`: text/tag/attrs/styles/listeners
-
-Pattern matching compiles to hidden tag reads plus slot reads. JS that needs native access can call a small shared helper or use DOM-facing accessors. It should not rely on accidental `$case` properties.
+Union values retain the typed F# compact representation, including their normal case tags,
+payloads and immutable value semantics. A node's union-valued field holds that value in a
+hidden slot; JavaScript does not enumerate the compiler's representation.
 
 ## Options, Lists, Arrays, Maps
 
@@ -65,6 +49,24 @@ The CPS-to-HighLang frontend needs to lower normal F#, not a special subset writ
 - calls into selected runtime helpers for maps, dictionaries, strings, and arrays
 
 HighLang `JsPropGet`/`JsPropSet` may be used for public JS property semantics. Internal F# field/DU operations should use explicit representation operations or builtins so the compiler does not confuse JS dynamic property semantics with F# representation semantics.
+
+## Generic shared-record and callback support
+
+`Browser.SharedJsObject` is an explicit representation annotation, not a record-name
+whitelist. Shared records retain exact scalar storage, immutable union values, nominal
+type checks, and structural equality/comparison/hashing. `Browser.JsInterop` exports typed
+callbacks as ordinary JS functions and invokes JS functions with their receiver and arguments.
+Both call directions retain moving references in GC roots.
+
+Focused verification: the `shared-object` sweep row matches .NET with checksum 31, both
+normally and under GC stress. `FSharpJsInteropRegression.fs` returns 1, including a
+128 KiB allocation inside a nested callback with `JS_GC_STRESS=16384`,
+`JS_GC_POISON=2`, and `JS_GC_VERIFY=1`. This verifies the representation and call
+boundary; it does not by itself verify the production browser DOM cutover.
+The existing shared-DOM API and document-world, resource-trace, and CSS-trace smokes also
+pass, including renderer pixel checks and clean second ticks. All constructors initialize
+the complete hidden-field schema; attaching an existing node preserves its fields and
+descendants. Frontend semantic-boundary and hand-assembled GC-store checks pass.
 
 ## Current Smoke Result
 
@@ -103,28 +105,14 @@ real F# records/DUs from CPS or run real layout against the browser document.
 now parses normal F# record/DU syntax through CPS and lowers it into the same
 hidden-slot representation:
 
-- `DomNode` record construction allocates one ordinary JS object with
-  `obj_create_default`.
-- `width`/`height` store JS Smis in hidden slots and untag back to raw integers
-  for F# arithmetic/comparison.
-- `kind = ElementNode "div"` does not allocate a separate wrapper for
-  `NodeKind`; it writes the projected DU tag/case fields onto the `DomNode`
-  object.
-- `node.width <- node.width + 1L` compiles to hidden-slot load, raw integer
-  arithmetic, and hidden-slot store.
-- `match node.kind with ...` compiles to a hidden projected-DU tag read and
-  case checks.
+- `[<Browser.SharedJsObject>]` selects ordinary JS object storage for the record.
+- Fields are hidden slots; integer fields use GC-safe scanned-slot encoding.
+- `kind` is an ordinary compact immutable DU value stored in its own field slot.
+- Field mutation and pattern matching use the same typed F# semantics as other records.
 
-Observed result:
-
-```text
-shared-dom-lowering input=experiments/fcs-renderer/src/SharedDomLowering.fs result=1 0x1
-```
-
-This is still a first slice, not complete F# lowering: record type selection is
-currently field-name based, direct DU case construction is supported for
-projected record fields, and match lowering is only implemented for
-union-valued record fields.
+The smoke exercises the generic opt-in lowering rather than a DOM-specific compiler
+whitelist. `src/FSharpSharedObjectBench.fs` additionally covers record copy/update,
+wide integers, equality and an escaped union value.
 
 ## Current JS-Created DOM Object Smoke
 

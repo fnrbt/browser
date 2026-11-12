@@ -3,6 +3,7 @@
 # Plus boxmodel, the perf row, whose corpus is the real engine project.
 # Plus textlayout, engine/TextLayout.fs line-breaking (typed must match .NET = 8079794 at 100 iters).
 boxmodel	boxModelBench	1000	boxmodel
+shared-object	sharedObjectBench	100	shared-object	stress
 textlayout	textLayoutBench	100	textlayout
 set-constructor	setConstructorBench	1000	setctor
 environment-default	environmentDefaultBench	1000	setctor

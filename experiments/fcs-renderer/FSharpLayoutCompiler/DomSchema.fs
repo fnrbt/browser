@@ -13,15 +13,6 @@ let private stableSlot (parts: string list) =
 let recordFieldSlot recordName fieldName =
     stableSlot ["record"; recordName; fieldName]
 
-let unionTagSlot unionName =
-    stableSlot ["union"; unionName; "tag"]
-
-let unionProjectionTagSlot recordName fieldName =
-    stableSlot ["record-union"; recordName; fieldName; "tag"]
-
-let unionProjectionFieldSlot recordName fieldName caseName index =
-    stableSlot ["record-union"; recordName; fieldName; caseName; string index]
-
 module Globals =
     let domRoot = "__domRoot"
     let domSame = "__domSame"
@@ -52,7 +43,7 @@ module Globals =
     let traceScriptRan = "__documentWorldTraceScriptRan"
 
 module DomNode =
-    let typeName = "DomNode"
+    let typeName = "DocumentWorldLayout.DomNode"
     let kindField = "kind"
     let parentField = "parent"
     let firstChildField = "firstChild"
@@ -106,6 +97,15 @@ module DomNode =
     let pendingScriptSlot = recordFieldSlot typeName pendingScriptField
     let inputDispatchCountSlot = recordFieldSlot typeName inputDispatchCountField
     let fetchDispatchCountSlot = recordFieldSlot typeName fetchDispatchCountField
+    /// Initial values of every numeric field of the fixture record, in its shared
+    /// scanned-slot representation. Both F#- and JS-created fixture nodes use this.
+    let numericDefaults =
+        [ xSlot, 0L; ySlot, 0L; widthSlot, 0L; heightSlot, 0L
+          styleWidthSlot, 0L; styleHeightSlot, 0L; styleRSlot, 0L; styleGSlot, 0L; styleBSlot, 0L
+          inlineStyleWidthSlot, 0L; inlineStyleHeightSlot, 0L
+          inlineStyleRSlot, 0L; inlineStyleGSlot, 0L; inlineStyleBSlot, 0L
+          dirtySlot, 1L; pendingInputSlot, 0L; pendingFetchSlot, 0L
+          inputDispatchCountSlot, 0L; fetchDispatchCountSlot, 0L ]
     let appendChild = "appendChild"
     let removeChild = "removeChild"
     let firstChild = "firstChild"
@@ -134,53 +134,12 @@ module DomNode =
     let getPendingScriptSource = "__getPendingScriptSource"
     let setPendingScriptSource = "__setPendingScriptSource"
 
-/// The `kind: NodeKind` field of DomNode is not a reference to a separate union object: its
-/// case tag and case fields are hidden slots of the node itself (SHARED-HEAP-DOM.md). The
-/// fixtures declare `ElementNode of tagName: string | TextNode of text: string` in that order, so
-/// the tags are the declaration indexes; a front-end checks the declaration against these.
+/// Fixture union values have the ordinary compact F# representation, stored as one hidden field.
 module NodeKind =
-    let typeName = "NodeKind"
+    let typeName = "DocumentWorldLayout.NodeKind"
     let elementCase = "ElementNode"
     let textCase = "TextNode"
     let elementTag = 0L
     let textTag = 1L
-    let tagSlot = unionProjectionTagSlot DomNode.typeName DomNode.kindField
-    let caseFieldSlot caseName index = unionProjectionFieldSlot DomNode.typeName DomNode.kindField caseName index
-    let elementTagNameSlot = caseFieldSlot elementCase 0
-    let textTextSlot = caseFieldSlot textCase 0
+    let fieldSlot = recordFieldSlot DomNode.typeName DomNode.kindField
 
-module SharedContract =
-    /// The shared record is a TYPE, identified by its full name. A record elsewhere that happens
-    /// to be called DomNode is an ordinary record.
-    let sharedRecordSourceTypes =
-        Set.ofList [
-            "SharedDomLowering.DomNode"
-            "SharedDomApiLayout.DomNode"
-            "DocumentWorldLayout.DomNode"
-        ]
-
-    let sharedRecordTypes =
-        Set.ofList [
-            DomNode.typeName
-        ]
-
-    let sharedGlobalNames =
-        Set.ofList [
-            Globals.domRoot
-            Globals.domSame
-            Globals.document
-            Globals.window
-            Globals.documentPrototype
-            Globals.elementPrototype
-            Globals.textPrototype
-            Globals.windowPrototype
-        ]
-
-    let isSharedRecordType recordName =
-        Set.contains recordName sharedRecordTypes
-
-    let isSharedRecordSourceType typeName =
-        Set.contains typeName sharedRecordSourceTypes
-
-    let isSharedGlobalName name =
-        Set.contains name sharedGlobalNames

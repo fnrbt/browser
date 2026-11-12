@@ -491,14 +491,19 @@ let private setFSharpSources paths =
 let private buildHighLangEntry entryName args =
     let module': HL.Module = { Main = TypedLower.buildEntryMain entryName args }
     let module' = HighLangOptimize.optimizeModule module'
-    requireFSharpHighLangModule (sprintf "entry:%s" entryName) module'
+    let context = sprintf "entry:%s" entryName
+    if TypedLower.usedJsInterop () then
+        let options =
+            { HL.fsharpSemanticValidationOptions with
+                AllowedDomains = Set.add Js.IR.SemanticDomains.JavaScriptSemantics HL.fsharpSemanticValidationOptions.AllowedDomains }
+        { module' with Main = HL.requireSemantics options context module'.Main }
+    else requireFSharpHighLangModule context module'
 
 let private initDomRootIR () =
     let rootId = sourceIdent "__dom_root"
     let globalId = sourceIdent "__dom_global"
     let stores =
-        [ sharedAbiBuiltin "hidden_slot_set" [ HL.Var rootId; intLit DomSchema.NodeKind.tagSlot; intLit (smi DomSchema.NodeKind.elementTag) ]
-          sharedAbiBuiltin "hidden_slot_set" [ HL.Var rootId; intLit DomSchema.NodeKind.elementTagNameSlot; stringLit "div" ]
+        [ sharedAbiBuiltin "hidden_slot_set" [ HL.Var rootId; intLit DomSchema.NodeKind.fieldSlot; DomLowering.kindValue DomSchema.NodeKind.elementTag DomSchema.NodeKind.elementCase (stringLit "div") ]
           sharedAbiBuiltin "hidden_slot_set" [ HL.Var rootId; intLit DomSchema.DomNode.widthSlot; intLit (smi 0L) ]
           sharedAbiBuiltin "hidden_slot_set" [ HL.Var rootId; intLit DomSchema.DomNode.heightSlot; intLit (smi 0L) ] ]
     HL.Let(
@@ -522,11 +527,16 @@ let private documentWorldSemanticValidationOptions : HL.SemanticValidationOption
     { HL.fsharpSemanticValidationOptions with
         AllowedDomains = Set.add Js.IR.SemanticDomains.JavaScriptSemantics HL.fsharpSemanticValidationOptions.AllowedDomains }
 
+let private standaloneSourcePaths (input: string) =
+    [ Path.GetFullPath "engine/SharedJsObject.fs"
+      Path.GetFullPath "engine/JsInterop.fs"
+      Path.GetFullPath input ]
+
 let private buildTypedWholeFile (input: string) (entryName: string) (args: HL.Expr list) (allowJavaScript: bool) : HL.Module =
-    TypedLower.setSourcePaths [ Path.GetFullPath input ]
+    TypedLower.setSourcePaths (standaloneSourcePaths input)
     let module' = HighLangOptimize.optimizeModule { Main = TypedLower.buildEntryMain entryName args }
     let context = sprintf "entry:%s" entryName
-    if allowJavaScript then { module' with Main = HL.requireSemantics documentWorldSemanticValidationOptions context module'.Main }
+    if allowJavaScript || TypedLower.usedJsInterop () then { module' with Main = HL.requireSemantics documentWorldSemanticValidationOptions context module'.Main }
     else requireFSharpHighLangModule context module'
 
 let private displayConstants () =
@@ -984,8 +994,6 @@ let private envFlagEnabled name =
 let private fsharpOptimizationContract wholeProgram =
     { Js.IR.Types.ProgramOptimizationContract.openWorld with
         WholeProgram = wholeProgram
-        IsSharedRecordType = DomSchema.SharedContract.isSharedRecordType
-        IsSharedGlobalName = DomSchema.SharedContract.isSharedGlobalName
         IsPinnedRuntimeContract = Js.Runtime.BuiltinRegistry.isPinnedRuntimeContract }
 
 let private withFSharpWholeProgramGate f =
@@ -2287,6 +2295,7 @@ let private benchmarkDotnetLayoutComponent componentName iterations =
         | "string-bounds" -> Browser.FSharpTypedConstructsBench.stringBoundsBench
         | "list-empty-head-tail" -> Browser.FSharpTypedConstructsBench.listEmptyHeadTailBench
         | "recursive-capture-self-call" -> Browser.FSharpTypedConstructsBench.recursiveCaptureSelfCallBench
+        | "shared-object" -> Browser.FSharpSharedObjectBench.sharedObjectBench
         | "repr-record" -> Browser.FSharpReprBench.reprRecordBench
         | "repr-union" -> Browser.FSharpReprBench.reprUnionBench
         | "repr-class" -> Browser.FSharpReprBench.reprClassBench
@@ -3009,6 +3018,7 @@ let private benchmarkFSharpRuntime input iterations =
 
 let private runWithRealJsRuntime (label: string) (m: HL.Module) =
     let jit = Js.Program.ensureJitInitialized()
+    Js.Compile.Compile.compileCurriedCallbackExport jit "fsharp_js_export"
     let backend = X64Backend() :> IBackend
     let addr = Js.Compile.Compile.compileIRToMachineCode backend jit m.Main
     let func = Marshal.GetDelegateForFunctionPointer<Js.Compile.Compile.CompiledFuncWithHeap>(addr)
@@ -3324,33 +3334,28 @@ let private compileAppendChildMethod jit =
     let initKind =
         HL.IfRawBool(
             eq (HL.Var nodeType) (intLit (smi 3L)),
+            hiddenSet (HL.Var child) DomSchema.NodeKind.fieldSlot (DomLowering.kindValue DomSchema.NodeKind.textTag DomSchema.NodeKind.textCase (HL.Var text)),
+            hiddenSet (HL.Var child) DomSchema.NodeKind.fieldSlot (DomLowering.kindValue DomSchema.NodeKind.elementTag DomSchema.NodeKind.elementCase (HL.Var tagName)))
+    // JavaScript-created fixture nodes are initialized once, on first attachment.
+    // A reparented node keeps its immutable kind, children, layout and style state.
+    let initializeChild =
+        HL.IfRawBool(
+            eq (hiddenGet (HL.Var child) DomSchema.NodeKind.fieldSlot) jsUndefinedLit,
             seqEffects
-                [ hiddenSet (HL.Var child) DomSchema.NodeKind.tagSlot (intLit (smi DomSchema.NodeKind.textTag))
-                  hiddenSet (HL.Var child) DomSchema.NodeKind.textTextSlot (HL.Var text) ]
+                ([ hiddenSet (HL.Var child) DomSchema.DomNode.firstChildSlot jsNullLit
+                   hiddenSet (HL.Var child) DomSchema.DomNode.lastChildSlot jsNullLit
+                   hiddenSet (HL.Var child) DomSchema.DomNode.pendingScriptSlot (stringLit "")
+                   initKind ]
+                 @ DomLowering.numericDefaultEffects (HL.Var child))
                 (intLit 0L),
-            seqEffects
-                [ hiddenSet (HL.Var child) DomSchema.NodeKind.tagSlot (intLit (smi DomSchema.NodeKind.elementTag))
-                  hiddenSet (HL.Var child) DomSchema.NodeKind.elementTagNameSlot (HL.Var tagName) ]
-                (intLit 0L))
+            intLit 0L)
     let effects =
-        [ linkChild
+        [ initializeChild
+          linkChild
           hiddenSet (HL.Var parent) DomSchema.DomNode.lastChildSlot (HL.Var child)
           hiddenSet (HL.Var parent) DomSchema.DomNode.dirtySlot (intLit (smi 1L))
           hiddenSet (HL.Var child) DomSchema.DomNode.parentSlot (HL.Var parent)
-          hiddenSet (HL.Var child) DomSchema.DomNode.firstChildSlot jsNullLit
-          hiddenSet (HL.Var child) DomSchema.DomNode.lastChildSlot jsNullLit
-          hiddenSet (HL.Var child) DomSchema.DomNode.nextSiblingSlot jsNullLit
-          initKind
-          hiddenSet (HL.Var child) DomSchema.DomNode.xSlot (intLit (smi 0L))
-          hiddenSet (HL.Var child) DomSchema.DomNode.ySlot (intLit (smi 0L))
-          hiddenSet (HL.Var child) DomSchema.DomNode.widthSlot (intLit (smi 0L))
-          hiddenSet (HL.Var child) DomSchema.DomNode.heightSlot (intLit (smi 0L))
-          hiddenSet (HL.Var child) DomSchema.DomNode.styleWidthSlot (intLit (smi 0L))
-          hiddenSet (HL.Var child) DomSchema.DomNode.styleHeightSlot (intLit (smi 0L))
-          hiddenSet (HL.Var child) DomSchema.DomNode.styleRSlot (intLit (smi 0L))
-          hiddenSet (HL.Var child) DomSchema.DomNode.styleGSlot (intLit (smi 0L))
-          hiddenSet (HL.Var child) DomSchema.DomNode.styleBSlot (intLit (smi 0L))
-          hiddenSet (HL.Var child) DomSchema.DomNode.dirtySlot (intLit (smi 1L)) ]
+          hiddenSet (HL.Var child) DomSchema.DomNode.nextSiblingSlot jsNullLit ]
     let body =
         HL.Let(
             [nodeType],
@@ -3517,34 +3522,17 @@ let private initDocumentBodyIR () =
     let rootId = sourceIdent "__document_body"
     let globalId = sourceIdent "__document_global"
     let stores =
-        [ hiddenSet (HL.Var rootId) DomSchema.NodeKind.tagSlot (intLit (smi DomSchema.NodeKind.elementTag))
-          hiddenSet (HL.Var rootId) DomSchema.NodeKind.elementTagNameSlot (stringLit "body")
+        [ hiddenSet (HL.Var rootId) DomSchema.NodeKind.fieldSlot (DomLowering.kindValue DomSchema.NodeKind.elementTag DomSchema.NodeKind.elementCase (stringLit "body"))
           hiddenSet (HL.Var rootId) DomSchema.DomNode.parentSlot jsNullLit
           hiddenSet (HL.Var rootId) DomSchema.DomNode.firstChildSlot jsNullLit
           hiddenSet (HL.Var rootId) DomSchema.DomNode.lastChildSlot jsNullLit
           hiddenSet (HL.Var rootId) DomSchema.DomNode.nextSiblingSlot jsNullLit
           hiddenSet (HL.Var rootId) DomSchema.DomNode.textSlot (stringLit "")
           hiddenSet (HL.Var rootId) DomSchema.DomNode.classNameSlot (stringLit "")
-          hiddenSet (HL.Var rootId) DomSchema.DomNode.xSlot (intLit (smi 0L))
-          hiddenSet (HL.Var rootId) DomSchema.DomNode.ySlot (intLit (smi 0L))
-          hiddenSet (HL.Var rootId) DomSchema.DomNode.widthSlot (intLit (smi 0L))
-          hiddenSet (HL.Var rootId) DomSchema.DomNode.heightSlot (intLit (smi 0L))
-          hiddenSet (HL.Var rootId) DomSchema.DomNode.styleWidthSlot (intLit (smi 0L))
-          hiddenSet (HL.Var rootId) DomSchema.DomNode.styleHeightSlot (intLit (smi 0L))
-          hiddenSet (HL.Var rootId) DomSchema.DomNode.styleRSlot (intLit (smi 0L))
-          hiddenSet (HL.Var rootId) DomSchema.DomNode.styleGSlot (intLit (smi 0L))
-          hiddenSet (HL.Var rootId) DomSchema.DomNode.styleBSlot (intLit (smi 0L))
-          hiddenSet (HL.Var rootId) DomSchema.DomNode.inlineStyleWidthSlot (intLit (smi 0L))
-          hiddenSet (HL.Var rootId) DomSchema.DomNode.inlineStyleHeightSlot (intLit (smi 0L))
-          hiddenSet (HL.Var rootId) DomSchema.DomNode.inlineStyleRSlot (intLit (smi 0L))
-          hiddenSet (HL.Var rootId) DomSchema.DomNode.inlineStyleGSlot (intLit (smi 0L))
-          hiddenSet (HL.Var rootId) DomSchema.DomNode.inlineStyleBSlot (intLit (smi 0L))
-          hiddenSet (HL.Var rootId) DomSchema.DomNode.dirtySlot (intLit (smi 1L))
-          hiddenSet (HL.Var rootId) DomSchema.DomNode.pendingInputSlot (intLit (smi 1L))
-          hiddenSet (HL.Var rootId) DomSchema.DomNode.pendingFetchSlot (intLit (smi 1L))
-          hiddenSet (HL.Var rootId) pendingScriptSlot (stringLit "")
-          hiddenSet (HL.Var rootId) DomSchema.DomNode.inputDispatchCountSlot (intLit (smi 0L))
-          hiddenSet (HL.Var rootId) DomSchema.DomNode.fetchDispatchCountSlot (intLit (smi 0L)) ]
+          hiddenSet (HL.Var rootId) pendingScriptSlot (stringLit "") ]
+        @ DomLowering.numericDefaultEffects (HL.Var rootId)
+        @ [ hiddenSet (HL.Var rootId) DomSchema.DomNode.pendingInputSlot (intLit (smi 1L))
+            hiddenSet (HL.Var rootId) DomSchema.DomNode.pendingFetchSlot (intLit (smi 1L)) ]
     HL.Let(
         [globalId],
         javaScriptInteropBuiltin "load_global_this" [],
@@ -3602,7 +3590,7 @@ let private readCssTraceParsedScriptTextWithHighLang jit label =
 /// `documentTick body` (or `layout body`) over the document body the smoke created.
 let private buildWholeFileDocumentWorld (input: string) =
     TypedFrontend.withCachedProjects (fun () ->
-        TypedLower.setSourcePaths [ Path.GetFullPath input ]
+        TypedLower.setSourcePaths (standaloneSourcePaths input)
         let entryName = if TypedLower.hasTopLevelFunction "documentTick" then "documentTick" else "layout"
         let root =
             javaScriptInteropBuiltin "obj_get_by_val" [ javaScriptInteropBuiltin "load_global_this" []; stringLit DomSchema.Globals.domRoot ]
@@ -4814,31 +4802,6 @@ let private requirePinnedContract condition message =
 
 let private checkPinnedContracts () =
     let optimizationContract = fsharpOptimizationContract false
-    requirePinnedContract
-        (optimizationContract.IsSharedRecordType DomSchema.DomNode.typeName)
-        "DomNode must stay a shared DOM/F# record"
-    requirePinnedContract
-        (DomSchema.SharedContract.isSharedRecordSourceType "SharedDomApiLayout.DomNode")
-        "shared DOM probe source type must map to the shared DOM storage record"
-    requirePinnedContract
-        (DomSchema.SharedContract.isSharedRecordSourceType "DocumentWorldLayout.DomNode")
-        "document-world source type must map to the shared DOM storage record"
-    requirePinnedContract
-        (not (DomSchema.SharedContract.isSharedRecordSourceType "Browser.MutableDom.DomNode"))
-        "layout-engine MutableDom.DomNode must not be classified as the shared JS DOM ABI record"
-    requirePinnedContract
-        (not (optimizationContract.IsSharedRecordType "ParserState"))
-        "ordinary parser records must not be pinned as shared DOM records"
-
-    DomSchema.SharedContract.sharedGlobalNames
-    |> Set.iter (fun name ->
-        requirePinnedContract
-            (optimizationContract.IsSharedGlobalName name)
-            (sprintf "shared global '%s' must be recognized" name))
-
-    requirePinnedContract
-        (not (optimizationContract.IsSharedGlobalName "__privateParserScratch"))
-        "private scratch globals must not be pinned by default"
 
     Js.Program.ensureJitInitialized() |> ignore
     let builtinSamples =
@@ -4857,9 +4820,7 @@ let private checkPinnedContracts () =
         "private generated helpers must not look like pinned runtime builtins"
 
     printfn
-        "pinned-contracts=ok sharedRecords=%d sharedGlobals=%d builtinSamples=%d"
-        DomSchema.SharedContract.sharedRecordTypes.Count
-        DomSchema.SharedContract.sharedGlobalNames.Count
+        "pinned-contracts=ok builtinSamples=%d"
         builtinSamples.Length
     0
 
@@ -5496,6 +5457,7 @@ type NodeKind =
     | ElementNode of tagName: string
     | TextNode of text: string
 
+[<Browser.SharedJsObject>]
 type DomNode = {
     mutable kind: NodeKind
     mutable parent: DomNode
@@ -5573,18 +5535,10 @@ let render () =
             sprintf "fsharp-lowered-source-semantic-boundary-%s.fs" (Guid.NewGuid().ToString("N")))
     try
         File.WriteAllText(path, source)
-        // The fixture constructs the shared `DomNode` record: the hidden-slot object model
-        // (TypedLower THE SHARED DOM RECORD). setFSharpSources records the corpus for the typed
-        // front-end; `render ()` takes its unit argument.
-        setFSharpSources [path]
+        // Shared records must stay within the F# entry's permitted semantic domains.
+        setFSharpSources (standaloneSourcePaths path)
         let hl = buildHighLangEntry "render" [ intLit 0L ]
         requireFSharpSemanticBoundary "lowered-source:render" hl.Main |> ignore
-        requireFSharpFrontendBoundary
-            (exprContains (isBuiltinNamed "obj_alloc_default") hl.Main)
-            "shared source record construction must use shared ABI object allocation"
-        requireFSharpFrontendBoundary
-            (not (exprContains (isBuiltinNamed "obj_create_default") hl.Main))
-            "shared source record construction must not use JavaScript object allocation"
     finally
         try File.Delete(path) with _ -> ()
 

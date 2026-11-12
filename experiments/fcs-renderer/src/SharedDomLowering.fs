@@ -1,9 +1,10 @@
-module SharedDomLowering
+module DocumentWorldLayout
 
 type NodeKind =
     | ElementNode of tagName: string
     | TextNode of text: string
 
+[<Browser.SharedJsObject>]
 type DomNode = {
     mutable kind: NodeKind
     mutable width: int64
