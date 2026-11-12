@@ -11,7 +11,7 @@ let private backend = X64Backend() :> IBackend
 
 let private block (insns: CInstr list) (refs: int list) term =
     { Insns = ResizeArray<CInstr>(insns)
-      BlockRefs = ResizeArray<int>(refs)
+      BlockRefs = List.rev refs
       Term = Some term }
 
 let private emit blocks (labels: Dictionary<string, int>) roots =
@@ -202,8 +202,26 @@ let private testExplicitFalseAndForwardNearJump () =
     expect "explicit false jump, seven-byte condition, implicit return and forward near jump"
         (conditional && forwardNear)
 
+let private testCompactedInstructions () =
+    let labels = Dictionary<string, int>()
+    labels.Add("entry", 0)
+    labels.Add("target", 1)
+    labels.Add("alias", 1)
+    let blocks () =
+        [| block [CRaw [| 0x90uy |]; CRaw [| 0x91uy |]; CCallLabel 1
+                  CRaw [| 0x92uy |]; CRaw [| 0x93uy |]
+                  CMovAddrSlot(Reg.R10, 0x12345678L); CRaw [| 0x94uy |]] [1] CRet
+           block [CRaw [| 0x95uy |]; CRaw [| 0x96uy |]] [] CRet |]
+    let expected = emit (blocks ()) labels Set.empty
+    let compacted = blocks ()
+    for b in compacted do compactBlockInstructions b
+    let actual = emit compacted labels Set.empty
+    expect "compacted raw encodings preserve calls, patches and label offsets"
+        (actual = expected)
+
 let runAll () =
     printfn "\n  Structured Assembly Tests"
     [ testPlacementAndLabels; testRelocations; testManyAliases
-      testForwardBranchesAndBackwardJumps; testBackwardConditionalBranches; testExplicitFalseAndForwardNearJump ]
+      testForwardBranchesAndBackwardJumps; testBackwardConditionalBranches; testExplicitFalseAndForwardNearJump
+      testCompactedInstructions ]
     |> List.sumBy (fun test -> test ())

@@ -37,6 +37,13 @@ Executable regressions cover both captured initialization and a later update; `t
 passes. Closure validation reports the statement and function rather than repeatedly printing
 enclosing IR trees, which previously exhausted the capped diagnostic process.
 
+Assembler memory reduction: adjacent raw encodings are compacted in place after each
+function, block references no longer allocate an empty growable array per block, and
+placement/relaxation use dense arrays. All seven focused assembler regressions pass,
+including byte/relocation equivalence before and after compaction. The full engine image
+still needs to prove that this fits the 1.25 GiB managed cap; the preceding attempt reached
+final assembly emission and exhausted that cap without publishing an image.
+
 Snapshot publication repair: previously the build warned and touched
 the output after failure, and engine initialization published a base image before the engine entry was ready.
 All three producers now use `Js.Program.buildRuntimeSnapshotAtomically`: cold staging, on-disk key/structure/required
