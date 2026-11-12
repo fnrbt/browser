@@ -713,6 +713,7 @@ let private caughtAsException (caught: HL.Expr) : HL.Expr =
 
 let [<Literal>] private PlainExceptionChain = "|System.Exception|"
 let [<Literal>] private ArgumentExceptionChain = "|System.ArgumentException|System.SystemException|System.Exception|"
+let [<Literal>] private InvalidOperationExceptionChain = "|System.InvalidOperationException|System.SystemException|System.Exception|"
 let [<Literal>] private NotSupportedChain = "|System.NotSupportedException|System.SystemException|System.Exception|"
 let [<Literal>] private KeyNotFoundChain = "|System.Collections.Generic.KeyNotFoundException|System.SystemException|System.Exception|"
 let [<Literal>] private ArgumentOutOfRangeChain = "|System.ArgumentOutOfRangeException|System.ArgumentException|System.SystemException|System.Exception|"
@@ -5662,6 +5663,17 @@ and private lowerIntrinsic env (e: FSharpExpr) (op: SymbolKeys.Intrinsic) (objOp
     // `isNull x`: compare against the tagged JS null, exactly as the legacy FSharpCoreIsNull does.
     | SymbolKeys.OpIsNull, [ x ] ->
         { Expr = HL.Op(ICmp(W64, Eq), [ (valueOf env x).Expr; dwJsNullLit ]); Shape = int32Shape }
+    | SymbolKeys.CheckThis, [ x ] ->
+        let valueId = freshIdent "initialized_this"
+        let value = HL.Var valueId
+        { Expr =
+            HL.Let([ valueId ], (valueOf env x).Expr,
+                HL.IfRawBool(
+                    HL.Op(ICmp(W64, Eq), [ value; dwJsNullLit ]),
+                    throwExn InvalidOperationExceptionChain
+                        (stringLit "The initialization of an object or value resulted in an object or value being accessed recursively before it was fully initialized."),
+                    value))
+          Shape = resultShape }
     // The typed HL node, as the legacy front-end emits it: HLToCore lowers it to the very same
     // `ICmp(W64, Eq) [value; 0]`, but the HighLang keeps saying "F# bool negation", which is what
     // --check-fsharp-condition-semantics asserts.
@@ -5811,6 +5823,11 @@ and private lowerIntrinsic env (e: FSharpExpr) (op: SymbolKeys.Intrinsic) (objOp
                   sharedAbiBuiltin "str_concat" [ (valueOf env name).Expr; stringLit "')" ] ]
         let messageId = freshIdent "invalid_arg_message"
         { Expr = HL.Let([ messageId ], text, throwExn ArgumentExceptionChain (HL.Var messageId)); Shape = resultShape }
+    | SymbolKeys.OpInvalidOp, [ message ] ->
+        let messageId = freshIdent "invalid_operation_message"
+        { Expr = HL.Let([ messageId ], (valueOf env message).Expr,
+                       throwExn InvalidOperationExceptionChain (HL.Var messageId))
+          Shape = resultShape }
     // `raise e`: throw the exception value.
     | SymbolKeys.OpRaise, [ exn ] -> { Expr = HL.Throw(0, [ (valueOf env exn).Expr ]); Shape = resultShape }
 

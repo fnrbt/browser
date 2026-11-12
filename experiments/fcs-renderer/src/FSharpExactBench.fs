@@ -751,5 +751,23 @@ let exceptionValuesBench (iterations: int) : int64 =
             with
             | ParseFailure(position, reason) -> int64 position * 100L + int64 reason.Length
         acc <- mix acc declared
+        let mutable evaluations = 0
+        let invalidOperation =
+            try
+                invalidOp (evaluations <- evaluations + 1; "operation " + string i)
+            with
+            | :? InvalidOperationException as ex ->
+                if evaluations = 1 then textSum 0L ex.Message else -10L
+            | _ -> -20L
+        acc <- mix acc invalidOperation
+        let value = if i % 2 = 0 then null else box i
+        let guarded =
+            try
+                let initialized = LanguagePrimitives.IntrinsicFunctions.CheckThis value
+                if obj.ReferenceEquals(value, initialized) then 17L else -99L
+            with
+            | :? InvalidOperationException as ex -> textSum 0L ex.Message
+            | _ -> -98L
+        acc <- mix acc guarded
         i <- i + 1
     acc

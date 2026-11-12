@@ -61,6 +61,7 @@ type Intrinsic =
     | OpAbs
     | OpFailWith
     | OpInvalidArg
+    | OpInvalidOp
     | OpRaise
     // `reraise ()`: throw the exception the enclosing `with` handler caught.
     | OpReraise
@@ -103,6 +104,7 @@ type Intrinsic =
     | GetArray
     | SetArray
     | GetString
+    | CheckThis
 
     // --- Operators.OperatorIntrinsics: `a.[i..j]` desugars to a call carrying `int option`
     //     bounds (None = open end). ---
@@ -326,6 +328,7 @@ let private operatorOps : (string * Intrinsic) list =
       "Abs", OpAbs
       "FailWith", OpFailWith
       "InvalidArg", OpInvalidArg
+      "InvalidOp", OpInvalidOp
       "Raise", OpRaise
       "Reraise", OpReraise
       "DefaultArg", OpDefaultArg
@@ -518,6 +521,7 @@ let private table : Dictionary<struct (string * string), Intrinsic> =
     add IntrinsicFunctions "GetArray" GetArray
     add IntrinsicFunctions "SetArray" SetArray
     add IntrinsicFunctions "GetString" GetString
+    add IntrinsicFunctions "CheckThis" CheckThis
     add IntrinsicFunctions "UnboxGeneric" OpUnbox
     add IntrinsicFunctions "UnboxFast" OpUnbox
 

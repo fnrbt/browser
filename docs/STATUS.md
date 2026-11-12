@@ -18,6 +18,18 @@ non-environment functions that are not closure-value targets, including dead rec
 Focused executable FunConv checks and a fresh browser runtime snapshot (15 installers) pass
 at 2 GiB/no swap. This does not yet verify the same-world browser DOM cutover.
 
+Shared-record/callback prerequisites are committed: explicitly annotated F# records are ordinary
+JS objects with hidden typed fields; callbacks cross directly between the two language packs.
+The shared-object row matches .NET normally and under GC stress, nested allocating callbacks
+pass trap mode, and all three existing document-world trace modes pass their renderer checks.
+These are component proofs, not the production browser cutover.
+
+The typed frontend now lowers `invalidOp` and the compiler-generated `CheckThis` guard.
+Both preserve `InvalidOperationException` type/message behavior; messages are evaluated once,
+and an initialized reference retains its identity. The `exception-values` row matches .NET
+with both null and non-null guard inputs, normally and at `JS_GC_STRESS=16384` with
+trap mode (`JS_GC_POISON=2`) and heap verification.
+
 Snapshot publication repair: previously the build warned and touched
 the output after failure, and engine initialization published a base image before the engine entry was ready.
 All three producers now use `Js.Program.buildRuntimeSnapshotAtomically`: cold staging, on-disk key/structure/required
