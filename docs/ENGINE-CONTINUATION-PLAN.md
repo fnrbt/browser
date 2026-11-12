@@ -593,8 +593,8 @@ engine-in-VM step 2 for script-free pages, with remaining array-capacity failure
 ## Static-document VM continuation
 
 Implementation worktree: `browser-vm-static-codex`, branch `engine-vm-static-codex`, based on
-`36d83801` after the four verified integrations. Implementation and focused integration verification
-are complete below; the branch is not merged and this is not a default-engine cutover.
+`36d83801` after the four verified integrations. Implementation and focused verification are
+recorded here; subsequent full integration gates follow below. This is not a default-engine cutover.
 
 - `VmEntry.documentMain` is the production dispatcher. `VmDocument` owns DOM, stylesheets,
   resource discovery and layout cache; `VmWire` carries lossless drawing operations and host queries.
@@ -738,3 +738,23 @@ existing direct-call path before shape inspection; unknown closure values still 
 physical metadata. The existing text-layout row is the regression check.
 The rebuilt harness passes that row again (managed/typed checksum 500) and retains the unknown
 physical-arity regression's checksum 125687108868. No new test or expectation change was needed.
+
+Repair `fc2100e2` is included in candidate `1190da55c24b2af16e07c82064fa5de572f215a8`.
+A fresh harness build and the complete sweep passed on that candidate: 212 rows, 211 green,
+one established `Regex.Replace` refusal, zero wrong answers, including automatic stress rows.
+Build plus sweep took 2,127 seconds at 2 GiB/no swap.
+
+The repaired candidate's app/runtime build and separately invoked engine producer passed at the
+same cap; its published image again matched the 10-op .NET self-test. The normal oracle gate then
+passed 82/82 sim cases and all seven corpus cases at unchanged allowances
+(`/tmp/engine-oracle.0B5Rv7`). The new image's lifecycle check also passed at
+`JS_GC_STRESS=16384 JS_GC_POISON=2 JS_GC_VERIFY=1`, including document switching, full GC,
+retained managed JS state, refusal handling and disposal.
+
+These complete the outstanding sweep/oracle gates for this source candidate. The earlier
+conformance, aggregate, CPS, poison-mode and headed results above remain separately identified;
+they were not rerun wholesale for the exact-arity guard repair. The headed process has since
+reached its one-hour deadline and exited normally through the supervisor's timeout.
+
+Next lifecycle slice: VM-owned hit testing, hover/focus/selection and invalidation. The later
+same-world JS slice removes the managed DOM command/handle path; it does not port that bridge.
