@@ -964,11 +964,138 @@ The headed production browser also passes the real pointer-input proof: the orig
 blue 120 px node becomes green and 240 px wide, with two mutation records and identity,
 HTMLElement identity and synchronous nested execution still true. Screenshots:
 `/tmp/browser-vm-driver-before.png` and `/tmp/browser-vm-driver-after.png`.
-PID 925549 is left running under its one-hour/1 GiB cap; control clients used separate
-serial 1 GiB caps. Xvfb uses local access without authentication and disables TCP.
+PID 925549 was left running and subsequently reached its one-hour/1 GiB cap. Control
+clients used separate serial 1 GiB caps; Xvfb disabled TCP and used local access without authentication.
 
 Next: recorded clock/resource/input scenarios for the compiled driver, then section 7's
 interactive measurements and process containment. The current production checks use
 the native clock and real local resource transport; they are not yet deterministic
 driver replay. .NET remains the default/oracle. Module live bindings remain unsupported.
+
+## Deterministic driver input continuation
+
+The current slice supplies explicit recorded inputs to the production document driver:
+a per-document monotonic clock, immutable resource bytes, and controlled asynchronous
+deliveries. The existing HTTP trace is not sufficient for this proof: it uses global
+occurrence counters and first-GET/synthetic fallbacks, and does not record delivery
+time or effective redirect URLs. Its cache format is not being replaced.
+
+`App.EngineVmInputs.ReplayInputs` owns native input data only, never JS callbacks or
+timer selection. Bridge world switches preserve its clock epoch; replacement cancels
+pending deliveries without reusing request IDs. Explicit completion publishes readiness
+before returning, without relying on Task continuation scheduling. Native fetch completions
+also enter a per-world ready-ID queue instead of being rediscovered in dictionary order.
+Recorded script/module/fetch/font/image bytes use the existing execution and decoding
+paths, with no live-network fallback on a missing recording. Script watchdogs remain real-time.
+
+The production document API exposes its existing wake-delay hint alongside frame
+readiness, window commands and display output. `--engine-vm-replay-test` supplies
+multi-frame scenarios for parser/resource order, equal deadlines and checkpoints,
+callback failures, actual input/rendering, navigation cancellation and world isolation,
+then repeats the sequence from fresh worlds. This is explicit input replay, not general
+capture of JavaScript entropy, WebSockets or media.
+
+App and typed-compiler builds pass. Production-image replay remains unverified.
+The native network suite exposed two incorrect test completion counters (six/nine
+expected completions for three actual tasks); those are repaired. Its sole remaining
+failure is the absent `TextDecoder`: a diagnostic confirmed that it is undefined while
+the five non-decoder host-chain cases complete successfully. Terminal rejection handlers
+now report the four decoder errors instead of leaving the aggregate report pending.
+
+The native input smoke proof passes: synchronous readiness, explicit arrival order,
+failure/cancellation, non-reused IDs, wide monotonic clocks and exact resource lookup.
+The first rebuilt 18-thunk image (66738388 bytes) matched the 10-operation .NET self-test,
+but replay exposed a world-isolation failure. A timer in world A fired after world B
+had compiled, and its `events` binding resolved to undefined. This was not clock truncation.
+
+Baseline global-binding ICs were shared process-wide by name; compiling B overwrote a
+slot's permanent-name-string offset still used by A's compiled callbacks. World restore
+invalidated shape payloads but preserved that overwritten metadata. Invalidation now
+clears the sharing map so existing code retains its own slots. The replay scenario is
+the regression contract. The isolated checkpoint callback/read/write smoke proof and
+the existing `--world-checkpoint-test` pass. Image replay additionally checks red/blue
+pixels for different recordings at the same URL across world switches and disposal.
+
+The next image build hit the 1.25 GiB managed ceiling while growing internal jump
+fixups in `StructuredAsm.emitWithAddrPatches`. A retry allowing 1.5 GiB managed memory
+inside the unchanged 2 GiB/no-swap scope was killed by that cgroup during codegen;
+kernel logs identify `CONSTRAINT_MEMCG`, and recent machine-wide memory-stall averages
+were zero. Further retries will not raise the total cap. Internal branch/call fixups can
+use already-computed final block offsets instead of retaining large patch lists; that
+repair and managed compiler-state retention are being addressed before replay resumes.
+
+The immediate-fixup emitter and separated compiler-phase lifetimes build in App,
+the typed compiler and test-cps under the same cap. The complete test-cps runner
+passes, including internal call/LEA fixups and short/near branch boundaries.
+Before/after output hashes are identical: runtime 29 (SHA prefix `665278d0c27d`),
+HL 2404 (`370b8eb1bde5`), FCS 174 (`0a6929085822`). The post-change HL behavioral
+result and both failing outputs also match the baseline below. The production
+image build succeeded in 759 seconds at the original 1.25 GiB managed ceiling
+inside the unchanged 2 GiB scope: 18 thunks, 66738388 bytes, .NET oracle match
+(10 operations). Production replay/lifecycle verification has resumed.
+The output-hash harness now saves a private image during its cold runtime leg and
+loads it for each HL case reset, rather than recompiling the runtime for every case.
+The pre-change capture completed in 289 seconds: 29 runtime, 2404 HL and 174 FCS
+hash rows, with all six FCS benchmark entries completed. Its HL behavioral result
+was 435 pass / 449 xfail / 2 fail / 5 skipped (891 total), with zero accessor-setter
+overflow entries. The two failures, `array-index-and-property-key-coercion` and
+`object-keys-go-through-to-property-key`, precede the compiler-memory changes;
+their cause is not yet established. Hash equivalence must not be reported as a
+green conformance gate.
+
+## Concrete work after replay verification
+
+Read-only integration mapping identified these next increments; they are not implemented
+or verified by the replay work.
+
+### Comparable interactive measurements
+
+Use the production document APIs, not the static oracle's timings. `Document.TryCreate`
+includes startup work that timing `Tick` alone omits; repeated unchanged ticks repaint
+cached layout rather than exercise relayout. The existing `--engine-diff` legs also time
+different boundaries, so their ratios cannot establish the interactive cutover target.
+
+1. Add a measurement entry inside `BrowserApp.fs`, where the real .NET load, input,
+   update and paint operations are accessible. Keep each engine in a separate fresh
+   process and reject VM fallback in measurement mode.
+2. Give both legs identical source, resources, viewports and event/delivery sequences.
+   Reuse `ReplayInputs`; the managed script/CSS/font/image paths and animation clock
+   are not all routed through it yet. Do not substitute `VmDocument` called on .NET
+   for the default browser lifecycle or use the static oracle's fake resource services.
+3. Separate process startup, open-to-first-frame, resource-ready frame, alternating-width
+   relayout, actual input-to-frame and cached repaint. Time the production transport too.
+   Canonicalize and compare each checkpoint's display output and shell effects outside
+   the timed region. Image dimensions in canonical output do not prove pixel equality.
+4. Report individual samples, tails and VM/.NET ratios. Existing managed allocation
+   counters and VM pause logs provide useful data; the modeled census is not measured
+   VM live memory. VM allocation totals, workload survival denominators and peak live
+   memory still need accurate instrumentation. Detect the pause log's 4096-record limit.
+5. Set explicit interactive tail limits against the frame budget before judging readiness,
+   alongside the existing 1.25x first-frame/relayout target. Correct output is prerequisite;
+   matching a small fixture is not a broad cutover result.
+
+### Document process containment
+
+Contain at `EngineVm.Document`, not at individual DOM operations. The child owns the
+complete VM world and driver; the parent keeps tabs/history/chrome, window/GPU work and
+native resource services. DOM calls remain within the child, not a new cross-process
+JS-to-DOM bridge.
+
+The complete first increment must cover scripted input, resource completion, redraw,
+JavaScript document replacement, navigation and teardown. Forwarding the existing
+dispatch tags alone is insufficient: wake hints, ordered window commands, diagnostics
+and runtime installation currently include direct managed calls.
+
+Reuse serialized frame bytes, not `Frame.Ops` or boxed framebuffers. `SharedMemory`'s
+buffer-chain registries are process-local despite their name; cross-process transport
+needs explicit bytes, session-scoped resource IDs and ownership transfer. The parent
+must service native queries while a document call is outstanding without blocking the
+UI or re-entering that document.
+
+No production document-worker supervisor currently exists. Add bounded framing,
+request/session correlation, startup and request deadlines, EOF/crash handling, late-reply
+rejection, parent-owned resource cleanup and bounded close followed by termination.
+A dead child cannot be required to acknowledge disposal. Prove that failure affects only
+its document and that a fresh session recovers. Process isolation is not an OS sandbox;
+filesystem/network authority and native-service validation remain separate requirements.
 

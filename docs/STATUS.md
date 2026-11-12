@@ -27,16 +27,28 @@ production image passes its .NET self-test and complete lifecycle/interaction ch
 normally, at GC stress 16384 with trap poisoning/verifier 1, and on a separately built
 4 MiB heap image with the same stress settings. Headed pointer input passes too:
 `/tmp/browser-vm-driver-before.png`, `/tmp/browser-vm-driver-after.png`;
-PID 925549 is left running under its one-hour/1 GiB cap.
+the headed proof process subsequently reached its one-hour cap and exited.
 The driver removes managed parser/task orchestration as well as native timer selection;
 the earlier DOM cutover alone did not move scheduling ownership.
 Integration also exposed raw getter functions escaping dynamic-map reads. The runtime
 and cache repair passes six Node-matched cases on baseline, HL and stressed baseline;
 12 focused HL cases pass after removing six obsolete xfail marks. Other HL limitations
 remain; this is not a claim about a full conformance run or default-engine readiness.
-Next is recorded clock/resource/input replay of that driver, followed by interactive
-performance measurements and process containment. The current production lifecycle
-proof uses the native clock and real local resources, not deterministic driver replay.
+Recorded clock/resource/input replay of that driver is implemented but not yet verified
+against a rebuilt production image. App and typed-compiler builds pass. Native network
+checks have one remaining failure: missing `TextDecoder`; two broken completion counters
+are repaired, and decoder failures now report rather than timing out. The prior production
+lifecycle proof uses the native clock and real local resources, not deterministic replay.
+The first replay run exposed cross-world baseline global-binding cache metadata reuse:
+world B compilation changed a name offset still used by world A callbacks. The sharing
+map is now cleared at invalidation; focused checkpoint checks pass. Compiler-memory
+repairs have unblocked the production image under the unchanged 2 GiB/no-swap cap
+(1.25 GiB managed): immediate internal fixups and shorter compiler-phase lifetimes.
+The complete test-cps runner passes and all 2607 before/after code hashes match.
+The rebuilt 18-thunk image matches the .NET oracle; full replay checks are running.
+The full HL hash capture has two pre-existing property-key coercion failures, unchanged
+by the memory repairs (435 pass / 449 xfail / 2 fail / 5 skipped); see the continuation plan.
+Interactive performance measurements and process containment follow verified replay.
 
 Closure lowering repair: an unused capturing helper was classified as a closure entry even
 though it had neither an environment nor capture parameters. This made the production DOM

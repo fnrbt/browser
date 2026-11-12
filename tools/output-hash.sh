@@ -11,6 +11,9 @@
 # Hashes come from the compiler's own [builtin-compile] / [compile-ir] lines, in compile order. Addresses are part of
 # the code, so the runs are made with ASLR off (setarch -R). A difference in the COUNT or ORDER of
 # lines is a difference too. Run this after a build, with no source edit in between (the runtime image is compiled cold).
+# The cold runtime leg saves a private image for the HL leg. Each conformance case
+# resets the engine; loading that image avoids recompiling the same runtime for every
+# case while still hashing every HL case compilation. The FCS rows remain cold.
 set -uo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
@@ -41,9 +44,9 @@ hashes() {
 }
 
 if [[ "${2:-}" != "--fcs-only" ]]; then
-    SUSPEND_FILTER=__no_case__ run dotnet "$APP" --suspend-conformance-test > "$OUT/runtime.log" 2>&1
+    SUSPEND_FILTER=__no_case__ JS_SNAPSHOT_LOAD= JS_SNAPSHOT_SAVE="$OUT/runtime.snap" run dotnet "$APP" --suspend-conformance-test > "$OUT/runtime.log" 2>&1
     hashes "$OUT/runtime.log" > "$OUT/runtime.hashes"
-    SUSPEND_TIER=hl run dotnet "$APP" --suspend-conformance-test > "$OUT/hl.log" 2>&1
+    SUSPEND_TIER=hl JS_SNAPSHOT_LOAD="$OUT/runtime.snap" run dotnet "$APP" --suspend-conformance-test > "$OUT/hl.log" 2>&1
     hashes "$OUT/hl.log" > "$OUT/hl.hashes"
 fi
 : > "$OUT/fcs.log"
