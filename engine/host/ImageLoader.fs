@@ -10,6 +10,14 @@ open Rbt.Renderer
 type ImageCache = ConcurrentDictionary<string, Result<Framebuffer, string>>
 
 let private cache = ImageCache()
+/// Optional per-run byte source used by deterministic document replay.
+let mutable private replayBytes: (string -> byte[]) option = None
+let private replayCache = ImageCache()
+
+let setReplayBytes source =
+    replayCache.Clear()
+    replayBytes <- source
+
 
 /// When true, loadImage blocks until the image is decoded (for headless rendering)
 let mutable syncMode = false
@@ -122,7 +130,7 @@ let private toLocalPath (url: string) : string =
     else url
 
 /// Load SVG content as text (for rendering through our own SVG pipeline)
-let loadSvgContent (url: string) : Result<string, string> =
+let private loadSvgContentLive (url: string) : Result<string, string> =
     match svgContentCache.TryGetValue(url) with
     | true, result -> result
     | false, _ ->
@@ -158,7 +166,7 @@ let getImageSize (url: string) : (int * int) option =
 let mutable imageFilter : (string -> bool) option = None
 
 /// Load image from URL or file path (async-aware with cache).
-let loadImage (url: string) : Result<Framebuffer, string> =
+let private loadImageLive (url: string) : Result<Framebuffer, string> =
     // Check adblock filter before loading
     match imageFilter with
     | Some filter when not (filter url) ->
@@ -214,6 +222,17 @@ let loadImage (url: string) : Result<Framebuffer, string> =
                     Error "loading"
             | _ ->
                 Error "download failed"
+let loadSvgContent url =
+    match replayBytes with
+    | Some read -> Ok (System.Text.Encoding.UTF8.GetString(read url))
+    | None -> loadSvgContentLive url
+
+let loadImage url =
+    match replayBytes with
+    | Some read ->
+        replayCache.GetOrAdd(url, fun key -> Platform.ImageDecode.decodeBytesToFramebuffer (read key))
+    | None -> loadImageLive url
+
 
 /// Extract an SVG's intrinsic pixel size from its root <svg> tag: the width and
 /// height attributes when both are unit-less/px, otherwise the viewBox extent.
@@ -247,7 +266,7 @@ let private svgIntrinsicSize (svgText: string) : (int * int) option =
 /// the first and only layout sees no intrinsic size, falls back to a default
 /// height, and paint stretches the bitmap to fill the wrong-aspect box. In async
 /// mode this stays non-blocking; a relayout fires when the decode completes.
-let getImageSizeForLayout (url: string) : (int * int) option =
+let private getImageSizeForLayoutLive (url: string) : (int * int) option =
     match getImageSize url with
     | Some sz -> Some sz
     | None ->
@@ -260,6 +279,18 @@ let getImageSizeForLayout (url: string) : (int * int) option =
             | Ok fb -> Some (fb.W, fb.H)
             | Error _ -> None
         else None
+let getImageSizeForLayout url =
+    match replayBytes with
+    | None -> getImageSizeForLayoutLive url
+    | Some _ when isSvgUrl url ->
+        match loadSvgContent url with
+        | Ok text -> svgIntrinsicSize text
+        | Error _ -> None
+    | Some _ ->
+        match loadImage url with
+        | Ok fb -> Some (fb.W, fb.H)
+        | Error _ -> None
+
 
 // Wire up image size lookup for layout's aspect ratio calculation
 do Browser.IncrementalLayout.imageSizeLookup <- Some getImageSizeForLayout

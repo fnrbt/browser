@@ -53,7 +53,16 @@ and unblocks the small-heap image: its .NET oracle, stressed replay and lifecycl
 The memory cap remains unchanged. Earlier compiler memory repairs are committed as `6481b316`.
 The full HL hash capture has two pre-existing property-key coercion failures, unchanged
 by the memory repairs (435 pass / 449 xfail / 2 fail / 5 skipped); see the continuation plan.
-Interactive performance measurements and process containment follow verified replay.
+Replay is committed as `efdf2fb0`. Interactive measurement implementation now uses the
+actual browser load/input/paint paths in serial fresh VM/.NET processes, with recorded
+scripts/CSS/fonts/images/fetch and clock steps. All 83 checkpoints match exactly,
+including display output, framebuffer pixels and shell effects. The managed workload
+exposed unhittable painted overflow, click activation on press rather than release,
+and thin-DOM timer mutations that did not schedule repaint. Repairs pass the focused
+pointer regression and headed screenshot proof (X11 under Xvfb).
+VM relayout median is 2.081x .NET; input p95 is 18.567 ms, over the 16.667 ms reference.
+This single fixture does not establish cutover readiness. Detailed measurements are
+in the continuation plan. Process containment follows.
 
 Closure lowering repair: an unused capturing helper was classified as a closure entry even
 though it had neither an environment nor capture parameters. This made the production DOM

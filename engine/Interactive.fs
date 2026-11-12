@@ -25,6 +25,32 @@ let clearRegistry () =
 let getNodeById (nodeId: NodeId) : DomNode option =
     Map.tryFind nodeId nodeRegistry
 
+/// Match the painter's overflow clipping; visible overflow remains hittable.
+let private permitsChildHit x y boxX boxY (box: MLayoutBox) =
+    let clips =
+        match box.style.OverflowX, box.style.OverflowY with
+        | Some Browser.Style.Hidden, _ | _, Some Browser.Style.Hidden
+        | Some Browser.Style.Scroll, _ | _, Some Browser.Style.Scroll
+        | Some Browser.Style.Auto, _ | _, Some Browser.Style.Auto
+        | Some Browser.Style.Clip, _ | _, Some Browser.Style.Clip -> true
+        | _ -> false
+    if not clips then true
+    else
+        let border = box.style.BoxModel.Border
+        let padding = box.style.BoxModel.Padding
+        let isClip = box.style.OverflowX = Some Browser.Style.Clip || box.style.OverflowY = Some Browser.Style.Clip
+        let clipBox = if isClip then box.style.OverflowClipBox |> Option.defaultValue Browser.Style.ClipPaddingBox else Browser.Style.ClipPaddingBox
+        let margin = if isClip then box.style.OverflowClipMargin |> Option.defaultValue 0.0 else 0.0
+        let struct (left, top, right, bottom) =
+            match clipBox with
+            | Browser.Style.ClipBorderBox -> struct (0.0, 0.0, 0.0, 0.0)
+            | Browser.Style.ClipPaddingBox -> struct (border.Left.Width, border.Top.Width, border.Right.Width, border.Bottom.Width)
+            | Browser.Style.ClipContentBox ->
+                struct (border.Left.Width + padding.Left, border.Top.Width + padding.Top,
+                        border.Right.Width + padding.Right, border.Bottom.Width + padding.Bottom)
+        x >= boxX + left - margin && x < boxX + box.width - right + margin
+        && y >= boxY + top - margin && y < boxY + box.height - bottom + margin
+
 /// Hit test to find which box is under a point (x, y)
 /// Returns the nodeId of the deepest (most specific) box containing the point
 /// Skips boxes with nodeId <= 0 (text runs, pseudo-elements) and returns parent instead
@@ -32,21 +58,20 @@ let rec hitTest (x: float) (y: float) (box: MLayoutBox) (absX: float) (absY: flo
     let boxX = absX + box.x
     let boxY = absY + box.y
 
-    // Check if point is within this box
-    if x >= boxX && x < boxX + box.width && y >= boxY && y < boxY + box.height then
-        // Check children first (front-to-back, last child painted last = on top)
-        let hitChild =
-            box.children
-            |> List.rev  // Reverse to check last (topmost) child first
-            |> List.tryPick (fun child -> hitTest x y child boxX boxY)
-
-        match hitChild with
-        | Some nodeId when nodeId > 0 -> Some nodeId  // Valid node ID
-        | _ ->
-            // No valid child hit, return this box's nodeId (if valid)
-            if box.nodeId > 0 then Some box.nodeId else None
-    else
-        None
+    let inside = x >= boxX && x < boxX + box.width && y >= boxY && y < boxY + box.height
+    let hitChild =
+        if permitsChildHit x y boxX boxY box then
+            // Children paint in source order; retain the last hit without
+            // allocating a reversed child list at every visited box.
+            box.children |> List.fold (fun found child ->
+                match hitTest x y child boxX boxY with
+                | Some nodeId when nodeId > 0 -> Some nodeId
+                | _ -> found) None
+        else None
+    match hitChild with
+    | Some _ -> hitChild
+    | None when inside && box.nodeId > 0 -> Some box.nodeId
+    | None -> None
 
 /// Hit test to find which text node and character offset is under a point
 /// Returns Some (nodeId, charOffset) for the deepest text node at the given position

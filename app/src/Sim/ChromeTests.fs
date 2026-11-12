@@ -9397,6 +9397,43 @@ let private testKeyboardCtrlL () =
         passed, sprintf "before=%b after=%b" beforeFocused afterFocused
     )
 
+let private testContentPointerRelease () =
+    test "Content click requires matching release and respects overflow clipping" (fun () ->
+        let html = """<!doctype html><html><body style="margin:0">
+            <div style="height:10px"></div>
+            <button id="outside" style="position:absolute;left:20px;top:80px;width:100px;height:30px">outside</button>
+            <div style="position:absolute;left:200px;top:20px;width:150px;height:10px;overflow:hidden">
+              <button id="clipped" style="position:absolute;left:0;top:30px;width:100px;height:30px">clipped</button>
+            </div>
+            <script>
+              window.__pointerClicks=0;
+              document.getElementById('outside').addEventListener('click',function(){__pointerClicks++;});
+              document.getElementById('clipped').addEventListener('click',function(){__pointerClicks+=100;});
+            </script></body></html>"""
+        let state = TestHelpers.createTestBrowserWithUrl 400 300 "https://example.test/pointer-release" html
+        TestHelpers.renderContentToFb state |> ignore
+        let send down x y =
+            TestHelpers.sendInput state (MouseButton(0, down, x, y + App.Chrome.chromeHeight)) |> ignore
+        send true 30.0 90.0
+        let down = globalString "__pointerClicks"
+        send false 30.0 90.0
+        let released = globalString "__pointerClicks"
+        send false 30.0 90.0
+        let unpaired = globalString "__pointerClicks"
+        send true 30.0 90.0
+        send false 180.0 160.0
+        let outside = globalString "__pointerClicks"
+        send true 30.0 90.0
+        TestHelpers.sendInput state MouseLeave |> ignore
+        send false 30.0 90.0
+        let left = globalString "__pointerClicks"
+        send true 210.0 55.0
+        send false 210.0 55.0
+        let clipped = globalString "__pointerClicks"
+        down = "0" && released = "1" && unpaired = "1" && outside = "1" && left = "1" && clipped = "1",
+        sprintf "down=%s released=%s unpaired=%s outside=%s leave=%s clipped=%s"
+            down released unpaired outside left clipped)
+
 let private testUrlBarTypingNavigates () =
     test "URL bar accepts typing, editing and Enter" (fun () ->
         let state = TestHelpers.createTestBrowser 400 300 "<html><body>Hello</body></html>"
@@ -10107,6 +10144,7 @@ let runAll () =
     testKeyboardF12DevTools()
     testKeyboardCtrlL()
     testUrlBarTypingNavigates()
+    testContentPointerRelease()
     testTabStripButtons()
     testKeyboardAltNavigation()
 

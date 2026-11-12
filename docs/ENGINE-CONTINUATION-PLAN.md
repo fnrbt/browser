@@ -1058,8 +1058,8 @@ green conformance gate.
 
 ## Concrete work after replay verification
 
-Read-only integration mapping identified these next increments; they are not implemented
-or verified by the replay work.
+Interactive measurement is now implemented and verified on the recorded workload below.
+Process containment remains the next increment.
 
 ### Comparable interactive measurements
 
@@ -1072,8 +1072,8 @@ different boundaries, so their ratios cannot establish the interactive cutover t
    update and paint operations are accessible. Keep each engine in a separate fresh
    process and reject VM fallback in measurement mode.
 2. Give both legs identical source, resources, viewports and event/delivery sequences.
-   Reuse `ReplayInputs`; the managed script/CSS/font/image paths and animation clock
-   are not all routed through it yet. Do not substitute `VmDocument` called on .NET
+   Reuse `ReplayInputs`; route managed script/CSS/font/image paths and the animation clock
+   through the same recorded inputs. Do not substitute `VmDocument` called on .NET
    for the default browser lifecycle or use the static oracle's fake resource services.
 3. Separate process startup, open-to-first-frame, resource-ready frame, alternating-width
    relayout, actual input-to-frame and cached repaint. Time the production transport too.
@@ -1086,6 +1086,41 @@ different boundaries, so their ratios cannot establish the interactive cutover t
 5. Set explicit interactive tail limits against the frame budget before judging readiness,
    alongside the existing 1.25x first-frame/relayout target. Correct output is prerequisite;
    matching a small fixture is not a broad cutover result.
+
+Implemented entry: `--engine-interactive-measure <output-directory>`. It runs fresh,
+serial VM/.NET workers on `interactive-panel`, writing bounded logs, JSON checkpoints
+and a timing report. All 83 checkpoint pairs match exactly: canonical display, framebuffer
+pixel hash, title, content extents, background and ordered shell effects. Each worker
+also checks that key, click, timer and fetch steps visibly change the document.
+
+First verified run (milliseconds; one workload, not a cutover corpus):
+
+| Phase | Samples per engine | .NET median | VM median | .NET p95 | VM p95 |
+|---|---:|---:|---:|---:|---:|
+| Open to first frame | 1 | 1668.797 | 1460.621 | 1668.797 | 1460.621 |
+| Cached repaint | 11 | 0.346 | 4.823 | 8.465 | 5.848 |
+| Relayout | 20 | 5.555 | 11.562 | 9.190 | 15.790 |
+| Input to frame | 40 | 4.703 | 13.728 | 8.232 | 18.567 |
+| Timer to frame | 10 | 4.068 | 11.665 | 7.123 | 13.646 |
+| Resource ready to frame | 1 | 7.934 | 15.000 | 7.934 | 15.000 |
+
+VM relayout misses the 1.25x median target (2.081x); VM input p95 and maximum
+(23.258 ms) exceed the 16.667 ms reference. First-frame has only one sample and
+cannot establish a distribution. Allocation figures measure process-wide managed
+allocation, not VM heap allocation. Collector counts are deltas; VM allocated bytes,
+peak live memory, survival and pause distributions remain unmeasured.
+Evidence: `/tmp/engine-interactive-measure-first/interactive-panel-7a4edc84b2514f9d9c53db7a514a6856.report.txt`.
+
+The workload exposed three production managed-path defects, now repaired:
+visible overflow was painted but unhittable; pointer press activated clicks before
+matching release; timer/fetch thin-DOM mutations did not notify the repaint path.
+The focused pointer regression covers paired/unpaired release, release outside,
+pointer leave and overflow clipping. Headed X11 proof under Xvfb confirms unchanged
+content on press, click activation on release and a timer-driven green/widened panel
+without another input. Screenshots: `/tmp/interactive-{before,down,up}.png`.
+App and typed-front-end builds pass; a fresh 18-thunk image matches the .NET static
+oracle before the interactive comparison. All verification stayed serial under the
+2 GiB/no-swap cap.
 
 ### Document process containment
 

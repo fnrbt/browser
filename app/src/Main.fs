@@ -13,6 +13,223 @@ let private runGateSuite (name: string) (run: unit -> bool) : string * bool =
     System.Console.Out.Flush()
     name, passed
 
+// The worker reports only a serialized result; its stdout and stderr remain complete
+// bounded on-disk diagnostics, not unbounded in-memory strings.
+let private parseInteractiveResult (path: string) : App.EngineMeasurement.RunResult =
+    let file = System.IO.FileInfo path
+    if not file.Exists || file.Length = 0L || file.Length > 16L * 1024L * 1024L then
+        failwithf "Worker result missing, empty, or larger than 16 MiB: %s" path
+    use json = System.Text.Json.JsonDocument.Parse(System.IO.File.ReadAllText path)
+    let property (element: System.Text.Json.JsonElement) (name: string) = element.GetProperty name
+    let text element name = (property element name).GetString()
+    let number element name = (property element name).GetDouble()
+    let integer element name = (property element name).GetInt64()
+    let strings element name =
+        (property element name).EnumerateArray() |> Seq.map (fun x -> x.GetString()) |> Seq.toArray
+    let root = json.RootElement
+    let samples =
+        (property root "Samples").EnumerateArray()
+        |> Seq.map (fun sample ->
+            let checkpoint = property sample "Checkpoint"
+            let checkpoint: App.EngineMeasurement.Checkpoint =
+                { Display = text checkpoint "Display"
+                  Pixels = text checkpoint "Pixels"
+                  Title = text checkpoint "Title"
+                  ContentWidth = number checkpoint "ContentWidth"
+                  ContentHeight = number checkpoint "ContentHeight"
+                  Background = text checkpoint "Background"
+                  ShellEffects = strings checkpoint "ShellEffects" }
+            let item: App.EngineMeasurement.Sample =
+                { Phase = text sample "Phase"
+                  ElapsedMs = number sample "ElapsedMs"
+                  ManagedAllocatedBytes = integer sample "ManagedAllocatedBytes"
+                  MinorCollections = integer sample "MinorCollections"
+                  FullCollections = integer sample "FullCollections"
+                  Checkpoint = checkpoint }
+            item)
+        |> Seq.toArray
+    { Engine = text root "Engine"; Scenario = text root "Scenario"
+      Samples = samples; Diagnostics = strings root "Diagnostics" }
+
+let private runInteractiveWorker (engine: string) (scenarioName: string) (outputFile: string) =
+    try
+        let scenario =
+            App.EngineMeasurement.scenarios()
+            |> Array.find (fun scenario -> scenario.Name = scenarioName)
+        if engine <> "dotnet" && engine <> "vm" then failwithf "Unknown engine %s" engine
+        Browser.EngineHost.install ()
+        // All setup before this line is process/fixture startup, not first-frame work.
+        printfn "ENGINE_INTERACTIVE_READY"
+        System.Console.Out.Flush()
+        let result = App.BrowserApp.runInteractiveMeasurement engine scenario
+        let file = System.IO.Path.GetFullPath outputFile
+        System.IO.Directory.CreateDirectory(System.IO.Path.GetDirectoryName file) |> ignore
+        let staging = file + "." + System.Guid.NewGuid().ToString("N") + ".tmp"
+        let json = System.Text.Json.JsonSerializer.Serialize result
+        if System.Text.Encoding.UTF8.GetByteCount json > 16 * 1024 * 1024 then
+            failwithf "Interactive worker result exceeds 16 MiB: %s/%s" engine scenarioName
+        try
+            System.IO.File.WriteAllText(staging, json)
+            System.IO.File.Move(staging, file, true)
+        finally
+            if System.IO.File.Exists staging then System.IO.File.Delete staging
+        App.EngineMeasurement.validateWorkload scenario result
+        0
+    with ex ->
+        eprintfn "Interactive %s/%s worker failed: %O" engine scenarioName ex
+        1
+
+let private captureWorkerPipe (input: System.IO.Stream) (path: string) (started: int64) (findReady: bool) =
+    System.Threading.Tasks.Task.Run(fun () ->
+        use output = new System.IO.FileStream(path, System.IO.FileMode.CreateNew, System.IO.FileAccess.Write)
+        let buffer = Array.zeroCreate<byte> 8192
+        let marker = System.Text.Encoding.ASCII.GetBytes "ENGINE_INTERACTIVE_READY"
+        let mutable length = 0L
+        let mutable truncated = false
+        let mutable ready: float option = None
+        let mutable linePrefix = 0
+        let mutable count = input.Read(buffer, 0, buffer.Length)
+        while count > 0 do
+            if findReady then
+                for index in 0 .. count - 1 do
+                    let b = buffer.[index]
+                    if b = 10uy then
+                        if linePrefix = marker.Length && ready.IsNone then
+                            ready <- Some (System.Diagnostics.Stopwatch.GetElapsedTime(started).TotalMilliseconds)
+                        linePrefix <- 0
+                    elif b <> 13uy && linePrefix >= 0 then
+                        if linePrefix < marker.Length && b = marker.[linePrefix] then
+                            linePrefix <- linePrefix + 1
+                        else
+                            linePrefix <- -1
+            let writable = int (max 0L (min (int64 count) (8L * 1024L * 1024L - length)))
+            if writable > 0 then output.Write(buffer, 0, writable)
+            length <- length + int64 writable
+            if writable < count then truncated <- true
+            count <- input.Read(buffer, 0, buffer.Length)
+        truncated, ready)
+
+let private runInteractiveChild (scenario: App.EngineMeasurement.Scenario) engine outputDir runId =
+    let prefix = scenario.Name + "-" + engine + "-" + runId
+    let resultPath = System.IO.Path.Combine(outputDir, prefix + ".json")
+    let stdoutPath = System.IO.Path.Combine(outputDir, prefix + ".stdout.log")
+    let stderrPath = System.IO.Path.Combine(outputDir, prefix + ".stderr.log")
+    let assembly = System.Reflection.Assembly.GetExecutingAssembly().Location
+    let start = System.Diagnostics.ProcessStartInfo("dotnet")
+    for arg in [ assembly; "--engine-interactive-worker"; engine; scenario.Name; resultPath ] do
+        start.ArgumentList.Add arg
+    start.UseShellExecute <- false
+    start.RedirectStandardOutput <- true
+    start.RedirectStandardError <- true
+    use child = new System.Diagnostics.Process(StartInfo = start)
+    let started = System.Diagnostics.Stopwatch.GetTimestamp()
+    if not (child.Start()) then failwithf "Could not start %s/%s worker" engine scenario.Name
+    let stdout = captureWorkerPipe child.StandardOutput.BaseStream stdoutPath started true
+    let stderr = captureWorkerPipe child.StandardError.BaseStream stderrPath started false
+    if not (child.WaitForExit(600000)) then
+        try child.Kill(true) with _ -> ()
+        if not (child.WaitForExit(5000)) then
+            failwithf "%s/%s worker could not be reaped after timeout; logs: %s %s"
+                engine scenario.Name stdoutPath stderrPath
+        failwithf "%s/%s worker timed out after 600 seconds; logs: %s %s" engine scenario.Name stdoutPath stderrPath
+    let totalMs = System.Diagnostics.Stopwatch.GetElapsedTime(started).TotalMilliseconds
+    let stdoutTruncated, readyMs = stdout.GetAwaiter().GetResult()
+    let stderrTruncated, _ = stderr.GetAwaiter().GetResult()
+    if stdoutTruncated || stderrTruncated then
+        failwithf "%s/%s worker output exceeded the 8 MiB per-stream bound: %s %s"
+            engine scenario.Name stdoutPath stderrPath
+    if child.ExitCode <> 0 then
+        failwithf "%s/%s worker exited %d; logs: %s %s" engine scenario.Name child.ExitCode stdoutPath stderrPath
+    let readyMs =
+        match readyMs with
+        | Some elapsed -> elapsed
+        | None -> failwithf "%s/%s worker did not emit ready marker; logs: %s" engine scenario.Name stdoutPath
+    let result = parseInteractiveResult resultPath
+    App.EngineMeasurement.validateWorkload scenario result
+    if result.Engine <> engine then failwithf "Worker returned %s instead of %s" result.Engine engine
+    result, readyMs, totalMs
+
+let private interactiveCategory phase =
+    if phase = "open-to-first-frame" then "open-to-first-frame"
+    elif phase.StartsWith("cached-", System.StringComparison.Ordinal) then "cached-repaint"
+    elif phase.StartsWith("narrow-", System.StringComparison.Ordinal)
+      || phase.StartsWith("wide-", System.StringComparison.Ordinal) then "relayout"
+    elif phase.StartsWith("timer-", System.StringComparison.Ordinal) then "timer-to-frame"
+    elif phase.StartsWith("resource-", System.StringComparison.Ordinal) then "resource-ready-to-frame"
+    else "input-to-frame"
+
+let private interactiveSummary (dotnet: App.EngineMeasurement.RunResult) (vm: App.EngineMeasurement.RunResult) =
+    let rows = System.Collections.Generic.List<string>()
+    let add format = Printf.ksprintf rows.Add format
+    let percentile (values: float array) rank =
+        let values = Array.sort values
+        values.[int (System.Math.Ceiling(float values.Length * rank)) - 1]
+    let ratio numerator denominator =
+        if denominator = 0.0 then "n/a (zero denominator)"
+        else sprintf "%.3fx" (numerator / denominator)
+    add "Managed allocation is process-wide .NET allocated-byte delta (including VM host); it is NOT VM heap allocation."
+    add "Startup-to-ready and process-total below are diagnostics only, NOT first-frame timings."
+    add "Frame budget reference: 60 Hz = 16.667 ms. Roadmap target: VM/.NET <= 1.25x first-frame and relayout."
+    for engine, result in [ "dotnet", dotnet; "vm", vm ] do
+        add ""
+        add "%s/%s samples (ms, process-wide managed allocated bytes, VM minor/full collection deltas where available):"
+            engine result.Scenario
+        for sample in result.Samples do
+            add "  %-26s %9.3f ms  %12d managed bytes  %5d/%5d collections"
+                sample.Phase sample.ElapsedMs sample.ManagedAllocatedBytes sample.MinorCollections sample.FullCollections
+        for diagnostic in result.Diagnostics do add "  diagnostic: %s" diagnostic
+    add ""
+    add "Phase distributions: median / p95 / max (ms), VM/.NET median and p95 ratios:"
+    let categories = dotnet.Samples |> Array.map (fun sample -> interactiveCategory sample.Phase) |> Array.distinct
+    for category in categories do
+        let times (result: App.EngineMeasurement.RunResult) =
+            result.Samples
+            |> Array.filter (fun sample -> interactiveCategory sample.Phase = category)
+            |> Array.map (fun sample -> sample.ElapsedMs)
+        let d, v = times dotnet, times vm
+        let d50, d95, dMax = percentile d 0.5, percentile d 0.95, Array.max d
+        let v50, v95, vMax = percentile v 0.5, percentile v 0.95, Array.max v
+        add "  %-26s n=%2d  .NET %8.3f / %8.3f / %8.3f   VM %8.3f / %8.3f / %8.3f   VM/.NET %s / %s"
+            category d.Length d50 d95 dMax v50 v95 vMax (ratio v50 d50) (ratio v95 d95)
+        if category = "open-to-first-frame" || category = "relayout" then
+            add "    1.25x median target: %s" (if d50 > 0.0 && v50 / d50 <= 1.25 then "met" else "missed")
+        if category = "input-to-frame" || category = "cached-repaint" then
+            add "    16.667 ms p95/max reference: .NET %s/%s, VM %s/%s"
+                (if d95 <= 16.667 then "within" else "over") (if dMax <= 16.667 then "within" else "over")
+                (if v95 <= 16.667 then "within" else "over") (if vMax <= 16.667 then "within" else "over")
+    rows |> Seq.toArray |> String.concat System.Environment.NewLine
+
+let private runInteractiveParent outputDir =
+    try
+        let directory = System.IO.Path.GetFullPath outputDir
+        System.IO.Directory.CreateDirectory directory |> ignore
+        let runId = System.Guid.NewGuid().ToString("N")
+        let scenarios = App.EngineMeasurement.scenarios()
+        let mutable allCorrect = true
+        for scenario in scenarios do
+            let dotnet, dotnetReady, dotnetTotal = runInteractiveChild scenario "dotnet" directory runId
+            let vm, vmReady, vmTotal = runInteractiveChild scenario "vm" directory runId
+            let outcome =
+                try
+                    App.EngineMeasurement.compare scenario dotnet vm
+                    sprintf "PASS: every %s sample phase and checkpoint matches (.NET vs VM)." scenario.Name
+                with ex ->
+                    allCorrect <- false
+                    sprintf "FAIL: correctness mismatch in %s: %s" scenario.Name ex.Message
+            let report =
+                outcome + System.Environment.NewLine
+                + sprintf "Child startup-to-ready (ms): .NET %.3f, VM %.3f; child process-total (ms): .NET %.3f, VM %.3f.%s"
+                    dotnetReady vmReady dotnetTotal vmTotal System.Environment.NewLine
+                + interactiveSummary dotnet vm
+            let reportPath = System.IO.Path.Combine(directory, scenario.Name + "-" + runId + ".report.txt")
+            System.IO.File.WriteAllText(reportPath, report)
+            printfn "%s" report
+            printfn "Report: %s" reportPath
+        if allCorrect then 0 else 1
+    with ex ->
+        eprintfn "Interactive measurement failed (correctness or worker failure): %O" ex
+        1
+
 [<EntryPoint>]
 let main argv =
     let engineFlags = argv |> Array.filter (fun value -> value.StartsWith("--engine=", System.StringComparison.Ordinal))
@@ -21,6 +238,16 @@ let main argv =
         exit 2
     let vmRequested = engineFlags.Length = 1
     let argv = argv |> Array.filter (fun value -> value <> "--engine=vm")
+    if argv.Length > 0 && argv.[0] = "--engine-interactive-measure" then
+        if argv.Length <> 2 || vmRequested then
+            eprintfn "Usage: browser --engine-interactive-measure <output-dir>"
+            exit 2
+        exit (runInteractiveParent argv.[1])
+    if argv.Length > 0 && argv.[0] = "--engine-interactive-worker" then
+        if argv.Length <> 4 || vmRequested then
+            eprintfn "Usage: browser --engine-interactive-worker <dotnet|vm> <scenario> <output-file>"
+            exit 2
+        exit (runInteractiveWorker argv.[1] argv.[2] argv.[3])
     Browser.EngineHost.install ()
     if vmRequested then App.EngineVm.configureVm ()
     if argv.Length > 0 && argv.[0] = "--test" then

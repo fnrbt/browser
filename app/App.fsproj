@@ -33,6 +33,7 @@
     <!-- VM host query and persistent document API precede browser shell consumers. -->
     <Compile Include="src/EngineVmHost.fs" />
     <Compile Include="src/EngineVm.fs" />
+    <Compile Include="src/EngineMeasurement.fs" />
     <Compile Include="../experiments/gc-measure/VmCensus.fs" />
     <Compile Include="src/BrowserApp.fs" />
     <!-- DOM fixture tests (needs BrowserApp helpers) -->
