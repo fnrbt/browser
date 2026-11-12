@@ -589,3 +589,172 @@ codegen inputs are unchanged, and no Python was launched.
 Verified candidate `96b3cd6d` was merged as `b9b4c3ad`, including the allowance update; sources and
 allowances match the verified candidate. This completes the four-branch verification queue. Next:
 engine-in-VM step 2 for script-free pages, with remaining array-capacity failures kept explicit.
+
+## Static-document VM continuation
+
+Implementation worktree: `browser-vm-static-codex`, branch `engine-vm-static-codex`, based on
+`36d83801` after the four verified integrations. Implementation and focused verification are
+recorded here; subsequent full integration gates follow below. This is not a default-engine cutover.
+
+- `VmEntry.documentMain` is the production dispatcher. `VmDocument` owns DOM, stylesheets,
+  resource discovery and layout cache; `VmWire` carries lossless drawing operations and host queries.
+- FCS module globals are initialized on each entry invocation. Document data instead lives in the
+  collector-traced `RuntimeContextLayout.EmbedderStateRoot`; host adapters are installed per entry.
+- `Program.captureWorldCheckpoint` / `restoreWorldCheckpoint` preserve the live heap, native side
+  tables and indexed managed roots without replacing the navigation base image. A document owns
+  its world; checkpoints are taken on world switches, not ordinary frames. Temporary managed-root
+  scopes must end before switching.
+- The shell owns buffers and numeric image handles, never a VM document's managed DOM/layout mirror.
+  Its real font/image services answer byte-chain queries without re-entering JIT code.
+- Script-bearing pages and unavailable/stale engine images use an explicit logged .NET fallback.
+  There is no scripts-off flag, JS-in-VM DOM driver, or interaction-stage claim. `srcdoc` iframes
+  currently take an explicit unsupported-content fallback rather than losing their content.
+
+Checks so far: fresh .NET compilation and standalone binary-wire smoke passed (drawing payloads,
+image handles, exact IEEE bits, strings longer than 65,534 code units, truncated input and invalid
+tags/lengths). Runtime bootstrap initially exposed mismatched inlined context sizes after an
+incremental rebuild: the heap used a 1,504-byte prefix while codegen used 1,488. Rebuilding both
+the FCS harness and app with `-t:Rebuild` restored consistent offsets and runtime snapshot creation.
+The embedder root now occupies the previously unused context tail at offset 1,472; the existing
+1,488-byte prefix and all prior field offsets remain unchanged.
+
+Verification exposed additional correctness defects:
+
+- Full GC cleared evacuated object-start bits but retained their card-cover pointers. With
+  page-protected evacuation, an empty leading card could consequently scan a forwarding marker as
+  a live object. The collector now clears both maps. World-checkpoint tests pass with
+  `JS_GC_STRESS=16384 JS_GC_POISON=2 JS_GC_VERIFY=1`.
+- The typed front-end invoked an under-applied record-field function with missing arguments.
+  Native fault bytes mapped to `VmWire.writeString`, reached through `DocumentRuntime.resolve`;
+  the supposed string was the caller's code address. Unknown function values now dispatch by
+  physical closure arity, not merely the flattened arrow type. This also preserves effects in a
+  unary closure that returns another closure. The callee and all arguments belonging to one FCS
+  Application are evaluated once before dispatch, matching the measured .NET order; separate
+  partial applications remain separate evaluation boundaries.
+  The initial dispatch expanded every argument partition: a 12-argument callback produced 4,095
+  indirect-call sites and the image build hit its enforced 2 GiB cap (`Result=oom-kill`, no swap).
+  Dispatch now shares direct suffix helpers instead, with polynomial code growth and no runtime
+  argument arrays. Reference-shaped helper parameters use the existing root-use marker so a late
+  argument survives collections in earlier stages; raw scalar parameters are not marked as roots.
+- A typed F# list parameter could survive a collecting allocation only in an untraced saved
+  register, before its first list read. Trap-mode bytes identified `CssParser.parseComponentValues`:
+  its `tokens` parameter was restored from a stale saved register. Specialized functions and local
+  lambdas now mark reference-shaped parameters with the same root-use hint; raw scalars remain
+  unmarked. The focused regression allocates before reading dynamically created list/string
+  arguments in both kinds of function.
+- Recursive iframe preparation exposed a mixed direct/closure calling-convention bug in
+  `CoreToCFG`: a closure entry was lambda-lifted because it also had direct callers. Its indirect
+  caller supplied four arguments while the entry read 27, so the HTML tokenizer's captured
+  module sets became stack garbage and lookup spun. Native caller/heap samples and a
+  transport-free `VmDocument.create` probe established the mismatch. Closure entries now retain
+  environment-based captures; escaping siblings share the same extra-capture layout so their
+  direct calls can still reuse a shared environment.
+
+Focused managed/typed sweep results (1,000 iterations unless noted):
+
+| Row | Matching checksum | Verified modes |
+|---|---:|---|
+| `partial-record-field` | 111111000 | ordinary |
+| `physical-arity-record-field` | 125687108868 | ordinary; stress 16384, poison 1, verifier 1 |
+| `twelve-arg-record-field` | 623354000 | stress 16384 and 65536, poison 1, verifier 1 |
+| `function-arg-list-before-read` (200 iterations) | 28057800 | ordinary; stress 65536, poison 1 |
+| `render:vmNestedIframeBench` (1 iteration) | 2395555866153740951 | ordinary; actual iframe URL/cache, body text/style and DOM structure |
+
+Shared-runtime checks after the collector repair: baseline conformance 841 pass / 43 xfail, the
+same under the established stress-16384 settings, HL 424 pass / 455 xfail / 5 skipped, and JS runtime
+436/438 (the two existing named-write IC-counter failures only). Both conformance tiers finish with
+zero accessor-setter overflow entries. An initial ad-hoc stress run hit the normal five-second
+per-script timeout; the successful run used the gate's world resets, 300-second execution limit and
+verifier interval 16.
+
+After the closure-entry repair, the iframe, physical-arity, twelve-argument and
+allocation-before-list-read rows passed again; the latter two also passed their automatic
+stress-65536 runs. The rebuilt CPS suite exited successfully with no failures.
+
+The final 16-thunk production image built in 550 seconds at the same 2 GiB cap and passed its
+10-operation .NET oracle before publication. Both conformance tiers passed again at 841/43 and
+424/455/5, with zero unexpected results and zero accessor-setter overflow entries. The production
+lifecycle check passed ordinarily and at stress 16384 with verifier 1 under both poisoning and
+page-protected evacuation: resize, document/world switching, full collection, retained .NET JS
+state, executable-content refusal, inert content and disposal.
+
+An unusable engine image now disables automatic snapshot publication during .NET fallback.
+Otherwise cold browser-installer compilation could overwrite the engine image with a newer
+runtime-only image. The invalid-header fallback executed its script and completed rendering
+without an explicit save override; the engine image SHA-256 was unchanged before/after.
+Missing-image fallback also rendered successfully in the earlier focused check.
+
+The HTTP fixture exercised redirected HTML and stylesheet URLs, relative imports/webfonts and an
+iframe. Requests reached the redirected bases, the font registered/applied, and the VM screenshot
+showed styled text and iframe content. It also exposed a pre-existing shared transport limitation:
+an HTTP PNG served with `Cache-Control: no-store` remained a placeholder in both VM and .NET
+screenshots. `HttpFetch.fetchToFile` returns the cache data path even when the response was not
+persisted. This is not repaired or counted as successful image rendering by this continuation.
+With the PNG cacheable (other resources still `no-store`), the HTTP VM frame visibly rendered the
+red bitmap, imported blue border, applied webfont and green iframe content.
+
+The final aggregate check retained all baselines: sim 320/320, chrome 55/55, DOM fixtures 10/13,
+storage 44/44 and JS runtime 436/438. Its exit 1 consists only of the three established DOM-surface
+failures and two named-write IC-counter failures. No full FCS sweep or full oracle corpus gate was
+rerun for this feature branch.
+
+Headed Xvfb verification showed the decoded red image, imported CSS, real font metrics and green
+iframe content. Zoom 1 → 2 changed the blue flex panel to the media-query's orange block layout;
+scrolling clamped to 132.67234375 and visibly moved the document. Navigation to a script-bearing
+page visibly executed the script through .NET fallback, and navigation back restored the VM page.
+Inspected screenshots: `/tmp/vm-static-headed-{1x,2x,scroll,fallback,return}.png`.
+The browser is left running under a one-hour, 1 GiB/no-swap limit; temporary diagnostic scripts
+are removed, while its local HTML/CSS fixtures remain available.
+
+All builds and probes are serial background `tools/heavy.sh` jobs, capped at 2 GiB with swap disabled.
+Every `dotnet build` also uses `-m:1`: the production image build exceeded the cap with parallel
+MSBuild, then completed within the same cap with serial MSBuild.
+No Python, memory-cap increases, swap allowance, stale-image overrides or disabled bootstrap collection guard.
+
+## Static-world integration candidate
+
+Candidate `a6ae39a10b36325c28ad0c637977419f05a7504a` is a clean test merge of feature
+`4e2d1ccc` onto master `36d83801`, in `browser-verify-codex-vm-static`.
+
+The first oracle build stopped because the clean worktree lacked the FCS harness's restore assets.
+A restoring serial harness build succeeded. The subsequent nested engine image build hit its
+2 GiB cgroup cap during document-dispatch code generation: systemd recorded `oom-kill`,
+`MemoryPeak=2147483648`, `MemorySwapMax=0`. No tests were run against either failed build.
+The existing atomic image producer then succeeded outside the resident MSBuild process at the same
+cap: runtime/installers 36.9 seconds, FCS engine 555.6 seconds, 16 thunks, and matching 10-op
+self-test before publication. The normal oracle gate subsequently built successfully and passed:
+82/82 simulation cases and all seven corpus cases within unchanged allowances. BBC, Lobsters, MDN,
+React and Wikipedia had zero differing operations; GitHub and Python docs retained their existing
+array-capacity refusals. Logs: `/tmp/engine-oracle.jjs0yU`. No limit or publication checks were bypassed.
+
+The full FCS sweep completed serially at 2 GiB/no swap in 2,186 seconds:
+212 rows, 210 green, two refusals, zero wrong answers. Besides the known `Regex.Replace` refusal,
+`textlayout-segments0-count` newly failed with "not a named type"; this blocks integration despite
+the sweep script's zero exit status.
+
+The diagnostic stack identifies `tryApplyUnknownFunctionValue` querying the erased generic callee's
+type before checking its already-known exact physical arity. Saturated local calls now take that
+existing direct-call path before shape inspection; unknown closure values still dispatch by
+physical metadata. The existing text-layout row is the regression check.
+The rebuilt harness passes that row again (managed/typed checksum 500) and retains the unknown
+physical-arity regression's checksum 125687108868. No new test or expectation change was needed.
+
+Repair `fc2100e2` is included in candidate `1190da55c24b2af16e07c82064fa5de572f215a8`.
+A fresh harness build and the complete sweep passed on that candidate: 212 rows, 211 green,
+one established `Regex.Replace` refusal, zero wrong answers, including automatic stress rows.
+Build plus sweep took 2,127 seconds at 2 GiB/no swap.
+
+The repaired candidate's app/runtime build and separately invoked engine producer passed at the
+same cap; its published image again matched the 10-op .NET self-test. The normal oracle gate then
+passed 82/82 sim cases and all seven corpus cases at unchanged allowances
+(`/tmp/engine-oracle.0B5Rv7`). The new image's lifecycle check also passed at
+`JS_GC_STRESS=16384 JS_GC_POISON=2 JS_GC_VERIFY=1`, including document switching, full GC,
+retained managed JS state, refusal handling and disposal.
+
+These complete the outstanding sweep/oracle gates for this source candidate. The earlier
+conformance, aggregate, CPS, poison-mode and headed results above remain separately identified;
+they were not rerun wholesale for the exact-arity guard repair. The headed process has since
+reached its one-hour deadline and exited normally through the supervisor's timeout.
+
+Next lifecycle slice: VM-owned hit testing, hover/focus/selection and invalidation. The later
+same-world JS slice removes the managed DOM command/handle path; it does not port that bridge.

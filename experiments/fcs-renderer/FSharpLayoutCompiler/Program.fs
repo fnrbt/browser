@@ -2221,6 +2221,9 @@ let private benchmarkDotnetLayoutComponent componentName iterations =
         | "string-byte-tuple-map-tryfind" -> Browser.FSharpSetConstructorBench.stringByteTupleMapTryFindBench
         | "array-to-list-pipe" -> Browser.FSharpSetConstructorBench.arrayToListPipeBench
         | "local-qualified-max-fold" -> Browser.FSharpSetConstructorBench.localQualifiedMaxFoldBench
+        | "partial-record-field" -> Browser.FSharpSetConstructorBench.partialRecordFieldBench
+        | "physical-arity-record-field" -> Browser.FSharpSetConstructorBench.physicalArityRecordFieldBench
+        | "twelve-arg-record-field" -> Browser.FSharpSetConstructorBench.twelveArgRecordFieldBench
         | "resize-array-to-array" -> Browser.FSharpSetConstructorBench.resizeArrayToArrayBench
         | "box-option-cast" -> Browser.FSharpSetConstructorBench.boxOptionCastBench
         | "map-change-update-remove" -> Browser.FSharpSetConstructorBench.mapChangeUpdateRemoveBench
@@ -2263,6 +2266,7 @@ let private benchmarkDotnetLayoutComponent componentName iterations =
         | "collection-sumby" -> Browser.FSharpSetConstructorBench.collectionSumByBench
         | "local-rec-function-value-sumby" -> Browser.FSharpSetConstructorBench.localRecFunctionValueSumByBench
         | "function-arg-root-preservation" -> Browser.FSharpSetConstructorBench.functionArgRootPreservationBench
+        | "function-arg-list-before-read" -> Browser.FSharpSetConstructorBench.functionArgListBeforeReadBench
         | "function-arg-record-field-after-helper" -> Browser.FSharpSetConstructorBench.functionArgRecordFieldAfterHelperBench
         | "function-arg-escaped-local-direct-call" -> Browser.FSharpSetConstructorBench.functionArgEscapedLocalDirectCallBench
         | "dead-cons-head-count" -> Browser.FSharpSetConstructorBench.deadConsHeadCountBench

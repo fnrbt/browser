@@ -657,6 +657,74 @@ let private testNewWorldKeepsImageNativeTables () =
         if image = world && hiddenShapes > 1L then "same" else counts)
         "same"
 
+let private testWorldCheckpoints () =
+    testNativeString "world checkpoints retain independent live graphs and roots" (fun () ->
+        Js.Program.ensureJitInitialized() |> ignore
+        Js.Program.newWorldFromRuntimeImage()
+        let rootOffset = int Js.IR.RuntimeContextLayout.EmbedderStateRoot
+        let heap = Js.Runtime.Heap.get()
+        let allocateText text =
+            heap.SyncWithJitAllocPtr(Js.Runtime.Context.readCtx(int Js.Runtime.Context.ContextOffsets.AllocPtr))
+            let ptr = heap.AllocString text
+            Js.Runtime.Context.writeCtx (int Js.Runtime.Context.ContextOffsets.AllocPtr) (heap.FreePtr())
+            int64 (Js.Value.Tagged.heapOffsetOfAbsolute ptr)
+        let installRoots suffix =
+            Js.Runtime.Context.writeCtx64 rootOffset (allocateText ("embedder-" + suffix))
+            Js.Runtime.Roots.writeGlobalRootValueByIndex 0 (allocateText ("native-" + suffix))
+        let readText bits = heap.ReadString(heap.HeapBase + nativeint bits)
+        let rootText () =
+            readText (Js.Runtime.Context.readCtx64 rootOffset) + "/" +
+            readText (Js.Runtime.Roots.readGlobalRootValueByIndex 0)
+        try
+            Js.Program.runPageScriptForEffects """
+                globalThis.__checkpoint = { n: 11, key: Symbol('a'), map: new Map() };
+                __checkpoint.map.set(__checkpoint.key, 'A');
+                Object.defineProperty(__checkpoint, 'value', {
+                    get: function() { return this.n; },
+                    set: function(v) { this.n = v + 1; }
+                });
+            """
+            installRoots "A"
+            let first = Js.Program.captureWorldCheckpoint()
+            Js.Program.newWorldFromRuntimeImage()
+            Js.Program.runPageScriptForEffects """
+                globalThis.__checkpoint = { key: Symbol('b'), map: new Map(), n: 23 };
+                __checkpoint.map.set(__checkpoint.key, 'B');
+                Object.defineProperty(__checkpoint, 'value', {
+                    get: function() { return this.n * 2; }
+                });
+            """
+            installRoots "B"
+            let second = Js.Program.captureWorldCheckpoint()
+            Js.Program.restoreWorldCheckpoint first
+            Js.Compile.Compile.forceFullCollection() |> ignore
+            let aRoots = rootText ()
+            let a = Js.Program.runPageScriptToString "__checkpoint.map.get(__checkpoint.key) + ':' + __checkpoint.value"
+            Js.Program.runPageScriptForEffects "__checkpoint.value = 40"
+            let advanced = Js.Program.captureWorldCheckpoint()
+            Js.Program.restoreWorldCheckpoint second
+            let bRoots = rootText ()
+            let b = Js.Program.runPageScriptToString "__checkpoint.map.get(__checkpoint.key) + ':' + __checkpoint.value"
+            Js.Program.restoreWorldCheckpoint advanced
+            let a2 = Js.Program.runPageScriptToString "__checkpoint.value"
+            Js.Program.newWorldFromRuntimeImage()
+            let empty = Js.Program.runPageScriptToString "typeof globalThis.__checkpoint"
+            let rootCleared = Js.Runtime.Context.readCtx64 rootOffset = 0L
+            String.concat "|" [aRoots; a; bRoots; b; a2; empty; string rootCleared]
+        finally
+            Js.Program.newWorldFromRuntimeImage())
+        "embedder-A/native-A|A:11|embedder-B/native-B|B:46|41|undefined|True"
+    testNativeString "world switching rejects live managed root scopes" (fun () ->
+        let checkpoint = Js.Program.captureWorldCheckpoint()
+        Js.Runtime.Roots.withRoots [| 0L |] (fun _ ->
+            let rejected action =
+                try action (); false
+                with :? System.InvalidOperationException -> true
+            let captureRejected = rejected (fun () -> Js.Program.captureWorldCheckpoint() |> ignore)
+            let restoreRejected = rejected (fun () -> Js.Program.restoreWorldCheckpoint checkpoint)
+            string captureRejected + "/" + string restoreRejected))
+        "True/True"
+
 let private testHighOffsetAfterMinorGc () =
     let name = "high-offset heap refs work after minor GC"
     printf "  %-50s " name
@@ -1931,6 +1999,7 @@ let runAll () =
     testMicrotaskThrowAfterTopLevelReturnUsesFreshEntryFrame ()
     testEngineResetLeavesNoShapeDescriptorsBehind ()
     testNewWorldKeepsImageNativeTables ()
+    testWorldCheckpoints ()
 
     printfn ""
     printfn "--- Baseline await ---"
@@ -2942,6 +3011,11 @@ let runSnapshotRelocationOnly () =
     printfn "==================================="
     testFnApplyBadTraceSnapshotTarget()
     testSnapshotRelocatesWhenSavedExecBaseOccupied()
+    results |> List.forall (fun r -> r.Passed)
+
+let runWorldCheckpointOnly () =
+    results <- []
+    testWorldCheckpoints ()
     results |> List.forall (fun r -> r.Passed)
 
 // TEMP DIAG: fast loop for the two failing named-write IC perf tests only.

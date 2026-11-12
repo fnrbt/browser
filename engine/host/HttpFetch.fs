@@ -125,6 +125,7 @@ let tryParseAbstractHttpRequestMessage (message: string) : AbstractHttpRequestMe
 
 type CacheEntry = {
     Url: string
+    EffectiveUrl: string option
     StatusCode: int
     ContentType: string option
     ETag: string option
@@ -151,6 +152,9 @@ let private serializeEntry (e: CacheEntry) : string =
     let sb = StringBuilder()
     sb.Append("{") |> ignore
     sb.AppendFormat("\"Url\":\"{0}\"", escapeJson e.Url) |> ignore
+    match e.EffectiveUrl with
+    | Some effective -> sb.AppendFormat(",\"EffectiveUrl\":\"{0}\"", escapeJson effective) |> ignore
+    | None -> ()
     sb.AppendFormat(",\"StatusCode\":{0}", e.StatusCode) |> ignore
     match e.ContentType with
     | Some ct -> sb.AppendFormat(",\"ContentType\":\"{0}\"", escapeJson ct) |> ignore
@@ -245,6 +249,7 @@ let private deserializeEntry (json: string) : CacheEntry option =
             | None -> dateCached
         Some {
             Url = url
+            EffectiveUrl = jsonString json "EffectiveUrl"
             StatusCode = jsonInt json "StatusCode" |> Option.defaultValue 200
             ContentType = jsonString json "ContentType"
             ETag = jsonString json "ETag"
@@ -577,6 +582,8 @@ let private processSetCookieHeaders (response: HttpResponseMessage) (url: string
 
 let private contentTypeCache =
     System.Collections.Concurrent.ConcurrentDictionary<string, string option>()
+let private effectiveUrlCache =
+    System.Collections.Concurrent.ConcurrentDictionary<string, string>()
 
 /// Get content-type of a previously fetched URL.
 let contentType (url: string) : string option =
@@ -708,7 +715,17 @@ let private responseContentType (response: HttpResponseMessage) =
         Some response.Content.Headers.ContentType.MediaType
     else None
 
+let private rememberEffectiveUrl (url: string) (response: HttpResponseMessage) =
+    let effective =
+        match response.RequestMessage with
+        | null -> url
+        | request when isNull request.RequestUri -> url
+        | request -> request.RequestUri.AbsoluteUri
+    effectiveUrlCache.[url] <- effective
+    effective
+
 let private cacheEntryFromResponse (url: string) (statusCode: int) (contentType: string option) (bytesLength: int) (response: HttpResponseMessage) (cc: CacheDirectives) =
+    let effectiveUrl = rememberEffectiveUrl url response
     let etag =
         if response.Headers.ETag <> null then Some (response.Headers.ETag.ToString())
         else None
@@ -724,6 +741,7 @@ let private cacheEntryFromResponse (url: string) (statusCode: int) (contentType:
         if response.Headers.Date.HasValue then Some (response.Headers.Date.Value.ToString("R"))
         else None
     { Url = url
+      EffectiveUrl = Some effectiveUrl
       StatusCode = statusCode
       ContentType = contentType
       ETag = etag
@@ -1080,6 +1098,7 @@ let private httpFetch (url: string) : byte[] * string option =
                 | None -> ()
                 try
                     use response = getHttpClient().SendAsync(request).Result
+                    let effectiveUrl = rememberEffectiveUrl url response
                     processSetCookieHeaders response url
                     if response.StatusCode = Net.HttpStatusCode.NotModified then
                         let cc = cacheControlForResponse response
@@ -1088,6 +1107,7 @@ let private httpFetch (url: string) : byte[] * string option =
                             else entry.ResponseDate
                         let updated =
                             { entry with
+                                EffectiveUrl = Some effectiveUrl
                                 MaxAge = cc.MaxAge |> Option.orElse entry.MaxAge
                                 NoStore = cc.NoStore
                                 NoCache = cc.NoCache
@@ -1283,6 +1303,7 @@ let private fetchBytesWithRequestBody (url: string) (httpMethod: string) (header
                 | None ->
                     use request = createRequestWithBody url httpMethod headers body
                     use response = getHttpClient().Send(request)
+                    rememberEffectiveUrl url response |> ignore
                     processSetCookieHeaders response url
                     let bytes = response.Content.ReadAsByteArrayAsync().Result
                     let contentType = responseContentType response
@@ -1297,6 +1318,7 @@ let private fetchBytesWithRequestBody (url: string) (httpMethod: string) (header
                 use request = createRequestWithBody url httpMethod headers body
                 use response = getHttpClient().Send(request)
                 processSetCookieHeaders response url
+                rememberEffectiveUrl url response |> ignore
                 let bytes = response.Content.ReadAsByteArrayAsync().Result
                 let contentType = responseContentType response
                 finish (int response.StatusCode) bytes contentType
@@ -1334,6 +1356,7 @@ let private fetchByteSegmentsWithRequestBody (url: string) (httpMethod: string) 
                     | None ->
                         use request = createRequestWithBody url httpMethod headers body
                         use response = getHttpClient().Send(request, HttpCompletionOption.ResponseHeadersRead)
+                        rememberEffectiveUrl url response |> ignore
                         processSetCookieHeaders response url
                         let contentType = responseContentType response
                         use stream = response.Content.ReadAsStreamAsync().Result
@@ -1358,6 +1381,7 @@ let private fetchByteSegmentsWithRequestBody (url: string) (httpMethod: string) 
                     use request = createRequestWithBody url httpMethod headers body
                     use response = getHttpClient().Send(request, HttpCompletionOption.ResponseHeadersRead)
                     processSetCookieHeaders response url
+                    rememberEffectiveUrl url response |> ignore
                     let contentType = responseContentType response
                     use stream = response.Content.ReadAsStreamAsync().Result
                     finish (int response.StatusCode) (readStreamSegments stream) contentType
@@ -1470,6 +1494,49 @@ let fetchByteSegmentsWithContentType (url: string) : ArraySegment<byte> list * s
             (readFileSegments (toLocalPath url), None)
         else
             (readFileSegments (toLocalPath url), None)
+
+/// A resource's final URL is the base for its relative references after HTTP
+/// redirects. New cache entries retain it; entries written before that metadata
+/// existed are refreshed once rather than silently resolving CSS against the
+/// wrong origin. The existing two-field fetch API remains unchanged.
+let fetchByteSegmentsWithEffectiveUrl (url: string) : ArraySegment<byte> list * string option * string =
+    let segments, contentType = fetchByteSegmentsWithContentType url
+    if not (isHttpUrl url) then segments, contentType, url
+    else
+        let remembered =
+            match effectiveUrlCache.TryGetValue url with
+            | true, effective -> Some effective
+            | _ -> readMeta (hashUrl url) |> Option.bind (fun entry -> entry.EffectiveUrl)
+        match remembered with
+        | Some effective -> segments, contentType, effective
+        | None ->
+            if cacheOfflineOnly() || httpTraceReplayEnabled() then
+                failwithf "Cannot determine final URL for cached resource %s while offline" url
+            use request = new HttpRequestMessage(HttpMethod.Get, url)
+            addCookieHeader request url
+            use response = getHttpClient().Send(request, HttpCompletionOption.ResponseHeadersRead)
+            processSetCookieHeaders response url
+            response.EnsureSuccessStatusCode() |> ignore
+            let effective = rememberEffectiveUrl url response
+            let ct = responseContentType response
+            use stream = response.Content.ReadAsStreamAsync().Result
+            let freshSegments = readStreamSegments stream
+            let cc = cacheControlForResponse response
+            if not cc.NoStore || forceCacheReads() then
+                let bytes = segmentsToBytes freshSegments
+                let entry = cacheEntryFromResponse url (int response.StatusCode) ct bytes.Length response cc
+                writeCachedBytes (hashUrl url) bytes entry cc
+            freshSegments, ct, effective
+/// Fetch bytes and their redirect-resolved document base in one request. A
+/// single complete segment already owns the result array and needs no copy.
+let fetchBytesWithContentTypeAndEffectiveUrl (url: string) : byte[] * string option * string =
+    let segments, contentType, effectiveUrl = fetchByteSegmentsWithEffectiveUrl url
+    let bytes =
+        match segments with
+        | [ segment ] when segment.Offset = 0 && segment.Count = segment.Array.Length -> segment.Array
+        | _ -> segmentsToBytes segments
+    bytes, contentType, effectiveUrl
+
 
 /// Fetch URL to a local file path (for image decoder).
 /// For HTTP: returns path to cached .data file. For local: returns path as-is.

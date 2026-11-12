@@ -1705,6 +1705,38 @@ let functionArgRootPreservationBench (iterations: int) =
         i <- i + 1
     checksum
 
+// A traced list parameter must remain rooted while a callee allocates, even
+// before the first match/load that would otherwise reveal it as a reference.
+let private allocateBeforeListRead () =
+    let scratch =
+        Array.init 640 (fun n ->
+            "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx" + string n)
+    int64 scratch.[scratch.Length - 1].Length
+
+let private scoreRootedName (name: string) =
+    int64 name.Length * 37L + int64 (int name.[name.Length - 1]) * 11L
+
+let private scoreTopLevelListParameter (items: string list) =
+    let seed = allocateBeforeListRead ()
+    let rec visit remaining total =
+        match remaining with
+        | [] -> total
+        | name :: rest -> visit rest (total + scoreRootedName name)
+    visit items seed
+
+let functionArgListBeforeReadBench (iterations: int) =
+    let mutable checksum = 0L
+    for i in 0 .. iterations - 1 do
+        let suffix = string (i % 5)
+        let names = [ "aa" + suffix; "bb" + suffix ]
+        let scoreLocalListParameter (items: string list) =
+            let seed = allocateBeforeListRead ()
+            List.fold (fun total name -> total + scoreRootedName name) seed items
+        let top = scoreTopLevelListParameter names
+        let local = scoreLocalListParameter names
+        checksum <- checksum + top * 100L + local
+    checksum
+
 let functionArgRecordFieldAfterHelperBench (iterations: int) =
     let mutable checksum = 0L
     let mutable i = 0
@@ -1808,4 +1840,143 @@ let liveConsHeadSumBench (iterations: int) =
             else []
         checksum <- checksum + (int64 i + 1L) * liveConsHeadSum items
         i <- i + 1
+    checksum
+
+// Under-application of a record-field function must capture, not invoke, the callee.
+type private PartialFieldHost = { Join: string -> string -> string }
+type private PartialFieldEffects = { mutable Count: int }
+
+let private choosePartialFieldHost (effects: PartialFieldEffects) (host: PartialFieldHost) =
+    effects.Count <- effects.Count + 1
+    host
+
+let private partialFieldPrefix (effects: PartialFieldEffects) =
+    let value = if effects.Count = 1 then "prefix" else "wrong"
+    effects.Count <- effects.Count + 10
+    value
+
+let partialRecordFieldBench (iterations: int) =
+    let mutable checksum = 0L
+    for _ in 1 .. iterations do
+        let effects = { Count = 0 }
+        let host = { Join = fun prefix suffix -> prefix + ":" + suffix }
+        let join = (choosePartialFieldHost effects host).Join (partialFieldPrefix effects)
+        effects.Count <- effects.Count + 100
+        let first = join "one"
+        let second = join "two"
+        checksum <- checksum + int64 effects.Count
+        if first = "prefix:one" then checksum <- checksum + 1000L
+        if second = "prefix:two" then checksum <- checksum + 10000L
+        // A function that performs an effect before returning another function has physical
+        // arity one even though its F# type has two arrows.
+        let eagerEffects = { Count = 0 }
+        let effectful = { Join = fun prefix ->
+            eagerEffects.Count <- eagerEffects.Count + 1
+            fun suffix -> prefix + ":" + suffix }
+        let later = effectful.Join "eager"
+        let countBeforeCall = eagerEffects.Count
+        let result = later "value"
+        if countBeforeCall = 1 && eagerEffects.Count = 1 && result = "eager:value" then
+            checksum <- checksum + 100000L
+    checksum
+
+// The first physical call returns a closure which captures an unboxed float.
+// Both a fully applied chain and a stored partial must execute both stages.
+type private PhysicalArityFieldHost = { Eval: float -> float -> float }
+
+let physicalArityRecordFieldBench (iterations: int) =
+    let mutable checksum = 0L
+    for i in 0 .. iterations - 1 do
+        let effects = { Count = 0 }
+        let host = { Eval = fun left ->
+            effects.Count <- effects.Count + 1
+            let captured = left + 0.5
+            fun right ->
+                effects.Count <- effects.Count + 10
+                captured + right }
+        let offset = float (i % 7) + 0.25
+        let fullyApplied = host.Eval offset 2.0
+        let stored = host.Eval (offset + 4.0)
+        let beforeStoredCall = effects.Count
+        let fromStored = stored 3.25
+        // A full application evaluates the callee and both arguments before
+        // entering either body. A partial application enters its first body
+        // before the later argument is evaluated.
+        let order = { Count = 0 }
+        let mark digit = order.Count <- order.Count * 10 + digit
+        let argument digit value = mark digit; value
+        let chooseHost () : PhysicalArityFieldHost =
+            mark 1
+            { Eval = fun left ->
+                mark 4
+                fun right ->
+                    mark 5
+                    left + right }
+        let _full = (chooseHost()).Eval (argument 2 1.25) (argument 3 2.5)
+        let fullOrder = order.Count
+        order.Count <- 0
+        let partial = (chooseHost()).Eval (argument 2 1.25)
+        let partialOrder = order.Count
+        let _completed = partial (argument 3 2.5)
+        checksum <-
+            checksum
+            + int64 effects.Count * 100000L
+            + int64 beforeStoredCall * 1000L
+            + int64 (fullyApplied * 4.0) * 10L
+            + int64 (fromStored * 4.0)
+            + int64 fullOrder * 10000L
+            + int64 partialOrder * 100L
+            + int64 order.Count
+    checksum
+
+// A function-valued record field has twelve logical arguments but can have
+// either twelve physical parameters or three four-argument closures.
+type private TwelveArgFieldHost = {
+    Apply: string -> float -> int -> int -> int -> int
+           -> int -> int -> int -> int -> int -> string -> int
+}
+
+let private scoreTwelve (name: string) (scale: float) a b c d e f g h j (late: string) =
+    name.Length * 100 + int (scale * 4.0) * 10
+    + a + 2 * b + 3 * c + 4 * d + 5 * e
+    + 6 * f + 7 * g + 8 * h + 9 * j
+    + late.Length * 13 + int late.[5]
+
+let twelveArgRecordFieldBench (iterations: int) =
+    let mutable checksum = 0L
+    for i in 0 .. iterations - 1 do
+        let effects = { Count = 0 }
+        let directHost : TwelveArgFieldHost =
+            { Apply = fun name scale a b c d e f g h j late ->
+                effects.Count <- effects.Count + 1000
+                scoreTwelve name scale a b c d e f g h j late }
+        let splitHost : TwelveArgFieldHost =
+            { Apply = fun name scale a b ->
+                effects.Count <- effects.Count + 1
+                fun c d e f ->
+                    let temporary = Array.init 24 (fun n -> name + string n)
+                    effects.Count <- effects.Count + 10 * temporary.Length / 24
+                    fun g h j late ->
+                        effects.Count <- effects.Count + 100
+                        scoreTwelve name scale a b c d e f g h j late }
+        let name = "root-" + string (i % 3)
+        let late = "late-" + string (i % 5)
+        let partial =
+            (if i % 2 = 0 then directHost.Apply else splitHost.Apply)
+                name 1.25 1 2
+        let afterFour = effects.Count
+        let middle = partial 3 4 5 6
+        let afterEight = effects.Count
+        let fromPartial = middle 7 8 9 late
+        let afterPartial = effects.Count
+        let fullyApplied =
+            (if i % 2 = 0 then splitHost.Apply else directHost.Apply)
+                name 1.25 1 2 3 4 5 6 7 8 9 late
+        checksum <-
+            checksum + int64 afterFour * 1000000L
+            + int64 afterEight * 10000L
+            + int64 afterPartial * 100L
+            + int64 effects.Count
+            + int64 fromPartial * 10L
+            + int64 fullyApplied
     checksum

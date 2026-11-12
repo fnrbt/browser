@@ -2155,14 +2155,14 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
                 match Browser.PaintHost.loadIframeDocument url with
                 | Ok iframeDoc ->
                     // Parse the iframe's CSS
-                    let iframeStylesheet = CssParser.parse iframeDoc.Css
+                    let iframeStylesheet = iframeDoc.Sheet |> Option.defaultWith (fun () -> CssParser.parse iframeDoc.Css)
 
                     // Convert DOM to mutable DOM for layout
                     let factory = MutableDom.createFactory()
                     let iframeMutableRoot = MutableDom.fromDomNode factory iframeDoc.Dom
 
                     // Layout the iframe content
-                    let ctx = Units.Context.defaults
+                    let ctx = { Units.Context.defaults with QuirksMode = iframeDoc.QuirksMode }
                     let stats = IncrementalLayout.createStats()
                     let (iframeLayout, _) = IncrementalLayout.layoutRoot iframeMutableRoot box.width box.height iframeStylesheet ctx Map.empty stats
 

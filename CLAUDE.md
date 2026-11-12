@@ -46,10 +46,10 @@ Work status, open branches and the queue of known bugs: `docs/STATUS.md`.
 
 - Build: `dotnet build app/App.fsproj`
 - Run tests: `dotnet run --project app/App.fsproj -- --test` — runs every suite and prints a gate summary; exit 0 only when all pass.
-  Baseline after verified picture integration (exit 1): sim 320/320, chrome 55/55, dom-fixture 10/13, storage 44/44, jsruntime 434/436.
+  Baseline with VM world-checkpoint tests (exit 1): sim 320/320, chrome 55/55, dom-fixture 10/13, storage 44/44, jsruntime 436/438.
   A change must not lower any of these. Known failures: 3 DOM fixtures for surface the thin DOM dropped
   (TextEncoder & co, getComputedStyle property access, canvas 2D); 2 named-write IC counter tests.
-- JS runtime only: `-- --jsruntime-test` (434/436). Await: `-- --await-deferred-body-test` (16), `-- --await-behaviour-test` (23).
+- JS runtime only: `-- --jsruntime-test` (436/438). Await: `-- --await-deferred-body-test` (16), `-- --await-behaviour-test` (23).
 - Suspension conformance (generators, async, finally, ordinary JS): `-- --suspend-conformance-test` — 884 cases checked against Node
   (`tools/suspend-conformance-oracle.sh`). Baseline 2026-11-11: pass=841 xfail=43 skipped=0, exit 0, about 20 s. Cases of category
   `gc-stress` run with a collection every 4 KB and poisoning in the ordinary gate; before each of them the gate releases the globals

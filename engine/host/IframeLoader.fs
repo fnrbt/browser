@@ -99,7 +99,7 @@ let loadDocument (url: string) : Result<IframeDocument, string> =
             let cssText = extractStyleText dom |> String.concat "\n"
 
             printfn "Iframe document loaded: %s (CSS: %d chars)" urlKey cssText.Length
-            Ok { Dom = dom; Css = cssText }
+            Ok { Dom = dom; Css = cssText; Sheet = None; QuirksMode = 0 }
         with ex ->
             Error $"Failed to load iframe document {urlKey}: {ex.Message}"
 

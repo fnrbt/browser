@@ -34,6 +34,9 @@ type ShapedGlyphRun = {
 type IframeDocument = {
     Dom: Dom.Node
     Css: string
+    /// Pre-resolved sheet for VM documents; the managed host may supply CSS text instead.
+    Sheet: CssParser.StyleSheet option
+    QuirksMode: int
 }
 
 /// The host's answers.

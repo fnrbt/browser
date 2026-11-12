@@ -15,7 +15,14 @@ let private runGateSuite (name: string) (run: unit -> bool) : string * bool =
 
 [<EntryPoint>]
 let main argv =
+    let engineFlags = argv |> Array.filter (fun value -> value.StartsWith("--engine=", System.StringComparison.Ordinal))
+    if engineFlags.Length > 1 || (engineFlags.Length = 1 && engineFlags.[0] <> "--engine=vm") then
+        eprintfn "Usage: browser [--engine=vm] [--browse URL | URL]"
+        exit 2
+    let vmRequested = engineFlags.Length = 1
+    let argv = argv |> Array.filter (fun value -> value <> "--engine=vm")
     Browser.EngineHost.install ()
+    if vmRequested then App.EngineVm.configureVm ()
     if argv.Length > 0 && argv.[0] = "--test" then
         let outcomes =
             [ runGateSuite "sim" App.Sim.SimTests.runAll
@@ -83,6 +90,10 @@ let main argv =
         let result = Js.Program.runHiddenShapeSelfTestForTesting()
         printfn "%s" result
         if result = "41:7:9:41:104:undefined:public:88:public-fn" then 0 else 1
+    elif argv.Length > 0 && argv.[0] = "--world-checkpoint-test" then
+        if App.Sim.JsRuntimeTests.runWorldCheckpointOnly() then 0 else 1
+    elif argv.Length > 0 && argv.[0] = "--engine-vm-lifecycle-test" then
+        if App.Sim.EngineVmTests.run() then 0 else 1
     elif argv.Length > 0 && argv.[0] = "--call-convention-test" then
         let result = Js.Program.runCallConventionSelfTestForTesting()
         printfn "%s" result
