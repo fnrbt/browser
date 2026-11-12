@@ -141,15 +141,30 @@ For the document-driver cutover:
   module graphs on the current VM stack; the host may fetch bytes and compile, not run the graph
   through another managed entry. Prove imports, thrown values and syntax failures before removing
   the old module execution path.
-- Keep the script execution deadline active around the new compiled driver entry. Moving the
-  caller out of `runPageScriptForEffects` must not silently remove its execution-time guard;
-  nested scripts and callbacks must remain contained in their owning document.
+- Preserve independent per-script deadline scopes, not one timeout around the whole driver.
+  Nested scopes must not cancel their enclosing timeout; success, compilation failure and
+  protected throws must all release the owned timer. Do not insert a microtask checkpoint
+  inside synchronous nested script execution. For module parity, resolution remains outside
+  the existing compile/execution watchdog; compilation and the script-boundary checkpoint stay
+  inside it.
 - Move timer deadline selection into the VM as well. Callbacks already live there, but
   `BrowserTimerRuntime.runFor` currently asks the managed `HostTimer.takeDueTimer` to select
   work. Merely calling that loop from `documentTick` does not complete the ownership move.
+  Keep the existing VM-keyed callback state, add a dense live-ID array and ID-to-slot map,
+  and preserve earliest-deadline selection with the existing round-robin ID tie break.
+  Cache active count and earliest any/kind-3 deadlines; rescan only when a current minimum
+  changes. Publish scalar wake hints, never IDs or callback choices. Count-only changes must
+  not rearm the native wake timer. Preserve RAF/idle and kind-3 browser-task classification,
+  callback clearing/rearming order, async-fetch yielding and per-world clock epochs.
 - Feed recorded clock/resource/input events into the driver; return readiness, the next wake
   deadline, window commands and display output. Keep native resource transport separate from
   scheduling policy. Do not introduce a second timer callback registry.
+- Reuse the document's VM-owned URL and viewport as author-visible state. Synchronous history
+  changes must affect location, document URLs and fetch resolution before the script returns.
+  A native ordered window-command queue remains valid output, with a scalar pending-navigation
+  query; it must not remain the authoritative location/viewport model.
+- Keep initial parser execution distinct from an ordinary timer turn, and preserve the
+  checkpoint-only path for a non-replacing `javascript:` navigation.
 - Prove parser-blocking/deferred/async script order, task-to-microtask checkpoints, equal-deadline
   timer order, callback exceptions, navigation cancellation and world isolation with deterministic
   multi-frame scenarios before deleting the managed orchestration.
