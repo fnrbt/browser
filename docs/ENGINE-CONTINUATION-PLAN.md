@@ -136,6 +136,14 @@ For the document-driver cutover:
 - Replace `EngineVm.Document.PumpScripts` and the separate advance/finish/checkpoint requests
   with a compiled `documentTick` that owns script selection, completion and checkpoint order.
   The host must not decide which parser or resource task runs next.
+- Preserve module scripts during that move: the current pump uses `compileModuleGraph` followed
+  by a managed execution entry. Extend the protected native script entry to execute compiled
+  module graphs on the current VM stack; the host may fetch bytes and compile, not run the graph
+  through another managed entry. Prove imports, thrown values and syntax failures before removing
+  the old module execution path.
+- Keep the script execution deadline active around the new compiled driver entry. Moving the
+  caller out of `runPageScriptForEffects` must not silently remove its execution-time guard;
+  nested scripts and callbacks must remain contained in their owning document.
 - Move timer deadline selection into the VM as well. Callbacks already live there, but
   `BrowserTimerRuntime.runFor` currently asks the managed `HostTimer.takeDueTimer` to select
   work. Merely calling that loop from `documentTick` does not complete the ownership move.
