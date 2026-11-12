@@ -153,7 +153,8 @@ let configureVm () =
     | Some why -> eprintfn "[engine-vm] WARNING: %s; using .NET engine" why
     | None -> eprintfn "[engine-vm] ready: %s" configuredPath
 
-type Document private (initialUrl: string, initialWidth: float, initialHeight: float, initialScale: float) as this =
+type Document private (initialUrl: string, initialWidth: float, initialHeight: float, initialScale: float,
+                       inputs: App.EngineVmInputs.ReplayInputs option) as this =
     static let mutable active: Document option = None
     static let mutable dotNetCheckpoint: Js.Program.WorldCheckpoint option = None
     static let mutable dotNetBridge: (App.BrowserDomBridge.BridgeTabState * Browser.SharedMemory.SharedRegion option) option = None
@@ -161,10 +162,13 @@ type Document private (initialUrl: string, initialWidth: float, initialHeight: f
     let mutable checkpoint: Js.Program.WorldCheckpoint option = None
     let mutable disposed = false
     let mutable url = initialUrl
-    let mutable session = new App.EngineVmHost.Session()
+    let mutable session = new App.EngineVmHost.Session(?inputs = inputs)
     let mutable region = Browser.SharedMemory.create Browser.SharedMemory.DEFAULT_RING_SIZE
     let mutable viewport = initialWidth, initialHeight, initialScale
-    let mutable bridge = App.BrowserDomBridge.freshBridgeState()
+    let mutable bridge =
+        match inputs with
+        | Some replay -> App.BrowserDomBridge.freshBridgeStateWithReplay replay
+        | None -> App.BrowserDomBridge.freshBridgeState()
     let mutable refresh: (float * string) option = None
 
     static member private EnsureEntry() =
@@ -315,12 +319,13 @@ type Document private (initialUrl: string, initialWidth: float, initialHeight: f
             this.Dispose()
             failwithf "VM document open failed: %s" why
 
-    static member TryCreate(url: string, html: string, width: float, height: float, scale: float) : Result<Document, string> =
+    static member TryCreate(url: string, html: string, width: float, height: float, scale: float,
+                            ?inputs: App.EngineVmInputs.ReplayInputs) : Result<Document, string> =
         match unavailable with
         | Some reason -> Error reason
         | None ->
             Document.EnsureEntry() |> ignore
-            let owner = Document(url, width, height, scale)
+            let owner = Document(url, width, height, scale, inputs)
             match owner.Initialize html with
             | Ok () -> Ok owner
             | Error why -> Error why
@@ -338,6 +343,10 @@ type Document private (initialUrl: string, initialWidth: float, initialHeight: f
     member _.TakeWindowCommands() =
         Document.Activate this
         App.BrowserDomBridge.takeVmWindowCommands()
+    /// The VM's next scheduled wake, measured against this document's clock.
+    member _.NextWakeDelayMs =
+        Document.Activate this
+        App.BrowserDomBridge.nextTimerDueInMs()
 
     member _.Tick(width: float, height: float, scale: float, scrollX: float, scrollY: float) : Frame =
         viewport <- width, height, scale
@@ -378,9 +387,12 @@ type Document private (initialUrl: string, initialWidth: float, initialHeight: f
                 | Ok currentUrl -> currentUrl
                 | Error (_, why) -> failwithf "VM document URL query failed: %s" why
             this.Dispose()
-            session <- new App.EngineVmHost.Session()
+            session <- new App.EngineVmHost.Session(?inputs = inputs)
             region <- Browser.SharedMemory.create Browser.SharedMemory.DEFAULT_RING_SIZE
-            bridge <- App.BrowserDomBridge.freshBridgeState()
+            bridge <-
+                match inputs with
+                | Some replay -> App.BrowserDomBridge.freshBridgeStateWithReplay replay
+                | None -> App.BrowserDomBridge.freshBridgeState()
             refresh <- None
             disposed <- false
             match this.Initialize html with

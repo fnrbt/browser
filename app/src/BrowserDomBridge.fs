@@ -597,6 +597,8 @@ let mutable private testReportRuntimeBuiltinsRegistered = false
 let timerEntryCount () = lock hostTimerLock (fun () -> hostTimerCount)
 let timerRootCount () = 0
 let mutable private fetchTasks = System.Collections.Generic.Dictionary<int, System.Threading.Tasks.Task<FetchResult>>()
+let mutable private replayFetchTasks = System.Collections.Generic.Dictionary<int, System.Threading.Tasks.Task<App.EngineVmInputs.ResourceResponse> * int>()
+let mutable private readyFetchIds = System.Collections.Concurrent.ConcurrentQueue<int>()
 let mutable private completedFetches = System.Collections.Generic.Queue<FetchResult>()
 let mutable private announcedFetchResponses = System.Collections.Generic.HashSet<int>()
 let mutable private liveFetchBodyChainRefs = System.Collections.Generic.Dictionary<int, int>()
@@ -609,6 +611,8 @@ let private fetchConcurrency = new System.Threading.SemaphoreSlim(8)
 let private maxPendingHostBufferBytes = 64 * 1024 * 1024
 let private hostWaitWake = new System.Threading.AutoResetEvent(false)
 let mutable private hostTimerBaseTimestamp = System.Diagnostics.Stopwatch.GetTimestamp()
+let mutable private replayInputs: App.EngineVmInputs.ReplayInputs option = None
+let mutable private replayClockEpoch = 0L
 let mutable private hostEventLoopBudgetMs = 0L
 type TimerCallbackTraceStats = {
     Enters: int
@@ -643,8 +647,16 @@ let mutable private vmFinishEventImpl : unit -> int64 = fun () -> 0L
 let mutable private vmHasNavigationImpl : unit -> int64 = fun () -> 0L
 
 let private hostNowMs () : int64 =
-    (System.Diagnostics.Stopwatch.GetTimestamp() - hostTimerBaseTimestamp) * 1000L
-    / System.Diagnostics.Stopwatch.Frequency
+    match replayInputs with
+    | Some inputs -> inputs.NowMs - replayClockEpoch
+    | None ->
+        (System.Diagnostics.Stopwatch.GetTimestamp() - hostTimerBaseTimestamp) * 1000L
+        / System.Diagnostics.Stopwatch.Frequency
+
+let private fetchDocumentString (url: string) =
+    match replayInputs with
+    | Some inputs -> System.Text.Encoding.UTF8.GetString((inputs.ReadResource url).Bytes)
+    | None -> Browser.NetworkService.fetchString url
 
 let private microtaskQueueHeadOffset = int Js.Runtime.Context.ContextOffsets.MicrotaskQueueHead
 let private microtaskQueueTailOffset = int Js.Runtime.Context.ContextOffsets.MicrotaskQueueTail
@@ -762,14 +774,15 @@ let private wakeHostWait () : unit =
     with _ -> ()
 
 let private waitHostOrTimeout (milliseconds: int64) : unit =
-    let timeout =
-        if milliseconds < 0L then System.Threading.Timeout.Infinite
-        elif milliseconds > int64 System.Int32.MaxValue then System.Int32.MaxValue
-        else int milliseconds
-    try hostWaitWake.WaitOne(timeout) |> ignore
-    with _ ->
-        if timeout = System.Threading.Timeout.Infinite then ()
-        elif timeout > 0 then System.Threading.Thread.Sleep(timeout)
+    if replayInputs.IsNone then
+        let timeout =
+            if milliseconds < 0L then System.Threading.Timeout.Infinite
+            elif milliseconds > int64 System.Int32.MaxValue then System.Int32.MaxValue
+            else int milliseconds
+        try hostWaitWake.WaitOne(timeout) |> ignore
+        with _ ->
+            if timeout = System.Threading.Timeout.Infinite then ()
+            elif timeout > 0 then System.Threading.Thread.Sleep(timeout)
 
 let private managedTimerWake =
     new System.Threading.Timer(
@@ -781,7 +794,7 @@ let private managedTimerWake =
 let private armManagedTimerWake () : unit =
     let due =
         lock hostTimerLock (fun () ->
-            if hostTimerMinDeadline < 0L then
+            if replayInputs.IsSome || hostTimerMinDeadline < 0L then
                 System.Threading.Timeout.Infinite
             else
                 let remaining = max 0L (hostTimerMinDeadline - hostNowMs())
@@ -851,7 +864,7 @@ let private timerCallbackFetchYieldActiveNoRestore () =
     elif hostNowMs() >= timerCallbackFetchYieldDeadlineMs then
         timerCallbackFetchYieldDeadlineMs <- 0L
         false
-    elif fetchTasks.Count > 0 || completedFetches.Count > 0 then true
+    elif fetchTasks.Count > 0 || replayFetchTasks.Count > 0 || completedFetches.Count > 0 then true
     elif readDeferredTimerMicrotaskHead() <> 0L then true
     else
         timerCallbackFetchYieldDeadlineMs <- 0L
@@ -869,7 +882,7 @@ let private vmTimerFetchYieldActive () =
     elif hostNowMs() >= timerCallbackFetchYieldDeadlineMs then
         timerCallbackFetchYieldDeadlineMs <- 0L
         false
-    elif fetchTasks.Count > 0 || completedFetches.Count > 0 then true
+    elif fetchTasks.Count > 0 || replayFetchTasks.Count > 0 || completedFetches.Count > 0 then true
     else
         timerCallbackFetchYieldDeadlineMs <- 0L
         false
@@ -897,7 +910,7 @@ let private timerCallbackLeaveFromJit (timerId: int64) : int64 =
     timerCallbackLastElapsedMs <- elapsed
     if elapsed >= timerCallbackLongThresholdMs() then
         timerCallbackLongCount <- timerCallbackLongCount + 1
-        if fetchTasks.Count > 0 || completedFetches.Count > 0 then
+        if fetchTasks.Count > 0 || replayFetchTasks.Count > 0 || completedFetches.Count > 0 then
             let yieldWindowMs = timerCallbackFetchYieldWindowMs()
             if yieldWindowMs > 0L then
                 timerCallbackFetchYieldDeadlineMs <- hostNowMs() + yieldWindowMs
@@ -1026,30 +1039,61 @@ let private traceFetchResponseSummary (id: int) (status: int) (message: string) 
             (countKey "url")
             (stringField "title")
 
+let private watchFetchCompletion (id: int) (task: System.Threading.Tasks.Task) =
+    // Capture the owning world's queue; completion may happen after a tab switch.
+    let ready = readyFetchIds
+    task.ContinueWith(
+        System.Action<System.Threading.Tasks.Task>(fun _ ->
+            ready.Enqueue id
+            wakeHostWait()),
+        System.Threading.CancellationToken.None,
+        System.Threading.Tasks.TaskContinuationOptions.ExecuteSynchronously,
+        System.Threading.Tasks.TaskScheduler.Default) |> ignore
+
 let private startFetchRequestFromMessage (id: int) (message: string) : unit =
     let requestBaseUrl = fetchBaseUrl
-    let fetchWork = System.Func<System.Threading.Tasks.Task<FetchResult>>(fun () ->
-        task {
-            do! fetchConcurrency.WaitAsync()
-            try
+    match replayInputs with
+    | Some inputs ->
+        let bodyChain =
+            match Browser.HttpFetch.tryParseAbstractHttpRequestMessage message with
+            | Some request when not (System.String.IsNullOrWhiteSpace request.Url) ->
+                match request.Body with
+                | Some (Browser.HttpFetch.AbstractBufferChainBody chainId) ->
+                    match Browser.SharedMemory.immutableBufferChainSegments chainId with
+                    | Some _ -> chainId
+                    | None -> invalidArg "message" "Invalid abstract HTTP request body buffer"
+                | _ -> 0
+            | _ -> invalidArg "message" "Invalid abstract HTTP request message"
+        try
+            let ready = readyFetchIds
+            let task = inputs.Request(App.EngineVmInputs.Fetch(requestBaseUrl, message), onComplete = (fun () -> ready.Enqueue id))
+            replayFetchTasks.[id] <- (task, bodyChain)
+        with _ ->
+            if bodyChain > 0 then Browser.SharedMemory.releaseImmutableBufferChain bodyChain |> ignore
+            reraise()
+    | None ->
+        let fetchWork = System.Func<System.Threading.Tasks.Task<FetchResult>>(fun () ->
+            task {
+                do! fetchConcurrency.WaitAsync()
                 try
-                    let (status, segments, contentType) =
-                        Browser.NetworkService.fetchByteSegmentsWithAbstractMessageResolved requestBaseUrl message
-                    traceFetchResponseSummary id status message segments contentType
-                    let bodyChainId = createFetchBodyChain segments
-                    if System.Environment.GetEnvironmentVariable("JS_TRACE_FETCH_PRIMITIVES") = "1" then
-                        eprintfn "[fetch-primitive] complete id=%d status=%d chain=%d contentType=%A" id status bodyChainId contentType
-                    return { Id = id; Status = status; BodyChainId = bodyChainId; ContentType = contentType; Error = "" }
-                with ex ->
-                    if System.Environment.GetEnvironmentVariable("JS_TRACE_FETCH_PRIMITIVES") = "1" then
-                        eprintfn "[fetch-primitive] error id=%d message=%s" id ex.Message
-                    return { Id = id; Status = 0; BodyChainId = 0; ContentType = None; Error = ex.Message }
-            finally
-                fetchConcurrency.Release() |> ignore
-        })
-    let task = System.Threading.Tasks.Task.Run<FetchResult>(fetchWork)
-    fetchTasks.[id] <- task
-    task.ContinueWith(System.Action<System.Threading.Tasks.Task<FetchResult>>(fun _ -> wakeHostWait())) |> ignore
+                    try
+                        let (status, segments, contentType) =
+                            Browser.NetworkService.fetchByteSegmentsWithAbstractMessageResolved requestBaseUrl message
+                        traceFetchResponseSummary id status message segments contentType
+                        let bodyChainId = createFetchBodyChain segments
+                        if System.Environment.GetEnvironmentVariable("JS_TRACE_FETCH_PRIMITIVES") = "1" then
+                            eprintfn "[fetch-primitive] complete id=%d status=%d chain=%d contentType=%A" id status bodyChainId contentType
+                        return { Id = id; Status = status; BodyChainId = bodyChainId; ContentType = contentType; Error = "" }
+                    with ex ->
+                        if System.Environment.GetEnvironmentVariable("JS_TRACE_FETCH_PRIMITIVES") = "1" then
+                            eprintfn "[fetch-primitive] error id=%d message=%s" id ex.Message
+                        return { Id = id; Status = 0; BodyChainId = 0; ContentType = None; Error = ex.Message }
+                finally
+                    fetchConcurrency.Release() |> ignore
+            })
+        let task = System.Threading.Tasks.Task.Run<FetchResult>(fetchWork)
+        fetchTasks.[id] <- task
+        watchFetchCompletion id task
     totalFetchesStarted <- totalFetchesStarted + 1
 
 let private fetchMessageChainFromPrimitives (id: int) (chainId: int) : int =
@@ -1246,7 +1290,7 @@ let registerSharedBufferPrimitiveBuiltins (jit: Js.Asm.Jit.JitCompiler) : unit =
                     else
                         let url = text.Substring(0, split)
                         let source = text.Substring(split + 1)
-                        let graph = Js.Compile.ModuleLoader.resolveModulesFromUrl url source Browser.NetworkService.fetchString
+                        let graph = Js.Compile.ModuleLoader.resolveModulesFromUrl url source fetchDocumentString
                         preparedGraphs.Add(chainId, graph)
                         Some chainId)
         (fun token ->
@@ -1855,6 +1899,10 @@ type BridgeTabState = {
     HostTimerMinDeadline: int64
     HostBrowserTaskMinDeadline: int64
     HostTimerBaseTimestamp: int64
+    ReplayInputs: App.EngineVmInputs.ReplayInputs option
+    ReplayClockEpoch: int64
+    ReplayFetchTasks: System.Collections.Generic.Dictionary<int, System.Threading.Tasks.Task<App.EngineVmInputs.ResourceResponse> * int>
+    ReadyFetchIds: System.Collections.Concurrent.ConcurrentQueue<int>
     TimerFetchYieldDeadline: int64
     FetchTasks: System.Collections.Generic.Dictionary<int, System.Threading.Tasks.Task<FetchResult>>
     CompletedFetches: System.Collections.Generic.Queue<FetchResult>
@@ -1885,6 +1933,10 @@ let saveBridgeState () : BridgeTabState = {
     HostTimerMinDeadline = lock hostTimerLock (fun () -> hostTimerMinDeadline)
     HostBrowserTaskMinDeadline = lock hostTimerLock (fun () -> hostBrowserTaskMinDeadline)
     HostTimerBaseTimestamp = hostTimerBaseTimestamp
+    ReplayInputs = replayInputs
+    ReplayClockEpoch = replayClockEpoch
+    ReplayFetchTasks = replayFetchTasks
+    ReadyFetchIds = readyFetchIds
     TimerFetchYieldDeadline = timerCallbackFetchYieldDeadlineMs
     FetchTasks = fetchTasks
     CompletedFetches = completedFetches
@@ -1912,6 +1964,10 @@ let restoreBridgeState (s: BridgeTabState) =
     canvasByCtxBits <- s.CanvasByCtxBits
     canvasFBsByNodeId <- s.CanvasFBsByNodeId
     hostTimerBaseTimestamp <- s.HostTimerBaseTimestamp
+    replayInputs <- s.ReplayInputs
+    replayClockEpoch <- s.ReplayClockEpoch
+    replayFetchTasks <- s.ReplayFetchTasks
+    readyFetchIds <- s.ReadyFetchIds
     timerCallbackFetchYieldDeadlineMs <- s.TimerFetchYieldDeadline
     lock hostTimerLock (fun () ->
         hostTimerCount <- s.HostTimerCount
@@ -1949,6 +2005,10 @@ let freshBridgeState () : BridgeTabState = {
     HostTimerMinDeadline = -1L
     HostBrowserTaskMinDeadline = -1L
     HostTimerBaseTimestamp = System.Diagnostics.Stopwatch.GetTimestamp()
+    ReplayInputs = None
+    ReplayClockEpoch = 0L
+    ReplayFetchTasks = System.Collections.Generic.Dictionary<int, System.Threading.Tasks.Task<App.EngineVmInputs.ResourceResponse> * int>()
+    ReadyFetchIds = System.Collections.Concurrent.ConcurrentQueue<int>()
     TimerFetchYieldDeadline = 0L
     FetchTasks = System.Collections.Generic.Dictionary<int, System.Threading.Tasks.Task<FetchResult>>()
     CompletedFetches = System.Collections.Generic.Queue<FetchResult>()
@@ -1971,12 +2031,24 @@ let freshBridgeState () : BridgeTabState = {
     RtcState = Platform.WebRtcManager.freshState()
 }
 
-let disposeBridgeState (s: BridgeTabState) : unit =
-    for task in s.FetchTasks.Values do
+let freshBridgeStateWithReplay (inputs: App.EngineVmInputs.ReplayInputs) : BridgeTabState =
+    { freshBridgeState() with ReplayInputs = Some inputs; ReplayClockEpoch = inputs.NowMs }
+
+let private releasePendingFetchTasks
+    (tasks: System.Collections.Generic.Dictionary<int, System.Threading.Tasks.Task<FetchResult>>)
+    (recorded: System.Collections.Generic.Dictionary<int, System.Threading.Tasks.Task<App.EngineVmInputs.ResourceResponse> * int>) =
+    for task in tasks.Values do
         task.ContinueWith(System.Action<System.Threading.Tasks.Task<FetchResult>>(fun finished ->
             if finished.Status = System.Threading.Tasks.TaskStatus.RanToCompletion then
                 releaseFetchResultBuffer finished.Result)) |> ignore
-    s.FetchTasks.Clear()
+    tasks.Clear()
+    for _, chainId in recorded.Values do
+        if chainId > 0 then Browser.SharedMemory.releaseImmutableBufferChain chainId |> ignore
+    recorded.Clear()
+
+let disposeBridgeState (s: BridgeTabState) : unit =
+    releasePendingFetchTasks s.FetchTasks s.ReplayFetchTasks
+    s.ReadyFetchIds.Clear()
     let connections =
         lock s.WsConnections (fun () ->
             let values = s.WsConnections.Values |> Seq.toArray
@@ -2277,7 +2349,9 @@ let private installTestReportRuntimeSurface (jit: Js.Asm.Jit.JitCompiler) : unit
 let resetFetches () =
     for result in completedFetches do
         releaseFetchResultBuffer result
-    fetchTasks.Clear()
+    releasePendingFetchTasks fetchTasks replayFetchTasks
+    // Old producers retain the abandoned queue, never the replacement world's queue.
+    readyFetchIds <- System.Collections.Concurrent.ConcurrentQueue<int>()
     completedFetches.Clear()
     announcedFetchResponses.Clear()
     timerCallbackFetchYieldDeadlineMs <- 0L
@@ -2290,24 +2364,41 @@ let resetFetches () =
 
 /// Move completed tasks to the completed queue. Returns true if any completed.
 let checkCompletedFetches () : bool =
-    if fetchTasks.Count = 0 then false
-    else
-    let completed = System.Collections.Generic.List<int>()
-    for kv in fetchTasks |> Seq.toList do
-        if kv.Value.IsCompleted then
-            completed.Add(kv.Key)
-    for id in completed do
-        let task = fetchTasks.[id]
-        fetchTasks.Remove(id) |> ignore
-        if task.IsFaulted then
-            let message = if isNull task.Exception.InnerException then task.Exception.Message else task.Exception.InnerException.Message
-            completedFetches.Enqueue({ Id = id; Status = 0; BodyChainId = 0; ContentType = None; Error = message })
-        else
-            completedFetches.Enqueue(task.Result)
-        totalFetchesCompleted <- totalFetchesCompleted + 1
-    completed.Count > 0
+    let mutable id = 0
+    let mutable changed = false
+    while readyFetchIds.TryDequeue(&id) do
+        match fetchTasks.TryGetValue id with
+        | true, task ->
+            fetchTasks.Remove(id) |> ignore
+            if task.IsFaulted then
+                let message = if isNull task.Exception.InnerException then task.Exception.Message else task.Exception.InnerException.Message
+                completedFetches.Enqueue({ Id = id; Status = 0; BodyChainId = 0; ContentType = None; Error = message })
+            elif task.IsCanceled then
+                completedFetches.Enqueue({ Id = id; Status = 0; BodyChainId = 0; ContentType = None; Error = "Request cancelled" })
+            else
+                completedFetches.Enqueue(task.Result)
+            totalFetchesCompleted <- totalFetchesCompleted + 1
+            changed <- true
+        | _ ->
+            match replayFetchTasks.TryGetValue id with
+            | true, (task, bodyChain) ->
+                replayFetchTasks.Remove(id) |> ignore
+                if bodyChain > 0 then Browser.SharedMemory.releaseImmutableBufferChain bodyChain |> ignore
+                let result =
+                    try
+                        let response = task.GetAwaiter().GetResult()
+                        let segments = if response.Bytes.Length = 0 then [] else [System.ArraySegment<byte>(response.Bytes)]
+                        let chainId = createFetchBodyChain segments
+                        { Id = id; Status = response.Status; BodyChainId = chainId; ContentType = response.ContentType; Error = "" }
+                    with ex ->
+                        { Id = id; Status = 0; BodyChainId = 0; ContentType = None; Error = ex.Message }
+                completedFetches.Enqueue(result)
+                totalFetchesCompleted <- totalFetchesCompleted + 1
+                changed <- true
+            | _ -> ()
+    changed
 
-let hasPendingFetches () = fetchTasks.Count > 0 || completedFetches.Count > 0
+let hasPendingFetches () = fetchTasks.Count > 0 || replayFetchTasks.Count > 0 || completedFetches.Count > 0
 let hasPendingMediaEvents () = not mediaEvents.IsEmpty
 
 let resetTimers () =
@@ -2684,6 +2775,7 @@ let private hasOverdueHostTimer () =
 let private hostAsyncReadyForRuntimeLoop () : bool =
     checkCompletedFetches() |> ignore
     if completedFetches.Count = 0
+       && replayInputs.IsNone
        && fetchTasks.Count > 0
        && (timerCallbackLastElapsedMs >= 50L || hasOverdueHostTimer()) then
         let rawWait = System.Environment.GetEnvironmentVariable("JS_BRIDGE_ASYNC_READY_WAIT_MS")
@@ -2760,6 +2852,7 @@ let sweepAsyncToRing () : bool =
 let hasPendingWork () : bool =
     timerEntryCount() > 0
     || fetchTasks.Count > 0
+    || replayFetchTasks.Count > 0
     || completedFetches.Count > 0
     || not wsEvents.IsEmpty
     || not mediaEvents.IsEmpty
@@ -2793,7 +2886,7 @@ let pendingWorkSummary () : string =
     sprintf "timers=%d%s fetch=%d/%d/%d/%d wsEvents=%b mediaEvents=%b"
         (timerEntryCount())
         timerDetails
-        fetchTasks.Count
+        (fetchTasks.Count + replayFetchTasks.Count)
         completedFetches.Count
         totalFetchesStarted
         totalFetchesCompleted
@@ -4158,7 +4251,7 @@ let private runQueuedDynamicScript (region: Browser.SharedMemory.SharedRegion) (
                         if String.IsNullOrWhiteSpace src then
                             Browser.MutableDomService.getTextContent node
                         else
-                            Browser.NetworkService.fetchString fetchSrc
+                            fetchDocumentString fetchSrc
                     try
                         if not (String.IsNullOrWhiteSpace scriptText) then
                             traceModernDom (sprintf "dynamic script run handle=%d src=%s fetch=%s len=%d" scriptHandle (if src = "" then "<inline>" else src) (if fetchSrc = "" then "<inline>" else fetchSrc) scriptText.Length)
@@ -4950,7 +5043,7 @@ let installVmBrowserRuntime (region: Browser.SharedMemory.SharedRegion) =
     installFetchQuoteLangRuntimeGlobals jit
     installWebSocketQuoteLangRuntimeGlobals jit
     installWebRtcQuoteLangRuntimeGlobals jit
-    Js.Compile.Compile.dynamicImportFetcher <- Some Browser.NetworkService.fetchString
+    Js.Compile.Compile.dynamicImportFetcher <- Some fetchDocumentString
     Js.Compile.BaselineV4.invalidateAllICSlots()
 
 let installModernDomCore
@@ -5006,7 +5099,7 @@ let installModernDomCoreForTest (root: Browser.MutableDom.DomNode) : PageJsBridg
 /// SharedMemory (async mutations) + host-side id lookup (sync query).
 /// A fetcher for module resolution in browser context
 let private moduleFetcher (url: string) : string =
-    Browser.NetworkService.fetchString url
+    fetchDocumentString url
 
 let private envInt64 (name: string) (defaultValue: int64) =
     match System.Environment.GetEnvironmentVariable(name) with

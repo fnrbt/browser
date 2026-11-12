@@ -17,14 +17,19 @@ type MediaResource =
 let mutable private nextMediaId = 0
 
 
-type Session() =
+type Session(?inputs: App.EngineVmInputs.ReplayInputs) =
     let images = Dictionary<int, Framebuffer>()
     let imageUrls = Dictionary<string, int>(StringComparer.Ordinal)
     let scriptFetches = Dictionary<string, Threading.Tasks.Task<byte[] * string>>(StringComparer.Ordinal)
+    let replayScriptFetches = Dictionary<string, Threading.Tasks.Task<App.EngineVmInputs.ResourceResponse>>(StringComparer.Ordinal)
+    let replayImages = Dictionary<string, Result<Framebuffer, string>>(StringComparer.Ordinal)
     let media = Dictionary<int, MediaResource>()
     member _.Images = images
     member _.ImageUrls = imageUrls
     member _.ScriptFetches = scriptFetches
+    member _.Inputs = inputs
+    member _.ReplayScriptFetches = replayScriptFetches
+    member _.ReplayImages = replayImages
     member _.Media = media
     member _.GetMedia(id: int) =
         match media.TryGetValue id with
@@ -36,8 +41,11 @@ type Session() =
         | _ -> failwithf "VM image handle %d does not belong to this document" handle
     interface IDisposable with
         member _.Dispose() =
+            inputs |> Option.iter (fun controller -> controller.CancelPending())
             imageUrls.Clear()
             scriptFetches.Clear()
+            replayScriptFetches.Clear()
+            replayImages.Clear()
             for resource in media.Values do App.BrowserDomBridge.releaseVmMediaResource resource.DecoderSession
             media.Clear()
             images.Clear()
@@ -60,7 +68,10 @@ let private makeChain (bytes: byte[]) =
     if bytes.Length = 0 then 0
     else
         let segment = Buffers.createOwnedImmutableBuffer bytes
-        Buffers.createImmutableBufferChain [segment]
+        try Buffers.createImmutableBufferChain [segment]
+        with _ ->
+            Buffers.releaseImmutableBuffer segment |> ignore
+            reraise()
 
 let private fetchChain (url: string) =
     let segments, _, effectiveUrl = Browser.NetworkService.fetchByteSegmentsWithEffectiveUrl url
@@ -73,6 +84,15 @@ let private fetchChain (url: string) =
     with _ ->
         for id in ids do Buffers.releaseImmutableBuffer id |> ignore
         reraise()
+
+let private loadReplayImage (owner: Session) (inputs: App.EngineVmInputs.ReplayInputs) url =
+    match owner.ReplayImages.TryGetValue url with
+    | true, result -> result
+    | _ ->
+        let response = inputs.ReadResource url
+        let result = Platform.ImageDecode.decodeBytesToFramebuffer response.Bytes
+        owner.ReplayImages.[url] <- result
+        result
 
 let private fontSpec (reader: Wire.Reader) =
     let count = Wire.readInt reader
@@ -119,7 +139,12 @@ let private query (requestChain: int) : int =
             text (Browser.UrlService.resolve baseUrl reference)
         | 2 ->
             let url = Wire.readString reader
-            let bodyChain, effectiveUrl = fetchChain url
+            let bodyChain, effectiveUrl =
+                match (session()).Inputs with
+                | Some inputs ->
+                    let response = inputs.ReadResource url
+                    makeChain response.Bytes, response.EffectiveUrl
+                | None -> fetchChain url
             writer.Byte 10
             Wire.writeInt writer bodyChain
             Wire.writeString writer effectiveUrl
@@ -163,10 +188,14 @@ let private query (requestChain: int) : int =
                 Wire.writeBool writer shaped.SyntheticBold
         | 7 ->
             let url = Wire.readString reader
-            match Browser.ImageLoader.loadImage url with
+            let owner = session()
+            let result =
+                match owner.Inputs with
+                | Some inputs -> loadReplayImage owner inputs url
+                | None -> Browser.ImageLoader.loadImage url
+            match result with
             | Error reason -> failure reason
             | Ok framebuffer ->
-                let owner = session()
                 let handle =
                     match owner.ImageUrls.TryGetValue url with
                     | true, id ->
@@ -184,24 +213,37 @@ let private query (requestChain: int) : int =
                 Wire.writeInt writer framebuffer.H
         | 8 ->
             let url = Wire.readString reader
-            match Browser.ImageLoader.getImageSizeForLayout url with
-            | Some (width, height) ->
-                writer.Byte 8
-                Wire.writeInt writer width
-                Wire.writeInt writer height
-            | None ->
-                match Browser.ImageLoader.loadImage url with
+            let owner = session()
+            match owner.Inputs with
+            | Some inputs ->
+                match loadReplayImage owner inputs url with
                 | Ok framebuffer ->
                     writer.Byte 8
                     Wire.writeInt writer framebuffer.W
                     Wire.writeInt writer framebuffer.H
                 | Error reason -> failure reason
+            | None ->
+                match Browser.ImageLoader.getImageSizeForLayout url with
+                | Some (width, height) ->
+                    writer.Byte 8
+                    Wire.writeInt writer width
+                    Wire.writeInt writer height
+                | None ->
+                    match Browser.ImageLoader.loadImage url with
+                    | Ok framebuffer ->
+                        writer.Byte 8
+                        Wire.writeInt writer framebuffer.W
+                        Wire.writeInt writer framebuffer.H
+                    | Error reason -> failure reason
         | 9 ->
             let url = Wire.readString reader
             let family = Wire.readString reader
             let weight = Wire.readInt reader
             let italic = Wire.readBool reader
-            let bytes, _ = Browser.NetworkService.fetchBytesWithContentType url
+            let bytes =
+                match (session()).Inputs with
+                | Some inputs -> (inputs.ReadResource url).Bytes
+                | None -> Browser.NetworkService.fetchBytesWithContentType url |> fst
             Browser.FontCache.registerWebFont family weight italic bytes
             success()
         | 10 ->
@@ -257,20 +299,39 @@ let private query (requestChain: int) : int =
         | 15 ->
             let url = Wire.readString reader
             let owner = session()
-            let task =
-                match owner.ScriptFetches.TryGetValue url with
-                | true, task -> task
-                | _ ->
+            let ready =
+                match owner.Inputs with
+                | Some inputs ->
                     let task =
-                        Threading.Tasks.Task.Run<byte[] * string>(fun () ->
-                            let bytes, _, effectiveUrl = Browser.NetworkService.fetchBytesWithContentTypeAndEffectiveUrl url
-                            bytes, effectiveUrl)
-                    owner.ScriptFetches.[url] <- task
-                    task
-            if not task.IsCompleted then writer.Byte 12
-            else
-                owner.ScriptFetches.Remove url |> ignore
-                let bytes, effectiveUrl = task.GetAwaiter().GetResult()
+                        match owner.ReplayScriptFetches.TryGetValue url with
+                        | true, task -> task
+                        | _ ->
+                            let task = inputs.Request(App.EngineVmInputs.Url url)
+                            owner.ReplayScriptFetches.[url] <- task
+                            task
+                    if not task.IsCompleted then None
+                    else
+                        owner.ReplayScriptFetches.Remove url |> ignore
+                        let response = task.GetAwaiter().GetResult()
+                        Some (response.Bytes, response.EffectiveUrl)
+                | None ->
+                    let task =
+                        match owner.ScriptFetches.TryGetValue url with
+                        | true, task -> task
+                        | _ ->
+                            let task =
+                                Threading.Tasks.Task.Run<byte[] * string>(fun () ->
+                                    let bytes, _, effectiveUrl = Browser.NetworkService.fetchBytesWithContentTypeAndEffectiveUrl url
+                                    bytes, effectiveUrl)
+                            owner.ScriptFetches.[url] <- task
+                            task
+                    if not task.IsCompleted then None
+                    else
+                        owner.ScriptFetches.Remove url |> ignore
+                        Some (task.GetAwaiter().GetResult())
+            match ready with
+            | None -> writer.Byte 12
+            | Some (bytes, effectiveUrl) ->
                 writer.Byte 10
                 Wire.writeInt writer (makeChain bytes)
                 Wire.writeString writer effectiveUrl

@@ -7436,7 +7436,7 @@ let private testFetchAsyncBodySurface () =
         try {
         var step = 'start';
         var statusValue = '', textValue = '', bodyUsedValue = '', cloneJsonValue = '', errorValue = 'undefined', missingValue = '', fetchStateVisible = '';
-        var left = 6;
+        var left = 3;
         function finishOne() {
           left = left - 1;
           if (left > 0) return;
@@ -7637,7 +7637,7 @@ let private testFetchRelativeUrlResolutionSurfaceOnly () =
         let html = ("""<html><body><script>
         try {
         var step = 'start';
-        var left = 9;
+        var left = 3;
         var seen = [];
         function finish(name, value) {
           seen.push(name + '=' + value);
@@ -7919,21 +7919,21 @@ let private testFetchHostChainDecodeSurfaceOnly () =
           return resp.arrayBuffer();
         }).then(function(buf) {
           check('arrayBuffer', new TextDecoder().decode(buf), buf.byteLength > 80, 'bytes=' + buf.byteLength);
-        }, fail('arrayBuffer', 'fetch'));
+        }).catch(fail('arrayBuffer', 'fetch'));
         step = 'typed-view';
         fetch('__PLAYER_URL__').then(function(resp) {
           return resp.arrayBuffer();
         }).then(function(buf) {
           var view = new Uint8Array(buf);
           check('typedView', new TextDecoder().decode(view), view instanceof Uint8Array && view.byteLength === buf.byteLength, 'view=' + view.byteLength + ',inst=' + (view instanceof Uint8Array));
-        }, fail('typedView', 'fetch'));
+        }).catch(fail('typedView', 'fetch'));
         step = 'stream';
         fetch('__PLAYER_URL__').then(function(resp) {
           return resp.body.getReader().read();
         }).then(function(first) {
           var value = first.value || new Uint8Array(0);
           check('stream', new TextDecoder().decode(value), !first.done && value instanceof Uint8Array && value.byteLength > 80, 'done=' + first.done + ',view=' + value.byteLength + ',inst=' + (value instanceof Uint8Array));
-        }, fail('stream', 'fetch'));
+        }).catch(fail('stream', 'fetch'));
         step = 'array-buffer-index';
         fetch('__PLAYER_URL__').then(function(resp) {
           return resp.arrayBuffer();
@@ -7987,7 +7987,7 @@ let private testFetchHostChainDecodeSurfaceOnly () =
           var last = view.length > 0 ? view[view.length - 1] : -1;
           var internalsHidden = !('__arrayBufferData' in buf) && !('__arrayBufferHostChainId' in buf) && !('__arrayBufferToStringTag' in buf);
           check('responseBlobArrayBuffer', new TextDecoder().decode(buf), internalsHidden && view[0] === 123 && view[1] === 34 && last === 125, 'bytes=' + buf.byteLength + ',hidden=' + internalsHidden + ',first=' + view[0] + ',second=' + view[1] + ',last=' + last);
-        }, fail('responseBlobArrayBuffer', 'fetch'));
+        }).catch(fail('responseBlobArrayBuffer', 'fetch'));
         } catch (e) {
           __browserTestReport(1260, false, 'step=' + step + ' error=' + (e && e.name) + ':' + (e && e.message));
         }

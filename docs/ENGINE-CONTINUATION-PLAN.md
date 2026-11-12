@@ -995,7 +995,8 @@ callback failures, actual input/rendering, navigation cancellation and world iso
 then repeats the sequence from fresh worlds. This is explicit input replay, not general
 capture of JavaScript entropy, WebSockets or media.
 
-App and typed-compiler builds pass. Production-image replay remains unverified.
+App and typed-compiler builds pass. Production-image replay and native-clock lifecycle
+checks now pass normally and with `JS_GC_STRESS=16384 JS_GC_POISON=2 JS_GC_VERIFY=1`.
 The native network suite exposed two incorrect test completion counters (six/nine
 expected completions for three actual tasks); those are repaired. Its sole remaining
 failure is the absent `TextDecoder`: a diagnostic confirmed that it is undefined while
@@ -1033,6 +1034,18 @@ result and both failing outputs also match the baseline below. The production
 image build succeeded in 759 seconds at the original 1.25 GiB managed ceiling
 inside the unchanged 2 GiB scope: 18 thunks, 66738388 bytes, .NET oracle match
 (10 operations). Production replay/lifecycle verification has resumed.
+The normal/stressed replay and lifecycle sequence completed successfully in 371 seconds.
+A fresh 4 MiB image build then failed after 448 seconds in
+`HighLangOptimize.freeVars`: `ConditionalWeakTable.Container.Resize` exhausted the
+managed ceiling while optimizing the second engine entry. No small-heap replay ran on
+that attempt. The memoization cache now clears at each optimizer pass exit (including
+exceptions), releasing table capacity and analyses of input IR still retained by callers.
+All 174 FCS output hashes remain identical. The subsequent 4 MiB image build, .NET
+oracle self-test, stressed replay and stressed lifecycle checks pass (580 seconds
+combined), under the unchanged 1.25 GiB managed / 2 GiB total / no-swap limits.
+The default-heap image was then refreshed with the same compiler repair; its .NET
+oracle self-test and production replay pass too (458 seconds combined). Both current
+heap configurations have usable images. Diagnostic scripts have been removed.
 The output-hash harness now saves a private image during its cold runtime leg and
 loads it for each HL case reset, rather than recompiling the runtime for every case.
 The pre-change capture completed in 289 seconds: 29 runtime, 2404 HL and 174 FCS

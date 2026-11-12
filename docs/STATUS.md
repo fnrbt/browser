@@ -34,8 +34,8 @@ Integration also exposed raw getter functions escaping dynamic-map reads. The ru
 and cache repair passes six Node-matched cases on baseline, HL and stressed baseline;
 12 focused HL cases pass after removing six obsolete xfail marks. Other HL limitations
 remain; this is not a claim about a full conformance run or default-engine readiness.
-Recorded clock/resource/input replay of that driver is implemented but not yet verified
-against a rebuilt production image. App and typed-compiler builds pass. Native network
+Recorded clock/resource/input replay passes against a rebuilt production image, normally
+and with GC stress, trap-mode poisoning and heap verification. App and typed-compiler builds pass. Native network
 checks have one remaining failure: missing `TextDecoder`; two broken completion counters
 are repaired, and decoder failures now report rather than timing out. The prior production
 lifecycle proof uses the native clock and real local resources, not deterministic replay.
@@ -45,7 +45,12 @@ map is now cleared at invalidation; focused checkpoint checks pass. Compiler-mem
 repairs have unblocked the production image under the unchanged 2 GiB/no-swap cap
 (1.25 GiB managed): immediate internal fixups and shorter compiler-phase lifetimes.
 The complete test-cps runner passes and all 2607 before/after code hashes match.
-The rebuilt 18-thunk image matches the .NET oracle; full replay checks are running.
+The rebuilt 18-thunk image matches the .NET oracle; replay and native-clock lifecycle
+checks pass normally and with `JS_GC_STRESS=16384 JS_GC_POISON=2 JS_GC_VERIFY=1`.
+The separate 4 MiB image producer initially exhausted managed memory in the F# optimizer's
+free-variable cache. Releasing that cache at pass exit preserves all 174 FCS output hashes
+and unblocks the small-heap image: its .NET oracle, stressed replay and lifecycle checks pass.
+The memory cap remains unchanged. Earlier compiler memory repairs are committed as `6481b316`.
 The full HL hash capture has two pre-existing property-key coercion failures, unchanged
 by the memory repairs (435 pass / 449 xfail / 2 fail / 5 skipped); see the continuation plan.
 Interactive performance measurements and process containment follow verified replay.

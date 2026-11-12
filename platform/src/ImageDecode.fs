@@ -41,16 +41,8 @@ let private describe (e: DecodeError) =
     | LimitExceeded what -> sprintf "image too large: %s" what
     | InternalError what -> sprintf "image decoder error: %s" what
 
-/// Decode a file. `fit`: 0=fill 1=contain 2=cover 3=none 4=scale_down. The decoder never
-/// enlarges: fill, contain and scale_down bound the image by the target box (aspect kept),
-/// cover bounds it so that it still covers the box, none decodes at intrinsic size.
-let private decodeFile (path: string) (targetW: int) (targetH: int) (fit: byte) : Result<Framebuffer, string> =
-    let data =
-        try Ok (File.ReadAllBytes path)
-        with ex -> Error (sprintf "failed to read file: %s" ex.Message)
-    match data with
-    | Error e -> Error e
-    | Ok data ->
+/// Decode recorded bytes with the same size and format handling as file decoding.
+let private decodeBytes (data: byte[]) (targetW: int) (targetH: int) (fit: byte) : Result<Framebuffer, string> =
     let maxW, maxH =
         match fit with
         | 3uy -> 0, 0
@@ -73,6 +65,16 @@ let private decodeFile (path: string) (targetW: int) (targetH: int) (fit: byte) 
         let b = img.Frames.[0].Bitmap
         Ok (Framebuffer.ofArray b.Pixels b.Width b.Height)
     | Error e -> Error (describe e)
+
+/// Decode bytes synchronously without using the process-wide URL cache.
+let decodeBytesToFramebuffer (data: byte[]) : Result<Framebuffer, string> =
+    decodeBytes data 4096 4096 4uy
+
+/// Decode a file. `fit`: 0=fill 1=contain 2=cover 3=none 4=scale_down.
+let private decodeFile (path: string) (targetW: int) (targetH: int) (fit: byte) : Result<Framebuffer, string> =
+    match (try Ok (File.ReadAllBytes path) with ex -> Error (sprintf "failed to read file: %s" ex.Message)) with
+    | Error e -> Error e
+    | Ok data -> decodeBytes data targetW targetH fit
 
 let private worker () =
     for req in queue.GetConsumingEnumerable() do

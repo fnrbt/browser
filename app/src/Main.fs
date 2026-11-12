@@ -94,6 +94,8 @@ let main argv =
         if App.Sim.JsRuntimeTests.runWorldCheckpointOnly() then 0 else 1
     elif argv.Length > 0 && argv.[0] = "--engine-vm-lifecycle-test" then
         if App.Sim.EngineVmTests.run() then 0 else 1
+    elif argv.Length > 0 && argv.[0] = "--engine-vm-replay-test" then
+        if App.Sim.EngineVmTests.runReplay() then 0 else 1
     elif argv.Length > 0 && argv.[0] = "--call-convention-test" then
         let result = Js.Program.runCallConventionSelfTestForTesting()
         printfn "%s" result

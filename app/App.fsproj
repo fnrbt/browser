@@ -27,6 +27,7 @@
     <Compile Include="src/ControlServer.fs" />
     <!-- DOM batched-boundary command ring (P1) -->
     <Compile Include="src/DomCommandRing.fs" />
+    <Compile Include="src/EngineVmInputs.fs" />
     <!-- Browser DOM/JS bridge -->
     <Compile Include="src/BrowserDomBridge.fs" />
     <!-- VM host query and persistent document API precede browser shell consumers. -->
