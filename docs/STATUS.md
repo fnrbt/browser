@@ -50,8 +50,9 @@ Gate safety repairs are committed in `2892d5e6`: GC runs reuse heavy.sh instead 
 and the oracle build uses `-m:1`. Evidence and next steps are in `docs/ENGINE-CONTINUATION-PLAN.md`,
 "Typed-array reads and configurable deletion repair".
 
-Static-document VM continuation (`4e2d1ccc` plus generic-call repair `fc2100e2`) is verified in
-candidate `1190da55`. It is not the default engine. `--engine=vm` retains each script-free document's DOM/styles/layout in its own
+Static-document VM continuation (`4e2d1ccc` plus generic-call repair `fc2100e2`) was verified in
+candidate `1190da55` and merged as `13d5f68e`. It is not the default engine.
+`--engine=vm` retains each script-free document's DOM/styles/layout in its own
 checkpointed VM world, with byte/scalar host queries and numeric decoded-image handles. Scripts,
 `srcdoc` and unusable images take explicit .NET fallback; no JS-in-VM DOM driver is claimed.
 Production image build/self-test, focused FCS regressions, CPS, both JS conformance tiers,
