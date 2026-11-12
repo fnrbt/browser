@@ -174,6 +174,49 @@ let run () =
                     check "another document keeps its own world" "clicked" (frame()).Title
                 finally timerDoc.Dispose()
             finally scripted.Dispose()
+            let scriptTurns = openDocument """<!doctype html><html><head><title>pending</title></head><body>
+                <script>
+                    window.turnOrder = ['first'];
+                    queueMicrotask(function(){turnOrder.push('job');});
+                    setTimeout(function(){turnOrder.push('timer');document.title=turnOrder.join('|');},0);
+                </script>
+                <script>turnOrder.push('second');document.title=turnOrder.join('|');</script>
+                </body></html>"""
+            try
+                check "initial parser drive checkpoints scripts without running page timers"
+                    "first|job|second" (scriptTurns.Tick(400.0, 300.0, 1.0, 0.0, 0.0)).Title
+                scriptTurns.Pump()
+                check "ordinary document drive runs the pending page timer"
+                    "first|job|second|timer" (scriptTurns.Tick(400.0, 300.0, 1.0, 0.0, 0.0)).Title
+            finally scriptTurns.Dispose()
+            let failedTurn = openDocument """<!doctype html><html><head><title>pending</title></head><body>
+                <script>
+                    window.failedTurnJob = false;
+                    queueMicrotask(function(){window.failedTurnJob=true;});
+                    throw {message:'top-level failure'};
+                </script>
+                <script>document.title=window.failedTurnJob?'continued-after-job':'missing-job';</script>
+                </body></html>"""
+            try
+                check "throwing top-level script checkpoints before the next parser script"
+                    "continued-after-job" (failedTurn.Tick(400.0, 300.0, 1.0, 0.0, 0.0)).Title
+            finally failedTurn.Dispose()
+            let timerFailure = openDocument """<!doctype html><html><head><title>pending</title></head><body>
+                <script>
+                    var timerError = {message:'timer failure'};
+                    window.timerErrorSeen = false;
+                    window.reportError = function(error) { window.timerErrorSeen = error === timerError; };
+                    setTimeout(function(){throw timerError;}, 0);
+                    setTimeout(function(){
+                        document.title = window.timerErrorSeen ? 'timer-recovered' : 'timer-unreported';
+                    }, 0);
+                </script></body></html>"""
+            try
+                timerFailure.Pump()
+                timerFailure.Pump()
+                check "throwing VM timer reports its original error and leaves later turns runnable"
+                    "timer-recovered" (timerFailure.Tick(400.0, 300.0, 1.0, 0.0, 0.0)).Title
+            finally timerFailure.Dispose()
             let keyMutation = openDocument """<!doctype html><html><body>
                 <div id="keyboard-panel" style="width:60px;height:40px;background:#112233"></div>
                 <script>
@@ -298,6 +341,62 @@ let run () =
                     check "external parser barrier, document.write insertion and defer order"
                         "blocking,write,body,defer|interactive" title
                 finally parserDocument.Dispose()
+                System.IO.File.WriteAllText(System.IO.Path.Combine(scriptsDirectory.FullName, "dep.mjs"),
+                    "window.moduleOrder.push('dependency'); export const answer = 41;")
+                System.IO.File.WriteAllText(System.IO.Path.Combine(scriptsDirectory.FullName, "entry.mjs"),
+                    "import {answer} from './dep.mjs'; window.moduleOrder.push('module:'+answer); queueMicrotask(function(){moduleOrder.push('job');document.title=moduleOrder.join('|');});")
+                let moduleHtml = """<!doctype html><html><head><title>waiting</title></head><body>
+                    <script>window.moduleOrder=['classic'];</script>
+                    <script type="module" src="entry.mjs"></script>
+                    <script>moduleOrder.push('body');</script></body></html>"""
+                let moduleDocument =
+                    match App.EngineVm.tryOpenDocument(url, moduleHtml) with
+                    | Ok document -> document
+                    | Error reason -> failwith reason
+                try
+                    let timeout = System.Diagnostics.Stopwatch.StartNew()
+                    let mutable title = "waiting"
+                    while title = "waiting" && timeout.ElapsedMilliseconds < 30000L do
+                        moduleDocument.Pump()
+                        title <- (moduleDocument.Tick(400.0, 300.0, 1.0, 0.0, 0.0)).Title
+                        if title = "waiting" then System.Threading.Thread.Sleep 1
+                    check "compiled module graph follows parser scripts and checkpoints its jobs"
+                        "classic|body|dependency|module:41|job" title
+                finally moduleDocument.Dispose()
+                for directory, content in [ "", "original"; "history", "history"; "base", "base" ] do
+                    let path = System.IO.Path.Combine(scriptsDirectory.FullName, directory)
+                    System.IO.Directory.CreateDirectory(path) |> ignore
+                    System.IO.File.WriteAllText(System.IO.Path.Combine(path, "payload.txt"), content)
+                let fetchHtml = """<!doctype html><html><head><title>waiting</title></head><body><script>
+                    var results = [], completed = 0;
+                    function receive(index, text) {
+                        results[index] = text;
+                        if (++completed === 2) document.title = results.join('|');
+                    }
+                    function failure(error) { document.title = 'fetch-failed:' + error; }
+                    history.pushState({}, '', 'history/page.html');
+                    fetch('payload.txt').then(function(response){return response.text();})
+                        .then(function(text){receive(0, text);}, failure);
+                    var base = document.createElement('base');
+                    base.setAttribute('href', '../base/');
+                    document.head.appendChild(base);
+                    fetch('payload.txt').then(function(response){return response.text();})
+                        .then(function(text){receive(1, text);}, failure);
+                    </script></body></html>"""
+                let fetchDocument =
+                    match App.EngineVm.tryOpenDocument(url, fetchHtml) with
+                    | Ok document -> document
+                    | Error reason -> failwith reason
+                try
+                    let timeout = System.Diagnostics.Stopwatch.StartNew()
+                    let mutable title = "waiting"
+                    while title = "waiting" && timeout.ElapsedMilliseconds < 30000L do
+                        fetchDocument.Pump()
+                        title <- (fetchDocument.Tick(400.0, 300.0, 1.0, 0.0, 0.0)).Title
+                        if title = "waiting" then System.Threading.Thread.Sleep 1
+                    check "relative fetch captures VM history and base changes in the same script turn"
+                        "history|base" title
+                finally fetchDocument.Dispose()
             finally System.IO.Directory.Delete(scriptsDirectory.FullName, true)
             let javascriptUrl = openDocument """<!doctype html><html><head><title>before</title></head><body>
                 <a href="javascript:document.title%3D%27ran%27%3Bvoid%200"
@@ -333,6 +432,23 @@ let run () =
                 check "VM navigation is queued outside the JIT"
                     [App.BrowserDomBridge.VmNavigate(1, "/next")] (windowDoc.TakeWindowCommands())
             finally windowDoc.Dispose()
+            let historyDoc = openDocument """<!doctype html><html><head><title>pending</title></head><body>
+                <button style="display:block;width:200px;height:40px" onclick="document.title=location.href+'|'+document.URL+'|'+innerWidth+'x'+innerHeight">read state</button>
+                <script>history.pushState(null,'','/changed?x=1#part');</script></body></html>"""
+            try
+                historyDoc.Tick(320.0, 240.0, 1.0, 0.0, 0.0) |> ignore
+                historyDoc.Input(Browser.VmWire.PointerDown(20.0, 20.0)) |> ignore
+                historyDoc.Input(Browser.VmWire.PointerUp(20.0, 20.0)) |> ignore
+                check "history URL and resized viewport are authoritative in the VM world"
+                    "https://example.invalid/changed?x=1#part|https://example.invalid/changed?x=1#part|320x240"
+                    (historyDoc.Tick(320.0, 240.0, 1.0, 0.0, 0.0)).Title
+                historyDoc.NavigateJavascript "javascript:document.title%3D%27checkpoint-only%27%3BsetTimeout(function()%7Bdocument.title%3D%27later-timer%27%7D%2C0)%3Bvoid%200"
+                check "non-replacing javascript URL does not run ordinary timers"
+                    "checkpoint-only" (historyDoc.Tick(320.0, 240.0, 1.0, 0.0, 0.0)).Title
+                historyDoc.Pump()
+                check "javascript URL timer waits for an ordinary drive"
+                    "later-timer" (historyDoc.Tick(320.0, 240.0, 1.0, 0.0, 0.0)).Title
+            finally historyDoc.Dispose()
             printfn "CASE engine-vm: open inert content"
             let inert = openDocument "<!doctype html><title>inert</title><template><script>document.title='template-ran'</script></template><script type='application/json'>document.title='data-ran'</script><p>inert</p>"
             try

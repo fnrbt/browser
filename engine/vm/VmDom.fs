@@ -10,7 +10,11 @@ type Context = {
     CurrentScript: unit -> DomNode option
     ReadyState: unit -> string
     Write: string -> unit
-    UrlChanged: string -> unit
+    UrlChanged: string -> string
+    LocationComponent: int -> string
+    ViewportWidth: unit -> int
+    ViewportHeight: unit -> int
+    MatchMedia: string -> bool
     ResolveUrl: string -> string
     Invalidate: DomNode -> unit
     Layout: DomNode -> float * float * float * float
@@ -446,9 +450,11 @@ let createOperations (ctx: Context) : JsValue =
             JsInterop.typeError<unit> "Cannot write to an inert parsed document"
         ctx.Write (str args 1)
         doneValue ())
-    add "historyUrlChanged" 1 (fun args ->
-        ctx.UrlChanged (str args 0)
-        doneValue ())
+    add "historyUrlChanged" 1 (fun args -> JsInterop.ofString (ctx.UrlChanged (str args 0)))
+    add "locationComponent" 1 (fun args -> JsInterop.ofString (ctx.LocationComponent (JsInterop.toInt (arg args 0))))
+    add "viewportWidth" 0 (fun _ -> JsInterop.ofInt (ctx.ViewportWidth ()))
+    add "viewportHeight" 0 (fun _ -> JsInterop.ofInt (ctx.ViewportHeight ()))
+    add "matchMedia" 1 (fun args -> JsInterop.ofBoolean (ctx.MatchMedia (str args 0)))
     add "resolveUrl" 1 (fun args -> JsInterop.ofString (ctx.ResolveUrl (str args 0)))
     add "imageState" 1 (fun args -> JsInterop.ofNumber (float (ctx.ImageState (element ctx args 0))))
     add "scriptReadyState" 1 (fun args -> JsInterop.ofString (ctx.ScriptReadyState (element ctx args 0)))

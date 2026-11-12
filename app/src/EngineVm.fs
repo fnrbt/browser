@@ -249,7 +249,7 @@ type Document private (initialUrl: string, initialWidth: float, initialHeight: f
         App.EngineVmHost.withSession owner.Session (fun () ->
             Browser.SharedMemory.setEngineInput (bytes.ToArray())
             let chain =
-                try Js.Compile.Compile.runWithHeapNamed documentDispatchLabel thunk
+                try Js.Compile.Compile.runWithHeapNamedWithoutCheckpoint documentDispatchLabel thunk
                 finally Browser.SharedMemory.setEngineInput [||]
             if chain <= 0L || chain > int64 Int32.MaxValue then
                 failwithf "VM document entry returned invalid chain %d" chain
@@ -301,9 +301,8 @@ type Document private (initialUrl: string, initialWidth: float, initialHeight: f
         | Ok refreshDirective ->
             try
                 App.EngineVmHost.withSession session (fun () ->
-                    App.BrowserDomBridge.installVmBrowserRuntime region url (width / scale) (height / scale))
+                    App.BrowserDomBridge.installVmBrowserRuntime region)
                 this.RequestUnit 5
-                this.PumpScripts()
             with _ ->
                 this.Dispose()
                 reraise()
@@ -332,45 +331,9 @@ type Document private (initialUrl: string, initialWidth: float, initialHeight: f
         | Ok () -> ()
         | Error (_, why) -> failwithf "VM document request %d failed: %s" tag why
 
-    member private _.PumpScripts() =
-        let mutable running = true
-        while running && not (App.BrowserDomBridge.vmWindowHasNavigation()) do
-            let response = Document.Call(this, fun w -> w.Byte 6)
-            let action =
-                match Document.ReadEnvelope(this, response, fun r ->
-                    let kind = r.Byte()
-                    if kind = 1 || kind = 2 then
-                        kind, Browser.VmWire.readString r, Browser.VmWire.readString r
-                    else kind, "", "") with
-                | Ok value -> value
-                | Error (_, why) -> failwithf "VM document parser failed: %s" why
-            match action with
-            | kind, source, url when kind = 1 || kind = 2 ->
-                let mutable succeeded = false
-                try
-                    try
-                        App.EngineVmHost.withSession session (fun () ->
-                            if kind = 2 then
-                                let modules = Js.Compile.ModuleLoader.resolveModulesFromUrl url source Browser.NetworkService.fetchString
-                                Js.Program.runModuleGraphForEffects modules
-                            else Js.Program.runPageScriptForEffects source)
-                        succeeded <- true
-                    with ex -> eprintfn "[engine-vm] script %s failed: %O" url ex
-                finally
-                    let finished = Document.Call(this, fun w ->
-                        w.Byte 7
-                        Browser.VmWire.writeBool w succeeded)
-                    match Document.ReadEnvelope(this, finished, fun _ -> ()) with
-                    | Ok () -> ()
-                    | Error (_, why) -> failwithf "VM script completion failed: %s" why
-            | (0 | 3), _, _ -> running <- false
-            | kind, _, _ -> failwithf "Unknown VM parser action %d" kind
 
     member _.Pump() =
-        Document.Activate this
-        App.EngineVmHost.withSession session (fun () -> App.BrowserDomBridge.runVmTick())
-        this.RequestUnit 8
-        this.PumpScripts()
+        this.RequestUnit 6
 
     member _.TakeWindowCommands() =
         Document.Activate this
@@ -379,7 +342,6 @@ type Document private (initialUrl: string, initialWidth: float, initialHeight: f
     member _.Tick(width: float, height: float, scale: float, scrollX: float, scrollY: float) : Frame =
         viewport <- width, height, scale
         Document.Activate this
-        App.BrowserDomBridge.updateVmWindowViewport (int (width / scale)) (int (height / scale))
         let response =
             Document.Call(this, fun w ->
                 w.Byte 2
@@ -410,7 +372,11 @@ type Document private (initialUrl: string, initialWidth: float, initialHeight: f
                 None
         match completion with
         | Some html ->
-            url <- App.BrowserDomBridge.currentVmWindowUrl() |> Option.defaultValue url
+            let response = Document.Call(this, fun w -> w.Byte 8)
+            url <-
+                match Document.ReadEnvelope(this, response, Browser.VmWire.readString) with
+                | Ok currentUrl -> currentUrl
+                | Error (_, why) -> failwithf "VM document URL query failed: %s" why
             this.Dispose()
             session <- new App.EngineVmHost.Session()
             region <- Browser.SharedMemory.create Browser.SharedMemory.DEFAULT_RING_SIZE
@@ -420,7 +386,7 @@ type Document private (initialUrl: string, initialWidth: float, initialHeight: f
             match this.Initialize html with
             | Ok () -> ()
             | Error why -> failwithf "VM javascript URL replacement failed: %s" why
-        | None -> this.RequestUnit 8
+        | None -> this.RequestUnit 7
 
     member _.Input(input: Browser.VmWire.InputEvent) : Browser.VmWire.InputResult =
         let response =

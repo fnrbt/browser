@@ -20,9 +20,23 @@ Headed pointer input changed the original node from a blue 120 px box to a green
 240 px box; identity, synchronous nested execution and HTMLElement identity stayed true,
 and two style mutation records were delivered. Screenshots:
 `/tmp/browser-shared-dom-before.png`, `/tmp/browser-shared-dom-after.png`.
-Browser PID 518940 remains running under a one-hour, 1 GiB/no-swap cap.
-Next: VM-owned timer selection and the compiled document driver; script scheduling
-still has managed orchestration, distinct from the removed DOM bridge.
+That headed process reached its one-hour cap and exited.
+VM-owned timer selection and the compiled document driver are verified: the 14-case
+timer/microtask suite and native script/module-entry CPS checks pass. The rebuilt
+production image passes its .NET self-test and complete lifecycle/interaction checks
+normally, at GC stress 16384 with trap poisoning/verifier 1, and on a separately built
+4 MiB heap image with the same stress settings. Headed pointer input passes too:
+`/tmp/browser-vm-driver-before.png`, `/tmp/browser-vm-driver-after.png`;
+PID 925549 is left running under its one-hour/1 GiB cap.
+The driver removes managed parser/task orchestration as well as native timer selection;
+the earlier DOM cutover alone did not move scheduling ownership.
+Integration also exposed raw getter functions escaping dynamic-map reads. The runtime
+and cache repair passes six Node-matched cases on baseline, HL and stressed baseline;
+12 focused HL cases pass after removing six obsolete xfail marks. Other HL limitations
+remain; this is not a claim about a full conformance run or default-engine readiness.
+Next is recorded clock/resource/input replay of that driver, followed by interactive
+performance measurements and process containment. The current production lifecycle
+proof uses the native clock and real local resources, not deterministic driver replay.
 
 Closure lowering repair: an unused capturing helper was classified as a closure entry even
 though it had neither an environment nor capture parameters. This made the production DOM

@@ -274,6 +274,32 @@ let private query (requestChain: int) : int =
                 writer.Byte 10
                 Wire.writeInt writer (makeChain bytes)
                 Wire.writeString writer effectiveUrl
+        | 17 ->
+            let url = Wire.readString reader
+            let part = Wire.readInt reader
+            let value =
+                if part = 1 then url
+                else
+                    match Uri.TryCreate(url, UriKind.Absolute) with
+                    | true, uri ->
+                        match part with
+                        | 2 -> uri.Scheme + ":"
+                        | 3 -> uri.Authority
+                        | 4 -> uri.Host
+                        | 5 -> if uri.IsDefaultPort then "" else string uri.Port
+                        | 6 -> uri.AbsolutePath
+                        | 7 -> uri.Query
+                        | 8 -> uri.Fragment
+                        | 9 -> uri.GetLeftPart(UriPartial.Authority)
+                        | _ -> ""
+                    | _ -> ""
+            text value
+        | 18 ->
+            let query = Wire.readString reader
+            let width = Wire.readFloat reader
+            let height = Wire.readFloat reader
+            writer.Byte 14
+            Wire.writeBool writer (Browser.StyleService.evaluateMediaQuery query width height)
         | tag -> failwithf "Unknown VM host query tag %d" tag
         if offset <> bytes.Length then failwith "Trailing VM query bytes"
     with ex ->

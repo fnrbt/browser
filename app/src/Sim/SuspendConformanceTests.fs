@@ -983,6 +983,68 @@ let cases : Case list =
     c "real-site-regressions" "classic-for-destructuring-first-declarator" """var e=[[[1,2],3,4]]; for(var[a,o,n]=e[0],i=!0,f=0;f<a.length;f++) log(a[f]+':'+o+':'+n+':'+i); for(let {x,y}={x:1,y:2},k=0;k<2;k++) log(x+y+k); for(const [p,q]=[5,6];;){ log(p+q); break } for(var [u]=[9];u<11;u++) log(u); for(const [r,t] of [[5,6]]) log(r*t); for(var {z} of [{z:'of'}]) log(z)""" "1:3:4:true,2:3:4:true,3,4,11,9,10,30,of"
     // react.dev (core-js): Object.prototype.propertyIsEnumerable / isPrototypeOf were missing.
     c "real-site-regressions" "object-prototype-propertyisenumerable-and-isprototypeof" """var l={}.propertyIsEnumerable; log(l.call({1:2},1)); log(l.call([1],'length')); log({a:1}.propertyIsEnumerable('a')); log({}.propertyIsEnumerable('toString')); var h={}; Object.defineProperty(h,'x',{value:1,enumerable:false}); log(h.propertyIsEnumerable('x')); function A(){} var a=new A(); log(A.prototype.isPrototypeOf(a)); log(Object.prototype.isPrototypeOf(a)); log(Array.prototype.isPrototypeOf(a)); log(Object.prototype.isPrototypeOf(1)); log(Function.prototype.isPrototypeOf(A)); var k=[]; for(var q in {x:1}) k.push(q); log(k.join()); log(Object.keys(Object.prototype).length)""" "true,false,true,false,false,true,true,false,false,true,x,0"
+    c "property-contracts" "dynamic-accessor-data-transition" """
+        var key = ['val','ue'].join(''), o = {}, hits = 0;
+        o[key] = 4;
+        function named(o) { return o.value; }
+        function computed(o, key) { return o[key]; }
+        log(named(o)); log(computed(o, key));
+        o.marker = 11;
+        Object.defineProperty(o, key, {get:function(){hits++;return this.marker;},configurable:true,enumerable:true});
+        log(named(o)); log(named(o)); log(computed(o, key));
+        Object.defineProperty(o, key, {value:19,writable:true});
+        log(named(o)); log(computed(o, key)); log(hits);
+    """ "4,4,11,11,11,19,19,3"
+    c "property-contracts" "dynamic-accessor-mixed-receivers" """
+        var key = ['val','ue'].join(''), data = {}, accessor = {}, hits = 0;
+        data[key] = 5; accessor[key] = 0; accessor.marker = 9;
+        Object.defineProperty(accessor, key, {get:function(){hits++;return this.marker;},configurable:true});
+        function named(o) { return o.value; }
+        function computed(o, key) { return o[key]; }
+        var total = 0;
+        for (var i=0;i<4;i++) total += named(data)+named(accessor)+computed(data,key)+computed(accessor,key);
+        log(total); log(hits);
+    """ "112,8"
+    c "property-contracts" "dynamic-accessor-inherited-method-and-setter-only" """
+        var key = ['met','hod'].join(''), proto = {}, hits = 0;
+        proto[key] = 0;
+        Object.defineProperty(proto,key,{get:function(){hits++;var receiver=this;return function(){return this===receiver?this.marker:-1;};},configurable:true});
+        var child = Object.create(proto); child.marker = 23;
+        log(child.method()); log(child[key]()); log(hits);
+        var writeKey = ['write','Only'].join(''), target = {};
+        target[writeKey] = 7;
+        Object.defineProperty(target,writeKey,{set:function(v){this.seen=v;},configurable:true});
+        log(typeof target.writeOnly); log(typeof target[writeKey]);
+        target[writeKey] = 31; log(target.seen);
+    """ "23,23,2,undefined,undefined,31"
+    c "property-contracts" "dynamic-accessor-throw-and-collection" """
+        var key = ['val','ue'].join(''), o = {}, held = {marker:31}, thrown = {marker:47};
+        o[key] = 1;
+        Object.defineProperty(o,key,{get:function(){
+            if(typeof __forceMinorGC==='function') __forceMinorGC();
+            this.touched=held; throw thrown;
+        },configurable:true});
+        try { o.value; } catch(e) { log(e===thrown); }
+        log(o.touched===held);
+        try { o[key]; } catch(e) { log(e===thrown); }
+        log(o.touched.marker);
+    """ "true,true,true,31"
+    c "property-contracts" "dynamic-accessor-reflective-values" """
+        var key = ['read','ing'].join(''), o = {}, hits = 0;
+        o[key] = 0;
+        Object.defineProperty(o,key,{get:function(){hits++;return 41;},enumerable:true,configurable:true});
+        log(Object.values(o)[0]); log(Object.entries(o)[0][1]);
+        log(typeof Object.getOwnPropertyDescriptor(o,key).get); log(hits);
+    """ "41,41,function,2"
+    c "property-contracts" "dynamic-accessor-global-binding" """
+        var key = ['__dynamic','AccessorProbe'].join(''), hits = 0;
+        globalThis[key] = 1;
+        function readGlobal() { return __dynamicAccessorProbe; }
+        log(readGlobal());
+        Object.defineProperty(globalThis,key,{get:function(){hits++;return 73;},configurable:true});
+        log(readGlobal()); log(typeof __dynamicAccessorProbe); log(globalThis[key]); log(hits);
+        Reflect.deleteProperty(globalThis,key);
+    """ "1,73,number,73,3"
     // Same-named accessors on many objects: every definition used to walk one global chain
     // (quadratic; 4e4 definitions took seconds). Each object keeps its own pair.
     c "real-site-regressions" "same-named-accessor-on-many-objects" """var N=20000, objs=[]; for(var i=0;i<N;i++){ (function(i){ var o={}; Object.defineProperty(o,'v',{get:function(){return this._v+i}, set:function(x){this._v=x*2}, configurable:true}); objs.push(o) })(i) } var s=0; for(var i=0;i<N;i++){ objs[i].v=1; s+=objs[i].v } log(s); log(objs[7].v+':'+objs[19999].v+':'+Object.keys(objs[3]).join()); Object.defineProperty(objs[5],'v',{get:function(){return 'g2'}, set:function(x){this.w='s2'+x}, configurable:true}); objs[5].v=4; log(objs[5].v+objs[5].w+':'+objs[6].v)""" "200030000,9:20001:_v,g2s24:8"
@@ -1331,8 +1393,7 @@ module HlTierExpectations =
                  "read-after-delete-at-warm-site"
                  "rest-order" ]
                |> List.map (fun name -> name, HlXfail "'delete' is not supported on the HL tier (observed: Invalid primop: LowBuiltin obj_delete_by_name / obj_delete_by_key)")
-        yield! [ "getter-via-call-apply-and-method"
-                 "in-and-hasown-with-accessors"
+        yield! [ "in-and-hasown-with-accessors"
                  "keys-undefined-valued"
                  "property-is-enumerable" ]
                |> List.map (fun name -> name, HlXfail "not investigated on the HL tier; observed error: Uncaught JavaScript exception in builtin-access len=..: 0x.. detail=value=TypeError: Cannot read properties of undefined name=TypeError m...")
@@ -1342,7 +1403,6 @@ module HlTierExpectations =
                  "computed-write-on-nullish-evaluation-order"
                  "computed-write-on-undefined-throws"
                  "date-prefers-string-in-addition"
-                 "define-property-getter"
                  "define-property-setter-only"
                  "error-instance-keys"
                  "function-length-with-defaults-and-rest"
@@ -1376,8 +1436,6 @@ module HlTierExpectations =
                |> List.map (fun name -> name, HlXfail "no 'arguments' object on the HL tier (observed: Variable 'arguments' used but not defined)")
         yield! [ "rest-and-default-parameter-combinations" ]
                |> List.map (fun name -> name, HlXfail "not investigated on the HL tier; observed error: Variable 'r' used but not defined in func 'f' ; similar vars in scope: ['r'; 'r'; 'r']")
-        yield! [ "keyword-named-methods-and-properties" ]
-               |> List.map (fun name -> name, HlXfail "the getter of an object literal accessor named `get` (get get(){}) is not invoked on the HL tier: observed 'ds1234function () { [native code] }'")
         // ---- end of generated block ----
         // ---- shadowed-intrinsics: gaps of the HL tier itself, none of them in the
         // intrinsic calls (which this tier lowers: JsIRToHL `EIntrinsic`). ----
@@ -1438,8 +1496,7 @@ module HlTierExpectations =
         yield! [ "same-named-accessor-on-many-objects"
                  "class-expression-accessors-evaluated-many-times"
                  "many-accessors-on-one-object"
-                 "two-hundred-accessors-on-one-object"
-                 "accessor-pair-defined-and-described-across-collections" ]
+                 "two-hundred-accessors-on-one-object" ]
                |> List.map (fun name -> name, HlXfail "accessor properties are not invoked by this tier's property reads and writes (defineProperty with get/set, then `o.v=1; o.v` gives undefined) - the same gap as the object-literal-accessors cases")
         // Cases added with the symbol-identity / spec-gap work.
         yield! [ "array-index-own-property-hasown-and-in"
@@ -1452,8 +1509,6 @@ module HlTierExpectations =
                  "then-getter-throws-async-and-await"
                  "async-arrow-this-in-class-method" ]
                |> List.map (fun name -> name, HlXfail unsupportedSuspension)
-        yield! [ "symbol-keyed-property-survives-collection" ]
-               |> List.map (fun name -> name, HlXfail "the symbol-keyed data properties survive the collections on this tier too; `Array[Symbol.species] === Array` is false because accessor properties are not invoked by this tier's property reads (observed: got '1:1:true,object,false,2:reg')")
         yield! [ "symbol-to-string-coercion-throws" ]
                |> List.map (fun name -> name, HlXfail "this tier has its own `+` and unary-plus paths, which do not reach the coercing builtins: `''+sym`, `sym+''` and `sym*2` do not throw (observed: got 'no,no,true,true,true,true,true,no,true,true,true,true')")
         yield! [ "symbol-keyed-function-names"
@@ -1469,8 +1524,6 @@ module HlTierExpectations =
                |> List.map (fun name -> name, HlXfail "the TypeErrors are thrown on this tier too; a function compiled by this tier has no source text (observed: 'function () { [native code] }' for the last value)")
         yield! [ "class-methods-are-strict" ]
                |> List.map (fun name -> name, HlXfail "`this` of a function called without a receiver is the global object on this tier whatever the strictness (observed: got 'false,false,false,true,true,object:object')")
-        yield! [ "species-getters" ]
-               |> List.map (fun name -> name, HlXfail "runs after `same-named-accessor-on-many-objects`, whose string-building loop breaks this tier for every later case in the process (tests/repro/string-concat-loop-fails-after-two-collections.js); alone (SUSPEND_FILTER) the getters are returned raw, because accessor properties are not invoked by this tier's property reads")
         // function-meta / polyfill-detection (step "what polyfills detect").
         yield! [ "promise-combinators-iterable" ]
                |> List.map (fun name -> name, HlXfail "passes on this tier when run alone (SUSPEND_CATEGORY). In the full run it comes after `same-named-accessor-on-many-objects`: accessors are not invoked on this tier, so that case builds a long string in a loop, which fails once it has caused two collections (tests/repro/string-concat-loop-fails-after-two-collections.js, also on master and on the baseline tier), and every later case in the process then fails with a bare Error. The same happens on master to the cases that followed it there.")

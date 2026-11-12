@@ -1466,6 +1466,121 @@ let private testTimerCallbackTraceEdgeOnly () =
                 stats.LongCallbacks
     )
 
+let private testTimerCallbackFailureReleasesTraceOnly () =
+    test "Throwing timer releases trace state and leaves later timers runnable" (fun () ->
+        resetBrowserTestReports()
+        App.BrowserDomBridge.resetTimerCallbackTraceStats()
+        let html = """<html><body><script>
+        setTimeout(function failedTimer() { throw new Error('timer-failure'); }, 0);
+        setTimeout(function healthyTimer() {
+            __browserTestReport(1301, true, 'healthy-after-throw');
+        }, 30);
+        </script></body></html>"""
+        let state = TestHelpers.createTestBrowserWithUrl 400 300 "https://example.test/timer-throw-recovery" html
+        let tab = TestHelpers.getActiveTab state
+        let reportPassed, reportText = waitForTestReport tab 1301 120
+        let stats = App.BrowserDomBridge.getTimerCallbackTraceStats()
+        reportPassed && stats.Enters >= 2 && stats.Leaves = stats.Enters && stats.ActiveId = 0,
+            sprintf "%s enters=%d leaves=%d active=%d" reportText stats.Enters stats.Leaves stats.ActiveId
+    )
+
+let private testTimerMinimaAndKindSelectionOnly () =
+    test "VM timer selection uses deadline minima, kind priority, cursor wrap and self-cancel" (fun () ->
+        resetBrowserTestReports()
+        let state =
+            TestHelpers.createTestBrowserWithUrl
+                400 300 "https://example.test/timer-selection-clock" "<html><body><script>window.__vmTimerClock=0;</script></body></html>"
+        let tab = TestHelpers.getActiveTab state
+        let jit = Js.Program.ensureJitInitialized()
+        let backend = Js.Asm.Backend.X64Backend() :> Js.Asm.BackendInterface.IBackend
+        let runQuotation label (quotation: Microsoft.FSharp.Quotations.Expr<Js.QuoteLang.JsHeap.Value>) =
+            let ir = Js.QuoteLang.Compile.compileGcQuotation quotation.Raw
+            let code = Js.Compile.Compile.compileIRToMachineCode backend jit ir
+            let thunk =
+                System.Runtime.InteropServices.Marshal.GetDelegateForFunctionPointer<Js.Compile.Compile.CompiledFuncWithHeap>(
+                    nativeint code)
+            Js.Compile.Compile.runWithHeapNamed label thunk |> ignore
+            Js.Compile.BridgeClass.syncAllocPtr()
+        let clockedInstaller =
+            Js.QuoteLang.BrowserTimerRuntime.timerGlobalsWithClockQuotation
+                <@
+                    Js.QuoteLang.Float.toInt
+                        (Js.QuoteLang.JsHeap.float64Bits
+                            (Js.QuoteLang.JsHeap.get
+                                (Js.QuoteLang.JsHeap.globalThis())
+                                (Js.QuoteLang.JsHeap.nameLiteral "__vmTimerClock")))
+                @>
+        let drive =
+            <@
+                let runner = Js.QuoteLang.HostTimer.runForCallback()
+                Js.QuoteLang.JsHeap.call2 runner
+                    (Js.QuoteLang.JsHeap.undefined())
+                    (Js.QuoteLang.JsHeap.int 1L)
+                    (Js.QuoteLang.JsHeap.undefined())
+            @>
+        runQuotation "timer-selection-clock-install" clockedInstaller
+        let initialCount = App.BrowserDomBridge.timerEntryCount()
+        Js.Program.runPageScriptForEffects """(function() {
+            window.__vmTimerClock = 0;
+            window.__timerSelectionLog = [];
+            var log = window.__timerSelectionLog;
+            var canceled = setTimeout(function() { log.push('canceled'); }, 0);
+            setTimeout(function() { log.push('a'); }, 10);
+            setTimeout(function() { log.push('b'); }, 10);
+            setTimeout(function() { log.push('c'); }, 10);
+            var repeat = setInterval(function() {
+                log.push('repeat');
+                clearInterval(repeat);
+                setTimeout(function() { log.push('followup'); }, 0);
+            }, 10);
+            clearTimeout(canceled);
+            requestAnimationFrame(function(ts) { log.push(typeof ts === 'number' ? 'raf' : 'bad-raf'); });
+            requestIdleCallback(function() { log.push('idle'); });
+            try {
+                Object.prototype[999999] = 0;
+                clearTimeout(999999);
+            } finally {
+                delete Object.prototype[999999];
+            }
+        })();"""
+        let scheduledCount = App.BrowserDomBridge.timerEntryCount()
+        runQuotation "timer-selection-clock-zero" drive
+        let zeroCount = App.BrowserDomBridge.timerEntryCount()
+        Js.Program.runPageScriptForEffects "window.__vmTimerClock = 10;"
+        runQuotation "timer-selection-clock-ten" drive
+        let finishedCount = App.BrowserDomBridge.timerEntryCount()
+        Js.Program.runPageScriptForEffects """(function() {
+            window.__vmTimerClock = 268435450;
+            window.__wideTimerHits = 0;
+            var timer = setInterval(function() {
+                window.__wideTimerHits++;
+                window.__timerSelectionLog.push('wide-deadline');
+                clearInterval(timer);
+            }, 536870912);
+        })();"""
+        let wideWakePublished = App.BrowserDomBridge.nextTimerDueInMs().IsSome
+        Js.Program.runPageScriptForEffects "window.__vmTimerClock = 805306361;"
+        runQuotation "timer-selection-before-wide-deadline" drive
+        let beforeWideDeadline = Js.Program.globalPropertyToString "__wideTimerHits"
+        Js.Program.runPageScriptForEffects "window.__vmTimerClock = 805306362;"
+        runQuotation "timer-selection-at-wide-deadline" drive
+        let finalCount = App.BrowserDomBridge.timerEntryCount()
+        Js.Program.runPageScriptForEffects """(function() {
+            var actual = window.__timerSelectionLog.join('|');
+            var expected = 'raf|idle|a|b|c|repeat|followup|wide-deadline';
+            __browserTestReport(1302, actual === expected, 'expected ' + expected + ', got ' + actual);
+        })();"""
+        let passed, report = waitForTestReport tab 1302 1
+        passed
+            && scheduledCount = initialCount + 6
+            && zeroCount = initialCount + 4
+            && finishedCount = initialCount
+            && wideWakePublished && beforeWideDeadline = "0"
+            && finalCount = initialCount,
+            sprintf "%s count=%d->%d->%d->%d->%d wideWake=%b beforeWide=%s"
+                report initialCount scheduledCount zeroCount finishedCount finalCount wideWakePublished beforeWideDeadline
+    )
+
 let private testMicrotaskCheckpointOrderingOnly () =
     test "Microtasks checkpoint before and between timer tasks" (fun () ->
         resetBrowserTestReports()
@@ -9977,6 +10092,8 @@ let runAll () =
     testTimerCallbackAppendsDomOnly()
     testMicrotaskCheckpointOrderingOnly()
     testTimerCancellationIntervalAndHostWakeOnly()
+    testTimerCallbackFailureReleasesTraceOnly()
+    testTimerMinimaAndKindSelectionOnly()
     testNearFutureTimerVisibleToHeadlessSettleOnly()
     testLongTimerCallbackDrainsFollowupWithBudgetOnly()
     testSchedulerStyleTimerCallbackBudgetOnly()
@@ -10172,6 +10289,8 @@ let runTimerCallbackDomOnly () =
         testTimerCallbackAppendsDomOnly()
         testMicrotaskCheckpointOrderingOnly()
         testTimerCancellationIntervalAndHostWakeOnly()
+        testTimerCallbackFailureReleasesTraceOnly()
+        testTimerMinimaAndKindSelectionOnly()
         testTimerActiveListSkipsCanceledChurnOnly()
         testAnimationFrameNotStarvedByTimerChurnOnly()
         testZeroDelayTimerNotStarvedByAnimationFramesOnly()

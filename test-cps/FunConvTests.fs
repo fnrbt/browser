@@ -513,6 +513,133 @@ let private testNestedClassicScriptEntry () =
         (deadlineOrderValid && nextToken = 6L && compiledWithDeadline = 6
          && peakDepth = 3 && active.Count = 1 && active.Peek() = 777L)
 
+/// Exercise the module graph on a live QuoteLang stack, including checkpoint
+/// reentrancy and a collection while the caller and completion remain live.
+let private testCurrentStackModuleEntry () =
+    let jit = Js.Program.ensureJitInitialized ()
+    let graphs = System.Collections.Generic.Dictionary<int, Js.Compile.ModuleLoader.ResolvedModule list>()
+    let active = System.Collections.Generic.Stack<int64>()
+    active.Push 777L
+    let mutable nextToken = 0L
+    let mutable validScopes = true
+    let mutable peakDepth = 1
+    let mutable resolutions = 0
+    let mutable compilations = 0
+    let beginScope () =
+        nextToken <- nextToken + 1L
+        active.Push nextToken
+        peakDepth <- max peakDepth active.Count
+        nextToken
+    let endScope token =
+        if active.Count <= 1 || active.Peek() <> token then validScopes <- false
+        else active.Pop() |> ignore
+    let source id =
+        match id with
+        | 201 -> "import { value, bump } from './dep.js'; globalThis.__moduleOrder += ':main'; Promise.resolve().then(function(){ globalThis.__moduleNested(); }); export const answer = bump(value);"
+        | 202 -> "globalThis.__moduleThrown = {}; Promise.resolve().then(function(){ globalThis.__moduleFailedCheckpoint = 1; __forceMinorGC(); }); throw globalThis.__moduleThrown;"
+        | 204 -> "export const unused = 1;"
+        | 206 -> "globalThis.__moduleOrder += ':nested'; __forceMinorGC();"
+        | _ -> failwith "unknown graph"
+    Js.Compile.Compile.registerModuleGraphProvider jit
+        (fun id ->
+            resolutions <- resolutions + 1
+            if (id = 206 && active.Count <> 2) || (id <> 206 && active.Count <> 1) then
+                validScopes <- false
+            if id = 203 then failwith "resolution failed"
+            let url = sprintf "https://module-entry.test/%d/main.js" id
+            let modules =
+                Js.Compile.ModuleLoader.resolveModulesFromUrl url (source id) (fun _ ->
+                    "globalThis.__moduleOrder = 'dep'; export const value = 7; export function bump(x) { return x + 1; }")
+            graphs.Add(id, modules)
+            Some id)
+        (fun token ->
+            compilations <- compilations + 1
+            if active.Count < 2 then validScopes <- false
+            let modules = graphs.[token]
+            graphs.Remove token |> ignore
+            if token = 204 then failwith "compilation failed"
+            Js.Program.compileModuleGraphForNativeExecution jit modules)
+        beginScope endScope
+    let sources = System.Collections.Generic.Dictionary<int, string>()
+    sources.Add(301, "Promise.resolve().then(function(){ globalThis.__pageCheck = 1; });")
+    sources.Add(302, "globalThis.__pageCheck = 2;")
+    sources.Add(303, "Promise.resolve().then(function(){ globalThis.__pageCheck = 3; });")
+    Js.Compile.Compile.registerClassicScriptSourceProvider jit
+        (fun id ->
+            match sources.TryGetValue id with
+            | true, text -> sources.Remove id |> ignore; Some text
+            | false, _ -> None)
+        (Js.Program.compilePageScriptForNativeExecution jit)
+        beginScope endScope
+    let quotation =
+        <@
+            let makeError (_receiver: JsHeap.Value) = JsHeap.stringLiteral "module compile failure"
+            let factory = JsHeap.functionValue makeError (JsHeap.nameLiteral "module-entry-error")
+            let nested (_receiver: JsHeap.Value) =
+                let makeNestedError (_this: JsHeap.Value) = JsHeap.undefined ()
+                let nestedFactory = JsHeap.functionValue makeNestedError (JsHeap.nameLiteral "module-nested-error")
+                JsHeap.executeModuleScript 206L nestedFactory
+            JsHeap.set (JsHeap.globalThis ()) (JsHeap.nameLiteral "__moduleNested")
+                (JsHeap.functionValue nested (JsHeap.nameLiteral "module-nested")) |> ignore
+            let outer = JsHeap.newObject ()
+            JsHeap.set outer (JsHeap.nameLiteral "value") (JsHeap.int 73L) |> ignore
+            let result = JsHeap.executeModuleScript 201L factory
+            let graphReturned = not (JsHeap.hasException ())
+            let graphAnswer =
+                JsHeap.strictEquals (JsHeap.get result (JsHeap.nameLiteral "answer")) (JsHeap.int 8L) = JsHeap.bool true
+            let graphOrder =
+                JsHeap.strictEquals (JsHeap.get (JsHeap.globalThis ()) (JsHeap.nameLiteral "__moduleOrder"))
+                    (JsHeap.stringLiteral "dep:main:nested") = JsHeap.bool true
+            let callerRoot = JsHeap.get outer (JsHeap.nameLiteral "value") = JsHeap.int 73L
+            JsHeap.executeModuleScript 202L factory |> ignore
+            let thrown =
+                JsHeap.hasException ()
+                && JsHeap.strictEquals (JsHeap.takeException ())
+                    (JsHeap.get (JsHeap.globalThis ()) (JsHeap.nameLiteral "__moduleThrown")) = JsHeap.bool true
+                && JsHeap.get (JsHeap.globalThis ()) (JsHeap.nameLiteral "__moduleFailedCheckpoint") = JsHeap.int 1L
+            JsHeap.executeModuleScript 203L factory |> ignore
+            let resolutionFailed =
+                JsHeap.hasException ()
+                && JsHeap.strictEquals (JsHeap.takeException ()) (JsHeap.stringLiteral "module compile failure") = JsHeap.bool true
+            JsHeap.executeClassicScript 301L factory |> ignore
+            let noNestedCheckpoint =
+                JsHeap.get (JsHeap.globalThis ()) (JsHeap.nameLiteral "__pageCheck") = JsHeap.undefined ()
+            JsHeap.executeModuleScript 204L factory |> ignore
+            let compilationFailed =
+                JsHeap.hasException ()
+                && JsHeap.strictEquals (JsHeap.takeException ()) (JsHeap.stringLiteral "module compile failure") = JsHeap.bool true
+                && JsHeap.get (JsHeap.globalThis ()) (JsHeap.nameLiteral "__pageCheck") = JsHeap.int 1L
+            JsHeap.executeClassicScript 303L factory |> ignore
+            JsHeap.executePageScript 302L factory |> ignore
+            let pageCheckpoint =
+                JsHeap.get (JsHeap.globalThis ()) (JsHeap.nameLiteral "__pageCheck") = JsHeap.int 3L
+            JsHeap.int ((if graphReturned then 1L else 0L)
+                        ||| (if thrown then 2L else 0L)
+                        ||| (if resolutionFailed then 4L else 0L)
+                        ||| (if compilationFailed then 8L else 0L)
+                        ||| (if noNestedCheckpoint then 16L else 0L)
+                        ||| (if pageCheckpoint then 32L else 0L)
+                        ||| (if graphAnswer then 64L else 0L)
+                        ||| (if graphOrder then 128L else 0L)
+                        ||| (if callerRoot then 256L else 0L))
+        @>
+    let main = compileQuotation quotation
+    let backend = Js.Asm.Backend.X64Backend() :> Js.Asm.BackendInterface.IBackend
+    let code = Js.Compile.Compile.compileProgramToMachineCode backend jit { HL.Module.Main = main }
+    let fn = System.Runtime.InteropServices.Marshal.GetDelegateForFunctionPointer<Js.Compile.Compile.CompiledFuncWithHeap>(code)
+    let result = Js.Compile.Compile.runWithHeapNamed "cps-module-current-stack-entry" fn
+    let checks = result >>> 3
+    expect "module graph returns without an exception" (checks &&& 1L <> 0L)
+    expect "module completion retains its exported answer across checkpoint GC" (checks &&& 64L <> 0L)
+    expect "module dependency and nested checkpoint run in order" (checks &&& 128L <> 0L)
+    expect "module caller retains its live object across checkpoint GC" (checks &&& 256L <> 0L)
+    expect (sprintf "module failure and checkpoint checks=%d (expected 62)" (checks &&& 62L))
+        (checks &&& 62L = 62L)
+    expect "module resolution precedes its deadline and all nested scopes are released"
+        (validScopes && peakDepth = 3 && active.Count = 1 && active.Peek() = 777L
+         && resolutions = 5 && compilations = 4 && nextToken = 7L
+         && graphs.Count = 0 && sources.Count = 0)
+
 let private testHlLiteralsAcrossWorldResets () =
     let keys = [| "JS_BASELINE_V4"; "JS_BASELINE_V4_FAIL_UNSUPPORTED" |]
     let saved = keys |> Array.map (fun key -> key, System.Environment.GetEnvironmentVariable key)
@@ -577,6 +704,7 @@ let runAll () =
     testQuoteLangTransitiveHelperCaptures ()
     testNestedLateBoxCapture ()
     testNestedClassicScriptEntry ()
+    testCurrentStackModuleEntry ()
     testHlLiteralsAcrossWorldResets ()
     testQuoteLangRejectsUndeclaredReceiver ()
     testQuoteLangRejectsMethodAsFunctionValue ()

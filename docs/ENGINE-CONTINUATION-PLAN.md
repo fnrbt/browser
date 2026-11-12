@@ -891,8 +891,84 @@ Headed verification used actual pointer down/up input on
 240 px wide, with updated text and two style mutation records. Both screenshots retain
 true node identity, synchronous reentry and HTMLElement identity:
 `/tmp/browser-shared-dom-before.png`, `/tmp/browser-shared-dom-after.png`.
-PID 518940 is left running under a one-hour, 1 GiB/no-swap cap; control clients were
-serial and separately capped at 1 GiB. No broad suites or corpus sweep were rerun.
+That headed process subsequently reached its one-hour limit and exited. Its proof used
+a 1 GiB/no-swap cap, with serial, separately capped control clients.
 
-Next is section 6's VM timer selection and compiled document driver. Managed script
-orchestration still exists; removing the DOM bridge does not by itself move scheduling.
+The next ownership move was section 6's VM timer selection and compiled document driver,
+verified below. The DOM cutover alone did not move scheduling.
+
+## Compiled script entry verification
+
+The protected current-stack adapter now supports page scripts and resolved module
+graphs. Resolution precedes the execution deadline; compilation, execution and the
+top-level microtask checkpoint remain within the owned deadline. Nested classic
+scripts do not introduce a checkpoint. Completion values and original exceptions
+remain rooted while checkpoint jobs execute and collect.
+
+The new module regression exposed an existing baseline bug: root-program return
+jumps were never patched. The synthesized module namespace return fell through to
+the default undefined completion, although module side effects ran correctly.
+`BaselineV4` now patches those jumps to the root epilogue, using the function-body
+stack-cache convention. Programs without return patches retain their existing exit.
+
+The complete `test-cps` runner passes, including module exports surviving nested
+checkpoint GC, caller roots, dependency order, failure checkpoints and nested deadline
+cleanup. App compilation and these checks used serial 1 GiB/no-swap jobs with a
+640 MiB managed heap limit while the earlier headed proof remained running.
+Production image/lifecycle and headed verification of this entry and the compiled
+document driver are recorded below.
+
+## VM timer selection verification
+
+Timer deadlines, callback selection and active-ID bookkeeping now live in the VM;
+the native host receives only count/deadline hints for waking the browser.
+The deterministic selection regression exposed deadlines truncated to the tagged
+integer range. Milliseconds now use canonical JS numbers in traced state and raw
+64-bit scalar transport for the host clock and wake hints. Small exact integers
+remain immediate values; larger deadlines survive without truncation.
+
+The 14-case timer/microtask suite passes, including a deadline of 805306362 ms,
+repeat self-cancellation, kind priority, cursor wrap, inherited numeric-property
+isolation, argument retention across collection, exception recovery and microtask
+ordering. App and typed compiler builds pass. Checks ran serially with a
+2 GiB/no-swap cap and 1.25 GiB managed heap limit.
+
+## Dynamic accessors exposed by the compiled driver
+
+The first driver image built in 11m38s: 18 thunks, 66734887 bytes, static self-test
+matching the .NET oracle's 10 operations. Its lifecycle reached the viewport check
+and failed: `innerWidth` returned the stored getter function instead of 800.
+Directly invoking its descriptor getter returned 800; named, computed and global
+reads all returned the function. This was a generic dynamic-map accessor bug,
+not a viewport dispatch bug.
+
+Raw descriptor lookup remains raw. `objDynMapRead` handles observable dynamic reads
+through the existing accessor sentinel and preserves the original receiver.
+Baseline cache hits check the current bucket's descriptor flags, including after
+data/accessor transitions and when a site alternates receivers. Runtime computed
+caches do the same. HL computed reads and writes now consume accessor sentinels
+through runtime helpers; their root/result facts belong to the JavaScript pack.
+
+Six new contracts match Node and pass on baseline, HL, and baseline with
+`JS_GC_STRESS=16384 JS_GC_POISON=2 JS_GC_VERIFY=1`. The focused existing-HL check
+identified six obsolete xfails; removing those marks gives 12/12 for the new and
+promoted cases, including 293 minor collections and zero accessor-setter overflow
+entries. Other HL limitations, including named setter writes, remain.
+The repaired production image has 18 thunks and 66738388 bytes; its static self-test
+matches the .NET oracle's 10 operations. The complete lifecycle and interaction checks
+pass normally, with `JS_GC_STRESS=16384 JS_GC_POISON=2 JS_GC_VERIFY=1`, and with those
+same stress settings on a separately built 4 MiB heap image. Both images were built
+without stress; heap geometry has its own snapshot filename and key.
+
+The headed production browser also passes the real pointer-input proof: the original
+blue 120 px node becomes green and 240 px wide, with two mutation records and identity,
+HTMLElement identity and synchronous nested execution still true. Screenshots:
+`/tmp/browser-vm-driver-before.png` and `/tmp/browser-vm-driver-after.png`.
+PID 925549 is left running under its one-hour/1 GiB cap; control clients used separate
+serial 1 GiB caps. Xvfb uses local access without authentication and disables TCP.
+
+Next: recorded clock/resource/input scenarios for the compiled driver, then section 7's
+interactive measurements and process containment. The current production checks use
+the native clock and real local resource transport; they are not yet deterministic
+driver replay. .NET remains the default/oracle. Module live bindings remain unsupported.
+

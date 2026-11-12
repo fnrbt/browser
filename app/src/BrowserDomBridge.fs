@@ -585,17 +585,16 @@ type private PendingUtf8Buffer = {
     mutable PendingHighSurrogate: int
 }
 
-// Timer callbacks and arguments live in the JIT heap. The host tracks only
-// primitive timer deadlines so the pump can wake/redraw without knowing
-// anything about JS values.
+// Timer records and selection live in the JIT heap. The host retains only a
+// count and earliest-deadline hints to wake the pump; it never selects timer IDs.
 let private hostTimerLock = obj()
-let mutable private hostTimerDeadlines = System.Collections.Generic.Dictionary<int, int64>()
-let mutable private hostTimerKinds = System.Collections.Generic.Dictionary<int, int>()
-let mutable private hostTimerCursor = 0
+let mutable private hostTimerCount = 0
+let mutable private hostTimerMinDeadline = -1L
+let mutable private hostBrowserTaskMinDeadline = -1L
 let mutable private browserTestReports = System.Collections.Generic.Dictionary<int, BrowserTestReport>()
 let mutable private pendingBrowserTestReports = System.Collections.Generic.Dictionary<int, System.Text.StringBuilder>()
 let mutable private testReportRuntimeBuiltinsRegistered = false
-let timerEntryCount () = lock hostTimerLock (fun () -> hostTimerDeadlines.Count)
+let timerEntryCount () = lock hostTimerLock (fun () -> hostTimerCount)
 let timerRootCount () = 0
 let mutable private fetchTasks = System.Collections.Generic.Dictionary<int, System.Threading.Tasks.Task<FetchResult>>()
 let mutable private completedFetches = System.Collections.Generic.Queue<FetchResult>()
@@ -631,12 +630,17 @@ let mutable private timerCallbackLastLeaveId = 0
 let mutable private timerCallbackLastElapsedMs = 0L
 let mutable private timerCallbackLongCount = 0
 let mutable private timerCallbackFetchYieldDeadlineMs = 0L
+let mutable private vmTimerDeferralOwned = false
 let mutable private activeTimerCallbackMicrotaskHeadAtEnter = 0L
 let mutable private activeTimerCallbackMicrotaskTailAtEnter = 0L
 let private timerCallbackNames = System.Collections.Generic.Dictionary<int, string>()
 let mutable private timerCallbackRegisterCount = 0L
 let mutable private deferPromiseReactionsForTimerYieldImpl : (unit -> unit) = fun () -> ()
 let mutable private restorePromiseReactionsForTimerYieldImpl : (unit -> unit) = fun () -> ()
+let mutable private vmSweepAsyncImpl : unit -> int64 = fun () -> 0L
+let mutable private vmNextEventImpl : unit -> int64 = fun () -> 0L
+let mutable private vmFinishEventImpl : unit -> int64 = fun () -> 0L
+let mutable private vmHasNavigationImpl : unit -> int64 = fun () -> 0L
 
 let private hostNowMs () : int64 =
     (System.Diagnostics.Stopwatch.GetTimestamp() - hostTimerBaseTimestamp) * 1000L
@@ -777,16 +781,11 @@ let private managedTimerWake =
 let private armManagedTimerWake () : unit =
     let due =
         lock hostTimerLock (fun () ->
-            if hostTimerDeadlines.Count = 0 then
+            if hostTimerMinDeadline < 0L then
                 System.Threading.Timeout.Infinite
             else
-                let now = hostNowMs()
-                hostTimerDeadlines.Values
-                |> Seq.map (fun deadline -> max 0L (deadline - now))
-                |> Seq.fold min System.Int64.MaxValue
-                |> fun ms ->
-                    if ms = System.Int64.MaxValue then System.Threading.Timeout.Infinite
-                    else min System.Int32.MaxValue (int ms))
+                let remaining = max 0L (hostTimerMinDeadline - hostNowMs())
+                int (min (int64 System.Int32.MaxValue) remaining))
     try managedTimerWake.Change(due, System.Threading.Timeout.Infinite) |> ignore
     with _ -> ()
 
@@ -847,14 +846,30 @@ let private timerCallbackFetchYieldWindowMs () =
             | _ -> 3000L
     max 0L (min 10000L configured)
 
-let private timerCallbackFetchYieldActive () =
+let private timerCallbackFetchYieldActiveNoRestore () =
     if timerCallbackFetchYieldDeadlineMs <= 0L then false
     elif hostNowMs() >= timerCallbackFetchYieldDeadlineMs then
         timerCallbackFetchYieldDeadlineMs <- 0L
-        restoreDeferredTimerMicrotasks()
         false
     elif fetchTasks.Count > 0 || completedFetches.Count > 0 then true
     elif readDeferredTimerMicrotaskHead() <> 0L then true
+    else
+        timerCallbackFetchYieldDeadlineMs <- 0L
+        false
+
+let private timerCallbackFetchYieldActive () =
+    let expired = timerCallbackFetchYieldDeadlineMs > 0L && hostNowMs() >= timerCallbackFetchYieldDeadlineMs
+    let active = timerCallbackFetchYieldActiveNoRestore()
+    if expired then restoreDeferredTimerMicrotasks()
+    active
+
+/// VM scheduling asks only about scalar host work; deferred roots stay in JIT.
+let private vmTimerFetchYieldActive () =
+    if timerCallbackFetchYieldDeadlineMs <= 0L then false
+    elif hostNowMs() >= timerCallbackFetchYieldDeadlineMs then
+        timerCallbackFetchYieldDeadlineMs <- 0L
+        false
+    elif fetchTasks.Count > 0 || completedFetches.Count > 0 then true
     else
         timerCallbackFetchYieldDeadlineMs <- 0L
         false
@@ -865,8 +880,9 @@ let private timerCallbackEnterFromJit (timerId: int64) (kind: int64) : int64 =
     activeTimerCallbackId <- id
     activeTimerCallbackKind <- timerKind
     activeTimerCallbackStartMs <- hostNowMs()
-    activeTimerCallbackMicrotaskHeadAtEnter <- readMicrotaskHead()
-    activeTimerCallbackMicrotaskTailAtEnter <- readMicrotaskTail()
+    if not vmTimerDeferralOwned then
+        activeTimerCallbackMicrotaskHeadAtEnter <- readMicrotaskHead()
+        activeTimerCallbackMicrotaskTailAtEnter <- readMicrotaskTail()
     timerCallbackEnterCount <- timerCallbackEnterCount + 1
     timerCallbackLastEnterId <- id
     if timerCallbackTraceEnabled() then
@@ -885,7 +901,7 @@ let private timerCallbackLeaveFromJit (timerId: int64) : int64 =
             let yieldWindowMs = timerCallbackFetchYieldWindowMs()
             if yieldWindowMs > 0L then
                 timerCallbackFetchYieldDeadlineMs <- hostNowMs() + yieldWindowMs
-                deferMicrotasksQueuedDuringActiveTimer()
+                if not vmTimerDeferralOwned then deferMicrotasksQueuedDuringActiveTimer()
     if timerCallbackTraceEnabled() || elapsed >= timerCallbackLongThresholdMs() then
         eprintfn "[bridge-timer-callback] leave id=%d elapsed=%dms name=%s timers=%d fetch=%d/%d" id elapsed (timerCallbackName id) (timerEntryCount()) fetchTasks.Count completedFetches.Count
     if activeTimerCallbackId = id then
@@ -894,81 +910,18 @@ let private timerCallbackLeaveFromJit (timerId: int64) : int64 =
         activeTimerCallbackStartMs <- 0L
     1L
 
-let private armHostTimerFromJit (timerId: int64) (deadlineMs: int64) (kind: int64) : int64 =
-    if timerId > 0L then
+let private publishTimerHintsFromJit (count: int64) (minDeadline: int64) (minBrowserTask: int64) : int64 =
+    let deadlineChanged =
         lock hostTimerLock (fun () ->
-            let id = int timerId
-            hostTimerDeadlines.[id] <- deadlineMs
-            hostTimerKinds.[id] <- int kind)
-        if envFlag "JS_TRACE_BRIDGE_TIMER" then
-            eprintfn "[bridge-timer] arm id=%d deadline=%d kind=%d" timerId deadlineMs kind
+            let changed = hostTimerMinDeadline <> minDeadline
+            hostTimerCount <- int count
+            hostTimerMinDeadline <- minDeadline
+            hostBrowserTaskMinDeadline <- minBrowserTask
+            changed)
+    if deadlineChanged then
         armManagedTimerWake()
         wakeHostWait()
-        1L
-    else
-        0L
-
-let private clearHostTimerFromJit (timerId: int64) : int64 =
-    if timerId > 0L then
-        lock hostTimerLock (fun () ->
-            let id = int timerId
-            hostTimerDeadlines.Remove(id) |> ignore
-            hostTimerKinds.Remove(id) |> ignore)
-        if envFlag "JS_TRACE_BRIDGE_TIMER" then
-            eprintfn "[bridge-timer] clear id=%d" timerId
-        armManagedTimerWake()
-        wakeHostWait()
-        1L
-    else
-        0L
-
-let private takeDueHostTimerFromJit (preferredKind: int64) : int64 =
-    lock hostTimerLock (fun () ->
-        if hostTimerDeadlines.Count = 0 then
-            if envFlag "JS_TRACE_BRIDGE_TIMER" then
-                eprintfn "[bridge-timer] take preferred=%d selected=0 empty" preferredKind
-            0L
-        else
-            let now = hostNowMs()
-            let preferred = int preferredKind
-            let due =
-                hostTimerDeadlines
-                |> Seq.choose (fun kv ->
-                    let id = kv.Key
-                    let deadline = kv.Value
-                    if deadline > now then
-                        None
-                    elif preferred >= 0 &&
-                         (match hostTimerKinds.TryGetValue(id) with | true, kind -> kind | false, _ -> 0) <> preferred then
-                        None
-                    else
-                        Some (id, deadline))
-                |> Seq.toArray
-            if due.Length = 0 then
-                if envFlag "JS_TRACE_BRIDGE_TIMER" then
-                    eprintfn "[bridge-timer] take preferred=%d selected=0 due=0 timers=%d" preferredKind hostTimerDeadlines.Count
-                0L
-            else
-                let earliestDeadline =
-                    due
-                    |> Array.map snd
-                    |> Array.min
-                let earliestDue =
-                    due
-                    |> Array.choose (fun (id, deadline) ->
-                        if deadline = earliestDeadline then Some id else None)
-                let afterCursor =
-                    earliestDue
-                    |> Array.filter (fun id -> id > hostTimerCursor)
-                let selected =
-                    if afterCursor.Length > 0 then
-                        afterCursor |> Array.min
-                    else
-                        earliestDue |> Array.min
-                hostTimerCursor <- selected
-                if envFlag "JS_TRACE_BRIDGE_TIMER" then
-                    eprintfn "[bridge-timer] take preferred=%d selected=%d due=%d cursor=%d" preferredKind selected due.Length hostTimerCursor
-                int64 selected)
+    1L
 
 let private releaseFetchResultBuffer (result: FetchResult) : unit =
     if result.BodyChainId > 0 then
@@ -1275,6 +1228,43 @@ let registerSharedBufferPrimitiveBuiltins (jit: Js.Asm.Jit.JitCompiler) : unit =
         (Js.Program.compilePageScriptForNativeExecution jit)
         (fun () -> Js.Program.beginBaselineExecutionTimeout "native-classic-script")
         Js.Program.endBaselineExecutionTimeout
+    let preparedGraphs = Dictionary<int, Js.Compile.ModuleLoader.ResolvedModule list>()
+    Js.Compile.Compile.registerModuleGraphProvider jit
+        (fun chainId ->
+            if chainId <= 0 then None
+            else
+                let payload =
+                    try
+                        Browser.SharedMemory.readImmutableBufferChain chainId
+                        |> Option.map System.Text.Encoding.UTF8.GetString
+                    finally Browser.SharedMemory.releaseImmutableBufferChain chainId |> ignore
+                match payload with
+                | None -> None
+                | Some text ->
+                    let split = text.IndexOf('\n')
+                    if split < 0 then None
+                    else
+                        let url = text.Substring(0, split)
+                        let source = text.Substring(split + 1)
+                        let graph = Js.Compile.ModuleLoader.resolveModulesFromUrl url source Browser.NetworkService.fetchString
+                        preparedGraphs.Add(chainId, graph)
+                        Some chainId)
+        (fun token ->
+            let graph = preparedGraphs.[token]
+            preparedGraphs.Remove token |> ignore
+            Js.Program.compileModuleGraphForNativeExecution jit graph)
+        (fun () -> Js.Program.beginBaselineExecutionTimeout "native-module-script")
+        Js.Program.endBaselineExecutionTimeout
+    Js.Compile.Compile.registerManagedPrimitiveI32ResultBuiltin0 jit "browser_vm_sweep_async"
+        (Js.Compile.Compile.DomNullaryDelegate(fun () -> vmSweepAsyncImpl()))
+    Js.Compile.Compile.registerManagedPrimitiveI32ResultBuiltin0 jit "browser_vm_next_event"
+        (Js.Compile.Compile.DomNullaryDelegate(fun () -> vmNextEventImpl()))
+    Js.Compile.Compile.registerManagedPrimitiveI32ResultBuiltin0 jit "browser_vm_finish_event"
+        (Js.Compile.Compile.DomNullaryDelegate(fun () -> vmFinishEventImpl()))
+    Js.Compile.Compile.registerManagedPrimitiveI32ResultBuiltin0 jit "browser_vm_yield_active"
+        (Js.Compile.Compile.DomNullaryDelegate(fun () -> if vmTimerFetchYieldActive() then 1L else 0L))
+    Js.Compile.Compile.registerManagedPrimitiveI32ResultBuiltin0 jit "browser_vm_has_navigation"
+        (Js.Compile.Compile.DomNullaryDelegate(fun () -> vmHasNavigationImpl()))
 
 let private compileQuoteLangThunk
     (jit: Js.Asm.Jit.JitCompiler)
@@ -1353,6 +1343,7 @@ let private allBrowserQuoteLangRuntimeThunks =
        "quotelang-webrtc-install", Js.QuoteLang.BrowserWebRtcRuntime.webRtcGlobalsQuotation
        "quotelang-thin-dom-install", Js.QuoteLang.ThinDomRuntime.thinDomGlobalsQuotation
        "quotelang-vm-dom-install", Js.QuoteLang.ThinDomRuntime.vmDomGlobalsQuotation
+       "quotelang-vm-turn-install", Js.QuoteLang.BrowserVmTurnRuntime.globalsQuotation
        "quotelang-element-interfaces-install", Js.QuoteLang.ThinDomRuntime.elementInterfacesQuotation
        "quotelang-timer-tick", Js.QuoteLang.BrowserTimerRuntime.timerTickQuotation
        "quotelang-timer-browser-task-tick", Js.QuoteLang.BrowserTimerRuntime.timerBrowserTaskTickQuotation
@@ -1852,10 +1843,7 @@ type VmWindowCommand =
     | VmScroll of bool * float * float
 
 type VmWindowState =
-    { mutable Url: string
-      mutable Width: int
-      mutable Height: int
-      Commands: System.Collections.Generic.Queue<VmWindowCommand> }
+    { Commands: System.Collections.Generic.Queue<VmWindowCommand> }
 
 let mutable private vmWindowState: VmWindowState option = None
 
@@ -1863,9 +1851,9 @@ let mutable private vmWindowState: VmWindowState option = None
 type BridgeTabState = {
     CanvasByCtxBits: System.Collections.Generic.Dictionary<int64, CanvasState>
     CanvasFBsByNodeId: System.Collections.Generic.Dictionary<int, R.Framebuffer>
-    HostTimerDeadlines: System.Collections.Generic.Dictionary<int, int64>
-    HostTimerKinds: System.Collections.Generic.Dictionary<int, int>
-    HostTimerCursor: int
+    HostTimerCount: int
+    HostTimerMinDeadline: int64
+    HostBrowserTaskMinDeadline: int64
     HostTimerBaseTimestamp: int64
     TimerFetchYieldDeadline: int64
     FetchTasks: System.Collections.Generic.Dictionary<int, System.Threading.Tasks.Task<FetchResult>>
@@ -1893,9 +1881,9 @@ type BridgeTabState = {
 let saveBridgeState () : BridgeTabState = {
     CanvasByCtxBits = canvasByCtxBits
     CanvasFBsByNodeId = canvasFBsByNodeId
-    HostTimerDeadlines = lock hostTimerLock (fun () -> System.Collections.Generic.Dictionary<int, int64>(hostTimerDeadlines))
-    HostTimerKinds = lock hostTimerLock (fun () -> System.Collections.Generic.Dictionary<int, int>(hostTimerKinds))
-    HostTimerCursor = lock hostTimerLock (fun () -> hostTimerCursor)
+    HostTimerCount = lock hostTimerLock (fun () -> hostTimerCount)
+    HostTimerMinDeadline = lock hostTimerLock (fun () -> hostTimerMinDeadline)
+    HostBrowserTaskMinDeadline = lock hostTimerLock (fun () -> hostBrowserTaskMinDeadline)
     HostTimerBaseTimestamp = hostTimerBaseTimestamp
     TimerFetchYieldDeadline = timerCallbackFetchYieldDeadlineMs
     FetchTasks = fetchTasks
@@ -1926,9 +1914,9 @@ let restoreBridgeState (s: BridgeTabState) =
     hostTimerBaseTimestamp <- s.HostTimerBaseTimestamp
     timerCallbackFetchYieldDeadlineMs <- s.TimerFetchYieldDeadline
     lock hostTimerLock (fun () ->
-        hostTimerDeadlines <- s.HostTimerDeadlines
-        hostTimerKinds <- s.HostTimerKinds
-        hostTimerCursor <- s.HostTimerCursor)
+        hostTimerCount <- s.HostTimerCount
+        hostTimerMinDeadline <- s.HostTimerMinDeadline
+        hostBrowserTaskMinDeadline <- s.HostBrowserTaskMinDeadline)
     armManagedTimerWake()
     fetchTasks <- s.FetchTasks
     completedFetches <- s.CompletedFetches
@@ -1945,6 +1933,7 @@ let restoreBridgeState (s: BridgeTabState) =
     mseAppendedBytes <- s.MseBytes
     mseSessionById <- s.MseSessions
     vmWindowState <- s.VmWindow
+    vmTimerDeferralOwned <- s.VmWindow.IsSome
     mseNodeHandleById <- s.MseNodes
     mseOpenStarted <- s.MseOpen
     nextMseId <- s.NextMseId
@@ -1956,9 +1945,9 @@ let restoreBridgeState (s: BridgeTabState) =
 let freshBridgeState () : BridgeTabState = {
     CanvasByCtxBits = System.Collections.Generic.Dictionary<int64, CanvasState>()
     CanvasFBsByNodeId = System.Collections.Generic.Dictionary<int, R.Framebuffer>()
-    HostTimerDeadlines = System.Collections.Generic.Dictionary<int, int64>()
-    HostTimerKinds = System.Collections.Generic.Dictionary<int, int>()
-    HostTimerCursor = 0
+    HostTimerCount = 0
+    HostTimerMinDeadline = -1L
+    HostBrowserTaskMinDeadline = -1L
     HostTimerBaseTimestamp = System.Diagnostics.Stopwatch.GetTimestamp()
     TimerFetchYieldDeadline = 0L
     FetchTasks = System.Collections.Generic.Dictionary<int, System.Threading.Tasks.Task<FetchResult>>()
@@ -1996,8 +1985,6 @@ let disposeBridgeState (s: BridgeTabState) : unit =
     for connection in connections do
         try connection.CancelSource.Cancel() with :? ObjectDisposedException -> ()
         connection.Socket.Dispose()
-    s.HostTimerDeadlines.Clear()
-    s.HostTimerKinds.Clear()
     lock s.WsEvents (fun () ->
         for _, kind in s.WsEvents.ToArray() do releaseWsEventBuffers kind
         s.WsEvents.Clear())
@@ -2150,7 +2137,7 @@ let private registerEventLoopPrimitiveBuiltins (jit: Js.Asm.Jit.JitCompiler) : u
     registerSharedBufferPrimitiveBuiltins jit
     Js.Compile.Compile.initEventLoopBoundary jit
     hostTimerBaseTimestamp <- System.Diagnostics.Stopwatch.GetTimestamp()
-    Js.Compile.Compile.registerManagedPrimitiveI32ResultBuiltin0 jit "browser_host_now_ms"
+    Js.Compile.Compile.registerManagedPrimitiveI64ResultBuiltin0 jit "browser_host_now_ms"
         (Js.Compile.Compile.DomNullaryDelegate(fun () -> hostNowMs()))
     Js.Compile.Compile.registerManagedPrimitiveI32ResultBuiltin0 jit "browser_host_event_loop_budget_ms"
         (Js.Compile.Compile.DomNullaryDelegate(fun () -> hostEventLoopBudgetMs))
@@ -2158,15 +2145,9 @@ let private registerEventLoopPrimitiveBuiltins (jit: Js.Asm.Jit.JitCompiler) : u
         (Js.Compile.Compile.DomUnaryDelegate(fun ms ->
             waitHostOrTimeout ms
             0L))
-    Js.Compile.Compile.registerManagedPrimitiveI32ArgI32ResultBuiltin3 jit "browser_host_timer_arm"
-        (Js.Compile.Compile.DomTernaryDelegate(fun timerId deadlineMs kind ->
-            armHostTimerFromJit timerId deadlineMs kind))
-    Js.Compile.Compile.registerManagedPrimitiveI32ArgI32ResultBuiltin1 jit "browser_host_timer_clear"
-        (Js.Compile.Compile.DomUnaryDelegate(fun timerId ->
-            clearHostTimerFromJit timerId))
-    Js.Compile.Compile.registerManagedPrimitiveI32ArgI32ResultBuiltin1 jit "browser_host_timer_take_due"
-        (Js.Compile.Compile.DomUnaryDelegate(fun preferredKind ->
-            takeDueHostTimerFromJit preferredKind))
+    Js.Compile.Compile.registerManagedPrimitiveI64ArgI64ResultBuiltin3 jit "browser_host_timer_publish_hints"
+        (Js.Compile.Compile.DomTernaryDelegate(fun count minDeadline minBrowserTask ->
+            publishTimerHintsFromJit count minDeadline minBrowserTask))
     Js.Compile.Compile.registerManagedPrimitiveI32ResultBuiltin0 jit "browser_host_async_ready"
         (Js.Compile.Compile.DomNullaryDelegate(fun () ->
             if hostAsyncReadyProbe() then 1L else 0L))
@@ -2331,9 +2312,9 @@ let hasPendingMediaEvents () = not mediaEvents.IsEmpty
 
 let resetTimers () =
     lock hostTimerLock (fun () ->
-        hostTimerDeadlines.Clear()
-        hostTimerKinds.Clear()
-        hostTimerCursor <- 0
+        hostTimerCount <- 0
+        hostTimerMinDeadline <- -1L
+        hostBrowserTaskMinDeadline <- -1L
         timerCallbackNames.Clear()
         timerCallbackRegisterCount <- 0L)
     armManagedTimerWake()
@@ -2698,11 +2679,7 @@ let hasPendingWebSocketEvents () = not wsEvents.IsEmpty
 
 let private hasOverdueHostTimer () =
     lock hostTimerLock (fun () ->
-        if hostTimerDeadlines.Count = 0 then
-            false
-        else
-            let now = hostNowMs()
-            hostTimerDeadlines.Values |> Seq.exists (fun deadline -> deadline <= now))
+        hostTimerMinDeadline >= 0L && hostTimerMinDeadline <= hostNowMs())
 
 let private hostAsyncReadyForRuntimeLoop () : bool =
     checkCompletedFetches() |> ignore
@@ -2725,7 +2702,7 @@ let private hostAsyncReadyForRuntimeLoop () : bool =
                 with _ -> ()
             checkCompletedFetches() |> ignore
     completedFetches.Count > 0
-    || timerCallbackFetchYieldActive()
+    || (if vmTimerDeferralOwned then vmTimerFetchYieldActive() else timerCallbackFetchYieldActive())
     || not wsEvents.IsEmpty
     || Platform.WebRtcManager.hasPendingEvents()
     || not rtcEvents.IsEmpty
@@ -2791,34 +2768,16 @@ let hasPendingWork () : bool =
     || not rtcEvents.IsEmpty
 
 let hasDueTimers () : bool =
-    lock hostTimerLock (fun () ->
-        if hostTimerDeadlines.Count = 0 then
-            false
-        else
-            let now = hostNowMs()
-            hostTimerDeadlines.Values |> Seq.exists (fun deadline -> deadline <= now))
+    hasOverdueHostTimer()
 
-let private hasDueTimerKind (kind: int) : bool =
+let private hasDueBrowserTaskTimers () : bool =
     lock hostTimerLock (fun () ->
-        if hostTimerDeadlines.Count = 0 then
-            false
-        else
-            let now = hostNowMs()
-            hostTimerDeadlines
-            |> Seq.exists (fun kv ->
-                kv.Value <= now
-                && (match hostTimerKinds.TryGetValue(kv.Key) with | true, timerKind -> timerKind | false, _ -> 0) = kind))
+        hostBrowserTaskMinDeadline >= 0L && hostBrowserTaskMinDeadline <= hostNowMs())
 
 let nextTimerDueInMs () : int64 option =
     lock hostTimerLock (fun () ->
-        if hostTimerDeadlines.Count = 0 then
-            None
-        else
-            let now = hostNowMs()
-            hostTimerDeadlines.Values
-            |> Seq.map (fun deadline -> deadline - now)
-            |> Seq.min
-            |> Some)
+        if hostTimerMinDeadline < 0L then None
+        else Some (hostTimerMinDeadline - hostNowMs()))
 
 let hasTimerDueWithin (windowMs: int) : bool =
     let windowMs = int64 (max 0 windowMs)
@@ -2829,22 +2788,8 @@ let hasTimerDueWithin (windowMs: int) : bool =
 let pendingWorkSummary () : string =
     let timerDetails =
         lock hostTimerLock (fun () ->
-            if hostTimerDeadlines.Count = 0 then
-                ""
-            else
-                let now = hostNowMs()
-                let pending =
-                    hostTimerDeadlines
-                    |> Seq.map (fun kv -> kv.Key, kv.Value - now)
-                    |> Seq.sortBy snd
-                    |> Seq.truncate 5
-                    |> Seq.map (fun (id, dueMs) -> sprintf "%d:%+dms" id dueMs)
-                    |> String.concat ","
-                let overdue =
-                    hostTimerDeadlines.Values
-                    |> Seq.filter (fun deadline -> deadline <= now)
-                    |> Seq.length
-                sprintf " overdue=%d next=[%s]" overdue pending)
+            if hostTimerCount = 0 then ""
+            else sprintf " next=%+dms" (hostTimerMinDeadline - hostNowMs()))
     sprintf "timers=%d%s fetch=%d/%d/%d/%d wsEvents=%b mediaEvents=%b"
         (timerEntryCount())
         timerDetails
@@ -2918,7 +2863,7 @@ let private runRuntimeEventLoopLabelled (_label: string) maxMs =
     runRuntimeEventLoopImpl maxMs
 
 let private drainBrowserTaskTimersWithoutPageTimers (label: string) : bool =
-    if hasDueTimerKind 3 then
+    if hasDueBrowserTaskTimers() then
         let traceTick = envFlag "JS_TRACE_BRIDGE_TICK"
         runTickStage traceTick label (fun () -> runBrowserTaskEventLoopImpl 5)
         true
@@ -2985,10 +2930,6 @@ let runTickWithBudget (runtimeEventLoopBudgetMs: int) =
 let runTick () =
     runTickWithBudget 5
 
-let runVmTick () =
-    vmEventLoop <- true
-    try runTickWithBudget 5
-    finally vmEventLoop <- false
 
 let private readCurrentPayloadI32 (offset: int) =
     if offset >= 0 && offset + 4 <= currentPayload.Length then
@@ -3067,6 +3008,35 @@ let private registerRingEventBuiltins (jit: Js.Asm.Jit.JitCompiler) : unit =
         if not released then
             announcedFetchResponses.Remove(fetchId) |> ignore
         timerCallbackFetchYieldDeadlineMs <- 0L
+    vmSweepAsyncImpl <- fun () ->
+        vmEventLoop <- true
+        try if sweepAsyncToRing() then 1L else 0L
+        finally vmEventLoop <- false
+    vmNextEventImpl <- fun () ->
+        match currentRegion with
+        | Some region ->
+            match Browser.NativeBridge.readNextBrowserToJsEvent region with
+            | Some (eventType, payload) ->
+                currentPayload <- payload
+                currentEventTypeForJs <- int eventType
+                lastEventDefaultPrevented <- false
+                int64 currentEventTypeForJs
+            | None ->
+                currentPayload <- [||]
+                currentEventTypeForJs <- 0
+                0L
+        | None ->
+            currentPayload <- [||]
+            currentEventTypeForJs <- 0
+            0L
+    vmFinishEventImpl <- fun () ->
+        match currentEventTypeForJs with
+        | 96 -> discardCompletedFetchForEvent (readCurrentPayloadI32 0)
+        | 98 -> releaseWsEventBufferFromPayload currentPayload
+        | _ -> ()
+        currentPayload <- [||]
+        currentEventTypeForJs <- 0
+        1L
     let dispatchCurrentEventType (eventType: int) =
         lastEventDefaultPrevented <- false
         match eventType with
@@ -3647,55 +3617,33 @@ let private modernDomDocumentElementHandle () =
             handle)
 
 let private modernDomLocationComponentChain (part: int) =
-    match vmWindowState with
-    | Some state ->
+    withModernDomContext 0 (fun ctx ->
         let value =
-            if part = 1 then state.Url
-            else
-                match Uri.TryCreate(state.Url, UriKind.Absolute) with
-                | true, uri ->
-                    match part with
-                    | 2 -> uri.Scheme + ":"
-                    | 3 -> uri.Authority
-                    | 4 -> uri.Host
-                    | 5 -> if uri.IsDefaultPort then "" else string uri.Port
-                    | 6 -> uri.AbsolutePath
-                    | 7 -> uri.Query
-                    | 8 -> uri.Fragment
-                    | 9 -> uri.GetLeftPart(UriPartial.Authority)
-                    | _ -> ""
-                | _ -> ""
-        modernDomStringChain value
-    | None ->
-        withModernDomContext 0 (fun ctx ->
-            let value =
-                match part with
-                | 1 -> ctx.Location.Href
-                | 2 -> ctx.Location.Protocol
-                | 3 -> ctx.Location.Host
-                | 4 -> ctx.Location.Hostname
-                | 5 -> ctx.Location.Port
-                | 6 -> ctx.Location.Pathname
-                | 7 -> ctx.Location.Search
-                | 8 -> ctx.Location.Hash
-                | 9 -> ctx.Location.Origin
-                | _ -> ""
-            modernDomStringChain value)
+            match part with
+            | 1 -> ctx.Location.Href
+            | 2 -> ctx.Location.Protocol
+            | 3 -> ctx.Location.Host
+            | 4 -> ctx.Location.Hostname
+            | 5 -> ctx.Location.Port
+            | 6 -> ctx.Location.Pathname
+            | 7 -> ctx.Location.Search
+            | 8 -> ctx.Location.Hash
+            | 9 -> ctx.Location.Origin
+            | _ -> ""
+        modernDomStringChain value)
 
 let private finiteOrZero value =
     if Double.IsFinite value then value else 0.0
 
 let private modernDomViewportWidth () =
-    match vmWindowState, getViewportWidthCallback with
-    | Some state, _ -> state.Width
-    | None, Some cb -> cb()
-    | None, None -> 1280
+    match getViewportWidthCallback with
+    | Some cb -> cb()
+    | None -> 1280
 
 let private modernDomViewportHeight () =
-    match vmWindowState, getViewportHeightCallback with
-    | Some state, _ -> state.Height
-    | None, Some cb -> cb()
-    | None, None -> 800
+    match getViewportHeightCallback with
+    | Some cb -> cb()
+    | None -> 800
 
 let private modernDomScrollTo (xBits: int64) (yBits: int64) =
     let x = System.BitConverter.Int64BitsToDouble xBits |> finiteOrZero
@@ -3741,14 +3689,7 @@ let private modernDomNavigate (mode: int) (urlChainId: int) =
 let private modernDomHistory (mode: int) (delta: int) (urlChainId: int) =
     let url = takeUtf8ChainString urlChainId
     match vmWindowState with
-    | Some state ->
-        let resolved =
-            if String.IsNullOrEmpty url then url
-            else Browser.UrlService.resolve state.Url url
-        if (mode = 1 || mode = 2) && not (String.IsNullOrEmpty resolved) then
-            state.Url <- resolved
-            fetchBaseUrl <- resolved
-        state.Commands.Enqueue(VmHistory(mode, delta, resolved))
+    | Some state -> state.Commands.Enqueue(VmHistory(mode, delta, url))
     | None ->
         match mode with
         | 1 ->
@@ -4964,10 +4905,6 @@ let prepareRuntimeSnapshot () : string * int =
         | None -> 0
     Js.Program.runtimeSnapshotPath (), thunks
 
-let updateVmWindowViewport width height =
-    match vmWindowState with
-    | Some state -> state.Width <- int width; state.Height <- int height
-    | None -> ()
 
 let takeVmWindowCommands () =
     match vmWindowState with
@@ -4977,7 +4914,6 @@ let takeVmWindowCommands () =
         state.Commands.Clear()
         commands
 
-let currentVmWindowUrl () = vmWindowState |> Option.map (fun state -> state.Url)
 
 let vmWindowHasNavigation () =
     match vmWindowState with
@@ -4986,11 +4922,13 @@ let vmWindowHasNavigation () =
     | None -> false
 
 /// Install shared browser surfaces in the active VM document world.
-let installVmBrowserRuntime (region: Browser.SharedMemory.SharedRegion) (url: string) (width: float) (height: float) =
+let installVmBrowserRuntime (region: Browser.SharedMemory.SharedRegion) =
     let jit = Js.Program.ensureJitInitialized()
     setCurrentRegion region
-    fetchBaseUrl <- url
-    vmWindowState <- Some { Url = url; Width = int width; Height = int height; Commands = System.Collections.Generic.Queue() }
+    fetchBaseUrl <- ""
+    vmHasNavigationImpl <- fun () -> if vmWindowHasNavigation() then 1L else 0L
+    vmWindowState <- Some { Commands = System.Collections.Generic.Queue() }
+    vmTimerDeferralOwned <- true
     registerSharedBufferPrimitiveBuiltins jit
     registerWindowPrimitiveBuiltins jit
     registerEventLoopPrimitiveBuiltins jit
@@ -5007,6 +4945,7 @@ let installVmBrowserRuntime (region: Browser.SharedMemory.SharedRegion) (url: st
     registerRingEventBuiltins jit
     installCoreQuoteLangRuntimeGlobals jit
     runQuoteLangInstaller jit "quotelang-vm-dom-install" Js.QuoteLang.ThinDomRuntime.vmDomGlobalsQuotation
+    runQuoteLangInstaller jit "quotelang-vm-turn-install" Js.QuoteLang.BrowserVmTurnRuntime.globalsQuotation
     runQuoteLangInstaller jit "quotelang-element-interfaces-install" Js.QuoteLang.ThinDomRuntime.elementInterfacesQuotation
     installFetchQuoteLangRuntimeGlobals jit
     installWebSocketQuoteLangRuntimeGlobals jit

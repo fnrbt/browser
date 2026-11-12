@@ -126,6 +126,20 @@ module private DocumentRuntime =
             | 2 -> failwith (failure r)
             | _ -> failwith "Unexpected URL query response")
 
+    let locationComponent url part =
+        query (fun w -> w.Byte 17; writeString w url; writeInt w part) (fun r ->
+            match r.Byte () with
+            | 1 -> readString r
+            | 2 -> failwith (failure r)
+            | _ -> failwith "Unexpected URL component response")
+
+    let matchMedia queryText width height =
+        query (fun w -> w.Byte 18; writeString w queryText; writeFloat w width; writeFloat w height) (fun r ->
+            match r.Byte () with
+            | 14 -> readBool r
+            | 2 -> failwith (failure r)
+            | _ -> failwith "Unexpected media query response")
+
     /// Decode a transferred UTF-8 chain without constructing an oversized VM array.
     let utf8 chain =
         let len = Native.hostBufferLength chain
@@ -415,6 +429,13 @@ module private DocumentJs =
         JsInterop.setIndex arguments 0 (JsInterop.ofString source)
         invoke doc "executeScript" arguments |> JsInterop.toBoolean
 
+    let private executePageScript doc source isModule url =
+        let arguments = JsInterop.newArray (if isModule then 2 else 1)
+        JsInterop.setIndex arguments 0 (JsInterop.ofString source)
+        if isModule then JsInterop.setIndex arguments 1 (JsInterop.ofString url)
+        invoke doc (if isModule then "executeModuleScript" else "executePageScript") arguments
+        |> JsInterop.toBoolean
+
     let private lifecycle doc target eventType bubbles =
         let arguments = JsInterop.newArray 3
         JsInterop.setIndex arguments 0 target
@@ -511,7 +532,14 @@ module private DocumentJs =
           ImageState = fun node -> imageStateFor (selectedImage doc node)
           ScriptAttached = VmDocument.scriptAttached doc (executeScript doc)
           ScriptReadyState = VmDocument.scriptReadyState doc
-          UrlChanged = VmDocument.updateUrl doc
+          UrlChanged = fun relative ->
+              let absolute = DocumentRuntime.resolve doc.Url relative
+              VmDocument.updateUrl doc absolute
+              absolute
+          LocationComponent = fun part -> DocumentRuntime.locationComponent doc.Url part
+          ViewportWidth = fun () -> int (doc.ViewWidth / doc.LastScale)
+          ViewportHeight = fun () -> int (doc.ViewHeight / doc.LastScale)
+          MatchMedia = fun query -> DocumentRuntime.matchMedia query (doc.ViewWidth / doc.LastScale) (doc.ViewHeight / doc.LastScale)
           ResolveUrl = fun url ->
               VmDocument.refreshResources doc
               DocumentRuntime.resolve doc.BaseUrl url
@@ -598,6 +626,7 @@ module private DocumentJs =
                 doc.PendingMedia <- node :: doc.PendingMedia
 
     let microtaskCheckpoint doc =
+        invoke0 doc "drainMicrotasks"
         invoke0 doc "checkpoint"
         lifecycleEvents doc
 
@@ -612,6 +641,28 @@ module private DocumentJs =
             lifecycle doc target event.EventType event.Bubbles
         VmDocument.resourceCheckpoint doc
         microtaskCheckpoint doc
+
+    /// Parser scheduling and script completion remain in the document world.
+    let drive (doc: VmDocument.Document) =
+        let mutable running = true
+        while running && not (invoke doc "navigationPending" (JsInterop.get (table doc) "emptyArguments") |> JsInterop.toBoolean) do
+            DocumentRuntime.install doc.BaseUrl doc.Iframes
+            let step = VmDocument.advance doc
+            lifecycleEvents doc
+            match step with
+            | VmDocument.RunScript (isModule, source, url) ->
+                let mutable succeeded = false
+                try
+                    succeeded <- executePageScript doc source isModule url
+                finally
+                    VmDocument.finishScript doc succeeded
+                    microtaskCheckpoint doc
+            | VmDocument.WaitingResource | VmDocument.ParsingComplete -> running <- false
+
+    let turn (doc: VmDocument.Document) =
+        invoke0 doc "runTurn"
+        checkpoint doc
+        drive doc
 
     let input doc event =
         let dispatch (target: MutableDom.DomNode) (related: MutableDom.DomNode option) eventType bubbles cancelable =
@@ -638,7 +689,7 @@ module private DocumentJs =
         prepareLayout doc
         VmDocument.layoutNode doc doc.Root |> ignore
         let result = VmDocument.inputWithEvents doc dispatch event
-        invoke0 doc "checkpoint"
+        microtaskCheckpoint doc
         result
 
     let dispose (doc: VmDocument.Document) =
@@ -724,36 +775,26 @@ let documentMain (iterations: int) : int64 =
                 | None -> failwith "No VM document"
                 | Some doc ->
                     DocumentJs.finishInstall doc
+                    DocumentJs.drive doc
                     output.Byte 0
             | 6 ->
                 match Native.loadDocumentState<Browser.VmDocument.Document> () with
                 | None -> failwith "No VM document"
                 | Some doc ->
-                    DocumentRuntime.install doc.BaseUrl doc.Iframes
-                    let step = Browser.VmDocument.advance doc
-                    DocumentJs.lifecycleEvents doc
+                    DocumentJs.turn doc
                     output.Byte 0
-                    match step with
-                    | Browser.VmDocument.RunScript (isModule, source, url) ->
-                        output.Byte (if isModule then 2 else 1)
-                        Browser.VmWire.writeString output source
-                        Browser.VmWire.writeString output url
-                    | Browser.VmDocument.WaitingResource -> output.Byte 3
-                    | Browser.VmDocument.ParsingComplete -> output.Byte 0
             | 7 ->
-                let succeeded = Browser.VmWire.readBool input
-                match Native.loadDocumentState<Browser.VmDocument.Document> () with
-                | None -> failwith "No VM document"
-                | Some doc ->
-                    Browser.VmDocument.finishScript doc succeeded
-                    DocumentJs.microtaskCheckpoint doc
-                    output.Byte 0
-            | 8 ->
                 match Native.loadDocumentState<Browser.VmDocument.Document> () with
                 | None -> failwith "No VM document"
                 | Some doc ->
                     DocumentJs.checkpoint doc
                     output.Byte 0
+            | 8 ->
+                match Native.loadDocumentState<Browser.VmDocument.Document> () with
+                | None -> failwith "No VM document"
+                | Some doc ->
+                    output.Byte 0
+                    Browser.VmWire.writeString output doc.Url
             | _ -> failwith "Unknown VM document request"
         with ex ->
             Native.hostBuilderAbort builder |> ignore
