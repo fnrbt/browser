@@ -1,0 +1,160 @@
+module App.EngineDocumentWorker
+
+open System
+open System.IO
+open System.IO.Pipes
+open System.Text
+open System.Threading
+open System.Threading.Tasks
+open System.Collections.Concurrent
+open App.EngineProcessTransport
+module P = App.EngineDocumentProtocol
+module W = Browser.VmWire
+
+type private Operation =
+    | Open of string * string * float * float * float * int64 option
+    | Frame of float * float * float * float * float
+    | Close
+    | Input of W.InputEvent
+    | Pump
+    | Javascript of string
+    | Advance of int64
+    | Diagnostics
+
+let private parse bytes =
+    P.decode bytes (fun r ->
+        match r.Byte() with
+        | 1 ->
+            let url, html = W.readString r, W.readString r
+            let width, height, scale = W.readFloat r, W.readFloat r, W.readFloat r
+            let clock = if W.readBool r then Some (P.readInt64 r) else None
+            Open (url, html, width, height, scale, clock)
+        | 2 -> Frame (W.readFloat r, W.readFloat r, W.readFloat r, W.readFloat r, W.readFloat r)
+        | 3 -> Close
+        | 4 -> Input (W.readInputEvent r)
+        | 5 -> Pump
+        | 6 -> Javascript (W.readString r)
+        | 7 -> Advance (P.readInt64 r)
+        | 8 -> Diagnostics
+        | _ -> raise (InvalidDataException("Unknown document operation")))
+
+let run (pipeName: string) (sessionText: string) : int =
+    try
+        let sessionId = Guid.Parse sessionText
+        use pipe = new NamedPipeClientStream(".", pipeName, PipeDirection.InOut, PipeOptions.Asynchronous)
+        pipe.Connect(30000)
+        use connection = new Connection(pipe, sessionId)
+        use lifetime = new CancellationTokenSource()
+        use requests = new BlockingCollection<Message>(1)
+        let gate = obj()
+        let mutable pending: (int64 * TaskCompletionSource<Message>) option = None
+        let mutable nativeId = 0L
+        let mutable expectedId = 2L
+        let mutable busy = false
+        let terminate (ex: exn) =
+            let waiter = lock gate (fun () -> let p = pending in pending <- None; p)
+            waiter |> Option.iter (fun (_, p) -> p.TrySetException(ex) |> ignore)
+            try lifetime.Cancel() with _ -> ()
+            requests.CompleteAdding()
+            // The VM thread might be executing uninterruptible page code.
+            eprintfn "[document-worker] parent connection lost: %s" ex.Message
+            Environment.Exit(1)
+        let receiver = task {
+            try
+                while not lifetime.IsCancellationRequested do
+                    let! incoming = connection.ReceiveAsync(lifetime.Token)
+                    match incoming with
+                    | None -> raise (EndOfStreamException("Parent closed document pipe"))
+                    | Some message ->
+                        match message.Kind with
+                        | MessageKind.Request ->
+                            lock gate (fun () ->
+                                if busy || message.RequestId <> expectedId then raise (InvalidDataException("Unexpected document request ID"))
+                                if expectedId = Int64.MaxValue then raise (InvalidDataException("Document request IDs exhausted"))
+                                expectedId <- expectedId + 1L
+                                busy <- true
+                                if not (requests.TryAdd message) then raise (InvalidDataException("Document request queue full")))
+                        | MessageKind.NativeResponse | MessageKind.Failure ->
+                            let promise = lock gate (fun () ->
+                                match pending with
+                                | Some (id, promise) when id = message.RequestId -> pending <- None; promise
+                                | _ -> raise (InvalidDataException("Unexpected native response ID")))
+                            promise.TrySetResult(message) |> ignore
+                        | _ -> raise (InvalidDataException("Unexpected parent message kind"))
+            with ex ->
+                if not lifetime.IsCancellationRequested then terminate ex
+        }
+        let invoke bytes =
+            let id, promise = lock gate (fun () ->
+                if pending.IsSome then invalidOp "Concurrent native requests"
+                if nativeId = Int64.MaxValue then invalidOp "Native request IDs exhausted"
+                nativeId <- nativeId + 1L
+                let promise = TaskCompletionSource<Message>(TaskCreationOptions.RunContinuationsAsynchronously)
+                pending <- Some (nativeId, promise)
+                nativeId, promise)
+            connection.SendAsync({ Kind = MessageKind.NativeRequest; RequestId = id; Payload = bytes }, lifetime.Token).GetAwaiter().GetResult()
+            let response = promise.Task.GetAwaiter().GetResult()
+            match response.Kind with
+            | MessageKind.NativeResponse -> response.Payload
+            | _ -> raise (IOException("Native request failed: " + Encoding.UTF8.GetString(response.Payload)))
+        Environment.SetEnvironmentVariable("JS_SNAPSHOT_REQUIRED", "1")
+        use native = new App.EngineNativeClient.Session(invoke)
+        Browser.EngineHost.install()
+        App.EngineVm.Document.InitializeWorker()
+        connection.SendAsync({ Kind = MessageKind.Response; RequestId = 1L; Payload = [||] }, lifetime.Token).GetAwaiter().GetResult()
+        let mutable document: App.EngineVm.Document option = None
+        let mutable replay: App.EngineVmInputs.ReplayInputs option = None
+        let requireDocument () = document |> Option.defaultWith (fun () -> invalidOp "No open document")
+        let bounded (s: string) = if s.Length > 1024 then s.Substring(0, 1024) else s
+        let mutable running = true
+        while running do
+            let message = requests.Take(lifetime.Token)
+            try
+                let operation = parse message.Payload
+                let result =
+                    match operation with
+                    | Open (url, html, width, height, scale, clock) ->
+                        if document.IsSome then invalidOp "Document already open"
+                        replay <- clock |> Option.map (fun now -> App.EngineVmInputs.ReplayInputs(now, Seq.empty))
+                        match App.EngineVm.Document.TryCreate(url, html, width, height, scale, ?inputs = replay, nativeServices = native.Services) with
+                        | Ok opened -> document <- Some opened; [||]
+                        | Error why -> failwithf "Document open failed: %s" why
+                    | Frame (w, h, s, x, y) -> (requireDocument()).TickBytes(w, h, s, x, y)
+                    | Input input -> P.encode (fun w -> W.writeInputResult w ((requireDocument()).Input input))
+                    | Pump -> (requireDocument()).Pump(); [||]
+                    | Javascript script -> (requireDocument()).NavigateJavascript script; [||]
+                    | Advance time ->
+                        match replay with
+                        | Some clock -> clock.AdvanceTo time; [||]
+                        | None -> invalidOp "Clock advancement requires replay"
+                    | Diagnostics -> requireDocument() |> ignore; [||]
+                    | Close -> (requireDocument()).Dispose(); [||]
+                let current = document
+                let commands = current |> Option.map (fun d -> d.TakeWindowCommands()) |> Option.defaultValue []
+                if commands.Length > 4096 then invalidOp "Too many window commands"
+                let refresh = current |> Option.bind (fun d -> d.Refresh)
+                let delay = if operation = Close then -1 else current |> Option.bind (fun d -> d.NextWakeDelayMs) |> Option.map (fun n -> int (max 0L (min (int64 Int32.MaxValue) n))) |> Option.defaultValue -1
+                let pendingWork = operation <> Close && current.IsSome && App.BrowserDomBridge.hasReadyWork()
+                let consoleLines, networkEntries =
+                    current |> Option.map (fun d -> d.TakeDiagnostics()) |> Option.defaultValue ([], [])
+                let console = consoleLines |> List.map bounded
+                let network =
+                    networkEntries
+                    |> List.map (fun n -> bounded (sprintf "%d %s %s %d %d" n.Id n.Method n.Url n.Status n.BodySize))
+                let stats: P.Stats = { ManagedAllocatedBytes = GC.GetTotalAllocatedBytes(false); MinorCollections = Js.Runtime.Builtins.gcMinorCount(); FullCollections = Js.Runtime.Builtins.gcFullCount() }
+                let snapshot: P.Snapshot = { Result = result; Commands = commands; Refresh = refresh; NextWakeDelayMs = delay; HasPendingWork = pendingWork; Console = console; Network = network; Stats = stats }
+                let payload = P.encode (fun w -> P.writeSnapshot w snapshot)
+                lock gate (fun () -> busy <- false)
+                connection.SendAsync({ Kind = MessageKind.Response; RequestId = message.RequestId; Payload = payload }, lifetime.Token).GetAwaiter().GetResult()
+                if operation = Close then running <- false
+            with ex ->
+                let text = ex.ToString()
+                let text = if text.Length > 4096 then text.Substring(0, 4096) else text
+                connection.SendAsync({ Kind = MessageKind.Failure; RequestId = message.RequestId; Payload = Encoding.UTF8.GetBytes(text) }, lifetime.Token).GetAwaiter().GetResult()
+                running <- false
+        lifetime.Cancel()
+        receiver.ContinueWith(Action<Task>(fun t -> if t.IsFaulted then t.Exception |> ignore)) |> ignore
+        0
+    with ex ->
+        eprintfn "[document-worker] %O" ex
+        1

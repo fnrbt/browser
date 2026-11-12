@@ -1,0 +1,99 @@
+module App.EngineDocumentProtocol
+
+open System
+open System.IO
+module W = Browser.VmWire
+
+let encode (f: W.Writer -> unit) =
+    let bytes = ResizeArray<byte>()
+    let w: W.Writer = { Byte = fun b ->
+        if bytes.Count >= App.EngineProcessTransport.MaxPayloadBytes then invalidOp "Document payload exceeds transport limit"
+        bytes.Add(byte b) }
+    f w
+    bytes.ToArray()
+
+let decode (bytes: byte[]) (f: W.Reader -> 'T) =
+    let mutable position = 0
+    let r: W.Reader = { Byte = fun () ->
+                            if position >= bytes.Length then raise (InvalidDataException("Truncated document payload"))
+                            let value = int bytes[position]
+                            position <- position + 1
+                            value
+                        Remaining = fun () -> bytes.Length - position }
+    let result = f r
+    if position <> bytes.Length then raise (InvalidDataException("Trailing document payload"))
+    result
+
+let writeInt64 (w: W.Writer) (value: int64) =
+    for i in 0 .. 7 do w.Byte (int ((value >>> (8 * i)) &&& 255L))
+let readInt64 (r: W.Reader) =
+    let mutable value = 0L
+    for i in 0 .. 7 do value <- value ||| (int64 (r.Byte()) <<< (8 * i))
+    value
+let writeBytes (w: W.Writer) (bytes: byte[]) =
+    W.writeInt w bytes.Length
+    for b in bytes do w.Byte (int b)
+let readBytes (r: W.Reader) =
+    let count = W.readInt r
+    if count < 0 || count > r.Remaining() then raise (InvalidDataException("Invalid document byte length"))
+    Array.init count (fun _ -> byte (r.Byte()))
+
+let writeCommand (w: W.Writer) command =
+    match command with
+    | App.BrowserDomBridge.VmNavigate (kind, url) -> w.Byte 1; W.writeInt w kind; W.writeString w url
+    | App.BrowserDomBridge.VmHistory (kind, delta, url) -> w.Byte 2; W.writeInt w kind; W.writeInt w delta; W.writeString w url
+    | App.BrowserDomBridge.VmScroll (relative, x, y) -> w.Byte 3; W.writeBool w relative; W.writeFloat w x; W.writeFloat w y
+let readCommand (r: W.Reader) =
+    match r.Byte() with
+    | 1 -> App.BrowserDomBridge.VmNavigate (W.readInt r, W.readString r)
+    | 2 -> App.BrowserDomBridge.VmHistory (W.readInt r, W.readInt r, W.readString r)
+    | 3 -> App.BrowserDomBridge.VmScroll (W.readBool r, W.readFloat r, W.readFloat r)
+    | _ -> raise (InvalidDataException("Invalid window command"))
+
+type Stats = { ManagedAllocatedBytes: int64; MinorCollections: int64; FullCollections: int64 }
+type Snapshot =
+    { Result: byte[]
+      Commands: App.BrowserDomBridge.VmWindowCommand list
+      Refresh: (float * string) option
+      NextWakeDelayMs: int
+      HasPendingWork: bool
+      Console: string list
+      Network: string list
+      Stats: Stats }
+
+let writeStrings w values =
+    W.writeInt w (List.length values)
+    for value in values do W.writeString w value
+let readStrings (r: W.Reader) =
+    let count = W.readInt r
+    if count < 0 || count > 128 then raise (InvalidDataException("Invalid diagnostic count"))
+    [ for _ in 1 .. count -> W.readString r ]
+let writeSnapshot w (s: Snapshot) =
+    writeBytes w s.Result
+    W.writeInt w s.Commands.Length
+    for command in s.Commands do writeCommand w command
+    match s.Refresh with
+    | Some (delay, url) -> W.writeBool w true; W.writeFloat w delay; W.writeString w url
+    | None -> W.writeBool w false
+    W.writeInt w s.NextWakeDelayMs
+    W.writeBool w s.HasPendingWork
+    writeStrings w s.Console
+    writeStrings w s.Network
+    writeInt64 w s.Stats.ManagedAllocatedBytes
+    writeInt64 w s.Stats.MinorCollections
+    writeInt64 w s.Stats.FullCollections
+let readSnapshot (r: W.Reader) =
+    let result = readBytes r
+    let count = W.readInt r
+    if count < 0 || count > 4096 then raise (InvalidDataException("Invalid window command count"))
+    let commands = [ for _ in 1 .. count -> readCommand r ]
+    let refresh = if W.readBool r then Some (W.readFloat r, W.readString r) else None
+    let delay = W.readInt r
+    let pending = W.readBool r
+    let console = readStrings r
+    let network = readStrings r
+    let stats = { ManagedAllocatedBytes = readInt64 r; MinorCollections = readInt64 r; FullCollections = readInt64 r }
+    if delay < -1 || stats.ManagedAllocatedBytes < 0L || stats.MinorCollections < 0L || stats.FullCollections < 0L then
+        raise (InvalidDataException("Invalid document timing or counters"))
+    { Result = result; Commands = commands; Refresh = refresh; NextWakeDelayMs = delay
+      HasPendingWork = pending; Console = console; Network = network; Stats = stats }

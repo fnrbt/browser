@@ -38,7 +38,7 @@ let buildEngineSnapshot (compilerDll: string) (repoRoot: string) : int =
     // Geometry has its own snapshot filename/key; keep explicit small-heap settings.
     // Only collection stress and snapshot overrides must be absent during capture.
     for var in [ "JS_GC_STRESS"; "JS_GC_POISON"
-                 "JS_SNAPSHOT_LOAD"; "JS_SNAPSHOT_SAVE"; "JS_SNAPSHOT_AUTO"; "JS_SNAPSHOT_ALLOW_STALE" ] do
+                 "JS_SNAPSHOT_LOAD"; "JS_SNAPSHOT_SAVE"; "JS_SNAPSHOT_AUTO"; "JS_SNAPSHOT_ALLOW_STALE"; "JS_SNAPSHOT_REQUIRED" ] do
         Environment.SetEnvironmentVariable(var, null)
     installPacks ()
     let requiredLabels =
@@ -111,6 +111,38 @@ type Frame =
       Background: Browser.DrawOp.Color
       Ready: bool }
 
+let private readEnvelope (bytes: byte[]) (readSuccess: Browser.VmWire.Reader -> 'T) : Result<'T, bool * string> =
+    let mutable position = 0
+    let reader: Browser.VmWire.Reader =
+        { Byte = fun () ->
+            if position >= bytes.Length then failwith "Truncated VM document response"
+            let value = int bytes.[position]
+            position <- position + 1
+            value
+          Remaining = fun () -> bytes.Length - position }
+    let result =
+        match reader.Byte() with
+        | 0 -> Ok (readSuccess reader)
+        | 1 -> Error (true, Browser.VmWire.readString reader)
+        | 2 -> Error (false, Browser.VmWire.readString reader)
+        | tag -> failwithf "Unknown VM document response tag %d" tag
+    if position <> bytes.Length then failwith "Trailing VM document response bytes"
+    result
+
+let decodeFrame (bytes: byte[]) (resolveImage: int -> obj) : Frame =
+    match readEnvelope bytes (fun r ->
+        let w = Browser.VmWire.readFloat r
+        let h = Browser.VmWire.readFloat r
+        let title = Browser.VmWire.readString r
+        let color: Browser.DrawOp.Color =
+            { R = byte (r.Byte()); G = byte (r.Byte()); B = byte (r.Byte()); A = byte (r.Byte()) }
+        let ready = Browser.VmWire.readBool r
+        let ops = Browser.VmWire.readDrawOps r resolveImage
+        { Ops = ops; ContentWidth = w; ContentHeight = h
+          Title = title; Background = color; Ready = ready }) with
+    | Ok frame -> frame
+    | Error (_, why) -> failwithf "VM document tick failed: %s" why
+
 let mutable isRequested = false
 let mutable private unavailable: string option = None
 
@@ -154,7 +186,8 @@ let configureVm () =
     | None -> eprintfn "[engine-vm] ready: %s" configuredPath
 
 type Document private (initialUrl: string, initialWidth: float, initialHeight: float, initialScale: float,
-                       inputs: App.EngineVmInputs.ReplayInputs option) as this =
+                       inputs: App.EngineVmInputs.ReplayInputs option,
+                       nativeServices: App.EngineNativeProtocol.Services option) as this =
     static let mutable active: Document option = None
     static let mutable dotNetCheckpoint: Js.Program.WorldCheckpoint option = None
     static let mutable dotNetBridge: (App.BrowserDomBridge.BridgeTabState * Browser.SharedMemory.SharedRegion option) option = None
@@ -162,20 +195,45 @@ type Document private (initialUrl: string, initialWidth: float, initialHeight: f
     let mutable checkpoint: Js.Program.WorldCheckpoint option = None
     let mutable disposed = false
     let mutable url = initialUrl
-    let mutable session = new App.EngineVmHost.Session(?inputs = inputs)
     let mutable region = Browser.SharedMemory.create Browser.SharedMemory.DEFAULT_RING_SIZE
     let mutable viewport = initialWidth, initialHeight, initialScale
     let mutable bridge =
-        match inputs with
-        | Some replay -> App.BrowserDomBridge.freshBridgeStateWithReplay replay
-        | None -> App.BrowserDomBridge.freshBridgeState()
+        let fresh =
+            match inputs with
+            | Some replay -> App.BrowserDomBridge.freshBridgeStateWithReplay replay
+            | None -> App.BrowserDomBridge.freshBridgeState()
+        { fresh with NativeServices = nativeServices }
+    let makeSession (state: App.BrowserDomBridge.BridgeTabState) =
+        let query =
+            nativeServices |> Option.map (fun services -> fun bytes ->
+                let payload, body = services.Query bytes
+                ({ Payload = payload; Body = body }: App.EngineVmHost.QueryResponse))
+        new App.EngineVmHost.Session(state.MediaSession, ?inputs = inputs, ?query = query)
+    let mutable session = makeSession bridge
     let mutable refresh: (float * string) option = None
+    let carriedCommands = System.Collections.Generic.Queue<App.BrowserDomBridge.VmWindowCommand>()
+    let carriedConsole = System.Collections.Generic.Queue<string>()
+    let carriedNetwork = System.Collections.Generic.Queue<App.BrowserDomBridge.NetworkRecord>()
+    let captureDiagnostics () =
+        App.BrowserDomBridge.flushAndCollectConsole() |> ignore
+        for line in App.BrowserDomBridge.takeConsoleOutput() do
+            if carriedConsole.Count = 128 then carriedConsole.Dequeue() |> ignore
+            carriedConsole.Enqueue(if line.Length > 1024 then line.Substring(0, 1024) else line)
+        for entry in App.BrowserDomBridge.takeNetworkLogUpdates() do
+            if carriedNetwork.Count = 128 then carriedNetwork.Dequeue() |> ignore
+            carriedNetwork.Enqueue entry
 
     static member private EnsureEntry() =
         match entryThunk with
         | Some thunk -> thunk
         | None ->
             let jit = Js.Program.ensureJitInitialized()
+            let loaded =
+                Js.Program.tryGetLoadedRuntimeThunkAddresses()
+                |> Option.defaultWith (fun () -> failwith "Validated engine image has no runtime bindings")
+            for label in Array.append App.BrowserDomBridge.browserRuntimeThunkLabels [| renderStaticOracleLabel; documentDispatchLabel |] do
+                if not (loaded |> Array.exists (fun (name, address) -> name = label && address <> 0L)) then
+                    failwithf "Validated engine image lacks binding %s" label
             App.BrowserDomBridge.registerSharedBufferPrimitiveBuiltins jit
             App.EngineVmHost.install()
             Js.Compile.Compile.compileCurriedCallbackExport jit "fsharp_js_export"
@@ -188,6 +246,13 @@ type Document private (initialUrl: string, initialWidth: float, initialHeight: f
                 Marshal.GetDelegateForFunctionPointer<Js.Compile.Compile.CompiledFuncWithHeap>(nativeint addr)
             entryThunk <- Some thunk
             thunk
+
+    static member InitializeWorker() =
+        Environment.SetEnvironmentVariable("JS_SNAPSHOT_REQUIRED", "1")
+        configureVm ()
+        match unavailable with
+        | Some reason -> failwith reason
+        | None -> Document.EnsureEntry() |> ignore
 
     static member private SuspendActive() =
         match active with
@@ -265,22 +330,8 @@ type Document private (initialUrl: string, initialWidth: float, initialHeight: f
 
     member private _.Session = session
 
-    static member private ReadEnvelope(owner: Document, bytes: byte[], readSuccess: Browser.VmWire.Reader -> 'T) : Result<'T, bool * string> =
-        let mutable position = 0
-        let reader: Browser.VmWire.Reader =
-            { Byte = fun () ->
-                if position >= bytes.Length then failwith "Truncated VM document response"
-                let value = int bytes.[position]
-                position <- position + 1
-                value }
-        let result =
-            match reader.Byte() with
-            | 0 -> Ok (readSuccess reader)
-            | 1 -> Error (true, Browser.VmWire.readString reader)
-            | 2 -> Error (false, Browser.VmWire.readString reader)
-            | tag -> failwithf "Unknown VM document response tag %d" tag
-        if position <> bytes.Length then failwith "Trailing VM document response bytes"
-        result
+    static member private ReadEnvelope(_owner: Document, bytes: byte[], readSuccess: Browser.VmWire.Reader -> 'T) =
+        readEnvelope bytes readSuccess
 
     member private _.Initialize(html: string) : Result<unit, string> =
         let width, height, scale = viewport
@@ -320,12 +371,13 @@ type Document private (initialUrl: string, initialWidth: float, initialHeight: f
             failwithf "VM document open failed: %s" why
 
     static member TryCreate(url: string, html: string, width: float, height: float, scale: float,
-                            ?inputs: App.EngineVmInputs.ReplayInputs) : Result<Document, string> =
+                            ?inputs: App.EngineVmInputs.ReplayInputs,
+                            ?nativeServices: App.EngineNativeProtocol.Services) : Result<Document, string> =
         match unavailable with
         | Some reason -> Error reason
         | None ->
             Document.EnsureEntry() |> ignore
-            let owner = Document(url, width, height, scale, inputs)
+            let owner = Document(url, width, height, scale, inputs, nativeServices)
             match owner.Initialize html with
             | Ok () -> Ok owner
             | Error why -> Error why
@@ -341,33 +393,40 @@ type Document private (initialUrl: string, initialWidth: float, initialHeight: f
         this.RequestUnit 6
 
     member _.TakeWindowCommands() =
-        Document.Activate this
-        App.BrowserDomBridge.takeVmWindowCommands()
+        let current =
+            if disposed then []
+            else
+                Document.Activate this
+                App.BrowserDomBridge.takeVmWindowCommands()
+        let prior = carriedCommands |> Seq.toList
+        carriedCommands.Clear()
+        prior @ current
+
+    /// Diagnostics from the owning world, including a world just replaced or closed.
+    member _.TakeDiagnostics() =
+        if not disposed then
+            Document.Activate this
+            captureDiagnostics ()
+        let console = carriedConsole |> Seq.toList
+        let network = carriedNetwork |> Seq.toList
+        carriedConsole.Clear()
+        carriedNetwork.Clear()
+        console, network
     /// The VM's next scheduled wake, measured against this document's clock.
     member _.NextWakeDelayMs =
         Document.Activate this
         App.BrowserDomBridge.nextTimerDueInMs()
 
-    member _.Tick(width: float, height: float, scale: float, scrollX: float, scrollY: float) : Frame =
+    member _.TickBytes(width: float, height: float, scale: float, scrollX: float, scrollY: float) : byte[] =
         viewport <- width, height, scale
         Document.Activate this
-        let response =
-            Document.Call(this, fun w ->
-                w.Byte 2
-                for value in [ width; height; scale; scrollX; scrollY ] do
-                    Browser.VmWire.writeFloat w value)
-        match Document.ReadEnvelope(this, response, fun r ->
-            let w = Browser.VmWire.readFloat r
-            let h = Browser.VmWire.readFloat r
-            let title = Browser.VmWire.readString r
-            let color: Browser.DrawOp.Color =
-                { R = byte (r.Byte()); G = byte (r.Byte()); B = byte (r.Byte()); A = byte (r.Byte()) }
-            let ready = Browser.VmWire.readBool r
-            let ops = Browser.VmWire.readDrawOps r session.ResolveImage
-            { Ops = ops; ContentWidth = w; ContentHeight = h
-              Title = title; Background = color; Ready = ready }) with
-        | Ok frame -> frame
-        | Error (_, why) -> failwithf "VM document tick failed: %s" why
+        Document.Call(this, fun w ->
+            w.Byte 2
+            for value in [ width; height; scale; scrollX; scrollY ] do
+                Browser.VmWire.writeFloat w value)
+
+    member _.Tick(width: float, height: float, scale: float, scrollX: float, scrollY: float) : Frame =
+        decodeFrame (this.TickBytes(width, height, scale, scrollX, scrollY)) session.ResolveImage
 
     member _.NavigateJavascript(scriptUrl: string) =
         Document.Activate this
@@ -386,13 +445,16 @@ type Document private (initialUrl: string, initialWidth: float, initialHeight: f
                 match Document.ReadEnvelope(this, response, Browser.VmWire.readString) with
                 | Ok currentUrl -> currentUrl
                 | Error (_, why) -> failwithf "VM document URL query failed: %s" why
+            for command in App.BrowserDomBridge.takeVmWindowCommands() do carriedCommands.Enqueue command
             this.Dispose()
-            session <- new App.EngineVmHost.Session(?inputs = inputs)
+            nativeServices |> Option.iter (fun services -> services.ResetWorld())
             region <- Browser.SharedMemory.create Browser.SharedMemory.DEFAULT_RING_SIZE
-            bridge <-
+            let fresh =
                 match inputs with
                 | Some replay -> App.BrowserDomBridge.freshBridgeStateWithReplay replay
                 | None -> App.BrowserDomBridge.freshBridgeState()
+            bridge <- { fresh with NativeServices = nativeServices }
+            session <- makeSession bridge
             refresh <- None
             disposed <- false
             match this.Initialize html with
@@ -422,6 +484,8 @@ type Document private (initialUrl: string, initialWidth: float, initialHeight: f
                     match Document.ReadEnvelope(this, response, fun _ -> ()) with
                     | Ok () -> ()
                     | Error (_, why) -> failwithf "VM document dispose failed: %s" why
+                    for command in App.BrowserDomBridge.takeVmWindowCommands() do carriedCommands.Enqueue command
+                    if nativeServices.IsSome then captureDiagnostics ()
                 finally
                     try (session :> IDisposable).Dispose()
                     finally Document.ActivateDotNet()

@@ -89,7 +89,8 @@ module private DocumentRuntime =
             if position >= length then failwith "Truncated VM wire message"
             let b = Native.hostBufferByte chain position
             position <- position + 1
-            b }
+            b
+          Reader.Remaining = fun () -> length - position }
 
     let writer builder =
         { Writer.Byte = fun b ->

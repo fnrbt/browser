@@ -238,6 +238,21 @@ let main argv =
         exit 2
     let vmRequested = engineFlags.Length = 1
     let argv = argv |> Array.filter (fun value -> value <> "--engine=vm")
+    if argv.Length > 0 && argv.[0] = "--engine-document-worker" then
+        if argv.Length <> 3 || vmRequested then
+            eprintfn "Usage: browser --engine-document-worker PIPE SESSION"
+            exit 2
+        exit (App.EngineDocumentWorker.run argv.[1] argv.[2])
+    if argv.Length > 0 && argv.[0] = "--engine-vm-wire-test" then
+        if argv.Length <> 1 || vmRequested then
+            eprintfn "Usage: browser --engine-vm-wire-test"
+            exit 2
+        exit (if App.Sim.EngineVmTests.runWireTests() then 0 else 1)
+    if argv.Length > 0 && argv.[0] = "--engine-native-services-test" then
+        if argv.Length <> 1 || vmRequested then
+            eprintfn "Usage: browser --engine-native-services-test"
+            exit 2
+        exit (if App.Sim.EngineVmTests.runNativeServiceTests() then 0 else 1)
     if argv.Length > 0 && argv.[0] = "--engine-interactive-measure" then
         if argv.Length <> 2 || vmRequested then
             eprintfn "Usage: browser --engine-interactive-measure <output-dir>"
@@ -249,6 +264,11 @@ let main argv =
             exit 2
         exit (runInteractiveWorker argv.[1] argv.[2] argv.[3])
     Browser.EngineHost.install ()
+    if argv.Length > 0 && argv.[0] = "--engine-document-worker-test" then
+        if argv.Length <> 1 || vmRequested then
+            eprintfn "Usage: browser --engine-document-worker-test"
+            exit 2
+        exit (if App.Sim.EngineVmTests.runWorkerTests() then 0 else 1)
     if vmRequested then App.EngineVm.configureVm ()
     if argv.Length > 0 && argv.[0] = "--test" then
         let outcomes =
@@ -272,7 +292,7 @@ let main argv =
         // one a normal launch loads, so knobs that change its key or its image (heap
         // geometry, collection stress, snapshot paths) are cleared first.
         for var in [ "JS_HEAP_SIZE_MB"; "JS_GC_NURSERY_KB"; "JS_GC_STRESS"; "JS_GC_POISON"
-                     "JS_SNAPSHOT_LOAD"; "JS_SNAPSHOT_SAVE"; "JS_SNAPSHOT_AUTO"; "JS_SNAPSHOT_ALLOW_STALE" ] do
+                     "JS_SNAPSHOT_LOAD"; "JS_SNAPSHOT_SAVE"; "JS_SNAPSHOT_AUTO"; "JS_SNAPSHOT_ALLOW_STALE"; "JS_SNAPSHOT_REQUIRED" ] do
             System.Environment.SetEnvironmentVariable(var, null)
         let sw = System.Diagnostics.Stopwatch.StartNew()
         Js.IR.Backend.install Js.JavaScriptBackend.Pack.pack

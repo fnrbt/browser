@@ -6,7 +6,7 @@ module Browser.VmWire
 open Browser.DrawOp
 
 type Writer = { Byte: int -> unit }
-type Reader = { Byte: unit -> int }
+type Reader = { Byte: unit -> int; Remaining: unit -> int }
 
 let private byteFrom (reader: Reader) =
     let value = reader.Byte ()
@@ -44,13 +44,15 @@ let writeString (writer: Writer) (value: string) =
         writer.Byte (codeUnit &&& 255)
         writer.Byte (codeUnit >>> 8)
 
-let private length (reader: Reader) =
+let private length (reader: Reader) minimumBytes =
     let count = readInt reader
     if count < 0 then failwith "Negative wire length"
+    let remaining = reader.Remaining ()
+    if remaining < 0 || count > remaining / minimumBytes then failwith "Truncated wire length"
     count
 
 let readString (reader: Reader) =
-    let count = length reader
+    let count = length reader 2
     if count = 0 then ""
     else
         // FCS compact arrays cannot hold 65535 elements; chunk without truncating the text.
@@ -141,8 +143,8 @@ let private writeList writer writeValue values =
     writeInt writer (List.length values)
     for value in values do writeValue value
 
-let private readList reader readValue =
-    let count = length reader
+let private readList reader minimumBytes readValue =
+    let count = length reader minimumBytes
     let mutable reversed = []
     for _ in 1 .. count do
         reversed <- readValue () :: reversed
@@ -180,13 +182,13 @@ let private readRadius reader = if readBool reader then Some (readFloat reader) 
 let private writePoint writer (x, y) = writeFloat writer x; writeFloat writer y
 let private readPoint reader = readFloat reader, readFloat reader
 let private writePoints writer points = writeList writer (writePoint writer) points
-let private readPoints reader = readList reader (fun () -> readPoint reader)
+let private readPoints reader = readList reader 16 (fun () -> readPoint reader)
 let private writeStop writer (position, color) = writeFloat writer position; writeColor writer color
 let private readStop reader = readFloat reader, readColor reader
 let private writeStops writer stops = writeList writer (writeStop writer) stops
-let private readStops reader = readList reader (fun () -> readStop reader)
+let private readStops reader = readList reader 12 (fun () -> readStop reader)
 let private writeFamilies writer families = writeList writer (writeString writer) families
-let private readFamilies reader = readList reader (fun () -> readString reader)
+let private readFamilies reader = readList reader 4 (fun () -> readString reader)
 
 let private writeFilter (writer: Writer) filter =
     let tag, value =
@@ -232,12 +234,12 @@ let private writeGlyphData writer (ids: uint16[]) (positions: (float * float)[])
     writeInt writer weight
     writeBool writer italic
 let private readGlyphData reader =
-    let ids: uint16[] = Array.zeroCreate (length reader)
+    let ids: uint16[] = Array.zeroCreate (length reader 2)
     for i in 0 .. ids.Length - 1 do
         let lo = byteFrom reader
         let hi = byteFrom reader
         ids.[i] <- uint16 (lo ||| (hi <<< 8))
-    let positions: (float * float)[] = Array.zeroCreate (length reader)
+    let positions: (float * float)[] = Array.zeroCreate (length reader 16)
     for i in 0 .. positions.Length - 1 do positions.[i] <- readPoint reader
     let families = readFamilies reader
     let size = readFloat reader
@@ -316,7 +318,7 @@ let rec private writeOp (writer: Writer) imageHandle op =
         tag 49; s path; writeRule writer rule; writeList writer (writeOp writer imageHandle) ops; f width; f height
     | RestoreLayer -> tag 50
 
-let rec private readOp reader resolveImage =
+let rec private readOp reader resolveImage depth =
     let f () = readFloat reader
     let s () = readString reader
     let color () = readColor reader
@@ -339,7 +341,7 @@ let rec private readOp reader resolveImage =
     | 9 -> SetLineWidth(f ())
     | 10 -> SetStrokeCap(s ())
     | 11 -> SetStrokeJoin(s ())
-    | 12 -> SetStrokeDashArray(readList reader f, f ())
+    | 12 -> SetStrokeDashArray(readList reader 8 f, f ())
     | 13 -> SetOpacity(f ())
     | 14 -> SaveClip(f (), f (), f (), f ())
     | 15 -> SaveClipPath(s ())
@@ -378,9 +380,11 @@ let rec private readOp reader resolveImage =
     | 44 -> FillLinearGradient(f (), f (), f (), f (), f (), stops (), radius (), readBool reader)
     | 45 -> FillRadialGradient(f (), f (), f (), f (), f (), f (), f (), stops (), radius (), readBool reader)
     | 46 -> FillConicGradient(f (), f (), f (), f (), f (), f (), f (), stops (), radius (), readBool reader)
-    | 47 -> SaveLayerWithFilters(f (), f (), f (), f (), readList reader (fun () -> readFilter reader))
+    | 47 -> SaveLayerWithFilters(f (), f (), f (), f (), readList reader 9 (fun () -> readFilter reader))
     | 48 -> SaveLayerWithBlur(f ())
-    | 49 -> FillPathWithPattern(s (), rule (), readList reader (fun () -> readOp reader resolveImage), f (), f ())
+    | 49 ->
+        if depth >= 128 then failwith "Wire pattern nesting limit exceeded"
+        FillPathWithPattern(s (), rule (), readList reader 1 (fun () -> readOp reader resolveImage (depth + 1)), f (), f ())
     | 50 -> RestoreLayer
     | _ -> failwith "Invalid draw operation tag"
 
@@ -388,4 +392,4 @@ let writeDrawOps (writer: Writer) (imageHandle: obj -> int) (ops: DrawOp list) =
     writeList writer (writeOp writer imageHandle) ops
 
 let readDrawOps (reader: Reader) (resolveImage: int -> obj) : DrawOp list =
-    readList reader (fun () -> readOp reader resolveImage)
+    readList reader 1 (fun () -> readOp reader resolveImage 0)

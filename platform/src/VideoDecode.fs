@@ -12,6 +12,7 @@ module Platform.VideoDecode
 open System
 open System.Collections.Generic
 open Rbt.Renderer
+open System.Threading
 
 // ============================================================================
 // Session state
@@ -37,6 +38,13 @@ type VideoSession = {
 let private sessions = Dictionary<int, VideoSession>()
 let private sessionsLock = obj()
 let mutable private onReady: unit -> unit = ignore
+// Shared by WebRTC and MSE: VideoDecode's session table is process-wide.
+let mutable private nextSessionId = 0
+
+let allocateSessionId () : int =
+    let id = Interlocked.Increment(&nextSessionId)
+    if id <= 0 then invalidOp "Video session IDs exhausted"
+    id
 
 /// Whether a decoder backs the sessions. There is none.
 let decoderAvailable = false

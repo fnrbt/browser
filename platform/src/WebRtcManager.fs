@@ -183,21 +183,118 @@ type PeerConnection = {
 }
 
 
+// Each document/parent resource service owns its own peer IDs and callbacks.
+type PendingDc = { DcId: int; Label: string }
+
+let private closePeerResources (pc: PeerConnection) =
+    pc.Cts.Cancel()
+    pc.State <- PcClosed
+    lock pc (fun () ->
+        try pc.IceAgent.Close() with _ -> ()
+        if pc.AudioDecoder <> 0n then
+            Platform.OpusCodec.destroyDecoder pc.AudioDecoder
+            pc.AudioDecoder <- 0n
+        if pc.AudioPlayback <> 0n then
+            Platform.AudioPlayback.closePlayback pc.AudioPlayback
+            pc.AudioPlayback <- 0n
+        if pc.VideoSessionId <> 0 then
+            Platform.VideoDecode.closeSession pc.VideoSessionId
+            pc.VideoSessionId <- 0)
+    try DtlsClientSession.close pc.DtlsSession with _ -> ()
+
+let private eventBytes event =
+    let text (value: string) = if isNull value then 0L else int64 value.Length * 2L
+    32L +
+        match event with
+        | RtcIceCandidate(candidate, mid, _) -> text candidate + text mid
+        | RtcConnectionStateChange state | RtcIceConnectionStateChange state | RtcError state -> text state
+        | RtcDataChannelOpen(_, label) | RtcDataChannelMessage(_, label, _) -> text label
+        | RtcDataChannelClose _ -> 0L
+        | RtcTrack(kind, track, stream) -> text kind + text track + text stream
+
+type Session(?onReady: unit -> unit) =
+    let peerConnections = ConcurrentDictionary<int, PeerConnection>()
+    let rtcEvents = System.Collections.Generic.Queue<int * RtcEventKind>()
+    let pendingDataChannels = System.Collections.Generic.Dictionary<int, PendingDc list>()
+    let mutable nextPcId = 0
+    let mutable srtpPacketCount = 0
+    let mutable disposed = false
+    let mutable failed = false
+    let mutable queuedBytes = 0L
+    let eventLock = obj()
+    let notify () =
+        match onReady with
+        | Some callback -> try callback() with _ -> ()
+        | None -> ()
+    let enqueue pcId kind requireLive =
+        let mutable victims: PeerConnection[] = [||]
+        let added =
+            lock eventLock (fun () ->
+                if disposed || failed || (requireLive && not (peerConnections.ContainsKey pcId)) then false
+                else
+                    let size = eventBytes kind
+                    if rtcEvents.Count < 64 && size <= 16L * 1024L * 1024L - queuedBytes then
+                        rtcEvents.Enqueue((pcId, kind))
+                        queuedBytes <- queuedBytes + size
+                    else
+                        // Loss of ordered RTC events is terminal, not a successful partial stream.
+                        failed <- true
+                        victims <- peerConnections.Values |> Seq.toArray
+                        peerConnections.Clear()
+                        rtcEvents.Clear()
+                        queuedBytes <- 0L
+                        let error = RtcError "RTC event queue capacity exceeded; document RTC session closed"
+                        for peer in victims do
+                            rtcEvents.Enqueue((peer.Id, error))
+                            queuedBytes <- queuedBytes + eventBytes error
+                        if victims.Length < 64 && not (victims |> Array.exists (fun peer -> peer.Id = pcId)) then
+                            rtcEvents.Enqueue((pcId, error))
+                            queuedBytes <- queuedBytes + eventBytes error
+                    true)
+        if victims.Length <> 0 then
+            lock pendingDataChannels (fun () -> pendingDataChannels.Clear())
+            for peer in victims do closePeerResources peer
+        if added then notify()
+    member internal _.Peers = peerConnections
+    member internal _.PendingChannels = pendingDataChannels
+    member internal _.NextPeerId() =
+        let id = Interlocked.Increment(&nextPcId)
+        if id <= 0 then invalidOp "RTC peer IDs exhausted"
+        id
+    member internal _.NextPacketNumber() = Interlocked.Increment(&srtpPacketCount)
+    member internal _.RegisterPeer(pc: PeerConnection) =
+        lock eventLock (fun () ->
+            if disposed || failed || peerConnections.Count >= 64 then false
+            else
+                peerConnections.[pc.Id] <- pc
+                true)
+    member internal _.IsDisposed = lock eventLock (fun () -> disposed || failed)
+    member internal _.Enqueue(pcId, kind) = enqueue pcId kind true
+    member internal _.EnqueueClosed(pcId) = enqueue pcId (RtcConnectionStateChange "closed") false
+    member _.TryPeekEvent() =
+        lock eventLock (fun () -> if rtcEvents.Count = 0 then None else Some (rtcEvents.Peek()))
+    member _.TakeEvent() =
+        lock eventLock (fun () ->
+            if rtcEvents.Count = 0 then None
+            else
+                let item = rtcEvents.Dequeue()
+                queuedBytes <- queuedBytes - eventBytes (snd item)
+                Some item)
+    member _.HasPendingEvents = lock eventLock (fun () -> rtcEvents.Count <> 0)
+    member internal _.MarkDisposed() =
+        lock eventLock (fun () ->
+            disposed <- true
+            rtcEvents.Clear()
+            queuedBytes <- 0L)
+
 // ============================================================================
-// WebRtcManager — manages peer connections and produces events
+// WebRTC operations — helpers always receive the owning session explicitly
 // ============================================================================
 
-let mutable private peerConnections = ConcurrentDictionary<int, PeerConnection>()
-let mutable private rtcEvents = ConcurrentQueue<int * RtcEventKind>()
-let mutable private nextPcId = 1
-
-let getEvents () = rtcEvents
-let hasPendingEvents () = not rtcEvents.IsEmpty
-
-/// Create a new RTCPeerConnection. Returns handle.
-let createPeerConnection (iceServers: string list) : int =
-    let id = nextPcId
-    nextPcId <- nextPcId + 1
+/// Create a new RTCPeerConnection. Returns a session-local handle.
+let private createPeerConnection (session: Session) (iceServers: string list) : int =
+    if session.IsDisposed then raise (ObjectDisposedException(nameof Session))
+    let id = session.NextPeerId()
 
     // Parse STUN servers
     let stunEndpoints =
@@ -245,12 +342,14 @@ let createPeerConnection (iceServers: string list) : int =
         Cts = new CancellationTokenSource()
     }
 
-    peerConnections.[id] <- pc
+    if not (session.RegisterPeer pc) then
+        closePeerResources pc
+        invalidOp "RTC session is closed or its peer limit has been reached"
 
     // Listen for ICE candidates
     pc.IceAgent.OnCandidateGathered.Add(fun c ->
         let sdpStr = IceCandidate.toSdpString c
-        rtcEvents.Enqueue((id, RtcIceCandidate(sdpStr, "0", 0)))
+        session.Enqueue(id, RtcIceCandidate(sdpStr, "0", 0))
     )
 
     // Listen for ICE state changes
@@ -263,15 +362,15 @@ let createPeerConnection (iceServers: string list) : int =
             | IceState.Connected -> "connected"
             | IceState.Failed -> "failed"
             | IceState.Closed -> "closed"
-        rtcEvents.Enqueue((id, RtcIceConnectionStateChange stateStr))
+        session.Enqueue(id, RtcIceConnectionStateChange stateStr)
     )
 
     id
 
 /// Create an SDP offer for the peer connection
-let createOffer (pcId: int) : string =
-    match peerConnections.TryGetValue(pcId) with
-    | true, pc ->
+let private createOffer (session: Session) (pcId: int) : string =
+    match session.Peers.TryGetValue(pcId) with
+    | true, pc when not session.IsDisposed && not pc.Cts.IsCancellationRequested ->
         let fp = DtlsCertificate.getFingerprint pc.DtlsSession.Certificate
         // When creating our own offer: actpass. When answering remote offer: active
         let role = if pc.RemoteDescription <> "" then "active" else "actpass"
@@ -280,28 +379,22 @@ let createOffer (pcId: int) : string =
     | _ -> ""
 
 /// Set the local description
-let setLocalDescription (pcId: int) (sdpType: string) (sdp: string) =
-    match peerConnections.TryGetValue(pcId) with
-    | true, pc ->
-        pc.LocalDescription <- sdp
-        // If this is an offer, start gathering candidates
-        if sdpType = "offer" then
-            pc.IceAgent.GatherCandidates()
+let private setLocalDescription (session: Session) (pcId: int) (sdpType: string) (sdp: string) =
+    match session.Peers.TryGetValue(pcId) with
+    | true, pc when not session.IsDisposed && not pc.Cts.IsCancellationRequested ->
+        lock pc (fun () ->
+            if not pc.Cts.IsCancellationRequested then
+                pc.LocalDescription <- sdp
+                if sdpType = "offer" then pc.IceAgent.GatherCandidates())
     | _ -> ()
 
-/// Pending DataChannel (pre-connection): label + dcId, no stream yet
-type PendingDc = { DcId: int; Label: string }
-let mutable private pendingDataChannels = System.Collections.Generic.Dictionary<int, PendingDc list>()
-
-let mutable private srtpPacketCount = 0
-
 /// Handle an incoming SRTP packet: decrypt, parse RTP, dispatch to audio/video decoder
-let private handleSrtpPacket (pc: PeerConnection) (data: byte array) =
-    srtpPacketCount <- srtpPacketCount + 1
-    let n = srtpPacketCount
+let private handleSrtpPacket (session: Session) (pc: PeerConnection) (data: byte array) =
+    let n = session.NextPacketNumber()
     if n = 1 || n % 100 = 0 then eprintfn "[WebRTC] SRTP packet #%d (%d bytes)" n data.Length
     match pc.SrtpCtx with
     | None -> ()
+    | Some _ when pc.Cts.IsCancellationRequested -> ()
     | Some srtpCtx ->
     let buffer = Array.copy data
     match Sfu.Protocols.Srtp.SrtpPacket.decrypt srtpCtx (buffer.AsMemory()) with
@@ -323,7 +416,7 @@ let private handleSrtpPacket (pc: PeerConnection) (data: byte array) =
             let kind = if isAudio then "audio" elif isVideo then "video" else "unknown"
             let trackId = $"track_{ssrc}"
             let streamId = $"stream_{ssrc}"
-            rtcEvents.Enqueue((pc.Id, RtcTrack(kind, trackId, streamId)))
+            session.Enqueue(pc.Id, RtcTrack(kind, trackId, streamId))
 
         let payload = rtpPacket.Payload.ToArray()
 
@@ -338,7 +431,7 @@ let private handleSrtpPacket (pc: PeerConnection) (data: byte array) =
         elif isVideo then
             // Lazy-init the video session
             if pc.VideoSessionId = 0 then
-                pc.VideoSessionId <- 9000 + pc.Id
+                pc.VideoSessionId <- Platform.VideoDecode.allocateSessionId()
                 Platform.VideoDecode.openVideoWebRtc pc.VideoSessionId pc.VideoNodeId
 
             // Detect codec from RTP payload: VP8 has descriptor with X/S bits, H.264 has NALU type
@@ -361,8 +454,10 @@ let private handleSrtpPacket (pc: PeerConnection) (data: byte array) =
                         let fdata = frame.Data
                         let fkf = frame.IsKeyframe
                         let fts = frame.Timestamp
-                        System.Threading.ThreadPool.QueueUserWorkItem(fun _ ->
-                            Platform.VideoDecode.feedWebRtcFrame sid fdata fkf fts
+                        ThreadPool.QueueUserWorkItem(fun _ ->
+                            lock pc (fun () ->
+                                if not pc.Cts.IsCancellationRequested then
+                                    Platform.VideoDecode.feedWebRtcFrame sid fdata fkf fts)
                         ) |> ignore
                     | None -> ()
                 | None -> ()
@@ -382,10 +477,11 @@ let private handleSrtpPacket (pc: PeerConnection) (data: byte array) =
                         let sid = pc.VideoSessionId
                         let ts = rtpPacket.Header.Timestamp
                         if n <= 3 then eprintfn "[WebRTC] queueing H264 frame %d bytes to session %d" annexB.Length sid
-                        System.Threading.ThreadPool.QueueUserWorkItem(fun _ ->
-                            if sid > 0 then eprintfn "[WebRTC] feedFrame callback sid=%d len=%d" sid annexB.Length
-                            try Platform.VideoDecode.feedWebRtcFrame sid annexB isKf ts
-                            with ex -> eprintfn "[WebRTC] feedFrame error: %s" ex.Message
+                        ThreadPool.QueueUserWorkItem(fun _ ->
+                            lock pc (fun () ->
+                                if not pc.Cts.IsCancellationRequested then
+                                    try Platform.VideoDecode.feedWebRtcFrame sid annexB isKf ts
+                                    with ex -> eprintfn "[WebRTC] feedFrame error: %s" ex.Message)
                         ) |> ignore
                     | None -> ()
                 | None -> ()
@@ -393,22 +489,21 @@ let private handleSrtpPacket (pc: PeerConnection) (data: byte array) =
             () // other payload types ignored
 
 /// Internal: run ICE → DTLS → SCTP connection sequence
-let private startConnection (pc: PeerConnection) =
+let private startConnection (session: Session) (pc: PeerConnection) =
     let ct = pc.Cts.Token
     let fail msg =
-        pc.State <- PcFailed
-        rtcEvents.Enqueue((pc.Id, RtcConnectionStateChange "failed"))
-        rtcEvents.Enqueue((pc.Id, RtcError msg))
+        if not ct.IsCancellationRequested then
+            pc.State <- PcFailed
+            session.Enqueue(pc.Id, RtcConnectionStateChange "failed")
+            session.Enqueue(pc.Id, RtcError msg)
 
     // Phase 1: ICE connectivity checks
     // Ensure ICE socket is open (GatherCandidates may not have been called for server-initiated offers)
-    if pc.IceAgent.Socket.IsNone then
-        pc.IceAgent.GatherCandidates()
+    lock pc (fun () ->
+        if not ct.IsCancellationRequested && pc.IceAgent.Socket.IsNone then
+            pc.IceAgent.GatherCandidates())
     let mutable iceConnected = false
     let iceDeadline = DateTime.UtcNow.AddSeconds(10.0)
-
-    let dbg s = try IO.File.AppendAllText("/home/dave/Dev/browser-webrtc/.tmp/ice-trace.txt", s + "\n") with _ -> ()
-    dbg (sprintf "ICE start: socket=%b localEp=%A remoteEp=%A" pc.IceAgent.Socket.IsSome pc.IceAgent.LocalEndpoint pc.IceAgent.NominatedEndpoint)
 
     while not iceConnected && DateTime.UtcNow < iceDeadline && not ct.IsCancellationRequested do
         pc.IceAgent.SendBindingRequest()
@@ -420,9 +515,7 @@ let private startConnection (pc: PeerConnection) =
             try
                 let received = sock.ReceiveFrom(buf, &ep)
                 let from = ep :?> IPEndPoint
-                dbg (sprintf "ICE recv %d bytes from %A byte0=%d" received from (int buf.[0]))
-                let handled = pc.IceAgent.HandlePacket buf.[..received-1] from
-                dbg (sprintf "ICE handled=%b state=%A" handled pc.IceAgent.State)
+                pc.IceAgent.HandlePacket buf.[..received-1] from |> ignore
             with
             | :? SocketException -> ()
         | None -> Thread.Sleep(100)
@@ -463,7 +556,7 @@ let private startConnection (pc: PeerConnection) =
                             DtlsClientSession.handleIncomingPacket pc.DtlsSession pktData
                         elif b0 >= 128uy && b0 <= 191uy && pktData.Length >= 12 then
                             // SRTP/SRTCP — decrypt and dispatch
-                            handleSrtpPacket pc pktData
+                            lock pc (fun () -> handleSrtpPacket session pc pktData)
                         else
                             () // unknown, ignore
                 with
@@ -478,21 +571,21 @@ let private startConnection (pc: PeerConnection) =
     eprintfn "[WebRTC] DTLS result: %A" (match dtlsResult with Ok _ -> "Ok" | Error e -> $"Error: {e}")
 
     match dtlsResult with
-    | Error e ->
-        fail $"DTLS failed: {e}"
+    | Error e -> fail $"DTLS failed: {e}"
+    | Ok _ when ct.IsCancellationRequested -> ()
     | Ok keys ->
 
     // Set up SRTP context for media decryption (client role: we decrypt server-sent media)
     pc.SrtpCtx <- Some (Sfu.Protocols.Srtp.SrtpContext.create keys false)
 
-    // Initialize media decoders if we want media
-    if pc.WantMedia then
-        try pc.AudioDecoder <- Platform.OpusCodec.createDecoder() with _ -> ()
-        try pc.AudioPlayback <- Platform.AudioPlayback.openPlayback() with _ -> ()
-        // Video: a VideoDecode session for the remote track (no decoder yet: frames are dropped)
-        pc.VideoSessionId <- 9000 + pc.Id  // unique session ID in VideoDecode space
-        Platform.VideoDecode.openVideoWebRtc pc.VideoSessionId pc.VideoNodeId
-        pc.Vp8Depkt <- Some (Sfu.Protocols.Rtp.Vp8Depacketizer())
+    // Initialize owned media only if close has not already won.
+    lock pc (fun () ->
+        if pc.WantMedia && not ct.IsCancellationRequested then
+            try pc.AudioDecoder <- Platform.OpusCodec.createDecoder() with _ -> ()
+            try pc.AudioPlayback <- Platform.AudioPlayback.openPlayback() with _ -> ()
+            pc.VideoSessionId <- Platform.VideoDecode.allocateSessionId()
+            Platform.VideoDecode.openVideoWebRtc pc.VideoSessionId pc.VideoNodeId
+            pc.Vp8Depkt <- Some (Sfu.Protocols.Rtp.Vp8Depacketizer()))
 
     match DtlsClientSession.getTransport pc.DtlsSession with
     | None ->
@@ -533,25 +626,32 @@ let private startConnection (pc: PeerConnection) =
                     sctpDone <- true
         with _ -> ()
 
-    if not sctpDone then
+    if not sctpDone || ct.IsCancellationRequested then
         fail "SCTP handshake timed out"
     else
 
     // Connection established!
     eprintfn "[WebRTC] Connection ESTABLISHED (ICE+DTLS+SCTP complete)"
-    pc.State <- PcConnected
-    rtcEvents.Enqueue((pc.Id, RtcConnectionStateChange "connected"))
+    if not ct.IsCancellationRequested then
+        pc.State <- PcConnected
+        session.Enqueue(pc.Id, RtcConnectionStateChange "connected")
 
     // Open pending DataChannels (pre-connection ones)
-    match pendingDataChannels.TryGetValue(pc.Id) with
-    | true, pending ->
-        for pdc in pending do
-            let (streamId, packet) = pc.SctpAssociation.CreateDataChannel pdc.Label "" true
-            let dc = pc.SctpAssociation.Channels.[streamId]
-            pc.DataChannels <- Map.add pdc.DcId dc pc.DataChannels
-            dtlsTransport.Send(ReadOnlySpan packet)
-        pendingDataChannels.Remove(pc.Id) |> ignore
-    | _ -> ()
+    let pending =
+        lock session.PendingChannels (fun () ->
+            match session.PendingChannels.TryGetValue(pc.Id) with
+            | true, channels ->
+                session.PendingChannels.Remove(pc.Id) |> ignore
+                channels
+            | _ -> [])
+    if not ct.IsCancellationRequested then
+        lock pc (fun () ->
+            if not ct.IsCancellationRequested then
+                for pdc in pending do
+                    let (streamId, packet) = pc.SctpAssociation.CreateDataChannel pdc.Label "" true
+                    let dc = pc.SctpAssociation.Channels.[streamId]
+                    pc.DataChannels <- Map.add pdc.DcId dc pc.DataChannels
+                    dtlsTransport.Send(ReadOnlySpan packet))
 
     // Start SCTP receive loop
     Task.Run(fun () ->
@@ -584,7 +684,7 @@ let private startConnection (pc: PeerConnection) =
                                     pc.NextDcId <- pc.NextDcId + 1
                                     pc.DataChannels <- Map.add id (pc.SctpAssociation.Channels.[streamId]) pc.DataChannels
                                     id
-                            rtcEvents.Enqueue((pc.Id, RtcDataChannelOpen(dcId, label)))
+                            session.Enqueue(pc.Id, RtcDataChannelOpen(dcId, label))
                         | DataChannelMessage(streamId, msgData, isBinary) ->
                             let dcId =
                                 pc.DataChannels
@@ -592,14 +692,14 @@ let private startConnection (pc: PeerConnection) =
                                 |> Option.defaultValue 0
                             if dcId > 0 then
                                 let msg = if isBinary then Convert.ToBase64String(msgData) else Text.Encoding.UTF8.GetString(msgData)
-                                rtcEvents.Enqueue((pc.Id, RtcDataChannelMessage(dcId, msg, isBinary)))
+                                session.Enqueue(pc.Id, RtcDataChannelMessage(dcId, msg, isBinary))
                         | DataChannelClosed streamId ->
                             let dcId =
                                 pc.DataChannels
                                 |> Map.tryFindKey (fun _ dc -> dc.StreamId = streamId)
                                 |> Option.defaultValue 0
                             if dcId > 0 then
-                                rtcEvents.Enqueue((pc.Id, RtcDataChannelClose dcId))
+                                session.Enqueue(pc.Id, RtcDataChannelClose dcId)
             with
             | :? ObjectDisposedException -> ()
             | _ -> ()
@@ -607,16 +707,15 @@ let private startConnection (pc: PeerConnection) =
 
 
 /// Set the remote description and initiate connection
-let setRemoteDescription (pcId: int) (sdpType: string) (sdp: string) =
-    match peerConnections.TryGetValue(pcId) with
-    | true, pc ->
+let private setRemoteDescription (session: Session) (pcId: int) (sdpType: string) (sdp: string) =
+    match session.Peers.TryGetValue(pcId) with
+    | true, pc when not session.IsDisposed && not pc.Cts.IsCancellationRequested ->
         pc.RemoteDescription <- sdp
         pc.State <- PcConnecting
-        rtcEvents.Enqueue((pcId, RtcConnectionStateChange "connecting"))
+        session.Enqueue(pcId, RtcConnectionStateChange "connecting")
 
         if sdpType = "answer" || sdpType = "offer" then
             // Parse SDP (works for both offer and answer — we extract ICE creds + candidates + PT maps)
-            try IO.File.WriteAllText("/home/dave/Dev/browser-webrtc/.tmp/remote-sdp.txt", sdp) with _ -> ()
             let answer = Sdp.parseAnswer sdp
             pc.IceAgent.SetRemoteCredentials answer.IceUfrag answer.IcePwd
             pc.AudioPTs <- answer.AudioPTs
@@ -635,57 +734,57 @@ let setRemoteDescription (pcId: int) (sdpType: string) (sdp: string) =
                 with ex -> eprintfn "[WebRTC] candidate error: %s" ex.Message
             eprintfn "[WebRTC] candidates done, starting thread"
             let t = Thread(fun () ->
-                try startConnection pc
+                try
+                    if not pc.Cts.IsCancellationRequested then startConnection session pc
                 with ex ->
                     eprintfn "[WebRTC] startConnection exception: %s" ex.Message
-                    pc.State <- PcFailed
-                    rtcEvents.Enqueue((pc.Id, RtcConnectionStateChange "failed"))
-                    rtcEvents.Enqueue((pc.Id, RtcError ex.Message)))
+                    if not pc.Cts.IsCancellationRequested then pc.State <- PcFailed
+                    if not pc.Cts.IsCancellationRequested then
+                        session.Enqueue(pc.Id, RtcConnectionStateChange "failed")
+                        session.Enqueue(pc.Id, RtcError ex.Message))
             t.IsBackground <- true
             t.Start()
     | _ -> ()
 
 /// Create a DataChannel on the peer connection. Returns dcId.
-let createDataChannel (pcId: int) (label: string) : int =
-    match peerConnections.TryGetValue(pcId) with
-    | true, pc ->
-        let dcId = pc.NextDcId
-        pc.NextDcId <- pc.NextDcId + 1
-
-        if pc.State = PcConnected then
-            // Already connected — send DCEP OPEN now
-            let (streamId, packet) = pc.SctpAssociation.CreateDataChannel label "" true
-            let dc = pc.SctpAssociation.Channels.[streamId]
-            pc.DataChannels <- Map.add dcId dc pc.DataChannels
-            match DtlsClientSession.getTransport pc.DtlsSession with
-            | Some transport -> transport.Send(ReadOnlySpan packet)
-            | None -> ()
-        else
-            // Pre-connection — store pending, will open after SCTP established
-            let existing = match pendingDataChannels.TryGetValue(pcId) with true, v -> v | _ -> []
-            pendingDataChannels.[pcId] <- existing @ [{ DcId = dcId; Label = label }]
-
-        dcId
+let private createDataChannel (session: Session) (pcId: int) (label: string) : int =
+    match session.Peers.TryGetValue(pcId) with
+    | true, pc when not session.IsDisposed && not pc.Cts.IsCancellationRequested ->
+        lock pc (fun () ->
+            if pc.Cts.IsCancellationRequested then 0 else
+            let dcId = pc.NextDcId
+            pc.NextDcId <- pc.NextDcId + 1
+            if pc.State = PcConnected then
+                let (streamId, packet) = pc.SctpAssociation.CreateDataChannel label "" true
+                let dc = pc.SctpAssociation.Channels.[streamId]
+                pc.DataChannels <- Map.add dcId dc pc.DataChannels
+                match DtlsClientSession.getTransport pc.DtlsSession with
+                | Some transport -> transport.Send(ReadOnlySpan packet)
+                | None -> ()
+            else
+                lock session.PendingChannels (fun () ->
+                    let existing = match session.PendingChannels.TryGetValue(pcId) with true, v -> v | _ -> []
+                    session.PendingChannels.[pcId] <- existing @ [{ DcId = dcId; Label = label }])
+            dcId)
     | _ -> 0
 
 /// Send a string message on a DataChannel
-let sendDataChannelMessage (pcId: int) (dcId: int) (message: string) =
-    match peerConnections.TryGetValue(pcId) with
-    | true, pc ->
-        match Map.tryFind dcId pc.DataChannels with
-        | Some dc ->
-            match DtlsClientSession.getTransport pc.DtlsSession with
-            | Some transport ->
-                let packet = pc.SctpAssociation.SendString dc.StreamId message
-                transport.Send(ReadOnlySpan packet)
-            | None -> ()
-        | None -> ()
+let private sendDataChannelMessage (session: Session) (pcId: int) (dcId: int) (message: string) =
+    match session.Peers.TryGetValue(pcId) with
+    | true, pc when not session.IsDisposed && not pc.Cts.IsCancellationRequested ->
+        lock pc (fun () ->
+            if not pc.Cts.IsCancellationRequested then
+                match Map.tryFind dcId pc.DataChannels, DtlsClientSession.getTransport pc.DtlsSession with
+                | Some dc, Some transport ->
+                    let packet = pc.SctpAssociation.SendString dc.StreamId message
+                    transport.Send(ReadOnlySpan packet)
+                | _ -> ())
     | _ -> ()
 
 /// Add a remote ICE candidate
-let addIceCandidate (pcId: int) (candidateStr: string) (sdpMid: string) =
-    match peerConnections.TryGetValue(pcId) with
-    | true, pc ->
+let private addIceCandidate (session: Session) (pcId: int) (candidateStr: string) (_sdpMid: string) =
+    match session.Peers.TryGetValue(pcId) with
+    | true, pc when not session.IsDisposed && not pc.Cts.IsCancellationRequested ->
         // Parse candidate string: "candidate:foundation component protocol priority address port typ type ..."
         let parts = candidateStr.Split(' ')
         if parts.Length >= 5 then
@@ -699,8 +798,8 @@ let addIceCandidate (pcId: int) (candidateStr: string) (sdpMid: string) =
     | _ -> ()
 
 /// Get the connection state as a string
-let getConnectionState (pcId: int) : string =
-    match peerConnections.TryGetValue(pcId) with
+let private getConnectionState (session: Session) (pcId: int) : string =
+    match session.Peers.TryGetValue(pcId) with
     | true, pc ->
         match pc.State with
         | PcNew -> "new"
@@ -712,8 +811,8 @@ let getConnectionState (pcId: int) : string =
     | _ -> "closed"
 
 /// Get the ICE connection state
-let getIceConnectionState (pcId: int) : string =
-    match peerConnections.TryGetValue(pcId) with
+let private getIceConnectionState (session: Session) (pcId: int) : string =
+    match session.Peers.TryGetValue(pcId) with
     | true, pc ->
         match pc.IceAgent.State with
         | IceState.New -> "new"
@@ -725,67 +824,49 @@ let getIceConnectionState (pcId: int) : string =
     | _ -> "closed"
 
 /// Enable media receive for a peer connection (call before createOffer)
-let getPeerConnection (pcId: int) : PeerConnection option =
-    match peerConnections.TryGetValue(pcId) with
-    | true, pc -> Some pc
-    | _ -> None
-
-let enableMedia (pcId: int) =
-    match peerConnections.TryGetValue(pcId) with
-    | true, pc -> pc.WantMedia <- true
+let private enableMedia (session: Session) (pcId: int) =
+    match session.Peers.TryGetValue(pcId) with
+    | true, pc when not pc.Cts.IsCancellationRequested -> pc.WantMedia <- true
     | _ -> ()
 
 /// Set the DOM node ID for video display (called when srcObject is set on a <video> element)
-let setVideoNodeId (pcId: int) (nodeId: int) =
-    match peerConnections.TryGetValue(pcId) with
+let private setVideoNodeId (session: Session) (pcId: int) (nodeId: int) =
+    match session.Peers.TryGetValue(pcId) with
     | true, pc ->
-        pc.VideoNodeId <- nodeId
-        // If session already created, update the mapping
-        if pc.VideoSessionId > 0 then
-            // Re-register with correct nodeId in VideoDecode
-            Platform.VideoDecode.openVideoWebRtc pc.VideoSessionId nodeId
+        lock pc (fun () ->
+            if not pc.Cts.IsCancellationRequested then
+                pc.VideoNodeId <- nodeId
+                if pc.VideoSessionId > 0 then
+                    Platform.VideoDecode.openVideoWebRtc pc.VideoSessionId nodeId)
     | _ -> ()
 
 /// Close a peer connection
-let closePeerConnection (pcId: int) =
-    match peerConnections.TryGetValue(pcId) with
+/// Cancel first, then wait for in-progress SRTP decode and queued video writes
+/// before freeing this peer's native decoder, playback stream and video session.
+let private closePeerConnection (session: Session) (pcId: int) =
+    match session.Peers.TryRemove(pcId) with
     | true, pc ->
-        pc.State <- PcClosed
         pc.Cts.Cancel()
-        DtlsClientSession.close pc.DtlsSession
-        pc.IceAgent.Close()
-        peerConnections.TryRemove(pcId) |> ignore
-        rtcEvents.Enqueue((pcId, RtcConnectionStateChange "closed"))
+        lock session.PendingChannels (fun () ->
+            session.PendingChannels.Remove(pcId) |> ignore)
+        closePeerResources pc
+        session.EnqueueClosed pcId
     | _ -> ()
 
-/// Reset all state (for tab navigation)
-let resetState () =
-    for kv in peerConnections do
-        try closePeerConnection kv.Key with _ -> ()
-    peerConnections <- ConcurrentDictionary<int, PeerConnection>()
-    rtcEvents <- ConcurrentQueue<int * RtcEventKind>()
-    nextPcId <- 1
-
-/// Per-tab state snapshot (for tab switching)
-type RtcTabState = {
-    PeerConnections: ConcurrentDictionary<int, PeerConnection>
-    RtcEvents: ConcurrentQueue<int * RtcEventKind>
-    NextPcId: int
-}
-
-let saveState () : RtcTabState = {
-    PeerConnections = peerConnections
-    RtcEvents = rtcEvents
-    NextPcId = nextPcId
-}
-
-let restoreState (s: RtcTabState) =
-    peerConnections <- s.PeerConnections
-    rtcEvents <- s.RtcEvents
-    nextPcId <- s.NextPcId
-
-let freshState () : RtcTabState = {
-    PeerConnections = ConcurrentDictionary<int, PeerConnection>()
-    RtcEvents = ConcurrentQueue<int * RtcEventKind>()
-    NextPcId = 1
-}
+type Session with
+    member this.CreatePeerConnection(iceServers) = createPeerConnection this iceServers
+    member this.CreateOffer(pcId) = createOffer this pcId
+    member this.SetLocalDescription(pcId, sdpType, sdp) = setLocalDescription this pcId sdpType sdp
+    member this.SetRemoteDescription(pcId, sdpType, sdp) = setRemoteDescription this pcId sdpType sdp
+    member this.CreateDataChannel(pcId, label) = createDataChannel this pcId label
+    member this.SendDataChannelMessage(pcId, dcId, message) = sendDataChannelMessage this pcId dcId message
+    member this.AddIceCandidate(pcId, candidate, sdpMid) = addIceCandidate this pcId candidate sdpMid
+    member this.GetConnectionState(pcId) = getConnectionState this pcId
+    member this.GetIceConnectionState(pcId) = getIceConnectionState this pcId
+    member this.EnableMedia(pcId) = enableMedia this pcId
+    member this.SetVideoNodeId(pcId, nodeId) = setVideoNodeId this pcId nodeId
+    member this.ClosePeerConnection(pcId) = closePeerConnection this pcId
+    member this.Dispose() =
+        this.MarkDisposed()
+        for pcId in this.Peers.Keys do closePeerConnection this pcId
+        lock this.PendingChannels (fun () -> this.PendingChannels.Clear())

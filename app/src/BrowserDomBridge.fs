@@ -440,32 +440,72 @@ type NetworkRecord = {
 }
 
 let mutable private networkLog = ResizeArray<NetworkRecord>()
+let private networkUpdates = System.Collections.Generic.Queue<NetworkRecord>()
+let private networkLogLock = obj()
 let mutable private nextNetworkId = 1
+let private maxNetworkActive = 64
+let private maxNetworkHistory = 256
+let private maxNetworkUpdates = 256
+
+let private snapshotNetworkRecord (entry: NetworkRecord) = {
+    Id = entry.Id; Url = entry.Url; Method = entry.Method
+    StartTime = entry.StartTime; Status = entry.Status
+    BodySize = entry.BodySize; EndTime = entry.EndTime
+}
+
+let private addNetworkUpdate entry =
+    if networkUpdates.Count = maxNetworkUpdates then networkUpdates.Dequeue() |> ignore
+    networkUpdates.Enqueue(snapshotNetworkRecord entry)
 
 let recordNetworkStart (url: string) (meth: string) : int =
-    let id = nextNetworkId
-    nextNetworkId <- nextNetworkId + 1
-    let sw = System.Diagnostics.Stopwatch.GetTimestamp()
-    let ms = float sw / float System.Diagnostics.Stopwatch.Frequency * 1000.0
-    networkLog.Add({ Id = id; Url = url; Method = meth; StartTime = ms; Status = 0; BodySize = 0; EndTime = None })
-    id
+    lock networkLogLock (fun () ->
+        let active = networkLog |> Seq.sumBy (fun entry -> if entry.EndTime.IsNone then 1 else 0)
+        if active >= maxNetworkActive then 0
+        else
+            if nextNetworkId = System.Int32.MaxValue then failwith "Network diagnostic IDs exhausted"
+            let id = nextNetworkId
+            nextNetworkId <- nextNetworkId + 1
+            let sw = System.Diagnostics.Stopwatch.GetTimestamp()
+            let ms = float sw / float System.Diagnostics.Stopwatch.Frequency * 1000.0
+            let limited value size =
+                if System.String.IsNullOrEmpty value then ""
+                elif value.Length > size then value.Substring(0, size)
+                else value
+            let entry = { Id = id; Url = limited url 1024; Method = limited meth 32; StartTime = ms; Status = 0; BodySize = 0; EndTime = None }
+            networkLog.Add entry
+            addNetworkUpdate entry
+            id)
 
 let recordNetworkComplete (id: int) (status: int) (bodySize: int) =
-    let sw = System.Diagnostics.Stopwatch.GetTimestamp()
-    let ms = float sw / float System.Diagnostics.Stopwatch.Frequency * 1000.0
-    for entry in networkLog do
-        if entry.Id = id then
-            entry.Status <- status
-            entry.BodySize <- bodySize
-            entry.EndTime <- Some ms
+    lock networkLogLock (fun () ->
+        let sw = System.Diagnostics.Stopwatch.GetTimestamp()
+        let ms = float sw / float System.Diagnostics.Stopwatch.Frequency * 1000.0
+        for entry in networkLog do
+            if entry.Id = id && entry.EndTime.IsNone then
+                entry.Status <- status
+                entry.BodySize <- bodySize
+                entry.EndTime <- Some ms
+                addNetworkUpdate entry
+        while networkLog.Count > maxNetworkActive + maxNetworkHistory do
+            let oldestCompleted = networkLog |> Seq.tryFindIndex (fun entry -> entry.EndTime.IsSome)
+            match oldestCompleted with
+            | Some index -> networkLog.RemoveAt index
+            | None -> failwith "Network diagnostic active limit exceeded")
 
 let takeNetworkLog () : NetworkRecord list =
-    let result = networkLog |> Seq.toList
-    result
+    lock networkLogLock (fun () -> networkLog |> Seq.map snapshotNetworkRecord |> Seq.toList)
+
+/// Drain only diagnostic updates, not the active request records. At most 64
+/// entries per response; an idle document does not accumulate unbounded history.
+let takeNetworkLogUpdates () : NetworkRecord list =
+    lock networkLogLock (fun () ->
+        [ for _ in 1 .. min 64 networkUpdates.Count -> networkUpdates.Dequeue() ])
 
 let clearNetworkLog () =
-    networkLog.Clear()
-    nextNetworkId <- 1
+    lock networkLogLock (fun () ->
+        networkLog.Clear()
+        networkUpdates.Clear()
+        nextNetworkId <- 1)
 
 type ScriptEntry =
     | InlineScript of string * string
@@ -612,6 +652,7 @@ let private maxPendingHostBufferBytes = 64 * 1024 * 1024
 let private hostWaitWake = new System.Threading.AutoResetEvent(false)
 let mutable private hostTimerBaseTimestamp = System.Diagnostics.Stopwatch.GetTimestamp()
 let mutable private replayInputs: App.EngineVmInputs.ReplayInputs option = None
+let mutable private nativeServices: App.EngineNativeProtocol.Services option = None
 let mutable private replayClockEpoch = 0L
 let mutable private hostEventLoopBudgetMs = 0L
 type TimerCallbackTraceStats = {
@@ -654,9 +695,10 @@ let private hostNowMs () : int64 =
         / System.Diagnostics.Stopwatch.Frequency
 
 let private fetchDocumentString (url: string) =
-    match replayInputs with
-    | Some inputs -> System.Text.Encoding.UTF8.GetString((inputs.ReadResource url).Bytes)
-    | None -> Browser.NetworkService.fetchString url
+    match nativeServices, replayInputs with
+    | Some services, _ -> System.Text.Encoding.UTF8.GetString(services.ReadResource url)
+    | None, Some inputs -> System.Text.Encoding.UTF8.GetString((inputs.ReadResource url).Bytes)
+    | None, None -> Browser.NetworkService.fetchString url
 
 let private microtaskQueueHeadOffset = int Js.Runtime.Context.ContextOffsets.MicrotaskQueueHead
 let private microtaskQueueTailOffset = int Js.Runtime.Context.ContextOffsets.MicrotaskQueueTail
@@ -1052,8 +1094,37 @@ let private watchFetchCompletion (id: int) (task: System.Threading.Tasks.Task) =
 
 let private startFetchRequestFromMessage (id: int) (message: string) : unit =
     let requestBaseUrl = fetchBaseUrl
-    match replayInputs with
-    | Some inputs ->
+    match nativeServices, replayInputs with
+    | Some services, _ ->
+        let abstractRequest =
+            match Browser.HttpFetch.tryParseAbstractHttpRequestMessage message with
+            | Some request when not (System.String.IsNullOrWhiteSpace request.Url) -> request
+            | _ -> invalidArg "message" "Invalid abstract HTTP request message"
+        let body, chain =
+            match abstractRequest.Body with
+            | None -> None, 0
+            | Some (Browser.HttpFetch.AbstractTextBody text) -> Some (Browser.HttpFetch.TextRequestBody text), 0
+            | Some (Browser.HttpFetch.AbstractBufferChainBody chainId) ->
+                match Browser.SharedMemory.immutableBufferChainSegments chainId with
+                | Some segments -> Some (Browser.HttpFetch.SegmentedRequestBody segments), chainId
+                | None -> invalidArg "message" "Invalid abstract HTTP request body buffer"
+        let request: Browser.HttpFetch.HttpRequest = {
+            Url = abstractRequest.Url; Method = abstractRequest.Method
+            Headers = abstractRequest.Headers; Body = body
+        }
+        let pending =
+            try services.Fetch id requestBaseUrl request
+            finally if chain > 0 then Browser.SharedMemory.releaseImmutableBufferChain chain |> ignore
+        let local =
+            pending.ContinueWith(
+                System.Func<System.Threading.Tasks.Task<App.EngineNativeProtocol.FetchResponse>, FetchResult>(fun finished ->
+                    let result = finished.GetAwaiter().GetResult()
+                    let bodyChain = createFetchBodyChain result.Segments
+                    { Id = id; Status = result.Status; BodyChainId = bodyChain; ContentType = result.ContentType; Error = result.Error }),
+                System.Threading.Tasks.TaskContinuationOptions.ExecuteSynchronously)
+        fetchTasks.[id] <- local
+        watchFetchCompletion id local
+    | None, Some inputs ->
         let bodyChain =
             match Browser.HttpFetch.tryParseAbstractHttpRequestMessage message with
             | Some request when not (System.String.IsNullOrWhiteSpace request.Url) ->
@@ -1071,7 +1142,7 @@ let private startFetchRequestFromMessage (id: int) (message: string) : unit =
         with _ ->
             if bodyChain > 0 then Browser.SharedMemory.releaseImmutableBufferChain bodyChain |> ignore
             reraise()
-    | None ->
+    | None, None ->
         let fetchWork = System.Func<System.Threading.Tasks.Task<FetchResult>>(fun () ->
             task {
                 do! fetchConcurrency.WaitAsync()
@@ -1097,10 +1168,15 @@ let private startFetchRequestFromMessage (id: int) (message: string) : unit =
     totalFetchesStarted <- totalFetchesStarted + 1
 
 let private fetchMessageChainFromPrimitives (id: int) (chainId: int) : int =
-    if id <= 0 || chainId <= 0 then 0
+    if id <= 0 then
+        if chainId > 0 then Browser.SharedMemory.releaseImmutableBufferChain chainId |> ignore
+        0
+    elif chainId <= 0 then 0
     else
         match Browser.SharedMemory.readImmutableBufferChain chainId with
-        | None -> 0
+        | None ->
+            Browser.SharedMemory.releaseImmutableBufferChain chainId |> ignore
+            0
         | Some bytes ->
             Browser.SharedMemory.releaseImmutableBufferChain chainId |> ignore
             let message = System.Text.Encoding.UTF8.GetString(bytes)
@@ -1542,13 +1618,7 @@ type MediaEventKind = {
     Message: string
 }
 
-type WsConnection = {
-    Socket: System.Net.WebSockets.ClientWebSocket
-    Url: string
-    CancelSource: System.Threading.CancellationTokenSource
-}
-
-let mutable private wsConnections = System.Collections.Generic.Dictionary<int, WsConnection>()
+let mutable private wsConnections = new App.DocumentSocketServices.Session(onReady = wakeHostWait)
 let mutable private wsEvents = System.Collections.Concurrent.ConcurrentQueue<int * WsEventKind>()
 let mutable private nextWsId = 1
 let mutable private mediaEvents = System.Collections.Concurrent.ConcurrentQueue<MediaEventKind>()
@@ -1566,6 +1636,7 @@ let private startMediaLoadGeneration handle =
 
 // WebRTC state — events come from Platform.WebRtcManager, consumed by JS builtins
 let mutable private rtcEvents = System.Collections.Concurrent.ConcurrentQueue<int * Platform.WebRtcManager.RtcEventKind>()
+let mutable private rtcSession = Platform.WebRtcManager.Session()
 
 
 let private enqueueMediaEvent handle eventCode readyState networkState errorCode message =
@@ -1651,134 +1722,54 @@ let private timerCallbackRegisterValueFromJit (timerIdBits: int64) (callbackBits
     else
         int64 Js.Value.Tagged.jsUndefined
 
+let private importSocketEvent (id: int) (kind: App.DocumentSocketServices.Event) =
+    let event =
+        match kind with
+        | App.DocumentSocketServices.Open protocol -> WsOpen(createWsChainFromString protocol)
+        | App.DocumentSocketServices.Message(opcode, bytes) -> WsMessage(opcode, createWsChainFromBytes bytes)
+        | App.DocumentSocketServices.Close(code, reason) -> WsClose(code, createWsChainFromString reason)
+        | App.DocumentSocketServices.Error message -> WsError(createWsChainFromString message)
+    wsEvents.Enqueue(id, event)
+    wakeHostWait()
+
 let private startWebSocketConnectionFromChains (id: int) (urlChainId: int) (protocolsChainId: int) : int =
-    match tryReadUtf8Chain urlChainId, tryReadUtf8Chain protocolsChainId with
-    | Some url, Some protocols when id > 0 && urlChainId > 0 && not (System.String.IsNullOrWhiteSpace(url)) ->
-        releaseChainIfPresent urlChainId
-        releaseChainIfPresent protocolsChainId
-        if id >= nextWsId then
-            nextWsId <- id + 1
-        if System.Environment.GetEnvironmentVariable("JS_TRACE_WS_PRIMITIVES") = "1" then
-            eprintfn "[ws-primitive] connect id=%d urlLen=%d protocols=%s url=%s" id url.Length protocols url
-        let cts = new System.Threading.CancellationTokenSource()
-        let ws = new System.Net.WebSockets.ClientWebSocket()
-        if protocols <> "" then
-            for p in protocols.Split(',') do
-                let p = p.Trim()
-                if p <> "" then ws.Options.AddSubProtocol(p)
-        let conn = { Socket = ws; Url = url; CancelSource = cts }
-        lock wsConnections (fun () -> wsConnections.[id] <- conn)
-        // Keep asynchronous events in the originating document's queue.
-        let ownerEvents = wsEvents
-        let ownerConnections = wsConnections
-        let enqueueWsEvent eventId kind =
-            lock ownerEvents (fun () ->
-                if cts.IsCancellationRequested then releaseWsEventBuffers kind
-                else
-                    ownerEvents.Enqueue((eventId, kind))
-                    wakeHostWait())
-        let receiveWork =
-            System.Func<System.Threading.Tasks.Task<unit>>(fun () ->
-                task {
-                    let enqueueErrorClose (message: string) =
-                        enqueueWsEvent id (WsError(createWsChainFromString message))
-                        enqueueWsEvent id (WsClose(1006, createWsChainFromString ""))
-                    try
-                        let uri = System.Uri(url)
-                        do! ws.ConnectAsync(uri, cts.Token)
-                        let protocol = if ws.SubProtocol <> null then ws.SubProtocol else ""
-                        enqueueWsEvent id (WsOpen(createWsChainFromString protocol))
-                        let segments = ResizeArray<int>()
-                        let mutable opcode = 1
-                        let mutable running = true
-                        while running && not cts.Token.IsCancellationRequested do
-                            let buffer = Array.zeroCreate<byte> 65536
-                            let segment = System.ArraySegment<byte>(buffer)
-                            try
-                                let! result = ws.ReceiveAsync(segment, cts.Token)
-                                if result.MessageType = System.Net.WebSockets.WebSocketMessageType.Close then
-                                    for segmentId in segments do Browser.SharedMemory.releaseImmutableBuffer segmentId |> ignore
-                                    segments.Clear()
-                                    let code = if ws.CloseStatus.HasValue then int ws.CloseStatus.Value else 1000
-                                    let reason = if ws.CloseStatusDescription <> null then ws.CloseStatusDescription else ""
-                                    enqueueWsEvent id (WsClose(code, createWsChainFromString reason))
-                                    running <- false
-                                else
-                                    opcode <- if result.MessageType = System.Net.WebSockets.WebSocketMessageType.Binary then 2 else 1
-                                    if result.Count > 0 then
-                                        segments.Add(Browser.SharedMemory.createOwnedImmutableBufferSlice buffer 0 result.Count)
-                                    if result.EndOfMessage then
-                                        let chainId = Browser.SharedMemory.createImmutableBufferChain segments
-                                        segments.Clear()
-                                        enqueueWsEvent id (WsMessage(opcode, chainId))
-                            with
-                            | :? System.Threading.Tasks.TaskCanceledException -> running <- false
-                            | :? System.OperationCanceledException -> running <- false
-                            | ex ->
-                                for segmentId in segments do Browser.SharedMemory.releaseImmutableBuffer segmentId |> ignore
-                                segments.Clear()
-                                enqueueErrorClose ex.Message
-                                running <- false
-                        for segmentId in segments do Browser.SharedMemory.releaseImmutableBuffer segmentId |> ignore
-                    with
-                    | :? System.Threading.Tasks.TaskCanceledException ->
-                        lock ownerConnections (fun () -> ownerConnections.Remove(id) |> ignore)
-                        try ws.Dispose() with _ -> ()
-                    | :? System.OperationCanceledException ->
-                        lock ownerConnections (fun () -> ownerConnections.Remove(id) |> ignore)
-                        try ws.Dispose() with _ -> ()
-                    | ex ->
-                        enqueueErrorClose ex.Message
-                        lock ownerConnections (fun () -> ownerConnections.Remove(id) |> ignore)
-                        try ws.Dispose() with _ -> ()
-                    lock ownerConnections (fun () -> ownerConnections.Remove(id) |> ignore)
-                    try ws.Dispose() with _ -> ()
-                    cts.Dispose()
-                })
-        let _ = System.Threading.Tasks.Task.Run<unit>(receiveWork)
-        1
+    let url = tryReadUtf8Chain urlChainId
+    let protocols = tryReadUtf8Chain protocolsChainId
+    releaseChainIfPresent urlChainId
+    releaseChainIfPresent protocolsChainId
+    match url, protocols with
+    | Some url, Some protocols when id > 0 && urlChainId > 0 && not (System.String.IsNullOrWhiteSpace url) ->
+        if id >= nextWsId then nextWsId <- id + 1
+        let names =
+            protocols.Split(',')
+            |> Array.map (fun p -> p.Trim())
+            |> Array.filter (fun p -> p <> "")
+            |> Array.toList
+        let accepted =
+            match nativeServices with
+            | Some services -> services.SocketConnect id url names
+            | None -> wsConnections.Connect(id, url, names)
+        if accepted then 1 else 0
     | _ -> 0
 
 let private sendWsChainFromPrimitives (id: int) (opcode: int) (chainId: int) : int =
-    match lock wsConnections (fun () -> wsConnections.TryGetValue(id)), Browser.SharedMemory.immutableBufferChainSegments chainId with
-    | (true, conn), Some segments when chainId > 0 ->
-        let messageType =
-            if opcode = 2 then System.Net.WebSockets.WebSocketMessageType.Binary
-            else System.Net.WebSockets.WebSocketMessageType.Text
-        let nonEmpty =
-            segments
-            |> List.filter (fun segment -> not (isNull segment.Array) && segment.Count > 0)
-        System.Threading.Tasks.Task.Run(fun () ->
-            task {
-                try
-                    try
-                        match nonEmpty with
-                        | [] ->
-                            do! conn.Socket.SendAsync(System.ArraySegment<byte>(Array.empty<byte>), messageType, true, conn.CancelSource.Token)
-                        | _ ->
-                            let last = nonEmpty.Length - 1
-                            for i in 0 .. last do
-                                let endOfMessage = (i = last)
-                                do! conn.Socket.SendAsync(nonEmpty.[i], messageType, endOfMessage, conn.CancelSource.Token)
-                    with _ -> ()
-                finally
-                    Browser.SharedMemory.releaseImmutableBufferChain chainId |> ignore
-            } |> ignore) |> ignore
-        1
-    | _ -> 0
+    try
+        match Browser.SharedMemory.readImmutableBufferChain chainId with
+        | Some bytes when chainId > 0 ->
+            let accepted =
+                match nativeServices with
+                | Some services -> services.SocketSend id opcode bytes
+                | None -> wsConnections.Send(id, opcode, bytes)
+            if accepted then 1 else 0
+        | _ -> 0
+    finally releaseChainIfPresent chainId
 
 let private wsCloseFromPrimitives (id: int) (code: int) : int =
-    match lock wsConnections (fun () -> wsConnections.TryGetValue(id)) with
-    | true, conn ->
-        System.Threading.Tasks.Task.Run(fun () ->
-            task {
-                try
-                    let statusCode = enum<System.Net.WebSockets.WebSocketCloseStatus>(if code > 0 then code else 1000)
-                    do! conn.Socket.CloseAsync(statusCode, "", conn.CancelSource.Token)
-                with _ -> ()
-            } |> ignore) |> ignore
-        1
-    | false, _ -> 0
+    let accepted =
+        match nativeServices with
+        | Some services -> services.SocketClose id code
+        | None -> wsConnections.Close(id, code)
+    if accepted then 1 else 0
 
 // ============================================================================
 // WebRTC primitive trampolines — JS side reaches these through HostWebRtc.*
@@ -1808,54 +1799,63 @@ let private parseIceServers (chainId: int) : string list =
 
 let private rtcCreatePeerConnection (iceServersChainId: int) : int =
     let servers = parseIceServers iceServersChainId
-    Platform.WebRtcManager.createPeerConnection servers
+    match nativeServices with
+    | Some services -> services.RtcCreatePeer servers
+    | None -> rtcSession.CreatePeerConnection servers
 
 let private rtcCreateOffer (pcId: int) : int =
-    let sdp = Platform.WebRtcManager.createOffer pcId
+    let sdp = match nativeServices with Some services -> services.RtcCreateOffer pcId | None -> rtcSession.CreateOffer pcId
     createWsChainFromString sdp
 
-let private rtcCreateAnswer (_pcId: int) : int =
-    // Platform.WebRtcManager has no createAnswer yet (LiveKit flow uses
-    // createOffer + setRemoteDescription(answer)). Return an empty chain so JS
-    // promise resolves with "" rather than crashing.
-    createWsChainFromString ""
+let private rtcCreateAnswer (pcId: int) : int =
+    // This RTC implementation has no answer generation; preserve the empty result.
+    let sdp = match nativeServices with Some services -> services.RtcCreateAnswer pcId | None -> ""
+    createWsChainFromString sdp
 
 let private rtcSetLocalDescription (pcId: int) (typeChainId: int) (sdpChainId: int) : int =
     let sdpType = takeUtf8ChainString typeChainId
     let sdp = takeUtf8ChainString sdpChainId
-    Platform.WebRtcManager.setLocalDescription pcId
-        (if sdpType = "" then "offer" else sdpType) sdp
+    let kind = if sdpType = "" then "offer" else sdpType
+    match nativeServices with
+    | Some services -> services.RtcSetLocal pcId kind sdp
+    | None -> rtcSession.SetLocalDescription(pcId, kind, sdp)
     1
 
 let private rtcSetRemoteDescription (pcId: int) (typeChainId: int) (sdpChainId: int) : int =
     let sdpType = takeUtf8ChainString typeChainId
     let sdp = takeUtf8ChainString sdpChainId
-    Platform.WebRtcManager.setRemoteDescription pcId
-        (if sdpType = "" then "answer" else sdpType) sdp
+    let kind = if sdpType = "" then "answer" else sdpType
+    match nativeServices with
+    | Some services -> services.RtcSetRemote pcId kind sdp
+    | None -> rtcSession.SetRemoteDescription(pcId, kind, sdp)
     1
 
 let private rtcAddIceCandidate (pcId: int) (candidateChainId: int) (sdpMidChainId: int) : int =
     let candidate = takeUtf8ChainString candidateChainId
     let sdpMid = takeUtf8ChainString sdpMidChainId
-    Platform.WebRtcManager.addIceCandidate pcId candidate
-        (if sdpMid = "" then "0" else sdpMid)
+    let mid = if sdpMid = "" then "0" else sdpMid
+    match nativeServices with
+    | Some services -> services.RtcAddIce pcId candidate mid
+    | None -> rtcSession.AddIceCandidate(pcId, candidate, mid)
     1
 
 let private rtcClosePeerConnection (pcId: int) : int =
-    Platform.WebRtcManager.closePeerConnection pcId
+    match nativeServices with Some services -> services.RtcClose pcId | None -> rtcSession.ClosePeerConnection pcId
     1
 
 let private rtcEnableMedia (pcId: int) : int =
-    Platform.WebRtcManager.enableMedia pcId
+    match nativeServices with Some services -> services.RtcEnableMedia pcId | None -> rtcSession.EnableMedia pcId
     1
 
 let private rtcCreateDataChannel (pcId: int) (labelChainId: int) : int =
     let label = takeUtf8ChainString labelChainId
-    Platform.WebRtcManager.createDataChannel pcId label
+    match nativeServices with Some services -> services.RtcCreateDataChannel pcId label | None -> rtcSession.CreateDataChannel(pcId, label)
 
 let private rtcSendDataChannel (pcId: int) (dcId: int) (dataChainId: int) : int =
     let data = takeUtf8ChainString dataChainId
-    Platform.WebRtcManager.sendDataChannelMessage pcId dcId data
+    match nativeServices with
+    | Some services -> services.RtcSendDataChannel pcId dcId data
+    | None -> rtcSession.SendDataChannelMessage(pcId, dcId, data)
     1
 
 // Ring buffer event polling state
@@ -1872,14 +1872,7 @@ let mutable private hostAsyncReadyProbe : (unit -> bool) = fun () -> false
 let mutable private lastEventDefaultPrevented = false
 
 let private mediaStateLock = obj()
-let mutable private videoSessionByHandle = System.Collections.Generic.Dictionary<int, int>()
-let mutable private nextVideoSessionId = 0
-// MediaSource id -> bytes appended. There is no decoder: bytes are counted, not kept.
-let mutable private mseAppendedBytes = System.Collections.Generic.Dictionary<int, int64>()
-let mutable private mseSessionById = System.Collections.Generic.Dictionary<int, int>()
-let mutable private mseNodeHandleById = System.Collections.Generic.Dictionary<int, int>()
-let mutable private mseOpenStarted = System.Collections.Generic.HashSet<int>()
-let mutable private nextMseId = 1
+let mutable private mediaSession = new App.DocumentMediaServices.Session()
 
 type VmWindowCommand =
     | VmNavigate of int * string
@@ -1900,6 +1893,7 @@ type BridgeTabState = {
     HostBrowserTaskMinDeadline: int64
     HostTimerBaseTimestamp: int64
     ReplayInputs: App.EngineVmInputs.ReplayInputs option
+    NativeServices: App.EngineNativeProtocol.Services option
     ReplayClockEpoch: int64
     ReplayFetchTasks: System.Collections.Generic.Dictionary<int, System.Threading.Tasks.Task<App.EngineVmInputs.ResourceResponse> * int>
     ReadyFetchIds: System.Collections.Concurrent.ConcurrentQueue<int>
@@ -1911,18 +1905,14 @@ type BridgeTabState = {
     FetchBaseUrl: string
     TotalFetchesStarted: int
     TotalFetchesCompleted: int
-    WsConnections: System.Collections.Generic.Dictionary<int, WsConnection>
+    WsConnections: App.DocumentSocketServices.Session
     WsEvents: System.Collections.Concurrent.ConcurrentQueue<int * WsEventKind>
     NextWsId: int
-    VideoSessions: System.Collections.Generic.Dictionary<int, int>
-    MseBytes: System.Collections.Generic.Dictionary<int, int64>
-    MseSessions: System.Collections.Generic.Dictionary<int, int>
-    MseNodes: System.Collections.Generic.Dictionary<int, int>
-    MseOpen: System.Collections.Generic.HashSet<int>
-    NextMseId: int
+    MediaSession: App.DocumentMediaServices.Session
     MediaEvents: System.Collections.Concurrent.ConcurrentQueue<MediaEventKind>
     VmWindow: VmWindowState option
-    RtcState: Platform.WebRtcManager.RtcTabState
+    RtcSession: Platform.WebRtcManager.Session
+    RtcEvents: System.Collections.Concurrent.ConcurrentQueue<int * Platform.WebRtcManager.RtcEventKind>
 }
 
 /// Save current module-level bridge state into a snapshot
@@ -1934,6 +1924,7 @@ let saveBridgeState () : BridgeTabState = {
     HostBrowserTaskMinDeadline = lock hostTimerLock (fun () -> hostBrowserTaskMinDeadline)
     HostTimerBaseTimestamp = hostTimerBaseTimestamp
     ReplayInputs = replayInputs
+    NativeServices = nativeServices
     ReplayClockEpoch = replayClockEpoch
     ReplayFetchTasks = replayFetchTasks
     ReadyFetchIds = readyFetchIds
@@ -1946,17 +1937,13 @@ let saveBridgeState () : BridgeTabState = {
     TotalFetchesStarted = totalFetchesStarted
     TotalFetchesCompleted = totalFetchesCompleted
     WsConnections = wsConnections
-    VideoSessions = videoSessionByHandle
-    MseBytes = mseAppendedBytes
-    MseSessions = mseSessionById
-    MseNodes = mseNodeHandleById
-    MseOpen = mseOpenStarted
-    NextMseId = nextMseId
+    MediaSession = mediaSession
     WsEvents = wsEvents
     NextWsId = nextWsId
     VmWindow = vmWindowState
     MediaEvents = mediaEvents
-    RtcState = Platform.WebRtcManager.saveState()
+    RtcSession = rtcSession
+    RtcEvents = rtcEvents
 }
 
 /// Restore module-level bridge state from a snapshot
@@ -1965,6 +1952,7 @@ let restoreBridgeState (s: BridgeTabState) =
     canvasFBsByNodeId <- s.CanvasFBsByNodeId
     hostTimerBaseTimestamp <- s.HostTimerBaseTimestamp
     replayInputs <- s.ReplayInputs
+    nativeServices <- s.NativeServices
     replayClockEpoch <- s.ReplayClockEpoch
     replayFetchTasks <- s.ReplayFetchTasks
     readyFetchIds <- s.ReadyFetchIds
@@ -1985,17 +1973,13 @@ let restoreBridgeState (s: BridgeTabState) =
     totalFetchesCompleted <- s.TotalFetchesCompleted
     wsConnections <- s.WsConnections
     wsEvents <- s.WsEvents
-    videoSessionByHandle <- s.VideoSessions
-    mseAppendedBytes <- s.MseBytes
-    mseSessionById <- s.MseSessions
+    mediaSession <- s.MediaSession
     vmWindowState <- s.VmWindow
     vmTimerDeferralOwned <- s.VmWindow.IsSome
-    mseNodeHandleById <- s.MseNodes
-    mseOpenStarted <- s.MseOpen
-    nextMseId <- s.NextMseId
     nextWsId <- s.NextWsId
     mediaEvents <- s.MediaEvents
-    Platform.WebRtcManager.restoreState s.RtcState
+    rtcSession <- s.RtcSession
+    rtcEvents <- s.RtcEvents
 
 /// Create a fresh (empty) bridge state for a new tab
 let freshBridgeState () : BridgeTabState = {
@@ -2006,6 +1990,7 @@ let freshBridgeState () : BridgeTabState = {
     HostBrowserTaskMinDeadline = -1L
     HostTimerBaseTimestamp = System.Diagnostics.Stopwatch.GetTimestamp()
     ReplayInputs = None
+    NativeServices = None
     ReplayClockEpoch = 0L
     ReplayFetchTasks = System.Collections.Generic.Dictionary<int, System.Threading.Tasks.Task<App.EngineVmInputs.ResourceResponse> * int>()
     ReadyFetchIds = System.Collections.Concurrent.ConcurrentQueue<int>()
@@ -2017,18 +2002,14 @@ let freshBridgeState () : BridgeTabState = {
     FetchBaseUrl = ""
     TotalFetchesStarted = 0
     TotalFetchesCompleted = 0
-    WsConnections = System.Collections.Generic.Dictionary<int, WsConnection>()
+    WsConnections = new App.DocumentSocketServices.Session(onReady = wakeHostWait)
     WsEvents = System.Collections.Concurrent.ConcurrentQueue<int * WsEventKind>()
-    VideoSessions = System.Collections.Generic.Dictionary<int, int>()
-    MseBytes = System.Collections.Generic.Dictionary<int, int64>()
-    MseSessions = System.Collections.Generic.Dictionary<int, int>()
-    MseNodes = System.Collections.Generic.Dictionary<int, int>()
-    MseOpen = System.Collections.Generic.HashSet<int>()
-    NextMseId = 1
+    MediaSession = new App.DocumentMediaServices.Session()
     NextWsId = 1
     VmWindow = None
     MediaEvents = System.Collections.Concurrent.ConcurrentQueue<MediaEventKind>()
-    RtcState = Platform.WebRtcManager.freshState()
+    RtcSession = Platform.WebRtcManager.Session()
+    RtcEvents = System.Collections.Concurrent.ConcurrentQueue<int * Platform.WebRtcManager.RtcEventKind>()
 }
 
 let freshBridgeStateWithReplay (inputs: App.EngineVmInputs.ReplayInputs) : BridgeTabState =
@@ -2049,14 +2030,7 @@ let private releasePendingFetchTasks
 let disposeBridgeState (s: BridgeTabState) : unit =
     releasePendingFetchTasks s.FetchTasks s.ReplayFetchTasks
     s.ReadyFetchIds.Clear()
-    let connections =
-        lock s.WsConnections (fun () ->
-            let values = s.WsConnections.Values |> Seq.toArray
-            s.WsConnections.Clear()
-            values)
-    for connection in connections do
-        try connection.CancelSource.Cancel() with :? ObjectDisposedException -> ()
-        connection.Socket.Dispose()
+    (s.WsConnections :> System.IDisposable).Dispose()
     lock s.WsEvents (fun () ->
         for _, kind in s.WsEvents.ToArray() do releaseWsEventBuffers kind
         s.WsEvents.Clear())
@@ -2065,6 +2039,9 @@ let disposeBridgeState (s: BridgeTabState) : unit =
     s.CompletedFetches.Clear()
     s.AnnouncedFetchResponses.Clear()
     releaseTrackedFetchBodyChainRefs s.LiveFetchBodyChainRefs
+    s.RtcSession.Dispose()
+    s.RtcEvents.Clear()
+    (s.MediaSession :> System.IDisposable).Dispose()
 
 let releaseCurrentManagedResponseBuffers () : unit =
     for result in completedFetches do
@@ -2752,21 +2729,15 @@ let sweepMediaEventsToRing () : bool =
             wrote
 
 let resetWebSockets () =
-    let connections =
-        lock wsConnections (fun () ->
-            let values = wsConnections.Values |> Seq.toArray
-            wsConnections.Clear()
-            values)
-    for connection in connections do
-        try connection.CancelSource.Cancel() with _ -> ()
-        try connection.Socket.Dispose() with _ -> ()
-    lock wsEvents (fun () ->
-        for _, kind in wsEvents.ToArray() do releaseWsEventBuffers kind
-        wsEvents.Clear())
+    nativeServices |> Option.iter (fun services -> services.SocketReset())
+    (wsConnections :> System.IDisposable).Dispose()
+    wsConnections <- new App.DocumentSocketServices.Session(onReady = wakeHostWait)
+    for _, kind in wsEvents.ToArray() do releaseWsEventBuffers kind
+    wsEvents.Clear()
     wsEvents <- System.Collections.Concurrent.ConcurrentQueue<int * WsEventKind>()
     nextWsId <- 1
 
-let hasPendingWebSocketEvents () = not wsEvents.IsEmpty
+let hasPendingWebSocketEvents () = not wsEvents.IsEmpty || (nativeServices.IsNone && wsConnections.TryPeekEvent().IsSome)
 
 let private hasOverdueHostTimer () =
     lock hostTimerLock (fun () ->
@@ -2775,6 +2746,7 @@ let private hasOverdueHostTimer () =
 let private hostAsyncReadyForRuntimeLoop () : bool =
     checkCompletedFetches() |> ignore
     if completedFetches.Count = 0
+       && nativeServices.IsNone
        && replayInputs.IsNone
        && fetchTasks.Count > 0
        && (timerCallbackLastElapsedMs >= 50L || hasOverdueHostTimer()) then
@@ -2795,8 +2767,8 @@ let private hostAsyncReadyForRuntimeLoop () : bool =
             checkCompletedFetches() |> ignore
     completedFetches.Count > 0
     || (if vmTimerDeferralOwned then vmTimerFetchYieldActive() else timerCallbackFetchYieldActive())
-    || not wsEvents.IsEmpty
-    || Platform.WebRtcManager.hasPendingEvents()
+    || hasPendingWebSocketEvents()
+    || (nativeServices.IsNone && rtcSession.HasPendingEvents)
     || not rtcEvents.IsEmpty
 
 do hostAsyncReadyProbe <- hostAsyncReadyForRuntimeLoop
@@ -2806,29 +2778,39 @@ let sweepRtcEventsToRing () : bool =
     match currentRegion with
     | None -> false
     | Some region ->
-    // Move events from WebRtcManager's queue to our local queue for consumption by JS builtins
-    let mgrEvents = Platform.WebRtcManager.getEvents()
-    let mutable ev = Unchecked.defaultof<int * Platform.WebRtcManager.RtcEventKind>
-    while mgrEvents.TryDequeue(&ev) do
-        rtcEvents.Enqueue(ev)
+    // The bridge owns the local event queue. A remote document imports events
+    // only via its injected service, never via the process-global RTC manager.
+    if nativeServices.IsNone then
+        let mutable keep = true
+        while keep && rtcEvents.Count < 64 do
+            match rtcSession.TakeEvent() with
+            | Some event -> rtcEvents.Enqueue(event)
+            | None -> keep <- false
 
     if rtcEvents.IsEmpty then false
     else
-        let mutable count = 0
-        for (pcHandle, kind) in rtcEvents.ToArray() do
-            let subType =
-                match kind with
-                | Platform.WebRtcManager.RtcIceCandidate _ -> 1
-                | Platform.WebRtcManager.RtcConnectionStateChange _ -> 2
-                | Platform.WebRtcManager.RtcIceConnectionStateChange _ -> 3
-                | Platform.WebRtcManager.RtcDataChannelOpen _ -> 4
-                | Platform.WebRtcManager.RtcDataChannelMessage _ -> 5
-                | Platform.WebRtcManager.RtcDataChannelClose _ -> 6
-                | Platform.WebRtcManager.RtcError _ -> 7
-                | Platform.WebRtcManager.RtcTrack _ -> 8
-            Browser.NativeBridge.sendRtcEvent region pcHandle subType |> ignore
-            count <- count + 1
-        count > 0
+        let mutable wrote = false
+        let mutable keepWriting = true
+        while keepWriting do
+            match rtcEvents.TryPeek() with
+            | false, _ -> keepWriting <- false
+            | true, (pcHandle, kind) ->
+                let subType =
+                    match kind with
+                    | Platform.WebRtcManager.RtcIceCandidate _ -> 1
+                    | Platform.WebRtcManager.RtcConnectionStateChange _ -> 2
+                    | Platform.WebRtcManager.RtcIceConnectionStateChange _ -> 3
+                    | Platform.WebRtcManager.RtcDataChannelOpen _ -> 4
+                    | Platform.WebRtcManager.RtcDataChannelMessage _ -> 5
+                    | Platform.WebRtcManager.RtcDataChannelClose _ -> 6
+                    | Platform.WebRtcManager.RtcError _ -> 7
+                    | Platform.WebRtcManager.RtcTrack _ -> 8
+                if Browser.NativeBridge.sendRtcEvent region pcHandle subType then
+                    let mutable dequeued = Unchecked.defaultof<int * Platform.WebRtcManager.RtcEventKind>
+                    rtcEvents.TryDequeue(&dequeued) |> ignore
+                    wrote <- true
+                else keepWriting <- false
+        wrote
 
 // ============================================================================
 // Ring buffer event polling builtins + sweep/tick infrastructure
@@ -2838,6 +2820,29 @@ let mutable private vmEventLoop = false
 
 /// Sweep all async completions into the Browser→JS ring buffer.
 let sweepAsyncToRing () : bool =
+    match nativeServices with
+    | Some services ->
+        let drain() =
+            let mutable keep = true
+            while keep && wsEvents.Count < 64 do
+                match services.TakeSocketEvent() with
+                | Some (id, kind) -> importSocketEvent id kind
+                | None -> keep <- false
+            keep <- true
+            while keep && rtcEvents.Count < 64 do
+                match services.TakeRtcEvent() with
+                | Some event -> rtcEvents.Enqueue(event)
+                | None -> keep <- false
+        drain()
+        if wsEvents.Count < 64 && rtcEvents.Count < 64 then
+            services.Poll()
+            drain()
+    | None ->
+        let mutable keep = true
+        while keep && wsEvents.Count < 64 do
+            match wsConnections.TakeEvent() with
+            | Some (id, kind) -> importSocketEvent id kind
+            | None -> keep <- false
     // Timers are owned by the JS runtime loop. The host only waits; it does not
     // send timer-fired messages or invoke timer callbacks.
     let t = false
@@ -2854,11 +2859,22 @@ let hasPendingWork () : bool =
     || fetchTasks.Count > 0
     || replayFetchTasks.Count > 0
     || completedFetches.Count > 0
-    || not wsEvents.IsEmpty
+    || hasPendingWebSocketEvents()
     || not mediaEvents.IsEmpty
     || not imageEvents.IsEmpty
-    || Platform.WebRtcManager.hasPendingEvents()
+    || (nativeServices.IsNone && rtcSession.HasPendingEvents)
     || not rtcEvents.IsEmpty
+
+/// Ready work, not merely a request which might still be in flight.
+let hasReadyWork () : bool =
+    hasOverdueHostTimer()
+    || not readyFetchIds.IsEmpty
+    || completedFetches.Count > 0
+    || hasPendingWebSocketEvents()
+    || not rtcEvents.IsEmpty
+    || (nativeServices.IsNone && rtcSession.HasPendingEvents)
+    || not mediaEvents.IsEmpty
+    || not imageEvents.IsEmpty
 
 let hasDueTimers () : bool =
     hasOverdueHostTimer()
@@ -3306,20 +3322,11 @@ let private traceMedia (message: string) =
 
 let private resetVideoState () =
     lock mediaStateLock (fun () ->
-        for sessionId in videoSessionByHandle.Values do Platform.VideoDecode.closeSession sessionId
-        videoSessionByHandle.Clear()
-        mseAppendedBytes.Clear()
-        mseSessionById.Clear()
-        mseNodeHandleById.Clear()
-        mseOpenStarted.Clear()
-        nextMseId <- 1)
+        (mediaSession :> System.IDisposable).Dispose()
+        mediaSession <- new App.DocumentMediaServices.Session())
     mediaLoadGenerations.Clear()
     mediaEvents <- System.Collections.Concurrent.ConcurrentQueue<MediaEventKind>()
 
-let private nextVideoSession () =
-    lock mediaStateLock (fun () ->
-        nextVideoSessionId <- nextVideoSessionId + 1
-        nextVideoSessionId)
 
 let private mediaNodeIdForHandle (nodeHandle: int) =
     match currentHandleTable with
@@ -3340,96 +3347,62 @@ let private mediaTagForHandle (nodeHandle: int) =
         | None -> None
     | None -> None
 
-let private triggerMseOpenIfNeeded (mseId: int) (sessionId: int) =
-    if mseOpenStarted.Add(mseId) then
-        traceMedia (sprintf "mse-open mse=%d session=%d" mseId sessionId)
-        Platform.VideoDecode.triggerDeferredOpen sessionId
-
-let private mseBytes (mseId: int) =
-    match mseAppendedBytes.TryGetValue(mseId) with
-    | true, bytes -> bytes
-    | _ -> 0L
 
 let private mediaMseCreateFromPrimitive () : int =
-    let id = nextMseId
-    nextMseId <- nextMseId + 1
-    mseAppendedBytes.[id] <- 0L
+    let id = match nativeServices with Some services -> services.MediaCreate() | None -> mediaSession.Create()
     mediaBridgeCreates <- mediaBridgeCreates + 1
     mediaBridgeLastMseId <- id
     traceMedia (sprintf "mse-create mse=%d" id)
     id
 
 let private mediaMseAttachFromPrimitive (nodeHandle: int) (mseId: int) : int =
-    if nodeHandle > 0 && mseAppendedBytes.ContainsKey(mseId) then
+    if nodeHandle > 0 && mediaSession.Contains mseId then
         let nodeId = mediaNodeIdForHandle nodeHandle
         startMediaLoadGeneration nodeHandle
-        let bytes = mseBytes mseId
+        let bytes = mediaSession.Bytes mseId
         let sessionId =
             lock mediaStateLock (fun () ->
-                match mseSessionById.TryGetValue(mseId) with
-                | true, existing ->
-                    videoSessionByHandle.[nodeHandle] <- existing
-                    existing
-                | false, _ ->
-                    let created = nextVideoSession()
-                    mseSessionById.[mseId] <- created
-                    videoSessionByHandle.[nodeHandle] <- created
-                    Platform.VideoDecode.openVideoDeferred created nodeId
-                    if bytes > 0L then Platform.VideoDecode.appendStreamBytes created bytes
-                    created)
+                let decoder = mediaSession.Attach(mseId, nodeId)
+                mediaSession.VideoSessions.[nodeHandle] <- decoder
+                decoder)
         mediaBridgeAttaches <- mediaBridgeAttaches + 1
         mediaBridgeLastNodeHandle <- nodeId
         mediaBridgeLastMseId <- mseId
-        mseNodeHandleById.[mseId] <- nodeHandle
         traceMedia (sprintf "mse-attach handle=%d node=%d mse=%d session=%d bytes=%d" nodeHandle nodeId mseId sessionId bytes)
-        if bytes > 0L then
-            triggerMseOpenIfNeeded mseId sessionId
         1
     else
         traceMedia (sprintf "mse-attach miss node=%d mse=%d" nodeHandle mseId)
         0
 
 let private mediaMseAppendFromPrimitive (mseId: int) (chainId: int) : int =
-    let release () =
-        if chainId > 0 then
-            Browser.SharedMemory.releaseImmutableBufferChain chainId |> ignore
     try
-        match mseAppendedBytes.TryGetValue(mseId), Browser.SharedMemory.immutableBufferChainSegments chainId with
-        | (true, total), Some segments ->
-            let mutable bytesWritten = 0
-            for segment in segments do
-                bytesWritten <- bytesWritten + segment.Count
-            release()
-            mseAppendedBytes.[mseId] <- total + int64 bytesWritten
-            mediaBridgeAppends <- mediaBridgeAppends + 1
-            mediaBridgeAppendBytes <- mediaBridgeAppendBytes + int64 bytesWritten
-            mediaBridgeLastMseId <- mseId
-            traceMedia (sprintf "mse-append mse=%d chain=%d bytes=%d total=%d" mseId chainId bytesWritten (total + int64 bytesWritten))
-            match mseSessionById.TryGetValue(mseId) with
-            | true, sessionId ->
-                Platform.VideoDecode.appendStreamBytes sessionId (int64 bytesWritten)
-                triggerMseOpenIfNeeded mseId sessionId
-            | false, _ -> ()
-            1
-        | _ ->
-            release()
-            traceMedia (sprintf "mse-append miss mse=%d chain=%d" mseId chainId)
+        try
+            match Browser.SharedMemory.immutableBufferChainSegments chainId with
+            | Some segments when
+                (match nativeServices with
+                 | Some services -> services.MediaAppend mseId segments
+                 | None -> mediaSession.Append(mseId, segments)) ->
+                let bytesWritten = segments |> List.sumBy (fun segment -> int64 segment.Count)
+                mediaBridgeAppends <- mediaBridgeAppends + 1
+                mediaBridgeAppendBytes <- mediaBridgeAppendBytes + bytesWritten
+                mediaBridgeLastMseId <- mseId
+                traceMedia (sprintf "mse-append mse=%d chain=%d bytes=%d" mseId chainId bytesWritten)
+                1
+            | _ ->
+                traceMedia (sprintf "mse-append miss mse=%d chain=%d" mseId chainId)
+                0
+        with ex ->
+            traceMedia (sprintf "mse-append failed mse=%d chain=%d: %s" mseId chainId ex.Message)
             0
-    with ex ->
-        release()
-        traceMedia (sprintf "mse-append failed mse=%d chain=%d: %s" mseId chainId ex.Message)
-        0
+    finally
+        if chainId > 0 then Browser.SharedMemory.releaseImmutableBufferChain chainId |> ignore
 
 let private mediaMseEndFromPrimitive (mseId: int) : int =
-    if mseAppendedBytes.ContainsKey(mseId) then
+    let ended = match nativeServices with Some services -> services.MediaEnd mseId | None -> mediaSession.End mseId
+    if ended then
         mediaBridgeEnds <- mediaBridgeEnds + 1
         mediaBridgeLastMseId <- mseId
-        traceMedia (sprintf "mse-end mse=%d bytes=%d" mseId (mseBytes mseId))
-        match mseSessionById.TryGetValue(mseId) with
-        | true, sessionId ->
-            Platform.VideoDecode.endStream sessionId
-            triggerMseOpenIfNeeded mseId sessionId
-        | false, _ -> ()
+        traceMedia (sprintf "mse-end mse=%d" mseId)
         1
     else
         traceMedia (sprintf "mse-end miss mse=%d" mseId)
@@ -3452,14 +3425,14 @@ let private mediaLoadSrcFromPrimitive (nodeHandle: int) (urlChainId: int) : int 
     else
         let oldSession =
             lock mediaStateLock (fun () ->
-                match videoSessionByHandle.TryGetValue(nodeHandle) with
+                match mediaSession.VideoSessions.TryGetValue(nodeHandle) with
                 | true, sessionId ->
-                    videoSessionByHandle.Remove(nodeHandle) |> ignore
+                    mediaSession.VideoSessions.Remove(nodeHandle) |> ignore
                     Some sessionId
                 | false, _ -> None)
         // A session shared with a MediaSource stays open for that MediaSource.
         match oldSession with
-        | Some sessionId when not (mseSessionById.ContainsValue sessionId) -> Platform.VideoDecode.closeSession sessionId
+        | Some sessionId when not (mediaSession.IsSharedDecoder sessionId) -> Platform.VideoDecode.closeSession sessionId
         | _ -> ()
         startMediaLoadGeneration nodeHandle
         traceMedia (sprintf "direct-src unsupported handle=%d url=%s" nodeHandle (if url.Length > 220 then url.Substring(0, 220) else url))
@@ -3470,7 +3443,7 @@ let private mediaLoadSrcFromPrimitive (nodeHandle: int) (urlChainId: int) : int 
 let private mediaPlayFromPrimitive (nodeHandle: int) : int =
     let session =
         lock mediaStateLock (fun () ->
-            match videoSessionByHandle.TryGetValue(nodeHandle) with
+            match mediaSession.VideoSessions.TryGetValue(nodeHandle) with
             | true, sessionId -> Some sessionId
             | false, _ -> None)
     match session with
@@ -3487,7 +3460,7 @@ let private mediaPlayFromPrimitive (nodeHandle: int) : int =
 let private mediaPauseFromPrimitive (nodeHandle: int) : int =
     let session =
         lock mediaStateLock (fun () ->
-            match videoSessionByHandle.TryGetValue(nodeHandle) with
+            match mediaSession.VideoSessions.TryGetValue(nodeHandle) with
             | true, sessionId -> Some sessionId
             | false, _ -> None)
     match session with
@@ -3501,32 +3474,6 @@ let private mediaPauseFromPrimitive (nodeHandle: int) : int =
         traceMedia (sprintf "pause miss node=%d" nodeHandle)
         0
 
-/// MSE sessions for VM documents are keyed by opaque resources, never DOM handles.
-let attachVmMediaResource (resourceId: int) (mseId: int) =
-    if not (mseAppendedBytes.ContainsKey mseId) then
-        invalidOp (sprintf "Unknown MediaSource %d" mseId)
-    let sessionId =
-        match mseSessionById.TryGetValue mseId with
-        | true, existing -> existing
-        | _ ->
-            let created = nextVideoSession()
-            mseSessionById.[mseId] <- created
-            Platform.VideoDecode.openVideoDeferred created resourceId
-            let bytes = mseBytes mseId
-            if bytes > 0L then
-                Platform.VideoDecode.appendStreamBytes created bytes
-                triggerMseOpenIfNeeded mseId created
-            created
-    sessionId
-
-let releaseVmMediaResource (sessionId: int) =
-    if sessionId > 0 then
-        let ids = mseSessionById |> Seq.choose (fun kv -> if kv.Value = sessionId then Some kv.Key else None) |> Seq.toArray
-        for id in ids do
-            mseSessionById.Remove id |> ignore
-            mseAppendedBytes.Remove id |> ignore
-            mseOpenStarted.Remove id |> ignore
-        Platform.VideoDecode.closeSession sessionId
 
 type private ModernDomContext = {
     ContextId: int

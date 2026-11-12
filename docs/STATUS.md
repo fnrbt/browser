@@ -62,7 +62,15 @@ and thin-DOM timer mutations that did not schedule repaint. Repairs pass the foc
 pointer regression and headed screenshot proof (X11 under Xvfb).
 VM relayout median is 2.081x .NET; input p95 is 18.567 ms, over the 16.667 ms reference.
 This single fixture does not establish cutover readiness. Detailed measurements are
-in the continuation plan. Process containment follows.
+in the continuation plan. Measurement is committed as `edabbc6d`.
+Document-worker containment is in progress, not yet a production UI cutover. The integrated
+backend builds; actual application checks pass for HTTP/resource cancellation, media ownership,
+RTC ownership/queue overflow and WebSocket fragmentation/send/close/session isolation.
+The earlier WebSocket FSI failure does not reproduce in the application. Required-snapshot
+startup rejects a corrupt image without cold compilation. The refreshed typed image passes
+its .NET oracle self-test. Actual worker checks pass for fetch completion, input/display,
+replay timers, crash isolation, request-deadline termination, fresh-session recovery and close.
+Browser UI integration and its headed/browse/measurement verification remain.
 
 Closure lowering repair: an unused capturing helper was classified as a closure entry even
 though it had neither an environment nor capture parameters. This made the production DOM

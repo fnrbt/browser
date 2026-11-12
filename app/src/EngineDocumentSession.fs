@@ -1,0 +1,151 @@
+module App.EngineDocumentSession
+
+open System
+open System.Collections.Generic
+open System.Threading
+open System.Threading.Tasks
+module P = App.EngineDocumentProtocol
+module W = Browser.VmWire
+
+type Session private (worker: App.EngineProcessSupervisor.Worker, broker: App.EngineNativeBroker.Session, available: Event<unit>) =
+    let gate = obj()
+    let commands = Queue<App.BrowserDomBridge.VmWindowCommand>()
+    let console = Queue<string>()
+    let network = Queue<string>()
+    let mutable refresh: (float * string) option = None
+    let mutable wake = -1
+    let mutable pending = false
+    let mutable stats: P.Stats = { ManagedAllocatedBytes = 0L; MinorCollections = 0L; FullCollections = 0L }
+    let mutable closed = 0
+    let mutable released = 0
+    let mutable busy = 0
+    let release () =
+        Interlocked.Exchange(&closed, 1) |> ignore
+        if Interlocked.Exchange(&released, 1) = 0 then
+            (worker :> IDisposable).Dispose()
+            (broker :> IDisposable).Dispose()
+    let appendBounded (queue: Queue<string>) (values: string list) =
+        for value in values do
+            queue.Enqueue value
+            if queue.Count > 128 then queue.Dequeue() |> ignore
+    let apply allowClosing (bytes: byte[]) =
+        let snapshot = P.decode bytes P.readSnapshot
+        lock gate (fun () ->
+            if Volatile.Read(&released) <> 0 || (not allowClosing && Volatile.Read(&closed) <> 0) then
+                raise (ObjectDisposedException("EngineDocumentSession"))
+            if commands.Count + snapshot.Commands.Length > 4096 then invalidOp "Window command queue limit exceeded"
+            for command in snapshot.Commands do commands.Enqueue command
+            refresh <- snapshot.Refresh
+            wake <- snapshot.NextWakeDelayMs
+            pending <- snapshot.HasPendingWork
+            stats <- snapshot.Stats
+            appendBounded console snapshot.Console
+            appendBounded network snapshot.Network)
+        snapshot.Result
+    let call payload decode = task {
+        if Volatile.Read(&closed) <> 0 then raise (ObjectDisposedException("EngineDocumentSession"))
+        if Interlocked.CompareExchange(&busy, 1, 0) <> 0 then invalidOp "Concurrent document calls are not allowed"
+        try
+            try
+                let! bytes = worker.CallAsync(payload, CancellationToken.None)
+                return decode (apply false bytes)
+            with ex ->
+                release ()
+                return raise ex
+        finally
+            Volatile.Write(&busy, 0)
+    }
+    let unitResult (bytes: byte[]) =
+        if bytes.Length <> 0 then invalidOp "Unexpected document operation result"
+    do
+        worker.Completion.ContinueWith(Action<Task<Result<unit,string>>>(fun _ ->
+            if Volatile.Read(&closed) = 0 then release ()), TaskScheduler.Default) |> ignore
+
+    member _.FrameAsync(width: float, height: float, scale: float, scrollX: float, scrollY: float) : Task<App.EngineVm.Frame> = task {
+        let request = P.encode (fun w ->
+            w.Byte 2
+            for value in [ width; height; scale; scrollX; scrollY ] do W.writeFloat w value)
+        return! call request (fun result -> App.EngineVm.decodeFrame result broker.ResolveImage)
+    }
+    member _.InputAsync(input: W.InputEvent) : Task<W.InputResult> = task {
+        return! call (P.encode (fun w -> w.Byte 4; W.writeInputEvent w input)) (fun result -> P.decode result W.readInputResult)
+    }
+    member _.PumpAsync() : Task = (task {
+        do! call [| 5uy |] unitResult
+    } :> Task)
+    member _.NavigateJavascriptAsync(scriptUrl: string) : Task = (task {
+        do! call (P.encode (fun w -> w.Byte 6; W.writeString w scriptUrl)) unitResult
+    } :> Task)
+    member _.AdvanceClockAsync(timeMs: int64) : Task = (task {
+        do! call (P.encode (fun w -> w.Byte 7; P.writeInt64 w timeMs)) unitResult
+    } :> Task)
+    member _.RefreshDiagnosticsAsync() : Task = (task {
+        do! call [| 8uy |] unitResult
+    } :> Task)
+    member _.TakeWindowCommands() = lock gate (fun () ->
+        let result = commands |> Seq.toList
+        commands.Clear()
+        result)
+    member _.Refresh = lock gate (fun () -> refresh)
+    member _.NextWakeDelayMs = lock gate (fun () -> wake)
+    member _.HasPendingWork = lock gate (fun () -> pending) || broker.HasPendingWork
+    member _.Stats = lock gate (fun () -> stats)
+    member _.ConsoleDiagnostics = lock gate (fun () -> console |> Seq.toList)
+    member _.NetworkDiagnostics = lock gate (fun () -> network |> Seq.toList)
+    member _.Diagnostics = worker.Diagnostics
+    member _.WorkAvailable = available.Publish
+    member _.Completion = worker.Completion
+    member _.ProcessId = worker.ProcessId
+    member _.CloseAsync() : Task = (task {
+        if Interlocked.CompareExchange(&closed, 1, 0) = 0 then
+            try
+                let! response = worker.CloseAsync([| 3uy |], TimeSpan.FromSeconds(2.0))
+                match response with
+                | Some bytes when Volatile.Read(&released) = 0 -> unitResult (apply true bytes)
+                | _ -> ()
+            finally release ()
+    } :> Task)
+    interface IDisposable with member _.Dispose() = release ()
+
+    static member StartAsync(url: string, html: string, width: float, height: float, scale: float,
+                             ?inputs: App.EngineVmInputs.ReplayInputs) : Task<Session> = task {
+        let available = Event<unit>()
+        let broker = new App.EngineNativeBroker.Session(inputs, onReady = (fun () -> available.Trigger()))
+        let mutable brokerOwned = true
+        try
+            let! worker = App.EngineProcessSupervisor.Worker.StartAsync((fun payload token -> broker.HandleAsync(payload, token)), TimeSpan.FromSeconds(30.0), TimeSpan.FromSeconds(30.0))
+            let session = new Session(worker, broker, available)
+            brokerOwned <- false
+            try
+                let request = P.encode (fun w ->
+                    w.Byte 1
+                    W.writeString w url
+                    W.writeString w html
+                    W.writeFloat w width
+                    W.writeFloat w height
+                    W.writeFloat w scale
+                    match inputs with
+                    | None -> W.writeBool w false
+                    | Some clock -> W.writeBool w true; P.writeInt64 w clock.NowMs)
+                let! response = worker.CallAsync(request, CancellationToken.None)
+                let snapshot = P.decode response P.readSnapshot
+                if snapshot.Result.Length <> 0 then invalidOp "Unexpected document open result"
+                session.ApplyOpen(snapshot)
+                return session
+            with ex ->
+                (session :> IDisposable).Dispose()
+                return raise ex
+        with ex ->
+            if brokerOwned then (broker :> IDisposable).Dispose()
+            return raise ex
+    }
+    member private _.ApplyOpen(snapshot: P.Snapshot) =
+        lock gate (fun () ->
+            if Volatile.Read(&closed) <> 0 then raise (ObjectDisposedException("EngineDocumentSession"))
+            for command in snapshot.Commands do commands.Enqueue command
+            refresh <- snapshot.Refresh
+            wake <- snapshot.NextWakeDelayMs
+            pending <- snapshot.HasPendingWork
+            stats <- snapshot.Stats
+            appendBounded console snapshot.Console
+            appendBounded network snapshot.Network)

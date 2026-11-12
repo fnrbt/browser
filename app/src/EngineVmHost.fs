@@ -16,18 +16,43 @@ type MediaResource =
 
 let mutable private nextMediaId = 0
 
+type QueryResponse =
+    { Payload: byte[]
+      Body: ArraySegment<byte> list option }
 
-type Session(?inputs: App.EngineVmInputs.ReplayInputs) =
+
+type Session(mediaServices: App.DocumentMediaServices.Session,
+             ?inputs: App.EngineVmInputs.ReplayInputs, ?query: byte[] -> QueryResponse,
+             ?onReady: unit -> unit, ?cancellationToken: Threading.CancellationToken,
+             ?maxResourceFetches: int, ?maxResourceBytes: int64) =
     let images = Dictionary<int, Framebuffer>()
     let imageUrls = Dictionary<string, int>(StringComparer.Ordinal)
-    let scriptFetches = Dictionary<string, Threading.Tasks.Task<byte[] * string>>(StringComparer.Ordinal)
-    let replayScriptFetches = Dictionary<string, Threading.Tasks.Task<App.EngineVmInputs.ResourceResponse>>(StringComparer.Ordinal)
+    let scriptFetches = Collections.Concurrent.ConcurrentDictionary<string, Threading.Tasks.Task<byte[] * string>>(StringComparer.Ordinal)
+    let replayScriptFetches = Collections.Concurrent.ConcurrentDictionary<string, Threading.Tasks.Task<App.EngineVmInputs.ResourceResponse>>(StringComparer.Ordinal)
     let replayImages = Dictionary<string, Result<Framebuffer, string>>(StringComparer.Ordinal)
     let media = Dictionary<int, MediaResource>()
+    let mutable disposed = false
+    let cancellationToken = defaultArg cancellationToken Threading.CancellationToken.None
+    let maxResourceFetches = defaultArg maxResourceFetches Int32.MaxValue
+    let maxResourceBytes = defaultArg maxResourceBytes Int64.MaxValue
+    member _.ValidateResourceBytes(length: int64) =
+        if length > maxResourceBytes then failwith "Native resource exceeds 16 MiB"
+    member _.HasReadyScriptFetches =
+        (scriptFetches.Values |> Seq.exists (fun fetch -> fetch.IsCompleted))
+        || (replayScriptFetches.Values |> Seq.exists (fun fetch -> fetch.IsCompleted))
+    member _.NotifyReady() =
+        if not disposed then
+            match onReady with
+            | Some callback -> try callback() with _ -> ()
+            | None -> ()
     member _.Images = images
     member _.ImageUrls = imageUrls
     member _.ScriptFetches = scriptFetches
     member _.Inputs = inputs
+    member _.Query = query
+    member _.CancellationToken = cancellationToken
+    member _.MaxResourceFetches = maxResourceFetches
+    member _.MediaServices = mediaServices
     member _.ReplayScriptFetches = replayScriptFetches
     member _.ReplayImages = replayImages
     member _.Media = media
@@ -41,12 +66,13 @@ type Session(?inputs: App.EngineVmInputs.ReplayInputs) =
         | _ -> failwithf "VM image handle %d does not belong to this document" handle
     interface IDisposable with
         member _.Dispose() =
+            disposed <- true
             inputs |> Option.iter (fun controller -> controller.CancelPending())
             imageUrls.Clear()
             scriptFetches.Clear()
             replayScriptFetches.Clear()
             replayImages.Clear()
-            for resource in media.Values do App.BrowserDomBridge.releaseVmMediaResource resource.DecoderSession
+            for resource in media.Values do mediaServices.ReleaseDecoder resource.DecoderSession
             media.Clear()
             images.Clear()
 
@@ -73,14 +99,13 @@ let private makeChain (bytes: byte[]) =
             Buffers.releaseImmutableBuffer segment |> ignore
             reraise()
 
-let private fetchChain (url: string) =
-    let segments, _, effectiveUrl = Browser.NetworkService.fetchByteSegmentsWithEffectiveUrl url
+let private makeBodyChain (segments: ArraySegment<byte> list) =
     let ids = ResizeArray<int>()
     try
         for segment in segments do
             if segment.Count > 0 then
                 ids.Add(Buffers.createOwnedImmutableBufferSlice segment.Array segment.Offset segment.Count)
-        Buffers.createImmutableBufferChain ids, effectiveUrl
+        Buffers.createImmutableBufferChain ids
     with _ ->
         for id in ids do Buffers.releaseImmutableBuffer id |> ignore
         reraise()
@@ -110,23 +135,19 @@ let private styleFor families size weight italic =
         FontWeight = Browser.Style.Weight weight
         FontStyle = if italic then Browser.Style.Italic else Browser.Style.NormalStyle }
 
-/// Called from the registered managed primitive. The request chain is consumed here;
-/// an optional fetched body chain belongs to the VM after the response is returned.
-let private query (requestChain: int) : int =
-    let bytes =
-        try
-            match Buffers.readImmutableBufferChain requestChain with
-            | Some bytes -> bytes
-            | None -> failwithf "Missing VM query chain %d" requestChain
-        finally Buffers.releaseImmutableBufferChain requestChain |> ignore
+/// Native service execution takes explicit session ownership and returns bytes, never
+/// process-local chain IDs. Only the JIT adapter below materializes child-local chains.
+let executeQuery (owner: Session) (bytes: byte[]) : QueryResponse =
     let mutable offset = 0
     let reader : Wire.Reader =
         { Byte = fun () ->
             if offset >= bytes.Length then failwith "Truncated VM query"
             let value = int bytes.[offset]
             offset <- offset + 1
-            value }
+            value
+          Remaining = fun () -> bytes.Length - offset }
     let response = ResizeArray<byte>()
+    let mutable body: ArraySegment<byte> list option = None
     let writer : Wire.Writer = { Byte = fun value -> response.Add(byte value) }
     let text value = writer.Byte 1; Wire.writeString writer value
     let failure value = writer.Byte 2; Wire.writeString writer value
@@ -139,14 +160,18 @@ let private query (requestChain: int) : int =
             text (Browser.UrlService.resolve baseUrl reference)
         | 2 ->
             let url = Wire.readString reader
-            let bodyChain, effectiveUrl =
-                match (session()).Inputs with
+            let segments, effectiveUrl =
+                match owner.Inputs with
                 | Some inputs ->
                     let response = inputs.ReadResource url
-                    makeChain response.Bytes, response.EffectiveUrl
-                | None -> fetchChain url
+                    [ ArraySegment<byte>(response.Bytes) ], response.EffectiveUrl
+                | None ->
+                    let segments, _, effectiveUrl = Browser.NetworkService.fetchByteSegmentsWithEffectiveUrl url owner.CancellationToken
+                    segments, effectiveUrl
+            owner.ValidateResourceBytes(segments |> List.sumBy (fun segment -> int64 segment.Count))
+            body <- Some segments
             writer.Byte 10
-            Wire.writeInt writer bodyChain
+            Wire.writeInt writer 0
             Wire.writeString writer effectiveUrl
         | 3 ->
             let families, size, weight, italic = fontSpec reader
@@ -188,7 +213,6 @@ let private query (requestChain: int) : int =
                 Wire.writeBool writer shaped.SyntheticBold
         | 7 ->
             let url = Wire.readString reader
-            let owner = session()
             let result =
                 match owner.Inputs with
                 | Some inputs -> loadReplayImage owner inputs url
@@ -213,7 +237,6 @@ let private query (requestChain: int) : int =
                 Wire.writeInt writer framebuffer.H
         | 8 ->
             let url = Wire.readString reader
-            let owner = session()
             match owner.Inputs with
             | Some inputs ->
                 match loadReplayImage owner inputs url with
@@ -241,21 +264,24 @@ let private query (requestChain: int) : int =
             let weight = Wire.readInt reader
             let italic = Wire.readBool reader
             let bytes =
-                match (session()).Inputs with
+                match owner.Inputs with
                 | Some inputs -> (inputs.ReadResource url).Bytes
-                | None -> Browser.NetworkService.fetchBytesWithContentType url |> fst
+                | None ->
+                    let bytes, _, _ = Browser.NetworkService.fetchBytesWithContentTypeAndEffectiveUrl url owner.CancellationToken
+                    bytes
+            owner.ValidateResourceBytes(int64 bytes.Length)
             Browser.FontCache.registerWebFont family weight italic bytes
             success()
         | 10 ->
             let id = Threading.Interlocked.Increment(&nextMediaId)
             if id <= 0 then failwith "VM media resource space exhausted"
-            (session()).Media.[id] <- { DecoderSession = 0; DecoderErrorReported = false; Events = Queue() }
+            owner.Media.[id] <- { DecoderSession = 0; DecoderErrorReported = false; Events = Queue() }
             writer.Byte 11
             Wire.writeInt writer id
         | 11 ->
-            let resource = (session()).GetMedia(Wire.readInt reader)
+            let resource = owner.GetMedia(Wire.readInt reader)
             let url = Wire.readString reader
-            App.BrowserDomBridge.releaseVmMediaResource resource.DecoderSession
+            owner.MediaServices.ReleaseDecoder resource.DecoderSession
             resource.DecoderSession <- 0
             resource.Events.Clear()
             if not (String.IsNullOrWhiteSpace url) && not (url.StartsWith("blob:", StringComparison.OrdinalIgnoreCase)) then
@@ -263,24 +289,24 @@ let private query (requestChain: int) : int =
                 resource.Events.Enqueue(1, 0, 3, 4, "MEDIA_ELEMENT_ERROR: Format error")
             success()
         | 12 ->
-            let resource = (session()).GetMedia(Wire.readInt reader)
+            let resource = owner.GetMedia(Wire.readInt reader)
             if resource.DecoderSession > 0 then Platform.VideoDecode.play resource.DecoderSession
             success()
         | 13 ->
-            let resource = (session()).GetMedia(Wire.readInt reader)
+            let resource = owner.GetMedia(Wire.readInt reader)
             if resource.DecoderSession > 0 then Platform.VideoDecode.pause resource.DecoderSession
             success()
         | 14 ->
             let id = Wire.readInt reader
             let mseId = Wire.readInt reader
-            let resource = (session()).GetMedia id
-            App.BrowserDomBridge.releaseVmMediaResource resource.DecoderSession
+            let resource = owner.GetMedia id
+            owner.MediaServices.ReleaseDecoder resource.DecoderSession
             resource.Events.Clear()
-            resource.DecoderSession <- App.BrowserDomBridge.attachVmMediaResource id mseId
+            resource.DecoderSession <- owner.MediaServices.Attach(mseId, id)
             resource.DecoderErrorReported <- false
             success()
         | 16 ->
-            let resource = (session()).GetMedia(Wire.readInt reader)
+            let resource = owner.GetMedia(Wire.readInt reader)
             if resource.DecoderSession > 0 && not resource.DecoderErrorReported then
                 match Platform.VideoDecode.getSessionState resource.DecoderSession with
                 | Some (Platform.VideoDecode.ErrorState, _) ->
@@ -298,7 +324,6 @@ let private query (requestChain: int) : int =
                 Wire.writeString writer message
         | 15 ->
             let url = Wire.readString reader
-            let owner = session()
             let ready =
                 match owner.Inputs with
                 | Some inputs ->
@@ -306,12 +331,15 @@ let private query (requestChain: int) : int =
                         match owner.ReplayScriptFetches.TryGetValue url with
                         | true, task -> task
                         | _ ->
-                            let task = inputs.Request(App.EngineVmInputs.Url url)
+                            if owner.ReplayScriptFetches.Count >= owner.MaxResourceFetches then
+                                failwith "Native script resource registration limit exceeded"
+                            let task = inputs.Request(App.EngineVmInputs.Url url, onComplete = (fun () -> owner.NotifyReady()))
                             owner.ReplayScriptFetches.[url] <- task
                             task
                     if not task.IsCompleted then None
                     else
-                        owner.ReplayScriptFetches.Remove url |> ignore
+                        let mutable removed = Unchecked.defaultof<Threading.Tasks.Task<App.EngineVmInputs.ResourceResponse>>
+                        owner.ReplayScriptFetches.TryRemove(url, &removed) |> ignore
                         let response = task.GetAwaiter().GetResult()
                         Some (response.Bytes, response.EffectiveUrl)
                 | None ->
@@ -319,21 +347,29 @@ let private query (requestChain: int) : int =
                         match owner.ScriptFetches.TryGetValue url with
                         | true, task -> task
                         | _ ->
+                            if owner.ScriptFetches.Count >= owner.MaxResourceFetches then
+                                failwith "Native script resource registration limit exceeded"
                             let task =
                                 Threading.Tasks.Task.Run<byte[] * string>(fun () ->
-                                    let bytes, _, effectiveUrl = Browser.NetworkService.fetchBytesWithContentTypeAndEffectiveUrl url
+                                    let bytes, _, effectiveUrl = Browser.NetworkService.fetchBytesWithContentTypeAndEffectiveUrl url owner.CancellationToken
                                     bytes, effectiveUrl)
                             owner.ScriptFetches.[url] <- task
+                            task.ContinueWith(
+                                Action<Threading.Tasks.Task<byte[] * string>>(fun _ -> owner.NotifyReady()),
+                                Threading.Tasks.TaskContinuationOptions.ExecuteSynchronously) |> ignore
                             task
                     if not task.IsCompleted then None
                     else
-                        owner.ScriptFetches.Remove url |> ignore
+                        let mutable removed = Unchecked.defaultof<Threading.Tasks.Task<byte[] * string>>
+                        owner.ScriptFetches.TryRemove(url, &removed) |> ignore
                         Some (task.GetAwaiter().GetResult())
             match ready with
             | None -> writer.Byte 12
             | Some (bytes, effectiveUrl) ->
+                owner.ValidateResourceBytes(int64 bytes.Length)
                 writer.Byte 10
-                Wire.writeInt writer (makeChain bytes)
+                body <- Some [ ArraySegment<byte>(bytes) ]
+                Wire.writeInt writer 0
                 Wire.writeString writer effectiveUrl
         | 17 ->
             let url = Wire.readString reader
@@ -365,8 +401,36 @@ let private query (requestChain: int) : int =
         if offset <> bytes.Length then failwith "Trailing VM query bytes"
     with ex ->
         response.Clear()
+        body <- None
         failure ex.Message
-    makeChain (response.ToArray())
+    { Payload = response.ToArray(); Body = body }
+
+let private query (requestChain: int) : int =
+    let bytes =
+        try
+            match Buffers.readImmutableBufferChain requestChain with
+            | Some bytes -> bytes
+            | None -> failwithf "Missing VM query chain %d" requestChain
+        finally Buffers.releaseImmutableBufferChain requestChain |> ignore
+    let owner = session()
+    let response =
+        match owner.Query with
+        | Some remote -> remote bytes
+        | None -> executeQuery owner bytes
+    let bodyChain =
+        match response.Body with
+        | None -> 0
+        | Some segments ->
+            if response.Payload.Length < 5 || response.Payload.[0] <> 10uy then
+                failwith "Invalid VM resource body response"
+            let chain = makeBodyChain segments
+            for shift in 0 .. 3 do
+                response.Payload.[shift + 1] <- byte ((chain >>> (shift * 8)) &&& 255)
+            chain
+    try makeChain response.Payload
+    with _ ->
+        if bodyChain > 0 then Buffers.releaseImmutableBufferChain bodyChain |> ignore
+        reraise()
 
 let install () =
     let jit = Js.Program.ensureJitInitialized()

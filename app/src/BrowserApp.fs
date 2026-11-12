@@ -2204,7 +2204,7 @@ let private loadUrlIntoState (state: BrowserState) (resolvedUrl: string) =
         let netId = BrowserDomBridge.recordNetworkStart resolvedUrl "GET"
         let bytes, contentType, pageUrl =
             if App.EngineVm.isRequested then
-                Browser.NetworkService.fetchBytesWithContentTypeAndEffectiveUrl resolvedUrl
+                Browser.NetworkService.fetchBytesWithContentTypeAndEffectiveUrl resolvedUrl System.Threading.CancellationToken.None
             else
                 let bytes, contentType = fetchBytesWithContentType resolvedUrl
                 bytes, contentType, resolvedUrl

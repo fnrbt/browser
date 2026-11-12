@@ -27,12 +27,22 @@
     <Compile Include="src/ControlServer.fs" />
     <!-- DOM batched-boundary command ring (P1) -->
     <Compile Include="src/DomCommandRing.fs" />
+    <Compile Include="src/EngineProcessTransport.fs" />
+    <Compile Include="src/EngineProcessSupervisor.fs" />
     <Compile Include="src/EngineVmInputs.fs" />
+    <Compile Include="src/DocumentSocketServices.fs" />
+    <Compile Include="src/DocumentMediaServices.fs" />
+    <Compile Include="src/EngineNativeProtocol.fs" />
     <!-- Browser DOM/JS bridge -->
     <Compile Include="src/BrowserDomBridge.fs" />
     <!-- VM host query and persistent document API precede browser shell consumers. -->
     <Compile Include="src/EngineVmHost.fs" />
+    <Compile Include="src/EngineNativeBroker.fs" />
+    <Compile Include="src/EngineNativeClient.fs" />
     <Compile Include="src/EngineVm.fs" />
+    <Compile Include="src/EngineDocumentProtocol.fs" />
+    <Compile Include="src/EngineDocumentWorker.fs" />
+    <Compile Include="src/EngineDocumentSession.fs" />
     <Compile Include="src/EngineMeasurement.fs" />
     <Compile Include="../experiments/gc-measure/VmCensus.fs" />
     <Compile Include="src/BrowserApp.fs" />

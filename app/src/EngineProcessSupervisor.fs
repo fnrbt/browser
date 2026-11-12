@@ -1,0 +1,301 @@
+module App.EngineProcessSupervisor
+
+open System
+open System.Diagnostics
+open System.IO
+open System.IO.Pipes
+open System.Reflection
+open System.Text
+open System.Threading
+open System.Threading.Tasks
+open App.EngineProcessTransport
+
+[<Literal>]
+let private LogLimit = 64 * 1024
+let private validateTimeout name (timeout: TimeSpan) =
+    if timeout <= TimeSpan.Zero || timeout > TimeSpan.FromMilliseconds(float Int32.MaxValue) then
+        invalidArg name "Timeout must be positive and at most Int32.MaxValue milliseconds"
+
+
+// One tail shared by both redirected streams; neither stream can block the child.
+type private LogTail() =
+    let gate = obj()
+    let bytes = Array.zeroCreate<byte> LogLimit
+    let mutable position = 0
+    let mutable count = 0
+    let mutable truncated = false
+    member _.Append(buffer: byte[], length: int) =
+        lock gate (fun () ->
+            for i = 0 to length - 1 do
+                bytes[position] <- buffer[i]
+                position <- (position + 1) % LogLimit
+                if count < LogLimit then count <- count + 1 else truncated <- true)
+    member _.Text =
+        lock gate (fun () ->
+            let result = Array.zeroCreate<byte> count
+            let start = (position - count + LogLimit) % LogLimit
+            let first = min count (LogLimit - start)
+            Array.Copy(bytes, start, result, 0, first)
+            Array.Copy(bytes, 0, result, first, count - first)
+            (if truncated then "[output truncated]\n" else "") + Encoding.UTF8.GetString(result))
+
+let private drain (stream: Stream) (tail: LogTail) =
+    task {
+        let buffer = Array.zeroCreate<byte> 4096
+        try
+            let mutable reading = true
+            while reading do
+                let! n = stream.ReadAsync(buffer, 0, buffer.Length)
+                if n = 0 then reading <- false else tail.Append(buffer, n)
+        with _ -> ()
+    } :> Task
+
+let private boundedMessage (ex: exn) =
+    let text = ex.ToString()
+    // UTF-8 can use up to four bytes per UTF-16 code unit. Keep diagnostics small.
+    let text = if text.Length > 4096 then text.Substring(0, 4096) else text
+    Encoding.UTF8.GetBytes(text)
+
+let private terminate (process: Process) =
+    try
+        if not process.HasExited then process.Kill(true)
+    with _ -> ()
+
+let private reap (process: Process) =
+    task {
+        try
+            use timeout = new CancellationTokenSource(TimeSpan.FromSeconds(2.0))
+            do! process.WaitForExitAsync(timeout.Token)
+        with _ -> ()
+    }
+
+type Worker private (process: Process, connection: Connection, nativeHandler: byte[] -> CancellationToken -> Task<byte[]>, operationTimeout: TimeSpan, tail: LogTail, stdoutDrain: Task, stderrDrain: Task) =
+    let processId = process.Id
+    let gate = obj()
+    let lifetime = new CancellationTokenSource()
+    let completion = TaskCompletionSource<Result<unit, string>>(TaskCreationOptions.RunContinuationsAsynchronously)
+    let mutable terminal = false
+    let mutable closing = false
+    let mutable busy = false
+    let mutable nextId = 2L
+    let mutable lastNativeId = 0L
+    let mutable activeNative = 0
+    let mutable pending: (int64 * TaskCompletionSource<Message>) option = None
+
+    let finish (result: Result<unit, string>) =
+        let won, waiter =
+            lock gate (fun () ->
+                if terminal then false, None
+                else
+                    terminal <- true
+                    let waiter = pending
+                    pending <- None
+                    true, waiter)
+        if won then
+            let reason = match result with Ok () -> "Worker closed" | Error message -> message
+            match waiter with
+            | Some (_, promise) -> promise.TrySetException(IOException(reason)) |> ignore
+            | None -> ()
+            try
+                lifetime.CancelAsync().ContinueWith(Action<Task>(fun t -> if t.IsFaulted then t.Exception |> ignore)) |> ignore
+            with _ -> ()
+            try (connection :> IDisposable).Dispose() with _ -> ()
+            terminate process
+            let cleanup = task {
+                do! reap process
+                try process.StandardOutput.BaseStream.Dispose() with _ -> ()
+                try process.StandardError.BaseStream.Dispose() with _ -> ()
+                try do! Task.WhenAll(stdoutDrain, stderrDrain).WaitAsync(TimeSpan.FromSeconds(1.0)) with _ -> ()
+                try process.Dispose() with _ -> ()
+                completion.TrySetResult(result) |> ignore
+            }
+            cleanup |> ignore
+
+    let fail (ex: exn) = finish (Error ex.Message)
+
+    let sendNative (message: Message) =
+        let work = task {
+            try
+                try
+                    let! kind, payload = task {
+                        try
+                            let! payload = nativeHandler message.Payload lifetime.Token
+                            if isNull payload then invalidOp "Native handler returned a null payload"
+                            if payload.Length > MaxPayloadBytes then invalidOp "Native handler response exceeds transport limit"
+                            return MessageKind.NativeResponse, payload
+                        with ex ->
+                            return MessageKind.Failure, boundedMessage ex
+                    }
+                    if not lifetime.IsCancellationRequested then
+                        do! connection.SendAsync({ Kind = kind; RequestId = message.RequestId; Payload = payload }, lifetime.Token)
+                with ex ->
+                    if not lifetime.IsCancellationRequested then fail ex
+            finally
+                lock gate (fun () -> activeNative <- activeNative - 1)
+        }
+        work :> Task
+
+    let receiveLoop () =
+        task {
+            try
+                let mutable running = true
+                while running do
+                    let! incoming = connection.ReceiveAsync(lifetime.Token)
+                    match incoming with
+                    | None -> raise (EndOfStreamException("Worker pipe closed"))
+                    | Some message ->
+                        match message.Kind with
+                        | MessageKind.Response | MessageKind.Failure ->
+                            let promise, stop =
+                                lock gate (fun () ->
+                                    match pending with
+                                    | Some (id, promise) when id = message.RequestId ->
+                                        pending <- None
+                                        promise, closing
+                                    | _ -> raise (InvalidDataException("Unexpected worker response ID")))
+                            promise.TrySetResult(message) |> ignore
+                            if stop then running <- false
+                        | MessageKind.NativeRequest ->
+                            lock gate (fun () ->
+                                if message.RequestId <= lastNativeId then
+                                    raise (InvalidDataException("Duplicate or out-of-order native request ID"))
+                                if activeNative >= 16 then
+                                    raise (InvalidDataException("Too many concurrent native requests"))
+                                lastNativeId <- message.RequestId
+                                activeNative <- activeNative + 1)
+                            // Run user code away from the receive loop, including its synchronous prefix.
+                            Task.Run(Func<Task>(fun () -> sendNative message)) |> ignore
+                        | _ -> raise (InvalidDataException("Unexpected worker message kind"))
+            with ex ->
+                if not lifetime.IsCancellationRequested then fail ex
+        } :> Task
+
+    let call (payload: byte[]) (token: CancellationToken) (isClose: bool) (timeout: TimeSpan) =
+        task {
+            if isNull payload then nullArg "payload"
+            if payload.Length > MaxPayloadBytes then invalidArg "payload" "Payload exceeds transport limit"
+            token.ThrowIfCancellationRequested()
+            use deadline = CancellationTokenSource.CreateLinkedTokenSource(token, lifetime.Token)
+            deadline.CancelAfter(timeout)
+            let id, promise =
+                lock gate (fun () ->
+                    if terminal || (closing && not isClose) then invalidOp "Worker is closed"
+                    if busy then invalidOp "Concurrent document calls are not allowed"
+                    if nextId = Int64.MaxValue then invalidOp "Worker request IDs exhausted"
+                    let id = nextId
+                    nextId <- nextId + 1L
+                    let promise = TaskCompletionSource<Message>(TaskCreationOptions.RunContinuationsAsynchronously)
+                    promise.Task.ContinueWith(Action<Task<Message>>(fun t -> if t.IsFaulted then t.Exception |> ignore)) |> ignore
+                    pending <- Some (id, promise)
+                    busy <- true
+                    id, promise)
+            try
+                try
+                    do! connection.SendAsync({ Kind = MessageKind.Request; RequestId = id; Payload = payload }, deadline.Token)
+                    let! response = promise.Task.WaitAsync(deadline.Token)
+                    match response.Kind with
+                    | MessageKind.Response -> return response.Payload
+                    | _ -> return raise (IOException("Worker request failed: " + Encoding.UTF8.GetString(response.Payload)))
+                with ex ->
+                    fail ex
+                    return raise ex
+            finally
+                lock gate (fun () -> busy <- false)
+        }
+
+    do receiveLoop () |> ignore
+
+    member _.CallAsync(payload: byte[], cancellationToken: CancellationToken) : Task<byte[]> =
+        call payload cancellationToken false operationTimeout
+
+    member _.CloseAsync(closePayload: byte[], timeout: TimeSpan) : Task<byte[] option> =
+        task {
+            if isNull closePayload then nullArg "closePayload"
+            if closePayload.Length > MaxPayloadBytes then invalidArg "closePayload" "Payload exceeds transport limit"
+            validateTimeout "timeout" timeout
+            let elapsed = Stopwatch.StartNew()
+            let remaining () = max TimeSpan.Zero (timeout - elapsed.Elapsed)
+            let mutable responsePayload = None
+            let attempt, terminateNow =
+                lock gate (fun () ->
+                    if terminal || closing then false, false
+                    else
+                        closing <- true
+                        not busy, busy)
+            if attempt then
+                try
+                    let! payload = call closePayload CancellationToken.None true (remaining ())
+                    responsePayload <- Some payload
+                    finish (Ok ())
+                with ex ->
+                    fail ex
+            elif terminateNow then
+                finish (Ok ())
+            try
+                do! completion.Task.WaitAsync(remaining ()) :> Task
+            with :? TimeoutException ->
+                finish (Ok ())
+                // Reaping and draining have their own fixed bound (2 s + 1 s);
+                // allow one additional second for scheduling, beyond the close deadline.
+                try
+                    do! completion.Task.WaitAsync(TimeSpan.FromSeconds(4.0)) :> Task
+                with :? TimeoutException -> ()
+            return responsePayload
+        }
+
+    member _.Completion : Task<Result<unit, string>> = completion.Task
+    member _.Diagnostics = tail.Text
+    member _.ProcessId = processId
+
+    interface IDisposable with
+        member _.Dispose() = finish (Ok ())
+
+    static member StartAsync(nativeHandler: byte[] -> CancellationToken -> Task<byte[]>, startupTimeout: TimeSpan, operationTimeout: TimeSpan) : Task<Worker> =
+        task {
+            if isNull (box nativeHandler) then nullArg "nativeHandler"
+            validateTimeout "startupTimeout" startupTimeout
+            validateTimeout "operationTimeout" operationTimeout
+            let session = Guid.NewGuid()
+            let pipeName = "browser-engine-" + Guid.NewGuid().ToString("N")
+            let pipe = new NamedPipeServerStream(pipeName, PipeDirection.InOut, 1, PipeTransmissionMode.Byte, PipeOptions.Asynchronous ||| PipeOptions.CurrentUserOnly)
+            let mutable process: Process = null
+            let mutable connection: Connection option = None
+            let mutable stdoutDrain: Task = Task.CompletedTask
+            let mutable stderrDrain: Task = Task.CompletedTask
+            let tail = LogTail()
+            try
+                let info = ProcessStartInfo("dotnet")
+                info.UseShellExecute <- false
+                info.RedirectStandardOutput <- true
+                info.RedirectStandardError <- true
+                info.CreateNoWindow <- true
+                info.ArgumentList.Add(Assembly.GetExecutingAssembly().Location)
+                info.ArgumentList.Add("--engine-document-worker")
+                info.ArgumentList.Add(pipeName)
+                info.ArgumentList.Add(session.ToString())
+                process <- new Process(StartInfo = info)
+                if not (process.Start()) then invalidOp "Could not start engine worker"
+                stdoutDrain <- drain process.StandardOutput.BaseStream tail
+                stderrDrain <- drain process.StandardError.BaseStream tail
+                use deadline = new CancellationTokenSource(startupTimeout)
+                do! pipe.WaitForConnectionAsync(deadline.Token)
+                let transport = new Connection(pipe, session)
+                connection <- Some transport
+                let! ready = transport.ReceiveAsync(deadline.Token)
+                match ready with
+                | Some message when message.Kind = MessageKind.Response && message.RequestId = 1L && message.Payload.Length = 0 ->
+                    return new Worker(process, transport, nativeHandler, operationTimeout, tail, stdoutDrain, stderrDrain)
+                | _ -> return raise (InvalidDataException("Invalid engine worker readiness message"))
+            with ex ->
+                match connection with
+                | Some transport -> try (transport :> IDisposable).Dispose() with _ -> ()
+                | None -> try pipe.Dispose() with _ -> ()
+                if not (isNull process) then
+                    terminate process
+                    do! reap process
+                    try process.StandardOutput.BaseStream.Dispose() with _ -> ()
+                    try process.StandardError.BaseStream.Dispose() with _ -> ()
+                    try do! Task.WhenAll(stdoutDrain, stderrDrain).WaitAsync(TimeSpan.FromSeconds(1.0)) with _ -> ()
+                    process.Dispose()
+                return raise ex
+        }

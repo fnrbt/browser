@@ -1140,10 +1140,25 @@ needs explicit bytes, session-scoped resource IDs and ownership transfer. The pa
 must service native queries while a document call is outstanding without blocking the
 UI or re-entering that document.
 
-No production document-worker supervisor currently exists. Add bounded framing,
-request/session correlation, startup and request deadlines, EOF/crash handling, late-reply
-rejection, parent-owned resource cleanup and bounded close followed by termination.
-A dead child cannot be required to acknowledge disposal. Prove that failure affects only
-its document and that a fresh session recovers. Process isolation is not an OS sandbox;
-filesystem/network authority and native-service validation remain separate requirements.
+The worker supervisor and native-service backend are implemented and build, but the headed,
+browse and measurement paths have not yet migrated to them. Framing is bounded to 16 MiB,
+with session/request correlation, startup and request deadlines, EOF/crash handling and
+bounded close followed by termination. Native service owners cancel resource work and release
+sockets, RTC and media on teardown or JavaScript document replacement.
+
+Prerequisite checks pass in the actual application: HTTP body cancellation, cache-aware resource
+body cancellation, independent media ownership, RTC event ownership/overflow and independent
+WebSocket fragmentation/send/close/disposal. The socket check previously failed under FSI with
+a TaskBuilder method mismatch; the application check passes. Strict snapshot mode rejects a
+corrupt image before runtime compilation. All checks ran serially at 2 GiB total/no swap.
+
+The refreshed typed image builds with 18 thunks (66,740,412 bytes) and matches the .NET
+oracle's ten operations. Actual worker checks pass for fetch completion, input/display,
+deterministic timers, crash isolation, nonterminating-script deadline, fresh-session recovery
+and graceful close (35.97 seconds). The backend alone
+does not establish UI responsiveness or containment: finish the asynchronous per-tab completion
+reducer, result-dependent input/control responses and frame barriers across headed, browse and
+measurement paths. Prove failure affects only its document and a fresh session recovers.
+Process isolation is not an OS sandbox; filesystem/network authority and native-service
+validation remain separate requirements.
 

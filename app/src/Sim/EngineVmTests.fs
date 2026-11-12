@@ -823,3 +823,352 @@ let runReplay () =
     with ex ->
         eprintfn "FAIL engine-vm replay: %s" ex.Message
         false
+
+/// Exercises the shared display decoder independently of the VM snapshot.
+let runWireTests () =
+    let check name expected actual =
+        if expected <> actual then failwithf "%s: expected %A, got %A" name expected actual
+    let encode write =
+        let bytes = ResizeArray<byte>()
+        let writer: Browser.VmWire.Writer = { Byte = fun value -> bytes.Add(byte value) }
+        write writer
+        bytes.ToArray()
+    let decode (bytes: byte[]) read =
+        let mutable offset = 0
+        let reader: Browser.VmWire.Reader =
+            { Byte = fun () ->
+                if offset >= bytes.Length then failwith "Truncated wire test input"
+                let value = int bytes.[offset]
+                offset <- offset + 1
+                value
+              Remaining = fun () -> bytes.Length - offset }
+        let value = read reader
+        check "complete wire consumption" bytes.Length offset
+        value
+    let rejected name bytes read =
+        let error =
+            try
+                decode bytes read |> ignore
+                None
+            with ex -> Some ex
+        match error with
+        | Some (:? System.OutOfMemoryException as ex) -> raise ex
+        | Some _ -> ()
+        | None -> failwithf "%s: malformed wire input accepted" name
+    let patterns depth =
+        encode (fun w ->
+            Browser.VmWire.writeInt w 1
+            for _ in 1 .. depth do
+                w.Byte 49
+                Browser.VmWire.writeString w ""
+                w.Byte 0
+                Browser.VmWire.writeInt w 1
+            w.Byte 0
+            for _ in 1 .. depth do
+                Browser.VmWire.writeFloat w 3.0
+                Browser.VmWire.writeFloat w 4.0)
+    try
+        rejected "huge top-level list" (encode (fun w -> Browser.VmWire.writeInt w System.Int32.MaxValue))
+            (fun r -> Browser.VmWire.readDrawOps r (fun _ -> null))
+        rejected "huge glyph ID array" (encode (fun w ->
+            Browser.VmWire.writeInt w 1; w.Byte 36; Browser.VmWire.writeInt w System.Int32.MaxValue))
+            (fun r -> Browser.VmWire.readDrawOps r (fun _ -> null))
+        rejected "truncated glyph positions" (encode (fun w ->
+            Browser.VmWire.writeInt w 1; w.Byte 36
+            Browser.VmWire.writeInt w 1; w.Byte 42; w.Byte 0
+            Browser.VmWire.writeInt w System.Int32.MaxValue))
+            (fun r -> Browser.VmWire.readDrawOps r (fun _ -> null))
+        rejected "huge UTF-16 string" (encode (fun w -> Browser.VmWire.writeInt w System.Int32.MaxValue))
+            Browser.VmWire.readString
+        rejected "negative glyph ID count" (encode (fun w ->
+            Browser.VmWire.writeInt w 1; w.Byte 36; Browser.VmWire.writeInt w -1))
+            (fun r -> Browser.VmWire.readDrawOps r (fun _ -> null))
+        rejected "negative UTF-16 length" (encode (fun w -> Browser.VmWire.writeInt w -1))
+            Browser.VmWire.readString
+        rejected "truncated UTF-16 string" (encode (fun w ->
+            Browser.VmWire.writeInt w 2; w.Byte 65; w.Byte 0))
+            Browser.VmWire.readString
+        rejected "excessive nested patterns" (patterns 129)
+            (fun r -> Browser.VmWire.readDrawOps r (fun _ -> null))
+        let legalBoundary = patterns 128
+        let rec patternDepth ops =
+            match ops with
+            | [ Browser.DrawOp.FillPathWithPattern(_, _, nested, _, _) ] -> 1 + patternDepth nested
+            | [ Browser.DrawOp.Save ] -> 0
+            | _ -> failwith "Unexpected decoded pattern content"
+        check "pattern depth boundary" 128
+            (decode legalBoundary (fun r -> Browser.VmWire.readDrawOps r (fun _ -> null)) |> patternDepth)
+        let original: Browser.DrawOp.DrawOp list =
+            [ Browser.DrawOp.FillPathWithPattern(
+                "M0 0 🐢", Browser.DrawOp.EvenOdd,
+                [ Browser.DrawOp.DrawGlyphs(
+                    [| 42us; 65535us |], [| 1.5, -2.0; 3.0, 4.5 |],
+                    [ "Noto 🐢"; "κόσμος" ], 12.0, 700, true, "猫😀")
+                  Browser.DrawOp.FillPathWithPattern(
+                    "M1 1", Browser.DrawOp.NonZero,
+                    [ Browser.DrawOp.FillText("世界🌎", 2.0, 3.0) ], 4.0, 5.0) ],
+                8.0, 9.0) ]
+        let encoded = encode (fun w -> Browser.VmWire.writeDrawOps w (fun _ -> 0) original)
+        let decoded = decode encoded (fun r -> Browser.VmWire.readDrawOps r (fun _ -> null))
+        check "nested Unicode glyph round trip" original decoded
+        printfn "PASS engine-vm wire: bounded lengths and nesting, nested Unicode glyph round trip"
+        true
+    with ex ->
+        eprintfn "FAIL engine-vm wire: %s" ex.Message
+        false
+
+module private NativeServiceChecks =
+    open System
+    open System.IO
+    open System.Net
+    open System.Net.Sockets
+    open System.Net.WebSockets
+    open System.Threading
+    open System.Threading.Tasks
+
+    let private check name expected actual =
+        if expected <> actual then failwithf "%s: expected %A, got %A" name expected actual
+    let private deadline = TimeSpan.FromSeconds 10.0
+    let private awaitResult (work: Task<'T>) = work.WaitAsync(deadline).GetAwaiter().GetResult()
+    let private awaitTask (work: Task) = work.WaitAsync(deadline).GetAwaiter().GetResult()
+
+    let private httpCancellation (fetch: string -> CancellationToken -> unit) () =
+        let listener = new TcpListener(IPAddress.Loopback, 0)
+        listener.Start()
+        let port = (listener.LocalEndpoint :?> IPEndPoint).Port
+        use stopServer = new CancellationTokenSource()
+        use cancelRequest = new CancellationTokenSource()
+        let headersSent = TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
+        let server = task {
+            use! client = listener.AcceptTcpClientAsync(stopServer.Token)
+            use stream = client.GetStream()
+            use reader = new StreamReader(stream, Text.Encoding.UTF8, false, 1024, true)
+            let mutable reading = true
+            while reading do
+                let! line = reader.ReadLineAsync(stopServer.Token)
+                if isNull line then failwith "Unexpected HTTP request EOF"
+                reading <- line <> ""
+            let bytes = Text.Encoding.ASCII.GetBytes("HTTP/1.1 200 OK\r\nContent-Length: 100\r\nConnection: close\r\n\r\nx")
+            do! stream.WriteAsync(bytes.AsMemory(), stopServer.Token)
+            do! stream.FlushAsync(stopServer.Token)
+            headersSent.SetResult()
+            try do! Task.Delay(Timeout.Infinite, stopServer.Token)
+            with :? OperationCanceledException -> ()
+        }
+        try
+            let url = sprintf "http://127.0.0.1:%d/cancel" port
+            let pending = Task.Run(fun () -> fetch url cancelRequest.Token)
+            awaitResult headersSent.Task
+            cancelRequest.Cancel()
+            let canceled =
+                try awaitTask pending; false
+                with :? OperationCanceledException -> true
+            check "active HTTP body read canceled" true canceled
+        finally
+            cancelRequest.Cancel()
+            stopServer.Cancel()
+            listener.Stop()
+            try awaitTask server with :? OperationCanceledException -> ()
+
+    let private mediaOwnership () =
+        use first = new App.DocumentMediaServices.Session()
+        use second = new App.DocumentMediaServices.Session()
+        let a, b = first.Create(), second.Create()
+        let decoderA, decoderB = first.Attach(a, 1), second.Attach(b, 1)
+        check "decoder IDs are process-unique" false (decoderA = decoderB)
+        let before =
+            Platform.VideoDecode.getSessionState decoderB
+            |> Option.defaultWith (fun () -> failwith "Media decoder was not opened")
+        first.ReleaseDecoder decoderB
+        check "foreign decoder release rejected" (Some before) (Platform.VideoDecode.getSessionState decoderB)
+        (first :> IDisposable).Dispose()
+        check "owned decoder removed" None (Platform.VideoDecode.getSessionState decoderA)
+        check "other decoder survives" (Some before) (Platform.VideoDecode.getSessionState decoderB)
+
+    let private rtcOwnership () =
+        let first, second = Platform.WebRtcManager.Session(), Platform.WebRtcManager.Session()
+        let identity offer =
+            let parsed = Platform.WebRtcManager.Sdp.parseAnswer offer
+            parsed.IceUfrag, parsed.IcePwd, parsed.Fingerprint
+        try
+            let a, b = first.CreatePeerConnection([]), second.CreatePeerConnection([])
+            let before = second.CreateOffer b |> identity
+            first.ClosePeerConnection a
+            check "originating session receives close" true first.HasPendingEvents
+            check "other session receives no close" false second.HasPendingEvents
+            for _ in 1 .. 64 do
+                first.CreatePeerConnection([]) |> first.ClosePeerConnection
+            match first.TakeEvent() with
+            | Some (_, Platform.WebRtcManager.RtcError _) -> ()
+            | event -> failwithf "Expected terminal RTC overflow, got %A" event
+            check "overflow replaces partial event stream" None (first.TakeEvent())
+            let closed =
+                try first.CreatePeerConnection([]) |> ignore; false
+                with :? InvalidOperationException -> true
+            check "overflowed RTC owner rejects new peers" true closed
+            first.Dispose()
+            check "other peer identity survives" before (second.CreateOffer b |> identity)
+            check "other peer remains live" "new" (second.GetConnectionState b)
+        finally
+            first.Dispose()
+            second.Dispose()
+
+    let private socketOwnership () =
+        let reserve = new TcpListener(IPAddress.Loopback, 0)
+        reserve.Start()
+        let port = (reserve.LocalEndpoint :?> IPEndPoint).Port
+        reserve.Stop()
+        use listener = new HttpListener()
+        listener.Prefixes.Add(sprintf "http://127.0.0.1:%d/" port)
+        listener.Start()
+        let url = sprintf "ws://127.0.0.1:%d/" port
+        use ready = new AutoResetEvent(false)
+        let notify () = ready.Set() |> ignore
+        use first = new App.DocumentSocketServices.Session(onReady = notify)
+        use second = new App.DocumentSocketServices.Session(onReady = notify)
+        let next (owner: App.DocumentSocketServices.Session) =
+            let elapsed = Diagnostics.Stopwatch.StartNew()
+            let mutable value = owner.TakeEvent()
+            while value.IsNone && elapsed.Elapsed < deadline do
+                ready.WaitOne(deadline - elapsed.Elapsed |> max TimeSpan.Zero) |> ignore
+                value <- owner.TakeEvent()
+            value |> Option.defaultWith (fun () -> failwith "WebSocket event deadline")
+        let accept () = task {
+            let! request = listener.GetContextAsync()
+            let! upgraded = request.AcceptWebSocketAsync(null)
+            return upgraded.WebSocket
+        }
+        let send (socket: WebSocket) (bytes: byte[]) kind last =
+            socket.SendAsync(ArraySegment<byte>(bytes), kind, last, CancellationToken.None) |> awaitTask
+        let receive (socket: WebSocket) =
+            let bytes = Array.zeroCreate<byte> 64
+            let result = socket.ReceiveAsync(ArraySegment<byte>(bytes), CancellationToken.None) |> awaitResult
+            result, bytes.[0 .. result.Count - 1]
+        let acceptingA = accept()
+        check "socket A accepted" true (first.Connect(1, url, []))
+        use peerA = awaitResult acceptingA
+        check "socket A opened" (1, App.DocumentSocketServices.Open "") (next first)
+        let acceptingB = accept()
+        check "socket B accepted" true (second.Connect(1, url, []))
+        use peerB = awaitResult acceptingB
+        check "socket B opened" (1, App.DocumentSocketServices.Open "") (next second)
+        send peerA [| 0uy; 255uy |] WebSocketMessageType.Binary false
+        send peerA [| 42uy |] WebSocketMessageType.Binary true
+        check "fragmented binary message" (1, App.DocumentSocketServices.Message(2, [| 0uy; 255uy; 42uy |])) (next first)
+        check "socket events isolated" None (second.TryPeekEvent())
+        check "owned send accepted" true (first.Send(1, 2, [| 7uy; 8uy; 9uy |]))
+        let received, bytes = receive peerA
+        check "sent opcode" WebSocketMessageType.Binary received.MessageType
+        check "sent bytes" [| 7uy; 8uy; 9uy |] bytes
+        (first :> IDisposable).Dispose()
+        send peerB (Text.Encoding.UTF8.GetBytes "alive") WebSocketMessageType.Text true
+        check "other socket survives disposal"
+            (1, App.DocumentSocketServices.Message(1, Text.Encoding.UTF8.GetBytes "alive")) (next second)
+        check "close accepted" true (second.Close(1, 1000))
+        let closing, _ = receive peerB
+        check "close sent" WebSocketMessageType.Close closing.MessageType
+        peerB.CloseOutputAsync(WebSocketCloseStatus.NormalClosure, "", CancellationToken.None) |> awaitTask
+        check "close completed" (1, App.DocumentSocketServices.Close(1000, "")) (next second)
+
+    let run () =
+        [ "HTTP cancellation", httpCancellation (fun url token ->
+              let request: Browser.HttpFetch.HttpRequest = { Url = url; Method = "GET"; Headers = []; Body = None }
+              Browser.HttpFetch.fetchByteSegmentsWithRequest None request token |> ignore)
+          "resource cancellation", httpCancellation (fun url token ->
+              Browser.HttpFetch.fetchByteSegmentsWithEffectiveUrl url token |> ignore)
+          "media ownership", mediaOwnership
+          "RTC ownership", rtcOwnership
+          "WebSocket ownership", socketOwnership ]
+        |> List.map (fun (name, test) ->
+            try
+                test()
+                printfn "PASS engine native services: %s" name
+                true
+            with ex ->
+                eprintfn "FAIL engine native services: %s: %O" name ex
+                false)
+        |> List.forall id
+
+let runNativeServiceTests () = NativeServiceChecks.run()
+
+let runWorkerTests () =
+    let check name expected actual =
+        if expected <> actual then failwithf "%s: expected %A, got %A" name expected actual
+    let awaitResult (work: System.Threading.Tasks.Task<'T>) =
+        work.WaitAsync(System.TimeSpan.FromSeconds 40.0).GetAwaiter().GetResult()
+    let awaitTask (work: System.Threading.Tasks.Task) =
+        work.WaitAsync(System.TimeSpan.FromSeconds 40.0).GetAwaiter().GetResult()
+    let source = """<!doctype html><html><head><title>initial</title></head>
+        <body style="margin:0"><a id="link" href="/next"
+        style="display:block;width:200px;height:40px;background:#112233">link</a>
+        <script>
+        document.getElementById('link').addEventListener('click',function(e){
+            e.preventDefault();document.title='clicked';this.style.backgroundColor='#cc3300';
+            setTimeout(function(){document.title='timer';},100);
+        });
+        fetch('/data').then(function(r){return r.text();}).then(function(t){document.title=t;});
+        </script></body></html>"""
+    let clock = App.EngineVmInputs.ReplayInputs(0L, [])
+    let frame (session: App.EngineDocumentSession.Session) =
+        session.FrameAsync(400.0, 300.0, 1.0, 0.0, 0.0) |> awaitResult
+    let start html =
+        App.EngineDocumentSession.Session.StartAsync("https://example.invalid/worker", html, 400.0, 300.0, 1.0)
+        |> awaitResult
+    try
+        use first =
+            App.EngineDocumentSession.Session.StartAsync(
+                "https://example.invalid/worker", source, 400.0, 300.0, 1.0, inputs = clock)
+            |> awaitResult
+        check "worker is outside parent" false (first.ProcessId = System.Environment.ProcessId)
+        check "initial worker title" "initial" (frame first).Title
+        let pending = clock.PendingResources
+        check "fetch registered before open completion" 1 pending.Length
+        let response: App.EngineVmInputs.ResourceResponse =
+            { Status = 200; Bytes = System.Text.Encoding.UTF8.GetBytes "fetched"
+              ContentType = Some "text/plain"; EffectiveUrl = "https://example.invalid/data" }
+        check "fetch completion accepted" true (clock.TryComplete(pending.[0].Id, Ok response))
+        first.PumpAsync() |> awaitTask
+        check "parent fetch reaches child promise and DOM" "fetched" (frame first).Title
+        first.InputAsync(Browser.VmWire.PointerDown(20.0, 20.0)) |> awaitResult |> ignore
+        check "press does not dispatch click" "fetched" (frame first).Title
+        let click = first.InputAsync(Browser.VmWire.PointerUp(20.0, 20.0)) |> awaitResult
+        check "child preventDefault suppresses navigation" None click.Navigate
+        let clicked = frame first
+        check "child callback changes title" "clicked" clicked.Title
+        check "child style mutation reaches parent display" true
+            (clicked.Ops |> List.exists (function
+                | Browser.DrawOp.SetFillColor c -> c.R = 204uy && c.G = 51uy && c.B = 0uy
+                | _ -> false))
+        first.AdvanceClockAsync(99L) |> awaitTask
+        first.PumpAsync() |> awaitTask
+        check "timer does not fire early" "clicked" (frame first).Title
+        first.AdvanceClockAsync(100L) |> awaitTask
+        first.PumpAsync() |> awaitTask
+        check "timer fires in child" "timer" (frame first).Title
+        use second = start "<html><head><title>second</title></head><body>Second worker</body></html>"
+        check "documents have separate processes" false (first.ProcessId = second.ProcessId)
+        check "second document title" "second" (frame second).Title
+        use crashed = System.Diagnostics.Process.GetProcessById(second.ProcessId)
+        crashed.Kill(true)
+        match awaitResult second.Completion with
+        | Error _ -> ()
+        | Ok () -> failwith "Unexpected success after worker crash"
+        check "other worker survives crash" "timer" (frame first).Title
+        use replacement = start "<html><head><title>recovered</title></head><body>Replacement worker</body></html>"
+        check "new document opens after worker crash" "recovered" (frame replacement).Title
+        let hung = replacement.NavigateJavascriptAsync("javascript:while(true){}")
+        let rejected =
+            try awaitTask hung; false
+            with :? System.OperationCanceledException -> true
+        check "nonterminating script is terminated by supervisor" true rejected
+        match awaitResult replacement.Completion with
+        | Error _ -> ()
+        | Ok () -> failwith "Unexpected success after worker deadline"
+        check "other worker survives nonterminating script" "timer" (frame first).Title
+        first.CloseAsync() |> awaitTask
+        check "graceful close completes" (Ok ()) (awaitResult first.Completion)
+        printfn "PASS document worker: fetch, input, display, timers, crash isolation, deadline, recovery and close"
+        true
+    with ex ->
+        eprintfn "FAIL document worker: %O" ex
+        false
