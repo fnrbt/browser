@@ -11,6 +11,13 @@ global, no name match in BaselineV4). Earlier: `image-fsharp` (d7f780b7), `fcs-e
 checked: build, conformance 819/44, HL 405, --test at baseline, stress 16384, test-cps 158, sweep groups render 13/13
 unicode 5/5 and repr 38/38, oracle gate sim 82/82 and corpus at its allowlist (2026-11-11).
 
+Closure lowering repair: an unused capturing helper was classified as a closure entry even
+though it had neither an environment nor capture parameters. This made the production DOM
+quotation fail with an undefined generated sibling-closure variable. CoreToCFG now lambda-lifts
+non-environment functions that are not closure-value targets, including dead recursive groups.
+Focused executable FunConv checks and a fresh browser runtime snapshot (15 installers) pass
+at 2 GiB/no swap. This does not yet verify the same-world browser DOM cutover.
+
 Snapshot publication repair: previously the build warned and touched
 the output after failure, and engine initialization published a base image before the engine entry was ready.
 All three producers now use `Js.Program.buildRuntimeSnapshotAtomically`: cold staging, on-disk key/structure/required

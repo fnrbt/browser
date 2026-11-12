@@ -327,6 +327,55 @@ let private testQuoteLangRejectsMethodAsFunctionValue () =
          | Some message -> message.Contains "cannot also be used as an F# function value"
          | None -> false)
 
+/// An unused direct helper is still emitted by the CFG pipeline. Its free
+/// variables need capture parameters even though there is no call site.
+let private testUnusedCapturingHelper () =
+    let helper, captured, arg = gen "unusedCapture", gen "unusedValue", gen "unusedArg"
+    let main =
+        HL.Let([captured], intLit 37L,
+            HL.LetRec(
+                [helper, HL.Params.plain [arg], None, HL.Return [HL.Op(IAdd W64, [HL.Var captured; HL.Var arg])]],
+                intLit 19L))
+    let linear = linearize main
+    let helperDef = linearFun helper linear
+    Js.IR.LowerToLowIR.lowerProgram linear true false |> ignore
+    expect "an unreferenced capturing helper has a capture parameter" (List.contains captured helperDef.Params)
+
+/// Exercise the generated callbacks, including the identity of the captured
+/// receiver and its payload after a chain of direct helper calls.
+let private testQuoteLangTransitiveHelperCaptures () =
+    let main =
+        compileQuotation
+            <@
+                let operations = JsHeap.newObject ()
+                let operation (receiver: JsHeap.Value) : JsHeap.Value = receiver
+                JsHeap.set operations (JsHeap.nameLiteral "op") (JsHeap.functionValue operation (JsHeap.nameLiteral "op")) |> ignore
+                JsHeap.set operations (JsHeap.nameLiteral "payload") (JsHeap.int 73L) |> ignore
+                let lookup (name: JsHeap.Name) = JsHeap.get operations name
+                let invoke (name: JsHeap.Name) = JsHeap.call0 (lookup name) operations
+                let forward (name: JsHeap.Name) = invoke name
+                let unused (name: JsHeap.Name) = invoke name
+                let callback (_this: JsHeap.Value) : JsHeap.Value =
+                    let nested (_receiver: JsHeap.Value) : JsHeap.Value =
+                        forward (JsHeap.nameLiteral "op")
+                    JsHeap.functionValue nested (JsHeap.nameLiteral "nested")
+                let outer = JsHeap.functionValue callback (JsHeap.nameLiteral "callback")
+                let inner = JsHeap.call0 outer (JsHeap.undefined ())
+                let result = JsHeap.call0 inner (JsHeap.undefined ())
+                if JsHeap.hasException () then JsHeap.int 10L
+                elif JsHeap.strictEquals result operations <> JsHeap.bool true then JsHeap.int 11L
+                elif JsHeap.kind (JsHeap.get result (JsHeap.nameLiteral "payload")) <> JsHeap.ValueKind.number then JsHeap.int 12L
+                else JsHeap.get result (JsHeap.nameLiteral "payload")
+            @>
+    let jit = Js.Program.ensureJitInitialized ()
+    let backend = Js.Asm.Backend.X64Backend() :> Js.Asm.BackendInterface.IBackend
+    // The full compiler configures and patches function-table entries used by
+    // closure calls; the LowIR-only test compiler does neither.
+    let code = Js.Compile.Compile.compileProgramToMachineCode backend jit { HL.Module.Main = main }
+    let fn = System.Runtime.InteropServices.Marshal.GetDelegateForFunctionPointer<Js.Compile.Compile.CompiledFuncWithHeap>(code)
+    let result = Js.Compile.Compile.runWithHeapNamed "cps-transitive-helper-captures" fn
+    expect (sprintf "QuoteLang: nested callbacks retain helper captures and receiver identity (expected tagged 73, got 0x%X)" result) (result = ((73L <<< 3) ||| 1L))
+
 let runAll () =
     printfn "FunConv tests"
     failures <- 0
@@ -339,6 +388,8 @@ let runAll () =
     testNamedCallThroughCapturedClosureOfPlainFunction ()
     testUnknownCalleeUsesThePlainClosureProtocol ()
     testQuoteLangReceiverComesFromRegistration ()
+    testUnusedCapturingHelper ()
+    testQuoteLangTransitiveHelperCaptures ()
     testQuoteLangRejectsUndeclaredReceiver ()
     testQuoteLangRejectsMethodAsFunctionValue ()
     failures
