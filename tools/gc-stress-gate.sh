@@ -48,7 +48,7 @@ SUSPEND_FILTER=__no_case__ app 900 --suspend-conformance-test > "$OUT/warm.log" 
 
 export JS_GC_VERIFY="${GC_STRESS_VERIFY:-16}" JS_GC_STRESS="$INTERVAL" JS_GC_POISON="$POISON" JS_BASELINE_EXEC_TIMEOUT_MS=300000 SUSPEND_CASE_TIMEOUT_S=320
 status=0
-SUSPEND_RESET=1 app 3000 --suspend-conformance-test > "$OUT/conformance.log" 2>&1; c=$?
+app 3000 --suspend-conformance-test > "$OUT/conformance.log" 2>&1; c=$?
 grep -a 'Suspend conformance:' "$OUT/conformance.log" || echo "conformance: no summary (exit $c), see $OUT/conformance.log"
 grep -a '^CASE.*FAIL' "$OUT/conformance.log" | cut -c1-200
 [ $c -eq 0 ] || status=1

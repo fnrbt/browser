@@ -44,6 +44,39 @@ including byte/relocation equivalence before and after compaction. The full engi
 still needs to prove that this fits the 1.25 GiB managed cap; the preceding attempt reached
 final assembly emission and exhausted that cap without publishing an image.
 
+Classic-script execution now has a protected same-stack JIT entry: the host consumes
+UTF-8 source and compiles it, but never receives JS references or executes the script
+through a second managed entry. Native tests cover nested execution, an outer live
+object across collection, original thrown values, intrinsic SyntaxError identity and
+continuation after failure; they pass normally and with trap/verification at 16384.
+Classic global lexical cells are private, traced, world-owned storage, not properties
+of globalThis. Earlier-compiled reads/writes see later declarations; TDZ, const,
+redeclaration, deletion and checkpoint isolation have executable regressions.
+Independent conformance cases now reset their complete world instead of partially
+restoring globals. Baseline conformance is 843 pass / 42 xfail / 0 unexpected failures
+(885 total); configurable deletion uses the existing object-key coercion layer, and
+the non-configurable-property case no longer needs an xfail. The JS runtime gate is
+439/441 with only the two established named-write IC counter failures. These are
+script-runtime component proofs; production VM lifecycle/headed proof remains pending.
+
+Full-world isolation exposed stale HL inline-cache property-name offsets and permanent
+number-cache entries after heap rewind. Both caches now follow the world lifetime.
+JIT disposal also clears backend call targets, and snapshot restoration rebinds the
+old-space allocation and heap-exhaustion handlers. The isolated HL gate now completes:
+425 pass / 455 xfail / 5 skipped, zero unexpected failures. Before these repairs it
+overflowed the stack in `next-observes-loop-body-effects` after earlier cases.
+The full compiler test suite passes, including native regressions for property reads
+and non-integral literals across image/full resets and an allocation larger than the
+nursery compiled after JIT replacement.
+The complete JS runtime suite also finishes at 439/441 under `JS_GC_STRESS=16384`,
+page-protected evacuation and heap verification; only the two established named-write
+counter failures remain. This run exposed a computed-write IC key left in evacuated
+nursery space: the collector now inspects the packed key word and includes direct-entry
+caches whose generic State is unset. Empty conformance selections still warm the
+snapshot without stress. A separate seven-check smoke proof verifies navigation
+completion accepts primitive strings (including empty strings), does not coerce objects
+or boxed strings, and preserves script failures.
+
 Snapshot publication repair: previously the build warned and touched
 the output after failure, and engine initialization published a base image before the engine entry was ready.
 All three producers now use `Js.Program.buildRuntimeSnapshotAtomically`: cold staging, on-disk key/structure/required

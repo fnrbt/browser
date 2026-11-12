@@ -412,7 +412,7 @@ Counts on master: 370 names; KEEP-DOC 72, KEEP 178, DELETE 120. Now read: 250.
 | `SUSPEND_FULL_ERRORS` | SuspendConformanceTests.fs | KEEP-DOC | kept | Full error text (gate scripts). |
 | `SUSPEND_ONLY` | SuspendConformanceTests.fs | KEEP-DOC | kept | Run only named cases. |
 | `SUSPEND_PROBE` | SuspendConformanceTests.fs | KEEP-DOC | kept | Run probe files (CLAUDE.md). |
-| `SUSPEND_RESET` | SuspendConformanceTests.fs | KEEP-DOC | kept | Reset engine per case (gate scripts). |
+| `SUSPEND_RESET` | SuspendConformanceTests.fs | DELETE | removed | Every conformance case now starts from a fresh runtime world. |
 | `SUSPEND_RUN_SKIPPED` | SuspendConformanceTests.fs | KEEP-DOC | kept | Run skipped cases. |
 | `SUSPEND_TIER` | SuspendConformanceTests.fs | KEEP-DOC | kept | Tier selection for the conformance gate (CLAUDE.md). |
 | `TRACE_CC` | ClosureConvert.fs | KEEP | kept | Closure conversion trace. |

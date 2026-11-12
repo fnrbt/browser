@@ -38,6 +38,10 @@ let private skip reason cat name script expected =
 
 let cases : Case list =
   [
+    c "ordinary-js" "script-lexical-closure-and-global-object"
+        """let __lexicalCapture=2; function __readLexical(){return __lexicalCapture} __lexicalCapture=5; log(__readLexical()); log(Object.prototype.hasOwnProperty.call(globalThis,'__lexicalCapture'))"""
+        "5,false"
+
     // ---- generators, basic ----
     c "gen-basic" "yield-sequence" """function* g(){yield 1;yield 2;yield 3} log(all(g()))""" "1+2+3"
     c "gen-basic" "return-value" """function* g(){yield 1;return 9} var it=g();var a=it.next(),b=it.next();log(a.value+':'+a.done);log(b.value+':'+b.done)""" "1:false,9:true"
@@ -468,8 +472,7 @@ let cases : Case list =
     c "plain-enumerable" "map-and-set-instance-keys" """var m=new Map([[1,2]]); var t=new Set([1]); log(Object.keys(m).length+':'+Object.keys(t).length); log(m.hasOwnProperty('size')); log(JSON.stringify(m)+JSON.stringify(t)); log(m.size+':'+t.size)""" "0:0,false,{}{},1:1"
     // baseline: got '4,4', expected '0,0'
     x "plain-enumerable" "generator-prototype-keys" """function* g(){} var p=Object.getPrototypeOf(g).prototype; log(Object.keys(p).length); var s=[]; for(var k in g()) s.push(k); log(s.length)""" "0,0"
-    // baseline: got 'false,false,false,1,true,0,false,false,undefined', expected 'false,false,false,1,false,0,false,false,undefined'
-    x "plain-enumerable" "define-property-defaults-false" """var o={}; Object.defineProperty(o,'a',{value:1}); var d=Object.getOwnPropertyDescriptor(o,'a'); log([d.writable,d.enumerable,d.configurable].join()); o.a=2; log(o.a); log(delete o.a); log(Object.keys(o).length); Object.defineProperty(o,'b',{get(){ return 1 }}); var e=Object.getOwnPropertyDescriptor(o,'b'); log([e.enumerable,e.configurable,typeof e.set].join())""" "false,false,false,1,false,0,false,false,undefined"
+    c "plain-enumerable" "define-property-defaults-false" """var o={}; Object.defineProperty(o,'a',{value:1}); var d=Object.getOwnPropertyDescriptor(o,'a'); log([d.writable,d.enumerable,d.configurable].join()); o.a=2; log(o.a); log(delete o.a); log(Object.keys(o).length); Object.defineProperty(o,'b',{get(){ return 1 }}); var e=Object.getOwnPropertyDescriptor(o,'b'); log([e.enumerable,e.configurable,typeof e.set].join())""" "false,false,false,1,false,0,false,false,undefined"
     // baseline: got '0|1,,', expected '0|1,0|1,0|1'
     x "plain-enumerable" "arguments-and-string-object-keys" """function f(){ return Object.keys(arguments).join('|') } log(f('a','b')); log(Object.keys(new String('ab')).join('|')); var s=[]; for(var k in new String('xy')) s.push(k); log(s.join('|'))""" "0|1,0|1,0|1"
 
@@ -1560,27 +1563,6 @@ let private flatten (s: string) =
 
 let private envOn name = System.Environment.GetEnvironmentVariable name = "1"
 
-/// Snapshot / restore of the globals some cases interfere with, so a case that
-/// fails half way cannot poison the next one (the engine is not reset per case).
-let private snapshotScript =
-    "globalThis.__orig = { P: Promise, then: Promise.prototype.then, resolve: Promise.resolve, ai: Array.prototype[Symbol.iterator] }; 0"
-let private snapshotGpScript =
-    "globalThis.__origGp = Object.getPrototypeOf(function*(){}).prototype.next; 0"
-let private restoreScript =
-    "if (globalThis.__orig) { globalThis.Promise = __orig.P; Promise.prototype.then = __orig.then; Promise.resolve = __orig.resolve; Array.prototype[Symbol.iterator] = __orig.ai; } 0"
-let private restoreGpScript =
-    "if (globalThis.__origGp) { Object.getPrototypeOf(function*(){}).prototype.next = __origGp; } 0"
-
-/// `__keep` is the set of global names that exist when the gate starts;
-/// `releaseCaseGlobalsScript` sets every other global to undefined (the values, not
-/// the bindings: a later case that declares the same name is unaffected).
-let private keepGlobalsScript =
-    "globalThis.__keep = {}; (function(){ var ks = Object.keys(globalThis); for (var i = 0; i < ks.length; i++) __keep[ks[i]] = 1 })(); 0"
-let private releaseCaseGlobalsScript =
-    "if (globalThis.__keep) { (function(){ var ks = Object.keys(globalThis); for (var i = 0; i < ks.length; i++) { var k = ks[i]; if (__keep[k] !== 1) globalThis[k] = undefined } })() } 0"
-
-let private tryRun (code: string) =
-    try Js.Program.runToString code |> ignore with _ -> ()
 
 /// Run one case. The script runs, microtasks drain at the end of the run, then a
 /// second snippet reads the collected log (how the existing async tests read results).
@@ -1678,7 +1660,6 @@ let runAll () : bool =
         | "hl" -> Hl
         | other -> failwithf "SUSPEND_TIER=%s: expected 'baseline' (default) or 'hl'" other
     let discover = envOn "SUSPEND_ALL_RUN" // treat Xfail as Run: list what actually passes/fails
-    let resetEach = envOn "SUSPEND_RESET"
     let filter = System.Environment.GetEnvironmentVariable "SUSPEND_FILTER"
     // SUSPEND_CATEGORY=<substring>: only cases whose category contains it.
     let categoryFilter = System.Environment.GetEnvironmentVariable "SUSPEND_CATEGORY"
@@ -1752,34 +1733,40 @@ let runAll () : bool =
     | Baseline -> printfn "Suspension conformance gate (tier: baseline V4 strict)"
     | Hl -> printfn "Suspension conformance gate (tier: HL/CPS optimizing)"
     printfn "=========================================="
-    tryRun snapshotScript
-    tryRun snapshotGpScript
-    tryRun keepGlobalsScript
+    // Gate scripts use an empty selection to build the snapshot without stress.
+    // Keep that warm-up independent of whether any case is selected.
+    Js.Program.ensureJitInitialized() |> ignore
 
     // SUSPEND_PROBE=<file>: run one ad-hoc script under the gate's exact setup and print
     // what it logged (development aid; the table below is not run).
     let probe = System.Environment.GetEnvironmentVariable "SUSPEND_PROBE"
     if not (System.String.IsNullOrEmpty probe) then
-        // Several files separated by commas run in order, each as its own case (with
-        // SUSPEND_RESET=1 the engine is reset before each, as the table run does).
-        let arraySlotsAtStart = Js.Runtime.Builtins.gcArraySlotsScanned()
+        // Each probe file is an independent script world, like a table case.
+        let mutable probeMinor = 0L
+        let mutable probeFull = 0L
+        let mutable probeArraySlots = 0L
         for file in probe.Split(',', System.StringSplitOptions.RemoveEmptyEntries) do
-            if resetEach then Js.Program.resetEngineForTesting()
+            Js.Program.resetEngineForTesting()
+            let minorBefore = Js.Runtime.Builtins.gcMinorCount()
+            let fullBefore = Js.Runtime.Builtins.gcFullCount()
+            let slotsBefore = Js.Runtime.Builtins.gcArraySlotsScanned()
             let k = { Category = "probe"; Name = file; Status = Run; Script = System.IO.File.ReadAllText file; Expected = "" }
             match withTimeout file timeoutSeconds (fun () -> observeOnTier k) with
             | Value v -> printfn "PROBE value: %s" v
             | Failure m -> printfn "PROBE error: %s" m
-            tryRun restoreScript
-            tryRun restoreGpScript
-        printfn "PROBE minor-gcs: %d full: %d" (Js.Runtime.Builtins.gcMinorCount()) (Js.Runtime.Builtins.gcFullCount())
-        printfn "PROBE array-slots-scanned: %d" (Js.Runtime.Builtins.gcArraySlotsScanned() - arraySlotsAtStart)
+            probeMinor <- probeMinor + Js.Runtime.Builtins.gcMinorCount() - minorBefore
+            probeFull <- probeFull + Js.Runtime.Builtins.gcFullCount() - fullBefore
+            probeArraySlots <- probeArraySlots + Js.Runtime.Builtins.gcArraySlotsScanned() - slotsBefore
+        printfn "PROBE minor-gcs: %d full: %d" probeMinor probeFull
+        printfn "PROBE array-slots-scanned: %d" probeArraySlots
         System.Console.Out.Flush()
         System.Console.SetError originalStderr
         restoreTier ()
         true
     else
 
-    let gcCountAtStart = Js.Runtime.Builtins.gcMinorCount()
+    let mutable minorCollections = 0L
+    let mutable overflowPeak = 0L
     let outcomes = System.Collections.Generic.List<Case * Outcome>()
     try
         for (index, k) in List.indexed cases do
@@ -1796,17 +1783,13 @@ let runAll () : bool =
                 match statusOf k with
                 | Skip reason when not (envOn "SUSPEND_RUN_SKIPPED") -> Skipped reason
                 | status ->
-                    // A gc-stress case does not carry the other cases' garbage. Under the
-                    // stress knob every collection copies the whole live set, and the cases
-                    // before it leave theirs in global variables (6.8 MB by the end of the
-                    // table), so each of the case's several hundred collections cost 12 ms
-                    // instead of 0.6 and the case ran into the execution watchdog. The
-                    // globals created since the gate started are released first.
-                    if resetEach then Js.Program.resetEngineForTesting()
-                    elif k.Category = gcStressCategory then tryRun releaseCaseGlobalsScript
+                    // A case is an independent script realm. In particular,
+                    // global lexical declarations must not leak to the next one.
+                    Js.Program.resetEngineForTesting()
+                    let minorBefore = Js.Runtime.Builtins.gcMinorCount()
                     let obs = withTimeout k.Name timeoutSeconds (fun () -> observeOnTier k)
-                    tryRun restoreScript
-                    tryRun restoreGpScript
+                    minorCollections <- minorCollections + Js.Runtime.Builtins.gcMinorCount() - minorBefore
+                    overflowPeak <- max overflowPeak (Js.Runtime.Context.readCtx64 (int Js.Runtime.Context.ContextOffsets.AccessorSetterOverflowCount))
                     let matches = (obs = Value k.Expected)
                     let why =
                         match obs with
@@ -1858,10 +1841,9 @@ let runAll () : bool =
         outcomes.Count pass xfail unexpected fail skipped
     // How hard the run exercised the collector (JS_B4_SUSPEND_GC_STRESS=1 forces one
     // collection at every suspend and every resume).
-    printfn " minor collections during the run: %d" (Js.Runtime.Builtins.gcMinorCount() - gcCountAtStart)
-    // Entries of the process-wide accessor-setter overflow table at the end of the run
-    // (they are GC roots that nothing removes: an ordinary object must not need them).
-    printfn " side tables at the end: accessor-setter overflow=%d"
-        (Js.Runtime.Context.readCtx64 (int Js.Runtime.Context.ContextOffsets.AccessorSetterOverflowCount))
+    printfn " minor collections during the run: %d" minorCollections
+    // Worlds are reset between cases, so report the largest count observed in
+    // any case rather than only the final world's count.
+    printfn " side tables at the end: accessor-setter overflow=%d" overflowPeak
     printfn "=========================================="
-    unexpected = 0 && fail = 0
+    unexpected = 0 && fail = 0 && overflowPeak = 0L

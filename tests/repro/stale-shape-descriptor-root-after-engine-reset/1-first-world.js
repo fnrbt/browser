@@ -4,7 +4,7 @@
 // Two scripts run one after the other in ONE process, each in a fresh engine
 // (`resetEngineForTesting`), with a collection every 4096 bytes:
 //
-//     SUSPEND_RESET=1 JS_GC_STRESS=4096 JS_GC_POISON=1 JS_BASELINE_EXEC_TIMEOUT_MS=300000 SUSPEND_CASE_TIMEOUT_S=320 \
+//     JS_GC_STRESS=4096 JS_GC_POISON=1 JS_BASELINE_EXEC_TIMEOUT_MS=300000 SUSPEND_CASE_TIMEOUT_S=320 \
 //     SUSPEND_PROBE=tests/repro/stale-shape-descriptor-root-after-engine-reset/1-first-world.js,tests/repro/stale-shape-descriptor-root-after-engine-reset/2-second-world.js \
 //     dotnet run --no-build --project app/App.fsproj -- --suspend-conformance-test
 //

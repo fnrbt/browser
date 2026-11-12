@@ -131,6 +131,21 @@ Follow `ARCHITECTURE-BOUNDARY.md`'s lifecycle order, not one subsystem at a time
 3. **JS in the same world:** shared node identity and direct DOM behavior; remove the DOM ring/handle path for VM pages at cutover.
 4. **Document driver:** parser suspension/resumption, tasks, microtask checkpoints, fetch completion, timers, and input under deterministic scheduling.
 
+For the document-driver cutover:
+
+- Replace `EngineVm.Document.PumpScripts` and the separate advance/finish/checkpoint requests
+  with a compiled `documentTick` that owns script selection, completion and checkpoint order.
+  The host must not decide which parser or resource task runs next.
+- Move timer deadline selection into the VM as well. Callbacks already live there, but
+  `BrowserTimerRuntime.runFor` currently asks the managed `HostTimer.takeDueTimer` to select
+  work. Merely calling that loop from `documentTick` does not complete the ownership move.
+- Feed recorded clock/resource/input events into the driver; return readiness, the next wake
+  deadline, window commands and display output. Keep native resource transport separate from
+  scheduling policy. Do not introduce a second timer callback registry.
+- Prove parser-blocking/deferred/async script order, task-to-microtask checkpoints, equal-deadline
+  timer order, callback exceptions, navigation cancellation and world isolation with deterministic
+  multi-frame scenarios before deleting the managed orchestration.
+
 At step 3, prove inherited/prototype behavior, callback reentrancy, synchronous layout queries, parser-blocking scripts, mutation delivery, navigation disposal, and no retained references to a dead world.
 
 Representation obligations: projected DU values must retain F# value semantics if they escape; CSSOM objects must have their proper identity rather than reuse the element object; shared host buffers must not violate JS copying/mutation semantics.
@@ -368,7 +383,7 @@ No Python sweeps, branch integrations or failure-allowlist changes were performe
 
 Both ordinary conformance tiers fail the same cases:
 `typedarray-iter`, `typedarray-iter-kinds`, `gc-array-iter-kinds`, `array-length-assignment`, and
-`array-of-and-concat`. Stress gates use `SUSPEND_RESET=1`; only the three typed-array cases fail there.
+`array-of-and-concat`. Stress gates used per-case world resets; only the three typed-array cases failed there.
 Typed-array iterators yield undefined instead of their stored values. The indexed-read path to investigate is
 `ArrayRuntime.itemAt` -> `JsHeap.getByStringInvokingAccessors` -> `baseline_named_get`; that mapping is source
 evidence, not yet a proved root cause.

@@ -4,11 +4,11 @@
 // case `array-index-own-property-reflection`, in category plain-baseline-gaps, right after
 // `compound-computed-key-evaluated-once`), ended the GC stress gate with a segfault (exit 139):
 //   JS_GC_STRESS=65536 JS_GC_POISON=1 JS_BASELINE_EXEC_TIMEOUT_MS=300000 SUSPEND_CASE_TIMEOUT_S=320 \
-//   SUSPEND_RESET=1 dotnet run --no-build --project app/App.fsproj -- --suspend-conformance-test
+//   dotnet run --no-build --project app/App.fsproj -- --suspend-conformance-test
 // Observed 2026-10-04 (three runs, same place): the process dies while this case runs.
 //   - It needs the earlier cases: with SUSPEND_FROM=190 (`catch-rethrow-then-outer-catch-returns`
 //     first) it dies, with SUSPEND_FROM=192 it passes and the run completes - although
-//     SUSPEND_RESET=1 gives every case a fresh world.
+//     each case was configured to start in a fresh world.
 //   - Alone (SUSPEND_PROBE or SUSPEND_FILTER, same knobs) it passes, also with
 //     JS_GC_STRESS = 32, 64, 96, 128, 160, 200, 256, 320, 384, 512, 1024, 4096 (up to 97 collections).
 //   - Split into the two cases now in the table (`array-index-own-property-hasown-and-in`,

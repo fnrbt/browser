@@ -402,6 +402,128 @@ let private testNestedLateBoxCapture () =
         expect (sprintf "a returned closure retains nested initialization/update (update=%b)" updateAfterCapture)
             (result = ((expected <<< 3) ||| 1L))
 
+/// Execute real baseline scripts from inside a live QuoteLang frame, not from a
+/// second managed/JIT entry. Source bytes cross the same primitive-id boundary
+/// as the browser's immutable UTF-8 chains.
+let private testNestedClassicScriptEntry () =
+    let jit = Js.Program.ensureJitInitialized ()
+    let sources = System.Collections.Generic.Dictionary<int, byte[]>()
+    let addSource (id: int) (text: string) =
+        sources.[id] <- System.Text.Encoding.UTF8.GetBytes text
+    addSource 101 "'use strict'; var __nestedStrictGlobal=17; let __nestedLexical=23; globalThis.__nestedEffect=41; globalThis.SyntaxError=function FakeSyntaxError() {}; __forceMinorGC(); globalThis.__nestedEffect+=1;"
+    addSource 102 "throw 'nested boom'; globalThis.__nestedEffect=999;"
+    addSource 103 "function {"
+    addSource 104 "globalThis.__nestedEffect+=1;"
+    Js.Compile.Compile.registerClassicScriptSourceProvider jit (fun id ->
+        match sources.TryGetValue id with
+        | true, bytes ->
+            sources.Remove id |> ignore
+            Some (System.Text.Encoding.UTF8.GetString bytes)
+        | false, _ -> None)
+    // Compile the unresolved global read BEFORE the nested declaration exists.
+    let previouslyCompiled =
+        Js.Compile.Compile.compilePageScript jit
+            "globalThis.__nestedLexicalSeen=String(__nestedLexical)+':'+String(Object.prototype.hasOwnProperty.call(globalThis,'__nestedLexical'))+':'+String(__nestedStrictGlobal)"
+    let quotation =
+        <@
+            let makeSyntaxError (_receiver: JsHeap.Value) =
+                let intrinsics = JsHeap.runtimeContextGet JsHeap.RuntimeContextSlot.iteratorIntrinsics
+                let prototype = JsHeap.arrayGet intrinsics JsHeap.IteratorIntrinsic.errorSyntaxPrototype
+                let error = JsHeap.newObjectWithPrototype prototype
+                JsHeap.defineOwnData error (JsHeap.nameLiteral "name") (JsHeap.stringLiteral "SyntaxError") |> ignore
+                JsHeap.defineOwnData error (JsHeap.nameLiteral "message") (JsHeap.stringLiteral "Classic script compilation failed") |> ignore
+                error
+            let errorFactory = JsHeap.functionValue makeSyntaxError (JsHeap.nameLiteral "nested-classic-syntax-error")
+            let outer = JsHeap.newObject ()
+            JsHeap.set outer (JsHeap.nameLiteral "value") (JsHeap.int 73L) |> ignore
+            JsHeap.executeClassicScript 101L errorFactory |> ignore
+            let first = not (JsHeap.hasException ())
+            let survived = JsHeap.get outer (JsHeap.nameLiteral "value") = JsHeap.int 73L
+            JsHeap.executeClassicScript 102L errorFactory |> ignore
+            let thrown =
+                JsHeap.hasException ()
+                && JsHeap.strictEquals (JsHeap.takeException ()) (JsHeap.stringLiteral "nested boom") = JsHeap.bool true
+            JsHeap.executeClassicScript 103L errorFactory |> ignore
+            let syntaxPrototype =
+                JsHeap.arrayGet
+                    (JsHeap.runtimeContextGet JsHeap.RuntimeContextSlot.iteratorIntrinsics)
+                    JsHeap.IteratorIntrinsic.errorSyntaxPrototype
+            let invalid =
+                JsHeap.hasException ()
+                && (let syntaxError = JsHeap.takeException ()
+                    JsHeap.kind syntaxError = JsHeap.ValueKind.object
+                    && JsHeap.prototypeOf syntaxError = syntaxPrototype
+                    && JsHeap.strictEquals (JsHeap.get syntaxError (JsHeap.nameLiteral "name")) (JsHeap.stringLiteral "SyntaxError") = JsHeap.bool true)
+            JsHeap.executeClassicScript 104L errorFactory |> ignore
+            let checks =
+                (if first then 1L else 0L)
+                ||| (if survived then 2L else 0L)
+                ||| (if thrown then 4L else 0L)
+                ||| (if invalid then 8L else 0L)
+                ||| (if not (JsHeap.hasException ()) then 16L else 0L)
+                ||| (if JsHeap.get (JsHeap.globalThis ()) (JsHeap.nameLiteral "__nestedEffect") = JsHeap.int 43L then 32L else 0L)
+            JsHeap.int checks
+        @>
+    let main = compileQuotation quotation
+    let backend = Js.Asm.Backend.X64Backend() :> Js.Asm.BackendInterface.IBackend
+    let code = Js.Compile.Compile.compileProgramToMachineCode backend jit { HL.Module.Main = main }
+    let fn = System.Runtime.InteropServices.Marshal.GetDelegateForFunctionPointer<Js.Compile.Compile.CompiledFuncWithHeap>(code)
+    let result = Js.Compile.Compile.runWithHeapNamed "cps-classic-script-nested-entry" fn
+    expect (sprintf "nested scripts: entry/root/throw/syntax/continuation/effect checks = %d (expected 63)" (result >>> 3))
+        (result = ((63L <<< 3) ||| 1L))
+    Js.Compile.Compile.runWithHeapNamed "cps-classic-script-lexical-read" previouslyCompiled |> ignore
+    expect "previously compiled global reads see nested lexical binding without a window property"
+        (Js.Program.globalPropertyToString "__nestedLexicalSeen" = "23:false:17")
+    expect "primitive source chains are consumed exactly once" (sources.Count = 0)
+
+let private testHlLiteralsAcrossWorldResets () =
+    let keys = [| "JS_BASELINE_V4"; "JS_BASELINE_V4_FAIL_UNSUPPORTED" |]
+    let saved = keys |> Array.map (fun key -> key, System.Environment.GetEnvironmentVariable key)
+    let previousTier = Js.Compile.Compile.useBaselineJIT
+    try
+        for key in keys do System.Environment.SetEnvironmentVariable(key, null)
+        Js.Compile.Compile.useBaselineJIT <- false
+        for completeReset in [false; true] do
+            Js.Program.resetEngineForTesting ()
+            let before =
+                Js.Program.runToString
+                    "function sample(){var obj={worldValue:1.25};var sum=0;for(var i=0;i<3;i++)sum+=obj.worldValue;return sum;}sample()"
+            if completeReset then Js.Program.resetEngineForTesting ()
+            else Js.Program.newWorldFromRuntimeImage ()
+            // Reuse the rewound permanent region for different names/numbers
+            // before compiling the original property and literal again.
+            let intervening =
+                Js.Program.runToString
+                    "function other(){var obj={otherValue:9.75};var sum=0;for(var i=0;i<3;i++)sum+=obj.otherValue;return sum;}other()"
+            let after =
+                Js.Program.runToString
+                    "function sampleAgain(){var obj={worldValue:1.25};var sum=0;for(var i=0;i<3;i++)sum+=obj.worldValue;return sum;}sampleAgain()"
+            expect (sprintf "HL property IC names and numeric literals survive world reset (complete=%b): %s/%s/%s" completeReset before intervening after)
+                (before = "3.75" && intervening = "29.25" && after = "3.75")
+            if completeReset then
+                let jit = Js.Program.ensureJitInitialized ()
+                let count = int64 (Js.Runtime.Heap.get().SpaceSize / 4 + 1)
+                let main =
+                    compileQuotation <@
+                        let array = Js.QuoteLang.QuoteLang.Arr.createRaw count
+                        Js.QuoteLang.QuoteLang.Arr.set array 0L 185
+                        Js.QuoteLang.QuoteLang.Arr.set array (count - 1L) 393
+                        if Js.QuoteLang.QuoteLang.Arr.get array 0L = 185
+                           && Js.QuoteLang.QuoteLang.Arr.get array (count - 1L) = 393 then
+                            JsHeap.int (Js.QuoteLang.QuoteLang.Arr.length array)
+                        else JsHeap.int -1L
+                    @>
+                let backend = Js.Asm.Backend.X64Backend() :> Js.Asm.BackendInterface.IBackend
+                let code = Js.Compile.Compile.compileProgramToMachineCode backend jit { HL.Module.Main = main }
+                let fn = System.Runtime.InteropServices.Marshal.GetDelegateForFunctionPointer<Js.Compile.Compile.CompiledFuncWithHeap>(code)
+                let result = Js.Compile.Compile.runWithHeapNamed "cps-old-allocation-after-reset" fn
+                expect "newly compiled allocation after JIT reset can exceed the nursery"
+                    (result = ((count <<< 3) ||| 1L))
+    finally
+        for key, value in saved do System.Environment.SetEnvironmentVariable(key, value)
+        Js.Compile.Compile.useBaselineJIT <- previousTier
+        Js.Program.resetEngineForTesting ()
+
 let runAll () =
     printfn "FunConv tests"
     failures <- 0
@@ -417,6 +539,8 @@ let runAll () =
     testUnusedCapturingHelper ()
     testQuoteLangTransitiveHelperCaptures ()
     testNestedLateBoxCapture ()
+    testNestedClassicScriptEntry ()
+    testHlLiteralsAcrossWorldResets ()
     testQuoteLangRejectsUndeclaredReceiver ()
     testQuoteLangRejectsMethodAsFunctionValue ()
     failures

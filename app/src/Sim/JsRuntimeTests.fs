@@ -725,6 +725,155 @@ let private testWorldCheckpoints () =
             string captureRejected + "/" + string restoreRejected))
         "True/True"
 
+let private testClassicScriptGlobalLexicals () =
+    testNativeString "classic scripts share hidden global lexical bindings" (fun () ->
+        let jit = Js.Program.ensureJitInitialized()
+        Js.Program.newWorldFromRuntimeImage()
+        try
+            // Compile before the declarations exist, then execute after they
+            // have been installed and the heap has moved.
+            let earlier =
+                Js.Compile.Compile.compilePageScript jit
+                    "__lexWorldNumber=__lexWorldNumber+1; globalThis.__lexWorldResult=__lexWorldNumber+__lexWorldObject.n;"
+            Js.Program.runPageScriptForEffects
+                "let __lexWorldNumber=23; const __lexWorldObject={n:4};"
+            Js.Compile.Compile.forceFullCollection() |> ignore
+            Js.Compile.Compile.runWithHeapNamed "earlier-global-lexical" earlier |> ignore
+            let first =
+                Js.Program.runPageScriptToString
+                    "String(__lexWorldNumber)+':'+String(__lexWorldResult)+':'+String(Object.prototype.hasOwnProperty.call(globalThis,'__lexWorldNumber'))"
+            Js.Program.runPageScriptForEffects
+                "let [__lexPatternFirst,[__lexPatternNested]]=[6,[7]];"
+            Js.Program.runPageScriptForEffects
+                "const {k:__lexPatternSecond}={k:8};"
+            let patterns =
+                Js.Program.runPageScriptToString
+                    "String(__lexPatternFirst)+':'+String(__lexPatternNested)+':'+String(__lexPatternSecond)"
+            // Private declarations are synthetic script locals, not persistent
+            // global lexicals, even when parser-local identities are reused.
+            Js.Program.runPageScriptForEffects
+                "class __LexPrivateFirst { #v=1; get(){return this.#v;} }"
+            Js.Program.runPageScriptForEffects
+                "class __LexPrivateSecond { #v=2; get(){return this.#v;} }"
+            let privateValues =
+                Js.Program.runPageScriptToString
+                    "String(new __LexPrivateFirst().get())+':'+String(new __LexPrivateSecond().get())"
+            let saved = Js.Program.captureWorldCheckpoint()
+            Js.Program.newWorldFromRuntimeImage()
+            let empty = Js.Program.runPageScriptToString "typeof __lexWorldNumber"
+            Js.Program.runPageScriptForEffects "let __lexWorldNumber=91;"
+            let second = Js.Program.runPageScriptToString "String(__lexWorldNumber)"
+            Js.Program.restoreWorldCheckpoint saved
+            let restored = Js.Program.runPageScriptToString "String(__lexWorldNumber)+':'+String(__lexWorldObject.n)"
+            String.concat "|" [first; patterns; privateValues; empty; second; restored]
+        finally
+            Js.Program.newWorldFromRuntimeImage())
+        "24:28:false|6:7:8|1:2|undefined|91|24:4"
+
+    testNativeString "classic lexical TDZ const and declaration conflicts" (fun () ->
+        let jit = Js.Program.ensureJitInitialized()
+        Js.Program.newWorldFromRuntimeImage()
+        try
+            Js.Program.runPageScriptForEffects """
+                var __lexReferenceCtor=ReferenceError;
+                var __lexTypeCtor=TypeError;
+                var __lexSyntaxCtor=SyntaxError;
+                ReferenceError=function(){};
+                TypeError=function(){};
+                SyntaxError=function(){};
+                globalThis.__lexTrace='';
+                try { typeof __lexTdz; } catch(e) { __lexTrace=e.name+':'+String(e instanceof __lexReferenceCtor); }
+                let __lexTdz=5;
+                const __lexConst=8;
+                try { __lexConst=9; } catch(e) { __lexTrace=__lexTrace+':'+e.name+':'+String(e instanceof __lexTypeCtor); }
+                globalThis.__lexSide=0;
+            """
+            let conflicting = Js.Compile.Compile.compilePageScript jit "var __lexConst;"
+            Js.Compile.Compile.runWithHeapNamed "lexical-syntax-error" conflicting |> ignore
+            let exceptionOffset = int Js.Runtime.Context.ContextOffsets.ExceptionValue
+            let error = Js.Runtime.Context.readCtx64 exceptionOffset
+            Js.Runtime.Context.writeCtx64 exceptionOffset 0L
+            Js.Runtime.Roots.withRoots [| error |] (fun rooted ->
+                Js.Runtime.ObjectDef.publishGlobal "__lexCaughtSyntax" (rooted 0))
+            let syntaxPrototype =
+                Js.Program.runPageScriptToString "String(__lexCaughtSyntax instanceof __lexSyntaxCtor)"
+            let rejects source =
+                try
+                    Js.Program.runPageScriptForEffects source
+                    false
+                with :? System.InvalidOperationException -> true
+            let duplicateLex = rejects "globalThis.__lexSide=1; let __lexTdz=6;"
+            let duplicateVar = rejects "globalThis.__lexSide=2; var __lexConst;"
+            let duplicateFunction = rejects "globalThis.__lexSide=3; function __lexTdz(){}"
+            Js.Program.runPageScriptForEffects "var __lexExistingVar=1;"
+            let lexicalAfterVar = rejects "globalThis.__lexSide=4; let __lexExistingVar=2;"
+            let noPartial = rejects "let __lexFresh=1; let __lexTdz=7;"
+            Js.Program.runPageScriptForEffects
+                "Object.defineProperty(globalThis,'__lexRestricted',{value:1,configurable:false});"
+            let restricted = rejects "globalThis.__lexSide=5; let __lexRestricted=2;"
+            let result =
+                Js.Program.runPageScriptToString
+                    "__lexTrace+':'+String(__lexTdz)+':'+String(__lexConst)+':'+String(__lexSide)+':'+typeof __lexFresh"
+            String.concat "|" [result; syntaxPrototype; string duplicateLex; string duplicateVar; string duplicateFunction; string lexicalAfterVar; string noPartial; string restricted]
+        finally
+            Js.Program.newWorldFromRuntimeImage())
+        "ReferenceError:true:TypeError:true:5:8:0:undefined|true|True|True|True|True|True|True"
+
+let private testClassicScriptDeleteBindings () =
+    testNativeString "classic delete bindings and var redeclaration" (fun () ->
+        let jit = Js.Program.ensureJitInitialized()
+        Js.Program.newWorldFromRuntimeImage()
+        try
+            let earlier =
+                Js.Compile.Compile.compilePageScript jit
+                    "globalThis.__deleteEarlier=delete __deleteLexical;"
+            Js.Program.runPageScriptForEffects
+                "globalThis.__deleteLexical=99; let __deleteLexical=23;"
+            Js.Compile.Compile.runWithHeapNamed "earlier-delete-lexical" earlier |> ignore
+            let lexical =
+                Js.Program.runPageScriptToString """
+                    String(__deleteEarlier)+':'+String(delete __deleteLexical)+':'+
+                    String(Object.prototype.hasOwnProperty.call(globalThis,'__deleteLexical'))+':'+
+                    String(delete globalThis.__deleteLexical)+':'+String(__deleteLexical)+':'+
+                    String(Object.prototype.hasOwnProperty.call(globalThis,'__deleteLexical'))+':'+
+                    String((function(){let local=1; return delete local;})())
+                """
+            let withScope =
+                Js.Program.runPageScriptToString
+                    "(function(){var o={__deleteLexical:1}; var result; with(o){result=delete __deleteLexical;} return String(result)+':'+String('__deleteLexical' in o)+':'+String(__deleteLexical);})()"
+            Js.Program.runPageScriptForEffects "globalThis.__deleteVar=1;"
+            Js.Program.runPageScriptForEffects "var __deleteVar;"
+            let bare = Js.Program.runPageScriptToString "String(delete __deleteVar)"
+            let afterBare = Js.Program.runPageScriptToString "let __deleteVar=2; String(__deleteVar)"
+            Js.Program.runPageScriptForEffects "globalThis.__deleteProperty=1;"
+            Js.Program.runPageScriptForEffects "var __deleteProperty;"
+            let property = Js.Program.runPageScriptToString "String(delete globalThis.__deleteProperty)"
+            let afterProperty = Js.Program.runPageScriptToString "let __deleteProperty=3; String(__deleteProperty)"
+            Js.Program.runPageScriptForEffects "globalThis.__deleteReflect=1;"
+            Js.Program.runPageScriptForEffects "var __deleteReflect;"
+            let reflected = Js.Program.runPageScriptToString "String(Reflect.deleteProperty(globalThis,'__deleteReflect'))"
+            let afterReflect = Js.Program.runPageScriptToString "let __deleteReflect=4; String(__deleteReflect)"
+            Js.Program.runPageScriptForEffects "globalThis.__deleteReadd=1;"
+            Js.Program.runPageScriptForEffects "var __deleteReadd;"
+            Js.Program.runPageScriptForEffects "delete globalThis.__deleteReadd; globalThis.__deleteReadd=5;"
+            let readded = Js.Program.runPageScriptToString "let __deleteReadd=6; String(__deleteReadd)+':'+String(globalThis.__deleteReadd)"
+            Js.Program.runPageScriptForEffects
+                "Object.defineProperty(globalThis,'__deleteLocked',{value:1,configurable:false}); var __deleteLocked; globalThis.__strictDeleteSide=0;"
+            let locked = Js.Program.runPageScriptToString "String(delete globalThis.__deleteLocked)"
+            let rejected source =
+                try Js.Program.runPageScriptForEffects source; false
+                with _ -> true
+            let lockedRedeclaration = rejected "let __deleteLocked=7;"
+            let strictEarly = rejected "'another directive'; 'use strict'; globalThis.__strictDeleteSide=1; delete __deleteVar;"
+            let inheritedEarly = rejected "'use strict'; globalThis.__strictDeleteSide=2; function __strictDeleteFunction(){delete __deleteVar;}"
+            let classEarly = rejected "globalThis.__strictDeleteSide=3; class __StrictDeleteClass { constructor(){delete __deleteVar;} }"
+            let side = Js.Program.runPageScriptToString "String(__strictDeleteSide)"
+            String.concat "|" [lexical; withScope; bare; afterBare; property; afterProperty; reflected; afterReflect; readded
+                               locked; string lockedRedeclaration; string strictEarly; string inheritedEarly; string classEarly; side]
+        finally
+            Js.Program.newWorldFromRuntimeImage())
+        "false:false:true:true:23:false:false|true:false:23|true|2|true|3|true|4|6:5|false|True|True|True|True|0"
+
 let private testHighOffsetAfterMinorGc () =
     let name = "high-offset heap refs work after minor GC"
     printf "  %-50s " name
@@ -2000,6 +2149,8 @@ let runAll () =
     testEngineResetLeavesNoShapeDescriptorsBehind ()
     testNewWorldKeepsImageNativeTables ()
     testWorldCheckpoints ()
+    testClassicScriptGlobalLexicals ()
+    testClassicScriptDeleteBindings ()
 
     printfn ""
     printfn "--- Baseline await ---"
