@@ -58,7 +58,7 @@ type Snapshot =
       NextWakeDelayMs: int
       HasPendingWork: bool
       Console: string list
-      Network: string list
+      Network: App.BrowserDomBridge.NetworkRecord list
       Stats: Stats }
 
 let writeStrings w values =
@@ -68,6 +68,30 @@ let readStrings (r: W.Reader) =
     let count = W.readInt r
     if count < 0 || count > 128 then raise (InvalidDataException("Invalid diagnostic count"))
     [ for _ in 1 .. count -> W.readString r ]
+let writeNetwork w (values: App.BrowserDomBridge.NetworkRecord list) =
+    W.writeInt w values.Length
+    for value in values do
+        W.writeInt w value.Id
+        W.writeString w value.Url
+        W.writeString w value.Method
+        W.writeFloat w value.StartTime
+        W.writeInt w value.Status
+        W.writeInt w value.BodySize
+        W.writeBool w value.EndTime.IsSome
+        value.EndTime |> Option.iter (W.writeFloat w)
+let readNetwork (r: W.Reader) : App.BrowserDomBridge.NetworkRecord list =
+    let count = W.readInt r
+    if count < 0 || count > 128 then raise (InvalidDataException("Invalid network diagnostic count"))
+    [ for _ in 1 .. count do
+        let id = W.readInt r
+        let url = W.readString r
+        let method = W.readString r
+        let started = W.readFloat r
+        let status = W.readInt r
+        let size = W.readInt r
+        let finished = if W.readBool r then Some (W.readFloat r) else None
+        yield { Id = id; Url = url; Method = method; StartTime = started
+                Status = status; BodySize = size; EndTime = finished } ]
 let writeSnapshot w (s: Snapshot) =
     writeBytes w s.Result
     W.writeInt w s.Commands.Length
@@ -78,7 +102,7 @@ let writeSnapshot w (s: Snapshot) =
     W.writeInt w s.NextWakeDelayMs
     W.writeBool w s.HasPendingWork
     writeStrings w s.Console
-    writeStrings w s.Network
+    writeNetwork w s.Network
     writeInt64 w s.Stats.ManagedAllocatedBytes
     writeInt64 w s.Stats.MinorCollections
     writeInt64 w s.Stats.FullCollections
@@ -91,7 +115,7 @@ let readSnapshot (r: W.Reader) =
     let delay = W.readInt r
     let pending = W.readBool r
     let console = readStrings r
-    let network = readStrings r
+    let network = readNetwork r
     let stats = { ManagedAllocatedBytes = readInt64 r; MinorCollections = readInt64 r; FullCollections = readInt64 r }
     if delay < -1 || stats.ManagedAllocatedBytes < 0L || stats.MinorCollections < 0L || stats.FullCollections < 0L then
         raise (InvalidDataException("Invalid document timing or counters"))

@@ -11,12 +11,6 @@ module W = Browser.VmWire
 
 let private failResponse message = { Status = 0; Segments = []; ContentType = None; Error = message }
 
-let private replayMessage (request: Browser.HttpFetch.HttpRequest) =
-    // Replay requests are observational: never put a process-local chain identifier
-    // into the parent's recorded request description.
-    sprintf "%s %s (%d headers, %s)" request.Method request.Url request.Headers.Length
-        (match request.Body with None -> "no body" | Some (Browser.HttpFetch.TextRequestBody _) -> "text body" | Some (Browser.HttpFetch.SegmentedRequestBody segments) -> sprintf "%d body bytes" (segments |> List.sumBy (fun s -> s.Count)))
-
 let private response (write: W.Writer -> unit) =
     let w, doneWriting = writer()
     w.Byte Version
@@ -70,7 +64,7 @@ type Session(inputs: App.EngineVmInputs.ReplayInputs option, ?onReady: unit -> u
             let pending : Task<FetchResponse> =
                 match inputs with
                 | Some replay ->
-                    let source = replay.Request(App.EngineVmInputs.Fetch(baseUrl, replayMessage request))
+                    let source = replay.Request(App.EngineVmInputs.Fetch(baseUrl, request))
                     task {
                         let! result = source
                         return { Status = result.Status; Segments = [ ArraySegment<byte>(result.Bytes) ]; ContentType = result.ContentType; Error = "" }

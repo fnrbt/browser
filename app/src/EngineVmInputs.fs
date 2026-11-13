@@ -7,7 +7,7 @@ open System.Threading.Tasks
 
 type ResourceRequest =
     | Url of string
-    | Fetch of baseUrl: string * message: string
+    | Fetch of baseUrl: string * request: Browser.HttpFetch.HttpRequest
 
 type ResourceResponse =
     { Status: int

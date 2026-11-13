@@ -1153,15 +1153,17 @@ let inputWithEvents (doc: Document) (dispatch: DomNode -> DomNode option -> stri
         handled <- node.IsSome || doc.Selecting
     | VmWire.PointerDown (x, y) ->
         let node, text = hit doc x y
-        let pointerDefault = dispatch (target node) None "pointerdown" true true
-        let mouseDefault = dispatch (target node) None "mousedown" true true
+        let eventTarget = target node
+        let pressedLink = link node
+        let pointerDefault = dispatch eventTarget None "pointerdown" true true
+        let mouseDefault = dispatch eventTarget None "mousedown" true true
         changed (setHover doc node)
         if pointerDefault && mouseDefault then changed (setFocus doc dispatch (focusTarget node))
         clearActive ()
         doc.Active <- node
         node |> Option.iter (fun n -> activeChain true n; changed true)
-        doc.PressedTarget <- node |> Option.map (fun _ -> target node)
-        doc.PressedLink <- link node
+        doc.PressedTarget <- node |> Option.map (fun _ -> eventTarget)
+        doc.PressedLink <- pressedLink
         doc.DownX <- x; doc.DownY <- y; doc.Dragged <- false
         if pointerDefault && mouseDefault then
             let old = doc.Selection
@@ -1172,15 +1174,16 @@ let inputWithEvents (doc: Document) (dispatch: DomNode -> DomNode option -> stri
         handled <- node.IsSome
     | VmWire.PointerUp (x, y) ->
         let node, text = hit doc x y
-        ignore (dispatch (target node) None "pointerup" true true)
-        ignore (dispatch (target node) None "mouseup" true true)
+        let eventTarget = target node
+        let linkTarget = link node
+        ignore (dispatch eventTarget None "pointerup" true true)
+        ignore (dispatch eventTarget None "mouseup" true true)
         if doc.Selecting then updateDrag x y text
         doc.Selecting <- false
         clearActive ()
-        let linkTarget = link node
         if not doc.Dragged && doc.PressedTarget.IsSome &&
-           (sameNode doc.PressedTarget (Some (target node)) || (doc.PressedLink.IsSome && sameNode doc.PressedLink linkTarget)) then
-            let clickNode = if sameNode doc.PressedTarget (Some (target node)) then target node else doc.PressedLink.Value
+           (sameNode doc.PressedTarget (Some eventTarget) || (doc.PressedLink.IsSome && sameNode doc.PressedLink linkTarget)) then
+            let clickNode = if sameNode doc.PressedTarget (Some eventTarget) then eventTarget else doc.PressedLink.Value
             if dispatch clickNode None "click" true true &&
                doc.PressedLink.IsSome && sameNode doc.PressedLink linkTarget then
                 activate linkTarget

@@ -1140,11 +1140,14 @@ needs explicit bytes, session-scoped resource IDs and ownership transfer. The pa
 must service native queries while a document call is outstanding without blocking the
 UI or re-entering that document.
 
-The worker supervisor and native-service backend are implemented and build, but the headed,
-browse and measurement paths have not yet migrated to them. Framing is bounded to 16 MiB,
-with session/request correlation, startup and request deadlines, EOF/crash handling and
-bounded close followed by termination. Native service owners cancel resource work and release
-sockets, RTC and media on teardown or JavaScript document replacement.
+The worker supervisor and native-service backend are integrated into headed, browse and
+measurement paths. A bounded per-tab coordinator queues document calls and applies results
+on the UI driver; generation changes invalidate stale completions. Pointer motion can
+coalesce, but result-dependent input and screenshot controls await their ordered completion.
+Frame barriers follow legitimate navigation without replaying input. Framing is bounded to
+16 MiB, with session/request correlation, startup and request deadlines, EOF/crash handling
+and bounded close followed by termination. Native service owners cancel resource work and
+release sockets, RTC and media on teardown or JavaScript document replacement.
 
 Prerequisite checks pass in the actual application: HTTP body cancellation, cache-aware resource
 body cancellation, independent media ownership, RTC event ownership/overflow and independent
@@ -1152,13 +1155,47 @@ WebSocket fragmentation/send/close/disposal. The socket check previously failed 
 a TaskBuilder method mismatch; the application check passes. Strict snapshot mode rejects a
 corrupt image before runtime compilation. All checks ran serially at 2 GiB total/no swap.
 
-The refreshed typed image builds with 18 thunks (66,740,412 bytes) and matches the .NET
+The refreshed typed image builds with 18 thunks (66,740,264 bytes) and matches the .NET
 oracle's ten operations. Actual worker checks pass for fetch completion, input/display,
-deterministic timers, crash isolation, nonterminating-script deadline, fresh-session recovery
-and graceful close (35.97 seconds). The backend alone
-does not establish UI responsiveness or containment: finish the asynchronous per-tab completion
-reducer, result-dependent input/control responses and frame barriers across headed, browse and
-measurement paths. Prove failure affects only its document and a fresh session recovers.
-Process isolation is not an OS sandbox; filesystem/network authority and native-service
-validation remain separate requirements.
+deterministic timers, crash isolation, nonterminating-script deadline, fresh-session recovery,
+console rollover and graceful close. Integration repaired three additional boundary defects:
+replay fetch requests now carry the materialized request rather than a diagnostic string;
+worker console output is collected rather than flushed past the document's diagnostics;
+pointer targets are retained before handlers can detach their original text nodes.
+Shell JavaScript URLs now use the existing worker operation rather than file navigation.
+
+All 83 interactive checkpoints match .NET through the actual contained browser path,
+including display output, framebuffer pixels and shell effects. Allocation reports separate
+parent and child managed bytes; neither is a measurement of VM heap allocation.
+
+Actual headed checks under Xvfb verify press/release, fetch completion and autonomous
+timer-driven green/widened output (`/tmp/vm-ui-headed-{before,down,up}.png`).
+JavaScript string replacement preserves the URL, cancels the old world's outstanding fetch
+(started=1, cancelled=1, completed=0), and renders the replacement
+(`/tmp/vm-ui-headed-replaced.png`). A background tab navigates without changing the active
+tab's URL. After submitting a nonterminating script, the shell answers a URL request in
+16.935 ms and accepts fresh navigation in 76.199 ms; the fresh worker renders successfully
+(`/tmp/vm-ui-headed-recovered.png`). These individual timings are observations, not a
+latency distribution. Headless control click, screenshot and acknowledged exit pass too;
+non-control browse with `--wait 0 --click 20,20` produces the clicked output.
+
+The contained measurement uses prepared runtime images on both sides:
+
+| Operation | .NET ms | VM ms |
+|---|---:|---:|
+| Open | 1673.038 | 2624.598 |
+| Relayout median | 4.959 | 25.872 |
+| Input p95 | 9.066 | 48.923 |
+| Cached repaint median | 0.321 | 12.096 |
+
+VM relayout is 5.217x .NET; input p95 exceeds the 16.667 ms reference. VM remains opt-in.
+Next, attribute time and allocation to worker execution, native-service exchanges, frame
+transport and UI application using this same workload before choosing an optimization.
+Preserve checkpoint equivalence, cancellation, ordered input and failure recovery while
+reducing the measured costs; do not replace whole-document ownership with a DOM bridge.
+
+All checks ran serially under the 2 GiB/no-swap cap. Process isolation is not an OS sandbox;
+filesystem/network authority, native-service validation and global resource quotas remain
+separate requirements. No full-suite or default-engine readiness claim follows from this
+focused verification.
 

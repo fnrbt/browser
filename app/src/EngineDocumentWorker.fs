@@ -20,6 +20,7 @@ type private Operation =
     | Javascript of string
     | Advance of int64
     | Diagnostics
+    | RuntimeDiagnostics
 
 let private parse bytes =
     P.decode bytes (fun r ->
@@ -36,6 +37,7 @@ let private parse bytes =
         | 6 -> Javascript (W.readString r)
         | 7 -> Advance (P.readInt64 r)
         | 8 -> Diagnostics
+        | 9 -> RuntimeDiagnostics
         | _ -> raise (InvalidDataException("Unknown document operation")))
 
 let run (pipeName: string) (sessionText: string) : int =
@@ -100,6 +102,12 @@ let run (pipeName: string) (sessionText: string) : int =
         Environment.SetEnvironmentVariable("JS_SNAPSHOT_REQUIRED", "1")
         use native = new App.EngineNativeClient.Session(invoke)
         Browser.EngineHost.install()
+        App.EngineProfiling.install()
+        let previousConsoleSink = Js.Runtime.Context.consoleOutputSink
+        use consoleScope =
+            { new IDisposable with
+                member _.Dispose() = Js.Runtime.Context.consoleOutputSink <- previousConsoleSink }
+        Js.Runtime.Context.consoleOutputSink <- App.BrowserDomBridge.collectConsoleOutput
         App.EngineVm.Document.InitializeWorker()
         connection.SendAsync({ Kind = MessageKind.Response; RequestId = 1L; Payload = [||] }, lifetime.Token).GetAwaiter().GetResult()
         let mutable document: App.EngineVm.Document option = None
@@ -128,6 +136,14 @@ let run (pipeName: string) (sessionText: string) : int =
                         | Some clock -> clock.AdvanceTo time; [||]
                         | None -> invalidOp "Clock advancement requires replay"
                     | Diagnostics -> requireDocument() |> ignore; [||]
+                    | RuntimeDiagnostics ->
+                        requireDocument() |> ignore
+                        let head = Js.Runtime.Context.readCtx64 (int Js.Runtime.Context.ContextOffsets.MicrotaskQueueHead)
+                        let tail = Js.Runtime.Context.readCtx64 (int Js.Runtime.Context.ContextOffsets.MicrotaskQueueTail)
+                        P.encode (fun w ->
+                            P.writeStrings w
+                                [ sprintf "[browse-async] native=%s" (App.BrowserDomBridge.pendingWorkSummary())
+                                  sprintf "[browse-microtasks] head=0x%X tail=0x%X" head tail ])
                     | Close -> (requireDocument()).Dispose(); [||]
                 let current = document
                 let commands = current |> Option.map (fun d -> d.TakeWindowCommands()) |> Option.defaultValue []
@@ -140,7 +156,7 @@ let run (pipeName: string) (sessionText: string) : int =
                 let console = consoleLines |> List.map bounded
                 let network =
                     networkEntries
-                    |> List.map (fun n -> bounded (sprintf "%d %s %s %d %d" n.Id n.Method n.Url n.Status n.BodySize))
+                    |> List.map (fun n -> { n with Url = bounded n.Url; Method = bounded n.Method })
                 let stats: P.Stats = { ManagedAllocatedBytes = GC.GetTotalAllocatedBytes(false); MinorCollections = Js.Runtime.Builtins.gcMinorCount(); FullCollections = Js.Runtime.Builtins.gcFullCount() }
                 let snapshot: P.Snapshot = { Result = result; Commands = commands; Refresh = refresh; NextWakeDelayMs = delay; HasPendingWork = pendingWork; Console = console; Network = network; Stats = stats }
                 let payload = P.encode (fun w -> P.writeSnapshot w snapshot)

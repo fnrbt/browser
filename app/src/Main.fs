@@ -42,7 +42,8 @@ let private parseInteractiveResult (path: string) : App.EngineMeasurement.RunRes
             let item: App.EngineMeasurement.Sample =
                 { Phase = text sample "Phase"
                   ElapsedMs = number sample "ElapsedMs"
-                  ManagedAllocatedBytes = integer sample "ManagedAllocatedBytes"
+                  ParentManagedAllocatedBytes = integer sample "ParentManagedAllocatedBytes"
+                  ChildManagedAllocatedBytes = integer sample "ChildManagedAllocatedBytes"
                   MinorCollections = integer sample "MinorCollections"
                   FullCollections = integer sample "FullCollections"
                   Checkpoint = checkpoint }
@@ -175,8 +176,8 @@ let private interactiveSummary (dotnet: App.EngineMeasurement.RunResult) (vm: Ap
         add "%s/%s samples (ms, process-wide managed allocated bytes, VM minor/full collection deltas where available):"
             engine result.Scenario
         for sample in result.Samples do
-            add "  %-26s %9.3f ms  %12d managed bytes  %5d/%5d collections"
-                sample.Phase sample.ElapsedMs sample.ManagedAllocatedBytes sample.MinorCollections sample.FullCollections
+            add "  %-26s %9.3f ms  %12d parent / %12d child managed bytes  %5d/%5d collections"
+                sample.Phase sample.ElapsedMs sample.ParentManagedAllocatedBytes sample.ChildManagedAllocatedBytes sample.MinorCollections sample.FullCollections
         for diagnostic in result.Diagnostics do add "  diagnostic: %s" diagnostic
     add ""
     add "Phase distributions: median / p95 / max (ms), VM/.NET median and p95 ratios:"

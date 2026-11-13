@@ -357,16 +357,19 @@ let private logAsyncTypeErrorDiagIfChanged (label: string) =
                 throwFtIdx
                 activeFtIdx
 
+/// Receive console output flushed at a managed/JIT call boundary.
+let collectConsoleOutput (output: string) =
+    for line in output.Split('\n') do
+        if line.Length > 0 then collectedConsoleOutput.Add(line)
+
 /// Flush the JIT console output buffer and collect the lines.
 let flushAndCollectConsole () : string list =
     try
         match Js.Runtime.Context.flushConsoleOutput() with
         | Some output ->
-            let lines = output.Split('\n')
-            for line in lines do
-                if line.Length > 0 then
-                    collectedConsoleOutput.Add(line)
-            lines |> Array.toList |> List.filter (fun s -> s.Length > 0)
+            let start = collectedConsoleOutput.Count
+            collectConsoleOutput output
+            [ for index in start .. collectedConsoleOutput.Count - 1 -> collectedConsoleOutput.[index] ]
         | None -> []
     with _ -> []
 
@@ -1092,26 +1095,29 @@ let private watchFetchCompletion (id: int) (task: System.Threading.Tasks.Task) =
         System.Threading.Tasks.TaskContinuationOptions.ExecuteSynchronously,
         System.Threading.Tasks.TaskScheduler.Default) |> ignore
 
+let private materializeFetchRequest message =
+    let abstractRequest =
+        match Browser.HttpFetch.tryParseAbstractHttpRequestMessage message with
+        | Some request when not (System.String.IsNullOrWhiteSpace request.Url) -> request
+        | _ -> invalidArg "message" "Invalid abstract HTTP request message"
+    let body, chain =
+        match abstractRequest.Body with
+        | None -> None, 0
+        | Some (Browser.HttpFetch.AbstractTextBody text) -> Some (Browser.HttpFetch.TextRequestBody text), 0
+        | Some (Browser.HttpFetch.AbstractBufferChainBody chainId) ->
+            match Browser.SharedMemory.immutableBufferChainSegments chainId with
+            | Some segments -> Some (Browser.HttpFetch.SegmentedRequestBody segments), chainId
+            | None -> invalidArg "message" "Invalid abstract HTTP request body buffer"
+    let request: Browser.HttpFetch.HttpRequest =
+        { Url = abstractRequest.Url; Method = abstractRequest.Method
+          Headers = abstractRequest.Headers; Body = body }
+    request, chain
+
 let private startFetchRequestFromMessage (id: int) (message: string) : unit =
     let requestBaseUrl = fetchBaseUrl
     match nativeServices, replayInputs with
     | Some services, _ ->
-        let abstractRequest =
-            match Browser.HttpFetch.tryParseAbstractHttpRequestMessage message with
-            | Some request when not (System.String.IsNullOrWhiteSpace request.Url) -> request
-            | _ -> invalidArg "message" "Invalid abstract HTTP request message"
-        let body, chain =
-            match abstractRequest.Body with
-            | None -> None, 0
-            | Some (Browser.HttpFetch.AbstractTextBody text) -> Some (Browser.HttpFetch.TextRequestBody text), 0
-            | Some (Browser.HttpFetch.AbstractBufferChainBody chainId) ->
-                match Browser.SharedMemory.immutableBufferChainSegments chainId with
-                | Some segments -> Some (Browser.HttpFetch.SegmentedRequestBody segments), chainId
-                | None -> invalidArg "message" "Invalid abstract HTTP request body buffer"
-        let request: Browser.HttpFetch.HttpRequest = {
-            Url = abstractRequest.Url; Method = abstractRequest.Method
-            Headers = abstractRequest.Headers; Body = body
-        }
+        let request, chain = materializeFetchRequest message
         let pending =
             try services.Fetch id requestBaseUrl request
             finally if chain > 0 then Browser.SharedMemory.releaseImmutableBufferChain chain |> ignore
@@ -1125,19 +1131,10 @@ let private startFetchRequestFromMessage (id: int) (message: string) : unit =
         fetchTasks.[id] <- local
         watchFetchCompletion id local
     | None, Some inputs ->
-        let bodyChain =
-            match Browser.HttpFetch.tryParseAbstractHttpRequestMessage message with
-            | Some request when not (System.String.IsNullOrWhiteSpace request.Url) ->
-                match request.Body with
-                | Some (Browser.HttpFetch.AbstractBufferChainBody chainId) ->
-                    match Browser.SharedMemory.immutableBufferChainSegments chainId with
-                    | Some _ -> chainId
-                    | None -> invalidArg "message" "Invalid abstract HTTP request body buffer"
-                | _ -> 0
-            | _ -> invalidArg "message" "Invalid abstract HTTP request message"
+        let request, bodyChain = materializeFetchRequest message
         try
             let ready = readyFetchIds
-            let task = inputs.Request(App.EngineVmInputs.Fetch(requestBaseUrl, message), onComplete = (fun () -> ready.Enqueue id))
+            let task = inputs.Request(App.EngineVmInputs.Fetch(requestBaseUrl, request), onComplete = (fun () -> ready.Enqueue id))
             replayFetchTasks.[id] <- (task, bodyChain)
         with _ ->
             if bodyChain > 0 then Browser.SharedMemory.releaseImmutableBufferChain bodyChain |> ignore

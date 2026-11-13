@@ -6,14 +6,36 @@ open System
 open System.Collections.Concurrent
 open System.IO
 open System.Threading
+open System.Threading.Tasks
 open System.Runtime.InteropServices
-
 // =============================================================================
 // FIFO creation via libc mkfifo
 // =============================================================================
 
 [<DllImport("libc", SetLastError = true)>]
 extern int mkfifo(string path, uint32 mode)
+
+[<DllImport("libc", EntryPoint = "open", SetLastError = true, CharSet = CharSet.Ansi)>]
+extern int private openFifo(string path, int flags)
+
+[<DllImport("libc", EntryPoint = "read", SetLastError = true)>]
+extern nativeint private readFifo(int fd, IntPtr buffer, unativeint count)
+
+[<DllImport("libc", EntryPoint = "write", SetLastError = true)>]
+extern nativeint private writeFifo(int fd, IntPtr buffer, unativeint count)
+
+[<DllImport("libc", EntryPoint = "close", SetLastError = true)>]
+extern int private closeFifo(int fd)
+
+let private nonBlocking = 0x800
+let private again = 11
+let private interrupted = 4
+let private noReader = 6
+let private maxRequestBytes = 1024 * 1024
+let private maxResponseBytes = 32 * 1024 * 1024
+let private maxQueuedCommands = 32
+let private ioTimeout = TimeSpan.FromSeconds 30.0
+let private ioPause = 20
 
 // =============================================================================
 // Protocol types
@@ -41,6 +63,20 @@ type CommandId =
 type private PendingCommand = {
     CmdId: int
     Payload: byte[]
+    Error: string option
+}
+
+type private OutgoingResponse = {
+    CmdId: int
+    Status: int
+    Payload: byte[]
+    IsExit: bool
+}
+
+type private CommandCompletion = {
+    CmdId: int
+    Status: int
+    Payload: byte[]
 }
 
 // =============================================================================
@@ -57,15 +93,28 @@ let private writeU32 (v: uint32) (buf: byte[]) (off: int) =
     buf.[off+2] <- byte (v >>> 8)
     buf.[off+3] <- byte v
 
-let private readExact (stream: FileStream) (count: int) : byte[] option =
-    let buf = Array.zeroCreate count
-    let mutable pos = 0
-    let mutable ok = true
-    while ok && pos < count do
-        let n = try stream.Read(buf, pos, count - pos) with _ -> 0
-        if n = 0 then ok <- false
-        else pos <- pos + n
-    if ok then Some buf else None
+let private readExact (fd: int) (buf: byte[]) (cancellation: CancellationToken) =
+    let pinned = GCHandle.Alloc(buf, GCHandleType.Pinned)
+    try
+        let mutable pos = 0
+        let mutable lastProgress = DateTime.UtcNow
+        let mutable reading = true
+        while reading && pos < buf.Length && not cancellation.IsCancellationRequested do
+            let n = int (readFifo(fd, IntPtr.Add(pinned.AddrOfPinnedObject(), pos), unativeint (buf.Length - pos)))
+            if n > 0 then
+                pos <- pos + n
+                lastProgress <- DateTime.UtcNow
+            elif n = 0 then
+                reading <- false
+            else
+                let error = Marshal.GetLastWin32Error()
+                if error = again || error = interrupted then
+                    if DateTime.UtcNow - lastProgress >= ioTimeout then reading <- false
+                    else cancellation.WaitHandle.WaitOne(ioPause) |> ignore
+                else reading <- false
+        pos = buf.Length && not cancellation.IsCancellationRequested
+    finally
+        pinned.Free()
 
 // =============================================================================
 // ControlServer
@@ -75,13 +124,65 @@ type ControlServer() =
     let inPath = sprintf "/tmp/browser-ctl-%d" (Environment.ProcessId)
     let respPath = sprintf "/tmp/browser-ctl-%d-resp" (Environment.ProcessId)
     let queue = ConcurrentQueue<PendingCommand>()
-    let mutable readThread: Thread option = None
-    let mutable respStream: FileStream option = None
-    let mutable disposed = false
+    let responses = ConcurrentQueue<OutgoingResponse>()
+    let completions = ConcurrentQueue<CommandCompletion>()
+    let slots = new SemaphoreSlim(maxQueuedCommands)
+    let responseReady = new AutoResetEvent(false)
+    let cancellation = new CancellationTokenSource()
+    let mutable pendingAsync = false
+    let mutable pendingExit = false
+    let mutable exitWriteState = 0
+    let mutable exitHandled = false
+    let mutable started = false
+
+    member private this.WakeUi() =
+        if not cancellation.IsCancellationRequested then
+            match this.OnCommandReceived with
+            | Some cb -> try cb() with _ -> ()
+            | None -> ()
+
+    member private this.Defer<'T>(cmdId: int, task: Task<'T>, encode: 'T -> byte[]) =
+        if isNull (box task) then invalidOp "Control handler returned a null task"
+        pendingAsync <- true
+        task.ContinueWith(
+            Action<Task<'T>>(fun finished ->
+                let completion =
+                    if finished.IsCanceled then
+                        { CmdId = cmdId; Status = 1; Payload = Text.Encoding.UTF8.GetBytes("Command canceled") }
+                    elif finished.IsFaulted then
+                        let error = finished.Exception.GetBaseException()
+                        { CmdId = cmdId; Status = 1; Payload = Text.Encoding.UTF8.GetBytes(error.Message) }
+                    else
+                        try { CmdId = cmdId; Status = 0; Payload = encode finished.Result }
+                        with ex ->
+                            { CmdId = cmdId; Status = 1; Payload = Text.Encoding.UTF8.GetBytes(ex.Message) }
+                completions.Enqueue(completion)
+                this.WakeUi()),
+            CancellationToken.None,
+            TaskContinuationOptions.ExecuteSynchronously,
+            TaskScheduler.Default) |> ignore
+
+    member private this.DeferUnit(cmdId: int, task: Task) =
+        if isNull task then invalidOp "Control handler returned a null task"
+        pendingAsync <- true
+        task.ContinueWith(
+            Action<Task>(fun finished ->
+                let completion =
+                    if finished.IsCanceled then
+                        { CmdId = cmdId; Status = 1; Payload = Text.Encoding.UTF8.GetBytes("Command canceled") }
+                    elif finished.IsFaulted then
+                        { CmdId = cmdId; Status = 1; Payload = Text.Encoding.UTF8.GetBytes(finished.Exception.GetBaseException().Message) }
+                    else
+                        { CmdId = cmdId; Status = 0; Payload = Array.empty }
+                completions.Enqueue(completion)
+                this.WakeUi()),
+            CancellationToken.None,
+            TaskContinuationOptions.ExecuteSynchronously,
+            TaskScheduler.Default) |> ignore
 
     /// Callback to capture a screenshot as PNG bytes.
     /// The bool parameter is true for viewport-only (no chrome), false for full window.
-    member val ScreenshotProvider: (bool -> byte[]) option = None with get, set
+    member val ScreenshotProvider: (bool -> Task<byte[]>) option = None with get, set
 
     /// Callback to navigate to a URL.
     member val NavigateHandler: (string -> unit) option = None with get, set
@@ -115,13 +216,13 @@ type ControlServer() =
 
     /// Callback to click content at viewport coordinates (x, y).
     /// Returns true if a target was hit/handled.
-    member val ClickHandler: (float * float -> bool) option = None with get, set
+    member val ClickHandler: (float * float -> Task<bool>) option = None with get, set
 
     /// Callback to inject a key press into the browser/page.
-    member val KeyPressHandler: (string -> bool) option = None with get, set
+    member val KeyPressHandler: (string -> Task<bool>) option = None with get, set
     /// Inject a full-window pointer event through the shell input handler.
     /// Command ID identifies move/down/up/leave; coordinates are physical window pixels.
-    member val PointerHandler: (int * float * float -> unit) option = None with get, set
+    member val PointerHandler: (int * float * float -> Task) option = None with get, set
 
     /// Called when a command is enqueued — wire this to window.RequestRedraw()
     /// so the render loop wakes up and calls ProcessCommands.
@@ -130,105 +231,154 @@ type ControlServer() =
     /// The FIFO path for sending commands to the browser.
     member _.InPath = inPath
 
-    /// Whether there are unprocessed commands waiting in the queue.
-    member _.HasPendingCommands = not queue.IsEmpty
+    /// Only runnable UI work wakes the render loop, not an in-flight handler.
+    member _.HasPendingCommands =
+        not cancellation.IsCancellationRequested && not exitHandled
+        && (not completions.IsEmpty || Volatile.Read(&exitWriteState) <> 0
+            || (not pendingAsync && not pendingExit && not queue.IsEmpty))
 
     /// Start the server.
     member this.Start() =
-        // Clean up stale FIFOs
+        if started then invalidOp "Control server already started"
+        started <- true
         try File.Delete(inPath) with _ -> ()
         try File.Delete(respPath) with _ -> ()
-
-        // Create FIFOs (mode 0o660)
-        let rc1 = mkfifo(inPath, 0o660u)
-        if rc1 <> 0 then
-            eprintfn "[control] mkfifo %s failed: %d" inPath (Marshal.GetLastWin32Error())
-        let rc2 = mkfifo(respPath, 0o660u)
-        if rc2 <> 0 then
-            eprintfn "[control] mkfifo %s failed: %d" respPath (Marshal.GetLastWin32Error())
-
+        if mkfifo(inPath, 0o660u) <> 0 then
+            failwithf "[control] mkfifo %s failed: %d" inPath (Marshal.GetLastWin32Error())
+        if mkfifo(respPath, 0o660u) <> 0 then
+            failwithf "[control] mkfifo %s failed: %d" respPath (Marshal.GetLastWin32Error())
         eprintfn "[control] FIFOs: %s (in), %s (resp)" inPath respPath
-
-        let thread = Thread(fun () -> this.ReadLoop())
-        thread.IsBackground <- true
-        thread.Name <- "ControlServer"
-        thread.Start()
-        readThread <- Some thread
+        let reader = Thread(fun () -> this.ReadLoop())
+        reader.IsBackground <- true
+        reader.Name <- "ControlServerReader"
+        let writer = Thread(fun () -> this.WriteLoop())
+        writer.IsBackground <- true
+        writer.Name <- "ControlServerWriter"
+        reader.Start()
+        writer.Start()
 
     member private this.ReadLoop() =
-        while not disposed do
-            try
-                // Open blocks until a writer connects
-                use inStream = new FileStream(inPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite)
-                // Read commands until the writer closes
-                let mutable eof = false
-                while not eof && not disposed do
-                    match readExact inStream 8 with
-                    | Some header ->
-                        let cmdId = int (readU32 header 0)
-                        let payloadLen = int (readU32 header 4)
-                        let payload =
-                            if payloadLen > 0 then
-                                match readExact inStream payloadLen with
-                                | Some p -> p
-                                | None -> eof <- true; Array.empty
-                            else Array.empty
-                        if not eof then
-                            queue.Enqueue({ CmdId = cmdId; Payload = payload })
-                            match this.OnCommandReceived with
-                            | Some cb -> try cb() with _ -> ()
-                            | None -> ()
-                    | None -> eof <- true
-            with
-            | :? ObjectDisposedException -> ()
-            | ex ->
-                if not disposed then
-                    eprintfn "[control] Read error: %s" ex.Message
-                    Thread.Sleep(100)  // avoid tight loop on errors
+        let token = cancellation.Token
+        while not token.IsCancellationRequested do
+            // Keeping our read end open avoids missing a writer between EOF and reopen.
+            let fd = openFifo(inPath, 2 ||| nonBlocking)
+            if fd < 0 then
+                if not token.IsCancellationRequested then token.WaitHandle.WaitOne(ioPause) |> ignore
+            else
+                try
+                    try
+                        let mutable connected = true
+                        while connected && not token.IsCancellationRequested do
+                            if slots.Wait(100, token) then
+                                let header = Array.zeroCreate<byte> 8
+                                if not (readExact fd header token) then
+                                    slots.Release() |> ignore
+                                    connected <- false
+                                else
+                                    let cmdId = int (readU32 header 0)
+                                    let payloadLength = readU32 header 4
+                                    if payloadLength > uint32 maxRequestBytes then
+                                        queue.Enqueue({ CmdId = cmdId; Payload = Array.empty; Error = Some "Request payload too large" })
+                                        this.WakeUi()
+                                        // Reject the body before allocating or parsing it.
+                                        connected <- false
+                                    else
+                                        let payload = Array.zeroCreate<byte> (int payloadLength)
+                                        if not (readExact fd payload token) then
+                                            slots.Release() |> ignore
+                                            connected <- false
+                                        else
+                                            queue.Enqueue({ CmdId = cmdId; Payload = payload; Error = None })
+                                            this.WakeUi()
+                    with
+                    | :? OperationCanceledException -> ()
+                    | ex when not token.IsCancellationRequested ->
+                        eprintfn "[control] Read error: %s" ex.Message
+                finally
+                    closeFifo(fd) |> ignore
+                if not token.IsCancellationRequested then token.WaitHandle.WaitOne(ioPause) |> ignore
 
-    member private _.GetResponseStream() : FileStream =
-        match respStream with
-        | Some s -> s
-        | None ->
-            // Open blocks until a reader connects; this is fine because
-            // we only send responses after receiving a command.
-            let s = new FileStream(respPath, FileMode.Open, FileAccess.Write, FileShare.ReadWrite)
-            respStream <- Some s
-            s
-
-    /// Write a response to the response FIFO.
-    member private this.WriteResponse (cmdId: int) (status: int) (payload: byte[]) =
+    member private _.WriteAll(fd: int, buffer: byte[], token: CancellationToken) =
+        let pinned = GCHandle.Alloc(buffer, GCHandleType.Pinned)
         try
-            let respStream = this.GetResponseStream()
-            let header = Array.zeroCreate 12
-            writeU32 (uint32 cmdId) header 0
-            writeU32 (uint32 status) header 4
-            writeU32 (uint32 payload.Length) header 8
-            respStream.Write(header, 0, 12)
-            if payload.Length > 0 then
-                respStream.Write(payload, 0, payload.Length)
-            respStream.Flush()
-        with ex ->
-            // Drop stale writer and allow reopen on next response.
-            match respStream with
-            | Some s ->
-                try s.Dispose() with _ -> ()
-                respStream <- None
-            | None -> ()
-            eprintfn "[control] Response write error: %s" ex.Message
+            let mutable pos = 0
+            let mutable lastProgress = DateTime.UtcNow
+            let mutable writing = true
+            while writing && pos < buffer.Length && not token.IsCancellationRequested do
+                let n = int (writeFifo(fd, IntPtr.Add(pinned.AddrOfPinnedObject(), pos), unativeint (buffer.Length - pos)))
+                if n > 0 then
+                    pos <- pos + n
+                    lastProgress <- DateTime.UtcNow
+                else
+                    let error = Marshal.GetLastWin32Error()
+                    if n < 0 && (error = again || error = interrupted) && DateTime.UtcNow - lastProgress < ioTimeout then
+                        token.WaitHandle.WaitOne(ioPause) |> ignore
+                    else
+                        writing <- false
+            pos = buffer.Length && not token.IsCancellationRequested
+        finally
+            pinned.Free()
 
-    /// Process pending commands. Call this from the render/main loop.
-    member this.ProcessCommands() =
+    member private this.WriteLoop() =
+        let token = cancellation.Token
+        let mutable fd = -1
+        try
+            let mutable response = Unchecked.defaultof<OutgoingResponse>
+            while not token.IsCancellationRequested do
+                if responses.TryDequeue(&response) then
+                    let mutable deadline = DateTime.UtcNow + ioTimeout
+                    while fd < 0 && DateTime.UtcNow < deadline && not token.IsCancellationRequested do
+                        fd <- openFifo(respPath, 1 ||| nonBlocking)
+                        if fd < 0 then
+                            let error = Marshal.GetLastWin32Error()
+                            if error <> noReader && error <> interrupted then deadline <- DateTime.UtcNow
+                            else token.WaitHandle.WaitOne(ioPause) |> ignore
+                    let mutable sent = false
+                    if fd >= 0 && not token.IsCancellationRequested then
+                        let header = Array.zeroCreate<byte> 12
+                        writeU32 (uint32 response.CmdId) header 0
+                        writeU32 (uint32 response.Status) header 4
+                        writeU32 (uint32 response.Payload.Length) header 8
+                        sent <- this.WriteAll(fd, header, token)
+                                && this.WriteAll(fd, response.Payload, token)
+                        if not sent then
+                            closeFifo(fd) |> ignore
+                            fd <- -1
+                    if not sent && not token.IsCancellationRequested then
+                        eprintfn "[control] Response %d could not be written" response.CmdId
+                    slots.Release() |> ignore
+                    if response.IsExit && not token.IsCancellationRequested then
+                        Interlocked.Exchange(&exitWriteState, if sent then 1 else 2) |> ignore
+                        this.WakeUi()
+                else
+                    WaitHandle.WaitAny([| responseReady :> WaitHandle; token.WaitHandle |]) |> ignore
+        finally
+            if fd >= 0 then closeFifo(fd) |> ignore
+
+    /// Schedule a response; all FIFO operations are owned by the single writer.
+    member private _.WriteResponse (cmdId: int) (status: int) (payload: byte[]) =
+        let status, payload =
+            if isNull payload || payload.Length > maxResponseBytes then
+                1, Text.Encoding.UTF8.GetBytes("Response payload too large")
+            else status, payload
+        let isExit = cmdId = int CommandId.Exit && status = 0
+        if isExit then pendingExit <- true
+        responses.Enqueue({ CmdId = cmdId; Status = status; Payload = payload; IsExit = isExit })
+        responseReady.Set() |> ignore
+    /// Dispatch only while no previous asynchronous command or exit is pending.
+    member private this.ProcessReadyCommands() =
         let mutable cmd = Unchecked.defaultof<PendingCommand>
-        while queue.TryDequeue(&cmd) do
+        while not pendingAsync && not pendingExit && queue.TryDequeue(&cmd) do
             try
+                match cmd.Error with
+                | Some message -> invalidOp message
+                | None -> ()
                 match enum<CommandId> cmd.CmdId with
                 | CommandId.Screenshot ->
                     match this.ScreenshotProvider with
                     | Some provider ->
                         let viewportOnly = cmd.Payload.Length > 0 && cmd.Payload.[0] = 1uy
-                        let png = provider viewportOnly
-                        this.WriteResponse cmd.CmdId 0 png
+                        this.Defer(cmd.CmdId, provider viewportOnly, id)
                     | None ->
                         this.WriteResponse cmd.CmdId 1 (Text.Encoding.UTF8.GetBytes("No screenshot provider"))
 
@@ -266,10 +416,10 @@ type ControlServer() =
                         this.WriteResponse cmd.CmdId 1 (Text.Encoding.UTF8.GetBytes("No CSS handler"))
 
                 | CommandId.Exit ->
-                    this.WriteResponse cmd.CmdId 0 Array.empty
                     match this.ExitHandler with
-                    | Some handler -> handler()
-                    | None -> Environment.Exit(0)
+                    | Some _ -> this.WriteResponse cmd.CmdId 0 Array.empty
+                    | None ->
+                        this.WriteResponse cmd.CmdId 1 (Text.Encoding.UTF8.GetBytes("No exit handler"))
 
                 | CommandId.SetZoom ->
                     match this.SetZoomHandler with
@@ -323,8 +473,8 @@ type ControlServer() =
                         else
                             match Double.TryParse(parts.[0].Trim()), Double.TryParse(parts.[1].Trim()) with
                             | (true, x), (true, y) ->
-                                let handled = handler (x, y)
-                                this.WriteResponse cmd.CmdId 0 (Text.Encoding.UTF8.GetBytes(if handled then "1" else "0"))
+                                this.Defer(cmd.CmdId, handler (x, y),
+                                    fun handled -> Text.Encoding.UTF8.GetBytes(if handled then "1" else "0"))
                             | _ ->
                                 this.WriteResponse cmd.CmdId 1 (Text.Encoding.UTF8.GetBytes("Invalid click coordinates"))
                     | None ->
@@ -334,8 +484,8 @@ type ControlServer() =
                     match this.KeyPressHandler with
                     | Some handler ->
                         let key = Text.Encoding.UTF8.GetString(cmd.Payload)
-                        let handled = handler key
-                        this.WriteResponse cmd.CmdId 0 (Text.Encoding.UTF8.GetBytes(if handled then "1" else "0"))
+                        this.Defer(cmd.CmdId, handler key,
+                            fun handled -> Text.Encoding.UTF8.GetBytes(if handled then "1" else "0"))
                     | None ->
                         this.WriteResponse cmd.CmdId 1 (Text.Encoding.UTF8.GetBytes("No keypress handler"))
 
@@ -343,8 +493,7 @@ type ControlServer() =
                     match this.PointerHandler with
                     | Some handler ->
                         if cmd.CmdId = int CommandId.PointerLeave then
-                            handler (cmd.CmdId, 0.0, 0.0)
-                            this.WriteResponse cmd.CmdId 0 Array.empty
+                            this.DeferUnit(cmd.CmdId, handler (cmd.CmdId, 0.0, 0.0))
                         else
                             let parts = Text.Encoding.UTF8.GetString(cmd.Payload).Split(',', StringSplitOptions.RemoveEmptyEntries)
                             if parts.Length <> 2 then
@@ -352,8 +501,7 @@ type ControlServer() =
                             else
                                 match Double.TryParse(parts.[0].Trim()), Double.TryParse(parts.[1].Trim()) with
                                 | (true, x), (true, y) ->
-                                    handler (cmd.CmdId, x, y)
-                                    this.WriteResponse cmd.CmdId 0 Array.empty
+                                    this.DeferUnit(cmd.CmdId, handler (cmd.CmdId, x, y))
                                 | _ ->
                                     this.WriteResponse cmd.CmdId 1 (Text.Encoding.UTF8.GetBytes("Invalid pointer coordinates"))
                     | None ->
@@ -367,14 +515,30 @@ type ControlServer() =
                 try this.WriteResponse cmd.CmdId 1 (Text.Encoding.UTF8.GetBytes(ex.Message))
                 with _ -> ()
 
+    /// Harvest task results and invoke handlers only on the UI thread.
+    member this.ProcessCommands() =
+        if not cancellation.IsCancellationRequested && not exitHandled then
+            let mutable completion = Unchecked.defaultof<CommandCompletion>
+            if pendingAsync && completions.TryDequeue(&completion) then
+                pendingAsync <- false
+                this.WriteResponse completion.CmdId completion.Status completion.Payload
+            if pendingExit then
+                match Interlocked.Exchange(&exitWriteState, 0) with
+                | 1 ->
+                    pendingExit <- false
+                    exitHandled <- true
+                    match this.ExitHandler with
+                    | Some handler -> handler()
+                    | None -> ()
+                | 2 -> pendingExit <- false
+                | _ -> ()
+            if not pendingAsync && not pendingExit && not exitHandled && not cancellation.IsCancellationRequested then
+                this.ProcessReadyCommands()
+
     interface IDisposable with
         member _.Dispose() =
-            if not disposed then
-                disposed <- true
-                match respStream with
-                | Some s ->
-                    try s.Dispose() with _ -> ()
-                    respStream <- None
-                | None -> ()
+            if not cancellation.IsCancellationRequested then
+                cancellation.Cancel()
+                responseReady.Set() |> ignore
                 try File.Delete(inPath) with _ -> ()
                 try File.Delete(respPath) with _ -> ()

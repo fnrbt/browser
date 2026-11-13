@@ -11,7 +11,9 @@ type Session private (worker: App.EngineProcessSupervisor.Worker, broker: App.En
     let gate = obj()
     let commands = Queue<App.BrowserDomBridge.VmWindowCommand>()
     let console = Queue<string>()
-    let network = Queue<string>()
+    let network = Queue<App.BrowserDomBridge.NetworkRecord>()
+    let pendingConsole = Queue<string>()
+    let pendingNetwork = Queue<App.BrowserDomBridge.NetworkRecord>()
     let mutable refresh: (float * string) option = None
     let mutable wake = -1
     let mutable pending = false
@@ -24,10 +26,15 @@ type Session private (worker: App.EngineProcessSupervisor.Worker, broker: App.En
         if Interlocked.Exchange(&released, 1) = 0 then
             (worker :> IDisposable).Dispose()
             (broker :> IDisposable).Dispose()
-    let appendBounded (queue: Queue<string>) (values: string list) =
+    let appendBounded (queue: Queue<'T>) (values: 'T list) =
         for value in values do
             queue.Enqueue value
             if queue.Count > 128 then queue.Dequeue() |> ignore
+    let appendDiagnostics (snapshot: P.Snapshot) =
+        appendBounded console snapshot.Console
+        appendBounded network snapshot.Network
+        appendBounded pendingConsole snapshot.Console
+        appendBounded pendingNetwork snapshot.Network
     let apply allowClosing (bytes: byte[]) =
         let snapshot = P.decode bytes P.readSnapshot
         lock gate (fun () ->
@@ -39,8 +46,7 @@ type Session private (worker: App.EngineProcessSupervisor.Worker, broker: App.En
             wake <- snapshot.NextWakeDelayMs
             pending <- snapshot.HasPendingWork
             stats <- snapshot.Stats
-            appendBounded console snapshot.Console
-            appendBounded network snapshot.Network)
+            appendDiagnostics snapshot)
         snapshot.Result
     let call payload decode = task {
         if Volatile.Read(&closed) <> 0 then raise (ObjectDisposedException("EngineDocumentSession"))
@@ -82,6 +88,9 @@ type Session private (worker: App.EngineProcessSupervisor.Worker, broker: App.En
     member _.RefreshDiagnosticsAsync() : Task = (task {
         do! call [| 8uy |] unitResult
     } :> Task)
+    member _.RuntimeDiagnosticsAsync() : Task<string list> = task {
+        return! call [| 9uy |] (fun result -> P.decode result P.readStrings)
+    }
     member _.TakeWindowCommands() = lock gate (fun () ->
         let result = commands |> Seq.toList
         commands.Clear()
@@ -92,6 +101,12 @@ type Session private (worker: App.EngineProcessSupervisor.Worker, broker: App.En
     member _.Stats = lock gate (fun () -> stats)
     member _.ConsoleDiagnostics = lock gate (fun () -> console |> Seq.toList)
     member _.NetworkDiagnostics = lock gate (fun () -> network |> Seq.toList)
+    member _.TakeDiagnostics() = lock gate (fun () ->
+        let lines = pendingConsole |> Seq.toList
+        let entries = pendingNetwork |> Seq.toList
+        pendingConsole.Clear()
+        pendingNetwork.Clear()
+        lines, entries)
     member _.Diagnostics = worker.Diagnostics
     member _.WorkAvailable = available.Publish
     member _.Completion = worker.Completion
@@ -147,5 +162,4 @@ type Session private (worker: App.EngineProcessSupervisor.Worker, broker: App.En
             wake <- snapshot.NextWakeDelayMs
             pending <- snapshot.HasPendingWork
             stats <- snapshot.Stats
-            appendBounded console snapshot.Console
-            appendBounded network snapshot.Network)
+            appendDiagnostics snapshot)

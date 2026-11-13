@@ -37,7 +37,8 @@ type Checkpoint =
 type Sample =
     { Phase: string
       ElapsedMs: float
-      ManagedAllocatedBytes: int64
+      ParentManagedAllocatedBytes: int64
+      ChildManagedAllocatedBytes: int64
       MinorCollections: int64
       FullCollections: int64
       Checkpoint: Checkpoint }
@@ -151,7 +152,8 @@ let validateWorkload (scenario: Scenario) (result: RunResult) =
             failwithf "%s/%s: expected sample %s at %d, got %s" result.Engine scenario.Name expected.[index] index sample.Phase
         if Double.IsNaN sample.ElapsedMs || Double.IsInfinity sample.ElapsedMs || sample.ElapsedMs < 0.0 then
             failwithf "Invalid elapsed time at %s/%s" result.Engine sample.Phase
-        if sample.ManagedAllocatedBytes < 0L || sample.MinorCollections < 0L || sample.FullCollections < 0L then
+        if sample.ParentManagedAllocatedBytes < 0L || sample.ChildManagedAllocatedBytes < 0L
+           || sample.MinorCollections < 0L || sample.FullCollections < 0L then
             failwithf "Invalid counter at %s/%s" result.Engine sample.Phase
         if isNull sample.Checkpoint.Display || sample.Checkpoint.Display.Length = 0
            || isNull sample.Checkpoint.Pixels || sample.Checkpoint.Pixels.Length = 0

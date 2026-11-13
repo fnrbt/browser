@@ -483,7 +483,12 @@ let runReplay () =
         | Ok doc -> doc
         | Error reason -> failwithf "Replay document refused: %s" reason
     let requests (inputs: App.EngineVmInputs.ReplayInputs) =
-        inputs.PendingResources |> Array.map (fun entry -> entry.Request) |> Array.sort |> Array.toList
+        inputs.PendingResources
+        |> Array.map (fun entry -> entry.Request)
+        |> Array.sortBy (function
+            | App.EngineVmInputs.Url url -> url
+            | App.EngineVmInputs.Fetch(_, request) -> request.Url)
+        |> Array.toList
     let completeUrl (inputs: App.EngineVmInputs.ReplayInputs) url =
         let pending =
             inputs.PendingResources
@@ -496,10 +501,7 @@ let runReplay () =
             inputs.PendingResources
             |> Array.filter (fun entry ->
                 match entry.Request with
-                | App.EngineVmInputs.Fetch(_, message) ->
-                    match Browser.HttpFetch.tryParseAbstractHttpRequestMessage message with
-                    | Some request -> request.Url = expectedUrl
-                    | None -> failwith "VM emitted an invalid fetch request"
+                | App.EngineVmInputs.Fetch(_, request) -> request.Url = expectedUrl
                 | _ -> false)
         check ("pending fetch " + expectedUrl) 1 matches.Length
         matches.[0]
@@ -541,7 +543,7 @@ let runReplay () =
         try
             observe "parser waits at blocking script" ("waiting", false) (let f = frame parser in f.Title, f.Ready)
             observe "three script requests"
-                ([ "async.js"; "blocking.js"; "defer.js" ] |> List.map (resource >> App.EngineVmInputs.Url) |> List.sort)
+                ([ "async.js"; "blocking.js"; "defer.js" ] |> List.map resource |> List.sort |> List.map App.EngineVmInputs.Url)
                 (requests inputs)
             observe "no timer before blocking script" None parser.NextWakeDelayMs
             completeUrl inputs (resource "async.js")
@@ -550,7 +552,7 @@ let runReplay () =
                 ("start|async|async-job", false) (let f = frame parser in f.Title, f.Ready)
             observe "blocking and defer still pending"
                 ([ resource "blocking.js"; resource "defer.js" ]
-                 |> List.map App.EngineVmInputs.Url |> List.sort)
+                 |> List.sort |> List.map App.EngineVmInputs.Url)
                 (requests inputs)
             completeUrl inputs (resource "blocking.js")
             parser.Pump()
@@ -1102,6 +1104,8 @@ let runWorkerTests () =
         <body style="margin:0"><a id="link" href="/next"
         style="display:block;width:200px;height:40px;background:#112233">link</a>
         <script>
+        document.getElementById('link').addEventListener('mousedown',function(){this.textContent='pressed';});
+        document.getElementById('link').addEventListener('mouseup',function(){this.textContent='released';});
         document.getElementById('link').addEventListener('click',function(e){
             e.preventDefault();document.title='clicked';this.style.backgroundColor='#cc3300';
             setTimeout(function(){document.title='timer';},100);
@@ -1129,12 +1133,12 @@ let runWorkerTests () =
         check "fetch completion accepted" true (clock.TryComplete(pending.[0].Id, Ok response))
         first.PumpAsync() |> awaitTask
         check "parent fetch reaches child promise and DOM" "fetched" (frame first).Title
-        first.InputAsync(Browser.VmWire.PointerDown(20.0, 20.0)) |> awaitResult |> ignore
+        first.InputAsync(Browser.VmWire.PointerDown(12.0, 8.0)) |> awaitResult |> ignore
         check "press does not dispatch click" "fetched" (frame first).Title
-        let click = first.InputAsync(Browser.VmWire.PointerUp(20.0, 20.0)) |> awaitResult
+        let click = first.InputAsync(Browser.VmWire.PointerUp(12.0, 8.0)) |> awaitResult
         check "child preventDefault suppresses navigation" None click.Navigate
         let clicked = frame first
-        check "child callback changes title" "clicked" clicked.Title
+        check "click survives text replacement in press and release handlers" "clicked" clicked.Title
         check "child style mutation reaches parent display" true
             (clicked.Ops |> List.exists (function
                 | Browser.DrawOp.SetFillColor c -> c.R = 204uy && c.G = 51uy && c.B = 0uy
@@ -1145,6 +1149,16 @@ let runWorkerTests () =
         first.AdvanceClockAsync(100L) |> awaitTask
         first.PumpAsync() |> awaitTask
         check "timer fires in child" "timer" (frame first).Title
+        first.TakeDiagnostics() |> ignore
+        first.NavigateJavascriptAsync("javascript:for(var i=0;i<160;i++){console.log('drain-row-'+i)}") |> awaitTask
+        let batch, _ = first.TakeDiagnostics()
+        check "diagnostic history is bounded" 128 batch.Length
+        check "diagnostic history keeps newest output" true (batch |> List.last |> fun line -> line.Contains("drain-row-159"))
+        check "diagnostics drain once" ([], []) (first.TakeDiagnostics())
+        first.NavigateJavascriptAsync("javascript:console.log('after-rollover')") |> awaitTask
+        let next, _ = first.TakeDiagnostics()
+        check "history rollover does not replay old console entries" 1 next.Length
+        check "new output survives rollover" true (next.Head.Contains("after-rollover"))
         use second = start "<html><head><title>second</title></head><body>Second worker</body></html>"
         check "documents have separate processes" false (first.ProcessId = second.ProcessId)
         check "second document title" "second" (frame second).Title
