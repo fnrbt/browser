@@ -974,20 +974,30 @@ let byteArrayElementExpr (value: LoweredExpr) =
 let byteArrayValueExpr valueExpr =
     HL.Op(IAnd W64, [valueExpr; intLit 0xFFL])
 
-/// Allocate a fixed-size array of `lengthExpr` elements.
-///
-/// The runtime's array header keeps the length in 16 bits, and its allocators answer a request
-/// they cannot satisfy by RETURNING 0 - which the caller then indexes as if it were an array.
-/// That is how the Unicode data table (an 815 KB byte[]) came back as garbage and
-/// `textengine-unicode-mini-conformance-failures` computed 3600 failures instead of 0. An array
-/// this runtime cannot represent is an error, so it is raised as one, here, for both front-ends.
+/// The longest F# array: the allocators take the length as a Smi (29 bits, signed).
+let [<Literal>] MaxFSharpArrayLength = 268435455L
+
+/// The longest array allocated as a constant-size literal (LowCodeGen's inline allocation, no call).
+let [<Literal>] private InlineZeroArrayMaxLength = 16L
+
+/// Allocate a fixed-size array of `lengthExpr` elements, zero-filled: a storage block with a
+/// 32-bit length (docs/HEAP-LAYOUTS.md) - a slots block for elements the collector traces, a
+/// bytes block of 4-byte elements for raw scalars, a bytes block of bytes for byte[]. A small
+/// constant length is a literal of zeros (allocated inline); otherwise the runtime's checked
+/// allocator, which throws the RangeError for a negative length. A length past what the
+/// allocators take is an OutOfMemoryException here, for both front-ends.
 let fsharpFixedArrayAlloc elemShape lengthExpr =
     let isBytes = isFSharpByteArrayElementShape elemShape
-    // fsharp_byte_array_alloc refuses len >= 0xFFFF; the slot arrays refuse len + 1 >= 0xFFFF.
-    let limit = if isBytes then 0xFFFFL else 0xFFFEL
+    let isRoot = aggregateSlotIsGcRoot elemShape
+    match lengthExpr with
+    | HL.Lit(HL.LInt n) when n >= 0L && n <= InlineZeroArrayMaxLength ->
+        let zeros = List.replicate (int n) (intLit 0L)
+        if isBytes then fsharpBuiltin "fsharp_byte_array_new" zeros
+        else LayoutEmit.fsharpArrayNewWithMask zeros (List.replicate (int n) isRoot)
+    | _ ->
     let builtin =
         if isBytes then "fsharp_byte_array_alloc"
-        elif aggregateSlotIsGcRoot elemShape then "fsharp_array_alloc_root"
+        elif isRoot then "fsharp_array_alloc_root"
         else "fsharp_array_alloc_raw"
     let lenId = freshIdent "array_alloc_len"
     let len = HL.Var lenId
@@ -995,13 +1005,13 @@ let fsharpFixedArrayAlloc elemShape lengthExpr =
         [lenId],
         lengthExpr,
         HL.IfRawBool(
-            HL.Op(ICmp(W64, Lt), [len; intLit limit]),
+            HL.Op(ICmp(W64, Le), [len; intLit MaxFSharpArrayLength]),
             call builtin [tagForHiddenSlot "int64" len],
             HL.Throw(
                 0,
                 [ LayoutEmit.runtimeExceptionValue
                       "|System.OutOfMemoryException|System.SystemException|System.Exception|"
-                      "array length exceeds what this runtime can allocate (65534 elements)" ])))
+                      "array length exceeds what this runtime can allocate (268435455 elements)" ])))
 
 let fsharpResizeArrayNew () =
     fsharpBuiltin "fsharp_resize_array_new" []
