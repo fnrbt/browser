@@ -1460,6 +1460,16 @@ and fsharpResizeArraySetRaw arrayExpr indexExpr valueExpr =
 and fsharpArraySetRaw arrayExpr indexExpr valueExpr =
     call (fsharpArrayWriteBuiltinName Js.FSharpBackend.BuiltinNames.ArrayWriteValue) [arrayExpr; tagForHiddenSlot "int64" indexExpr; valueExpr]
 
+/// The store of a raw scalar into an array of raw elements (a bytes block of 4-byte elements):
+/// the value does not become a GC root by the store.
+and fsharpArraySetScalar arrayExpr indexExpr valueExpr =
+    call (fsharpArrayWriteBuiltinName Js.FSharpBackend.BuiltinNames.ArrayWriteScalar) [arrayExpr; tagForHiddenSlot "int64" indexExpr; valueExpr]
+
+/// The store for an element of `elemShape`, other than a byte: traced or raw as the allocation chose.
+and fsharpArraySetForElementShape elemShape arrayExpr indexExpr valueExpr =
+    if aggregateSlotIsGcRoot elemShape then fsharpArraySetRaw arrayExpr indexExpr valueExpr
+    else fsharpArraySetScalar arrayExpr indexExpr valueExpr
+
 and fsharpArraySetValueForShape elemShape arrayExpr indexExpr (value: LoweredExpr) =
     if isFSharpByteArrayElementShape elemShape then
         call (fsharpByteArrayWriteBuiltinName Js.FSharpBackend.BuiltinNames.ByteArrayWriteU8) [arrayExpr; indexExpr; byteArrayElementExpr value]
@@ -1472,7 +1482,7 @@ and fsharpArraySetValueForShape elemShape arrayExpr indexExpr (value: LoweredExp
             | RawFloat64Value, FloatValue -> value.Expr
             | RawFloat64Value, _ -> boxRawFloat64Bits (rawFloat64BitsExprForShape value.Shape value.Expr)
             | _ -> value.Expr
-        fsharpArraySetRaw arrayExpr indexExpr stored
+        fsharpArraySetForElementShape elemShape arrayExpr indexExpr stored
 
 and fsharpArraySetRawForShape elemShape arrayExpr indexExpr valueExpr =
     if isFSharpByteArrayElementShape elemShape then
@@ -1482,7 +1492,7 @@ and fsharpArraySetRawForShape elemShape arrayExpr indexExpr valueExpr =
     elif LayoutEmit.isInt64Shape elemShape then
         fsharpArraySetRaw arrayExpr indexExpr (aggregateSlotExprForShape elemShape valueExpr)
     else
-        fsharpArraySetRaw arrayExpr indexExpr valueExpr
+        fsharpArraySetForElementShape elemShape arrayExpr indexExpr valueExpr
 
 and lowerUcdResourceStreamRead (receiver: LoweredExpr) (target: LoweredExpr) (offset: LoweredExpr) (count: LoweredExpr) =
     let streamId = freshIdent "resource_stream"
@@ -2443,7 +2453,7 @@ and lowerStringToArrayValue (value: LoweredExpr) =
                         HL.rawBoolWhileLoop
                             (HL.Op(ICmp(W64, Lt), [i; HL.Var lenId]))
                             (HL.Seq(
-                                fsharpArraySetRaw (HL.Var resultId) i (stringCharCodeAtValue source i),
+                                fsharpArraySetForElementShape CharValue (HL.Var resultId) i (stringCharCodeAtValue source i),
                                 HL.Set(iId, HL.Op(IAdd W64, [i; intLit 1L])))),
                         HL.Var resultId)))))
 
