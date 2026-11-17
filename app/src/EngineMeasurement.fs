@@ -41,6 +41,8 @@ type Sample =
       ChildManagedAllocatedBytes: int64
       MinorCollections: int64
       FullCollections: int64
+      /// Cost attribution of ElapsedMs (App.EngineAttribution); not part of correctness.
+      Buckets: App.EngineAttribution.Bucket array
       Checkpoint: Checkpoint }
 
 type RunResult =

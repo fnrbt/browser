@@ -34,6 +34,9 @@ type Coordinator(start: unit -> Task<App.EngineDocumentSession.Session>, wake: u
     let mutable running = false
     let mutable epoch = 0L
     let mutable lastWork = false
+    /// Attribution: when the document last became free to run an operation (Live, or the
+    /// previous operation completed). Queue time behind a running operation is not counted.
+    let mutable idleSince = 0L
     let post f =
         completions.Enqueue f
         wake()
@@ -72,8 +75,10 @@ type Coordinator(start: unit -> Task<App.EngineDocumentSession.Session>, wake: u
                         if epoch = current then
                             running <- false
                             currentOperation <- None
+                            idleSince <- App.EngineAttribution.now ()
                             try op.Complete value
                             with ex -> op.Fail ex; fail ex
+                            idleSince <- App.EngineAttribution.now ()
                             dispatch())
                 with ex ->
                     post (fun () ->
@@ -98,6 +103,7 @@ type Coordinator(start: unit -> Task<App.EngineDocumentSession.Session>, wake: u
                     match ownership with
                     | Opening ->
                         ownership <- Live session
+                        idleSince <- App.EngineAttribution.now ()
                         session.WorkAvailable.Add(fun () ->
                             post (fun () ->
                                 match ownership with
@@ -134,14 +140,25 @@ type Coordinator(start: unit -> Task<App.EngineDocumentSession.Session>, wake: u
     member private _.EnqueueCore<'T>(run: App.EngineDocumentSession.Session -> Task<'T>, complete: 'T -> unit,
                                      superseded: 'T option) : Task<'T> =
         let result = TaskCompletionSource<'T>(TaskCreationOptions.RunContinuationsAsynchronously)
+        // Attribution (App.EngineAttribution): enqueue -> run start, run end -> completion on the driver.
+        let enqueued = App.EngineAttribution.now ()
+        let ran = ref 0L
         let op =
             { Run = fun session -> task {
+                  let idle = idleSince
+                  let ready = max enqueued idle
+                  if idle > enqueued then App.EngineAttribution.parent.Interval("detail.coord.queued-behind", enqueued, idle)
+                  App.EngineAttribution.parent.Interval("coord.dispatch", ready, App.EngineAttribution.now ())
                   let! value = run session
+                  ran.Value <- App.EngineAttribution.now ()
                   return box value
               }
               Complete = fun value ->
+                  let started = App.EngineAttribution.now ()
+                  if ran.Value <> 0L then App.EngineAttribution.parent.Interval("coord.completion-wait", ran.Value, started)
                   let value = unbox<'T> value
-                  complete value
+                  try complete value
+                  finally App.EngineAttribution.parent.Interval("ui.complete", started, App.EngineAttribution.now ())
                   result.TrySetResult value |> ignore
               Fail = fun ex -> result.TrySetException ex |> ignore
               Motion = superseded.IsSome
@@ -176,10 +193,15 @@ type Coordinator(start: unit -> Task<App.EngineDocumentSession.Session>, wake: u
     member _.OnDriverAsync(action: unit -> unit) : Task =
         let result = TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
         let registration = lifetime.Token.Register(fun () -> result.TrySetCanceled() |> ignore)
+        let posted = App.EngineAttribution.now ()
         post (fun () ->
             if not result.Task.IsCompleted then
+                let started = App.EngineAttribution.now ()
+                App.EngineAttribution.parent.Interval("coord.driver-wait", posted, started)
                 try
-                    action()
+                    try
+                        action()
+                    finally App.EngineAttribution.parent.Interval("ui.driver-action", started, App.EngineAttribution.now ())
                     result.TrySetResult(()) |> ignore
                 with ex -> result.TrySetException(ex) |> ignore
             registration.Dispose())

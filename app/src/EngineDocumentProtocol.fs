@@ -51,6 +51,15 @@ let readCommand (r: W.Reader) =
     | _ -> raise (InvalidDataException("Invalid window command"))
 
 type Stats = { ManagedAllocatedBytes: int64; MinorCollections: int64; FullCollections: int64 }
+/// Worker-side timing of one request (App.EngineAttribution): Stopwatch timestamps (comparable
+/// with the parent's) and the request's attribution buckets. Written after the snapshot proper,
+/// so the encode time of the snapshot itself is inside `Encoded`.
+type Timing =
+    { Received: int64
+      Started: int64
+      Encoded: int64
+      Buckets: App.EngineAttribution.Bucket list }
+let noTiming = { Received = 0L; Started = 0L; Encoded = 0L; Buckets = [] }
 type Snapshot =
     { Result: byte[]
       Commands: App.BrowserDomBridge.VmWindowCommand list
@@ -59,7 +68,8 @@ type Snapshot =
       HasPendingWork: bool
       Console: string list
       Network: App.BrowserDomBridge.NetworkRecord list
-      Stats: Stats }
+      Stats: Stats
+      Timing: Timing }
 
 let writeStrings w values =
     W.writeInt w (List.length values)
@@ -106,6 +116,31 @@ let writeSnapshot w (s: Snapshot) =
     writeInt64 w s.Stats.ManagedAllocatedBytes
     writeInt64 w s.Stats.MinorCollections
     writeInt64 w s.Stats.FullCollections
+/// Appended after writeSnapshot's bytes; readSnapshot reads it last.
+let writeTiming w (t: Timing) =
+    writeInt64 w t.Received
+    writeInt64 w t.Started
+    writeInt64 w t.Encoded
+    W.writeInt w t.Buckets.Length
+    for b in t.Buckets do
+        W.writeString w b.Name
+        W.writeFloat w b.Ms
+        writeInt64 w b.Count
+        writeInt64 w b.Bytes
+let readTiming (r: W.Reader) : Timing =
+    let received = readInt64 r
+    let started = readInt64 r
+    let encoded = readInt64 r
+    let count = W.readInt r
+    if count < 0 || count > 1024 then raise (InvalidDataException("Invalid timing bucket count"))
+    let buckets =
+        [ for _ in 1 .. count ->
+            let name = W.readString r
+            let elapsed = W.readFloat r
+            let n = readInt64 r
+            let bytes = readInt64 r
+            ({ Name = name; Ms = elapsed; Count = n; Bytes = bytes }: App.EngineAttribution.Bucket) ]
+    { Received = received; Started = started; Encoded = encoded; Buckets = buckets }
 let readSnapshot (r: W.Reader) =
     let result = readBytes r
     let count = W.readInt r
@@ -117,7 +152,8 @@ let readSnapshot (r: W.Reader) =
     let console = readStrings r
     let network = readNetwork r
     let stats = { ManagedAllocatedBytes = readInt64 r; MinorCollections = readInt64 r; FullCollections = readInt64 r }
+    let timing = readTiming r
     if delay < -1 || stats.ManagedAllocatedBytes < 0L || stats.MinorCollections < 0L || stats.FullCollections < 0L then
         raise (InvalidDataException("Invalid document timing or counters"))
     { Result = result; Commands = commands; Refresh = refresh; NextWakeDelayMs = delay
-      HasPendingWork = pending; Console = console; Network = network; Stats = stats }
+      HasPendingWork = pending; Console = console; Network = network; Stats = stats; Timing = timing }

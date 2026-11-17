@@ -1199,3 +1199,114 @@ filesystem/network authority, native-service validation and global resource quot
 separate requirements. No full-suite or default-engine readiness claim follows from this
 focused verification.
 
+
+### Contained cost attribution (2026-11-17)
+
+Attribution only; nothing was optimized. `--engine-interactive-measure` now splits every
+sample's elapsed time into buckets (`app/src/EngineAttribution.fs`) and prints a per-category
+table after the phase distributions. The buckets are Stopwatch intervals. They are always on and
+cheap: a timestamp pair per interval, plus four local host-query marks per VM frame. Parent and
+worker timestamps compare directly because Stopwatch reads CLOCK_MONOTONIC on Linux. The worker
+returns its timing record after the existing snapshot (`EngineDocumentProtocol.Timing`); no new
+channel was added. VM-internal marks are a host query, tag 200, that `EngineVmHost.query` answers
+in the child without a round trip: `engine/vm/VmEntry.fs` marks entry, after resources, after
+layout, after paint, after serialization, and for input after layout and after dispatch. Groups:
+
+1. worker execution, excluding native round trips (`worker.*`);
+2. child-measured native-service round trips, by operation (`native.*`);
+3. transport: request and response framing, pipe and handoffs (`transport.*`);
+4. parent/UI: coordinator handoffs, decoding, driver actions, harness polling
+   (`coord.* parent.* ui.* harness.*`);
+5. for the .NET leg, in-process style/layout, paint, translate and JS (`dotnet.*`).
+
+Groups 1-5 plus `unaccounted` sum to each sample's elapsed time. `detail.*` rows are nested and
+not summed. Neither leg rasterizes inside the timed region: the framebuffer checkpoint is
+computed outside it. "Raster" is therefore zero for both legs, and display-list translation is
+reported as `dotnet.translate` and `detail.ui.translate`.
+
+Final build, two runs (medians in ms, run 6 / run 7). All 83 checkpoints match in every run:
+
+| Bucket | Relayout VM | Relayout .NET | Input VM | Input .NET | Cached repaint VM | Cached repaint .NET |
+|---|---:|---:|---:|---:|---:|---:|
+| 1 worker execution | 17.12 / 12.63 | – | 22.79 / 20.51 | – | 6.83 / 5.01 | – |
+| ...VM entry (per call) | 3.93 / 3.14 | – | 11.03 / 8.83 (3 calls) | – | 4.29 / 2.98 | – |
+| ...style + layout (excl. native) | 8.08 / 6.78 | 5.98 / 5.21 | 6.43 / 5.70 (2 frames) | 4.01 / 4.13 | 0.02 / 0.01 | – |
+| ...paint (excl. native) | 1.40 / 1.09 | 0.41 / 0.36 | 2.63 / 2.61 (2 frames) | 0.42 / 0.37 | 1.37 / 1.10 | 0.37 / 0.33 |
+| ...serialize + commit | 0.22 / 0.18 | 0.02 / 0.01 (translate) | 0.42 / 0.38 | 0.02 / 0.01 | 0.25 / 0.16 | 0.01 / 0.01 |
+| ...input dispatch (JS) | – | – | 0.32 / 0.30 | JS 0.81 / 0.67 (mean) | – | – |
+| ...host-query marshal | 0.89 / 0.67 | – | 0.96 / 0.96 | – | 0.36 / 0.26 | – |
+| 2 native round trips | 13.47 / 11.92 (56 calls) | – | 14.88 / 12.57 (~70 calls) | – | 5.36 / 3.82 (22 calls) | – |
+| ...of which measure-text | 9.43 / 8.06 (39.7 calls) | – | 8.03 / 7.77 (41.6) | – | 2.93 / 2.03 (10.1) | – |
+| ...parent handler time | 2.05 / 1.53 | – | 2.19 / 2.04 | – | 0.84 / 0.59 | – |
+| 3 transport | 0.34 / 0.27 | – | 1.01 / 1.04 | – | 0.25 / 0.26 | – |
+| 4 parent/UI | 3.66 / 3.80 | – | 5.20 / 5.61 | – | 4.01 / 3.89 | – |
+| ...driver hops (Sleep(1) polling) | 3.60 / 3.55 (4 hops) | – | 4.47 / 4.90 (6 hops) | – | 3.43 / 3.72 (4 hops) | – |
+| 5 .NET in-process engine | – | 6.49 / 5.59 | – | 5.92 / 5.56 | – | 0.39 / 0.34 |
+| unaccounted | 0.19 / 0.17 | 0.00 / 0.00 | 0.31 / 0.28 | 0.02 / 0.02 | 0.20 / 0.15 | 0.00 / 0.00 |
+| elapsed | 34.63 / 27.87 | 6.49 / 5.60 | 44.64 / 40.65 | 6.15 / 5.57 | 16.29 / 14.29 | 0.39 / 0.34 |
+
+Sub-rows are bucket medians; they need not sum exactly to their group's median.
+"Driver hops" is `coord.driver-wait` + `coord.completion-wait` + `coord.frame-completion-wait`.
+Transport carries about 3 KB per frame response and 81 bytes per frame request. Input payloads
+are of a similar size.
+
+Dominant buckets: relayout is worker execution (about 45-50%), with native round trips close
+behind (about 38-43%). Input is worker execution (about 50%): three VM calls and two full frames
+per input. Cached repaint is split between worker (VM entry plus a full repaint), native (22 text
+queries during paint) and parent/UI (driver polling hops). .NET only repaints its cached layout
+there (0.35 ms).
+
+Open (one sample): the VM takes 3.0-3.2 s. The document worker's start, from spawn through
+image load to ready (`parent.worker-start`), takes 1.87-1.97 s. The parent's `configureVm`
+image validation takes 0.48-0.50 s. Worker execution takes 0.30-0.40 s (script turns 0.15-0.17 s)
+and native round trips 0.23-0.25 s (63 measure-text 0.13-0.14 s, font face 0.04 s); about 50 ms
+is unaccounted. .NET open takes 1.94-1.96 s: style/layout 0.35-0.36 s, and 1.54 s unaccounted, of
+which `loadDocumentContent` (parse and script, not split; `detail.load-document`) is 1.07-1.11 s.
+
+Run-to-run noise over six runs with the final accounting (runs 2-7; runs 6 and 7 add the
+VM-entry mark). VM medians: relayout 27.9-34.6, input 39.2-44.8, cached repaint 13.6-17.2.
+.NET medians: relayout 5.6-6.5, input 4.9-6.4, cached repaint 0.34-0.39. VM relayout groups:
+worker 12.6-17.1, native 10.3-13.5, parent/UI 3.7-4.0, transport 0.26-0.34. The p95 values vary
+much more: VM relayout p95 ranges from 36 to 58.
+
+Causes the evidence points at (not fixed; each a hypothesis to test before optimizing):
+- VM entry costs 3-4 ms per VM call, before the VM's first statement (`worker.vm.entry`; the
+  earlier "resources" segment was entirely this, since `refreshResources` itself takes 0.04 ms).
+  `Compile.runWithHeapNamedCore` starts a fresh thread with a 256 MiB stack for every call
+  (js/Compile/Compile.fs, `jitExecutionThreadStackSize` and the `Thread` in
+  `runWithHeapNamedCore`). That is the likely bulk; the segment also contains session install
+  and context resets and was not split further.
+- Text metrics are per-call cross-process round trips. About 56 queries per relayout (40
+  measure-text) and 22 per unchanged repaint are forwarded to the parent. The parent's handler
+  time is about 0.04 ms per call, against about 0.2 ms per round trip, so about 80% of the native
+  bucket is IPC and thread wakeups (the parent's Task.Run dispatch is about 0.008 ms per call).
+  The same strings are measured again every frame.
+- The measurement driver's `waitFor` polls with `Thread.Sleep(1)`. Each driver hop costs about
+  1 ms: about 3.6 ms per relayout or repaint and about 4.5-5 ms per input. This is harness
+  latency; the headed driver is woken by `WakeDriver` instead, and was not measured.
+- `sendVmInputWith` runs `readyVmView`, which requests a full frame, before every input. The
+  frame after the input makes two frames per input, and the three VM calls carry three VM entries.
+- Framing and pipe time is not a cost (under 0.35 ms per relayout).
+- Inference, not measured: the earlier in-process VM relayout (11.6 ms) is about the VM's
+  entry + layout + paint here. Containment's increase is about the native round trips (10-13 ms)
+  plus the coordinator/driver hops (about 4 ms).
+
+Not measured: VM heap allocation per bucket. Per-segment managed allocation inside a VM call is
+meaningless because the marks run on that call's JIT thread. `detail.worker.request-thread-alloc`
+counts the worker request thread only. Also not measured: the split of VM entry (thread start
+against context setup), VM style against layout, and .NET `loadDocumentContent` (parse against
+script). Instrumentation overhead was not measured against an uninstrumented build. Local
+host-query marshalling is 12 µs per query, so four marks per frame are an estimated 0.05 ms.
+
+Builds and checks, serial through heavy.sh. Engine image builds use
+`-p:EngineSnapshot=true -m:1`. One passed at 2 GiB; one was OOM-killed at 2 GiB during codegen;
+the rest passed at 3 GiB. Measurements ran at 3 GiB. `--test` gives sim 328/328, chrome 58/58,
+dom-fixture 9/13, storage 44/44 and jsruntime 438/441. These are identical to master 4cff1f89
+built and run in the same worktree: the same four fixture and three IC-counter failures. The
+CLAUDE.md baseline numbers are stale.
+
+Evidence (report, plus per-engine JSON with buckets per sample, in each directory):
+`/tmp/claude-1000/vm-attrib-6/interactive-panel-c064f2eef6e5443da461e0afcf18221d.report.txt`,
+`/tmp/claude-1000/vm-attrib-7/interactive-panel-024caf9be51943b4972b3b21ff099cc6.report.txt`;
+earlier runs `/tmp/claude-1000/vm-attrib-{2,3,4,5}/`. Run 1 predates the queue-overlap fix and
+is superseded.

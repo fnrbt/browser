@@ -315,18 +315,22 @@ type Document private (initialUrl: string, initialWidth: float, initialHeight: f
         let bytes = ResizeArray<byte>()
         let writer: Browser.VmWire.Writer = { Byte = fun value -> bytes.Add(byte value) }
         writeRequest writer
+        App.EngineAttribution.Child.mark (App.EngineAttribution.Child.VmEntry + (if bytes.Count > 0 then int bytes.[0] else 0))
         App.EngineVmHost.withSession owner.Session (fun () ->
             Browser.SharedMemory.setEngineInput (bytes.ToArray())
             let chain =
                 try Js.Compile.Compile.runWithHeapNamedWithoutCheckpoint documentDispatchLabel thunk
                 finally Browser.SharedMemory.setEngineInput [||]
+            App.EngineAttribution.Child.mark App.EngineAttribution.Child.VmReturned
             if chain <= 0L || chain > int64 Int32.MaxValue then
                 failwithf "VM document entry returned invalid chain %d" chain
             try
                 match Browser.SharedMemory.readImmutableBufferChain (int chain) with
                 | Some response -> response
                 | None -> failwithf "VM document response chain %d disappeared" chain
-            finally Browser.SharedMemory.releaseImmutableBufferChain (int chain) |> ignore)
+            finally
+                Browser.SharedMemory.releaseImmutableBufferChain (int chain) |> ignore
+                App.EngineAttribution.Child.mark App.EngineAttribution.Child.VmChainRead)
 
     member private _.Session = session
 

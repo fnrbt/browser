@@ -1719,6 +1719,7 @@ let private paintExistingLayout (state: BrowserState) (height: int) =
     | None, None, Some layoutBox ->
         tab.ContentRepaintDirty <- false
         try
+            let attributionStart = App.EngineAttribution.now ()
             let traceBrowseTiming = System.Environment.GetEnvironmentVariable("BROWSER_TRACE_BROWSE_TIMING") = "1"
             let sw = if traceBrowseTiming then Some (System.Diagnostics.Stopwatch.StartNew()) else None
             let logStage stage =
@@ -1736,10 +1737,15 @@ let private paintExistingLayout (state: BrowserState) (height: int) =
             let overrides = Browser.TransitionService.buildStyleOverrides tab.ActiveAnimations tab.ActiveTransitions now
             Browser.RenderService.setStyleOverrides overrides
             updatePaintInputs state tab height
+            let paintStart = App.EngineAttribution.now ()
+            App.EngineAttribution.parent.Interval("dotnet.repaint-prep", attributionStart, paintStart)
             let ops = Browser.RenderService.paint paintBox
+            let paintEnd = App.EngineAttribution.now ()
+            App.EngineAttribution.parent.Interval("dotnet.paint", paintStart, paintEnd)
             if measurementInputs.IsSome then measurementOps <- Some ops
             logStage "paint"
             tab.ContentCmds <- Browser.RenderService.translate ops
+            App.EngineAttribution.parent.Interval("dotnet.translate", paintEnd, App.EngineAttribution.now ())
             tab.LastFixedBackgroundScrollX <- tab.ContentScrollX.Peek()
             tab.LastFixedBackgroundScrollY <- tab.ContentScrollY.Peek()
             logStage "translate"
@@ -1757,7 +1763,7 @@ let private commitVmFrame (state: BrowserState) (tab: TabState) generation
         tab.VmWakeAt <- Int64.MaxValue
         if measurementInputs.IsSome then measurementOps <- Some frame.Ops
         tab.VmView <- Some (width, height, zoom, scrollX, scrollY)
-        tab.ContentCmds <- Browser.RenderService.translate frame.Ops
+        tab.ContentCmds <- App.EngineAttribution.time "detail.ui.translate" (fun () -> Browser.RenderService.translate frame.Ops)
         tab.ContentHeight <- max (float height / zoom) frame.ContentHeight
         tab.ContentWidth <- max (float width / zoom) frame.ContentWidth
         tab.VmBackground <- { R = frame.Background.R; G = frame.Background.G
@@ -1801,7 +1807,9 @@ let private readyVmView (state: BrowserState) (tab: TabState)
             do! session.PumpAsync()
             do! owner.OnDriverAsync(fun () ->
                 if tab.VmGeneration = generation then processVmWindowCommands state tab session)
+            let delayed = App.EngineAttribution.now ()
             do! System.Threading.Tasks.Task.Delay(5)
+            App.EngineAttribution.parent.Interval("coord.ready-poll-delay", delayed, App.EngineAttribution.now ())
 }
 
 /// Re-layout and re-paint content
@@ -1825,6 +1833,7 @@ let private updateContent (state: BrowserState) (width: int) (height: int) =
         tab.ContentDirty <- false
         tab.ContentRepaintDirty <- false
         try
+            let attributionStart = App.EngineAttribution.now ()
             let traceBrowseTiming = System.Environment.GetEnvironmentVariable("BROWSER_TRACE_BROWSE_TIMING") = "1"
             let sw = if traceBrowseTiming then Some (System.Diagnostics.Stopwatch.StartNew()) else None
             let logStage stage =
@@ -1853,6 +1862,8 @@ let private updateContent (state: BrowserState) (width: int) (height: int) =
             let (layoutBox, newCache, _, _) =
                 Browser.LayoutService.layoutRootOptimized
                     domRoot layoutWidth (float height) tab.Stylesheet ctx tab.LayoutCache stats
+            let layoutEnd = App.EngineAttribution.now ()
+            App.EngineAttribution.parent.Interval("dotnet.style-layout", attributionStart, layoutEnd)
             logStage "layout"
             tab.LayoutRoot <- Some layoutBox
             tab.LayoutCache <- newCache
@@ -1895,10 +1906,15 @@ let private updateContent (state: BrowserState) (width: int) (height: int) =
 
             Browser.SelectionService.setDomRoot domRoot
             updatePaintInputs state tab height
+            let paintStart = App.EngineAttribution.now ()
+            App.EngineAttribution.parent.Interval("dotnet.post-layout", layoutEnd, paintStart)
             let ops = Browser.RenderService.paint paintBox
+            let paintEnd = App.EngineAttribution.now ()
+            App.EngineAttribution.parent.Interval("dotnet.paint", paintStart, paintEnd)
             if measurementInputs.IsSome then measurementOps <- Some ops
             logStage "paint"
             tab.ContentCmds <- Browser.RenderService.translate ops
+            App.EngineAttribution.parent.Interval("dotnet.translate", paintEnd, App.EngineAttribution.now ())
             tab.LastFixedBackgroundScrollX <- tab.ContentScrollX.Peek()
             tab.LastFixedBackgroundScrollY <- tab.ContentScrollY.Peek()
             logStage "translate"
@@ -2029,7 +2045,9 @@ let private ensureVmFrameAsync (state: BrowserState) width height : System.Threa
                 return ()
             }), ignore)
             pending.ContinueWith(Action<System.Threading.Tasks.Task<unit>>(fun finished ->
+                let posted = App.EngineAttribution.now ()
                 state.DriverCompletions.Enqueue(fun () ->
+                    App.EngineAttribution.parent.Interval("coord.frame-completion-wait", posted, App.EngineAttribution.now ())
                     if not (obj.ReferenceEquals(tab, getActiveTab state)) || generation <> tab.VmGeneration then
                         attempt state.Width (vmViewportHeight state)
                     elif finished.IsCanceled then
@@ -2132,23 +2150,26 @@ let private dispatchClickToJs (state: BrowserState) (targetNode: Browser.Mutable
     match tab.PageJsBridge with
     | None -> None
     | Some bridge ->
-        BrowserDomBridge.dispatchClickToJs bridge targetNode x y (fun () -> markBridgeMutation state)
+        App.EngineAttribution.time "dotnet.js" (fun () ->
+            BrowserDomBridge.dispatchClickToJs bridge targetNode x y (fun () -> markBridgeMutation state))
 
 let private dispatchKeyToJs (state: BrowserState) (eventType: string) (key: string) (ctrlDown: bool) (shiftDown: bool) : bool option =
     let tab = getActiveTab state
     match tab.PageJsBridge with
     | None -> None
     | Some _ ->
-        BrowserDomBridge.dispatchKeyToJs eventType key ctrlDown shiftDown (fun () ->
-            tab.ContentDirty <- true)
+        App.EngineAttribution.time "dotnet.js" (fun () ->
+            BrowserDomBridge.dispatchKeyToJs eventType key ctrlDown shiftDown (fun () ->
+                tab.ContentDirty <- true))
 
 let private dispatchSimpleEventToJs (state: BrowserState) (targetNode: Browser.MutableDom.DomNode) (eventType: string) =
     let tab = getActiveTab state
     match tab.PageJsBridge with
     | None -> ()
     | Some bridge ->
-        ignore (BrowserDomBridge.dispatchHostEventToJs bridge targetNode eventType true false (fun () ->
-            tab.ContentDirty <- true))
+        App.EngineAttribution.time "dotnet.js" (fun () ->
+            ignore (BrowserDomBridge.dispatchHostEventToJs bridge targetNode eventType true false (fun () ->
+                tab.ContentDirty <- true)))
 
 let private isTextInput (nodeId: Browser.MutableDom.NodeId) : bool =
     match Browser.InteractiveService.getNodeById nodeId with
@@ -3830,6 +3851,9 @@ let runInteractiveMeasurement (engine: string) (scenario: App.EngineMeasurement.
                 failwithf "Parser resource disappeared: %s" url
     let waitFor (browser: BrowserState) (work: Threading.Tasks.Task) =
         let elapsed = Diagnostics.Stopwatch.StartNew()
+        let completedAt = ref 0L
+        work.ContinueWith((fun (_: Threading.Tasks.Task) -> completedAt.Value <- App.EngineAttribution.now ()),
+                          Threading.Tasks.TaskContinuationOptions.ExecuteSynchronously) |> ignore
         while not work.IsCompleted do
             completeParserResources()
             drainVmCompletions browser
@@ -3838,7 +3862,11 @@ let runInteractiveMeasurement (engine: string) (scenario: App.EngineMeasurement.
                 raise (TimeoutException("Interactive document operation did not complete"))
             if not work.IsCompleted then Threading.Thread.Sleep(1)
         work.GetAwaiter().GetResult()
-        drainVmCompletions browser
+        // Time from the awaited task's completion until this polling loop noticed it (Sleep(1) granularity).
+        let noticed = App.EngineAttribution.now ()
+        if completedAt.Value <> 0L && completedAt.Value < noticed then
+            App.EngineAttribution.parent.Interval("harness.poll-latency", completedAt.Value, noticed)
+        App.EngineAttribution.time "detail.harness.final-drain" (fun () -> drainVmCompletions browser)
     let renderDirty (browser: BrowserState) =
         let tab = getActiveTab browser
         if tab.VmDocument.IsSome then
@@ -3851,9 +3879,12 @@ let runInteractiveMeasurement (engine: string) (scenario: App.EngineMeasurement.
         if tab.VmDocument.IsSome then pumpVmAsync browser |> waitFor browser
         else
             App.EngineVm.activateDotNetWorld()
-            let asyncChanged = BrowserDomBridge.sweepAsyncToRing()
-            BrowserDomBridge.runTick()
-            BrowserDomBridge.flushAndCollectConsole() |> ignore
+            let asyncChanged =
+                App.EngineAttribution.time "dotnet.js" (fun () ->
+                    let changed = BrowserDomBridge.sweepAsyncToRing()
+                    BrowserDomBridge.runTick()
+                    BrowserDomBridge.flushAndCollectConsole() |> ignore
+                    changed)
             let mutated = consumeBridgeMutationDirty tab
             let messages = processBridgeMessages tab
             if asyncChanged || mutated || messages then tab.ContentDirty <- true
@@ -3902,11 +3933,13 @@ let runInteractiveMeasurement (engine: string) (scenario: App.EngineMeasurement.
             | None -> 0L, 0L, 0L
         else 0L, Js.Runtime.Builtins.gcMinorCount(), Js.Runtime.Builtins.gcFullCount()
     let measure phase work =
+        App.EngineAttribution.parent.Take() |> ignore
         let allocated = GC.GetTotalAllocatedBytes(true)
         let childAllocated, minor, full = counters()
         let start = Diagnostics.Stopwatch.GetTimestamp()
         work()
         let elapsed = float (Diagnostics.Stopwatch.GetTimestamp() - start) * 1000.0 / float Diagnostics.Stopwatch.Frequency
+        let buckets = App.EngineAttribution.parent.Take()
         let allocatedDelta = GC.GetTotalAllocatedBytes(true) - allocated
         let childAfter, minorAfter, fullAfter = counters()
         checkResourceErrors()
@@ -3915,6 +3948,7 @@ let runInteractiveMeasurement (engine: string) (scenario: App.EngineMeasurement.
                       ParentManagedAllocatedBytes = allocatedDelta
                       ChildManagedAllocatedBytes = childAfter - childAllocated
                       MinorCollections = minorAfter - minor; FullCollections = fullAfter - full
+                      Buckets = buckets
                       Checkpoint = frame })
     measurementInputs <- Some inputs
     measurementOps <- None
@@ -3923,7 +3957,8 @@ let runInteractiveMeasurement (engine: string) (scenario: App.EngineMeasurement.
     Browser.ImageLoader.setReplayBytes (Some (fun url -> (recordedResource url).Bytes))
     try
         measure "open-to-first-frame" (fun () ->
-            if engine = "vm" && not App.EngineVm.isRequested then App.EngineVm.configureVm()
+            if engine = "vm" && not App.EngineVm.isRequested then
+                App.EngineAttribution.time "parent.configure-vm" App.EngineVm.configureVm
             let browser = createBrowserState scenario.Width scenario.Height
             state <- Some browser
             browser.Callbacks <- makeChromeCallbacks browser
@@ -3933,7 +3968,9 @@ let runInteractiveMeasurement (engine: string) (scenario: App.EngineMeasurement.
             let sim = App.Sim.SimWindow.SimWindow(scenario.Width, scenario.Height)
             window <- Some (sim :> IWindow)
             updateChromeState browser scenario.Url scenario.Html
-            loadDocumentContent browser scenario.Url scenario.Html
+            // Nested: for .NET it contains script execution and may contain layout; for the VM it
+            // overlaps the worker start. Reported as detail only.
+            App.EngineAttribution.time "detail.load-document" (fun () -> loadDocumentContent browser scenario.Url scenario.Html)
             match tab.VmDocument with
             | Some _ -> renderDirty browser
             | None ->

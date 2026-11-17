@@ -47,7 +47,7 @@ let run (pipeName: string) (sessionText: string) : int =
         pipe.Connect(30000)
         use connection = new Connection(pipe, sessionId)
         use lifetime = new CancellationTokenSource()
-        use requests = new BlockingCollection<Message>(1)
+        use requests = new BlockingCollection<Message * int64>(1)
         let gate = obj()
         let mutable pending: (int64 * TaskCompletionSource<Message>) option = None
         let mutable nativeId = 0L
@@ -70,12 +70,13 @@ let run (pipeName: string) (sessionText: string) : int =
                     | Some message ->
                         match message.Kind with
                         | MessageKind.Request ->
+                            let received = App.EngineAttribution.now ()
                             lock gate (fun () ->
                                 if busy || message.RequestId <> expectedId then raise (InvalidDataException("Unexpected document request ID"))
                                 if expectedId = Int64.MaxValue then raise (InvalidDataException("Document request IDs exhausted"))
                                 expectedId <- expectedId + 1L
                                 busy <- true
-                                if not (requests.TryAdd message) then raise (InvalidDataException("Document request queue full")))
+                                if not (requests.TryAdd((message, received))) then raise (InvalidDataException("Document request queue full")))
                         | MessageKind.NativeResponse | MessageKind.Failure ->
                             let promise = lock gate (fun () ->
                                 match pending with
@@ -94,11 +95,14 @@ let run (pipeName: string) (sessionText: string) : int =
                 let promise = TaskCompletionSource<Message>(TaskCreationOptions.RunContinuationsAsynchronously)
                 pending <- Some (nativeId, promise)
                 nativeId, promise)
+            let started = App.EngineAttribution.now ()
             connection.SendAsync({ Kind = MessageKind.NativeRequest; RequestId = id; Payload = bytes }, lifetime.Token).GetAwaiter().GetResult()
             let response = promise.Task.GetAwaiter().GetResult()
+            App.EngineAttribution.Child.recordNative bytes started (App.EngineAttribution.now ()) response.Payload.Length
             match response.Kind with
             | MessageKind.NativeResponse -> response.Payload
             | _ -> raise (IOException("Native request failed: " + Encoding.UTF8.GetString(response.Payload)))
+        App.EngineAttribution.Child.enabled <- true
         Environment.SetEnvironmentVariable("JS_SNAPSHOT_REQUIRED", "1")
         use native = new App.EngineNativeClient.Session(invoke)
         Browser.EngineHost.install()
@@ -116,9 +120,13 @@ let run (pipeName: string) (sessionText: string) : int =
         let bounded (s: string) = if s.Length > 1024 then s.Substring(0, 1024) else s
         let mutable running = true
         while running do
-            let message = requests.Take(lifetime.Token)
+            let message, received = requests.Take(lifetime.Token)
             try
+                App.EngineAttribution.Child.reset ()
+                let started = App.EngineAttribution.now ()
+                App.EngineAttribution.Child.mark App.EngineAttribution.Child.RequestStart
                 let operation = parse message.Payload
+                App.EngineAttribution.Child.mark App.EngineAttribution.Child.RequestParsed
                 let result =
                     match operation with
                     | Open (url, html, width, height, scale, clock) ->
@@ -145,6 +153,7 @@ let run (pipeName: string) (sessionText: string) : int =
                                 [ sprintf "[browse-async] native=%s" (App.BrowserDomBridge.pendingWorkSummary())
                                   sprintf "[browse-microtasks] head=0x%X tail=0x%X" head tail ])
                     | Close -> (requireDocument()).Dispose(); [||]
+                App.EngineAttribution.Child.mark App.EngineAttribution.Child.RequestExecuted
                 let current = document
                 let commands = current |> Option.map (fun d -> d.TakeWindowCommands()) |> Option.defaultValue []
                 if commands.Length > 4096 then invalidOp "Too many window commands"
@@ -158,8 +167,14 @@ let run (pipeName: string) (sessionText: string) : int =
                     networkEntries
                     |> List.map (fun n -> { n with Url = bounded n.Url; Method = bounded n.Method })
                 let stats: P.Stats = { ManagedAllocatedBytes = GC.GetTotalAllocatedBytes(false); MinorCollections = Js.Runtime.Builtins.gcMinorCount(); FullCollections = Js.Runtime.Builtins.gcFullCount() }
-                let snapshot: P.Snapshot = { Result = result; Commands = commands; Refresh = refresh; NextWakeDelayMs = delay; HasPendingWork = pendingWork; Console = console; Network = network; Stats = stats }
-                let payload = P.encode (fun w -> P.writeSnapshot w snapshot)
+                App.EngineAttribution.Child.mark App.EngineAttribution.Child.RequestCollected
+                let snapshot: P.Snapshot = { Result = result; Commands = commands; Refresh = refresh; NextWakeDelayMs = delay; HasPendingWork = pendingWork; Console = console; Network = network; Stats = stats; Timing = P.noTiming }
+                let body = P.encode (fun w -> P.writeSnapshot w snapshot)
+                App.EngineAttribution.Child.mark App.EngineAttribution.Child.RequestEncoded
+                let timing: P.Timing =
+                    { Received = received; Started = started; Encoded = App.EngineAttribution.now ()
+                      Buckets = App.EngineAttribution.Child.take () |> Array.toList }
+                let payload = Array.append body (P.encode (fun w -> P.writeTiming w timing))
                 lock gate (fun () -> busy <- false)
                 connection.SendAsync({ Kind = MessageKind.Response; RequestId = message.RequestId; Payload = payload }, lifetime.Token).GetAwaiter().GetResult()
                 if operation = Close then running <- false

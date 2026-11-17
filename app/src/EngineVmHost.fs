@@ -406,6 +406,8 @@ let executeQuery (owner: Session) (bytes: byte[]) : QueryResponse =
     { Payload = response.ToArray(); Body = body }
 
 let private query (requestChain: int) : int =
+    let started = App.EngineAttribution.now ()
+    let nativeBefore = App.EngineAttribution.Child.nativeMsSoFar ()
     let bytes =
         try
             match Buffers.readImmutableBufferChain requestChain with
@@ -414,9 +416,16 @@ let private query (requestChain: int) : int =
         finally Buffers.releaseImmutableBufferChain requestChain |> ignore
     let owner = session()
     let response =
-        match owner.Query with
-        | Some remote -> remote bytes
-        | None -> executeQuery owner bytes
+        if bytes.Length = 2 && bytes.[0] = App.EngineAttribution.Child.MarkQueryTag then
+            // A timing mark from the VM engine (engine/vm/VmEntry.fs); answered locally.
+            App.EngineAttribution.Child.mark (int bytes.[1])
+            { Payload = [| 9uy |]; Body = None }
+        else
+            match owner.Query with
+            | Some remote ->
+                App.EngineAttribution.Child.pendingQueryTag <- (if bytes.Length > 0 then int bytes.[0] else 0)
+                remote bytes
+            | None -> executeQuery owner bytes
     let bodyChain =
         match response.Body with
         | None -> 0
@@ -427,10 +436,14 @@ let private query (requestChain: int) : int =
             for shift in 0 .. 3 do
                 response.Payload.[shift + 1] <- byte ((chain >>> (shift * 8)) &&& 255)
             chain
-    try makeChain response.Payload
-    with _ ->
-        if bodyChain > 0 then Buffers.releaseImmutableBufferChain bodyChain |> ignore
-        reraise()
+    try
+        try makeChain response.Payload
+        with _ ->
+            if bodyChain > 0 then Buffers.releaseImmutableBufferChain bodyChain |> ignore
+            reraise()
+    finally
+        let nativeDuring = App.EngineAttribution.Child.nativeMsSoFar () - nativeBefore
+        App.EngineAttribution.Child.recordHostLocal (App.EngineAttribution.ms started (App.EngineAttribution.now ()) - nativeDuring)
 
 let install () =
     let jit = Js.Program.ensureJitInitialized()
