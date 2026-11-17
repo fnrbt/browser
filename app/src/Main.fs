@@ -231,6 +231,101 @@ let private runInteractiveParent outputDir =
         eprintfn "Interactive measurement failed (correctness or worker failure): %O" ex
         1
 
+/// Memory of one process from /proc/<pid>/smaps (kB): the whole process, the
+/// executable mappings of snapshot files (the shared code image), and the
+/// executable memfd JIT segments (private code; all of the code when the image
+/// is not shared).
+type private SmapsTotals =
+    { Rss: int64; Pss: int64; Private: int64
+      ImageMappings: int; ImageSize: int64; ImageRss: int64; ImagePss: int64; ImageSharedClean: int64; ImagePrivate: int64
+      JitRss: int64; JitPss: int64 }
+
+let private readSmaps (pid: int) : SmapsTotals =
+    let lines = System.IO.File.ReadAllLines(sprintf "/proc/%d/smaps" pid)
+    let mutable t =
+        { Rss = 0L; Pss = 0L; Private = 0L; ImageMappings = 0; ImageSize = 0L; ImageRss = 0L; ImagePss = 0L
+          ImageSharedClean = 0L; ImagePrivate = 0L; JitRss = 0L; JitPss = 0L }
+    let mutable kind = 0 // 0 other, 1 snapshot image, 2 JIT memfd
+    for line in lines do
+        let parts = line.Split([| ' ' |], System.StringSplitOptions.RemoveEmptyEntries)
+        if parts.Length >= 5 && parts.[0].Contains("-") && not (parts.[0].EndsWith(":")) then
+            let perms = parts.[1]
+            let path = if parts.Length >= 6 then System.String.Join(" ", parts.[5..]) else ""
+            kind <-
+                if perms.Contains("x") && path.EndsWith(".snap") then 1
+                elif perms.Contains("x") && path.StartsWith("/memfd:jit") then 2
+                else 0
+            if kind = 1 then t <- { t with ImageMappings = t.ImageMappings + 1 }
+        elif parts.Length >= 2 && parts.[0].EndsWith(":") then
+            let v = match System.Int64.TryParse parts.[1] with | true, v -> v | _ -> 0L
+            match parts.[0] with
+            | "Rss:" ->
+                t <- { t with Rss = t.Rss + v }
+                if kind = 1 then t <- { t with ImageRss = t.ImageRss + v }
+                if kind = 2 then t <- { t with JitRss = t.JitRss + v }
+            | "Pss:" ->
+                t <- { t with Pss = t.Pss + v }
+                if kind = 1 then t <- { t with ImagePss = t.ImagePss + v }
+                if kind = 2 then t <- { t with JitPss = t.JitPss + v }
+            | "Private_Clean:" | "Private_Dirty:" ->
+                t <- { t with Private = t.Private + v }
+                if kind = 1 then t <- { t with ImagePrivate = t.ImagePrivate + v }
+            | "Shared_Clean:" -> if kind = 1 then t <- { t with ImageSharedClean = t.ImageSharedClean + v }
+            | "Size:" -> if kind = 1 then t <- { t with ImageSize = t.ImageSize + v }
+            | _ -> ()
+    t
+
+/// Start N VM document workers at once (each opens and paints a small document),
+/// then report each worker's memory from /proc/<pid>/smaps, for every N given.
+let private runWorkerSharingMeasure (counts: int list) =
+    let html = """<!doctype html><html><head><title>sharing</title></head><body style="margin:0">
+        <p id="p">code sharing</p><script>document.getElementById('p').textContent='painted';</script></body></html>"""
+    let await (work: System.Threading.Tasks.Task<'T>) = work.WaitAsync(System.TimeSpan.FromSeconds 120.0).GetAwaiter().GetResult()
+    printfn "shared image: JS_SHARED_CODE_IMAGE=%s" (match System.Environment.GetEnvironmentVariable "JS_SHARED_CODE_IMAGE" with | null -> "(unset)" | v -> v)
+    // Bare worker start-to-ready (spawn, runtime and snapshot load, readiness message), five times.
+    let readyTimes =
+        [ for _ in 1 .. 5 ->
+            let clock = System.Diagnostics.Stopwatch.StartNew()
+            let noNative = fun (_: byte[]) (_: System.Threading.CancellationToken) -> System.Threading.Tasks.Task.FromResult<byte[]>([||])
+            let worker =
+                App.EngineProcessSupervisor.Worker.StartAsync(noNative, System.TimeSpan.FromSeconds 60.0, System.TimeSpan.FromSeconds 60.0)
+                |> await
+            let ms = clock.Elapsed.TotalMilliseconds
+            (worker :> System.IDisposable).Dispose()
+            ms ]
+    printfn "worker start-to-ready (ms): %s" (readyTimes |> List.map (sprintf "%.0f") |> String.concat " ")
+    printfn "%-3s %-8s %9s %9s %9s | %4s %8s %8s %8s %12s %8s | %8s %8s"
+        "N" "pid" "RSS" "PSS" "Private" "maps" "imgSize" "imgRss" "imgPss" "imgShrClean" "imgPriv" "jitRss" "jitPss"
+    for n in counts do
+        // Started one after the other, so each start-to-ready time (spawn, runtime and
+        // snapshot load, readiness message) is measured alone.
+        let started =
+            [ for i in 1 .. n ->
+                let clock = System.Diagnostics.Stopwatch.StartNew()
+                let session =
+                    App.EngineDocumentSession.Session.StartAsync(sprintf "https://example.invalid/share%d" i, html, 400.0, 300.0, 1.0)
+                    |> await
+                session, clock.Elapsed.TotalMilliseconds ]
+        let sessions = started |> List.map fst
+        printfn "%-3d worker start-to-open (spawn, snapshot load, document open; ms): %s" n (started |> List.map (snd >> sprintf "%.0f") |> String.concat " ")
+        try
+            for session in sessions do
+                let frame = session.FrameAsync(400.0, 300.0, 1.0, 0.0, 0.0) |> await
+                if frame.Title <> "sharing" then failwithf "unexpected title %s" frame.Title
+            System.Threading.Thread.Sleep 500
+            let rows = sessions |> List.map (fun session -> session.ProcessId, readSmaps session.ProcessId)
+            for (pid, t) in rows do
+                printfn "%-3d %-8d %9d %9d %9d | %4d %8d %8d %8d %12d %8d | %8d %8d"
+                    n pid t.Rss t.Pss t.Private t.ImageMappings t.ImageSize t.ImageRss t.ImagePss t.ImageSharedClean t.ImagePrivate t.JitRss t.JitPss
+            let avg f = (rows |> List.sumBy (fun (_, t) -> f t)) / int64 rows.Length
+            printfn "%-3d %-8s %9d %9d %9d | %4s %8s %8d %8d %12d %8d | %8d %8d"
+                n "mean" (avg (fun t -> t.Rss)) (avg (fun t -> t.Pss)) (avg (fun t -> t.Private)) "" ""
+                (avg (fun t -> t.ImageRss)) (avg (fun t -> t.ImagePss)) (avg (fun t -> t.ImageSharedClean)) (avg (fun t -> t.ImagePrivate))
+                (avg (fun t -> t.JitRss)) (avg (fun t -> t.JitPss))
+        finally
+            for session in sessions do (session :> System.IDisposable).Dispose()
+    0
+
 [<EntryPoint>]
 let main argv =
     let engineFlags = argv |> Array.filter (fun value -> value.StartsWith("--engine=", System.StringComparison.Ordinal))
@@ -265,6 +360,10 @@ let main argv =
             exit 2
         exit (runInteractiveWorker argv.[1] argv.[2] argv.[3])
     Browser.EngineHost.install ()
+    if argv.Length > 0 && argv.[0] = "--engine-worker-sharing-measure" then
+        // kB from /proc/<pid>/smaps for N concurrent VM document workers, per N given.
+        let counts = if argv.Length > 1 then argv.[1..] |> Array.map int |> Array.toList else [ 1; 2; 4 ]
+        exit (runWorkerSharingMeasure counts)
     if argv.Length > 0 && argv.[0] = "--engine-document-worker-test" then
         if argv.Length <> 1 || vmRequested then
             eprintfn "Usage: browser --engine-document-worker-test"
