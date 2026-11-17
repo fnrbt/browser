@@ -28,23 +28,15 @@ module Native =
     let storeDocumentState<'a> (state: 'a option) : unit = failwith "offline compiler intrinsic"
 
 /// `count` code units (UTF-16, little-endian) of the input chain from code unit `start`, as a
-/// string. Built in pieces: the runtime's arrays hold at most 65534 elements.
+/// string.
 let private inputText (start: int) (count: int) : string =
     let chain = Browser.SharedMemory.EngineInputChainId
-    let pieceSize = 32768
-    let pieces = ResizeArray<string>()
-    let mutable at = start
-    let finish = start + count
-    while at < finish do
-        let n = min pieceSize (finish - at)
-        let units : char[] = Array.zeroCreate n
-        for i in 0 .. n - 1 do
-            let lo = Native.hostBufferByte chain (2 * (at + i))
-            let hi = Native.hostBufferByte chain (2 * (at + i) + 1)
-            units.[i] <- char (lo ||| (hi <<< 8))
-        pieces.Add(System.String(units))
-        at <- at + n
-    String.concat "" pieces
+    let units : char[] = Array.zeroCreate count
+    for i in 0 .. count - 1 do
+        let lo = Native.hostBufferByte chain (2 * (start + i))
+        let hi = Native.hostBufferByte chain (2 * (start + i) + 1)
+        units.[i] <- char (lo ||| (hi <<< 8))
+    System.String(units)
 
 /// The number of code units in the input chain.
 let private inputLength () : int = Native.hostBufferLength Browser.SharedMemory.EngineInputChainId / 2
@@ -245,7 +237,7 @@ module private DocumentRuntime =
             match r.Byte () with
             | 5 ->
                 let n = readInt r
-                if n < 0 || n > 65534 then failwith "Invalid glyph count"
+                if n < 0 then failwith "Invalid glyph count"
                 Array.init n (fun _ ->
                     ({ XOffset = readFloat r; Advance = readFloat r; Cluster = readInt r }: PaintHost.GlyphPosition))
             | 2 -> failwith (failure r)
@@ -257,7 +249,7 @@ module private DocumentRuntime =
             | 2 -> None
             | 6 ->
                 let n = readInt r
-                if n < 0 || n > 65534 then failwith "Invalid shaped glyph count"
+                if n < 0 then failwith "Invalid shaped glyph count"
                 let ids = Array.zeroCreate<uint16> n
                 let positions = Array.zeroCreate<float * float> n
                 for i in 0 .. n - 1 do
