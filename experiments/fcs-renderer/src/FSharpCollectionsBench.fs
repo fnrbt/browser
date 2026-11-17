@@ -361,3 +361,38 @@ let stringOverloadsBench (iterations: int) : int64 =
             for c in text do sum <- mix sum (int64 c)
         sum <- mix sum (int64 (part.ToString()).[0] + int64 ("x-LIGHT-dark(".IndexOf("light-", 1, StringComparison.OrdinalIgnoreCase)))
     sum + int64 d.Count * 1000L
+
+/// Large F# arrays allocated late in a nursery (docs/HEAP-LAYOUTS.md, finding F2): the array
+/// allocators bumped the allocation pointer by up to 256 KB with no limit check, four times the
+/// nursery reserve, so an array that started just below the limit was written past the end of
+/// the nursery. Small allocations of a varying size put the allocation pointer at a different
+/// place before each array; a ring of the last arrays stays live across collections.
+let arrayLargeLateNurseryBench (iterations: int) : int64 =
+    let mutable sum = 0L
+    let ints = Array.create 4 ([||] : int[])
+    let refs = Array.create 4 ([||] : string[])
+    let bytes = Array.create 4 ([||] : byte[])
+    for round in 1 .. iterations do
+        let mutable junk = []
+        for i in 0 .. (round * 37) % 500 do junk <- string i :: junk
+        let n = 60000 + round % 3000
+        let a : int[] = Array.zeroCreate n
+        a.[0] <- round
+        a.[n - 1] <- round * 3
+        let s : string[] = Array.zeroCreate n
+        s.[n - 1] <- string round
+        let b : byte[] = Array.zeroCreate (n + 2000)
+        b.[b.Length - 1] <- byte round
+        let k = round % 4
+        ints.[k] <- a
+        refs.[k] <- s
+        bytes.[k] <- b
+        for j in 0 .. 3 do
+            let x = ints.[j]
+            if x.Length > 0 then sum <- mix sum (int64 x.[0] + int64 x.[x.Length - 1] + int64 x.Length)
+            let y = refs.[j]
+            if y.Length > 0 then sum <- mix sum (int64 y.[y.Length - 1].Length + int64 y.Length)
+            let z = bytes.[j]
+            if z.Length > 0 then sum <- mix sum (int64 z.[z.Length - 1] + int64 z.Length)
+        sum <- mix sum (int64 (List.length junk))
+    sum

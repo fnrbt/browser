@@ -2352,6 +2352,7 @@ let private benchmarkDotnetLayoutComponent componentName iterations =
         | "record-named-domnode" -> Browser.FSharpCollectionsBench.recordNamedDomNodeBench
         | "render-surface" -> Browser.FSharpCollectionsBench.renderSurfaceBench
         | "string-overloads" -> Browser.FSharpCollectionsBench.stringOverloadsBench
+        | "array-large-late-nursery" -> Browser.FSharpCollectionsBench.arrayLargeLateNurseryBench
         | "unicode-char-class" -> Browser.FSharpUnicodeBench.charClassBench
         | "unicode-char-case" -> Browser.FSharpUnicodeBench.charCaseBench
         | "unicode-string-case" -> Browser.FSharpUnicodeBench.stringCaseBench

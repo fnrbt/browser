@@ -200,6 +200,7 @@ render:fontSizeCanonicalBench	fontSizeCanonicalBench	100	render
 render:mediaQueryBench	mediaQueryBench	100	render
 render:imageSourceBench	imageSourceBench	100	render
 string-overloads	stringOverloadsBench	300	collections
+array-large-late-nursery	arrayLargeLateNurseryBench	1000	collections	stress
 render:staticRenderBench	staticRenderBench	3	render
 unicode-char-class	charClassBench	1	unicode
 unicode-char-case	charCaseBench	1	unicode
