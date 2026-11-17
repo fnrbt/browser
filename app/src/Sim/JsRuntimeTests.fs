@@ -68,7 +68,7 @@ let private testFnApplyBadTraceSnapshotTarget () =
 
 let private testSnapshotRelocatesWhenSavedExecBaseOccupied () =
     testNativeString
-        "JIT snapshot reload relocates occupied exec base"
+        "JIT snapshot reload relocates a private copy when its image address is taken"
         (fun () ->
             let tempDir =
                 System.IO.Path.Combine(
@@ -77,18 +77,15 @@ let private testSnapshotRelocatesWhenSavedExecBaseOccupied () =
             try
                 System.IO.Directory.CreateDirectory(tempDir) |> ignore
                 let jit = Js.Program.ensureJitInitialized()
-                let currentBase =
-                    jit.Segments
-                    |> Seq.head
-                    |> fun seg -> int64 seg.ExecPtr
+                let currentBase = jit.CodeRanges |> Array.head |> fst |> int64
                 let snapPath = System.IO.Path.Combine(tempDir, "runtime.snap")
                 Js.Runtime.Snapshot.save snapPath jit |> ignore
                 let loaded = Js.Runtime.Snapshot.load snapPath
-                let loadedBase =
-                    loaded.Jit.Segments
-                    |> Seq.head
-                    |> fun seg -> int64 seg.ExecPtr
-                string (currentBase <> 0L && loadedBase <> 0L && loadedBase <> currentBase)
+                // This process holds the image's addresses, so the load must fall back
+                // to private segments (never a second shared image) and relocate.
+                let loadedBase = loaded.Jit.CodeRanges |> Array.head |> fst |> int64
+                let privateCopy = loaded.Jit.SharedImages.Length = 0
+                string (currentBase <> 0L && loadedBase <> 0L && loadedBase <> currentBase && privateCopy)
             finally
                 try Js.Program.resetEngineForTesting() with _ -> ()
                 try
