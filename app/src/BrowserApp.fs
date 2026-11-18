@@ -1071,84 +1071,24 @@ let private loadContent (state: BrowserState) (baseUrl: string) (html: string) =
 
         let queueFontFaceLoads stylesheet =
             let fontFaces = Browser.StyleService.extractFontFaces stylesheet
-            let candidates =
-                fontFaces
-                |> List.collect (fun ff ->
-                    // CSS @font-face src is a fallback list. We can decode
-                    // OTF/TTF/WOFF/WOFF2 via OpenType.Font.load; EOT (legacy
-                    // Microsoft container) and SVG fonts we can't, so prefer
-                    // any decodable url over them.
-                    let urls =
-                        Browser.Cascade.extractFontUrls ff.Src
-                        |> List.filter (fun u -> Browser.Cascade.fontUrlPriority u < 30)
-                        |> List.sortBy Browser.Cascade.fontUrlPriority
-                    match urls with
-                    | url :: _ ->
-                        let resolved =
-                            if Browser.UrlService.isAbsoluteUrl url then url
-                            else Browser.UrlService.resolve baseUrl url
-                        if not (shouldFetchResource state resolved baseUrl "font") then
-                            eprintfn "[adblock] Blocked font: %s" resolved
-                            []
-                        else
-                            // A weight RANGE (variable font) registers the same face at the
-                            // bounds and the common 400/700 stops inside the range, so exact-weight
-                            // requests hit and the nearest-weight fallback covers the rest.
-                            let weights =
-                                [ ff.Weight; ff.WeightMax; 400; 700 ]
-                                |> List.filter (fun w -> w >= ff.Weight && w <= ff.WeightMax)
-                                |> List.distinct
-                            weights |> List.map (fun w -> (resolved, ff.Family, w, ff.Style = "italic", ff.UnicodeRanges))
-                    | [] -> [])
-                |> List.distinct
-            // A family|weight|italic is often split across several @font-face blocks
-            // by unicode-range (e.g. Google Fonts "latin" vs "latin-ext" vs "cyrillic"),
-            // each shipping only its subset's glyphs. Register one face per declared
-            // range and chain them for per-glyph fallback (FontCache.registerWebFont),
-            // ordering basic Latin first so it becomes the single-font primary for
-            // ordinary text while latin-ext still covers chars like "ł".
-            let intersects lo hi ranges =
-                ranges |> List.exists (fun (a, b) -> a <= hi && b >= lo)
-            let subsetRank (url: string) =
-                let u = url.ToLowerInvariant()
-                if u.Contains("latin-ext") || u.Contains("-ext-") || u.Contains("-ext.") then 2
-                elif u.Contains("latin") then 0
-                else 1
-            let rangeRank url ranges =
-                if List.isEmpty ranges then
-                    subsetRank url
-                elif intersects 0x0000 0x007F ranges then
-                    0
-                elif intersects 0x0080 0x024F ranges then
-                    2
+            // Which faces, in which order (Browser.Cascade.webFontLoads, shared with the VM
+            // document): each load registers at its rank, whatever order the loads finish in.
+            let resolveFontUrl (url: string) =
+                let resolved =
+                    if Browser.UrlService.isAbsoluteUrl url then url
+                    else Browser.UrlService.resolve baseUrl url
+                if shouldFetchResource state resolved baseUrl "font" then Some resolved
                 else
-                    1
-            let rangeKey url ranges =
-                if List.isEmpty ranges then
-                    sprintf "legacy:%d" (subsetRank url)
-                else
-                    ranges
-                    |> List.map (fun (lo, hi) -> sprintf "%X-%X" lo hi)
-                    |> String.concat ","
-            let seenFaces = System.Collections.Generic.HashSet<string>(System.StringComparer.OrdinalIgnoreCase)
-            let queued =
-                candidates
-                |> List.sortBy (fun (resolved, _, _, _, ranges) -> rangeRank resolved ranges)
-                |> List.choose (fun (resolved, family, weight, italic, ranges) ->
-                    // One face per (family|weight|italic, unicode-range). When a sheet
-                    // omits unicode-range, keep the old URL-marker class fallback so we
-                    // still avoid fetching every non-compliant subset URL.
-                    let faceKey = sprintf "%s|%d|%b|%s" family weight italic (rangeKey resolved ranges)
-                    if seenFaces.Add(faceKey) then
-                        Some (resolved, family, weight, italic)
-                    else
-                        None)
-            for (resolved, family, weight, italic) in queued do
+                    eprintfn "[adblock] Blocked font: %s" resolved
+                    None
+            let queued = Browser.Cascade.webFontLoads resolveFontUrl fontFaces
+            for load in queued do
+                let resolved, family, weight, italic = load.Url, load.Family, load.Weight, load.Italic
                 let loadFont () =
                     try
                         try
                             let (bytes, _) = resourceBytes resolved
-                            Browser.RenderService.registerWebFont family weight italic bytes
+                            Browser.RenderService.registerWebFont load.Rank family weight italic bytes
                             if state.LoadGeneration = loadGeneration && Object.ReferenceEquals(getActiveTab state, tab) then
                                 tab.LayoutCache <- Map.empty
                                 tab.LayoutRoot <- None

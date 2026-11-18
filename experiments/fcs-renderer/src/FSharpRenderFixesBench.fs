@@ -595,7 +595,8 @@ let mutableParserDocumentBench (iterations: int) =
 /// A minimal sfnt: head, hhea, maxp, hmtx and a format 12 cmap mapping `ranges` (first code
 /// point, last code point) to consecutive glyphs from 1; glyph 0 is .notdef. `width g` is glyph
 /// g's advance in units of a 1000-unit em.
-let private buildFont (ranges: (int * int) list) (width: int -> int) : byte[] =
+let private buildFontWith (ranges: (int * int) list) (width: int -> int)
+                          (extra: int -> (string -> ((int -> unit) -> (int -> unit) -> unit) -> unit) -> unit) : byte[] =
     let glyphCount = 1 + (ranges |> List.sumBy (fun (a, b) -> b - a + 1))
     let out = ResizeArray<byte>()
     let u16 (v: int) = out.Add(byte ((v >>> 8) &&& 255)); out.Add(byte (v &&& 255))
@@ -628,6 +629,7 @@ let private buildFont (ranges: (int * int) list) (width: int -> int) : byte[] =
         for g in 0 .. glyphCount - 1 do
             u16 (width g); u16 0)
     table "maxp" (fun () -> u32 0x00005000; u16 glyphCount)
+    extra glyphCount (fun tag build -> table tag (fun () -> build u16 u32))
     let header = 12 + 16 * tables.Count
     let font = ResizeArray<byte>()
     let put16 (v: int) = font.Add(byte ((v >>> 8) &&& 255)); font.Add(byte (v &&& 255))
@@ -642,6 +644,29 @@ let private buildFont (ranges: (int * int) list) (width: int -> int) : byte[] =
         font.AddRange data
         for _ in 1 .. (((data.Length + 3) / 4) * 4 - data.Length) do font.Add 0uy
     font.ToArray()
+
+let private buildFont (ranges: (int * int) list) (width: int -> int) : byte[] =
+    buildFontWith ranges width (fun _ _ -> ())
+
+/// A variable font: `buildFont` plus a wght axis 100..900 with its default at 100 (Noto Sans JP's
+/// shape), an avar map (0.375 -> 0.5) and HVAR deltas `delta g` at wght 900.
+let private buildVariableFont (ranges: (int * int) list) (width: int -> int) (delta: int -> int) : byte[] =
+    buildFontWith ranges width (fun glyphCount table ->
+        let f2dot14 (v: float) = int (System.Math.Round(v * 16384.0)) &&& 0xFFFF
+        table "fvar" (fun u16 u32 ->
+            u16 1; u16 0; u16 16; u16 2; u16 1; u16 20; u16 0; u16 8
+            u32 0x77676874; u32 (100 <<< 16); u32 (100 <<< 16); u32 (900 <<< 16); u16 0; u16 256)
+        table "avar" (fun u16 _ ->
+            u16 1; u16 0; u16 0; u16 1
+            u16 4
+            for (a, b) in [ -1.0, -1.0; 0.0, 0.0; 0.375, 0.5; 1.0, 1.0 ] do
+                u16 (f2dot14 a); u16 (f2dot14 b))
+        table "HVAR" (fun u16 u32 ->
+            u16 1; u16 0; u32 20; u32 0; u32 0; u32 0
+            u16 1; u32 12; u16 1; u32 22
+            u16 1; u16 1; u16 0; u16 16384; u16 16384
+            u16 glyphCount; u16 1; u16 1; u16 0
+            for g in 0 .. glyphCount - 1 do u16 (delta g &&& 0xFFFF)))
 
 let private scoreOps (ops: Browser.DrawOp.DrawOp list) =
     let mutable acc = int64 ops.Length
@@ -761,5 +786,97 @@ let webFontShapingBench (iterations: int) =
                         checksum <- checksum * 13L + int64 run.GlyphIds.[k] + scaled x + scaled y
                 | None -> checksum <- checksum * 11L + 9L
                 checksum <- checksum * 19L + scoreOps (Browser.Fonts.fallbackTextOps style.FontFamily style.FontSize (if bold then 700 else 400) false text 1.0 2.0)
+        Browser.Fonts.install (Browser.Fonts.offline ())
+    checksum
+
+/// The text fixes of branch text-fixes, through Browser.Fonts and Browser.Cascade in both builds:
+/// caret offsets are glyph pens; display-order text (as layout hands it over) is shaped without a
+/// second reordering; a variable face is measured at the requested weight (fvar, avar, HVAR); web
+/// font load order and ranked registration; a measurement independent of earlier ones.
+let textFixesBench (iterations: int) =
+    let latin = [ 32, 126 ]
+    let proportional = buildFont latin (fun g -> if g = 0 then 500 else 300 + (g * 37) % 400)
+    let hebrew = buildFont [ 0x05D0, 0x05EA ] (fun g -> 450 + g * 3)
+    let variable = buildVariableFont latin (fun g -> 500 + g * 5) (fun g -> 100 + g * 3)
+    let mutable checksum = 0L
+    for i in 1 .. iterations do
+        let store = Browser.Fonts.create ()
+        Browser.Fonts.install store
+        Browser.TextMetrics.clearMeasurer ()
+        Browser.Fonts.deliverCatalog store (Some 1)
+        let settle () =
+            for key, spec in Browser.Fonts.pendingMatches store do
+                let family = spec.Split(':').[0]
+                let face = if family = "hebrew" then 3 else 1
+                Browser.Fonts.deliverMatch store key (Browser.Fonts.makeSystemMatch (Some face) [ family ])
+            for handle in Browser.Fonts.pendingFaces store do
+                match handle with
+                | 1 -> Browser.Fonts.deliverFace store 1 proportional
+                | 3 -> Browser.Fonts.deliverFace store 3 hebrew
+                | _ -> Browser.Fonts.failFace store handle "none"
+        Browser.Fonts.registerWebFontAt store 0 "Variable" 400 false 5 variable |> ignore
+        Browser.Fonts.registerWebFontAt store 1 "Variable" 700 false 5 variable |> ignore
+        for _ in 1 .. 2 do
+            ignore (Browser.Fonts.resolvedFace [ "serif" ] 400 false)
+            ignore (Browser.Fonts.resolvedFace [ "hebrew" ] 400 false)
+            settle ()
+        let styleOf families size weight =
+            { Browser.Style.Style.defaults with FontFamily = families; FontSize = size; FontWeight = Browser.Style.Weight weight }
+        // Caret offsets: the pens, each the sum of the advances before it.
+        for text in [ "Wave office"; "a"; "" ] do
+            let mutable pen = 0.0
+            for g in Browser.TextMetrics.glyphsForStyle (styleOf [ "serif" ] (13.0 + float i) 400) text do
+                checksum <- checksum * 3L + scaled g.XOffset + scaled g.Advance + (if abs (g.XOffset - pen) < 1e-9 then 1L else 2L)
+                pen <- pen + g.Advance
+        // Display order: "שלום" as layout hands it over (reversed) is drawn as it stands.
+        for text in [ "םולש"; "abc בא def"; "א 12 ב" ] do
+            match Browser.Fonts.shapeForRendering [ "hebrew"; "serif" ] 16.0 400 false text 0.0 0.0 with
+            | Some run ->
+                for k in 0 .. run.GlyphIds.Length - 1 do
+                    checksum <- checksum * 13L + int64 run.GlyphIds.[k] + scaled (fst run.Positions.[k])
+            | None -> checksum <- checksum * 13L + 7L
+            checksum <- checksum * 19L + scoreOps (Browser.Fonts.fallbackTextOps [ "hebrew"; "serif" ] 16.0 400 false text 1.0 2.0)
+        // A variable face at several weights: advances move with wght (avar-mapped HVAR).
+        for weight in [ 100; 250; 400; 700; 900 ] do
+            let style = styleOf [ "Variable" ] 20.0 weight
+            checksum <- checksum * 7L + scaled (Browser.TextMetrics.measureTextForStyle style "Wave A0")
+            match Browser.Fonts.shapeForRendering [ "Variable" ] 20.0 weight false "Wave" 0.0 0.0 with
+            | Some run -> checksum <- checksum * 11L + int64 run.Weight + scaled run.TotalAdvance
+            | None -> checksum <- checksum * 11L + 9L
+        let axis : Rbt.OpenType.Variation.VariationAxis = { Tag = "wght"; MinValue = 100.0; DefaultValue = 100.0; MaxValue = 900.0; NameID = 0 }
+        for weight in [ 50; 100; 1000 ] do
+            checksum <- checksum * 5L + (match Browser.Fonts.weightCoordinate [| axis |] weight with
+                                         | Some c -> int64 c
+                                         | None -> 3L)
+        // Web font load order and ranked registration.
+        let face family src weight weightMax ranges : Browser.Cascade.FontFaceDescriptor =
+            { Family = family; Src = src; Weight = weight; WeightMax = weightMax; Style = "normal"; UnicodeRanges = ranges }
+        let loads =
+            Browser.Cascade.webFontLoads
+                (fun url -> if url.Contains "blocked" then None else Some ("https://f.example/" + url))
+                [ face "Web" "url(web-cyrillic.woff2)" 400 400 [ 0x400, 0x4FF ]
+                  face "Web" "url(web-latin-ext.woff2)" 400 400 [ 0x100, 0x24F ]
+                  face "Web" "url(web-latin.woff2), url(web-latin.ttf)" 400 400 [ 0x0, 0xFF ]
+                  face "Web" "url(web-latin-copy.woff2)" 400 400 [ 0x0, 0xFF ]
+                  face "Web" "url(blocked.woff2)" 400 400 [ 0x370, 0x3FF ]
+                  face "Var" "url(var-latin.ttf)" 100 900 []
+                  face "Var" "url(var-latin-ext.ttf)" 100 900 [] ]
+        for load in loads do
+            checksum <- checksum * 29L + scoreText load.Url + int64 load.Weight * 3L + int64 load.Rank + scoreText load.Key
+        Browser.Fonts.registerWebFontAt store 6 "Ranked" 400 false 1 proportional |> ignore
+        checksum <- checksum * 3L + int64 (Browser.Fonts.resolvedFace [ "Ranked" ] 400 false |> Option.defaultValue 0)
+        Browser.Fonts.registerWebFontAt store 0 "Ranked" 400 false 3 hebrew |> ignore
+        checksum <- checksum * 3L + int64 (Browser.Fonts.resolvedFace [ "Ranked" ] 400 false |> Option.defaultValue 0)
+        // History: the same width at 16 px after other sizes as alone in a new store.
+        let text = "The quick brown fox jumps over the lazy dog 0123456789"
+        let mutable afterOthers = 0.0
+        for size in [ 7.3; 13.0; 16.0 ] do
+            afterOthers <- Browser.TextMetrics.measureTextForStyle (styleOf [ "serif" ] size 400) text
+        let fresh = Browser.Fonts.create ()
+        Browser.Fonts.install fresh
+        Browser.Fonts.deliverCatalog fresh (Some 1)
+        Browser.Fonts.deliverFace fresh 1 proportional
+        let alone = Browser.TextMetrics.measureTextForStyle (styleOf [ "nothing-installed" ] 16.0 400) text
+        checksum <- checksum * 31L + int64 (afterOthers * 1e9) + (if afterOthers = alone then 1L else 2L)
         Browser.Fonts.install (Browser.Fonts.offline ())
     checksum

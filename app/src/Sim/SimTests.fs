@@ -7255,6 +7255,238 @@ let private emittedText (ops: Browser.DrawOp.DrawOp list) =
         | Browser.DrawOp.DrawGlyphs (_, _, _, _, _, _, text) -> Some text
         | _ -> None)
 
+// =============================================================================
+// Text in the engine (engine/Fonts.fs): caret positions, display order, variable faces, web font
+// load order, measurements independent of what was measured before
+// =============================================================================
+
+let private dejaVuSansPath = "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"
+
+/// An sfnt from its tables (tag, bytes), table directory and padding as OpenType lays them out.
+let private assembleSfnt (tables: (string * byte[]) list) : byte[] =
+    let font = ResizeArray<byte>()
+    let put16 (v: int) = font.Add(byte ((v >>> 8) &&& 255)); font.Add(byte (v &&& 255))
+    let put32 (v: int) = put16 ((v >>> 16) &&& 65535); put16 (v &&& 65535)
+    put32 0x00010000; put16 tables.Length; put16 64; put16 2; put16 16
+    let mutable offset = 12 + 16 * tables.Length
+    for (tag, data) in tables do
+        for c in tag do font.Add(byte c)
+        put32 0; put32 offset; put32 data.Length
+        offset <- offset + ((data.Length + 3) / 4) * 4
+    for (_, data) in tables do
+        font.AddRange data
+        for _ in 1 .. (((data.Length + 3) / 4) * 4 - data.Length) do font.Add 0uy
+    font.ToArray()
+
+/// A table's bytes, written big-endian by `build u8 u16 u32`.
+let private tableBytes (build: (int -> unit) -> (int -> unit) -> (int -> unit) -> unit) : byte[] =
+    let out = ResizeArray<byte>()
+    let u8 (v: int) = out.Add(byte (v &&& 255))
+    let u16 (v: int) = u8 (v >>> 8); u8 v
+    let u32 (v: int) = u16 ((v >>> 16) &&& 65535); u16 (v &&& 65535)
+    build u8 u16 u32
+    out.ToArray()
+
+/// A variable TrueType font shaped like Noto Sans JP's axis: wght 100..900 whose default instance
+/// is the lightest, with an avar map (0.375 -> 0.5), and one glyph ("A", glyph 1): a 400x600 square
+/// at x 100 with advance 600, which the axis moves 200 units right (gvar) and widens by 200 (HVAR)
+/// at 900. At weight 400: normalized 0.375, 0.5 after avar, so +100 (0.375 and +75 without avar).
+let private variableTestFont () : byte[] =
+    let f2dot14 (v: float) = int (System.Math.Round(v * 16384.0)) &&& 0xFFFF
+    assembleSfnt [
+        "cmap", tableBytes (fun _ u16 u32 ->
+            u16 0; u16 1; u16 3; u16 10; u32 12
+            u16 12; u16 0; u32 28; u32 0; u32 1
+            u32 0x41; u32 0x41; u32 1)
+        "head", tableBytes (fun _ u16 u32 ->
+            u32 0x00010000; u32 0x00010000; u32 0; u32 0x5F0F3CF5; u16 0; u16 1000
+            for _ in 1 .. 8 do u16 0
+            u16 0; u16 0; u16 1000; u16 900
+            u16 0; u16 8; u16 2; u16 0; u16 0)
+        "hhea", tableBytes (fun _ u16 u32 ->
+            u32 0x00010000; u16 800; u16 65336; u16 90
+            u16 1000; u16 0; u16 0; u16 1000
+            u16 1; u16 0; u16 0
+            for _ in 1 .. 4 do u16 0
+            u16 0; u16 2)
+        "hmtx", tableBytes (fun _ u16 _ -> u16 500; u16 0; u16 600; u16 100)
+        "maxp", tableBytes (fun _ u16 u32 -> u32 0x00005000; u16 2)
+        "loca", tableBytes (fun _ u16 _ -> u16 0; u16 0; u16 17)
+        "glyf", tableBytes (fun u8 u16 _ ->
+            u16 1; u16 100; u16 0; u16 500; u16 600
+            u16 3; u16 0
+            for _ in 1 .. 4 do u8 1
+            for dx in [ 100; 400; 0; -400 ] do u16 (dx &&& 0xFFFF)
+            for dy in [ 0; 0; 600; 0 ] do u16 dy)
+        "fvar", tableBytes (fun _ u16 u32 ->
+            u16 1; u16 0; u16 16; u16 2; u16 1; u16 20; u16 0; u16 8
+            u32 0x77676874; u32 (100 <<< 16); u32 (100 <<< 16); u32 (900 <<< 16); u16 0; u16 256)
+        "avar", tableBytes (fun _ u16 _ ->
+            u16 1; u16 0; u16 0; u16 1
+            u16 4
+            for (a, b) in [ -1.0, -1.0; 0.0, 0.0; 0.375, 0.5; 1.0, 1.0 ] do
+                u16 (f2dot14 a); u16 (f2dot14 b))
+        "HVAR", tableBytes (fun _ u16 u32 ->
+            u16 1; u16 0; u32 20; u32 0; u32 0; u32 0
+            // The item variation store: one region (wght peak 1), one data set, a word delta per glyph.
+            u16 1; u32 12; u16 1; u32 22
+            u16 1; u16 1; u16 0; u16 16384; u16 16384
+            u16 2; u16 1; u16 1; u16 0
+            u16 0; u16 200)
+        "gvar", tableBytes (fun u8 u16 u32 ->
+            u16 1; u16 0; u16 1; u16 0; u32 26; u16 2; u16 0; u32 26
+            u16 0; u16 0; u16 14
+            // Glyph 1: one tuple at wght 1 over every point: x + 200 for the four outline points.
+            u16 1; u16 10
+            u16 18; u16 0x8000; u16 16384
+            u8 0x47
+            for dx in [ 200; 200; 200; 200; 0; 0; 0; 0 ] do u16 dx
+            u8 0x87)
+    ]
+
+let private testGlyphOffsetsArePens () =
+    test "text: caret offsets are each glyph's pen, counted once" (fun () ->
+        if not (System.IO.File.Exists dejaVuSansPath) then false, "DejaVuSans.ttf not found" else
+        Browser.FontCache.registerWebFont "Sim Pen Face" 400 false (System.IO.File.ReadAllBytes dejaVuSansPath)
+        // A combining acute: the mark is drawn at an offset from its pen.
+        let text = "Wave é office"
+        let style = { Browser.Style.Style.defaults with FontFamily = [ "Sim Pen Face" ]; FontSize = 20.0 }
+        let glyphs = Browser.TextMetrics.glyphsForStyle style text
+        let width = Browser.TextMetrics.measureTextForStyle style text
+        Browser.FontCache.clearCache ()
+        let mutable pen = 0.0
+        let mutable worst = 0.0
+        for g in glyphs do
+            worst <- max worst (abs (g.XOffset - pen))
+            pen <- pen + g.Advance
+        glyphs.Length > 0 && worst < 1e-9 && abs (pen - width) < 1e-9,
+        sprintf "glyphs=%d worst=%g pen=%.3f width=%.3f offsets=%A" glyphs.Length worst pen width
+            (glyphs |> Array.map (fun g -> g.XOffset) |> Array.truncate 6)
+    )
+
+let private testRtlTextDrawnInDisplayOrder () =
+    test "text: Hebrew and Arabic drawn in display order, reordered once" (fun () ->
+        if not (System.IO.File.Exists dejaVuSansPath) then false, "DejaVuSans.ttf not found" else
+        let bytes = System.IO.File.ReadAllBytes dejaVuSansPath
+        Browser.FontCache.registerWebFont "Sim Bidi Face" 400 false bytes
+        let parsed = Rbt.Shaper.Shaper.parseFont bytes
+        let space = Rbt.Shaper.OpenType.Types.CmapLookup.lookup parsed.Cmap 32
+        let shapeIds (text: string) direction =
+            (Rbt.Shaper.Shaper.shapeCodepoints parsed Rbt.Shaper.Shaper.ShaperConfig.defaults
+                (text |> Seq.map int |> Array.ofSeq) direction).Glyphs
+            |> Array.map (fun g -> g.GlyphId) |> Array.filter (fun g -> g <> space) |> List.ofArray
+        // The shaper shapes logical text right to left into display order.
+        let rtl text = shapeIds text Rbt.Shaper.Shaper.RightToLeft
+        let ltr text = shapeIds text Rbt.Shaper.Shaper.LeftToRight
+        let drawn (body: string) =
+            let ops, _, _ = paintOpsFor ("<html><body style='font-family: \"Sim Bidi Face\"'>" + body + "</body></html>") 800.0
+            ops
+            |> List.collect (function
+                | Browser.DrawOp.DrawGlyphs (ids, positions, _, _, _, _, _) ->
+                    List.zip (List.ofArray ids) (List.ofArray positions)
+                | _ -> [])
+            |> List.sortBy (fun (_, (x, _)) -> x)
+            |> List.map (fun (id, _) -> int id)
+            |> List.filter (fun g -> g <> space)
+        let cases = [
+            "rtl Hebrew", drawn "<p dir='rtl'>שלום עולם</p>", rtl "שלום עולם"
+            "ltr Hebrew", drawn "<p>Hebrew שלום עולם end</p>", ltr "Hebrew" @ rtl "שלום עולם" @ ltr "end"
+            "ltr Arabic", drawn "<p>مرحبا بالعالم</p>", rtl "مرحبا بالعالم"
+            "rtl Arabic", drawn "<p dir='rtl'>مرحبا</p>", rtl "مرحبا"
+            "input value", drawn "<input value='שלום' style='font-family: \"Sim Bidi Face\"'>", rtl "שלום" ]
+        Browser.FontCache.clearCache ()
+        let failures = cases |> List.filter (fun (_, got, expected) -> got <> expected)
+        failures.IsEmpty,
+        failures |> List.map (fun (name, got, expected) -> sprintf "%s: got %A expected %A" name got expected) |> String.concat "; "
+    )
+
+let private testVariableFaceDrawnAtRequestedWeight () =
+    test "text: a variable face is measured and drawn at the requested weight" (fun () ->
+        // As a weight range registers (Cascade.webFontLoads): at 400 and 700, so bold is not synthesized.
+        let font = variableTestFont ()
+        Browser.FontCache.registerWebFont "Sim Variable Face" 400 false font
+        Browser.FontCache.registerWebFont "Sim Variable Face" 700 false font
+        let width weight =
+            let style = { Browser.Style.Style.defaults with FontFamily = [ "Sim Variable Face" ]; FontSize = 100.0; FontWeight = Browser.Style.Weight weight }
+            Browser.TextMetrics.measureTextForStyle style "A"
+        let widths = [ 100; 400; 700; 900 ] |> List.map width
+        let handle = Browser.Fonts.resolvedFace [ "Sim Variable Face" ] 400 false
+        let firstX weight =
+            match handle |> Option.bind (fun h -> Browser.FontCache.instanceOutline h weight) with
+            | Some outline ->
+                match outline 1 with
+                | Rbt.Renderer.Types.MoveTo p :: _ -> Some (float p.X)
+                | _ -> None
+            | None -> None
+        let outlines = [ 100; 400; 900 ] |> List.map firstX
+        let drawnWeight =
+            let ops, _, _ = paintOpsFor "<html><body><p style='font-family: \"Sim Variable Face\"; font-weight: 400'>A</p></body></html>" 400.0
+            ops |> List.tryPick (function Browser.DrawOp.DrawGlyphs (_, _, _, _, w, _, _) -> Some w | _ -> None)
+        Browser.FontCache.clearCache ()
+        // Advances 600 + 200 x (0, 0.5, 0.8, 1); outlines from x 100 + 200 x the same.
+        let expectedWidths = [ 60.0; 70.0; 76.0; 80.0 ]
+        List.forall2 (fun a b -> abs (a - b) < 1e-9) widths expectedWidths
+        && outlines = [ None; Some 200.0; Some 300.0 ] && drawnWeight = Some 400,
+        sprintf "widths=%A outlines=%A drawnWeight=%A" widths outlines drawnWeight
+    )
+
+let private testWebFontLoadOrder () =
+    test "@font-face: load order and de-duplication shared by both builds" (fun () ->
+        let face family src weight weightMax ranges : Browser.Cascade.FontFaceDescriptor =
+            { Family = family; Src = src; Weight = weight; WeightMax = weightMax; Style = "normal"; UnicodeRanges = ranges }
+        let faces = [
+            face "Web" "url(web-cyrillic.woff2)" 400 400 [ 0x400, 0x4FF ]
+            face "Web" "url(web-latin-ext.woff2)" 400 400 [ 0x100, 0x24F ]
+            face "Web" "url(web-latin.woff2)" 400 400 [ 0x0, 0xFF ]
+            face "Web" "url(web-latin-copy.woff2)" 400 400 [ 0x0, 0xFF ]
+            face "Web" "url(blocked.woff2)" 400 400 [ 0x370, 0x3FF ]
+            face "Var" "url(var.ttf) format('truetype')" 100 900 [] ]
+        let resolve (url: string) = if url.Contains "blocked" then None else Some ("https://f.example/" + url)
+        let loads = Browser.Cascade.webFontLoads resolve faces
+        let got = loads |> List.map (fun l -> sprintf "%s %s %d #%d" l.Family l.Url l.Weight l.Rank)
+        let expected = [
+            "Web https://f.example/web-latin.woff2 400 #0"
+            "Web https://f.example/web-cyrillic.woff2 400 #1"
+            "Var https://f.example/var.ttf 100 #2"
+            "Var https://f.example/var.ttf 900 #3"
+            "Var https://f.example/var.ttf 400 #4"
+            "Var https://f.example/var.ttf 700 #5"
+            "Web https://f.example/web-latin-ext.woff2 400 #6" ]
+        // Registered out of order (background loads finish in any order): the rank decides.
+        let bytes = System.IO.File.ReadAllBytes dejaVuSansPath
+        let store = Browser.Fonts.installed ()
+        Browser.Fonts.registerWebFontAt store 6 "Ranked Face" 400 false 9006 bytes |> ignore
+        let afterExt = Browser.Fonts.resolvedFace [ "Ranked Face" ] 400 false
+        Browser.Fonts.registerWebFontAt store 0 "Ranked Face" 400 false 9000 bytes |> ignore
+        let afterLatin = Browser.Fonts.resolvedFace [ "Ranked Face" ] 400 false
+        Browser.Fonts.registerWebFontAt store 1 "Ranked Face" 400 false 9001 bytes |> ignore
+        let afterCyrillic = Browser.Fonts.resolvedFace [ "Ranked Face" ] 400 false
+        Browser.FontCache.clearCache ()
+        got = expected && afterExt = Some 9006 && afterLatin = Some 9000 && afterCyrillic = Some 9000,
+        sprintf "loads=%A primary=%A/%A/%A" got afterExt afterLatin afterCyrillic
+    )
+
+let private testMeasurementIndependentOfHistory () =
+    test "text: a measurement does not depend on what was measured before" (fun () ->
+        if not (System.IO.File.Exists dejaVuSansPath) then false, "DejaVuSans.ttf not found" else
+        let bytes = System.IO.File.ReadAllBytes dejaVuSansPath
+        let text = "The quick brown fox jumps over the lazy dog, 0123456789 times; office fluffy"
+        let measure (sizes: float list) =
+            let store = Browser.Fonts.create ()
+            Browser.Fonts.registerWebFont store "History Face" 400 false 9100 bytes |> ignore
+            Browser.Fonts.install store
+            let widths =
+                sizes |> List.map (fun size ->
+                    Browser.TextMetrics.measureTextForStyle
+                        { Browser.Style.Style.defaults with FontFamily = [ "History Face" ]; FontSize = size } text)
+            List.last widths
+        let afterOthers = measure [ 7.3; 13.0; 16.0 ]
+        let alone = measure [ 16.0 ]
+        Browser.FontCache.clearCache ()
+        System.BitConverter.DoubleToInt64Bits afterOthers = System.BitConverter.DoubleToInt64Bits alone,
+        sprintf "after 7.3 and 13: %.17g, alone: %.17g" afterOthers alone
+    )
+
 let private testStickyElementScrollContainerInsets () =
     test "position: sticky supports element scrollport insets" (fun () ->
         let html = """<html><head><style>
@@ -8703,6 +8935,11 @@ let runAll () =
     testNestedFlexRowsAreNotExponential()
     testIncrementalLayoutMatchesFullLayout()
     testMissingFamilySkippedAheadOfWebFont()
+    testGlyphOffsetsArePens()
+    testRtlTextDrawnInDisplayOrder()
+    testVariableFaceDrawnAtRequestedWeight()
+    testWebFontLoadOrder()
+    testMeasurementIndependentOfHistory()
     testAutoTableCellKeepsSpacesAndAlignment()
     testAutoTableCellCountsLeadingSpaceOfText()
     testCssScanEdgeCases()

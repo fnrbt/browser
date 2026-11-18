@@ -154,6 +154,19 @@ let private linearGradientEndpoints (x: float) (y: float) (w: float) (h: float) 
 
 let mutable private loadedFont: Rbt.Renderer.Text.FontData option = None
 
+/// Glyphs of a variable face drawn away from its default instance, as one filled path of their
+/// outlines at the weight's coordinate (Browser.FontCache.instanceOutline); None for every other
+/// face, which the renderer draws as glyphs.
+let private instanceGlyphPath (face: int) (weight: int) (fontSize: float) (glyphIds: uint16[]) (positions: (float * float)[]) : R.PathSeg list option =
+    match Browser.FontCache.instanceOutline face weight with
+    | Some outline ->
+        let scale = fontSize / Browser.FontCache.unitsPerEm face
+        Some [ for i in 0 .. glyphIds.Length - 1 do
+                 let (gx, gy) = positions.[i]
+                 for seg in outline (int glyphIds.[i]) do
+                     yield Rbt.Renderer.Text.translatePathSeg gx gy scale seg ]
+    | None -> None
+
 let private getFont () =
     match loadedFont with
     | Some f -> f
@@ -439,9 +452,12 @@ let rec translate (ops: DrawOp list) : Rbt.Renderer.Cmd list =
             let runs = Rbt.Renderer.Text.layout (getFont()) state.FontSize text
             emit (Rbt.Renderer.Cmd.DrawGlyphs(R.vec2 x y, runs, R.Solid color))
 
-        | DrawOp.DrawGlyphs(glyphIds, positions, face, fontSize, _weight, _italic, _fallback) ->
+        | DrawOp.DrawGlyphs(glyphIds, positions, face, fontSize, weight, _italic, _fallback) ->
+          let color = applyOpacity state.Opacity state.FillColor
+          match instanceGlyphPath face weight fontSize glyphIds positions with
+          | Some path -> emit (Rbt.Renderer.Cmd.FillPath(path, R.Solid color, R.NonZero))
+          | None ->
             let font = Browser.FontCache.fontData face |> Option.defaultWith getFont
-            let color = applyOpacity state.Opacity state.FillColor
             let glyphs =
                 [| for i in 0 .. glyphIds.Length - 1 do
                     let (gx, gy) = positions.[i]
@@ -510,7 +526,14 @@ let rec translate (ops: DrawOp list) : Rbt.Renderer.Cmd list =
                 [R.DropShadow(offsetX, offsetY, int blur, c)],
                 [Rbt.Renderer.Cmd.DrawGlyphs(R.vec2 x y, runs, R.Solid c)]))
 
-        | DrawTextShadowGlyphs(glyphIds, positions, face, fontSize, _weight, _italic, offsetX, offsetY, blur, color) ->
+        | DrawTextShadowGlyphs(glyphIds, positions, face, fontSize, weight, _italic, offsetX, offsetY, blur, color) ->
+          match instanceGlyphPath face weight fontSize glyphIds positions with
+          | Some path ->
+            let c = toColor color
+            emit (Rbt.Renderer.Cmd.Filtered(
+                [R.DropShadow(offsetX, offsetY, int blur, c)],
+                [Rbt.Renderer.Cmd.FillPath(path, R.Solid c, R.NonZero)]))
+          | None ->
             // The glyph ids are the face's: drawn with it (it used to be the default face).
             let font = Browser.FontCache.fontData face |> Option.defaultWith getFont
             let c = toColor color

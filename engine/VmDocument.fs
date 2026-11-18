@@ -92,7 +92,8 @@ type Document = {
     ScriptSources: Dictionary<string, Result<string * string, string>>
     StyleSources: Dictionary<string, Result<string * string, string>>
     IframeDescendants: Dictionary<string, Map<string, Result<ResourceStore.IframeDocument, string>>>
-    RegisteredFonts: HashSet<string * string * int * bool>
+    /// The keys of the web font faces registered (Cascade.WebFontLoad.Key).
+    RegisteredFonts: HashSet<string>
     mutable StyleKeys: (int * string * bool * string option) list
     LifecycleEvents: ResizeArray<LifecycleEvent>
     ResourceEvents: ResizeArray<LifecycleEvent>
@@ -225,26 +226,22 @@ let rec private allFontFaces sheet =
         | CssParser.SupportsRule s -> allFontFaces s.Items
         | x -> Cascade.extractFontFaces [ x ])
 
+/// The sheet's web fonts, as the .NET browser loads them (Cascade.webFontLoads: the order, one
+/// face per family/weight/style and unicode-range), fetched now and registered in that order.
 let private registerFonts (doc: Document) sheet =
-    for face in allFontFaces sheet do
-        let urls = Cascade.extractFontUrls face.Src |> List.filter (fun u -> Cascade.fontUrlPriority u < 30) |> List.sortBy Cascade.fontUrlPriority
-        match urls with
-        | url :: _ ->
-            let weights = [ face.Weight; face.WeightMax; 400; 700 ] |> List.filter (fun w -> w >= face.Weight && w <= face.WeightMax) |> List.distinct
-            for weight in weights do
-                let key = url, face.Family, weight, (face.Style = "italic")
-                if doc.RegisteredFonts.Add key then
-                    let loaded =
-                        match doc.WebFontFaces.TryGetValue url with
-                        | true, known -> known
-                        | _ ->
-                            let fetched = doc.Host.FontFace url
-                            doc.WebFontFaces.[url] <- fetched
-                            fetched
-                    match loaded with
-                    | Some (handle, bytes) -> Fonts.registerWebFont doc.Fonts face.Family weight (face.Style = "italic") handle bytes |> ignore
-                    | None -> ()
-        | [] -> ()
+    for load in Cascade.webFontLoads Some (allFontFaces sheet) do
+        if doc.RegisteredFonts.Add load.Key then
+            let loaded =
+                match doc.WebFontFaces.TryGetValue load.Url with
+                | true, known -> known
+                | _ ->
+                    let fetched = doc.Host.FontFace load.Url
+                    doc.WebFontFaces.[load.Url] <- fetched
+                    fetched
+            match loaded with
+            | Some (handle, bytes) ->
+                Fonts.registerWebFontAt doc.Fonts load.Rank load.Family load.Weight load.Italic handle bytes |> ignore
+            | None -> ()
 
 let private iframeSources dom =
     let rec walk node =
