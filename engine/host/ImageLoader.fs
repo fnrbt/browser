@@ -17,6 +17,11 @@ let private replayCache = ImageCache()
 let setReplayBytes source =
     replayCache.Clear()
     replayBytes <- source
+    // The engine's completions came from the previous recording.
+    Browser.ResourceStore.clear (Browser.ResourceStore.installed ())
+
+/// True while a deterministic replay supplies the bytes: loads then complete at once.
+let replaying () = replayBytes.IsSome
 
 
 /// When true, loadImage blocks until the image is decoded (for headless rendering)
@@ -292,5 +297,72 @@ let getImageSizeForLayout url =
         | Error _ -> None
 
 
-// Wire up image size lookup for layout's aspect ratio calculation
-do Browser.IncrementalLayout.imageSizeLookup <- Some getImageSizeForLayout
+/// Called (from a background thread) when a resource load the engine asked for has finished
+/// outside the decoder (Platform.ImageDecode's listener reports decodes): the host delivers it
+/// into the engine's store at its next settle.
+let mutable onResourceReady : unit -> unit = ignore
+
+/// An image resource as the host loaded it.
+type ImageResource =
+    | LoadedImage of Framebuffer
+    /// Not decodable here: the content type ("" when unknown) and the bytes.
+    | UndecodedImage of contentType: string * bytes: byte[]
+    | FailedImage of string
+
+let private undecoded = ConcurrentDictionary<string, Result<string * byte[], string>>()
+let private undecodedInFlight = ConcurrentDictionary<string, byte>()
+
+let private fetchUndecoded (url: string) : Result<string * byte[], string> =
+    try
+        let bytes, contentType = HttpFetch.fetchBytesWithContentType url
+        Ok (defaultArg contentType "", bytes)
+    with ex -> Error (sprintf "download failed: %s" ex.Message)
+
+let private undecodedResource (url: string) : ImageResource option =
+    let outcome result =
+        match result with
+        | Ok (contentType, bytes) -> UndecodedImage (contentType, bytes)
+        | Error reason -> FailedImage reason
+    match undecoded.TryGetValue url with
+    | true, result -> Some (outcome result)
+    | _ when syncMode ->
+        let result = fetchUndecoded url
+        undecoded.[url] <- result
+        Some (outcome result)
+    | _ ->
+        if undecodedInFlight.TryAdd(url, 0uy) then
+            System.Threading.Tasks.Task.Run(fun () ->
+                undecoded.[url] <- fetchUndecoded url
+                let mutable ignored = 0uy
+                undecodedInFlight.TryRemove(url, &ignored) |> ignore
+                onResourceReady ()) |> ignore
+        None
+
+/// The engine's request for an image resource, without blocking (except in synchronous mode and
+/// replay): None while it loads. A response the decoder rejects (an SVG document, an unsupported
+/// format) comes back as its bytes; the engine decides what it is.
+let tryLoadImageResource (url: string) : ImageResource option =
+    match replayBytes with
+    | Some read ->
+        match (try Ok (read url) with ex -> Error ex.Message) with
+        | Error reason -> Some (FailedImage reason)
+        | Ok bytes ->
+            match loadImage url with
+            | Ok fb -> Some (LoadedImage fb)
+            | Error _ -> Some (UndecodedImage ("", bytes))
+    | None ->
+        match loadImageLive url with
+        | Ok fb -> Some (LoadedImage fb)
+        | Error "loading" -> None
+        | Error "blocked" -> Some (FailedImage "blocked")
+        | Error _ -> undecodedResource url
+
+/// `tryLoadImageResource` as the engine's completion.
+let tryLoadResource (url: string) : Browser.ResourceStore.ImageCompletion option =
+    tryLoadImageResource url
+    |> Option.map (fun resource ->
+        match resource with
+        | LoadedImage fb -> Browser.ResourceStore.Decoded (Browser.ImageHandles.ofFramebuffer fb)
+        | UndecodedImage (contentType, bytes) ->
+            Browser.ResourceStore.Undecoded (contentType, System.Text.Encoding.UTF8.GetString bytes)
+        | FailedImage reason -> Browser.ResourceStore.LoadFailed reason)

@@ -693,7 +693,8 @@ let private readStreamSegments (stream: Stream) (cancellationToken: Cancellation
         let buffer = Array.zeroCreate<byte> bufferSize
         let read =
             if cancellationToken.CanBeCanceled then
-                stream.ReadAsync(buffer.AsMemory(), cancellationToken).GetAwaiter().GetResult()
+                // A ValueTask must not be waited on before it completes: through a Task.
+                stream.ReadAsync(buffer.AsMemory(), cancellationToken).AsTask().GetAwaiter().GetResult()
             else stream.Read(buffer, 0, buffer.Length)
         if read <= 0 then
             doneReading <- true

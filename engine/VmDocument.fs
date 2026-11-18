@@ -48,7 +48,9 @@ type Document = {
     mutable Title: string
     mutable QuirksMode: int
     mutable Refresh: (float * string) option
-    mutable Iframes: Map<string, Result<PaintHost.IframeDocument, string>>
+    mutable Iframes: Map<string, Result<ResourceStore.IframeDocument, string>>
+    /// The images and iframe documents layout and paint read; the host's completions arrive here.
+    Resources: ResourceStore.Store
     mutable Operations: Browser.JsValue option
     mutable CurrentScript: DomNode option
     mutable ReadyState: string
@@ -84,7 +86,7 @@ type Document = {
     ScriptStates: Dictionary<NodeId, ScriptCompletion>
     ScriptSources: Dictionary<string, Result<string * string, string>>
     StyleSources: Dictionary<string, Result<string * string, string>>
-    IframeDescendants: Dictionary<string, Map<string, Result<PaintHost.IframeDocument, string>>>
+    IframeDescendants: Dictionary<string, Map<string, Result<ResourceStore.IframeDocument, string>>>
     RegisteredFonts: HashSet<string * string * int * bool>
     mutable StyleKeys: (int * string * bool * string option) list
     LifecycleEvents: ResizeArray<LifecycleEvent>
@@ -269,7 +271,7 @@ let rec private prepareIframe (host: Host) register url html visited =
                             match prepareIframe host register effective source (resolved :: visited) with
                             | Error error -> Error error
                             | Ok (childSheet, childDom, childQuirks, descendants) ->
-                                let entry: PaintHost.IframeDocument =
+                                let entry: ResourceStore.IframeDocument =
                                     { Dom = childDom; Css = ""; Sheet = Some childSheet; QuirksMode = childQuirks }
                                 Ok (entry, descendants)
                     match result with
@@ -394,7 +396,7 @@ let private refreshResourcesCore (doc: Document) =
                     invalidOp ("Unsupported iframe document: " + reason)
                 | Error error -> iframeMap <- Map.add url (Error error) iframeMap
                 | Ok (sheet, dom, quirks, descendants) ->
-                    let entry: PaintHost.IframeDocument =
+                    let entry: ResourceStore.IframeDocument =
                         { Dom = dom; Css = ""; Sheet = Some sheet; QuirksMode = quirks }
                     doc.IframeDescendants.[url] <- descendants
                     if descendants |> Map.exists (fun _ value -> match value with Error "loading" -> true | _ -> false) then pendingResources <- true
@@ -416,7 +418,7 @@ let private refreshResourcesCore (doc: Document) =
                                 invalidOp ("Unsupported iframe document: " + reason)
                             | Error error -> descendants <- Map.add childUrl (Error error) descendants
                             | Ok (sheet, dom, quirks, nested) ->
-                                let entry: PaintHost.IframeDocument =
+                                let entry: ResourceStore.IframeDocument =
                                     { Dom = dom; Css = ""; Sheet = Some sheet; QuirksMode = quirks }
                                 descendants <- Map.fold (fun acc key value -> Map.add key value acc) descendants nested
                                 descendants <- Map.add childUrl (Ok entry) descendants
@@ -451,7 +453,7 @@ let create (host: Host) url html : Result<Document, string> =
     Ok {
         Host = host; Url = url; Factory = factory; DocumentNode = document; Parser = Some parser
         Root = document; Sheet = userAgentSheet; Title = ""; QuirksMode = parser.Quirks
-        Refresh = None; Iframes = Map.empty; Operations = None
+        Refresh = None; Iframes = Map.empty; Resources = ResourceStore.create (); Operations = None
         CurrentScript = None; ReadyState = "loading"
         Cache = Map.empty; LayoutPass = 0; LastScale = 0.0; AwaitingResources = false
         Layout = None; InvalidationVersion = 0; ViewWidth = 0.0; ViewHeight = 0.0; ScrollX = 0.0; ScrollY = 0.0
@@ -494,6 +496,7 @@ let dispose (doc: Document) =
     doc.Cache <- Map.empty
     doc.Layout <- None
     doc.Iframes <- Map.empty
+    ResourceStore.clear doc.Resources
     doc.IframeDescendants.Clear()
     doc.StyleSources.Clear()
     doc.ScriptSources.Clear()

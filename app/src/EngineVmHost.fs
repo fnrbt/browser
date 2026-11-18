@@ -212,14 +212,26 @@ let executeQuery (owner: Session) (bytes: byte[]) : QueryResponse =
                 Wire.writeString writer shaped.UsedFontFamily
                 Wire.writeBool writer shaped.SyntheticBold
         | 7 ->
+            // An image resource: the first poll requests it; each poll answers at once (12 while
+            // loading). A decoded image is a handle and its size; a response the host could not
+            // decode goes in as bytes with its content type, and the engine decides (SVG).
             let url = Wire.readString reader
-            let result =
+            let completion =
                 match owner.Inputs with
-                | Some inputs -> loadReplayImage owner inputs url
-                | None -> Browser.ImageLoader.loadImage url
-            match result with
-            | Error reason -> failure reason
-            | Ok framebuffer ->
+                | Some inputs ->
+                    let response = inputs.ReadResource url
+                    match loadReplayImage owner inputs url with
+                    | Ok framebuffer -> Some (Ok framebuffer)
+                    | Error _ -> Some (Error (defaultArg response.ContentType "", response.Bytes))
+                | None ->
+                    match Browser.ImageLoader.tryLoadImageResource url with
+                    | None -> None
+                    | Some (Browser.ImageLoader.LoadedImage framebuffer) -> Some (Ok framebuffer)
+                    | Some (Browser.ImageLoader.UndecodedImage (contentType, bytes)) -> Some (Error (contentType, bytes))
+                    | Some (Browser.ImageLoader.FailedImage reason) -> failwith reason
+            match completion with
+            | None -> writer.Byte 12
+            | Some (Ok framebuffer) ->
                 let handle =
                     match owner.ImageUrls.TryGetValue url with
                     | true, id ->
@@ -235,29 +247,12 @@ let executeQuery (owner: Session) (bytes: byte[]) : QueryResponse =
                 Wire.writeInt writer handle
                 Wire.writeInt writer framebuffer.W
                 Wire.writeInt writer framebuffer.H
-        | 8 ->
-            let url = Wire.readString reader
-            match owner.Inputs with
-            | Some inputs ->
-                match loadReplayImage owner inputs url with
-                | Ok framebuffer ->
-                    writer.Byte 8
-                    Wire.writeInt writer framebuffer.W
-                    Wire.writeInt writer framebuffer.H
-                | Error reason -> failure reason
-            | None ->
-                match Browser.ImageLoader.getImageSizeForLayout url with
-                | Some (width, height) ->
-                    writer.Byte 8
-                    Wire.writeInt writer width
-                    Wire.writeInt writer height
-                | None ->
-                    match Browser.ImageLoader.loadImage url with
-                    | Ok framebuffer ->
-                        writer.Byte 8
-                        Wire.writeInt writer framebuffer.W
-                        Wire.writeInt writer framebuffer.H
-                    | Error reason -> failure reason
+            | Some (Error (contentType, bytes)) ->
+                owner.ValidateResourceBytes(int64 bytes.Length)
+                writer.Byte 10
+                body <- Some [ ArraySegment<byte>(bytes) ]
+                Wire.writeInt writer 0
+                Wire.writeString writer contentType
         | 9 ->
             let url = Wire.readString reader
             let family = Wire.readString reader

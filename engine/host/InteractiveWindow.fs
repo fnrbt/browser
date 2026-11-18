@@ -243,6 +243,8 @@ let updateLayout (state: BrowserState) =
     // Merge base stylesheet with dynamic stylesheets
     let mergedStylesheet = state.Stylesheet @ (state.DynamicStylesheets |> List.concat)
     state.KeyframeMap <- Cascade.extractKeyframes mergedStylesheet
+    // Images and iframes that arrived since the last frame (engine/ResourceStore.fs).
+    Browser.EngineResources.settle () |> ignore
     let (layoutBox, newCache) = layoutRoot state.DomRoot (float state.Width) (float state.Height) mergedStylesheet ctx state.LayoutCache state.Stats
     state.LayoutRoot <- layoutBox
     state.LayoutCache <- newCache
