@@ -273,6 +273,36 @@ let staticRenderBench (iterations: int) =
         total <- total * 7L + h + int64 i
     total
 
+/// SVG images: Paint reaches its SVG renderer through a function slot that a module-level `do` at
+/// the end of engine/Paint.fs fills. An SVG file and an SVG data URL, delivered to the store as the
+/// host delivers them, are painted to the display list: their shapes, not only their size.
+let svgImagePaintBench (iterations: int) =
+    let markup (color: string) =
+        "<svg xmlns='http://www.w3.org/2000/svg' width='40' height='30' viewBox='0 0 40 30'>"
+        + "<rect x='2' y='3' width='30' height='20' fill='" + color + "'/><circle cx='30' cy='15' r='8' fill='#0a8'/></svg>"
+    let dataUrl = "data:image/svg+xml,%3Csvg%3E"
+    let html =
+        "<html><head><style>body{margin:0} img{position:absolute;top:5px}</style></head><body>"
+        + "<img src='shape.svg' style='left:4px;width:80px;height:60px'>"
+        + "<img src='" + dataUrl + "' style='left:100px'></body></html>"
+    Browser.StaticRender.installOracleHost ()
+    let mutable total = 0L
+    for i in 1 .. iterations do
+        let store = Browser.ResourceStore.create ()
+        Browser.ResourceStore.deliverImage store "shape.svg" (Browser.ResourceStore.Undecoded ("image/svg+xml", markup "rgb(200,10,140)"))
+        Browser.ResourceStore.deliverImage store dataUrl (Browser.ResourceStore.Undecoded ("", markup "#123456"))
+        Browser.ResourceStore.install store
+        let text = Browser.StaticRender.toText (Browser.StaticRender.render html 300.0 200.0)
+        // Both images' own fill colours are in the display list, or the row fails on either leg.
+        if not (text.Contains "SetFillColor #200,10,140,255" && text.Contains "SetFillColor #18,52,86,255") then
+            failwithf "svgImagePaintBench: an SVG image drew nothing:\n%s" text
+        let mutable h = int64 text.Length
+        for c in text do
+            h <- h * 31L + int64 c
+        total <- total * 7L + h + int64 i + int64 (text.Split('\n').Length) * 1000003L
+    Browser.ResourceStore.install (Browser.ResourceStore.offline "oracle host: no resources")
+    total
+
 /// A string pattern against the empty literal, and the unitless zero it decides (`margin: 0` is
 /// Length (0.0, "")). Found by App --engine-diff on the sim suite: `match s with "" -> ...` never
 /// took that branch on the typed leg.

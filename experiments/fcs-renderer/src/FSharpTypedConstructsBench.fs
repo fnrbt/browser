@@ -304,6 +304,64 @@ let topLevelInitOrderBench (iterations: int) =
     checksum + int64 firstHalf
 
 // ---------------------------------------------------------------------------
+// Module initialisation: `do` bindings and effectful values, in file order. A file runs as a
+// whole: every value initialiser and every `do`, in source order, also those whose value nothing
+// reads. A mutable function slot declared early and filled by a later `do` (engine/Paint.fs does
+// this for SVG images) must be set when the module's functions run.
+// ---------------------------------------------------------------------------
+
+let mutable private initSteps : int list = []
+
+let private initStep (step: int) =
+    initSteps <- step :: initSteps
+
+let private initFirst =
+    initStep 1
+    10
+
+do initStep 2
+
+let mutable private initRenderSlot : (int -> int -> int) option = None
+
+/// Read before the `do` below that fills the slot; it reports -1 if that never ran.
+let private initCallSlot (a: int) (b: int) =
+    match initRenderSlot with
+    | Some f -> f a b
+    | None -> -1
+
+/// Nothing reads this value: its initialiser still runs, for its effect.
+let private initUnread =
+    initStep 3
+    30
+
+do initRenderSlot <- Some (fun a b -> a * 7 + b + initFirst)
+
+do
+    initStep 4
+    initStep 5
+
+/// The state as it is at this point of the initialisation.
+let private initStepsSoFar = List.length initSteps
+
+module private InitNested =
+    let mutable hits = 0
+    do hits <- hits + 5
+    let doubled = hits * 2
+    do initStep 6
+
+let private initLast = initStep 7
+
+let moduleDoInitBench (iterations: int) =
+    let mutable checksum = 0L
+    let mutable i = 0
+    while i < iterations do
+        checksum <- checksum + int64 (initCallSlot (i % 11) 3)
+        i <- i + 1
+    // The order the steps ran in, as digits: 1234567 read back to front.
+    let order = initSteps |> List.fold (fun acc step -> acc * 10L + int64 step) 0L
+    checksum * 1000L + order * 7L + int64 initStepsSoFar * 101L + int64 InitNested.doubled * 13L
+
+// ---------------------------------------------------------------------------
 // String(char[]): the string has exactly the array's code units
 // ---------------------------------------------------------------------------
 
