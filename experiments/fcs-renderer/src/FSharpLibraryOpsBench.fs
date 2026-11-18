@@ -465,7 +465,8 @@ let stringJoinBench (iterations: int) =
     acc
 
 /// 200000 parts, about 1.6 MB of text: linear joins take milliseconds, part-by-part
-/// appending copies the growing text every time (hundreds of gigabytes).
+/// appending copies the growing text every time (hundreds of gigabytes). Then a text larger
+/// than the nursery.
 let stringJoinLargeBench (iterations: int) =
     let mutable acc = 0L
     for i in 1 .. iterations do
@@ -491,5 +492,9 @@ let stringJoinLargeBench (iterations: int) =
             if small.Length > 0 then small.Append(' ') |> ignore
             small.Append(p) |> ignore
         acc <- acc * 31L + int64 small.Length
+        // A text larger than the nursery (12M code units, 24 MB): allocated in old space.
+        let chunk = String.replicate 12000 "a" + "b"
+        let longJoined = String.concat "\n" [ for k in 0 .. 1000 -> chunk + string (k + i) ]
+        acc <- mixString acc longJoined
         acc <- acc % 1000000007L
     acc
