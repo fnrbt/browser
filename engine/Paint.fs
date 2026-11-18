@@ -883,6 +883,11 @@ let private applyLetterSpacing (positions: (float * float)[]) (letterSpacing: fl
     else
         positions |> Array.mapi (fun i (gx, gy) -> (gx + float i * letterSpacing, gy))
 
+/// Text that did not come through layout (form values, labels, alt text) in display order:
+/// Browser.Fonts shapes text in display order, as layout hands it over (TextLayout.toVisualOrder).
+let private displayOrder (style: Style.Style) (text: string) : string =
+    TextLayout.toVisualOrder text (style.Direction = Some "rtl") style.UnicodeBidi
+
 /// Emit shaped text: one face's glyph run (DrawGlyphs, by the face's host handle) when the face
 /// has every glyph, otherwise a run per face of the family list's fallback chain
 /// (Fonts.fallbackTextOps). With no fonts (the oracle) FillText. FillText on the Fable path.
@@ -891,7 +896,7 @@ let private emitShapedText (ops: ResizeArray<DrawOp>) (text: string) (x: float) 
     match Browser.Fonts.shapeForRendering families fontSize weight italic text x y with
     | Some run when hasValidGlyphs run.GlyphIds ->
         let positions = applyLetterSpacing run.Positions letterSpacing
-        ops.Add(DrawGlyphs(run.GlyphIds, positions, run.Face, fontSize, weight, italic, text))
+        ops.Add(DrawGlyphs(run.GlyphIds, positions, run.Face, fontSize, run.Weight, italic, text))
         // Faux-bold: bold was requested but the family only ships a lighter face
         // (e.g. single-weight webfonts like Quando). Re-draw the run nudged ~3% of
         // the em sideways so the stems thicken, matching a real browser's synthesis.
@@ -901,7 +906,7 @@ let private emitShapedText (ops: ResizeArray<DrawOp>) (text: string) (x: float) 
             // column over and the stems actually thicken.
             let dx = max 1.0 (fontSize * 0.04)
             let bolded = positions |> Array.map (fun (px, py) -> (px + dx, py))
-            ops.Add(DrawGlyphs(run.GlyphIds, bolded, run.Face, fontSize, weight, italic, text))
+            ops.Add(DrawGlyphs(run.GlyphIds, bolded, run.Face, fontSize, run.Weight, italic, text))
     | _ ->
         // Missing glyphs (or no fonts): per-glyph fallback across faces
         for op in Browser.Fonts.fallbackTextOps families fontSize weight italic text x y do ops.Add op
@@ -916,7 +921,7 @@ let private emitShapedTextShadow (ops: ResizeArray<DrawOp>) (text: string) (x: f
     match Browser.Fonts.shapeForRendering families fontSize weight italic text x y with
     | Some run when hasValidGlyphs run.GlyphIds ->
         let positions = applyLetterSpacing run.Positions letterSpacing
-        ops.Add(DrawTextShadowGlyphs(run.GlyphIds, positions, run.Face, fontSize, weight, italic, offsetX, offsetY, blur, color))
+        ops.Add(DrawTextShadowGlyphs(run.GlyphIds, positions, run.Face, fontSize, run.Weight, italic, offsetX, offsetY, blur, color))
     | _ ->
         ops.Add(DrawTextShadow(text, x, y, offsetX, offsetY, blur, color))
 #else
@@ -2107,7 +2112,7 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
                         let metrics = Browser.TextMetrics.metricsForStyle style
                         ops.Add(SaveClip(contentX, contentY, contentW, contentH))
                         ops.Add(SetFillColor style.Color)
-                        emitShapedText ops (alt.Trim()) (contentX + 2.0) (contentY + 2.0 + metrics.Ascender)
+                        emitShapedText ops (displayOrder style (alt.Trim())) (contentX + 2.0) (contentY + 2.0 + metrics.Ascender)
                             style.FontFamily style.FontSize (fontWeightToInt style.FontWeight) (fontStyleToItalic style.FontStyle) 0.0
                         ops.Add(RestoreClip)
                     | _ -> ()
@@ -2644,7 +2649,7 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
                 ops.Add(SetFillColor textColor)
                 // Clip text to input bounds
                 ops.Add(SaveClip(x + 2.0, y, box.width - 4.0, box.height))
-                emitShapedText ops displayText textX textY fontFamilies style.FontSize fontWeight fontItalic 0.0
+                emitShapedText ops (displayOrder style displayText) textX textY fontFamilies style.FontSize fontWeight fontItalic 0.0
                 ops.Add(RestoreClip)
                 // Draw caret if focused
                 if Browser.Selection.hasEditFocus() && Browser.Selection.caretVisible then
@@ -2727,7 +2732,7 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
                 let textX = x + (box.width - textW) / 2.0
                 let textY = y + style.FontSize + (box.height - style.FontSize) / 2.0 - 2.0
                 ops.Add(SetFillColor style.Color)
-                emitShapedText ops label textX textY fontFamilies style.FontSize fontWeight fontItalic 0.0
+                emitShapedText ops (displayOrder style label) textX textY fontFamilies style.FontSize fontWeight fontItalic 0.0
             // Disabled overlay for inputs
             if box.attrs.ContainsKey "disabled" then
                 ops.Add(SetFillColor(Color.rgba 255uy 255uy 255uy 128uy))
@@ -2765,7 +2770,7 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
             let textY = y + style.FontSize + (box.height - style.FontSize) / 2.0 - 2.0
             ops.Add(SetFillColor style.Color)
             ops.Add(SaveClip(x + 2.0, y, box.width - 20.0, box.height))
-            emitShapedText ops selectedText textX textY fontFamilies style.FontSize fontWeight fontItalic 0.0
+            emitShapedText ops (displayOrder style selectedText) textX textY fontFamilies style.FontSize fontWeight fontItalic 0.0
             ops.Add(RestoreClip)
             // Down arrow on right side
             let arrowX = x + box.width - 14.0
@@ -2822,7 +2827,7 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
             for i in 0 .. lines.Length - 1 do
                 let lineY = y + style.FontSize + 2.0 + float i * lineH
                 if lineY < y + box.height then
-                    emitShapedText ops lines.[i] (x + 4.0) lineY fontFamilies style.FontSize fontWeight fontItalic 0.0
+                    emitShapedText ops (displayOrder style lines.[i]) (x + 4.0) lineY fontFamilies style.FontSize fontWeight fontItalic 0.0
             ops.Add(RestoreClip)
             // Draw caret if focused
             if Browser.Selection.hasEditFocus() && Browser.Selection.caretVisible then

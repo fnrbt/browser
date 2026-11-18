@@ -578,6 +578,77 @@ let extractFontFaces (stylesheet: CssParser.StyleSheet) : FontFaceDescriptor lis
             Some { Family = family; Src = src; Weight = weightMin; WeightMax = weightMax; Style = style; UnicodeRanges = unicodeRanges }
         | _ -> None)
 
+/// A web font face to fetch and register (`webFontLoads`).
+type WebFontLoad = {
+    Url: string
+    Family: string
+    Weight: int
+    Italic: bool
+    /// Position in registration order: within a family/weight/style the first face is the one
+    /// ordinary text uses, the others its per-glyph fallback (Fonts.registerWebFontAt).
+    Rank: int
+    /// One face per family, weight, style and unicode-range: a later rule with the same key is
+    /// not loaded again.
+    Key: string
+}
+
+/// The faces of @font-face rules to load, in registration order, for both builds (the .NET
+/// browser queues them as background loads, the VM document fetches them while it processes its
+/// sheets). `resolve` gives the absolute URL of a font URL, None to skip it (a blocked fetch).
+///
+/// The first decodable URL of each rule's `src` is used (OTF/TTF over WOFF/WOFF2; EOT and SVG
+/// fonts never). A weight range (a variable font) registers the face at its bounds and at the
+/// 400/700 stops inside it, so exact-weight requests hit and the nearest-weight fallback covers the
+/// rest. A family/weight/style is often split across several rules by unicode-range (Google Fonts'
+/// "latin", "latin-ext", "cyrillic"), each with only its subset's glyphs: one face per declared
+/// range, basic Latin first so it is the face ordinary text uses while latin-ext still covers
+/// characters like "ł". A sheet without unicode-range falls back to the subset named in the URL,
+/// so not every non-compliant subset URL is fetched.
+let webFontLoads (resolve: string -> string option) (faces: FontFaceDescriptor list) : WebFontLoad list =
+    let candidates =
+        faces
+        |> List.collect (fun ff ->
+            let urls =
+                extractFontUrls ff.Src
+                |> List.filter (fun u -> fontUrlPriority u < 30)
+                |> List.sortBy fontUrlPriority
+            match urls with
+            | url :: _ ->
+                match resolve url with
+                | Some resolved ->
+                    [ ff.Weight; ff.WeightMax; 400; 700 ]
+                    |> List.filter (fun w -> w >= ff.Weight && w <= ff.WeightMax)
+                    |> List.distinct
+                    |> List.map (fun w -> (resolved, ff.Family, w, ff.Style = "italic", ff.UnicodeRanges))
+                | None -> []
+            | [] -> [])
+        |> List.distinct
+    let intersects lo hi ranges = ranges |> List.exists (fun (a, b) -> a <= hi && b >= lo)
+    let subsetRank (url: string) =
+        let u = url.ToLowerInvariant()
+        if u.Contains("latin-ext") || u.Contains("-ext-") || u.Contains("-ext.") then 2
+        elif u.Contains("latin") then 0
+        else 1
+    let rangeRank url ranges =
+        if List.isEmpty ranges then subsetRank url
+        elif intersects 0x0000 0x007F ranges then 0
+        elif intersects 0x0080 0x024F ranges then 2
+        else 1
+    let rangeKey url ranges =
+        if List.isEmpty ranges then "legacy:" + string (subsetRank url)
+        else
+            ranges
+            |> List.map (fun (lo: int, hi: int) -> string lo + "-" + string hi)
+            |> String.concat ","
+    let seen = System.Collections.Generic.HashSet<string>()
+    candidates
+    |> List.sortBy (fun (resolved, _, _, _, ranges) -> rangeRank resolved ranges)
+    |> List.choose (fun (resolved, family, weight, italic, ranges) ->
+        let key = family.ToLowerInvariant() + "|" + string weight + "|" + (if italic then "italic" else "normal") + "|" + rangeKey resolved ranges
+        if seen.Add key then Some (resolved, family, weight, italic, key) else None)
+    |> List.mapi (fun rank (url, family, weight, italic, key) ->
+        { Url = url; Family = family; Weight = weight; Italic = italic; Rank = rank; Key = key })
+
 /// Extract @import URLs from stylesheet (in source order)
 let extractImports (stylesheet: CssParser.StyleSheet) : (string * string option) list =
     stylesheet

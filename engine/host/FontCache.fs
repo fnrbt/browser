@@ -68,6 +68,57 @@ let bytesOf (handle: int) : byte[] option =
 let fontData (handle: int) : Rbt.Renderer.Text.FontData option =
     lock registryLock (fun () -> match faces.TryGetValue handle with | true, e -> Some e.Font | _ -> None)
 
+// ---------------------------------------------------------------------------
+// Variable faces drawn away from their default instance
+// ---------------------------------------------------------------------------
+
+/// Per (handle, wght): the face's Rbt.OpenType font with the avar maps read right
+/// (Browser.Fonts.avarMaps), or None when the weight leaves the face at its default instance.
+let private instances = System.Collections.Concurrent.ConcurrentDictionary<struct (int * int), (Rbt.OpenType.Font.Font * float) option>()
+let private instanceOutlines = System.Collections.Concurrent.ConcurrentDictionary<struct (int * int * int), Rbt.Renderer.Types.PathSeg list>()
+
+let private instanceOf (handle: int) (weight: int) : (Rbt.OpenType.Font.Font * float) option =
+    instances.GetOrAdd(struct (handle, weight), fun _ ->
+        match fontData handle |> Option.bind Rbt.Renderer.Text.tryOpenTypeFont with
+        | Some font ->
+            match font.Variation with
+            | Some variation ->
+                match Browser.Fonts.weightCoordinate variation.Fvar.Axes weight with
+                | Some coordinate ->
+                    let avar = Browser.Fonts.avarMaps font.Data variation.Fvar.Axes.Length
+                    Some ({ font with Variation = Some { variation with Avar = avar } }, coordinate)
+                | None -> None
+            | None -> None
+        | None -> None)
+
+/// The outlines of a variable face drawn at a CSS weight (the display list's DrawGlyphs weight):
+/// glyph id -> path in font units, y down, at the face's wght coordinate
+/// (Browser.Fonts.weightCoordinate, the instance the engine measured). None when the face is not
+/// variable or the weight is its default instance: the renderer draws it as it is (Rbt.Renderer
+/// 0.1.4 draws a variable face's default instance only; Noto Sans JP's is Thin).
+let instanceOutline (handle: int) (weight: int) : (int -> Rbt.Renderer.Types.PathSeg list) option =
+    match instanceOf handle weight with
+    | Some (font, coordinate) ->
+        let coords = Map.ofList [ "wght", coordinate ]
+        Some (fun glyph ->
+            instanceOutlines.GetOrAdd(struct (handle, weight, glyph), fun _ ->
+                [ for cmd in Rbt.OpenType.Font.outlineAt font glyph coords do
+                    match cmd with
+                    | Rbt.OpenType.Outline.MoveTo (x, y) -> yield Rbt.Renderer.Types.MoveTo (Rbt.Renderer.Types.vec2 x (-y))
+                    | Rbt.OpenType.Outline.LineTo (x, y) -> yield Rbt.Renderer.Types.LineTo (Rbt.Renderer.Types.vec2 x (-y))
+                    | Rbt.OpenType.Outline.QuadTo (cx, cy, x, y) ->
+                        yield Rbt.Renderer.Types.QuadTo (Rbt.Renderer.Types.vec2 cx (-cy), Rbt.Renderer.Types.vec2 x (-y))
+                    | Rbt.OpenType.Outline.CubicTo (cx1, cy1, cx2, cy2, x, y) ->
+                        yield Rbt.Renderer.Types.CubicTo (Rbt.Renderer.Types.vec2 cx1 (-cy1), Rbt.Renderer.Types.vec2 cx2 (-cy2), Rbt.Renderer.Types.vec2 x (-y))
+                    | Rbt.OpenType.Outline.Close -> yield Rbt.Renderer.Types.Close ]))
+    | None -> None
+
+/// Units per em of a face (instance outlines are in font units).
+let unitsPerEm (handle: int) : float =
+    match fontData handle |> Option.bind Rbt.Renderer.Text.tryOpenTypeFont with
+    | Some font -> float font.Head.UnitsPerEm
+    | None -> 1000.0
+
 let private defaultFontSearchPaths = [
     System.IO.Path.Combine(System.AppContext.BaseDirectory, "NotoSans-Regular.ttf")
     "NotoSans-Regular.ttf"
@@ -117,12 +168,13 @@ let systemMatch (spec: string) : Browser.Fonts.SystemMatch =
         lock registryLock (fun () -> matches.[key] <- answer)
         answer
 
-let private webFontQueue = System.Collections.Concurrent.ConcurrentQueue<string * int * bool * int>()
+let private webFontQueue = System.Collections.Concurrent.ConcurrentQueue<int * string * int * bool * int>()
 
-/// A web font loaded on another thread: registered with the installed store at the next settle.
-let queueWebFont (family: string) (weight: int) (italic: bool) (bytes: byte[]) =
+/// A web font loaded on another thread: registered with the installed store at the next settle,
+/// at its rank in the sheet's load order (Browser.Cascade.webFontLoads).
+let queueWebFont (rank: int) (family: string) (weight: int) (italic: bool) (bytes: byte[]) =
     match faceForBytes family bytes with
-    | Some handle -> webFontQueue.Enqueue((family, weight, italic, handle))
+    | Some handle -> webFontQueue.Enqueue((rank, family, weight, italic, handle))
     | None -> ()
 
 /// Deliver the catalog, the system answers and the face bytes the store waits for, and the web
@@ -134,12 +186,12 @@ let settle (store: Browser.Fonts.Store) : bool =
         if Browser.Fonts.catalogPending store then
             Browser.Fonts.deliverCatalog store (defaultFace ())
             delivered <- true
-        let mutable queued = Unchecked.defaultof<string * int * bool * int>
+        let mutable queued = Unchecked.defaultof<int * string * int * bool * int>
         while webFontQueue.TryDequeue(&queued) do
-            let family, weight, italic, handle = queued
+            let rank, family, weight, italic, handle = queued
             match bytesOf handle with
             | Some bytes ->
-                if Browser.Fonts.registerWebFont store family weight italic handle bytes then delivered <- true
+                if Browser.Fonts.registerWebFontAt store rank family weight italic handle bytes then delivered <- true
             | None -> ()
         for key, spec in Browser.Fonts.pendingMatches store do
             Browser.Fonts.deliverMatch store key (systemMatch spec)
