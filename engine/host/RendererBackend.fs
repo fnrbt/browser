@@ -432,26 +432,15 @@ let rec translate (ops: DrawOp list) : Rbt.Renderer.Cmd list =
             let segs = parseSvgPath pathData
             emit (Rbt.Renderer.Cmd.StrokePath(segs, makeStrokeStyle state))
 
+        // Text the engine did not shape (no fonts): the default face. The engine emits glyph runs
+        // by face handle whenever it has fonts (Browser.Fonts).
         | FillText(text, x, y) ->
             let color = applyOpacity state.Opacity state.FillColor
-            // Lay out over the full webfont subset chain (+ system fallback) so text
-            // that spans subsets — e.g. a name with "ł" where the latin face lacks
-            // that glyph — falls back per glyph to a sibling face (the latin-ext
-            // Quando) instead of rendering the whole run in an unrelated system font.
-            let chain =
-                match Browser.FontCache.getFontChainForRendering state.FontFamilies state.FontWeight state.FontItalic with
-                | [] -> [getFont()]
-                | c -> c
-            let runs = Rbt.Renderer.Text.layoutWithFallback chain state.FontSize text
+            let runs = Rbt.Renderer.Text.layout (getFont()) state.FontSize text
             emit (Rbt.Renderer.Cmd.DrawGlyphs(R.vec2 x y, runs, R.Solid color))
-            // Faux-bold: bold requested but only a lighter face exists. Re-draw the
-            // run a pixel over so stems thicken, matching the DrawGlyphs path.
-            if Browser.FontCache.needsSyntheticBold state.FontFamilies state.FontWeight state.FontItalic then
-                let dx = max 1.0 (state.FontSize * 0.04)
-                emit (Rbt.Renderer.Cmd.DrawGlyphs(R.vec2 (x + dx) y, runs, R.Solid color))
 
-        | DrawOp.DrawGlyphs(glyphIds, positions, families, fontSize, weight, italic, _fallback) ->
-            let font = Browser.FontCache.getFontForRendering families weight italic |> Option.defaultWith getFont
+        | DrawOp.DrawGlyphs(glyphIds, positions, face, fontSize, _weight, _italic, _fallback) ->
+            let font = Browser.FontCache.fontData face |> Option.defaultWith getFont
             let color = applyOpacity state.Opacity state.FillColor
             let glyphs =
                 [| for i in 0 .. glyphIds.Length - 1 do
@@ -521,8 +510,9 @@ let rec translate (ops: DrawOp list) : Rbt.Renderer.Cmd list =
                 [R.DropShadow(offsetX, offsetY, int blur, c)],
                 [Rbt.Renderer.Cmd.DrawGlyphs(R.vec2 x y, runs, R.Solid c)]))
 
-        | DrawTextShadowGlyphs(glyphIds, positions, _families, fontSize, _weight, _italic, offsetX, offsetY, blur, color) ->
-            let font = getFont()
+        | DrawTextShadowGlyphs(glyphIds, positions, face, fontSize, _weight, _italic, offsetX, offsetY, blur, color) ->
+            // The glyph ids are the face's: drawn with it (it used to be the default face).
+            let font = Browser.FontCache.fontData face |> Option.defaultWith getFont
             let c = toColor color
             let glyphs =
                 [| for i in 0 .. glyphIds.Length - 1 do

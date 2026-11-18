@@ -1,12 +1,10 @@
-/// Text metrics used by layout code.
+/// Text metrics used by layout and paint.
 ///
-/// Layout measures through this module and never through Browser.FontCache, so the
-/// compiled (FCS) slice has no path to file I/O, fc-match, or the shaper. What it
-/// measures with is installed: the host that paints with real fonts MUST install a
-/// measurer backed by those same fonts (`FontCache.installLayoutMeasurer`), or every
-/// text box is laid out at one width and drawn at another. The built-in estimate
-/// below is deterministic and resource-free; it exists for slices with no fonts
-/// (benches, the FCS harness) and is not a stand-in for real metrics on a page.
+/// Layout and paint measure through this module. With fonts (Browser.Fonts: a store with the
+/// host's font bytes is installed) it measures with the faces paint draws with; with none (the
+/// oracle, benches, the FCS harness) it uses the built-in estimate below, which is deterministic
+/// and resource-free and not a stand-in for real metrics on a page. A measurer installed with
+/// `installMeasurer` (tests) takes precedence over both for widths and metrics.
 module Browser.TextMetrics
 
 /// Scaled font metrics in pixel units.
@@ -24,8 +22,7 @@ type GlyphPosition = {
     Cluster: int
 }
 
-/// The source of real text measurements. Plain closures: the VM build can back this
-/// with its own shaper without layout changing.
+/// A replacement source of widths and metrics (tests).
 type TextMeasurer = {
     MeasureWidth: Browser.Style.Style -> string -> float
     Metrics: Browser.Style.Style -> ScaledMetrics
@@ -64,20 +61,26 @@ let private estimateWidth (style: Browser.Style.Style) (text: string) =
 let measureTextForStyle (style: Browser.Style.Style) (text: string) =
     match installedMeasurer with
     | Some measurer -> measurer.MeasureWidth style text
-    | None -> estimateWidth style text
+    | None ->
+        if Browser.Fonts.available () then Browser.Fonts.measureTextForStyle style text
+        else estimateWidth style text
 
 let metricsForStyle (style: Browser.Style.Style) =
     match installedMeasurer with
     | Some measurer -> measurer.Metrics style
     | None ->
-        {
-            Ascender = style.FontSize * 0.8
-            Descender = style.FontSize * -0.2
-            LineGap = 0.0
-            UnitsPerEm = 1000.0
-        }
+        if Browser.Fonts.available () then
+            let ascender, descender = Browser.Fonts.metricsForStyle style
+            { Ascender = ascender; Descender = descender; LineGap = 0.0; UnitsPerEm = 1000.0 }
+        else
+            {
+                Ascender = style.FontSize * 0.8
+                Descender = style.FontSize * -0.2
+                LineGap = 0.0
+                UnitsPerEm = 1000.0
+            }
 
-let glyphsForStyle (style: Browser.Style.Style) (text: string) =
+let private estimateGlyphs (style: Browser.Style.Style) (text: string) =
     let glyphs = Array.zeroCreate<GlyphPosition> text.Length
     let mutable x = 0.0
     let mutable i = 0
@@ -88,3 +91,10 @@ let glyphsForStyle (style: Browser.Style.Style) (text: string) =
         x <- x + advance
         i <- i + 1
     glyphs
+
+/// Per-glyph positions for caret and selection.
+let glyphsForStyle (style: Browser.Style.Style) (text: string) : GlyphPosition[] =
+    if Browser.Fonts.available () then
+        Browser.Fonts.glyphsForStyle style text
+        |> Array.map (fun (offset, advance, cluster) -> { XOffset = offset; Advance = advance; Cluster = cluster })
+    else estimateGlyphs style text

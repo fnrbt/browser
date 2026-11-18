@@ -211,8 +211,7 @@ let private textMetrics (ctx: MathContext) : Browser.TextMetrics.ScaledMetrics =
     Browser.TextMetrics.metricsForStyle style
 
 let private textOps (ctx: MathContext) (text: string) (x: float) (y: float) : DrawOp list =
-    [ SetFont(ctx.Families, ctx.FontSize, ctx.Weight, ctx.Italic)
-      FillText(text, x, y) ]
+    Browser.Fonts.fallbackTextOps ctx.Families ctx.FontSize ctx.Weight ctx.Italic text x y
 
 /// Create a MathBox from text content.
 let private textBox (ctx: MathContext) (text: string) : MathBox =
