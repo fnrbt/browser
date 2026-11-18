@@ -415,3 +415,86 @@ let loopClosureDictBench (iterations: int) =
             | _ -> total <- total * 31L - 1L
         total <- total + int64 table.Count
     total
+
+// ---------------------------------------------------------------------------
+// String joining and building (String.concat / String.Join, String.replicate, String.filter,
+// StringBuilder Length and indexer): empty, one and many parts, string and char separators,
+// null and empty parts. The typed front-end joins through a builder; it used to append part by
+// part, quadratic in the result (stringJoinLargeBench would not finish).
+// ---------------------------------------------------------------------------
+
+let private joinParts = [| "alpha"; ""; "b"; "gamma delta"; "e"; "" |]
+
+let stringJoinBench (iterations: int) =
+    let mutable acc = 0L
+    for i in 1 .. iterations do
+        let n = i % (joinParts.Length + 1)
+        let arr = Array.sub joinParts 0 n
+        let lst = List.ofArray arr
+        let ra = ResizeArray<string>()
+        for p in arr do ra.Add p
+        acc <- mixString acc (String.concat ", " lst)
+        acc <- mixString acc (String.concat "" lst)
+        acc <- mixString acc (String.concat "|" arr)
+        acc <- mixString acc (String.concat "-" (Seq.map (fun (s: string) -> s.ToUpperInvariant()) lst))
+        acc <- mixString acc (String.Join(";", arr))
+        acc <- mixString acc (String.Join("::", lst))
+        acc <- mixString acc (String.Join(",", ra.ToArray()))
+        acc <- mixString acc (String.Join('/', arr))
+        acc <- mixString acc (String.Join("+", "x", string i, "z"))
+        acc <- mixString acc (String.Join("", arr))
+        let withNull = [| "a"; null; "c"; (if i % 2 = 0 then null else "d") |]
+        acc <- mixString acc (String.Join(",", withNull))
+        acc <- mixString acc (String.concat "<>" (List.ofArray withNull))
+        acc <- mixString acc (String.replicate n "ab")
+        acc <- mixString acc (String.replicate (i % 3) "")
+        acc <- mixString acc (String.filter (fun c -> c <> 'a' && c <> ' ') (String.concat " " lst))
+        let sb = StringBuilder()
+        for p in arr do
+            if sb.Length > 0 then sb.Append(',') |> ignore
+            sb.Append(p) |> ignore
+            sb.Append('#') |> ignore
+        acc <- acc * 7L + int64 sb.Length
+        if sb.Length > 0 then
+            acc <- acc * 11L + int64 (int sb.[0]) + int64 (int sb.[sb.Length - 1]) + int64 (int sb.[sb.Length / 2])
+        let outOfRange =
+            try int sb.[sb.Length] with :? IndexOutOfRangeException -> -1
+        acc <- acc * 13L + int64 outOfRange
+        acc <- mixString acc (sb.ToString())
+        acc <- acc % 1000000007L
+    acc
+
+/// 200000 parts, about 1.6 MB of text: linear joins take milliseconds, part-by-part
+/// appending copies the growing text every time (hundreds of gigabytes). Then a text larger
+/// than the nursery.
+let stringJoinLargeBench (iterations: int) =
+    let mutable acc = 0L
+    for i in 1 .. iterations do
+        let parts = [ for k in 0 .. 199999 -> string (k * 7 + i) ]
+        let joined = String.concat "\n" parts
+        acc <- mixString acc joined
+        let joinedArr = String.Join(',', Array.ofList parts)
+        acc <- acc * 31L + int64 joinedArr.Length + int64 (int joinedArr.[joinedArr.Length / 2])
+        let big = String.replicate 100000 "xyz"
+        acc <- acc * 31L + int64 big.Length
+        let filtered = String.filter (fun c -> c <> ',') joinedArr
+        acc <- acc * 31L + int64 filtered.Length
+        let sb = StringBuilder()
+        let mutable firstPart = true
+        for p in parts do
+            if not firstPart then sb.Append(' ') |> ignore
+            firstPart <- false
+            sb.Append(p) |> ignore
+        acc <- acc * 31L + int64 sb.Length + int64 (int sb.[sb.Length - 1])
+        // `sb.Length` after every append walks the parts (no copy): kept to a few thousand.
+        let small = StringBuilder()
+        for p in List.truncate 3000 parts do
+            if small.Length > 0 then small.Append(' ') |> ignore
+            small.Append(p) |> ignore
+        acc <- acc * 31L + int64 small.Length
+        // A text larger than the nursery (12M code units, 24 MB): allocated in old space.
+        let chunk = String.replicate 12000 "a" + "b"
+        let longJoined = String.concat "\n" [ for k in 0 .. 1000 -> chunk + string (k + i) ]
+        acc <- mixString acc longJoined
+        acc <- acc % 1000000007L
+    acc

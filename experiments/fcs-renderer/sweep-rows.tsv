@@ -176,6 +176,8 @@ ops-float	floatOpsBench	300	libops
 ops-shadow	shadowBench	300	libops
 ops-html-decode	htmlDecodeBench	2	libops
 ops-loop-closure-dict	loopClosureDictBench	20	libops
+ops-string-join	stringJoinBench	300	libops
+ops-string-join-large	stringJoinLargeBench	2	libops
 render:textMeasurerBench	textMeasurerBench	100	render
 render:cssScanBench	cssScanBench	100	render
 render:textPiecesGluedBench	textPiecesGluedBench	100	render

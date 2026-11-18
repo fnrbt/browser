@@ -2393,6 +2393,8 @@ let private benchmarkDotnetLayoutComponent componentName iterations =
         | "ops-shadow" -> Browser.FSharpLibraryOpsBench.shadowBench
         | "ops-html-decode" -> Browser.FSharpLibraryOpsBench.htmlDecodeBench
         | "ops-loop-closure-dict" -> Browser.FSharpLibraryOpsBench.loopClosureDictBench
+        | "ops-string-join" -> Browser.FSharpLibraryOpsBench.stringJoinBench
+        | "ops-string-join-large" -> Browser.FSharpLibraryOpsBench.stringJoinLargeBench
         // One (integer type x container) cell of FSharpReprBench, by function name: the entries
         // behind experiments/fcs-renderer/repr-table.sh. Looked up by reflection so the table
         // needs no dispatch line per cell.

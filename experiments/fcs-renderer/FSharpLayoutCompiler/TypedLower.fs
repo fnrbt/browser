@@ -2734,17 +2734,18 @@ let private repeatCharFn () =
         let code, count = ps[0], ps[1]
         let resultId, iId = freshIdent "repeat_result", freshIdent "repeat_i"
         let result, i = HL.Var resultId, HL.Var iId
+        // A builder of tagged char codes, joined once: linear in `count`.
         HL.Let(
             [ resultId ],
-            stringLit "",
+            fsharpResizeArrayNew (),
             HL.Let(
                 [ iId ],
                 intLit 0L,
                 HL.Seq(
                     HL.rawBoolWhileLoop
                         (HL.Op(ICmp(W64, Lt), [ i; count ]))
-                        (HL.Seq(HL.Set(resultId, strConcat result (strOfChar code)), HL.Set(iId, HL.Op(IAdd W64, [ i; intLit 1L ])))),
-                    result))))
+                        (HL.Seq(fsharpResizeArrayPush result (dwTaggedInt code), HL.Set(iId, HL.Op(IAdd W64, [ i; intLit 1L ])))),
+                    call "fsharp_string_builder_to_string" [ result ]))))
 
 /// `pad(text, width, mode)`: mode 0 pads on the left with spaces, 1 on the right with spaces,
 /// 2 on the left with zeros AFTER a leading minus sign.
@@ -6174,17 +6175,18 @@ and private lowerIntrinsic env (e: FSharpExpr) (op: SymbolKeys.Intrinsic) (objOp
                     HL.IfRawBool(
                         rawLt nv (intLit 0L),
                         throwExn ArgumentChain (stringLit "The input must be non-negative. (Parameter 'count')"),
+                        // The copies go onto a builder, joined once: linear in the result.
                         HL.Let(
-                            [ accId ], stringLit "",
+                            [ accId ], fsharpResizeArrayNew (),
                             HL.Let(
                                 [ iId ], intLit 0L,
                                 HL.Seq(
                                     HL.rawBoolWhileLoop
                                         (rawLt i nv)
                                         (HL.Seq(
-                                            HL.Set(accId, strConcat (HL.Var accId) (HL.Var tId)),
+                                            fsharpResizeArrayPush (HL.Var accId) (HL.Var tId),
                                             HL.Set(iId, rawAdd i (intLit 1L)))),
-                                    HL.Var accId))))))
+                                    call "fsharp_string_builder_to_string" [ HL.Var accId ]))))))
           Shape = StringValue }
     // A comparer is only ever an argument of a collection constructor (see lowerNewObject).
     | SymbolKeys.HashIdentityReference, _ -> { Expr = intLit 0L; Shape = UnknownValue }
@@ -7189,11 +7191,24 @@ and private tryLowerTypedInstanceMethod env (receiver: LoweredExpr) (name: strin
     | "Append", StringBuilderValue, [ value ] ->
         let sbId = freshIdent "sb_append"
         Some { Expr = HL.Let([ sbId ], receiver.Expr, emitIgnored (fsharpResizeArrayPush (HL.Var sbId) (stringBuilderAppendPart value)) (HL.Var sbId)); Shape = StringBuilderValue }
-    // `sb.[i]`: the text so far, then its unit (a builder is a list of parts here).
+    // `sb.[i]`: the unit at i of the parts (a builder is a list of parts here), read without
+    // joining them; out of range throws as for a string.
     | ("get_Chars" | "get_Item"), StringBuilderValue, [ index ] ->
-        Some { Expr = stringCharChecked (call "fsharp_string_builder_to_string" [ receiver.Expr ]) (idx index); Shape = CharValue }
+        let sbId, iId = freshIdent "sb_chars", freshIdent "sb_chars_index"
+        let sb, i = HL.Var sbId, HL.Var iId
+        Some
+            { Expr =
+                HL.Let(
+                    [ sbId ], receiver.Expr,
+                    HL.Let(
+                        [ iId ], idx index,
+                        HL.IfRawBool(
+                            HL.Op(ICmp(W64, Ge), [ HL.Op(IAnd W64, [ i; intLit 0xFFFFFFFFL ]); call "fsharp_string_builder_length" [ sb ] ]),
+                            throwExn IndexOutOfRangeChain (stringLit "Index was outside the bounds of the array."),
+                            call "fsharp_string_builder_char_at" [ sb; i ])))
+              Shape = CharValue }
     | "get_Length", StringBuilderValue, [] ->
-        Some { Expr = fsharpStringLengthValue (call "fsharp_string_builder_to_string" [ receiver.Expr ]); Shape = int32Shape }
+        Some { Expr = call "fsharp_string_builder_length" [ receiver.Expr ]; Shape = int32Shape }
     // `sb.Append(s, start, count)`: that part of s.
     | "Append", StringBuilderValue, [ text; start; count ] when text.Shape = StringValue ->
         let sbId, startId = freshIdent "sb_append_part", freshIdent "sb_append_start"
