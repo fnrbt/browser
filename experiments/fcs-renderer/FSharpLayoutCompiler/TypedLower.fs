@@ -7584,7 +7584,7 @@ let rec private initialiserIsPure (e: FSharpExpr) : bool =
     | Let((_, bound, _), body) -> initialiserIsPure bound && initialiserIsPure body
     | _ -> false
 
-let private buildEntryMainCore (entryName: string) (args: HL.Expr list) : HL.Expr =
+let private buildEntryMainCore (persistentModule: bool) (entryName: string) (args: HL.Expr list) : HL.Expr =
     let results = TypedFrontend.parseAndCheckFSharpMany (getSourcePaths ())
     // Entry-local shape metadata and generated functions are owned by buildEntryMain.
     let env = { Vars = Dictionary<_, _>(symbolIdentity)
@@ -7891,11 +7891,9 @@ let private buildEntryMainCore (entryName: string) (args: HL.Expr list) : HL.Exp
 
     // The entry call, after the module's values have been initialised in file order.
     let mutable slotCount = liveValues.Length
-    let initialised =
-        List.foldBack
-            (fun statement acc -> HL.Seq(statement, acc))
-            initStatements
-            (HL.PlainClosureCall(HL.Var entryIdent, args))
+    let initialiseThen (rest: HL.Expr) =
+        List.foldBack (fun statement acc -> HL.Seq(statement, acc)) initStatements rest
+    let entryCall = HL.PlainClosureCall(HL.Var entryIdent, args)
     // `PhysicalHash`: the identity table is one more slot of the module record, its lookup one
     // more function of the group.
     let tableInit =
@@ -7911,19 +7909,83 @@ let private buildEntryMainCore (entryName: string) (args: HL.Expr list) : HL.Exp
     // ONE group: the corpus functions, and the generated hash / equality / comparison / Set /
     // Map functions (which read nothing but their arguments).
     let fns = (loweredFns |> Seq.map snd |> List.ofSeq) @ List.ofSeq structural.Defs
-    let body = HL.LetRec(fns, tableInit initialised)
     // Every slot of the module record is a reference (a scalar's slot holds its cell). With no
     // slot nothing reads the record, and it is not built.
-    if slotCount = 0 then body else
+    if slotCount = 0 then HL.LetRec(fns, initialiseThen entryCall) else
+    if not persistentModule then
+        HL.Let(
+            [ env.Globals ],
+            fsharpRecordNewNamed "__FSharpModule" (List.replicate slotCount (intLit 0L)) (List.replicate slotCount true),
+            HL.LetRec(fns, tableInit (initialiseThen entryCall)))
+    else
+    // PERSISTENT MODULE STATE. As in .NET, where a module's values live for the process, the
+    // module record lives for the WORLD: it is kept in a context root (`EmbedderModuleRoot`, traced
+    // by the collector and carried by world checkpoints), and the initialisers run at the world's
+    // first call only. Later calls bind the same record; their mutable module values keep what
+    // earlier calls wrote. The record is published only after every initialiser has run, so a
+    // call whose initialisation throws leaves the world uninitialised and the next call starts
+    // over. Its last slot holds a stamp of this entry (its name and its values): a record that
+    // another compiled entry left in the same world is not this entry's, and is replaced.
+    //
+    //     let saved = ctx[EmbedderModuleRoot]
+    //     let fresh = saved = 0 || saved.[stamp] <> STAMP
+    //     let module_values = if fresh then <record of N empty slots + STAMP> else saved
+    //     let rec <every function>
+    //     if fresh then (<initialisers>; ctx[EmbedderModuleRoot] <- module_values)
+    //     <entry call>
+    let stampSlot = slotCount
+    let stamp =
+        let text =
+            String.concat "\n"
+                (entryName :: string slotCount
+                 :: (liveValues |> List.map (fun (mfv, _, _) ->
+                        let r = mfv.DeclarationLocation
+                        sprintf "%s@%s:%d" mfv.FullName (System.IO.Path.GetFileName r.FileName) r.StartLine)))
+        let mutable h = 2166136261u
+        for c in text do
+            h <- (h ^^^ uint32 c) * 16777619u
+        int64 (h &&& 0x0FFFFFFFu) ||| 1L
+    let stampValue = intLit (smi stamp)
+    let rootSlot () = HL.Op(IAdd W64, [ runtimeBuiltin "CtxPtr" []; intLit Js.IR.RuntimeContextLayout.EmbedderModuleRoot ])
+    let savedId = freshIdent "module_values_saved"
+    let freshId = freshIdent "module_values_fresh"
+    let saved = HL.Var savedId
+    let isFresh =
+        HL.IfRawBool(
+            rawEq saved (intLit 0L),
+            intLit 1L,
+            HL.IfRawBool(
+                rawEq (FieldOps.fieldGet FieldOps.FSharpCompactFieldGet saved (intLit (int64 stampSlot))) stampValue,
+                intLit 0L,
+                intLit 1L))
+    let record =
+        fsharpRecordNewNamed "__FSharpModule"
+            (List.replicate slotCount (intLit 0L) @ [ stampValue ])
+            (List.replicate (slotCount + 1) true)
+    let publish = HL.Seq(HL.Store(W64, rootSlot (), HL.Var env.Globals), intLit 0L)
     HL.Let(
-        [ env.Globals ],
-        fsharpRecordNewNamed "__FSharpModule" (List.replicate slotCount (intLit 0L)) (List.replicate slotCount true),
-        body)
+        [ savedId ], HL.Load(W32, rootSlot ()),
+        HL.Let(
+            [ freshId ], isFresh,
+            HL.Let(
+                [ env.Globals ],
+                HL.IfRawBool(rawEq (HL.Var freshId) (intLit 1L), record, saved),
+                HL.LetRec(
+                    fns,
+                    HL.Seq(
+                        HL.IfRawBool(rawEq (HL.Var freshId) (intLit 1L), tableInit (initialiseThen publish), intLit 0L),
+                        entryCall)))))
 
 /// Entry point used by Program.fs `buildHighLangEntry`. Generated functions, FCS type
 /// metadata, and custom-method dispatch are only needed while building the returned HL tree.
 /// The shared emitter hooks restore themselves in withStructuralHooks, even on failure.
-let buildEntryMain (entryName: string) (args: HL.Expr list) : HL.Expr =
+let rec buildEntryMain (entryName: string) (args: HL.Expr list) : HL.Expr =
+    buildEntryMainWith false entryName args
+
+/// `buildEntryMain`, with the module's values kept in the world across calls when
+/// `persistentModule` (see PERSISTENT MODULE STATE): the module initialisers run at the world's
+/// first call, as .NET runs them once per process.
+and buildEntryMainWith (persistentModule: bool) (entryName: string) (args: HL.Expr list) : HL.Expr =
     jsInteropUsed <- false
     nominalTypes.Clear()
     topConstantBodies.Clear()
@@ -7931,7 +7993,7 @@ let buildEntryMain (entryName: string) (args: HL.Expr list) : HL.Expr =
     structural <- newStructuralState ()
     customEqualityCall <- equalityOutsideLowering
     customHashCall <- hashOutsideLowering
-    try withStructuralHooks (fun () -> buildEntryMainCore entryName args)
+    try withStructuralHooks (fun () -> buildEntryMainCore persistentModule entryName args)
     finally
         customEqualityCall <- equalityOutsideLowering
         customHashCall <- hashOutsideLowering

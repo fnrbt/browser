@@ -659,6 +659,7 @@ let private testWorldCheckpoints () =
         Js.Program.ensureJitInitialized() |> ignore
         Js.Program.newWorldFromRuntimeImage()
         let rootOffset = int Js.IR.RuntimeContextLayout.EmbedderStateRoot
+        let moduleOffset = int Js.IR.RuntimeContextLayout.EmbedderModuleRoot
         let heap = Js.Runtime.Heap.get()
         let allocateText text =
             heap.SyncWithJitAllocPtr(Js.Runtime.Context.readCtx(int Js.Runtime.Context.ContextOffsets.AllocPtr))
@@ -667,10 +668,12 @@ let private testWorldCheckpoints () =
             int64 (Js.Value.Tagged.heapOffsetOfAbsolute ptr)
         let installRoots suffix =
             Js.Runtime.Context.writeCtx64 rootOffset (allocateText ("embedder-" + suffix))
+            Js.Runtime.Context.writeCtx64 moduleOffset (allocateText ("module-" + suffix))
             Js.Runtime.Roots.writeGlobalRootValueByIndex 0 (allocateText ("native-" + suffix))
         let readText bits = heap.ReadString(heap.HeapBase + nativeint bits)
         let rootText () =
             readText (Js.Runtime.Context.readCtx64 rootOffset) + "/" +
+            readText (Js.Runtime.Context.readCtx64 moduleOffset) + "/" +
             readText (Js.Runtime.Roots.readGlobalRootValueByIndex 0)
         try
             Js.Program.runPageScriptForEffects """
@@ -706,11 +709,11 @@ let private testWorldCheckpoints () =
             let a2 = Js.Program.runPageScriptToString "__checkpoint.value"
             Js.Program.newWorldFromRuntimeImage()
             let empty = Js.Program.runPageScriptToString "typeof globalThis.__checkpoint"
-            let rootCleared = Js.Runtime.Context.readCtx64 rootOffset = 0L
+            let rootCleared = Js.Runtime.Context.readCtx64 rootOffset = 0L && Js.Runtime.Context.readCtx64 moduleOffset = 0L
             String.concat "|" [aRoots; a; bRoots; b; a2; empty; string rootCleared]
         finally
             Js.Program.newWorldFromRuntimeImage())
-        "embedder-A/native-A|A:11|embedder-B/native-B|B:46|41|undefined|True"
+        "embedder-A/module-A/native-A|A:11|embedder-B/module-B/native-B|B:46|41|undefined|True"
     testNativeString "world switching rejects live managed root scopes" (fun () ->
         let checkpoint = Js.Program.captureWorldCheckpoint()
         Js.Runtime.Roots.withRoots [| 0L |] (fun _ ->
