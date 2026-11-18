@@ -55,19 +55,12 @@ let readString (reader: Reader) =
     let count = length reader 2
     if count = 0 then ""
     else
-        // FCS compact arrays cannot hold 65535 elements; chunk without truncating the text.
-        let pieces = ResizeArray<string>()
-        let mutable remaining = count
-        while remaining > 0 do
-            let n = min remaining 32768
-            let units: char[] = Array.zeroCreate n
-            for i in 0 .. n - 1 do
-                let lo = byteFrom reader
-                let hi = byteFrom reader
-                units.[i] <- char (lo ||| (hi <<< 8))
-            pieces.Add(System.String(units))
-            remaining <- remaining - n
-        String.concat "" pieces
+        let units: char[] = Array.zeroCreate count
+        for i in 0 .. count - 1 do
+            let lo = byteFrom reader
+            let hi = byteFrom reader
+            units.[i] <- char (lo ||| (hi <<< 8))
+        System.String(units)
 
 let writeBool (writer: Writer) (value: bool) = writer.Byte (if value then 1 else 0)
 let readBool (reader: Reader) =
@@ -222,14 +215,14 @@ let private readImage reader resolveImage : ImageBitmap =
     let handle = readInt reader
     { W = width; H = height; Pixels = resolveImage handle }
 
-let private writeGlyphData writer (ids: uint16[]) (positions: (float * float)[]) families size weight italic =
+let private writeGlyphData writer (ids: uint16[]) (positions: (float * float)[]) (face: int) size weight italic =
     writeInt writer ids.Length
     for glyph in ids do
         writer.Byte (int glyph &&& 255)
         writer.Byte (int glyph >>> 8)
     writeInt writer positions.Length
     for point in positions do writePoint writer point
-    writeFamilies writer families
+    writeInt writer face
     writeFloat writer size
     writeInt writer weight
     writeBool writer italic
@@ -241,11 +234,11 @@ let private readGlyphData reader =
         ids.[i] <- uint16 (lo ||| (hi <<< 8))
     let positions: (float * float)[] = Array.zeroCreate (length reader 16)
     for i in 0 .. positions.Length - 1 do positions.[i] <- readPoint reader
-    let families = readFamilies reader
+    let face = readInt reader
     let size = readFloat reader
     let weight = readInt reader
     let italic = readBool reader
-    ids, positions, families, size, weight, italic
+    ids, positions, face, size, weight, italic
 
 let rec private writeOp (writer: Writer) imageHandle op =
     let tag n = writer.Byte n
@@ -291,8 +284,8 @@ let rec private writeOp (writer: Writer) imageHandle op =
         tag 33; s path; writeRule writer rule; f angle; f cx; f cy; writeStops writer stops; writeBool writer repeating
     | StrokePath path -> tag 34; s path
     | FillText(text, x, y) -> tag 35; s text; f x; f y
-    | DrawGlyphs(ids, positions, families, size, weight, italic, fallback) ->
-        tag 36; writeGlyphData writer ids positions families size weight italic; s fallback
+    | DrawGlyphs(ids, positions, face, size, weight, italic, fallback) ->
+        tag 36; writeGlyphData writer ids positions face size weight italic; s fallback
     | SetFont(families, size, weight, italic) ->
         tag 37; writeFamilies writer families; f size; writeInt writer weight; writeBool writer italic
     | DrawImage(x, y, w, h, bitmap) -> tag 38; f x; f y; f w; f h; writeImage writer imageHandle bitmap
@@ -303,8 +296,8 @@ let rec private writeOp (writer: Writer) imageHandle op =
         tag 41; f x; f y; f w; f h; f ox; f oy; f blur; f spread; writeColor writer color; writeBool writer inset; writeRadius writer radius
     | DrawTextShadow(text, x, y, ox, oy, blur, color) ->
         tag 42; s text; f x; f y; f ox; f oy; f blur; writeColor writer color
-    | DrawTextShadowGlyphs(ids, positions, families, size, weight, italic, ox, oy, blur, color) ->
-        tag 43; writeGlyphData writer ids positions families size weight italic; f ox; f oy; f blur; writeColor writer color
+    | DrawTextShadowGlyphs(ids, positions, face, size, weight, italic, ox, oy, blur, color) ->
+        tag 43; writeGlyphData writer ids positions face size weight italic; f ox; f oy; f blur; writeColor writer color
     | FillLinearGradient(x, y, w, h, angle, stops, radius, repeating) ->
         tag 44; f x; f y; f w; f h; f angle; writeStops writer stops; writeRadius writer radius; writeBool writer repeating
     | FillRadialGradient(x, y, w, h, cx, cy, r, stops, radius, repeating) ->
@@ -366,8 +359,8 @@ let rec private readOp reader resolveImage depth =
     | 34 -> StrokePath(s ())
     | 35 -> FillText(s (), f (), f ())
     | 36 ->
-        let ids, positions, families, size, weight, italic = glyphs ()
-        DrawGlyphs(ids, positions, families, size, weight, italic, s ())
+        let ids, positions, face, size, weight, italic = glyphs ()
+        DrawGlyphs(ids, positions, face, size, weight, italic, s ())
     | 37 -> SetFont(readFamilies reader, f (), readInt reader, readBool reader)
     | 38 -> DrawImage(f (), f (), f (), f (), image ())
     | 39 -> DrawImageNearest(f (), f (), f (), f (), image ())
@@ -375,8 +368,8 @@ let rec private readOp reader resolveImage depth =
     | 41 -> DrawBoxShadow(f (), f (), f (), f (), f (), f (), f (), f (), color (), readBool reader, radius ())
     | 42 -> DrawTextShadow(s (), f (), f (), f (), f (), f (), color ())
     | 43 ->
-        let ids, positions, families, size, weight, italic = glyphs ()
-        DrawTextShadowGlyphs(ids, positions, families, size, weight, italic, f (), f (), f (), color ())
+        let ids, positions, face, size, weight, italic = glyphs ()
+        DrawTextShadowGlyphs(ids, positions, face, size, weight, italic, f (), f (), f (), color ())
     | 44 -> FillLinearGradient(f (), f (), f (), f (), f (), stops (), radius (), readBool reader)
     | 45 -> FillRadialGradient(f (), f (), f (), f (), f (), f (), f (), stops (), radius (), readBool reader)
     | 46 -> FillConicGradient(f (), f (), f (), f (), f (), f (), f (), stops (), radius (), readBool reader)

@@ -2122,7 +2122,8 @@ and private hashBodyOf (shape: ValueShape) (v: HL.Expr) : HL.Expr =
 // Not matched: a null key does not throw ArgumentNullException, and changing a collection while
 // enumerating it does not throw (enumeration runs over a snapshot list of its entries).
 //
-// LIMIT: a compact array holds at most 65534 elements, so the bucket array stops at 2^15. Past
+// LIMIT: the bucket array stops at 2^15 (set when a compact array held at most 65534 elements; F#
+// arrays now have 32-bit lengths, and raising it is a separate change to measure). Past
 // that a table keeps working and its chains lengthen (about 3 at 10^5 entries, 30 at 10^6).
 // ---------------------------------------------------------------------------
 
@@ -3235,8 +3236,8 @@ let private isExceptionType (ty: FSharpType) =
 // Rbt.Unicode.Ucd: RUNTIME INTRINSICS, keyed by the resolved symbol.
 //
 // The Unicode property lookups are not compiled from `Ucd.fs`. That module reads its tables
-// out of `TrieReader.data`, a byte[] holding the whole embedded ucd.dat - 815 KB, and this
-// runtime cannot represent an array longer than 65534 elements. The runtime already has the same
+// out of `TrieReader.data`, a byte[] holding the whole embedded ucd.dat - 815 KB, a copy the
+// runtime does not need (it could not even hold one before arrays had 32-bit lengths). The runtime already has the same
 // table pinned (it is what the JS engine's regex Unicode support reads) and a `fsharp_ucd_*`
 // builtin for every public lookup, so a call to one of these functions is a call to that
 // builtin. The legacy front-end did the same by NAME ("Unicode.Ucd.x"), which silently stopped
@@ -5577,7 +5578,11 @@ and private lowerCall env (e: FSharpExpr) (objOpt: FSharpExpr option) (mfv: FSha
     | Some receiverExpr ->
         let receiver = valueOf env receiverExpr
         let realArgs = args |> List.filter (isUnitExpr >> not)
-        let loweredArgs = realArgs |> List.map (valueOf env)
+        // `xs.AddRange(array)` consumes its source at once: an array widened to seq is read in
+        // place, not kept as a live view (see isArrayToSeqCoercion).
+        let loweredArgs =
+            if name = "AddRange" then realArgs |> List.map (immediateSequenceValue env)
+            else realArgs |> List.map (valueOf env)
         let parameterTypes = parameterTypeNames mfv |> List.filter (fun t -> t <> "Microsoft.FSharp.Core.Unit")
         match tryLowerTypedInstanceMethod env receiver name parameterTypes loweredArgs realArgs with
         | Some lowered -> lowered.Expr
@@ -7550,6 +7555,9 @@ let private referencedTops (tops: HashSet<TopKey>) (expr: FSharpExpr) =
     let rec walk (e: FSharpExpr) =
         match e with
         | Value v -> note v
+        // A write keeps the value too: a `do` (or a function) may be all that assigns it, and the
+        // assignment needs its slot even where nothing reachable reads it.
+        | ValueSet(v, _) -> note v
         | Call(_, mfv, _, _, _) -> note mfv
         | CallWithWitnesses(_, mfv, _, _, _, _) -> note mfv
         | _ -> ()
@@ -7557,6 +7565,24 @@ let private referencedTops (tops: HashSet<TopKey>) (expr: FSharpExpr) =
             walk sub
     walk expr
     found
+
+/// One step of a file's static initialisation, in source order: a module-level value binding
+/// (its initialiser is the binding's body) or a `do`.
+type private ModuleInitItem =
+    | InitValue of FSharpMemberOrFunctionOrValue
+    | InitDo of FSharpExpr
+
+/// Can evaluating this module-level initialiser have an effect besides allocating its result?
+/// Conservative: constants, reads, lambdas (their bodies do not run) and constructors of such
+/// are pure; any call, application, object construction or assignment may not be.
+let rec private initialiserIsPure (e: FSharpExpr) : bool =
+    match e with
+    | DebugPoint(_, inner) | Coerce(_, inner) -> initialiserIsPure inner
+    | Const _ | Value _ | Lambda _ | TypeLambda _ | DefaultValue _ | BaseValue _ | ThisValue _ -> true
+    | NewTuple(_, args) | NewRecord(_, args) | NewUnionCase(_, _, args) | NewArray(_, args)
+    | NewAnonRecord(_, args) -> List.forall initialiserIsPure args
+    | Let((_, bound, _), body) -> initialiserIsPure bound && initialiserIsPure body
+    | _ -> false
 
 let private buildEntryMainCore (entryName: string) (args: HL.Expr list) : HL.Expr =
     let results = TypedFrontend.parseAndCheckFSharpMany (getSourcePaths ())
@@ -7615,19 +7641,25 @@ let private buildEntryMainCore (entryName: string) (args: HL.Expr list) : HL.Exp
         let m, decl = userMember ty "GetHashCode" 0
         HL.Op(IAnd W64, [ userCall ty m decl [ v ] []; intLit 0x7FFFFFFFL ])
 
-    // Collect every top-level binding by SYMBOL.
+    // Collect every top-level binding by SYMBOL, and the module's initialisation in FILE order:
+    // each value binding and each `do` (an InitAction) with the index of the file it is in.
     let tops = ResizeArray<FSharpMemberOrFunctionOrValue * FSharpMemberOrFunctionOrValue list list * FSharpExpr>()
-    let rec collect (d: FSharpImplementationFileDeclaration) =
+    let initOrder = ResizeArray<int * ModuleInitItem>()
+    let fileOfTop = Dictionary<TopKey, int>(HashIdentity.Structural)
+    let rec collect (fileIndex: int) (d: FSharpImplementationFileDeclaration) =
         match d with
-        | FSharpImplementationFileDeclaration.Entity(_, subs) -> for s in subs do collect s
+        | FSharpImplementationFileDeclaration.Entity(_, subs) -> for s in subs do collect fileIndex s
         | FSharpImplementationFileDeclaration.MemberOrFunctionOrValue(mfv, ps, body) ->
             if not mfv.IsCompilerGenerated then
                 tops.Add(mfv, ps, body)
-        | FSharpImplementationFileDeclaration.InitAction _ -> ()
+                fileOfTop[topKey mfv] <- fileIndex
+                initOrder.Add(fileIndex, InitValue mfv)
+        | FSharpImplementationFileDeclaration.InitAction e -> initOrder.Add(fileIndex, InitDo e)
 
-    for file in results.AssemblyContents.ImplementationFiles do
+    results.AssemblyContents.ImplementationFiles
+    |> Seq.iteri (fun fileIndex file ->
         for decl in file.Declarations do
-            collect decl
+            collect fileIndex decl)
 
     let entry =
         tops
@@ -7671,6 +7703,63 @@ let private buildEntryMainCore (entryName: string) (args: HL.Expr list) : HL.Exp
             | true, ds -> for d in ds do visit d
             | _ -> ()
     visit (topKey entryMfv)
+
+    // MODULE INITIALISATION (FILE TRIGGERS). The corpus is a library, and .NET initialises a
+    // library file as a whole - every value binding and every `do` of the file, in source order -
+    // the first time one of the file's values is read. Calling one of its functions does not.
+    // So a file whose values the entry reaches is TRIGGERED: its `do` bindings run, and so does
+    // every value initialiser of it that can have an effect, whether or not anything reads the
+    // value (a `do` that fills a mutable function slot, as Paint.fs does for SVG rendering, is
+    // the case that matters). What they reach is live in turn and may trigger further files, so
+    // this runs to a fixed point. A value initialiser that cannot have an effect (constants,
+    // lambdas, constructors of such) is still left out when nothing reads it.
+    let isStoredValue (mfv: FSharpMemberOrFunctionOrValue, _, body: FSharpExpr) =
+        not (not mfv.IsMutable
+             && (match stripWrappers body with
+                 | Const(value, ty) -> not (isNull value) && isRawIntegerShape (shapeOfFSharpType ty)
+                 | _ -> false))
+    let valueByKey = Dictionary<TopKey, _>(HashIdentity.Structural)
+    for (mfv, _, _) as b in valueBindings do valueByKey[topKey mfv] <- b
+    let liveFromEntry = HashSet<TopKey>(live, HashIdentity.Structural)
+    let triggered = HashSet<int>()
+    let mutable changed = true
+    while changed do
+        changed <- false
+        let newlyTriggered =
+            valueBindings
+            |> List.choose (fun ((mfv, _, _) as b) ->
+                let key = topKey mfv
+                if live.Contains key && isStoredValue b then
+                    match fileOfTop.TryGetValue key with
+                    | true, f when not (triggered.Contains f) -> Some f
+                    | _ -> None
+                else None)
+            |> List.distinct
+        for f in newlyTriggered do
+            triggered.Add f |> ignore
+            changed <- true
+            for (fileIndex, item) in initOrder do
+                if fileIndex = f then
+                    match item with
+                    | InitDo e -> for d in referencedTops topSymbols e do visit d
+                    | InitValue mfv ->
+                        match valueByKey.TryGetValue(topKey mfv) with
+                        | true, (_, _, body) when not (initialiserIsPure body) -> visit (topKey mfv)
+                        | _ -> ()
+    if Environment.GetEnvironmentVariable "JS_FSHARP_TYPED_INIT_REPORT" = "1" then
+        let files = results.AssemblyContents.ImplementationFiles |> Seq.map (fun f -> f.FileName) |> Array.ofSeq
+        let where (r: FSharp.Compiler.Text.range) = sprintf "%s:%d" (System.IO.Path.GetFileName r.FileName) r.StartLine
+        for (fileIndex, item) in initOrder do
+            let state = if triggered.Contains fileIndex then "triggered" else "not-triggered"
+            match item with
+            | InitDo e -> eprintfn "[typed-init] do %s file=%s %s" (where e.Range) (System.IO.Path.GetFileName files[fileIndex]) state
+            | InitValue mfv ->
+                match valueByKey.TryGetValue(topKey mfv) with
+                | true, (_, _, body) ->
+                    eprintfn "[typed-init] value %s %s file=%s %s live=%b read-from-entry=%b pure=%b mutable=%b"
+                        mfv.FullName (where mfv.DeclarationLocation) (System.IO.Path.GetFileName files[fileIndex]) state
+                        (live.Contains(topKey mfv)) (liveFromEntry.Contains(topKey mfv)) (initialiserIsPure body) mfv.IsMutable
+                | _ -> ()
 
     // `tops` is in FILE order (ImplementationFiles and their declarations both are), and file
     // order is the order F# initialises module-level values in.
@@ -7728,14 +7817,24 @@ let private buildEntryMainCore (entryName: string) (args: HL.Expr list) : HL.Exp
             lowerWithCells body
 
     env.TypeInst <- []
-    let valueLets =
-        liveValues
-        |> List.map (fun (mfv, _, body) ->
-            let shape = shapeOfIn env mfv.FullType
-            let lowered = lowerWithCells body
-            // The variable is captured by every function that reads the value (see CAPTURES).
-            let stored = if isRawScalarShape shape then scalarCellNew shape lowered else lowered
-            env.TopValues[topKey mfv], stored)
+    // The initialisation statements in FILE order: a stored value's slot write, or a `do` of a
+    // triggered file, which runs for its effect (it may write any slot, read any earlier value
+    // and call any function).
+    let storedValues = HashSet<TopKey>(liveValues |> Seq.map (fun (mfv, _, _) -> topKey mfv), HashIdentity.Structural)
+    let initStatements =
+        initOrder
+        |> Seq.choose (fun (fileIndex, item) ->
+            match item with
+            | InitValue mfv when storedValues.Contains(topKey mfv) ->
+                let (_, _, body) = valueByKey[topKey mfv]
+                let shape = shapeOfIn env mfv.FullType
+                let lowered = lowerWithCells body
+                // The variable is captured by every function that reads the value (see CAPTURES).
+                let stored = if isRawScalarShape shape then scalarCellNew shape lowered else lowered
+                Some(moduleSlotSet env env.TopValues[topKey mfv] stored)
+            | InitDo e when triggered.Contains fileIndex -> Some(HL.Seq(lowerWithCells e, unitLit))
+            | _ -> None)
+        |> List.ofSeq
 
     // Seed the worklist with the entry, then drain it. DCE is now a CONSEQUENCE of the worklist:
     // a function that is never called at any instantiation is never lowered.
@@ -7794,8 +7893,8 @@ let private buildEntryMainCore (entryName: string) (args: HL.Expr list) : HL.Exp
     let mutable slotCount = liveValues.Length
     let initialised =
         List.foldBack
-            (fun (slot: int, stored) acc -> HL.Seq(moduleSlotSet env slot stored, acc))
-            valueLets
+            (fun statement acc -> HL.Seq(statement, acc))
+            initStatements
             (HL.PlainClosureCall(HL.Var entryIdent, args))
     // `PhysicalHash`: the identity table is one more slot of the module record, its lookup one
     // more function of the group.

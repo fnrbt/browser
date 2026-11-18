@@ -1,0 +1,856 @@
+/// Fonts inside the engine: font selection, measurement, metrics, glyph positions and shaping,
+/// on font files the host delivers as bytes (docs/ARCHITECTURE-BOUNDARY.md, "Fonts and text
+/// cross as bytes and glyph runs"). Both builds run this code. The host discovers system fonts
+/// (fontconfig and the file system: engine/host/FontCache.fs) and rasterizes glyphs; a face is
+/// named on both sides by the host's handle, which the display list carries.
+///
+/// Discovery is a completion, like an image: looking up a font the store does not know records
+/// it as pending (`pendingMatches`, `pendingFaces`), and the host delivers the answers at the
+/// defined points of a frame (`deliverMatch`, `deliverFace`). Until then a family that waits is
+/// passed over (the next family, sans-serif or the default face stands in), and `generation`
+/// changes when anything arrives, so a layout cached under the
+/// old fonts is not reused. A new store is created with the catalog pending: the default face and
+/// the system answers for the generic families and the families of the user-agent stylesheet
+/// (`catalogSpecs`), which the host delivers before the first layout.
+///
+/// The semantics are those of the host's former FontCache over Rbt.Renderer.Text 0.1.4: the
+/// same family resolution (exact face, nearest registered web font weight, the system answer,
+/// then the next family, then sans-serif, then the default face), the same synthetic bold, the
+/// same web font subset chains and per-glyph fallback, and the same rounding of monospace
+/// advances.
+module Browser.Fonts
+
+open System.Collections.Generic
+
+/// The weight axis of a variable face (fvar 'wght'): the axes, the avar maps and the HVAR
+/// advance deltas the engine measures an instance with, and the deltas it computed, by instance
+/// weight and then glyph (font units).
+type WeightAxis = {
+    Axes: Rbt.OpenType.Variation.VariationAxis[]
+    Avar: Rbt.OpenType.Variation.AxisSegmentMap[][] option
+    Hvar: Rbt.OpenType.Variation.Hvar option
+    Deltas: Dictionary<int, Dictionary<int, int>>
+}
+
+/// A parsed face. `Handle` is the host's: the same bytes are rasterized under it.
+type Face = {
+    Handle: int
+    Shaper: Rbt.Shaper.Shaper.ParsedFont
+    Text: Rbt.Text.Engine.TextFont
+    /// One advance dominates (90% of the non-zero glyph widths): advances are rounded.
+    Monospace: bool
+    /// A variable face with a weight axis: drawn at the requested weight, not at its default
+    /// instance (Noto Sans JP's default is Thin).
+    Weight: WeightAxis option
+}
+
+type FaceState =
+    | FacePending
+    | FaceReady of Face
+    | FaceFailed of string
+
+/// The host's answer to a system font lookup (fontconfig): the face it picked, None when it
+/// picked nothing loadable, and the families of what it picked (whether a family is installed).
+type SystemMatch = { Face: int option; Families: string list }
+
+let makeSystemMatch (face: int option) (families: string list) : SystemMatch = { Face = face; Families = families }
+
+type MatchState =
+    | MatchPending of spec: string
+    | Matched of SystemMatch
+
+/// One face's shaping of a run, in font units: independent of the font size, so a run shaped
+/// once is scaled to any size with the same arithmetic (`placeRun`) and every measurement is the
+/// same whatever was measured before it (Rbt.Text.Engine 0.1.6 rescaled a layout cached at
+/// another size, so the last bits depended on what was shaped first).
+type UnitRun = {
+    Ids: int[]
+    Advances: int[]
+    XOffsets: int[]
+    YOffsets: int[]
+}
+
+type Store = {
+    /// A host with no fonts (the oracle): text is measured by TextMetrics's estimate and painted
+    /// as FillText.
+    Offline: bool
+    mutable CatalogPending: bool
+    mutable DefaultFace: int option
+    /// fontconfig answers by lower-cased spec ("family", "family:bold:italic").
+    Matches: Dictionary<string, MatchState>
+    Faces: Dictionary<int, FaceState>
+    /// The face a lower-cased spec resolved to (the former font cache).
+    Resolved: Dictionary<string, int>
+    /// Specs that hold a real @font-face web font, as opposed to a system answer cached for the
+    /// same family name.
+    WebFontKeys: HashSet<string>
+    /// Every web font face registered under a spec, in registration order: a family split into
+    /// unicode-range subsets (latin, latin-ext, ...) needs all of them for per-glyph fallback.
+    WebFontChains: Dictionary<string, ResizeArray<int>>
+    /// The registration rank of each face of a web font chain, by "spec#handle"
+    /// (`registerWebFontAt`; one file can serve several weights at different ranks).
+    WebFontRanks: Dictionary<string, int>
+    /// Specs whose face is a lighter face standing in for a requested bold weight.
+    SyntheticBoldKeys: HashSet<string>
+    /// Lower-cased families whose text resolved to a web font.
+    WebFontApplied: HashSet<string>
+    /// Changes whenever a delivery can change a measurement.
+    mutable Generation: int
+    /// Shaped runs in font units, by face, instance, direction and text (`shapeUnits`).
+    Shaped: Dictionary<string, UnitRun>
+}
+
+let private buildSpec (family: string) (weight: int) (italic: bool) : string =
+    let w = if weight >= 700 then ":bold" else ""
+    let i = if italic then ":italic" else ""
+    family + w + i
+
+let private specKey (family: string) (weight: int) (italic: bool) : string =
+    (buildSpec family weight italic).ToLowerInvariant()
+
+let private genericFamilies =
+    [ "serif"; "sans-serif"; "monospace"; "cursive"; "fantasy"; "system-ui"
+      "ui-serif"; "ui-sans-serif"; "ui-monospace"; "ui-rounded"; "emoji"; "math" ]
+
+/// The families of every `font-family` declaration in `css`, unquoted, in order.
+let private declaredFamilies (css: string) : string list =
+    let found = ResizeArray<string>()
+    let marker = "font-family:"
+    let mutable at = css.IndexOf(marker)
+    while at >= 0 do
+        let start = at + marker.Length
+        let mutable finish = start
+        while finish < css.Length && css.[finish] <> ';' && css.[finish] <> '}' do finish <- finish + 1
+        for part in css.Substring(start, finish - start).Split(',') do
+            let name = part.Trim().Trim('"').Trim('\'').Trim()
+            if name <> "" && name <> "inherit" && not (found.Contains name) then found.Add name
+        at <- css.IndexOf(marker, finish)
+    List.ofSeq found
+
+/// The system lookups a new store asks for before its first layout: the generic families and
+/// the user-agent stylesheet's families, in the four styles.
+let catalogSpecs () : string list =
+    let families =
+        [ "sans-serif"; "serif"; "monospace" ] @ declaredFamilies Browser.UserAgentCss.css
+        |> List.distinct
+    [ for family in families do
+        for weight, italic in [ 400, false; 700, false; 400, true; 700, true ] do
+            yield buildSpec family weight italic ]
+
+let private emptyStore (offline: bool) : Store =
+    { Offline = offline; CatalogPending = not offline; DefaultFace = None
+      Matches = Dictionary(); Faces = Dictionary(); Resolved = Dictionary()
+      WebFontKeys = HashSet(); WebFontChains = Dictionary(); WebFontRanks = Dictionary(); SyntheticBoldKeys = HashSet()
+      WebFontApplied = HashSet(); Generation = 0; Shaped = Dictionary() }
+
+/// A store for a host with fonts, its catalog pending.
+let create () : Store =
+    let store = emptyStore false
+    for spec in catalogSpecs () do
+        let key = spec.ToLowerInvariant()
+        if not (store.Matches.ContainsKey key) then store.Matches.[key] <- MatchPending spec
+    store
+
+/// A store for a host with no fonts.
+let offline () : Store = emptyStore true
+
+let mutable private current : Store = offline ()
+
+/// Make `store` the one layout and paint read (a VM document installs its own at every entry).
+let install (store: Store) = current <- store
+let installed () : Store = current
+
+/// Whether there are fonts: otherwise text is estimated (TextMetrics) and painted as FillText.
+let available () : bool = not current.Offline
+
+/// Changes whenever a delivery to the installed store can change a measurement.
+let generation () : int = current.Generation
+
+// ---------------------------------------------------------------------------
+// Faces
+// ---------------------------------------------------------------------------
+
+let private isMonospace (font: Rbt.Shaper.Shaper.ParsedFont) : bool =
+    let widths = font.GlyphWidths |> Array.filter (fun w -> w > 0)
+    if widths.Length < 2 then false
+    else
+        let (_, topCount) = widths |> Array.countBy id |> Array.maxBy snd
+        float topCount / float widths.Length >= 0.9
+
+// ---------------------------------------------------------------------------
+// Variable fonts: the weight axis. One implementation for both sides: the host draws a variable
+// face's outlines at the coordinate `weightCoordinate` gives, normalized with `avarMaps`.
+// ---------------------------------------------------------------------------
+
+let private be16 (data: byte[]) (at: int) : int = (int data.[at] <<< 8) ||| int data.[at + 1]
+
+let private be32 (data: byte[]) (at: int) : int =
+    (int data.[at] <<< 24) ||| (int data.[at + 1] <<< 16) ||| (int data.[at + 2] <<< 8) ||| int data.[at + 3]
+
+/// The offset and length of a table of an sfnt (TrueType, OpenType).
+let sfntTable (data: byte[]) (tag: string) : (int * int) option =
+    if isNull data || data.Length < 12 then None
+    else
+        let count = be16 data 4
+        let mutable found = None
+        let mutable i = 0
+        while found.IsNone && i < count && 12 + 16 * i + 16 <= data.Length do
+            let entry = 12 + 16 * i
+            if char data.[entry] = tag.[0] && char data.[entry + 1] = tag.[1]
+               && char data.[entry + 2] = tag.[2] && char data.[entry + 3] = tag.[3] then
+                found <- Some (be32 data (entry + 8), be32 data (entry + 12))
+            i <- i + 1
+        found
+
+/// The avar segment maps, one per axis: majorVersion, minorVersion, reserved, axisCount, then
+/// per axis positionMapCount and (fromCoordinate, toCoordinate) F2DOT14 pairs. (Rbt.OpenType
+/// 0.1.6 reads axisCount as the first axis's map count, so its maps are wrong.)
+let avarMaps (data: byte[]) (axisCount: int) : Rbt.OpenType.Variation.AxisSegmentMap[][] option =
+    match sfntTable data "avar" with
+    | Some (offset, length) when length >= 8 && be16 data (offset + 6) = axisCount ->
+        let f2dot14 (at: int) = float (int16 (be16 data at)) / 16384.0
+        let mutable at = offset + 8
+        Some (Array.init axisCount (fun _ ->
+            let count = be16 data at
+            at <- at + 2
+            Array.init count (fun _ ->
+                let segment : Rbt.OpenType.Variation.AxisSegmentMap = { FromCoord = f2dot14 at; ToCoord = f2dot14 (at + 2) }
+                at <- at + 4
+                segment)))
+    | _ -> None
+
+/// The wght coordinate a variable face is drawn at for a CSS weight: the weight clamped to the
+/// axis. None when the face has no weight axis or the coordinate is the default instance's.
+let weightCoordinate (axes: Rbt.OpenType.Variation.VariationAxis[]) (weight: int) : float option =
+    match axes |> Array.tryFind (fun a -> a.Tag = "wght") with
+    | Some axis ->
+        let coordinate = max axis.MinValue (min axis.MaxValue (float weight))
+        if coordinate = axis.DefaultValue then None else Some coordinate
+    | None -> None
+
+let private parseWeightAxis (sfnt: byte[]) : WeightAxis option =
+    match sfntTable sfnt "fvar" with
+    | Some (offset, _) ->
+        let fvar = Rbt.OpenType.Variation.parseFvar (Rbt.OpenType.Binary.R(sfnt, offset))
+        if fvar.Axes |> Array.exists (fun a -> a.Tag = "wght") then
+            let hvar = sfntTable sfnt "HVAR" |> Option.map (fun (at, _) -> Rbt.OpenType.Variation.parseHvar sfnt at)
+            Some { Axes = fvar.Axes; Avar = avarMaps sfnt fvar.Axes.Length; Hvar = hvar; Deltas = Dictionary() }
+        else None
+    | None -> None
+
+/// The advance delta (font units) of glyph `glyph` at wght `coordinate`, from HVAR. Rounded as
+/// Rbt.OpenType's advanceWidthAt rounds; a glyph past the end of the advance map takes its last
+/// entry (OpenType: DeltaSetIndexMap).
+let private advanceDelta (axis: WeightAxis) (coordinate: float) (glyph: int) : int =
+    match axis.Hvar with
+    | None -> 0
+    | Some hvar ->
+        let key = int coordinate
+        let deltas =
+            match axis.Deltas.TryGetValue key with
+            | true, known -> known
+            | _ ->
+                let created = Dictionary<int, int>()
+                axis.Deltas.[key] <- created
+                created
+        match deltas.TryGetValue glyph with
+        | true, delta -> delta
+        | _ ->
+            let normalized =
+                Rbt.OpenType.Variation.normalizeCoords axis.Axes axis.Avar (Map.ofList [ "wght", float key ])
+            let outer, inner =
+                match hvar.AdvWidthMap with
+                | Some map when map.Entries.Length > 0 -> map.Entries.[min glyph (map.Entries.Length - 1)]
+                | _ -> (0, glyph)
+            let delta =
+                int (System.Math.Round(Rbt.OpenType.Variation.getItemDelta hvar.ItemVariationStore normalized outer inner))
+            deltas.[glyph] <- delta
+            delta
+
+/// Parse font bytes: sfnt (TrueType, OpenType). The host unwraps WOFF and WOFF2 before it
+/// delivers them: Rbt.OpenType.Woff decodes through System.IO.Compression streams, which the VM
+/// does not have, so the engine would decode them in .NET and fail in the VM.
+let private parseFace (handle: int) (sfnt: byte[]) : Face =
+    let shaper = Rbt.Shaper.Shaper.parseFont sfnt
+    { Handle = handle; Shaper = shaper; Text = Rbt.Text.Engine.createFont shaper; Monospace = isMonospace shaper
+      Weight = parseWeightAxis sfnt }
+
+let private tryParseFace (handle: int) (data: byte[]) : FaceState =
+    try FaceReady (parseFace handle data)
+    with
+    | :? System.OutOfMemoryException -> reraise ()  // a VM capacity limit is no recoverable error: fail loudly
+    | ex -> FaceFailed ex.Message
+
+let private faceState (store: Store) (handle: int) : FaceState =
+    match store.Faces.TryGetValue handle with
+    | true, state -> state
+    | _ ->
+        store.Faces.[handle] <- FacePending
+        FacePending
+
+let private readyFace (store: Store) (handle: int) : Face option =
+    match faceState store handle with
+    | FaceReady face -> Some face
+    | _ -> None
+
+type private Lookup =
+    | Found of Face
+    | Missing
+    | Waiting
+
+/// The system answer for `spec`. An unknown spec becomes pending: the host will look it up.
+let private systemFace (store: Store) (spec: string) : Lookup =
+    let key = spec.ToLowerInvariant()
+    match store.Matches.TryGetValue key with
+    | true, Matched answer ->
+        match answer.Face with
+        | None -> Missing
+        | Some handle ->
+            match faceState store handle with
+            | FaceReady face -> Found face
+            | FaceFailed _ -> Missing
+            | FacePending -> Waiting
+    | true, MatchPending _ -> Waiting
+    | _ ->
+        store.Matches.[key] <- MatchPending spec
+        Waiting
+
+/// True when the system really has `family` (fontconfig always answers with something, so the
+/// answer's families say). None while the answer is pending.
+let private familyIsInstalled (store: Store) (family: string) : bool option =
+    let name = family.ToLowerInvariant()
+    if List.contains name genericFamilies then Some true
+    else
+        match store.Matches.TryGetValue name with
+        | true, Matched answer -> Some (answer.Families |> List.exists (fun f -> f.Trim().ToLowerInvariant() = name))
+        | true, MatchPending _ -> None
+        | _ ->
+            store.Matches.[name] <- MatchPending family
+            None
+
+let private familyHasWebFont (store: Store) (family: string) : bool =
+    let name = family.ToLowerInvariant()
+    store.WebFontKeys |> Seq.exists (fun k -> k = name || k.StartsWith(name + ":"))
+
+/// The font-family list as CSS resolves it: a family that is neither a web font nor installed
+/// is skipped. Applies only ahead of a web font: otherwise the system's substitute (its
+/// metric-compatible aliases) stays the answer. A family whose answer is pending is skipped
+/// until it arrives (most families named ahead of a web font are local names that are absent).
+let private effectiveFamilies (store: Store) (families: string list) : string list =
+    match families |> List.tryFindIndex (familyHasWebFont store) with
+    | Some index ->
+        let rec keep position fams =
+            match fams with
+            | [] -> []
+            | family :: rest when position < index ->
+                if familyIsInstalled store family |> Option.defaultValue false then family :: keep (position + 1) rest
+                else keep (position + 1) rest
+            | _ -> fams
+        keep 0 families
+    | None -> families
+
+let private defaultFace (store: Store) : Face option =
+    match store.DefaultFace with
+    | Some handle -> readyFace store handle
+    | None -> None
+
+let private cachedFace (store: Store) (key: string) : Face option =
+    match store.Resolved.TryGetValue key with
+    | true, handle -> readyFace store handle
+    | _ -> None
+
+/// The specs of a family's faces in the order a request for (weight, italic) prefers them,
+/// after the exact one: the nearest registered weight within the family.
+let private variantSpecs (family: string) (weight: int) (italic: bool) : string list =
+    let snap = if weight >= 700 then 700 else 400
+    let other = if snap = 700 then 400 else 700
+    [ buildSpec family snap false
+      buildSpec family snap true
+      buildSpec family other italic
+      buildSpec family 400 false
+      buildSpec family 700 false ]
+    |> List.map (fun s -> s.ToLowerInvariant())
+
+/// Resolve a font-family list and weight/italic to a face, plus a synthetic-bold flag: true when
+/// a bold weight was requested but the family only has a lighter face. A family whose system
+/// answer is pending is passed over until it arrives (the next family, sans-serif or the default
+/// face stands in).
+let private resolveFont (store: Store) (families: string list) (weight: int) (italic: bool) : (Face * bool) option =
+    let families = effectiveFamilies store families
+    let standIn () = defaultFace store |> Option.map (fun f -> (f, false))
+    let rec tryFamilies fams =
+        match fams with
+        | [] ->
+            let spec = buildSpec "sans-serif" weight italic
+            let key = spec.ToLowerInvariant()
+            match cachedFace store key with
+            | Some face -> Some (face, false)
+            | None ->
+                match systemFace store spec with
+                | Found face ->
+                    store.Resolved.[key] <- face.Handle
+                    Some (face, false)
+                | Missing | Waiting -> standIn ()
+        | family :: rest ->
+            let spec = buildSpec family weight italic
+            let key = spec.ToLowerInvariant()
+            match cachedFace store key with
+            | Some face ->
+                if store.WebFontKeys.Contains key then store.WebFontApplied.Add(family.ToLowerInvariant()) |> ignore
+                Some (face, store.SyntheticBoldKeys.Contains key)
+            | None ->
+                // No exact face. If this family is a web font at another weight or style, use the
+                // nearest such face: CSS matches the family first, then the nearest weight in it.
+                let webVariant =
+                    variantSpecs family weight italic
+                    |> List.tryPick (fun k ->
+                        if store.WebFontKeys.Contains k then
+                            cachedFace store k |> Option.map (fun f -> (f, k))
+                        else None)
+                match webVariant with
+                | Some (face, matchedKey) ->
+                    // Bold requested and only a lighter face exists: faux-bold. Cached under the
+                    // exact key but not marked a web font, so a later exact face can replace it.
+                    let syntheticBold = weight >= 600 && not (matchedKey.Contains ":bold")
+                    store.Resolved.[key] <- face.Handle
+                    store.WebFontApplied.Add(family.ToLowerInvariant()) |> ignore
+                    if syntheticBold then store.SyntheticBoldKeys.Add key |> ignore
+                    Some (face, syntheticBold)
+                | None ->
+                    match systemFace store spec with
+                    | Found face ->
+                        store.Resolved.[key] <- face.Handle
+                        Some (face, false)
+                    | Missing | Waiting -> tryFamilies rest
+    tryFamilies families
+
+/// The per-glyph fallback chain for a family list: the matching web font's subset faces, then
+/// the resolved face and the default face, so any glyph missing from every subset still renders.
+let private fontChain (store: Store) (families: string list) (weight: int) (italic: bool) : Face list =
+    let effective = effectiveFamilies store families
+    let chainForFamily family =
+        (specKey family weight italic :: variantSpecs family weight italic)
+        |> List.tryPick (fun k ->
+            match store.WebFontChains.TryGetValue k with
+            | true, chain when chain.Count > 0 ->
+                Some (chain |> Seq.choose (readyFace store) |> List.ofSeq)
+            | _ -> None)
+    let webChain = effective |> List.tryPick chainForFamily |> Option.defaultValue []
+    let fallback =
+        match resolveFont store families weight italic |> Option.map fst, defaultFace store with
+        | Some f, Some d -> [ f; d ]
+        | Some f, None -> [ f ]
+        | None, Some d -> [ d ]
+        | None, None -> []
+    let webHandles = webChain |> List.map (fun f -> f.Handle)
+    webChain @ (fallback |> List.filter (fun f -> not (List.contains f.Handle webHandles)))
+
+// ---------------------------------------------------------------------------
+// Layout of glyphs (Rbt.Shaper, Rbt.Bidi): text in display order, shaped in font units
+// ---------------------------------------------------------------------------
+
+type PositionedGlyph = {
+    GlyphId: int
+    /// Where the glyph is drawn: the pen plus the glyph's own offset (a mark's attachment).
+    X: float
+    Y: float
+    /// The pen: where the glyph's advance starts (caret and selection).
+    Pen: float
+    XAdv: float
+}
+
+type GlyphRun = {
+    Face: Face
+    FontSize: float
+    Glyphs: PositionedGlyph[]
+}
+
+let private hasGlyph (face: Face) (codepoint: int) : bool =
+    Rbt.Shaper.OpenType.Types.CmapLookup.lookup face.Shaper.Cmap codepoint <> 0
+
+let private shapedRunLimit = 4096
+
+/// The wght coordinate `face` is drawn at for `weight`, if it is a variable face away from its
+/// default instance.
+let private faceCoordinate (face: Face) (weight: int) : float option =
+    match face.Weight with
+    | Some axis -> weightCoordinate axis.Axes weight
+    | None -> None
+
+/// Shape `codepoints` (in logical order) in `face` at `weight`, in font units, cached per store
+/// by face, instance, direction and text.
+let private shapeUnits (cache: Dictionary<string, UnitRun>) (face: Face) (weight: int) (rtl: bool) (codepoints: int[]) (text: string) : UnitRun =
+    let coordinate = faceCoordinate face weight
+    let key =
+        string face.Handle + "|" + (match coordinate with Some c -> string (int c) | None -> "")
+        + (if rtl then "<" else ">") + text
+    match cache.TryGetValue key with
+    | true, known -> known
+    | _ ->
+        let direction = if rtl then Rbt.Shaper.Shaper.RightToLeft else Rbt.Shaper.Shaper.LeftToRight
+        let shaped = Rbt.Shaper.Shaper.shapeCodepoints face.Shaper Rbt.Shaper.Shaper.ShaperConfig.defaults codepoints direction
+        let count = shaped.Glyphs.Length
+        let run = {
+            Ids = Array.init count (fun i -> shaped.Glyphs.[i].GlyphId)
+            Advances =
+                Array.init count (fun i ->
+                    let g = shaped.Glyphs.[i]
+                    match face.Weight, coordinate with
+                    | Some axis, Some c -> g.XAdvance + advanceDelta axis c g.GlyphId
+                    | _ -> g.XAdvance)
+            XOffsets = Array.init count (fun i -> shaped.Glyphs.[i].XOffset)
+            YOffsets = Array.init count (fun i -> shaped.Glyphs.[i].YOffset) }
+        if cache.Count >= shapedRunLimit then cache.Clear()
+        cache.[key] <- run
+        run
+
+/// A run in font units placed at `cursorX` (pixels) at `fontSize`: the pen advances in font units
+/// and every position is that many units times the scale. The next cursor is returned with it.
+let private placeRun (face: Face) (fontSize: float) (units: UnitRun) (cursorX: float) : GlyphRun * float =
+    let scale = fontSize / Rbt.Text.Engine.unitsPerEm face.Text
+    let glyphs = Array.zeroCreate<PositionedGlyph> units.Ids.Length
+    let mutable pen = 0
+    for i in 0 .. units.Ids.Length - 1 do
+        let penX = cursorX + float pen * scale
+        glyphs.[i] <- { GlyphId = units.Ids.[i]; X = cursorX + float (pen + units.XOffsets.[i]) * scale
+                        Y = float units.YOffsets.[i] * scale; Pen = penX; XAdv = float units.Advances.[i] * scale }
+        pen <- pen + units.Advances.[i]
+    { Face = face; FontSize = fontSize; Glyphs = glyphs }, cursorX + float pen * scale
+
+/// Whether `text` may hold right-to-left characters (the blocks TextLayout.toVisualOrder reorders,
+/// and anything outside the BMP).
+let private mayHoldRtl (text: string) : bool =
+    let mutable found = false
+    let mutable i = 0
+    while not found && i < text.Length do
+        let u = int text.[i]
+        found <- (u >= 0x0590 && u <= 0x08FF) || (u >= 0xFB1D && u <= 0xFEFC) || (u >= 0xD800 && u <= 0xDFFF)
+        i <- i + 1
+    found
+
+/// The text's code points, with the UTF-16 index each starts at.
+let private codePointsOf (text: string) : int[] * int[] =
+    let points = ResizeArray<int>(text.Length)
+    let starts = ResizeArray<int>(text.Length)
+    let mutable i = 0
+    while i < text.Length do
+        starts.Add i
+        let high = int text.[i]
+        let low = if i + 1 < text.Length then int text.[i + 1] else 0
+        if high >= 0xD800 && high <= 0xDBFF && low >= 0xDC00 && low <= 0xDFFF then
+            points.Add(0x10000 + ((high - 0xD800) <<< 10) + (low - 0xDC00))
+            i <- i + 2
+        else
+            points.Add(int text.[i])
+            i <- i + 1
+    points.ToArray(), starts.ToArray()
+
+/// The direction segments of text in DISPLAY order, left to right: (first code point, count,
+/// right-to-left). Layout hands the engine text it already reordered (TextLayout.toVisualOrder),
+/// so an RTL segment's characters stand reversed: shaping reverses them back to logical order and
+/// shapes them right to left, which puts the glyphs back in display order. Reordering again here
+/// (the Unicode bidi algorithm's visual runs) reversed every right-to-left run a second time.
+/// The levels come from the bidi algorithm over the display-order text with a left-to-right
+/// paragraph: odd levels are the right-to-left characters and the neutrals between them.
+let private directionSegments (text: string) (count: int) : (int * int * bool) list =
+    if count = 0 then []
+    elif not (mayHoldRtl text) then [ 0, count, false ]
+    else
+        let levels = (Rbt.Bidi.Algorithm.resolveWith text Rbt.Bidi.Types.ForceLTR).Levels
+        let rtlAt i = i < levels.Length && levels.[i] % 2 = 1
+        let segments = ResizeArray<int * int * bool>()
+        let mutable start = 0
+        for i in 1 .. count do
+            if i = count || rtlAt i <> rtlAt start then
+                segments.Add((start, i - start, rtlAt start))
+                start <- i
+        List.ofSeq segments
+
+/// Lay out text in display order: each character from the first face of the chain that has it
+/// (or the first face), consecutive characters of one face and direction shaped as one run, left
+/// to right.
+let private layoutRuns (cache: Dictionary<string, UnitRun>) (faces: Face list) (fontSize: float) (weight: int) (text: string) : GlyphRun list =
+    match faces with
+    | [] -> []
+    | _ when System.String.IsNullOrEmpty text -> []
+    | first :: _ ->
+        let points, starts = codePointsOf text
+        let mutable cursorX = 0.0
+        let output = ResizeArray<GlyphRun>()
+        let shapePiece (face: Face) (from: int) (count: int) (rtl: bool) =
+            if count > 0 then
+                let finish = if from + count < starts.Length then starts.[from + count] else text.Length
+                let piece = text.Substring(starts.[from], finish - starts.[from])
+                let codepoints = Array.sub points from count
+                let logical = if rtl then Array.rev codepoints else codepoints
+                let run, nextX = placeRun face fontSize (shapeUnits cache face weight rtl logical piece) cursorX
+                cursorX <- nextX
+                output.Add run
+        for (segmentStart, segmentCount, rtl) in directionSegments text points.Length do
+            let mutable pieceStart = segmentStart
+            let mutable pieceFace : Face option = None
+            for i in segmentStart .. segmentStart + segmentCount - 1 do
+                let face = faces |> List.tryFind (fun f -> hasGlyph f points.[i]) |> Option.defaultValue first
+                match pieceFace with
+                | Some f when f.Handle = face.Handle -> ()
+                | Some f ->
+                    shapePiece f pieceStart (i - pieceStart) rtl
+                    pieceStart <- i
+                    pieceFace <- Some face
+                | None -> pieceFace <- Some face
+            match pieceFace with
+            | Some f -> shapePiece f pieceStart (segmentStart + segmentCount - pieceStart) rtl
+            | None -> ()
+        List.ofSeq output
+
+/// Glyph origins re-placed on a pen threaded across runs, with monospace advances rounded to
+/// whole pixels (what hinting does to them; proportional advances stay fractional). An empirical
+/// match to Chrome, as in Rbt.Renderer.Text.
+let private roundRunAdvances (runs: GlyphRun list) : GlyphRun list =
+    let mutable newPen = 0.0
+    runs |> List.map (fun run ->
+        let isMono = run.Face.Monospace
+        let glyphs =
+            run.Glyphs |> Array.map (fun g ->
+                let offset = g.X - g.Pen
+                let adv = if isMono then System.Math.Round(g.XAdv, System.MidpointRounding.AwayFromZero) else g.XAdv
+                let placed = { g with X = newPen + offset; Pen = newPen; XAdv = adv }
+                newPen <- newPen + adv
+                placed)
+        { run with Glyphs = glyphs })
+
+/// One face (no per-glyph fallback), advances rounded as above.
+let private layoutFace (store: Store) (face: Face) (fontSize: float) (weight: int) (text: string) : GlyphRun list =
+    layoutRuns store.Shaped [ face ] fontSize weight text |> roundRunAdvances
+
+let private layoutWithFallback (store: Store) (faces: Face list) (fontSize: float) (weight: int) (text: string) : GlyphRun list =
+    layoutRuns store.Shaped faces fontSize weight text |> roundRunAdvances
+
+let private totalAdvance (runs: GlyphRun list) : float =
+    runs |> List.sumBy (fun r -> r.Glyphs |> Array.sumBy (fun g -> g.XAdv))
+
+// ---------------------------------------------------------------------------
+// What layout and paint ask (the former PaintHost queries)
+// ---------------------------------------------------------------------------
+
+let styleWeight (weight: Browser.Style.FontWeight) : int =
+    match weight with
+    | Browser.Style.Normal -> 400
+    | Browser.Style.Bold -> 700
+    | Browser.Style.Weight w -> w
+
+let styleItalic (fontStyle: Browser.Style.FontStyle) : bool =
+    match fontStyle with
+    | Browser.Style.Italic | Browser.Style.Oblique -> true
+    | Browser.Style.NormalStyle -> false
+
+/// The weight a resolved face is drawn at: the request, or the regular weight when bold is
+/// synthesized over a lighter face (a variable face is not also moved along its weight axis).
+let private drawWeight (weight: int) (syntheticBold: bool) : int =
+    if syntheticBold then 400 else weight
+
+/// Text width in the face paint draws it with. A family served as web font subsets is measured
+/// over its whole chain, so each glyph's advance comes from the subset that has it.
+let measureTextForStyle (style: Browser.Style.Style) (text: string) : float =
+    let store = current
+    let w = styleWeight style.FontWeight
+    let i = styleItalic style.FontStyle
+    let fast () =
+        match resolveFont store style.FontFamily w i with
+        | Some (face, synthetic) -> totalAdvance (layoutFace store face style.FontSize (drawWeight w synthetic) text)
+        | None -> float text.Length * style.FontSize * 0.6
+    if store.WebFontKeys.Count = 0 then fast ()
+    else
+        let familyHasWebChain family =
+            (specKey family w i :: variantSpecs family w i)
+            |> List.exists (fun k -> store.WebFontChains.ContainsKey k)
+        // The face paint uses is the first family's: a web font further down is only its fallback.
+        if effectiveFamilies store style.FontFamily |> List.tryHead |> Option.exists familyHasWebChain then
+            match fontChain store style.FontFamily w i with
+            | [] -> fast ()
+            | chain ->
+                let synthetic = resolveFont store style.FontFamily w i |> Option.exists snd
+                totalAdvance (layoutWithFallback store chain style.FontSize (drawWeight w synthetic) text)
+        else fast ()
+
+/// Ascender and descender in pixels (descender negative).
+let metricsForStyle (style: Browser.Style.Style) : float * float =
+    match resolveFont current style.FontFamily (styleWeight style.FontWeight) (styleItalic style.FontStyle) with
+    | Some (face, _) ->
+        Rbt.Text.Engine.ascender face.Text style.FontSize, Rbt.Text.Engine.descender face.Text style.FontSize
+    | None -> style.FontSize * 0.8, style.FontSize * -0.2
+
+/// Per-glyph positions for caret and selection: (x offset, advance, cluster). The offset is the
+/// glyph's pen: where its advance starts (a glyph's drawing position adds its own offset to the
+/// pen, so adding the pen to it again, as the host once did, counted the pen twice).
+let glyphsForStyle (style: Browser.Style.Style) (text: string) : (float * float * int)[] =
+    let estimate () =
+        let charWidth = style.FontSize * 0.6
+        Array.init text.Length (fun i -> (float i * charWidth, charWidth, i))
+    let weight = styleWeight style.FontWeight
+    match resolveFont current style.FontFamily weight (styleItalic style.FontStyle) with
+    | Some (face, synthetic) ->
+        let positions = ResizeArray<float * float * int>()
+        for run in layoutFace current face style.FontSize (drawWeight weight synthetic) text do
+            for g in run.Glyphs do
+                positions.Add((g.Pen, g.XAdv, positions.Count))
+        if positions.Count = 0 then estimate () else positions.ToArray()
+    | None -> estimate ()
+
+/// The host's handle of the face a family list resolves to (tests and diagnostics).
+let resolvedFace (families: string list) (weight: int) (italic: bool) : int option =
+    resolveFont current families weight italic |> Option.map (fun (face, _) -> face.Handle)
+
+/// A shaped run in one face, with absolute pixel positions for rendering.
+type ShapedGlyphRun = {
+    /// The host's handle of the face the glyph ids belong to.
+    Face: int
+    /// The weight the face is drawn at (a variable face's wght: `weightCoordinate`).
+    Weight: int
+    GlyphIds: uint16[]
+    Positions: (float * float)[]
+    TotalAdvance: float
+    /// Bold was requested but only a lighter face exists; the caller should faux-bold.
+    SyntheticBold: bool
+}
+
+/// Shape `text` in the face the family list resolves to, at (x, y). None with no fonts.
+let shapeForRendering (families: string list) (size: float) (weight: int) (italic: bool) (text: string) (x: float) (y: float) : ShapedGlyphRun option =
+    if current.Offline then None
+    else
+        match resolveFont current families weight italic with
+        | Some (face, syntheticBold) ->
+            let drawn = drawWeight weight syntheticBold
+            let runs = layoutFace current face size drawn text
+            let ids = ResizeArray<uint16>()
+            let positions = ResizeArray<float * float>()
+            for run in runs do
+                for g in run.Glyphs do
+                    ids.Add(uint16 g.GlyphId)
+                    positions.Add((x + g.X, y + g.Y))
+            Some { Face = face.Handle; Weight = drawn; GlyphIds = ids.ToArray(); Positions = positions.ToArray()
+                   TotalAdvance = totalAdvance runs; SyntheticBold = syntheticBold }
+        | None -> None
+
+/// Text drawn with per-glyph fallback over the family list's chain (web font subsets, the
+/// resolved face, the default face), at (x, y) as its baseline origin: a DrawGlyphs per face run,
+/// drawn again a pixel over when bold is synthesized. With no fonts, FillText in the current font.
+let fallbackTextOps (families: string list) (size: float) (weight: int) (italic: bool) (text: string) (x: float) (y: float) : DrawOp.DrawOp list =
+    let store = current
+    let fillText = [ DrawOp.SetFont(families, size, weight, italic); DrawOp.FillText(text, x, y) ]
+    if store.Offline then fillText
+    else
+        let chain =
+            match fontChain store families weight italic with
+            | [] -> defaultFace store |> Option.toList
+            | c -> c
+        if chain.IsEmpty then fillText
+        else
+            let syntheticBold = resolveFont store families weight italic |> Option.map snd |> Option.defaultValue false
+            let drawn = drawWeight weight syntheticBold
+            let runs = layoutWithFallback store chain size drawn text
+            let draw (dx: float) =
+                runs |> List.map (fun run ->
+                    DrawOp.DrawGlyphs(
+                        run.Glyphs |> Array.map (fun g -> uint16 g.GlyphId),
+                        run.Glyphs |> Array.map (fun g -> (x + dx + g.X, y + g.Y)),
+                        run.Face.Handle, size, drawn, italic, text))
+            DrawOp.SetFont(families, size, weight, italic) :: draw 0.0
+            @ (if syntheticBold then draw (max 1.0 (size * 0.04)) else [])
+
+// ---------------------------------------------------------------------------
+// Deliveries (the host, at the defined points of a frame)
+// ---------------------------------------------------------------------------
+
+/// Whether the store still waits for its catalog (the default face).
+let catalogPending (store: Store) : bool = store.CatalogPending
+
+/// The catalog: the default face (the font of last resort), if the host has one.
+let deliverCatalog (store: Store) (defaultFace: int option) =
+    store.CatalogPending <- false
+    store.DefaultFace <- defaultFace
+    defaultFace |> Option.iter (fun handle -> faceState store handle |> ignore)
+    store.Generation <- store.Generation + 1
+
+/// System lookups the host has yet to answer: (key, spec as first written).
+let pendingMatches (store: Store) : (string * string) list =
+    [ for entry in store.Matches do
+        match entry.Value with
+        | MatchPending spec -> yield entry.Key, spec
+        | Matched _ -> () ]
+
+/// The host's answer to a system lookup. A face it names that the store does not have becomes
+/// pending: the host delivers its bytes next.
+let deliverMatch (store: Store) (key: string) (answer: SystemMatch) =
+    store.Matches.[key] <- Matched answer
+    answer.Face |> Option.iter (fun handle -> faceState store handle |> ignore)
+    store.Generation <- store.Generation + 1
+
+/// Faces whose bytes the host has yet to deliver.
+let pendingFaces (store: Store) : int list =
+    [ for entry in store.Faces do
+        match entry.Value with
+        | FacePending -> yield entry.Key
+        | _ -> () ]
+
+/// A face's bytes, parsed here.
+let deliverFace (store: Store) (handle: int) (data: byte[]) =
+    store.Faces.[handle] <- tryParseFace handle data
+    store.Generation <- store.Generation + 1
+
+/// A face the host could not deliver.
+let failFace (store: Store) (handle: int) (reason: string) =
+    store.Faces.[handle] <- FaceFailed reason
+    store.Generation <- store.Generation + 1
+
+/// Register an @font-face web font: its bytes (sfnt, as the host delivers them) under the host's
+/// handle, at `rank` in registration order (Cascade.webFontLoads). The faces of a
+/// family/weight/style form a chain in rank order (faces that arrive in any order, as background
+/// loads do, still take their places); the first is the family's face, the others (the other
+/// unicode-range subsets) its per-glyph fallback. A system answer cached for the family is
+/// dropped, so text re-resolves to the web font. False when the bytes do not parse.
+let registerWebFontAt (store: Store) (rank: int) (family: string) (weight: int) (italic: bool) (handle: int) (data: byte[]) : bool =
+    let key = specKey family weight italic
+    let alreadyPrimary = store.WebFontKeys.Contains key
+    match tryParseFace handle data with
+    | FaceReady face ->
+        store.Faces.[handle] <- FaceReady face
+        let rankOf (h: int) = store.WebFontRanks.[key + "#" + string h]
+        store.WebFontRanks.[key + "#" + string handle] <- rank
+        let chain =
+            match store.WebFontChains.TryGetValue key with
+            | true, chain -> chain
+            | _ ->
+                let chain = ResizeArray<int>()
+                store.WebFontChains.[key] <- chain
+                chain
+        if not (chain.Contains handle) then
+            let mutable at = chain.Count
+            while at > 0 && rankOf chain.[at - 1] > rank do at <- at - 1
+            chain.Insert(at, handle)
+        // The chain's first face is the family's face: a face ranked ahead of the current one
+        // replaces it.
+        store.Resolved.[key] <- chain.[0]
+        if not alreadyPrimary then
+            store.WebFontKeys.Add key |> ignore
+            store.SyntheticBoldKeys.Remove key |> ignore
+            // System answers cached for other weights and styles of this family stay cache hits,
+            // so the nearest-variant rule would never replace them: drop them.
+            let prefix = family.ToLowerInvariant()
+            let stale =
+                store.Resolved.Keys
+                |> Seq.filter (fun k -> not (store.WebFontKeys.Contains k) && (k = prefix || k.StartsWith(prefix + ":")))
+                |> List.ofSeq
+            for k in stale do
+                store.Resolved.Remove k |> ignore
+                store.SyntheticBoldKeys.Remove k |> ignore
+        store.Generation <- store.Generation + 1
+        true
+    | _ -> false
+
+/// Register a web font after every face registered so far (tests, single faces).
+let registerWebFont (store: Store) (family: string) (weight: int) (italic: bool) (handle: int) (data: byte[]) : bool =
+    registerWebFontAt store System.Int32.MaxValue family weight italic handle data
+
+/// (registered web font faces, distinct families whose text resolved to a web font)
+let webFontStats (store: Store) : int * int = store.WebFontKeys.Count, store.WebFontApplied.Count

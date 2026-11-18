@@ -103,6 +103,9 @@ let run (pipeName: string) (sessionText: string) : int =
             | MessageKind.NativeResponse -> response.Payload
             | _ -> raise (IOException("Native request failed: " + Encoding.UTF8.GetString(response.Payload)))
         App.EngineAttribution.Child.enabled <- true
+        Js.Compile.Compile.jitThreadProbe <- fun point ->
+            App.EngineAttribution.Child.mark
+                (if point = 1 then App.EngineAttribution.Child.JitThreadStarted else App.EngineAttribution.Child.JitBodyReturned)
         Environment.SetEnvironmentVariable("JS_SNAPSHOT_REQUIRED", "1")
         use native = new App.EngineNativeClient.Session(invoke)
         Browser.EngineHost.install()

@@ -12,9 +12,9 @@ open Browser.Cascade
 open Browser.Units
 open Browser.BoxModel
 
-/// Optional callback to look up intrinsic image dimensions (width, height) by URL.
-/// Set by ImageLoader after it's initialized.
-let mutable imageSizeLookup : (string -> (int * int) option) option = None
+/// The intrinsic size (width, height) of an image, once the host has delivered it
+/// (ResourceStore); looking it up requests the image.
+let private imageSizeOf (url: string) : (int * int) option = ResourceStore.imageSize url
 
 /// Parent grid track state for subgrid children.
 /// Set by a Grid container before re-laying-out a subgrid child.
@@ -120,6 +120,7 @@ type CacheEntry = {
     stylesheet: StyleSheet            // By identity: a replaced sheet invalidates everything
     pass: int                         // The layout pass that computed it
     layoutContext: Units.Context      // Context it was computed under, without ContainingWidth
+    fontGeneration: int               // Browser.Fonts.generation (): fonts that arrived since invalidate it
     alternates: CacheEntry list       // The same node at other widths
 }
 
@@ -142,7 +143,8 @@ let private layoutContextKey (ctx: Units.Context) : Units.Context =
 
 let private cacheEntry box computedMap parentComputed stylesheet availWidth blockified ctx =
     { box = box; computedMap = computedMap; availableWidth = availWidth; blockifiedAsItem = blockified
-      parentComputed = parentComputed; stylesheet = stylesheet; pass = layoutPass; layoutContext = layoutContextKey ctx; alternates = [] }
+      parentComputed = parentComputed; stylesheet = stylesheet; pass = layoutPass; layoutContext = layoutContextKey ctx
+      fontGeneration = Browser.Fonts.generation (); alternates = [] }
 
 /// True while laying out inside a changed node (or under a sibling of one, if selectors can see
 /// siblings): selectors reach across nodes, so a clean descendant is not known to be unchanged.
@@ -1450,6 +1452,7 @@ let rec private layoutNodeInContext
         if not node.dirty && not node.subtreeDirty && not animated && not styleInvalidated && not moduleStateInUse then
             match cached |> Option.bind forThisWidth with
             | Some entry when sameContext entry
+                              && entry.fontGeneration = Browser.Fonts.generation ()
                               && obj.ReferenceEquals(entry.stylesheet, stylesheet)
                               && (obj.ReferenceEquals(entry.parentComputed, parentComputed)
                                   || entry.parentComputed = parentComputed) -> Some entry
@@ -5082,8 +5085,8 @@ let rec private layoutNodeInContext
                                 | Some w -> w
                                 | None ->
                                     let natural =
-                                        match attrs.TryFind "src", imageSizeLookup with
-                                        | Some url, Some lookup ->
+                                        match attrs.TryFind "src" with
+                                        | Some url ->
                                             // the natural size of an image chosen at density d is natural / d
                                             let density =
                                                 match attrs.TryFind ImageSource.densityAttr with
@@ -5092,7 +5095,10 @@ let rec private layoutNodeInContext
                                                     | (true, d) when d > 0.0 -> d
                                                     | _ -> 1.0
                                                 | None -> 1.0
-                                            lookup url
+                                            let size = imageSizeOf url
+                                            // Not arrived yet: lay the image out again when it does.
+                                            if size.IsNone then imagesAwaitingSize <- (node, url) :: imagesAwaitingSize
+                                            size
                                             |> Option.map (fun (nw, nh) ->
                                                 if density = 1.0 then (nw, nh)
                                                 else (int (System.Math.Round(float nw / density)), int (System.Math.Round(float nh / density))))
@@ -5292,9 +5298,9 @@ let rec private layoutNodeInContext
                             match parseAttrFloat "width", parseAttrFloat "height" with
                             | Some aw, Some ah when aw > 0.0 && ah > 0.0 -> Some (aw, ah)
                             | _ ->
-                                match attrs.TryFind "src", imageSizeLookup with
-                                | Some url, Some lookup ->
-                                    match lookup url with
+                                match attrs.TryFind "src" with
+                                | Some url ->
+                                    match imageSizeOf url with
                                     | Some (imgW, imgH) when imgW > 0 && imgH > 0 -> Some (float imgW, float imgH)
                                     | _ ->
                                         imagesAwaitingSize <- (node, url) :: imagesAwaitingSize
@@ -5503,7 +5509,7 @@ let layoutIncremental
     let awaiting = imagesAwaitingSize
     imagesAwaitingSize <- []
     for (image, url) in awaiting do
-        match imageSizeLookup |> Option.bind (fun lookup -> lookup url) with
+        match imageSizeOf url with
         | Some _ -> MutableDom.markDirty image
         | None -> imagesAwaitingSize <- (image, url) :: imagesAwaitingSize
     layoutPass <- layoutPass + 1

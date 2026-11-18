@@ -94,6 +94,7 @@ class-float-field	classFloatFieldBench	1000	constructs
 lazy-once	lazyOnceBench	1000	constructs
 collection-init	collectionInitBench	1000	constructs
 top-level-init-order	topLevelInitOrderBench	1000	constructs
+module-do-init	moduleDoInitBench	1000	constructs
 string-of-chars	stringOfCharsBench	1000	constructs
 string-case	stringCaseBench	1000	constructs
 array-bounds	arrayBoundsBench	1000	constructs
@@ -173,6 +174,8 @@ ops-option	optionOpsBench	300	libops
 ops-scalar	scalarOpsBench	300	libops
 ops-float	floatOpsBench	300	libops
 ops-shadow	shadowBench	300	libops
+ops-html-decode	htmlDecodeBench	2	libops
+ops-loop-closure-dict	loopClosureDictBench	20	libops
 render:textMeasurerBench	textMeasurerBench	100	render
 render:cssScanBench	cssScanBench	100	render
 render:textPiecesGluedBench	textPiecesGluedBench	100	render
@@ -200,6 +203,10 @@ render:fontSizeCanonicalBench	fontSizeCanonicalBench	100	render
 render:mediaQueryBench	mediaQueryBench	100	render
 render:imageSourceBench	imageSourceBench	100	render
 string-overloads	stringOverloadsBench	300	collections
+array-large-late-nursery	arrayLargeLateNurseryBench	1000	collections	stress
+array-boundary	arrayBoundaryBench	3	collections	stress
+array-larger-than-nursery	arrayLargerThanNurseryBench	3	collections	stress
+array-old-to-young-stores	arrayOldToYoungStoresBench	20	collections	stress
 render:staticRenderBench	staticRenderBench	3	render
 unicode-char-class	charClassBench	1	unicode
 unicode-char-case	charCaseBench	1	unicode
@@ -215,3 +222,9 @@ render:floatParseInvalidBench	floatParseInvalidBench	100	render
 render:mathRoundMidpointBench	mathRoundMidpointBench	100	render
 render:vmNestedIframeBench	vmNestedIframeBench	1	render
 render:mutableParserDocumentBench	mutableParserDocumentBench	1	render
+render:svgImagePaintBench	svgImagePaintBench	3	render
+render:fontsBench	fontsBench	2	render
+render:fontInflateBench	fontInflateBench	1	render
+render:webFontShapingBench	webFontShapingBench	2	render
+render:cssImportBench	cssImportBench	2	render
+render:textFixesBench	textFixesBench	2	render

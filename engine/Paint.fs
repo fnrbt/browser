@@ -55,7 +55,7 @@ let setFormValues v = formValues <- v
 let mutable styleOverrides: Map<Browser.MutableDom.NodeId, Browser.Style.Style> = Map.empty
 let setStyleOverrides s = styleOverrides <- s
 
-// Canvas and video pixels come from the host: PaintHost.canvasFrame / videoFrame.
+// Canvas and video pixels are the host's: it sets their current frames in ResourceStore before paint.
 
 /// Forward reference for SVG image rendering (set after paintBoxWithContext is defined)
 let mutable private renderSvgImageImpl : (string -> float -> float -> float -> float -> DrawOp list) option = None
@@ -97,11 +97,14 @@ let private resolveGradientColorStops (lineLength: float option) (stops: Browser
         | _ -> ()
     expanded |> Seq.toList
 
-/// Render SVG content at a given position/size (delegates to impl set later)
+/// Render SVG content at a given position/size (delegates to impl set later). The slot is filled
+/// by the module-level `do` at the end of this file; an empty slot means this file's
+/// initialisation did not run (a compiler that drops `do` bindings), which must not paint nothing
+/// silently.
 let renderSvgImage (svgText: string) (x: float) (y: float) (w: float) (h: float) : DrawOp list =
     match renderSvgImageImpl with
     | Some f -> f svgText x y w h
-    | None -> []
+    | None -> failwith "Paint.renderSvgImage: SVG image rendering is not installed (Paint.fs module initialisation did not run)"
 
 /// Convert parsed HTML DOM to a minimal MLayoutBox tree (for inline SVG rendering)
 let rec private domToLayoutBox (node: Browser.Dom.Node) : MLayoutBox option =
@@ -880,15 +883,20 @@ let private applyLetterSpacing (positions: (float * float)[]) (letterSpacing: fl
     else
         positions |> Array.mapi (fun i (gx, gy) -> (gx + float i * letterSpacing, gy))
 
-/// Emit shaped text: uses DrawGlyphs on .NET path, FillText on Fable path
-/// Falls back to FillText if shaping produces missing glyphs (for CJK fonts etc.)
+/// Text that did not come through layout (form values, labels, alt text) in display order:
+/// Browser.Fonts shapes text in display order, as layout hands it over (TextLayout.toVisualOrder).
+let private displayOrder (style: Style.Style) (text: string) : string =
+    TextLayout.toVisualOrder text (style.Direction = Some "rtl") style.UnicodeBidi
+
+/// Emit shaped text: one face's glyph run (DrawGlyphs, by the face's host handle) when the face
+/// has every glyph, otherwise a run per face of the family list's fallback chain
+/// (Fonts.fallbackTextOps). With no fonts (the oracle) FillText. FillText on the Fable path.
 let private emitShapedText (ops: ResizeArray<DrawOp>) (text: string) (x: float) (y: float) (families: string list) (fontSize: float) (weight: int) (italic: bool) (letterSpacing: float) =
 #if !FABLE_COMPILER
-    match Browser.PaintHost.shapeForRendering families fontSize weight italic text x y with
+    match Browser.Fonts.shapeForRendering families fontSize weight italic text x y with
     | Some run when hasValidGlyphs run.GlyphIds ->
-        // Use the font that was actually used for shaping to ensure glyph IDs match
         let positions = applyLetterSpacing run.Positions letterSpacing
-        ops.Add(DrawGlyphs(run.GlyphIds, positions, [run.UsedFontFamily], fontSize, weight, italic, text))
+        ops.Add(DrawGlyphs(run.GlyphIds, positions, run.Face, fontSize, run.Weight, italic, text))
         // Faux-bold: bold was requested but the family only ships a lighter face
         // (e.g. single-weight webfonts like Quando). Re-draw the run nudged ~3% of
         // the em sideways so the stems thicken, matching a real browser's synthesis.
@@ -898,11 +906,10 @@ let private emitShapedText (ops: ResizeArray<DrawOp>) (text: string) (x: float) 
             // column over and the stems actually thicken.
             let dx = max 1.0 (fontSize * 0.04)
             let bolded = positions |> Array.map (fun (px, py) -> (px + dx, py))
-            ops.Add(DrawGlyphs(run.GlyphIds, bolded, [run.UsedFontFamily], fontSize, weight, italic, text))
+            ops.Add(DrawGlyphs(run.GlyphIds, bolded, run.Face, fontSize, run.Weight, italic, text))
     | _ ->
-        // Shaping returned missing glyphs or failed - fall back to native rendering
-        ops.Add(SetFont(families, fontSize, weight, italic))
-        ops.Add(FillText(text, x, y))
+        // Missing glyphs (or no fonts): per-glyph fallback across faces
+        for op in Browser.Fonts.fallbackTextOps families fontSize weight italic text x y do ops.Add op
 #else
     ops.Add(SetFont(families, fontSize, weight, italic))
     ops.Add(FillText(text, x, y))
@@ -911,11 +918,10 @@ let private emitShapedText (ops: ResizeArray<DrawOp>) (text: string) (x: float) 
 /// Emit shaped text shadow: uses DrawTextShadowGlyphs on .NET path, DrawTextShadow on Fable path
 let private emitShapedTextShadow (ops: ResizeArray<DrawOp>) (text: string) (x: float) (y: float) (families: string list) (fontSize: float) (weight: int) (italic: bool) (offsetX: float) (offsetY: float) (blur: float) (color: Color) (letterSpacing: float) =
 #if !FABLE_COMPILER
-    match Browser.PaintHost.shapeForRendering families fontSize weight italic text x y with
+    match Browser.Fonts.shapeForRendering families fontSize weight italic text x y with
     | Some run when hasValidGlyphs run.GlyphIds ->
-        // Use the font that was actually used for shaping to ensure glyph IDs match
         let positions = applyLetterSpacing run.Positions letterSpacing
-        ops.Add(DrawTextShadowGlyphs(run.GlyphIds, positions, [run.UsedFontFamily], fontSize, weight, italic, offsetX, offsetY, blur, color))
+        ops.Add(DrawTextShadowGlyphs(run.GlyphIds, positions, run.Face, fontSize, run.Weight, italic, offsetX, offsetY, blur, color))
     | _ ->
         ops.Add(DrawTextShadow(text, x, y, offsetX, offsetY, blur, color))
 #else
@@ -950,7 +956,7 @@ let private paintRuby (ops: ResizeArray<DrawOp>) (x: float) (y: float) (box: MLa
             baseChildren
             |> Seq.sumBy (fun c ->
                 match c.text with
-                | Some t -> Browser.PaintHost.measureTextForStyle style t
+                | Some t -> Browser.TextMetrics.measureTextForStyle style t
                 | None -> c.width)
 
         // Measure annotation text
@@ -966,7 +972,7 @@ let private paintRuby (ops: ResizeArray<DrawOp>) (x: float) (y: float) (box: MLa
         else
             // Create annotation style (smaller font)
             let annotationStyle = { style with FontSize = annotationSize }
-            let annotationWidth = Browser.PaintHost.measureTextForStyle annotationStyle annotationText
+            let annotationWidth = Browser.TextMetrics.measureTextForStyle annotationStyle annotationText
 
             // Calculate positions - center both annotation and base
             let totalWidth = max baseWidth annotationWidth
@@ -978,8 +984,8 @@ let private paintRuby (ops: ResizeArray<DrawOp>) (x: float) (y: float) (box: MLa
             let baseY = y + annotationHeight
 
             // Calculate baselines
-            let annotationMetrics = Browser.PaintHost.metricsForStyle annotationStyle
-            let baseMetrics = Browser.PaintHost.metricsForStyle style
+            let annotationMetrics = Browser.TextMetrics.metricsForStyle annotationStyle
+            let baseMetrics = Browser.TextMetrics.metricsForStyle style
             let annotationBaseline = annotationY + annotationMetrics.Ascender
             let baseBaseline = baseY + baseMetrics.Ascender
 
@@ -993,7 +999,7 @@ let private paintRuby (ops: ResizeArray<DrawOp>) (x: float) (y: float) (box: MLa
                 match child.text with
                 | Some t ->
                     emitShapedText ops t curX baseBaseline style.FontFamily baseSize (fontWeightToInt style.FontWeight) (fontStyleToItalic style.FontStyle) 0.0
-                    curX <- curX + Browser.PaintHost.measureTextForStyle style t
+                    curX <- curX + Browser.TextMetrics.measureTextForStyle style t
                 | None ->
                     curX <- curX + child.width
 
@@ -1302,16 +1308,13 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
             let layerSizeValue = layerSizeValueFor layerIdx
             let layerRepeat = layerRepeatFor layerIdx
             let layerOrigin = layerOriginFor layerIdx
-            if Browser.PaintHost.isSvgUrl url then
+            match Browser.ResourceStore.image url with
+            | Browser.ResourceStore.SvgReady (svgText, _) ->
                 // SVG background image: render through our SVG pipeline
-                match Browser.PaintHost.loadSvgContent url with
-                | Ok svgText ->
-                    let svgOps = renderSvgImage svgText x bgY box.width bgH
-                    ops.AddRange(svgOps)
-                | Error _ -> ()
-            else
-                match Browser.PaintHost.loadImage url with
-                | Ok bitmap ->
+                let svgOps = renderSvgImage svgText x bgY box.width bgH
+                ops.AddRange(svgOps)
+            | Browser.ResourceStore.ImageReady bitmap ->
+                begin
                     let imgW = float bitmap.W
                     let imgH = float bitmap.H
                     // background-position / background-size resolve against the
@@ -1338,7 +1341,8 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
                         for tileY in tiles.Ys do
                             for tileX in tiles.Xs do
                                 ops.Add(DrawImage(tileX, tileY, tiles.TileWidth, tiles.TileHeight, bitmap))
-                | Error _ -> ()
+                end
+            | Browser.ResourceStore.ImagePending | Browser.ResourceStore.ImageFailed _ -> ()
         let emitGradientLayer gradient =
             match gradient with
             | Style.LinearGradient (dir, stops, repeating) ->
@@ -1795,12 +1799,10 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
         match style.BorderImageGradient, style.BorderImageSource with
         | Some gradient, _ when hasBorderImageArea ->
             emitGradientBorderImage gradient
-        | None, Some url when hasBorderImageArea && Browser.PaintHost.isSvgUrl url ->
-            match Browser.PaintHost.loadSvgContent url with
-            | Ok svgText ->
-                let sourceSize =
-                    Browser.PaintHost.getImageSizeForLayout url
-                    |> Option.map (fun (w, h) -> float w, float h)
+        | None, Some url when hasBorderImageArea ->
+            match Browser.ResourceStore.image url with
+            | Browser.ResourceStore.SvgReady (svgText, intrinsic) ->
+                let sourceSize = intrinsic |> Option.map (fun (w, h) -> float w, float h)
                 paintBorderImage sourceSize (fun _ _ bw bh dx dy dw dh sx sy sw sh ->
                     let sourceW, sourceH = sourceSize |> Option.defaultValue (bw, bh)
                     if sourceW > 0.0 && sourceH > 0.0 && sw > 0.0 && sh > 0.0 then
@@ -1811,13 +1813,10 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
                         ops.Add(SaveClip(dx, dy, dw, dh))
                         ops.AddRange(renderSvgImage svgText imageX imageY (sourceW * scaleX) (sourceH * scaleY))
                         ops.Add(RestoreClip))
-            | Error _ -> ()
-        | None, Some url when hasBorderImageArea && not (Browser.PaintHost.isSvgUrl url) ->
-            match Browser.PaintHost.loadImage url with
-            | Ok bmp ->
+            | Browser.ResourceStore.ImageReady bmp ->
                 paintBorderImage (Some (float bmp.W, float bmp.H)) (fun _ _ _ _ dx dy dw dh sx sy sw sh ->
                     ops.Add(DrawImageRegion(dx, dy, dw, dh, sx, sy, sw, sh, bmp)))
-            | Error _ -> ()
+            | Browser.ResourceStore.ImagePending | Browser.ResourceStore.ImageFailed _ -> ()
         | _ -> ()
 
         // Outline (drawn outside the border, doesn't affect layout)
@@ -1856,7 +1855,7 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
             let transformedText = TextLayout.applyTextTransform text style.TextTransform
 
             // Get text layout parameters
-            let glyphPositions = Browser.PaintHost.glyphsForStyle style transformedText
+            let glyphPositions = Browser.TextMetrics.glyphsForStyle style transformedText
             let letterSpacing = style.LetterSpacing |> Option.defaultValue 0.0
             // Helper: get x offset in pixels for a character index within the full text
             let charXOffset (charIdx: int) : float =
@@ -1940,7 +1939,7 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
 
             // Render each line
             let mutable lineY = y
-            let textMetrics = Browser.PaintHost.metricsForStyle style
+            let textMetrics = Browser.TextMetrics.metricsForStyle style
             let mutable charsSoFar = 0
             for (lineIdx, line) in lines |> List.indexed do
                 // Leading is the gap between the line height and the font's actual
@@ -2033,18 +2032,18 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
                         match style.TextOverflow with
                         | Some Style.TextOverflowEllipsis when canUseTextOverflow && lineWidth > effectiveWidth ->
                             let ellipsis = "…"  // … (CSS text-overflow uses U+2026, not "...")
-                            let ellipsisWidth = Browser.PaintHost.measureTextForStyle style ellipsis
+                            let ellipsisWidth = Browser.TextMetrics.measureTextForStyle style ellipsis
                             let availWidth = effectiveWidth - ellipsisWidth
                             if availWidth > 0.0 then
                                 // Binary search for how many chars fit
                                 let mutable charsToFit = 0
                                 for i = 1 to lineText.Length do
-                                    let w = Browser.PaintHost.measureTextForStyle style (lineText.Substring(0, i))
+                                    let w = Browser.TextMetrics.measureTextForStyle style (lineText.Substring(0, i))
                                     if w + float (i - 1) * letterSpacing <= availWidth then
                                         charsToFit <- i
                                 if charsToFit > 0 && charsToFit < lineText.Length then
                                     let truncated = lineText.Substring(0, charsToFit) + ellipsis
-                                    let truncWidth = Browser.PaintHost.measureTextForStyle style truncated + float (truncated.Length - 1) * letterSpacing
+                                    let truncWidth = Browser.TextMetrics.measureTextForStyle style truncated + float (truncated.Length - 1) * letterSpacing
                                     (truncated, truncWidth)
                                 else
                                     (ellipsis, ellipsisWidth)
@@ -2088,16 +2087,12 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
 
             // Try to load and display actual image
             match box.attrs.TryFind "src" with
-            | Some url when Browser.PaintHost.isSvgUrl url ->
-                // SVG: render through our own SVG pipeline
-                match Browser.PaintHost.loadSvgContent url with
-                | Ok svgText ->
-                    ops.AddRange(renderSvgImage svgText contentX contentY contentW contentH)
-                | Error _ ->
-                    drawPlaceholder ops contentX contentY contentW contentH
             | Some url ->
-                match Browser.PaintHost.loadImage url with
-                | Ok bitmap ->
+                match Browser.ResourceStore.image url with
+                | Browser.ResourceStore.SvgReady (svgText, _) ->
+                    // SVG: render through our own SVG pipeline
+                    ops.AddRange(renderSvgImage svgText contentX contentY contentW contentH)
+                | Browser.ResourceStore.ImageReady bitmap ->
                     let imgW = float bitmap.W
                     let imgH = float bitmap.H
 
@@ -2106,18 +2101,18 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
                         objectFitRect (defaultArg style.ObjectFit Style.ObjFill) imgW imgH contentX contentY contentW contentH
 
                     ops.Add(DrawImage(renderX, renderY, renderW, renderH, bitmap))
-                | Error "loading" ->
+                | Browser.ResourceStore.ImagePending ->
                     drawPlaceholder ops contentX contentY contentW contentH
-                | Error _ ->
+                | Browser.ResourceStore.ImageFailed _ ->
                     // A broken image (undecodable, unsupported format such as AVIF,
                     // failed download): the outline and the alt text, clipped to the box.
                     drawPlaceholder ops contentX contentY contentW contentH
                     match box.attrs.TryFind "alt" with
                     | Some alt when alt.Trim() <> "" && contentW > 2.0 && contentH > 2.0 ->
-                        let metrics = Browser.PaintHost.metricsForStyle style
+                        let metrics = Browser.TextMetrics.metricsForStyle style
                         ops.Add(SaveClip(contentX, contentY, contentW, contentH))
                         ops.Add(SetFillColor style.Color)
-                        emitShapedText ops (alt.Trim()) (contentX + 2.0) (contentY + 2.0 + metrics.Ascender)
+                        emitShapedText ops (displayOrder style (alt.Trim())) (contentX + 2.0) (contentY + 2.0 + metrics.Ascender)
                             style.FontFamily style.FontSize (fontWeightToInt style.FontWeight) (fontStyleToItalic style.FontStyle) 0.0
                         ops.Add(RestoreClip)
                     | _ -> ()
@@ -2132,7 +2127,7 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
             let contentY = y + border.Top.Width + pad.Top
             let contentW = box.width - border.Left.Width - border.Right.Width - pad.Left - pad.Right
             let contentH = box.height - border.Top.Width - border.Bottom.Width - pad.Top - pad.Bottom
-            match Browser.PaintHost.canvasFrame box.nodeId with
+            match Browser.ResourceStore.canvasFrame box.nodeId with
             | Some fb -> ops.Add(DrawImage(contentX, contentY, contentW, contentH, fb))
             | None -> ()
 
@@ -2147,7 +2142,7 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
             let contentW = box.width - border.Left.Width - border.Right.Width - pad.Left - pad.Right
             let contentH = box.height - border.Top.Width - border.Bottom.Width - pad.Top - pad.Bottom
             let mutable drawn = false
-            match Browser.PaintHost.videoFrame box.nodeId with
+            match Browser.ResourceStore.videoFrame box.nodeId with
             | Some fb ->
                 ops.Add(DrawImageNearest(contentX, contentY, contentW, contentH, fb))
                 drawn <- true
@@ -2155,8 +2150,8 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
             if not drawn then
                 match box.attrs.TryFind "poster" with
                 | Some posterUrl when posterUrl <> "" ->
-                    match Browser.PaintHost.loadImage posterUrl with
-                    | Ok fb when fb.W > 0 && fb.H > 0 ->
+                    match Browser.ResourceStore.image posterUrl with
+                    | Browser.ResourceStore.ImageReady fb when fb.W > 0 && fb.H > 0 ->
                         let (w, h, px, py) =
                             objectFitRect (defaultArg style.ObjectFit Style.ObjContain) (float fb.W) (float fb.H) contentX contentY contentW contentH
                         ops.Add(DrawImage(px, py, w, h, fb))
@@ -2185,8 +2180,9 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
 
             match box.attrs.TryFind "src" with
             | Some url ->
-                match Browser.PaintHost.loadIframeDocument url with
-                | Ok iframeDoc ->
+                match Browser.ResourceStore.document url with
+                | Browser.ResourceStore.DocumentPending -> ()
+                | Browser.ResourceStore.DocumentReady iframeDoc ->
                     // Parse the iframe's CSS
                     let iframeStylesheet = iframeDoc.Sheet |> Option.defaultWith (fun () -> CssParser.parse iframeDoc.Css)
 
@@ -2212,7 +2208,7 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
                     // Restore clip
                     ops.Add(RestoreClip)
 
-                | Error err ->
+                | Browser.ResourceStore.DocumentFailed err ->
                     printfn "Iframe load failed: %s" err
                     ops.Add(SetFillColor (Color.rgb 240uy 240uy 240uy))
                     ops.Add(FillRect(x, y, box.width, box.height))
@@ -2653,7 +2649,7 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
                 ops.Add(SetFillColor textColor)
                 // Clip text to input bounds
                 ops.Add(SaveClip(x + 2.0, y, box.width - 4.0, box.height))
-                emitShapedText ops displayText textX textY fontFamilies style.FontSize fontWeight fontItalic 0.0
+                emitShapedText ops (displayOrder style displayText) textX textY fontFamilies style.FontSize fontWeight fontItalic 0.0
                 ops.Add(RestoreClip)
                 // Draw caret if focused
                 if Browser.Selection.hasEditFocus() && Browser.Selection.caretVisible then
@@ -2662,13 +2658,13 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
                         match Browser.Selection.getCaretPosition() with
                         | Some pos ->
                             let caretIdx = min (max 0 pos.CharOffset) value.Length
-                            let caretX = textX + Browser.PaintHost.measureTextForStyle style (displayText.Substring(0, min caretIdx displayText.Length))
+                            let caretX = textX + Browser.TextMetrics.measureTextForStyle style (displayText.Substring(0, min caretIdx displayText.Length))
                             let caretColor = style.CaretColor |> Option.defaultValue style.Color
                             ops.Add(SetStrokeColor caretColor)
                             ops.Add(DrawLine(caretX, y + 3.0, caretX, y + box.height - 3.0, DrawOp.LineStyle.Solid))
                         | None ->
                             // Show caret at end if no position
-                            let caretX = textX + Browser.PaintHost.measureTextForStyle style displayText
+                            let caretX = textX + Browser.TextMetrics.measureTextForStyle style displayText
                             let caretColor = style.CaretColor |> Option.defaultValue style.Color
                             ops.Add(SetStrokeColor caretColor)
                             ops.Add(DrawLine(caretX, y + 3.0, caretX, y + box.height - 3.0, DrawOp.LineStyle.Solid))
@@ -2732,11 +2728,11 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
                 let fontWeight = fontWeightToInt style.FontWeight
                 let fontItalic = fontStyleToItalic style.FontStyle
                 let fontFamilies = if style.FontFamily.IsEmpty then ["Arial"] else style.FontFamily
-                let textW = Browser.PaintHost.measureTextForStyle style label
+                let textW = Browser.TextMetrics.measureTextForStyle style label
                 let textX = x + (box.width - textW) / 2.0
                 let textY = y + style.FontSize + (box.height - style.FontSize) / 2.0 - 2.0
                 ops.Add(SetFillColor style.Color)
-                emitShapedText ops label textX textY fontFamilies style.FontSize fontWeight fontItalic 0.0
+                emitShapedText ops (displayOrder style label) textX textY fontFamilies style.FontSize fontWeight fontItalic 0.0
             // Disabled overlay for inputs
             if box.attrs.ContainsKey "disabled" then
                 ops.Add(SetFillColor(Color.rgba 255uy 255uy 255uy 128uy))
@@ -2774,7 +2770,7 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
             let textY = y + style.FontSize + (box.height - style.FontSize) / 2.0 - 2.0
             ops.Add(SetFillColor style.Color)
             ops.Add(SaveClip(x + 2.0, y, box.width - 20.0, box.height))
-            emitShapedText ops selectedText textX textY fontFamilies style.FontSize fontWeight fontItalic 0.0
+            emitShapedText ops (displayOrder style selectedText) textX textY fontFamilies style.FontSize fontWeight fontItalic 0.0
             ops.Add(RestoreClip)
             // Down arrow on right side
             let arrowX = x + box.width - 14.0
@@ -2831,13 +2827,13 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
             for i in 0 .. lines.Length - 1 do
                 let lineY = y + style.FontSize + 2.0 + float i * lineH
                 if lineY < y + box.height then
-                    emitShapedText ops lines.[i] (x + 4.0) lineY fontFamilies style.FontSize fontWeight fontItalic 0.0
+                    emitShapedText ops (displayOrder style lines.[i]) (x + 4.0) lineY fontFamilies style.FontSize fontWeight fontItalic 0.0
             ops.Add(RestoreClip)
             // Draw caret if focused
             if Browser.Selection.hasEditFocus() && Browser.Selection.caretVisible then
                 match Browser.Selection.focusedEditableId with
                 | Some fid when fid = box.nodeId ->
-                    let caretX = x + 4.0 + Browser.PaintHost.measureTextForStyle style displayText
+                    let caretX = x + 4.0 + Browser.TextMetrics.measureTextForStyle style displayText
                     let caretColor = style.CaretColor |> Option.defaultValue style.Color
                     ops.Add(SetStrokeColor caretColor)
                     ops.Add(DrawLine(caretX, y + 3.0, caretX, y + box.height - 3.0, DrawOp.LineStyle.Solid))

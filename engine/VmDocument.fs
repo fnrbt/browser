@@ -9,7 +9,8 @@ type Host = {
     Resolve: string -> string -> string
     Fetch: string -> Result<string * string, string>
     FetchScript: string -> Result<(string * string) option, string>
-    FontFace: string -> string -> int -> bool -> unit
+    /// A web font's bytes and the host's handle for them (the host keeps them for raster).
+    FontFace: string -> (int * byte[]) option
 }
 
 type ScriptStep =
@@ -48,7 +49,13 @@ type Document = {
     mutable Title: string
     mutable QuirksMode: int
     mutable Refresh: (float * string) option
-    mutable Iframes: Map<string, Result<PaintHost.IframeDocument, string>>
+    mutable Iframes: Map<string, Result<ResourceStore.IframeDocument, string>>
+    /// The images and iframe documents layout and paint read; the host's completions arrive here.
+    Resources: ResourceStore.Store
+    /// The document's fonts: system answers and faces arrive here, web fonts register here.
+    Fonts: Fonts.Store
+    /// Web font bytes by URL (several weights can name one file).
+    WebFontFaces: Dictionary<string, (int * byte[]) option>
     mutable Operations: Browser.JsValue option
     mutable CurrentScript: DomNode option
     mutable ReadyState: string
@@ -84,8 +91,9 @@ type Document = {
     ScriptStates: Dictionary<NodeId, ScriptCompletion>
     ScriptSources: Dictionary<string, Result<string * string, string>>
     StyleSources: Dictionary<string, Result<string * string, string>>
-    IframeDescendants: Dictionary<string, Map<string, Result<PaintHost.IframeDocument, string>>>
-    RegisteredFonts: HashSet<string * string * int * bool>
+    IframeDescendants: Dictionary<string, Map<string, Result<ResourceStore.IframeDocument, string>>>
+    /// The keys of the web font faces registered (Cascade.WebFontLoad.Key).
+    RegisteredFonts: HashSet<string>
     mutable StyleKeys: (int * string * bool * string option) list
     LifecycleEvents: ResizeArray<LifecycleEvent>
     ResourceEvents: ResizeArray<LifecycleEvent>
@@ -195,6 +203,13 @@ let private sheetSources node =
     walk node
 let private userAgentSheet = CssParser.parse UserAgentCss.css
 
+/// Every sheet here begins with the user-agent sheet: its rules are of user-agent origin (an
+/// author `a { color }` beats the UA's `a:link`). The cascade reads the count from Cascade, as
+/// the .NET browser sets it for its documents.
+let private useUserAgentOrigin () =
+    Cascade.documentUaRuleCount <- userAgentSheet.Length
+    Cascade.documentUserRuleCount <- 0
+
 
 let private stylesheet (host: Host) baseUrl dom =
     let wrap (media: string option) items =
@@ -218,16 +233,22 @@ let rec private allFontFaces sheet =
         | CssParser.SupportsRule s -> allFontFaces s.Items
         | x -> Cascade.extractFontFaces [ x ])
 
+/// The sheet's web fonts, as the .NET browser loads them (Cascade.webFontLoads: the order, one
+/// face per family/weight/style and unicode-range), fetched now and registered in that order.
 let private registerFonts (doc: Document) sheet =
-    for face in allFontFaces sheet do
-        let urls = Cascade.extractFontUrls face.Src |> List.filter (fun u -> Cascade.fontUrlPriority u < 30) |> List.sortBy Cascade.fontUrlPriority
-        match urls with
-        | url :: _ ->
-            let weights = [ face.Weight; face.WeightMax; 400; 700 ] |> List.filter (fun w -> w >= face.Weight && w <= face.WeightMax) |> List.distinct
-            for weight in weights do
-                let key = url, face.Family, weight, (face.Style = "italic")
-                if doc.RegisteredFonts.Add key then doc.Host.FontFace url face.Family weight (face.Style = "italic")
-        | [] -> ()
+    for load in Cascade.webFontLoads Some (allFontFaces sheet) do
+        if doc.RegisteredFonts.Add load.Key then
+            let loaded =
+                match doc.WebFontFaces.TryGetValue load.Url with
+                | true, known -> known
+                | _ ->
+                    let fetched = doc.Host.FontFace load.Url
+                    doc.WebFontFaces.[load.Url] <- fetched
+                    fetched
+            match loaded with
+            | Some (handle, bytes) ->
+                Fonts.registerWebFontAt doc.Fonts load.Rank load.Family load.Weight load.Italic handle bytes |> ignore
+            | None -> ()
 
 let private iframeSources dom =
     let rec walk node =
@@ -269,7 +290,7 @@ let rec private prepareIframe (host: Host) register url html visited =
                             match prepareIframe host register effective source (resolved :: visited) with
                             | Error error -> Error error
                             | Ok (childSheet, childDom, childQuirks, descendants) ->
-                                let entry: PaintHost.IframeDocument =
+                                let entry: ResourceStore.IframeDocument =
                                     { Dom = childDom; Css = ""; Sheet = Some childSheet; QuirksMode = childQuirks }
                                 Ok (entry, descendants)
                     match result with
@@ -394,7 +415,7 @@ let private refreshResourcesCore (doc: Document) =
                     invalidOp ("Unsupported iframe document: " + reason)
                 | Error error -> iframeMap <- Map.add url (Error error) iframeMap
                 | Ok (sheet, dom, quirks, descendants) ->
-                    let entry: PaintHost.IframeDocument =
+                    let entry: ResourceStore.IframeDocument =
                         { Dom = dom; Css = ""; Sheet = Some sheet; QuirksMode = quirks }
                     doc.IframeDescendants.[url] <- descendants
                     if descendants |> Map.exists (fun _ value -> match value with Error "loading" -> true | _ -> false) then pendingResources <- true
@@ -416,7 +437,7 @@ let private refreshResourcesCore (doc: Document) =
                                 invalidOp ("Unsupported iframe document: " + reason)
                             | Error error -> descendants <- Map.add childUrl (Error error) descendants
                             | Ok (sheet, dom, quirks, nested) ->
-                                let entry: PaintHost.IframeDocument =
+                                let entry: ResourceStore.IframeDocument =
                                     { Dom = dom; Css = ""; Sheet = Some sheet; QuirksMode = quirks }
                                 descendants <- Map.fold (fun acc key value -> Map.add key value acc) descendants nested
                                 descendants <- Map.add childUrl (Ok entry) descendants
@@ -445,13 +466,14 @@ let updateUrl (doc: Document) absoluteUrl =
 
 /// Begin with an unadvanced parser: install the JS world before the first parser mutation.
 let create (host: Host) url html : Result<Document, string> =
+    useUserAgentOrigin ()
     let factory = MutableDom.createFactory ()
     let parser = HtmlParser.startMutableDocument factory html
     let document = parser.DocumentNode
     Ok {
         Host = host; Url = url; Factory = factory; DocumentNode = document; Parser = Some parser
         Root = document; Sheet = userAgentSheet; Title = ""; QuirksMode = parser.Quirks
-        Refresh = None; Iframes = Map.empty; Operations = None
+        Refresh = None; Iframes = Map.empty; Resources = ResourceStore.create (); Fonts = Fonts.create (); WebFontFaces = Dictionary(); Operations = None
         CurrentScript = None; ReadyState = "loading"
         Cache = Map.empty; LayoutPass = 0; LastScale = 0.0; AwaitingResources = false
         Layout = None; InvalidationVersion = 0; ViewWidth = 0.0; ViewHeight = 0.0; ScrollX = 0.0; ScrollY = 0.0
@@ -494,6 +516,7 @@ let dispose (doc: Document) =
     doc.Cache <- Map.empty
     doc.Layout <- None
     doc.Iframes <- Map.empty
+    ResourceStore.clear doc.Resources
     doc.IframeDescendants.Clear()
     doc.StyleSources.Clear()
     doc.ScriptSources.Clear()
@@ -725,6 +748,7 @@ let layout (doc: Document) width height =
     let ctx = { Units.Context.defaults with ViewportWidth = width; ViewportHeight = height; QuirksMode = doc.QuirksMode }
     let previousPass = IncrementalLayout.captureLayoutPass()
     IncrementalLayout.restoreLayoutPass doc.LayoutPass
+    useUserAgentOrigin ()
     try
         let box, cache, _, _ = IncrementalLayout.layoutRootOptimized doc.Root width height doc.Sheet ctx doc.Cache (IncrementalLayout.createStats ())
         doc.Cache <- cache
@@ -975,7 +999,7 @@ let private hit (doc: Document) vx vy =
                     let local =
                         doc.Selecting && (Map.tryFind box.nodeId doc.Nodes |> Option.exists withinTarget)
                     if inside || (doc.Selecting && (distance < nearestDistance || (local && distance < localDistance))) then
-                        let glyphs = PaintHost.glyphsForStyle box.style text
+                        let glyphs = TextMetrics.glyphsForStyle box.style text
                         let spacing = box.style.LetterSpacing |> Option.defaultValue 0.0
                         let mutable offset = text.Length
                         for glyph in glyphs do

@@ -2289,6 +2289,7 @@ let private benchmarkDotnetLayoutComponent componentName iterations =
         | "lazy-once" -> Browser.FSharpTypedConstructsBench.lazyOnceBench
         | "collection-init" -> Browser.FSharpTypedConstructsBench.collectionInitBench
         | "top-level-init-order" -> Browser.FSharpTypedConstructsBench.topLevelInitOrderBench
+        | "module-do-init" -> Browser.FSharpTypedConstructsBench.moduleDoInitBench
         | "string-of-chars" -> Browser.FSharpTypedConstructsBench.stringOfCharsBench
         | "string-case" -> Browser.FSharpTypedConstructsBench.stringCaseBench
         | "array-bounds" -> Browser.FSharpTypedConstructsBench.arrayBoundsBench
@@ -2352,6 +2353,10 @@ let private benchmarkDotnetLayoutComponent componentName iterations =
         | "record-named-domnode" -> Browser.FSharpCollectionsBench.recordNamedDomNodeBench
         | "render-surface" -> Browser.FSharpCollectionsBench.renderSurfaceBench
         | "string-overloads" -> Browser.FSharpCollectionsBench.stringOverloadsBench
+        | "array-large-late-nursery" -> Browser.FSharpCollectionsBench.arrayLargeLateNurseryBench
+        | "array-boundary" -> Browser.FSharpCollectionsBench.arrayBoundaryBench
+        | "array-larger-than-nursery" -> Browser.FSharpCollectionsBench.arrayLargerThanNurseryBench
+        | "array-old-to-young-stores" -> Browser.FSharpCollectionsBench.arrayOldToYoungStoresBench
         | "unicode-char-class" -> Browser.FSharpUnicodeBench.charClassBench
         | "unicode-char-case" -> Browser.FSharpUnicodeBench.charCaseBench
         | "unicode-string-case" -> Browser.FSharpUnicodeBench.stringCaseBench
@@ -2386,6 +2391,8 @@ let private benchmarkDotnetLayoutComponent componentName iterations =
         | "ops-scalar" -> Browser.FSharpLibraryOpsBench.scalarOpsBench
         | "ops-float" -> Browser.FSharpLibraryOpsBench.floatOpsBench
         | "ops-shadow" -> Browser.FSharpLibraryOpsBench.shadowBench
+        | "ops-html-decode" -> Browser.FSharpLibraryOpsBench.htmlDecodeBench
+        | "ops-loop-closure-dict" -> Browser.FSharpLibraryOpsBench.loopClosureDictBench
         // One (integer type x container) cell of FSharpReprBench, by function name: the entries
         // behind experiments/fcs-renderer/repr-table.sh. Looked up by reflection so the table
         // needs no dispatch line per cell.

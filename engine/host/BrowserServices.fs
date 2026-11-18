@@ -541,8 +541,9 @@ module RenderService =
     let setViewportPaintContext = Browser.Paint.setViewportPaintContext
     let paint = Browser.Paint.paint
     let translate = Browser.RendererBackend.translate
-    let registerWebFont = Browser.FontCache.registerWebFont
-    let measureTextForStyle = Browser.FontCache.measureTextForStyle
+    /// A web font loaded on a background thread: registered at the next settle.
+    let registerWebFont = Browser.FontCache.queueWebFont
+    let measureTextForStyle = Browser.TextMetrics.measureTextForStyle
 
 module FontService =
     let clearCache () = Browser.FontCache.clearCache()

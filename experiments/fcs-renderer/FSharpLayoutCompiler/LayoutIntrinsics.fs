@@ -974,20 +974,30 @@ let byteArrayElementExpr (value: LoweredExpr) =
 let byteArrayValueExpr valueExpr =
     HL.Op(IAnd W64, [valueExpr; intLit 0xFFL])
 
-/// Allocate a fixed-size array of `lengthExpr` elements.
-///
-/// The runtime's array header keeps the length in 16 bits, and its allocators answer a request
-/// they cannot satisfy by RETURNING 0 - which the caller then indexes as if it were an array.
-/// That is how the Unicode data table (an 815 KB byte[]) came back as garbage and
-/// `textengine-unicode-mini-conformance-failures` computed 3600 failures instead of 0. An array
-/// this runtime cannot represent is an error, so it is raised as one, here, for both front-ends.
+/// The longest F# array: the allocators take the length as a Smi (29 bits, signed).
+let [<Literal>] MaxFSharpArrayLength = 268435455L
+
+/// The longest array allocated as a constant-size literal (LowCodeGen's inline allocation, no call).
+let [<Literal>] private InlineZeroArrayMaxLength = 16L
+
+/// Allocate a fixed-size array of `lengthExpr` elements, zero-filled: a storage block with a
+/// 32-bit length (docs/HEAP-LAYOUTS.md) - a slots block for elements the collector traces, a
+/// bytes block of 4-byte elements for raw scalars, a bytes block of bytes for byte[]. A small
+/// constant length is a literal of zeros (allocated inline); otherwise the runtime's checked
+/// allocator, which throws the RangeError for a negative length. A length past what the
+/// allocators take is an OutOfMemoryException here, for both front-ends.
 let fsharpFixedArrayAlloc elemShape lengthExpr =
     let isBytes = isFSharpByteArrayElementShape elemShape
-    // fsharp_byte_array_alloc refuses len >= 0xFFFF; the slot arrays refuse len + 1 >= 0xFFFF.
-    let limit = if isBytes then 0xFFFFL else 0xFFFEL
+    let isRoot = aggregateSlotIsGcRoot elemShape
+    match lengthExpr with
+    | HL.Lit(HL.LInt n) when n >= 0L && n <= InlineZeroArrayMaxLength ->
+        let zeros = List.replicate (int n) (intLit 0L)
+        if isBytes then fsharpBuiltin "fsharp_byte_array_new" zeros
+        else LayoutEmit.fsharpArrayNewWithMask zeros (List.replicate (int n) isRoot)
+    | _ ->
     let builtin =
         if isBytes then "fsharp_byte_array_alloc"
-        elif aggregateSlotIsGcRoot elemShape then "fsharp_array_alloc_root"
+        elif isRoot then "fsharp_array_alloc_root"
         else "fsharp_array_alloc_raw"
     let lenId = freshIdent "array_alloc_len"
     let len = HL.Var lenId
@@ -995,13 +1005,13 @@ let fsharpFixedArrayAlloc elemShape lengthExpr =
         [lenId],
         lengthExpr,
         HL.IfRawBool(
-            HL.Op(ICmp(W64, Lt), [len; intLit limit]),
+            HL.Op(ICmp(W64, Le), [len; intLit MaxFSharpArrayLength]),
             call builtin [tagForHiddenSlot "int64" len],
             HL.Throw(
                 0,
                 [ LayoutEmit.runtimeExceptionValue
                       "|System.OutOfMemoryException|System.SystemException|System.Exception|"
-                      "array length exceeds what this runtime can allocate (65534 elements)" ])))
+                      "array length exceeds what this runtime can allocate (268435455 elements)" ])))
 
 let fsharpResizeArrayNew () =
     fsharpBuiltin "fsharp_resize_array_new" []
@@ -1450,6 +1460,16 @@ and fsharpResizeArraySetRaw arrayExpr indexExpr valueExpr =
 and fsharpArraySetRaw arrayExpr indexExpr valueExpr =
     call (fsharpArrayWriteBuiltinName Js.FSharpBackend.BuiltinNames.ArrayWriteValue) [arrayExpr; tagForHiddenSlot "int64" indexExpr; valueExpr]
 
+/// The store of a raw scalar into an array of raw elements (a bytes block of 4-byte elements):
+/// the value does not become a GC root by the store.
+and fsharpArraySetScalar arrayExpr indexExpr valueExpr =
+    call (fsharpArrayWriteBuiltinName Js.FSharpBackend.BuiltinNames.ArrayWriteScalar) [arrayExpr; tagForHiddenSlot "int64" indexExpr; valueExpr]
+
+/// The store for an element of `elemShape`, other than a byte: traced or raw as the allocation chose.
+and fsharpArraySetForElementShape elemShape arrayExpr indexExpr valueExpr =
+    if aggregateSlotIsGcRoot elemShape then fsharpArraySetRaw arrayExpr indexExpr valueExpr
+    else fsharpArraySetScalar arrayExpr indexExpr valueExpr
+
 and fsharpArraySetValueForShape elemShape arrayExpr indexExpr (value: LoweredExpr) =
     if isFSharpByteArrayElementShape elemShape then
         call (fsharpByteArrayWriteBuiltinName Js.FSharpBackend.BuiltinNames.ByteArrayWriteU8) [arrayExpr; indexExpr; byteArrayElementExpr value]
@@ -1462,7 +1482,7 @@ and fsharpArraySetValueForShape elemShape arrayExpr indexExpr (value: LoweredExp
             | RawFloat64Value, FloatValue -> value.Expr
             | RawFloat64Value, _ -> boxRawFloat64Bits (rawFloat64BitsExprForShape value.Shape value.Expr)
             | _ -> value.Expr
-        fsharpArraySetRaw arrayExpr indexExpr stored
+        fsharpArraySetForElementShape elemShape arrayExpr indexExpr stored
 
 and fsharpArraySetRawForShape elemShape arrayExpr indexExpr valueExpr =
     if isFSharpByteArrayElementShape elemShape then
@@ -1472,7 +1492,7 @@ and fsharpArraySetRawForShape elemShape arrayExpr indexExpr valueExpr =
     elif LayoutEmit.isInt64Shape elemShape then
         fsharpArraySetRaw arrayExpr indexExpr (aggregateSlotExprForShape elemShape valueExpr)
     else
-        fsharpArraySetRaw arrayExpr indexExpr valueExpr
+        fsharpArraySetForElementShape elemShape arrayExpr indexExpr valueExpr
 
 and lowerUcdResourceStreamRead (receiver: LoweredExpr) (target: LoweredExpr) (offset: LoweredExpr) (count: LoweredExpr) =
     let streamId = freshIdent "resource_stream"
@@ -1653,29 +1673,9 @@ and eqExprShapeDriven (left: LoweredExpr) (right: LoweredExpr) =
 and neqExpr left right =
     Ops.op(Ops.FSharpBoolUnary Ops.BoolNot, [eqExpr left right])
 
+/// `System.Net.WebUtility.HtmlDecode text`: the F# pack's builtin, .NET's algorithm and entity table.
 and lowerHtmlDecodeValue (value: LoweredExpr) =
-    let probeId = freshIdent "html_decode_probe"
-    let probe = { Expr = HL.Var probeId; Shape = StringValue }
-    let eqLiteral literal =
-        eqExpr probe { Expr = stringLit literal; Shape = StringValue }
-    let rec choose cases fallback =
-        match cases with
-        | [] -> fallback
-        | (encoded, decoded) :: rest ->
-            HL.IfRawBool(eqLiteral encoded, stringLit decoded, choose rest fallback)
-    let cases =
-        [
-            "&amp;", "&"
-            "&lt;", "<"
-            "&gt;", ">"
-            "&quot;", "\""
-            "&apos;", "'"
-            "&nbsp;", "\u00A0"
-        ]
-    {
-        Expr = HL.Let([probeId], value.Expr, choose cases (HL.Var probeId))
-        Shape = StringValue
-    }
+    { Expr = call "fsharp_html_decode" [ value.Expr ]; Shape = StringValue }
 
 and listNilValue =
     LayoutEmit.listNilValue
@@ -2433,7 +2433,7 @@ and lowerStringToArrayValue (value: LoweredExpr) =
                         HL.rawBoolWhileLoop
                             (HL.Op(ICmp(W64, Lt), [i; HL.Var lenId]))
                             (HL.Seq(
-                                fsharpArraySetRaw (HL.Var resultId) i (stringCharCodeAtValue source i),
+                                fsharpArraySetForElementShape CharValue (HL.Var resultId) i (stringCharCodeAtValue source i),
                                 HL.Set(iId, HL.Op(IAdd W64, [i; intLit 1L])))),
                         HL.Var resultId)))))
 

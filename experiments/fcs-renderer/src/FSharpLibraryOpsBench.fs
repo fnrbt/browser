@@ -333,3 +333,85 @@ let shadowBench (iterations: int) =
         acc <- acc + (match realSome with Option.Some x -> int64 x | Option.None -> 0L)
         i <- i + 1
     acc
+
+/// System.Net.WebUtility.HtmlDecode: every named entity of .NET's table (and near misses), numeric
+/// references at the edges of the parse and of Unicode, and generated mixes of the fragments.
+let htmlDecodeBench (iterations: int) =
+    let names =
+      ""
+      + "AElig Aacute Acirc Agrave Alpha Aring Atilde Auml Beta Ccedil Chi Dagger Delta ETH Eacute Ecirc "
+      + "Egrave Epsilon Eta Euml Gamma Iacute Icirc Igrave Iota Iuml Kappa Lambda Mu Ntilde Nu OElig Oacute "
+      + "Ocirc Ograve Omega Omicron Oslash Otilde Ouml Phi Pi Prime Psi Rho Scaron Sigma THORN Tau Theta "
+      + "Uacute Ucirc Ugrave Upsilon Uuml Xi Yacute Yuml Zeta aacute acirc acute aelig agrave alefsym alpha "
+      + "amp and ang apos aring asymp atilde auml bdquo beta brvbar bull cap ccedil cedil cent chi circ clubs "
+      + "cong copy crarr cup curren dArr dagger darr deg delta diams divide eacute ecirc egrave empty emsp "
+      + "ensp epsilon equiv eta eth euml euro exist fnof forall frac12 frac14 frac34 frasl gamma ge gt hArr "
+      + "harr hearts hellip iacute icirc iexcl igrave image infin int iota iquest isin iuml kappa lArr lambda "
+      + "lang laquo larr lceil ldquo le lfloor lowast loz lrm lsaquo lsquo lt macr mdash micro middot minus "
+      + "mu nabla nbsp ndash ne ni not notin nsub ntilde nu oacute ocirc oelig ograve oline omega omicron "
+      + "oplus or ordf ordm oslash otilde otimes ouml para part permil perp phi pi piv plusmn pound prime "
+      + "prod prop psi quot rArr radic rang raquo rarr rceil rdquo real reg rfloor rho rlm rsaquo rsquo sbquo "
+      + "scaron sdot sect shy sigma sigmaf sim spades sub sube sum sup sup1 sup2 sup3 supe szlig tau there4 "
+      + "theta thetasym thinsp thorn tilde times trade uArr uacute uarr ucirc ugrave uml upsih upsilon uuml "
+      + "weierp xi yacute yen yuml zeta zwj zwnj "
+    let score (text: string) =
+        let mutable s = int64 text.Length
+        for c in text do
+            s <- s * 131L + int64 (int c)
+        s
+    let fixedCases =
+        [ "plain"; ""; "&"; "&;"; "&&;"; "&amp"; "&amp;amp;"; "a&lt;b&gt;c"; "&AMP;"; "&Amp;"; "&ampx;"; "&#;"; "&#x;"; "&#X41;"
+          "&#65;"; "&#065;"; "&#0;"; "&# 65;"; "&#65 ;"; "&#+65;"; "&#-0;"; "&#-1;"; "&#- 1;"; "&#x 41;"; "&#x+41;"
+          "&#55295;"; "&#55296;"; "&#57343;"; "&#57344;"; "&#65535;"; "&#65536;"; "&#x10FFFF;"; "&#x110000;"
+          "&#x1F600;"; "&#128512;"; "&#4294967295;"; "&#4294967296;"; "&#xFFFFFFFF;"; "&#x100000000;"
+          "&#00000000000000000065;"; "&#x0000000000000041;"; "&#65\u0000;"; "&#65\u0000\u0000;"; "&#6\u00005;"
+          "&#\t65\n;"; "&#x41\u0000;"; "&#xg;"; "&#12a;"; "&\u0000lt;"; "&l\u0000t;"; "&ltlt;"; "&thetasym;"
+          "&thetasymx;"; "&\u00e9;"; "&\u0100lt;"; "&a & b;"; "x&#38;y"; "&#38;lt;"; "& amp;"; "&amp ;"
+          "Tom &amp; Jerry &copy; 2026 &mdash; &euro;5 &nbsp;&hellip;"; "&#x2014;&#8212;&mdash;" ]
+    let fragments =
+        [| "&"; ";"; "#"; "x"; "amp"; "lt"; "copy"; "eacute"; "65"; "x41"; "1F600"; " "; "a"; "\u0000"; "-"; "+"; "&#"; "&amp;"; "zz" |]
+    let mutable total = 0L
+    for i in 1 .. iterations do
+        for name in names.Split(' ') do
+            if name <> "" then
+                total <- total * 7L + score (System.Net.WebUtility.HtmlDecode("&" + name + ";"))
+                total <- total * 7L + score (System.Net.WebUtility.HtmlDecode("<&" + name.ToUpperInvariant() + ";&" + name + "x;>"))
+        for text in fixedCases do
+            total <- total * 11L + score (System.Net.WebUtility.HtmlDecode text)
+        let mutable seed = uint32 i * 2654435761u
+        for _ in 1 .. 200 do
+            let sb = StringBuilder()
+            for _ in 1 .. 8 do
+                seed <- seed * 1664525u + 1013904223u
+                sb.Append(fragments.[int ((seed >>> 8) % uint32 fragments.Length)]) |> ignore
+            total <- total * 13L + score (System.Net.WebUtility.HtmlDecode(sb.ToString()))
+        total <- total + int64 i
+    total
+
+type private LoopSiblingCtx = { Index: int; Total: int; Tag: string }
+
+/// Closures made in a `for ... in` loop and kept in a Dictionary by key (IncrementalLayout's
+/// relayoutChildAt): each must see its own iteration's bindings, and TryGetValue must find it.
+let loopClosureDictBench (iterations: int) =
+    let mutable total = 0L
+    for i in 1 .. iterations do
+        let children = [ for k in 0 .. 4 -> (100 + k * 7 + i, (if k % 2 = 0 then "span" else "div")) ]
+        let table = Dictionary<int, float -> int -> int64 * int>()
+        let mutable preceding : string list = []
+        let mutable elementIdx = 0
+        for (idx, (nodeId, tag)) in children |> List.indexed do
+            let ctx = Option.Some { Index = elementIdx; Total = children.Length; Tag = tag }
+            let precedingHere = preceding
+            table.[nodeId] <- fun width c ->
+                let index = match ctx with Option.Some s -> s.Index | Option.None -> -1
+                (int64 width * 3L + int64 index * 1000L + int64 idx * 17L + int64 precedingHere.Length * 5L + int64 c, nodeId)
+            preceding <- tag :: preceding
+            elementIdx <- elementIdx + 1
+        for (nodeId, _) in children do
+            match table.TryGetValue nodeId with
+            | true, relayout ->
+                let (v, id) = relayout 12.5 i
+                total <- total * 31L + v + int64 id
+            | _ -> total <- total * 31L - 1L
+        total <- total + int64 table.Count
+    total

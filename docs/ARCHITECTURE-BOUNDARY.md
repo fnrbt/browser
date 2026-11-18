@@ -7,9 +7,9 @@ The purpose is to avoid data transfer: what shares object graphs goes in the VM,
 | In the VM | In .NET / native |
 |---|---|
 | JS engine, page JS | network, TLS, disk |
-| HTML parser, DOM | image decoding, font file loading |
+| HTML parser, DOM | image decoding, font discovery and font files |
 | CSS parsing, cascade, computed style | GPU raster and compositing (rbt-renderer) |
-| layout, text shaping, line breaking | windowing, input |
+| layout, font selection, text measurement and shaping, line breaking | glyph raster, windowing, input |
 | paint, up to the display list | the shell (Wisp) |
 
 Crossing the boundary: byte buffers (by handle) and input events in; one flat display list per frame out, plus requests
@@ -29,28 +29,31 @@ construction.
 
 `engine/Engine.fsproj` is the VM corpus: the files of the left column above, the only project the FCS harness
 compiles. It references the text packages (compiled in the VM from their package sources) and nothing on the host
-side: not Rbt.Renderer, not the platform, not the network. What paint asks of the host (font metrics and shaping,
-decoded images, SVG text, iframe documents, canvas and video pixels) goes through `engine/PaintHost.fs`, a record of
-functions the host installs; with nothing installed every query fails loudly. An image in the display list is
+side: not Rbt.Renderer, not the platform, not the network. Paint asks the host nothing: text is measured and
+shaped in the engine (`engine/Fonts.fs`, on font bytes the host delivers; see "Fonts and text cross as bytes and
+glyph runs" below), and with no fonts installed (the oracle) text is estimated and painted as `FillText`. Images, SVG documents, iframe documents and canvas and video frames are not
+queries: they arrive as completions in `engine/ResourceStore.fs` (see "Resources cross as completions" below). An image in the display list is
 `DrawOp.ImageBitmap`: its size and an opaque handle for its pixels, which paint never reads.
 
-`engine/host/Engine.Host.fsproj` is the .NET host. `Browser.EngineHost.install ()` installs its answers to PaintHost and the
-layout measurer; every .NET entry point (the app, the engine's own executable, the X11 app) calls it once at start-up.
+`engine/host/Engine.Host.fsproj` is the .NET host. `Browser.EngineHost.install ()` installs the engine's font store with
+its catalog delivered; every .NET entry point (the app, the engine's own executable, the X11 app) calls it once at start-up.
 
 Moved from `engine/` to `engine/host/` (host side):
 
 - `UrlResolver.fs`: URL resolution for fetches.
 - `HttpFetch.fs`: the network.
 - `AdblockFilter.fs`, `AdblockParser.fs`, `AdblockNetwork.fs`, `AdblockCosmetic.fs`, `AdblockEngine.fs`: request filtering (.NET `Regex`).
-- `FontCache.fs`: font files and shaping through Rbt.Renderer.Text; its types are PaintHost's.
+- `FontCache.fs`: system font discovery (fontconfig), the face registry (a handle per font file or web font, its
+  bytes, the Rbt.Renderer face raster uses) and the delivery of fonts into the engine's store. No measuring or shaping.
 - `ImageLoader.fs`: image decoding (platform decoders) and the SVG text cache.
-- `IframeLoader.fs`: fetching and parsing iframe documents; `IframeDocument` is PaintHost's.
+- `IframeLoader.fs`: fetching and parsing iframe documents; `IframeDocument` is ResourceStore's.
 - `RendererBackend.fs`: the display list translated to Rbt.Renderer commands.
 - `BrowserServices.fs`: the services the app shell calls.
 - `WasmHost.fs`: the WebAssembly host.
 - `Program.fs`, `ProgramWindow.fs`, `InteractiveWindow.fs`: the engine's own executables.
 
-New: `engine/PaintHost.fs` (VM side, the queries and their types), `engine/host/ImageHandles.fs` (the framebuffer behind an
+New: `engine/Fonts.fs` (VM side: font selection, measurement, metrics, glyph positions, shaping),
+`engine/host/ImageHandles.fs` (the framebuffer behind an
 `ImageBitmap`; the canvas and video frames per node, which moved out of `Paint.fs`), `engine/host/EngineHost.fs`
 (`install`).
 
@@ -160,19 +163,91 @@ commands and runs layout/paint in managed code; the VM path does not. Its shell 
 | input events, through a ring (records of plain integers) | the display list: one flat byte buffer per frame |
 | response bytes, font tables, decoded images: buffer chains by handle | resource requests and scalar wake hints |
 | viewport size, scale, scroll, the clock | page state: title, URL, cursor, scroll extents |
-| answers to PaintHost queries (metrics, shaping, image sizes) | PaintHost queries, as calls out of the VM |
+| fonts: the catalog (the default face), system font answers (a face handle and families), face bytes by handle, web font bytes with their handle | font requests (pending system lookups and faces), at settle points only |
+| | text as glyph runs: glyph ids, absolute positions and the face's handle (`DrawGlyphs`); raster stays on the host |
+| resource completions: decoded images by handle and size, undecoded bytes, iframe HTML; canvas and video frames | resource requests (pending images and documents) |
 
 - The display list is serialized in the VM by F# code that both builds compile (tagged records, a string table, image
   handles), into a raw byte block the collector never scans. The host decodes it into Rbt.Renderer commands. No VM
   reference leaves the VM: the host holds integers and handles only.
-- PaintHost is the existing seam (`engine/PaintHost.fs`). In the VM its functions are host builtins. They do not call
-  back into the VM, and what they return (glyph positions, metrics) is copied into checked allocations, or returned as a
-  handle to a host buffer that the VM reads.
+- Nothing in layout or paint calls out of the VM. Text measurement, metrics, glyph positions and shaping run in the
+  engine (`engine/Fonts.fs`) on fonts delivered at the settle points, like the resources below. PaintHost is gone.
 - The DOM bridge remains on the default .NET path: JS wrappers address managed DOM nodes
   through handles and commands. VM pages instead use the actual shared mutable node:
   F# reads its hidden slots and JS uses its prototypes. DOM mutation and layout queries
   execute within that world, not through the managed DOM command ring. Native resource,
   input and display transport remains; removing the DOM bridge does not remove those services.
+
+### Resources cross as completions (2026-11-17)
+
+(Superseded for text by the next section: PaintHost is gone.) `PaintHost.Services` held only the four text functions (`MeasureTextForStyle`, `MetricsForStyle`,
+`GlyphsForStyle`, `ShapeForRendering`). Gone: `GetImageSizeForLayout`, `LoadImage`, `IsSvgUrl`, `LoadSvgContent`,
+`LoadIframeDocument`, `CanvasFrame`, `VideoFrame`, and IncrementalLayout's `imageSizeLookup` hook. Layout and paint
+read `engine/ResourceStore.fs` only; both builds run the same code.
+
+- **Request.** Looking up a URL the store does not know (layout's intrinsic size, paint's image, an iframe's
+  document, a JS `img.complete`) records it as pending. Nothing leaves layout or paint.
+- **Defined points.** The host settles the store before layout and after paint: it loads every pending URL and
+  delivers what has completed; when something arrived the frame is laid out and painted again, at most four times
+  (`EngineResources.renderSettled` in .NET, `DocumentRuntime.frame` in the VM). A load that completes at once
+  (cache, replay, synchronous headless mode) is therefore in the first frame; one still in flight arrives in a later
+  frame, and its size marks the image dirty at the next layout (IncrementalLayout's images awaiting a size; an
+  image whose width comes from its natural size now registers there too, not only one whose height does). Before
+  the size arrives layout uses the width/height attributes or CSS, as before. The VM also settles at a document
+  checkpoint (image load events).
+- **Images.** The host fetches and decodes (Rbt.Image, `ImageLoader.tryLoadImageResource`). Its completion is a
+  decoded image (an opaque handle and the intrinsic size: `DrawOp.ImageBitmap`), or a failure, or, when the decoder
+  rejects the response, the response's content type and bytes. The engine decides from those whether it is SVG
+  (`ResourceStore.isSvgResponse`) and parses it with Svg.fs; its intrinsic size comes from the root `<svg>`
+  (`svgIntrinsicSize`, a scanner instead of the host's regex). No URL test decides "is SVG". Paint emits the handle
+  and never reads pixels. In the VM the completion crosses on the existing host-query path: query 7 is now a poll
+  (12 = loading; 7 = handle, width, height; 10 = a body chain with the content type; 2 = failure), made by
+  `settle` only; query 8 (image size) is gone, and the JS image state reads the store.
+- **Iframes.** .NET: the host fetches the HTML (`IframeLoader.tryLoadText`; in the background, or at once in
+  synchronous mode and replay) and the engine parses it (`ResourceStore.deliverDocument`: DOM, `<style>` text,
+  no quirks, as IframeLoader did). VM: the document prepares its frames itself (`VmDocument.refreshResources`,
+  unchanged) and `settle` delivers them into the store; a frame still loading stays pending.
+- **Canvas and video.** The host sets the current frame handles per node as state before paint
+  (`ImageHandles.setCanvasFramebuffers` / `setVideoFramebuffers` write `ResourceStore.setCanvasFrames` /
+  `setVideoFrames`); paint references them. The VM has none.
+- **Oracle.** `StaticRender.installOracleHost` installs an offline store: every image and iframe fails at once
+  ("oracle host: no resources"), which paints as before.
+- **Behaviour changes.** An image, an SVG image or an iframe that is not available at once now draws first as
+  pending (an image placeholder, nothing for a background, a blank iframe) and appears in a later frame; SVG images
+  and .NET iframes used to be fetched synchronously inside paint. A VM iframe still loading used to paint as failed.
+  An SVG whose `width`/`height` the old regex read from another attribute (`stroke-width`) now gets its own.
+
+### Fonts and text cross as bytes and glyph runs (2026-11-18)
+
+PaintHost (`MeasureTextForStyle`, `MetricsForStyle`, `GlyphsForStyle`, `ShapeForRendering`: about 40 host round trips
+per relayout in the VM) is deleted, with its install points (`EngineHost.install`'s answers, `installLayoutMeasurer`)
+and the VM host queries 3 to 6. Both builds run the same text code: `engine/Fonts.fs`, on Rbt.Shaper.Core,
+Rbt.Text.Engine and Rbt.Bidi.Core (0.1.6, the versions the host already ran),
+with the semantics of the host's former `FontCache` over `Rbt.Renderer.Text` 0.1.4: family resolution (exact face,
+nearest registered web font weight, the system answer, the next family, sans-serif, the default face), synthetic
+bold, web font subset chains with per-glyph fallback, bidi runs, monospace advance rounding.
+
+| What | How it crosses |
+|---|---|
+| The catalog | At document start: the default face (`NotoSans-Regular.ttf` next to the binary, or the first of the search paths). A new store also asks for the system answers of the generic families and of the user-agent stylesheet's families in four styles, delivered with it. |
+| A system font lookup | A completion: an unknown spec (`family[:bold][:italic]`) is recorded as pending; at the next settle point the host runs fontconfig (`fc-match`, cached) and answers with a face handle (or none) and the families of the face it picked (whether a family is installed). Query 19 in the VM. |
+| Face bytes | A face named by an answer and not yet in the store is pending; the host delivers its file bytes by handle (query 20 in the VM, in pieces of 4 MB, so a 17 MB CJK face fits the worker transport), and the engine parses them. |
+| Web fonts | `@font-face` bytes, unwrapped from WOFF/WOFF2 by the host (decoding: Rbt.OpenType's WOFF and WOFF2 decoders use System.IO.Compression streams, which the VM does not have; they threw there): .NET loads them in the background and queues them (`FontCache.queueWebFont`), the next settle registers them; the VM document fetches them while it processes its sheets (query 9 now answers with the bytes and the handle) and registers them in its own store. Which faces and in which order is one function for both (`Cascade.webFontLoads`: the first decodable URL, a weight range at its bounds and 400/700, one face per family/weight/style and unicode-range, basic Latin first); each face registers at its rank, so the order background loads finish in does not change which face is a family's first. |
+| Text in the display list | `DrawGlyphs` and `DrawTextShadowGlyphs` carry the face's host handle (instead of a family name the host resolved again), glyph ids and absolute positions. Text that one face cannot shape becomes one `DrawGlyphs` per face of the fallback chain, decided in the engine (it was `FillText`, shaped on the host). `FillText` remains only without fonts (the oracle) and is drawn with the default face. |
+| Raster | The host maps the handle to the same bytes (`FontCache.fontData`) and rasterizes with Rbt.Renderer. A variable face with a weight axis is measured and drawn at the requested weight clamped to the axis (`Fonts.weightCoordinate`; `DrawGlyphs` carries the weight it was measured at): the engine adds the HVAR advance deltas, the host fills the glyph outlines at that coordinate (`FontCache.instanceOutline`; Rbt.Renderer 0.1.4 draws only a face's default instance, Thin for Noto Sans JP). Both normalize with the avar maps `Fonts.avarMaps` reads (Rbt.OpenType 0.1.6 misreads them). |
+| Text order | Layout reorders a text node to display order before it breaks lines (`TextLayout.toVisualOrder`); `Fonts` takes text in display order and shapes each right-to-left run reversed back to logical order (it used to reorder again, which drew Hebrew backwards). Text that does not come through layout (form values, labels, alt text) is put in display order before it is painted. Runs are shaped in font units and cached per store, so a width does not depend on the sizes measured before it. |
+
+- Settle points are those of resources: `EngineResources.settle` (.NET) and `DocumentRuntime.settle` (VM), plus the
+  VM's layout for a script (`prepareLayout`). Until an answer arrives its family is passed over (the next family,
+  sans-serif or the default face stands in); every delivery
+  changes `Fonts.generation`, which a layout cache entry records, so nothing laid out under the old fonts is reused.
+  A system font first named by a script's style and measured by that script before the next settle point is measured
+  with the stand-in.
+- The store is per document in the VM (web fonts no longer leak between documents through the host) and per process
+  in .NET, as before. Parsing happens at settle points, never inside layout or paint.
+- Stays on the host: fontconfig, the file system and the default font search paths, the face registry, glyph raster.
+  A bitmap (PCF) face has no handle (the engine shapes outline fonts only).
+- Fixed on the way: a text shadow drawn from glyph runs used the default face with another face's glyph ids.
 
 ### Order
 
@@ -217,8 +292,8 @@ the boundary per node.
 2. **Static documents.** `--engine=vm` uses the build-time `engine-document-dispatch` entry.
    Open parses HTML/CSS once into VM-owned DOM, stylesheets, iframe documents and layout state.
    Subsequent ticks reuse that state for viewport/zoom changes and resource completion, emitting
-   lossless drawing operations through byte chains. Real fonts, shaping and decoded images come
-   from host services; the shell keeps no managed DOM/layout mirror for a VM document.
+   lossless drawing operations through byte chains. Font bytes and decoded images come from the
+   host; text is measured and shaped in the VM; the shell keeps no managed DOM/layout mirror for a VM document.
    Each document owns a checkpointed heap world; switching documents or returning to .NET JS
    preserves its traced state and indexed native roots without replacing the navigation base image.
    The original static-only milestone fell back for executable content. Top-level scripts,
@@ -303,8 +378,8 @@ Cutover target: the VM engine at no more than 1.25 times the .NET engine on firs
 ### Risks
 
 - **GC rooting at the hand-off.** The collector moves everything. The host keeps no VM reference across a call: handles
-  and integers only, with `Roots.withRoots` where a value must be held. PaintHost builtins are registered as no-collection
-  and copy their results in through checked allocations. The display list goes out as unscanned bytes. The GC gates'
+  and integers only, with `Roots.withRoots` where a value must be held. Font answers and face bytes are copied in through checked
+  allocations at settle points (byte arrays read from host buffer chains). The display list goes out as unscanned bytes. The GC gates'
   `--engine=vm` legs and trap mode check this.
 - **Thread model.** A world is used from one thread. The JIT context and the heap are not thread-safe. Layout and JS
   already share the UI thread today, so nothing is lost. Image decoding and font loading stay on .NET threads and hand

@@ -28,23 +28,15 @@ module Native =
     let storeDocumentState<'a> (state: 'a option) : unit = failwith "offline compiler intrinsic"
 
 /// `count` code units (UTF-16, little-endian) of the input chain from code unit `start`, as a
-/// string. Built in pieces: the runtime's arrays hold at most 65534 elements.
+/// string.
 let private inputText (start: int) (count: int) : string =
     let chain = Browser.SharedMemory.EngineInputChainId
-    let pieceSize = 32768
-    let pieces = ResizeArray<string>()
-    let mutable at = start
-    let finish = start + count
-    while at < finish do
-        let n = min pieceSize (finish - at)
-        let units : char[] = Array.zeroCreate n
-        for i in 0 .. n - 1 do
-            let lo = Native.hostBufferByte chain (2 * (at + i))
-            let hi = Native.hostBufferByte chain (2 * (at + i) + 1)
-            units.[i] <- char (lo ||| (hi <<< 8))
-        pieces.Add(System.String(units))
-        at <- at + n
-    String.concat "" pieces
+    let units : char[] = Array.zeroCreate count
+    for i in 0 .. count - 1 do
+        let lo = Native.hostBufferByte chain (2 * (start + i))
+        let hi = Native.hostBufferByte chain (2 * (start + i) + 1)
+        units.[i] <- char (lo ||| (hi <<< 8))
+    System.String(units)
 
 /// The number of code units in the input chain.
 let private inputLength () : int = Native.hostBufferLength Browser.SharedMemory.EngineInputChainId / 2
@@ -114,7 +106,9 @@ module private DocumentRuntime =
 
     let failure r = readString r
     /// A cost-attribution timestamp (app/src/EngineAttribution.fs). The host answers it locally
-    /// and it has no effect on the document; ids: 1-4 frame phases, 5-6 input phases, 7 entered.
+    /// and it has no effect on the document; ids: 1 resources settled, 8 render
+    /// (layout) start, 2 laid out, 3 painted, 9 settle rounds done, 4 serialized; 5-6 input phases,
+    /// 7 entered.
     let mark (id: int) = query (fun w -> w.Byte 200; w.Byte id) (fun r -> r.Byte () |> ignore)
     let textQuery tag url =
         query (fun w -> w.Byte tag; writeString w url) (fun r ->
@@ -217,127 +211,159 @@ module private DocumentRuntime =
                     finally Native.hostBufferRelease chain |> ignore
             | _ -> failwith "Unexpected script resource response")
 
-    let fontTuple w families size weight italic =
-        writeInt w (List.length families)
-        for family in families do writeString w family
-        writeFloat w size
-        writeInt w weight
-        writeBool w italic
-
-    let styleFont (style: Style.Style) =
-        let weight = match style.FontWeight with Style.Normal -> 400 | Style.Bold -> 700 | Style.Weight n -> n
-        let italic = match style.FontStyle with Style.NormalStyle -> false | _ -> true
-        style.FontFamily, style.FontSize, weight, italic
-
-    let measure style text =
-        let families, size, weight, italic = styleFont style
-        query (fun w -> w.Byte 3; fontTuple w families size weight italic; writeString w text) (fun r ->
-            match r.Byte () with 3 -> readFloat r | 2 -> failwith (failure r) | _ -> failwith "Unexpected width response")
-
-    let metrics style =
-        let families, size, weight, italic = styleFont style
-        query (fun w -> w.Byte 4; fontTuple w families size weight italic) (fun r ->
-            match r.Byte () with
-            | 4 -> readFloat r, readFloat r, readFloat r, readFloat r
-            | 2 -> failwith (failure r)
-            | _ -> failwith "Unexpected metrics response")
-
-    let glyphs style text =
-        let families, size, weight, italic = styleFont style
-        query (fun w -> w.Byte 5; fontTuple w families size weight italic; writeString w text) (fun r ->
-            match r.Byte () with
-            | 5 ->
-                let n = readInt r
-                if n < 0 || n > 65534 then failwith "Invalid glyph count"
-                Array.init n (fun _ ->
-                    ({ XOffset = readFloat r; Advance = readFloat r; Cluster = readInt r }: PaintHost.GlyphPosition))
-            | 2 -> failwith (failure r)
-            | _ -> failwith "Unexpected glyph response")
-
-    let shape families size weight italic text x y =
-        query (fun w -> w.Byte 6; fontTuple w families size weight italic; writeString w text; writeFloat w x; writeFloat w y) (fun r ->
-            match r.Byte () with
-            | 2 -> None
-            | 6 ->
-                let n = readInt r
-                if n < 0 || n > 65534 then failwith "Invalid shaped glyph count"
-                let ids = Array.zeroCreate<uint16> n
-                let positions = Array.zeroCreate<float * float> n
-                for i in 0 .. n - 1 do
-                    ids.[i] <- uint16 (readInt r)
-                    positions.[i] <- readFloat r, readFloat r
-                let run: PaintHost.ShapedGlyphRun =
-                    { GlyphIds = ids; Positions = positions
-                      TotalAdvance = readFloat r; UsedFontFamily = readString r; SyntheticBold = readBool r }
-                Some run
-            | _ -> failwith "Unexpected shape response")
-
-    let image url =
+    /// The image resource `url` (absolute): the first poll requests it; a poll answers at once,
+    /// with nothing (still loading) or its completion: a decoded image by handle, or the bytes of a
+    /// response the host could not decode, which the engine classifies (ResourceStore).
+    let pollImage url : ResourceStore.ImageCompletion option =
         query (fun w -> w.Byte 7; writeString w url) (fun r ->
             match r.Byte () with
+            | 12 -> None
             | 7 ->
                 let handle, width, height = readInt r, readInt r, readInt r
                 let bitmap: DrawOp.ImageBitmap = { W = width; H = height; Pixels = box handle }
-                Ok bitmap
-            | 2 ->
-                let message = failure r
-                if message = "loading" then pending <- true
-                Error message
+                Some (ResourceStore.Decoded bitmap)
+            | 10 ->
+                let chain = readInt r
+                let contentType = readString r
+                if chain < 0 then Some (ResourceStore.LoadFailed "Missing image data")
+                elif chain = 0 then Some (ResourceStore.Undecoded (contentType, ""))
+                else
+                    try Some (ResourceStore.Undecoded (contentType, utf8 chain))
+                    finally Native.hostBufferRelease chain |> ignore
+            | 2 -> Some (ResourceStore.LoadFailed (failure r))
             | _ -> failwith "Unexpected image response")
 
-    let imageSize url =
-        query (fun w -> w.Byte 8; writeString w url) (fun r ->
-            match r.Byte () with
-            | 8 -> Some (readInt r, readInt r)
-            | 2 ->
-                let message = failure r
-                if message = "loading" then pending <- true
-                None
-            | _ -> failwith "Unexpected image size response")
+    /// The bytes of a host buffer chain, which is released.
+    let chainBytes chain : byte[] =
+        try
+            let n = Native.hostBufferLength chain
+            let bytes : byte[] = Array.zeroCreate n
+            for i in 0 .. n - 1 do bytes.[i] <- byte (Native.hostBufferByte chain i)
+            bytes
+        finally Native.hostBufferRelease chain |> ignore
 
-    let fontFace url family weight italic =
-        query (fun w -> w.Byte 9; writeString w url; writeString w family; writeInt w weight; writeBool w italic) (fun r ->
-            match r.Byte () with 9 -> () | 2 -> ignore (failure r) | _ -> failwith "Unexpected font response")
+    /// A web font: the host fetches `url` and answers with its bytes and its handle for them.
+    let fontFace url : (int * byte[]) option =
+        query (fun w -> w.Byte 9; writeString w url) (fun r ->
+            match r.Byte () with
+            | 10 ->
+                let chain = readInt r
+                let handle = readInt r
+                if chain <= 0 then None
+                elif handle <= 0 then
+                    Native.hostBufferRelease chain |> ignore
+                    None
+                else Some (handle, chainBytes chain)
+            | 2 -> ignore (failure r); None
+            | _ -> failwith "Unexpected font response")
 
     let host : VmDocument.Host =
         { Resolve = resolve; Fetch = fetch; FetchScript = fetchScript; FontFace = fontFace }
 
-    let isSvgUrl (url: string) =
-        let lower = url.ToLowerInvariant()
-        if lower.StartsWith("data:image/svg+xml") then true
-        else
-            let query = lower.IndexOf("?")
-            let fragment = lower.IndexOf("#")
-            let mutable finish = lower.Length
-            if query >= 0 then finish <- min finish query
-            if fragment >= 0 then finish <- min finish fragment
-            lower.Substring(0, finish).EndsWith(".svg")
+    /// The font catalog: the host's default face (the font of last resort).
+    let fontCatalog () : int option =
+        query (fun w -> w.Byte 21) (fun r ->
+            match r.Byte () with
+            | 21 -> (match readInt r with 0 -> None | handle -> Some handle)
+            | 2 -> failwith (failure r)
+            | _ -> failwith "Unexpected font catalog response")
 
-    let install baseUrl (iframes: Map<string, Result<PaintHost.IframeDocument, string>>) =
-        TextMetrics.installMeasurer
-            { MeasureWidth = measure
-              Metrics = fun style ->
-                  let a, d, g, u = metrics style
-                  { TextMetrics.ScaledMetrics.Ascender = a; Descender = d; LineGap = g; UnitsPerEm = u } }
-        IncrementalLayout.imageSizeLookup <- Some (fun url -> imageSize (resolve baseUrl url))
-        PaintHost.install
-            { MeasureTextForStyle = measure
-              MetricsForStyle = fun style ->
-                  let a, d, g, u = metrics style
-                  { PaintHost.ScaledMetrics.Ascender = a; Descender = d; LineGap = g; UnitsPerEm = u }
-              GlyphsForStyle = glyphs
-              ShapeForRendering = shape
-              IsSvgUrl = isSvgUrl
-              LoadSvgContent = fun url -> match fetch (resolve baseUrl url) with Ok (text, _) -> Ok text | Error e -> Error e
-              LoadImage = fun url -> image (resolve baseUrl url)
-              GetImageSizeForLayout = fun url -> imageSize (resolve baseUrl url)
-              LoadIframeDocument = fun url ->
-                  let absolute = resolve baseUrl url
-                  match Map.tryFind absolute iframes with
-                  | Some frame -> frame
-                  | None -> Error ("Iframe unavailable: " + absolute)
-              CanvasFrame = fun _ -> None
-              VideoFrame = fun _ -> None }
+    /// The host's system font answer for a spec (fontconfig on Linux).
+    let fontMatch (spec: string) : Fonts.SystemMatch =
+        query (fun w -> w.Byte 19; writeString w spec) (fun r ->
+            match r.Byte () with
+            | 19 ->
+                let handle = readInt r
+                let count = readInt r
+                if count < 0 || count > 4096 then failwith "Invalid font family count"
+                let families = List.init count (fun _ -> readString r)
+                Fonts.makeSystemMatch (if handle = 0 then None else Some handle) families
+            | 2 -> failwith (failure r)
+            | _ -> failwith "Unexpected font match response")
+
+    /// A system face's bytes, in pieces (a transfer is bounded).
+    let fontFaceBytes (handle: int) : byte[] option =
+        let piece = 4 * 1024 * 1024
+        let read offset =
+            query (fun w -> w.Byte 20; writeInt w handle; writeInt w offset; writeInt w piece) (fun r ->
+                match r.Byte () with
+                | 10 ->
+                    let chain = readInt r
+                    let total = readInt r
+                    if total < 0 then
+                        if chain > 0 then Native.hostBufferRelease chain |> ignore
+                        None
+                    elif chain <= 0 then Some (total, [||])
+                    else Some (total, chainBytes chain)
+                | 2 -> ignore (failure r); None
+                | _ -> failwith "Unexpected font face response")
+        match read 0 with
+        | None -> None
+        | Some (total, first) ->
+            let bytes : byte[] = Array.zeroCreate total
+            Array.blit first 0 bytes 0 (min first.Length total)
+            let mutable offset = min first.Length total
+            let mutable complete = true
+            while complete && offset < total do
+                match read offset with
+                | Some (_, chunk) when chunk.Length > 0 && offset + chunk.Length <= total ->
+                    Array.blit chunk 0 bytes offset chunk.Length
+                    offset <- offset + chunk.Length
+                | _ -> complete <- false
+            if complete then Some bytes else None
+
+    /// The document's resource and font stores, for layout and paint. Text is measured and
+    /// shaped in the engine (Browser.Fonts); nothing in layout or paint asks the host.
+    let install (resources: ResourceStore.Store) (fonts: Fonts.Store) =
+        TextMetrics.clearMeasurer ()
+        ResourceStore.install resources
+        Fonts.install fonts
+
+    /// Deliver the font answers the document waits for: the catalog, system answers, face bytes.
+    let settleFonts (doc: VmDocument.Document) =
+        let fonts = doc.Fonts
+        let mutable delivered = false
+        if Fonts.catalogPending fonts then
+            Fonts.deliverCatalog fonts (fontCatalog ())
+            delivered <- true
+        for key, spec in Fonts.pendingMatches fonts do
+            Fonts.deliverMatch fonts key (fontMatch spec)
+            delivered <- true
+        for handle in Fonts.pendingFaces fonts do
+            match fontFaceBytes handle with
+            | Some bytes -> Fonts.deliverFace fonts handle bytes
+            | None -> Fonts.failFace fonts handle "font face unavailable"
+            delivered <- true
+        delivered
+
+    /// Deliver the completions that have arrived into the document's store, at a defined point
+    /// (before layout, after paint, at a checkpoint), never during layout or paint. The store keys
+    /// URLs as the document wrote them; they are resolved against its base URL here. Iframe
+    /// documents are the ones the document prepared (VmDocument.refreshResources). True when
+    /// something arrived.
+    let settle (doc: VmDocument.Document) =
+        let store = doc.Resources
+        ResourceStore.rebase store doc.BaseUrl
+        let mutable delivered = false
+        for url in ResourceStore.pendingImages store do
+            match pollImage (resolve doc.BaseUrl url) with
+            | Some completion ->
+                ResourceStore.deliverImage store url completion
+                delivered <- true
+            | None -> ()
+        for url in store.Documents.Keys |> Seq.toList do
+            let absolute = resolve doc.BaseUrl url
+            let frame =
+                match Map.tryFind absolute doc.Iframes with
+                | Some frame -> frame
+                | None -> Error ("Iframe unavailable: " + absolute)
+            let wasPending = match store.Documents.[url] with ResourceStore.DocumentPending -> true | _ -> false
+            match frame with
+            | Error "loading" -> store.Documents.[url] <- ResourceStore.DocumentPending
+            | _ ->
+                ResourceStore.deliverPreparedDocument store url frame
+                if wasPending then delivered <- true
+        settleFonts doc || delivered
 
     let rec extent (box: IncrementalLayout.MLayoutBox) =
         box.children |> List.fold (fun (w, h) child ->
@@ -349,15 +375,9 @@ module private DocumentRuntime =
         let body = html.children |> List.tryFind (fun b -> b.tag = "body")
         html, body
 
-    let frame (doc: VmDocument.Document) width height scale scrollX scrollY =
-        VmDocument.refreshResources doc
-        mark 1
-        let invalidated = doc.LastScale <> scale || doc.AwaitingResources
-        if invalidated then doc.Cache <- Map.empty
-        doc.LastScale <- scale
-        pending <- false
-        install doc.BaseUrl doc.Iframes
-        ImageSource.setDevicePixelRatio scale
+    /// Layout (unless the previous one stands) and paint, reading only the document's store.
+    let private render (doc: VmDocument.Document) invalidated width height scrollX scrollY =
+        mark 8
         let root =
             match doc.Layout with
             | Some previous when not invalidated && width = doc.ViewWidth && height = doc.ViewHeight && not doc.Root.subtreeDirty -> previous
@@ -378,8 +398,8 @@ module private DocumentRuntime =
         let bgOps =
             match imageUrl with
             | Some url ->
-                match image (resolve doc.BaseUrl url) with
-                | Ok bitmap when bitmap.W > 0 && bitmap.H > 0 ->
+                match ResourceStore.image url with
+                | ResourceStore.ImageReady bitmap when bitmap.W > 0 && bitmap.H > 0 ->
                     let iw, ih = float bitmap.W, float bitmap.H
                     let s = max (width / iw) (height / ih)
                     let w, h = iw * s, ih * s
@@ -414,9 +434,35 @@ module private DocumentRuntime =
                 Paint.viewportPaintContext <- oldViewport
                 Paint.selectionTextNodes <- oldTextNodes
                 Paint.selectionTextOffsets <- oldTextOffsets
-        doc.AwaitingResources <- pending
         mark 3
         max width w, max height h, background, ops
+
+    /// The number of times a frame is laid out and painted again when loads complete at once
+    /// (replayed or cached): the same bound as the .NET host (engine/host/EngineResources.fs).
+    let maxSettleRounds = 4
+
+    /// A frame: completions that arrived since the last one are delivered before layout; after
+    /// paint the frame is rendered again while loads complete at once. Anything still loading
+    /// leaves the frame not ready, and the shell asks for another.
+    let frame (doc: VmDocument.Document) width height scale scrollX scrollY =
+        VmDocument.refreshResources doc
+        install doc.Resources doc.Fonts
+        let arrived = settle doc
+        mark 1
+        let invalidated = doc.LastScale <> scale || doc.AwaitingResources || arrived
+        if invalidated then doc.Cache <- Map.empty
+        doc.LastScale <- scale
+        ImageSource.setDevicePixelRatio scale
+        let mutable result = render doc invalidated width height scrollX scrollY
+        let mutable rounds = 0
+        while rounds < maxSettleRounds && settle doc do
+            doc.Cache <- Map.empty
+            result <- render doc true width height scrollX scrollY
+            rounds <- rounds + 1
+        pending <- ResourceStore.hasPending doc.Resources
+        doc.AwaitingResources <- pending
+        mark 9
+        result
 
 module private DocumentJs =
     let private table (doc: VmDocument.Document) =
@@ -474,7 +520,9 @@ module private DocumentJs =
 
     let private prepareLayout (doc: VmDocument.Document) =
         VmDocument.refreshResources doc
-        DocumentRuntime.install doc.BaseUrl doc.Iframes
+        DocumentRuntime.install doc.Resources doc.Fonts
+        // A layout a script asked for: the font answers that arrived come first.
+        DocumentRuntime.settleFonts doc |> ignore
         ImageSource.setViewport doc.ViewWidth doc.ViewHeight
         ImageSource.setDevicePixelRatio doc.LastScale
 
@@ -483,24 +531,24 @@ module private DocumentJs =
         ImageSource.selectWithDensityForNode node
         |> Option.map (fun (url, density) -> DocumentRuntime.resolve doc.BaseUrl url, density)
 
-    let private imageStateFor source =
+    /// complete / naturalWidth / naturalHeight of an <img>, from the document's resource store
+    /// (a lookup requests the image; the next settle delivers it).
+    let private imageStateFor (doc: VmDocument.Document) source =
         match source with
         | None -> 0L
         | Some (url, density) ->
-            DocumentRuntime.query
-                (fun w -> w.Byte 8; VmWire.writeString w url)
-                (fun r ->
-                    match r.Byte () with
-                    | 8 ->
-                        let width = VmWire.readInt r
-                        let height = VmWire.readInt r
-                        let width = int64 (float width / density) |> min 1048575L |> max 0L
-                        let height = int64 (float height / density) |> min 1048575L |> max 0L
-                        (2L <<< 40) ||| (width <<< 20) ||| height
-                    | 2 ->
-                        let error = VmWire.readString r
-                        (if error = "loading" then 1L else 3L) <<< 40
-                    | _ -> failwith "Unexpected image state response")
+            ResourceStore.install doc.Resources
+            let loaded (width: int) (height: int) =
+                let width = int64 (float width / density) |> min 1048575L |> max 0L
+                let height = int64 (float height / density) |> min 1048575L |> max 0L
+                (2L <<< 40) ||| (width <<< 20) ||| height
+            match ResourceStore.image url with
+            | ResourceStore.ImagePending -> 1L <<< 40
+            | ResourceStore.ImageReady bitmap -> loaded bitmap.W bitmap.H
+            | ResourceStore.SvgReady (_, size) ->
+                let width, height = size |> Option.defaultValue (0, 0)
+                loaded width height
+            | ResourceStore.ImageFailed _ -> 3L <<< 40
 
     let private mediaResource (node: MutableDom.DomNode) =
         if node.mediaResource = 0 then
@@ -536,7 +584,7 @@ module private DocumentJs =
           Invalidate = invalidate doc
           Layout = fun node -> prepareLayout doc; VmDocument.layoutNode doc node
           ComputedStyle = fun node name -> prepareLayout doc; VmDocument.computedStyle doc node name
-          ImageState = fun node -> imageStateFor (selectedImage doc node)
+          ImageState = fun node -> imageStateFor doc (selectedImage doc node)
           ScriptAttached = VmDocument.scriptAttached doc (executeScript doc)
           ScriptReadyState = VmDocument.scriptReadyState doc
           UrlChanged = fun relative ->
@@ -588,7 +636,10 @@ module private DocumentJs =
                 node.imageSource <- url
                 node.imageStatus <- if url.IsSome then 1 else 0
             if node.imageStatus = 1 then
-                let status = int (imageStateFor source >>> 40)
+                let status =
+                    match int (imageStateFor doc source >>> 40) with
+                    | 1 when DocumentRuntime.settle doc -> int (imageStateFor doc source >>> 40)
+                    | status -> status
                 if status = 1 then rememberImage doc node
                 else
                     node.imageStatus <- status
@@ -653,7 +704,7 @@ module private DocumentJs =
     let drive (doc: VmDocument.Document) =
         let mutable running = true
         while running && not (invoke doc "navigationPending" (JsInterop.get (table doc) "emptyArguments") |> JsInterop.toBoolean) do
-            DocumentRuntime.install doc.BaseUrl doc.Iframes
+            DocumentRuntime.install doc.Resources doc.Fonts
             let step = VmDocument.advance doc
             lifecycleEvents doc
             match step with
@@ -728,10 +779,11 @@ let documentMain (iterations: int) : int64 =
                 let width = Browser.VmWire.readFloat input
                 let height = Browser.VmWire.readFloat input
                 let scale = Browser.VmWire.readFloat input
-                DocumentRuntime.install url Map.empty
+                DocumentRuntime.install (ResourceStore.create ()) (Fonts.create ())
                 match Browser.VmDocument.create DocumentRuntime.host url html with
                 | Ok doc ->
                     Native.storeDocumentState (Some doc)
+                    DocumentRuntime.install doc.Resources doc.Fonts
                     doc.ViewWidth <- width
                     doc.ViewHeight <- height
                     doc.LastScale <- scale
@@ -777,7 +829,7 @@ let documentMain (iterations: int) : int64 =
                 match Native.loadDocumentState<Browser.VmDocument.Document> () with
                 | None -> failwith "No VM document"
                 | Some doc ->
-                    DocumentRuntime.install doc.BaseUrl doc.Iframes
+                    DocumentRuntime.install doc.Resources doc.Fonts
                     let response = DocumentJs.input doc event
                     output.Byte 0
                     Browser.VmWire.writeInputResult output response

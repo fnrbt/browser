@@ -1,14 +1,14 @@
-/// Load and cache iframe documents
+/// Load and cache the text of iframe documents for the engine, which parses them
+/// (Browser.ResourceStore.deliverDocument).
 module Browser.IframeLoader
 
 open System.Collections.Concurrent
 
-/// Result of loading an iframe document (defined on the VM side, where paint reads it)
-type IframeDocument = Browser.PaintHost.IframeDocument
+/// An iframe's document (defined on the VM side, where paint reads it)
+type IframeDocument = Browser.ResourceStore.IframeDocument
 
-type IframeCache = ConcurrentDictionary<string, Result<IframeDocument, string>>
-
-let private cache = IframeCache()
+let private cache = ConcurrentDictionary<string, Result<string, string>>()
+let private inFlight = ConcurrentDictionary<string, byte>()
 
 /// Maximum iframe nesting depth to prevent infinite recursion
 let maxNestingDepth = 3
@@ -84,26 +84,29 @@ let extractLinkedStylesheetsWithMedia (node: Dom.Node) : (string * string option
         | _ -> []
     collect node
 
-/// Load HTML document from URL or file path
-let loadDocument (url: string) : Result<IframeDocument, string> =
-    let loader (urlKey: string) : Result<IframeDocument, string> =
-        try
-            printfn "Loading iframe document: %s" urlKey
+let private fetchText (url: string) : Result<string, string> =
+    try
+        printfn "Loading iframe document: %s" url
+        Ok (HttpFetch.fetchString url)
+    with ex ->
+        Error $"Failed to load iframe document {url}: {ex.Message}"
 
-            let content = HttpFetch.fetchString urlKey
-
-            // Parse HTML to DOM
-            let dom = HtmlParser.parse content
-
-            // Extract CSS from <style> elements
-            let cssText = extractStyleText dom |> String.concat "\n"
-
-            printfn "Iframe document loaded: %s (CSS: %d chars)" urlKey cssText.Length
-            Ok { Dom = dom; Css = cssText; Sheet = None; QuirksMode = 0 }
-        with ex ->
-            Error $"Failed to load iframe document {urlKey}: {ex.Message}"
-
-    cache.GetOrAdd(url, System.Func<string, Result<IframeDocument, string>>(loader))
+/// The engine's request for an iframe document: its HTML, or None while it loads. Synchronous in
+/// synchronous mode and replay; otherwise the fetch runs in the background and
+/// ImageLoader.onResourceReady reports its end.
+let tryLoadText (url: string) : Result<string, string> option =
+    match cache.TryGetValue url with
+    | true, result -> Some result
+    | _ when Browser.ImageLoader.syncMode || Browser.ImageLoader.replaying () ->
+        Some (cache.GetOrAdd(url, System.Func<string, Result<string, string>>(fetchText)))
+    | _ ->
+        if inFlight.TryAdd(url, 0uy) then
+            System.Threading.Tasks.Task.Run(fun () ->
+                cache.[url] <- fetchText url
+                let mutable ignored = 0uy
+                inFlight.TryRemove(url, &ignored) |> ignore
+                Browser.ImageLoader.onResourceReady ()) |> ignore
+        None
 
 /// Clear the iframe cache (useful for testing)
 let clearCache () =

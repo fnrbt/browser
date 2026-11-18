@@ -119,22 +119,6 @@ let private loadReplayImage (owner: Session) (inputs: App.EngineVmInputs.ReplayI
         owner.ReplayImages.[url] <- result
         result
 
-let private fontSpec (reader: Wire.Reader) =
-    let count = Wire.readInt reader
-    if count < 0 || count > 1024 then failwith "Invalid VM font family count"
-    let families = [ for _ in 1 .. count -> Wire.readString reader ]
-    let size = Wire.readFloat reader
-    let weight = Wire.readInt reader
-    let italic = Wire.readBool reader
-    families, size, weight, italic
-
-let private styleFor families size weight italic =
-    { Browser.Style.Style.defaults with
-        FontFamily = families
-        FontSize = size
-        FontWeight = Browser.Style.Weight weight
-        FontStyle = if italic then Browser.Style.Italic else Browser.Style.NormalStyle }
-
 /// Native service execution takes explicit session ownership and returns bytes, never
 /// process-local chain IDs. Only the JIT adapter below materializes child-local chains.
 let executeQuery (owner: Session) (bytes: byte[]) : QueryResponse =
@@ -173,53 +157,51 @@ let executeQuery (owner: Session) (bytes: byte[]) : QueryResponse =
             writer.Byte 10
             Wire.writeInt writer 0
             Wire.writeString writer effectiveUrl
-        | 3 ->
-            let families, size, weight, italic = fontSpec reader
-            let value = Browser.FontCache.measureTextForStyle (styleFor families size weight italic) (Wire.readString reader)
-            number value
-        | 4 ->
-            let families, size, weight, italic = fontSpec reader
-            let metrics = Browser.FontCache.metricsForStyle (styleFor families size weight italic)
-            writer.Byte 4
-            Wire.writeFloat writer metrics.Ascender
-            Wire.writeFloat writer metrics.Descender
-            Wire.writeFloat writer metrics.LineGap
-            Wire.writeFloat writer metrics.UnitsPerEm
-        | 5 ->
-            let families, size, weight, italic = fontSpec reader
-            let glyphs = Browser.FontCache.glyphsForStyle (styleFor families size weight italic) (Wire.readString reader)
-            writer.Byte 5
-            Wire.writeInt writer glyphs.Length
-            for glyph in glyphs do
-                Wire.writeFloat writer glyph.XOffset
-                Wire.writeFloat writer glyph.Advance
-                Wire.writeInt writer glyph.Cluster
-        | 6 ->
-            let families, size, weight, italic = fontSpec reader
-            let textValue = Wire.readString reader
-            let x, y = Wire.readFloat reader, Wire.readFloat reader
-            match Browser.FontCache.shapeForRendering families size weight italic textValue x y with
-            | None -> failure "No font available for text shaping"
-            | Some shaped ->
-                writer.Byte 6
-                Wire.writeInt writer shaped.GlyphIds.Length
-                for i in 0 .. shaped.GlyphIds.Length - 1 do
-                    let gx, gy = shaped.Positions.[i]
-                    Wire.writeInt writer (int shaped.GlyphIds.[i])
-                    Wire.writeFloat writer gx
-                    Wire.writeFloat writer gy
-                Wire.writeFloat writer shaped.TotalAdvance
-                Wire.writeString writer shaped.UsedFontFamily
-                Wire.writeBool writer shaped.SyntheticBold
+        | 19 ->
+            // A system font lookup (fontconfig): the face it picks, by handle (0 = none), and the
+            // families of what it picks. The engine selects, measures and shapes (Browser.Fonts).
+            let answer = Browser.FontCache.systemMatch (Wire.readString reader)
+            writer.Byte 19
+            Wire.writeInt writer (defaultArg answer.Face 0)
+            Wire.writeInt writer answer.Families.Length
+            for family in answer.Families do Wire.writeString writer family
+        | 20 ->
+            // A piece of a face's bytes: the body chain, then the face's total length.
+            let handle = Wire.readInt reader
+            let start = Wire.readInt reader
+            let count = Wire.readInt reader
+            match Browser.FontCache.bytesOf handle with
+            | Some bytes when start >= 0 && count > 0 && start <= bytes.Length ->
+                writer.Byte 10
+                body <- Some [ ArraySegment<byte>(bytes, start, min count (bytes.Length - start)) ]
+                Wire.writeInt writer 0
+                Wire.writeInt writer bytes.Length
+            | _ -> failure "No such font face"
+        | 21 ->
+            // The font catalog: the default face.
+            writer.Byte 21
+            Wire.writeInt writer (defaultArg (Browser.FontCache.defaultFace ()) 0)
         | 7 ->
+            // An image resource: the first poll requests it; each poll answers at once (12 while
+            // loading). A decoded image is a handle and its size; a response the host could not
+            // decode goes in as bytes with its content type, and the engine decides (SVG).
             let url = Wire.readString reader
-            let result =
+            let completion =
                 match owner.Inputs with
-                | Some inputs -> loadReplayImage owner inputs url
-                | None -> Browser.ImageLoader.loadImage url
-            match result with
-            | Error reason -> failure reason
-            | Ok framebuffer ->
+                | Some inputs ->
+                    let response = inputs.ReadResource url
+                    match loadReplayImage owner inputs url with
+                    | Ok framebuffer -> Some (Ok framebuffer)
+                    | Error _ -> Some (Error (defaultArg response.ContentType "", response.Bytes))
+                | None ->
+                    match Browser.ImageLoader.tryLoadImageResource url with
+                    | None -> None
+                    | Some (Browser.ImageLoader.LoadedImage framebuffer) -> Some (Ok framebuffer)
+                    | Some (Browser.ImageLoader.UndecodedImage (contentType, bytes)) -> Some (Error (contentType, bytes))
+                    | Some (Browser.ImageLoader.FailedImage reason) -> failwith reason
+            match completion with
+            | None -> writer.Byte 12
+            | Some (Ok framebuffer) ->
                 let handle =
                     match owner.ImageUrls.TryGetValue url with
                     | true, id ->
@@ -235,34 +217,15 @@ let executeQuery (owner: Session) (bytes: byte[]) : QueryResponse =
                 Wire.writeInt writer handle
                 Wire.writeInt writer framebuffer.W
                 Wire.writeInt writer framebuffer.H
-        | 8 ->
-            let url = Wire.readString reader
-            match owner.Inputs with
-            | Some inputs ->
-                match loadReplayImage owner inputs url with
-                | Ok framebuffer ->
-                    writer.Byte 8
-                    Wire.writeInt writer framebuffer.W
-                    Wire.writeInt writer framebuffer.H
-                | Error reason -> failure reason
-            | None ->
-                match Browser.ImageLoader.getImageSizeForLayout url with
-                | Some (width, height) ->
-                    writer.Byte 8
-                    Wire.writeInt writer width
-                    Wire.writeInt writer height
-                | None ->
-                    match Browser.ImageLoader.loadImage url with
-                    | Ok framebuffer ->
-                        writer.Byte 8
-                        Wire.writeInt writer framebuffer.W
-                        Wire.writeInt writer framebuffer.H
-                    | Error reason -> failure reason
+            | Some (Error (contentType, bytes)) ->
+                owner.ValidateResourceBytes(int64 bytes.Length)
+                writer.Byte 10
+                body <- Some [ ArraySegment<byte>(bytes) ]
+                Wire.writeInt writer 0
+                Wire.writeString writer contentType
         | 9 ->
+            // A web font: its bytes unwrapped to sfnt (the body chain) and the handle raster knows them by.
             let url = Wire.readString reader
-            let family = Wire.readString reader
-            let weight = Wire.readInt reader
-            let italic = Wire.readBool reader
             let bytes =
                 match owner.Inputs with
                 | Some inputs -> (inputs.ReadResource url).Bytes
@@ -270,8 +233,13 @@ let executeQuery (owner: Session) (bytes: byte[]) : QueryResponse =
                     let bytes, _, _ = Browser.NetworkService.fetchBytesWithContentTypeAndEffectiveUrl url owner.CancellationToken
                     bytes
             owner.ValidateResourceBytes(int64 bytes.Length)
-            Browser.FontCache.registerWebFont family weight italic bytes
-            success()
+            match Browser.FontCache.faceForBytes url bytes |> Option.bind (fun h -> Browser.FontCache.bytesOf h |> Option.map (fun sfnt -> h, sfnt)) with
+            | Some (handle, sfnt) ->
+                writer.Byte 10
+                body <- Some [ ArraySegment<byte>(sfnt) ]
+                Wire.writeInt writer 0
+                Wire.writeInt writer handle
+            | None -> failure "Web font does not load"
         | 10 ->
             let id = Threading.Interlocked.Increment(&nextMediaId)
             if id <= 0 then failwith "VM media resource space exhausted"

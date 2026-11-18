@@ -99,7 +99,7 @@ sources_for_group() {
             ;;
         render)
             # The rendering fixes: real engine corpus, one row per fix, FSharpRenderFixesBench.fs.
-            echo "engine/Engine.fsproj experiments/fcs-renderer/src/FSharpRenderFixesBench.fs"
+            echo "engine/Engine.fsproj experiments/fcs-renderer/src/FSharpFontFixture.fs experiments/fcs-renderer/src/FSharpRenderFixesBench.fs"
             ;;
         *)
             printf 'sweep: unknown source group %s\n' "$1" >&2

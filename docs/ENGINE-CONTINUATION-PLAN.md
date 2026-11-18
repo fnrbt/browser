@@ -1310,3 +1310,144 @@ Evidence (report, plus per-engine JSON with buckets per sample, in each director
 `/tmp/claude-1000/vm-attrib-7/interactive-panel-024caf9be51943b4972b3b21ff099cc6.report.txt`;
 earlier runs `/tmp/claude-1000/vm-attrib-{2,3,4,5}/`. Run 1 predates the queue-overlap fix and
 is superseded.
+
+#### Re-measured after the VM boundary closed (2026-11-18)
+
+Branch `vm-cost-attribution` with master 876259d8 merged (PaintHost gone: text measurement,
+shaping and fonts run in the engine; resources cross as completions at settle points; module
+initialisation runs as .NET does). Measurement only; nothing was optimized. The attribution was
+adapted, not dropped:
+
+- the host-query names are the current tags (`native.query.font-match` 19, `font-face-bytes` 20,
+  `font-catalog` 21, `poll-image` 7, media 10-16); tags 3-6 no longer exist;
+- the frame marks follow the new frame: `frame.resources` (refreshResources, store install and the
+  first `settle`: resource and font completions), `frame.style-layout` and `frame.paint` per render
+  round, `frame.settle-round` (a settle that delivered something, then render again) and
+  `frame.settle-check` (the last settle and pending check), then `frame.serialize`;
+- the VM entry is split by a probe on the JIT thread (`Compile.jitThreadProbe`, measurement only):
+  `vm.thread-start` (thread creation until the thread runs), `vm.thunk-init` (from the thread's
+  first instruction to `documentMain`'s first statement: the compiled entry's module
+  initialisation) and `vm.thread-exit` (the entry's return until `Join` returns);
+- every worker segment also carries the process CPU time and minor page faults over it
+  (`detail.cpu.*`, getrusage at each mark).
+
+Five runs (runs 2-5 on the final build), all PASS with every sample phase and checkpoint matching.
+Medians of the five per-run medians, [min-max of the run medians], ms per sample. The machine was
+shared and loaded (load average 6-7 on 10 cores during runs 2-5); run 1 ran at lower load and is the
+minimum in nearly every row, and the .NET leg slowed in the same runs, so the spread is load, not
+the code:
+
+| Bucket | Relayout VM | Relayout .NET | Input VM | Input .NET | Cached repaint VM | Cached .NET | Timer VM | Timer .NET |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| VM calls per sample | 1 | – | 3 | – | 1 | – | 2 | – |
+| thread create + exit | 0.29 [0.24-0.32] | – | 0.83 [0.68-1.04] | – | 0.30 | – | 0.56 | – |
+| thunk init (module init) | 4.74 [2.77-5.10] | – | 13.53 [8.35-15.53] | – | 4.22 [2.80-4.78] | – | 8.94 [5.50-10.49] | – |
+| resource settle | 0.10 | – | 0.24 | – | 0.09 | – | 0.08 | – |
+| style + layout | 7.60 [5.74-8.70] | 5.42 [4.14-7.38] | 6.57 [5.07-7.80] (2 frames) | 4.04 [3.08-4.83] | 0.01 | – | 5.44 | 3.48 |
+| paint | 0.44 | 0.24 | 1.28 (2 frames) | 0.23 | 0.56 | 0.22 | 0.42 | 0.23 |
+| serialization (+ .NET translate) | 0.16 | 0.02 | 0.38 | 0.02 | 0.16 | 0.01 | 0.22 | 0.02 |
+| input dispatch / JS | – | – | 0.39 | 0.37 | – | – | 0.48 (turn) | 0.47 |
+| host-query marshal | 0.09 | – | 0.20 | – | 0.06 | – | 0.11 | – |
+| native round trips | 0.00 (none) | – | 0.00 (none) | – | 0.00 | – | 1.02 (poll) | – |
+| transport | 0.48 [0.31-0.63] | – | 1.74 [0.86-2.15] | – | 0.46 | – | 1.10 | – |
+| driver polling (Sleep(1) hops) | 3.59 [3.48-3.75] | – | 4.99 [4.75-5.09] | – | 3.61 | – | 4.84 | – |
+| other parent/UI | 0.22 | – | 0.55 | – | 0.21 | – | 0.36 | – |
+| unaccounted | 0.21 | 0.02 | 0.35 | 0.04 | 0.21 | 0.01 | 0.31 | 0.03 |
+| elapsed | 19.91 [14.06-21.38] | 5.71 [4.44-7.86] | 33.20 [23.26-36.34] | 5.25 [4.65-6.85] | 10.89 [7.87-13.11] | 0.25 | 27.04 [19.90-30.64] | 4.29 |
+
+Before against now (relayout, ms): elapsed 27.9-34.6 then, 14.1-21.4 now (.NET 5.6-6.5 then,
+4.4-7.9 now). Native round trips 10.3-13.5 then (40 measure-text per relayout), none now. "VM
+entry" 3.1-3.9 then, now split as thread 0.24-0.32 and thunk init 2.8-5.1. Style + layout 6.8-8.1
+then, 5.7-8.7 now. Driver hops 3.6 then and now. Input: 39.2-44.8 then, 23.3-36.3 now; its three
+VM calls now cost 8.4-15.5 ms of thunk init.
+
+What the new rows show:
+
+- **The VM entry is module initialisation, not the thread.** Thread creation and exit is about
+  0.3 ms per call. The thunk-init segment is CPU-bound (process CPU 3.6 ms against 3.3 ms wall per
+  relayout in a profiled run, about 12 minor page faults), so it is neither stack page-faulting nor
+  waiting. A profile limited to that segment (tools/gcsample, `GCSAMPLE_WINDOW=2002:7`, below; 759
+  samples): CSS parser functions 26% (parseDeclaration, tryParseValueComponents,
+  parseStyleSheetItem, nextToken, ...), the entry's `<main>` (the module value initialisers
+  themselves) 25%, runtime builtins 13% (mostly the string builder), the collector 10%, other
+  engine functions 7%, and 18% in the .NET runtime and its JIT. The parse is `engine/VmDocument.fs`
+  `let private userAgentSheet = CssParser.parse UserAgentCss.css`: an effectful module value, so the
+  front-end's .NET-order initialisation reparses the user-agent sheet at every VM entry (each frame,
+  input and turn). Every other module table (named colours, initial values, inherited properties)
+  is rebuilt each entry too.
+- **Text measurement no longer crosses.** No native round trips remain in relayout, input or
+  repaint; the timer's are the network `poll`.
+- **Open** (one sample per run; medians): VM 5.53 s, .NET 1.99 s. Of the VM's: parent-side
+  worker start (`parent.worker-start`) 2.5 s and `configureVm` 0.6 s (`parent/UI other` 3.0 s);
+  `frame.resources` 1.42-1.52 s, of which native round trips are about 0.1 s (13 `font-face-bytes`
+  pieces, 5.5 MB). The rest is the VM copying the face bytes one byte per call: `chainBytes`
+  reads each byte through `Native.hostBufferByte`, a managed callback
+  (`SharedMemory.immutableBufferChainByteAt`, two dictionary lookups and an option allocation per
+  byte), and the whole-run profile's top managed function is that accessor. Worker execution
+  outside frames is 0.48 s (document drive 0.31 s, script turns 0.14 s), and local host-query
+  marshalling 0.12 s.
+
+Ranked by measured cost per relayout / input (median run; the run-1 figure, at lower load, in
+parentheses), with the estimated saving of each change:
+
+1. **Module initialisation once per world** instead of once per VM entry (keep the initialised
+   module values in the world, as the document state already is): saves the thunk-init row,
+   4.7 (2.8) ms per relayout and repaint, 13.5 (8.3) per input, 8.9 (5.5) per timer turn. Most of
+   it is the user-agent sheet parse; caching only that sheet in the document state would take most
+   of the saving, but every effectful module value has the same problem.
+2. **Event-driven driver** instead of `Sleep(1)` polling in the measurement driver: saves
+   3.6 ms per relayout and repaint, 5.0 per input and 4.8 per timer turn (about 1 ms per hop). It
+   is harness latency: the headed driver is woken by `WakeDriver`, which was not measured.
+3. **One frame per input** (`readyVmView` requests a full frame before every input, so an input
+   costs three VM calls and two frames): removing the pre-input frame saves a VM call, a paint
+   and serialization, a transport round trip and a driver hop, about 7 ms per input now and about
+   1.5 ms once 1, 2 and 4 are done.
+4. **Style + layout** in the VM against .NET: 7.6 against 5.4 per relayout (1.4x; 1.39x in
+   run 1), 6.6 against 4.0 per input (1.6x). After 1, 2 and 4 this is the largest remaining
+   gap, followed by transport (0.5-1.7) and paint (0.2-1.0 more than .NET).
+5. **Persistent VM thread** (no thread per entry): saves 0.29 ms per relayout, 0.83 per input.
+   Small; the earlier finding that blamed the thread for the 3-4 ms entry was wrong.
+6. **Open**: bulk copy of host buffers into the VM (a chain read as one block, not one managed
+   call per byte) would remove about 1.3-1.4 s of first-frame font loading; the worker start (2.5 s)
+   and `configureVm` (0.6 s) are the rest.
+
+With 1, 2 and 5 a relayout would be about 11.3 ms against .NET 5.7 (about 7.5 against 4.4 at run
+1's load), about 2x, then mostly style and layout.
+
+**python-docs** (the engine oracle's largest corpus page, `App --engine-diff
+~/Dev/engine-corpus/python-docs`, in-process, 84064 ops, 0 differing): VM 1187 s and 1331 s in two
+runs, .NET 3.1 s and 2.6 s; peak RSS 0.58 GB. A gcsample profile of the second run (262714 samples
+every 5 ms of CPU, 99.6% in JIT code): collector 90% (`gc_collect_minor` 35%, `gc_heap_exhausted`
+25%, `gc_copy` 15%, `gc_prefetch_range` 8%, `gc_next_ref` 6%), `str_concat` 8.6% (its copy loop
+and its large-allocation path), and everything else, the whole of parse, cascade, layout and paint,
+under 1% (about 8-9 s of samples). It is quadratic string building, not layout or module init:
+the typed front-end lowers `String.concat` / `String.Join`
+(experiments/fcs-renderer/FSharpLayoutCompiler/LayoutIntrinsics.fs, `lowerStringConcatValue`) to
+`result <- result + sep + part` per element, and the oracle's `StaticRender.toText` joins every
+line of the display list's text form (several megabytes) with it. Each step allocates a
+multi-megabyte string in old space, so the old space passes its limit every few steps and each full
+collection copies the growing string with everything live. lobsters (4277 ops) is 0.53 s VM against
+0.82 s .NET, so the cost grows with the square of the output. A builder-based `String.concat`
+(one length pass, one allocation) would bring python-docs to an estimated 10 s, then about 3-4x
+.NET. Any engine code that joins long lists with `String.concat` has the same shape.
+
+Measurement-harness changes: `tools/gcsample` writes `/proc/self/maps` (`<out>.maps`, to place
+samples in .NET libraries), takes `GCSAMPLE_PID=1` (one profile per process: a run that starts
+child processes, or `/usr/bin/time`, otherwise overwrites the file with an empty profile at exit)
+and `GCSAMPLE_WINDOW` (samples only between two attribution marks, opened and closed from
+`EngineAttribution.Child.mark`). Engine code from the snapshot has no symbols in the run's perf
+map; a snapshot build with `JS_PERFMAP=1` writes one, valid in later runs because the code image is
+mapped at a fixed address (docs/SHARED-CODE-IMAGE.md). `DOTNET_PerfMapEnabled=1` names managed
+frames. ITIMER_PROF samples CPU time at tick granularity, so sample counts are proportions, not
+durations.
+
+Evidence: reports and per-engine JSON in `/tmp/claude-1000/attrib2/run{1,2,3,4,5}/`; summaries
+by `/tmp/claude-1000/attrib2/scripts/agg.py`; the window profile of thunk init in
+`/tmp/claude-1000/attrib2/prof3/`; python-docs `/tmp/claude-1000/attrib2/pydocs.log` and
+`pydocs.1225264.rips` (engine symbols `/tmp/claude-1000/attrib2/engine-perf.map`).
+
+Gates on the final build (serial, through heavy.sh): build with `-p:EngineSnapshot=true -m:1`
+(engine snapshot self-test matched); `--test` sim 333/333, chrome 58/58, dom-fixture 9/13, storage
+44/44, jsruntime 438/441 (master's numbers); `tools/engine-oracle-gate.sh` sim 82 cases 0 failing,
+corpus 7 cases 0 failing (python-docs VM 1225 s against .NET 2.7 s, mdn 6.2 s against 2.0 s, react
+7.3 s against 3.6 s; bbc, github, lobsters and wikipedia faster in the VM), exit 0.

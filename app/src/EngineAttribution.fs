@@ -51,8 +51,9 @@ let time (name: string) (work: unit -> 'T) : 'T =
     finally parent.Interval(name, start, now ())
 
 let private queryNames =
-    dict [ 1, "resolve-url"; 2, "fetch-resource"; 3, "measure-text"; 4, "font-metrics"; 5, "glyphs"
-           6, "shape-text"; 7, "load-image"; 8, "image-size"; 9, "load-font-face"; 15, "script-ready"; 17, "location"; 18, "match-media" ]
+    dict [ 1, "resolve-url"; 2, "fetch-resource"; 7, "poll-image"; 9, "load-font-face"; 10, "media-create"
+           11, "media-load"; 12, "media-play"; 13, "media-pause"; 14, "media-attach"; 15, "script-ready"; 16, "media-events"
+           17, "location"; 18, "match-media"; 19, "font-match"; 20, "font-face-bytes"; 21, "font-catalog" ]
 let private nativeNames =
     dict [ 2, "read-resource"; 3, "fetch"; 4, "poll"; 5, "socket-connect"; 6, "socket-send"; 7, "socket-close"
            8, "rtc"; 9, "media"; 10, "socket-reset"; 11, "reset-world" ]
@@ -79,9 +80,27 @@ module Child =
     let VmReturned = 2000
     [<Literal>]
     let VmChainRead = 2001
+    /// On the JIT thread (Compile.jitThreadProbe): started, compiled function returned.
+    [<Literal>]
+    let JitThreadStarted = 2002
+    [<Literal>]
+    let JitBodyReturned = 2003
 
     [<Struct>]
-    type private Mark = { Id: int; At: int64; Native: float; NativeCount: int64; HostLocal: float; Allocated: int64 }
+    type private Mark =
+        { Id: int; At: int64; Native: float; NativeCount: int64; HostLocal: float; Allocated: int64
+          /// Process-wide (all threads) CPU time in µs and minor page faults, from getrusage.
+          CpuUs: int64; MinorFaults: int64 }
+
+    [<System.Runtime.InteropServices.DllImport("libc", SetLastError = false)>]
+    extern int private getrusage(int who, nativeint usage)
+    /// struct rusage is 144 bytes on x86-64 Linux: utime, stime (timeval), then longs (ru_minflt at 64).
+    let private usage = System.Runtime.InteropServices.Marshal.AllocHGlobal 144
+    let private readUsage () =
+        if getrusage (0, usage) <> 0 then 0L, 0L
+        else
+            let word (offset: int) = System.Runtime.InteropServices.Marshal.ReadInt64(usage, offset)
+            word 0 * 1000000L + word 8 + word 16 * 1000000L + word 24, word 64
 
     let private gate = obj()
     let private marks = ResizeArray<Mark>()
@@ -102,12 +121,31 @@ module Child =
             nativeCount <- 0L
             hostLocalMs <- 0.0)
 
+    /// Profiling window (tools/gcsample): GCSAMPLE_WINDOW="<open mark id>:<close mark id>" with the
+    /// sampler preloaded records samples only between those marks, e.g. "2002:7" for thunk init.
+    [<System.Runtime.InteropServices.UnmanagedFunctionPointer(System.Runtime.InteropServices.CallingConvention.Cdecl)>]
+    type WindowFn = delegate of int -> unit
+    let private sampleWindow : (int * int * WindowFn) option =
+        match Environment.GetEnvironmentVariable "GCSAMPLE_WINDOW" with
+        | null | "" -> None
+        | spec ->
+            match spec.Split(':'), System.Runtime.InteropServices.NativeLibrary.TryGetExport(
+                                       System.Runtime.InteropServices.NativeLibrary.GetMainProgramHandle(), "gcsample_window") with
+            | [| a; b |], (true, address) ->
+                Some (int a, int b, System.Runtime.InteropServices.Marshal.GetDelegateForFunctionPointer<WindowFn>(address))
+            | _ -> None
     let mark (id: int) =
+      match sampleWindow with
+      | Some (openId, closeId, window) when enabled ->
+          if id = openId then window.Invoke 1 elif id = closeId then window.Invoke 0
+      | _ -> ()
       if enabled then
         let at = now ()
         let allocated = GC.GetAllocatedBytesForCurrentThread()
         lock gate (fun () ->
-            marks.Add { Id = id; At = at; Native = nativeMs; NativeCount = nativeCount; HostLocal = hostLocalMs; Allocated = allocated })
+            let cpu, faults = readUsage ()
+            marks.Add { Id = id; At = at; Native = nativeMs; NativeCount = nativeCount; HostLocal = hostLocalMs; Allocated = allocated
+                        CpuUs = cpu; MinorFaults = faults })
 
     let nativeMsSoFar () = lock gate (fun () -> nativeMs)
 
@@ -152,9 +190,25 @@ module Child =
     /// `entry` is the VM request tag of the VM call the segment belongs to (0 outside one).
     let private segmentName (entry: int) (previous: int) (current: int) =
         match previous, current with
+        | id, JitThreadStarted when id > VmEntry && id < VmReturned -> "worker.vm.thread-start"
+        | JitThreadStarted, VmEntered -> "worker.vm.thunk-init"
+        | JitBodyReturned, VmReturned -> "worker.vm.thread-exit"
+        // JIT calls that are not document entries (no VM entry mark): page-JS turns, microtask drains.
+        | _, JitThreadStarted -> "worker.vm.thread-start"
+        | JitThreadStarted, JitBodyReturned -> "worker.jit-call-other"
+        | JitBodyReturned, id when id > VmEntry && id < VmReturned -> "worker.between-vm-calls"
+        | JitBodyReturned, _ -> "worker.after-jit-call-other"
         | id, VmEntered when id > VmEntry && id < VmReturned -> "worker.vm.entry"
         | VmEntered, 1 -> "worker.vm.frame.resources"
+        | 1, 8 -> "worker.vm.frame.resources"
+        | 8, 2 -> "worker.vm.frame.style-layout"
+        | 3, 8 -> "worker.vm.frame.settle-round"
+        | 3, 9 -> "worker.vm.frame.settle-check"
+        | 9, 4 -> "worker.vm.frame.serialize"
+        | 4, JitBodyReturned -> "worker.vm.frame.commit"
+        | 6, JitBodyReturned -> "worker.vm.input.microtasks"
         | VmEntered, 5 -> "worker.vm.input.layout"
+        | VmEntered, JitBodyReturned -> vmOperation entry
         | VmEntered, VmReturned -> vmOperation entry
         | RequestStart, RequestParsed -> "worker.parse-request"
         | RequestParsed, RequestExecuted -> "worker.op-managed"
@@ -193,6 +247,9 @@ module Child =
                 // starts one per call), so per-segment thread allocation is meaningless; the
                 // request total below uses the worker thread's marks only.
                 result.Add(name, total - dNative - dHost, 1L, 0L)
+                // Process CPU (ms, all threads) and minor page faults (Count) during the segment.
+                result.Add("detail.cpu." + name.Substring("worker.".Length), float (b.CpuUs - a.CpuUs) / 1000.0,
+                           b.MinorFaults - a.MinorFaults, 0L)
                 if b.NativeCount > a.NativeCount then
                     result.Add("detail.native-during." + name.Substring("worker.".Length), dNative, b.NativeCount - a.NativeCount, 0L)
             if hostLocalMs > 0.0 then result.Add("worker.hostquery-marshal", hostLocalMs, 0L, 0L)

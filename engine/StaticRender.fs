@@ -8,47 +8,15 @@ open Browser.DrawOp
 
 /// The text of the document's <style> elements, in order. A template's contents are inert: a
 /// <style> in a declarative shadow root styles that root only.
-let rec extractStyleText (node: Dom.Node) : string list =
-    match node with
-    | Dom.Text _ -> []
-    | Dom.Comment _ -> []
-    | Dom.Element (tag, _, _, children) ->
-        if tag = "style" then
-            let styleText =
-                children
-                |> List.choose (function
-                    | Dom.Text t -> Some t
-                    | _ -> None)
-                |> String.concat "\n"
-            [ styleText ]
-        elif tag = "template" then
-            []
-        else
-            children |> List.collect extractStyleText
+let extractStyleText (node: Dom.Node) : string list = Browser.ResourceStore.extractStyleText node
 
-/// The host the oracle gives both engines, so that they are compared and not their hosts: text
-/// measured by the built-in estimate (TextMetrics with no measurer), no shaped glyph runs (text is
-/// painted as FillText), no images, SVG documents, iframes, canvas or video.
+/// The host the oracle gives both engines, so that they are compared and not their hosts: no
+/// fonts (text measured by TextMetrics's built-in estimate and painted as FillText), no images,
+/// SVG documents, iframes, canvas or video.
 let installOracleHost () =
     Browser.TextMetrics.clearMeasurer ()
-    Browser.PaintHost.install
-        { MeasureTextForStyle = fun style text -> Browser.TextMetrics.measureTextForStyle style text
-          MetricsForStyle =
-              fun style ->
-                  let m = Browser.TextMetrics.metricsForStyle style
-                  { Browser.PaintHost.ScaledMetrics.Ascender = m.Ascender; Descender = m.Descender; LineGap = m.LineGap; UnitsPerEm = m.UnitsPerEm }
-          GlyphsForStyle =
-              fun style text ->
-                  Browser.TextMetrics.glyphsForStyle style text
-                  |> Array.map (fun g -> { Browser.PaintHost.GlyphPosition.XOffset = g.XOffset; Advance = g.Advance; Cluster = g.Cluster })
-          ShapeForRendering = fun _ _ _ _ _ _ _ -> None
-          IsSvgUrl = fun _ -> false
-          LoadSvgContent = fun _ -> Error "oracle host: no SVG documents"
-          LoadImage = fun _ -> Error "oracle host: no images"
-          GetImageSizeForLayout = fun _ -> None
-          LoadIframeDocument = fun _ -> Error "oracle host: no iframes"
-          CanvasFrame = fun _ -> None
-          VideoFrame = fun _ -> None }
+    Browser.Fonts.install (Browser.Fonts.offline ())
+    Browser.ResourceStore.install (Browser.ResourceStore.offline "oracle host: no resources")
 
 /// HTML to display list: parse, the user-agent sheet, `linkedCss` (the text of the document's
 /// linked stylesheets, which the host fetched), the <style> sheets, cascade and layout at the
@@ -56,8 +24,11 @@ let installOracleHost () =
 let renderDocument (html: string) (linkedCss: string) (width: float) (height: float) : DrawOp list =
     let dom = Browser.HtmlParser.parse html
     let root = Browser.MutableDom.fromDomNode (Browser.MutableDom.createFactory ()) dom
-    let sheetText = Browser.UserAgentCss.css + "\n" + linkedCss + "\n" + String.concat "\n" (extractStyleText dom)
-    let sheet = Browser.CssParser.parse sheetText
+    // The user-agent sheet's rules are of user-agent origin, as in the browser.
+    let uaSheet = Browser.CssParser.parse Browser.UserAgentCss.css
+    Browser.Cascade.documentUaRuleCount <- uaSheet.Length
+    Browser.Cascade.documentUserRuleCount <- 0
+    let sheet = uaSheet @ Browser.CssParser.parse (linkedCss + "\n" + String.concat "\n" (extractStyleText dom))
     let ctx = { Browser.Units.Context.defaults with ViewportWidth = width; ViewportHeight = height }
     let stats = Browser.IncrementalLayout.createStats ()
     let (box, _, _, _) = Browser.IncrementalLayout.layoutRootOptimized root width height sheet ctx Map.empty stats
@@ -183,8 +154,8 @@ let rec private opLines (indent: string) (op: DrawOp) : string list =
         line [ "FillPathWithConicGradient"; quote d; fillRule r; px a; px cx; px cy; stops s; flag rep ]
     | StrokePath d -> line [ "StrokePath"; quote d ]
     | FillText(t, x, y) -> line [ "FillText"; quote t; px x; px y ]
-    | DrawGlyphs(ids, pos, fs, size, weight, italic, fallback) ->
-        line [ "DrawGlyphs"; glyphIds ids; positions pos; families fs; px size; string weight; flag italic; quote fallback ]
+    | DrawGlyphs(ids, pos, face, size, weight, italic, fallback) ->
+        line [ "DrawGlyphs"; glyphIds ids; positions pos; "face=" + string face; px size; string weight; flag italic; quote fallback ]
     | SetFont(fs, size, weight, italic) -> line [ "SetFont"; families fs; px size; string weight; flag italic ]
     | DrawImage(x, y, w, h, b) -> line [ "DrawImage"; px x; px y; px w; px h; image b ]
     | DrawImageNearest(x, y, w, h, b) -> line [ "DrawImageNearest"; px x; px y; px w; px h; image b ]
@@ -193,8 +164,8 @@ let rec private opLines (indent: string) (op: DrawOp) : string list =
     | DrawBoxShadow(x, y, w, h, ox, oy, blur, spread, c, inset, r) ->
         line [ "DrawBoxShadow"; px x; px y; px w; px h; px ox; px oy; px blur; px spread; color c; flag inset; radius r ]
     | DrawTextShadow(t, x, y, ox, oy, blur, c) -> line [ "DrawTextShadow"; quote t; px x; px y; px ox; px oy; px blur; color c ]
-    | DrawTextShadowGlyphs(ids, pos, fs, size, weight, italic, ox, oy, blur, c) ->
-        line [ "DrawTextShadowGlyphs"; glyphIds ids; positions pos; families fs; px size; string weight; flag italic; px ox; px oy; px blur; color c ]
+    | DrawTextShadowGlyphs(ids, pos, face, size, weight, italic, ox, oy, blur, c) ->
+        line [ "DrawTextShadowGlyphs"; glyphIds ids; positions pos; "face=" + string face; px size; string weight; flag italic; px ox; px oy; px blur; color c ]
     | FillLinearGradient(x, y, w, h, angle, s, r, rep) ->
         line [ "FillLinearGradient"; px x; px y; px w; px h; px angle; stops s; radius r; flag rep ]
     | FillRadialGradient(x, y, w, h, cx, cy, rr, s, r, rep) ->

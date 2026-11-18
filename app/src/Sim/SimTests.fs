@@ -955,30 +955,34 @@ let private testResponsiveSelection () =
         let t = Browser.ImageSource.isSupportedImageType "image/webp; q=1" && not (Browser.ImageSource.isSupportedImageType "image/avif")
         (v1 = 300.0 && v2 = 640.0 && v3 = 608.0 && v4 = 200.0 && t), sprintf "%f %f %f %f %b" v1 v2 v3 v4 t)
 
+/// A resource store in which the host has delivered decoded images of these sizes, for `f`.
+let private withDeliveredImages (sizes: (string * int * int) list) (f: unit -> 'T) : 'T =
+    let saved = Browser.ResourceStore.installed ()
+    let store = Browser.ResourceStore.create ()
+    for url, w, h in sizes do
+        Browser.ResourceStore.deliverImage store url (Browser.ResourceStore.Decoded { W = w; H = h; Pixels = null })
+    Browser.ResourceStore.install store
+    try f () finally Browser.ResourceStore.install saved
+
 let private testResponsiveLayout () =
     test "layout: x-descriptor image has intrinsic size natural / density" (fun () ->
-        let saved = Browser.IncrementalLayout.imageSizeLookup
-        try
-            Browser.IncrementalLayout.imageSizeLookup <- Some (fun url -> if url = "b.png" then Some (200, 100) else None)
-            let dom = Browser.HtmlParser.parse """<html><body><img src="a.png" srcset="a.png 1x, b.png 2x"></body></html>"""
-            let root = Browser.MutableDom.fromDomNode (Browser.MutableDom.createFactory()) dom
-            let stats = Browser.IncrementalLayout.createStats()
-            Browser.ImageSource.setDevicePixelRatio 2.0
-            let (box, _) =
-                Browser.IncrementalLayout.layoutRoot root 1024.0 768.0 (Browser.CssParser.parse "") Browser.Units.Context.defaults Map.empty stats
-            let rec find (b: Browser.IncrementalLayout.MLayoutBox) =
-                if b.tag = "img" then Some b else b.children |> List.tryPick find
-            match find box with
-            | Some img -> (Map.tryFind "src" img.attrs = Some "b.png" && img.width = 100.0), sprintf "width=%f" img.width
-            | None -> false, "no img box"
-        finally
-            Browser.ImageSource.setDevicePixelRatio 1.0
-            Browser.IncrementalLayout.imageSizeLookup <- saved)
+        withDeliveredImages [ "b.png", 200, 100 ] (fun () ->
+            try
+                let dom = Browser.HtmlParser.parse """<html><body><img src="a.png" srcset="a.png 1x, b.png 2x"></body></html>"""
+                let root = Browser.MutableDom.fromDomNode (Browser.MutableDom.createFactory()) dom
+                let stats = Browser.IncrementalLayout.createStats()
+                Browser.ImageSource.setDevicePixelRatio 2.0
+                let (box, _) =
+                    Browser.IncrementalLayout.layoutRoot root 1024.0 768.0 (Browser.CssParser.parse "") Browser.Units.Context.defaults Map.empty stats
+                let rec find (b: Browser.IncrementalLayout.MLayoutBox) =
+                    if b.tag = "img" then Some b else b.children |> List.tryPick find
+                match find box with
+                | Some img -> (Map.tryFind "src" img.attrs = Some "b.png" && img.width = 100.0), sprintf "width=%f" img.width
+                | None -> false, "no img box"
+            finally
+                Browser.ImageSource.setDevicePixelRatio 1.0))
     test "layout: <picture> intrinsic size follows the selected source" (fun () ->
-        let saved = Browser.IncrementalLayout.imageSizeLookup
-        try
-            Browser.IncrementalLayout.imageSizeLookup <-
-                Some (fun url -> if url = "a.webp" then Some (120, 60) elif url = "a.jpg" then Some (40, 20) elif url = "a.avif" then Some (999, 999) else None)
+        withDeliveredImages [ "a.webp", 120, 60; "a.jpg", 40, 20; "a.avif", 999, 999 ] (fun () ->
             let html = """<html><body><picture><source type="image/avif" srcset="a.avif"><source type="image/webp" srcset="a.webp"><img src="a.jpg"></picture></body></html>"""
             let dom = Browser.HtmlParser.parse html
             let factory = Browser.MutableDom.createFactory()
@@ -992,9 +996,7 @@ let private testResponsiveLayout () =
             | Some img ->
                 let src = Map.tryFind "src" img.attrs
                 (src = Some "a.webp" && img.width = 120.0), sprintf "src=%A width=%f" src img.width
-            | None -> false, "no img box"
-        finally
-            Browser.IncrementalLayout.imageSizeLookup <- saved)
+            | None -> false, "no img box"))
 
 let private testRelativeImageUrl () =
     test "Relative image URLs resolved in DOM" (fun () ->
@@ -2156,10 +2158,12 @@ let private testBrokenImageAltAndPictureFallbackPaint () =
             Browser.Interactive.clearRegistry()
             Browser.Interactive.registerNode mutableRoot
             let stats = Browser.IncrementalLayout.createStats()
-            let (layoutBox, _) =
-                Browser.IncrementalLayout.layoutIncremental
-                    mutableRoot 400.0 Map.empty stylesheet Browser.Units.Context.defaults Map.empty stats None None None [] [] [] []
-            let ops = Browser.Paint.paint layoutBox
+            let ops =
+                Browser.EngineResources.renderSettled (fun () ->
+                    let (layoutBox, _) =
+                        Browser.IncrementalLayout.layoutIncremental
+                            mutableRoot 400.0 Map.empty stylesheet Browser.Units.Context.defaults Map.empty stats None None None [] [] [] []
+                    Browser.Paint.paint layoutBox)
             let altPainted =
                 ops |> List.exists (function
                     | Browser.DrawOp.FillText (text, _, _) -> text.Contains "kimono"
@@ -2216,10 +2220,12 @@ let private testBackgroundMixedUrlGradientLayerOrder () =
                 Browser.Interactive.clearRegistry()
                 Browser.Interactive.registerNode mutableRoot
                 let stats = Browser.IncrementalLayout.createStats()
-                let (layoutBox, _) =
-                    Browser.IncrementalLayout.layoutIncremental
-                        mutableRoot 80.0 Map.empty stylesheet Browser.Units.Context.defaults Map.empty stats None None None [] [] [] []
-                let ops = Browser.Paint.paint layoutBox
+                let ops =
+                    Browser.EngineResources.renderSettled (fun () ->
+                        let (layoutBox, _) =
+                            Browser.IncrementalLayout.layoutIncremental
+                                mutableRoot 80.0 Map.empty stylesheet Browser.Units.Context.defaults Map.empty stats None None None [] [] [] []
+                        Browser.Paint.paint layoutBox)
                 ops
                 |> List.choose (function
                     | Browser.DrawOp.DrawImage _ -> Some "url"
@@ -2365,10 +2371,11 @@ let private testBackgroundAttachmentFixedUsesViewport () =
                     let styleCss = Browser.ResourceDomService.extractStyleText dom |> String.concat "\n"
                     let stylesheet = Browser.CssParser.parse (Browser.UserAgentCss.css + "\n" + styleCss)
                     let stats = Browser.IncrementalLayout.createStats()
-                    let (layoutBox, _) =
-                        Browser.IncrementalLayout.layoutIncremental
-                            mutableRoot 120.0 Map.empty stylesheet Browser.Units.Context.defaults Map.empty stats None None None [] [] [] []
-                    Browser.Paint.paint layoutBox
+                    Browser.EngineResources.renderSettled (fun () ->
+                        let (layoutBox, _) =
+                            Browser.IncrementalLayout.layoutIncremental
+                                mutableRoot 120.0 Map.empty stylesheet Browser.Units.Context.defaults Map.empty stats None None None [] [] [] []
+                        Browser.Paint.paint layoutBox)
                 let imageRects =
                     ops
                     |> List.choose (function
@@ -4641,10 +4648,11 @@ let private layoutFor (html: string) (width: float) =
     let stats = Browser.IncrementalLayout.createStats()
     let indexed = Browser.Cascade.indexStylesheet stylesheet
     let styleCache = Browser.Cascade.createStyleCache ()
-    let (layoutBox, _) =
-        Browser.IncrementalLayout.layoutIncremental
-            mutableRoot width Map.empty stylesheet ctx Map.empty stats None (Some indexed) (Some styleCache) [] [] [] []
-    layoutBox
+    Browser.EngineResources.renderSettled (fun () ->
+        let (layoutBox, _) =
+            Browser.IncrementalLayout.layoutIncremental
+                mutableRoot width Map.empty stylesheet ctx Map.empty stats None (Some indexed) (Some styleCache) [] [] [] []
+        layoutBox)
 
 let private testFlexGridItemsBlockifyDisplay () =
     test "flex/grid items blockify inline outer display" (fun () ->
@@ -4813,7 +4821,7 @@ let private testTableCellBaselineVerticalAlign () =
                 else b.children |> List.tryPick (fun child -> findText (y + child.y) child)
             match findText 0.0 box with
             | Some (textY, textBox) ->
-                let metrics = Browser.FontCache.metricsForStyle textBox.style
+                let metrics = Browser.TextMetrics.metricsForStyle textBox.style
                 let fontHeight = metrics.Ascender + abs metrics.Descender
                 let lineHeight = textBox.style.FontSize * (textBox.style.LineHeight |> Option.defaultValue 1.15)
                 Some (absY + textY + metrics.Ascender + (lineHeight - fontHeight) / 2.0)
@@ -4851,7 +4859,7 @@ let private testFlexBaselineAlignment () =
                 else b.children |> List.tryPick (fun child -> findText (y + child.y) child)
             match findText 0.0 box with
             | Some (textY, textBox) ->
-                let metrics = Browser.FontCache.metricsForStyle textBox.style
+                let metrics = Browser.TextMetrics.metricsForStyle textBox.style
                 let fontHeight = metrics.Ascender + abs metrics.Descender
                 let lineHeight = textBox.style.FontSize * (textBox.style.LineHeight |> Option.defaultValue 1.15)
                 Some (absY + textY + metrics.Ascender + (lineHeight - fontHeight) / 2.0)
@@ -4920,8 +4928,8 @@ let private testLetterSpacingAddsInterLetterGapsOnly () =
             textBoxes root |> List.tryHead
         match textWidth "A", textWidth "AA" with
         | Some single, Some pair ->
-            let baseSingle = Browser.FontCache.measureTextForStyle single.style "A"
-            let basePair = Browser.FontCache.measureTextForStyle pair.style "AA"
+            let baseSingle = Browser.TextMetrics.measureTextForStyle single.style "A"
+            let basePair = Browser.TextMetrics.measureTextForStyle pair.style "AA"
             let singleNoTrailingGap = abs (single.width - baseSingle) < 1.0
             let pairHasOneGap = abs (pair.width - (basePair + 20.0)) < 1.0
             let passed = singleNoTrailingGap && pairHasOneGap
@@ -4997,7 +5005,7 @@ let private testInlineBoxesUseDrawnWidths () =
         collect 0.0 0.0 root
         let widthWrong =
             boxes |> List.filter (fun b ->
-                let drawn = Browser.FontCache.measureTextForStyle b.style (b.text |> Option.defaultValue "")
+                let drawn = Browser.TextMetrics.measureTextForStyle b.style (b.text |> Option.defaultValue "")
                 abs (b.width - drawn) > 0.01)
         let spacedOut =
             pageSpans |> List.ofSeq |> List.pairwise |> List.forall (fun ((lx, ly, lw), (rx, ry, _)) ->
@@ -5006,7 +5014,7 @@ let private testInlineBoxesUseDrawnWidths () =
             match boxes with
             | b :: _ ->
                 let layout = Browser.TextMetrics.metricsForStyle b.style
-                let paint = Browser.FontCache.metricsForStyle b.style
+                let paint = Browser.TextMetrics.metricsForStyle b.style
                 abs (layout.Ascender - paint.Ascender) < 0.001 && abs (layout.Descender - paint.Descender) < 0.001
             | [] -> false
         widthWrong.IsEmpty && spacedOut && metricsMatch && boxes.Length >= 4,
@@ -5172,11 +5180,12 @@ let private testMissingFamilySkippedAheadOfWebFont () =
         let families = [ "No Such Family Anywhere"; "Sim Test Webface"; "sans-serif" ]
         let text = "Illustrative words"
         let style = { Browser.Style.Style.defaults with FontFamily = families; FontSize = 20.0 }
-        let measured = Browser.FontCache.measureTextForStyle style text
+        let measured = Browser.TextMetrics.measureTextForStyle style text
+        let webFace = Browser.Fonts.resolvedFace [ "Sim Test Webface" ] 400 false
         let shaped =
-            Browser.FontCache.shapeForRendering families 20.0 400 false text 0.0 0.0
-            |> Option.map (fun run -> run.TotalAdvance, run.UsedFontFamily)
-        let webOnly = Browser.FontCache.measureTextForStyle { style with FontFamily = [ "Sim Test Webface" ] } text
+            Browser.Fonts.shapeForRendering families 20.0 400 false text 0.0 0.0
+            |> Option.map (fun run -> run.TotalAdvance, (if Some run.Face = webFace then "Sim Test Webface" else string run.Face))
+        let webOnly = Browser.TextMetrics.measureTextForStyle { style with FontFamily = [ "Sim Test Webface" ] } text
         Browser.FontCache.clearCache ()
         match shaped with
         | Some (advance, used) ->
@@ -5191,16 +5200,16 @@ let private testNestedFlexRowsAreNotExponential () =
         Browser.TextMetrics.installMeasurer
             { MeasureWidth = fun style text ->
                 measures <- measures + 1
-                Browser.FontCache.measureTextForStyle style text
+                Browser.Fonts.measureTextForStyle style text
               Metrics = fun style ->
-                let m = Browser.FontCache.metricsForStyle style
-                { Ascender = m.Ascender; Descender = m.Descender; LineGap = m.LineGap; UnitsPerEm = m.UnitsPerEm } }
+                let ascender, descender = Browser.Fonts.metricsForStyle style
+                { Ascender = ascender; Descender = descender; LineGap = 0.0; UnitsPerEm = 1000.0 } }
         let depth = 20
         let html =
             "<html><body>" + String.replicate depth "<div style=\"display:flex\">" + "x"
             + String.replicate depth "</div>" + "</body></html>"
         let root = layoutFor html 400.0
-        Browser.FontCache.installLayoutMeasurer ()
+        Browser.TextMetrics.clearMeasurer ()
         let first = textBoxes root |> List.tryHead
         // 2^20 measurements before; a small multiple of the depth now.
         measures < 2000 && (first |> Option.exists (fun b -> b.width > 0.0)),
@@ -5780,17 +5789,22 @@ let private testGridItemsInDisplayContentsFitTheirCells () =
 let private testImgTakesItsNaturalWidth () =
     test "img with no width takes its natural width (or height x natural ratio), not 300px" (fun () ->
         // docs.python.org: <img src="py.svg"> of a 16x16 SVG was drawn 300px wide.
-        Browser.ImageLoader.syncMode |> ignore   // reading a value loads the module, which wires the size lookup up
-        let svg = "data:image/svg+xml,%3Csvg%20xmlns%3D%27http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%27%20width%3D%2716%27%20height%3D%2724%27%3E%3C%2Fsvg%3E"
-        let html =
-            sprintf """<html><head><style>body { margin: 0; }</style></head><body>
-            <img id="n" src="%s"><img id="h" src="%s" style="height: 48px"><img id="a" src="%s" width="40"></body></html>""" svg svg svg
-        let root = layoutFor html 800.0
-        let rec find (id: string) (b: Browser.IncrementalLayout.MLayoutBox) : Browser.IncrementalLayout.MLayoutBox option =
-            if b.attrs.TryFind "id" = Some id then Some b else b.children |> List.tryPick (find id)
-        let size id = find id root |> Option.map (fun b -> (b.width, b.height)) |> Option.defaultValue (-1.0, -1.0)
-        (size "n" = (16.0, 24.0) && size "h" = (32.0, 48.0) && size "a" = (40.0, 60.0)),
-        sprintf "natural=%A height-given=%A width-attr=%A" (size "n") (size "h") (size "a")
+        // The host loads what layout asks for synchronously here: its completion arrives before
+        // the second layout (EngineResources.renderSettled in layoutFor).
+        let oldSyncMode = Browser.ImageLoader.syncMode
+        Browser.ImageLoader.syncMode <- true
+        try
+            let svg = "data:image/svg+xml,%3Csvg%20xmlns%3D%27http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%27%20width%3D%2716%27%20height%3D%2724%27%3E%3C%2Fsvg%3E"
+            let html =
+                sprintf """<html><head><style>body { margin: 0; }</style></head><body>
+                <img id="n" src="%s"><img id="h" src="%s" style="height: 48px"><img id="a" src="%s" width="40"></body></html>""" svg svg svg
+            let root = layoutFor html 800.0
+            let rec find (id: string) (b: Browser.IncrementalLayout.MLayoutBox) : Browser.IncrementalLayout.MLayoutBox option =
+                if b.attrs.TryFind "id" = Some id then Some b else b.children |> List.tryPick (find id)
+            let size id = find id root |> Option.map (fun b -> (b.width, b.height)) |> Option.defaultValue (-1.0, -1.0)
+            (size "n" = (16.0, 24.0) && size "h" = (32.0, 48.0) && size "a" = (40.0, 60.0)),
+            sprintf "natural=%A height-given=%A width-attr=%A" (size "n") (size "h") (size "a")
+        finally Browser.ImageLoader.syncMode <- oldSyncMode
     )
 
 let private testGridPlacementSpanOnTheEndSide () =
@@ -7226,10 +7240,12 @@ let private paintOpsFor (html: string) (width: float) =
     Browser.Interactive.registerNode mutableRoot
     let ctx = Browser.Units.Context.defaults
     let stats = Browser.IncrementalLayout.createStats()
-    let (layoutBox, _) =
-        Browser.IncrementalLayout.layoutIncremental
-            mutableRoot width Map.empty stylesheet ctx Map.empty stats None None None [] [] [] []
-    let ops = Browser.Paint.paint layoutBox
+    let ops, layoutBox =
+        Browser.EngineResources.renderSettled (fun () ->
+            let (layoutBox, _) =
+                Browser.IncrementalLayout.layoutIncremental
+                    mutableRoot width Map.empty stylesheet ctx Map.empty stats None None None [] [] [] []
+            Browser.Paint.paint layoutBox, layoutBox)
     (ops, layoutBox, mutableRoot)
 
 let private emittedText (ops: Browser.DrawOp.DrawOp list) =
@@ -7238,6 +7254,238 @@ let private emittedText (ops: Browser.DrawOp.DrawOp list) =
         | Browser.DrawOp.FillText (text, _, _) -> Some text
         | Browser.DrawOp.DrawGlyphs (_, _, _, _, _, _, text) -> Some text
         | _ -> None)
+
+// =============================================================================
+// Text in the engine (engine/Fonts.fs): caret positions, display order, variable faces, web font
+// load order, measurements independent of what was measured before
+// =============================================================================
+
+let private dejaVuSansPath = "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"
+
+/// An sfnt from its tables (tag, bytes), table directory and padding as OpenType lays them out.
+let private assembleSfnt (tables: (string * byte[]) list) : byte[] =
+    let font = ResizeArray<byte>()
+    let put16 (v: int) = font.Add(byte ((v >>> 8) &&& 255)); font.Add(byte (v &&& 255))
+    let put32 (v: int) = put16 ((v >>> 16) &&& 65535); put16 (v &&& 65535)
+    put32 0x00010000; put16 tables.Length; put16 64; put16 2; put16 16
+    let mutable offset = 12 + 16 * tables.Length
+    for (tag, data) in tables do
+        for c in tag do font.Add(byte c)
+        put32 0; put32 offset; put32 data.Length
+        offset <- offset + ((data.Length + 3) / 4) * 4
+    for (_, data) in tables do
+        font.AddRange data
+        for _ in 1 .. (((data.Length + 3) / 4) * 4 - data.Length) do font.Add 0uy
+    font.ToArray()
+
+/// A table's bytes, written big-endian by `build u8 u16 u32`.
+let private tableBytes (build: (int -> unit) -> (int -> unit) -> (int -> unit) -> unit) : byte[] =
+    let out = ResizeArray<byte>()
+    let u8 (v: int) = out.Add(byte (v &&& 255))
+    let u16 (v: int) = u8 (v >>> 8); u8 v
+    let u32 (v: int) = u16 ((v >>> 16) &&& 65535); u16 (v &&& 65535)
+    build u8 u16 u32
+    out.ToArray()
+
+/// A variable TrueType font shaped like Noto Sans JP's axis: wght 100..900 whose default instance
+/// is the lightest, with an avar map (0.375 -> 0.5), and one glyph ("A", glyph 1): a 400x600 square
+/// at x 100 with advance 600, which the axis moves 200 units right (gvar) and widens by 200 (HVAR)
+/// at 900. At weight 400: normalized 0.375, 0.5 after avar, so +100 (0.375 and +75 without avar).
+let private variableTestFont () : byte[] =
+    let f2dot14 (v: float) = int (System.Math.Round(v * 16384.0)) &&& 0xFFFF
+    assembleSfnt [
+        "cmap", tableBytes (fun _ u16 u32 ->
+            u16 0; u16 1; u16 3; u16 10; u32 12
+            u16 12; u16 0; u32 28; u32 0; u32 1
+            u32 0x41; u32 0x41; u32 1)
+        "head", tableBytes (fun _ u16 u32 ->
+            u32 0x00010000; u32 0x00010000; u32 0; u32 0x5F0F3CF5; u16 0; u16 1000
+            for _ in 1 .. 8 do u16 0
+            u16 0; u16 0; u16 1000; u16 900
+            u16 0; u16 8; u16 2; u16 0; u16 0)
+        "hhea", tableBytes (fun _ u16 u32 ->
+            u32 0x00010000; u16 800; u16 65336; u16 90
+            u16 1000; u16 0; u16 0; u16 1000
+            u16 1; u16 0; u16 0
+            for _ in 1 .. 4 do u16 0
+            u16 0; u16 2)
+        "hmtx", tableBytes (fun _ u16 _ -> u16 500; u16 0; u16 600; u16 100)
+        "maxp", tableBytes (fun _ u16 u32 -> u32 0x00005000; u16 2)
+        "loca", tableBytes (fun _ u16 _ -> u16 0; u16 0; u16 17)
+        "glyf", tableBytes (fun u8 u16 _ ->
+            u16 1; u16 100; u16 0; u16 500; u16 600
+            u16 3; u16 0
+            for _ in 1 .. 4 do u8 1
+            for dx in [ 100; 400; 0; -400 ] do u16 (dx &&& 0xFFFF)
+            for dy in [ 0; 0; 600; 0 ] do u16 dy)
+        "fvar", tableBytes (fun _ u16 u32 ->
+            u16 1; u16 0; u16 16; u16 2; u16 1; u16 20; u16 0; u16 8
+            u32 0x77676874; u32 (100 <<< 16); u32 (100 <<< 16); u32 (900 <<< 16); u16 0; u16 256)
+        "avar", tableBytes (fun _ u16 _ ->
+            u16 1; u16 0; u16 0; u16 1
+            u16 4
+            for (a, b) in [ -1.0, -1.0; 0.0, 0.0; 0.375, 0.5; 1.0, 1.0 ] do
+                u16 (f2dot14 a); u16 (f2dot14 b))
+        "HVAR", tableBytes (fun _ u16 u32 ->
+            u16 1; u16 0; u32 20; u32 0; u32 0; u32 0
+            // The item variation store: one region (wght peak 1), one data set, a word delta per glyph.
+            u16 1; u32 12; u16 1; u32 22
+            u16 1; u16 1; u16 0; u16 16384; u16 16384
+            u16 2; u16 1; u16 1; u16 0
+            u16 0; u16 200)
+        "gvar", tableBytes (fun u8 u16 u32 ->
+            u16 1; u16 0; u16 1; u16 0; u32 26; u16 2; u16 0; u32 26
+            u16 0; u16 0; u16 14
+            // Glyph 1: one tuple at wght 1 over every point: x + 200 for the four outline points.
+            u16 1; u16 10
+            u16 18; u16 0x8000; u16 16384
+            u8 0x47
+            for dx in [ 200; 200; 200; 200; 0; 0; 0; 0 ] do u16 dx
+            u8 0x87)
+    ]
+
+let private testGlyphOffsetsArePens () =
+    test "text: caret offsets are each glyph's pen, counted once" (fun () ->
+        if not (System.IO.File.Exists dejaVuSansPath) then false, "DejaVuSans.ttf not found" else
+        Browser.FontCache.registerWebFont "Sim Pen Face" 400 false (System.IO.File.ReadAllBytes dejaVuSansPath)
+        // A combining acute: the mark is drawn at an offset from its pen.
+        let text = "Wave é office"
+        let style = { Browser.Style.Style.defaults with FontFamily = [ "Sim Pen Face" ]; FontSize = 20.0 }
+        let glyphs = Browser.TextMetrics.glyphsForStyle style text
+        let width = Browser.TextMetrics.measureTextForStyle style text
+        Browser.FontCache.clearCache ()
+        let mutable pen = 0.0
+        let mutable worst = 0.0
+        for g in glyphs do
+            worst <- max worst (abs (g.XOffset - pen))
+            pen <- pen + g.Advance
+        glyphs.Length > 0 && worst < 1e-9 && abs (pen - width) < 1e-9,
+        sprintf "glyphs=%d worst=%g pen=%.3f width=%.3f offsets=%A" glyphs.Length worst pen width
+            (glyphs |> Array.map (fun g -> g.XOffset) |> Array.truncate 6)
+    )
+
+let private testRtlTextDrawnInDisplayOrder () =
+    test "text: Hebrew and Arabic drawn in display order, reordered once" (fun () ->
+        if not (System.IO.File.Exists dejaVuSansPath) then false, "DejaVuSans.ttf not found" else
+        let bytes = System.IO.File.ReadAllBytes dejaVuSansPath
+        Browser.FontCache.registerWebFont "Sim Bidi Face" 400 false bytes
+        let parsed = Rbt.Shaper.Shaper.parseFont bytes
+        let space = Rbt.Shaper.OpenType.Types.CmapLookup.lookup parsed.Cmap 32
+        let shapeIds (text: string) direction =
+            (Rbt.Shaper.Shaper.shapeCodepoints parsed Rbt.Shaper.Shaper.ShaperConfig.defaults
+                (text |> Seq.map int |> Array.ofSeq) direction).Glyphs
+            |> Array.map (fun g -> g.GlyphId) |> Array.filter (fun g -> g <> space) |> List.ofArray
+        // The shaper shapes logical text right to left into display order.
+        let rtl text = shapeIds text Rbt.Shaper.Shaper.RightToLeft
+        let ltr text = shapeIds text Rbt.Shaper.Shaper.LeftToRight
+        let drawn (body: string) =
+            let ops, _, _ = paintOpsFor ("<html><body style='font-family: \"Sim Bidi Face\"'>" + body + "</body></html>") 800.0
+            ops
+            |> List.collect (function
+                | Browser.DrawOp.DrawGlyphs (ids, positions, _, _, _, _, _) ->
+                    List.zip (List.ofArray ids) (List.ofArray positions)
+                | _ -> [])
+            |> List.sortBy (fun (_, (x, _)) -> x)
+            |> List.map (fun (id, _) -> int id)
+            |> List.filter (fun g -> g <> space)
+        let cases = [
+            "rtl Hebrew", drawn "<p dir='rtl'>שלום עולם</p>", rtl "שלום עולם"
+            "ltr Hebrew", drawn "<p>Hebrew שלום עולם end</p>", ltr "Hebrew" @ rtl "שלום עולם" @ ltr "end"
+            "ltr Arabic", drawn "<p>مرحبا بالعالم</p>", rtl "مرحبا بالعالم"
+            "rtl Arabic", drawn "<p dir='rtl'>مرحبا</p>", rtl "مرحبا"
+            "input value", drawn "<input value='שלום' style='font-family: \"Sim Bidi Face\"'>", rtl "שלום" ]
+        Browser.FontCache.clearCache ()
+        let failures = cases |> List.filter (fun (_, got, expected) -> got <> expected)
+        failures.IsEmpty,
+        failures |> List.map (fun (name, got, expected) -> sprintf "%s: got %A expected %A" name got expected) |> String.concat "; "
+    )
+
+let private testVariableFaceDrawnAtRequestedWeight () =
+    test "text: a variable face is measured and drawn at the requested weight" (fun () ->
+        // As a weight range registers (Cascade.webFontLoads): at 400 and 700, so bold is not synthesized.
+        let font = variableTestFont ()
+        Browser.FontCache.registerWebFont "Sim Variable Face" 400 false font
+        Browser.FontCache.registerWebFont "Sim Variable Face" 700 false font
+        let width weight =
+            let style = { Browser.Style.Style.defaults with FontFamily = [ "Sim Variable Face" ]; FontSize = 100.0; FontWeight = Browser.Style.Weight weight }
+            Browser.TextMetrics.measureTextForStyle style "A"
+        let widths = [ 100; 400; 700; 900 ] |> List.map width
+        let handle = Browser.Fonts.resolvedFace [ "Sim Variable Face" ] 400 false
+        let firstX weight =
+            match handle |> Option.bind (fun h -> Browser.FontCache.instanceOutline h weight) with
+            | Some outline ->
+                match outline 1 with
+                | Rbt.Renderer.Types.MoveTo p :: _ -> Some (float p.X)
+                | _ -> None
+            | None -> None
+        let outlines = [ 100; 400; 900 ] |> List.map firstX
+        let drawnWeight =
+            let ops, _, _ = paintOpsFor "<html><body><p style='font-family: \"Sim Variable Face\"; font-weight: 400'>A</p></body></html>" 400.0
+            ops |> List.tryPick (function Browser.DrawOp.DrawGlyphs (_, _, _, _, w, _, _) -> Some w | _ -> None)
+        Browser.FontCache.clearCache ()
+        // Advances 600 + 200 x (0, 0.5, 0.8, 1); outlines from x 100 + 200 x the same.
+        let expectedWidths = [ 60.0; 70.0; 76.0; 80.0 ]
+        List.forall2 (fun a b -> abs (a - b) < 1e-9) widths expectedWidths
+        && outlines = [ None; Some 200.0; Some 300.0 ] && drawnWeight = Some 400,
+        sprintf "widths=%A outlines=%A drawnWeight=%A" widths outlines drawnWeight
+    )
+
+let private testWebFontLoadOrder () =
+    test "@font-face: load order and de-duplication shared by both builds" (fun () ->
+        let face family src weight weightMax ranges : Browser.Cascade.FontFaceDescriptor =
+            { Family = family; Src = src; Weight = weight; WeightMax = weightMax; Style = "normal"; UnicodeRanges = ranges }
+        let faces = [
+            face "Web" "url(web-cyrillic.woff2)" 400 400 [ 0x400, 0x4FF ]
+            face "Web" "url(web-latin-ext.woff2)" 400 400 [ 0x100, 0x24F ]
+            face "Web" "url(web-latin.woff2)" 400 400 [ 0x0, 0xFF ]
+            face "Web" "url(web-latin-copy.woff2)" 400 400 [ 0x0, 0xFF ]
+            face "Web" "url(blocked.woff2)" 400 400 [ 0x370, 0x3FF ]
+            face "Var" "url(var.ttf) format('truetype')" 100 900 [] ]
+        let resolve (url: string) = if url.Contains "blocked" then None else Some ("https://f.example/" + url)
+        let loads = Browser.Cascade.webFontLoads resolve faces
+        let got = loads |> List.map (fun l -> sprintf "%s %s %d #%d" l.Family l.Url l.Weight l.Rank)
+        let expected = [
+            "Web https://f.example/web-latin.woff2 400 #0"
+            "Web https://f.example/web-cyrillic.woff2 400 #1"
+            "Var https://f.example/var.ttf 100 #2"
+            "Var https://f.example/var.ttf 900 #3"
+            "Var https://f.example/var.ttf 400 #4"
+            "Var https://f.example/var.ttf 700 #5"
+            "Web https://f.example/web-latin-ext.woff2 400 #6" ]
+        // Registered out of order (background loads finish in any order): the rank decides.
+        let bytes = System.IO.File.ReadAllBytes dejaVuSansPath
+        let store = Browser.Fonts.installed ()
+        Browser.Fonts.registerWebFontAt store 6 "Ranked Face" 400 false 9006 bytes |> ignore
+        let afterExt = Browser.Fonts.resolvedFace [ "Ranked Face" ] 400 false
+        Browser.Fonts.registerWebFontAt store 0 "Ranked Face" 400 false 9000 bytes |> ignore
+        let afterLatin = Browser.Fonts.resolvedFace [ "Ranked Face" ] 400 false
+        Browser.Fonts.registerWebFontAt store 1 "Ranked Face" 400 false 9001 bytes |> ignore
+        let afterCyrillic = Browser.Fonts.resolvedFace [ "Ranked Face" ] 400 false
+        Browser.FontCache.clearCache ()
+        got = expected && afterExt = Some 9006 && afterLatin = Some 9000 && afterCyrillic = Some 9000,
+        sprintf "loads=%A primary=%A/%A/%A" got afterExt afterLatin afterCyrillic
+    )
+
+let private testMeasurementIndependentOfHistory () =
+    test "text: a measurement does not depend on what was measured before" (fun () ->
+        if not (System.IO.File.Exists dejaVuSansPath) then false, "DejaVuSans.ttf not found" else
+        let bytes = System.IO.File.ReadAllBytes dejaVuSansPath
+        let text = "The quick brown fox jumps over the lazy dog, 0123456789 times; office fluffy"
+        let measure (sizes: float list) =
+            let store = Browser.Fonts.create ()
+            Browser.Fonts.registerWebFont store "History Face" 400 false 9100 bytes |> ignore
+            Browser.Fonts.install store
+            let widths =
+                sizes |> List.map (fun size ->
+                    Browser.TextMetrics.measureTextForStyle
+                        { Browser.Style.Style.defaults with FontFamily = [ "History Face" ]; FontSize = size } text)
+            List.last widths
+        let afterOthers = measure [ 7.3; 13.0; 16.0 ]
+        let alone = measure [ 16.0 ]
+        Browser.FontCache.clearCache ()
+        System.BitConverter.DoubleToInt64Bits afterOthers = System.BitConverter.DoubleToInt64Bits alone,
+        sprintf "after 7.3 and 13: %.17g, alone: %.17g" afterOthers alone
+    )
 
 let private testStickyElementScrollContainerInsets () =
     test "position: sticky supports element scrollport insets" (fun () ->
@@ -7767,36 +8015,40 @@ let private testBorderImageSvgSourcePaintsSlices () =
     test "border-image SVG source emits clipped slice regions" (fun () ->
         let svgPath = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "browser-border-image-30x30.svg")
         System.IO.File.WriteAllText(svgPath, """<svg xmlns="http://www.w3.org/2000/svg" width="30" height="30"><rect width="30" height="30" fill="red"/></svg>""")
-        let html =
-            sprintf """<html><head><style>
-                body { margin: 0; }
-                #target {
-                    width: 100px; height: 50px;
-                    border: 10px solid transparent;
-                    border-image-source: url("%s");
-                    border-image-slice: 10 fill;
-                }
-            </style></head><body><div id="target"></div></body></html>""" svgPath
-        let (ops, _, _) = paintOpsFor html 160.0
-        let clips =
-            ops
-            |> List.choose (function
-                | Browser.DrawOp.SaveClip(x, y, w, h) -> Some (x, y, w, h)
-                | _ -> None)
-        let fillRects =
-            ops
-            |> List.choose (function
-                | Browser.DrawOp.FillRect(x, y, w, h) -> Some (x, y, w, h)
-                | _ -> None)
-        let nearly a b = abs (a - b) < 0.001
-        let topLeftClipOk =
-            clips |> List.exists (fun (x, y, w, h) ->
-                nearly x 0.0 && nearly y 0.0 && nearly w 10.0 && nearly h 10.0)
-        let centerClipOk =
-            clips |> List.exists (fun (x, y, w, h) ->
-                nearly x 10.0 && nearly y 10.0 && nearly w 100.0 && nearly h 50.0)
-        clips.Length >= 9 && topLeftClipOk && centerClipOk && not fillRects.IsEmpty,
-        sprintf "clips=%A fillRects=%A" clips fillRects
+        let oldSyncMode = Browser.ImageLoader.syncMode
+        Browser.ImageLoader.syncMode <- true
+        try
+            let html =
+                sprintf """<html><head><style>
+                    body { margin: 0; }
+                    #target {
+                        width: 100px; height: 50px;
+                        border: 10px solid transparent;
+                        border-image-source: url("%s");
+                        border-image-slice: 10 fill;
+                    }
+                </style></head><body><div id="target"></div></body></html>""" svgPath
+            let (ops, _, _) = paintOpsFor html 160.0
+            let clips =
+                ops
+                |> List.choose (function
+                    | Browser.DrawOp.SaveClip(x, y, w, h) -> Some (x, y, w, h)
+                    | _ -> None)
+            let fillRects =
+                ops
+                |> List.choose (function
+                    | Browser.DrawOp.FillRect(x, y, w, h) -> Some (x, y, w, h)
+                    | _ -> None)
+            let nearly a b = abs (a - b) < 0.001
+            let topLeftClipOk =
+                clips |> List.exists (fun (x, y, w, h) ->
+                    nearly x 0.0 && nearly y 0.0 && nearly w 10.0 && nearly h 10.0)
+            let centerClipOk =
+                clips |> List.exists (fun (x, y, w, h) ->
+                    nearly x 10.0 && nearly y 10.0 && nearly w 100.0 && nearly h 50.0)
+            clips.Length >= 9 && topLeftClipOk && centerClipOk && not fillRects.IsEmpty,
+            sprintf "clips=%A fillRects=%A" clips fillRects
+        finally Browser.ImageLoader.syncMode <- oldSyncMode
     )
 
 let private testOrderedListPresentationalHints () =
@@ -8683,6 +8935,11 @@ let runAll () =
     testNestedFlexRowsAreNotExponential()
     testIncrementalLayoutMatchesFullLayout()
     testMissingFamilySkippedAheadOfWebFont()
+    testGlyphOffsetsArePens()
+    testRtlTextDrawnInDisplayOrder()
+    testVariableFaceDrawnAtRequestedWeight()
+    testWebFontLoadOrder()
+    testMeasurementIndependentOfHistory()
     testAutoTableCellKeepsSpacesAndAlignment()
     testAutoTableCellCountsLeadingSpaceOfText()
     testCssScanEdgeCases()

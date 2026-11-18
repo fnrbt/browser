@@ -3,6 +3,7 @@
 // interrupted instruction pointer; at exit the histogram goes to $GCSAMPLE_OUT.rips ("rip count") and the
 // pages around the hottest instruction pointers to $GCSAMPLE_OUT.mem ("addr hex..." per 4 KiB page), so
 // tools/gcsample/report.py can name the function (JS_PERFMAP=1) and annotate its disassembly.
+// <out>.maps is /proc/self/maps at exit. GCSAMPLE_PID=1 appends the process id to the output prefix (child processes inherit LD_PRELOAD).
 // Build: gcc -O1 -shared -fPIC -o libgcsample.so gcsample.c -ldl
 #define _GNU_SOURCE
 #include <signal.h>
@@ -17,8 +18,13 @@
 
 #define MAXS 4000000
 static uint64_t *samples; static volatile uint64_t nsamples;
+// GCSAMPLE_WINDOW set: samples are recorded only while gcsample_window(1) is in effect (a program
+// that knows its phases opens and closes the window; app/src/EngineAttribution.fs does it by mark id).
+static volatile int window_open = 1;
+void gcsample_window(int open) { window_open = open; }
 static void on_prof(int sig, siginfo_t *info, void *uctx) {
     (void)sig; (void)info;
+    if (!window_open) return;
     ucontext_t *uc = (ucontext_t *)uctx;
     uint64_t n = nsamples;
     if (n < MAXS) { samples[n] = (uint64_t)uc->uc_mcontext.gregs[REG_RIP]; nsamples = n + 1; }
@@ -27,6 +33,7 @@ static int cmp(const void *a, const void *b) { uint64_t x = *(const uint64_t *)a
 __attribute__((constructor)) static void start(void) {
     const char *us = getenv("GCSAMPLE_US"); if (!getenv("GCSAMPLE_OUT")) return;
     samples = malloc(sizeof(uint64_t) * MAXS);
+    if (getenv("GCSAMPLE_WINDOW")) window_open = 0;
     struct sigaction sa; memset(&sa, 0, sizeof sa);
     sa.sa_sigaction = on_prof; sa.sa_flags = SA_SIGINFO | SA_RESTART; sigemptyset(&sa.sa_mask);
     sigaction(SIGPROF, &sa, NULL);
@@ -36,6 +43,9 @@ __attribute__((constructor)) static void start(void) {
 }
 __attribute__((destructor)) static void finish(void) {
     const char *out = getenv("GCSAMPLE_OUT"); if (!out || !samples) return;
+    // GCSAMPLE_PID=1: one profile per process (<out>.<pid>.rips), for runs that start child processes.
+    static char outPid[1000];
+    if (getenv("GCSAMPLE_PID")) { snprintf(outPid, sizeof outPid, "%s.%d", out, (int)getpid()); out = outPid; }
     struct itimerval off; memset(&off, 0, sizeof off); setitimer(ITIMER_PROF, &off, NULL);
     uint64_t n = nsamples; qsort(samples, n, sizeof(uint64_t), cmp);
     char path[1024]; snprintf(path, sizeof path, "%s.rips", out);
@@ -50,6 +60,13 @@ __attribute__((destructor)) static void finish(void) {
         i = j;
     }
     fclose(f);
+    // the mappings (<out>.maps), to place samples outside JIT code in a library; written before the
+    // slow page dump, which a process killed at exit does not finish
+    snprintf(path, sizeof path, "%s.maps", out);
+    FILE *src = fopen("/proc/self/maps", "r"), *dst = fopen(path, "w");
+    if (src && dst) { char line[4096]; while (fgets(line, sizeof line, src)) fputs(line, dst); }
+    if (src) fclose(src);
+    if (dst) fclose(dst);
     snprintf(path, sizeof path, "%s.mem", out);
     f = fopen(path, "w"); if (!f) return;
     // every sampled page and the 15 before and after it (functions are tens of KB), where readable

@@ -175,11 +175,13 @@ let run (config: SimConfig) : SimResult =
             eprintfn "[timing] CSS parse: %dms (%d rules)" sw.ElapsedMilliseconds stylesheet.Length; sw.Restart()
             let ctx = Browser.StyleService.defaultsContext
             let stats = Browser.LayoutService.createStats()
-            let (layoutBox, _) =
-                Browser.LayoutService.layoutRoot
-                    mutableRoot (float config.Width) (float config.Height) stylesheet ctx Map.empty stats
-            eprintfn "[timing] layout: %dms" sw.ElapsedMilliseconds; sw.Restart()
-            let ops = Browser.RenderService.paint layoutBox
+            let ops =
+                Browser.EngineResources.renderSettled (fun () ->
+                    let (layoutBox, _) =
+                        Browser.LayoutService.layoutRoot
+                            mutableRoot (float config.Width) (float config.Height) stylesheet ctx Map.empty stats
+                    eprintfn "[timing] layout: %dms" sw.ElapsedMilliseconds; sw.Restart()
+                    Browser.RenderService.paint layoutBox)
             eprintfn "[timing] paint: %dms" sw.ElapsedMilliseconds; sw.Restart()
             Browser.RenderService.translate ops
         with ex ->

@@ -134,8 +134,8 @@ let rec paintClipped (box: MLayoutBox) (dirtyRects: Rect list) (absX: float) (ab
 
             ops.Add(SetFillColor box.style.Color)
             // Use default weight and style for damage tracker (simplified)
-            ops.Add(SetFont(box.style.FontFamily, box.style.FontSize, 400, false))  // FontFamily is now a list
-            ops.Add(FillText(text, x, y + box.style.FontSize))
+            for op in Browser.Fonts.fallbackTextOps box.style.FontFamily box.style.FontSize 400 false text x (y + box.style.FontSize) do
+                ops.Add op
         | None -> ()
 
         // Apply clipping if overflow is hidden/scroll/auto
