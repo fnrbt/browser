@@ -7555,7 +7555,8 @@ let private referencedTops (tops: HashSet<TopKey>) (expr: FSharpExpr) =
     let rec walk (e: FSharpExpr) =
         match e with
         | Value v -> note v
-        // A write keeps the value too: a `do` (or a function) may be all that assigns it.
+        // A write keeps the value too: a `do` (or a function) may be all that assigns it, and the
+        // assignment needs its slot even where nothing reachable reads it.
         | ValueSet(v, _) -> note v
         | Call(_, mfv, _, _, _) -> note mfv
         | CallWithWitnesses(_, mfv, _, _, _, _) -> note mfv

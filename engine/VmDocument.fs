@@ -203,6 +203,13 @@ let private sheetSources node =
     walk node
 let private userAgentSheet = CssParser.parse UserAgentCss.css
 
+/// Every sheet here begins with the user-agent sheet: its rules are of user-agent origin (an
+/// author `a { color }` beats the UA's `a:link`). The cascade reads the count from Cascade, as
+/// the .NET browser sets it for its documents.
+let private useUserAgentOrigin () =
+    Cascade.documentUaRuleCount <- userAgentSheet.Length
+    Cascade.documentUserRuleCount <- 0
+
 
 let private stylesheet (host: Host) baseUrl dom =
     let wrap (media: string option) items =
@@ -459,6 +466,7 @@ let updateUrl (doc: Document) absoluteUrl =
 
 /// Begin with an unadvanced parser: install the JS world before the first parser mutation.
 let create (host: Host) url html : Result<Document, string> =
+    useUserAgentOrigin ()
     let factory = MutableDom.createFactory ()
     let parser = HtmlParser.startMutableDocument factory html
     let document = parser.DocumentNode
@@ -740,6 +748,7 @@ let layout (doc: Document) width height =
     let ctx = { Units.Context.defaults with ViewportWidth = width; ViewportHeight = height; QuirksMode = doc.QuirksMode }
     let previousPass = IncrementalLayout.captureLayoutPass()
     IncrementalLayout.restoreLayoutPass doc.LayoutPass
+    useUserAgentOrigin ()
     try
         let box, cache, _, _ = IncrementalLayout.layoutRootOptimized doc.Root width height doc.Sheet ctx doc.Cache (IncrementalLayout.createStats ())
         doc.Cache <- cache
