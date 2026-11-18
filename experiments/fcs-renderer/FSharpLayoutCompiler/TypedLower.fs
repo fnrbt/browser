@@ -4621,7 +4621,7 @@ and private tryDocumentWorldNative (mfv: FSharpMemberOrFunctionOrValue) : string
         match mfv.CompiledName with
         | "store64" | "dwIndexOf" | "dwSubstring" | "dwStringEquals" | "dwObjectStringEquals"
         | "dwCreateElement" | "dwCreateTextNode" | "dwAppendChild" | "dwIsNull"
-        | "hostBufferLength" | "hostBufferByte" | "hostBuilderBegin" | "hostBuilderCodeUnit"
+        | "hostBufferLength" | "hostBufferBytes" | "hostBuilderBegin" | "hostBuilderCodeUnit"
         | "hostBuilderCommit" | "hostBuilderAbort" | "hostBuilderByte" | "hostBufferRelease" | "hostQuery"
         | "loadDocumentState" | "storeDocumentState" as name -> Some name
         | _ -> None
@@ -4678,8 +4678,20 @@ and private lowerDocumentWorldNative env (e: FSharpExpr) (name: string) (args: F
     // and out, tagged as JS Smis).
     | "hostBufferLength", [ chain ] ->
         dwUntagInt (sharedAbiBuiltin "browser_buffer_length" [ dwTaggedInt (int64Of chain) ])
-    | "hostBufferByte", [ chain; offset ] ->
-        dwUntagInt (sharedAbiBuiltin "browser_buffer_u8" [ dwTaggedInt (int64Of chain); dwTaggedInt (int64Of offset) ])
+    // `length` bytes of the chain from `offset`, as a fresh byte[] (the checked allocator), filled
+    // by one host copy; past the chain's end the array stays zero.
+    | "hostBufferBytes", [ chain; offset; length ] ->
+        let chainId, offsetId, bytesId = freshIdent "host_chain", freshIdent "host_offset", freshIdent "host_bytes"
+        HL.Let(
+            [ chainId ], int64Of chain,
+            HL.Let(
+                [ offsetId ], int64Of offset,
+                HL.Let(
+                    [ bytesId ], fsharpFixedArrayAlloc (IntValue(W8, Unsigned)) (int64Of length),
+                    emitIgnored
+                        (sharedAbiBuiltin "browser_buffer_copy_bytes"
+                            [ dwTaggedInt (HL.Var chainId); HL.Var bytesId; dwTaggedInt (HL.Var offsetId) ])
+                        (HL.Var bytesId))))
     | "hostBuilderBegin", ([] | [ _ ]) -> dwUntagInt (sharedAbiBuiltin "browser_buffer_builder_begin" [])
     | "hostBuilderCodeUnit", [ builder; codeUnit ] ->
         dwUntagInt (sharedAbiBuiltin "browser_buffer_builder_code_unit" [ dwTaggedInt (int64Of builder); dwTaggedInt (int64Of codeUnit) ])
