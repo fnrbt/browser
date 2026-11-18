@@ -55,7 +55,7 @@ let setFormValues v = formValues <- v
 let mutable styleOverrides: Map<Browser.MutableDom.NodeId, Browser.Style.Style> = Map.empty
 let setStyleOverrides s = styleOverrides <- s
 
-// Canvas and video pixels come from the host: PaintHost.canvasFrame / videoFrame.
+// Canvas and video pixels are the host's: it sets their current frames in ResourceStore before paint.
 
 /// Forward reference for SVG image rendering (set after paintBoxWithContext is defined)
 let mutable private renderSvgImageImpl : (string -> float -> float -> float -> float -> DrawOp list) option = None
@@ -1302,16 +1302,13 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
             let layerSizeValue = layerSizeValueFor layerIdx
             let layerRepeat = layerRepeatFor layerIdx
             let layerOrigin = layerOriginFor layerIdx
-            if Browser.PaintHost.isSvgUrl url then
+            match Browser.ResourceStore.image url with
+            | Browser.ResourceStore.SvgReady (svgText, _) ->
                 // SVG background image: render through our SVG pipeline
-                match Browser.PaintHost.loadSvgContent url with
-                | Ok svgText ->
-                    let svgOps = renderSvgImage svgText x bgY box.width bgH
-                    ops.AddRange(svgOps)
-                | Error _ -> ()
-            else
-                match Browser.PaintHost.loadImage url with
-                | Ok bitmap ->
+                let svgOps = renderSvgImage svgText x bgY box.width bgH
+                ops.AddRange(svgOps)
+            | Browser.ResourceStore.ImageReady bitmap ->
+                begin
                     let imgW = float bitmap.W
                     let imgH = float bitmap.H
                     // background-position / background-size resolve against the
@@ -1338,7 +1335,8 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
                         for tileY in tiles.Ys do
                             for tileX in tiles.Xs do
                                 ops.Add(DrawImage(tileX, tileY, tiles.TileWidth, tiles.TileHeight, bitmap))
-                | Error _ -> ()
+                end
+            | Browser.ResourceStore.ImagePending | Browser.ResourceStore.ImageFailed _ -> ()
         let emitGradientLayer gradient =
             match gradient with
             | Style.LinearGradient (dir, stops, repeating) ->
@@ -1795,12 +1793,10 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
         match style.BorderImageGradient, style.BorderImageSource with
         | Some gradient, _ when hasBorderImageArea ->
             emitGradientBorderImage gradient
-        | None, Some url when hasBorderImageArea && Browser.PaintHost.isSvgUrl url ->
-            match Browser.PaintHost.loadSvgContent url with
-            | Ok svgText ->
-                let sourceSize =
-                    Browser.PaintHost.getImageSizeForLayout url
-                    |> Option.map (fun (w, h) -> float w, float h)
+        | None, Some url when hasBorderImageArea ->
+            match Browser.ResourceStore.image url with
+            | Browser.ResourceStore.SvgReady (svgText, intrinsic) ->
+                let sourceSize = intrinsic |> Option.map (fun (w, h) -> float w, float h)
                 paintBorderImage sourceSize (fun _ _ bw bh dx dy dw dh sx sy sw sh ->
                     let sourceW, sourceH = sourceSize |> Option.defaultValue (bw, bh)
                     if sourceW > 0.0 && sourceH > 0.0 && sw > 0.0 && sh > 0.0 then
@@ -1811,13 +1807,10 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
                         ops.Add(SaveClip(dx, dy, dw, dh))
                         ops.AddRange(renderSvgImage svgText imageX imageY (sourceW * scaleX) (sourceH * scaleY))
                         ops.Add(RestoreClip))
-            | Error _ -> ()
-        | None, Some url when hasBorderImageArea && not (Browser.PaintHost.isSvgUrl url) ->
-            match Browser.PaintHost.loadImage url with
-            | Ok bmp ->
+            | Browser.ResourceStore.ImageReady bmp ->
                 paintBorderImage (Some (float bmp.W, float bmp.H)) (fun _ _ _ _ dx dy dw dh sx sy sw sh ->
                     ops.Add(DrawImageRegion(dx, dy, dw, dh, sx, sy, sw, sh, bmp)))
-            | Error _ -> ()
+            | Browser.ResourceStore.ImagePending | Browser.ResourceStore.ImageFailed _ -> ()
         | _ -> ()
 
         // Outline (drawn outside the border, doesn't affect layout)
@@ -2088,16 +2081,12 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
 
             // Try to load and display actual image
             match box.attrs.TryFind "src" with
-            | Some url when Browser.PaintHost.isSvgUrl url ->
-                // SVG: render through our own SVG pipeline
-                match Browser.PaintHost.loadSvgContent url with
-                | Ok svgText ->
-                    ops.AddRange(renderSvgImage svgText contentX contentY contentW contentH)
-                | Error _ ->
-                    drawPlaceholder ops contentX contentY contentW contentH
             | Some url ->
-                match Browser.PaintHost.loadImage url with
-                | Ok bitmap ->
+                match Browser.ResourceStore.image url with
+                | Browser.ResourceStore.SvgReady (svgText, _) ->
+                    // SVG: render through our own SVG pipeline
+                    ops.AddRange(renderSvgImage svgText contentX contentY contentW contentH)
+                | Browser.ResourceStore.ImageReady bitmap ->
                     let imgW = float bitmap.W
                     let imgH = float bitmap.H
 
@@ -2106,9 +2095,9 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
                         objectFitRect (defaultArg style.ObjectFit Style.ObjFill) imgW imgH contentX contentY contentW contentH
 
                     ops.Add(DrawImage(renderX, renderY, renderW, renderH, bitmap))
-                | Error "loading" ->
+                | Browser.ResourceStore.ImagePending ->
                     drawPlaceholder ops contentX contentY contentW contentH
-                | Error _ ->
+                | Browser.ResourceStore.ImageFailed _ ->
                     // A broken image (undecodable, unsupported format such as AVIF,
                     // failed download): the outline and the alt text, clipped to the box.
                     drawPlaceholder ops contentX contentY contentW contentH
@@ -2132,7 +2121,7 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
             let contentY = y + border.Top.Width + pad.Top
             let contentW = box.width - border.Left.Width - border.Right.Width - pad.Left - pad.Right
             let contentH = box.height - border.Top.Width - border.Bottom.Width - pad.Top - pad.Bottom
-            match Browser.PaintHost.canvasFrame box.nodeId with
+            match Browser.ResourceStore.canvasFrame box.nodeId with
             | Some fb -> ops.Add(DrawImage(contentX, contentY, contentW, contentH, fb))
             | None -> ()
 
@@ -2147,7 +2136,7 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
             let contentW = box.width - border.Left.Width - border.Right.Width - pad.Left - pad.Right
             let contentH = box.height - border.Top.Width - border.Bottom.Width - pad.Top - pad.Bottom
             let mutable drawn = false
-            match Browser.PaintHost.videoFrame box.nodeId with
+            match Browser.ResourceStore.videoFrame box.nodeId with
             | Some fb ->
                 ops.Add(DrawImageNearest(contentX, contentY, contentW, contentH, fb))
                 drawn <- true
@@ -2155,8 +2144,8 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
             if not drawn then
                 match box.attrs.TryFind "poster" with
                 | Some posterUrl when posterUrl <> "" ->
-                    match Browser.PaintHost.loadImage posterUrl with
-                    | Ok fb when fb.W > 0 && fb.H > 0 ->
+                    match Browser.ResourceStore.image posterUrl with
+                    | Browser.ResourceStore.ImageReady fb when fb.W > 0 && fb.H > 0 ->
                         let (w, h, px, py) =
                             objectFitRect (defaultArg style.ObjectFit Style.ObjContain) (float fb.W) (float fb.H) contentX contentY contentW contentH
                         ops.Add(DrawImage(px, py, w, h, fb))
@@ -2185,8 +2174,9 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
 
             match box.attrs.TryFind "src" with
             | Some url ->
-                match Browser.PaintHost.loadIframeDocument url with
-                | Ok iframeDoc ->
+                match Browser.ResourceStore.document url with
+                | Browser.ResourceStore.DocumentPending -> ()
+                | Browser.ResourceStore.DocumentReady iframeDoc ->
                     // Parse the iframe's CSS
                     let iframeStylesheet = iframeDoc.Sheet |> Option.defaultWith (fun () -> CssParser.parse iframeDoc.Css)
 
@@ -2212,7 +2202,7 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
                     // Restore clip
                     ops.Add(RestoreClip)
 
-                | Error err ->
+                | Browser.ResourceStore.DocumentFailed err ->
                     printfn "Iframe load failed: %s" err
                     ops.Add(SetFillColor (Color.rgb 240uy 240uy 240uy))
                     ops.Add(FillRect(x, y, box.width, box.height))

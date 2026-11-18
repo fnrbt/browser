@@ -23,6 +23,7 @@
     <Compile Include="FontCache.fs" />
     <Compile Include="ImageLoader.fs" />
     <Compile Include="IframeLoader.fs" />
+    <Compile Include="EngineResources.fs" />
     <Compile Include="RendererBackend.fs" />
     <Compile Include="BrowserServices.fs" />
     <Compile Include="WasmHost.fs" />

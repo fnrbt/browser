@@ -54,16 +54,18 @@ type Session(invoke: byte[] -> byte[]) =
     let media tag payload = call 9 (fun w -> w.Byte tag; payload w) readInt
 
     let query (bytes: byte[]) =
-        let resource =
-            if isNull bytes || bytes.Length = 0 then None
+        let tag, resource =
+            if isNull bytes || bytes.Length = 0 then 0, None
             else
                 let r = reader bytes
                 match r.Byte() with
-                | 2 | 7 | 8 | 9 -> Some(W.readString r)
-                | _ -> None
-        let logId = resource |> Option.map (fun url -> App.BrowserDomBridge.recordNetworkStart url "GET")
+                | 2 | 7 | 9 as tag -> tag, Some(W.readString r)
+                | tag -> tag, None
+        // An image resource (7) is polled until it completes: only its completion is a network record.
+        let logId = if tag = 7 then None else resource |> Option.map (fun url -> App.BrowserDomBridge.recordNetworkStart url "GET")
         let mutable status = 0
         let mutable bodySize = 0
+        let mutable completed = false
         try
             let result =
                 call 1 (fun w -> writeBytes w bytes) (fun r ->
@@ -73,8 +75,14 @@ type Session(invoke: byte[] -> byte[]) =
             let payload, body = result
             status <- if payload.Length > 0 && payload.[0] <> 2uy then 200 else 0
             bodySize <- body |> Option.map (List.sumBy (fun segment -> segment.Count)) |> Option.defaultValue 0
+            completed <- payload.Length > 0 && payload.[0] <> 12uy
             result
-        finally logId |> Option.iter (fun id -> App.BrowserDomBridge.recordNetworkComplete id status bodySize)
+        finally
+            logId |> Option.iter (fun id -> App.BrowserDomBridge.recordNetworkComplete id status bodySize)
+            match resource with
+            | Some url when tag = 7 && completed ->
+                App.BrowserDomBridge.recordNetworkComplete (App.BrowserDomBridge.recordNetworkStart url "GET") status bodySize
+            | _ -> ()
 
     let fetch id baseUrl (request: Browser.HttpFetch.HttpRequest) =
         let source = TaskCompletionSource<FetchResponse>()

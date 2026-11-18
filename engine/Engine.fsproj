@@ -29,6 +29,7 @@
     <Compile Include="Units.fs" />
     <Compile Include="Cascade.fs" />
     <Compile Include="ImageSource.fs" />
+    <Compile Include="ResourceStore.fs" />
     <Compile Include="PaintHost.fs" />
     <Compile Include="MathLayout.fs" />
     <Compile Include="TextLayout.fs" />
