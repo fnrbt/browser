@@ -46,6 +46,12 @@ let private parseInteractiveResult (path: string) : App.EngineMeasurement.RunRes
                   ChildManagedAllocatedBytes = integer sample "ChildManagedAllocatedBytes"
                   MinorCollections = integer sample "MinorCollections"
                   FullCollections = integer sample "FullCollections"
+                  Buckets =
+                      (property sample "Buckets").EnumerateArray()
+                      |> Seq.map (fun b ->
+                          ({ Name = text b "Name"; Ms = number b "Ms"; Count = integer b "Count"; Bytes = integer b "Bytes" }
+                           : App.EngineAttribution.Bucket))
+                      |> Seq.toArray
                   Checkpoint = checkpoint }
             item)
         |> Seq.toArray
@@ -159,6 +165,64 @@ let private interactiveCategory phase =
     elif phase.StartsWith("resource-", System.StringComparison.Ordinal) then "resource-ready-to-frame"
     else "input-to-frame"
 
+/// Attribution group of a bucket name (App.EngineAttribution prefixes); None = nested detail, not summed.
+let private attributionGroup (name: string) =
+    let starts (prefix: string) = name.StartsWith(prefix, System.StringComparison.Ordinal)
+    if starts "detail." then None
+    elif starts "worker." then Some "1 worker execution"
+    elif starts "native." then Some "2 native round trips"
+    elif starts "transport." then Some "3 transport"
+    elif starts "parent." || starts "coord." || starts "ui." || starts "harness." then Some "4 parent/UI"
+    elif starts "dotnet." then Some "5 .NET in-process engine"
+    else Some "6 other"
+
+let private attributionSummary (category: string -> string) (dotnet: App.EngineMeasurement.RunResult) (vm: App.EngineMeasurement.RunResult) =
+    let rows = System.Collections.Generic.List<string>()
+    let add format = Printf.ksprintf rows.Add format
+    let percentile (values: float array) rank =
+        if values.Length = 0 then 0.0
+        else
+            let values = Array.sort values
+            values.[int (System.Math.Ceiling(float values.Length * rank)) - 1]
+    let stats (values: float array) =
+        sprintf "%8.3f %8.3f %8.3f" (Array.average values) (percentile values 0.5) (percentile values 0.95)
+    let groups = [ "1 worker execution"; "2 native round trips"; "3 transport"; "4 parent/UI"; "5 .NET in-process engine"; "6 other" ]
+    let groupValues (samples: App.EngineMeasurement.Sample array) group =
+        samples |> Array.map (fun sample ->
+            sample.Buckets |> Array.sumBy (fun b -> if attributionGroup b.Name = Some group then b.Ms else 0.0))
+    let unaccounted (samples: App.EngineMeasurement.Sample array) =
+        samples |> Array.map (fun sample ->
+            sample.ElapsedMs - (sample.Buckets |> Array.sumBy (fun b -> if (attributionGroup b.Name).IsSome then b.Ms else 0.0)))
+    add ""
+    add "Cost attribution per phase category (ms per sample: mean / median / p95). Groups 1-6 plus 'unaccounted' sum to"
+    add "elapsed per sample; detail.* rows are nested inside another bucket and not summed. Bucket rows also show the mean"
+    add "count per sample and mean bytes per sample (payload+header for transport, request+response for native, worker-thread"
+    add "managed allocation for worker segments). Cross-process intervals use CLOCK_MONOTONIC Stopwatch timestamps."
+    let categories = dotnet.Samples |> Array.map (fun sample -> category sample.Phase) |> Array.distinct
+    for name in categories do
+        let pick (result: App.EngineMeasurement.RunResult) = result.Samples |> Array.filter (fun s -> category s.Phase = name)
+        let d, v = pick dotnet, pick vm
+        add ""
+        add "  %s (n=%d)                        .NET mean / median / p95        VM mean / median / p95" name d.Length
+        for group in groups do
+            let dv, vv = groupValues d group, groupValues v group
+            if Array.exists (fun x -> x <> 0.0) dv || Array.exists (fun x -> x <> 0.0) vv then
+                add "    %-28s %s    %s" group (stats dv) (stats vv)
+        add "    %-28s %s    %s" "unaccounted" (stats (unaccounted d)) (stats (unaccounted v))
+        add "    %-28s %s    %s" "elapsed" (stats (d |> Array.map (fun s -> s.ElapsedMs))) (stats (v |> Array.map (fun s -> s.ElapsedMs)))
+        for engine, samples in [ ".NET", d; "VM", v ] do
+            let names =
+                samples |> Array.collect (fun s -> s.Buckets |> Array.map (fun b -> b.Name)) |> Array.distinct
+                |> Array.sortBy (fun n -> (match attributionGroup n with Some g -> g | None -> "7 detail"), n)
+            if names.Length > 0 then
+                add "    %s buckets:                              mean   median      p95   count/sample  bytes/sample" engine
+                for bucket in names do
+                    let values = samples |> Array.map (fun s -> s.Buckets |> Array.sumBy (fun b -> if b.Name = bucket then b.Ms else 0.0))
+                    let count = samples |> Array.averageBy (fun s -> s.Buckets |> Array.sumBy (fun b -> if b.Name = bucket then float b.Count else 0.0))
+                    let bytes = samples |> Array.averageBy (fun s -> s.Buckets |> Array.sumBy (fun b -> if b.Name = bucket then float b.Bytes else 0.0))
+                    add "      %-40s %s %10.1f %13.0f" bucket (stats values) count bytes
+    rows |> Seq.toArray |> String.concat System.Environment.NewLine
+
 let private interactiveSummary (dotnet: App.EngineMeasurement.RunResult) (vm: App.EngineMeasurement.RunResult) =
     let rows = System.Collections.Generic.List<string>()
     let add format = Printf.ksprintf rows.Add format
@@ -198,6 +262,7 @@ let private interactiveSummary (dotnet: App.EngineMeasurement.RunResult) (vm: Ap
             add "    16.667 ms p95/max reference: .NET %s/%s, VM %s/%s"
                 (if d95 <= 16.667 then "within" else "over") (if dMax <= 16.667 then "within" else "over")
                 (if v95 <= 16.667 then "within" else "over") (if vMax <= 16.667 then "within" else "over")
+    rows.Add(attributionSummary interactiveCategory dotnet vm)
     rows |> Seq.toArray |> String.concat System.Environment.NewLine
 
 let private runInteractiveParent outputDir =

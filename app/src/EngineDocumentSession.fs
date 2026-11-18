@@ -7,6 +7,21 @@ open System.Threading.Tasks
 module P = App.EngineDocumentProtocol
 module W = Browser.VmWire
 
+/// Split one completed call into transport, worker and parent buckets (App.EngineAttribution).
+/// The parts sum to the call's span from send start to decoded result.
+let private attribute (call: App.EngineProcessSupervisor.CallTiming) (timing: P.Timing) decoded finished =
+    let acc = App.EngineAttribution.parent
+    if timing.Started <> 0L then
+        acc.Interval("transport.request", call.SendStart, timing.Received, int64 (call.RequestBytes + 40))
+        acc.Interval("transport.worker-handoff", timing.Received, timing.Started)
+        for b in timing.Buckets do acc.Add(b.Name, b.Ms, b.Count, b.Bytes)
+        acc.Interval("transport.response", timing.Encoded, call.Received, int64 (call.ResponseBytes + 40))
+    else
+        acc.Interval("transport.unsplit-call", call.SendStart, call.Received)
+    acc.Interval("transport.parent-wakeup", call.Received, call.Resumed)
+    acc.Interval("parent.decode-snapshot", call.Resumed, decoded)
+    acc.Interval("parent.decode-result", decoded, finished)
+
 type Session private (worker: App.EngineProcessSupervisor.Worker, broker: App.EngineNativeBroker.Session, available: Event<unit>) =
     let gate = obj()
     let commands = Queue<App.BrowserDomBridge.VmWindowCommand>()
@@ -21,6 +36,7 @@ type Session private (worker: App.EngineProcessSupervisor.Worker, broker: App.En
     let mutable closed = 0
     let mutable released = 0
     let mutable busy = 0
+    let mutable lastTiming = P.noTiming
     let release () =
         Interlocked.Exchange(&closed, 1) |> ignore
         if Interlocked.Exchange(&released, 1) = 0 then
@@ -37,6 +53,7 @@ type Session private (worker: App.EngineProcessSupervisor.Worker, broker: App.En
         appendBounded pendingNetwork snapshot.Network
     let apply allowClosing (bytes: byte[]) =
         let snapshot = P.decode bytes P.readSnapshot
+        lastTiming <- snapshot.Timing
         lock gate (fun () ->
             if Volatile.Read(&released) <> 0 || (not allowClosing && Volatile.Read(&closed) <> 0) then
                 raise (ObjectDisposedException("EngineDocumentSession"))
@@ -54,7 +71,13 @@ type Session private (worker: App.EngineProcessSupervisor.Worker, broker: App.En
         try
             try
                 let! bytes = worker.CallAsync(payload, CancellationToken.None)
-                return decode (apply false bytes)
+                let call = worker.LastCall
+                let snapshot = apply false bytes
+                let decoded = App.EngineAttribution.now ()
+                let value = decode snapshot
+                let finished = App.EngineAttribution.now ()
+                attribute call lastTiming decoded finished
+                return value
             with ex ->
                 release ()
                 return raise ex
@@ -128,7 +151,9 @@ type Session private (worker: App.EngineProcessSupervisor.Worker, broker: App.En
         let broker = new App.EngineNativeBroker.Session(inputs, onReady = (fun () -> available.Trigger()))
         let mutable brokerOwned = true
         try
+            let spawn = App.EngineAttribution.now ()
             let! worker = App.EngineProcessSupervisor.Worker.StartAsync((fun payload token -> broker.HandleAsync(payload, token)), TimeSpan.FromSeconds(30.0), TimeSpan.FromSeconds(30.0))
+            App.EngineAttribution.parent.Interval("parent.worker-start", spawn, App.EngineAttribution.now ())
             let session = new Session(worker, broker, available)
             brokerOwned <- false
             try
@@ -143,7 +168,10 @@ type Session private (worker: App.EngineProcessSupervisor.Worker, broker: App.En
                     | None -> W.writeBool w false
                     | Some clock -> W.writeBool w true; P.writeInt64 w clock.NowMs)
                 let! response = worker.CallAsync(request, CancellationToken.None)
+                let call = worker.LastCall
                 let snapshot = P.decode response P.readSnapshot
+                let decoded = App.EngineAttribution.now ()
+                attribute call snapshot.Timing decoded decoded
                 if snapshot.Result.Length <> 0 then invalidOp "Unexpected document open result"
                 session.ApplyOpen(snapshot)
                 return session

@@ -27,6 +27,7 @@
     <Compile Include="src/ControlServer.fs" />
     <!-- DOM batched-boundary command ring (P1) -->
     <Compile Include="src/DomCommandRing.fs" />
+    <Compile Include="src/EngineAttribution.fs" />
     <Compile Include="src/EngineProcessTransport.fs" />
     <Compile Include="src/EngineProcessSupervisor.fs" />
     <Compile Include="src/EngineVmInputs.fs" />

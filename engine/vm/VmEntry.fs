@@ -105,6 +105,11 @@ module private DocumentRuntime =
         finally Native.hostBufferRelease response |> ignore
 
     let failure r = readString r
+    /// A cost-attribution timestamp (app/src/EngineAttribution.fs). The host answers it locally
+    /// and it has no effect on the document; ids: 1 resources settled, 8 render
+    /// (layout) start, 2 laid out, 3 painted, 9 settle rounds done, 4 serialized; 5-6 input phases,
+    /// 7 entered.
+    let mark (id: int) = query (fun w -> w.Byte 200; w.Byte id) (fun r -> r.Byte () |> ignore)
     let textQuery tag url =
         query (fun w -> w.Byte tag; writeString w url) (fun r ->
             match r.Byte () with
@@ -372,10 +377,12 @@ module private DocumentRuntime =
 
     /// Layout (unless the previous one stands) and paint, reading only the document's store.
     let private render (doc: VmDocument.Document) invalidated width height scrollX scrollY =
+        mark 8
         let root =
             match doc.Layout with
             | Some previous when not invalidated && width = doc.ViewWidth && height = doc.ViewHeight && not doc.Root.subtreeDirty -> previous
             | _ -> VmDocument.layout doc width height
+        mark 2
         doc.Layout <- Some root
         doc.ViewWidth <- width; doc.ViewHeight <- height
         doc.ScrollX <- scrollX; doc.ScrollY <- scrollY
@@ -427,6 +434,7 @@ module private DocumentRuntime =
                 Paint.viewportPaintContext <- oldViewport
                 Paint.selectionTextNodes <- oldTextNodes
                 Paint.selectionTextOffsets <- oldTextOffsets
+        mark 3
         max width w, max height h, background, ops
 
     /// The number of times a frame is laid out and painted again when loads complete at once
@@ -440,6 +448,7 @@ module private DocumentRuntime =
         VmDocument.refreshResources doc
         install doc.Resources doc.Fonts
         let arrived = settle doc
+        mark 1
         let invalidated = doc.LastScale <> scale || doc.AwaitingResources || arrived
         if invalidated then doc.Cache <- Map.empty
         doc.LastScale <- scale
@@ -452,6 +461,7 @@ module private DocumentRuntime =
             rounds <- rounds + 1
         pending <- ResourceStore.hasPending doc.Resources
         doc.AwaitingResources <- pending
+        mark 9
         result
 
 module private DocumentJs =
@@ -736,7 +746,9 @@ module private DocumentJs =
             invoke doc "dispatchInput" arguments |> JsInterop.toBoolean
         prepareLayout doc
         VmDocument.layoutNode doc doc.Root |> ignore
+        DocumentRuntime.mark 5
         let result = VmDocument.inputWithEvents doc dispatch event
+        DocumentRuntime.mark 6
         microtaskCheckpoint doc
         result
 
@@ -754,6 +766,7 @@ module private DocumentJs =
 let documentMain (iterations: int) : int64 =
     let mutable result = 0
     for _ in 1 .. iterations do
+        DocumentRuntime.mark 7
         let mutable builder = Native.hostBuilderBegin ()
         if builder <= 0 then failwith "VM output buffer unavailable"
         let mutable output = DocumentRuntime.writer builder
@@ -803,6 +816,7 @@ let documentMain (iterations: int) : int64 =
                     Browser.VmWire.writeBool output
                         (not DocumentRuntime.pending && doc.ReadyState = "complete" && doc.PendingImages.IsEmpty)
                     Browser.VmWire.writeDrawOps output (fun pixels -> unbox<int> pixels) ops
+                    DocumentRuntime.mark 4
             | 3 ->
                 try
                     match Native.loadDocumentState<Browser.VmDocument.Document> () with

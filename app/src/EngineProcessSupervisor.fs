@@ -69,6 +69,11 @@ let private reap (process: Process) =
         with _ -> ()
     }
 
+/// Parent-side timestamps of the last completed call (App.EngineAttribution); calls are serial.
+[<Struct>]
+type CallTiming =
+    { SendStart: int64; SendEnd: int64; Received: int64; Resumed: int64; RequestBytes: int; ResponseBytes: int }
+
 type Worker private (process: Process, connection: Connection, nativeHandler: byte[] -> CancellationToken -> Task<byte[]>, operationTimeout: TimeSpan, tail: LogTail, stdoutDrain: Task, stderrDrain: Task) =
     let processId = process.Id
     let gate = obj()
@@ -81,6 +86,8 @@ type Worker private (process: Process, connection: Connection, nativeHandler: by
     let mutable lastNativeId = 0L
     let mutable activeNative = 0
     let mutable pending: (int64 * TaskCompletionSource<Message>) option = None
+    let mutable lastReceived = 0L
+    let mutable lastCall = Unchecked.defaultof<CallTiming>
 
     let finish (result: Result<unit, string>) =
         let won, waiter =
@@ -117,9 +124,11 @@ type Worker private (process: Process, connection: Connection, nativeHandler: by
         let work = task {
             try
                 try
+                    let handlerStart = App.EngineAttribution.now ()
                     let! kind, payload = task {
                         try
                             let! payload = nativeHandler message.Payload lifetime.Token
+                            App.EngineAttribution.parent.Interval("detail.native-parent.handler", handlerStart, App.EngineAttribution.now ())
                             if isNull payload then invalidOp "Native handler returned a null payload"
                             if payload.Length > MaxPayloadBytes then invalidOp "Native handler response exceeds transport limit"
                             return MessageKind.NativeResponse, payload
@@ -144,8 +153,10 @@ type Worker private (process: Process, connection: Connection, nativeHandler: by
                     match incoming with
                     | None -> raise (EndOfStreamException("Worker pipe closed"))
                     | Some message ->
+                        let received = App.EngineAttribution.now ()
                         match message.Kind with
                         | MessageKind.Response | MessageKind.Failure ->
+                            lastReceived <- received
                             let promise, stop =
                                 lock gate (fun () ->
                                     match pending with
@@ -164,7 +175,9 @@ type Worker private (process: Process, connection: Connection, nativeHandler: by
                                 lastNativeId <- message.RequestId
                                 activeNative <- activeNative + 1)
                             // Run user code away from the receive loop, including its synchronous prefix.
-                            Task.Run(Func<Task>(fun () -> sendNative message)) |> ignore
+                            Task.Run(Func<Task>(fun () ->
+                                App.EngineAttribution.parent.Interval("detail.native-parent.dispatch", received, App.EngineAttribution.now ())
+                                sendNative message)) |> ignore
                         | _ -> raise (InvalidDataException("Unexpected worker message kind"))
             with ex ->
                 if not lifetime.IsCancellationRequested then fail ex
@@ -191,8 +204,13 @@ type Worker private (process: Process, connection: Connection, nativeHandler: by
                     id, promise)
             try
                 try
+                    let sendStart = App.EngineAttribution.now ()
                     do! connection.SendAsync({ Kind = MessageKind.Request; RequestId = id; Payload = payload }, deadline.Token)
+                    let sendEnd = App.EngineAttribution.now ()
                     let! response = promise.Task.WaitAsync(deadline.Token)
+                    lastCall <- { SendStart = sendStart; SendEnd = sendEnd; Received = lastReceived
+                                  Resumed = App.EngineAttribution.now ()
+                                  RequestBytes = payload.Length; ResponseBytes = response.Payload.Length }
                     match response.Kind with
                     | MessageKind.Response -> return response.Payload
                     | _ -> return raise (IOException("Worker request failed: " + Encoding.UTF8.GetString(response.Payload)))
@@ -243,6 +261,7 @@ type Worker private (process: Process, connection: Connection, nativeHandler: by
             return responsePayload
         }
 
+    member _.LastCall = lastCall
     member _.Completion : Task<Result<unit, string>> = completion.Task
     member _.Diagnostics = tail.Text
     member _.ProcessId = processId
