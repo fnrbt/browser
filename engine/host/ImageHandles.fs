@@ -8,22 +8,16 @@ let ofFramebuffer (fb: Framebuffer) : DrawOp.ImageBitmap = { W = fb.W; H = fb.H;
 
 let framebufferOf (bitmap: DrawOp.ImageBitmap) : Framebuffer = bitmap.Pixels :?> Framebuffer
 
-/// Canvas framebuffers per node (set by the app before painting); paint reads them through
-/// PaintHost.canvasFrame.
-let mutable canvasFramebuffers: System.Collections.Generic.Dictionary<int, Framebuffer> option = None
-let setCanvasFramebuffers v = canvasFramebuffers <- v
-
-/// Video framebuffers per node (set by the app before painting): PaintHost.videoFrame.
-let mutable videoFramebuffers: System.Collections.Generic.Dictionary<int, Framebuffer> option = None
-let setVideoFramebuffers v = videoFramebuffers <- v
-
-let private frameOf (frames: System.Collections.Generic.Dictionary<int, Framebuffer> option) (node: int) =
+let private framesOf (frames: System.Collections.Generic.Dictionary<int, Framebuffer> option) =
     match frames with
-    | Some fbs ->
-        match fbs.TryGetValue node with
-        | true, fb -> Some (ofFramebuffer fb)
-        | _ -> None
-    | None -> None
+    | Some fbs -> [ for KeyValue(node, fb) in fbs -> node, ofFramebuffer fb ]
+    | None -> []
 
-let canvasFrame (node: int) = frameOf canvasFramebuffers node
-let videoFrame (node: int) = frameOf videoFramebuffers node
+/// The current canvas framebuffers per node, set by the app before painting: delivered into the
+/// engine's resource store as the canvases' current frames, which paint references.
+let setCanvasFramebuffers (frames: System.Collections.Generic.Dictionary<int, Framebuffer> option) =
+    Browser.ResourceStore.setCanvasFrames (Browser.ResourceStore.installed ()) (framesOf frames)
+
+/// The latest decoded video frames per node, set by the app before painting (as canvas frames).
+let setVideoFramebuffers (frames: System.Collections.Generic.Dictionary<int, Framebuffer> option) =
+    Browser.ResourceStore.setVideoFrames (Browser.ResourceStore.installed ()) (framesOf frames)

@@ -8,23 +8,7 @@ open Browser.DrawOp
 
 /// The text of the document's <style> elements, in order. A template's contents are inert: a
 /// <style> in a declarative shadow root styles that root only.
-let rec extractStyleText (node: Dom.Node) : string list =
-    match node with
-    | Dom.Text _ -> []
-    | Dom.Comment _ -> []
-    | Dom.Element (tag, _, _, children) ->
-        if tag = "style" then
-            let styleText =
-                children
-                |> List.choose (function
-                    | Dom.Text t -> Some t
-                    | _ -> None)
-                |> String.concat "\n"
-            [ styleText ]
-        elif tag = "template" then
-            []
-        else
-            children |> List.collect extractStyleText
+let extractStyleText (node: Dom.Node) : string list = Browser.ResourceStore.extractStyleText node
 
 /// The host the oracle gives both engines, so that they are compared and not their hosts: text
 /// measured by the built-in estimate (TextMetrics with no measurer), no shaped glyph runs (text is
@@ -41,14 +25,8 @@ let installOracleHost () =
               fun style text ->
                   Browser.TextMetrics.glyphsForStyle style text
                   |> Array.map (fun g -> { Browser.PaintHost.GlyphPosition.XOffset = g.XOffset; Advance = g.Advance; Cluster = g.Cluster })
-          ShapeForRendering = fun _ _ _ _ _ _ _ -> None
-          IsSvgUrl = fun _ -> false
-          LoadSvgContent = fun _ -> Error "oracle host: no SVG documents"
-          LoadImage = fun _ -> Error "oracle host: no images"
-          GetImageSizeForLayout = fun _ -> None
-          LoadIframeDocument = fun _ -> Error "oracle host: no iframes"
-          CanvasFrame = fun _ -> None
-          VideoFrame = fun _ -> None }
+          ShapeForRendering = fun _ _ _ _ _ _ _ -> None }
+    Browser.ResourceStore.install (Browser.ResourceStore.offline "oracle host: no resources")
 
 /// HTML to display list: parse, the user-agent sheet, `linkedCss` (the text of the document's
 /// linked stylesheets, which the host fetched), the <style> sheets, cascade and layout at the

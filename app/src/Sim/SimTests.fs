@@ -955,30 +955,34 @@ let private testResponsiveSelection () =
         let t = Browser.ImageSource.isSupportedImageType "image/webp; q=1" && not (Browser.ImageSource.isSupportedImageType "image/avif")
         (v1 = 300.0 && v2 = 640.0 && v3 = 608.0 && v4 = 200.0 && t), sprintf "%f %f %f %f %b" v1 v2 v3 v4 t)
 
+/// A resource store in which the host has delivered decoded images of these sizes, for `f`.
+let private withDeliveredImages (sizes: (string * int * int) list) (f: unit -> 'T) : 'T =
+    let saved = Browser.ResourceStore.installed ()
+    let store = Browser.ResourceStore.create ()
+    for url, w, h in sizes do
+        Browser.ResourceStore.deliverImage store url (Browser.ResourceStore.Decoded { W = w; H = h; Pixels = null })
+    Browser.ResourceStore.install store
+    try f () finally Browser.ResourceStore.install saved
+
 let private testResponsiveLayout () =
     test "layout: x-descriptor image has intrinsic size natural / density" (fun () ->
-        let saved = Browser.IncrementalLayout.imageSizeLookup
-        try
-            Browser.IncrementalLayout.imageSizeLookup <- Some (fun url -> if url = "b.png" then Some (200, 100) else None)
-            let dom = Browser.HtmlParser.parse """<html><body><img src="a.png" srcset="a.png 1x, b.png 2x"></body></html>"""
-            let root = Browser.MutableDom.fromDomNode (Browser.MutableDom.createFactory()) dom
-            let stats = Browser.IncrementalLayout.createStats()
-            Browser.ImageSource.setDevicePixelRatio 2.0
-            let (box, _) =
-                Browser.IncrementalLayout.layoutRoot root 1024.0 768.0 (Browser.CssParser.parse "") Browser.Units.Context.defaults Map.empty stats
-            let rec find (b: Browser.IncrementalLayout.MLayoutBox) =
-                if b.tag = "img" then Some b else b.children |> List.tryPick find
-            match find box with
-            | Some img -> (Map.tryFind "src" img.attrs = Some "b.png" && img.width = 100.0), sprintf "width=%f" img.width
-            | None -> false, "no img box"
-        finally
-            Browser.ImageSource.setDevicePixelRatio 1.0
-            Browser.IncrementalLayout.imageSizeLookup <- saved)
+        withDeliveredImages [ "b.png", 200, 100 ] (fun () ->
+            try
+                let dom = Browser.HtmlParser.parse """<html><body><img src="a.png" srcset="a.png 1x, b.png 2x"></body></html>"""
+                let root = Browser.MutableDom.fromDomNode (Browser.MutableDom.createFactory()) dom
+                let stats = Browser.IncrementalLayout.createStats()
+                Browser.ImageSource.setDevicePixelRatio 2.0
+                let (box, _) =
+                    Browser.IncrementalLayout.layoutRoot root 1024.0 768.0 (Browser.CssParser.parse "") Browser.Units.Context.defaults Map.empty stats
+                let rec find (b: Browser.IncrementalLayout.MLayoutBox) =
+                    if b.tag = "img" then Some b else b.children |> List.tryPick find
+                match find box with
+                | Some img -> (Map.tryFind "src" img.attrs = Some "b.png" && img.width = 100.0), sprintf "width=%f" img.width
+                | None -> false, "no img box"
+            finally
+                Browser.ImageSource.setDevicePixelRatio 1.0))
     test "layout: <picture> intrinsic size follows the selected source" (fun () ->
-        let saved = Browser.IncrementalLayout.imageSizeLookup
-        try
-            Browser.IncrementalLayout.imageSizeLookup <-
-                Some (fun url -> if url = "a.webp" then Some (120, 60) elif url = "a.jpg" then Some (40, 20) elif url = "a.avif" then Some (999, 999) else None)
+        withDeliveredImages [ "a.webp", 120, 60; "a.jpg", 40, 20; "a.avif", 999, 999 ] (fun () ->
             let html = """<html><body><picture><source type="image/avif" srcset="a.avif"><source type="image/webp" srcset="a.webp"><img src="a.jpg"></picture></body></html>"""
             let dom = Browser.HtmlParser.parse html
             let factory = Browser.MutableDom.createFactory()
@@ -992,9 +996,7 @@ let private testResponsiveLayout () =
             | Some img ->
                 let src = Map.tryFind "src" img.attrs
                 (src = Some "a.webp" && img.width = 120.0), sprintf "src=%A width=%f" src img.width
-            | None -> false, "no img box"
-        finally
-            Browser.IncrementalLayout.imageSizeLookup <- saved)
+            | None -> false, "no img box"))
 
 let private testRelativeImageUrl () =
     test "Relative image URLs resolved in DOM" (fun () ->
@@ -2156,10 +2158,12 @@ let private testBrokenImageAltAndPictureFallbackPaint () =
             Browser.Interactive.clearRegistry()
             Browser.Interactive.registerNode mutableRoot
             let stats = Browser.IncrementalLayout.createStats()
-            let (layoutBox, _) =
-                Browser.IncrementalLayout.layoutIncremental
-                    mutableRoot 400.0 Map.empty stylesheet Browser.Units.Context.defaults Map.empty stats None None None [] [] [] []
-            let ops = Browser.Paint.paint layoutBox
+            let ops =
+                Browser.EngineResources.renderSettled (fun () ->
+                    let (layoutBox, _) =
+                        Browser.IncrementalLayout.layoutIncremental
+                            mutableRoot 400.0 Map.empty stylesheet Browser.Units.Context.defaults Map.empty stats None None None [] [] [] []
+                    Browser.Paint.paint layoutBox)
             let altPainted =
                 ops |> List.exists (function
                     | Browser.DrawOp.FillText (text, _, _) -> text.Contains "kimono"
@@ -2216,10 +2220,12 @@ let private testBackgroundMixedUrlGradientLayerOrder () =
                 Browser.Interactive.clearRegistry()
                 Browser.Interactive.registerNode mutableRoot
                 let stats = Browser.IncrementalLayout.createStats()
-                let (layoutBox, _) =
-                    Browser.IncrementalLayout.layoutIncremental
-                        mutableRoot 80.0 Map.empty stylesheet Browser.Units.Context.defaults Map.empty stats None None None [] [] [] []
-                let ops = Browser.Paint.paint layoutBox
+                let ops =
+                    Browser.EngineResources.renderSettled (fun () ->
+                        let (layoutBox, _) =
+                            Browser.IncrementalLayout.layoutIncremental
+                                mutableRoot 80.0 Map.empty stylesheet Browser.Units.Context.defaults Map.empty stats None None None [] [] [] []
+                        Browser.Paint.paint layoutBox)
                 ops
                 |> List.choose (function
                     | Browser.DrawOp.DrawImage _ -> Some "url"
@@ -2365,10 +2371,11 @@ let private testBackgroundAttachmentFixedUsesViewport () =
                     let styleCss = Browser.ResourceDomService.extractStyleText dom |> String.concat "\n"
                     let stylesheet = Browser.CssParser.parse (Browser.UserAgentCss.css + "\n" + styleCss)
                     let stats = Browser.IncrementalLayout.createStats()
-                    let (layoutBox, _) =
-                        Browser.IncrementalLayout.layoutIncremental
-                            mutableRoot 120.0 Map.empty stylesheet Browser.Units.Context.defaults Map.empty stats None None None [] [] [] []
-                    Browser.Paint.paint layoutBox
+                    Browser.EngineResources.renderSettled (fun () ->
+                        let (layoutBox, _) =
+                            Browser.IncrementalLayout.layoutIncremental
+                                mutableRoot 120.0 Map.empty stylesheet Browser.Units.Context.defaults Map.empty stats None None None [] [] [] []
+                        Browser.Paint.paint layoutBox)
                 let imageRects =
                     ops
                     |> List.choose (function
@@ -4641,10 +4648,11 @@ let private layoutFor (html: string) (width: float) =
     let stats = Browser.IncrementalLayout.createStats()
     let indexed = Browser.Cascade.indexStylesheet stylesheet
     let styleCache = Browser.Cascade.createStyleCache ()
-    let (layoutBox, _) =
-        Browser.IncrementalLayout.layoutIncremental
-            mutableRoot width Map.empty stylesheet ctx Map.empty stats None (Some indexed) (Some styleCache) [] [] [] []
-    layoutBox
+    Browser.EngineResources.renderSettled (fun () ->
+        let (layoutBox, _) =
+            Browser.IncrementalLayout.layoutIncremental
+                mutableRoot width Map.empty stylesheet ctx Map.empty stats None (Some indexed) (Some styleCache) [] [] [] []
+        layoutBox)
 
 let private testFlexGridItemsBlockifyDisplay () =
     test "flex/grid items blockify inline outer display" (fun () ->
@@ -5780,17 +5788,22 @@ let private testGridItemsInDisplayContentsFitTheirCells () =
 let private testImgTakesItsNaturalWidth () =
     test "img with no width takes its natural width (or height x natural ratio), not 300px" (fun () ->
         // docs.python.org: <img src="py.svg"> of a 16x16 SVG was drawn 300px wide.
-        Browser.ImageLoader.syncMode |> ignore   // reading a value loads the module, which wires the size lookup up
-        let svg = "data:image/svg+xml,%3Csvg%20xmlns%3D%27http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%27%20width%3D%2716%27%20height%3D%2724%27%3E%3C%2Fsvg%3E"
-        let html =
-            sprintf """<html><head><style>body { margin: 0; }</style></head><body>
-            <img id="n" src="%s"><img id="h" src="%s" style="height: 48px"><img id="a" src="%s" width="40"></body></html>""" svg svg svg
-        let root = layoutFor html 800.0
-        let rec find (id: string) (b: Browser.IncrementalLayout.MLayoutBox) : Browser.IncrementalLayout.MLayoutBox option =
-            if b.attrs.TryFind "id" = Some id then Some b else b.children |> List.tryPick (find id)
-        let size id = find id root |> Option.map (fun b -> (b.width, b.height)) |> Option.defaultValue (-1.0, -1.0)
-        (size "n" = (16.0, 24.0) && size "h" = (32.0, 48.0) && size "a" = (40.0, 60.0)),
-        sprintf "natural=%A height-given=%A width-attr=%A" (size "n") (size "h") (size "a")
+        // The host loads what layout asks for synchronously here: its completion arrives before
+        // the second layout (EngineResources.renderSettled in layoutFor).
+        let oldSyncMode = Browser.ImageLoader.syncMode
+        Browser.ImageLoader.syncMode <- true
+        try
+            let svg = "data:image/svg+xml,%3Csvg%20xmlns%3D%27http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%27%20width%3D%2716%27%20height%3D%2724%27%3E%3C%2Fsvg%3E"
+            let html =
+                sprintf """<html><head><style>body { margin: 0; }</style></head><body>
+                <img id="n" src="%s"><img id="h" src="%s" style="height: 48px"><img id="a" src="%s" width="40"></body></html>""" svg svg svg
+            let root = layoutFor html 800.0
+            let rec find (id: string) (b: Browser.IncrementalLayout.MLayoutBox) : Browser.IncrementalLayout.MLayoutBox option =
+                if b.attrs.TryFind "id" = Some id then Some b else b.children |> List.tryPick (find id)
+            let size id = find id root |> Option.map (fun b -> (b.width, b.height)) |> Option.defaultValue (-1.0, -1.0)
+            (size "n" = (16.0, 24.0) && size "h" = (32.0, 48.0) && size "a" = (40.0, 60.0)),
+            sprintf "natural=%A height-given=%A width-attr=%A" (size "n") (size "h") (size "a")
+        finally Browser.ImageLoader.syncMode <- oldSyncMode
     )
 
 let private testGridPlacementSpanOnTheEndSide () =
@@ -7226,10 +7239,12 @@ let private paintOpsFor (html: string) (width: float) =
     Browser.Interactive.registerNode mutableRoot
     let ctx = Browser.Units.Context.defaults
     let stats = Browser.IncrementalLayout.createStats()
-    let (layoutBox, _) =
-        Browser.IncrementalLayout.layoutIncremental
-            mutableRoot width Map.empty stylesheet ctx Map.empty stats None None None [] [] [] []
-    let ops = Browser.Paint.paint layoutBox
+    let ops, layoutBox =
+        Browser.EngineResources.renderSettled (fun () ->
+            let (layoutBox, _) =
+                Browser.IncrementalLayout.layoutIncremental
+                    mutableRoot width Map.empty stylesheet ctx Map.empty stats None None None [] [] [] []
+            Browser.Paint.paint layoutBox, layoutBox)
     (ops, layoutBox, mutableRoot)
 
 let private emittedText (ops: Browser.DrawOp.DrawOp list) =
@@ -7767,36 +7782,40 @@ let private testBorderImageSvgSourcePaintsSlices () =
     test "border-image SVG source emits clipped slice regions" (fun () ->
         let svgPath = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "browser-border-image-30x30.svg")
         System.IO.File.WriteAllText(svgPath, """<svg xmlns="http://www.w3.org/2000/svg" width="30" height="30"><rect width="30" height="30" fill="red"/></svg>""")
-        let html =
-            sprintf """<html><head><style>
-                body { margin: 0; }
-                #target {
-                    width: 100px; height: 50px;
-                    border: 10px solid transparent;
-                    border-image-source: url("%s");
-                    border-image-slice: 10 fill;
-                }
-            </style></head><body><div id="target"></div></body></html>""" svgPath
-        let (ops, _, _) = paintOpsFor html 160.0
-        let clips =
-            ops
-            |> List.choose (function
-                | Browser.DrawOp.SaveClip(x, y, w, h) -> Some (x, y, w, h)
-                | _ -> None)
-        let fillRects =
-            ops
-            |> List.choose (function
-                | Browser.DrawOp.FillRect(x, y, w, h) -> Some (x, y, w, h)
-                | _ -> None)
-        let nearly a b = abs (a - b) < 0.001
-        let topLeftClipOk =
-            clips |> List.exists (fun (x, y, w, h) ->
-                nearly x 0.0 && nearly y 0.0 && nearly w 10.0 && nearly h 10.0)
-        let centerClipOk =
-            clips |> List.exists (fun (x, y, w, h) ->
-                nearly x 10.0 && nearly y 10.0 && nearly w 100.0 && nearly h 50.0)
-        clips.Length >= 9 && topLeftClipOk && centerClipOk && not fillRects.IsEmpty,
-        sprintf "clips=%A fillRects=%A" clips fillRects
+        let oldSyncMode = Browser.ImageLoader.syncMode
+        Browser.ImageLoader.syncMode <- true
+        try
+            let html =
+                sprintf """<html><head><style>
+                    body { margin: 0; }
+                    #target {
+                        width: 100px; height: 50px;
+                        border: 10px solid transparent;
+                        border-image-source: url("%s");
+                        border-image-slice: 10 fill;
+                    }
+                </style></head><body><div id="target"></div></body></html>""" svgPath
+            let (ops, _, _) = paintOpsFor html 160.0
+            let clips =
+                ops
+                |> List.choose (function
+                    | Browser.DrawOp.SaveClip(x, y, w, h) -> Some (x, y, w, h)
+                    | _ -> None)
+            let fillRects =
+                ops
+                |> List.choose (function
+                    | Browser.DrawOp.FillRect(x, y, w, h) -> Some (x, y, w, h)
+                    | _ -> None)
+            let nearly a b = abs (a - b) < 0.001
+            let topLeftClipOk =
+                clips |> List.exists (fun (x, y, w, h) ->
+                    nearly x 0.0 && nearly y 0.0 && nearly w 10.0 && nearly h 10.0)
+            let centerClipOk =
+                clips |> List.exists (fun (x, y, w, h) ->
+                    nearly x 10.0 && nearly y 10.0 && nearly w 100.0 && nearly h 50.0)
+            clips.Length >= 9 && topLeftClipOk && centerClipOk && not fillRects.IsEmpty,
+            sprintf "clips=%A fillRects=%A" clips fillRects
+        finally Browser.ImageLoader.syncMode <- oldSyncMode
     )
 
 let private testOrderedListPresentationalHints () =

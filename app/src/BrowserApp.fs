@@ -1427,6 +1427,7 @@ let private loadDocumentContentWithFetch (state: BrowserState) (tab: TabState) (
                 tab.ContentDirty <- false
                 if isActiveTab state tab then state.Chrome.IsLoading.Value <- false
                 eprintfn "[engine-vm] %s: %s" baseUrl ex.Message
+                if Environment.GetEnvironmentVariable("BROWSER_VM_TRACE") = "1" then eprintfn "[engine-vm] %O" ex
                 state.WakeDriver()
         let owner =
             new App.EngineDocumentCoordinator.Coordinator(start, (fun () -> state.WakeDriver()),
@@ -1556,8 +1557,9 @@ let private canvasBackgroundImageOps (root: Browser.IncrementalLayout.MLayoutBox
         match findCanvasBackgroundImage r with
         | None -> []
         | Some url ->
-            match Browser.ImageLoader.loadImage url with
-            | Ok fb ->
+            match Browser.ResourceStore.image url with
+            | Browser.ResourceStore.ImageReady bitmap ->
+                let fb = Browser.ImageHandles.framebufferOf bitmap
                 // background-size: cover semantics — scale to fill while
                 // preserving aspect ratio; centred.
                 let imgW = float fb.W
@@ -1574,7 +1576,7 @@ let private canvasBackgroundImageOps (root: Browser.IncrementalLayout.MLayoutBox
                     let dstRect = mkRect dx dy dw dh
                     [ DrawImage(fb, srcRect, dstRect, true) ]
                 else []
-            | Error _ -> []
+            | _ -> []
 
 /// Apply sticky positioning fixup: adjust sticky elements based on scroll offset.
 /// Sticky elements stick to the viewport edge (scroll + top/bottom) but are
@@ -1743,6 +1745,8 @@ let private paintExistingLayout (state: BrowserState) (height: int) =
             tab.LastFixedBackgroundScrollX <- tab.ContentScrollX.Peek()
             tab.LastFixedBackgroundScrollY <- tab.ContentScrollY.Peek()
             logStage "translate"
+            // A repaint keeps the layout: what arrives is laid out by the next full update.
+            if Browser.EngineResources.settle () then tab.ContentDirty <- true
         with ex ->
             eprintfn "HTML repaint error: %O" ex
             if measurementInputs.IsSome then reraise()
@@ -1831,77 +1835,81 @@ let private updateContent (state: BrowserState) (width: int) (height: int) =
                 match sw with
                 | Some sw -> eprintfn "[browse-timing] updateContent.%s=%dms" stage sw.ElapsedMilliseconds
                 | None -> ()
-            let ctx = { Browser.StyleService.defaultsContext with QuirksMode = tab.QuirksMode }
-            let stats = Browser.LayoutService.createStats()
-            let layoutWidth = float width / state.ZoomLevel
-            Browser.ImageSource.setDevicePixelRatio state.ZoomLevel
-            let now = animationNow()
+            // Layout and paint read only the engine's resource store: completions that arrived are
+            // delivered first, and the frame is rendered again while loads complete at once.
+            let renderOnce () =
+                let ctx = { Browser.StyleService.defaultsContext with QuirksMode = tab.QuirksMode }
+                let stats = Browser.LayoutService.createStats()
+                let layoutWidth = float width / state.ZoomLevel
+                Browser.ImageSource.setDevicePixelRatio state.ZoomLevel
+                let now = animationNow()
 
-            // Pre-layout: compute overrides from already-active animations/transitions
-            // so that layout-affecting properties (width, height, margin, padding) take effect
-            let preScrollCtx =
-                Browser.TransitionService.scrollCtx
-                    (tab.ContentScrollY.Peek()) tab.ContentHeight (float height)
-                    (tab.ContentScrollX.Peek()) layoutWidth layoutWidth
-            let preOverrides = Browser.TransitionService.buildStyleOverridesWithScroll tab.ActiveAnimations tab.ActiveTransitions now preScrollCtx
-            Browser.LayoutService.setAnimStyleOverrides preOverrides
+                // Pre-layout: compute overrides from already-active animations/transitions
+                // so that layout-affecting properties (width, height, margin, padding) take effect
+                let preScrollCtx =
+                    Browser.TransitionService.scrollCtx
+                        (tab.ContentScrollY.Peek()) tab.ContentHeight (float height)
+                        (tab.ContentScrollX.Peek()) layoutWidth layoutWidth
+                let preOverrides = Browser.TransitionService.buildStyleOverridesWithScroll tab.ActiveAnimations tab.ActiveTransitions now preScrollCtx
+                Browser.LayoutService.setAnimStyleOverrides preOverrides
 
-            // Thin-DOM: apply any pending command-ring mutations before layout
-            // reads the tree (cheap two-word gate when idle).
-            Browser.DomCommandRing.flushIfPending ()
+                // Thin-DOM: apply any pending command-ring mutations before layout
+                // reads the tree (cheap two-word gate when idle).
+                Browser.DomCommandRing.flushIfPending ()
 
-            let (layoutBox, newCache, _, _) =
-                Browser.LayoutService.layoutRootOptimized
-                    domRoot layoutWidth (float height) tab.Stylesheet ctx tab.LayoutCache stats
-            logStage "layout"
-            tab.LayoutRoot <- Some layoutBox
-            tab.LayoutCache <- newCache
-            tab.ContentHeight <- layoutBox.height
+                let (layoutBox, newCache, _, _) =
+                    Browser.LayoutService.layoutRootOptimized
+                        domRoot layoutWidth (float height) tab.Stylesheet ctx tab.LayoutCache stats
+                logStage "layout"
+                tab.LayoutRoot <- Some layoutBox
+                tab.LayoutCache <- newCache
+                tab.ContentHeight <- layoutBox.height
 
-            // Update layout context for getBoundingClientRect / offset dimensions
-            let handles = tab.PageJsBridge |> Option.map (fun b -> b.Handles)
-            BrowserDomBridge.setLayoutContext (Some layoutBox) handles
-            BrowserDomBridge.setStyleContext tab.Stylesheet tab.DomRoot
+                // Update layout context for getBoundingClientRect / offset dimensions
+                let handles = tab.PageJsBridge |> Option.map (fun b -> b.Handles)
+                BrowserDomBridge.setLayoutContext (Some layoutBox) handles
+                BrowserDomBridge.setStyleContext tab.Stylesheet tab.DomRoot
 
-            // Post-layout: detect new animations/transitions, recompute overrides for paint
-            tab.LayoutBoxMap <- buildLayoutBoxMap layoutBox Map.empty
-            logStage "layoutBoxMap"
-            tab.KeyframeMap <- Browser.StyleService.extractKeyframes tab.Stylesheet
-            // Detect transitions from pending snapshot (hover/DOM changes)
-            match tab.PendingTransitionSnapshot with
-            | Some prevStyles ->
-                detectTransitions prevStyles tab.LayoutBoxMap tab.ActiveTransitions now
-                tab.PendingTransitionSnapshot <- None
-            | None -> ()
-            scanAnimations tab.LayoutBoxMap tab.ActiveAnimations tab.KeyframeMap tab.LayoutCache now
-            logStage "animations"
-            let scrollCtx =
-                Browser.TransitionService.scrollCtx
-                    (tab.ContentScrollY.Peek()) layoutBox.height (float height)
-                    (tab.ContentScrollX.Peek()) layoutWidth layoutWidth
-            let overrides = Browser.TransitionService.buildStyleOverridesWithScroll tab.ActiveAnimations tab.ActiveTransitions now scrollCtx
-            Browser.RenderService.setStyleOverrides overrides
+                // Post-layout: detect new animations/transitions, recompute overrides for paint
+                tab.LayoutBoxMap <- buildLayoutBoxMap layoutBox Map.empty
+                logStage "layoutBoxMap"
+                tab.KeyframeMap <- Browser.StyleService.extractKeyframes tab.Stylesheet
+                // Detect transitions from pending snapshot (hover/DOM changes)
+                match tab.PendingTransitionSnapshot with
+                | Some prevStyles ->
+                    detectTransitions prevStyles tab.LayoutBoxMap tab.ActiveTransitions now
+                    tab.PendingTransitionSnapshot <- None
+                | None -> ()
+                scanAnimations tab.LayoutBoxMap tab.ActiveAnimations tab.KeyframeMap tab.LayoutCache now
+                logStage "animations"
+                let scrollCtx =
+                    Browser.TransitionService.scrollCtx
+                        (tab.ContentScrollY.Peek()) layoutBox.height (float height)
+                        (tab.ContentScrollX.Peek()) layoutWidth layoutWidth
+                let overrides = Browser.TransitionService.buildStyleOverridesWithScroll tab.ActiveAnimations tab.ActiveTransitions now scrollCtx
+                Browser.RenderService.setStyleOverrides overrides
 
-            // Detect and apply sticky positioning fixup
-            tab.HasStickyElements <- hasStickyDescendant layoutBox
-            tab.HasFixedBackgrounds <- hasFixedBackgroundDescendant layoutBox
-            let scrollY = tab.ContentScrollY.Peek()
-            let viewportH = float height
-            let paintBox =
-                if tab.HasStickyElements then
-                    tab.LastStickyScrollY <- scrollY
-                    applyStickyFixup scrollY viewportH layoutBox
-                else layoutBox
+                // Detect and apply sticky positioning fixup
+                tab.HasStickyElements <- hasStickyDescendant layoutBox
+                tab.HasFixedBackgrounds <- hasFixedBackgroundDescendant layoutBox
+                let scrollY = tab.ContentScrollY.Peek()
+                let viewportH = float height
+                let paintBox =
+                    if tab.HasStickyElements then
+                        tab.LastStickyScrollY <- scrollY
+                        applyStickyFixup scrollY viewportH layoutBox
+                    else layoutBox
 
-            Browser.SelectionService.setDomRoot domRoot
-            updatePaintInputs state tab height
-            let ops = Browser.RenderService.paint paintBox
-            if measurementInputs.IsSome then measurementOps <- Some ops
-            logStage "paint"
-            tab.ContentCmds <- Browser.RenderService.translate ops
-            tab.LastFixedBackgroundScrollX <- tab.ContentScrollX.Peek()
-            tab.LastFixedBackgroundScrollY <- tab.ContentScrollY.Peek()
-            logStage "translate"
+                Browser.SelectionService.setDomRoot domRoot
+                updatePaintInputs state tab height
+                let ops = Browser.RenderService.paint paintBox
+                if measurementInputs.IsSome then measurementOps <- Some ops
+                logStage "paint"
+                tab.ContentCmds <- Browser.RenderService.translate ops
+                tab.LastFixedBackgroundScrollX <- tab.ContentScrollX.Peek()
+                tab.LastFixedBackgroundScrollY <- tab.ContentScrollY.Peek()
+                logStage "translate"
+            Browser.EngineResources.renderSettled renderOnce
         with ex ->
             eprintfn "HTML render error: %O" ex
             if measurementInputs.IsSome then reraise()
@@ -4792,11 +4800,13 @@ let run (argv: string array) =
     | None -> ()
 
     // Start persistent image decoder worker
-    try Platform.ImageDecode.init (fun () ->
-            state.DriverCompletions.Enqueue(fun () ->
-                let tab = getActiveTab state
-                if tab.VmDocument.IsNone then tab.ContentDirty <- true)
-            window.RequestRedraw())
+    let resourceReady () =
+        state.DriverCompletions.Enqueue(fun () ->
+            let tab = getActiveTab state
+            if tab.VmDocument.IsNone then tab.ContentDirty <- true)
+        window.RequestRedraw()
+    Browser.ImageLoader.onResourceReady <- resourceReady
+    try Platform.ImageDecode.init resourceReady
     with ex -> eprintfn "[image-decode] init failed: %s (image decode disabled)" ex.Message
 
     // Video sessions repaint through this callback once a decoder delivers frames (there is none yet).
