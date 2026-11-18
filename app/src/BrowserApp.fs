@@ -174,6 +174,9 @@ type TabState = {
     mutable VmGeneration: int64
     mutable VmFramePending: bool
     mutable VmFrameReady: bool
+    /// The last committed VM frame was ready and no VM operation has been queued since: the
+    /// document's layout is the one of `VmView`, so an input needs no frame before it.
+    mutable VmFrameCurrent: bool
     mutable VmPumpPending: bool
     mutable VmWakeAt: int64
     mutable VmWakeTimer: System.Threading.Timer option
@@ -223,6 +226,7 @@ let private createTabState () : TabState = {
     VmGeneration = 0L
     VmFramePending = false
     VmFrameReady = false
+    VmFrameCurrent = false
     VmPumpPending = false
     VmWakeAt = Int64.MaxValue
     VmWakeTimer = None
@@ -267,6 +271,7 @@ let private createTabState () : TabState = {
 
 let private closeVmTab (tab: TabState) =
     tab.VmGeneration <- tab.VmGeneration + 1L
+    tab.VmFrameCurrent <- false
     tab.ContentCmds <- []
     tab.VmWakeTimer |> Option.iter (fun timer -> timer.Dispose())
     tab.VmWakeTimer <- None
@@ -701,6 +706,7 @@ let private isActiveTab (state: BrowserState) (tab: TabState) =
 
 let private navigateVmJavascript (state: BrowserState) (tab: TabState) url =
     let generation = tab.VmGeneration
+    tab.VmFrameCurrent <- false
     tab.VmDocument |> Option.iter (fun owner ->
         owner.Enqueue((fun session -> task {
                           do! session.NavigateJavascriptAsync url
@@ -1273,6 +1279,7 @@ let private loadDocumentContentWithFetch (state: BrowserState) (tab: TabState) (
     if not App.EngineVm.isRequested then loadContent state baseUrl html
     else
         tab.VmGeneration <- tab.VmGeneration + 1L
+        tab.VmFrameCurrent <- false
         let generation = tab.VmGeneration
         // Drop translated image references before releasing their native owner.
         tab.ContentCmds <- []
@@ -1292,6 +1299,7 @@ let private loadDocumentContentWithFetch (state: BrowserState) (tab: TabState) (
         tab.VmView <- None
         tab.VmFramePending <- false
         tab.VmFrameReady <- false
+        tab.VmFrameCurrent <- false
         tab.VmPumpPending <- false
         tab.VmWakeAt <- Int64.MaxValue
         tab.DomRoot <- None
@@ -1714,6 +1722,7 @@ let private commitVmFrame (state: BrowserState) (tab: TabState) generation
                               B = frame.Background.B; A = frame.Background.A }
         tab.VmTitle <- frame.Title
         tab.VmFrameReady <- frame.Ready
+        tab.VmFrameCurrent <- frame.Ready
         if not frame.Ready then tab.ContentDirty <- true
         vmSession tab |> Option.iter (processVmWindowCommands state tab)
         state.WakeDriver()
@@ -1905,6 +1914,7 @@ let private pumpVmTabAsync (state: BrowserState) (tab: TabState) : System.Thread
     | None -> System.Threading.Tasks.Task.CompletedTask
     | Some owner ->
         let generation = tab.VmGeneration
+        tab.VmFrameCurrent <- false
         owner.Enqueue((fun session -> task {
             do! session.PumpAsync()
             return ()
@@ -1957,6 +1967,7 @@ let private advanceVmClockAsync (state: BrowserState) (timeMs: int64) : System.T
     | None -> System.Threading.Tasks.Task.CompletedTask
     | Some owner ->
         let generation = tab.VmGeneration
+        tab.VmFrameCurrent <- false
         owner.Enqueue((fun session -> task {
             do! session.AdvanceClockAsync(timeMs)
             return ()
@@ -2260,8 +2271,14 @@ let private sendVmInputWith (state: BrowserState) (tab: TabState) (input: Browse
         let width = state.Width
         let height = vmViewportHeight state
         let view = width, height, zoom, tab.ContentScrollX.Peek(), tab.ContentScrollY.Peek()
+        // The input needs the document laid out for this view. When the last frame was ready at
+        // this view and nothing has run in the document since (no operation queued or running),
+        // that layout stands: no frame before the input.
+        let frameCurrent = tab.VmFrameCurrent && tab.VmView = Some view && not owner.IsBusy
+        tab.VmFrameCurrent <- false
         let run (session: App.EngineDocumentSession.Session) = task {
-            do! readyVmView state tab owner generation view session
+            if not frameCurrent then
+                do! readyVmView state tab owner generation view session
             return! session.InputAsync input
         }
         let complete (result: Browser.VmWire.InputResult) =
