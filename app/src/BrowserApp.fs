@@ -3798,10 +3798,17 @@ let runInteractiveMeasurement (engine: string) (scenario: App.EngineMeasurement.
         for id, url in pending do
             if not (inputs.TryComplete(id, Ok (inputs.ReadResource url))) then
                 failwithf "Parser resource disappeared: %s" url
+    // The driver sleeps until something it waits for happens: the operation completes, a
+    // completion is posted for the driver (WakeDriver), or the document requests a resource.
+    // The timeout is a safety net, not the schedule.
+    let wake = new Threading.AutoResetEvent(false)
+    inputs.OnRequest <- (fun () -> wake.Set() |> ignore)
     let waitFor (browser: BrowserState) (work: Threading.Tasks.Task) =
         let elapsed = Diagnostics.Stopwatch.StartNew()
         let completedAt = ref 0L
-        work.ContinueWith((fun (_: Threading.Tasks.Task) -> completedAt.Value <- App.EngineAttribution.now ()),
+        work.ContinueWith((fun (_: Threading.Tasks.Task) ->
+                              completedAt.Value <- App.EngineAttribution.now ()
+                              wake.Set() |> ignore),
                           Threading.Tasks.TaskContinuationOptions.ExecuteSynchronously) |> ignore
         while not work.IsCompleted do
             completeParserResources()
@@ -3809,9 +3816,9 @@ let runInteractiveMeasurement (engine: string) (scenario: App.EngineMeasurement.
             checkResourceErrors()
             if elapsed.Elapsed > TimeSpan.FromSeconds 120.0 then
                 raise (TimeoutException("Interactive document operation did not complete"))
-            if not work.IsCompleted then Threading.Thread.Sleep(1)
+            if not work.IsCompleted && browser.DriverCompletions.IsEmpty then wake.WaitOne(50) |> ignore
         work.GetAwaiter().GetResult()
-        // Time from the awaited task's completion until this polling loop noticed it (Sleep(1) granularity).
+        // Time from the awaited task's completion until this loop noticed it (a wake-up).
         let noticed = App.EngineAttribution.now ()
         if completedAt.Value <> 0L && completedAt.Value < noticed then
             App.EngineAttribution.parent.Interval("harness.poll-latency", completedAt.Value, noticed)
@@ -3909,6 +3916,7 @@ let runInteractiveMeasurement (engine: string) (scenario: App.EngineMeasurement.
             if engine = "vm" && not App.EngineVm.isRequested then
                 App.EngineAttribution.time "parent.configure-vm" App.EngineVm.configureVm
             let browser = createBrowserState scenario.Width scenario.Height
+            browser.WakeDriver <- fun () -> wake.Set() |> ignore
             state <- Some browser
             browser.Callbacks <- makeChromeCallbacks browser
             let tab = getActiveTab browser
@@ -4136,13 +4144,19 @@ let run (argv: string array) =
                 pendingNavigate <- None
                 performNavigate nextUrl
             | None -> ()
+        // Woken by the operation's completion and by completions posted for the driver
+        // (WakeDriver); the timeout is a safety net.
+        let wake = new Threading.AutoResetEvent(false)
+        state.WakeDriver <- fun () -> wake.Set() |> ignore
         let waitFor (work: Threading.Tasks.Task) =
             let elapsed = Diagnostics.Stopwatch.StartNew()
+            work.ContinueWith((fun (_: Threading.Tasks.Task) -> wake.Set() |> ignore),
+                              Threading.Tasks.TaskContinuationOptions.ExecuteSynchronously) |> ignore
             while not work.IsCompleted do
                 drainVmCompletions state
                 if elapsed.Elapsed > TimeSpan.FromSeconds 120.0 then
                     raise (TimeoutException("Headless document operation did not complete"))
-                if not work.IsCompleted then Threading.Thread.Sleep(1)
+                if not work.IsCompleted && state.DriverCompletions.IsEmpty then wake.WaitOne(50) |> ignore
             work.GetAwaiter().GetResult()
             drainVmCompletions state
         let afterUi (work: Threading.Tasks.Task) (action: unit -> 'T) =
