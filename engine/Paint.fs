@@ -97,11 +97,14 @@ let private resolveGradientColorStops (lineLength: float option) (stops: Browser
         | _ -> ()
     expanded |> Seq.toList
 
-/// Render SVG content at a given position/size (delegates to impl set later)
+/// Render SVG content at a given position/size (delegates to impl set later). The slot is filled
+/// by the module-level `do` at the end of this file; an empty slot means this file's
+/// initialisation did not run (a compiler that drops `do` bindings), which must not paint nothing
+/// silently.
 let renderSvgImage (svgText: string) (x: float) (y: float) (w: float) (h: float) : DrawOp list =
     match renderSvgImageImpl with
     | Some f -> f svgText x y w h
-    | None -> []
+    | None -> failwith "Paint.renderSvgImage: SVG image rendering is not installed (Paint.fs module initialisation did not run)"
 
 /// Convert parsed HTML DOM to a minimal MLayoutBox tree (for inline SVG rendering)
 let rec private domToLayoutBox (node: Browser.Dom.Node) : MLayoutBox option =
