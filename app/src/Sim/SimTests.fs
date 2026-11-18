@@ -4821,7 +4821,7 @@ let private testTableCellBaselineVerticalAlign () =
                 else b.children |> List.tryPick (fun child -> findText (y + child.y) child)
             match findText 0.0 box with
             | Some (textY, textBox) ->
-                let metrics = Browser.FontCache.metricsForStyle textBox.style
+                let metrics = Browser.TextMetrics.metricsForStyle textBox.style
                 let fontHeight = metrics.Ascender + abs metrics.Descender
                 let lineHeight = textBox.style.FontSize * (textBox.style.LineHeight |> Option.defaultValue 1.15)
                 Some (absY + textY + metrics.Ascender + (lineHeight - fontHeight) / 2.0)
@@ -4859,7 +4859,7 @@ let private testFlexBaselineAlignment () =
                 else b.children |> List.tryPick (fun child -> findText (y + child.y) child)
             match findText 0.0 box with
             | Some (textY, textBox) ->
-                let metrics = Browser.FontCache.metricsForStyle textBox.style
+                let metrics = Browser.TextMetrics.metricsForStyle textBox.style
                 let fontHeight = metrics.Ascender + abs metrics.Descender
                 let lineHeight = textBox.style.FontSize * (textBox.style.LineHeight |> Option.defaultValue 1.15)
                 Some (absY + textY + metrics.Ascender + (lineHeight - fontHeight) / 2.0)
@@ -4928,8 +4928,8 @@ let private testLetterSpacingAddsInterLetterGapsOnly () =
             textBoxes root |> List.tryHead
         match textWidth "A", textWidth "AA" with
         | Some single, Some pair ->
-            let baseSingle = Browser.FontCache.measureTextForStyle single.style "A"
-            let basePair = Browser.FontCache.measureTextForStyle pair.style "AA"
+            let baseSingle = Browser.TextMetrics.measureTextForStyle single.style "A"
+            let basePair = Browser.TextMetrics.measureTextForStyle pair.style "AA"
             let singleNoTrailingGap = abs (single.width - baseSingle) < 1.0
             let pairHasOneGap = abs (pair.width - (basePair + 20.0)) < 1.0
             let passed = singleNoTrailingGap && pairHasOneGap
@@ -5005,7 +5005,7 @@ let private testInlineBoxesUseDrawnWidths () =
         collect 0.0 0.0 root
         let widthWrong =
             boxes |> List.filter (fun b ->
-                let drawn = Browser.FontCache.measureTextForStyle b.style (b.text |> Option.defaultValue "")
+                let drawn = Browser.TextMetrics.measureTextForStyle b.style (b.text |> Option.defaultValue "")
                 abs (b.width - drawn) > 0.01)
         let spacedOut =
             pageSpans |> List.ofSeq |> List.pairwise |> List.forall (fun ((lx, ly, lw), (rx, ry, _)) ->
@@ -5014,7 +5014,7 @@ let private testInlineBoxesUseDrawnWidths () =
             match boxes with
             | b :: _ ->
                 let layout = Browser.TextMetrics.metricsForStyle b.style
-                let paint = Browser.FontCache.metricsForStyle b.style
+                let paint = Browser.TextMetrics.metricsForStyle b.style
                 abs (layout.Ascender - paint.Ascender) < 0.001 && abs (layout.Descender - paint.Descender) < 0.001
             | [] -> false
         widthWrong.IsEmpty && spacedOut && metricsMatch && boxes.Length >= 4,
@@ -5180,11 +5180,12 @@ let private testMissingFamilySkippedAheadOfWebFont () =
         let families = [ "No Such Family Anywhere"; "Sim Test Webface"; "sans-serif" ]
         let text = "Illustrative words"
         let style = { Browser.Style.Style.defaults with FontFamily = families; FontSize = 20.0 }
-        let measured = Browser.FontCache.measureTextForStyle style text
+        let measured = Browser.TextMetrics.measureTextForStyle style text
+        let webFace = Browser.Fonts.resolvedFace [ "Sim Test Webface" ] 400 false
         let shaped =
-            Browser.FontCache.shapeForRendering families 20.0 400 false text 0.0 0.0
-            |> Option.map (fun run -> run.TotalAdvance, run.UsedFontFamily)
-        let webOnly = Browser.FontCache.measureTextForStyle { style with FontFamily = [ "Sim Test Webface" ] } text
+            Browser.Fonts.shapeForRendering families 20.0 400 false text 0.0 0.0
+            |> Option.map (fun run -> run.TotalAdvance, (if Some run.Face = webFace then "Sim Test Webface" else string run.Face))
+        let webOnly = Browser.TextMetrics.measureTextForStyle { style with FontFamily = [ "Sim Test Webface" ] } text
         Browser.FontCache.clearCache ()
         match shaped with
         | Some (advance, used) ->
@@ -5199,16 +5200,16 @@ let private testNestedFlexRowsAreNotExponential () =
         Browser.TextMetrics.installMeasurer
             { MeasureWidth = fun style text ->
                 measures <- measures + 1
-                Browser.FontCache.measureTextForStyle style text
+                Browser.Fonts.measureTextForStyle style text
               Metrics = fun style ->
-                let m = Browser.FontCache.metricsForStyle style
-                { Ascender = m.Ascender; Descender = m.Descender; LineGap = m.LineGap; UnitsPerEm = m.UnitsPerEm } }
+                let ascender, descender = Browser.Fonts.metricsForStyle style
+                { Ascender = ascender; Descender = descender; LineGap = 0.0; UnitsPerEm = 1000.0 } }
         let depth = 20
         let html =
             "<html><body>" + String.replicate depth "<div style=\"display:flex\">" + "x"
             + String.replicate depth "</div>" + "</body></html>"
         let root = layoutFor html 400.0
-        Browser.FontCache.installLayoutMeasurer ()
+        Browser.TextMetrics.clearMeasurer ()
         let first = textBoxes root |> List.tryHead
         // 2^20 measurements before; a small multiple of the depth now.
         measures < 2000 && (first |> Option.exists (fun b -> b.width > 0.0)),

@@ -3,11 +3,11 @@
 /// engine never calls this; the host calls `settle` at the defined points of a frame.
 module Browser.EngineResources
 
-/// Deliver every load that has completed into the installed store and start the loads of new
-/// requests. True when something arrived (the frame is laid out and painted again).
+/// Deliver every load that has completed into the installed stores (resources and fonts) and start
+/// the loads of new requests. True when something arrived (the frame is laid out and painted again).
 let settle () : bool =
     let store = Browser.ResourceStore.installed ()
-    let mutable delivered = false
+    let mutable delivered = Browser.FontCache.settle (Browser.Fonts.installed ())
     for url in Browser.ResourceStore.pendingImages store do
         match Browser.ImageLoader.tryLoadResource url with
         | Some completion ->
@@ -20,7 +20,8 @@ let settle () : bool =
             Browser.ResourceStore.deliverDocument store url response
             delivered <- true
         | None -> ()
-    delivered
+    // Fonts again: a document can name a face only now.
+    Browser.FontCache.settle (Browser.Fonts.installed ()) || delivered
 
 /// The number of times a frame is rendered again when loads complete at once (cached, replayed or
 /// synchronous): the same bound as the VM document's frame (engine/vm/VmEntry.fs).

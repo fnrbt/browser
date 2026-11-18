@@ -9,7 +9,8 @@ type Host = {
     Resolve: string -> string -> string
     Fetch: string -> Result<string * string, string>
     FetchScript: string -> Result<(string * string) option, string>
-    FontFace: string -> string -> int -> bool -> unit
+    /// A web font's bytes and the host's handle for them (the host keeps them for raster).
+    FontFace: string -> (int * byte[]) option
 }
 
 type ScriptStep =
@@ -51,6 +52,10 @@ type Document = {
     mutable Iframes: Map<string, Result<ResourceStore.IframeDocument, string>>
     /// The images and iframe documents layout and paint read; the host's completions arrive here.
     Resources: ResourceStore.Store
+    /// The document's fonts: system answers and faces arrive here, web fonts register here.
+    Fonts: Fonts.Store
+    /// Web font bytes by URL (several weights can name one file).
+    WebFontFaces: Dictionary<string, (int * byte[]) option>
     mutable Operations: Browser.JsValue option
     mutable CurrentScript: DomNode option
     mutable ReadyState: string
@@ -228,7 +233,17 @@ let private registerFonts (doc: Document) sheet =
             let weights = [ face.Weight; face.WeightMax; 400; 700 ] |> List.filter (fun w -> w >= face.Weight && w <= face.WeightMax) |> List.distinct
             for weight in weights do
                 let key = url, face.Family, weight, (face.Style = "italic")
-                if doc.RegisteredFonts.Add key then doc.Host.FontFace url face.Family weight (face.Style = "italic")
+                if doc.RegisteredFonts.Add key then
+                    let loaded =
+                        match doc.WebFontFaces.TryGetValue url with
+                        | true, known -> known
+                        | _ ->
+                            let fetched = doc.Host.FontFace url
+                            doc.WebFontFaces.[url] <- fetched
+                            fetched
+                    match loaded with
+                    | Some (handle, bytes) -> Fonts.registerWebFont doc.Fonts face.Family weight (face.Style = "italic") handle bytes |> ignore
+                    | None -> ()
         | [] -> ()
 
 let private iframeSources dom =
@@ -453,7 +468,7 @@ let create (host: Host) url html : Result<Document, string> =
     Ok {
         Host = host; Url = url; Factory = factory; DocumentNode = document; Parser = Some parser
         Root = document; Sheet = userAgentSheet; Title = ""; QuirksMode = parser.Quirks
-        Refresh = None; Iframes = Map.empty; Resources = ResourceStore.create (); Operations = None
+        Refresh = None; Iframes = Map.empty; Resources = ResourceStore.create (); Fonts = Fonts.create (); WebFontFaces = Dictionary(); Operations = None
         CurrentScript = None; ReadyState = "loading"
         Cache = Map.empty; LayoutPass = 0; LastScale = 0.0; AwaitingResources = false
         Layout = None; InvalidationVersion = 0; ViewWidth = 0.0; ViewHeight = 0.0; ScrollX = 0.0; ScrollY = 0.0
@@ -978,7 +993,7 @@ let private hit (doc: Document) vx vy =
                     let local =
                         doc.Selecting && (Map.tryFind box.nodeId doc.Nodes |> Option.exists withinTarget)
                     if inside || (doc.Selecting && (distance < nearestDistance || (local && distance < localDistance))) then
-                        let glyphs = PaintHost.glyphsForStyle box.style text
+                        let glyphs = TextMetrics.glyphsForStyle box.style text
                         let spacing = box.style.LetterSpacing |> Option.defaultValue 0.0
                         let mutable offset = text.Length
                         for glyph in glyphs do

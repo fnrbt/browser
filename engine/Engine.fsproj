@@ -1,8 +1,8 @@
 <Project Sdk="Microsoft.NET.Sdk">
   <!-- THE VM CORPUS (docs/ARCHITECTURE-BOUNDARY.md): DOM, style, cascade, layout, text, and paint up
-       to the display list. Nothing here references Rbt.Renderer, the platform or the network: what
-       paint needs from the host goes through PaintHost.fs, and the .NET host (engine/host,
-       Engine.Host.fsproj) installs it. The FCS harness compiles this project's Compile list. -->
+       to the display list, with font selection, measurement and shaping (Fonts.fs) on font bytes the
+       host delivers. Nothing here references Rbt.Renderer, the platform or the network; the .NET host
+       is engine/host (Engine.Host.fsproj). The FCS harness compiles this project's Compile list. -->
   <PropertyGroup>
     <OutputType>Library</OutputType>
     <TargetFramework>net10.0</TargetFramework>
@@ -24,13 +24,13 @@
     <Compile Include="Query.fs" />
     <Compile Include="BoxModel.fs" />
     <Compile Include="Style.fs" />
+    <Compile Include="Fonts.fs" />
     <Compile Include="TextMetrics.fs" />
     <Compile Include="Transition.fs" />
     <Compile Include="Units.fs" />
     <Compile Include="Cascade.fs" />
     <Compile Include="ImageSource.fs" />
     <Compile Include="ResourceStore.fs" />
-    <Compile Include="PaintHost.fs" />
     <Compile Include="MathLayout.fs" />
     <Compile Include="TextLayout.fs" />
     <Compile Include="IncrementalLayout.fs" />

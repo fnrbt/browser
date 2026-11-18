@@ -905,7 +905,7 @@ let runWireTests () =
                 "M0 0 🐢", Browser.DrawOp.EvenOdd,
                 [ Browser.DrawOp.DrawGlyphs(
                     [| 42us; 65535us |], [| 1.5, -2.0; 3.0, 4.5 |],
-                    [ "Noto 🐢"; "κόσμος" ], 12.0, 700, true, "猫😀")
+                    7, 12.0, 700, true, "猫😀")
                   Browser.DrawOp.FillPathWithPattern(
                     "M1 1", Browser.DrawOp.NonZero,
                     [ Browser.DrawOp.FillText("世界🌎", 2.0, 3.0) ], 4.0, 5.0) ],
