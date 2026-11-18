@@ -585,3 +585,181 @@ let mutableParserDocumentBench (iterations: int) =
             | _ -> failwith "incorrect mutable document children"
         | _ -> failwith "missing mutable document elements"
     checksum
+
+// ---------------------------------------------------------------------------
+// Fonts in the engine (engine/Fonts.fs): selection, measurement, metrics, glyph positions,
+// shaping, per-glyph fallback, web fonts and synthetic bold, on small TrueType fonts built here
+// (the VM has no file system). Both legs parse the same bytes and must agree on every number.
+// ---------------------------------------------------------------------------
+
+/// A minimal sfnt: head, hhea, maxp, hmtx and a format 12 cmap mapping `ranges` (first code
+/// point, last code point) to consecutive glyphs from 1; glyph 0 is .notdef. `width g` is glyph
+/// g's advance in units of a 1000-unit em.
+let private buildFont (ranges: (int * int) list) (width: int -> int) : byte[] =
+    let glyphCount = 1 + (ranges |> List.sumBy (fun (a, b) -> b - a + 1))
+    let out = ResizeArray<byte>()
+    let u16 (v: int) = out.Add(byte ((v >>> 8) &&& 255)); out.Add(byte (v &&& 255))
+    let u32 (v: int) = u16 ((v >>> 16) &&& 65535); u16 (v &&& 65535)
+    let tables = ResizeArray<string * byte[]>()
+    let table (tag: string) (build: unit -> unit) =
+        out.Clear()
+        build ()
+        tables.Add((tag, out.ToArray()))
+    table "cmap" (fun () ->
+        u16 0; u16 1
+        u16 3; u16 10; u32 12
+        u16 12; u16 0; u32 (16 + 12 * ranges.Length); u32 0; u32 ranges.Length
+        let mutable glyph = 1
+        for (a, b) in ranges do
+            u32 a; u32 b; u32 glyph
+            glyph <- glyph + (b - a + 1))
+    table "head" (fun () ->
+        u32 0x00010000; u32 0x00010000; u32 0; u32 0x5F0F3CF5; u16 0; u16 1000
+        for _ in 1 .. 8 do u16 0
+        u16 0; u16 65336; u16 1000; u16 900
+        u16 0; u16 8; u16 2; u16 0; u16 0)
+    table "hhea" (fun () ->
+        u32 0x00010000; u16 800; u16 65336; u16 90
+        u16 1000; u16 0; u16 0; u16 1000
+        u16 1; u16 0; u16 0
+        for _ in 1 .. 4 do u16 0
+        u16 0; u16 glyphCount)
+    table "hmtx" (fun () ->
+        for g in 0 .. glyphCount - 1 do
+            u16 (width g); u16 0)
+    table "maxp" (fun () -> u32 0x00005000; u16 glyphCount)
+    let header = 12 + 16 * tables.Count
+    let font = ResizeArray<byte>()
+    let put16 (v: int) = font.Add(byte ((v >>> 8) &&& 255)); font.Add(byte (v &&& 255))
+    let put32 (v: int) = put16 ((v >>> 16) &&& 65535); put16 (v &&& 65535)
+    put32 0x00010000; put16 tables.Count; put16 64; put16 2; put16 16
+    let mutable offset = header
+    for (tag, data) in tables do
+        for c in tag do font.Add(byte c)
+        put32 0; put32 offset; put32 data.Length
+        offset <- offset + ((data.Length + 3) / 4) * 4
+    for (_, data) in tables do
+        font.AddRange data
+        for _ in 1 .. (((data.Length + 3) / 4) * 4 - data.Length) do font.Add 0uy
+    font.ToArray()
+
+let private scoreOps (ops: Browser.DrawOp.DrawOp list) =
+    let mutable acc = int64 ops.Length
+    for op in ops do
+        match op with
+        | Browser.DrawOp.DrawGlyphs(ids, positions, face, size, weight, _, text) ->
+            acc <- acc * 31L + int64 face * 7L + scaled size + int64 weight + int64 text.Length
+            for i in 0 .. ids.Length - 1 do
+                let x, y = positions.[i]
+                acc <- acc * 17L + int64 ids.[i] + scaled x * 3L + scaled y
+        | Browser.DrawOp.SetFont(families, size, weight, _) -> acc <- acc * 13L + int64 families.Length + scaled size + int64 weight
+        | Browser.DrawOp.FillText(text, x, y) -> acc <- acc * 11L + int64 text.Length + scaled x + scaled y
+        | _ -> acc <- acc * 5L + 1L
+    acc
+
+let fontsBench (iterations: int) =
+    let latin = [ 32, 126 ]
+    // Proportional (handle 1), monospace (2), Hebrew only (3), a web font with digits only (4).
+    let proportional = buildFont latin (fun g -> if g = 0 then 500 else 300 + (g * 37) % 400)
+    let monospace = buildFont latin (fun _ -> 601)
+    let hebrew = buildFont [ 0x05D0, 0x05EA ] (fun g -> 450 + g * 3)
+    let digits = buildFont [ 48, 57 ] (fun g -> 520 + g)
+    let styleOf families size bold italic =
+        { Browser.Style.Style.defaults with
+            FontFamily = families; FontSize = size
+            FontWeight = (if bold then Browser.Style.Bold else Browser.Style.Normal)
+            FontStyle = (if italic then Browser.Style.Italic else Browser.Style.NormalStyle) }
+    let mutable checksum = 0L
+    for i in 1 .. iterations do
+        let store = Browser.Fonts.create ()
+        Browser.Fonts.install store
+        Browser.TextMetrics.clearMeasurer ()
+        // The catalog and every system answer: "mono" families are the monospace face, "hebrew"
+        // the Hebrew one, everything else the proportional face; "absent" is not installed.
+        Browser.Fonts.deliverCatalog store (Some 1)
+        let answer (spec: string) =
+            let family = spec.Split(':').[0]
+            if family = "absent" then Browser.Fonts.makeSystemMatch (Some 1) [ "Proportional" ]
+            elif family.Contains "mono" then Browser.Fonts.makeSystemMatch (Some 2) [ family ]
+            elif family = "hebrew" then Browser.Fonts.makeSystemMatch (Some 3) [ family ]
+            else Browser.Fonts.makeSystemMatch (Some 1) [ family ]
+        let settle () =
+            for key, spec in Browser.Fonts.pendingMatches store do Browser.Fonts.deliverMatch store key (answer spec)
+            for handle in Browser.Fonts.pendingFaces store do
+                match handle with
+                | 1 -> Browser.Fonts.deliverFace store 1 proportional
+                | 2 -> Browser.Fonts.deliverFace store 2 monospace
+                | 3 -> Browser.Fonts.deliverFace store 3 hebrew
+                | _ -> Browser.Fonts.failFace store handle "none"
+        settle ()
+        let texts = [ "Hello, world"; "abc def ghi"; "x"; ""; "Shalom שלום end"; "mixed 123 א" ]
+        let families = [ [ "serif" ]; [ "monospace" ]; [ "hebrew"; "serif" ]; [ "absent"; "Web Digits"; "serif" ]; [ "Web Digits" ] ]
+        // Everything twice: first with lookups pending (stand-ins), then settled.
+        for round in 0 .. 1 do
+            if round = 1 then
+                Browser.Fonts.registerWebFont store "Web Digits" 400 false 4 digits |> ignore
+                settle ()
+            checksum <- checksum * 3L + int64 (Browser.Fonts.generation ())
+            for fams in families do
+                for bold in [ false; true ] do
+                    for text in texts do
+                        let style = styleOf fams (12.0 + float i) bold false
+                        checksum <- checksum * 7L + scaled (Browser.TextMetrics.measureTextForStyle style text)
+                        let m = Browser.TextMetrics.metricsForStyle style
+                        checksum <- checksum * 5L + scaled m.Ascender + scaled m.Descender * 3L
+                        for g in Browser.TextMetrics.glyphsForStyle style text do
+                            checksum <- checksum * 3L + scaled g.XOffset + scaled g.Advance + int64 g.Cluster
+                        match Browser.Fonts.shapeForRendering fams style.FontSize (if bold then 700 else 400) false text 10.0 20.0 with
+                        | Some run ->
+                            checksum <- checksum * 11L + int64 run.Face + scaled run.TotalAdvance + (if run.SyntheticBold then 1L else 2L)
+                            for k in 0 .. run.GlyphIds.Length - 1 do
+                                let x, y = run.Positions.[k]
+                                checksum <- checksum * 13L + int64 run.GlyphIds.[k] + scaled x + scaled y
+                        | None -> checksum <- checksum * 11L + 9L
+                        checksum <- checksum * 19L + scoreOps (Browser.Fonts.fallbackTextOps fams style.FontSize (if bold then 700 else 400) false text 1.0 2.0)
+        let faces, applied = Browser.Fonts.webFontStats store
+        checksum <- checksum * 23L + int64 faces * 3L + int64 applied
+        Browser.Fonts.install (Browser.Fonts.offline ())
+    checksum
+
+/// A real font's tables inflated (Rbt.OpenType.Inflate) into sfnt.
+let fontInflateBench (iterations: int) =
+    let mutable checksum = 0L
+    for _ in 1 .. iterations do
+        let sfnt = Browser.FSharpFontFixture.sourceCodeProSfnt ()
+        checksum <- checksum * 7L + int64 sfnt.Length
+        for i in 0 .. sfnt.Length - 1 do
+            checksum <- checksum * 31L + int64 sfnt.[i] + int64 i
+    checksum
+
+/// A real font (with GSUB and GPOS) registered as a web font,, measured and shaped in the engine.
+let webFontShapingBench (iterations: int) =
+    let sfnt = Browser.FSharpFontFixture.sourceCodeProSfnt ()
+    let mutable checksum = 0L
+    for i in 1 .. iterations do
+        let store = Browser.Fonts.create ()
+        Browser.Fonts.install store
+        Browser.TextMetrics.clearMeasurer ()
+        Browser.Fonts.deliverCatalog store None
+        for key, _ in Browser.Fonts.pendingMatches store do
+            Browser.Fonts.deliverMatch store key (Browser.Fonts.makeSystemMatch None [])
+        checksum <- checksum * 3L + (if Browser.Fonts.registerWebFont store "Source Code Pro" 400 false 9 sfnt then 1L else 2L)
+        for text in [ "let x = 42; // regular"; "office fluffy final"; "-> != => <= ->"; "Shalom שלום"; "éè ł ж" ] do
+            for bold in [ false; true ] do
+                let style =
+                    { Browser.Style.Style.defaults with
+                        FontFamily = [ "Source Code Pro"; "monospace" ]; FontSize = 13.0 + float i
+                        FontWeight = (if bold then Browser.Style.Bold else Browser.Style.Normal) }
+                checksum <- checksum * 7L + scaled (Browser.TextMetrics.measureTextForStyle style text)
+                let m = Browser.TextMetrics.metricsForStyle style
+                checksum <- checksum * 5L + scaled m.Ascender + scaled m.Descender * 3L
+                match Browser.Fonts.shapeForRendering style.FontFamily style.FontSize (if bold then 700 else 400) false text 3.0 4.0 with
+                | Some run ->
+                    checksum <- checksum * 11L + int64 run.Face + scaled run.TotalAdvance + (if run.SyntheticBold then 1L else 2L)
+                    for k in 0 .. run.GlyphIds.Length - 1 do
+                        let x, y = run.Positions.[k]
+                        checksum <- checksum * 13L + int64 run.GlyphIds.[k] + scaled x + scaled y
+                | None -> checksum <- checksum * 11L + 9L
+                checksum <- checksum * 19L + scoreOps (Browser.Fonts.fallbackTextOps style.FontFamily style.FontSize (if bold then 700 else 400) false text 1.0 2.0)
+        Browser.Fonts.install (Browser.Fonts.offline ())
+    checksum
