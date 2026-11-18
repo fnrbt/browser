@@ -2445,15 +2445,11 @@ and lowerCharArrayToStringValue (value: LoweredExpr) =
     let arrayShape = ArrayValue(arrayElementShape value.Shape)
     let source = HL.Var sourceId
     let i = HL.Var iId
+    // Each code unit goes onto a builder (a tagged char code), joined once at the end.
     let appendChar =
         let current = arrayGetForShape arrayShape source i
         HL.Seq(
-            HL.Set(
-                resultId,
-                sharedAbiBuiltin "str_concat" [
-                    HL.Var resultId
-                    sharedAbiBuiltin "str_fromCharCode" [dwTaggedInt current]
-                ]),
+            fsharpResizeArrayPush (HL.Var resultId) (dwTaggedInt current),
             HL.Set(iId, HL.Op(IAdd W64, [i; intLit 1L])))
     HL.Let(
         [sourceId],
@@ -2463,7 +2459,7 @@ and lowerCharArrayToStringValue (value: LoweredExpr) =
             arrayLengthForShape arrayShape source,
             HL.Let(
                 [resultId],
-                stringLit "",
+                fsharpResizeArrayNew (),
                 HL.Let(
                     [iId],
                     intLit 0L,
@@ -2471,7 +2467,7 @@ and lowerCharArrayToStringValue (value: LoweredExpr) =
                         HL.rawBoolWhileLoop
                             (HL.Op(ICmp(W64, Lt), [i; HL.Var lenId]))
                             appendChar,
-                        HL.Var resultId)))))
+                        call "fsharp_string_builder_to_string" [HL.Var resultId])))))
 
 and lowerToArrayValue (value: LoweredExpr) =
     match value.Shape with
@@ -2572,7 +2568,7 @@ and lowerLengthValue (value: LoweredExpr) =
     | ArrayBackedListValue _
     | ResizeArrayValue _ -> arrayLengthForShape value.Shape value.Expr
     // A builder is a list of parts: its length is that of its text, not the number of parts.
-    | StringBuilderValue -> fsharpStringLengthValue (call "fsharp_string_builder_to_string" [value.Expr])
+    | StringBuilderValue -> call "fsharp_string_builder_length" [value.Expr]
     | DictionaryValue _
     | HashSetValue _
     | StackValue _ -> arrayLengthForShape value.Shape value.Expr
@@ -2878,39 +2874,41 @@ and tryLowerArrayTruncateValue (count: LoweredExpr) (source: LoweredExpr) =
     | Some _ -> Some(lowerArrayTruncateValue count source)
     | None -> None
 
+/// `String.concat sep parts` / `String.Join(sep, parts)`: the parts (and a separator before each
+/// but the first) are pushed onto a builder (the StringBuilder representation: a resize array of
+/// strings) and joined by `fsharp_string_builder_to_string`, which sums the lengths and copies
+/// each part once. Linear in the result; a null part or separator is empty, as in .NET.
 and lowerStringConcatValue (sep: LoweredExpr) (source: LoweredExpr) =
     let sepId = freshIdent "string_concat_sep"
     let sourceId = freshIdent "string_concat_source"
     let curId = freshIdent "string_concat_cur"
     let lenId = freshIdent "string_concat_len"
     let indexId = freshIdent "string_concat_index"
-    let resultId = freshIdent "string_concat_result"
+    let partsId = freshIdent "string_concat_parts"
     let firstId = freshIdent "string_concat_first"
-    let result = HL.Var resultId
+    let parts = HL.Var partsId
     let first = HL.Var firstId
     let elemShape = arrayElementShape source.Shape
+    let pushPart value =
+        fsharpResizeArrayPush parts (fsharpStringOfValue { Expr = value; Shape = elemShape })
     let appendPart value =
-        let partId = freshIdent "string_concat_part"
-        let part = HL.Var partId
-        let withSeparator = sharedAbiBuiltin "str_concat" [result; sharedAbiBuiltin "str_concat" [HL.Var sepId; part]]
-        HL.Let(
-            [partId],
-            fsharpStringOfValue { Expr = value; Shape = elemShape },
+        HL.Seq(
             HL.IfRawBool(
                 first,
-                HL.Seq(HL.Set(resultId, part), HL.Set(firstId, intLit 0L)),
-                HL.Set(resultId, withSeparator)))
+                HL.Set(firstId, intLit 0L),
+                fsharpResizeArrayPush parts (HL.Var sepId)),
+            pushPart value)
     let finishWith body =
         HL.Let(
             [sepId],
             fsharpStringOfValue sep,
             HL.Let(
-                [resultId],
-                stringLit "",
+                [partsId],
+                fsharpResizeArrayNew (),
                 HL.Let(
                     [firstId],
                     intLit 1L,
-                    HL.Seq(body, result))))
+                    HL.Seq(body, call "fsharp_string_builder_to_string" [parts]))))
     let expr =
         match source.Shape with
         | ListValue _ ->
@@ -2952,7 +2950,7 @@ and lowerStringConcatValue (sep: LoweredExpr) (source: LoweredExpr) =
     { Expr = expr; Shape = StringValue }
 
 and tryLowerStringConcatValue (sep: LoweredExpr) (source: LoweredExpr) =
-    if sep.Shape = StringValue && arrayElementShape source.Shape = StringValue then
+    if (sep.Shape = StringValue || sep.Shape = CharValue) && arrayElementShape source.Shape = StringValue then
         match tryLowerSeqToArrayConversionValue source with
         | Some _ -> Some(lowerStringConcatValue sep source)
         | None -> None
@@ -4166,9 +4164,10 @@ let rec lowerStringFilterValue (apply: Applier) (source: LoweredExpr) =
                     HL.Let(
                         [indexId],
                         intLit 0L,
+                        // The kept code units go onto a builder (tagged char codes), joined once.
                         HL.Let(
                             [outId],
-                            stringLit "",
+                            fsharpResizeArrayNew (),
                             HL.Let(
                                 [charId],
                                 intLit 0L,
@@ -4180,10 +4179,10 @@ let rec lowerStringFilterValue (apply: Applier) (source: LoweredExpr) =
                                             HL.Seq(
                                                 HL.IfRawBool(
                                                     applied.Expr,
-                                                    HL.Set(outId, sharedAbiBuiltin "str_concat" [HL.Var outId; sharedAbiBuiltin "str_fromCharCode" [dwTaggedInt charCode]]),
+                                                    fsharpResizeArrayPush (HL.Var outId) (dwTaggedInt charCode),
                                                     intLit 0L),
                                                 HL.Set(indexId, HL.Op(IAdd W64, [index; intLit 1L]))))),
-                                    HL.Var outId))))))
+                                    call "fsharp_string_builder_to_string" [HL.Var outId]))))))
         Shape = StringValue
     }
 
