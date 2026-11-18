@@ -740,6 +740,32 @@ let private testAllocationSlowPathLiveCallerSaves () =
         (disabledCode.Length - defaultCode.Length)
         run.GcDelta
 
+/// A block larger than the nursery: AllocBytes collects (the root homes are stored and
+/// reloaded around the collection), then gets the block from gc_old_alloc, a call like any
+/// other. Only the live caller-saved registers that are not roots are saved around it, so
+/// the roots in registers must be reloaded from their homes after it too: the array in R8
+/// came back as the block size gc_old_alloc had loaded into R8.
+let private testAllocBytesOldSpaceKeepsRegisterRoots () =
+    let name = "alloc-bytes-old-space-register-roots"
+    let blockBytes = 40L * 1024L * 1024L
+    let main =
+        LetJsNewArray(0, [Lit (smi 41L)],
+            LetJsNewArray(1, [Lit (smi 42L)],
+                LetPrim(2, LowBuiltin "AllocBytes", [Lit blockBytes],
+                    LetPrim(3, LowOp (ICmp(W64, Ne)), [Vreg 2; Lit 0L],
+                        CaseRawBool(Vreg 3,
+                            LetHeapLoad(4, W32, Vreg 0, 8L,
+                                LetHeapLoad(5, W32, Vreg 1, 8L,
+                                    LetPrim(6, LowOp (IAdd W64), [Vreg 4; Vreg 5],
+                                        Return(Vreg 6)))),
+                            Return(Lit (smi -1L)))))))
+    let run =
+        withEnv "JS_CODEGEN_LIVE_CALLER_SAVES" "1" (fun () ->
+            runLow name main)
+    requireEq name (smi 41L + smi 42L) run.Result
+    requireGc name run
+    printOk name run
+
 let private testLegacyCopiedRootFrame () =
     let name = "legacy-copied-root-frame"
     let allocated =
@@ -825,6 +851,7 @@ let runAll () =
         testSharedGcTrampolineHelperShape ()
         testCompactBitmapFramePushShape ()
         testAllocationSlowPathLiveCallerSaves ()
+        testAllocBytesOldSpaceKeepsRegisterRoots ()
         testLegacyCopiedRootFrame ()
         printfn "  LOWIR GC BITMAP: ALL TESTS PASSED!"
         0

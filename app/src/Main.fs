@@ -456,7 +456,7 @@ let main argv =
         // The build's RuntimeSnapshot target (app/App.fsproj). The snapshot it writes is the
         // one a normal launch loads, so knobs that change its key or its image (heap
         // geometry, collection stress, snapshot paths) are cleared first.
-        for var in [ "JS_HEAP_SIZE_MB"; "JS_GC_NURSERY_KB"; "JS_GC_STRESS"; "JS_GC_POISON"
+        for var in [ "JS_HEAP_SIZE_MB"; "JS_GC_NURSERY_KB"; "JS_GC_STRESS"; "JS_GC_STRESS_FULL"; "JS_GC_POISON"
                      "JS_SNAPSHOT_LOAD"; "JS_SNAPSHOT_SAVE"; "JS_SNAPSHOT_AUTO"; "JS_SNAPSHOT_ALLOW_STALE"; "JS_SNAPSHOT_REQUIRED" ] do
             System.Environment.SetEnvironmentVariable(var, null)
         let sw = System.Diagnostics.Stopwatch.StartNew()
