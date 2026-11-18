@@ -2122,7 +2122,8 @@ and private hashBodyOf (shape: ValueShape) (v: HL.Expr) : HL.Expr =
 // Not matched: a null key does not throw ArgumentNullException, and changing a collection while
 // enumerating it does not throw (enumeration runs over a snapshot list of its entries).
 //
-// LIMIT: a compact array holds at most 65534 elements, so the bucket array stops at 2^15. Past
+// LIMIT: the bucket array stops at 2^15 (set when a compact array held at most 65534 elements; F#
+// arrays now have 32-bit lengths, and raising it is a separate change to measure). Past
 // that a table keeps working and its chains lengthen (about 3 at 10^5 entries, 30 at 10^6).
 // ---------------------------------------------------------------------------
 
@@ -3235,8 +3236,8 @@ let private isExceptionType (ty: FSharpType) =
 // Rbt.Unicode.Ucd: RUNTIME INTRINSICS, keyed by the resolved symbol.
 //
 // The Unicode property lookups are not compiled from `Ucd.fs`. That module reads its tables
-// out of `TrieReader.data`, a byte[] holding the whole embedded ucd.dat - 815 KB, and this
-// runtime cannot represent an array longer than 65534 elements. The runtime already has the same
+// out of `TrieReader.data`, a byte[] holding the whole embedded ucd.dat - 815 KB, a copy the
+// runtime does not need (it could not even hold one before arrays had 32-bit lengths). The runtime already has the same
 // table pinned (it is what the JS engine's regex Unicode support reads) and a `fsharp_ucd_*`
 // builtin for every public lookup, so a call to one of these functions is a call to that
 // builtin. The legacy front-end did the same by NAME ("Unicode.Ucd.x"), which silently stopped

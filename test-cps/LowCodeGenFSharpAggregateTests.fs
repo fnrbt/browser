@@ -544,6 +544,63 @@ let private testReturnedRecordSurvivesSecondCall () =
     requireEq name (smi 0L) run.Result
     printOk name run
 
+/// F# arrays are storage blocks (docs/HEAP-LAYOUTS.md step 2): a slots block, a bytes block of
+/// 4-byte elements and one of bytes, as literals and from the checked allocators past the old
+/// 65,534-element limit. Kept in the embedder state root, they survive a world checkpoint (the
+/// heap image with its object maps), a world in between and a full collection after the restore.
+let private testStorageBlocksSurviveWorldCheckpoint () =
+    let name = "blocks-survive-world-checkpoint"
+    let rootAt v body =
+        LetPrim(v, LowBuiltin "CtxPtr", [],
+            LetPtrAdd(v + 1, Vreg v, Lit Js.IR.RuntimeContextLayout.EmbedderStateRoot, body))
+    let build =
+        fsharpAggWithCtor(0, "fsharp_tuple_new:gc=0", [Lit (smi 5L)],
+            fsharpAggWithCtor(1, "fsharp_array_new:gc=3", [Vreg 0; Vreg 0],
+                fsharpAggWithCtor(2, "fsharp_array_new:gc=0", [Lit 11L; Lit 22L],
+                    fsharpAggWithCtor(3, "fsharp_byte_array_new", [Lit 7L; Lit 255L; Lit 9L],
+                        LetPrim(4, LowBuiltin "fsharp_array_alloc_root", [Lit (smi 70000L)],
+                            LetPrim(5, LowBuiltin "fsharp_array_set", [Vreg 4; Lit (smi 69999L); Vreg 0],
+                                LetPrim(6, LowBuiltin "fsharp_byte_array_alloc", [Lit (smi 100000L)],
+                                    LetPrim(7, LowBuiltin "fsharp_byte_array_set_u8", [Vreg 6; Lit 99999L; Lit 77L],
+                                        fsharpAggWithCtor(8, "fsharp_tuple_new", [Vreg 1; Vreg 2; Vreg 3; Vreg 4; Vreg 6],
+                                            rootAt 9 (Store(W64, Vreg 10, Vreg 8, Return(Lit 0L))))))))))))
+    let prims body =
+        List.foldBack
+            (fun (v, prim, args) rest -> LetPrim(v, prim, args, rest))
+            [ 3, LowBuiltin "fsharp_compact_field_get", [Vreg 2; Lit 0L]
+              4, LowBuiltin "fsharp_compact_field_get", [Vreg 2; Lit 1L]
+              5, LowBuiltin "fsharp_compact_field_get", [Vreg 2; Lit 2L]
+              6, LowBuiltin "fsharp_compact_field_get", [Vreg 2; Lit 3L]
+              7, LowBuiltin "fsharp_compact_field_get", [Vreg 2; Lit 4L]
+              8, LowBuiltin "fsharp_array_len_smi", [Vreg 3]
+              9, LowBuiltin "fsharp_array_get_index_raw", [Vreg 4; Lit 1L]
+              10, LowBuiltin "fsharp_byte_array_get_u8_raw", [Vreg 5; Lit 1L]
+              11, LowBuiltin "fsharp_array_len_smi", [Vreg 6]
+              12, LowBuiltin "fsharp_byte_array_get_u8_raw", [Vreg 7; Lit 99999L]
+              13, LowBuiltin "fsharp_array_get_index", [Vreg 6; Lit 69999L]
+              14, LowBuiltin "fsharp_compact_field_get", [Vreg 13; Lit 0L]
+              15, LowOp(IAdd W64), [Vreg 8; Vreg 9]
+              16, LowOp(IAdd W64), [Vreg 15; Vreg 10]
+              17, LowOp(IAdd W64), [Vreg 16; Vreg 11]
+              18, LowOp(IAdd W64), [Vreg 17; Vreg 12]
+              19, LowOp(IAdd W64), [Vreg 18; Vreg 14] ]
+            body
+    let read = rootAt 0 (LetLoad(2, W32, Vreg 1, prims (Return(Vreg 19))))
+    Js.Program.ensureJitInitialized() |> ignore
+    Js.Program.newWorldFromRuntimeImage()
+    try
+        runLow (name + "-build") build |> ignore
+        let checkpoint = Js.Program.captureWorldCheckpoint()
+        Js.Program.newWorldFromRuntimeImage()
+        Js.Program.restoreWorldCheckpoint checkpoint
+        Js.Compile.Compile.forceFullCollection() |> ignore
+        let run = runLow (name + "-read") read
+        // smi 2 + 22 + 255 + smi 70000 + 77 + smi 5
+        requireEq name ((smi 2L) + 22L + 255L + (smi 70000L) + 77L + (smi 5L)) run.Result
+        printOk name run
+    finally
+        Js.Program.newWorldFromRuntimeImage()
+
 let runAll () =
     printfn ""
     printfn "=============================================="
@@ -554,6 +611,7 @@ let runAll () =
         testFSharpArrayConstructorLowersToDedicatedLowIRNode ()
         testFSharpConstructorCodegenFallback ()
         testFSharpAggregateHeapTagIsNotArray ()
+        testStorageBlocksSurviveWorldCheckpoint ()
         testPrivateUnionTagImmediate ()
         testPrivateUnionTagHeapAfterGc ()
         testPrivateUnionTagRawCodeShape ()

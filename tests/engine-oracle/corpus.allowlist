@@ -1,11 +1,8 @@
 # engine oracle allowlist: case differing-ops; may only shrink (App --engine-diff-batch)
 # The corpus recorded at ~/Dev/engine-corpus (tests/engine-oracle/corpus.sha256). Every line has its cause.
 #
-# github.com: its 6.5 MB of CSS tokenizes into more than 65,534 tokens, past the VM's array limit
-# (CssParser's token array); the VM side fails loudly with the capacity error (one op, the exception).
-github 6708
-# docs.python.org: the VM still refuses the full page with
-# "array length exceeds what this runtime can allocate (65534 elements)".
-# The .NET display list has 84,064 ops; the VM output is only that exception.
-# Midpoint-rounding is fixed separately; it does not remove this capacity blocker.
-python-docs 84064
+# docs.python.org: the footer's "&copy;" stays literal on the VM side (one FillText op). The front-end's
+# System.Net.WebUtility.HtmlDecode (LayoutIntrinsics.lowerHtmlDecodeValue) knows six references (&amp; &lt; &gt; &quot; &apos; &nbsp; are
+# decoded; &copy;, &reg;, &eacute; are not). (github and python-docs used to fail whole: their CSS token and
+# text arrays passed 65,534 elements, which F# arrays can hold since docs/HEAP-LAYOUTS.md step 2.)
+python-docs 1

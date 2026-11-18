@@ -55,19 +55,12 @@ let readString (reader: Reader) =
     let count = length reader 2
     if count = 0 then ""
     else
-        // FCS compact arrays cannot hold 65535 elements; chunk without truncating the text.
-        let pieces = ResizeArray<string>()
-        let mutable remaining = count
-        while remaining > 0 do
-            let n = min remaining 32768
-            let units: char[] = Array.zeroCreate n
-            for i in 0 .. n - 1 do
-                let lo = byteFrom reader
-                let hi = byteFrom reader
-                units.[i] <- char (lo ||| (hi <<< 8))
-            pieces.Add(System.String(units))
-            remaining <- remaining - n
-        String.concat "" pieces
+        let units: char[] = Array.zeroCreate count
+        for i in 0 .. count - 1 do
+            let lo = byteFrom reader
+            let hi = byteFrom reader
+            units.[i] <- char (lo ||| (hi <<< 8))
+        System.String(units)
 
 let writeBool (writer: Writer) (value: bool) = writer.Byte (if value then 1 else 0)
 let readBool (reader: Reader) =

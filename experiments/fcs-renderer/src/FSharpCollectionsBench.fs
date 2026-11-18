@@ -361,3 +361,142 @@ let stringOverloadsBench (iterations: int) : int64 =
             for c in text do sum <- mix sum (int64 c)
         sum <- mix sum (int64 (part.ToString()).[0] + int64 ("x-LIGHT-dark(".IndexOf("light-", 1, StringComparison.OrdinalIgnoreCase)))
     sum + int64 d.Count * 1000L
+
+/// Large F# arrays allocated late in a nursery (docs/HEAP-LAYOUTS.md, finding F2): the array
+/// allocators bumped the allocation pointer by up to 256 KB with no limit check, four times the
+/// nursery reserve, so an array that started just below the limit was written past the end of
+/// the nursery. Small allocations of a varying size put the allocation pointer at a different
+/// place before each array; a ring of the last arrays stays live across collections.
+let arrayLargeLateNurseryBench (iterations: int) : int64 =
+    let mutable sum = 0L
+    let ints = Array.create 4 ([||] : int[])
+    let refs = Array.create 4 ([||] : string[])
+    let bytes = Array.create 4 ([||] : byte[])
+    for round in 1 .. iterations do
+        let mutable junk = []
+        for i in 0 .. (round * 37) % 500 do junk <- string i :: junk
+        let n = 60000 + round % 3000
+        let a : int[] = Array.zeroCreate n
+        a.[0] <- round
+        a.[n - 1] <- round * 3
+        let s : string[] = Array.zeroCreate n
+        s.[n - 1] <- string round
+        let b : byte[] = Array.zeroCreate (n + 2000)
+        b.[b.Length - 1] <- byte round
+        let k = round % 4
+        ints.[k] <- a
+        refs.[k] <- s
+        bytes.[k] <- b
+        for j in 0 .. 3 do
+            let x = ints.[j]
+            if x.Length > 0 then sum <- mix sum (int64 x.[0] + int64 x.[x.Length - 1] + int64 x.Length)
+            let y = refs.[j]
+            if y.Length > 0 then sum <- mix sum (int64 y.[y.Length - 1].Length + int64 y.Length)
+            let z = bytes.[j]
+            if z.Length > 0 then sum <- mix sum (int64 z.[z.Length - 1] + int64 z.Length)
+        sum <- mix sum (int64 (List.length junk))
+    sum
+
+// F# arrays are storage blocks with a 32-bit length (docs/HEAP-LAYOUTS.md, step 2): a slots
+// block for elements the collector traces, a bytes block for raw scalars and bytes. They used to
+// be records with a 16-bit length and stopped at 65,534 elements.
+
+let private arrayBoundarySizes = [ 0; 1; 65533; 65534; 65535; 1000000 ]
+
+/// Allocation, the first and last element written and read, the length, and the exception of an
+/// index past either end, for every element kind at the boundary sizes.
+let arrayBoundaryBench (iterations: int) : int64 =
+    let mutable sum = 0L
+    for round in 1 .. iterations do
+        for n in arrayBoundarySizes do
+            let ints : int[] = Array.zeroCreate n
+            let strings : string[] = Array.zeroCreate n
+            let bytes : byte[] = Array.zeroCreate n
+            let chars : char[] = Array.zeroCreate n
+            let longs : int64[] = Array.zeroCreate n
+            let floats : float[] = Array.zeroCreate n
+            let bools : bool[] = Array.zeroCreate n
+            sum <- mix sum (int64 (ints.Length + strings.Length + bytes.Length + chars.Length + longs.Length + floats.Length + bools.Length))
+            if n > 0 then
+                ints.[0] <- round + 7
+                ints.[n - 1] <- n + round
+                strings.[0] <- "first"
+                strings.[n - 1] <- string (n + round)
+                bytes.[0] <- byte (round + 1)
+                bytes.[n - 1] <- byte (n % 251)
+                chars.[0] <- 'a'
+                chars.[n - 1] <- char (65 + n % 26)
+                longs.[0] <- (int64 round <<< 40) + 5L
+                longs.[n - 1] <- -(int64 n <<< 33)
+                floats.[0] <- 1.5 * float round
+                floats.[n - 1] <- float n / 3.0
+                bools.[n - 1] <- true
+                sum <- mix sum (int64 ints.[0] + int64 ints.[n - 1] + int64 ints.[n / 2])
+                sum <- mix sum (int64 strings.[0].Length + int64 strings.[n - 1].Length + int64 strings.[n - 1].[0])
+                sum <- mix sum (int64 bytes.[0] + int64 bytes.[n - 1] + int64 bytes.[n / 2])
+                sum <- mix sum (int64 chars.[0] + int64 chars.[n - 1])
+                sum <- mix sum (longs.[0] + longs.[n - 1])
+                sum <- mix sum (int64 (floats.[0] * 1000.0) + int64 (floats.[n - 1] * 1000.0))
+                sum <- mix sum ((if bools.[n - 1] then 3L else 5L) + (if bools.[0] && n > 1 then 7L else 11L))
+            try sum <- mix sum (int64 ints.[n]) with :? IndexOutOfRangeException -> sum <- mix sum 13L
+            try strings.[n] <- "past" with :? IndexOutOfRangeException -> sum <- mix sum 17L
+            try sum <- mix sum (int64 bytes.[n]) with :? IndexOutOfRangeException -> sum <- mix sum 19L
+            try bytes.[-1] <- 1uy with :? IndexOutOfRangeException -> sum <- mix sum 23L
+            try longs.[n] <- 1L with :? IndexOutOfRangeException -> sum <- mix sum 29L
+            try sum <- mix sum (int64 chars.[-1]) with :? IndexOutOfRangeException -> sum <- mix sum 31L
+            try floats.[n] <- 1.0 with :? IndexOutOfRangeException -> sum <- mix sum 37L
+        // Arrays built by the library past the old limit.
+        let squares = Array.init 70000 (fun i -> i * round)
+        let doubled = Array.map (fun x -> int64 x * 2L) squares
+        let joined = Array.append squares (Array.create 40000 round)
+        let words = Array.init 100000 (fun i -> if i % 1000 = 0 then string i else "")
+        let text = String(Array.init 100000 (fun i -> char (97 + (i + round) % 26)))
+        let copy = Array.copy joined
+        copy.[copy.Length - 1] <- -1
+        let slice = Array.sub joined 65000 1000
+        sum <- mix sum (Array.fold (fun acc x -> acc + int64 x) 0L squares)
+        sum <- mix sum (doubled.[69999] + int64 doubled.Length)
+        sum <- mix sum (int64 joined.Length + int64 joined.[109999] + int64 joined.[69999])
+        sum <- mix sum (int64 (Array.sumBy (fun (w: string) -> w.Length) words))
+        sum <- mix sum (int64 text.Length + int64 text.[99999] + int64 (text.IndexOf "xyz"))
+        sum <- mix sum (int64 copy.[copy.Length - 1] + int64 joined.[joined.Length - 1] + int64 (Array.sum slice))
+    sum
+
+/// Arrays larger than the nursery (16 MB): allocated in old space, written and read across
+/// collections.
+let arrayLargerThanNurseryBench (iterations: int) : int64 =
+    let mutable sum = 0L
+    for round in 1 .. iterations do
+        let ints : int[] = Array.zeroCreate 6000000
+        let strings : string[] = Array.zeroCreate 5000000
+        let bytes : byte[] = Array.zeroCreate 20000000
+        for i in 0 .. 5999 do
+            ints.[i * 1000 + 999] <- i + round
+            strings.[i * 833] <- string (i * round)
+            bytes.[i * 3333 + 1] <- byte (i + round)
+        // Garbage, so that collections run while the arrays are live.
+        let mutable junk = []
+        for i in 0 .. 200000 do junk <- (i, string i) :: junk
+        for i in 0 .. 5999 do
+            sum <- mix sum (int64 ints.[i * 1000 + 999] + int64 strings.[i * 833].Length + int64 bytes.[i * 3333 + 1])
+        sum <- mix sum (int64 ints.Length + int64 strings.Length + int64 bytes.Length + int64 (List.length junk))
+    sum
+
+/// Young strings stored into an old-space slots block (the write barrier marks the cards), then
+/// nursery collections: the dirty-card scan of a large block must find and update every one.
+let arrayOldToYoungStoresBench (iterations: int) : int64 =
+    let mutable sum = 0L
+    let big : string[] = Array.zeroCreate 5000000
+    for round in 1 .. iterations do
+        for k in 0 .. 1999 do
+            big.[(k * 2477 + round * 7919) % big.Length] <- string (k + round * 3) + "!"
+        let mutable junk = []
+        for i in 0 .. 100000 do junk <- string i :: junk
+        for k in 0 .. 1999 do
+            let s = big.[(k * 2477 + round * 7919) % big.Length]
+            sum <- mix sum (int64 s.Length + int64 s.[0])
+        sum <- mix sum (int64 (List.length junk))
+    let mutable filled = 0L
+    for i in 0 .. big.Length - 1 do
+        if not (String.IsNullOrEmpty big.[i]) then filled <- filled + 1L
+    mix sum filled
