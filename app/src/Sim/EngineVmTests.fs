@@ -815,6 +815,40 @@ let runReplay () =
             finally blueDoc.Dispose()
             observe "disposing another image world preserves the first" [ true ] (imagePixelsMatch red imageDoc)
         finally imageDoc.Dispose()
+        // SVG images are rendered by the engine itself (Paint.fs, through a function slot that a
+        // module-level `do` fills): an SVG file and an SVG data URL must draw their shapes, not
+        // only take their size.
+        let svgUrl = "https://replay.invalid/images/shape.svg"
+        let svgMarkup color =
+            sprintf "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"40\" height=\"30\"><rect x=\"0\" y=\"0\" width=\"40\" height=\"30\" fill=\"%s\"/></svg>" color
+        let dataUrl = "data:image/svg+xml," + System.Uri.EscapeDataString(svgMarkup "rgb(200,10,140)")
+        let svgResponse url (text: string) : App.EngineVmInputs.ResourceResponse =
+            { response url "" with Bytes = System.Text.Encoding.UTF8.GetBytes text; ContentType = Some "image/svg+xml" }
+        let svgInputs =
+            App.EngineVmInputs.ReplayInputs(0L,
+                [ svgUrl, svgResponse svgUrl (svgMarkup "rgb(10,200,30)")
+                  dataUrl, svgResponse dataUrl (svgMarkup "rgb(200,10,140)") ])
+        let svgHtml =
+            sprintf """<!doctype html><html><head><style>body{margin:0}</style></head><body>
+            <img src="shape.svg" style="position:absolute;left:11px;top:17px;width:40px;height:30px">
+            <img src="%s" style="position:absolute;left:71px;top:17px;width:40px;height:30px">
+            </body></html>""" dataUrl
+        let svgDoc = openReplay "https://replay.invalid/images/svg.html" svgHtml svgInputs
+        try
+            svgDoc.Pump()
+            let painted = frame svgDoc
+            let fills color =
+                painted.Ops |> List.filter (fun op -> op = Browser.DrawOp.SetFillColor color) |> List.length
+            let translations =
+                [ for op in painted.Ops do
+                    match op with
+                    | Browser.DrawOp.Translate(x, y) -> yield x, y
+                    | _ -> () ]
+            observe "SVG file image draws its shape" true (fills (Browser.DrawOp.Color.rgba 10uy 200uy 30uy 255uy) > 0)
+            observe "SVG data URL image draws its shape" true (fills (Browser.DrawOp.Color.rgba 200uy 10uy 140uy 255uy) > 0)
+            observe "SVG images are placed at their boxes" true
+                (List.contains (11.0, 17.0) translations && List.contains (71.0, 17.0) translations)
+        finally svgDoc.Dispose()
         trace |> Seq.toList
     try
         App.EngineVm.configureVm()
