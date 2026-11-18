@@ -94,6 +94,7 @@ class-float-field	classFloatFieldBench	1000	constructs
 lazy-once	lazyOnceBench	1000	constructs
 collection-init	collectionInitBench	1000	constructs
 top-level-init-order	topLevelInitOrderBench	1000	constructs
+module-do-init	moduleDoInitBench	1000	constructs
 string-of-chars	stringOfCharsBench	1000	constructs
 string-case	stringCaseBench	1000	constructs
 array-bounds	arrayBoundsBench	1000	constructs
@@ -219,3 +220,4 @@ render:floatParseInvalidBench	floatParseInvalidBench	100	render
 render:mathRoundMidpointBench	mathRoundMidpointBench	100	render
 render:vmNestedIframeBench	vmNestedIframeBench	1	render
 render:mutableParserDocumentBench	mutableParserDocumentBench	1	render
+render:svgImagePaintBench	svgImagePaintBench	3	render

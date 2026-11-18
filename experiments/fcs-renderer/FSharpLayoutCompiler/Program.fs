@@ -2289,6 +2289,7 @@ let private benchmarkDotnetLayoutComponent componentName iterations =
         | "lazy-once" -> Browser.FSharpTypedConstructsBench.lazyOnceBench
         | "collection-init" -> Browser.FSharpTypedConstructsBench.collectionInitBench
         | "top-level-init-order" -> Browser.FSharpTypedConstructsBench.topLevelInitOrderBench
+        | "module-do-init" -> Browser.FSharpTypedConstructsBench.moduleDoInitBench
         | "string-of-chars" -> Browser.FSharpTypedConstructsBench.stringOfCharsBench
         | "string-case" -> Browser.FSharpTypedConstructsBench.stringCaseBench
         | "array-bounds" -> Browser.FSharpTypedConstructsBench.arrayBoundsBench
