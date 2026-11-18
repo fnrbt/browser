@@ -81,6 +81,8 @@ type DrawOp =
     | StrokePath of pathData: string
     | FillText of text: string * x: float * y: float
     /// Glyphs of one face, by the host's handle for it (Browser.Fonts), at absolute positions.
+    /// `fontWeight` is the weight the face is drawn at: a variable face's outlines are those of
+    /// `Fonts.weightCoordinate` (the host draws them so), the weight its advances were measured at.
     | DrawGlyphs of glyphIds: uint16[] * positions: (float * float)[] * face: int * fontSize: float * fontWeight: int * italic: bool * fallbackText: string
     | SetFont of families: string list * size: float * weight: int * italic: bool
     | DrawImage of x: float * y: float * w: float * h: float * bitmap: ImageBitmap

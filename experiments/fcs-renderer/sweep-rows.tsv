@@ -227,3 +227,4 @@ render:fontsBench	fontsBench	2	render
 render:fontInflateBench	fontInflateBench	1	render
 render:webFontShapingBench	webFontShapingBench	2	render
 render:cssImportBench	cssImportBench	2	render
+render:textFixesBench	textFixesBench	2	render
