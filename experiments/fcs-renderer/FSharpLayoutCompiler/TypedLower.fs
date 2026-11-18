@@ -5578,7 +5578,11 @@ and private lowerCall env (e: FSharpExpr) (objOpt: FSharpExpr option) (mfv: FSha
     | Some receiverExpr ->
         let receiver = valueOf env receiverExpr
         let realArgs = args |> List.filter (isUnitExpr >> not)
-        let loweredArgs = realArgs |> List.map (valueOf env)
+        // `xs.AddRange(array)` consumes its source at once: an array widened to seq is read in
+        // place, not kept as a live view (see isArrayToSeqCoercion).
+        let loweredArgs =
+            if name = "AddRange" then realArgs |> List.map (immediateSequenceValue env)
+            else realArgs |> List.map (valueOf env)
         let parameterTypes = parameterTypeNames mfv |> List.filter (fun t -> t <> "Microsoft.FSharp.Core.Unit")
         match tryLowerTypedInstanceMethod env receiver name parameterTypes loweredArgs realArgs with
         | Some lowered -> lowered.Expr
