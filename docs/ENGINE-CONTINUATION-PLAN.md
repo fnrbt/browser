@@ -1451,3 +1451,60 @@ Gates on the final build (serial, through heavy.sh): build with `-p:EngineSnapsh
 44/44, jsruntime 438/441 (master's numbers); `tools/engine-oracle-gate.sh` sim 82 cases 0 failing,
 corpus 7 cases 0 failing (python-docs VM 1225 s against .NET 2.7 s, mdn 6.2 s against 2.0 s, react
 7.3 s against 3.6 s; bbc, github, lobsters and wikipedia faster in the VM), exit 0.
+
+#### Entry-cost fixes (branch `vm-entry-cost`, 2026-11-18)
+
+The five items ranked above, one commit each, re-measured after each (`--engine-interactive-measure`,
+three runs per build, medians of the per-run medians, ms per sample; the machine was shared, load
+average 4-13 during the runs, so compare rows within a build rather than elapsed across builds):
+
+| Change | Bucket | Before | After |
+|---|---|---:|---:|
+| 1. module values live in the world | thunk init per relayout / input / timer turn | 3.18 / 9.42 / 6.54 | 1.32 / 3.54 / 2.73 |
+| 2. event-driven measurement and headless drivers | driver polling per relayout / input / timer | 3.61 / 4.84 / 4.86 | 0.09 / 0.16 / 0.16 |
+| 3. no frame before an input when the last frame is current | VM calls per input; input elapsed | 3; 17.5 | 2; 12.6 |
+| 4. host buffers read with one bulk copy | open: resource settle; open elapsed | 1352; 4893 | 172; 3518 |
+| 5. persistent JIT thread for document entries | thread create/exit per relayout / input | 0.29 / 0.75 | 0.12 / 0.20 |
+
+End to end at load 4-5 (baseline build against items 1-4): relayout 15.3 -> 10.7 (.NET 5.7),
+input 25.0 -> 12.6 (.NET 4.9), cached repaint 9.3 -> 4.0, timer turn 21.2 -> 13.8, open 4.5 s ->
+3.5 s (.NET 1.9 s). Every sample phase and checkpoint matches in every run.
+
+1. **Module state per world.** `compileEntryForSnapshot` lowers with `TypedLower.buildEntryMainWith
+   true` (PERSISTENT MODULE STATE in TypedLower.fs): the module record is kept in a traced context
+   root (`RuntimeContextLayout.EmbedderModuleRoot`, 1480), initialised at the world's first call
+   and published only when every initialiser ran; a stamp in its last slot keeps two entries from
+   sharing one. A new world from the image starts without it; checkpoints carry it. Mutable module
+   state (the cascade caches, the identity table behind `PhysicalHash`, images awaiting a size)
+   now lives across the calls of a document, as across frames in .NET. What remains of "thunk
+   init" (about 1.3 ms a call) is the rebuilding of the corpus's closure group (one closure per
+   function) at every call and the entry's prologue; keeping the closures in the world as well is
+   the next step there. Open question: the identity table only grows (it holds every object ever
+   hashed by reference: `inheritedBaseCache` keys, which that cache drops at 20000 entries, stay in
+   it) and is rehashed after every collection; a long-lived document needs it weak (collector
+   support). Style + layout per relayout measured 5.9 before and 6.3-6.7 after at the same load;
+   not explained yet (the profile of the layout window shows CSS variable resolution on top, not
+   the identity table).
+2. **Drivers.** `waitFor` in the interactive measurement and in headless browse sleep on an event
+   set by the awaited task, by `WakeDriver` and by `ReplayInputs.OnRequest`; the headed driver
+   already woke through `WakeDriver`.
+3. **One frame per input.** `TabState.VmFrameCurrent`: set by a ready frame, cleared when any VM
+   operation is queued or the document changes; an input at the committed view with the document
+   idle skips `readyVmView`.
+4. **Bulk host reads.** `Native.hostBufferByte` is gone: `Native.hostBufferBytes chain offset
+   length` allocates the byte[] through the checked allocator and fills it with one managed copy
+   (`browser_buffer_copy_bytes`, `SharedMemory.copyImmutableBufferChainTo`); font faces, images,
+   fetched text (decoded in 64 KiB pieces), the request reader and the oracle's input use it.
+5. **Thread.** `runWithHeapNamedWithoutCheckpoint` runs on one long-lived 256 MiB-stack thread;
+   calls with a microtask drain and nested entries keep a thread of their own.
+
+Gates on the final build (serial, through heavy.sh): build with `-p:EngineSnapshot=true -m:1`
+(engine snapshot self-test matched); `--test` sim 333/333, chrome 58/58, dom-fixture 9/13, storage
+44/44, jsruntime 438/441 (master's numbers); `--suspend-conformance-test` total 891 pass 849 xfail
+42; `tools/gc-stress-gate.sh 16384` status 1 with the IC counter tests only (as master);
+`--engine-vm-replay-test` and `--engine-vm-lifecycle-test` PASS; `tools/engine-oracle-gate.sh` sim 82
+cases and corpus 7 cases 0 failing (python-docs VM 804 s against .NET 2.3 s: the quadratic
+`String.concat`, fixed separately), exit 0; headed `--engine=vm https://lobste.rs` rendered and
+scrolled (screenshots read back); FCS sweep rows=232 green=231 WRONG=0 (the one loud refusal is
+`regex-replace`, `Regex.Replace` unsupported on the typed front-end). `tools/lang-name-gate.py` fails on master already
+(BuiltinMetadata JS names 127 against a baseline of 122); this branch adds none.
