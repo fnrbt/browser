@@ -23,12 +23,18 @@ type ReplayInputs(initialTimeMs: int64, resources: seq<string * ResourceResponse
     let pending = Dictionary<int, ResourceRequest * TaskCompletionSource<ResourceResponse> * (unit -> unit)>()
     let mutable now = initialTimeMs
     let mutable nextId = 0
+    let mutable onRequest: unit -> unit = ignore
 
     do
         if initialTimeMs < 0L then invalidArg "initialTimeMs" "Replay time must be nonnegative"
         for url, response in resources do recordings.Add(url, response)
 
     member _.NowMs = lock gate (fun () -> now)
+
+    /// Called after every new request (a driver waiting for requests to complete wakes up).
+    member _.OnRequest
+        with get () = onRequest
+        and set value = onRequest <- value
 
     member _.AdvanceTo(timeMs: int64) =
         lock gate (fun () ->
@@ -74,12 +80,15 @@ type ReplayInputs(initialTimeMs: int64, resources: seq<string * ResourceResponse
             notify()
 
     member _.Request(request: ResourceRequest, ?onComplete: (unit -> unit)) : Task<ResourceResponse> =
-        lock gate (fun () ->
-            if nextId = Int32.MaxValue then failwith "Replay request ID space exhausted"
-            nextId <- nextId + 1
-            let source = TaskCompletionSource<ResourceResponse>()
-            pending.Add(nextId, (request, source, defaultArg onComplete ignore))
-            source.Task)
+        let task =
+            lock gate (fun () ->
+                if nextId = Int32.MaxValue then failwith "Replay request ID space exhausted"
+                nextId <- nextId + 1
+                let source = TaskCompletionSource<ResourceResponse>()
+                pending.Add(nextId, (request, source, defaultArg onComplete ignore))
+                source.Task)
+        onRequest ()
+        task
 
     member _.ReadResource(url: string) =
         match recordings.TryGetValue url with

@@ -488,8 +488,8 @@ let private setFSharpSources paths =
     TypedLower.setSourcePaths (expandFSharpInputPaths paths)
 
 /// The entry-based front door: `entryName args` over the corpus `setFSharpSources` recorded.
-let private buildHighLangEntry entryName args =
-    let module': HL.Module = { Main = TypedLower.buildEntryMain entryName args }
+let private buildHighLangEntryWith persistentModule entryName args =
+    let module': HL.Module = { Main = TypedLower.buildEntryMainWith persistentModule entryName args }
     let module' = HighLangOptimize.optimizeModule module'
     let context = sprintf "entry:%s" entryName
     if TypedLower.usedJsInterop () then
@@ -498,6 +498,8 @@ let private buildHighLangEntry entryName args =
                 AllowedDomains = Set.add Js.IR.SemanticDomains.JavaScriptSemantics HL.fsharpSemanticValidationOptions.AllowedDomains }
         { module' with Main = HL.requireSemantics options context module'.Main }
     else requireFSharpHighLangModule context module'
+
+let private buildHighLangEntry entryName args = buildHighLangEntryWith false entryName args
 
 let private initDomRootIR () =
     let rootId = sourceIdent "__dom_root"
@@ -2626,7 +2628,9 @@ let private benchmarkFSharpLayoutEntrySources inputs entryName iterations =
 /// instead, whose address would not survive the snapshot.
 let compileEntryForSnapshot (inputs: string[]) (entryName: string) : int64 =
     setFSharpSources (List.ofArray inputs)
-    let hl = buildHighLangEntry entryName [ intLit 1L ]
+    // The module's values live in the world, as in .NET for the process: initialised at the
+    // world's first call, not at every call (TypedLower, PERSISTENT MODULE STATE).
+    let hl = buildHighLangEntryWith true entryName [ intLit 1L ]
     let exnId = Js.IR.Ident.src "__uncaught_exception"
     let resultId = Js.IR.Ident.src "__entry_result"
     let guarded =

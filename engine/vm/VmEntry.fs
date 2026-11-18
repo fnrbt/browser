@@ -8,8 +8,9 @@ module Browser.VmEntry
 module Native =
     /// The length in bytes of a host buffer chain.
     let hostBufferLength (chain: int) : int = failwith "offline compiler intrinsic"
-    /// One byte of a host buffer chain.
-    let hostBufferByte (chain: int) (offset: int) : int = failwith "offline compiler intrinsic"
+    /// `length` bytes of a host buffer chain from `offset`, as a new array (one host copy; past
+    /// the chain's end the array is zero).
+    let hostBufferBytes (chain: int) (offset: int) (length: int) : byte[] = failwith "offline compiler intrinsic"
     /// Starts a host buffer (UTF-8); returns the builder.
     let hostBuilderBegin () : int = failwith "offline compiler intrinsic"
     /// Appends a UTF-16 code unit to a host buffer being built.
@@ -30,12 +31,10 @@ module Native =
 /// `count` code units (UTF-16, little-endian) of the input chain from code unit `start`, as a
 /// string.
 let private inputText (start: int) (count: int) : string =
-    let chain = Browser.SharedMemory.EngineInputChainId
+    let bytes = Native.hostBufferBytes Browser.SharedMemory.EngineInputChainId (2 * start) (2 * count)
     let units : char[] = Array.zeroCreate count
     for i in 0 .. count - 1 do
-        let lo = Native.hostBufferByte chain (2 * (start + i))
-        let hi = Native.hostBufferByte chain (2 * (start + i) + 1)
-        units.[i] <- char (lo ||| (hi <<< 8))
+        units.[i] <- char (int bytes.[2 * i] ||| (int bytes.[2 * i + 1] <<< 8))
     System.String(units)
 
 /// The number of code units in the input chain.
@@ -76,10 +75,11 @@ module private DocumentRuntime =
 
     let reader chain =
         let length = Native.hostBufferLength chain
+        let bytes = Native.hostBufferBytes chain 0 length
         let mutable position = 0
         { Reader.Byte = fun () ->
             if position >= length then failwith "Truncated VM wire message"
-            let b = Native.hostBufferByte chain position
+            let b = int bytes.[position]
             position <- position + 1
             b
           Reader.Remaining = fun () -> length - position }
@@ -138,9 +138,19 @@ module private DocumentRuntime =
             | 2 -> failwith (failure r)
             | _ -> failwith "Unexpected media query response")
 
-    /// Decode a transferred UTF-8 chain without constructing an oversized VM array.
+    /// Decode a transferred UTF-8 chain, read in pieces of at most 64 KiB (no array the size of
+    /// the response).
     let utf8 chain =
         let len = Native.hostBufferLength chain
+        let pieceSize = 65536
+        // The piece read last and its start (closures cannot capture mutable locals).
+        let piece : byte[][] = [| [||] |]
+        let pieceStart : int[] = [| 0 |]
+        let byteAt i =
+            if i < pieceStart.[0] || i >= pieceStart.[0] + piece.[0].Length then
+                pieceStart.[0] <- i - i % pieceSize
+                piece.[0] <- Native.hostBufferBytes chain pieceStart.[0] (min pieceSize (len - pieceStart.[0]))
+            int piece.[0].[i - pieceStart.[0]]
         let pieces = ResizeArray<string>()
         let chars : char[] = Array.zeroCreate 16384
         let mutable used = 0
@@ -152,7 +162,7 @@ module private DocumentRuntime =
             used <- used + 1
         let mutable i = 0
         while i < len do
-            let b = Native.hostBufferByte chain i
+            let b = byteAt i
             i <- i + 1
             let mutable cp = b
             let mutable n = 0
@@ -165,7 +175,7 @@ module private DocumentRuntime =
             while k < n && valid do
                 if i >= len then valid <- false
                 else
-                    let next = Native.hostBufferByte chain i
+                    let next = byteAt i
                     if next < 128 || next > 191 then valid <- false
                     else
                         cp <- (cp <<< 6) ||| (next &&& 63)
@@ -236,10 +246,7 @@ module private DocumentRuntime =
     /// The bytes of a host buffer chain, which is released.
     let chainBytes chain : byte[] =
         try
-            let n = Native.hostBufferLength chain
-            let bytes : byte[] = Array.zeroCreate n
-            for i in 0 .. n - 1 do bytes.[i] <- byte (Native.hostBufferByte chain i)
-            bytes
+            Native.hostBufferBytes chain 0 (Native.hostBufferLength chain)
         finally Native.hostBufferRelease chain |> ignore
 
     /// A web font: the host fetches `url` and answers with its bytes and its handle for them.

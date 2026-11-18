@@ -654,6 +654,27 @@ let immutableBufferChainByteAt (id: int) (offset: int) : int option =
             None
     | _ -> None
 
+/// Copies up to `count` bytes of chain `id`, from `offset`, to native memory at `destination`
+/// (the VM's bulk read of a host buffer). The number of bytes copied: 0 for an unknown chain or
+/// an offset at or past its end.
+let copyImmutableBufferChainTo (id: int) (offset: int) (destination: nativeint) (count: int) : int =
+    match immutableBufferChains.TryGetValue(id), immutableBufferChainSegmentIndex id with
+    | (true, entry), Some (segments, prefixes) when offset >= 0 && count > 0 && offset < entry.Length ->
+        let finish = offset + min count (entry.Length - offset)
+        let mutable position = offset
+        let mutable segmentStart = 0
+        for i in 0 .. segments.Length - 1 do
+            let segmentEnd = prefixes.[i]
+            if position < finish && position < segmentEnd && position >= segmentStart then
+                let n = min segmentEnd finish - position
+                let segment = segments.[i]
+                System.Runtime.InteropServices.Marshal.Copy(
+                    segment.Array, segment.Offset + (position - segmentStart), destination + nativeint (position - offset), n)
+                position <- position + n
+            segmentStart <- segmentEnd
+        position - offset
+    | _ -> 0
+
 let immutableBufferChainSegments (id: int) : ArraySegment<byte> list option =
     match immutableBufferChainSegmentIndex id with
     | Some (segments, _) -> Some (segments |> Array.toList)

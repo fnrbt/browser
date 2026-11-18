@@ -1307,6 +1307,24 @@ let registerSharedBufferPrimitiveBuiltins (jit: Js.Asm.Jit.JitCompiler) : unit =
     Js.Compile.Compile.registerManagedPrimitiveI32ArgI32ResultBuiltin2 jit "browser_buffer_u8"
         (Js.Compile.Compile.DomBinaryDelegate(fun chainId offset ->
             int64 (Browser.SharedMemory.immutableBufferChainByteAt (int chainId) (int offset) |> Option.defaultValue 0)))
+    // The VM's bulk read (engine/vm/VmEntry.fs Native.hostBufferBytes): (chain, byte array,
+    // offset) -> bytes copied. The chain and offset are Smis; the array is the reference of an F#
+    // byte[] (a bytes block of 1-byte elements) the VM has just allocated, filled from `offset`
+    // to its length. Raw bytes in a block the collector never scans: no barrier, and nothing
+    // here allocates or collects. The result is returned as a Smi.
+    Js.Compile.Compile.registerManagedPrimitiveI64ArgI64ResultBuiltin3 jit "browser_buffer_copy_bytes"
+        (Js.Compile.Compile.DomTernaryDelegate(fun chainBits target offsetBits ->
+            let block = Js.Value.Tagged.heapBase + nativeint (target &&& 0xFFFFFFFFL)
+            let copied =
+                if target &&& 7L <> 0L || (target &&& 0xFFFFFFFFL) = 0L then 0
+                elif int64 (System.Runtime.InteropServices.Marshal.ReadByte block) <> Js.QuoteLang.TypedPtr.Offsets.BytesBlockTag
+                     || System.Runtime.InteropServices.Marshal.ReadByte(block, 1) <> 1uy then 0
+                else
+                    let length = System.Runtime.InteropServices.Marshal.ReadInt32(block, int Js.QuoteLang.TypedPtr.Offsets.BlockLength)
+                    Browser.SharedMemory.copyImmutableBufferChainTo
+                        (int (chainBits >>> 3)) (int (offsetBits >>> 3))
+                        (block + nativeint Js.QuoteLang.TypedPtr.Offsets.BlockData) length
+            (int64 copied <<< 3) ||| 1L))
     Js.Compile.Compile.registerManagedPrimitiveI32ArgI32ResultBuiltin1 jit "browser_buffer_retain"
         (Js.Compile.Compile.DomUnaryDelegate(fun chainId ->
             if Browser.SharedMemory.addImmutableBufferChainRef (int chainId) then 1L else 0L))
