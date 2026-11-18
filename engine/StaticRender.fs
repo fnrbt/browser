@@ -24,8 +24,11 @@ let installOracleHost () =
 let renderDocument (html: string) (linkedCss: string) (width: float) (height: float) : DrawOp list =
     let dom = Browser.HtmlParser.parse html
     let root = Browser.MutableDom.fromDomNode (Browser.MutableDom.createFactory ()) dom
-    let sheetText = Browser.UserAgentCss.css + "\n" + linkedCss + "\n" + String.concat "\n" (extractStyleText dom)
-    let sheet = Browser.CssParser.parse sheetText
+    // The user-agent sheet's rules are of user-agent origin, as in the browser.
+    let uaSheet = Browser.CssParser.parse Browser.UserAgentCss.css
+    Browser.Cascade.documentUaRuleCount <- uaSheet.Length
+    Browser.Cascade.documentUserRuleCount <- 0
+    let sheet = uaSheet @ Browser.CssParser.parse (linkedCss + "\n" + String.concat "\n" (extractStyleText dom))
     let ctx = { Browser.Units.Context.defaults with ViewportWidth = width; ViewportHeight = height }
     let stats = Browser.IncrementalLayout.createStats ()
     let (box, _, _, _) = Browser.IncrementalLayout.layoutRootOptimized root width height sheet ctx Map.empty stats

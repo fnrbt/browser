@@ -763,3 +763,32 @@ let webFontShapingBench (iterations: int) =
                 checksum <- checksum * 19L + scoreOps (Browser.Fonts.fallbackTextOps style.FontFamily style.FontSize (if bold then 700 else 400) false text 1.0 2.0)
         Browser.Fonts.install (Browser.Fonts.offline ())
     checksum
+
+/// @import rules (lobste.rs's system-system.css): parsed after the url rewrite the VM document
+/// applies, with their media queries evaluated.
+let cssImportBench (iterations: int) =
+    let css =
+        "/* system color scheme (system contrast) */\n\n@import url(\"assets/light-normal.css\"); /* default */\n"
+        + "@import url(\"assets/light-high.css\") (not (prefers-color-scheme: dark)) and (prefers-contrast: more);\n"
+        + "@import url(\"assets/dark-normal.css\") (prefers-color-scheme: dark) and (not (prefers-contrast: more));\n"
+        + "@import 'plain.css' screen; @import url(x.css) layer(base); @import url(y.css) layer;\na { color: red }\n"
+    let mutable total = 0L
+    for i in 1 .. iterations do
+        for text in [ css; CssScan.rewriteUrls (fun u -> "https://h/lob/" + u) css ] do
+            let items = Browser.CssParser.parse text
+            total <- total * 3L + int64 items.Length
+            for item in items do
+                match item with
+                | ImportRule rule ->
+                    total <- total * 5L + scoreText rule.Url
+                    match rule.MediaQuery with
+                    | Some m ->
+                        total <- total * 7L + scoreText m + flag (Browser.Cascade.evaluateMediaQuery m 1024.0 768.0)
+                    | None -> total <- total * 7L + 1L
+                    match rule.Layer with
+                    | Some AnonymousImportLayer -> total <- total * 11L + 1L
+                    | Some (NamedImportLayer n) -> total <- total * 11L + scoreText n
+                    | None -> total <- total * 11L + 2L
+                | _ -> total <- total * 13L + 1L
+        total <- total + int64 i
+    total

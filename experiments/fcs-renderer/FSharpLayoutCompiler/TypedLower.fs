@@ -7555,6 +7555,9 @@ let private referencedTops (tops: HashSet<TopKey>) (expr: FSharpExpr) =
     let rec walk (e: FSharpExpr) =
         match e with
         | Value v -> note v
+        // A write keeps a module-level `let mutable` live too: the assignment needs its slot even
+        // where nothing reachable reads it.
+        | ValueSet(v, _) -> note v
         | Call(_, mfv, _, _, _) -> note mfv
         | CallWithWitnesses(_, mfv, _, _, _, _) -> note mfv
         | _ -> ()

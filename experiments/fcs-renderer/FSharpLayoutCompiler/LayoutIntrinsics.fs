@@ -1673,29 +1673,9 @@ and eqExprShapeDriven (left: LoweredExpr) (right: LoweredExpr) =
 and neqExpr left right =
     Ops.op(Ops.FSharpBoolUnary Ops.BoolNot, [eqExpr left right])
 
+/// `System.Net.WebUtility.HtmlDecode text`: the F# pack's builtin, .NET's algorithm and entity table.
 and lowerHtmlDecodeValue (value: LoweredExpr) =
-    let probeId = freshIdent "html_decode_probe"
-    let probe = { Expr = HL.Var probeId; Shape = StringValue }
-    let eqLiteral literal =
-        eqExpr probe { Expr = stringLit literal; Shape = StringValue }
-    let rec choose cases fallback =
-        match cases with
-        | [] -> fallback
-        | (encoded, decoded) :: rest ->
-            HL.IfRawBool(eqLiteral encoded, stringLit decoded, choose rest fallback)
-    let cases =
-        [
-            "&amp;", "&"
-            "&lt;", "<"
-            "&gt;", ">"
-            "&quot;", "\""
-            "&apos;", "'"
-            "&nbsp;", "\u00A0"
-        ]
-    {
-        Expr = HL.Let([probeId], value.Expr, choose cases (HL.Var probeId))
-        Shape = StringValue
-    }
+    { Expr = call "fsharp_html_decode" [ value.Expr ]; Shape = StringValue }
 
 and listNilValue =
     LayoutEmit.listNilValue

@@ -1,8 +1,4 @@
 # engine oracle allowlist: case differing-ops; may only shrink (App --engine-diff-batch)
 # The corpus recorded at ~/Dev/engine-corpus (tests/engine-oracle/corpus.sha256). Every line has its cause.
-#
-# docs.python.org: the footer's "&copy;" stays literal on the VM side (one FillText op). The front-end's
-# System.Net.WebUtility.HtmlDecode (LayoutIntrinsics.lowerHtmlDecodeValue) knows six references (&amp; &lt; &gt; &quot; &apos; &nbsp; are
-# decoded; &copy;, &reg;, &eacute; are not). (github and python-docs used to fail whole: their CSS token and
-# text arrays passed 65,534 elements, which F# arrays can hold since docs/HEAP-LAYOUTS.md step 2.)
-python-docs 1
+# Empty: python-docs' one op ("&copy;" left literal on the VM side) went when the F# front-end's
+# WebUtility.HtmlDecode became the F# pack's fsharp_html_decode (.NET's algorithm and entity table).
