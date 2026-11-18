@@ -43,6 +43,7 @@
     <Compile Include="..\src\FSharpCollectionsBench.fs" />
     <Compile Include="..\src\FSharpUnicodeBench.fs" />
     <Compile Include="..\src\FSharpLibraryOpsBench.fs" />
+    <Compile Include="..\src\FSharpFontFixture.fs" />
     <Compile Include="..\src\FSharpRenderFixesBench.fs" />
     <Compile Include="ProjectResolve.fs" />
     <Compile Include="LayoutShapes.fs" />

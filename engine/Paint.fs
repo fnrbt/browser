@@ -883,15 +883,15 @@ let private applyLetterSpacing (positions: (float * float)[]) (letterSpacing: fl
     else
         positions |> Array.mapi (fun i (gx, gy) -> (gx + float i * letterSpacing, gy))
 
-/// Emit shaped text: uses DrawGlyphs on .NET path, FillText on Fable path
-/// Falls back to FillText if shaping produces missing glyphs (for CJK fonts etc.)
+/// Emit shaped text: one face's glyph run (DrawGlyphs, by the face's host handle) when the face
+/// has every glyph, otherwise a run per face of the family list's fallback chain
+/// (Fonts.fallbackTextOps). With no fonts (the oracle) FillText. FillText on the Fable path.
 let private emitShapedText (ops: ResizeArray<DrawOp>) (text: string) (x: float) (y: float) (families: string list) (fontSize: float) (weight: int) (italic: bool) (letterSpacing: float) =
 #if !FABLE_COMPILER
-    match Browser.PaintHost.shapeForRendering families fontSize weight italic text x y with
+    match Browser.Fonts.shapeForRendering families fontSize weight italic text x y with
     | Some run when hasValidGlyphs run.GlyphIds ->
-        // Use the font that was actually used for shaping to ensure glyph IDs match
         let positions = applyLetterSpacing run.Positions letterSpacing
-        ops.Add(DrawGlyphs(run.GlyphIds, positions, [run.UsedFontFamily], fontSize, weight, italic, text))
+        ops.Add(DrawGlyphs(run.GlyphIds, positions, run.Face, fontSize, weight, italic, text))
         // Faux-bold: bold was requested but the family only ships a lighter face
         // (e.g. single-weight webfonts like Quando). Re-draw the run nudged ~3% of
         // the em sideways so the stems thicken, matching a real browser's synthesis.
@@ -901,11 +901,10 @@ let private emitShapedText (ops: ResizeArray<DrawOp>) (text: string) (x: float) 
             // column over and the stems actually thicken.
             let dx = max 1.0 (fontSize * 0.04)
             let bolded = positions |> Array.map (fun (px, py) -> (px + dx, py))
-            ops.Add(DrawGlyphs(run.GlyphIds, bolded, [run.UsedFontFamily], fontSize, weight, italic, text))
+            ops.Add(DrawGlyphs(run.GlyphIds, bolded, run.Face, fontSize, weight, italic, text))
     | _ ->
-        // Shaping returned missing glyphs or failed - fall back to native rendering
-        ops.Add(SetFont(families, fontSize, weight, italic))
-        ops.Add(FillText(text, x, y))
+        // Missing glyphs (or no fonts): per-glyph fallback across faces
+        for op in Browser.Fonts.fallbackTextOps families fontSize weight italic text x y do ops.Add op
 #else
     ops.Add(SetFont(families, fontSize, weight, italic))
     ops.Add(FillText(text, x, y))
@@ -914,11 +913,10 @@ let private emitShapedText (ops: ResizeArray<DrawOp>) (text: string) (x: float) 
 /// Emit shaped text shadow: uses DrawTextShadowGlyphs on .NET path, DrawTextShadow on Fable path
 let private emitShapedTextShadow (ops: ResizeArray<DrawOp>) (text: string) (x: float) (y: float) (families: string list) (fontSize: float) (weight: int) (italic: bool) (offsetX: float) (offsetY: float) (blur: float) (color: Color) (letterSpacing: float) =
 #if !FABLE_COMPILER
-    match Browser.PaintHost.shapeForRendering families fontSize weight italic text x y with
+    match Browser.Fonts.shapeForRendering families fontSize weight italic text x y with
     | Some run when hasValidGlyphs run.GlyphIds ->
-        // Use the font that was actually used for shaping to ensure glyph IDs match
         let positions = applyLetterSpacing run.Positions letterSpacing
-        ops.Add(DrawTextShadowGlyphs(run.GlyphIds, positions, [run.UsedFontFamily], fontSize, weight, italic, offsetX, offsetY, blur, color))
+        ops.Add(DrawTextShadowGlyphs(run.GlyphIds, positions, run.Face, fontSize, weight, italic, offsetX, offsetY, blur, color))
     | _ ->
         ops.Add(DrawTextShadow(text, x, y, offsetX, offsetY, blur, color))
 #else
@@ -953,7 +951,7 @@ let private paintRuby (ops: ResizeArray<DrawOp>) (x: float) (y: float) (box: MLa
             baseChildren
             |> Seq.sumBy (fun c ->
                 match c.text with
-                | Some t -> Browser.PaintHost.measureTextForStyle style t
+                | Some t -> Browser.TextMetrics.measureTextForStyle style t
                 | None -> c.width)
 
         // Measure annotation text
@@ -969,7 +967,7 @@ let private paintRuby (ops: ResizeArray<DrawOp>) (x: float) (y: float) (box: MLa
         else
             // Create annotation style (smaller font)
             let annotationStyle = { style with FontSize = annotationSize }
-            let annotationWidth = Browser.PaintHost.measureTextForStyle annotationStyle annotationText
+            let annotationWidth = Browser.TextMetrics.measureTextForStyle annotationStyle annotationText
 
             // Calculate positions - center both annotation and base
             let totalWidth = max baseWidth annotationWidth
@@ -981,8 +979,8 @@ let private paintRuby (ops: ResizeArray<DrawOp>) (x: float) (y: float) (box: MLa
             let baseY = y + annotationHeight
 
             // Calculate baselines
-            let annotationMetrics = Browser.PaintHost.metricsForStyle annotationStyle
-            let baseMetrics = Browser.PaintHost.metricsForStyle style
+            let annotationMetrics = Browser.TextMetrics.metricsForStyle annotationStyle
+            let baseMetrics = Browser.TextMetrics.metricsForStyle style
             let annotationBaseline = annotationY + annotationMetrics.Ascender
             let baseBaseline = baseY + baseMetrics.Ascender
 
@@ -996,7 +994,7 @@ let private paintRuby (ops: ResizeArray<DrawOp>) (x: float) (y: float) (box: MLa
                 match child.text with
                 | Some t ->
                     emitShapedText ops t curX baseBaseline style.FontFamily baseSize (fontWeightToInt style.FontWeight) (fontStyleToItalic style.FontStyle) 0.0
-                    curX <- curX + Browser.PaintHost.measureTextForStyle style t
+                    curX <- curX + Browser.TextMetrics.measureTextForStyle style t
                 | None ->
                     curX <- curX + child.width
 
@@ -1852,7 +1850,7 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
             let transformedText = TextLayout.applyTextTransform text style.TextTransform
 
             // Get text layout parameters
-            let glyphPositions = Browser.PaintHost.glyphsForStyle style transformedText
+            let glyphPositions = Browser.TextMetrics.glyphsForStyle style transformedText
             let letterSpacing = style.LetterSpacing |> Option.defaultValue 0.0
             // Helper: get x offset in pixels for a character index within the full text
             let charXOffset (charIdx: int) : float =
@@ -1936,7 +1934,7 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
 
             // Render each line
             let mutable lineY = y
-            let textMetrics = Browser.PaintHost.metricsForStyle style
+            let textMetrics = Browser.TextMetrics.metricsForStyle style
             let mutable charsSoFar = 0
             for (lineIdx, line) in lines |> List.indexed do
                 // Leading is the gap between the line height and the font's actual
@@ -2029,18 +2027,18 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
                         match style.TextOverflow with
                         | Some Style.TextOverflowEllipsis when canUseTextOverflow && lineWidth > effectiveWidth ->
                             let ellipsis = "…"  // … (CSS text-overflow uses U+2026, not "...")
-                            let ellipsisWidth = Browser.PaintHost.measureTextForStyle style ellipsis
+                            let ellipsisWidth = Browser.TextMetrics.measureTextForStyle style ellipsis
                             let availWidth = effectiveWidth - ellipsisWidth
                             if availWidth > 0.0 then
                                 // Binary search for how many chars fit
                                 let mutable charsToFit = 0
                                 for i = 1 to lineText.Length do
-                                    let w = Browser.PaintHost.measureTextForStyle style (lineText.Substring(0, i))
+                                    let w = Browser.TextMetrics.measureTextForStyle style (lineText.Substring(0, i))
                                     if w + float (i - 1) * letterSpacing <= availWidth then
                                         charsToFit <- i
                                 if charsToFit > 0 && charsToFit < lineText.Length then
                                     let truncated = lineText.Substring(0, charsToFit) + ellipsis
-                                    let truncWidth = Browser.PaintHost.measureTextForStyle style truncated + float (truncated.Length - 1) * letterSpacing
+                                    let truncWidth = Browser.TextMetrics.measureTextForStyle style truncated + float (truncated.Length - 1) * letterSpacing
                                     (truncated, truncWidth)
                                 else
                                     (ellipsis, ellipsisWidth)
@@ -2106,7 +2104,7 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
                     drawPlaceholder ops contentX contentY contentW contentH
                     match box.attrs.TryFind "alt" with
                     | Some alt when alt.Trim() <> "" && contentW > 2.0 && contentH > 2.0 ->
-                        let metrics = Browser.PaintHost.metricsForStyle style
+                        let metrics = Browser.TextMetrics.metricsForStyle style
                         ops.Add(SaveClip(contentX, contentY, contentW, contentH))
                         ops.Add(SetFillColor style.Color)
                         emitShapedText ops (alt.Trim()) (contentX + 2.0) (contentY + 2.0 + metrics.Ascender)
@@ -2655,13 +2653,13 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
                         match Browser.Selection.getCaretPosition() with
                         | Some pos ->
                             let caretIdx = min (max 0 pos.CharOffset) value.Length
-                            let caretX = textX + Browser.PaintHost.measureTextForStyle style (displayText.Substring(0, min caretIdx displayText.Length))
+                            let caretX = textX + Browser.TextMetrics.measureTextForStyle style (displayText.Substring(0, min caretIdx displayText.Length))
                             let caretColor = style.CaretColor |> Option.defaultValue style.Color
                             ops.Add(SetStrokeColor caretColor)
                             ops.Add(DrawLine(caretX, y + 3.0, caretX, y + box.height - 3.0, DrawOp.LineStyle.Solid))
                         | None ->
                             // Show caret at end if no position
-                            let caretX = textX + Browser.PaintHost.measureTextForStyle style displayText
+                            let caretX = textX + Browser.TextMetrics.measureTextForStyle style displayText
                             let caretColor = style.CaretColor |> Option.defaultValue style.Color
                             ops.Add(SetStrokeColor caretColor)
                             ops.Add(DrawLine(caretX, y + 3.0, caretX, y + box.height - 3.0, DrawOp.LineStyle.Solid))
@@ -2725,7 +2723,7 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
                 let fontWeight = fontWeightToInt style.FontWeight
                 let fontItalic = fontStyleToItalic style.FontStyle
                 let fontFamilies = if style.FontFamily.IsEmpty then ["Arial"] else style.FontFamily
-                let textW = Browser.PaintHost.measureTextForStyle style label
+                let textW = Browser.TextMetrics.measureTextForStyle style label
                 let textX = x + (box.width - textW) / 2.0
                 let textY = y + style.FontSize + (box.height - style.FontSize) / 2.0 - 2.0
                 ops.Add(SetFillColor style.Color)
@@ -2830,7 +2828,7 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
             if Browser.Selection.hasEditFocus() && Browser.Selection.caretVisible then
                 match Browser.Selection.focusedEditableId with
                 | Some fid when fid = box.nodeId ->
-                    let caretX = x + 4.0 + Browser.PaintHost.measureTextForStyle style displayText
+                    let caretX = x + 4.0 + Browser.TextMetrics.measureTextForStyle style displayText
                     let caretColor = style.CaretColor |> Option.defaultValue style.Color
                     ops.Add(SetStrokeColor caretColor)
                     ops.Add(DrawLine(caretX, y + 3.0, caretX, y + box.height - 3.0, DrawOp.LineStyle.Solid))

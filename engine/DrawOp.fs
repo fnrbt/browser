@@ -80,7 +80,8 @@ type DrawOp =
     | FillPathWithConicGradient of pathData: string * fillRule: FillRule * fromAngle: float * cx: float * cy: float * stops: (float * Color) list * repeating: bool
     | StrokePath of pathData: string
     | FillText of text: string * x: float * y: float
-    | DrawGlyphs of glyphIds: uint16[] * positions: (float * float)[] * fontFamilies: string list * fontSize: float * fontWeight: int * italic: bool * fallbackText: string
+    /// Glyphs of one face, by the host's handle for it (Browser.Fonts), at absolute positions.
+    | DrawGlyphs of glyphIds: uint16[] * positions: (float * float)[] * face: int * fontSize: float * fontWeight: int * italic: bool * fallbackText: string
     | SetFont of families: string list * size: float * weight: int * italic: bool
     | DrawImage of x: float * y: float * w: float * h: float * bitmap: ImageBitmap
     | DrawImageNearest of x: float * y: float * w: float * h: float * bitmap: ImageBitmap
@@ -89,7 +90,7 @@ type DrawOp =
     | DrawImageRegion of dx: float * dy: float * dw: float * dh: float * sx: float * sy: float * sw: float * sh: float * bitmap: ImageBitmap
     | DrawBoxShadow of x: float * y: float * w: float * h: float * offsetX: float * offsetY: float * blur: float * spread: float * color: Color * inset: bool * radius: float option
     | DrawTextShadow of text: string * x: float * y: float * offsetX: float * offsetY: float * blur: float * color: Color
-    | DrawTextShadowGlyphs of glyphIds: uint16[] * positions: (float * float)[] * fontFamilies: string list * fontSize: float * fontWeight: int * italic: bool * offsetX: float * offsetY: float * blur: float * color: Color
+    | DrawTextShadowGlyphs of glyphIds: uint16[] * positions: (float * float)[] * face: int * fontSize: float * fontWeight: int * italic: bool * offsetX: float * offsetY: float * blur: float * color: Color
     | FillLinearGradient of x: float * y: float * w: float * h: float * angle: float * stops: (float * Color) list * radius: float option * repeating: bool
     // cx/cy/r are the gradient geometry (center + outer radius, in px); radius is the box border-radius for clipping.
     | FillRadialGradient of x: float * y: float * w: float * h: float * cx: float * cy: float * r: float * stops: (float * Color) list * radius: float option * repeating: bool

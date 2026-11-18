@@ -221,3 +221,6 @@ render:mathRoundMidpointBench	mathRoundMidpointBench	100	render
 render:vmNestedIframeBench	vmNestedIframeBench	1	render
 render:mutableParserDocumentBench	mutableParserDocumentBench	1	render
 render:svgImagePaintBench	svgImagePaintBench	3	render
+render:fontsBench	fontsBench	2	render
+render:fontInflateBench	fontInflateBench	1	render
+render:webFontShapingBench	webFontShapingBench	2	render

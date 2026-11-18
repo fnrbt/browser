@@ -1,7 +1,7 @@
 <Project Sdk="Microsoft.NET.Sdk">
   <!-- THE .NET HOST of the engine (docs/ARCHITECTURE-BOUNDARY.md): network, image decoding, fonts
        through Rbt.Renderer, the translation of the display list to renderer commands, and the
-       services the app shell calls. It installs PaintHost's answers (EngineHost.install). Nothing
+       services the app shell calls. It installs the engine's font store (EngineHost.install). Nothing
        here is compiled into the VM. -->
   <PropertyGroup>
     <OutputType>Exe</OutputType>
