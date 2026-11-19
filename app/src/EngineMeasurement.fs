@@ -120,8 +120,13 @@ let scenarios () : Scenario array =
            add "fonts/ui.ttf" "font/ttf" (fixture "app/assets/NotoSans-Regular.ttf")
            add "images/red.png" "image/png" (fixture "tests/rendering/picture-srcset/red-1x.png")
            add "data.txt" "text/plain" (utf8 "ready") |]
+    // ENGINE_MEASURE_ITERATIONS: more rounds of the same steps (default 10), for a long-lived document.
+    let iterations =
+        match System.Int32.TryParse(System.Environment.GetEnvironmentVariable "ENGINE_MEASURE_ITERATIONS") with
+        | true, n when n > 0 -> n
+        | _ -> 10
     let steps =
-        [| for iteration in 0 .. 9 do
+        [| for iteration in 0 .. iterations - 1 do
                let n = iteration.ToString(System.Globalization.CultureInfo.InvariantCulture)
                yield Repaint("cached-" + n)
                yield Resize("narrow-" + n, 360, 360)
