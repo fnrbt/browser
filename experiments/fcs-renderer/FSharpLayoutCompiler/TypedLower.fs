@@ -7988,7 +7988,7 @@ let private buildEntryMainCore (persistentModule: bool) (entryName: string) (arg
     let fns = (loweredFns |> Seq.map snd |> List.ofSeq) @ List.ofSeq structural.Defs
     // Every slot of the module record is a reference (a scalar's slot holds its cell). With no
     // slot nothing reads the record, and it is not built.
-    if slotCount = 0 then HL.LetRec(fns, initialiseThen entryCall) else
+    if slotCount = 0 && not persistentModule then HL.LetRec(fns, initialiseThen entryCall) else
     if not persistentModule then
         HL.Let(
             [ env.Globals ],
@@ -8004,12 +8004,22 @@ let private buildEntryMainCore (persistentModule: bool) (entryName: string) (arg
     // over. Its last slot holds a stamp of this entry (its name and its values): a record that
     // another compiled entry left in the same world is not this entry's, and is replaced.
     //
+    // The functions live in the world too. The group's closures (one per function that is used
+    // as a value, with what each captures: the module record, the others) are built at the first
+    // call, and the entry's closure, which reaches all of them, is kept in the slot before the
+    // stamp. A later call calls that closure and builds nothing; rebuilding the group was most of
+    // what a call cost before its first statement.
+    //
     //     let saved = ctx[EmbedderModuleRoot]
     //     let fresh = saved = 0 || saved.[stamp] <> STAMP
-    //     let module_values = if fresh then <record of N empty slots + STAMP> else saved
-    //     let rec <every function>
-    //     if fresh then (<initialisers>; ctx[EmbedderModuleRoot] <- module_values)
-    //     <entry call>
+    //     if fresh then
+    //         let module_values = <record of N + 1 empty slots + STAMP>
+    //         let rec <every function>
+    //         <initialisers>; module_values.[N] <- entry; ctx[EmbedderModuleRoot] <- module_values
+    //         <entry call>
+    //     else saved.[N] <args>
+    let entrySlot = slotCount
+    let slotCount = slotCount + 1
     let stampSlot = slotCount
     let stamp =
         let text =
@@ -8039,19 +8049,25 @@ let private buildEntryMainCore (persistentModule: bool) (entryName: string) (arg
         fsharpRecordNewNamed "__FSharpModule"
             (List.replicate slotCount (intLit 0L) @ [ stampValue ])
             (List.replicate (slotCount + 1) true)
-    let publish = HL.Seq(HL.Store(W64, rootSlot (), HL.Var env.Globals), intLit 0L)
+    let publish =
+        HL.Seq(
+            moduleSlotSet env entrySlot (HL.Var entryIdent),
+            HL.Seq(HL.Store(W64, rootSlot (), HL.Var env.Globals), intLit 0L))
+    let savedEntryId = freshIdent "module_entry_saved"
     HL.Let(
         [ savedId ], HL.Load(W32, rootSlot ()),
         HL.Let(
             [ freshId ], isFresh,
-            HL.Let(
-                [ env.Globals ],
-                HL.IfRawBool(rawEq (HL.Var freshId) (intLit 1L), record, saved),
-                HL.LetRec(
-                    fns,
-                    HL.Seq(
-                        HL.IfRawBool(rawEq (HL.Var freshId) (intLit 1L), tableInit (initialiseThen publish), intLit 0L),
-                        entryCall)))))
+            HL.IfRawBool(
+                rawEq (HL.Var freshId) (intLit 1L),
+                HL.Let(
+                    [ env.Globals ],
+                    record,
+                    HL.LetRec(fns, HL.Seq(tableInit (initialiseThen publish), entryCall))),
+                HL.Let(
+                    [ savedEntryId ],
+                    FieldOps.fieldGet FieldOps.FSharpCompactFieldGet saved (intLit (int64 entrySlot)),
+                    HL.PlainClosureCall(HL.Var savedEntryId, args)))))
 
 /// Entry point used by Program.fs `buildHighLangEntry`. Generated functions, FCS type
 /// metadata, and custom-method dispatch are only needed while building the returned HL tree.
