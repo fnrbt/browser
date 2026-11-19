@@ -193,6 +193,7 @@ dictionary-patterned-keys	dictionaryPatternedKeysBench	100000	collections
 dictionary-float-keys	dictionaryFloatKeysBench	200	collections	stress
 dictionary-big	dictionaryBigBench	20000	collections
 physical-hash	physicalHashBench	2000	collections	stress
+physical-hash-transient	physicalHashTransientBench	2000	collections	stress
 dictionary-class-keys	dictionaryClassKeysBench	300	collections	stress
 set-big	setBigBench	5000	collections
 set-ops	setOpsBench	100	collections	stress

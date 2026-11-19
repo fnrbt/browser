@@ -143,6 +143,24 @@ let physicalHashBench (iterations: int) : int64 =
         sum <- sum + 1L
     sum + int64 (garbage % 3 * 0)
 
+/// The identity table drops what died: every round hashes a thousand objects that are garbage at
+/// once. A table that held every object it was asked about would grow by all of them (a small heap
+/// runs out of room); the objects that stay keep their hash through the collections.
+let physicalHashTransientBench (iterations: int) : int64 =
+    let held = ResizeArray<Holder>()
+    for i in 0 .. 99 do held.Add { Id = i; Data = Array.create 2 i }
+    let first = ResizeArray<int>()
+    for h in held do first.Add(LanguagePrimitives.PhysicalHash h)
+    let mutable sum = 0L
+    for round in 1 .. iterations do
+        for k in 0 .. 999 do
+            let transient = { Id = k; Data = [| round; k |] }
+            sum <- sum + int64 (LanguagePrimitives.PhysicalHash transient >>> 31)
+        let i = round % held.Count
+        if LanguagePrimitives.PhysicalHash held.[i] <> first.[i] then sum <- sum + 1000000L
+        sum <- sum + 1L
+    sum
+
 /// A class instance as a key: reference identity, through collections.
 type private Node(id: int) =
     member _.Id = id

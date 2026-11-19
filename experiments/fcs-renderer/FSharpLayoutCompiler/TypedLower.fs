@@ -852,6 +852,8 @@ type private StructuralState =
       CmpFns: Dictionary<ValueShape, Ident.Ident>
       HashFns: Dictionary<ValueShape, Ident.Ident>
       HashTableFns: Dictionary<ValueShape * ValueShape, HashTableFns>
+      /// The identity table's instance: its entries are weak-key records (see the identity table).
+      mutable IdentityTableFns: HashTableFns option
       TreeFns: Dictionary<ValueShape * ValueShape, AvlFns>
       /// The function behind `PhysicalHash` (see HASHING), minted on first use.
       mutable PhysicalHashFn: Ident.Ident option
@@ -865,6 +867,7 @@ let private newStructuralState () =
       CmpFns = Dictionary<_, _>(HashIdentity.Structural)
       HashFns = Dictionary<_, _>(HashIdentity.Structural)
       HashTableFns = Dictionary<_, _>(HashIdentity.Structural)
+      IdentityTableFns = None
       TreeFns = Dictionary<_, _>(HashIdentity.Structural)
       PhysicalHashFn = None
       StringCompareFn = None
@@ -2235,18 +2238,32 @@ let private hashTableRehashFn () : Ident.Ident =
         structural.Defs.Add(id, HL.Params.plain [ tableId; shiftId ], None, body)
         id
 
-let private hashTableFnsOf (keyShape: ValueShape) (valueShape: ValueShape) : HashTableFns =
+/// The functions of one instantiation. `weakKeys`: the entries are weak-key records (the identity
+/// table's), [key; value; hash; next; index; link], whose key the collector clears when it dies.
+let rec private hashTableFnsOf (keyShape: ValueShape) (valueShape: ValueShape) : HashTableFns =
     let instance = keyShape, valueShape
     match structural.HashTableFns.TryGetValue instance with
     | true, fns -> fns
     | _ ->
+        let fns = hashTableFnsNew false keyShape valueShape
+        structural.HashTableFns[instance] <- fns
+        fns
+
+and private identityTableFns () : HashTableFns =
+    match structural.IdentityTableFns with
+    | Some fns -> fns
+    | None ->
+        let fns = hashTableFnsNew true UnknownValue int32Shape
+        structural.IdentityTableFns <- Some fns
+        fns
+
+and private hashTableFnsNew (weakKeys: bool) (keyShape: ValueShape) (valueShape: ValueShape) : HashTableFns =
         let fns =
             { Find = freshIdent "hash_find"
               FindHashed = freshIdent "hash_find_hashed"
               AddNew = freshIdent "hash_add_new"
               Set = freshIdent "hash_set"
               Remove = freshIdent "hash_remove" }
-        structural.HashTableFns[instance] <- fns
         let entryKey (entry: HL.Expr) = aggregateSlotLoadExprForShape keyShape (fsharpPackedFieldGetUnchecked entry 0L)
         let bucketHead (table: HL.Expr) (hash: HL.Expr) =
             arrayGetForShape hashBucketsShape (cellGet hashTableShapes 1 table) (hashBucketOf hash (cellGet hashTableShapes 4 table))
@@ -2304,13 +2321,15 @@ let private hashTableFnsOf (keyShape: ValueShape) (valueShape: ValueShape) : Has
                         emitIgnored (HL.PlainClosureCall(HL.Var(hashTableRehashFn ()), [ table; rawSub (HL.Var shiftId) (intLit 1L) ])) (intLit 0L),
                         intLit 0L))
             let newEntry =
-                fsharpTupleNewWithMask
+                let fields =
                     [ aggregateSlotExprForShape keyShape (HL.Var keyId)
                       aggregateSlotExprForShape valueShape (HL.Var valueId)
                       HL.Var hashId
                       intLit 0L
                       intLit 0L ]
-                    [ aggregateSlotIsGcRoot keyShape; aggregateSlotIsGcRoot valueShape; false; true; false ]
+                let roots = [ aggregateSlotIsGcRoot keyShape; aggregateSlotIsGcRoot valueShape; false; true; false ]
+                if weakKeys then fsharpWeakRecordNewNamed "__FSharpIdentityEntry" (fields @ [ intLit 0L ]) (roots @ [ false ])
+                else fsharpTupleNewWithMask fields roots
             // GC: no raw integer is carried across an allocation in a variable. The entry is
             // allocated first, from the parameters; everything after it reads what it needs from
             // the entry or the table again; growing, which allocates, comes last. (A raw key or
@@ -2527,20 +2546,26 @@ let private dictionaryTryGetTuple (keyShape: ValueShape) (valueShape: ValueShape
                 [ false; aggregateSlotIsGcRoot valueShape ]))
 
 // The identity table behind `PhysicalHash`: a hash table keyed on the reference, in a cell
-// [table; collection count at the last rehash]. A collection moves the keys, and the buckets go
-// stale with them, so the first lookup after a collection takes each entry's hash again from the
-// reference the collector has updated and rebuilds the buckets. That is one pass over the table
-// per collection in which it is used; the collection itself copied every object in the table.
-// The table holds what it was asked about strongly, for the life of the process: the shaper's
-// caches, the only users so far, hold the same objects anyway.
-let private physicalHashShapes = [ UnknownValue; IntValue(W64, Signed) ]
+// [table; collection count at the last refresh; next id]. A collection moves the keys, and the
+// buckets go stale with them, so the first lookup after a collection takes each entry's hash again
+// from the reference the collector has updated and rebuilds the buckets. That is one pass over the
+// table per collection in which it is used; the collection itself copied the young entries.
+//
+// The table is WEAK: its entries are weak-key records (BuiltinMetadata.WeakKeyRecord), so an entry
+// does not keep its object alive, and the collector clears the key of an entry whose object died.
+// The refresh drops those entries (their slots are reused, as a removed entry's are). A document
+// world keeps the table for its life, and every object ever hashed (a cascade cache's keys, which
+// the cache itself drops) stayed in it. The answer is an id from a counter, not the entry's slot:
+// it is stable for the object's life and distinct between objects even when slots are reused.
+// `PhysicalHash null` is 0, as in .NET (and a null key could not be told from a cleared one).
+let private physicalHashShapes = [ UnknownValue; IntValue(W64, Signed); IntValue(W64, Signed) ]
 
 let private physicalHashCellNew () =
     let tableId = freshIdent "physical_hash_table"
-    HL.Let([ tableId ], hashTableNew (), cellNew "__FSharpIdentityTable" physicalHashShapes [ HL.Var tableId; intLit -1L ])
+    HL.Let([ tableId ], hashTableNew (), cellNew "__FSharpIdentityTable" physicalHashShapes [ HL.Var tableId; intLit -1L; intLit 1L ])
 
 let private physicalHashBody (cell: HL.Expr) (objId: Ident.Ident) =
-    let fns = hashTableFnsOf UnknownValue int32Shape
+    let fns = identityTableFns ()
     let obj = HL.Var objId
     let tableId, entriesId, lenId, iId, entryId, foundId, hashId =
         freshIdent "identity_table", freshIdent "identity_entries", freshIdent "identity_len", freshIdent "identity_i",
@@ -2548,6 +2573,28 @@ let private physicalHashBody (cell: HL.Expr) (objId: Ident.Ident) =
     let stampId = freshIdent "identity_stamp"
     let table, entries, len, i, entry, found, hash =
         HL.Var tableId, HL.Var entriesId, HL.Var lenId, HL.Var iId, HL.Var entryId, HL.Var foundId, HL.Var hashId
+    // A live entry takes its hash again; an entry whose key the collector cleared goes on the free
+    // list (as `Remove` leaves one: hash -1, no value, its index slot chaining the free slots).
+    let refreshEntry =
+        HL.IfRawBool(
+            rawGe (hashEntryHash entry) (intLit 0L),
+            HL.IfRawBool(
+                rawEq (slotBitsOf UnknownValue entry 0L) (intLit 0L),
+                HL.Seq(
+                    hashEntrySetInt entry 2L (intLit -1L),
+                    HL.Seq(
+                        fsharpPackedFieldSet entry 1L (intLit 0L),
+                        HL.Seq(
+                            hashEntrySetNext entry (intLit 0L),
+                            HL.Seq(
+                                hashEntrySetInt entry 4L (cellGet hashTableShapes 3 table),
+                                HL.Seq(
+                                    cellSet hashTableShapes 3 table i,
+                                    HL.Seq(cellSet hashTableShapes 2 table (rawSub (hashTableCount table) (intLit 1L)), intLit 0L)))))),
+                HL.Seq(
+                    hashEntrySetInt entry 2L (HL.Op(IAnd W64, [ slotBitsOf UnknownValue entry 0L; intLit 0x7FFFFFFFL ])),
+                    intLit 0L)),
+            intLit 0L)
     let refresh =
         HL.Let(
             [ entriesId ],
@@ -2564,38 +2611,41 @@ let private physicalHashBody (cell: HL.Expr) (objId: Ident.Ident) =
                             (HL.Let(
                                 [ entryId ],
                                 fsharpResizeArrayGetRaw entries i,
-                                HL.Seq(
-                                    hashEntrySetInt entry 2L (HL.Op(IAnd W64, [ slotBitsOf UnknownValue entry 0L; intLit 0x7FFFFFFFL ])),
-                                    HL.Set(iId, rawAdd i (intLit 1L))))),
+                                HL.Seq(refreshEntry, HL.Set(iId, rawAdd i (intLit 1L))))),
                         emitIgnored
                             (HL.PlainClosureCall(HL.Var(hashTableRehashFn ()), [ table; cellGet hashTableShapes 4 table ]))
                             (intLit 0L)))))
     // The rehash allocates, so it can itself be overtaken by a collection: the stamp is the count
     // from BEFORE the pass, and the pass repeats until no collection has happened since.
-    HL.Let(
-        [ tableId ],
-        cellGet physicalHashShapes 0 cell,
-        HL.Seq(
-            HL.rawBoolWhileLoop
-                (rawNe (cellGet physicalHashShapes 1 cell) (call "fsharp_gc_count" [ intLit 0L ]))
-                (HL.Let(
-                    [ stampId ],
-                    call "fsharp_gc_count" [ intLit 0L ],
-                    HL.Seq(refresh, cellSet physicalHashShapes 1 cell (HL.Var stampId)))),
-            HL.Let(
-                [ hashId ],
-                HL.Op(IAnd W64, [ obj; intLit 0x7FFFFFFFL ]),
+    HL.IfRawBool(
+        rawEq obj (intLit 0L),
+        intLit 0L,
+        HL.Let(
+            [ tableId ],
+            cellGet physicalHashShapes 0 cell,
+            HL.Seq(
+                HL.rawBoolWhileLoop
+                    (rawNe (cellGet physicalHashShapes 1 cell) (call "fsharp_gc_count" [ intLit 0L ]))
+                    (HL.Let(
+                        [ stampId ],
+                        call "fsharp_gc_count" [ intLit 0L ],
+                        HL.Seq(refresh, cellSet physicalHashShapes 1 cell (HL.Var stampId)))),
                 HL.Let(
-                    [ foundId ],
-                    HL.PlainClosureCall(HL.Var fns.FindHashed, [ table; obj; hash ]),
-                    HL.IfRawBool(
-                        rawNonZero found,
-                        slotBitsOf int32Shape found 1L,
-                        // The answer is taken before the table can move anything.
-                        HL.Let(
-                            [ iId ],
-                            rawAdd (hashTableCount table) (intLit 1L),
-                            emitIgnored (HL.PlainClosureCall(HL.Var fns.AddNew, [ table; obj; i; hash ])) i))))))
+                    [ hashId ],
+                    HL.Op(IAnd W64, [ obj; intLit 0x7FFFFFFFL ]),
+                    HL.Let(
+                        [ foundId ],
+                        HL.PlainClosureCall(HL.Var fns.FindHashed, [ table; obj; hash ]),
+                        HL.IfRawBool(
+                            rawNonZero found,
+                            slotBitsOf int32Shape found 1L,
+                            // The answer is taken before the table can move anything.
+                            HL.Let(
+                                [ iId ],
+                                cellGet physicalHashShapes 2 cell,
+                                HL.Seq(
+                                    cellSet physicalHashShapes 2 cell (rawAdd i (intLit 1L)),
+                                    emitIgnored (HL.PlainClosureCall(HL.Var fns.AddNew, [ table; obj; i; hash ])) i))))))))
 
 /// `t.Clear()`: empty, and back to the initial bucket array.
 let private hashTableClear (table: HL.Expr) =
