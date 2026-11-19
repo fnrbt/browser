@@ -146,12 +146,12 @@ let decodeFrame (bytes: byte[]) (resolveImage: int -> obj) : Frame =
 let mutable isRequested = false
 let mutable private unavailable: string option = None
 
-/// Validate the build-time engine image before any path that could initialize
-/// the JS runtime and compile a missing engine. Script pages may still use .NET.
 /// A browser run (headed or --browse) keeps a spare document worker (EngineProcessSupervisor.Spare);
 /// configureVm starts it before it validates the engine image, so the two overlap.
 let mutable keepSpareWorker = false
 
+/// Validate the build-time engine image before any path that could initialize
+/// the JS runtime and compile a missing engine. Script pages may still use .NET.
 let configureVm () =
     isRequested <- true
     if keepSpareWorker then App.EngineProcessSupervisor.Spare.enable ()

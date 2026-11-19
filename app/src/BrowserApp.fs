@@ -1736,6 +1736,16 @@ let private commitVmFrame (state: BrowserState) (tab: TabState) generation
         vmSession tab |> Option.iter (processVmWindowCommands state tab)
         state.WakeDriver()
 
+/// Commit a frame that came back with a turn or an input. It was rendered after everything the
+/// document ran before it (operations run in order), so it answers a redraw asked for by those
+/// (an earlier clock advance, a turn); what the commit itself brings (a frame not ready, window
+/// commands) asks again.
+let private commitFoldedVmFrame (state: BrowserState) (tab: TabState) generation view (frame: App.EngineVm.Frame) =
+    if tab.VmGeneration = generation then
+        tab.ContentDirty <- false
+        tab.ContentRepaintDirty <- false
+    commitVmFrame state tab generation view frame
+
 let private queueVmFrame (state: BrowserState) (tab: TabState) (width: int) (height: int)
                          (after: App.EngineVm.Frame -> unit) =
     let owner = tab.VmDocument.Value
@@ -1924,16 +1934,29 @@ let private pumpVmTabAsync (state: BrowserState) (tab: TabState) : System.Thread
     | Some owner ->
         let generation = tab.VmGeneration
         tab.VmFrameCurrent <- false
+        // A turn is followed by a frame. For the tab on screen it comes in the same call, at the
+        // view of the moment the turn was queued; a view that changed since asks for another.
+        let width, height, zoom = state.Width, vmViewportHeight state, state.ZoomLevel
+        let scrollX, scrollY = tab.ContentScrollX.Peek(), tab.ContentScrollY.Peek()
+        let view = width, height, zoom, scrollX, scrollY
+        let withFrame = isActiveTab state tab
         owner.Enqueue((fun session -> task {
-            do! session.PumpAsync()
-            return ()
+            if withFrame then
+                let! frame = session.PumpFrameAsync(float width / zoom, float height / zoom, zoom, scrollX / zoom, scrollY / zoom)
+                return Some frame
+            else
+                do! session.PumpAsync()
+                return None
         }),
-            (fun () ->
+            (fun frame ->
                 if tab.VmGeneration = generation then
                     tab.VmPumpPending <- false
                     tab.VmWakeAt <- Int64.MaxValue
-                    vmSession tab |> Option.iter (processVmWindowCommands state tab)
-                    tab.ContentDirty <- true
+                    match frame with
+                    | Some frame -> commitFoldedVmFrame state tab generation view frame
+                    | None ->
+                        vmSession tab |> Option.iter (processVmWindowCommands state tab)
+                        tab.ContentDirty <- true
                     state.WakeDriver())) :> System.Threading.Tasks.Task
 
 /// Drain every tab, including background tabs, on the driver thread.
@@ -2292,16 +2315,29 @@ let private sendVmInputWith (state: BrowserState) (tab: TabState) (input: Browse
         // that layout stands: no frame before the input.
         let frameCurrent = tab.VmFrameCurrent && tab.VmView = Some view && not owner.IsBusy
         tab.VmFrameCurrent <- false
+        // The frame an input calls for comes back with it for the tab on screen (one call).
+        let withFrame = isActiveTab state tab
+        let folded: App.EngineVm.Frame option ref = ref None
         let run (session: App.EngineDocumentSession.Session) = task {
             if not frameCurrent then
                 do! readyVmView state tab owner generation view session
-            return! session.InputAsync input
+            if withFrame then
+                let _, _, _, scrollX, scrollY = view
+                let! result, frame =
+                    session.InputFrameAsync(input, float width / zoom, float height / zoom, zoom, scrollX / zoom, scrollY / zoom)
+                folded.Value <- frame
+                return result
+            else
+                return! session.InputAsync input
         }
         let complete (result: Browser.VmWire.InputResult) =
             if tab.VmGeneration = generation then
                 tab.VmWakeAt <- Int64.MaxValue
-                if result.LayoutDirty then tab.ContentDirty <- true
-                elif result.PaintDirty then markContentRepaintDirty tab
+                match folded.Value with
+                | Some frame -> commitFoldedVmFrame state tab generation view frame
+                | None ->
+                    if result.LayoutDirty then tab.ContentDirty <- true
+                    elif result.PaintDirty then markContentRepaintDirty tab
                 if isActiveTab state tab then state.HoveredLink.Value <- result.HoveredLink
                 result.Clipboard |> Option.iter App.Shell.TextField.clipboardSet
                 result.ScrollY |> Option.iter (fun y ->

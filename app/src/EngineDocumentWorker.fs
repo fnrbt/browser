@@ -21,6 +21,8 @@ type private Operation =
     | Advance of int64
     | Diagnostics
     | RuntimeDiagnostics
+    | InputFrame of W.InputEvent * float * float * float * float * float
+    | PumpFrame of float * float * float * float * float
 
 let private parse bytes =
     P.decode bytes (fun r ->
@@ -38,6 +40,10 @@ let private parse bytes =
         | 7 -> Advance (P.readInt64 r)
         | 8 -> Diagnostics
         | 9 -> RuntimeDiagnostics
+        | 10 ->
+            let input = W.readInputEvent r
+            InputFrame (input, W.readFloat r, W.readFloat r, W.readFloat r, W.readFloat r, W.readFloat r)
+        | 11 -> PumpFrame (W.readFloat r, W.readFloat r, W.readFloat r, W.readFloat r, W.readFloat r)
         | _ -> raise (InvalidDataException("Unknown document operation")))
 
 let run (pipeName: string) (sessionText: string) : int =
@@ -143,6 +149,25 @@ let run (pipeName: string) (sessionText: string) : int =
                     | Frame (w, h, s, x, y) -> (requireDocument()).TickBytes(w, h, s, x, y)
                     | Input input -> P.encode (fun w -> W.writeInputResult w ((requireDocument()).Input input))
                     | Pump -> (requireDocument()).Pump(); [||]
+                    // An input and the frame it calls for in one call: the frame the parent would
+                    // ask for next (the input changed layout or paint and does not navigate away).
+                    | InputFrame (input, w, h, s, x, y) ->
+                        let current = requireDocument()
+                        let response = current.Input input
+                        let frame =
+                            if (response.LayoutDirty || response.PaintDirty) && response.Navigate.IsNone then
+                                Some (current.TickBytes(w, h, s, x, y))
+                            else None
+                        P.encode (fun writer ->
+                            W.writeInputResult writer response
+                            match frame with
+                            | Some bytes -> W.writeBool writer true; P.writeBytes writer bytes
+                            | None -> W.writeBool writer false)
+                    // A turn and the frame after it (the parent asks for one after every turn).
+                    | PumpFrame (w, h, s, x, y) ->
+                        let current = requireDocument()
+                        current.Pump()
+                        current.TickBytes(w, h, s, x, y)
                     | Javascript script -> (requireDocument()).NavigateJavascript script; [||]
                     | Advance time ->
                         match replay with

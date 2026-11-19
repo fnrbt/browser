@@ -99,6 +99,28 @@ type Session private (worker: App.EngineProcessSupervisor.Worker, broker: App.En
     member _.InputAsync(input: W.InputEvent) : Task<W.InputResult> = task {
         return! call (P.encode (fun w -> w.Byte 4; W.writeInputEvent w input)) (fun result -> P.decode result W.readInputResult)
     }
+    /// An input and, when it changed layout or paint, the frame at this view, in one call.
+    member _.InputFrameAsync(input: W.InputEvent, width: float, height: float, scale: float,
+                             scrollX: float, scrollY: float) : Task<W.InputResult * App.EngineVm.Frame option> = task {
+        let request = P.encode (fun w ->
+            w.Byte 10
+            W.writeInputEvent w input
+            for value in [ width; height; scale; scrollX; scrollY ] do W.writeFloat w value)
+        return! call request (fun result ->
+            P.decode result (fun r ->
+                let response = W.readInputResult r
+                let frame = if W.readBool r then Some (P.readBytes r) else None
+                response, frame)
+            |> fun (response, frame) ->
+                response, frame |> Option.map (fun bytes -> App.EngineVm.decodeFrame bytes broker.ResolveImage))
+    }
+    /// A turn and the frame at this view after it, in one call.
+    member _.PumpFrameAsync(width: float, height: float, scale: float, scrollX: float, scrollY: float) : Task<App.EngineVm.Frame> = task {
+        let request = P.encode (fun w ->
+            w.Byte 11
+            for value in [ width; height; scale; scrollX; scrollY ] do W.writeFloat w value)
+        return! call request (fun result -> App.EngineVm.decodeFrame result broker.ResolveImage)
+    }
     member _.PumpAsync() : Task = (task {
         do! call [| 5uy |] unitResult
     } :> Task)
