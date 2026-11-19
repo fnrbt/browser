@@ -4825,7 +4825,11 @@ let run (argv: string array) =
         if argv.Length > 0 then argv.[0] else ""
 
     let defaultHtml = "<html><body><h1>Hello, Browser!</h1><p>Welcome to the web browser.</p></body></html>"
-    loadDocumentContent state "" defaultHtml
+    // With the VM and a URL to open, no welcome page: its document would take the spare worker
+    // that the URL's navigation, a moment later, would otherwise find ready (it then started a
+    // worker of its own, and the next spare comes only 5 s after a navigation).
+    if not (App.EngineVm.isRequested && initialUrl <> "") then
+        loadDocumentContent state "" defaultHtml
 
     // Create window
     let window = createWindow "Browser" width height
