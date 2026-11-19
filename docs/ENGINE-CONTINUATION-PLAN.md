@@ -1620,6 +1620,107 @@ back). Transient test (`/tmp/claude-1000/wp/gates/transient.log`): weak 5.5 s wi
 heap, 27 s with a 4 MB heap; strong (`JS_GC_WEAK=0`) 8.9 s, and with a 4 MB heap no result within
 900 s.
 
+#### Paint, serialization and root-scan gap (branch `vm-paint-perf`, 2026-11-19)
+
+Item 4 and 6 of the list above. Profiled with tools/gcsample in the paint window (marks 2 to 3,
+`GCSAMPLE_WINDOW=2:3`, 400 iterations) and the serialization window (marks 9 to 4), and the
+collector with `JS_GC_PAUSE_LOG` over 100 iterations. `--engine-interactive-measure`, three runs
+per build, medians of the per-run medians, ms per sample, load average 4.3-5.7 during every run;
+every sample phase and checkpoint matched in every run.
+
+| Bucket (VM / .NET) | master 748471a2 | final |
+|---|---:|---:|
+| paint per relayout | 0.33 / 0.23 | 0.21 / 0.15 |
+| paint per input | 0.36 / 0.22 | 0.22 / 0.14 |
+| paint per timer turn | 0.34 / 0.23 | 0.23 / 0.15 |
+| serialization per relayout (.NET: translate) | 0.16 / 0.02 | 0.09 / 0.01 |
+| serialization per input | 0.18 / 0.02 | 0.12 / 0.01 |
+| serialization per timer turn | 0.20 / 0.02 | 0.13 / 0.02 |
+| style + layout per relayout | 4.63 / 4.76 | 4.18 / 5.19 |
+| style + layout per input | 4.31 / 3.33 | 4.16 / 3.52 |
+| elapsed per relayout | 6.56 / 5.08 | 5.88 / 5.40 |
+| elapsed per timer turn | 7.14 / 4.49 | 5.79 / 3.95 |
+| collector root phase per nursery collection (pause log median, µs) | 650 | 164 |
+
+(The .NET leg's style + layout per relayout ranges 4.5-5.4 in master's runs and 5.0-6.2 in the
+final ones: load. The root-phase baseline is vm-world-perf's 100-iteration pause log of the same
+scenario, `/tmp/claude-1000/wp/long-A/pause.tsv`; the collector's root code did not change
+between it and master.)
+
+What was slow, and the four changes (one commit each):
+
+1. **Serialization: one managed call per byte.** The VM entry's writer (and every host query's)
+   called `Native.hostBuilderByte`, a reverse transition into managed code per byte with a
+   dictionary lookup and a ResizeArray add. Three quarters of the serialization window's samples
+   were in the .NET runtime. Bytes now collect in a VM byte[] and cross with
+   `Native.hostBuilderBytes builder bytes count` (`browser_buffer_builder_bytes`, one managed copy
+   from the bytes block, the reverse of `browser_buffer_copy_bytes`). The segment (marks 9 to 4)
+   0.108 -> 0.048 ms per relayout. What is left of the bucket: the per-byte closure of the VM
+   writer (`writeFloat` is eight calls; 0.05 ms), and the worker's response encoding and decode on
+   the .NET side (`worker.encode-response` 0.02, `worker.collect-effects` 0.013,
+   `worker.vm-response-read` 0.008), which are transport, not the VM.
+2. **Collector roots: the shape table.** Every collection rewrote the name slot of every
+   descriptor of every shape block below ShapeCount (42 per block, also past PropCount) with a
+   call of the collector's generic slot routine each, in code whose generator spills every
+   intermediate: tens of thousands of calls per nursery collection, nearly all on old strings.
+   `gc_next_ref_strided` (hand-assembled next to `gc_next_ref`, the same reference test) finds the
+   next name slot that points into condemned space, one call per block. Root phase 650 -> 164 µs
+   per nursery collection (`/tmp/claude-1000/vp/long-A/pause.tsv`, the build with this change;
+   whole pauses 2.6 -> 0.67 ms median, but the copy share fell too: the baseline run predates the
+   cascade-cache fix, so only the root phase compares). What remains is one call
+   per block over the whole table and the other roots; scanning only blocks written since the last
+   collection would need every descriptor write in the runtime audited, so it was not done.
+3. **Paint: font resolution, the largest cluster of the paint window.** `resolveFont`,
+   `fontChain`, `effectiveFamilies`, `measureTextForStyle`, with `str_concat` and
+   `fsharp_string_to_lower` under them, were about 30% of the VM's paint samples: every run of
+   text resolved its family list again, lower-casing each family, joining spec strings for every
+   dictionary lookup and scanning the web font keys with a string join per key. In .NET those are
+   cheap vectorized string operations; in the VM each is an allocation and a copy. The store now
+   keeps a direct-mapped table of 256 resolutions (family list by identity or equality, weight,
+   style) valid for one `Generation` (every delivery moves it), holding the face, the synthetic
+   bold flag and, once asked, the fallback chain and whether a measurement takes it. Both builds
+   run the code, so .NET's paint fell as well (0.23 -> 0.15); the VM's style + layout fell
+   4.63 -> 4.18 per relayout and 2.98 -> 2.75 per timer turn.
+4. **Shaping cache key.** `shapeUnits` joined `string handle + "|" + coordinate + direction +
+   text` before every lookup; the cache is now a dictionary per face instance and direction
+   (an int64 key) of dictionaries by text, same entries and limit.
+
+Measured and dropped: a field read of an F# record whose field shape is never relocated (string,
+record, union, option, tuple, list, boxed number, closure; only a JS array that outgrows its
+storage leaves a forwarding header) with the existing `fsharp_private_immutable_field_get_raw`,
+which skips the chase through the value's forwarding headers. The value-forward labels were about
+5% of the paint window; three runs showed no change (paint 0.21 -> 0.24, style + layout 4.18 ->
+4.26, inside the run-to-run spread), so it was not committed.
+
+Remaining, by measured cost (final build):
+
+- **Paint is still 1.4-1.6x .NET** (0.21-0.23 against 0.14-0.15). No single function stands out
+  any more: `paintBoxWithContext` (17% of the window, spread over thousands of addresses: per box
+  it tests most of the style for what to draw), shaping and measuring of text (`shapeUnits`,
+  `measureTextForStyle`, `glyphsForStyle`, `metricsForStyle`, 3-5% each), and line breaking.
+  Paint lays out the lines of every text box again (`TextLayout.breakWordsWithBreak`,
+  `measureSegment`, `layoutSegmentsWithBreak` in Paint.fs) where layout already did; both builds
+  pay it, and keeping layout's lines in the box would remove it from both.
+- **Serialization** 0.09-0.13 against 0.01-0.02: half the VM writer's per-byte closure, half the
+  worker's .NET-side encode and read (transport).
+- **Collector** about 0.16 ms of roots per nursery collection (see 2).
+
+Evidence: `/tmp/claude-1000/vp/` (measurements `m-base`, `m-A` (changes 1-2), `m-B` (final),
+`m-C` (the dropped field read); window profiles `prof-paint-*`, `prof-ser-*` with the perf maps
+`perf-*.map`; pause log `long-A/pause.tsv`; scripts in `scripts/`; gate logs in `gates/`).
+
+Gates on the final build (serial, through heavy.sh): build with `-p:EngineSnapshot=true -m:1`
+(engine snapshot self-test matched); `tools/lang-name-gate.py` output identical to master's (it
+fails on master already); `--test` sim 333/333, chrome 58/58, dom-fixture 9/13, storage 44/44,
+jsruntime 439/442 (master's numbers); `--suspend-conformance-test` total 891 pass 849 xfail 42;
+`SUSPEND_TIER=hl` pass 435 xfail 449 fail 2 skipped 5 (the two plain-coercion cases, as master);
+`--engine-vm-replay-test` and `--engine-vm-lifecycle-test` PASS; `tools/gc-stress-gate.sh 16384`
+status 1 only from "strict v4 named read IC caches prototype dynamic-map fields", the same with
+`GC_STRESS_VERIFY=0` (the collector's fast paths); test-cps 0 FAIL; `tools/engine-oracle-gate.sh`
+sim 82 cases and corpus 7 cases 0 failing; FCS sweep rows=237 green=236 WRONG=0 (`regex-replace`
+refused as before); `repr-table.sh` 304 ok; headed `--engine=vm https://lobste.rs` rendered and
+scrolled (screenshots read back).
+
 #### Turn cost and open time (branch `vm-turn-cost`, 2026-11-19)
 
 The ranked gaps above, worked in order, one commit each, measured after each with

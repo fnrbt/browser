@@ -70,6 +70,22 @@ type UnitRun = {
     YOffsets: int[]
 }
 
+/// What a family list resolves to at a weight and style, as of one store generation
+/// (`resolution`): the face and its synthetic-bold flag, and, computed on first use, the
+/// per-glyph fallback chain and whether a measurement takes that chain. Every change to the
+/// store that can change an answer moves `Generation`, so an entry of an older generation is
+/// never used.
+type FontResolution = {
+    Families: string list
+    Weight: int
+    Italic: bool
+    Generation: int
+    Answer: (Face * bool) option
+    mutable Chain: Face list option
+    /// -1 not computed yet, 0 no, 1 yes.
+    mutable MeasuresWithChain: int
+}
+
 type Store = {
     /// A host with no fonts (the oracle): text is measured by TextMetrics's estimate and painted
     /// as FillText.
@@ -96,8 +112,12 @@ type Store = {
     WebFontApplied: HashSet<string>
     /// Changes whenever a delivery can change a measurement.
     mutable Generation: int
-    /// Shaped runs in font units, by face, instance, direction and text (`shapeUnits`).
-    Shaped: Dictionary<string, UnitRun>
+    /// Shaped runs in font units, by face, instance and direction (`shapeInstanceKey`), then
+    /// text (`shapeUnits`), and how many there are.
+    Shaped: Dictionary<int64, Dictionary<string, UnitRun>>
+    mutable ShapedCount: int
+    /// Font resolutions, direct-mapped by family list, weight and style (`resolution`).
+    Resolutions: FontResolution[]
 }
 
 let private buildSpec (family: string) (weight: int) (italic: bool) : string =
@@ -137,11 +157,18 @@ let catalogSpecs () : string list =
         for weight, italic in [ 400, false; 700, false; 400, true; 700, true ] do
             yield buildSpec family weight italic ]
 
+let private resolutionSlots = 256
+
+/// An entry no generation matches: the store's generation starts at 0 and only grows.
+let private noResolution : FontResolution =
+    { Families = []; Weight = -1; Italic = false; Generation = -1; Answer = None; Chain = None; MeasuresWithChain = -1 }
+
 let private emptyStore (offline: bool) : Store =
     { Offline = offline; CatalogPending = not offline; DefaultFace = None
       Matches = Dictionary(); Faces = Dictionary(); Resolved = Dictionary()
       WebFontKeys = HashSet(); WebFontChains = Dictionary(); WebFontRanks = Dictionary(); SyntheticBoldKeys = HashSet()
-      WebFontApplied = HashSet(); Generation = 0; Shaped = Dictionary() }
+      WebFontApplied = HashSet(); Generation = 0; Shaped = Dictionary(); ShapedCount = 0
+      Resolutions = Array.create resolutionSlots noResolution }
 
 /// A store for a host with fonts, its catalog pending.
 let create () : Store =
@@ -375,7 +402,7 @@ let private variantSpecs (family: string) (weight: int) (italic: bool) : string 
 /// a bold weight was requested but the family only has a lighter face. A family whose system
 /// answer is pending is passed over until it arrives (the next family, sans-serif or the default
 /// face stands in).
-let private resolveFont (store: Store) (families: string list) (weight: int) (italic: bool) : (Face * bool) option =
+let private resolveFontUncached (store: Store) (families: string list) (weight: int) (italic: bool) : (Face * bool) option =
     let families = effectiveFamilies store families
     let standIn () = defaultFace store |> Option.map (fun f -> (f, false))
     let rec tryFamilies fams =
@@ -424,9 +451,38 @@ let private resolveFont (store: Store) (families: string list) (weight: int) (it
                     | Missing | Waiting -> tryFamilies rest
     tryFamilies families
 
+/// The resolution of a family list at (weight, italic) in the store's current generation, from
+/// the cache when an entry of this generation holds it. Layout and paint ask the same few
+/// family lists for every run of text; resolving one lower-cases and joins spec strings per
+/// family and searches the web font keys. A resolution's side effects on the store (a system
+/// lookup recorded as pending, an answer cached in `Resolved`, a family marked as resolved to a
+/// web font) are those of its first computation; asking again in the same generation repeats
+/// them without effect.
+let private resolution (store: Store) (families: string list) (weight: int) (italic: bool) : FontResolution =
+    let first =
+        match families with
+        | family :: _ when family.Length > 0 -> family.Length * 31 + int family.[0]
+        | _ -> 0
+    let index = (first * 37 + (weight / 100) * 2 + (if italic then 1 else 0)) &&& (resolutionSlots - 1)
+    let entry = store.Resolutions.[index]
+    if entry.Generation = store.Generation && entry.Weight = weight && entry.Italic = italic
+       && (obj.ReferenceEquals(entry.Families, families) || entry.Families = families) then
+        entry
+    else
+        let generation = store.Generation
+        let resolved = resolveFontUncached store families weight italic
+        let fresh : FontResolution =
+            { Families = families; Weight = weight; Italic = italic; Generation = generation
+              Answer = resolved; Chain = None; MeasuresWithChain = -1 }
+        store.Resolutions.[index] <- fresh
+        fresh
+
+let private resolveFont (store: Store) (families: string list) (weight: int) (italic: bool) : (Face * bool) option =
+    (resolution store families weight italic).Answer
+
 /// The per-glyph fallback chain for a family list: the matching web font's subset faces, then
 /// the resolved face and the default face, so any glyph missing from every subset still renders.
-let private fontChain (store: Store) (families: string list) (weight: int) (italic: bool) : Face list =
+let private fontChainUncached (store: Store) (families: string list) (weight: int) (italic: bool) : Face list =
     let effective = effectiveFamilies store families
     let chainForFamily family =
         (specKey family weight italic :: variantSpecs family weight italic)
@@ -444,6 +500,15 @@ let private fontChain (store: Store) (families: string list) (weight: int) (ital
         | None, None -> []
     let webHandles = webChain |> List.map (fun f -> f.Handle)
     webChain @ (fallback |> List.filter (fun f -> not (List.contains f.Handle webHandles)))
+
+let private fontChain (store: Store) (families: string list) (weight: int) (italic: bool) : Face list =
+    let entry = resolution store families weight italic
+    match entry.Chain with
+    | Some chain -> chain
+    | None ->
+        let chain = fontChainUncached store families weight italic
+        entry.Chain <- Some chain
+        chain
 
 // ---------------------------------------------------------------------------
 // Layout of glyphs (Rbt.Shaper, Rbt.Bidi): text in display order, shaped in font units
@@ -477,14 +542,29 @@ let private faceCoordinate (face: Face) (weight: int) : float option =
     | Some axis -> weightCoordinate axis.Axes weight
     | None -> None
 
+/// The shaping cache's key of a face, instance (the whole-number wght coordinate, if any) and
+/// direction: the handle from bit 34, the coordinate in bits 2-33, bit 1 set when there is one,
+/// bit 0 right to left. (The key was a string joined from the three and the text at every call.)
+let private shapeInstanceKey (face: Face) (coordinate: float option) (rtl: bool) : int64 =
+    let instance =
+        match coordinate with
+        | Some c -> ((int64 (int c) &&& 0xFFFFFFFFL) <<< 2) ||| 2L
+        | None -> 0L
+    (int64 face.Handle <<< 34) ||| instance ||| (if rtl then 1L else 0L)
+
 /// Shape `codepoints` (in logical order) in `face` at `weight`, in font units, cached per store
 /// by face, instance, direction and text.
-let private shapeUnits (cache: Dictionary<string, UnitRun>) (face: Face) (weight: int) (rtl: bool) (codepoints: int[]) (text: string) : UnitRun =
+let private shapeUnits (store: Store) (face: Face) (weight: int) (rtl: bool) (codepoints: int[]) (text: string) : UnitRun =
     let coordinate = faceCoordinate face weight
-    let key =
-        string face.Handle + "|" + (match coordinate with Some c -> string (int c) | None -> "")
-        + (if rtl then "<" else ">") + text
-    match cache.TryGetValue key with
+    let instanceKey = shapeInstanceKey face coordinate rtl
+    let byText =
+        match store.Shaped.TryGetValue instanceKey with
+        | true, known -> known
+        | _ ->
+            let fresh = Dictionary<string, UnitRun>()
+            store.Shaped.[instanceKey] <- fresh
+            fresh
+    match byText.TryGetValue text with
     | true, known -> known
     | _ ->
         let direction = if rtl then Rbt.Shaper.Shaper.RightToLeft else Rbt.Shaper.Shaper.LeftToRight
@@ -500,8 +580,16 @@ let private shapeUnits (cache: Dictionary<string, UnitRun>) (face: Face) (weight
                     | _ -> g.XAdvance)
             XOffsets = Array.init count (fun i -> shaped.Glyphs.[i].XOffset)
             YOffsets = Array.init count (fun i -> shaped.Glyphs.[i].YOffset) }
-        if cache.Count >= shapedRunLimit then cache.Clear()
-        cache.[key] <- run
+        let byText =
+            if store.ShapedCount >= shapedRunLimit then
+                store.Shaped.Clear()
+                store.ShapedCount <- 0
+                let fresh = Dictionary<string, UnitRun>()
+                store.Shaped.[instanceKey] <- fresh
+                fresh
+            else byText
+        byText.[text] <- run
+        store.ShapedCount <- store.ShapedCount + 1
         run
 
 /// A run in font units placed at `cursorX` (pixels) at `fontSize`: the pen advances in font units
@@ -569,7 +657,7 @@ let private directionSegments (text: string) (count: int) : (int * int * bool) l
 /// Lay out text in display order: each character from the first face of the chain that has it
 /// (or the first face), consecutive characters of one face and direction shaped as one run, left
 /// to right.
-let private layoutRuns (cache: Dictionary<string, UnitRun>) (faces: Face list) (fontSize: float) (weight: int) (text: string) : GlyphRun list =
+let private layoutRuns (store: Store) (faces: Face list) (fontSize: float) (weight: int) (text: string) : GlyphRun list =
     match faces with
     | [] -> []
     | _ when System.String.IsNullOrEmpty text -> []
@@ -583,7 +671,7 @@ let private layoutRuns (cache: Dictionary<string, UnitRun>) (faces: Face list) (
                 let piece = text.Substring(starts.[from], finish - starts.[from])
                 let codepoints = Array.sub points from count
                 let logical = if rtl then Array.rev codepoints else codepoints
-                let run, nextX = placeRun face fontSize (shapeUnits cache face weight rtl logical piece) cursorX
+                let run, nextX = placeRun face fontSize (shapeUnits store face weight rtl logical piece) cursorX
                 cursorX <- nextX
                 output.Add run
         for (segmentStart, segmentCount, rtl) in directionSegments text points.Length do
@@ -621,10 +709,10 @@ let private roundRunAdvances (runs: GlyphRun list) : GlyphRun list =
 
 /// One face (no per-glyph fallback), advances rounded as above.
 let private layoutFace (store: Store) (face: Face) (fontSize: float) (weight: int) (text: string) : GlyphRun list =
-    layoutRuns store.Shaped [ face ] fontSize weight text |> roundRunAdvances
+    layoutRuns store [ face ] fontSize weight text |> roundRunAdvances
 
 let private layoutWithFallback (store: Store) (faces: Face list) (fontSize: float) (weight: int) (text: string) : GlyphRun list =
-    layoutRuns store.Shaped faces fontSize weight text |> roundRunAdvances
+    layoutRuns store faces fontSize weight text |> roundRunAdvances
 
 let private totalAdvance (runs: GlyphRun list) : float =
     runs |> List.sumBy (fun r -> r.Glyphs |> Array.sumBy (fun g -> g.XAdv))
@@ -661,11 +749,15 @@ let measureTextForStyle (style: Browser.Style.Style) (text: string) : float =
         | None -> float text.Length * style.FontSize * 0.6
     if store.WebFontKeys.Count = 0 then fast ()
     else
-        let familyHasWebChain family =
-            (specKey family w i :: variantSpecs family w i)
-            |> List.exists (fun k -> store.WebFontChains.ContainsKey k)
-        // The face paint uses is the first family's: a web font further down is only its fallback.
-        if effectiveFamilies store style.FontFamily |> List.tryHead |> Option.exists familyHasWebChain then
+        let entry = resolution store style.FontFamily w i
+        if entry.MeasuresWithChain < 0 then
+            let familyHasWebChain family =
+                (specKey family w i :: variantSpecs family w i)
+                |> List.exists (fun k -> store.WebFontChains.ContainsKey k)
+            // The face paint uses is the first family's: a web font further down is only its fallback.
+            entry.MeasuresWithChain <-
+                if effectiveFamilies store style.FontFamily |> List.tryHead |> Option.exists familyHasWebChain then 1 else 0
+        if entry.MeasuresWithChain = 1 then
             match fontChain store style.FontFamily w i with
             | [] -> fast ()
             | chain ->
