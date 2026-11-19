@@ -177,6 +177,8 @@ type TabState = {
     /// The last committed VM frame was ready and no VM operation has been queued since: the
     /// document's layout is the one of `VmView`, so an input needs no frame before it.
     mutable VmFrameCurrent: bool
+    /// Document operations started (Coordinator.Started) when the last frame was committed.
+    mutable VmFrameOps: int64
     mutable VmPumpPending: bool
     mutable VmWakeAt: int64
     mutable VmWakeTimer: System.Threading.Timer option
@@ -227,6 +229,7 @@ let private createTabState () : TabState = {
     VmFramePending = false
     VmFrameReady = false
     VmFrameCurrent = false
+    VmFrameOps = -1L
     VmPumpPending = false
     VmWakeAt = Int64.MaxValue
     VmWakeTimer = None
@@ -1732,9 +1735,20 @@ let private commitVmFrame (state: BrowserState) (tab: TabState) generation
         tab.VmTitle <- frame.Title
         tab.VmFrameReady <- frame.Ready
         tab.VmFrameCurrent <- frame.Ready
+        tab.VmFrameOps <- (match tab.VmDocument with Some owner -> owner.Started | None -> -1L)
         if not frame.Ready then tab.ContentDirty <- true
         vmSession tab |> Option.iter (processVmWindowCommands state tab)
         state.WakeDriver()
+
+/// Commit a frame that came back with a turn or an input. It was rendered after everything the
+/// document ran before it (operations run in order), so it answers a redraw asked for by those
+/// (an earlier clock advance, a turn); what the commit itself brings (a frame not ready, window
+/// commands) asks again.
+let private commitFoldedVmFrame (state: BrowserState) (tab: TabState) generation view (frame: App.EngineVm.Frame) =
+    if tab.VmGeneration = generation then
+        tab.ContentDirty <- false
+        tab.ContentRepaintDirty <- false
+    commitVmFrame state tab generation view frame
 
 let private queueVmFrame (state: BrowserState) (tab: TabState) (width: int) (height: int)
                          (after: App.EngineVm.Frame -> unit) =
@@ -1924,16 +1938,29 @@ let private pumpVmTabAsync (state: BrowserState) (tab: TabState) : System.Thread
     | Some owner ->
         let generation = tab.VmGeneration
         tab.VmFrameCurrent <- false
+        // A turn is followed by a frame. For the tab on screen it comes in the same call, at the
+        // view of the moment the turn was queued; a view that changed since asks for another.
+        let width, height, zoom = state.Width, vmViewportHeight state, state.ZoomLevel
+        let scrollX, scrollY = tab.ContentScrollX.Peek(), tab.ContentScrollY.Peek()
+        let view = width, height, zoom, scrollX, scrollY
+        let withFrame = isActiveTab state tab
         owner.Enqueue((fun session -> task {
-            do! session.PumpAsync()
-            return ()
+            if withFrame then
+                let! frame = session.PumpFrameAsync(float width / zoom, float height / zoom, zoom, scrollX / zoom, scrollY / zoom)
+                return Some frame
+            else
+                do! session.PumpAsync()
+                return None
         }),
-            (fun () ->
+            (fun frame ->
                 if tab.VmGeneration = generation then
                     tab.VmPumpPending <- false
                     tab.VmWakeAt <- Int64.MaxValue
-                    vmSession tab |> Option.iter (processVmWindowCommands state tab)
-                    tab.ContentDirty <- true
+                    match frame with
+                    | Some frame -> commitFoldedVmFrame state tab generation view frame
+                    | None ->
+                        vmSession tab |> Option.iter (processVmWindowCommands state tab)
+                        tab.ContentDirty <- true
                     state.WakeDriver())) :> System.Threading.Tasks.Task
 
 /// Drain every tab, including background tabs, on the driver thread.
@@ -2012,7 +2039,16 @@ let private ensureVmFrameAsync (state: BrowserState) width height : System.Threa
             let pending = owner.Enqueue((fun session -> task {
                 let mutable current = false
                 while not current do
-                    do! readyVmView state tab owner generation view session
+                    // The operation just before this one may have brought the frame back with it
+                    // (an input or a turn). Its completion ran on the driver before this operation
+                    // was started (Coordinator: one at a time, the next started after the last
+                    // completed), so these fields are settled; the frame is current when it was
+                    // committed with no operation started since but this one.
+                    let answered =
+                        tab.VmGeneration = generation && tab.VmFrameCurrent && tab.VmView = Some view
+                        && tab.VmFrameOps = owner.Started - 1L
+                    if not answered then
+                        do! readyVmView state tab owner generation view session
                     do! owner.OnDriverAsync(fun () ->
                         let latest = state.Width, vmViewportHeight state, state.ZoomLevel,
                                      tab.ContentScrollX.Peek(), tab.ContentScrollY.Peek()
@@ -2292,16 +2328,36 @@ let private sendVmInputWith (state: BrowserState) (tab: TabState) (input: Browse
         // that layout stands: no frame before the input.
         let frameCurrent = tab.VmFrameCurrent && tab.VmView = Some view && not owner.IsBusy
         tab.VmFrameCurrent <- false
+        // The frame an input calls for comes back with it for the tab on screen (one call).
+        let withFrame = isActiveTab state tab
+        let folded: App.EngineVm.Frame option ref = ref None
         let run (session: App.EngineDocumentSession.Session) = task {
             if not frameCurrent then
                 do! readyVmView state tab owner generation view session
-            return! session.InputAsync input
+            if withFrame then
+                let _, _, _, scrollX, scrollY = view
+                let! result, frame =
+                    session.InputFrameAsync(input, float width / zoom, float height / zoom, zoom, scrollX / zoom, scrollY / zoom)
+                folded.Value <- frame
+                return result
+            else
+                return! session.InputAsync input
         }
         let complete (result: Browser.VmWire.InputResult) =
             if tab.VmGeneration = generation then
                 tab.VmWakeAt <- Int64.MaxValue
-                if result.LayoutDirty then tab.ContentDirty <- true
-                elif result.PaintDirty then markContentRepaintDirty tab
+                match folded.Value with
+                | Some frame -> commitFoldedVmFrame state tab generation view frame
+                | None ->
+                    if result.LayoutDirty then tab.ContentDirty <- true
+                    elif result.PaintDirty then markContentRepaintDirty tab
+                    // An input that changed neither layout nor paint (a pointer move over nothing
+                    // that reacts) leaves the frame committed just before it current: no operation
+                    // but this one started since, at this view.
+                    elif result.Navigate.IsNone && tab.VmFrameReady && tab.VmView = Some view
+                         && tab.VmFrameOps = owner.Started - 1L then
+                        tab.VmFrameCurrent <- true
+                        tab.VmFrameOps <- owner.Started
                 if isActiveTab state tab then state.HoveredLink.Value <- result.HoveredLink
                 result.Clipboard |> Option.iter App.Shell.TextField.clipboardSet
                 result.ScrollY |> Option.iter (fun y ->
@@ -3944,6 +4000,19 @@ let runInteractiveMeasurement (engine: string) (scenario: App.EngineMeasurement.
     measurementResourceError <- None
     measurementShellEffects <- Some effects
     Browser.ImageLoader.setReplayBytes (Some (fun url -> (recordedResource url).Bytes))
+    // ENGINE_MEASURE_SPARE: `launch` (default) measures a navigation at browser launch: the spare
+    // worker starts in configureVm, inside the open sample, as in a browser run; `ready` measures
+    // a later navigation: configureVm ran and the spare came up before the open sample; `off`
+    // starts the worker at navigation (no spare).
+    let spareMode =
+        match Environment.GetEnvironmentVariable "ENGINE_MEASURE_SPARE" with
+        | null | "" -> "launch"
+        | ("launch" | "ready" | "off") as mode -> mode
+        | other -> invalidArg "ENGINE_MEASURE_SPARE" (sprintf "Expected launch, ready or off, got %s" other)
+    if engine = "vm" then App.EngineVm.keepSpareWorker <- spareMode <> "off"
+    if engine = "vm" && spareMode = "ready" && not App.EngineVm.isRequested then
+        App.EngineVm.configureVm ()
+        App.EngineProcessSupervisor.Spare.started().Wait()
     try
         measure "open-to-first-frame" (fun () ->
             if engine = "vm" && not App.EngineVm.isRequested then
@@ -4007,6 +4076,7 @@ let runInteractiveMeasurement (engine: string) (scenario: App.EngineMeasurement.
                            "Child allocation counters are sampled before response encoding; encoding allocation can appear in the next sample."
                            "Collection counters come from the page's JS process. VM allocated bytes and peak live memory are unavailable." |] }
     finally
+        App.EngineProcessSupervisor.Spare.disable ()
         state |> Option.iter (fun browser ->
             let tab = getActiveTab browser
             let session = vmSession tab

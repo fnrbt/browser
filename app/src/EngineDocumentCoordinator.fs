@@ -34,6 +34,8 @@ type Coordinator(start: unit -> Task<App.EngineDocumentSession.Session>, wake: u
     let mutable running = false
     let mutable epoch = 0L
     let mutable lastWork = false
+    /// Operations started so far (driver thread; read by an operation as it runs).
+    let mutable started = 0L
     /// Attribution: when the document last became free to run an operation (Live, or the
     /// previous operation completed). Queue time behind a running operation is not counted.
     let mutable idleSince = 0L
@@ -67,6 +69,7 @@ type Coordinator(start: unit -> Task<App.EngineDocumentSession.Session>, wake: u
             let op = operations.First.Value
             operations.RemoveFirst()
             currentOperation <- Some op
+            started <- started + 1L
             let current = epoch
             Task.Run(Func<Task>(fun () -> (task {
                 try
@@ -131,6 +134,7 @@ type Coordinator(start: unit -> Task<App.EngineDocumentSession.Session>, wake: u
         } :> Task))) |> ignore
 
     member _.Ownership = ownership
+    member _.Started = started
     member _.CancellationToken = lifetime.Token
     member _.IsBusy = running || operations.Count > 0 || (match ownership with Opening -> true | _ -> false)
     member _.HasCompletions = not completions.IsEmpty

@@ -1720,3 +1720,108 @@ status 1 only from "strict v4 named read IC caches prototype dynamic-map fields"
 sim 82 cases and corpus 7 cases 0 failing; FCS sweep rows=237 green=236 WRONG=0 (`regex-replace`
 refused as before); `repr-table.sh` 304 ok; headed `--engine=vm https://lobste.rs` rendered and
 scrolled (screenshots read back).
+
+#### Turn cost and open time (branch `vm-turn-cost`, 2026-11-19)
+
+The ranked gaps above, worked in order, one commit each, measured after each with
+`--engine-interactive-measure` (five runs per build unless noted, medians of the per-run medians,
+ms per sample, VM / .NET). The machine was shared: the load average was 4-5 for the base runs and
+6-11 later, and style + layout alone moved by 1-3 ms per sample with it, so the elapsed columns of
+builds measured at different loads do not compare well; the buckets that are this branch's subject
+(transport, thread switches, calls per sample) are stable under load. Every sample matched .NET's
+checkpoint in every run (a mismatch fails the run).
+
+| Build | load | Relayout | Input | Timer | Open (s) | Transport rel / inp / timer | Calls inp / timer |
+|---|---|---:|---:|---:|---:|---|---|
+| master 748471a2 | 3.8-4.9 | 6.93 / 5.19 | 6.97 / 4.87 | 5.47 / 4.34 | 3.44 / 1.82 | 0.36 / 0.61 / 0.75 | 2 / 3 |
+| 1 spare worker (next one at once) | 6.3-6.6 | 7.01 / 5.41 | 7.51 / 4.98 | 8.19 / 4.09 | 3.00 (ready 0.95) | 0.43 / 0.81 / 1.16 | 2 / 3 |
+| 2 synchronous transport (spare off) | 5.2-5.6 | 7.18 / 5.55 | 7.09 / 4.97 | 6.12 / 4.26 | 3.45 | 0.22 / 0.37 / 0.48 | 2 / 3 |
+| 3 next spare after 5 s | 4.6-5.0 | 6.13 / 5.29 | 6.53 / 5.07 | 5.89 / 4.31 | 2.85 (ready 0.91) | 0.20 / 0.36 / 0.43 | 2 / 3 |
+| 4 input / turn and frame in one call | 6.2-6.8 | 6.67 / 5.51 | 6.97 / 5.32 | 5.35 / 4.27 | 2.89 | 0.20 / 0.34 / 0.29 | 1-2 / 2 |
+| 5 byte fields as blocks | 6.1-6.7 | 6.63 / 5.16 | 7.34 / 4.91 | 6.36 / 4.15 | 3.05 | 0.24 / 0.36 / 0.36 | 1-2 / 2 |
+| 6 queued frame answered by the fold | 7.7-8.5 | 6.34 / 5.43 | 5.93 / 5.06 | 5.16 / 4.56 | 2.96 | 0.19 / 0.22 / 0.34 | 1-2 / 2 |
+| 7 VM entry on the request thread | 7.0-7.8 | 6.45 / 4.53 | 6.67 / 4.58 | 6.44 / 4.47 | 3.01 | 0.22 / 0.27 / 0.49 | 1-2 / 2 |
+| 8 a no-op input keeps the frame | 7.4-7.6 | 6.76 / 4.66 | 6.35 / 4.58 | 5.93 / 4.64 | 3.14 | 0.23 / 0.22 / 0.39 | 1 / 2 |
+
+Interleaved, master and the final build alternating, six runs each at load 7-9: relayout 9.66 ->
+11.04 (.NET 5.36 / 5.67), input 9.40 -> 9.12, timer 9.09 -> 8.39, open 4.16 -> 3.67 s (spare
+started at launch) and 1.10 s with the spare up before the navigation (.NET 2.25-2.69 s at that
+load); transport 0.64 / 0.93 / 1.38 -> 0.31 / 0.29 / 0.49, VM thread switches 0.09 / 0.15 / 0.15 ->
+0.02 / 0.04 / 0.04. The relayout row's elapsed difference is style + layout (6.70 -> 8.10 in the
+same runs), which this branch does not touch.
+
+1. **Spare worker.** A browser run (headed, or `--browse`, with `--engine=vm`) keeps one document
+   worker started before it is needed (`EngineProcessSupervisor.Spare`): `configureVm` starts it
+   before it validates the engine image; a navigation takes it, waiting if it is still starting, and
+   attaches its native broker (`NativeForward`; a worker makes no native request before its open);
+   a spare that died is discarded and the worker started cold. Tests and tools do not keep one. The
+   measurement has `ENGINE_MEASURE_SPARE`: `launch` (default; the spare starts in `configureVm`,
+   inside the open sample: a navigation at browser launch), `ready` (`configureVm` and the spare came
+   up before the open sample: any later navigation or new tab) and `off`. Open at launch 3.44 ->
+   2.85-3.14 s: the spare's start (1.5-1.7 s left of 2.0) overlaps only `configureVm`; with the
+   spare ready, 0.91-1.10 s, below .NET's 1.8 s.
+2. **Synchronous transport.** Each side reads the pipe on a thread of its own with blocking reads, a
+   message is one write (header and payload), neither pipe end is opened for asynchronous I/O, and a
+   response completes the parent's promise on the receive thread (the caller's continuation runs
+   there up to its next wait; the call's deadline fails the promise). Transport per call 0.36 ->
+   0.20-0.22 ms; under load (7-9) 0.64 -> 0.31.
+3. **Spare after five seconds.** Measured with 1: the next spare, started as soon as the document
+   had opened, overlapped every later sample of the run (they span 0.5-0.7 s) and its two seconds of
+   start-up raised the timer turn 5.5 -> 7-8 ms. It now starts 5 s after the navigation took the last
+   one (`BROWSER_VM_SPARE_DELAY_MS`).
+4. **Input or turn and its frame in one call.** For the tab on screen, an input goes with the frame it
+   calls for (worker operation 10: the frame when the input changed layout or paint and does not
+   navigate) and a turn with the frame after it (operation 11; the parent asked for one after every
+   turn). The frame is rendered at the view of the moment the operation was queued; a view changed
+   since, a frame not ready or window commands ask for another as before. A committed fold clears
+   the redraw asked for by the operations before it (an earlier clock advance). Background tabs keep
+   the separate calls. Timer turn: three transport calls -> two (the clock advance is the
+   measurement's), transport 0.43 -> 0.29.
+5. **Byte fields as blocks.** `readBytes` / `writeBytes` copy a result (a frame's display list, about
+   4 KB) as one block instead of a byte at a time through the reader's closure: parent snapshot
+   decode 0.10 -> 0.08 (relayout), 0.17 -> 0.14 (input); worker response encoding 0.025 -> 0.012.
+6. **A queued frame request answered by the fold.** The measurement's (and a headed redraw's) frame
+   request, queued while the input still ran, rendered the frame the input had just brought back:
+   pointer down and up stayed at two frames each. The request now checks when it starts whether the
+   last frame was committed at its view with no other operation started since (the coordinator
+   counts the operations it starts; one runs at a time, after the previous one completed). Pointer
+   down / up: one call each; input transport 0.34 -> 0.22.
+7. **VM entry on the request thread.** Each document entry was handed to the persistent JIT thread
+   and waited for (two thread switches, 0.035 ms each way). The worker's request loop runs on a
+   thread with the JIT stack size that runs an entry itself (`Compile.createDocumentEntryThread`; an
+   entry nested in one goes to the persistent thread). VM thread switches per relayout / input /
+   timer 0.07 / 0.13 / 0.13 -> 0.02 / 0.03 / 0.04.
+8. **A no-op input keeps the frame.** A pointer move that changed neither layout nor paint left the
+   frame not current, so the next redraw asked for the same frame again. When the frame was
+   committed just before the input, at its view, it stays current: every input step of the scenario
+   is one call (key, move, down, up), against two before.
+
+Not done, with what was measured:
+
+- **Spare earlier at launch.** At launch the spare starts in `configureVm` and overlaps only its
+  0.5 s; the open still waits 1.5-1.7 s for it. Starting it at process entry (before
+  `EngineHost.install` and the window) would overlap more of a launch; a later navigation already
+  gets it ready (0.9-1.1 s).
+- **One VM entry for input + frame.** The fold is one transport call but still two VM entries
+  (input, then frame); one engine dispatch tag for both would save the second entry's setup (thunk
+  init 0.02, host-query marshal 0.03-0.06, VM response read 0.01). It needs an engine (VmEntry)
+  change; not attempted.
+- **Parent decode.** `parent.decode-snapshot` is still 0.08-0.14 ms per call after 5; its remaining
+  cost is not the byte copy (decoding the display list goes byte by byte through VmWire's reader,
+  shared with the engine). Not investigated further.
+- **Timer turn's clock advance** is the measurement's own call (replay clock), one of the timer row's
+  two transport calls; a browser timer turn is one call now.
+
+Evidence: `/tmp/claude-1000/vt/` (`m-*` per build, `f-*` interleaved, `agg.txt` and `load.txt` in
+each; scripts in `scripts/`; gates in `gates/`).
+
+Gates on the final build (serial, through heavy.sh): build with `-p:EngineSnapshot=true -m:1`;
+`--test` sim 333/333, chrome 58/58, dom-fixture 9/13, storage 44/44, jsruntime 439/442 (master's
+numbers); `--suspend-conformance-test` total 891 pass 849 xfail 42 (accessor-setter overflow 0);
+`--engine-vm-replay-test`, `--engine-vm-lifecycle-test` and `--engine-document-worker-test` (crash
+isolation, deadline, recovery, close) PASS; `tools/engine-oracle-gate.sh` sim 82 cases and corpus 7
+cases 0 failing, exit 0; `tools/gc-stress-gate.sh 16384` status 1 with only master's "strict v4 named
+read IC caches prototype dynamic-map fields" outside the IC counter tests; `--browse
+https://lobste.rs` with and without `--engine=vm` without script errors; headed `--engine=vm
+https://lobste.rs` rendered, navigated to /recent on the spare worker (the next spare started 5 s
+later) and scrolled (screenshots read back).

@@ -136,7 +136,7 @@ type Worker private (process: Process, connection: Connection, nativeHandler: by
                             return MessageKind.Failure, boundedMessage ex
                     }
                     if not lifetime.IsCancellationRequested then
-                        do! connection.SendAsync({ Kind = kind; RequestId = message.RequestId; Payload = payload }, lifetime.Token)
+                        connection.Send({ Kind = kind; RequestId = message.RequestId; Payload = payload })
                 with ex ->
                     if not lifetime.IsCancellationRequested then fail ex
             finally
@@ -144,44 +144,44 @@ type Worker private (process: Process, connection: Connection, nativeHandler: by
         }
         work :> Task
 
+    // A thread of its own, blocking on the pipe: a response completes the caller's promise on
+    // this thread (the caller's continuation runs here up to its next wait), with no hop through
+    // the socket engine or the pool.
     let receiveLoop () =
-        task {
-            try
-                let mutable running = true
-                while running do
-                    let! incoming = connection.ReceiveAsync(lifetime.Token)
-                    match incoming with
-                    | None -> raise (EndOfStreamException("Worker pipe closed"))
-                    | Some message ->
-                        let received = App.EngineAttribution.now ()
-                        match message.Kind with
-                        | MessageKind.Response | MessageKind.Failure ->
-                            lastReceived <- received
-                            let promise, stop =
-                                lock gate (fun () ->
-                                    match pending with
-                                    | Some (id, promise) when id = message.RequestId ->
-                                        pending <- None
-                                        promise, closing
-                                    | _ -> raise (InvalidDataException("Unexpected worker response ID")))
-                            promise.TrySetResult(message) |> ignore
-                            if stop then running <- false
-                        | MessageKind.NativeRequest ->
+        try
+            let mutable running = true
+            while running do
+                match connection.Receive() with
+                | None -> raise (EndOfStreamException("Worker pipe closed"))
+                | Some message ->
+                    let received = App.EngineAttribution.now ()
+                    match message.Kind with
+                    | MessageKind.Response | MessageKind.Failure ->
+                        lastReceived <- received
+                        let promise, stop =
                             lock gate (fun () ->
-                                if message.RequestId <= lastNativeId then
-                                    raise (InvalidDataException("Duplicate or out-of-order native request ID"))
-                                if activeNative >= 16 then
-                                    raise (InvalidDataException("Too many concurrent native requests"))
-                                lastNativeId <- message.RequestId
-                                activeNative <- activeNative + 1)
-                            // Run user code away from the receive loop, including its synchronous prefix.
-                            Task.Run(Func<Task>(fun () ->
-                                App.EngineAttribution.parent.Interval("detail.native-parent.dispatch", received, App.EngineAttribution.now ())
-                                sendNative message)) |> ignore
-                        | _ -> raise (InvalidDataException("Unexpected worker message kind"))
-            with ex ->
-                if not lifetime.IsCancellationRequested then fail ex
-        } :> Task
+                                match pending with
+                                | Some (id, promise) when id = message.RequestId ->
+                                    pending <- None
+                                    promise, closing
+                                | _ -> raise (InvalidDataException("Unexpected worker response ID")))
+                        if stop then running <- false
+                        promise.TrySetResult(message) |> ignore
+                    | MessageKind.NativeRequest ->
+                        lock gate (fun () ->
+                            if message.RequestId <= lastNativeId then
+                                raise (InvalidDataException("Duplicate or out-of-order native request ID"))
+                            if activeNative >= 16 then
+                                raise (InvalidDataException("Too many concurrent native requests"))
+                            lastNativeId <- message.RequestId
+                            activeNative <- activeNative + 1)
+                        // Run user code away from the receive loop, including its synchronous prefix.
+                        Task.Run(Func<Task>(fun () ->
+                            App.EngineAttribution.parent.Interval("detail.native-parent.dispatch", received, App.EngineAttribution.now ())
+                            sendNative message)) |> ignore
+                    | _ -> raise (InvalidDataException("Unexpected worker message kind"))
+        with ex ->
+            if not lifetime.IsCancellationRequested then fail ex
 
     let call (payload: byte[]) (token: CancellationToken) (isClose: bool) (timeout: TimeSpan) =
         task {
@@ -197,17 +197,21 @@ type Worker private (process: Process, connection: Connection, nativeHandler: by
                     if nextId = Int64.MaxValue then invalidOp "Worker request IDs exhausted"
                     let id = nextId
                     nextId <- nextId + 1L
-                    let promise = TaskCompletionSource<Message>(TaskCreationOptions.RunContinuationsAsynchronously)
+                    let promise = TaskCompletionSource<Message>()
                     promise.Task.ContinueWith(Action<Task<Message>>(fun t -> if t.IsFaulted then t.Exception |> ignore)) |> ignore
                     pending <- Some (id, promise)
                     busy <- true
                     id, promise)
             try
                 try
+                    // The deadline fails the promise; failing the worker closes the pipe, which
+                    // also ends a send blocked on a full pipe.
+                    use _expiry = deadline.Token.Register(fun () ->
+                        promise.TrySetException(OperationCanceledException(deadline.Token)) |> ignore)
                     let sendStart = App.EngineAttribution.now ()
-                    do! connection.SendAsync({ Kind = MessageKind.Request; RequestId = id; Payload = payload }, deadline.Token)
+                    connection.Send({ Kind = MessageKind.Request; RequestId = id; Payload = payload })
                     let sendEnd = App.EngineAttribution.now ()
-                    let! response = promise.Task.WaitAsync(deadline.Token)
+                    let! response = promise.Task
                     lastCall <- { SendStart = sendStart; SendEnd = sendEnd; Received = lastReceived
                                   Resumed = App.EngineAttribution.now ()
                                   RequestBytes = payload.Length; ResponseBytes = response.Payload.Length }
@@ -221,7 +225,9 @@ type Worker private (process: Process, connection: Connection, nativeHandler: by
                 lock gate (fun () -> busy <- false)
         }
 
-    do receiveLoop () |> ignore
+    do
+        let receiver = Thread(ThreadStart(receiveLoop), IsBackground = true, Name = "engine-worker-receive")
+        receiver.Start()
 
     member _.CallAsync(payload: byte[], cancellationToken: CancellationToken) : Task<byte[]> =
         call payload cancellationToken false operationTimeout
@@ -276,7 +282,9 @@ type Worker private (process: Process, connection: Connection, nativeHandler: by
             validateTimeout "operationTimeout" operationTimeout
             let session = Guid.NewGuid()
             let pipeName = "browser-engine-" + Guid.NewGuid().ToString("N")
-            let pipe = new NamedPipeServerStream(pipeName, PipeDirection.InOut, 1, PipeTransmissionMode.Byte, PipeOptions.Asynchronous ||| PipeOptions.CurrentUserOnly)
+            // Synchronous throughout (Connection): no asynchronous operation puts the socket into
+            // the socket engine's non-blocking mode.
+            let pipe = new NamedPipeServerStream(pipeName, PipeDirection.InOut, 1, PipeTransmissionMode.Byte, PipeOptions.CurrentUserOnly)
             let mutable process: Process = null
             let mutable connection: Connection option = None
             let mutable stdoutDrain: Task = Task.CompletedTask
@@ -296,11 +304,21 @@ type Worker private (process: Process, connection: Connection, nativeHandler: by
                 if not (process.Start()) then invalidOp "Could not start engine worker"
                 stdoutDrain <- drain process.StandardOutput.BaseStream tail
                 stderrDrain <- drain process.StandardError.BaseStream tail
-                use deadline = new CancellationTokenSource(startupTimeout)
-                do! pipe.WaitForConnectionAsync(deadline.Token)
-                let transport = new Connection(pipe, session)
+                // Blocking accept and first read on a pool thread; past the deadline the pipe is
+                // closed, which ends them.
+                let accepted = Task.Run(fun () ->
+                    pipe.WaitForConnection()
+                    let transport = new Connection(pipe, session)
+                    transport, transport.Receive())
+                accepted.ContinueWith(Action<Task<Connection * Message option>>(fun t ->
+                    if t.IsFaulted then t.Exception |> ignore), TaskScheduler.Default) |> ignore
+                let! transport, ready = task {
+                    try return! accepted.WaitAsync(startupTimeout)
+                    with :? TimeoutException as ex ->
+                        try pipe.Dispose() with _ -> ()
+                        return raise ex
+                }
                 connection <- Some transport
-                let! ready = transport.ReceiveAsync(deadline.Token)
                 match ready with
                 | Some message when message.Kind = MessageKind.Response && message.RequestId = 1L && message.Payload.Length = 0 ->
                     return new Worker(process, transport, nativeHandler, operationTimeout, tail, stdoutDrain, stderrDrain)
@@ -318,3 +336,71 @@ type Worker private (process: Process, connection: Connection, nativeHandler: by
                     process.Dispose()
                 return raise ex
         }
+
+/// The native handler of a worker started before its document exists (Spare): requests are
+/// refused until a session attaches its broker. A worker makes none before its open request.
+type NativeForward() =
+    let mutable target: (byte[] -> CancellationToken -> Task<byte[]>) option = None
+    member _.Attach(handler: byte[] -> CancellationToken -> Task<byte[]>) = Volatile.Write(&target, Some handler)
+    member _.Handle (payload: byte[]) (token: CancellationToken) : Task<byte[]> =
+        match Volatile.Read(&target) with
+        | Some handler -> handler payload token
+        | None -> Task.FromException<byte[]>(InvalidOperationException("No document is attached to this worker"))
+
+type SpareWorker = { Started: Task<Worker>; Forward: NativeForward; Launched: int64 }
+
+/// One document worker started ahead of navigation. Starting a worker (process, runtime, engine
+/// image) is most of what opening a VM tab costs; a navigation takes the spare that is already
+/// running or starting, and the next one is started after that document has opened. Off until
+/// a browser run asks for it (`enable`): tests and tools start their workers themselves.
+module Spare =
+    let private gate = obj()
+    let mutable private wanted = false
+    let mutable private slot: SpareWorker option = None
+    let mutable private hooked = false
+    let private discard (spare: SpareWorker) =
+        spare.Started.ContinueWith(Action<Task<Worker>>(fun started ->
+            if started.IsCompletedSuccessfully then (started.Result :> IDisposable).Dispose()
+            elif started.IsFaulted then started.Exception |> ignore), TaskScheduler.Default) |> ignore
+    let private launch () =
+        let forward = NativeForward()
+        let launched = App.EngineAttribution.now ()
+        let started =
+            try Worker.StartAsync(forward.Handle, TimeSpan.FromSeconds(30.0), TimeSpan.FromSeconds(30.0))
+            with ex -> Task.FromException<Worker>(ex)
+        started.ContinueWith(Action<Task<Worker>>(fun t -> if t.IsFaulted then t.Exception |> ignore), TaskScheduler.Default) |> ignore
+        slot <- Some { Started = started; Forward = forward; Launched = launched }
+    let private removeAll () =
+        let current = lock gate (fun () -> wanted <- false; let s = slot in slot <- None; s)
+        current |> Option.iter discard
+    /// Start keeping a spare (now, if there is none).
+    let enable () =
+        lock gate (fun () ->
+            wanted <- true
+            if not hooked then
+                hooked <- true
+                AppDomain.CurrentDomain.ProcessExit.Add(fun _ -> removeAll ())
+            if slot.IsNone then launch ())
+    /// Stop keeping a spare and close the one there is.
+    let disable () = removeAll ()
+    let isEnabled () = lock gate (fun () -> wanted)
+    /// The spare, if there is one; the caller owns it.
+    let take () = lock gate (fun () -> let s = slot in slot <- None; s)
+    /// Completes when the current spare (if any) has started or failed to.
+    let started () : Task =
+        match lock gate (fun () -> slot) with
+        | Some spare -> spare.Started.ContinueWith(Action<Task<Worker>>(fun _ -> ()), TaskScheduler.Default)
+        | None -> Task.CompletedTask
+    /// Start the next spare if one is wanted and there is none.
+    let replenish () = lock gate (fun () -> if wanted && slot.IsNone then launch ())
+    /// How long after a navigation took the spare the next one starts (BROWSER_VM_SPARE_DELAY_MS,
+    /// default 5000): starting a worker takes about two seconds of processor time, which would
+    /// otherwise compete with the page that has just opened (its loading, its first inputs).
+    let replenishDelay =
+        match Int32.TryParse(Environment.GetEnvironmentVariable "BROWSER_VM_SPARE_DELAY_MS") with
+        | true, ms when ms >= 0 -> TimeSpan.FromMilliseconds(float ms)
+        | _ -> TimeSpan.FromSeconds(5.0)
+    /// Start the next spare after `replenishDelay`.
+    let replenishLater () =
+        if isEnabled () then
+            Task.Delay(replenishDelay).ContinueWith(Action<Task>(fun _ -> replenish ()), TaskScheduler.Default) |> ignore

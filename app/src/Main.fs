@@ -403,7 +403,13 @@ let main argv =
         if argv.Length <> 3 || vmRequested then
             eprintfn "Usage: browser --engine-document-worker PIPE SESSION"
             exit 2
-        exit (App.EngineDocumentWorker.run argv.[1] argv.[2])
+        // Every request enters the VM: the request loop runs on a thread that enters it directly.
+        let code = ref 1
+        let worker = Js.Compile.Compile.createDocumentEntryThread (fun () ->
+            code.Value <- App.EngineDocumentWorker.run argv.[1] argv.[2])
+        worker.Start()
+        worker.Join()
+        exit code.Value
     if argv.Length > 0 && argv.[0] = "--engine-vm-wire-test" then
         if argv.Length <> 1 || vmRequested then
             eprintfn "Usage: browser --engine-vm-wire-test"
@@ -434,6 +440,9 @@ let main argv =
             eprintfn "Usage: browser --engine-document-worker-test"
             exit 2
         exit (if App.Sim.EngineVmTests.runWorkerTests() then 0 else 1)
+    // A browser run keeps a document worker started ahead of navigation; tests and tools do not.
+    App.EngineVm.keepSpareWorker <-
+        vmRequested && (argv.Length = 0 || argv.[0] = "--browse" || not (argv.[0].StartsWith "--"))
     if vmRequested then App.EngineVm.configureVm ()
     if argv.Length > 0 && argv.[0] = "--test" then
         let outcomes =

@@ -28,8 +28,11 @@ for js in tests/gc-small-heap/*.js; do
   expect="$(cat "${js%.js}.expect")"
   log="$OUT/$name.log"
   # A script may run longer than the 5 s baseline budget (old-space-full-to-its-last-page: some
-  # 10,000 collections, about 45 s); the 600 s limit below still bounds it.
+  # 10,000 collections, about 45 s); the 600 s limit below still bounds it. The conformance
+  # runner's 30 s per-case timer also covers the cold runtime build (21-27 s with
+  # JS_SNAPSHOT_AUTO=0), so it is raised too: under load the case passed the 30 s mark.
   JS_BASELINE_EXEC_TIMEOUT_MS="${JS_BASELINE_EXEC_TIMEOUT_MS:-300000}" \
+  SUSPEND_CASE_TIMEOUT_S="${SUSPEND_CASE_TIMEOUT_S:-590}" \
   JS_HEAP_SIZE_MB="$HEAP_MB" JS_SNAPSHOT_AUTO=0 SUSPEND_FULL_ERRORS=1 SUSPEND_PROBE="$js" \
     systemd-run --user --scope -q -p MemoryMax=8G -p MemorySwapMax=0 timeout 600 \
     dotnet run --no-build --project app/App.fsproj -- --suspend-conformance-test > "$log" 2>&1
