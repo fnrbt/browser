@@ -146,9 +146,15 @@ let decodeFrame (bytes: byte[]) (resolveImage: int -> obj) : Frame =
 let mutable isRequested = false
 let mutable private unavailable: string option = None
 
-/// A browser run (headed or --browse) keeps a spare document worker (EngineProcessSupervisor.Spare);
-/// configureVm starts it before it validates the engine image, so the two overlap.
+/// A browser run (headed or --browse) keeps a spare document worker (EngineProcessSupervisor.Spare):
+/// `startSpareWorker` at process entry, or configureVm before it validates the engine image.
 let mutable keepSpareWorker = false
+
+/// Keep a spare document worker from now on and start the first one (process entry of a browser
+/// run). configureVm discards it if the engine image turns out unusable.
+let startSpareWorker () =
+    keepSpareWorker <- true
+    App.EngineProcessSupervisor.Spare.enable ()
 
 /// `validate`: check the whole image file (the browser, before any path that could initialize
 /// the JS runtime and compile a missing engine). A document worker does not: loading the image

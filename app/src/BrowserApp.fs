@@ -4001,14 +4001,13 @@ let runInteractiveMeasurement (engine: string) (scenario: App.EngineMeasurement.
     measurementShellEffects <- Some effects
     Browser.ImageLoader.setReplayBytes (Some (fun url -> (recordedResource url).Bytes))
     // ENGINE_MEASURE_SPARE: `launch` (default) measures a navigation at browser launch: the spare
-    // worker starts in configureVm, inside the open sample, as in a browser run; `ready` measures
+    // worker started at the measurement process's entry (Main.runInteractiveWorker), as a browser
+    // run starts it, and the open sample waits for what is left of its start (the child's
+    // spawn-to-first-frame in the report covers all of it); `configure` starts it in configureVm,
+    // inside the open sample (the browser before it started the spare at entry); `ready` measures
     // a later navigation: configureVm ran and the spare came up before the open sample; `off`
     // starts the worker at navigation (no spare).
-    let spareMode =
-        match Environment.GetEnvironmentVariable "ENGINE_MEASURE_SPARE" with
-        | null | "" -> "launch"
-        | ("launch" | "ready" | "off") as mode -> mode
-        | other -> invalidArg "ENGINE_MEASURE_SPARE" (sprintf "Expected launch, ready or off, got %s" other)
+    let spareMode = App.EngineMeasurement.spareMode ()
     if engine = "vm" then App.EngineVm.keepSpareWorker <- spareMode <> "off"
     if engine = "vm" && spareMode = "ready" && not App.EngineVm.isRequested then
         App.EngineVm.configureVm ()
@@ -4037,6 +4036,8 @@ let runInteractiveMeasurement (engine: string) (scenario: App.EngineMeasurement.
                 if engine = "vm" then failwith "VM measurement fell back to the managed engine"
                 renderDirty browser)
         App.EngineAttribution.StartLog.mark "measure" ("open-done-" + engine)
+        printfn "%s" App.EngineMeasurement.FirstFrameMarker
+        Console.Out.Flush()
         let browser = state.Value
         let tab = getActiveTab browser
         for step in scenario.Steps do

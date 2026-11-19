@@ -51,6 +51,19 @@ type RunResult =
       Samples: Sample array
       Diagnostics: string array }
 
+/// ENGINE_MEASURE_SPARE (App.BrowserApp.runInteractiveMeasurement): launch (default), configure,
+/// ready or off.
+let spareMode () =
+    match Environment.GetEnvironmentVariable "ENGINE_MEASURE_SPARE" with
+    | null | "" -> "launch"
+    | ("launch" | "configure" | "ready" | "off") as mode -> mode
+    | other -> invalidArg "ENGINE_MEASURE_SPARE" (sprintf "Expected launch, configure, ready or off, got %s" other)
+
+/// Printed by the measurement child when the open sample's first frame is there: the parent
+/// times the child's spawn to it (a launch's whole open, process start-up included).
+[<Literal>]
+let FirstFrameMarker = "ENGINE_INTERACTIVE_FIRST_FRAME"
+
 let stepLabel = function
     | Resize(label, _, _) | Key(label, _) | Pointer(label, _, _, _)
     | Advance(label, _) | Complete(label, _) | Repaint label -> label
