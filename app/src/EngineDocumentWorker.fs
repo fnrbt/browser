@@ -43,7 +43,9 @@ let private parse bytes =
 let run (pipeName: string) (sessionText: string) : int =
     try
         let sessionId = Guid.Parse sessionText
-        use pipe = new NamedPipeClientStream(".", pipeName, PipeDirection.InOut, PipeOptions.Asynchronous)
+        // Synchronous (EngineProcessTransport.Connection): requests and native responses are read
+        // on a thread of the worker's own.
+        use pipe = new NamedPipeClientStream(".", pipeName, PipeDirection.InOut, PipeOptions.None)
         pipe.Connect(30000)
         use connection = new Connection(pipe, sessionId)
         use lifetime = new CancellationTokenSource()
@@ -61,11 +63,10 @@ let run (pipeName: string) (sessionText: string) : int =
             // The VM thread might be executing uninterruptible page code.
             eprintfn "[document-worker] parent connection lost: %s" ex.Message
             Environment.Exit(1)
-        let receiver = task {
+        let receive () =
             try
                 while not lifetime.IsCancellationRequested do
-                    let! incoming = connection.ReceiveAsync(lifetime.Token)
-                    match incoming with
+                    match connection.Receive() with
                     | None -> raise (EndOfStreamException("Parent closed document pipe"))
                     | Some message ->
                         match message.Kind with
@@ -86,7 +87,8 @@ let run (pipeName: string) (sessionText: string) : int =
                         | _ -> raise (InvalidDataException("Unexpected parent message kind"))
             with ex ->
                 if not lifetime.IsCancellationRequested then terminate ex
-        }
+        let receiver = Thread(ThreadStart(receive), IsBackground = true, Name = "document-worker-receive")
+        receiver.Start()
         let invoke bytes =
             let id, promise = lock gate (fun () ->
                 if pending.IsSome then invalidOp "Concurrent native requests"
@@ -96,7 +98,7 @@ let run (pipeName: string) (sessionText: string) : int =
                 pending <- Some (nativeId, promise)
                 nativeId, promise)
             let started = App.EngineAttribution.now ()
-            connection.SendAsync({ Kind = MessageKind.NativeRequest; RequestId = id; Payload = bytes }, lifetime.Token).GetAwaiter().GetResult()
+            connection.Send({ Kind = MessageKind.NativeRequest; RequestId = id; Payload = bytes })
             let response = promise.Task.GetAwaiter().GetResult()
             App.EngineAttribution.Child.recordNative bytes started (App.EngineAttribution.now ()) response.Payload.Length
             match response.Kind with
@@ -116,7 +118,7 @@ let run (pipeName: string) (sessionText: string) : int =
                 member _.Dispose() = Js.Runtime.Context.consoleOutputSink <- previousConsoleSink }
         Js.Runtime.Context.consoleOutputSink <- App.BrowserDomBridge.collectConsoleOutput
         App.EngineVm.Document.InitializeWorker()
-        connection.SendAsync({ Kind = MessageKind.Response; RequestId = 1L; Payload = [||] }, lifetime.Token).GetAwaiter().GetResult()
+        connection.Send({ Kind = MessageKind.Response; RequestId = 1L; Payload = [||] })
         let mutable document: App.EngineVm.Document option = None
         let mutable replay: App.EngineVmInputs.ReplayInputs option = None
         let requireDocument () = document |> Option.defaultWith (fun () -> invalidOp "No open document")
@@ -179,15 +181,14 @@ let run (pipeName: string) (sessionText: string) : int =
                       Buckets = App.EngineAttribution.Child.take () |> Array.toList }
                 let payload = Array.append body (P.encode (fun w -> P.writeTiming w timing))
                 lock gate (fun () -> busy <- false)
-                connection.SendAsync({ Kind = MessageKind.Response; RequestId = message.RequestId; Payload = payload }, lifetime.Token).GetAwaiter().GetResult()
+                connection.Send({ Kind = MessageKind.Response; RequestId = message.RequestId; Payload = payload })
                 if operation = Close then running <- false
             with ex ->
                 let text = ex.ToString()
                 let text = if text.Length > 4096 then text.Substring(0, 4096) else text
-                connection.SendAsync({ Kind = MessageKind.Failure; RequestId = message.RequestId; Payload = Encoding.UTF8.GetBytes(text) }, lifetime.Token).GetAwaiter().GetResult()
+                connection.Send({ Kind = MessageKind.Failure; RequestId = message.RequestId; Payload = Encoding.UTF8.GetBytes(text) })
                 running <- false
         lifetime.Cancel()
-        receiver.ContinueWith(Action<Task>(fun t -> if t.IsFaulted then t.Exception |> ignore)) |> ignore
         0
     with ex ->
         eprintfn "[document-worker] %O" ex
