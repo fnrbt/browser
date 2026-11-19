@@ -112,8 +112,10 @@ type Store = {
     WebFontApplied: HashSet<string>
     /// Changes whenever a delivery can change a measurement.
     mutable Generation: int
-    /// Shaped runs in font units, by face, instance, direction and text (`shapeUnits`).
-    Shaped: Dictionary<string, UnitRun>
+    /// Shaped runs in font units, by face, instance and direction (`shapeInstanceKey`), then
+    /// text (`shapeUnits`), and how many there are.
+    Shaped: Dictionary<int64, Dictionary<string, UnitRun>>
+    mutable ShapedCount: int
     /// Font resolutions, direct-mapped by family list, weight and style (`resolution`).
     Resolutions: FontResolution[]
 }
@@ -165,7 +167,7 @@ let private emptyStore (offline: bool) : Store =
     { Offline = offline; CatalogPending = not offline; DefaultFace = None
       Matches = Dictionary(); Faces = Dictionary(); Resolved = Dictionary()
       WebFontKeys = HashSet(); WebFontChains = Dictionary(); WebFontRanks = Dictionary(); SyntheticBoldKeys = HashSet()
-      WebFontApplied = HashSet(); Generation = 0; Shaped = Dictionary()
+      WebFontApplied = HashSet(); Generation = 0; Shaped = Dictionary(); ShapedCount = 0
       Resolutions = Array.create resolutionSlots noResolution }
 
 /// A store for a host with fonts, its catalog pending.
@@ -540,14 +542,29 @@ let private faceCoordinate (face: Face) (weight: int) : float option =
     | Some axis -> weightCoordinate axis.Axes weight
     | None -> None
 
+/// The shaping cache's key of a face, instance (the whole-number wght coordinate, if any) and
+/// direction: the handle from bit 34, the coordinate in bits 2-33, bit 1 set when there is one,
+/// bit 0 right to left. (The key was a string joined from the three and the text at every call.)
+let private shapeInstanceKey (face: Face) (coordinate: float option) (rtl: bool) : int64 =
+    let instance =
+        match coordinate with
+        | Some c -> ((int64 (int c) &&& 0xFFFFFFFFL) <<< 2) ||| 2L
+        | None -> 0L
+    (int64 face.Handle <<< 34) ||| instance ||| (if rtl then 1L else 0L)
+
 /// Shape `codepoints` (in logical order) in `face` at `weight`, in font units, cached per store
 /// by face, instance, direction and text.
-let private shapeUnits (cache: Dictionary<string, UnitRun>) (face: Face) (weight: int) (rtl: bool) (codepoints: int[]) (text: string) : UnitRun =
+let private shapeUnits (store: Store) (face: Face) (weight: int) (rtl: bool) (codepoints: int[]) (text: string) : UnitRun =
     let coordinate = faceCoordinate face weight
-    let key =
-        string face.Handle + "|" + (match coordinate with Some c -> string (int c) | None -> "")
-        + (if rtl then "<" else ">") + text
-    match cache.TryGetValue key with
+    let instanceKey = shapeInstanceKey face coordinate rtl
+    let byText =
+        match store.Shaped.TryGetValue instanceKey with
+        | true, known -> known
+        | _ ->
+            let fresh = Dictionary<string, UnitRun>()
+            store.Shaped.[instanceKey] <- fresh
+            fresh
+    match byText.TryGetValue text with
     | true, known -> known
     | _ ->
         let direction = if rtl then Rbt.Shaper.Shaper.RightToLeft else Rbt.Shaper.Shaper.LeftToRight
@@ -563,8 +580,16 @@ let private shapeUnits (cache: Dictionary<string, UnitRun>) (face: Face) (weight
                     | _ -> g.XAdvance)
             XOffsets = Array.init count (fun i -> shaped.Glyphs.[i].XOffset)
             YOffsets = Array.init count (fun i -> shaped.Glyphs.[i].YOffset) }
-        if cache.Count >= shapedRunLimit then cache.Clear()
-        cache.[key] <- run
+        let byText =
+            if store.ShapedCount >= shapedRunLimit then
+                store.Shaped.Clear()
+                store.ShapedCount <- 0
+                let fresh = Dictionary<string, UnitRun>()
+                store.Shaped.[instanceKey] <- fresh
+                fresh
+            else byText
+        byText.[text] <- run
+        store.ShapedCount <- store.ShapedCount + 1
         run
 
 /// A run in font units placed at `cursorX` (pixels) at `fontSize`: the pen advances in font units
@@ -632,7 +657,7 @@ let private directionSegments (text: string) (count: int) : (int * int * bool) l
 /// Lay out text in display order: each character from the first face of the chain that has it
 /// (or the first face), consecutive characters of one face and direction shaped as one run, left
 /// to right.
-let private layoutRuns (cache: Dictionary<string, UnitRun>) (faces: Face list) (fontSize: float) (weight: int) (text: string) : GlyphRun list =
+let private layoutRuns (store: Store) (faces: Face list) (fontSize: float) (weight: int) (text: string) : GlyphRun list =
     match faces with
     | [] -> []
     | _ when System.String.IsNullOrEmpty text -> []
@@ -646,7 +671,7 @@ let private layoutRuns (cache: Dictionary<string, UnitRun>) (faces: Face list) (
                 let piece = text.Substring(starts.[from], finish - starts.[from])
                 let codepoints = Array.sub points from count
                 let logical = if rtl then Array.rev codepoints else codepoints
-                let run, nextX = placeRun face fontSize (shapeUnits cache face weight rtl logical piece) cursorX
+                let run, nextX = placeRun face fontSize (shapeUnits store face weight rtl logical piece) cursorX
                 cursorX <- nextX
                 output.Add run
         for (segmentStart, segmentCount, rtl) in directionSegments text points.Length do
@@ -684,10 +709,10 @@ let private roundRunAdvances (runs: GlyphRun list) : GlyphRun list =
 
 /// One face (no per-glyph fallback), advances rounded as above.
 let private layoutFace (store: Store) (face: Face) (fontSize: float) (weight: int) (text: string) : GlyphRun list =
-    layoutRuns store.Shaped [ face ] fontSize weight text |> roundRunAdvances
+    layoutRuns store [ face ] fontSize weight text |> roundRunAdvances
 
 let private layoutWithFallback (store: Store) (faces: Face list) (fontSize: float) (weight: int) (text: string) : GlyphRun list =
-    layoutRuns store.Shaped faces fontSize weight text |> roundRunAdvances
+    layoutRuns store faces fontSize weight text |> roundRunAdvances
 
 let private totalAdvance (runs: GlyphRun list) : float =
     runs |> List.sumBy (fun r -> r.Glyphs |> Array.sumBy (fun g -> g.XAdv))
