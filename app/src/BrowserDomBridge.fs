@@ -1479,41 +1479,44 @@ let private hydrateQuoteLangThunkCacheFromSnapshot (jit: Js.Asm.Jit.JitCompiler)
                     quoteLangThunkCache.[label] <- (jit, addr, thunk)
         | None -> ()
 
+/// `quotation` is asked for only when the thunk is compiled: a quotation's module deserializes
+/// all of its quotations the first time one is read (reflection over the whole runtime), which a
+/// process that has every thunk from the snapshot (a document worker) must not pay at start-up.
 let private getQuoteLangThunk
     (jit: Js.Asm.Jit.JitCompiler)
     (label: string)
-    (quotation: Microsoft.FSharp.Quotations.Expr<Js.QuoteLang.JsHeap.Value>)
+    (quotation: unit -> Microsoft.FSharp.Quotations.Expr<Js.QuoteLang.JsHeap.Value>)
     =
     hydrateQuoteLangThunkCacheFromSnapshot jit
     if not (shouldPersistQuoteLangThunk label) then
-        let addr, thunk = compileQuoteLangThunk jit label quotation
+        let addr, thunk = compileQuoteLangThunk jit label (quotation ())
         thunk, true
     else
         match quoteLangThunkCache.TryGetValue(label) with
         | true, (cachedJit, _addr, thunk) when System.Object.ReferenceEquals(cachedJit, jit) ->
             thunk, false
         | _ ->
-            let addr, thunk = compileQuoteLangThunk jit label quotation
+            let addr, thunk = compileQuoteLangThunk jit label (quotation ())
             quoteLangThunkCache.[label] <- (jit, addr, thunk)
             thunk, true
 
 let private allBrowserQuoteLangRuntimeThunks =
-    [| "quotelang-core-install", Js.QuoteLang.BrowserCoreRuntime.coreGlobalsQuotation
-       "quotelang-fetch-xhr-install", Js.QuoteLang.BrowserNetworkRuntime.fetchXhrGlobalsQuotation
-       "quotelang-fetch-transport-install", Js.QuoteLang.BrowserNetworkRuntime.fetchTransportGlobalsQuotation
-       "quotelang-websocket-install", Js.QuoteLang.BrowserNetworkRuntime.webSocketGlobalsQuotation
-       "quotelang-timer-install", Js.QuoteLang.BrowserTimerRuntime.timerGlobalsQuotation
-       "quotelang-promise-install", Js.QuoteLang.BrowserPromiseRuntime.promiseGlobalsQuotation
-       "quotelang-promise-defer-timer-reactions", Js.QuoteLang.BrowserPromiseRuntime.promiseDeferTimerReactionsQuotation
-       "quotelang-promise-restore-timer-reactions", Js.QuoteLang.BrowserPromiseRuntime.promiseRestoreTimerReactionsQuotation
-       "quotelang-webrtc-install", Js.QuoteLang.BrowserWebRtcRuntime.webRtcGlobalsQuotation
-       "quotelang-thin-dom-install", Js.QuoteLang.ThinDomRuntime.thinDomGlobalsQuotation
-       "quotelang-vm-dom-install", Js.QuoteLang.ThinDomRuntime.vmDomGlobalsQuotation
-       "quotelang-vm-turn-install", Js.QuoteLang.BrowserVmTurnRuntime.globalsQuotation
-       "quotelang-element-interfaces-install", Js.QuoteLang.ThinDomRuntime.elementInterfacesQuotation
-       "quotelang-timer-tick", Js.QuoteLang.BrowserTimerRuntime.timerTickQuotation
-       "quotelang-timer-browser-task-tick", Js.QuoteLang.BrowserTimerRuntime.timerBrowserTaskTickQuotation
-       "browser-ring-event", Js.QuoteLang.BrowserNetworkRuntime.ringEventDispatchQuotation |]
+    [| "quotelang-core-install", (fun () -> Js.QuoteLang.BrowserCoreRuntime.coreGlobalsQuotation)
+       "quotelang-fetch-xhr-install", (fun () -> Js.QuoteLang.BrowserNetworkRuntime.fetchXhrGlobalsQuotation)
+       "quotelang-fetch-transport-install", (fun () -> Js.QuoteLang.BrowserNetworkRuntime.fetchTransportGlobalsQuotation)
+       "quotelang-websocket-install", (fun () -> Js.QuoteLang.BrowserNetworkRuntime.webSocketGlobalsQuotation)
+       "quotelang-timer-install", (fun () -> Js.QuoteLang.BrowserTimerRuntime.timerGlobalsQuotation)
+       "quotelang-promise-install", (fun () -> Js.QuoteLang.BrowserPromiseRuntime.promiseGlobalsQuotation)
+       "quotelang-promise-defer-timer-reactions", (fun () -> Js.QuoteLang.BrowserPromiseRuntime.promiseDeferTimerReactionsQuotation)
+       "quotelang-promise-restore-timer-reactions", (fun () -> Js.QuoteLang.BrowserPromiseRuntime.promiseRestoreTimerReactionsQuotation)
+       "quotelang-webrtc-install", (fun () -> Js.QuoteLang.BrowserWebRtcRuntime.webRtcGlobalsQuotation)
+       "quotelang-thin-dom-install", (fun () -> Js.QuoteLang.ThinDomRuntime.thinDomGlobalsQuotation)
+       "quotelang-vm-dom-install", (fun () -> Js.QuoteLang.ThinDomRuntime.vmDomGlobalsQuotation)
+       "quotelang-vm-turn-install", (fun () -> Js.QuoteLang.BrowserVmTurnRuntime.globalsQuotation)
+       "quotelang-element-interfaces-install", (fun () -> Js.QuoteLang.ThinDomRuntime.elementInterfacesQuotation)
+       "quotelang-timer-tick", (fun () -> Js.QuoteLang.BrowserTimerRuntime.timerTickQuotation)
+       "quotelang-timer-browser-task-tick", (fun () -> Js.QuoteLang.BrowserTimerRuntime.timerBrowserTaskTickQuotation)
+       "browser-ring-event", (fun () -> Js.QuoteLang.BrowserNetworkRuntime.ringEventDispatchQuotation) |]
 
 /// Every browser thunk that a complete build-time snapshot must contain.
 let browserRuntimeThunkLabels = allBrowserQuoteLangRuntimeThunks |> Array.map fst
@@ -1546,45 +1549,45 @@ let private prepareAllBrowserQuoteLangRuntimeThunks (jit: Js.Asm.Jit.JitCompiler
 let private runQuoteLangInstaller
     (jit: Js.Asm.Jit.JitCompiler)
     (label: string)
-    (quotation: Microsoft.FSharp.Quotations.Expr<Js.QuoteLang.JsHeap.Value>)
+    (quotation: unit -> Microsoft.FSharp.Quotations.Expr<Js.QuoteLang.JsHeap.Value>)
     =
     let thunk, _ = getQuoteLangThunk jit label quotation
     Js.Compile.Compile.runWithHeapNamed label thunk |> ignore
     Js.Compile.BridgeClass.syncAllocPtr()
 
 let private installCoreQuoteLangRuntimeGlobals (jit: Js.Asm.Jit.JitCompiler) : unit =
-    runQuoteLangInstaller jit "quotelang-core-install" Js.QuoteLang.BrowserCoreRuntime.coreGlobalsQuotation
+    runQuoteLangInstaller jit "quotelang-core-install" (fun () -> Js.QuoteLang.BrowserCoreRuntime.coreGlobalsQuotation)
 
 let private installFetchQuoteLangRuntimeGlobals (jit: Js.Asm.Jit.JitCompiler) : unit =
-    let compileAndRun name (quotation: Microsoft.FSharp.Quotations.Expr<Js.QuoteLang.JsHeap.Value>) =
+    let compileAndRun name (quotation: unit -> Microsoft.FSharp.Quotations.Expr<Js.QuoteLang.JsHeap.Value>) =
         runQuoteLangInstaller jit name quotation
-    compileAndRun "quotelang-fetch-xhr-install" Js.QuoteLang.BrowserNetworkRuntime.fetchXhrGlobalsQuotation
-    compileAndRun "quotelang-fetch-transport-install" Js.QuoteLang.BrowserNetworkRuntime.fetchTransportGlobalsQuotation
+    compileAndRun "quotelang-fetch-xhr-install" (fun () -> Js.QuoteLang.BrowserNetworkRuntime.fetchXhrGlobalsQuotation)
+    compileAndRun "quotelang-fetch-transport-install" (fun () -> Js.QuoteLang.BrowserNetworkRuntime.fetchTransportGlobalsQuotation)
     Js.Compile.BridgeClass.syncAllocPtr()
 
 let private installWebSocketQuoteLangRuntimeGlobals (jit: Js.Asm.Jit.JitCompiler) : unit =
-    runQuoteLangInstaller jit "quotelang-websocket-install" Js.QuoteLang.BrowserNetworkRuntime.webSocketGlobalsQuotation
+    runQuoteLangInstaller jit "quotelang-websocket-install" (fun () -> Js.QuoteLang.BrowserNetworkRuntime.webSocketGlobalsQuotation)
 
 let private installWebRtcQuoteLangRuntimeGlobals (jit: Js.Asm.Jit.JitCompiler) : unit =
-    runQuoteLangInstaller jit "quotelang-webrtc-install" Js.QuoteLang.BrowserWebRtcRuntime.webRtcGlobalsQuotation
+    runQuoteLangInstaller jit "quotelang-webrtc-install" (fun () -> Js.QuoteLang.BrowserWebRtcRuntime.webRtcGlobalsQuotation)
 
 let private installTimerQuoteLangRuntimeGlobals (jit: Js.Asm.Jit.JitCompiler) : unit =
-    runQuoteLangInstaller jit "quotelang-timer-install" Js.QuoteLang.BrowserTimerRuntime.timerGlobalsQuotation
+    runQuoteLangInstaller jit "quotelang-timer-install" (fun () -> Js.QuoteLang.BrowserTimerRuntime.timerGlobalsQuotation)
 
 let private installPromiseQuoteLangRuntimeGlobals (jit: Js.Asm.Jit.JitCompiler) : unit =
-    runQuoteLangInstaller jit "quotelang-promise-install" Js.QuoteLang.BrowserPromiseRuntime.promiseGlobalsQuotation
+    runQuoteLangInstaller jit "quotelang-promise-install" (fun () -> Js.QuoteLang.BrowserPromiseRuntime.promiseGlobalsQuotation)
 
 let private installPromiseTimerYieldQuoteLangRuntimeGlobals (jit: Js.Asm.Jit.JitCompiler) : unit =
     let deferThunk, _ =
         getQuoteLangThunk
             jit
             "quotelang-promise-defer-timer-reactions"
-            Js.QuoteLang.BrowserPromiseRuntime.promiseDeferTimerReactionsQuotation
+            (fun () -> Js.QuoteLang.BrowserPromiseRuntime.promiseDeferTimerReactionsQuotation)
     let restoreThunk, _ =
         getQuoteLangThunk
             jit
             "quotelang-promise-restore-timer-reactions"
-            Js.QuoteLang.BrowserPromiseRuntime.promiseRestoreTimerReactionsQuotation
+            (fun () -> Js.QuoteLang.BrowserPromiseRuntime.promiseRestoreTimerReactionsQuotation)
     deferPromiseReactionsForTimerYieldImpl <-
         fun () ->
             Js.Compile.Compile.runWithHeapNamed "quotelang-promise-defer-timer-reactions" deferThunk |> ignore
@@ -1600,7 +1603,7 @@ let private installPromiseTimerYieldQuoteLangRuntimeGlobals (jit: Js.Asm.Jit.Jit
 /// the same ThinDomRuntime surface by default.
 let installThinDomProbe (root: Browser.MutableDom.DomNode) (factory: Browser.MutableDom.NodeFactory) : unit =
     let jit = Js.Program.ensureJitInitialized()
-    let thunk, _ = getQuoteLangThunk jit "quotelang-thin-dom-probe" Js.QuoteLang.ThinDomRuntime.thinDomProbeQuotation
+    let thunk, _ = getQuoteLangThunk jit "quotelang-thin-dom-probe" (fun () -> Js.QuoteLang.ThinDomRuntime.thinDomProbeQuotation)
     Js.Compile.Compile.runWithHeapNamed "quotelang-thin-dom-probe" thunk |> ignore
     Js.Compile.BridgeClass.syncAllocPtr()
     Browser.DomCommandRing.reset ()
@@ -1608,10 +1611,10 @@ let installThinDomProbe (root: Browser.MutableDom.DomNode) (factory: Browser.Mut
     Browser.DomCommandRing.setFactory factory
 
 let private installTestReportQuoteLangRuntimeGlobals (jit: Js.Asm.Jit.JitCompiler) : unit =
-    runQuoteLangInstaller jit "quotelang-test-report-install" Js.QuoteLang.BrowserTestRuntime.testReportGlobalsQuotation
+    runQuoteLangInstaller jit "quotelang-test-report-install" (fun () -> Js.QuoteLang.BrowserTestRuntime.testReportGlobalsQuotation)
 
 let private compileTimerQuoteLangTick (jit: Js.Asm.Jit.JitCompiler) =
-    let thunk, _ = getQuoteLangThunk jit "quotelang-timer-tick" Js.QuoteLang.BrowserTimerRuntime.timerTickQuotation
+    let thunk, _ = getQuoteLangThunk jit "quotelang-timer-tick" (fun () -> Js.QuoteLang.BrowserTimerRuntime.timerTickQuotation)
     thunk
 
 let private compileTimerBrowserTaskQuoteLangTick (jit: Js.Asm.Jit.JitCompiler) =
@@ -1619,7 +1622,7 @@ let private compileTimerBrowserTaskQuoteLangTick (jit: Js.Asm.Jit.JitCompiler) =
         getQuoteLangThunk
             jit
             "quotelang-timer-browser-task-tick"
-            Js.QuoteLang.BrowserTimerRuntime.timerBrowserTaskTickQuotation
+            (fun () -> Js.QuoteLang.BrowserTimerRuntime.timerBrowserTaskTickQuotation)
     thunk
 
 let private testReportBeginFromPrimitives (id: int) : int =
@@ -3144,7 +3147,7 @@ let private registerRingEventPrimitiveBuiltins (jit: Js.Asm.Jit.JitCompiler) : u
 let private registerRingEventBuiltins (jit: Js.Asm.Jit.JitCompiler) : unit =
     registerRingEventPrimitiveBuiltins jit
     let browserNetworkEventDriver, _ =
-        getQuoteLangThunk jit "browser-ring-event" Js.QuoteLang.BrowserNetworkRuntime.ringEventDispatchQuotation
+        getQuoteLangThunk jit "browser-ring-event" (fun () -> Js.QuoteLang.BrowserNetworkRuntime.ringEventDispatchQuotation)
     let dispatchCurrentEventWithPrimitiveDriver () =
         ignore (Js.Compile.Compile.runWithHeapNamed "browser-ring-event" browserNetworkEventDriver)
     dispatchPrimitiveRingEventImpl <- dispatchCurrentEventWithPrimitiveDriver
@@ -4920,9 +4923,9 @@ let private installThinDomSurfaceWithRegisteredBuiltins
     (factory: Browser.MutableDom.NodeFactory)
     : unit =
     let jit = Js.Program.ensureJitInitialized()
-    let thunk, _ = getQuoteLangThunk jit "quotelang-thin-dom-install" Js.QuoteLang.ThinDomRuntime.thinDomGlobalsQuotation
+    let thunk, _ = getQuoteLangThunk jit "quotelang-thin-dom-install" (fun () -> Js.QuoteLang.ThinDomRuntime.thinDomGlobalsQuotation)
     Js.Compile.Compile.runWithHeapNamed "quotelang-thin-dom-install" thunk |> ignore
-    let interfaces, _ = getQuoteLangThunk jit "quotelang-element-interfaces-install" Js.QuoteLang.ThinDomRuntime.elementInterfacesQuotation
+    let interfaces, _ = getQuoteLangThunk jit "quotelang-element-interfaces-install" (fun () -> Js.QuoteLang.ThinDomRuntime.elementInterfacesQuotation)
     Js.Compile.Compile.runWithHeapNamed "quotelang-element-interfaces-install" interfaces |> ignore
     Js.Compile.BridgeClass.syncAllocPtr()
     Browser.DomCommandRing.reset ()
@@ -5030,9 +5033,9 @@ let installVmBrowserRuntime (region: Browser.SharedMemory.SharedRegion) =
     installEventLoopQuoteLangRuntimeGlobals jit
     registerRingEventBuiltins jit
     installCoreQuoteLangRuntimeGlobals jit
-    runQuoteLangInstaller jit "quotelang-vm-dom-install" Js.QuoteLang.ThinDomRuntime.vmDomGlobalsQuotation
-    runQuoteLangInstaller jit "quotelang-vm-turn-install" Js.QuoteLang.BrowserVmTurnRuntime.globalsQuotation
-    runQuoteLangInstaller jit "quotelang-element-interfaces-install" Js.QuoteLang.ThinDomRuntime.elementInterfacesQuotation
+    runQuoteLangInstaller jit "quotelang-vm-dom-install" (fun () -> Js.QuoteLang.ThinDomRuntime.vmDomGlobalsQuotation)
+    runQuoteLangInstaller jit "quotelang-vm-turn-install" (fun () -> Js.QuoteLang.BrowserVmTurnRuntime.globalsQuotation)
+    runQuoteLangInstaller jit "quotelang-element-interfaces-install" (fun () -> Js.QuoteLang.ThinDomRuntime.elementInterfacesQuotation)
     installFetchQuoteLangRuntimeGlobals jit
     installWebSocketQuoteLangRuntimeGlobals jit
     installWebRtcQuoteLangRuntimeGlobals jit
