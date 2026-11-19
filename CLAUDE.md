@@ -147,6 +147,14 @@ Work status, open branches and the queue of known bugs: `docs/STATUS.md`.
   promoted objects and roots that point into the nursery evacuated by the previous collection are reported too (FATAL
   reasons 6 to 9, with object, slot and value). The stress gates set it.
   What keeps code safe, and how each rule is enforced:
+  * Value kinds (stage 1: carried, not yet used for roots). A LowIR register is `VReg = { Id; Kind; Source }`
+    (compiler/IR/LowIR.fs): Kind Value / Ref / Int / RawAddr / Float, Source Stated / Assumed (/ Pending until its
+    label is built). Equality is by Id; one kind per Id per function. Every fresh-register site states a kind
+    (`VReg.stated`, `VReg.assumed`, `VReg.like` for a renamed or copied register, `LowIR.primResult` for a primitive's
+    result); a label parameter takes the join of what its jumps pass it (`LowIR.resolvePendingKinds`, where the label
+    is built). Front-ends state identifier kinds through `IdentKinds` (QuoteLang from F# types; int64 / int32 say
+    nothing). `JS_GC_KIND_CHECK=1` (2: with definitions) compares kinds with the usage inference below at every
+    safepoint; with it or `JS_GC_VERIFY` every function's kinds are verified (`[gc-kind-verify]`).
   * Optimizing tier / runtime builtins (compiler/CodeGen/LowCodeGen.fs). By construction: raw heap addresses are re-derived
     across safepoints ("Raw heap addresses across safepoints" - the heap base and allocation pointer read through the context
     count as such); a value is a root if it is a 32-bit load (also in its widened form `int64 (load32i ..)`), or is
