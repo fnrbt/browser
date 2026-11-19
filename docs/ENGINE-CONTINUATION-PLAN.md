@@ -1508,3 +1508,114 @@ cases and corpus 7 cases 0 failing (python-docs VM 804 s against .NET 2.3 s: the
 scrolled (screenshots read back); FCS sweep rows=232 green=231 WRONG=0 (the one loud refusal is
 `regex-replace`, `Regex.Replace` unsupported on the typed front-end). `tools/lang-name-gate.py` fails on master already
 (BuiltinMetadata JS names 127 against a baseline of 122); this branch adds none.
+
+#### World persistence follow-ups (branch `vm-world-perf`, 2026-11-19)
+
+Four items after module state moved into the world, one commit each, re-measured after each
+(`--engine-interactive-measure`, three runs per build, medians of the per-run medians, ms per
+sample; load average 5-9 on the shared machine during the runs). Every sample phase and checkpoint
+matched in every run.
+
+| Build | Relayout VM / .NET | Input VM / .NET | Cached repaint VM / .NET | Timer VM / .NET |
+|---|---:|---:|---:|---:|
+| master b6e2c200 | 9.52 / 6.22 | 9.44 / 5.63 | 2.77 / 0.24 | 11.32 / 4.97 |
+| 1 + 2: weak identity table, cascade caches | 7.80 / 5.39 | 10.20 / 4.98 | 2.60 / 0.23 | 11.64 / 4.25 |
+| 3: closure group in the world | 7.01 / 5.64 | 7.42 / 4.93 | 1.54 / 0.23 | 6.97 / 5.24 |
+| 4: no call for a current frame, no idle poll | 7.05 / 5.50 | 7.02 / 5.59 | 0.02 / 0.31 | 6.96 / 5.74 |
+
+Rows by bucket (VM / .NET), master against the final build: style + layout per relayout 5.97 / 5.80
+against 5.42 / 5.17 (4.84 / 5.40 in the build before 4, at lower load); thunk init per relayout /
+input / timer turn 1.35 / 1.87 / 2.42 against 0.03 / 0.05 / 0.05; native round trips per timer
+turn 0.60 against none. Open: 3.9 s against 3.3-3.5 s (.NET 1.8-2.0 s).
+
+1. **Weak identity table.** The identity table behind `PhysicalHash` held every object ever hashed
+   for the life of the world, and was rehashed after every collection in which it was used. It is
+   now weak, in the collector: a weak-key record (`HeapRecordKind.WeakKeyRecord`, record layout,
+   magic 0x45, docs/HEAP-LAYOUTS.md #15) has a first field that does not keep its referent alive.
+   `gcScanObject` links each such record it scans (the collection's own walk, or the dirty card
+   that holds the field) into a chain through the record's last field (perf slot 180); after the
+   Cheney walk the collector replaces a first field in a condemned space by its copy, or by 0 when
+   the referent died, and the verifier then checks it as an ordinary slot. `JS_GC_WEAK=0` traces it
+   strongly. The table's entries are such records; its refresh after a collection puts the entries
+   whose key was cleared on the free list; ids come from a counter (a slot is reused), and
+   `PhysicalHash null` is 0 as in .NET. Cost: the identity table's functions are 0.4-0.5% of the
+   worker's samples over a 100-iteration run, strong (`JS_GC_WEAK=0`) or weak; on this page its
+   keys are held by the inherited-base cache anyway, so weakness changes nothing measurable here.
+   It does where keys die: sweep row `physical-hash-transient` (2000 rounds of 1000 objects hashed
+   and dropped) matches .NET weak, with the default heap and with a 4 MB heap; strong with a 4 MB
+   heap it did not finish within 900 s.
+2. **Style + layout regression: the cascade caches, not the identity table.** A long run
+   (`ENGINE_MEASURE_ITERATIONS=100`, `JS_GC_PAUSE_LOG`) showed old space growing for the whole
+   run (to 45 MB after 171 collections) and every nursery collection promoting about 0.55 MB.
+   Cause: every layout indexed the document's stylesheet again (`indexStylesheetWithOrigins` in
+   `layoutRootOptimized`), so the caches keyed by the index's identity (`groupedRuleIndexCache`,
+   `pseudoContentRulesCache`) gained an entry per layout that no later layout could hit, and
+   `inheritedBaseCache` kept up to 20000 parent styles of earlier passes (each pass interns its
+   computed styles afresh) with every layer and per-tag base built from them. Before module state
+   persisted, each VM call dropped them; .NET pays the same retention with a cheaper collector.
+   Fix (engine/, so both legs): the index of the stylesheet laid out last is reused when the
+   stylesheet is the same object (`indexStylesheetWithOriginsReused`), the inherited bases start
+   over with each layout pass, and the two index-keyed caches hold at most 64 indexes. The same
+   100-iteration run: old space bounded (10-27 MB, back to about 11 MB after each full collection),
+   promoted 168 MB against 95 MB, collection pauses 787 ms against 440 ms. Style + layout per
+   relayout 5.97 -> 5.06 (.NET 5.80 -> 5.12: the .NET leg indexed the sheet every layout as well);
+   open style + layout 21 -> 16 ms (.NET 395 -> 342 ms). CSS variable resolution (`resolveVar`,
+   `tryResolveVar`) is still the top engine function inside layout (about 15% of the window's
+   samples); it is as hot on .NET's side of the same code and did not regress.
+3. **Closure group in the world.** The persistent entry (TypedLower, PERSISTENT MODULE STATE)
+   built the corpus's closure group at every call. The world's first call now builds it and keeps
+   the entry's closure (which reaches the rest) in the slot before the stamp; a later call calls
+   that closure and builds nothing. Thunk init per relayout 0.97 -> 0.02, per input 1.87 -> 0.05,
+   per timer turn 1.92 -> 0.05; timer turn 11.6 -> 7.0 in all; the entry's code is smaller
+   (26.29 MB against 27.02 MB of code, CPS pass 54 s against 95 s).
+4. **Largest remaining gaps.** A cached repaint called into the document because the shell made
+   every repaint of a VM tab a full frame (`paintExistingLayout` set `ContentDirty`), and the
+   measurement and headless drivers' `ensureVmFrameAsync` asked for a frame whatever the flags
+   said and left `ContentDirty` set (headless browse then queued a second frame in each
+   `renderFrame`). When the last frame was ready at the view and nothing has run in the document
+   since, both now return without a call: cached repaint 1.54 -> 0.02 ms (.NET 0.23-0.31, which
+   repaints its cached layout). The timer turn polled the parent's network service at every turn
+   (0.5-0.6 ms); the child now polls only with a fetch in flight or a socket or peer connection
+   opened in the world.
+
+Remaining, ranked by cost per sample (final build):
+
+1. **Open** (one sample): 3.3-3.5 s against 1.8-2.0 s. Parent-side worker start
+   (`parent.worker-start`: spawn, runtime, image) 2.0-2.1 s and `configureVm` 0.45-0.54 s;
+   first-frame resources 0.15-0.19 s with 13 `font-face-bytes` round trips (0.1-0.16 s);
+   host-query marshalling 0.13 s. A worker started ahead of navigation would take the 2 s out.
+2. **Transport**, 0.35-0.4 ms per VM call (pipe round trip and thread handoffs): 0.37 per relayout,
+   0.72 per input, 1.10 per timer turn.
+3. **Two VM calls per input and per timer turn** (dispatch or turn, then a frame): folding the frame
+   into the same call would save a transport round trip, an entry and a driver hop (about 0.5 ms).
+4. **Paint and serialization**: paint 0.36-0.45 against 0.26-0.29 (1.4-1.6x), serialization
+   (display-list writing, response encoding, parent decode) 0.15-0.21 against translate 0.02.
+5. **Parent/UI** handoffs 0.22-0.33 per sample (dispatch, driver action, decode).
+6. **Collector**: about 0.6 ms of root scanning per nursery collection whatever the nursery holds
+   (on the order of one collection per five samples here), and 0.1-0.5 MB promoted per collection.
+7. **Input layout mix**: the VM lays out again on pointer-down and pointer-up where .NET lays out on
+   pointer-move and pointer-up (same checkpoints); per layout the two are at parity, so the input
+   rows differ by which steps relayout, not by layout speed. Not investigated.
+
+Measurement-harness changes: `ENGINE_MEASURE_ITERATIONS=<n>` repeats the interactive scenario's
+rounds (default 10).
+
+Evidence: `/tmp/claude-1000/wp/{base,m-A,m-B,m-D,m-E}/` (reports, per-engine JSON, `agg.txt`, load),
+long runs `/tmp/claude-1000/wp/{long-strong,long-weak,long-A}/` (pause logs and whole-worker
+profiles), layout-window profile `/tmp/claude-1000/wp/prof-base/`, engine symbol maps
+`/tmp/claude-1000/wp/engine-perf-*.map`, transient test `/tmp/claude-1000/wp/transient.log`.
+
+Gates on the final build (serial, through heavy.sh): build with `-p:EngineSnapshot=true -m:1`
+(engine snapshot self-test matched); `--test` sim 333/333, chrome 58/58, dom-fixture 9/13, storage
+44/44, jsruntime 438/441 (master's numbers); `--suspend-conformance-test` total 891 pass 849 xfail 42;
+`--engine-vm-replay-test` and `--engine-vm-lifecycle-test` PASS; `tools/gc-stress-gate.sh 16384`
+status 1 with master's three IC counter tests only; `GC_STRESS_FULL=4 tools/gc-stress-gate.sh 16384`
+status 1 with those and "high-offset heap refs work after minor GC" (`crossed=false` with the right
+result: the test's premise under stressed full collections, fixed on branch js-large-string-bugs,
+b69ce374); `tools/gc-small-heap-gate.sh` 14 scripts status 0; `tools/engine-oracle-gate.sh` sim 82
+cases and corpus 7 cases 0 failing (python-docs VM 3.6 s against .NET 2.5 s), exit 0; FCS sweep
+rows=237 green=236 WRONG=0 (`regex-replace` refused as before; `physical-hash-transient` green with
+and without stress); headed `--engine=vm https://lobste.rs` rendered and scrolled (screenshots read
+back). Transient test (`/tmp/claude-1000/wp/gates/transient.log`): weak 5.5 s with the default
+heap, 27 s with a 4 MB heap; strong (`JS_GC_WEAK=0`) 8.9 s, and with a 4 MB heap no result within
+900 s.
