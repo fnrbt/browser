@@ -498,3 +498,24 @@ let stringJoinLargeBench (iterations: int) =
         acc <- mixString acc longJoined
         acc <- acc % 1000000007L
     acc
+
+// ---------------------------------------------------------------------------
+// A ResizeArray / builder that grows past the nursery: its backing array (5M elements, 20 MB)
+// is relocated into old space by method_arr_push (AllocBytes, then gc_old_alloc). A root kept
+// in a register across gc_old_alloc came back clobbered: these did not finish (String.replicate
+// 6M) before the root registers were reloaded after it.
+// ---------------------------------------------------------------------------
+let resizeArrayLargeBench (iterations: int) =
+    let mutable acc = 0L
+    for i in 1 .. iterations do
+        let ra = ResizeArray<int>()
+        for k in 0 .. 4999999 do ra.Add(k * 3 + i)
+        acc <- acc * 31L + int64 ra.Count + int64 ra.[ra.Count / 2] + int64 ra.[ra.Count - 1]
+        let big = String.replicate 6000000 "a"
+        acc <- acc * 31L + int64 big.Length + int64 (int big.[big.Length - 1])
+        let sb = StringBuilder()
+        for k in 0 .. 999999 do sb.Append(char (97 + k % 26)) |> ignore
+        let text = sb.ToString()
+        acc <- acc * 31L + int64 text.Length + int64 (int text.[text.Length / 3])
+        acc <- acc % 1000000007L
+    acc

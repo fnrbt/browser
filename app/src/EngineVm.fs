@@ -37,7 +37,7 @@ let buildEngineSnapshot (compilerDll: string) (repoRoot: string) : int =
     let sw = Diagnostics.Stopwatch.StartNew()
     // Geometry has its own snapshot filename/key; keep explicit small-heap settings.
     // Only collection stress and snapshot overrides must be absent during capture.
-    for var in [ "JS_GC_STRESS"; "JS_GC_POISON"
+    for var in [ "JS_GC_STRESS"; "JS_GC_STRESS_FULL"; "JS_GC_POISON"
                  "JS_SNAPSHOT_LOAD"; "JS_SNAPSHOT_SAVE"; "JS_SNAPSHOT_AUTO"; "JS_SNAPSHOT_ALLOW_STALE"; "JS_SNAPSHOT_REQUIRED" ] do
         Environment.SetEnvironmentVariable(var, null)
     installPacks ()
