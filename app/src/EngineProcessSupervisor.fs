@@ -393,3 +393,14 @@ module Spare =
         | None -> Task.CompletedTask
     /// Start the next spare if one is wanted and there is none.
     let replenish () = lock gate (fun () -> if wanted && slot.IsNone then launch ())
+    /// How long after a navigation took the spare the next one starts (BROWSER_VM_SPARE_DELAY_MS,
+    /// default 5000): starting a worker takes about two seconds of processor time, which would
+    /// otherwise compete with the page that has just opened (its loading, its first inputs).
+    let replenishDelay =
+        match Int32.TryParse(Environment.GetEnvironmentVariable "BROWSER_VM_SPARE_DELAY_MS") with
+        | true, ms when ms >= 0 -> TimeSpan.FromMilliseconds(float ms)
+        | _ -> TimeSpan.FromSeconds(5.0)
+    /// Start the next spare after `replenishDelay`.
+    let replenishLater () =
+        if isEnabled () then
+            Task.Delay(replenishDelay).ContinueWith(Action<Task>(fun _ -> replenish ()), TaskScheduler.Default) |> ignore

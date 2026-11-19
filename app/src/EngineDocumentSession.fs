@@ -196,12 +196,12 @@ type Session private (worker: App.EngineProcessSupervisor.Worker, broker: App.En
                 attribute call snapshot.Timing decoded decoded
                 if snapshot.Result.Length <> 0 then invalidOp "Unexpected document open result"
                 session.ApplyOpen(snapshot)
-                // The next spare starts once this document is open, not while it opens.
-                App.EngineProcessSupervisor.Spare.replenish ()
+                // The next spare starts a while after this document has opened, not while it opens.
+                App.EngineProcessSupervisor.Spare.replenishLater ()
                 return session
             with ex ->
                 (session :> IDisposable).Dispose()
-                App.EngineProcessSupervisor.Spare.replenish ()
+                App.EngineProcessSupervisor.Spare.replenishLater ()
                 return raise ex
         with ex ->
             if brokerOwned then (broker :> IDisposable).Dispose()
