@@ -27,6 +27,9 @@ for js in tests/gc-small-heap/*.js; do
   case "$name" in *"$FILTER"*) ;; *) continue ;; esac
   expect="$(cat "${js%.js}.expect")"
   log="$OUT/$name.log"
+  # A script may run longer than the 5 s baseline budget (old-space-full-to-its-last-page: some
+  # 10,000 collections, about 45 s); the 600 s limit below still bounds it.
+  JS_BASELINE_EXEC_TIMEOUT_MS="${JS_BASELINE_EXEC_TIMEOUT_MS:-300000}" \
   JS_HEAP_SIZE_MB="$HEAP_MB" JS_SNAPSHOT_AUTO=0 SUSPEND_FULL_ERRORS=1 SUSPEND_PROBE="$js" \
     systemd-run --user --scope -q -p MemoryMax=8G -p MemorySwapMax=0 timeout 600 \
     dotnet run --no-build --project app/App.fsproj -- --suspend-conformance-test > "$log" 2>&1
