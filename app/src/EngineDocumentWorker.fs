@@ -117,9 +117,9 @@ let run (pipeName: string) (sessionText: string) : int =
                 (if point = 1 then App.EngineAttribution.Child.JitThreadStarted else App.EngineAttribution.Child.JitBodyReturned)
         Environment.SetEnvironmentVariable("JS_SNAPSHOT_REQUIRED", "1")
         use native = new App.EngineNativeClient.Session(invoke)
-        Js.Runtime.Snapshot.phaseProbe <- App.EngineAttribution.StartLog.mark "worker"
-        Browser.EngineHost.install()
-        App.EngineAttribution.StartLog.mark "worker" "engine-host"
+        // No Browser.EngineHost.install (the .NET engine's font store, a fontconfig query per
+        // catalog family): a VM document installs its own store at every entry and asks the
+        // parent for its fonts (native queries).
         App.EngineProfiling.install()
         App.EngineAttribution.StartLog.mark "worker" "profiling"
         let previousConsoleSink = Js.Runtime.Context.consoleOutputSink

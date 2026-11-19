@@ -150,9 +150,10 @@ let mutable private unavailable: string option = None
 /// configureVm starts it before it validates the engine image, so the two overlap.
 let mutable keepSpareWorker = false
 
-/// Validate the build-time engine image before any path that could initialize
-/// the JS runtime and compile a missing engine. Script pages may still use .NET.
-let configureVm () =
+/// `validate`: check the whole image file (the browser, before any path that could initialize
+/// the JS runtime and compile a missing engine). A document worker does not: loading the image
+/// checks its key and runtime extension (JS_SNAPSHOT_REQUIRED), and the entry its bindings.
+let private configure (validate: bool) =
     isRequested <- true
     if keepSpareWorker then App.EngineProcessSupervisor.Spare.enable ()
     let configuredPath =
@@ -177,9 +178,10 @@ let configureVm () =
             installPacks ()
             App.EngineAttribution.StartLog.mark "vm" "packs"
             try
-                Js.Runtime.Snapshot.validateForPublication configuredPath
-                    (Array.append App.BrowserDomBridge.browserRuntimeThunkLabels
-                        [| renderStaticOracleLabel; documentDispatchLabel |])
+                if validate then
+                    Js.Runtime.Snapshot.validateForPublication configuredPath
+                        (Array.append App.BrowserDomBridge.browserRuntimeThunkLabels
+                            [| renderStaticOracleLabel; documentDispatchLabel |])
                 None
             with ex ->
                 // A cold .NET fallback may compile browser installers, but must not
@@ -192,6 +194,10 @@ let configureVm () =
     match reason with
     | Some why -> eprintfn "[engine-vm] WARNING: %s; using .NET engine" why
     | None -> eprintfn "[engine-vm] ready: %s" configuredPath
+
+/// Validate the build-time engine image before any path that could initialize
+/// the JS runtime and compile a missing engine. Script pages may still use .NET.
+let configureVm () = configure true
 
 type Document private (initialUrl: string, initialWidth: float, initialHeight: float, initialScale: float,
                        inputs: App.EngineVmInputs.ReplayInputs option,
@@ -262,7 +268,7 @@ type Document private (initialUrl: string, initialWidth: float, initialHeight: f
 
     static member InitializeWorker() =
         Environment.SetEnvironmentVariable("JS_SNAPSHOT_REQUIRED", "1")
-        configureVm ()
+        configure false
         match unavailable with
         | Some reason -> failwith reason
         | None -> Document.EnsureEntry() |> ignore
