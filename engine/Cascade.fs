@@ -404,6 +404,28 @@ let indexStylesheetWithOrigins (stylesheet: StyleSheet) (uaRuleCount: int) (user
         UserRuleCount = userRuleCount
     }
 
+/// The index of the stylesheet laid out last. A document lays out the same stylesheet object frame
+/// after frame; indexing it again made a new index each time, and the caches keyed by the index
+/// (the grouped-rule index, the pseudo-element content rules) gained an entry per layout that no
+/// later layout could hit.
+let private lastIndexed = System.Collections.Generic.List<StyleSheet * int * int * IndexedStylesheet>()
+
+/// indexStylesheetWithOrigins, reusing the last index when the stylesheet is the same object.
+let indexStylesheetWithOriginsReused (stylesheet: StyleSheet) (uaRuleCount: int) (userRuleCount: int) : IndexedStylesheet =
+    lock lastIndexed (fun () ->
+        let reused =
+            if lastIndexed.Count = 1 then
+                let (sheet, ua, user, indexed) = lastIndexed.[0]
+                if obj.ReferenceEquals(sheet, stylesheet) && ua = uaRuleCount && user = userRuleCount then Some indexed else None
+            else None
+        match reused with
+        | Some indexed -> indexed
+        | None ->
+            let indexed = indexStylesheetWithOrigins stylesheet uaRuleCount userRuleCount
+            lastIndexed.Clear()
+            lastIndexed.Add((stylesheet, uaRuleCount, userRuleCount, indexed))
+            indexed)
+
 /// Build an indexed stylesheet with only UA-vs-author origin distinction.
 let indexStylesheetWithOrigin (stylesheet: StyleSheet) (uaRuleCount: int) : IndexedStylesheet =
     indexStylesheetWithOrigins stylesheet uaRuleCount 0
@@ -2642,6 +2664,9 @@ let private groupedRuleIndexFor (indexed: IndexedStylesheet) (viewportWidth: flo
             let index =
                 buildGroupedRuleIndex viewportWidth viewportHeight itemOrderStride ruleOrderStride
                     indexed.UaRuleCount indexed.UserRuleCount (indexed.MediaRules @ indexed.OtherRules)
+            // Keyed by index identity: an index no layout uses any more is never hit again.
+            if groupedRuleIndexCache.Count >= 64 && not (groupedRuleIndexCache.ContainsKey(box indexed)) then
+                groupedRuleIndexCache.Clear()
             groupedRuleIndexCache.[box indexed] <- (key, index)
             index)
 
@@ -4288,6 +4313,12 @@ let private inheritedBaseCache =
     System.Collections.Generic.Dictionary<obj, obj * Map<string, Value> * System.Collections.Generic.Dictionary<string, Map<string, Value>>>(HashIdentity.Reference)
 
 let private inheritedBaseCacheLimit = 20000
+
+/// Forget the inherited bases. Its keys are the computed styles of one layout pass (a pass interns
+/// its styles afresh, so the next pass has other parents): a layout starts it over, or it would keep
+/// up to 20000 parents of passes long gone, and everything built from them.
+let resetInheritedBaseCache () =
+    lock inheritedBaseCache (fun () -> inheritedBaseCache.Clear())
 
 /// The computed style an element starts from: initial values, under its tag's UA defaults,
 /// under what it inherits from `parentStyle`. Same precedence as adding them in that order.
@@ -7198,6 +7229,8 @@ let private pseudoContentRules (indexed: IndexedStylesheet) (pseudoElem: CssPars
                     |> List.fold (fun acc key ->
                         Map.add key (selector :: (Map.tryFind key acc |> Option.defaultValue [])) acc) byKey) Map.empty
             // One entry per pseudo-element and environment; a few at most.
+            if pseudoContentRulesCache.Count >= 64 && not (pseudoContentRulesCache.ContainsKey(box indexed)) then
+                pseudoContentRulesCache.Clear()
             pseudoContentRulesCache.[box indexed] <- (key, rules) :: List.truncate 7 built
             rules)
 
