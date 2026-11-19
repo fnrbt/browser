@@ -177,6 +177,8 @@ type TabState = {
     /// The last committed VM frame was ready and no VM operation has been queued since: the
     /// document's layout is the one of `VmView`, so an input needs no frame before it.
     mutable VmFrameCurrent: bool
+    /// Document operations started (Coordinator.Started) when the last frame was committed.
+    mutable VmFrameOps: int64
     mutable VmPumpPending: bool
     mutable VmWakeAt: int64
     mutable VmWakeTimer: System.Threading.Timer option
@@ -227,6 +229,7 @@ let private createTabState () : TabState = {
     VmFramePending = false
     VmFrameReady = false
     VmFrameCurrent = false
+    VmFrameOps = -1L
     VmPumpPending = false
     VmWakeAt = Int64.MaxValue
     VmWakeTimer = None
@@ -1732,6 +1735,7 @@ let private commitVmFrame (state: BrowserState) (tab: TabState) generation
         tab.VmTitle <- frame.Title
         tab.VmFrameReady <- frame.Ready
         tab.VmFrameCurrent <- frame.Ready
+        tab.VmFrameOps <- (match tab.VmDocument with Some owner -> owner.Started | None -> -1L)
         if not frame.Ready then tab.ContentDirty <- true
         vmSession tab |> Option.iter (processVmWindowCommands state tab)
         state.WakeDriver()
@@ -2035,7 +2039,16 @@ let private ensureVmFrameAsync (state: BrowserState) width height : System.Threa
             let pending = owner.Enqueue((fun session -> task {
                 let mutable current = false
                 while not current do
-                    do! readyVmView state tab owner generation view session
+                    // The operation just before this one may have brought the frame back with it
+                    // (an input or a turn). Its completion ran on the driver before this operation
+                    // was started (Coordinator: one at a time, the next started after the last
+                    // completed), so these fields are settled; the frame is current when it was
+                    // committed with no operation started since but this one.
+                    let answered =
+                        tab.VmGeneration = generation && tab.VmFrameCurrent && tab.VmView = Some view
+                        && tab.VmFrameOps = owner.Started - 1L
+                    if not answered then
+                        do! readyVmView state tab owner generation view session
                     do! owner.OnDriverAsync(fun () ->
                         let latest = state.Width, vmViewportHeight state, state.ZoomLevel,
                                      tab.ContentScrollX.Peek(), tab.ContentScrollY.Peek()
