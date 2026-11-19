@@ -2351,6 +2351,13 @@ let private sendVmInputWith (state: BrowserState) (tab: TabState) (input: Browse
                 | None ->
                     if result.LayoutDirty then tab.ContentDirty <- true
                     elif result.PaintDirty then markContentRepaintDirty tab
+                    // An input that changed neither layout nor paint (a pointer move over nothing
+                    // that reacts) leaves the frame committed just before it current: no operation
+                    // but this one started since, at this view.
+                    elif result.Navigate.IsNone && tab.VmFrameReady && tab.VmView = Some view
+                         && tab.VmFrameOps = owner.Started - 1L then
+                        tab.VmFrameCurrent <- true
+                        tab.VmFrameOps <- owner.Started
                 if isActiveTab state tab then state.HoveredLink.Value <- result.HoveredLink
                 result.Clipboard |> Option.iter App.Shell.TextField.clipboardSet
                 result.ScrollY |> Option.iter (fun y ->
