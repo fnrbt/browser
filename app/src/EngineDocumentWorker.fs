@@ -53,6 +53,7 @@ let run (pipeName: string) (sessionText: string) : int =
         // on a thread of the worker's own.
         use pipe = new NamedPipeClientStream(".", pipeName, PipeDirection.InOut, PipeOptions.None)
         pipe.Connect(30000)
+        App.EngineAttribution.StartLog.mark "worker" "pipe-connected"
         use connection = new Connection(pipe, sessionId)
         use lifetime = new CancellationTokenSource()
         use requests = new BlockingCollection<Message * int64>(1)
@@ -116,14 +117,18 @@ let run (pipeName: string) (sessionText: string) : int =
                 (if point = 1 then App.EngineAttribution.Child.JitThreadStarted else App.EngineAttribution.Child.JitBodyReturned)
         Environment.SetEnvironmentVariable("JS_SNAPSHOT_REQUIRED", "1")
         use native = new App.EngineNativeClient.Session(invoke)
+        Js.Runtime.Snapshot.phaseProbe <- App.EngineAttribution.StartLog.mark "worker"
         Browser.EngineHost.install()
+        App.EngineAttribution.StartLog.mark "worker" "engine-host"
         App.EngineProfiling.install()
+        App.EngineAttribution.StartLog.mark "worker" "profiling"
         let previousConsoleSink = Js.Runtime.Context.consoleOutputSink
         use consoleScope =
             { new IDisposable with
                 member _.Dispose() = Js.Runtime.Context.consoleOutputSink <- previousConsoleSink }
         Js.Runtime.Context.consoleOutputSink <- App.BrowserDomBridge.collectConsoleOutput
         App.EngineVm.Document.InitializeWorker()
+        App.EngineAttribution.StartLog.mark "worker" "initialized"
         connection.Send({ Kind = MessageKind.Response; RequestId = 1L; Payload = [||] })
         let mutable document: App.EngineVm.Document option = None
         let mutable replay: App.EngineVmInputs.ReplayInputs option = None
@@ -142,9 +147,12 @@ let run (pipeName: string) (sessionText: string) : int =
                     match operation with
                     | Open (url, html, width, height, scale, clock) ->
                         if document.IsSome then invalidOp "Document already open"
+                        App.EngineAttribution.StartLog.mark "worker" "open-start"
                         replay <- clock |> Option.map (fun now -> App.EngineVmInputs.ReplayInputs(now, Seq.empty))
                         match App.EngineVm.Document.TryCreate(url, html, width, height, scale, ?inputs = replay, nativeServices = native.Services) with
-                        | Ok opened -> document <- Some opened; [||]
+                        | Ok opened ->
+                            App.EngineAttribution.StartLog.mark "worker" "open-done"
+                            document <- Some opened; [||]
                         | Error why -> failwithf "Document open failed: %s" why
                     | Frame (w, h, s, x, y) -> (requireDocument()).TickBytes(w, h, s, x, y)
                     | Input input -> P.encode (fun w -> W.writeInputResult w ((requireDocument()).Input input))

@@ -130,6 +130,7 @@ let private runInteractiveChild (scenario: App.EngineMeasurement.Scenario) engin
     start.RedirectStandardError <- true
     use child = new System.Diagnostics.Process(StartInfo = start)
     let started = System.Diagnostics.Stopwatch.GetTimestamp()
+    App.EngineAttribution.StartLog.mark "harness" ("child-spawn-" + engine)
     if not (child.Start()) then failwithf "Could not start %s/%s worker" engine scenario.Name
     let stdout = captureWorkerPipe child.StandardOutput.BaseStream stdoutPath started true
     let stderr = captureWorkerPipe child.StandardError.BaseStream stderrPath started false
@@ -393,6 +394,7 @@ let private runWorkerSharingMeasure (counts: int list) =
 
 [<EntryPoint>]
 let main argv =
+    App.EngineAttribution.StartLog.mark (if argv.Length > 0 && argv.[0] = "--engine-document-worker" then "worker" else "main") "main"
     let engineFlags = argv |> Array.filter (fun value -> value.StartsWith("--engine=", System.StringComparison.Ordinal))
     if engineFlags.Length > 1 || (engineFlags.Length = 1 && engineFlags.[0] <> "--engine=vm") then
         eprintfn "Usage: browser [--engine=vm] [--browse URL | URL]"

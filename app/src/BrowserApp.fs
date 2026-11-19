@@ -4014,6 +4014,7 @@ let runInteractiveMeasurement (engine: string) (scenario: App.EngineMeasurement.
         App.EngineVm.configureVm ()
         App.EngineProcessSupervisor.Spare.started().Wait()
     try
+        App.EngineAttribution.StartLog.mark "measure" ("open-start-" + engine)
         measure "open-to-first-frame" (fun () ->
             if engine = "vm" && not App.EngineVm.isRequested then
                 App.EngineAttribution.time "parent.configure-vm" App.EngineVm.configureVm
@@ -4035,6 +4036,7 @@ let runInteractiveMeasurement (engine: string) (scenario: App.EngineMeasurement.
             | None ->
                 if engine = "vm" then failwith "VM measurement fell back to the managed engine"
                 renderDirty browser)
+        App.EngineAttribution.StartLog.mark "measure" ("open-done-" + engine)
         let browser = state.Value
         let tab = getActiveTab browser
         for step in scenario.Steps do

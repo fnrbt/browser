@@ -50,6 +50,22 @@ let time (name: string) (work: unit -> 'T) : 'T =
     try work ()
     finally parent.Interval(name, start, now ())
 
+/// Start-up marks of the browser and its document workers: ENGINE_START_LOG=<file> appends one
+/// line per mark (`<timestamp> <pid> <process> <mark> jit=<methods>/<ms>`, Stopwatch timestamps,
+/// comparable across processes; the .NET JIT's method count and compile time so far). Off when
+/// the variable is unset: one test of a static field per mark.
+module StartLog =
+    let private path = Environment.GetEnvironmentVariable "ENGINE_START_LOG"
+    let enabled = not (String.IsNullOrEmpty path)
+    let private gate = obj()
+    let mark (proc: string) (name: string) =
+        if enabled then
+            let line =
+                sprintf "%d %d %s %s jit=%d/%.1f\n" (now ()) Environment.ProcessId proc name
+                    (System.Runtime.JitInfo.GetCompiledMethodCount false)
+                    (System.Runtime.JitInfo.GetCompilationTime(false).TotalMilliseconds)
+            lock gate (fun () -> IO.File.AppendAllText(path, line))
+
 let private queryNames =
     dict [ 1, "resolve-url"; 2, "fetch-resource"; 7, "poll-image"; 9, "load-font-face"; 10, "media-create"
            11, "media-load"; 12, "media-play"; 13, "media-pause"; 14, "media-attach"; 15, "script-ready"; 16, "media-events"

@@ -175,6 +175,7 @@ let configureVm () =
             Some (sprintf "engine image missing: %s (build with -p:EngineSnapshot=true)" configuredPath)
         else
             installPacks ()
+            App.EngineAttribution.StartLog.mark "vm" "packs"
             try
                 Js.Runtime.Snapshot.validateForPublication configuredPath
                     (Array.append App.BrowserDomBridge.browserRuntimeThunkLabels
@@ -186,6 +187,7 @@ let configureVm () =
                 Environment.SetEnvironmentVariable("JS_SNAPSHOT_AUTO", "0")
                 Some (sprintf "engine image unusable: %s (%s)" configuredPath ex.Message)
     unavailable <- reason
+    App.EngineAttribution.StartLog.mark "vm" "validated"
     if reason.IsSome then App.EngineProcessSupervisor.Spare.disable ()
     match reason with
     | Some why -> eprintfn "[engine-vm] WARNING: %s; using .NET engine" why
@@ -234,6 +236,7 @@ type Document private (initialUrl: string, initialWidth: float, initialHeight: f
         | Some thunk -> thunk
         | None ->
             let jit = Js.Program.ensureJitInitialized()
+            App.EngineAttribution.StartLog.mark "vm" "jit-initialized"
             let loaded =
                 Js.Program.tryGetLoadedRuntimeThunkAddresses()
                 |> Option.defaultWith (fun () -> failwith "Validated engine image has no runtime bindings")
@@ -241,8 +244,11 @@ type Document private (initialUrl: string, initialWidth: float, initialHeight: f
                 if not (loaded |> Array.exists (fun (name, address) -> name = label && address <> 0L)) then
                     failwithf "Validated engine image lacks binding %s" label
             App.BrowserDomBridge.registerSharedBufferPrimitiveBuiltins jit
+            App.EngineAttribution.StartLog.mark "vm" "shared-buffer-builtins"
             App.EngineVmHost.install()
+            App.EngineAttribution.StartLog.mark "vm" "vm-host"
             Js.Compile.Compile.compileCurriedCallbackExport jit "fsharp_js_export"
+            App.EngineAttribution.StartLog.mark "vm" "callback-export"
             let addr =
                 Js.Program.tryGetLoadedRuntimeThunkAddresses()
                 |> Option.bind (Array.tryFind (fun (label, _) -> label = documentDispatchLabel))
