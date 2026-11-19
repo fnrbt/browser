@@ -301,7 +301,9 @@ type Worker private (process: Process, connection: Connection, nativeHandler: by
                 info.ArgumentList.Add(pipeName)
                 info.ArgumentList.Add(session.ToString())
                 process <- new Process(StartInfo = info)
+                App.EngineAttribution.StartLog.mark "parent" "worker-spawn"
                 if not (process.Start()) then invalidOp "Could not start engine worker"
+                App.EngineAttribution.StartLog.mark "parent" "worker-spawned"
                 stdoutDrain <- drain process.StandardOutput.BaseStream tail
                 stderrDrain <- drain process.StandardError.BaseStream tail
                 // Blocking accept and first read on a pool thread; past the deadline the pipe is
@@ -319,6 +321,7 @@ type Worker private (process: Process, connection: Connection, nativeHandler: by
                         return raise ex
                 }
                 connection <- Some transport
+                App.EngineAttribution.StartLog.mark "parent" "worker-ready"
                 match ready with
                 | Some message when message.Kind = MessageKind.Response && message.RequestId = 1L && message.Payload.Length = 0 ->
                     return new Worker(process, transport, nativeHandler, operationTimeout, tail, stdoutDrain, stderrDrain)

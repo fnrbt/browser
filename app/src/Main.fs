@@ -64,6 +64,8 @@ let private runInteractiveWorker (engine: string) (scenarioName: string) (output
             App.EngineMeasurement.scenarios()
             |> Array.find (fun scenario -> scenario.Name = scenarioName)
         if engine <> "dotnet" && engine <> "vm" then failwithf "Unknown engine %s" engine
+        // As a browser run at launch: the spare worker starts at process entry.
+        if engine = "vm" && App.EngineMeasurement.spareMode () = "launch" then App.EngineVm.startSpareWorker ()
         Browser.EngineHost.install ()
         // All setup before this line is process/fixture startup, not first-frame work.
         printfn "ENGINE_INTERACTIVE_READY"
@@ -86,35 +88,42 @@ let private runInteractiveWorker (engine: string) (scenarioName: string) (output
         eprintfn "Interactive %s/%s worker failed: %O" engine scenarioName ex
         1
 
-let private captureWorkerPipe (input: System.IO.Stream) (path: string) (started: int64) (findReady: bool) =
+/// The child's stdout and stderr to files; on stdout, the time from `started` to the first line
+/// that is exactly each marker (ready, first frame).
+let private captureWorkerPipe (input: System.IO.Stream) (path: string) (started: int64) (findMarkers: bool) =
     System.Threading.Tasks.Task.Run(fun () ->
         use output = new System.IO.FileStream(path, System.IO.FileMode.CreateNew, System.IO.FileAccess.Write)
         let buffer = Array.zeroCreate<byte> 8192
-        let marker = System.Text.Encoding.ASCII.GetBytes "ENGINE_INTERACTIVE_READY"
+        let markers =
+            [| "ENGINE_INTERACTIVE_READY"; App.EngineMeasurement.FirstFrameMarker |]
+            |> Array.map System.Text.Encoding.ASCII.GetBytes
         let mutable length = 0L
         let mutable truncated = false
-        let mutable ready: float option = None
-        let mutable linePrefix = 0
+        let found: float option[] = Array.create markers.Length None
+        // Per marker: how much of it the line matched so far (-1: not this marker).
+        let prefixes = Array.zeroCreate<int> markers.Length
         let mutable count = input.Read(buffer, 0, buffer.Length)
         while count > 0 do
-            if findReady then
+            if findMarkers then
                 for index in 0 .. count - 1 do
                     let b = buffer.[index]
-                    if b = 10uy then
-                        if linePrefix = marker.Length && ready.IsNone then
-                            ready <- Some (System.Diagnostics.Stopwatch.GetElapsedTime(started).TotalMilliseconds)
-                        linePrefix <- 0
-                    elif b <> 13uy && linePrefix >= 0 then
-                        if linePrefix < marker.Length && b = marker.[linePrefix] then
-                            linePrefix <- linePrefix + 1
-                        else
-                            linePrefix <- -1
+                    for m in 0 .. markers.Length - 1 do
+                        let marker = markers.[m]
+                        if b = 10uy then
+                            if prefixes.[m] = marker.Length && found.[m].IsNone then
+                                found.[m] <- Some (System.Diagnostics.Stopwatch.GetElapsedTime(started).TotalMilliseconds)
+                            prefixes.[m] <- 0
+                        elif b <> 13uy && prefixes.[m] >= 0 then
+                            if prefixes.[m] < marker.Length && b = marker.[prefixes.[m]] then
+                                prefixes.[m] <- prefixes.[m] + 1
+                            else
+                                prefixes.[m] <- -1
             let writable = int (max 0L (min (int64 count) (8L * 1024L * 1024L - length)))
             if writable > 0 then output.Write(buffer, 0, writable)
             length <- length + int64 writable
             if writable < count then truncated <- true
             count <- input.Read(buffer, 0, buffer.Length)
-        truncated, ready)
+        truncated, found)
 
 let private runInteractiveChild (scenario: App.EngineMeasurement.Scenario) engine outputDir runId =
     let prefix = scenario.Name + "-" + engine + "-" + runId
@@ -130,6 +139,7 @@ let private runInteractiveChild (scenario: App.EngineMeasurement.Scenario) engin
     start.RedirectStandardError <- true
     use child = new System.Diagnostics.Process(StartInfo = start)
     let started = System.Diagnostics.Stopwatch.GetTimestamp()
+    App.EngineAttribution.StartLog.mark "harness" ("child-spawn-" + engine)
     if not (child.Start()) then failwithf "Could not start %s/%s worker" engine scenario.Name
     let stdout = captureWorkerPipe child.StandardOutput.BaseStream stdoutPath started true
     let stderr = captureWorkerPipe child.StandardError.BaseStream stderrPath started false
@@ -140,21 +150,23 @@ let private runInteractiveChild (scenario: App.EngineMeasurement.Scenario) engin
                 engine scenario.Name stdoutPath stderrPath
         failwithf "%s/%s worker timed out after 600 seconds; logs: %s %s" engine scenario.Name stdoutPath stderrPath
     let totalMs = System.Diagnostics.Stopwatch.GetElapsedTime(started).TotalMilliseconds
-    let stdoutTruncated, readyMs = stdout.GetAwaiter().GetResult()
+    let stdoutTruncated, markers = stdout.GetAwaiter().GetResult()
     let stderrTruncated, _ = stderr.GetAwaiter().GetResult()
     if stdoutTruncated || stderrTruncated then
         failwithf "%s/%s worker output exceeded the 8 MiB per-stream bound: %s %s"
             engine scenario.Name stdoutPath stderrPath
     if child.ExitCode <> 0 then
         failwithf "%s/%s worker exited %d; logs: %s %s" engine scenario.Name child.ExitCode stdoutPath stderrPath
-    let readyMs =
-        match readyMs with
+    let marker index name =
+        match markers.[index] with
         | Some elapsed -> elapsed
-        | None -> failwithf "%s/%s worker did not emit ready marker; logs: %s" engine scenario.Name stdoutPath
+        | None -> failwithf "%s/%s worker did not emit %s marker; logs: %s" engine scenario.Name name stdoutPath
+    let readyMs = marker 0 "ready"
+    let firstFrameMs = marker 1 "first-frame"
     let result = parseInteractiveResult resultPath
     App.EngineMeasurement.validateWorkload scenario result
     if result.Engine <> engine then failwithf "Worker returned %s instead of %s" result.Engine engine
-    result, readyMs, totalMs
+    result, readyMs, firstFrameMs, totalMs
 
 let private interactiveCategory phase =
     if phase = "open-to-first-frame" then "open-to-first-frame"
@@ -273,8 +285,8 @@ let private runInteractiveParent outputDir =
         let scenarios = App.EngineMeasurement.scenarios()
         let mutable allCorrect = true
         for scenario in scenarios do
-            let dotnet, dotnetReady, dotnetTotal = runInteractiveChild scenario "dotnet" directory runId
-            let vm, vmReady, vmTotal = runInteractiveChild scenario "vm" directory runId
+            let dotnet, dotnetReady, dotnetFirst, dotnetTotal = runInteractiveChild scenario "dotnet" directory runId
+            let vm, vmReady, vmFirst, vmTotal = runInteractiveChild scenario "vm" directory runId
             let outcome =
                 try
                     App.EngineMeasurement.compare scenario dotnet vm
@@ -286,6 +298,8 @@ let private runInteractiveParent outputDir =
                 outcome + System.Environment.NewLine
                 + sprintf "Child startup-to-ready (ms): .NET %.3f, VM %.3f; child process-total (ms): .NET %.3f, VM %.3f.%s"
                     dotnetReady vmReady dotnetTotal vmTotal System.Environment.NewLine
+                + sprintf "Child spawn-to-first-frame (ms; a launch's open with process start-up, spare mode %s): .NET %.3f, VM %.3f.%s"
+                    (App.EngineMeasurement.spareMode ()) dotnetFirst vmFirst System.Environment.NewLine
                 + interactiveSummary dotnet vm
             let reportPath = System.IO.Path.Combine(directory, scenario.Name + "-" + runId + ".report.txt")
             System.IO.File.WriteAllText(reportPath, report)
@@ -393,12 +407,22 @@ let private runWorkerSharingMeasure (counts: int list) =
 
 [<EntryPoint>]
 let main argv =
+    let startProcess = if argv.Length > 0 && argv.[0] = "--engine-document-worker" then "worker" else "main"
+    App.EngineAttribution.StartLog.mark startProcess "main"
+    if App.EngineAttribution.StartLog.enabled then
+        Js.Runtime.Snapshot.phaseProbe <- App.EngineAttribution.StartLog.mark startProcess
     let engineFlags = argv |> Array.filter (fun value -> value.StartsWith("--engine=", System.StringComparison.Ordinal))
     if engineFlags.Length > 1 || (engineFlags.Length = 1 && engineFlags.[0] <> "--engine=vm") then
         eprintfn "Usage: browser [--engine=vm] [--browse URL | URL]"
         exit 2
     let vmRequested = engineFlags.Length = 1
     let argv = argv |> Array.filter (fun value -> value <> "--engine=vm")
+    // A browser run keeps a document worker started ahead of navigation; tests and tools do not.
+    // It starts first, before the shell's own start-up (the .NET engine's font store, the engine
+    // image's validation, the window), which it then overlaps: starting a worker takes about two
+    // seconds, most of a VM tab's open at launch.
+    let keepSpare = vmRequested && (argv.Length = 0 || argv.[0] = "--browse" || not (argv.[0].StartsWith "--"))
+    if keepSpare then App.EngineVm.startSpareWorker ()
     if argv.Length > 0 && argv.[0] = "--engine-document-worker" then
         if argv.Length <> 3 || vmRequested then
             eprintfn "Usage: browser --engine-document-worker PIPE SESSION"
@@ -440,9 +464,6 @@ let main argv =
             eprintfn "Usage: browser --engine-document-worker-test"
             exit 2
         exit (if App.Sim.EngineVmTests.runWorkerTests() then 0 else 1)
-    // A browser run keeps a document worker started ahead of navigation; tests and tools do not.
-    App.EngineVm.keepSpareWorker <-
-        vmRequested && (argv.Length = 0 || argv.[0] = "--browse" || not (argv.[0].StartsWith "--"))
     if vmRequested then App.EngineVm.configureVm ()
     if argv.Length > 0 && argv.[0] = "--test" then
         let outcomes =

@@ -146,13 +146,20 @@ let decodeFrame (bytes: byte[]) (resolveImage: int -> obj) : Frame =
 let mutable isRequested = false
 let mutable private unavailable: string option = None
 
-/// A browser run (headed or --browse) keeps a spare document worker (EngineProcessSupervisor.Spare);
-/// configureVm starts it before it validates the engine image, so the two overlap.
+/// A browser run (headed or --browse) keeps a spare document worker (EngineProcessSupervisor.Spare):
+/// `startSpareWorker` at process entry, or configureVm before it validates the engine image.
 let mutable keepSpareWorker = false
 
-/// Validate the build-time engine image before any path that could initialize
-/// the JS runtime and compile a missing engine. Script pages may still use .NET.
-let configureVm () =
+/// Keep a spare document worker from now on and start the first one (process entry of a browser
+/// run). configureVm discards it if the engine image turns out unusable.
+let startSpareWorker () =
+    keepSpareWorker <- true
+    App.EngineProcessSupervisor.Spare.enable ()
+
+/// `validate`: check the whole image file (the browser, before any path that could initialize
+/// the JS runtime and compile a missing engine). A document worker does not: loading the image
+/// checks its key and runtime extension (JS_SNAPSHOT_REQUIRED), and the entry its bindings.
+let private configure (validate: bool) =
     isRequested <- true
     if keepSpareWorker then App.EngineProcessSupervisor.Spare.enable ()
     let configuredPath =
@@ -175,10 +182,12 @@ let configureVm () =
             Some (sprintf "engine image missing: %s (build with -p:EngineSnapshot=true)" configuredPath)
         else
             installPacks ()
+            App.EngineAttribution.StartLog.mark "vm" "packs"
             try
-                Js.Runtime.Snapshot.validateForPublication configuredPath
-                    (Array.append App.BrowserDomBridge.browserRuntimeThunkLabels
-                        [| renderStaticOracleLabel; documentDispatchLabel |])
+                if validate then
+                    Js.Runtime.Snapshot.validateForPublication configuredPath
+                        (Array.append App.BrowserDomBridge.browserRuntimeThunkLabels
+                            [| renderStaticOracleLabel; documentDispatchLabel |])
                 None
             with ex ->
                 // A cold .NET fallback may compile browser installers, but must not
@@ -186,10 +195,15 @@ let configureVm () =
                 Environment.SetEnvironmentVariable("JS_SNAPSHOT_AUTO", "0")
                 Some (sprintf "engine image unusable: %s (%s)" configuredPath ex.Message)
     unavailable <- reason
+    App.EngineAttribution.StartLog.mark "vm" "validated"
     if reason.IsSome then App.EngineProcessSupervisor.Spare.disable ()
     match reason with
     | Some why -> eprintfn "[engine-vm] WARNING: %s; using .NET engine" why
     | None -> eprintfn "[engine-vm] ready: %s" configuredPath
+
+/// Validate the build-time engine image before any path that could initialize
+/// the JS runtime and compile a missing engine. Script pages may still use .NET.
+let configureVm () = configure true
 
 type Document private (initialUrl: string, initialWidth: float, initialHeight: float, initialScale: float,
                        inputs: App.EngineVmInputs.ReplayInputs option,
@@ -233,7 +247,9 @@ type Document private (initialUrl: string, initialWidth: float, initialHeight: f
         match entryThunk with
         | Some thunk -> thunk
         | None ->
+            App.EngineAttribution.StartLog.mark "vm" "entry-start"
             let jit = Js.Program.ensureJitInitialized()
+            App.EngineAttribution.StartLog.mark "vm" "jit-initialized"
             let loaded =
                 Js.Program.tryGetLoadedRuntimeThunkAddresses()
                 |> Option.defaultWith (fun () -> failwith "Validated engine image has no runtime bindings")
@@ -241,8 +257,11 @@ type Document private (initialUrl: string, initialWidth: float, initialHeight: f
                 if not (loaded |> Array.exists (fun (name, address) -> name = label && address <> 0L)) then
                     failwithf "Validated engine image lacks binding %s" label
             App.BrowserDomBridge.registerSharedBufferPrimitiveBuiltins jit
+            App.EngineAttribution.StartLog.mark "vm" "shared-buffer-builtins"
             App.EngineVmHost.install()
+            App.EngineAttribution.StartLog.mark "vm" "vm-host"
             Js.Compile.Compile.compileCurriedCallbackExport jit "fsharp_js_export"
+            App.EngineAttribution.StartLog.mark "vm" "callback-export"
             let addr =
                 Js.Program.tryGetLoadedRuntimeThunkAddresses()
                 |> Option.bind (Array.tryFind (fun (label, _) -> label = documentDispatchLabel))
@@ -255,7 +274,7 @@ type Document private (initialUrl: string, initialWidth: float, initialHeight: f
 
     static member InitializeWorker() =
         Environment.SetEnvironmentVariable("JS_SNAPSHOT_REQUIRED", "1")
-        configureVm ()
+        configure false
         match unavailable with
         | Some reason -> failwith reason
         | None -> Document.EnsureEntry() |> ignore
