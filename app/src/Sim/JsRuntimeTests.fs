@@ -917,6 +917,39 @@ let private testHighOffsetAfterMinorGc () =
         results <- results @ [{ Name = name; Passed = false; Message = ex.Message }]
         printfn "ERROR: %s" ex.Message
 
+/// Builtins that build a long string (case mapping, repeat, padding, a global replace, concat,
+/// fromCharCode, JSON.stringify) build it in one allocation or one join. They appended a piece at a
+/// time, copying the text built so far each time: 150,000 characters took about 2.5 s per call and
+/// some 5,000 collections in all on the default heap (minutes in a 4 MB heap). The collection count
+/// bounds the work, unless JS_GC_STRESS sets how often there is one.
+let private testLongStringBuildersAreLinear () =
+    let name = "long string builders allocate their result once"
+    printf "  %-50s " name
+    System.Console.Out.Flush()
+    try
+        let minorBefore = Js.Runtime.Builtins.gcMinorCount()
+        let result =
+            Js.Program.runPageScriptToString """
+                var u = 'abcdefghij', parts = []; for (var i = 0; i < 15000; i++) parts.push(u); var big = parts.join('');
+                [big.toUpperCase().charCodeAt(149998), big.toLowerCase().length, big.padStart(160000, 'xy').slice(0, 3),
+                 big.padEnd(160003, 'xy').slice(-3), u.repeat(15000).length, big.replace(/c/g, 'C').slice(0, 4),
+                 String.fromCharCode.apply(null, [72, 105]), ''.concat(big, u).length, JSON.stringify(parts).length,
+                 JSON.stringify('a\nb"' + big).length].join('|')
+            """
+        let collections = Js.Runtime.Builtins.gcMinorCount() - minorBefore
+        let stressed = not (System.String.IsNullOrEmpty (System.Environment.GetEnvironmentVariable "JS_GC_STRESS"))
+        let expected = "73|150000|xyx|xyx|150000|abCd|Hi|150010|195001|150008"
+        if result = expected && (stressed || collections < 50L) then
+            results <- results @ [{ Name = name; Passed = true; Message = "" }]
+            printfn "PASS"
+        else
+            let msg = sprintf "result=%s (expected %s) collections=%d" result expected collections
+            results <- results @ [{ Name = name; Passed = false; Message = msg }]
+            printfn "FAIL: %s" msg
+    with ex ->
+        results <- results @ [{ Name = name; Passed = false; Message = ex.Message }]
+        printfn "ERROR: %s" ex.Message
+
 let private testStrictBaselineV4PreventDefaultBuiltin () =
     let name = "strict v4 preventDefault builtin stays jit-owned"
     printf "  %-50s " name
@@ -1899,6 +1932,7 @@ let runAll () =
     printfn "--- High-offset heap refs ---"
 
     testHighOffsetAfterMinorGc()
+    testLongStringBuildersAreLinear()
 
     printfn ""
     printfn "--- Native object shape transitions ---"
