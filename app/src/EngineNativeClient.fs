@@ -16,6 +16,8 @@ type Session(invoke: byte[] -> byte[]) =
     let rtcEvents = Queue<int * Platform.WebRtcManager.RtcEventKind>()
     let mutable disposed = false
     let mutable nextRemoteFetchId = 0
+    /// A socket or peer connection was opened in this world: the parent may have events for it.
+    let mutable eventSources = false
 
     let call operation writePayload readResult =
         if disposed then raise (ObjectDisposedException("EngineNativeClient.Session"))
@@ -115,6 +117,9 @@ type Session(invoke: byte[] -> byte[]) =
             reraise()
 
     let poll() =
+      // Only a fetch in flight, a socket or a peer connection can have something waiting in the
+      // parent; with none of them a poll is a round trip that answers nothing (each timer turn).
+      if lock gate (fun () -> fetches.Count > 0 || eventSources) then
         let result = call 4 ignore readPoll
         lock gate (fun () ->
             if socketEvents.Count + rtcEvents.Count + result.Events.Length > 64 then failwith "Child native event queue limit exceeded"
@@ -147,6 +152,7 @@ type Session(invoke: byte[] -> byte[]) =
             finally App.BrowserDomBridge.recordNetworkComplete id (if size > 0 then 200 else 0) size
         Fetch = fetch
         SocketConnect = fun id url protocols ->
+            lock gate (fun () -> eventSources <- true)
             call 5 (fun w ->
                 writeInt w id; writeString w url
                 if protocols.Length > 64 then failwith "Excessive WebSocket protocols"
@@ -168,6 +174,7 @@ type Session(invoke: byte[] -> byte[]) =
                 socketEvents.Clear()
                 rtcEvents.Clear())
         RtcCreatePeer = fun servers ->
+            lock gate (fun () -> eventSources <- true)
             rtcInt 1 (fun w ->
                 if servers.Length > 64 then failwith "Excessive ICE servers"
                 writeInt w servers.Length
