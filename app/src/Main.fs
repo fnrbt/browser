@@ -394,7 +394,10 @@ let private runWorkerSharingMeasure (counts: int list) =
 
 [<EntryPoint>]
 let main argv =
-    App.EngineAttribution.StartLog.mark (if argv.Length > 0 && argv.[0] = "--engine-document-worker" then "worker" else "main") "main"
+    let startProcess = if argv.Length > 0 && argv.[0] = "--engine-document-worker" then "worker" else "main"
+    App.EngineAttribution.StartLog.mark startProcess "main"
+    if App.EngineAttribution.StartLog.enabled then
+        Js.Runtime.Snapshot.phaseProbe <- App.EngineAttribution.StartLog.mark startProcess
     let engineFlags = argv |> Array.filter (fun value -> value.StartsWith("--engine=", System.StringComparison.Ordinal))
     if engineFlags.Length > 1 || (engineFlags.Length = 1 && engineFlags.[0] <> "--engine=vm") then
         eprintfn "Usage: browser [--engine=vm] [--browse URL | URL]"

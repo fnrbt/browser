@@ -235,6 +235,7 @@ type Document private (initialUrl: string, initialWidth: float, initialHeight: f
         match entryThunk with
         | Some thunk -> thunk
         | None ->
+            App.EngineAttribution.StartLog.mark "vm" "entry-start"
             let jit = Js.Program.ensureJitInitialized()
             App.EngineAttribution.StartLog.mark "vm" "jit-initialized"
             let loaded =
