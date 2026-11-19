@@ -898,6 +898,13 @@ let private testHighOffsetAfterMinorGc () =
             globalThis.__highFn = function(a, b) { return a + b + globalThis.__highObj.x; };
         """
         Js.Compile.Compile.forceMinorGcForTesting() |> ignore
+        // Under JS_GC_STRESS_FULL a collection in the script above, or the forced one, can be a
+        // full one, which moves everything to the other (low) old space. Moving it all back with
+        // one more full collection restores the premise: the objects sit above the guard now.
+        if not (crossesHighOffsetGuard()) then
+            Js.Compile.Compile.forceFullCollection() |> ignore
+        let crossedBeforeUse = crossesHighOffsetGuard()
+        let fullsBeforeUse = Js.Runtime.Builtins.gcFullCount()
         Js.Program.runPageScriptForEffects """
             globalThis.__highObj.z = 50;
             globalThis.__highResult = String(globalThis.__highObj.z) + '|' +
@@ -905,7 +912,10 @@ let private testHighOffsetAfterMinorGc () =
                 String(globalThis.__highFn.apply(null, [3, 4]));
         """
         let result = Js.Program.globalPropertyToString "__highResult"
-        let crossedHighGuard = crossesHighOffsetGuard()
+        // Still above the guard, unless a stressed full collection moved everything during the
+        // script (the result is then checked all the same, the objects were high when it began).
+        let crossedHighGuard =
+            crossedBeforeUse && (crossesHighOffsetGuard() || Js.Runtime.Builtins.gcFullCount() <> fullsBeforeUse)
         if crossedHighGuard && result = "51|52|57" then
             results <- results @ [{ Name = name; Passed = true; Message = "" }]
             printfn "PASS"
