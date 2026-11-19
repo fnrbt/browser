@@ -99,6 +99,28 @@ type Session private (worker: App.EngineProcessSupervisor.Worker, broker: App.En
     member _.InputAsync(input: W.InputEvent) : Task<W.InputResult> = task {
         return! call (P.encode (fun w -> w.Byte 4; W.writeInputEvent w input)) (fun result -> P.decode result W.readInputResult)
     }
+    /// An input and, when it changed layout or paint, the frame at this view, in one call.
+    member _.InputFrameAsync(input: W.InputEvent, width: float, height: float, scale: float,
+                             scrollX: float, scrollY: float) : Task<W.InputResult * App.EngineVm.Frame option> = task {
+        let request = P.encode (fun w ->
+            w.Byte 10
+            W.writeInputEvent w input
+            for value in [ width; height; scale; scrollX; scrollY ] do W.writeFloat w value)
+        return! call request (fun result ->
+            P.decode result (fun r ->
+                let response = W.readInputResult r
+                let frame = if W.readBool r then Some (P.readBytes r) else None
+                response, frame)
+            |> fun (response, frame) ->
+                response, frame |> Option.map (fun bytes -> App.EngineVm.decodeFrame bytes broker.ResolveImage))
+    }
+    /// A turn and the frame at this view after it, in one call.
+    member _.PumpFrameAsync(width: float, height: float, scale: float, scrollX: float, scrollY: float) : Task<App.EngineVm.Frame> = task {
+        let request = P.encode (fun w ->
+            w.Byte 11
+            for value in [ width; height; scale; scrollX; scrollY ] do W.writeFloat w value)
+        return! call request (fun result -> App.EngineVm.decodeFrame result broker.ResolveImage)
+    }
     member _.PumpAsync() : Task = (task {
         do! call [| 5uy |] unitResult
     } :> Task)
@@ -152,8 +174,30 @@ type Session private (worker: App.EngineProcessSupervisor.Worker, broker: App.En
         let mutable brokerOwned = true
         try
             let spawn = App.EngineAttribution.now ()
-            let! worker = App.EngineProcessSupervisor.Worker.StartAsync((fun payload token -> broker.HandleAsync(payload, token)), TimeSpan.FromSeconds(30.0), TimeSpan.FromSeconds(30.0))
-            App.EngineAttribution.parent.Interval("parent.worker-start", spawn, App.EngineAttribution.now ())
+            let handler = fun payload token -> broker.HandleAsync(payload, token)
+            let cold () = App.EngineProcessSupervisor.Worker.StartAsync(handler, TimeSpan.FromSeconds(30.0), TimeSpan.FromSeconds(30.0))
+            // A spare worker started ahead of this navigation, if there is one and it came up.
+            let! spare = task {
+                match App.EngineProcessSupervisor.Spare.take () with
+                | None -> return None
+                | Some spare ->
+                    try
+                        let! worker = spare.Started
+                        if worker.Completion.IsCompleted then
+                            (worker :> IDisposable).Dispose()
+                            return None
+                        else
+                            spare.Forward.Attach handler
+                            return Some worker
+                    with _ -> return None
+            }
+            let! worker = task {
+                match spare with
+                | Some worker -> return worker
+                | None -> return! cold ()
+            }
+            App.EngineAttribution.parent.Interval(
+                (if spare.IsSome then "parent.worker-start-spare" else "parent.worker-start"), spawn, App.EngineAttribution.now ())
             let session = new Session(worker, broker, available)
             brokerOwned <- false
             try
@@ -174,9 +218,12 @@ type Session private (worker: App.EngineProcessSupervisor.Worker, broker: App.En
                 attribute call snapshot.Timing decoded decoded
                 if snapshot.Result.Length <> 0 then invalidOp "Unexpected document open result"
                 session.ApplyOpen(snapshot)
+                // The next spare starts a while after this document has opened, not while it opens.
+                App.EngineProcessSupervisor.Spare.replenishLater ()
                 return session
             with ex ->
                 (session :> IDisposable).Dispose()
+                App.EngineProcessSupervisor.Spare.replenishLater ()
                 return raise ex
         with ex ->
             if brokerOwned then (broker :> IDisposable).Dispose()

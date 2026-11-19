@@ -4,24 +4,36 @@ open System
 open System.IO
 module W = Browser.VmWire
 
+// The byte-array fields (an operation's result, a frame inside it) are most of what a call
+// carries. A reader or writer made here is registered with its buffer, so readBytes and writeBytes
+// copy the block instead of going a byte at a time through the closure; a reader or writer from
+// elsewhere still works byte by byte.
+type private Cursor(bytes: byte[]) =
+    member val Position = 0 with get, set
+    member _.Bytes = bytes
+let private readCursors = System.Runtime.CompilerServices.ConditionalWeakTable<W.Reader, Cursor>()
+let private writeBuffers = System.Runtime.CompilerServices.ConditionalWeakTable<W.Writer, ResizeArray<byte>>()
+
 let encode (f: W.Writer -> unit) =
     let bytes = ResizeArray<byte>()
     let w: W.Writer = { Byte = fun b ->
         if bytes.Count >= App.EngineProcessTransport.MaxPayloadBytes then invalidOp "Document payload exceeds transport limit"
         bytes.Add(byte b) }
+    writeBuffers.Add(w, bytes)
     f w
     bytes.ToArray()
 
 let decode (bytes: byte[]) (f: W.Reader -> 'T) =
-    let mutable position = 0
+    let cursor = Cursor(bytes)
     let r: W.Reader = { Byte = fun () ->
+                            let position = cursor.Position
                             if position >= bytes.Length then raise (InvalidDataException("Truncated document payload"))
-                            let value = int bytes[position]
-                            position <- position + 1
-                            value
-                        Remaining = fun () -> bytes.Length - position }
+                            cursor.Position <- position + 1
+                            int bytes[position]
+                        Remaining = fun () -> bytes.Length - cursor.Position }
+    readCursors.Add(r, cursor)
     let result = f r
-    if position <> bytes.Length then raise (InvalidDataException("Trailing document payload"))
+    if cursor.Position <> bytes.Length then raise (InvalidDataException("Trailing document payload"))
     result
 
 let writeInt64 (w: W.Writer) (value: int64) =
@@ -32,11 +44,21 @@ let readInt64 (r: W.Reader) =
     value
 let writeBytes (w: W.Writer) (bytes: byte[]) =
     W.writeInt w bytes.Length
-    for b in bytes do w.Byte (int b)
+    match writeBuffers.TryGetValue w with
+    | true, buffer ->
+        if buffer.Count + bytes.Length > App.EngineProcessTransport.MaxPayloadBytes then
+            invalidOp "Document payload exceeds transport limit"
+        buffer.AddRange bytes
+    | _ -> for b in bytes do w.Byte (int b)
 let readBytes (r: W.Reader) =
     let count = W.readInt r
     if count < 0 || count > r.Remaining() then raise (InvalidDataException("Invalid document byte length"))
-    Array.init count (fun _ -> byte (r.Byte()))
+    match readCursors.TryGetValue r with
+    | true, cursor ->
+        let result = Array.sub cursor.Bytes cursor.Position count
+        cursor.Position <- cursor.Position + count
+        result
+    | _ -> Array.init count (fun _ -> byte (r.Byte()))
 
 let writeCommand (w: W.Writer) command =
     match command with

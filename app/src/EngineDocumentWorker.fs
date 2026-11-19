@@ -21,6 +21,8 @@ type private Operation =
     | Advance of int64
     | Diagnostics
     | RuntimeDiagnostics
+    | InputFrame of W.InputEvent * float * float * float * float * float
+    | PumpFrame of float * float * float * float * float
 
 let private parse bytes =
     P.decode bytes (fun r ->
@@ -38,12 +40,18 @@ let private parse bytes =
         | 7 -> Advance (P.readInt64 r)
         | 8 -> Diagnostics
         | 9 -> RuntimeDiagnostics
+        | 10 ->
+            let input = W.readInputEvent r
+            InputFrame (input, W.readFloat r, W.readFloat r, W.readFloat r, W.readFloat r, W.readFloat r)
+        | 11 -> PumpFrame (W.readFloat r, W.readFloat r, W.readFloat r, W.readFloat r, W.readFloat r)
         | _ -> raise (InvalidDataException("Unknown document operation")))
 
 let run (pipeName: string) (sessionText: string) : int =
     try
         let sessionId = Guid.Parse sessionText
-        use pipe = new NamedPipeClientStream(".", pipeName, PipeDirection.InOut, PipeOptions.Asynchronous)
+        // Synchronous (EngineProcessTransport.Connection): requests and native responses are read
+        // on a thread of the worker's own.
+        use pipe = new NamedPipeClientStream(".", pipeName, PipeDirection.InOut, PipeOptions.None)
         pipe.Connect(30000)
         use connection = new Connection(pipe, sessionId)
         use lifetime = new CancellationTokenSource()
@@ -61,11 +69,10 @@ let run (pipeName: string) (sessionText: string) : int =
             // The VM thread might be executing uninterruptible page code.
             eprintfn "[document-worker] parent connection lost: %s" ex.Message
             Environment.Exit(1)
-        let receiver = task {
+        let receive () =
             try
                 while not lifetime.IsCancellationRequested do
-                    let! incoming = connection.ReceiveAsync(lifetime.Token)
-                    match incoming with
+                    match connection.Receive() with
                     | None -> raise (EndOfStreamException("Parent closed document pipe"))
                     | Some message ->
                         match message.Kind with
@@ -86,7 +93,8 @@ let run (pipeName: string) (sessionText: string) : int =
                         | _ -> raise (InvalidDataException("Unexpected parent message kind"))
             with ex ->
                 if not lifetime.IsCancellationRequested then terminate ex
-        }
+        let receiver = Thread(ThreadStart(receive), IsBackground = true, Name = "document-worker-receive")
+        receiver.Start()
         let invoke bytes =
             let id, promise = lock gate (fun () ->
                 if pending.IsSome then invalidOp "Concurrent native requests"
@@ -96,7 +104,7 @@ let run (pipeName: string) (sessionText: string) : int =
                 pending <- Some (nativeId, promise)
                 nativeId, promise)
             let started = App.EngineAttribution.now ()
-            connection.SendAsync({ Kind = MessageKind.NativeRequest; RequestId = id; Payload = bytes }, lifetime.Token).GetAwaiter().GetResult()
+            connection.Send({ Kind = MessageKind.NativeRequest; RequestId = id; Payload = bytes })
             let response = promise.Task.GetAwaiter().GetResult()
             App.EngineAttribution.Child.recordNative bytes started (App.EngineAttribution.now ()) response.Payload.Length
             match response.Kind with
@@ -116,7 +124,7 @@ let run (pipeName: string) (sessionText: string) : int =
                 member _.Dispose() = Js.Runtime.Context.consoleOutputSink <- previousConsoleSink }
         Js.Runtime.Context.consoleOutputSink <- App.BrowserDomBridge.collectConsoleOutput
         App.EngineVm.Document.InitializeWorker()
-        connection.SendAsync({ Kind = MessageKind.Response; RequestId = 1L; Payload = [||] }, lifetime.Token).GetAwaiter().GetResult()
+        connection.Send({ Kind = MessageKind.Response; RequestId = 1L; Payload = [||] })
         let mutable document: App.EngineVm.Document option = None
         let mutable replay: App.EngineVmInputs.ReplayInputs option = None
         let requireDocument () = document |> Option.defaultWith (fun () -> invalidOp "No open document")
@@ -141,6 +149,25 @@ let run (pipeName: string) (sessionText: string) : int =
                     | Frame (w, h, s, x, y) -> (requireDocument()).TickBytes(w, h, s, x, y)
                     | Input input -> P.encode (fun w -> W.writeInputResult w ((requireDocument()).Input input))
                     | Pump -> (requireDocument()).Pump(); [||]
+                    // An input and the frame it calls for in one call: the frame the parent would
+                    // ask for next (the input changed layout or paint and does not navigate away).
+                    | InputFrame (input, w, h, s, x, y) ->
+                        let current = requireDocument()
+                        let response = current.Input input
+                        let frame =
+                            if (response.LayoutDirty || response.PaintDirty) && response.Navigate.IsNone then
+                                Some (current.TickBytes(w, h, s, x, y))
+                            else None
+                        P.encode (fun writer ->
+                            W.writeInputResult writer response
+                            match frame with
+                            | Some bytes -> W.writeBool writer true; P.writeBytes writer bytes
+                            | None -> W.writeBool writer false)
+                    // A turn and the frame after it (the parent asks for one after every turn).
+                    | PumpFrame (w, h, s, x, y) ->
+                        let current = requireDocument()
+                        current.Pump()
+                        current.TickBytes(w, h, s, x, y)
                     | Javascript script -> (requireDocument()).NavigateJavascript script; [||]
                     | Advance time ->
                         match replay with
@@ -179,15 +206,14 @@ let run (pipeName: string) (sessionText: string) : int =
                       Buckets = App.EngineAttribution.Child.take () |> Array.toList }
                 let payload = Array.append body (P.encode (fun w -> P.writeTiming w timing))
                 lock gate (fun () -> busy <- false)
-                connection.SendAsync({ Kind = MessageKind.Response; RequestId = message.RequestId; Payload = payload }, lifetime.Token).GetAwaiter().GetResult()
+                connection.Send({ Kind = MessageKind.Response; RequestId = message.RequestId; Payload = payload })
                 if operation = Close then running <- false
             with ex ->
                 let text = ex.ToString()
                 let text = if text.Length > 4096 then text.Substring(0, 4096) else text
-                connection.SendAsync({ Kind = MessageKind.Failure; RequestId = message.RequestId; Payload = Encoding.UTF8.GetBytes(text) }, lifetime.Token).GetAwaiter().GetResult()
+                connection.Send({ Kind = MessageKind.Failure; RequestId = message.RequestId; Payload = Encoding.UTF8.GetBytes(text) })
                 running <- false
         lifetime.Cancel()
-        receiver.ContinueWith(Action<Task>(fun t -> if t.IsFaulted then t.Exception |> ignore)) |> ignore
         0
     with ex ->
         eprintfn "[document-worker] %O" ex
