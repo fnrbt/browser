@@ -3944,6 +3944,19 @@ let runInteractiveMeasurement (engine: string) (scenario: App.EngineMeasurement.
     measurementResourceError <- None
     measurementShellEffects <- Some effects
     Browser.ImageLoader.setReplayBytes (Some (fun url -> (recordedResource url).Bytes))
+    // ENGINE_MEASURE_SPARE: `launch` (default) measures a navigation at browser launch: the spare
+    // worker starts in configureVm, inside the open sample, as in a browser run; `ready` measures
+    // a later navigation: configureVm ran and the spare came up before the open sample; `off`
+    // starts the worker at navigation (no spare).
+    let spareMode =
+        match Environment.GetEnvironmentVariable "ENGINE_MEASURE_SPARE" with
+        | null | "" -> "launch"
+        | ("launch" | "ready" | "off") as mode -> mode
+        | other -> invalidArg "ENGINE_MEASURE_SPARE" (sprintf "Expected launch, ready or off, got %s" other)
+    if engine = "vm" then App.EngineVm.keepSpareWorker <- spareMode <> "off"
+    if engine = "vm" && spareMode = "ready" && not App.EngineVm.isRequested then
+        App.EngineVm.configureVm ()
+        App.EngineProcessSupervisor.Spare.started().Wait()
     try
         measure "open-to-first-frame" (fun () ->
             if engine = "vm" && not App.EngineVm.isRequested then
@@ -4007,6 +4020,7 @@ let runInteractiveMeasurement (engine: string) (scenario: App.EngineMeasurement.
                            "Child allocation counters are sampled before response encoding; encoding allocation can appear in the next sample."
                            "Collection counters come from the page's JS process. VM allocated bytes and peak live memory are unavailable." |] }
     finally
+        App.EngineProcessSupervisor.Spare.disable ()
         state |> Option.iter (fun browser ->
             let tab = getActiveTab browser
             let session = vmSession tab

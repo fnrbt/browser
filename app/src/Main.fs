@@ -434,6 +434,9 @@ let main argv =
             eprintfn "Usage: browser --engine-document-worker-test"
             exit 2
         exit (if App.Sim.EngineVmTests.runWorkerTests() then 0 else 1)
+    // A browser run keeps a document worker started ahead of navigation; tests and tools do not.
+    App.EngineVm.keepSpareWorker <-
+        vmRequested && (argv.Length = 0 || argv.[0] = "--browse" || not (argv.[0].StartsWith "--"))
     if vmRequested then App.EngineVm.configureVm ()
     if argv.Length > 0 && argv.[0] = "--test" then
         let outcomes =

@@ -148,8 +148,13 @@ let mutable private unavailable: string option = None
 
 /// Validate the build-time engine image before any path that could initialize
 /// the JS runtime and compile a missing engine. Script pages may still use .NET.
+/// A browser run (headed or --browse) keeps a spare document worker (EngineProcessSupervisor.Spare);
+/// configureVm starts it before it validates the engine image, so the two overlap.
+let mutable keepSpareWorker = false
+
 let configureVm () =
     isRequested <- true
+    if keepSpareWorker then App.EngineProcessSupervisor.Spare.enable ()
     let configuredPath =
         match Environment.GetEnvironmentVariable("JS_SNAPSHOT_LOAD") with
         | null | "" ->
@@ -181,6 +186,7 @@ let configureVm () =
                 Environment.SetEnvironmentVariable("JS_SNAPSHOT_AUTO", "0")
                 Some (sprintf "engine image unusable: %s (%s)" configuredPath ex.Message)
     unavailable <- reason
+    if reason.IsSome then App.EngineProcessSupervisor.Spare.disable ()
     match reason with
     | Some why -> eprintfn "[engine-vm] WARNING: %s; using .NET engine" why
     | None -> eprintfn "[engine-vm] ready: %s" configuredPath

@@ -318,3 +318,60 @@ type Worker private (process: Process, connection: Connection, nativeHandler: by
                     process.Dispose()
                 return raise ex
         }
+
+/// The native handler of a worker started before its document exists (Spare): requests are
+/// refused until a session attaches its broker. A worker makes none before its open request.
+type NativeForward() =
+    let mutable target: (byte[] -> CancellationToken -> Task<byte[]>) option = None
+    member _.Attach(handler: byte[] -> CancellationToken -> Task<byte[]>) = Volatile.Write(&target, Some handler)
+    member _.Handle (payload: byte[]) (token: CancellationToken) : Task<byte[]> =
+        match Volatile.Read(&target) with
+        | Some handler -> handler payload token
+        | None -> Task.FromException<byte[]>(InvalidOperationException("No document is attached to this worker"))
+
+type SpareWorker = { Started: Task<Worker>; Forward: NativeForward; Launched: int64 }
+
+/// One document worker started ahead of navigation. Starting a worker (process, runtime, engine
+/// image) is most of what opening a VM tab costs; a navigation takes the spare that is already
+/// running or starting, and the next one is started after that document has opened. Off until
+/// a browser run asks for it (`enable`): tests and tools start their workers themselves.
+module Spare =
+    let private gate = obj()
+    let mutable private wanted = false
+    let mutable private slot: SpareWorker option = None
+    let mutable private hooked = false
+    let private discard (spare: SpareWorker) =
+        spare.Started.ContinueWith(Action<Task<Worker>>(fun started ->
+            if started.IsCompletedSuccessfully then (started.Result :> IDisposable).Dispose()
+            elif started.IsFaulted then started.Exception |> ignore), TaskScheduler.Default) |> ignore
+    let private launch () =
+        let forward = NativeForward()
+        let launched = App.EngineAttribution.now ()
+        let started =
+            try Worker.StartAsync(forward.Handle, TimeSpan.FromSeconds(30.0), TimeSpan.FromSeconds(30.0))
+            with ex -> Task.FromException<Worker>(ex)
+        started.ContinueWith(Action<Task<Worker>>(fun t -> if t.IsFaulted then t.Exception |> ignore), TaskScheduler.Default) |> ignore
+        slot <- Some { Started = started; Forward = forward; Launched = launched }
+    let private removeAll () =
+        let current = lock gate (fun () -> wanted <- false; let s = slot in slot <- None; s)
+        current |> Option.iter discard
+    /// Start keeping a spare (now, if there is none).
+    let enable () =
+        lock gate (fun () ->
+            wanted <- true
+            if not hooked then
+                hooked <- true
+                AppDomain.CurrentDomain.ProcessExit.Add(fun _ -> removeAll ())
+            if slot.IsNone then launch ())
+    /// Stop keeping a spare and close the one there is.
+    let disable () = removeAll ()
+    let isEnabled () = lock gate (fun () -> wanted)
+    /// The spare, if there is one; the caller owns it.
+    let take () = lock gate (fun () -> let s = slot in slot <- None; s)
+    /// Completes when the current spare (if any) has started or failed to.
+    let started () : Task =
+        match lock gate (fun () -> slot) with
+        | Some spare -> spare.Started.ContinueWith(Action<Task<Worker>>(fun _ -> ()), TaskScheduler.Default)
+        | None -> Task.CompletedTask
+    /// Start the next spare if one is wanted and there is none.
+    let replenish () = lock gate (fun () -> if wanted && slot.IsNone then launch ())

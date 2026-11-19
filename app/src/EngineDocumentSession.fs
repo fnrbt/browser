@@ -152,8 +152,30 @@ type Session private (worker: App.EngineProcessSupervisor.Worker, broker: App.En
         let mutable brokerOwned = true
         try
             let spawn = App.EngineAttribution.now ()
-            let! worker = App.EngineProcessSupervisor.Worker.StartAsync((fun payload token -> broker.HandleAsync(payload, token)), TimeSpan.FromSeconds(30.0), TimeSpan.FromSeconds(30.0))
-            App.EngineAttribution.parent.Interval("parent.worker-start", spawn, App.EngineAttribution.now ())
+            let handler = fun payload token -> broker.HandleAsync(payload, token)
+            let cold () = App.EngineProcessSupervisor.Worker.StartAsync(handler, TimeSpan.FromSeconds(30.0), TimeSpan.FromSeconds(30.0))
+            // A spare worker started ahead of this navigation, if there is one and it came up.
+            let! spare = task {
+                match App.EngineProcessSupervisor.Spare.take () with
+                | None -> return None
+                | Some spare ->
+                    try
+                        let! worker = spare.Started
+                        if worker.Completion.IsCompleted then
+                            (worker :> IDisposable).Dispose()
+                            return None
+                        else
+                            spare.Forward.Attach handler
+                            return Some worker
+                    with _ -> return None
+            }
+            let! worker = task {
+                match spare with
+                | Some worker -> return worker
+                | None -> return! cold ()
+            }
+            App.EngineAttribution.parent.Interval(
+                (if spare.IsSome then "parent.worker-start-spare" else "parent.worker-start"), spawn, App.EngineAttribution.now ())
             let session = new Session(worker, broker, available)
             brokerOwned <- false
             try
@@ -174,9 +196,12 @@ type Session private (worker: App.EngineProcessSupervisor.Worker, broker: App.En
                 attribute call snapshot.Timing decoded decoded
                 if snapshot.Result.Length <> 0 then invalidOp "Unexpected document open result"
                 session.ApplyOpen(snapshot)
+                // The next spare starts once this document is open, not while it opens.
+                App.EngineProcessSupervisor.Spare.replenish ()
                 return session
             with ex ->
                 (session :> IDisposable).Dispose()
+                App.EngineProcessSupervisor.Spare.replenish ()
                 return raise ex
         with ex ->
             if brokerOwned then (broker :> IDisposable).Dispose()
