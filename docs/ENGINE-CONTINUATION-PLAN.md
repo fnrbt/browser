@@ -1825,3 +1825,104 @@ read IC caches prototype dynamic-map fields" outside the IC counter tests; `--br
 https://lobste.rs` with and without `--engine=vm` without script errors; headed `--engine=vm
 https://lobste.rs` rendered, navigated to /recent on the spare worker (the next spare started 5 s
 later) and scrolled (screenshots read back).
+
+#### Open cost at launch (branch `vm-open-cost`, 2026-11-19)
+
+The open of a VM tab at browser launch, item "Spare earlier at launch" above. Method:
+`--engine-interactive-measure` with start-up marks (`ENGINE_START_LOG=<file>`: one line per mark with
+a Stopwatch timestamp, the process and the .NET JIT's method count and time so far; harness spawn,
+main entry, worker pipe, packs, validation, snapshot load phases, runtime init, entry, ready, open),
+the JIT's method list per window (`DOTNET_JitDisasmSummary`, a standalone worker started against a
+socket of its own), and tools/gcsample. Five runs per build, base (master ccef1a06 with the marks)
+and final interleaved, load average 2.4-2.7, medians; every sample phase and checkpoint matched in
+every run (16 of 16).
+
+Where a document worker's start went (spawn to ready, 2.14 s at base, ms since the spawn):
+
+| Phase | base | final | what it was |
+|---|---:|---:|---|
+| spawn -> main (.NET runtime) | 55 | 55 | |
+| main -> pipe connected | 56 | 65 | |
+| .NET font store (`EngineHost.install`) | 423 | - | one fc-match process per catalog family (about 30), never read: a VM document asks the parent |
+| packs | 76 | 66 | JIT of the pack installation |
+| validation of the whole image (`validateForPublication`) | 389 | - | reading `browserRuntimeThunkLabels` deserialized every browser QuoteLang quotation; the worker's load checks key, extension and bindings anyway |
+| runtime entry -> no-collection scope | 456 | 11 | `Js.Runtime.Builtins` static init: `StableAlloc.allocFixed` zeroed each fixed mapping a byte at a time (the DOM ring is 128 MiB) |
+| snapshot load (key, code map, builtins, image) | 31 | 34 | |
+| heap init, core init, world from image | 90 | 61 | (the fanout table reset: one memset) |
+| lazy compilation | 541 | 1 | republishing `compiledCountNative` compiled a QuoteLang thunk, JIT-compiling 2400 compiler methods |
+| shared-buffer builtins, host, export | 8 (cold: 340) | 14 | the first touch of BrowserDomBridge deserialized the quotations (the base paid it in validation) |
+| **spawn -> ready** | **2140** | **328** | |
+
+Launch (`ENGINE_MEASURE_SPARE=launch`, now the spare at process entry; base: in configureVm):
+
+| | base VM | final VM | base .NET | final .NET |
+|---|---:|---:|---:|---:|
+| child spawn -> first frame | 3050 | 1128 | 2490 | 1195 |
+| open sample | 2620 | 836 | 1640 | 879 |
+| of it: configureVm | 432 | 93 | | |
+| of it: waiting for the worker | 1425 | 15 | | |
+| child ready (before the open sample) | 421 | 284 | 431 | 277 |
+
+Cold worker at navigation (`off`): open 3062 -> 1136 ms (.NET 1625 -> 897), `parent.worker-start`
+1871 -> 324 ms. The other rows did not move beyond their spread (VM relayout 4.81 / 4.98, input 5.21
+/ 5.28, timer 3.81 / 4.23 ms, ranges overlapping; .NET 5.08 / 4.17, 4.28 / 3.70, 3.69 / 3.54).
+.NET's open fell as well: its JS runtime start paid the same allocFixed zeroing and lazy-compilation
+republish, and its measurement child's ready the fontconfig queries.
+
+Commits (one change each):
+
+1. Start-up marks (`ENGINE_START_LOG`), two commits.
+2. **`StableAlloc.allocFixed`** no longer writes zeros a byte at a time into a fresh anonymous
+   mapping (every process that starts the JS runtime: 0.43 s, and the DOM ring's 128 MiB committed).
+3. **Snapshot load keeps the image's `compiledCountNative`**: since the builtin reads fixed cells
+   (9e3f423b), the snapshot's builtin and the image's global are valid; no new builtin, publish or
+   image recapture (`refreshLazyCompilationGlobals` removed).
+4. **Document worker**: no .NET font store, no second validation of the image (configureVm in the
+   browser still validates).
+5. **Browser QuoteLang installers read a quotation only to compile it** (`getQuoteLangThunk`,
+   `runQuoteLangInstaller` and the installer table take functions): a quotation module deserializes
+   all its quotations at the first read.
+6. **FontCache asks fontconfig for a store's pending families in parallel**, then loads faces and
+   records answers in the former order (same handles): the shell's .NET font store before the window.
+7. **The spare starts at process entry** of a browser run (`App.EngineVm.startSpareWorker`, first in
+   `main`); the measurement's `launch` does the same at its child's entry (`configure` is the former
+   launch mode), and the report prints the child's spawn-to-first-frame for both engines
+   (`ENGINE_INTERACTIVE_FIRST_FRAME`).
+8. The named-shape fanout table (4 MiB) is cleared with one memset at a world reset, not at module
+   initialization.
+9. **No welcome page when a headed VM run opens a URL**: its document took the spare at launch, and
+   the URL's navigation a moment later started a worker of its own (the next spare comes 5 s after a
+   navigation).
+
+Headed launch, `--engine=vm https://lobste.rs` (start-up marks, one run each, ms from main entry):
+base: welcome page opened on the spare at 2417, the page's own worker spawned cold at 1949 and ready
+at 3793, the page's document open done at 4155. Final: spare ready at 371, the page's document
+(after its network fetch) open-start 1066, open done 1443.
+
+What is left of the VM's open (final, open sample 836 ms at launch), measured:
+
+- **The first frame after the open** (open-done to first frame, about 550 ms): resource settle
+  146 ms, host-query marshal 94 ms over 63 queries, font bytes 13 `font-face-bytes` round trips
+  (77 ms), the first turn 157 ms (page scripts), drive 44 ms. Most of this is the worker's first use
+  of its managed code (cold .NET JIT: 600 methods during the open) and the VM's first run of each
+  path; not investigated further.
+- **The open request** (worker open-start to open-done) 143 ms.
+- **configureVm in the browser** 93 ms: pack installation (JIT, about 65 ms) and the image
+  validation. It runs at launch before the window, overlapped by the spare.
+- **The worker's start** is 0.33 s: .NET start-up and pipe 120 ms, packs 66, Builtins static init
+  11, snapshot load 34, heap / core / world 61. Starting the runtime and connecting the pipe
+  concurrently, or ReadyToRun for the worker's assemblies, would take part of the rest.
+
+Evidence: `/tmp/claude-1000/vo/` (`f1`, `f2`, `f2-off`: interleaved runs, `a` = base, `*.start.txt`
+start-up marks, `*.open.txt` open buckets, `*.agg.txt` all rows; `headed-*.start`; scripts in
+`scripts/`, including `worker1.py`, which starts one worker against a socket of its own).
+
+Gates (serial, through heavy.sh; the build of 8 plus the measurements, then --test, the worker test
+and --browse again on the final build): build with `-p:EngineSnapshot=true -m:1` (engine snapshot
+self-test matched); `--test` sim 333/333, chrome 58/58, dom-fixture 9/13, storage 44/44, jsruntime
+440/443 (master's numbers); `--suspend-conformance-test` total 891 pass 850 xfail 41 (accessor-setter
+overflow 0); `--engine-vm-replay-test`, `--engine-vm-lifecycle-test`, `--engine-document-worker-test`
+(crash isolation, deadline, recovery, close) PASS; `tools/engine-oracle-gate.sh` sim 82 and corpus 7
+cases 0 failing; `tools/gc-stress-gate.sh 16384` status 1 only from "strict v4 named read IC caches
+prototype dynamic-map fields"; `--browse https://lobste.rs` with and without `--engine=vm` without
+script errors; headed `--engine=vm https://lobste.rs` rendered (screenshot read back).
