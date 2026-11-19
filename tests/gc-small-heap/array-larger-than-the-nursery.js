@@ -1,1 +1,1 @@
-var r=[]; try{ var a=new Array(2000000); r.push('made '+a.length) }catch(e){ r.push((e instanceof RangeError)+'') } var keep; for(var i=0;i<50000;i++){ keep=[{i:i}] } r.push(keep[0].i); log(r.join(':'))
+var r=[]; try{ var a=new Array(2000000); r.push('made '+a.length) }catch(e){ r.push((e instanceof RangeError)+':'+e.message) } var keep; for(var i=0;i<50000;i++){ keep=[{i:i}] } r.push(keep[0].i); log(r.join(':'))

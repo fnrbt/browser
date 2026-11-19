@@ -927,6 +927,55 @@ let private testHighOffsetAfterMinorGc () =
         results <- results @ [{ Name = name; Passed = false; Message = ex.Message }]
         printfn "ERROR: %s" ex.Message
 
+/// A string is at most 2^24 - 1 code units (the length field of its header). Every builder that
+/// can pass that throws RangeError "Invalid string length": `+` (js_add_slow) wrapped the length
+/// silently, so `s + s` of 2^23 code units read as an empty string. The pre-built RangeErrors carry
+/// their own messages: they all read "Offset is outside the bounds of the DataView".
+let private testStringLengthLimit () =
+    let name = "strings past 2^24 - 1 code units throw RangeError"
+    printf "  %-50s " name
+    System.Console.Out.Flush()
+    try
+        let result =
+            Js.Program.runPageScriptToString """
+                var max = 16777215, h = 'x'.repeat(8388608), out = [];
+                function rangeMessage(f) {
+                    try { var r = f(); return 'no error ' + r.length; }
+                    catch (e) { return (e instanceof RangeError) + ':' + e.message; }
+                }
+                var under = h + h.slice(1);
+                out.push(under.length, under.charCodeAt(max - 1), 'x'.repeat(max).length,
+                         h.padEnd(max, 'y').length, [h, h.slice(1)].join('').length, JSON.stringify(h.slice(2)).length);
+                out.push(rangeMessage(function () { return h + h; }));
+                out.push(rangeMessage(function () { var a = h; a += h; return a; }));
+                out.push(rangeMessage(function () { return under + 'z'; }));
+                out.push(rangeMessage(function () { return `${h}${h}`; }));
+                out.push(rangeMessage(function () { return h.concat(h); }));
+                out.push(rangeMessage(function () { return [h, h].join(''); }));
+                out.push(rangeMessage(function () { return JSON.stringify([h, h]); }));
+                out.push(rangeMessage(function () { return h.padStart(max + 1); }));
+                out.push(rangeMessage(function () { return 'x'.repeat(max + 1); }));
+                out.push(rangeMessage(function () { return new DataView(new ArrayBuffer(4), 8); }));
+                out.push(rangeMessage(function () { var a = []; a.length = -1; return a; }));
+                out.join('|')
+            """
+        let tooLong = "true:Invalid string length"
+        let expected =
+            String.concat "|"
+                ([ "16777215"; "120"; "16777215"; "16777215"; "16777215"; "8388608" ]
+                 @ List.replicate 9 tooLong
+                 @ [ "true:Offset is outside the bounds of the DataView"; "true:Invalid array length" ])
+        if result = expected then
+            results <- results @ [{ Name = name; Passed = true; Message = "" }]
+            printfn "PASS"
+        else
+            let msg = sprintf "result=%s (expected %s)" result expected
+            results <- results @ [{ Name = name; Passed = false; Message = msg }]
+            printfn "FAIL: %s" msg
+    with ex ->
+        results <- results @ [{ Name = name; Passed = false; Message = ex.Message }]
+        printfn "ERROR: %s" ex.Message
+
 /// Builtins that build a long string (case mapping, repeat, padding, a global replace, concat,
 /// fromCharCode, JSON.stringify) build it in one allocation or one join. They appended a piece at a
 /// time, copying the text built so far each time: 150,000 characters took about 2.5 s per call and
@@ -1943,6 +1992,7 @@ let runAll () =
 
     testHighOffsetAfterMinorGc()
     testLongStringBuildersAreLinear()
+    testStringLengthLimit()
 
     printfn ""
     printfn "--- Native object shape transitions ---"

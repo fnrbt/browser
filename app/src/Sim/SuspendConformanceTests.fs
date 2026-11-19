@@ -1217,8 +1217,7 @@ var a = new A(); log(a.v); log(a.w); log(a.four()); log(a.inner())""" "1,6,4,inn
     x "polyfill-detection" "corejs-symbol-exec-delegation" """var r = []; ['match','replace','search'].forEach(function (KEY) { var execCalled = false; var re = /a/; re.exec = function () { execCalled = true; return null; }; re[Symbol[KEY]](''); r.push(KEY + ':' + execCalled) }); log(r.join())""" "match:true,replace:true,search:true"
     // baseline: got 'PROBE error: Uncaught JavaScript exception in builtin-access len=544: 0xC628 detail=value=TypeError: Cannot read properties of undefined name=TypeError message=Cannot read properties of undefined missingGlobalName=undefined stack...'
     x "polyfill-detection" "corejs-split-exec-delegation" """var execCalled = false; var re = /a/; var constructor = {}; constructor[Symbol.species] = function () { return re; }; re = { constructor: constructor, flags: '' }; re[Symbol.split] = /./[Symbol.split]; re.exec = function () { execCalled = true; return null; }; re[Symbol.split](''); log(execCalled)""" "true"
-    // baseline: got '0:0,false'
-    x "polyfill-detection" "corejs-regexp-exec-lastindex" """var re1 = /a/; var re2 = /b*/g; re1.exec('a'); re2.exec('a'); log(re1.lastIndex + ':' + re2.lastIndex); log(/()??/.exec('')[1] === undefined)""" "0:0,true"
+    c "polyfill-detection" "corejs-regexp-exec-lastindex" """var re1 = /a/; var re2 = /b*/g; re1.exec('a'); re2.exec('a'); log(re1.lastIndex + ':' + re2.lastIndex); log(/()??/.exec('')[1] === undefined)""" "0:0,true"
     // baseline: got 'a,undefined,null'
     x "polyfill-detection" "corejs-regexp-sticky" """var re = RegExp('a', 'y'); re.lastIndex = 2; log(re.exec('abcd')); log(RegExp('a', 'y').sticky); var re2 = RegExp('^r', 'gy'); re2.lastIndex = 2; log(re2.exec('str'))""" "null,true,null"
     // baseline: got 'undefined,true,s'
@@ -1540,8 +1539,6 @@ module HlTierExpectations =
         yield! [ "corejs-symbol-exec-delegation"
                  "corejs-split-exec-delegation" ]
                |> List.map (fun name -> name, HlXfail "observed: error: Uncaught JavaScript exception in builtin-access detail=value=TypeError: Cannot read properties of undefined name=TypeError m...")
-        yield! [ "corejs-regexp-exec-lastindex" ]
-               |> List.map (fun name -> name, HlXfail "observed: got '0:0,false', expected '0:0,true'")
         yield! [ "corejs-regexp-sticky" ]
                |> List.map (fun name -> name, HlXfail "observed: got 'a,undefined,null', expected 'null,true,null'")
         yield! [ "corejs-regexp-dotall" ]
