@@ -4673,7 +4673,7 @@ and private tryDocumentWorldNative (mfv: FSharpMemberOrFunctionOrValue) : string
         | "store64" | "dwIndexOf" | "dwSubstring" | "dwStringEquals" | "dwObjectStringEquals"
         | "dwCreateElement" | "dwCreateTextNode" | "dwAppendChild" | "dwIsNull"
         | "hostBufferLength" | "hostBufferBytes" | "hostBuilderBegin" | "hostBuilderCodeUnit"
-        | "hostBuilderCommit" | "hostBuilderAbort" | "hostBuilderByte" | "hostBufferRelease" | "hostQuery"
+        | "hostBuilderCommit" | "hostBuilderAbort" | "hostBuilderByte" | "hostBuilderBytes" | "hostBufferRelease" | "hostQuery"
         | "loadDocumentState" | "storeDocumentState" as name -> Some name
         | _ -> None
     | _ -> None
@@ -4750,6 +4750,17 @@ and private lowerDocumentWorldNative env (e: FSharpExpr) (name: string) (args: F
         dwUntagInt (sharedAbiBuiltin "browser_buffer_builder_commit" [ dwTaggedInt (int64Of builder) ])
     | "hostBuilderByte", [ builder; value ] ->
         dwUntagInt (sharedAbiBuiltin "browser_buffer_builder_byte" [ dwTaggedInt (int64Of builder); dwTaggedInt (int64Of value) ])
+    // The first `count` bytes of a byte[] appended with one host copy (the array is the
+    // reference of a bytes block; the host reads it and neither allocates nor collects).
+    | "hostBuilderBytes", [ builder; bytes; count ] ->
+        let builderId, bytesId = freshIdent "host_builder", freshIdent "host_bytes"
+        HL.Let(
+            [ builderId ], int64Of builder,
+            HL.Let(
+                [ bytesId ], lower env bytes,
+                dwUntagInt
+                    (sharedAbiBuiltin "browser_buffer_builder_bytes"
+                        [ dwTaggedInt (HL.Var builderId); HL.Var bytesId; dwTaggedInt (int64Of count) ])))
     | "hostBuilderAbort", [ builder ] ->
         dwUntagInt (sharedAbiBuiltin "browser_buffer_builder_abort" [ dwTaggedInt (int64Of builder) ])
     | "hostBufferRelease", [ chain ] ->

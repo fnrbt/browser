@@ -20,6 +20,9 @@ module Native =
     let hostBuilderAbort (builder: int) : int = failwith "offline compiler intrinsic"
     /// Appends one raw byte to a host buffer being built.
     let hostBuilderByte (builder: int) (value: int) : int = failwith "offline compiler intrinsic"
+    /// Appends the first `count` bytes of `bytes` to a host buffer being built (one host copy);
+    /// returns 0 when the builder refuses them.
+    let hostBuilderBytes (builder: int) (bytes: byte[]) (count: int) : int = failwith "offline compiler intrinsic"
     /// Releases a response chain after its contents have been consumed.
     let hostBufferRelease (chain: int) : int = failwith "offline compiler intrinsic"
     /// Consumes a request chain and returns a response chain. The host does not enter the VM.
@@ -84,16 +87,31 @@ module private DocumentRuntime =
             b
           Reader.Remaining = fun () -> length - position }
 
-    let writer builder =
+    /// A writer into a host buffer builder, and the flush that must run before the builder is
+    /// committed. The bytes collect in a VM array and cross in one host copy per `capacity`
+    /// bytes, not one managed call per byte (a frame's display list is tens of kilobytes).
+    let writer builder capacity =
+        let buffer : byte[] = Array.zeroCreate capacity
+        // (closures cannot capture mutable locals)
+        let used : int[] = [| 0 |]
+        let flush () =
+            if used.[0] > 0 then
+                if Native.hostBuilderBytes builder buffer used.[0] = 0 then failwith "VM buffer builder failed"
+                used.[0] <- 0
         { Writer.Byte = fun b ->
-            if Native.hostBuilderByte builder b = 0 then failwith "VM buffer builder failed" }
+            if used.[0] = buffer.Length then flush ()
+            buffer.[used.[0]] <- byte b
+            used.[0] <- used.[0] + 1 },
+        flush
 
     let query writeRequest readResponse =
         let builder = Native.hostBuilderBegin ()
         if builder <= 0 then failwith "VM buffer builder unavailable"
         let request =
             try
-                writeRequest (writer builder)
+                let w, flush = writer builder 256
+                writeRequest w
+                flush ()
                 Native.hostBuilderCommit builder
             with _ ->
                 Native.hostBuilderAbort builder |> ignore
@@ -776,7 +794,9 @@ let documentMain (iterations: int) : int64 =
         DocumentRuntime.mark 7
         let mutable builder = Native.hostBuilderBegin ()
         if builder <= 0 then failwith "VM output buffer unavailable"
-        let mutable output = DocumentRuntime.writer builder
+        let initialOutput, initialFlush = DocumentRuntime.writer builder 65536
+        let mutable output = initialOutput
+        let mutable flushOutput = initialFlush
         try
             let input = DocumentRuntime.reader Browser.SharedMemory.EngineInputChainId
             match input.Byte () with
@@ -823,6 +843,7 @@ let documentMain (iterations: int) : int64 =
                     Browser.VmWire.writeBool output
                         (not DocumentRuntime.pending && doc.ReadyState = "complete" && doc.PendingImages.IsEmpty)
                     Browser.VmWire.writeDrawOps output (fun pixels -> unbox<int> pixels) ops
+                    flushOutput ()
                     DocumentRuntime.mark 4
             | 3 ->
                 try
@@ -870,8 +891,11 @@ let documentMain (iterations: int) : int64 =
             Native.hostBuilderAbort builder |> ignore
             builder <- Native.hostBuilderBegin ()
             if builder <= 0 then failwith "VM error buffer unavailable"
-            output <- DocumentRuntime.writer builder
+            let errorOutput, errorFlush = DocumentRuntime.writer builder 1024
+            output <- errorOutput
+            flushOutput <- errorFlush
             output.Byte 2
             Browser.VmWire.writeString output ex.Message
+        flushOutput ()
         result <- Native.hostBuilderCommit builder
     int64 result

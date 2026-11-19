@@ -1277,6 +1277,20 @@ let private bufferBuilderAppendByteFromPrimitives (id: int) (value: int) : int =
             1
     | false, _ -> 0
 
+/// `count` bytes from `source` (native memory: a VM bytes block's data) appended at once.
+let private bufferBuilderAppendBytesFromPrimitives (id: int) (source: nativeint) (count: int) : int =
+    match pendingHostBufferBuilders.TryGetValue(id) with
+    | true, pending ->
+        if count < 0 || pending.Bytes.Count + count > maxPendingHostBufferBytes then
+            pending.Overflowed <- true
+            0
+        else
+            let bytes = Array.zeroCreate<byte> count
+            System.Runtime.InteropServices.Marshal.Copy(source, bytes, 0, count)
+            pending.Bytes.AddRange(bytes)
+            1
+    | false, _ -> 0
+
 let private bufferBuilderCommitFromPrimitives (id: int) : int =
     match pendingHostBufferBuilders.TryGetValue(id) with
     | true, pending ->
@@ -1346,6 +1360,23 @@ let registerSharedBufferPrimitiveBuiltins (jit: Js.Asm.Jit.JitCompiler) : unit =
     Js.Compile.Compile.registerManagedPrimitiveI32ArgI32ResultBuiltin2 jit "browser_buffer_builder_byte"
         (Js.Compile.Compile.DomBinaryDelegate(fun builderId value ->
             int64 (bufferBuilderAppendByteFromPrimitives (int builderId) (int value))))
+    // The VM's bulk append (engine/vm/VmEntry.fs Native.hostBuilderBytes): (builder, byte array,
+    // count) -> 1, or 0 when refused. The builder and count are Smis; the array is the reference
+    // of an F# byte[] (a bytes block of 1-byte elements) holding at least `count` bytes. Nothing
+    // here allocates in the VM heap or collects. The result is returned as a Smi.
+    Js.Compile.Compile.registerManagedPrimitiveI64ArgI64ResultBuiltin3 jit "browser_buffer_builder_bytes"
+        (Js.Compile.Compile.DomTernaryDelegate(fun builderBits source countBits ->
+            let block = Js.Value.Tagged.heapBase + nativeint (source &&& 0xFFFFFFFFL)
+            let count = int (countBits >>> 3)
+            let appended =
+                if source &&& 7L <> 0L || (source &&& 0xFFFFFFFFL) = 0L then 0
+                elif int64 (System.Runtime.InteropServices.Marshal.ReadByte block) <> Js.QuoteLang.TypedPtr.Offsets.BytesBlockTag
+                     || System.Runtime.InteropServices.Marshal.ReadByte(block, 1) <> 1uy then 0
+                elif count > System.Runtime.InteropServices.Marshal.ReadInt32(block, int Js.QuoteLang.TypedPtr.Offsets.BlockLength) then 0
+                else
+                    bufferBuilderAppendBytesFromPrimitives
+                        (int (builderBits >>> 3)) (block + nativeint Js.QuoteLang.TypedPtr.Offsets.BlockData) count
+            (int64 appended <<< 3) ||| 1L))
     Js.Compile.Compile.registerManagedPrimitiveI32ArgI32ResultBuiltin1 jit "browser_buffer_builder_commit"
         (Js.Compile.Compile.DomUnaryDelegate(fun builderId ->
             int64 (bufferBuilderCommitFromPrimitives (int builderId))))
