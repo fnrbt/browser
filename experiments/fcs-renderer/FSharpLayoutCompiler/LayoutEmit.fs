@@ -302,6 +302,11 @@ let fsharpArrayNewWithMask elems fieldIsRoot =
 let fsharpRecordNewNamed (recordName: string) elems fieldIsRoot =
     fsharpBuiltin (fsharpAggregateCtorWithMask (sprintf "fsharp_record_new:%s" recordName) fieldIsRoot) elems
 
+/// A weak-key record (BuiltinMetadata.WeakKeyRecord): the first field is weak (0 once its referent
+/// died at a collection) and the last belongs to the collector. Read and written as a record.
+let fsharpWeakRecordNewNamed (recordName: string) elems fieldIsRoot =
+    fsharpBuiltin (fsharpAggregateCtorWithMask (sprintf "fsharp_weak_record_new:%s" recordName) fieldIsRoot) elems
+
 /// Union allocation. Slot 0 is ALWAYS the tag (never a root), case fields follow.
 /// `elems` must already be (tag :: fields); `fieldIsRoot` is the per-FIELD list, without the tag.
 let fsharpUnionNewNamed (unionName: string) (caseName: string) elems fieldIsRoot =

@@ -1658,12 +1658,21 @@ let private updatePaintInputs (state: BrowserState) (tab: TabState) (viewportHei
         (float state.Width / state.ZoomLevel)
         (float viewportHeight / state.ZoomLevel)
 
+/// The last VM frame was ready at this view and nothing has run in the document since (no
+/// operation queued or running): the document would paint the same display list, which the
+/// content commands already hold, so a repaint needs no call into it. A playing video changes
+/// without an operation.
+let private vmFrameCurrentAt (state: BrowserState) (tab: TabState) (owner: App.EngineDocumentCoordinator.Coordinator) width height =
+    let view = width, height, state.ZoomLevel, tab.ContentScrollX.Peek(), tab.ContentScrollY.Peek()
+    tab.VmFrameCurrent && tab.VmView = Some view && not owner.IsBusy && not tab.ContentDirty
+    && not (Platform.VideoDecode.hasPlayingSession())
+
 let private paintExistingLayout (state: BrowserState) (height: int) =
     let tab = getActiveTab state
     match tab.VmDocument, tab.PdfViewer, tab.LayoutRoot with
-    | Some _, _, _ ->
+    | Some owner, _, _ ->
         tab.ContentRepaintDirty <- false
-        tab.ContentDirty <- true
+        if not (vmFrameCurrentAt state tab owner state.Width height) then tab.ContentDirty <- true
     | None, Some _, _ ->
         tab.ContentRepaintDirty <- false
     | None, None, Some layoutBox ->
@@ -1991,7 +2000,14 @@ let private ensureVmFrameAsync (state: BrowserState) width height : System.Threa
                 elif tab.ContentRepaintDirty then paintExistingLayout state height
                 completion.TrySetResult(()) |> ignore
             with ex -> completion.TrySetException(ex) |> ignore
+        | Some owner when vmFrameCurrentAt state tab owner width height ->
+            tab.ContentRepaintDirty <- false
+            completion.TrySetResult(()) |> ignore
         | Some owner ->
+            // The frame asked for here is what the dirty flags ask for (as updateContent clears them
+            // when it queues one); a change that arrives while it runs sets them again.
+            tab.ContentDirty <- false
+            tab.ContentRepaintDirty <- false
             let mutable view = width, height, state.ZoomLevel, tab.ContentScrollX.Peek(), tab.ContentScrollY.Peek()
             let pending = owner.Enqueue((fun session -> task {
                 let mutable current = false

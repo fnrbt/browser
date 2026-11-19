@@ -2345,6 +2345,7 @@ let private benchmarkDotnetLayoutComponent componentName iterations =
         | "dictionary-float-keys" -> Browser.FSharpCollectionsBench.dictionaryFloatKeysBench
         | "dictionary-big" -> Browser.FSharpCollectionsBench.dictionaryBigBench
         | "physical-hash" -> Browser.FSharpCollectionsBench.physicalHashBench
+        | "physical-hash-transient" -> Browser.FSharpCollectionsBench.physicalHashTransientBench
         | "dictionary-class-keys" -> Browser.FSharpCollectionsBench.dictionaryClassKeysBench
         | "set-big" -> Browser.FSharpCollectionsBench.setBigBench
         | "set-ops" -> Browser.FSharpCollectionsBench.setOpsBench

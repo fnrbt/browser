@@ -5607,13 +5607,14 @@ let layoutRootOptimized
     // The leading documentUaRuleCount rules are user-agent; the following
     // documentUserRuleCount rules are user origin.
     let indexed =
-        Cascade.indexStylesheetWithOrigins
+        Cascade.indexStylesheetWithOriginsReused
             stylesheet
             Cascade.documentUaRuleCount
             Cascade.documentUserRuleCount
     docUsesDisplayContents <- Cascade.stylesheetUsesDisplayContents stylesheet
     let indexMs = phase()
     let styleCache = Cascade.createStyleCache ()
+    Cascade.resetInheritedBaseCache ()
     let cacheCreateMs = phase()
 
     // Resolve root metrics so `rem` and `rlh` use the root element's computed values.
