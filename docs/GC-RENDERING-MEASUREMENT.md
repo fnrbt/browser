@@ -608,11 +608,14 @@ inference left unrooted (results of obj_get_by_name / hidden_slot_get / prototyp
 temporaries). Normal run: root slots 45933 (master) -> 45948 (step 1) -> 46026 (step 2), verify errors 0.
 
 What is left before the inference can go:
-- The 26 assumed results: CallIndirect results (callIndirectN returns int64 but its result register is
-  assumed a JS value) and calls of sibling functions of a builtin group or batch (`objectDescBase`,
-  `resolveOrdinaryObject`: the batch's function names carry no result kind). State the group / batch
-  names' result kinds from their F# result types and the callIndirect results from the marker's type
-  (fixing the JS-value uses the checker then lists).
+- 05bc9793 states the result kinds of builtin names (QLang.builtinNameIdent) and of callIndirectN
+  (an integer, by the marker's type); 19 assumed results are left, CallIndirect / JsCallIndirect
+  results the CPS pipeline makes (JS values).
+- The front-ends other than QuoteLang state no kinds: the FCS front-end (TypedLower: it knows its
+  value shapes, `shapeIsGcRoot`, and marks reference values through the context slot instead), the HL
+  tier (JsIRToHL), the F# pack and test-cps's hand-written LowIR. Letting every kind decide (assumed
+  ones too) passed the runtime gates but failed 8 test-cps tests (integers became roots), so the
+  inference stays the fallback for assumed kinds until those front-ends state theirs.
 - The use fallback for assumed kinds (LowOp results, internal temporaries), computeKnownRefVRegs,
   computeRawIntegerVRegs (which also still overrides stated roots in the stack maps), the QuoteLang
   reference-parameter marks (`markReferenceParameters`, `writeBarrier`'s mark store, the coercion
