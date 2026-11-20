@@ -62,7 +62,7 @@ let rec private containsBuiltin name expr =
     | HL.JsCall(func, args)
     | HL.PlainClosureCall(func, args)
     | HL.WasmCall(func, args) -> containsBuiltin name func || many args
-    | HL.Load(_, ptr) -> containsBuiltin name ptr
+    | HL.Load(_, _, ptr) -> containsBuiltin name ptr
     | HL.Store(_, ptr, value) -> containsBuiltin name ptr || containsBuiltin name value
     | HL.JsPropGet(obj, _) -> containsBuiltin name obj
     | HL.JsPropSet(obj, _, value) -> containsBuiltin name obj || containsBuiltin name value
@@ -240,7 +240,7 @@ let private testWhileHelpersRequireExplicitConditionSemantics () =
             | C.ESemanticBuiltin(_, args)
             | C.EJsNewArray args ->
                 List.exists exprContains args
-            | C.ELoad(_, ptr)
+            | C.ELoad(_, _, ptr)
             | C.EAllocBox ptr
             | C.ELoadBox ptr ->
                 exprContains ptr
@@ -893,7 +893,7 @@ let rec private coreTermHasSemanticBuiltin domain name term =
         | C.EInternalClosureCall(func, args)
         | C.EPlainClosureCall(func, args) ->
             exprHas func || List.exists exprHas args
-        | C.ELoad(_, ptr)
+        | C.ELoad(_, _, ptr)
         | C.EAllocBox ptr
         | C.ELoadBox ptr
         | C.EJsPropGet(ptr, _)
@@ -945,7 +945,7 @@ let rec private coreTermHasIntrinsic intrinsic term =
         | C.EInternalClosureCall(func, args)
         | C.EPlainClosureCall(func, args) ->
             exprHas func || List.exists exprHas args
-        | C.ELoad(_, ptr)
+        | C.ELoad(_, _, ptr)
         | C.EICGet(ptr, _, _)
         | C.EAllocBox ptr
         | C.ELoadBox ptr ->
@@ -1001,7 +1001,7 @@ let rec private coreTermHasPrim prim term =
         | C.EInternalClosureCall(func, args)
         | C.EPlainClosureCall(func, args) ->
             exprHas func || List.exists exprHas args
-        | C.ELoad(_, ptr)
+        | C.ELoad(_, _, ptr)
         | C.EICGet(ptr, _, _)
         | C.EAllocBox ptr
         | C.ELoadBox ptr ->
@@ -1057,7 +1057,7 @@ let rec private coreTermHasLegacyBuiltin name term =
         | C.EInternalClosureCall(func, args)
         | C.EPlainClosureCall(func, args) ->
             exprHas func || List.exists exprHas args
-        | C.ELoad(_, ptr)
+        | C.ELoad(_, _, ptr)
         | C.EAllocBox ptr
         | C.ELoadBox ptr
         | C.EJsPropGet(ptr, _)
@@ -1114,7 +1114,7 @@ let rec private cpsHasSemanticBuiltin domain name expr =
         (domain' = domain && name' = name) || cpsHasSemanticBuiltin domain name body
     | CPS.CpsLetVal(_, _, body)
     | CPS.CpsLetPrim(_, _, _, body)
-    | CPS.CpsLetLoad(_, _, _, body)
+    | CPS.CpsLetLoad(_, _, _, _, body)
     | CPS.CpsStore(_, _, _, body)
     | CPS.CpsLetAllocBox(_, _, body)
     | CPS.CpsLetLoadBox(_, _, body)
@@ -1158,7 +1158,7 @@ let rec private cpsHasLegacyBuiltin name expr =
         name' = name || cpsHasLegacyBuiltin name body
     | CPS.CpsLetVal(_, _, body)
     | CPS.CpsLetPrim(_, _, _, body)
-    | CPS.CpsLetLoad(_, _, _, body)
+    | CPS.CpsLetLoad(_, _, _, _, body)
     | CPS.CpsStore(_, _, _, body)
     | CPS.CpsLetAllocBox(_, _, body)
     | CPS.CpsLetLoadBox(_, _, body)
@@ -1202,7 +1202,7 @@ let rec private linearHasSemanticBuiltin domain name expr =
         (domain' = domain && name' = name) || linearHasSemanticBuiltin domain name body
     | L.LLetVal(_, _, body)
     | L.LLetPrim(_, _, _, body)
-    | L.LLetLoad(_, _, _, body)
+    | L.LLetLoad(_, _, _, _, body)
     | L.LStore(_, _, _, body)
     | L.LLetAllocBox(_, _, body)
     | L.LLetLoadBox(_, _, body)
@@ -1303,7 +1303,7 @@ let rec private coreTermHasDirectJsCall func term =
         | C.EInternalClosureCall(f, args)
         | C.EPlainClosureCall(f, args) ->
             exprHas f || List.exists exprHas args
-        | C.ELoad(_, ptr)
+        | C.ELoad(_, _, ptr)
         | C.EAllocBox ptr
         | C.ELoadBox ptr
         | C.EJsPropGet(ptr, _)
@@ -1356,7 +1356,7 @@ let rec private coreTermHasDirectCoreCall func term =
         | C.EInternalClosureCall(f, args)
         | C.EPlainClosureCall(f, args) ->
             exprHas f || List.exists exprHas args
-        | C.ELoad(_, ptr)
+        | C.ELoad(_, _, ptr)
         | C.EAllocBox ptr
         | C.ELoadBox ptr
         | C.EJsPropGet(ptr, _)
@@ -1407,7 +1407,7 @@ let rec private coreTermHasAnyJsCall term =
         | C.EInternalClosureCall(f, args)
         | C.EPlainClosureCall(f, args) ->
             exprHas f || List.exists exprHas args
-        | C.ELoad(_, ptr)
+        | C.ELoad(_, _, ptr)
         | C.EAllocBox ptr
         | C.ELoadBox ptr
         | C.EJsPropGet(ptr, _)
@@ -1458,7 +1458,7 @@ let rec private coreTermHasClosureCall term =
         | C.EJsClosureCall(f, args)
         | C.EPlainClosureCall(f, args) ->
             exprHas f || List.exists exprHas args
-        | C.ELoad(_, ptr)
+        | C.ELoad(_, _, ptr)
         | C.EAllocBox ptr
         | C.ELoadBox ptr
         | C.EJsPropGet(ptr, _)
@@ -1509,7 +1509,7 @@ let rec private coreTermHasRuntimeCall term =
         | C.EInternalClosureCall(f, args)
         | C.EPlainClosureCall(f, args) ->
             exprHas f || List.exists exprHas args
-        | C.ELoad(_, ptr)
+        | C.ELoad(_, _, ptr)
         | C.EAllocBox ptr
         | C.ELoadBox ptr
         | C.EJsPropGet(ptr, _)
@@ -1560,7 +1560,7 @@ let rec private coreTermHasJsClosureCall term =
         | C.EInternalClosureCall(f, args)
         | C.EPlainClosureCall(f, args) ->
             exprHas f || List.exists exprHas args
-        | C.ELoad(_, ptr)
+        | C.ELoad(_, _, ptr)
         | C.EAllocBox ptr
         | C.ELoadBox ptr
         | C.EJsPropGet(ptr, _)
@@ -1611,7 +1611,7 @@ let rec private coreTermHasFSharpClosureCall term =
         | C.EJsClosureCall(f, args)
         | C.EInternalClosureCall(f, args) ->
             exprHas f || List.exists exprHas args
-        | C.ELoad(_, ptr)
+        | C.ELoad(_, _, ptr)
         | C.EAllocBox ptr
         | C.ELoadBox ptr
         | C.EJsPropGet(ptr, _)
@@ -1685,7 +1685,7 @@ let rec private cpsHasDirectJsCall func expr =
     | CPS.CpsAppJsFun(func', _, _) -> func' = func
     | CPS.CpsLetVal(_, _, body)
     | CPS.CpsLetPrim(_, _, _, body)
-    | CPS.CpsLetLoad(_, _, _, body)
+    | CPS.CpsLetLoad(_, _, _, _, body)
     | CPS.CpsStore(_, _, _, body)
     | CPS.CpsLetAllocBox(_, _, body)
     | CPS.CpsLetLoadBox(_, _, body)
@@ -1727,7 +1727,7 @@ let rec private cpsHasJsClosureCall expr =
     | CPS.CpsAppJsClosure _ -> true
     | CPS.CpsLetVal(_, _, body)
     | CPS.CpsLetPrim(_, _, _, body)
-    | CPS.CpsLetLoad(_, _, _, body)
+    | CPS.CpsLetLoad(_, _, _, _, body)
     | CPS.CpsStore(_, _, _, body)
     | CPS.CpsLetAllocBox(_, _, body)
     | CPS.CpsLetLoadBox(_, _, body)
@@ -1770,7 +1770,7 @@ let rec private linearHasDirectJsCall func expr =
         func' = func || linearHasDirectJsCall func body
     | L.LLetVal(_, _, body)
     | L.LLetPrim(_, _, _, body)
-    | L.LLetLoad(_, _, _, body)
+    | L.LLetLoad(_, _, _, _, body)
     | L.LStore(_, _, _, body)
     | L.LLetAllocBox(_, _, body)
     | L.LLetLoadBox(_, _, body)
@@ -1809,7 +1809,7 @@ let rec private linearHasJsClosureCall expr =
     | L.LJsClosureCall _ -> true
     | L.LLetVal(_, _, body)
     | L.LLetPrim(_, _, _, body)
-    | L.LLetLoad(_, _, _, body)
+    | L.LLetLoad(_, _, _, _, body)
     | L.LStore(_, _, _, body)
     | L.LLetAllocBox(_, _, body)
     | L.LLetLoadBox(_, _, body)
@@ -2300,7 +2300,7 @@ let private testWasmSemanticValidationRejectsForeignFrontendNodes () =
             HL.IfRawBool(
                 HL.Op(ICmp(W64, Eq), [intLit 1L; intLit 1L]),
                 HL.WasmCall(HL.Var helper, [intLit 42L]),
-                HL.Load(W64, intLit 0L)))
+                HL.Load(W64, LoadKind.ofWidth W64, intLit 0L)))
     let jsNode =
         HL.JsPropGet(HL.Var(src "obj"), "slice")
     let fsharpNode =
