@@ -2922,7 +2922,7 @@ let private dumpLowFSharpParserEntrySources inputs entryName fixtureName iterati
             printfn
                 "low-function %s params=%d this=%b env=%b direct=%b"
                 f.Name
-                f.Params
+                f.Params.Length
                 f.ThisParam
                 f.EnvParam
                 f.DirectCallAbi
@@ -2962,7 +2962,7 @@ let private dumpLowFSharpLayoutEntrySources inputs entryName iterations filter =
             printfn
                 "low-function %s params=%d this=%b env=%b direct=%b"
                 f.Name
-                f.Params
+                f.Params.Length
                 f.ThisParam
                 f.EnvParam
                 f.DirectCallAbi

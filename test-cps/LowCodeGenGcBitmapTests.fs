@@ -6,6 +6,7 @@ open Js.Asm.BackendInterface
 open Js.IR.LowIR
 open Js.IR.Types
 open Js.Runtime.Context
+open TestRegs
 
 [<UnmanagedFunctionPointer(CallingConvention.Cdecl)>]
 type private GcTrampolineFunc = delegate of int64 * int64 -> int64
@@ -58,10 +59,10 @@ let private withEnv name value f =
         System.Environment.SetEnvironmentVariable(name, old)
 
 let private setAllocEndToCurrent body =
-    LetAllocPtr(9000,
-        LetPrim(9001, LowBuiltin "CtxPtr", [],
-            LetPtrAdd(9002, Vreg 9001, Lit ContextOffsets.AllocEnd,
-                Store(W64, Vreg 9002, Vreg 9000, body))))
+    LetAllocPtr(r 9000,
+        LetPrim(r 9001, LowBuiltin "CtxPtr", [],
+            LetPtrAdd(r 9002, Vreg (r 9001), Lit ContextOffsets.AllocEnd,
+                Store(W64, Vreg (r 9002), Vreg (r 9000), body))))
 
 let private require condition message =
     if not condition then failwith message
@@ -76,7 +77,7 @@ let private requireGc name run =
 let private requireAllocRootSets name expected expr =
     let actual =
         Js.IR.LowCodeGen.computeAllocSafepointRootsForTesting expr
-        |> Array.map Set.ofArray
+        |> Array.map (Set.ofArray >> ids)
         |> Array.toList
     if actual <> expected then
         failwithf "%s: expected alloc roots %A, got %A" name expected actual
@@ -88,7 +89,7 @@ let private requireCallRootSets name expected expr =
         Js.IR.LowCodeGen.computeCallSafepointRootsForTesting
             (Js.Compile.Compile.getBuiltinRegistry())
             expr
-        |> Array.map Set.ofArray
+        |> Array.map (Set.ofArray >> ids)
         |> Array.toList
     if actual <> expected then
         failwithf "%s: expected call roots %A, got %A" name expected actual
@@ -154,7 +155,7 @@ let private testEmptyRootFrame () =
     let name = "low-limit-empty-roots"
     let main =
         setAllocEndToCurrent
-            (LetJsNewArray(0, [Lit (smi 1L)],
+            (LetJsNewArray(r 0, [Lit (smi 1L)],
                 Return(Lit (smi 99L))))
     let run = runLow name main
     requireEq name (smi 99L) run.Result
@@ -167,11 +168,11 @@ let private testEmptyRootFrame () =
 let private testLiveRegisterRoot () =
     let name = "live-register-root"
     let main =
-        LetJsNewArray(0, [Lit (smi 41L)],
+        LetJsNewArray(r 0, [Lit (smi 41L)],
             setAllocEndToCurrent
-                (LetJsNewArray(1, [Lit (smi 7L)],
-                    LetHeapLoad(2, W32, Vreg 0, 8L,
-                        Return(Vreg 2)))))
+                (LetJsNewArray(r 1, [Lit (smi 7L)],
+                    LetHeapLoad(r 2, W32, Vreg (r 0), 8L,
+                        Return(Vreg (r 2))))))
     let run = runLow name main
     requireEq name (smi 41L) run.Result
     requireGc name run
@@ -183,24 +184,24 @@ let private testLiveRegisterRoot () =
 // narrowing it to a 32-bit slot, as in proxy_prepare_set_call.
 let private test32CastRootAcrossCollection name rightShift =
     let readAndCompare =
-        LetPrim(10, LowOp (ICmp(W64, Eq)), [Vreg 8; Vreg 0],
-            CaseRawBool(Vreg 10,
-                LetHeapLoad(9, W32, Vreg 8, 8L, Return(Vreg 9)),
+        LetPrim(r 10, LowOp (ICmp(W64, Eq)), [Vreg (r 8); Vreg (r 0)],
+            CaseRawBool(Vreg (r 10),
+                LetHeapLoad(r 9, W32, Vreg (r 8), 8L, Return(Vreg (r 9))),
                 Return(Lit (smi -1L))))
     let main =
-        LetJsNewArray(0, [Lit (smi 41L)],
-            LetJsNewArray(1, [Vreg 0],
-                LetPrim(2, LowBuiltin "heap_abs_from_ref", [Vreg 1],
-                    LetPtrAdd(3, Vreg 2, Lit 8L,
-                        LetLoad(4, W32, Vreg 3,
+        LetJsNewArray(r 0, [Lit (smi 41L)],
+            LetJsNewArray(r 1, [Vreg (r 0)],
+                LetPrim(r 2, LowBuiltin "heap_abs_from_ref", [Vreg (r 1)],
+                    LetPtrAdd(r 3, Vreg (r 2), Lit 8L,
+                        LetLoad(r 4, W32, Vreg (r 3),
                             setAllocEndToCurrent
-                                (LetJsNewArray(5, [Lit 3L],
-                                    LetPrim(6, LowOp (IShl W64), [Vreg 4; Lit 32L],
-                                        LetPrim(7, LowOp (rightShift W64), [Vreg 6; Lit 32L],
-                                            HeapStore(W32, Vreg 5, 8L, Vreg 7,
-                                                LetHeapLoad(8, W32, Vreg 5, 8L,
+                                (LetJsNewArray(r 5, [Lit 3L],
+                                    LetPrim(r 6, LowOp (IShl W64), [Vreg (r 4); Lit 32L],
+                                        LetPrim(r 7, LowOp (rightShift W64), [Vreg (r 6); Lit 32L],
+                                            HeapStore(W32, Vreg (r 5), 8L, Vreg (r 7),
+                                                LetHeapLoad(r 8, W32, Vreg (r 5), 8L,
                                                     readAndCompare)))))))))))
-    let raw = Js.IR.LowCodeGen.rawIntegerVRegsForTesting 0 main
+    let raw = Js.IR.LowCodeGen.rawIntegerVRegsForTesting (ps 0) main |> ids
     require (not (Set.contains 4 raw)) (sprintf "%s: loaded reference must not be raw" name)
     require (Set.contains 6 raw) (sprintf "%s: shifted intermediate must remain raw" name)
     let run = runLow name main
@@ -211,25 +212,25 @@ let private test32CastRootAcrossCollection name rightShift =
 let private testSigned32CastIntegerControls () =
     let classify rightShift amount useResult =
         let body =
-            LetLoad(0, W32, Lit 0L,
-                LetPrim(1, LowOp (IShl W64), [Vreg 0; Lit 32L],
-                    LetPrim(2, LowOp (rightShift W64), [Vreg 1; Lit amount],
+            LetLoad(r 0, W32, Lit 0L,
+                LetPrim(r 1, LowOp (IShl W64), [Vreg (r 0); Lit 32L],
+                    LetPrim(r 2, LowOp (rightShift W64), [Vreg (r 1); Lit amount],
                         useResult)))
-        Js.IR.LowCodeGen.rawIntegerVRegsForTesting 0 body
+        Js.IR.LowCodeGen.rawIntegerVRegsForTesting (ps 0) body |> ids
     let integerOnly =
-        classify IShr 32L (LetPrim(3, LowOp (ICmp(W64, Lt)), [Vreg 2; Lit 100L], Return(Lit 0L)))
+        classify IShr 32L (LetPrim(r 3, LowOp (ICmp(W64, Lt)), [Vreg (r 2); Lit 100L], Return(Lit 0L)))
     require (Set.contains 0 integerOnly && Set.contains 1 integerOnly && Set.contains 2 integerOnly)
         "a signed cast used only as an integer must remain raw"
-    let ordinaryShift = classify IShrU 31L (Store(W32, Lit 0L, Vreg 2, Return(Lit 0L)))
+    let ordinaryShift = classify IShrU 31L (Store(W32, Lit 0L, Vreg (r 2), Return(Lit 0L)))
     require (Set.contains 0 ordinaryShift && Set.contains 1 ordinaryShift)
         "an unrelated shift must not make its input or intermediate a root"
     let rebound =
-        LetLoad(0, W32, Lit 0L,
-            LetPrim(1, LowOp (IShl W64), [Vreg 0; Lit 32L],
-                LetAtom(1, Lit 0L,
-                    LetPrim(2, LowOp (IShr W64), [Vreg 1; Lit 32L],
-                        Store(W32, Lit 0L, Vreg 2, Return(Lit 0L))))))
-    let reboundRaw = Js.IR.LowCodeGen.rawIntegerVRegsForTesting 0 rebound
+        LetLoad(r 0, W32, Lit 0L,
+            LetPrim(r 1, LowOp (IShl W64), [Vreg (r 0); Lit 32L],
+                LetAtom(r 1, Lit 0L,
+                    LetPrim(r 2, LowOp (IShr W64), [Vreg (r 1); Lit 32L],
+                        Store(W32, Lit 0L, Vreg (r 2), Return(Lit 0L))))))
+    let reboundRaw = Js.IR.LowCodeGen.rawIntegerVRegsForTesting (ps 0) rebound |> ids
     require (Set.contains 0 reboundRaw) "a rebound shift temporary must not connect unrelated values"
     printfn "  [gc-bitmap] %-34s ok" "signed32-cast-integer-controls"
 
@@ -237,12 +238,12 @@ let private testSigned32CastIntegerControls () =
 let private testDeadValueNotRooted () =
     let name = "dead-value-not-rooted"
     let main =
-        LetJsNewArray(0, [Lit (smi 11L)],
-            LetJsNewArray(1, [Lit (smi 22L)],
+        LetJsNewArray(r 0, [Lit (smi 11L)],
+            LetJsNewArray(r 1, [Lit (smi 22L)],
                 setAllocEndToCurrent
-                    (LetJsNewArray(2, [Lit (smi 33L)],
-                        LetHeapLoad(3, W32, Vreg 1, 8L,
-                            Return(Vreg 3))))))
+                    (LetJsNewArray(r 2, [Lit (smi 33L)],
+                        LetHeapLoad(r 3, W32, Vreg (r 1), 8L,
+                            Return(Vreg (r 3)))))))
     let run = runLow name main
     requireEq name (smi 22L) run.Result
     requireGc name run
@@ -251,13 +252,13 @@ let private testDeadValueNotRooted () =
         (sprintf "%s: dead array should not be rooted; max roots=%d" name run.Diag.MaxRootSlots)
     printOk name run
 
-let private sumArrayElements (arrVRegs: int list) =
+let private sumArrayElements (arrVRegs: VReg list) =
     let rec go i acc args =
         match args with
         | [] -> Return acc
         | arr :: rest ->
-            let loadV = 20000 + i * 2
-            let sumV = loadV + 1
+            let loadV = r (20000 + i * 2)
+            let sumV = r (20000 + i * 2 + 1)
             LetHeapLoad(loadV, W32, Vreg arr, 8L,
                 LetPrim(sumV, LowOp (IAdd W64), [acc; Vreg loadV],
                     go (i + 1) (Vreg sumV) rest))
@@ -267,7 +268,7 @@ let private allocateArrays count body =
     let rec go i =
         if i = count then body
         else
-            LetJsNewArray(i, [Lit (smi (int64 i))], go (i + 1))
+            LetJsNewArray(r i, [Lit (smi (int64 i))], go (i + 1))
     go 0
 
 let private testMultiwordStackBitmap () =
@@ -278,8 +279,8 @@ let private testMultiwordStackBitmap () =
     let main =
         allocateArrays count
             (setAllocEndToCurrent
-                (LetJsNewArray(1000, [Lit (smi 777L)],
-                    sumArrayElements arrays)))
+                (LetJsNewArray(r 1000, [Lit (smi 777L)],
+                    sumArrayElements (rs arrays))))
     let run = runLow name main
     requireEq name expected run.Result
     requireGc name run
@@ -292,11 +293,11 @@ let private testMultiwordStackBitmap () =
 let private testMayGcBuiltinCall () =
     let name = "may-gc-builtin-call"
     let main =
-        LetJsNewArray(0, [Lit (smi 55L)],
+        LetJsNewArray(r 0, [Lit (smi 55L)],
             setAllocEndToCurrent
-                (LetPrim(1, LowBuiltin "arr_alloc", [Lit (smi 3L)],
-                    LetHeapLoad(2, W32, Vreg 0, 8L,
-                        Return(Vreg 2)))))
+                (LetPrim(r 1, LowBuiltin "arr_alloc", [Lit (smi 3L)],
+                    LetHeapLoad(r 2, W32, Vreg (r 0), 8L,
+                        Return(Vreg (r 2))))))
     let run = runLow name main
     requireEq name (smi 55L) run.Result
     requireGc name run
@@ -307,15 +308,15 @@ let private testMayGcBuiltinCall () =
 let private testSiblingLabelLiveRoot () =
     let name = "sibling-label-live-root"
     let main =
-        LetJsNewArray(0, [Lit (smi 77L)],
+        LetJsNewArray(r 0, [Lit (smi 77L)],
             MultiLabel [
                 ("entry", [],
                     setAllocEndToCurrent
-                        (LetPrim(1, LowBuiltin "arr_alloc", [Lit (smi 3L)],
+                        (LetPrim(r 1, LowBuiltin "arr_alloc", [Lit (smi 3L)],
                             Goto "join")))
                 ("join", [],
-                    LetHeapLoad(2, W32, Vreg 0, 8L,
-                        Return(Vreg 2)))
+                    LetHeapLoad(r 2, W32, Vreg (r 0), 8L,
+                        Return(Vreg (r 2))))
             ])
     let run = runLow name main
     requireEq name (smi 77L) run.Result
@@ -327,10 +328,10 @@ let private testSiblingLabelLiveRoot () =
 let private branchProgram takeThen =
     let gcAndRead =
         setAllocEndToCurrent
-            (LetJsNewArray(1, [Lit (smi 5L)],
-                LetHeapLoad(2, W32, Vreg 0, 8L,
-                    Return(Vreg 2))))
-    LetJsNewArray(0, [Lit (smi 66L)],
+            (LetJsNewArray(r 1, [Lit (smi 5L)],
+                LetHeapLoad(r 2, W32, Vreg (r 0), 8L,
+                    Return(Vreg (r 2)))))
+    LetJsNewArray(r 0, [Lit (smi 66L)],
         CaseTaggedBool(Lit (if takeThen then Tag.True else Tag.False),
             gcAndRead,
             gcAndRead))
@@ -350,17 +351,17 @@ let private branchDistinctRootProgram takeThen =
         setAllocEndToCurrent
             (LetJsNewArray(dummyV, [Lit (smi 5L)], body))
     let thenRead =
-        forceGc 1
-            (forceGc 2
-                (LetHeapLoad(3, W32, Vreg 0, 8L,
-                    Return(Vreg 3))))
+        forceGc (r 1)
+            (forceGc (r 2)
+                (LetHeapLoad(r 3, W32, Vreg (r 0), 8L,
+                    Return(Vreg (r 3)))))
     let elseRead =
-        forceGc 4
-            (forceGc 5
-                (LetHeapLoad(6, W32, Vreg 10, 8L,
-                    Return(Vreg 6))))
-    LetJsNewArray(0, [Lit (smi 66L)],
-        LetJsNewArray(10, [Lit (smi 77L)],
+        forceGc (r 4)
+            (forceGc (r 5)
+                (LetHeapLoad(r 6, W32, Vreg (r 10), 8L,
+                    Return(Vreg (r 6)))))
+    LetJsNewArray(r 0, [Lit (smi 66L)],
+        LetJsNewArray(r 10, [Lit (smi 77L)],
             CaseTaggedBool(Lit (if takeThen then Tag.True else Tag.False),
                 thenRead,
                 elseRead)))
@@ -378,71 +379,71 @@ let private testBranchSafepointOrderDistinctRoots () =
 let private testBranchSafepointRootAnalysisOrder () =
     let name = "branch-root-analysis-order"
     let thenBranch =
-        LetJsNewArray(1, [Lit (smi 5L)],
-            LetHeapLoad(2, W32, Vreg 0, 8L,
-                Return(Vreg 2)))
+        LetJsNewArray(r 1, [Lit (smi 5L)],
+            LetHeapLoad(r 2, W32, Vreg (r 0), 8L,
+                Return(Vreg (r 2))))
     let elseBranch =
-        LetJsNewArray(11, [Lit (smi 6L)],
-            LetHeapLoad(12, W32, Vreg 10, 8L,
-                Return(Vreg 12)))
+        LetJsNewArray(r 11, [Lit (smi 6L)],
+            LetHeapLoad(r 12, W32, Vreg (r 10), 8L,
+                Return(Vreg (r 12))))
     let main =
-        LetJsNewArray(0, [Lit (smi 66L)],
-            LetJsNewArray(10, [Lit (smi 77L)],
+        LetJsNewArray(r 0, [Lit (smi 66L)],
+            LetJsNewArray(r 10, [Lit (smi 77L)],
                 CaseTaggedBool(Lit Tag.True, thenBranch, elseBranch)))
     requireAllocRootSets name [Set.empty; Set.singleton 0; Set.singleton 0; Set.singleton 10] main
 
 let private testMultiLabelSafepointRootAnalysisOrder () =
     let name = "multilabel-root-analysis-order"
     let main =
-        LetJsNewArray(0, [Lit (smi 66L)],
-            LetJsNewArray(10, [Lit (smi 77L)],
+        LetJsNewArray(r 0, [Lit (smi 66L)],
+            LetJsNewArray(r 10, [Lit (smi 77L)],
                 MultiLabel [
                     ("entry", [],
-                        LetJsNewArray(1, [Lit (smi 5L)],
-                            LetHeapLoad(2, W32, Vreg 0, 8L,
+                        LetJsNewArray(r 1, [Lit (smi 5L)],
+                            LetHeapLoad(r 2, W32, Vreg (r 0), 8L,
                                 Goto "second")))
                     ("second", [],
-                        LetJsNewArray(11, [Lit (smi 6L)],
-                            LetHeapLoad(12, W32, Vreg 10, 8L,
-                                Return(Vreg 12))))
+                        LetJsNewArray(r 11, [Lit (smi 6L)],
+                            LetHeapLoad(r 12, W32, Vreg (r 10), 8L,
+                                Return(Vreg (r 12)))))
                 ]))
     requireAllocRootSets name [Set.empty; Set.singleton 0; Set.ofList [0; 10]; Set.singleton 10] main
 
 let private testAllocPtrPrimitiveSafepointRoots () =
     let name = "alloc-ptr-primitive-safepoint-roots"
     let main =
-        LetJsNewArray(0, [Lit (smi 111L)],
-            LetPrim(1, LowBuiltin "AllocPtr", [],
-                LetHeapLoad(2, W32, Vreg 0, 8L,
-                        Return(Vreg 2))))
+        LetJsNewArray(r 0, [Lit (smi 111L)],
+            LetPrim(r 1, LowBuiltin "AllocPtr", [],
+                LetHeapLoad(r 2, W32, Vreg (r 0), 8L,
+                        Return(Vreg (r 2)))))
     requireAllocRootSets name [Set.empty; Set.singleton 0] main
 
 let private testFSharpAggregatePayloadSafepointRoots () =
     let name = "fsharp-aggregate-payload-safepoint-roots"
     let main =
-        LetJsNewArray(0, [Lit (smi 111L)],
-            LetHeapRecord(1, heapRecord "fsharp_union_new:test:Case:gc=2", [Lit (smi 7L); Vreg 0],
-                Return(Vreg 1)))
+        LetJsNewArray(r 0, [Lit (smi 111L)],
+            LetHeapRecord(r 1, heapRecord "fsharp_union_new:test:Case:gc=2", [Lit (smi 7L); Vreg (r 0)],
+                Return(Vreg (r 1))))
     requireAllocRootSets name [Set.empty; Set.singleton 0] main
 
 let private testInlineBuiltinDoesNotShiftCallSafepointRoots () =
     let name = "inline-builtin-call-root-order"
     let main =
-        LetAtom(0, Lit 0L,
-            LetAtom(1, Lit 8L,
-                LetPrim(2, LowBuiltin "arr_len_smi", [Vreg 0],
-                    LetPrim(3, LowBuiltin "runtime_length", [Vreg 1],
-                        Return(Vreg 3)))))
+        LetAtom(r 0, Lit 0L,
+            LetAtom(r 1, Lit 8L,
+                LetPrim(r 2, LowBuiltin "arr_len_smi", [Vreg (r 0)],
+                    LetPrim(r 3, LowBuiltin "runtime_length", [Vreg (r 1)],
+                        Return(Vreg (r 3))))))
     requireCallRootSets name [Set.singleton 1] main
 
 let private testAllocPtrPrimitiveUsesBitmapFrame () =
     let name = "alloc-ptr-primitive-bitmap-frame"
     let main =
-        LetJsNewArray(0, [Lit (smi 112L)],
+        LetJsNewArray(r 0, [Lit (smi 112L)],
             setAllocEndToCurrent
-                (LetPrim(1, LowBuiltin "AllocPtr", [],
-                    LetHeapLoad(2, W32, Vreg 0, 8L,
-                        Return(Vreg 2)))))
+                (LetPrim(r 1, LowBuiltin "AllocPtr", [],
+                    LetHeapLoad(r 2, W32, Vreg (r 0), 8L,
+                        Return(Vreg (r 2))))))
     let run = runLow name main
     requireEq name (smi 112L) run.Result
     requireGc name run
@@ -454,19 +455,19 @@ let private testDirectCallRootFrame () =
     let name = "direct-call-root-frame"
     let callee =
         { Name = "callee_gc$1"
-          Params = 0
+          Params = ps 0
           ThisParam = false
           EnvParam = false
           DirectCallAbi = true
           Body =
             setAllocEndToCurrent
-                (LetJsNewArray(10, [Lit (smi 5L)],
+                (LetJsNewArray(r 10, [Lit (smi 5L)],
                     Return(Lit (smi 1L)))) }
     let main =
-        LetJsNewArray(0, [Lit (smi 88L)],
-            Call(1, "callee_gc$1", [],
-                LetHeapLoad(2, W32, Vreg 0, 8L,
-                    Return(Vreg 2))))
+        LetJsNewArray(r 0, [Lit (smi 88L)],
+            Call(r 1, "callee_gc$1", [],
+                LetHeapLoad(r 2, W32, Vreg (r 0), 8L,
+                    Return(Vreg (r 2)))))
     let run =
         withEnv "JS_CODEGEN_CALL_ROOT_FRAMES" "" (fun () ->
             withEnv "JS_CODEGEN_LIVE_CALLER_SAVES" "1" (fun () ->
@@ -481,16 +482,16 @@ let private testPureDirectCallSkipsRootFrame () =
     let name = "pure-direct-call-skips-root-frame"
     let callee =
         { Name = "callee_pure$1"
-          Params = 1
+          Params = ps 1
           ThisParam = false
           EnvParam = false
           DirectCallAbi = true
           Body = Return(Lit (smi 7L)) }
     let main =
-        LetJsNewArray(0, [Lit (smi 91L)],
-            Call(1, "callee_pure$1", [Lit (smi 3L)],
-                LetHeapLoad(2, W32, Vreg 0, 8L,
-                    Return(Vreg 2))))
+        LetJsNewArray(r 0, [Lit (smi 91L)],
+            Call(r 1, "callee_pure$1", [Lit (smi 3L)],
+                LetHeapLoad(r 2, W32, Vreg (r 0), 8L,
+                    Return(Vreg (r 2)))))
     let run =
         withEnv "JS_CODEGEN_CALL_ROOT_FRAMES" "" (fun () ->
             runLowProgram name (programWithFunctions [callee] main))
@@ -503,20 +504,20 @@ let private testDirectCallParamRootMask () =
     let name = "direct-call-param-root-mask"
     let callee =
         { Name = "callee_param_gc$1"
-          Params = 2
+          Params = ps 2
           ThisParam = false
           EnvParam = false
           DirectCallAbi = true
           Body =
             setAllocEndToCurrent
-                (LetJsNewArray(10, [Lit (smi 5L)],
-                    LetHeapLoad(2, W32, Vreg 0, 8L,
-                        LetPrim(3, LowOp (IAdd W64), [Vreg 2; Vreg 1],
-                            Return(Vreg 3))))) }
+                (LetJsNewArray(r 10, [Lit (smi 5L)],
+                    LetHeapLoad(r 2, W32, Vreg (r 0), 8L,
+                        LetPrim(r 3, LowOp (IAdd W64), [Vreg (r 2); Vreg (r 1)],
+                            Return(Vreg (r 3)))))) }
     let main =
-        LetJsNewArray(0, [Lit (smi 90L)],
-            Call(1, "callee_param_gc$1", [Vreg 0; Lit 8L],
-                Return(Vreg 1)))
+        LetJsNewArray(r 0, [Lit (smi 90L)],
+            Call(r 1, "callee_param_gc$1", [Vreg (r 0); Lit 8L],
+                Return(Vreg (r 1))))
     let run = runLowProgram name (programWithFunctions [callee] main)
     requireEq name ((smi 90L) + 8L) run.Result
     requireGc name run
@@ -532,19 +533,19 @@ let private testDirectCallRawLoadReturnNotRooted () =
         Marshal.WriteInt64(rawSlot, 16L)
         let callee =
             { Name = "callee_raw_load$1"
-              Params = 0
+              Params = ps 0
               ThisParam = false
               EnvParam = false
               DirectCallAbi = true
               Body =
-                LetLoad(0, W64, Lit (int64 rawSlot),
-                    Return(Vreg 0)) }
+                LetLoad(r 0, W64, Lit (int64 rawSlot),
+                    Return(Vreg (r 0))) }
         let main =
-            Call(1, "callee_raw_load$1", [],
+            Call(r 1, "callee_raw_load$1", [],
                 setAllocEndToCurrent
-                    (LetJsNewArray(2, [Lit (smi 5L)],
-                        LetPrim(3, LowOp (IAdd W64), [Vreg 1; Lit 1L],
-                            Return(Vreg 3)))))
+                    (LetJsNewArray(r 2, [Lit (smi 5L)],
+                        LetPrim(r 3, LowOp (IAdd W64), [Vreg (r 1); Lit 1L],
+                            Return(Vreg (r 3))))))
         let run = runLowProgram name (programWithFunctions [callee] main)
         requireEq name 17L run.Result
         requireGc name run
@@ -558,19 +559,19 @@ let private testCalleeAggregateParamRootBeforeFieldGet () =
     let name = "callee-aggregate-param-root-before-field-get"
     let callee =
         { Name = "callee_field_after_gc$1"
-          Params = 1
+          Params = ps 1
           ThisParam = false
           EnvParam = false
           DirectCallAbi = true
           Body =
             setAllocEndToCurrent
-                (LetJsNewArray(10, [Lit (smi 5L)],
-                    LetPrim(2, LowBuiltin "fsharp_private_immutable_field_get_unchecked", [Vreg 0; Lit 0L],
-                        Return(Vreg 2)))) }
+                (LetJsNewArray(r 10, [Lit (smi 5L)],
+                    LetPrim(r 2, LowBuiltin "fsharp_private_immutable_field_get_unchecked", [Vreg (r 0); Lit 0L],
+                        Return(Vreg (r 2))))) }
     let main =
-        fsharpAgg(0, [Lit (smi 123L)],
-            Call(1, "callee_field_after_gc$1", [Vreg 0],
-                Return(Vreg 1)))
+        fsharpAgg(r 0, [Lit (smi 123L)],
+            Call(r 1, "callee_field_after_gc$1", [Vreg (r 0)],
+                Return(Vreg (r 1))))
     let run = runLowProgram name (programWithFunctions [callee] main)
     requireEq name (smi 123L) run.Result
     requireGc name run
@@ -582,17 +583,17 @@ let private testHeapRefFromAllocPtrRootedAcrossGc () =
     let name = "heap-ref-from-alloc-ptr-rooted"
     let arrayHeader = int64 (0x4204 ||| (1 <<< 16))
     let main =
-        LetAllocPtr(0,
-            LetPrim(1, LowBuiltin "heap_ref_from_abs_ptr", [Vreg 0],
-                LetPtrAdd(2, Vreg 0, Lit 16L,
-                    SetAllocPtr(Vreg 2,
-                        HeapStore(W32, Vreg 1, 0L, Lit arrayHeader,
-                            HeapStore(W32, Vreg 1, 4L, Lit 0L,
-                                HeapStore(W32, Vreg 1, 8L, Lit (smi 44L),
+        LetAllocPtr(r 0,
+            LetPrim(r 1, LowBuiltin "heap_ref_from_abs_ptr", [Vreg (r 0)],
+                LetPtrAdd(r 2, Vreg (r 0), Lit 16L,
+                    SetAllocPtr(Vreg (r 2),
+                        HeapStore(W32, Vreg (r 1), 0L, Lit arrayHeader,
+                            HeapStore(W32, Vreg (r 1), 4L, Lit 0L,
+                                HeapStore(W32, Vreg (r 1), 8L, Lit (smi 44L),
                                     setAllocEndToCurrent
-                                        (LetJsNewArray(3, [Lit (smi 5L)],
-                                            LetHeapLoad(4, W32, Vreg 1, 8L,
-                                                Return(Vreg 4)))))))))))
+                                        (LetJsNewArray(r 3, [Lit (smi 5L)],
+                                            LetHeapLoad(r 4, W32, Vreg (r 1), 8L,
+                                                Return(Vreg (r 4))))))))))))
     let run = runLow name main
     requireEq name (smi 44L) run.Result
     requireGc name run
@@ -612,19 +613,19 @@ let private contextSlotLocalAcrossGc (localWidth: Width) =
     let slotOffset =
         Js.IR.RuntimeContextLayout.RuntimeContextHeapSlotsBase
         + Js.QuoteLang.CoroutineLayout.ContextSlot.protocolArg0 * 8L
-    LetJsNewArray(0, [Lit (smi 5L)],
-        LetPrim(1, LowBuiltin "CtxPtr", [],
-            LetPtrAdd(2, Vreg 1, Lit slotOffset,
-                Store(W64, Vreg 2, Vreg 0,
-                    LetLoad(3, localWidth, Vreg 2,
+    LetJsNewArray(r 0, [Lit (smi 5L)],
+        LetPrim(r 1, LowBuiltin "CtxPtr", [],
+            LetPtrAdd(r 2, Vreg (r 1), Lit slotOffset,
+                Store(W64, Vreg (r 2), Vreg (r 0),
+                    LetLoad(r 3, localWidth, Vreg (r 2),
                         setAllocEndToCurrent
-                            (LetJsNewArray(4, [Lit (smi 6L)],
-                                LetPrim(5, LowBuiltin "CtxPtr", [],
-                                    LetPtrAdd(6, Vreg 5, Lit slotOffset,
-                                        LetLoad(7, W32, Vreg 6,
-                                            Store(W64, Vreg 6, Lit 0L,
-                                                LetPrim(8, LowOp (ISub W64), [Vreg 3; Vreg 7],
-                                                    Return(Vreg 8)))))))))))))
+                            (LetJsNewArray(r 4, [Lit (smi 6L)],
+                                LetPrim(r 5, LowBuiltin "CtxPtr", [],
+                                    LetPtrAdd(r 6, Vreg (r 5), Lit slotOffset,
+                                        LetLoad(r 7, W32, Vreg (r 6),
+                                            Store(W64, Vreg (r 6), Lit 0L,
+                                                LetPrim(r 8, LowOp (ISub W64), [Vreg (r 3); Vreg (r 7)],
+                                                    Return(Vreg (r 8))))))))))))))
 
 let private testContextSlotValueLocalRootedAcrossGc () =
     let name = "context-slot-local-w32-rooted"
@@ -649,14 +650,14 @@ let private testFreshHeapRefStoreSkipsDestinationGuard () =
     let name = "fresh-heap-ref-store-shape"
     let arrayHeader = int64 (0x4204 ||| (1 <<< 16))
     let main =
-        LetAllocPtr(0,
-            LetPrim(1, LowBuiltin "heap_ref_from_abs_ptr", [Vreg 0],
-                LetPtrAdd(2, Vreg 0, Lit 16L,
-                    SetAllocPtr(Vreg 2,
-                        HeapStore(W32, Vreg 1, 0L, Lit arrayHeader,
-                            HeapStore(W32, Vreg 1, 4L, Lit 0L,
-                                HeapStore(W32, Vreg 1, 8L, Lit (smi 44L),
-                                    Return(Vreg 1))))))))
+        LetAllocPtr(r 0,
+            LetPrim(r 1, LowBuiltin "heap_ref_from_abs_ptr", [Vreg (r 0)],
+                LetPtrAdd(r 2, Vreg (r 0), Lit 16L,
+                    SetAllocPtr(Vreg (r 2),
+                        HeapStore(W32, Vreg (r 1), 0L, Lit arrayHeader,
+                            HeapStore(W32, Vreg (r 1), 4L, Lit 0L,
+                                HeapStore(W32, Vreg (r 1), 8L, Lit (smi 44L),
+                                    Return(Vreg (r 1)))))))))
     let code = compileLowProgramBytes (program main)
     let oldHeapStoreTagGuard =
         [| 0x48uy; 0x89uy; 0xC2uy; 0x48uy; 0x83uy; 0xE2uy; 0x07uy |]
@@ -668,10 +669,10 @@ let private testFreshHeapRefStoreSkipsDestinationGuard () =
 let private testSharedGcTrampolineHelperShape () =
     let name = "shared-gc-trampoline-helper"
     let main =
-        LetJsNewArray(0, [Lit (smi 1L)],
-            LetJsNewArray(1, [Vreg 0],
-                LetJsNewArray(2, [Vreg 1],
-                    Return(Vreg 2))))
+        LetJsNewArray(r 0, [Lit (smi 1L)],
+            LetJsNewArray(r 1, [Vreg (r 0)],
+                LetJsNewArray(r 2, [Vreg (r 1)],
+                    Return(Vreg (r 2)))))
     let code, patches, labels = compileLowProgramWithLabels (program main)
     let gcAddr = Js.IR.LowCodeGen.getGcTrampoline()
     require (gcAddr <> 0L) (sprintf "%s: GC trampoline is not initialized" name)
@@ -693,11 +694,11 @@ let private testSharedGcTrampolineHelperShape () =
 let private testCompactBitmapFramePushShape () =
     let name = "compact-bitmap-frame-push-shape"
     let main =
-        LetJsNewArray(0, [Lit (smi 55L)],
+        LetJsNewArray(r 0, [Lit (smi 55L)],
             setAllocEndToCurrent
-                (LetJsNewArray(1, [Lit (smi 7L)],
-                    LetHeapLoad(2, W32, Vreg 0, 8L,
-                        Return(Vreg 2)))))
+                (LetJsNewArray(r 1, [Lit (smi 7L)],
+                    LetHeapLoad(r 2, W32, Vreg (r 0), 8L,
+                        Return(Vreg (r 2))))))
     let code = compileLowProgramBytes (program main)
     let oldSubFrameHeader = [| 0x48uy; 0x83uy; 0xECuy; 0x38uy |]
     let pushRbpThenBitmapSentinel = [| 0x55uy; 0x6Auy; 0xFFuy |]
@@ -712,11 +713,11 @@ let private testCompactBitmapFramePushShape () =
 let private testAllocationSlowPathLiveCallerSaves () =
     let name = "alloc-slowpath-live-caller-saves"
     let main =
-        LetJsNewArray(0, [Lit (smi 55L)],
+        LetJsNewArray(r 0, [Lit (smi 55L)],
             setAllocEndToCurrent
-                (LetJsNewArray(1, [Lit (smi 7L)],
-                    LetHeapLoad(2, W32, Vreg 0, 8L,
-                        Return(Vreg 2)))))
+                (LetJsNewArray(r 1, [Lit (smi 7L)],
+                    LetHeapLoad(r 2, W32, Vreg (r 0), 8L,
+                        Return(Vreg (r 2))))))
     let run =
         withEnv "JS_CODEGEN_LIVE_CALLER_SAVES" "1" (fun () ->
             runLow name main)
@@ -749,15 +750,15 @@ let private testAllocBytesOldSpaceKeepsRegisterRoots () =
     let name = "alloc-bytes-old-space-register-roots"
     let blockBytes = 40L * 1024L * 1024L
     let main =
-        LetJsNewArray(0, [Lit (smi 41L)],
-            LetJsNewArray(1, [Lit (smi 42L)],
-                LetPrim(2, LowBuiltin "AllocBytes", [Lit blockBytes],
-                    LetPrim(3, LowOp (ICmp(W64, Ne)), [Vreg 2; Lit 0L],
-                        CaseRawBool(Vreg 3,
-                            LetHeapLoad(4, W32, Vreg 0, 8L,
-                                LetHeapLoad(5, W32, Vreg 1, 8L,
-                                    LetPrim(6, LowOp (IAdd W64), [Vreg 4; Vreg 5],
-                                        Return(Vreg 6)))),
+        LetJsNewArray(r 0, [Lit (smi 41L)],
+            LetJsNewArray(r 1, [Lit (smi 42L)],
+                LetPrim(r 2, LowBuiltin "AllocBytes", [Lit blockBytes],
+                    LetPrim(r 3, LowOp (ICmp(W64, Ne)), [Vreg (r 2); Lit 0L],
+                        CaseRawBool(Vreg (r 3),
+                            LetHeapLoad(r 4, W32, Vreg (r 0), 8L,
+                                LetHeapLoad(r 5, W32, Vreg (r 1), 8L,
+                                    LetPrim(r 6, LowOp (IAdd W64), [Vreg (r 4); Vreg (r 5)],
+                                        Return(Vreg (r 6))))),
                             Return(Lit (smi -1L)))))))
     let run =
         withEnv "JS_CODEGEN_LIVE_CALLER_SAVES" "1" (fun () ->
@@ -770,8 +771,8 @@ let private testLegacyCopiedRootFrame () =
     let name = "legacy-copied-root-frame"
     let allocated =
         runLow name
-            (LetJsNewArray(0, [Lit (smi 123L)],
-                Return(Vreg 0)))
+            (LetJsNewArray(r 0, [Lit (smi 123L)],
+                Return(Vreg (r 0))))
     let originalRef = allocated.Result
     require ((originalRef &&& 7L) = 0L)
         (sprintf "%s: expected heap ref result, got 0x%X" name originalRef)

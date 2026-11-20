@@ -4,6 +4,7 @@ open Js.IR.LowIR
 open Js.IR.LowIROptimize
 open Js.IR.Types
 open Js.IR.SemanticDomains
+open TestRegs
 
 module L = Js.IR.Linearity
 module Lower = Js.IR.LowerToLowIR
@@ -265,7 +266,7 @@ let private countLetAtomBinding target expr =
     let rec go e =
         match e with
         | LetAtom(v, _, body) ->
-            (if v = target then 1 else 0) + go body
+            (if v.Id = target then 1 else 0) + go body
         | LetPrim(_, _, _, body)
         | LetLoad(_, _, _, body)
         | Store(_, _, _, body)
@@ -367,7 +368,7 @@ let private countCaseOn target expr =
         match e with
         | CaseTaggedBool(Vreg v, thn, els)
         | CaseRawBool(Vreg v, thn, els) ->
-            (if v = target then 1 else 0) + go thn + go els
+            (if v.Id = target then 1 else 0) + go thn + go els
         | CaseTaggedBool(_, thn, els)
         | CaseRawBool(_, thn, els) ->
             go thn + go els
@@ -480,16 +481,16 @@ let private testLowBuiltinRewriteUsesExplicitFSharpReplacementDomain () =
 let private testLowIRRejectsSemanticBuiltinDomainMismatchBeforeNormalization () =
     let body =
         LetPrim(
-            1,
+            r 1,
             LowSemanticBuiltin({ Domain = JavaScriptSemantics; Name = "fsharp_array_len_smi" }),
-            [Vreg 0],
-            Return(Vreg 1))
+            [Vreg (r 0)],
+            Return(Vreg (r 1)))
     let valid =
         LetPrim(
-            1,
+            r 1,
             LowSemanticBuiltin({ Domain = FSharpSemantics; Name = "fsharp_array_len_smi" }),
-            [Vreg 0],
-            Return(Vreg 1))
+            [Vreg (r 0)],
+            Return(Vreg (r 1)))
     let mismatchRejected =
         try
             normalizeSemanticBuiltins body |> ignore
@@ -507,16 +508,16 @@ let private testLowIRRejectsSemanticBuiltinDomainMismatchBeforeNormalization () 
 let private testSemanticDomainValidationDeepValidChain () =
     let mutable expr = Return(Lit 0L)
     for i in 1 .. 30000 do
-        expr <- LetPrim(i, LowSemanticBuiltin({ Domain = FSharpSemantics; Name = "fsharp_array_len_smi" }), [Vreg 0], expr)
+        expr <- LetPrim(r i, LowSemanticBuiltin({ Domain = FSharpSemantics; Name = "fsharp_array_len_smi" }), [Vreg (r 0)], expr)
     expect "semantic domain validation accepts a deep valid LetPrim chain"
         (validateSemanticBuiltinDomains expr |> List.isEmpty)
 
 let private testSemanticDomainValidationDeepInvalidChain () =
     let name = "fsharp_array_len_smi"
     let mutable expr =
-        LetPrim(0, LowSemanticBuiltin({ Domain = JavaScriptSemantics; Name = name }), [Vreg 0], Return(Lit 0L))
+        LetPrim(r 0, LowSemanticBuiltin({ Domain = JavaScriptSemantics; Name = name }), [Vreg (r 0)], Return(Lit 0L))
     for i in 1 .. 30000 do
-        expr <- LetPrim(i, LowSemanticBuiltin({ Domain = FSharpSemantics; Name = name }), [Vreg 0], expr)
+        expr <- LetPrim(r i, LowSemanticBuiltin({ Domain = FSharpSemantics; Name = name }), [Vreg (r 0)], expr)
     let errors = validateSemanticBuiltinDomains expr
     let rejected =
         try
@@ -539,7 +540,7 @@ let private testSemanticDomainValidationTraversalOrder () =
           "fsharp_resize_array_set"
           "fsharp_float_to_string" ]
     let invalid name body =
-        LetPrim(0, LowSemanticBuiltin({ Domain = JavaScriptSemantics; Name = name }), [], body)
+        LetPrim(r 0, LowSemanticBuiltin({ Domain = JavaScriptSemantics; Name = name }), [], body)
     let leaf name = invalid name (Return(Lit 0L))
     let expr =
         invalid names[0]
@@ -580,37 +581,37 @@ let private wholeProgramContract pinnedFunctions pinnedRuntime =
 let private directCallProgram name =
     { Functions =
         [ { Name = name
-            Params = 2
+            Params = ps 2
             ThisParam = false
             EnvParam = false
             DirectCallAbi = true
-            Body = LetPrim(2, LowOp(IAdd W64), [Vreg 0; Vreg 1], Return(Vreg 2)) } ]
-      Main = Call(10, name, [Lit 4L; Lit 5L], Return(Vreg 10)) }
+            Body = LetPrim(r 2, LowOp(IAdd W64), [Vreg (r 0); Vreg (r 1)], Return(Vreg (r 2))) } ]
+      Main = Call(r 10, name, [Lit 4L; Lit 5L], Return(Vreg (r 10))) }
 
 let private simpleEffectDirectCallProgram name =
     { Functions =
         [ { Name = name
-            Params = 1
+            Params = ps 1
             ThisParam = false
             EnvParam = false
             DirectCallAbi = true
             Body =
                 LetPrim(
-                    1,
+                    r 1,
                     LowBuiltin "fsharp_private_field_add_smi_unchecked",
-                    [Vreg 0; Lit 1L; Lit 1L],
+                    [Vreg (r 0); Lit 1L; Lit 1L],
                     Return(Lit 25L)) } ]
-      Main = Call(10, name, [Vreg 0], Return(Vreg 10)) }
+      Main = Call(r 10, name, [Vreg (r 0)], Return(Vreg (r 10))) }
 
 let private allocatingDirectCallProgram name =
     { Functions =
         [ { Name = name
-            Params = 0
+            Params = ps 0
             ThisParam = false
             EnvParam = false
             DirectCallAbi = true
-            Body = LetAllocPtr(1, Return(Vreg 1)) } ]
-      Main = Call(10, name, [], Return(Vreg 10)) }
+            Body = LetAllocPtr(r 1, Return(Vreg (r 1))) } ]
+      Main = Call(r 10, name, [], Return(Vreg (r 10))) }
 
 let private optimizeDirectWithEnv contract program =
     withEnv "JS_LOWIR_OPT_CSE" "0" (fun () ->
@@ -689,10 +690,10 @@ let private testLinearCseUncheckedStringChar () =
 let private testPurePrimitiveCse () =
     let add = LowOp(IAdd W64)
     let body =
-        LetPrim(0, add, [Vreg 10; Vreg 11],
-            LetPrim(1, add, [Vreg 10; Vreg 11],
-                LetPrim(2, LowOp(IMul W64), [Vreg 0; Vreg 1],
-                    Return(Vreg 2))))
+        LetPrim(r 0, add, [Vreg (r 10); Vreg (r 11)],
+            LetPrim(r 1, add, [Vreg (r 10); Vreg (r 11)],
+                LetPrim(r 2, LowOp(IMul W64), [Vreg (r 0); Vreg (r 1)],
+                    Return(Vreg (r 2)))))
 
     let optimized, stats = optimize body
     expect
@@ -702,11 +703,11 @@ let private testPurePrimitiveCse () =
 let private testEffectBoundary () =
     let add = LowOp(IAdd W64)
     let body =
-        LetPrim(0, add, [Vreg 10; Vreg 11],
-            LetPrim(1, LowBuiltin "fsharp_private_field_set_smi", [Lit 3L; Lit 1L; Lit 9L],
-                LetPrim(2, add, [Vreg 10; Vreg 11],
-                    LetPrim(3, LowOp(IMul W64), [Vreg 0; Vreg 2],
-                        Return(Vreg 3)))))
+        LetPrim(r 0, add, [Vreg (r 10); Vreg (r 11)],
+            LetPrim(r 1, LowBuiltin "fsharp_private_field_set_smi", [Lit 3L; Lit 1L; Lit 9L],
+                LetPrim(r 2, add, [Vreg (r 10); Vreg (r 11)],
+                    LetPrim(r 3, LowOp(IMul W64), [Vreg (r 0); Vreg (r 2)],
+                        Return(Vreg (r 3))))))
 
     let optimized, stats = optimize body
     expect
@@ -717,14 +718,14 @@ let private testImmutableFieldAndLengthValueNumbering () =
     let fieldGet = LowBuiltin "fsharp_private_immutable_field_get_unchecked"
     let stringLength = LowBuiltin "fsharp_string_length_unchecked_value"
     let body =
-        LetAtom(30, Vreg 10,
-            LetPrim(0, fieldGet, [Vreg 10; Lit 2L],
-                LetPrim(1, fieldGet, [Vreg 30; Lit 2L],
-                    LetPrim(2, stringLength, [Vreg 20],
-                        LetAtom(31, Vreg 20,
-                            LetPrim(3, stringLength, [Vreg 31],
-                                LetPrim(4, LowOp(IAdd W64), [Vreg 1; Vreg 3],
-                                    Return(Vreg 4))))))))
+        LetAtom(r 30, Vreg (r 10),
+            LetPrim(r 0, fieldGet, [Vreg (r 10); Lit 2L],
+                LetPrim(r 1, fieldGet, [Vreg (r 30); Lit 2L],
+                    LetPrim(r 2, stringLength, [Vreg (r 20)],
+                        LetAtom(r 31, Vreg (r 20),
+                            LetPrim(r 3, stringLength, [Vreg (r 31)],
+                                LetPrim(r 4, LowOp(IAdd W64), [Vreg (r 1); Vreg (r 3)],
+                                    Return(Vreg (r 4)))))))))
 
     let optimized, stats = optimize body
     expect
@@ -737,12 +738,12 @@ let private testImmutableReadValueNumberingStopsAtEffectBoundary () =
     let fieldGet = LowBuiltin "fsharp_private_immutable_field_get_unchecked"
     let stringLength = LowBuiltin "fsharp_string_length_unchecked_value"
     let body =
-        LetPrim(0, fieldGet, [Vreg 10; Lit 2L],
-            LetPrim(1, stringLength, [Vreg 20],
-                LetPrim(2, LowBuiltin "fsharp_private_field_set_smi", [Vreg 11; Lit 1L; Lit 9L],
-                    LetPrim(3, fieldGet, [Vreg 10; Lit 2L],
-                        LetPrim(4, stringLength, [Vreg 20],
-                            Return(Vreg 4))))))
+        LetPrim(r 0, fieldGet, [Vreg (r 10); Lit 2L],
+            LetPrim(r 1, stringLength, [Vreg (r 20)],
+                LetPrim(r 2, LowBuiltin "fsharp_private_field_set_smi", [Vreg (r 11); Lit 1L; Lit 9L],
+                    LetPrim(r 3, fieldGet, [Vreg (r 10); Lit 2L],
+                        LetPrim(r 4, stringLength, [Vreg (r 20)],
+                            Return(Vreg (r 4)))))))
 
     let optimized, stats = optimize body
     expect
@@ -754,28 +755,28 @@ let private testImmutableReadValueNumberingStopsAtEffectBoundary () =
 let private testLiteralLowOpFolding () =
     let folded64Body =
         LetPrim(
-            0,
+            r 0,
             LowOp(IAdd W64),
             [Lit 2L; Lit 3L],
             LetPrim(
-                1,
+                r 1,
                 LowOp(IShl W64),
-                [Vreg 0; Lit 4L],
+                [Vreg (r 0); Lit 4L],
                 LetPrim(
-                    2,
+                    r 2,
                     LowOp(ICmp(W64, Eq)),
-                    [Vreg 1; Lit 80L],
-                    CaseRawBool(Vreg 2, Return(Lit 7L), Return(Lit 9L)))))
+                    [Vreg (r 1); Lit 80L],
+                    CaseRawBool(Vreg (r 2), Return(Lit 7L), Return(Lit 9L)))))
     let folded64, _ =
         optimize folded64Body
     let folded32, _ =
-        optimize (LetPrim(0, LowOp(IMul W32), [Lit 4L; Lit 7L], Return(Vreg 0)))
+        optimize (LetPrim(r 0, LowOp(IMul W32), [Lit 4L; Lit 7L], Return(Vreg (r 0))))
     let signedCmp32, _ =
-        optimize (LetPrim(0, LowOp(ICmp(W32, Gt)), [Lit -1L; Lit 1L], Return(Vreg 0)))
+        optimize (LetPrim(r 0, LowOp(ICmp(W32, Gt)), [Lit -1L; Lit 1L], Return(Vreg (r 0))))
     let unsignedCmp32, _ =
-        optimize (LetPrim(0, LowOp(ICmpU(W32, Gt)), [Lit -1L; Lit 1L], Return(Vreg 0)))
+        optimize (LetPrim(r 0, LowOp(ICmpU(W32, Gt)), [Lit -1L; Lit 1L], Return(Vreg (r 0))))
     let divZero, _ =
-        optimize (LetPrim(0, LowOp(IDiv W64), [Lit 1L; Lit 0L], Return(Vreg 0)))
+        optimize (LetPrim(r 0, LowOp(IDiv W64), [Lit 1L; Lit 0L], Return(Vreg (r 0))))
 
     expect
         "LowIR folds safe literal LowOp chains and keeps trapping literal ops"
@@ -787,7 +788,7 @@ let private testLiteralLowOpFolding () =
 
 let private testLiteralAtomForwardingFoldsBranch () =
     let body =
-        LetAtom(0, Lit Tag.True, CaseTaggedBool(Vreg 0, Return(Lit 7L), Return(Lit 9L)))
+        LetAtom(r 0, Lit Tag.True, CaseTaggedBool(Vreg (r 0), Return(Lit 7L), Return(Lit 9L)))
 
     let optimized, stats = optimize body
     expect
@@ -798,7 +799,7 @@ let private testLiteralAtomForwardingFoldsBranch () =
 
 let private testLiteralAtomForwardingKeepsTaggedJsFalseTruthiness () =
     let body =
-        LetAtom(0, Lit Tag.False, CaseTaggedBool(Vreg 0, Return(Lit 7L), Return(Lit 9L)))
+        LetAtom(r 0, Lit Tag.False, CaseTaggedBool(Vreg (r 0), Return(Lit 7L), Return(Lit 9L)))
 
     let optimized, stats = optimize body
     expect
@@ -809,11 +810,11 @@ let private testLiteralAtomForwardingKeepsTaggedJsFalseTruthiness () =
 
 let private testLiteralAtomForwardingFoldsRawBoolBranchOnlyForCanonicalLiterals () =
     let rawFalse, rawFalseStats =
-        optimize (LetAtom(0, Lit 0L, CaseRawBool(Vreg 0, Return(Lit 7L), Return(Lit 9L))))
+        optimize (LetAtom(r 0, Lit 0L, CaseRawBool(Vreg (r 0), Return(Lit 7L), Return(Lit 9L))))
     let rawTrue, rawTrueStats =
-        optimize (LetAtom(0, Lit 1L, CaseRawBool(Vreg 0, Return(Lit 7L), Return(Lit 9L))))
+        optimize (LetAtom(r 0, Lit 1L, CaseRawBool(Vreg (r 0), Return(Lit 7L), Return(Lit 9L))))
     let nonCanonical, nonCanonicalStats =
-        optimize (LetAtom(0, Lit 4L, CaseRawBool(Vreg 0, Return(Lit 7L), Return(Lit 9L))))
+        optimize (LetAtom(r 0, Lit 4L, CaseRawBool(Vreg (r 0), Return(Lit 7L), Return(Lit 9L))))
 
     expect
         "LowIR raw-bool branch folding is limited to canonical 0/1 literals"
@@ -826,7 +827,7 @@ let private testLiteralAtomForwardingFoldsRawBoolBranchOnlyForCanonicalLiterals 
 
 let private testLiteralAtomForwardingOptOut () =
     let body =
-        LetAtom(0, Lit Tag.True, CaseTaggedBool(Vreg 0, Return(Lit 7L), Return(Lit 9L)))
+        LetAtom(r 0, Lit Tag.True, CaseTaggedBool(Vreg (r 0), Return(Lit 7L), Return(Lit 9L)))
 
     let optimized, stats =
         withEnv "JS_LOWIR_OPT_LITERAL_ATOMS" "0" (fun () ->
@@ -838,7 +839,7 @@ let private testLiteralAtomForwardingOptOut () =
          && countLetAtomBinding 0 optimized = 1)
 
 let private aggregateFieldBody rest =
-    LetHeapRecord(0, heapRecord "fsharp_tuple_new:gc=0",
+    LetHeapRecord(r 0, heapRecord "fsharp_tuple_new:gc=0",
         [Lit 11L; Lit 20L],
         rest)
 
@@ -846,9 +847,9 @@ let private testFSharpAggregateFieldForwarding () =
     let fieldGet = LowBuiltin "fsharp_private_immutable_field_get_unchecked"
     let body =
         aggregateFieldBody (
-            LetPrim(1, fieldGet, [Vreg 0; Lit 1L],
-                LetPrim(2, LowOp(IAdd W64), [Vreg 1; Lit 1L],
-                    Return(Vreg 2))))
+            LetPrim(r 1, fieldGet, [Vreg (r 0); Lit 1L],
+                LetPrim(r 2, LowOp(IAdd W64), [Vreg (r 1); Lit 1L],
+                    Return(Vreg (r 2)))))
 
     let optimized, stats = optimize body
     expect
@@ -861,10 +862,10 @@ let private testFSharpAggregateFieldForwarding () =
 let private testFSharpArrayElementForwardingFromFreshAggregate () =
     let fieldGet = LowBuiltin "fsharp_array_get_index_raw"
     let body =
-        LetHeapRecord(0, heapRecord "fsharp_array_new:gc=0",
+        LetHeapRecord(r 0, heapRecord "fsharp_array_new:gc=0",
             [Lit 11L; Lit 20L],
-            LetPrim(1, fieldGet, [Vreg 0; Lit 1L],
-                Return(Vreg 1)))
+            LetPrim(r 1, fieldGet, [Vreg (r 0); Lit 1L],
+                Return(Vreg (r 1))))
 
     let optimized, stats = optimize body
     expect
@@ -877,10 +878,10 @@ let private testFSharpArrayElementForwardingFromFreshAggregate () =
 let private testFSharpArrayLengthForwardingFromFreshAggregate () =
     let lenGet = LowBuiltin "fsharp_array_len_smi"
     let body =
-        LetHeapRecord(0, heapRecord "fsharp_array_new:gc=0",
+        LetHeapRecord(r 0, heapRecord "fsharp_array_new:gc=0",
             [Lit 11L; Lit 20L],
-            LetPrim(1, lenGet, [Vreg 0],
-                Return(Vreg 1)))
+            LetPrim(r 1, lenGet, [Vreg (r 0)],
+                Return(Vreg (r 1))))
 
     let optimized, stats = optimize body
     expect
@@ -894,10 +895,10 @@ let private testFSharpArrayKnownLengthReadFromFreshAggregate () =
     let fieldGet = LowBuiltin "fsharp_array_get_index_raw"
     let knownLengthGet = LowBuiltin "fsharp_array_get_index_raw_known_length"
     let body =
-        LetHeapRecord(0, heapRecord "fsharp_array_new:gc=0",
+        LetHeapRecord(r 0, heapRecord "fsharp_array_new:gc=0",
             [Lit 11L; Lit 20L],
-            LetPrim(1, fieldGet, [Vreg 0; Vreg 99],
-                Return(Vreg 1)))
+            LetPrim(r 1, fieldGet, [Vreg (r 0); Vreg (r 99)],
+                Return(Vreg (r 1))))
 
     let optimized, stats = optimize body
     expect
@@ -911,12 +912,12 @@ let private testFSharpArrayUncheckedReadFromRangeProof () =
     let fieldGet = LowBuiltin "fsharp_array_get_index_raw"
     let uncheckedGet = LowBuiltin "fsharp_array_get_index_raw_unchecked"
     let body =
-        LetHeapRecord(0, heapRecord "fsharp_array_new:gc=0",
+        LetHeapRecord(r 0, heapRecord "fsharp_array_new:gc=0",
             [Lit 11L; Lit 20L],
-            LetAtom(2, Lit 7L,
-                LetPrim(3, LowOp(IRem W32), [Vreg 2; Lit 2L],
-                    LetPrim(4, fieldGet, [Vreg 0; Vreg 3],
-                        Return(Vreg 4)))))
+            LetAtom(r 2, Lit 7L,
+                LetPrim(r 3, LowOp(IRem W32), [Vreg (r 2); Lit 2L],
+                    LetPrim(r 4, fieldGet, [Vreg (r 0); Vreg (r 3)],
+                        Return(Vreg (r 4))))))
 
     let optimized, stats = optimize body
     expect
@@ -931,12 +932,12 @@ let private testFSharpByteArrayUncheckedReadFromRangeProof () =
     let knownLengthGet = LowBuiltin "fsharp_byte_array_get_u8_known_length"
     let uncheckedGet = LowBuiltin "fsharp_byte_array_get_u8_unchecked"
     let body =
-        LetHeapRecord(0, heapRecord "fsharp_byte_array_new",
+        LetHeapRecord(r 0, heapRecord "fsharp_byte_array_new",
             [Lit 18L; Lit 52L],
-            LetAtom(2, Lit 7L,
-                LetPrim(3, LowOp(IRem W32), [Vreg 2; Lit 2L],
-                    LetPrim(4, fieldGet, [Vreg 0; Vreg 3],
-                        Return(Vreg 4)))))
+            LetAtom(r 2, Lit 7L,
+                LetPrim(r 3, LowOp(IRem W32), [Vreg (r 2); Lit 2L],
+                    LetPrim(r 4, fieldGet, [Vreg (r 0); Vreg (r 3)],
+                        Return(Vreg (r 4))))))
 
     let optimized, stats = optimize body
     expect
@@ -950,12 +951,12 @@ let private testFSharpByteArrayUncheckedReadFromRangeProof () =
 let private testFSharpByteArrayLiteralForwardingNormalizesU8 () =
     let fieldGet = LowBuiltin "fsharp_byte_array_get_u8_raw"
     let body =
-        LetHeapRecord(0, heapRecord "fsharp_byte_array_new",
+        LetHeapRecord(r 0, heapRecord "fsharp_byte_array_new",
             [Lit 18L; Lit 300L; Lit -1L],
-            LetPrim(1, fieldGet, [Vreg 0; Lit 1L],
-                LetPrim(2, fieldGet, [Vreg 0; Lit 2L],
-                    LetPrim(3, LowOp(IAdd W64), [Vreg 1; Vreg 2],
-                        Return(Vreg 3)))))
+            LetPrim(r 1, fieldGet, [Vreg (r 0); Lit 1L],
+                LetPrim(r 2, fieldGet, [Vreg (r 0); Lit 2L],
+                    LetPrim(r 3, LowOp(IAdd W64), [Vreg (r 1); Vreg (r 2)],
+                        Return(Vreg (r 3))))))
 
     let optimized, stats = optimize body
     expect
@@ -970,12 +971,12 @@ let private testFSharpByteArrayBigEndianLaneForwardingFromFreshAggregate () =
     let u16Get = LowBuiltin "fsharp_byte_array_get_u16_be_unchecked"
     let u32Get = LowBuiltin "fsharp_byte_array_get_u32_be_unchecked"
     let body =
-        LetHeapRecord(0, heapRecord "fsharp_byte_array_new",
+        LetHeapRecord(r 0, heapRecord "fsharp_byte_array_new",
             [Lit 0x12L; Lit 0x34L; Lit 0xFEL; Lit 0xDCL; Lit 0x6EL; Lit 0x61L; Lit 0x6DL; Lit 0x65L],
-            LetPrim(1, u16Get, [Vreg 0; Lit 0L],
-                LetPrim(2, u32Get, [Vreg 0; Lit 4L],
-                    LetPrim(3, LowOp(IAdd W64), [Vreg 1; Vreg 2],
-                        Return(Vreg 3)))))
+            LetPrim(r 1, u16Get, [Vreg (r 0); Lit 0L],
+                LetPrim(r 2, u32Get, [Vreg (r 0); Lit 4L],
+                    LetPrim(r 3, LowOp(IAdd W64), [Vreg (r 1); Vreg (r 2)],
+                        Return(Vreg (r 3))))))
 
     let optimized, stats = optimize body
     expect
@@ -987,19 +988,19 @@ let private testFSharpByteArrayBigEndianLaneForwardingFromFreshAggregate () =
          && countFSharpPackedAggregates optimized = 0)
 
 let private byteArrayU16LaneBody rest =
-    LetPrim(1, LowBuiltin "fsharp_byte_array_get_u8_unchecked", [Vreg 0; Vreg 2],
-        LetPrim(3, LowOp(IAnd W64), [Vreg 1; Lit 0xFFFFL],
-            LetPrim(4, LowOp(IShl W16), [Vreg 3; Lit 8L],
-                LetPrim(5, LowOp(IAdd W32), [Vreg 2; Lit 1L],
-                    LetPrim(6, LowBuiltin "fsharp_byte_array_get_u8_unchecked", [Vreg 0; Vreg 5],
-                        LetPrim(7, LowOp(IAnd W64), [Vreg 6; Lit 0xFFFFL],
-                            LetPrim(8, LowOp(IOr W16), [Vreg 4; Vreg 7],
+    LetPrim(r 1, LowBuiltin "fsharp_byte_array_get_u8_unchecked", [Vreg (r 0); Vreg (r 2)],
+        LetPrim(r 3, LowOp(IAnd W64), [Vreg (r 1); Lit 0xFFFFL],
+            LetPrim(r 4, LowOp(IShl W16), [Vreg (r 3); Lit 8L],
+                LetPrim(r 5, LowOp(IAdd W32), [Vreg (r 2); Lit 1L],
+                    LetPrim(r 6, LowBuiltin "fsharp_byte_array_get_u8_unchecked", [Vreg (r 0); Vreg (r 5)],
+                        LetPrim(r 7, LowOp(IAnd W64), [Vreg (r 6); Lit 0xFFFFL],
+                            LetPrim(r 8, LowOp(IOr W16), [Vreg (r 4); Vreg (r 7)],
                                 rest)))))))
 
 let private testFSharpByteArrayU16LaneFold () =
     let u8Get = LowBuiltin "fsharp_byte_array_get_u8_unchecked"
     let u16Get = LowBuiltin "fsharp_byte_array_get_u16_be_unchecked"
-    let optimized, stats = optimize (byteArrayU16LaneBody (Return(Vreg 8)))
+    let optimized, stats = optimize (byteArrayU16LaneBody (Return(Vreg (r 8))))
     expect
         "LowIR folds adjacent unchecked F# byte-array reads into a u16 BE lane read"
         (stats.ByteArrayLaneReadsFolded = 1L
@@ -1013,8 +1014,8 @@ let private testFSharpByteArrayU16LaneFoldKeepsLiveIntermediate () =
     let u16Get = LowBuiltin "fsharp_byte_array_get_u16_be_unchecked"
     let body =
         byteArrayU16LaneBody (
-            LetPrim(9, LowOp(IAdd W64), [Vreg 8; Vreg 6],
-                Return(Vreg 9)))
+            LetPrim(r 9, LowOp(IAdd W64), [Vreg (r 8); Vreg (r 6)],
+                Return(Vreg (r 9))))
     let optimized, stats = optimize body
     expect
         "LowIR does not fold byte-array u16 lanes when a byte temp remains live"
@@ -1028,7 +1029,7 @@ let private testFSharpByteArrayU16LaneFoldOptOut () =
     let u16Get = LowBuiltin "fsharp_byte_array_get_u16_be_unchecked"
     let optimized, stats =
         withEnv "JS_LOWIR_OPT_BYTE_ARRAY_LANES" "0" (fun () ->
-            optimize (byteArrayU16LaneBody (Return(Vreg 8))))
+            optimize (byteArrayU16LaneBody (Return(Vreg (r 8)))))
     expect
         "LowIR byte-array lane folding has an opt-out"
         (stats.ByteArrayLaneReadsFolded = 0L
@@ -1037,23 +1038,23 @@ let private testFSharpByteArrayU16LaneFoldOptOut () =
          && countPrim (LowOp(IOr W16)) optimized = 1)
 
 let private byteArrayU32LaneBodyWithMask mask rest =
-    LetPrim(1, LowBuiltin "fsharp_byte_array_get_u8_unchecked", [Vreg 0; Vreg 2],
-        LetPrim(3, LowOp(IAnd W64), [Vreg 1; Lit mask],
-            LetPrim(4, LowOp(IShl W32), [Vreg 3; Lit 24L],
-                LetPrim(5, LowOp(IAdd W32), [Vreg 2; Lit 1L],
-                    LetPrim(6, LowBuiltin "fsharp_byte_array_get_u8_unchecked", [Vreg 0; Vreg 5],
-                        LetPrim(7, LowOp(IAnd W64), [Vreg 6; Lit mask],
-                            LetPrim(8, LowOp(IShl W32), [Vreg 7; Lit 16L],
-                                LetPrim(9, LowOp(IOr W32), [Vreg 4; Vreg 8],
-                                    LetPrim(10, LowOp(IAdd W32), [Vreg 2; Lit 2L],
-                                        LetPrim(11, LowBuiltin "fsharp_byte_array_get_u8_unchecked", [Vreg 0; Vreg 10],
-                                            LetPrim(12, LowOp(IAnd W64), [Vreg 11; Lit mask],
-                                                LetPrim(13, LowOp(IShl W32), [Vreg 12; Lit 8L],
-                                                    LetPrim(14, LowOp(IOr W32), [Vreg 9; Vreg 13],
-                                                        LetPrim(15, LowOp(IAdd W32), [Vreg 2; Lit 3L],
-                                                            LetPrim(16, LowBuiltin "fsharp_byte_array_get_u8_unchecked", [Vreg 0; Vreg 15],
-                                                                LetPrim(17, LowOp(IAnd W64), [Vreg 16; Lit mask],
-                                                                    LetPrim(18, LowOp(IOr W32), [Vreg 14; Vreg 17],
+    LetPrim(r 1, LowBuiltin "fsharp_byte_array_get_u8_unchecked", [Vreg (r 0); Vreg (r 2)],
+        LetPrim(r 3, LowOp(IAnd W64), [Vreg (r 1); Lit mask],
+            LetPrim(r 4, LowOp(IShl W32), [Vreg (r 3); Lit 24L],
+                LetPrim(r 5, LowOp(IAdd W32), [Vreg (r 2); Lit 1L],
+                    LetPrim(r 6, LowBuiltin "fsharp_byte_array_get_u8_unchecked", [Vreg (r 0); Vreg (r 5)],
+                        LetPrim(r 7, LowOp(IAnd W64), [Vreg (r 6); Lit mask],
+                            LetPrim(r 8, LowOp(IShl W32), [Vreg (r 7); Lit 16L],
+                                LetPrim(r 9, LowOp(IOr W32), [Vreg (r 4); Vreg (r 8)],
+                                    LetPrim(r 10, LowOp(IAdd W32), [Vreg (r 2); Lit 2L],
+                                        LetPrim(r 11, LowBuiltin "fsharp_byte_array_get_u8_unchecked", [Vreg (r 0); Vreg (r 10)],
+                                            LetPrim(r 12, LowOp(IAnd W64), [Vreg (r 11); Lit mask],
+                                                LetPrim(r 13, LowOp(IShl W32), [Vreg (r 12); Lit 8L],
+                                                    LetPrim(r 14, LowOp(IOr W32), [Vreg (r 9); Vreg (r 13)],
+                                                        LetPrim(r 15, LowOp(IAdd W32), [Vreg (r 2); Lit 3L],
+                                                            LetPrim(r 16, LowBuiltin "fsharp_byte_array_get_u8_unchecked", [Vreg (r 0); Vreg (r 15)],
+                                                                LetPrim(r 17, LowOp(IAnd W64), [Vreg (r 16); Lit mask],
+                                                                    LetPrim(r 18, LowOp(IOr W32), [Vreg (r 14); Vreg (r 17)],
                                                                         rest)))))))))))))))))
 
 let private byteArrayU32LaneBody rest =
@@ -1062,7 +1063,7 @@ let private byteArrayU32LaneBody rest =
 let private testFSharpByteArrayU32LaneFold () =
     let u8Get = LowBuiltin "fsharp_byte_array_get_u8_unchecked"
     let u32Get = LowBuiltin "fsharp_byte_array_get_u32_be_unchecked"
-    let optimized, stats = optimize (byteArrayU32LaneBody (Return(Vreg 18)))
+    let optimized, stats = optimize (byteArrayU32LaneBody (Return(Vreg (r 18))))
     expect
         "LowIR folds adjacent unchecked F# byte-array reads into a u32 BE lane read"
         (stats.ByteArrayLaneReadsFolded = 1L
@@ -1074,7 +1075,7 @@ let private testFSharpByteArrayU32LaneFold () =
 let private testFSharpByteArrayU32LaneFoldFullUintMask () =
     let u8Get = LowBuiltin "fsharp_byte_array_get_u8_unchecked"
     let u32Get = LowBuiltin "fsharp_byte_array_get_u32_be_unchecked"
-    let optimized, stats = optimize (byteArrayU32LaneBodyWithMask 0xFFFFFFFFL (Return(Vreg 18)))
+    let optimized, stats = optimize (byteArrayU32LaneBodyWithMask 0xFFFFFFFFL (Return(Vreg (r 18))))
     expect
         "LowIR folds F# uint32 byte-array lane assembly with full unsigned-clean masks"
         (stats.ByteArrayLaneReadsFolded = 1L
@@ -1088,8 +1089,8 @@ let private testFSharpByteArrayU32LaneFoldKeepsLiveIntermediate () =
     let u32Get = LowBuiltin "fsharp_byte_array_get_u32_be_unchecked"
     let body =
         byteArrayU32LaneBody (
-            LetPrim(19, LowOp(IAdd W64), [Vreg 18; Vreg 6],
-                Return(Vreg 19)))
+            LetPrim(r 19, LowOp(IAdd W64), [Vreg (r 18); Vreg (r 6)],
+                Return(Vreg (r 19))))
     let optimized, stats = optimize body
     expect
         "LowIR does not fold byte-array u32 lanes when a byte temp remains live"
@@ -1103,7 +1104,7 @@ let private testFSharpByteArrayU32LaneFoldOptOut () =
     let u32Get = LowBuiltin "fsharp_byte_array_get_u32_be_unchecked"
     let optimized, stats =
         withEnv "JS_LOWIR_OPT_BYTE_ARRAY_LANES" "0" (fun () ->
-            optimize (byteArrayU32LaneBody (Return(Vreg 18))))
+            optimize (byteArrayU32LaneBody (Return(Vreg (r 18)))))
     expect
         "LowIR byte-array u32 lane folding respects the lane-fold opt-out"
         (stats.ByteArrayLaneReadsFolded = 0L
@@ -1112,13 +1113,13 @@ let private testFSharpByteArrayU32LaneFoldOptOut () =
          && countPrim (LowOp(IOr W32)) optimized = 3)
 
 let private byteArrayU16SignCleanBody rest =
-    LetPrim(1, LowBuiltin "fsharp_byte_array_get_u16_be_unchecked", [Vreg 0; Vreg 2],
-        LetPrim(3, LowOp(IShl W64), [Vreg 1; Lit 32L],
-            LetPrim(4, LowOp(IShr W64), [Vreg 3; Lit 32L],
+    LetPrim(r 1, LowBuiltin "fsharp_byte_array_get_u16_be_unchecked", [Vreg (r 0); Vreg (r 2)],
+        LetPrim(r 3, LowOp(IShl W64), [Vreg (r 1); Lit 32L],
+            LetPrim(r 4, LowOp(IShr W64), [Vreg (r 3); Lit 32L],
                 rest)))
 
 let private testSignCleanFoldUsesTypedByteRange () =
-    let optimized, stats = optimize (byteArrayU16SignCleanBody (Return(Vreg 4)))
+    let optimized, stats = optimize (byteArrayU16SignCleanBody (Return(Vreg (r 4))))
     expect
         "LowIR folds non-negative W32 sign-clean after typed byte-array u16 reads"
         (stats.SignCleansFolded = 1L
@@ -1129,8 +1130,8 @@ let private testSignCleanFoldUsesTypedByteRange () =
 let private testSignCleanFoldKeepsLiveShift () =
     let body =
         byteArrayU16SignCleanBody (
-            LetPrim(5, LowOp(IAdd W64), [Vreg 3; Vreg 4],
-                Return(Vreg 5)))
+            LetPrim(r 5, LowOp(IAdd W64), [Vreg (r 3); Vreg (r 4)],
+                Return(Vreg (r 5))))
     let optimized, stats = optimize body
     expect
         "LowIR keeps sign-clean shift when the shifted temp remains live"
@@ -1141,7 +1142,7 @@ let private testSignCleanFoldKeepsLiveShift () =
 let private testSignCleanFoldOptOut () =
     let optimized, stats =
         withEnv "JS_LOWIR_OPT_SIGN_CLEAN" "0" (fun () ->
-            optimize (byteArrayU16SignCleanBody (Return(Vreg 4))))
+            optimize (byteArrayU16SignCleanBody (Return(Vreg (r 4)))))
     expect
         "LowIR sign-clean folding has an opt-out"
         (stats.SignCleansFolded = 0L
@@ -1152,12 +1153,12 @@ let private testFSharpArrayKnownLengthReadTightenedFromRangeProof () =
     let knownLengthGet = LowBuiltin "fsharp_array_get_index_raw_known_length"
     let uncheckedGet = LowBuiltin "fsharp_array_get_index_raw_unchecked"
     let body =
-        LetHeapRecord(0, heapRecord "fsharp_array_new:gc=0",
+        LetHeapRecord(r 0, heapRecord "fsharp_array_new:gc=0",
             [Lit 11L; Lit 20L],
-            LetAtom(2, Lit 7L,
-                LetPrim(3, LowOp(IRem W32), [Vreg 2; Lit 2L],
-                    LetPrim(4, knownLengthGet, [Vreg 0; Vreg 3; Lit 2L],
-                        Return(Vreg 4)))))
+            LetAtom(r 2, Lit 7L,
+                LetPrim(r 3, LowOp(IRem W32), [Vreg (r 2); Lit 2L],
+                    LetPrim(r 4, knownLengthGet, [Vreg (r 0); Vreg (r 3); Lit 2L],
+                        Return(Vreg (r 4))))))
 
     let optimized, stats = optimize body
     expect
@@ -1168,29 +1169,29 @@ let private testFSharpArrayKnownLengthReadTightenedFromRangeProof () =
 
 let private fsharpByteArrayIndexLoopBody fieldGet =
     let init =
-        LetAtom(4, Lit 0L,
-            LetAtom(5, Lit 0L,
+        LetAtom(r 4, Lit 0L,
+            LetAtom(r 5, Lit 0L,
                 Goto "join"))
     let backedge =
-        LetAtom(4, Vreg 11,
-            LetAtom(5, Vreg 12,
+        LetAtom(r 4, Vreg (r 11),
+            LetAtom(r 5, Vreg (r 12),
                 Goto "join"))
     let thenBody =
-        LetPrim(7, LowBuiltin "fsharp_array_len_smi", [Vreg 1],
-            LetPrim(8, LowOp(IShr W64), [Vreg 7; Lit 3L],
-                LetPrim(9, LowOp(IRem W32), [Vreg 5; Vreg 8],
-                    LetPrim(10, fieldGet, [Vreg 1; Vreg 9],
-                        LetPrim(11, LowOp(IAdd W64), [Vreg 4; Vreg 10],
-                            LetPrim(12, LowOp(IAdd W32), [Vreg 5; Lit 1L],
+        LetPrim(r 7, LowBuiltin "fsharp_array_len_smi", [Vreg (r 1)],
+            LetPrim(r 8, LowOp(IShr W64), [Vreg (r 7); Lit 3L],
+                LetPrim(r 9, LowOp(IRem W32), [Vreg (r 5); Vreg (r 8)],
+                    LetPrim(r 10, fieldGet, [Vreg (r 1); Vreg (r 9)],
+                        LetPrim(r 11, LowOp(IAdd W64), [Vreg (r 4); Vreg (r 10)],
+                            LetPrim(r 12, LowOp(IAdd W32), [Vreg (r 5); Lit 1L],
                                 backedge))))))
     let joinBody =
-        LetPrim(6, LowOp(ICmp(W32, Lt)), [Vreg 5; Vreg 0],
-            CaseRawBool(Vreg 6, thenBody, Return(Vreg 4)))
-    LetHeapRecord(1, heapRecord "fsharp_array_new:gc=0",
+        LetPrim(r 6, LowOp(ICmp(W32, Lt)), [Vreg (r 5); Vreg (r 0)],
+            CaseRawBool(Vreg (r 6), thenBody, Return(Vreg (r 4))))
+    LetHeapRecord(r 1, heapRecord "fsharp_array_new:gc=0",
         [Lit 18L; Lit 52L; Lit 254L; Lit 220L; Lit 110L; Lit 97L; Lit 109L; Lit 101L],
         MultiLabel [
             "__body", [], init
-            "join", [4; 5], joinBody
+            "join", rs [4; 5], joinBody
         ])
 
 let private testFSharpArrayUncheckedReadFromInductionRangeProof () =
@@ -1215,12 +1216,12 @@ let private testFSharpArrayUncheckedReadFromFunctionInductionRangeProof () =
     let program =
         { Functions =
             [ { Name = "byteLoop"
-                Params = 1
+                Params = ps 1
                 ThisParam = false
                 EnvParam = false
                 DirectCallAbi = true
                 Body = fsharpByteArrayIndexLoopBody fieldGet } ]
-          Main = Call(10, "byteLoop", [Lit 100L], Return(Vreg 10)) }
+          Main = Call(r 10, "byteLoop", [Lit 100L], Return(Vreg (r 10))) }
 
     let optimized, stats =
         withEnv "JS_LOWIR_OPT_CSE" "1" (fun () ->
@@ -1239,34 +1240,34 @@ let private testFSharpArrayUncheckedReadFromSignExtendedInductionRangeProof () =
     let knownLengthGet = LowBuiltin "fsharp_array_get_index_raw_known_length"
     let uncheckedGet = LowBuiltin "fsharp_array_get_index_raw_unchecked"
     let init =
-        LetAtom(4, Lit 0L,
-            LetAtom(5, Lit 0L,
+        LetAtom(r 4, Lit 0L,
+            LetAtom(r 5, Lit 0L,
                 Goto "join"))
     let backedge =
-        LetAtom(4, Vreg 15,
-            LetAtom(5, Vreg 16,
+        LetAtom(r 4, Vreg (r 15),
+            LetAtom(r 5, Vreg (r 16),
                 Goto "join"))
     let thenBody =
-        LetPrim(7, LowOp(IRem W32), [Vreg 5; Lit 8L],
-            LetPrim(8, fieldGet, [Vreg 1; Vreg 7],
-                LetPrim(9, LowOp(IAdd W64), [Vreg 4; Vreg 8],
-                    LetPrim(10, LowOp(IShl W64), [Vreg 5; Lit 32L],
-                        LetPrim(11, LowOp(IShr W64), [Vreg 10; Lit 32L],
-                            LetPrim(12, LowOp(IShl W64), [Vreg 11; Lit 32L],
-                                LetPrim(13, LowOp(IShr W64), [Vreg 12; Lit 32L],
-                                    LetPrim(14, LowOp(IMul W64), [Vreg 13; Lit 3L],
-                                        LetPrim(15, LowOp(IAdd W64), [Vreg 9; Vreg 14],
-                                            LetPrim(16, LowOp(IAdd W32), [Vreg 5; Lit 1L],
+        LetPrim(r 7, LowOp(IRem W32), [Vreg (r 5); Lit 8L],
+            LetPrim(r 8, fieldGet, [Vreg (r 1); Vreg (r 7)],
+                LetPrim(r 9, LowOp(IAdd W64), [Vreg (r 4); Vreg (r 8)],
+                    LetPrim(r 10, LowOp(IShl W64), [Vreg (r 5); Lit 32L],
+                        LetPrim(r 11, LowOp(IShr W64), [Vreg (r 10); Lit 32L],
+                            LetPrim(r 12, LowOp(IShl W64), [Vreg (r 11); Lit 32L],
+                                LetPrim(r 13, LowOp(IShr W64), [Vreg (r 12); Lit 32L],
+                                    LetPrim(r 14, LowOp(IMul W64), [Vreg (r 13); Lit 3L],
+                                        LetPrim(r 15, LowOp(IAdd W64), [Vreg (r 9); Vreg (r 14)],
+                                            LetPrim(r 16, LowOp(IAdd W32), [Vreg (r 5); Lit 1L],
                                                 backedge))))))))))
     let joinBody =
-        LetPrim(6, LowOp(ICmp(W32, Lt)), [Vreg 5; Vreg 0],
-            CaseRawBool(Vreg 6, thenBody, Return(Vreg 4)))
+        LetPrim(r 6, LowOp(ICmp(W32, Lt)), [Vreg (r 5); Vreg (r 0)],
+            CaseRawBool(Vreg (r 6), thenBody, Return(Vreg (r 4))))
     let body =
-        LetHeapRecord(1, heapRecord "fsharp_array_new:gc=0",
+        LetHeapRecord(r 1, heapRecord "fsharp_array_new:gc=0",
             [Lit 18L; Lit 52L; Lit 254L; Lit 220L; Lit 110L; Lit 97L; Lit 109L; Lit 101L],
             MultiLabel [
                 "__body", [], init
-                "join", [4; 5], joinBody
+                "join", rs [4; 5], joinBody
             ])
 
     let optimized, stats = optimize body
@@ -1283,25 +1284,25 @@ let private testFSharpArrayUncheckedReadFromSignExtendedInductionRangeProof () =
 
 let private testSignedPowerOfTwoRemainderUsesMaskAfterInductionRangeProof () =
     let init =
-        LetAtom(4, Lit 0L,
-            LetAtom(5, Lit 0L,
+        LetAtom(r 4, Lit 0L,
+            LetAtom(r 5, Lit 0L,
                 Goto "join"))
     let backedge =
-        LetAtom(4, Vreg 8,
-            LetAtom(5, Vreg 9,
+        LetAtom(r 4, Vreg (r 8),
+            LetAtom(r 5, Vreg (r 9),
                 Goto "join"))
     let thenBody =
-        LetPrim(7, LowOp(IRem W32), [Vreg 5; Lit 8L],
-            LetPrim(8, LowOp(IAdd W64), [Vreg 4; Vreg 7],
-                LetPrim(9, LowOp(IAdd W32), [Vreg 5; Lit 1L],
+        LetPrim(r 7, LowOp(IRem W32), [Vreg (r 5); Lit 8L],
+            LetPrim(r 8, LowOp(IAdd W64), [Vreg (r 4); Vreg (r 7)],
+                LetPrim(r 9, LowOp(IAdd W32), [Vreg (r 5); Lit 1L],
                     backedge)))
     let joinBody =
-        LetPrim(6, LowOp(ICmp(W32, Lt)), [Vreg 5; Vreg 0],
-            CaseRawBool(Vreg 6, thenBody, Return(Vreg 4)))
+        LetPrim(r 6, LowOp(ICmp(W32, Lt)), [Vreg (r 5); Vreg (r 0)],
+            CaseRawBool(Vreg (r 6), thenBody, Return(Vreg (r 4))))
     let body =
         MultiLabel [
             "__body", [], init
-            "join", [4; 5], joinBody
+            "join", rs [4; 5], joinBody
         ]
 
     let optimized, _ = optimize body
@@ -1313,10 +1314,10 @@ let private testSignedPowerOfTwoRemainderUsesMaskAfterInductionRangeProof () =
 let private testRootBearingDeadFSharpAggregateIsKept () =
     let fieldGet = LowBuiltin "fsharp_private_immutable_field_get_unchecked"
     let body =
-        LetHeapRecord(0, heapRecord "fsharp_union_new:__FSharpOption:Some:gc=2",
-            [Lit 9L; Vreg 20],
-            LetPrim(1, fieldGet, [Vreg 0; Lit 1L],
-                Return(Vreg 1)))
+        LetHeapRecord(r 0, heapRecord "fsharp_union_new:__FSharpOption:Some:gc=2",
+            [Lit 9L; Vreg (r 20)],
+            LetPrim(r 1, fieldGet, [Vreg (r 0); Lit 1L],
+                Return(Vreg (r 1))))
 
     let optimized, stats = optimize body
     expect
@@ -1329,10 +1330,10 @@ let private testRootBearingDeadFSharpAggregateIsKept () =
 let private testRootBearingFSharpArrayElementForwardingKeepsAggregate () =
     let fieldGet = LowBuiltin "fsharp_array_get_index"
     let body =
-        LetHeapRecord(0, heapRecord "fsharp_array_new:gc=1",
-            [Vreg 20],
-            LetPrim(1, fieldGet, [Vreg 0; Lit 0L],
-                Return(Vreg 1)))
+        LetHeapRecord(r 0, heapRecord "fsharp_array_new:gc=1",
+            [Vreg (r 20)],
+            LetPrim(r 1, fieldGet, [Vreg (r 0); Lit 0L],
+                Return(Vreg (r 1))))
 
     let optimized, stats = optimize body
     expect
@@ -1346,9 +1347,9 @@ let private testFSharpAggregateFieldForwardingClearsAcrossCall () =
     let fieldGet = LowBuiltin "fsharp_private_immutable_field_get_unchecked"
     let body =
         aggregateFieldBody (
-            Call(9, "effectful", [Lit 1L],
-                LetPrim(1, fieldGet, [Vreg 0; Lit 1L],
-                    Return(Vreg 1))))
+            Call(r 9, "effectful", [Lit 1L],
+                LetPrim(r 1, fieldGet, [Vreg (r 0); Lit 1L],
+                    Return(Vreg (r 1)))))
 
     let optimized, stats = optimize body
     expect
@@ -1362,8 +1363,8 @@ let private testFSharpAggregateFieldForwardingOptOut () =
     let fieldGet = LowBuiltin "fsharp_private_immutable_field_get_unchecked"
     let body =
         aggregateFieldBody (
-            LetPrim(1, fieldGet, [Vreg 0; Lit 1L],
-                Return(Vreg 1)))
+            LetPrim(r 1, fieldGet, [Vreg (r 0); Lit 1L],
+                Return(Vreg (r 1))))
 
     let optimized, stats =
         withEnv "JS_LOWIR_OPT_FSHARP_AGG_FIELD_FORWARD" "0" (fun () ->
@@ -1377,12 +1378,12 @@ let private testFSharpAggregateFieldForwardingOptOut () =
          && countFSharpPackedAggregates optimized = 1)
 
 let private smiFieldUpdateBody rest =
-    LetPrim(0, LowBuiltin "fsharp_private_field_get_smi_unchecked", [Vreg 10; Lit 1L],
-        LetPrim(1, LowOp(IShr W64), [Vreg 0; Lit 3L],
-            LetPrim(2, LowOp(IAdd W64), [Vreg 1; Lit 1L],
-                LetPrim(3, LowOp(IShl W64), [Vreg 2; Lit 3L],
-                    LetPrim(4, LowOp(IOr W64), [Vreg 3; Lit 1L],
-                        LetPrim(5, LowBuiltin "fsharp_private_field_set_smi_unchecked", [Vreg 10; Lit 1L; Vreg 4],
+    LetPrim(r 0, LowBuiltin "fsharp_private_field_get_smi_unchecked", [Vreg (r 10); Lit 1L],
+        LetPrim(r 1, LowOp(IShr W64), [Vreg (r 0); Lit 3L],
+            LetPrim(r 2, LowOp(IAdd W64), [Vreg (r 1); Lit 1L],
+                LetPrim(r 3, LowOp(IShl W64), [Vreg (r 2); Lit 3L],
+                    LetPrim(r 4, LowOp(IOr W64), [Vreg (r 3); Lit 1L],
+                        LetPrim(r 5, LowBuiltin "fsharp_private_field_set_smi_unchecked", [Vreg (r 10); Lit 1L; Vreg (r 4)],
                             rest))))))
 
 let private testSmiFieldUpdateFold () =
@@ -1396,7 +1397,7 @@ let private testSmiFieldUpdateFold () =
          && countPrim (LowBuiltin "fsharp_private_field_set_smi_unchecked") optimized = 0)
 
 let private testSmiFieldUpdateFoldKeepsLiveIntermediate () =
-    let optimized, stats = optimize (smiFieldUpdateBody (Return(Vreg 1)))
+    let optimized, stats = optimize (smiFieldUpdateBody (Return(Vreg (r 1))))
     expect
         "LowIR does not fold SMI field update when raw intermediate is live"
         (stats.SmiFieldUpdatesFolded = 0L
@@ -1414,16 +1415,16 @@ let private testSmiFieldUpdateFoldOptOut () =
          && countPrim (LowBuiltin "fsharp_private_field_set_smi_unchecked") optimized = 1)
 
 let private smiRepackBody rest =
-    LetPrim(0, LowBuiltin "fsharp_private_immutable_field_get_smi", [Vreg 10; Lit 3L],
-        LetPrim(1, LowOp(IShr W64), [Vreg 0; Lit 3L],
-            LetPrim(2, LowOp(IShl W64), [Vreg 1; Lit 32L],
-                LetPrim(3, LowOp(IShr W64), [Vreg 2; Lit 32L],
-                    LetPrim(4, LowOp(IShl W64), [Vreg 3; Lit 3L],
-                        LetPrim(5, LowOp(IOr W64), [Vreg 4; Lit 1L],
+    LetPrim(r 0, LowBuiltin "fsharp_private_immutable_field_get_smi", [Vreg (r 10); Lit 3L],
+        LetPrim(r 1, LowOp(IShr W64), [Vreg (r 0); Lit 3L],
+            LetPrim(r 2, LowOp(IShl W64), [Vreg (r 1); Lit 32L],
+                LetPrim(r 3, LowOp(IShr W64), [Vreg (r 2); Lit 32L],
+                    LetPrim(r 4, LowOp(IShl W64), [Vreg (r 3); Lit 3L],
+                        LetPrim(r 5, LowOp(IOr W64), [Vreg (r 4); Lit 1L],
                             rest))))))
 
 let private testSmiRepackFold () =
-    let optimized, stats = optimize (smiRepackBody (Return(Vreg 5)))
+    let optimized, stats = optimize (smiRepackBody (Return(Vreg (r 5))))
     expect
         "LowIR folds SMI untag/sign-clean/retag back to the tagged source"
         (stats.SmiRepacksFolded = 1L
@@ -1433,7 +1434,7 @@ let private testSmiRepackFold () =
          && countPrim (LowOp(IOr W64)) optimized = 0)
 
 let private testSmiRepackFoldKeepsLiveIntermediate () =
-    let optimized, stats = optimize (smiRepackBody (Return(Vreg 1)))
+    let optimized, stats = optimize (smiRepackBody (Return(Vreg (r 1))))
     expect
         "LowIR does not fold SMI repack when the raw intermediate is live"
         (stats.SmiRepacksFolded = 0L
@@ -1442,7 +1443,7 @@ let private testSmiRepackFoldKeepsLiveIntermediate () =
 let private testSmiRepackFoldOptOut () =
     let optimized, stats =
         withEnv "JS_LOWIR_OPT_SMI_REPACK" "0" (fun () ->
-            optimize (smiRepackBody (Return(Vreg 5))))
+            optimize (smiRepackBody (Return(Vreg (r 5)))))
     expect
         "LowIR SMI repack folding has an opt-out"
         (stats.SmiRepacksFolded = 0L
@@ -1506,9 +1507,9 @@ let private testJumpOnlyCatchLabelIsPinned () =
 let private testConstantLabelParamSpecialized () =
     let body =
         MultiLabel [
-            ("entry", [], LetAtom(10, Lit Tag.True, Goto "join"))
-            ("other", [], LetAtom(10, Lit Tag.True, Goto "join"))
-            ("join", [10], CaseTaggedBool(Vreg 10, Return(Lit 7L), Return(Lit 9L)))
+            ("entry", [], LetAtom(r 10, Lit Tag.True, Goto "join"))
+            ("other", [], LetAtom(r 10, Lit Tag.True, Goto "join"))
+            ("join", rs [10], CaseTaggedBool(Vreg (r 10), Return(Lit 7L), Return(Lit 9L)))
         ]
 
     let optimized, stats = optimize body
@@ -1527,15 +1528,15 @@ let private testConstantLabelParamSpecialized () =
 let private testGotoArgsLoweringPreservesParallelCopy () =
     let body =
         MultiLabel [
-            ("entry", [], GotoArgs("join", [Vreg 2; Vreg 1]))
-            ("join", [1; 2], Return(Vreg 1))
+            ("entry", [], GotoArgs("join", [Vreg (r 2); Vreg (r 1)]))
+            ("join", rs [1; 2], Return(Vreg (r 1)))
         ]
 
     let lowered = lowerGotoArgsToAssignments body
     let preservesSwap =
         match tryFindMultiLabelBlock "entry" lowered with
-        | Some(_, [], LetAtom(3, Vreg 2, LetAtom(4, Vreg 1, LetAtom(1, Vreg 3, LetAtom(2, Vreg 4, Goto "join"))))) ->
-            true
+        | Some(_, [], LetAtom(a, Vreg b, LetAtom(c, Vreg d, LetAtom(e, Vreg f, LetAtom(g, Vreg h, Goto "join"))))) ->
+            a.Id = 3 && b.Id = 2 && c.Id = 4 && d.Id = 1 && e.Id = 1 && f.Id = 3 && g.Id = 2 && h.Id = 4
         | _ ->
             false
 
@@ -1547,7 +1548,7 @@ let private testGotoArgsLoweringRejectsOutOfScopeNestedLabel () =
     let body =
         MultiLabel [
             ("outer", [], MultiLabel [
-                ("inner", [1], Return(Vreg 1))
+                ("inner", rs [1], Return(Vreg (r 1)))
             ])
             ("bad", [], GotoArgs("inner", [Lit 7L]))
         ]
@@ -1566,18 +1567,18 @@ let private testGotoArgsLoweringRejectsOutOfScopeNestedLabel () =
 let private testPrunedMultiLabelParamsDropGotoArgs () =
     let body =
         MultiLabel [
-            ("entry", [], GotoArgs("join", [Vreg 20; Vreg 21]))
-            ("join", [10; 11], Return(Vreg 10))
+            ("entry", [], GotoArgs("join", [Vreg (r 20); Vreg (r 21)]))
+            ("join", rs [10; 11], Return(Vreg (r 10)))
         ]
 
     let optimized, stats = optimize body
     let entryDropsDeadArg =
         match tryFindMultiLabelBlock "entry" optimized with
-        | Some(_, [], GotoArgs("join", [Vreg 20])) -> true
+        | Some(_, [], GotoArgs("join", [Vreg v])) -> v = r 20
         | _ -> false
     let joinDropsDeadParam =
         match tryFindMultiLabelBlock "join" optimized with
-        | Some(_, [10], Return(Vreg 10)) -> true
+        | Some(_, [p], Return(Vreg v)) -> p = r 10 && v = r 10
         | _ -> false
     let desugarsAfterPrune =
         try
@@ -1596,16 +1597,16 @@ let private testPrunedMultiLabelParamsDropGotoArgs () =
 let private testConstantLabelParamKeepsMixedIncomingValues () =
     let body =
         MultiLabel [
-            ("entry", [], LetAtom(10, Lit Tag.True, Goto "join"))
-            ("other", [], LetAtom(10, Lit Tag.False, Goto "join"))
-            ("join", [10], CaseTaggedBool(Vreg 10, Return(Lit 7L), Return(Lit 9L)))
+            ("entry", [], LetAtom(r 10, Lit Tag.True, Goto "join"))
+            ("other", [], LetAtom(r 10, Lit Tag.False, Goto "join"))
+            ("join", rs [10], CaseTaggedBool(Vreg (r 10), Return(Lit 7L), Return(Lit 9L)))
         ]
 
     let optimized, stats =
         withEnv "JS_LOWIR_OPT_BOOL_LABEL_PARAMS" "0" (fun () -> optimize body)
     let joinStillHasParam =
         match tryFindMultiLabelBlock "join" optimized with
-        | Some(_, pars, CaseTaggedBool(Vreg 10, _, _)) -> pars = [10]
+        | Some(_, pars, CaseTaggedBool(Vreg v, _, _)) -> v = r 10 && pars = rs [10]
         | _ -> false
 
     expect
@@ -1619,9 +1620,9 @@ let private testBoolLabelParamSplitCompareSelector () =
     let body =
         MultiLabel [
             ("entry", [],
-             LetPrim(1, cmp, [Vreg 20; Vreg 21],
-                LetAtom(10, Vreg 1, Goto "join")))
-            ("join", [10], CaseRawBool(Vreg 10, Return(Lit 7L), Return(Lit 9L)))
+             LetPrim(r 1, cmp, [Vreg (r 20); Vreg (r 21)],
+                LetAtom(r 10, Vreg (r 1), Goto "join")))
+            ("join", rs [10], CaseRawBool(Vreg (r 10), Return(Lit 7L), Return(Lit 9L)))
         ]
 
     let optimized, stats = optimize body
@@ -1644,8 +1645,8 @@ let private testBoolLabelParamSplitRewritesGotoArgsAfterPrim () =
     let body =
         MultiLabel [
             ("entry", [],
-             LetPrim(1, cmp, [Vreg 20; Lit 0L], GotoArgs("join", [Vreg 1])))
-            ("join", [10], CaseRawBool(Vreg 10, Return(Lit 7L), Return(Lit 9L)))
+             LetPrim(r 1, cmp, [Vreg (r 20); Lit 0L], GotoArgs("join", [Vreg (r 1)])))
+            ("join", rs [10], CaseRawBool(Vreg (r 10), Return(Lit 7L), Return(Lit 9L)))
         ]
 
     let optimized, stats = optimize body
@@ -1671,9 +1672,9 @@ let private testBoolLabelParamSplitRewritesGotoArgsAfterPrim () =
 let private testBoolLabelParamSplitMixedLiterals () =
     let body =
         MultiLabel [
-            ("entry", [], LetAtom(10, Lit Tag.True, Goto "join"))
-            ("other", [], LetAtom(10, Lit Tag.False, Goto "join"))
-            ("join", [10], CaseTaggedBool(Vreg 10, Return(Lit 7L), Return(Lit 9L)))
+            ("entry", [], LetAtom(r 10, Lit Tag.True, Goto "join"))
+            ("other", [], LetAtom(r 10, Lit Tag.False, Goto "join"))
+            ("join", rs [10], CaseTaggedBool(Vreg (r 10), Return(Lit 7L), Return(Lit 9L)))
         ]
 
     let optimized, stats = optimize body
@@ -1690,9 +1691,9 @@ let private testBoolLabelParamSplitMixedLiterals () =
 let private testBoolLabelParamSplitKeepsTaggedJsFalseTruthiness () =
     let body =
         MultiLabel [
-            ("entry", [], LetAtom(10, Lit Tag.False, Goto "join"))
-            ("other", [], LetAtom(10, Lit Tag.True, Goto "join"))
-            ("join", [10], CaseTaggedBool(Vreg 10, Return(Lit 7L), Return(Lit 9L)))
+            ("entry", [], LetAtom(r 10, Lit Tag.False, Goto "join"))
+            ("other", [], LetAtom(r 10, Lit Tag.True, Goto "join"))
+            ("join", rs [10], CaseTaggedBool(Vreg (r 10), Return(Lit 7L), Return(Lit 9L)))
         ]
 
     let optimized, stats = optimize body
@@ -1719,14 +1720,14 @@ let private testBoolLabelParamPreservesProtectedCatchLabel () =
         PushCatch(
             "handler",
             MultiLabel [
-                ("entry", [], LetAtom(10, Lit Tag.True, Goto "handler"))
-                ("handler", [10], CaseTaggedBool(Vreg 10, Return(Lit 7L), Return(Lit 9L)))
+                ("entry", [], LetAtom(r 10, Lit Tag.True, Goto "handler"))
+                ("handler", rs [10], CaseTaggedBool(Vreg (r 10), Return(Lit 7L), Return(Lit 9L)))
             ])
 
     let optimized, stats = optimize body
     let handlerStillHasParam =
         match tryFindMultiLabelBlock "handler" optimized with
-        | Some(_, pars, CaseTaggedBool(Vreg 10, _, _)) -> pars = [10]
+        | Some(_, pars, CaseTaggedBool(Vreg v, _, _)) -> v = r 10 && pars = rs [10]
         | _ -> false
 
     expect
@@ -1740,14 +1741,14 @@ let private testConstantLabelParamPreservesProtectedCatchLabel () =
         PushCatch(
             "handler",
             MultiLabel [
-                ("entry", [], LetAtom(10, Lit 1L, Goto "handler"))
-                ("handler", [10], Return(Vreg 10))
+                ("entry", [], LetAtom(r 10, Lit 1L, Goto "handler"))
+                ("handler", rs [10], Return(Vreg (r 10)))
             ])
 
     let optimized, stats = optimize body
     let handlerStillHasParam =
         match tryFindMultiLabelBlock "handler" optimized with
-        | Some(_, pars, Return(Vreg 10)) -> pars = [10]
+        | Some(_, pars, Return(Vreg v)) -> v = r 10 && pars = rs [10]
         | _ -> false
 
     expect
@@ -1760,11 +1761,11 @@ let private testCompareBranchExposedThroughEntryMultiLabel () =
     let cmp = LowOp(ICmp(W64, Eq))
     let body =
         LetPrim(
-            2,
+            r 2,
             cmp,
-            [Vreg 0; Lit 7L],
+            [Vreg (r 0); Lit 7L],
             MultiLabel [
-                ("entry", [], CaseRawBool(Vreg 2, Return(Lit 1L), Return(Lit 0L)))
+                ("entry", [], CaseRawBool(Vreg (r 2), Return(Lit 1L), Return(Lit 0L)))
                 ("done", [], Return(Lit 9L))
             ])
 
@@ -1774,8 +1775,8 @@ let private testCompareBranchExposedThroughEntryMultiLabel () =
 
     let exposedShape =
         match optimized with
-        | MultiLabel(("entry", [], LetPrim(2, prim, args, CaseRawBool(Vreg 2, Return(Lit 1L), Return(Lit 0L)))) :: _) ->
-            prim = cmp && args = [Vreg 0; Lit 7L]
+        | MultiLabel(("entry", [], LetPrim(a, prim, args, CaseRawBool(Vreg b, Return(Lit 1L), Return(Lit 0L)))) :: _) ->
+            a = r 2 && b = r 2 && prim = cmp && args = [Vreg (r 0); Lit 7L]
         | _ ->
             false
 
@@ -1787,11 +1788,11 @@ let private testReferencedEntryCompareBranchNotExposed () =
     let cmp = LowOp(ICmp(W64, Eq))
     let body =
         LetPrim(
-            2,
+            r 2,
             cmp,
-            [Vreg 0; Lit 7L],
+            [Vreg (r 0); Lit 7L],
             MultiLabel [
-                ("entry", [], CaseRawBool(Vreg 2, Return(Lit 1L), Return(Lit 0L)))
+                ("entry", [], CaseRawBool(Vreg (r 2), Return(Lit 1L), Return(Lit 0L)))
                 ("ref", [], Throw("entry", Lit 0L))
             ])
 
@@ -1801,8 +1802,8 @@ let private testReferencedEntryCompareBranchNotExposed () =
 
     let keptOuterCompare =
         match optimized with
-        | LetPrim(2, prim, args, MultiLabel _) ->
-            prim = cmp && args = [Vreg 0; Lit 7L]
+        | LetPrim(a, prim, args, MultiLabel _) ->
+            a = r 2 && prim = cmp && args = [Vreg (r 0); Lit 7L]
         | _ ->
             false
 
@@ -1814,13 +1815,13 @@ let private testCompareBranchSubstitutesDominatedConditionUses () =
     let cmp = LowOp(ICmp(W64, Eq))
     let body =
         LetPrim(
-            2,
+            r 2,
             cmp,
-            [Vreg 0; Lit 7L],
+            [Vreg (r 0); Lit 7L],
             CaseRawBool(
-                Vreg 2,
-                Return(Vreg 2),
-                CaseRawBool(Vreg 2, Return(Lit 2L), Return(Vreg 2))))
+                Vreg (r 2),
+                Return(Vreg (r 2)),
+                CaseRawBool(Vreg (r 2), Return(Lit 2L), Return(Vreg (r 2)))))
 
     let optimized, stats =
         withEnv "JS_LOWIR_OPT_EXPOSE_COMPARE_BRANCH" "1" (fun () ->
@@ -1828,8 +1829,8 @@ let private testCompareBranchSubstitutesDominatedConditionUses () =
 
     let simplifiedShape =
         match optimized with
-        | LetPrim(2, prim, args, CaseRawBool(Vreg 2, Return(Lit 1L), Return(Lit 0L))) ->
-            prim = cmp && args = [Vreg 0; Lit 7L]
+        | LetPrim(a, prim, args, CaseRawBool(Vreg b, Return(Lit 1L), Return(Lit 0L))) ->
+            a = r 2 && b = r 2 && prim = cmp && args = [Vreg (r 0); Lit 7L]
         | _ ->
             false
 
@@ -1843,10 +1844,10 @@ let private testCompareBranchSubstitutionOptOut () =
     let cmp = LowOp(ICmp(W64, Eq))
     let body =
         LetPrim(
-            2,
+            r 2,
             cmp,
-            [Vreg 0; Lit 7L],
-            CaseRawBool(Vreg 2, Return(Lit 1L), CaseRawBool(Vreg 2, Return(Lit 2L), Return(Lit 0L))))
+            [Vreg (r 0); Lit 7L],
+            CaseRawBool(Vreg (r 2), Return(Lit 1L), CaseRawBool(Vreg (r 2), Return(Lit 2L), Return(Lit 0L))))
 
     let optimized, stats =
         withEnv "JS_LOWIR_OPT_EXPOSE_COMPARE_BRANCH" "0" (fun () ->
@@ -1933,12 +1934,44 @@ let private testPinnedRuntimeNameIsNotInlinedOrRemoved () =
          && optimized.Functions.Length = 1
          && countCall "str_eq" optimized.Main = 1)
 
+let private testPendingJoinResolvesToIncomingKinds () =
+    // join(x) receives a fresh allocation and a tagged value: x is a Value; y only literals: an Int.
+    let x = VReg.pending 3
+    let y = VReg.pending 4
+    let alloc = VReg.stated 1 ValueKind.Ref
+    let value = VReg.stated 2 ValueKind.Value
+    let body =
+        resolvePendingKinds
+            (MultiLabel(
+                [ "entry", [], LetJsNewArray(alloc, [], CaseRawBool(Lit 1L, GotoArgs("join", [Vreg alloc; Lit 3L]), GotoArgs("join", [Vreg value; Lit 5L])))
+                  "join", [x; y], Return(Vreg x) ]))
+    let pars =
+        match body with
+        | MultiLabel [ _; (_, pars, Return(Vreg ret)) ] -> Some(pars, ret)
+        | _ -> None
+    expect "pending join parameters take the join of their incoming kinds"
+        (match pars with
+         | Some([px; py], ret) ->
+            px.Kind = ValueKind.Value && px.Source = KindSource.Stated
+            && py.Kind = ValueKind.Int && ret.Kind = ValueKind.Value && not (VReg.isPending ret)
+         | _ -> false)
+    + expect "resolved kinds verify" (verifyKinds "join" [value] body |> List.isEmpty)
+
+let private testKindVerifierReportsTwoKindsForOneRegister () =
+    let body = LetAtom(VReg.stated 1 ValueKind.Int, Lit 0L, Return(Vreg(VReg.stated 1 ValueKind.Value)))
+    expect "the kind verifier reports a register number with two kinds"
+        (verifyKinds "two-kinds" [] body |> List.isEmpty |> not)
+    + expect "the kind verifier reports a pending register"
+        (verifyKinds "pending" [] (LetAtom(VReg.pending 1, Lit 0L, Return(Lit 0L))) |> List.isEmpty |> not)
+
 let runAll () =
     printfn ""
     printfn "=========================================="
     printfn "  LowIR Optimize Tests"
     printfn "=========================================="
-    [ testLowBuiltinRewriteUsesExplicitFSharpReplacementDomain
+    [ testPendingJoinResolvesToIncomingKinds
+      testKindVerifierReportsTwoKindsForOneRegister
+      testLowBuiltinRewriteUsesExplicitFSharpReplacementDomain
       testLowIRRejectsSemanticBuiltinDomainMismatchBeforeNormalization
       testSemanticDomainValidationDeepValidChain
       testSemanticDomainValidationDeepInvalidChain
