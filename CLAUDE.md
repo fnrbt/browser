@@ -151,15 +151,16 @@ Work status, open branches and the queue of known bugs: `docs/STATUS.md`.
     RawAddr / Float, Source Stated / Assumed (/ Pending until its label is built). Equality is by Id; one kind per Id
     per function. Every fresh-register site states a kind (`VReg.stated`, `VReg.assumed`, `VReg.like` for a renamed or
     copied register, `LowIR.primResult` for a primitive's result); a label parameter takes the join of what its jumps
-    pass it (`LowIR.resolvePendingKinds`, where the label is built). Front-ends state identifier kinds through
-    `IdentKinds` (QuoteLang from F# types: in the GC-managed mode, where a JS value is a `JsHeap.Value`,
-    int64 / int32 are integers; in the raw-memory modes they say nothing) and function result kinds through
-    `IdentKinds.declareResult` (a direct call has its callee's; a local function whose type says nothing makes
-    the identifier unknown, `declareResultUnknown`: local function identifiers repeat across units); the
+    pass it (`LowIR.resolvePendingKinds`, where the label is built). Above LowIR the kind is on the binder: an
+    `Ident` (compiler/IR/Ident.fs) carries `Kind: ValueKind voption`, what the variable it binds holds or, on a
+    function definition's name, what calls of the function return (equality, hashing and order ignore it; there
+    is no side table). Front-ends state it where they make the identifier (QuoteLang from F# types: in the
+    GC-managed mode, where a JS value is a `JsHeap.Value`, int64 / int32 are integers; in the raw-memory modes
+    they say nothing); LowerToLowIR reads a register's kind from its binder and a call's from its callee's
+    definition (`FuncResultKinds`). Every pass that renames an identifier keeps it (`Ident.renamed`: HLUniquify,
+    HLToCore, CoreUniquify, CoreToCFG, SSA); the closures and boxes ClosureConvert makes are stated Ref; the
     runtime's declared reference parameters (`BuiltinMetadata.declareReferenceParameters`) are stated Value
-    parameters. Every pass that renames or replaces an identifier carries its kind (`inheritKind`: HLToCore,
-    CoreUniquify, CoreToCFG, SSA, CPS continuation substitution); the closures and boxes ClosureConvert makes
-    are stated Ref; an alias whose identifier is stated a kind its source register does not have gets a
+    parameters; an alias whose binder is stated a kind its source register does not have gets a
     register of its own (LowerToLowIR). Layouts state field kinds: a field marked
     `[<Js.IR.StructLayout.TaggedValue>]` holds a tagged value, every other integer field an integer
     (`StructField.Kind`; RuntimeContext's marked fields are also `Builtins.contextRootSlotNames`), and a typed

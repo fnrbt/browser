@@ -555,15 +555,17 @@ What states a kind (typed-lowir-5):
 - An 8- or 16-bit load is an integer; `heapRef abs` (and every heap reference the QuoteLang compiler makes) is a
   reference; an integer width conversion keeps its operand's kind; in the GC-managed QuoteLang mode an int64 /
   int32 is an integer.
-- The pipeline keeps identifier kinds: SSA versions and phis, CoreToCFG renames, CPS continuation substitution,
-  ClosureConvert's closures and boxes (Ref), and a typed alias of an untyped temporary gets a register of its own.
+- The kind is on the binder: an `Ident` carries the kind of what it binds (a function definition's name: what calls
+  return), and every renaming pass keeps it (`Ident.renamed`); there is no table of kinds by name. ClosureConvert's
+  closures and boxes are Ref, and a typed alias of an untyped temporary gets a register of its own.
 
 Kind checker, cold runtime (live-at-safepoint registers that disagree with the inference):
 
 | | kind Value/Ref, not rooted (assumed) | kind Int, rooted (assumed) | stated, disagreeing |
 |---|---|---|---|
 | typed-lowir-4 (master 1c41daba) | 127 | 799 | 0 |
-| typed-lowir-5 | 110 | 239 | 0 |
+| typed-lowir-5, kinds in a global table (IdentKinds) | 110 | 239 | 0 |
+| typed-lowir-5, kinds on the binders | 94 | 239 | 0 |
 
 Stack maps: 7638 maps, root slots 45959 -> 45933.
 
@@ -583,7 +585,8 @@ What is left before the inference can go:
   the 1273 `int64` parameters of the raw runtime their real type; `referenceParameterDeclarations` goes with it.
 - About 45 results of raw-memory local functions that return integers in an `int64` (`lengthOf`,
   `nativeScratchRootAddr`, `clampIndex`, `smiValueOrZero`, ...), assumed a tagged value; the same raw-mode typing.
-  (Typed-mode `lengthOf` calls in LangIntrinsics / ArrayRuntime still show up as assumed: not found yet.)
+  (The typed-mode `lengthOf` calls were lost to name collisions in the global table; with the kind on the binder
+  they are stated.)
 - 18 `CallIndirect` results, about 20 join parameters whose incoming kinds are assumed, 19 results of
   `obj_get_by_name` the inference leaves unrooted (JS values: rooting them is safe).
 - The array-header WRITE masks (`arrayIntField`), which exist only because a stored value is a root by use.
