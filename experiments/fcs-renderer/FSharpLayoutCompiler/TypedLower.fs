@@ -2699,7 +2699,7 @@ let private hashTableClear (table: HL.Expr) =
 // ---------------------------------------------------------------------------
 
 let private stopwatchShapes = [ IntValue(W64, Signed); IntValue(W64, Signed); int32Shape ]
-let private clockMs () = untagFromHiddenSlot "int64" (sharedAbiBuiltin "runtime_host_now_ms" [])
+let private clockMs () = untagFromHiddenSlot "int64" (sharedAbiValue "runtime_host_now_ms" [])
 let private stopwatchNew (running: bool) =
     let startId = freshIdent "stopwatch_start"
     HL.Let(

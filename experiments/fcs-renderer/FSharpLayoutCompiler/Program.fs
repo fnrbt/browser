@@ -505,9 +505,9 @@ let private initDomRootIR () =
     let rootId = sourceIdent "__dom_root"
     let globalId = sourceIdent "__dom_global"
     let stores =
-        [ sharedAbiBuiltin "hidden_slot_set" [ HL.Var rootId; intLit DomSchema.NodeKind.fieldSlot; DomLowering.kindValue DomSchema.NodeKind.elementTag DomSchema.NodeKind.elementCase (stringLit "div") ]
-          sharedAbiBuiltin "hidden_slot_set" [ HL.Var rootId; intLit DomSchema.DomNode.widthSlot; intLit (smi 0L) ]
-          sharedAbiBuiltin "hidden_slot_set" [ HL.Var rootId; intLit DomSchema.DomNode.heightSlot; intLit (smi 0L) ] ]
+        [ sharedAbiValue "hidden_slot_set" [ HL.Var rootId; intLit DomSchema.NodeKind.fieldSlot; DomLowering.kindValue DomSchema.NodeKind.elementTag DomSchema.NodeKind.elementCase (stringLit "div") ]
+          sharedAbiValue "hidden_slot_set" [ HL.Var rootId; intLit DomSchema.DomNode.widthSlot; intLit (smi 0L) ]
+          sharedAbiValue "hidden_slot_set" [ HL.Var rootId; intLit DomSchema.DomNode.heightSlot; intLit (smi 0L) ] ]
     HL.Let(
         [globalId],
         javaScriptInteropBuiltin "load_global_this" [],
@@ -3085,7 +3085,7 @@ let private compileDomHiddenSlotSetterMethod jit builtinName slot =
     compileDomMethod1
         jit
         builtinName
-        (sharedAbiBuiltin "hidden_slot_set" [HL.Var thisIdent; intLit slot; HL.Var valueIdent])
+        (sharedAbiValue "hidden_slot_set" [HL.Var thisIdent; intLit slot; HL.Var valueIdent])
 
 let private generatedIdent name =
     Js.IR.Ident.gen name
@@ -3144,7 +3144,7 @@ let private installDomApiMethods jit rootBits =
         DomSchema.DomNode.fetchDispatchCountSlot
 
 let private hiddenSet obj slot value =
-    sharedAbiBuiltin "hidden_slot_set" [obj; intLit slot; value]
+    sharedAbiValue "hidden_slot_set" [obj; intLit slot; value]
 
 let private hiddenGet obj slot =
     hiddenSlotGet obj slot

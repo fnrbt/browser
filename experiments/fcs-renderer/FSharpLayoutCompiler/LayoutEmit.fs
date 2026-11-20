@@ -25,10 +25,23 @@ let smi (value: int64) = (value <<< 3) ||| Js.IR.Types.Tag.Smi
 let intLit value = HL.Lit(HL.LInt value)
 let stringLit value = HL.Lit(HL.LString value)
 
+let mutable private statedCounter = 0
+
+/// `value` bound to a fresh identifier stating `kind`: for a call whose result its node does not
+/// describe (a builtin that reads what its caller laid out, a closure or indirect call), the
+/// front-end states what it knows the result is.
+let statedAs (kind: ValueKind) (value: HL.Expr) : HL.Expr =
+    statedCounter <- statedCounter + 1
+    let id = Js.IR.Ident.src (sprintf "__stated_%d" statedCounter) |> Js.IR.Ident.withKind kind
+    HL.Let([ id ], value, HL.Var id)
+
 let call name args = HL.fsharpFrontendBuiltin name args
 let fsharpBuiltin name args = HL.fsharpBuiltin name args
 let javaScriptInteropBuiltin name args = HL.javaScriptFrontendBuiltin name args
 let sharedAbiBuiltin name args = HL.sharedAbiBuiltin name args
+/// A call of a shared-ABI builtin whose result is a tagged value (a write's result, a Smi), bound to
+/// an identifier stating so.
+let sharedAbiValue name args = statedAs ValueKind.Value (HL.sharedAbiBuiltin name args)
 let runtimeBuiltin name args = HL.runtimeBuiltin name args
 
 let fsharpFieldGet op receiver index = FieldOps.fieldGet op receiver (intLit index)
@@ -48,7 +61,7 @@ let hiddenSlotGet obj slot =
         sharedAbiBuiltin "hidden_slot_get" [ obj; intLit slot ]
 
 let hiddenSlotSet obj slot value =
-    sharedAbiBuiltin "hidden_slot_set" [ obj; intLit slot; value ]
+    sharedAbiValue "hidden_slot_set" [ obj; intLit slot; value ]
 
 // ---------------------------------------------------------------------------
 // EXACT INTEGERS (typed front-end only).
@@ -255,16 +268,6 @@ let shapeValueKind shape =
     | RawFloat64Value -> ValueKind.Float
     | _ when shapeIsGcRoot shape -> ValueKind.Value
     | _ -> ValueKind.Int
-
-let mutable private statedCounter = 0
-
-/// `value` bound to a fresh identifier stating `kind`: for a call whose result its node does not
-/// describe (a builtin that reads what its caller laid out, a closure or indirect call), the
-/// front-end states what it knows the result is.
-let statedAs (kind: ValueKind) (value: HL.Expr) : HL.Expr =
-    statedCounter <- statedCounter + 1
-    let id = Js.IR.Ident.src (sprintf "__stated_%d" statedCounter) |> Js.IR.Ident.withKind kind
-    HL.Let([ id ], value, HL.Var id)
 
 /// `value` bound to a fresh identifier stating the kind of `shape` (`shapeValueKind`).
 let statedShape shape (value: HL.Expr) : HL.Expr = statedAs (shapeValueKind shape) value
