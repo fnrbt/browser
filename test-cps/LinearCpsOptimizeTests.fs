@@ -74,7 +74,7 @@ let rec private countPrim target expr =
     | LLetCont(_, _, _, contBody, body) ->
         countPrim target contBody + countPrim target body
     | LLetVal(_, _, body)
-    | LLetLoad(_, _, _, body)
+    | LLetLoad(_, _, _, _, body)
     | LStore(_, _, _, body)
     | LLetAllocBox(_, _, body)
     | LLetLoadBox(_, _, body)

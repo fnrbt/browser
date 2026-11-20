@@ -47,7 +47,7 @@ let rec private walkExpr (exprs: ResizeArray<C.Expr>) (e: C.Expr) =
     | C.EPrim(_, a) | C.EJsPrim(_, a) | C.EJsNewArray a | C.EBuiltin(_, a)
     | C.ESemanticBuiltin(_, a) | C.EIntrinsic(_, a) | C.EMakeClosure(_, a) ->
         a |> List.iter (walkExpr exprs)
-    | C.ELoad(_, p) | C.EAllocBox p | C.ELoadBox p -> walkExpr exprs p
+    | C.ELoad(_, _, p) | C.EAllocBox p | C.ELoadBox p -> walkExpr exprs p
     | C.EJsPropGet(o, _) | C.EICGet(o, _, _) -> walkExpr exprs o
     | C.EJsPropGetDyn(o, k) -> walkExpr exprs o; walkExpr exprs k
     | C.ECall(f, a) | C.ERuntimeCall(f, a) | C.EJsCall(f, a) | C.EJsClosureCall(f, a)

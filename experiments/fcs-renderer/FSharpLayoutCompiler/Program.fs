@@ -589,7 +589,7 @@ let private countLinearExpr (expr: Linearity.LExpr) =
             work.Push contBody
         | Linearity.LLetVal(_, _, body)
         | Linearity.LLetPrim(_, _, _, body)
-        | Linearity.LLetLoad(_, _, _, body)
+        | Linearity.LLetLoad(_, _, _, _, body)
         | Linearity.LStore(_, _, _, body)
         | Linearity.LLetAllocBox(_, _, body)
         | Linearity.LLetLoadBox(_, _, body)
@@ -732,7 +732,7 @@ let private countLinearBuiltinsAndCallsExpr (expr: Linearity.LExpr) =
             pushExpr body
         | Linearity.LLetPrim(_, _, _, body)
         | Linearity.LLetVal(_, _, body)
-        | Linearity.LLetLoad(_, _, _, body)
+        | Linearity.LLetLoad(_, _, _, _, body)
         | Linearity.LStore(_, _, _, body)
         | Linearity.LLetAllocBox(_, _, body)
         | Linearity.LLetLoadBox(_, _, body)
@@ -4963,7 +4963,7 @@ let rec private exprContains predicate expr =
     | HL.Seq(value, body) ->
         exprContains predicate value || exprContains predicate body
     | HL.Set(_, value)
-    | HL.Load(_, value)
+    | HL.Load(_, _, value)
     | HL.Block value
     | HL.Loop value ->
         exprContains predicate value
@@ -5354,7 +5354,7 @@ let private findHighLangFreeVar entryName targetName paths =
         | HL.Lambda(_, _, body) ->
             scan path body
         | HL.Set(_, value)
-        | HL.Load(_, value) ->
+        | HL.Load(_, _, value) ->
             scan path value
         | HL.Store(_, address, value) ->
             scan path address
@@ -5438,7 +5438,7 @@ let private listHighLangFunctions entryName filter paths =
         | HL.Lambda(_, _, body) ->
             scan path body
         | HL.Set(_, value)
-        | HL.Load(_, value) ->
+        | HL.Load(_, _, value) ->
             scan path value
         | HL.Store(_, address, value) ->
             scan path address

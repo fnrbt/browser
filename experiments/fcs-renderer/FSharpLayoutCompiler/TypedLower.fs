@@ -700,7 +700,7 @@ let private caughtAsException (caught: HL.Expr) : HL.Expr =
             [ tagId ],
             // The first byte of a heap object is its type tag. The address is used at once and
             // not kept: nothing between computing it and the load can move the object.
-            HL.Load(W8, HL.Op(IAdd W64, [ HL.HeapBase; caught ])),
+            HL.Load(W8, LoadKind.ofWidth W8, HL.Op(IAdd W64, [ HL.HeapBase; caught ])),
             HL.IfRawBool(
                 HL.Op(ICmp(W64, Eq), [ tag; intLit aggregateTag ]),
                 caught,
@@ -4468,7 +4468,7 @@ and private applyUnknownFunctionValue env (fn: LoweredExpr) (args: LoweredExpr l
         let arityId = freshIdent "closure_arity"
         // Modern closures store a negative Smi: -(2*arity + hasEnv + 1).
         let meta =
-            HL.Load(W32,
+            HL.Load(W32, LoadKind.ofWidth W32,
                 HL.Op(IAdd W64,
                     [ HL.Op(IAdd W64, [ HL.HeapBase; HL.Var callee ])
                       intLit Js.IR.LowerToLowIR.ClosureLayout.CallMetaOffset ]))
@@ -4771,7 +4771,7 @@ and private lowerDocumentWorldNative env (e: FSharpExpr) (name: string) (args: F
         // The empty native slot is zero; F# None is a tagged immediate.
         let slot = HL.Op(IAdd W64, [ runtimeBuiltin "CtxPtr" []; intLit Js.IR.RuntimeContextLayout.EmbedderStateRoot ])
         let id = freshIdent "embedder_state"
-        HL.Let([ id ], HL.Load(W32, slot),
+        HL.Let([ id ], HL.Load(W32, LoadKind.ofWidth W32, slot),
             HL.IfRawBool(rawEq (HL.Var id) (intLit 0L), lowerOptionNone (), HL.Var id))
     | "storeDocumentState", [ state ] ->
         let slot = HL.Op(IAdd W64, [ runtimeBuiltin "CtxPtr" []; intLit Js.IR.RuntimeContextLayout.EmbedderStateRoot ])
@@ -5418,7 +5418,7 @@ and private lowerJsInterop env (e: FSharpExpr) (mfv: FSharpMemberOrFunctionOrVal
     | "typeError", [ message ] ->
         let messageId, errorId = freshIdent "js_type_error_message", freshIdent "js_type_error"
         let offset = Js.IR.RuntimeContextLayout.RuntimeContextHeapSlotsBase + Js.QuoteLang.CoroutineLayout.ContextSlot.typeErrorPrototype * 8L
-        let prototype = HL.Load(W32, HL.Op(IAdd W64, [ runtimeBuiltin "CtxPtr" []; intLit offset ]))
+        let prototype = HL.Load(W32, LoadKind.ofWidth W32, HL.Op(IAdd W64, [ runtimeBuiltin "CtxPtr" []; intLit offset ]))
         HL.Let([ messageId ], v message, HL.Let([ errorId ], js "obj_create" [ prototype ],
             emitIgnored (js "obj_define_own_data_by_name" [ HL.Var errorId; stringLit "message"; HL.Var messageId ])
                 (HL.Throw(0, [ HL.Var errorId ]))))
@@ -8066,7 +8066,7 @@ let private buildEntryMainCore (persistentModule: bool) (entryName: string) (arg
             HL.Seq(HL.Store(W64, rootSlot (), HL.Var env.Globals), intLit 0L))
     let savedEntryId = freshIdent "module_entry_saved"
     HL.Let(
-        [ savedId ], HL.Load(W32, rootSlot ()),
+        [ savedId ], HL.Load(W32, LoadKind.ofWidth W32, rootSlot ()),
         HL.Let(
             [ freshId ], isFresh,
             HL.IfRawBool(
