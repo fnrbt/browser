@@ -2300,7 +2300,7 @@ let private testWasmSemanticValidationRejectsForeignFrontendNodes () =
             HL.IfRawBool(
                 HL.Op(ICmp(W64, Eq), [intLit 1L; intLit 1L]),
                 HL.WasmCall(HL.Var helper, [intLit 42L]),
-                HL.Load(W64, LoadKind.ofWidth W64, intLit 0L)))
+                HL.Load(W64, LoadKind.stated ValueKind.Int, intLit 0L)))
     let jsNode =
         HL.JsPropGet(HL.Var(src "obj"), "slice")
     let fsharpNode =

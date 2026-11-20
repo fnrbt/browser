@@ -140,12 +140,12 @@ let private stringValueEq left right =
 let private forwardedStringLength value =
     let abs = ident "forwarded_abs"
     HL.Let([abs], builtin("heap_abs_from_ref", [value]),
-        HL.Op(IShrU W64, [HL.Load(W32, LoadKind.ofWidth W32, HL.Var abs); intLit 8L]))
+        HL.Op(IShrU W64, [HL.Load(W32, LoadKind.stated ValueKind.Int, HL.Var abs); intLit 8L]))
 
 let private forwardedStringChar value index =
     let abs = ident "forwarded_abs"
     HL.Let([abs], builtin("heap_abs_from_ref", [value]),
-        HL.Load(W16, LoadKind.ofWidth W16, HL.Op(IAdd W64, [HL.Var abs; intLit (4L + index * 2L)])))
+        HL.Load(W16, LoadKind.stated ValueKind.Int, HL.Op(IAdd W64, [HL.Var abs; intLit (4L + index * 2L)])))
 
 let private forwardedStringChecksum value (text: string) =
     text
