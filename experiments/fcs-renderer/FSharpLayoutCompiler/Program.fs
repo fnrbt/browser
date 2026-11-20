@@ -2468,7 +2468,8 @@ let private uncaughtExceptionCell = lazy (Marshal.AllocHGlobal 8)
 let private guardUncaughtException (hl: HL.Module) : HL.Module =
     let cell = uncaughtExceptionCell.Value
     Marshal.WriteInt64(cell, 0L)
-    let exnId = Js.IR.Ident.src "__uncaught_exception"
+    // What is thrown is a tagged value.
+    let exnId = Js.IR.Ident.src "__uncaught_exception" |> Js.IR.Ident.withKind Js.IR.Types.ValueKind.Value
     let resultId = Js.IR.Ident.src "__entry_result"
     // The result is carried by a variable, not by the Try node: a 64-bit value that comes out
     // of HL.Try used as an expression keeps only its low 32 bits.
@@ -2633,7 +2634,8 @@ let compileEntryForSnapshot (inputs: string[]) (entryName: string) : int64 =
     // The module's values live in the world, as in .NET for the process: initialised at the
     // world's first call, not at every call (TypedLower, PERSISTENT MODULE STATE).
     let hl = buildHighLangEntryWith true entryName [ intLit 1L ]
-    let exnId = Js.IR.Ident.src "__uncaught_exception"
+    // What is thrown is a tagged value.
+    let exnId = Js.IR.Ident.src "__uncaught_exception" |> Js.IR.Ident.withKind Js.IR.Types.ValueKind.Value
     let resultId = Js.IR.Ident.src "__entry_result"
     let guarded =
         HL.Let(
