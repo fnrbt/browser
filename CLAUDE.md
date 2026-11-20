@@ -152,9 +152,23 @@ Work status, open branches and the queue of known bugs: `docs/STATUS.md`.
     per function. Every fresh-register site states a kind (`VReg.stated`, `VReg.assumed`, `VReg.like` for a renamed or
     copied register, `LowIR.primResult` for a primitive's result); a label parameter takes the join of what its jumps
     pass it (`LowIR.resolvePendingKinds`, where the label is built). Front-ends state identifier kinds through
-    `IdentKinds` (QuoteLang from F# types; int64 / int32 say nothing) and function result kinds through
-    `IdentKinds.declareResult` (a direct call has its callee's); the runtime's declared reference parameters
-    (`BuiltinMetadata.declareReferenceParameters`) are stated Value parameters. A STATED kind decides the root
+    `IdentKinds` (QuoteLang from F# types: in the GC-managed mode, where a JS value is a `JsHeap.Value`,
+    int64 / int32 are integers; in the raw-memory modes they say nothing) and function result kinds through
+    `IdentKinds.declareResult` (a direct call has its callee's; a local function whose type says nothing makes
+    the identifier unknown, `declareResultUnknown`: local function identifiers repeat across units); the
+    runtime's declared reference parameters (`BuiltinMetadata.declareReferenceParameters`) are stated Value
+    parameters. Every pass that renames or replaces an identifier carries its kind (`inheritKind`: HLToCore,
+    CoreUniquify, CoreToCFG, SSA, CPS continuation substitution); the closures and boxes ClosureConvert makes
+    are stated Ref; an alias whose identifier is stated a kind its source register does not have gets a
+    register of its own (LowerToLowIR). Layouts state field kinds: a field marked
+    `[<Js.IR.StructLayout.TaggedValue>]` holds a tagged value, every other integer field an integer
+    (`StructField.Kind`; RuntimeContext's marked fields are also `Builtins.contextRootSlotNames`), and a typed
+    read (`deref` of a field pointer or a one-field struct, `FieldGet`, the JsObject / JsPropsArray / JsArray
+    accessors) states it; an 8- / 16-bit load states an integer; a header word is `headerWordLoad`. The raw
+    runtime reads shape PropCount / Flags, large-array length / capacity and regex capture positions
+    (`RegexCapture`) through layouts, unmasked; `heapRef abs` (QuoteLang) is `abs - heapBase` stated a
+    reference (also every heap reference the QuoteLang compiler makes: `heapRefOfAddress`); an integer width
+    conversion keeps its operand's stated kind (`keepKind`). A STATED kind decides the root
     classification (codegen `RootKindTable`: Value / Ref roots, the others never); an ASSUMED one is left to the usage
     inference below (removed in stage 3). `JS_GC_ROOTS_BY_USE=1` classifies by use alone (comparison only).
     `JS_GC_KIND_CHECK=1` (2: with definitions) compares kinds with the inference at every safepoint and prints the

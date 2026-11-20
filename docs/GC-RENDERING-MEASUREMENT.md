@@ -535,3 +535,55 @@ with 4 MiB and 1 MiB nurseries (verifier on); DOM stress gate (65536) status 0; 
 typed-FAIL=8 WRONG=0; `--browse` lobste.rs, react.dev and a Wikipedia article with no script errors; small-heap gate 12/12
 after `global-object-dictionary-grows-past-the-reserve` went from 30,000 to 12,000 globals (its README says why: an
 old space of a 4 MB heap is 1.75 MB, a semispace was 2 MB).
+
+## Value kinds (branches typed-lowir-2 to typed-lowir-5)
+
+GC roots are moving from usage inference to kinds stated where values are made. A LowIR register is
+`VReg = { Id; Kind; Source }`: Kind Value / Ref / Int / RawAddr / Float, Source Stated or Assumed. A stated kind
+decides whether the register is a root (Value / Ref yes, the others never); an assumed one is still left to the
+usage inference of LowCodeGen (`computeKnownRefVRegs`, `computeRawIntegerVRegs`, "references by use").
+`JS_GC_KIND_CHECK=1` (2: with each register's definition) compares the two for every register live at a
+safepoint of the cold runtime and prints a summary at exit.
+
+What states a kind (typed-lowir-5):
+- Layout fields. `StructField.Kind`: a field marked `[<Js.IR.StructLayout.TaggedValue>]` holds a tagged value,
+  every other integer field an integer. Typed reads state it (field pointers carry it as `TFieldPtr`, a one-field
+  struct its field's, the JsObject / JsPropsArray / JsArray accessors their field's, a header word Int). The raw
+  runtime reads shape PropCount / Flags, the large array layout's length and capacity and the regex capture
+  positions (`RegexCapture`) through layouts; the `and 0x7FFFFFFF` read masks of dd397258 are gone.
+  RuntimeContext marks its root fields; `Builtins.contextRootSlotNames` is derived from the marks.
+- An 8- or 16-bit load is an integer; `heapRef abs` (and every heap reference the QuoteLang compiler makes) is a
+  reference; an integer width conversion keeps its operand's kind; in the GC-managed QuoteLang mode an int64 /
+  int32 is an integer.
+- The pipeline keeps identifier kinds: SSA versions and phis, CoreToCFG renames, CPS continuation substitution,
+  ClosureConvert's closures and boxes (Ref), and a typed alias of an untyped temporary gets a register of its own.
+
+Kind checker, cold runtime (live-at-safepoint registers that disagree with the inference):
+
+| | kind Value/Ref, not rooted (assumed) | kind Int, rooted (assumed) | stated, disagreeing |
+|---|---|---|---|
+| typed-lowir-4 (master 1c41daba) | 127 | 799 | 0 |
+| typed-lowir-5 | 110 | 239 | 0 |
+
+Stack maps: 7638 maps, root slots 45959 -> 45933.
+
+Gates on typed-lowir-5 (f6446652): conformance 891/850/41; HL 436/448/2 fail/5 skipped; `--test` sim 333/333,
+chrome 58/58, dom-fixture 9/13, storage 44/44, jsruntime 440/443; stress gate 4096, 16384, 16384 with the verifier off
+and 16384 with every 4th collection full: conformance identical, jsruntime status 1 only from `strict v4 named read
+IC caches prototype dynamic-map fields`; small-heap 16/16; test-cps 0 FAIL; FCS sweep 237 rows 0 WRONG
+(regex-replace refused); repr-table 304 ok; engine oracle sim 82 + corpus 7, 0 failing; trap mode (4096)
+`--dom-fixture-test` no fault, 8/13 as on master (the lifecycle reclaim count differs under forced collections there
+too); lang-name gate no worse than master.
+
+What is left before the inference can go:
+- 227 parameters of raw-memory builtins and local functions that hold references in an `int64` or in a `Val`
+  (QuoteLang's `Val` is an alias of `int32`, so its type says nothing): `obj_set_prop`, `proxy_create`, the
+  `closure_create*` family, the `objSetNamedObjectProp*` family and so on. They need a type of their own: make
+  `Val` a distinct struct (402 `Val` parameters, operators and conversions compiled as the integer ones), and give
+  the 1273 `int64` parameters of the raw runtime their real type; `referenceParameterDeclarations` goes with it.
+- About 45 results of raw-memory local functions that return integers in an `int64` (`lengthOf`,
+  `nativeScratchRootAddr`, `clampIndex`, `smiValueOrZero`, ...), assumed a tagged value; the same raw-mode typing.
+  (Typed-mode `lengthOf` calls in LangIntrinsics / ArrayRuntime still show up as assumed: not found yet.)
+- 18 `CallIndirect` results, about 20 join parameters whose incoming kinds are assumed, 19 results of
+  `obj_get_by_name` the inference leaves unrooted (JS values: rooting them is safe).
+- The array-header WRITE masks (`arrayIntField`), which exist only because a stored value is a root by use.
