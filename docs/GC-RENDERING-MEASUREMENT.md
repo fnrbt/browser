@@ -654,8 +654,12 @@ What states the kinds that were left to the inference:
 
 Checks that replace the inference: `JS_GC_KIND_CHECK` / `JS_GC_VERIFY` report a register stated Int / RawAddr /
 Float that is live across a safepoint and used as a reference (heap load / store operand, `x + heapBase`, a
-builtin's reference argument, a root parameter of a callee); under `JS_GC_VERIFY` the collector checks every root
-(a tag-0 value in the nursery or old space must start an object: FATAL reason 10). The use check found two
+builtin's reference argument, a copy into a register stated a JS value, a root parameter of a callee).
+`JS_GC_VERIFY_ROOTS=1` makes the collector check every stack-map root: a tag-0 value in the nursery or old space
+(outside the nursery evacuated by the previous collection) must start an object (FATAL reason 10). It is a knob of
+its own because master fails it too: with the check added to master (bcfa7b15), the 16 KB stress run stops at the
+first collection on a stack-map slot holding 0x3E98, which starts no object (the collector skips a value whose
+header is not one; the source of the slot is not found yet). The use check found two
 groups of mis-stated values in the runtime while the inference still rooted them (Smis built with integer
 operations and passed as JS values; `Val (int32 x)` whose binder the CPS passes dropped): both are stated now;
 cold runtime: 0 use errors.

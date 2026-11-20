@@ -174,8 +174,10 @@ Work status, open branches and the queue of known bugs: `docs/STATUS.md`.
     stated Int / RawAddr / Float that is live across a safepoint and is the object operand of a heap load or store,
     `x + heapBase`, an argument a builtin declares a heap reference (BuiltinMetadata.builtinRootArgMask) or an argument
     of a root parameter of a function of the program is reported; the summary at exit gives the stack-map totals.
-    Under `JS_GC_VERIFY` the collector checks every root: a tag-0 value in the nursery or old space must start an
-    object (FATAL reason 10).
+    `JS_GC_VERIFY_ROOTS=1` makes the collector check every stack-map root: a tag-0 value in the nursery or old space
+    (outside the nursery the previous collection evacuated) must start an object (FATAL reason 10, with where the
+    stack map's function was). Not part of `JS_GC_VERIFY`: master already fails it (0x3E98 in a stack-map slot in the
+    first conformance case at a 16 KB interval; the collector skips such a value).
   * Optimizing tier / runtime builtins (compiler/CodeGen/LowCodeGen.fs). Raw heap addresses are re-derived across
     safepoints ("Raw heap addresses across safepoints" - the heap base and allocation pointer read through the context
     count as such); they are RawAddr, never roots. A `try` keeps its saved registers in a root frame (the bitmap from
