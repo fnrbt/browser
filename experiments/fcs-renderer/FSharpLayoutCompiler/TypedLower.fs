@@ -4799,7 +4799,8 @@ and private lowerNewRecord env (e: FSharpExpr) (ty: FSharpType) (args: FSharpExp
         if fields.Length <> args.Length then
             unsupported (sprintf "shared record has %d fields but %d args" fields.Length args.Length) e
         else
-            let objId = freshIdent "shared_record"
+            // A JS object.
+            let objId = freshOfShape "shared_record" UnknownValue
             let values =
                 List.map2 (fun (field: FSharpField) arg ->
                     let shape = shapeOfFSharpType (instantiatedFieldType ty field.FieldType)
