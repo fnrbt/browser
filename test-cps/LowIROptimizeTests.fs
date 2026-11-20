@@ -625,10 +625,10 @@ let private optimizeOpenWorldDirectWithEnv program =
             optimizeProgramWithContractAndStats ProgramOptimizationContract.openWorld program))
 
 let private singleUseOneShotLinearProgram () =
-    let x = ("x", 1)
-    let k = ("K", 1)
-    let p = ("p", 1)
-    let r = ("r", 1)
+    let x = Js.IR.Ident.make "x" 1
+    let k = Js.IR.Ident.make "K" 1
+    let p = Js.IR.Ident.make "p" 1
+    let r = Js.IR.Ident.make "r" 1
     { L.Functions = []
       L.Main =
         L.LLetVal(
@@ -647,11 +647,11 @@ let private lowerSingleUseOneShotWith envValue =
         low.Main)
 
 let private testLinearCseUncheckedStringChar () =
-    let text = ("text", 2)
-    let index = ("index", 2)
-    let first = ("first", 2)
-    let isWs = ("isWs", 2)
-    let second = ("second", 2)
+    let text = Js.IR.Ident.make "text" 2
+    let index = Js.IR.Ident.make "index" 2
+    let first = Js.IR.Ident.make "first" 2
+    let isWs = Js.IR.Ident.make "isWs" 2
+    let second = Js.IR.Ident.make "second" 2
     let program: L.LProgram =
         { L.Functions = []
           L.Main =

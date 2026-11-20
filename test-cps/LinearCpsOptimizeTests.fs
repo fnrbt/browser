@@ -119,8 +119,8 @@ let private bindsConstThenHalts expected expr =
         false
 
 let private testFreshFSharpArrayProjectionForwards () =
-    let arr = ("arr", 7)
-    let value = ("value", 7)
+    let arr = Js.IR.Ident.make "arr" 7
+    let value = Js.IR.Ident.make "value" 7
     let getPrim = LBuiltin "fsharp_array_get_index"
     let program: CPS.CpsProgram =
         { Functions = []
@@ -144,8 +144,8 @@ let private testFreshFSharpArrayProjectionForwards () =
          && bindsConstThenHalts 22L optimized.Main)
 
 let private testFreshFSharpArrayKnownLengthProjectionForwards () =
-    let arr = ("arr", 11)
-    let value = ("value", 11)
+    let arr = Js.IR.Ident.make "arr" 11
+    let value = Js.IR.Ident.make "value" 11
     let getPrim = LBuiltin "fsharp_array_get_index_raw_known_length"
     let program: CPS.CpsProgram =
         { Functions = []
@@ -169,8 +169,8 @@ let private testFreshFSharpArrayKnownLengthProjectionForwards () =
          && bindsConstThenHalts 22L optimized.Main)
 
 let private testFreshFSharpArrayLengthForwards () =
-    let arr = ("arr", 8)
-    let len = ("len", 8)
+    let arr = Js.IR.Ident.make "arr" 8
+    let len = Js.IR.Ident.make "len" 8
     let lenPrim = LBuiltin "fsharp_array_len_smi"
     let program: CPS.CpsProgram =
         { Functions = []
@@ -194,8 +194,8 @@ let private testFreshFSharpArrayLengthForwards () =
          && bindsConstThenHalts 17L optimized.Main)
 
 let private testFreshFSharpPrivateUncheckedFieldGetForwards () =
-    let tuple = ("tuple", 9)
-    let value = ("value", 9)
+    let tuple = Js.IR.Ident.make "tuple" 9
+    let value = Js.IR.Ident.make "value" 9
     let ctorPrim = LBuiltin "fsharp_tuple_new:gc=0"
     let getPrim = LBuiltin "fsharp_private_immutable_field_get_unchecked"
     let program: CPS.CpsProgram =
@@ -220,8 +220,8 @@ let private testFreshFSharpPrivateUncheckedFieldGetForwards () =
          && bindsConstThenHalts 22L optimized.Main)
 
 let private testFreshFSharpPrivateUnionTagForwards () =
-    let union = ("union", 10)
-    let tag = ("tag", 10)
+    let union = Js.IR.Ident.make "union" 10
+    let tag = Js.IR.Ident.make "tag" 10
     let ctorPrim = LBuiltin "fsharp_union_new:Test.Union:Case:gc=0"
     let tagPrim = LBuiltin "fsharp_private_union_tag"
     let program: CPS.CpsProgram =
@@ -249,10 +249,10 @@ let private testFreshFSharpPrivateUnionTagForwards () =
 /// keep recognising an aggregate after it has already been read through. Two
 /// reads of distinct slots must both forward, and the constructor must still go.
 let private testFreshFSharpAggregateReadTwiceForwardsBothSlots () =
-    let arr = ("arr", 12)
-    let first = ("first", 12)
-    let second = ("second", 12)
-    let sum = ("sum", 12)
+    let arr = Js.IR.Ident.make "arr" 12
+    let first = Js.IR.Ident.make "first" 12
+    let second = Js.IR.Ident.make "second" 12
+    let sum = Js.IR.Ident.make "sum" 12
     let getPrim = LBuiltin "fsharp_array_get_index"
     let program: CPS.CpsProgram =
         { Functions = []
@@ -285,11 +285,11 @@ let private testFreshFSharpAggregateReadTwiceForwardsBothSlots () =
 /// The same aggregate read through an alias binding: the alias and the original
 /// name both refer to it, and neither is retired by being used.
 let private testFreshFSharpAggregateReadThroughAliasAndOriginal () =
-    let arr = ("arr", 13)
-    let alias = ("alias", 13)
-    let first = ("first", 13)
-    let second = ("second", 13)
-    let sum = ("sum", 13)
+    let arr = Js.IR.Ident.make "arr" 13
+    let alias = Js.IR.Ident.make "alias" 13
+    let first = Js.IR.Ident.make "first" 13
+    let second = Js.IR.Ident.make "second" 13
+    let sum = Js.IR.Ident.make "sum" 13
     let getPrim = LBuiltin "fsharp_array_get_index"
     let program: CPS.CpsProgram =
         { Functions = []
@@ -325,11 +325,11 @@ let private testFreshFSharpAggregateReadThroughAliasAndOriginal () =
 /// Reading the same variable-backed slot twice is not substitutable, so the
 /// aggregate must be left alone rather than partially rewritten.
 let private testFreshFSharpAggregateRepeatedVarSlotIsNotForwarded () =
-    let elem = ("elem", 14)
-    let arr = ("arr", 14)
-    let first = ("first", 14)
-    let second = ("second", 14)
-    let sum = ("sum", 14)
+    let elem = Js.IR.Ident.make "elem" 14
+    let arr = Js.IR.Ident.make "arr" 14
+    let first = Js.IR.Ident.make "first" 14
+    let second = Js.IR.Ident.make "second" 14
+    let sum = Js.IR.Ident.make "sum" 14
     let ctorPrim = LBuiltin "fsharp_array_new:gc=0"
     let program: CPS.CpsProgram =
         { Functions = []

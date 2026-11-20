@@ -583,6 +583,14 @@ What is left before the inference can go:
   `closure_create*` family, the `objSetNamedObjectProp*` family and so on. They need a type of their own: make
   `Val` a distinct struct (402 `Val` parameters, operators and conversions compiled as the integer ones), and give
   the 1273 `int64` parameters of the raw runtime their real type; `referenceParameterDeclarations` goes with it.
+  What F# allows (checked with a script): a struct `Val` with `op_Explicit` to int32 / int64 and `op_Implicit`
+  from int32 keeps `int64 v`, `int32 v` and `f 5` / `let x: Val = 3` compiling (the last two with warning
+  FS3391); mixed operators (`v &&& 7`) do not exist for a non-primitive type, so every tag test on a `Val`
+  becomes `int32 v &&& 7`. In a quotation the conversions are ToInt32 / ToInt64 / `Val.op_Implicit` calls.
+  `load32i` returning a stated Value would root every raw 32-bit integer read that is not yet a layout read:
+  those have to move to layouts (or an integer load) first, which the checker lists as stated disagreements.
+  BuiltinRegistry's quotations see `Js.Runtime.Context.Val` (opened after QuoteLang), an int32 alias that
+  managed code also uses at run time.
 - About 45 results of raw-memory local functions that return integers in an `int64` (`lengthOf`,
   `nativeScratchRootAddr`, `clampIndex`, `smiValueOrZero`, ...), assumed a tagged value; the same raw-mode typing.
   (The typed-mode `lengthOf` calls were lost to name collisions in the global table; with the kind on the binder
