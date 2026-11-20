@@ -3043,7 +3043,8 @@ let private compileDomHiddenSlotGetterMethod jit builtinName slot =
     let thisIdent = Js.IR.Ident.gen "thisObj"
     let builtin : Js.Runtime.Builtins.Builtin = {
         Name = builtinName
-        Parameters = ["thisObj"]
+        NameId = Js.IR.Ident.genStated builtinName Js.IR.Types.ValueKind.Value
+        Parameters = [Js.IR.Ident.genStated "thisObj" Js.IR.Types.ValueKind.Value]
         Body = hiddenSlotGet (HL.Var thisIdent) slot
         Mode = Some Js.QuoteLang.Compile.LowLevelNoGc
     }
@@ -3054,7 +3055,8 @@ let private compileDomHiddenSlotGetterMethod jit builtinName slot =
 let private compileDomMethod1 jit builtinName body =
     let builtin : Js.Runtime.Builtins.Builtin = {
         Name = builtinName
-        Parameters = ["thisObj"; "arg0"]
+        NameId = Js.IR.Ident.genStated builtinName Js.IR.Types.ValueKind.Value
+        Parameters = [Js.IR.Ident.genStated "thisObj" Js.IR.Types.ValueKind.Value; Js.IR.Ident.genStated "arg0" Js.IR.Types.ValueKind.Value]
         Body = body
         Mode = None
     }
@@ -3066,7 +3068,8 @@ let private compileDomThisGetterMethod jit builtinName =
     let thisIdent = Js.IR.Ident.gen "thisObj"
     let builtin : Js.Runtime.Builtins.Builtin = {
         Name = builtinName
-        Parameters = ["thisObj"]
+        NameId = Js.IR.Ident.genStated builtinName Js.IR.Types.ValueKind.Value
+        Parameters = [Js.IR.Ident.genStated "thisObj" Js.IR.Types.ValueKind.Value]
         Body = HL.Var thisIdent
         Mode = Some Js.QuoteLang.Compile.LowLevelNoGc
     }

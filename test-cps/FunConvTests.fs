@@ -670,10 +670,10 @@ let private testHlLiteralsAcrossWorldResets () =
                 let main =
                     compileQuotation <@
                         let array = Js.QuoteLang.QuoteLang.Arr.createRaw count
-                        Js.QuoteLang.QuoteLang.Arr.set array 0L 185
-                        Js.QuoteLang.QuoteLang.Arr.set array (count - 1L) 393
-                        if Js.QuoteLang.QuoteLang.Arr.get array 0L = 185
-                           && Js.QuoteLang.QuoteLang.Arr.get array (count - 1L) = 393 then
+                        Js.QuoteLang.QuoteLang.Arr.set array 0L (Js.QuoteLang.Val 185)
+                        Js.QuoteLang.QuoteLang.Arr.set array (count - 1L) (Js.QuoteLang.Val 393)
+                        if int32 (Js.QuoteLang.QuoteLang.Arr.get array 0L) = 185
+                           && int32 (Js.QuoteLang.QuoteLang.Arr.get array (count - 1L)) = 393 then
                             JsHeap.int (Js.QuoteLang.QuoteLang.Arr.length array)
                         else JsHeap.int -1L
                     @>
