@@ -265,6 +265,16 @@ let private freshIdent (prefix: string) : Ident.Ident =
     freshCounter <- freshCounter + 1
     Js.IR.Ident.src (sprintf "__typed_%s_%d" prefix freshCounter)
 
+/// A fresh identifier for a binder of `shape`: a parameter, a variable, or a function definition's
+/// name (then `shape` is what calls of the function return). It states the kind of a value of the
+/// shape (`shapeValueKind`).
+let private freshOfShape (prefix: string) (shape: ValueShape) : Ident.Ident =
+    freshIdent prefix |> Ident.withKind (shapeValueKind shape)
+
+/// `fn` naming a function definition whose calls return a value of `shape`.
+let private returning (shape: ValueShape) (fn: Ident.Ident) : Ident.Ident =
+    Ident.withKind (shapeValueKind shape) fn
+
 /// We key the environment on the SYMBOL rather than on its name. That is the whole point of
 /// the migration: two different `x`es are two different symbols, so no shadow gates are needed.
 ///
@@ -1022,11 +1032,11 @@ and private eqFnOf (shape: ValueShape) : Ident.Ident =
     match structural.EqFns.TryGetValue shape with
     | true, id -> id
     | _ ->
-        let id = freshIdent "eq_fn"
+        let id = freshOfShape "eq_fn" int32Shape
         // Registered BEFORE the body is generated: a recursive type refers back to it.
         structural.EqFns[shape] <- id
-        let aId = freshIdent "eq_a"
-        let bId = freshIdent "eq_b"
+        let aId = freshOfShape "eq_a" shape
+        let bId = freshOfShape "eq_b" shape
         let body = eqBodyOf shape (HL.Var aId) (HL.Var bId)
         structural.Defs.Add(id, HL.Params.plain [ aId; bId ], None, body)
         id
@@ -1185,9 +1195,9 @@ let private stringCompareFn () : Ident.Ident =
     match structural.StringCompareFn with
     | Some id -> id
     | None ->
-        let id = freshIdent "string_cmp_fn"
+        let id = freshOfShape "string_cmp_fn" int32Shape
         structural.StringCompareFn <- Some id
-        let aId, bId = freshIdent "str_a", freshIdent "str_b"
+        let aId, bId = freshOfShape "str_a" StringValue, freshOfShape "str_b" StringValue
         let lenAId, lenBId = freshIdent "str_len_a", freshIdent "str_len_b"
         let iId, resultId = freshIdent "str_i", freshIdent "str_result"
         let caId, cbId = freshIdent "str_ca", freshIdent "str_cb"
@@ -1253,9 +1263,9 @@ let private stringEqFn () : Ident.Ident =
     match structural.TextFns.TryGetValue "string_eq" with
     | true, id -> id
     | _ ->
-        let id = freshIdent "string_eq_fn"
+        let id = freshOfShape "string_eq_fn" int32Shape
         structural.TextFns["string_eq"] <- id
-        let aId, bId = freshIdent "streq_a", freshIdent "streq_b"
+        let aId, bId = freshOfShape "streq_a" StringValue, freshOfShape "streq_b" StringValue
         let lenId, iId, sameId = freshIdent "streq_len", freshIdent "streq_i", freshIdent "streq_same"
         let a, b, len, i, same = HL.Var aId, HL.Var bId, HL.Var lenId, HL.Var iId, HL.Var sameId
         let body =
@@ -1287,7 +1297,7 @@ let private stringEqFn () : Ident.Ident =
                                                     HL.Set(iId, rawAdd i (intLit 1L)),
                                                     HL.Set(sameId, intLit 0L))),
                                             same))),
-                                rawSame (sharedAbiBuiltin "str_eq" [ a; b ]) (intLit 5L)),
+                                rawSame (strEq a b) (intLit 5L)),
                             intLit 0L)),
                     intLit 0L))
         structural.Defs.Add(id, HL.Params.plain [ aId; bId ], None, body)
@@ -1327,10 +1337,10 @@ and private cmpFnOf (shape: ValueShape) : Ident.Ident =
     match structural.CmpFns.TryGetValue shape with
     | true, id -> id
     | _ ->
-        let id = freshIdent "cmp_fn"
+        let id = freshOfShape "cmp_fn" int32Shape
         structural.CmpFns[shape] <- id
-        let aId = freshIdent "cmp_a"
-        let bId = freshIdent "cmp_b"
+        let aId = freshOfShape "cmp_a" shape
+        let bId = freshOfShape "cmp_b" shape
         let body = cmpBodyOf shape (HL.Var aId) (HL.Var bId)
         structural.Defs.Add(id, HL.Params.plain [ aId; bId ], None, body)
         id
@@ -1530,13 +1540,17 @@ let private avlFnsOf (keyShape: ValueShape) (valueShape: ValueShape) : AvlFns =
     match structural.TreeFns.TryGetValue instance with
     | true, fns -> fns
     | _ ->
+        // A tree is a node or 0, a node a heap record: every tree function returns a tagged value,
+        // as its tree parameters are. The key and value slots of a node travel as slot bits.
+        let tree prefix = Ident.withKind ValueKind.Value (freshIdent prefix)
+        let slotBits prefix shape = Ident.withKind (aggregateSlotBitsKind shape) (freshIdent prefix)
         let fns =
-            { Find = freshIdent "tree_find"
-              Add = freshIdent "tree_add"
-              Remove = freshIdent "tree_remove"
-              ToList = freshIdent "tree_to_list" }
+            { Find = tree "tree_find"
+              Add = tree "tree_add"
+              Remove = tree "tree_remove"
+              ToList = tree "tree_to_list" }
         structural.TreeFns[instance] <- fns
-        let mkId, balId, removeMinId = freshIdent "tree_mk", freshIdent "tree_bal", freshIdent "tree_remove_min"
+        let mkId, balId, removeMinId = tree "tree_mk", tree "tree_bal", tree "tree_remove_min"
         let mk k v l r = HL.PlainClosureCall(HL.Var mkId, [ k; v; l; r ])
         let bal k v l r = HL.PlainClosureCall(HL.Var balId, [ k; v; l; r ])
         let treeKeySlot (node: HL.Expr) = slotBitsOf keyShape node 0L
@@ -1547,7 +1561,7 @@ let private avlFnsOf (keyShape: ValueShape) (valueShape: ValueShape) : AvlFns =
 
         // mk (key slot, value slot, left, right)
         let () =
-            let kId, vId, lId, rId = freshIdent "mk_k", freshIdent "mk_v", freshIdent "mk_l", freshIdent "mk_r"
+            let kId, vId, lId, rId = slotBits "mk_k" keyShape, slotBits "mk_v" valueShape, tree "mk_l", tree "mk_r"
             let hlId, hrId = freshIdent "mk_hl", freshIdent "mk_hr"
             let l, r, hl, hr = HL.Var lId, HL.Var rId, HL.Var hlId, HL.Var hrId
             let body =
@@ -1565,7 +1579,7 @@ let private avlFnsOf (keyShape: ValueShape) (valueShape: ValueShape) : AvlFns =
 
         // bal: mk, rotating when the two sides differ by more than one.
         let () =
-            let kId, vId, lId, rId = freshIdent "bal_k", freshIdent "bal_v", freshIdent "bal_l", freshIdent "bal_r"
+            let kId, vId, lId, rId = slotBits "bal_k" keyShape, slotBits "bal_v" valueShape, tree "bal_l", tree "bal_r"
             let hlId, hrId, innerId, aId, bId =
                 freshIdent "bal_hl", freshIdent "bal_hr", freshIdent "bal_inner", freshIdent "bal_a", freshIdent "bal_b"
             let k, v, l, r, hl, hr = HL.Var kId, HL.Var vId, HL.Var lId, HL.Var rId, HL.Var hlId, HL.Var hrId
@@ -1600,7 +1614,7 @@ let private avlFnsOf (keyShape: ValueShape) (valueShape: ValueShape) : AvlFns =
         // Find (key, tree) -> the node, or 0
         let () =
             let keyId, treeId, curId, resultId, cmpId =
-                freshIdent "find_key", freshIdent "find_tree", freshIdent "find_cur", freshIdent "find_result", freshIdent "find_cmp"
+                freshOfShape "find_key" keyShape, tree "find_tree", freshIdent "find_cur", freshIdent "find_result", freshIdent "find_cmp"
             let cur, result, c = HL.Var curId, HL.Var resultId, HL.Var cmpId
             let body =
                 let1 curId (HL.Var treeId) (
@@ -1619,7 +1633,7 @@ let private avlFnsOf (keyShape: ValueShape) (valueShape: ValueShape) : AvlFns =
         // Add (key slot, value slot, tree)
         let () =
             let kId, vId, treeId, cmpId, subId =
-                freshIdent "add_k", freshIdent "add_v", freshIdent "add_tree", freshIdent "add_cmp", freshIdent "add_sub"
+                slotBits "add_k" keyShape, slotBits "add_v" valueShape, tree "add_tree", freshIdent "add_cmp", freshIdent "add_sub"
             let k, v, t, c, sub = HL.Var kId, HL.Var vId, HL.Var treeId, HL.Var cmpId, HL.Var subId
             let recur child = HL.PlainClosureCall(HL.Var fns.Add, [ k; v; child ])
             let body =
@@ -1639,7 +1653,7 @@ let private avlFnsOf (keyShape: ValueShape) (valueShape: ValueShape) : AvlFns =
 
         // removeMin (tree)
         let () =
-            let treeId, subId = freshIdent "rmin_tree", freshIdent "rmin_sub"
+            let treeId, subId = tree "rmin_tree", freshIdent "rmin_sub"
             let t, sub = HL.Var treeId, HL.Var subId
             let body =
                 HL.IfRawBool(
@@ -1652,7 +1666,7 @@ let private avlFnsOf (keyShape: ValueShape) (valueShape: ValueShape) : AvlFns =
         // Remove (key, tree)
         let () =
             let keyId, treeId, cmpId, subId, minId =
-                freshIdent "rem_key", freshIdent "rem_tree", freshIdent "rem_cmp", freshIdent "rem_sub", freshIdent "rem_min"
+                freshOfShape "rem_key" keyShape, tree "rem_tree", freshIdent "rem_cmp", freshIdent "rem_sub", freshIdent "rem_min"
             let key, t, c, sub, m = HL.Var keyId, HL.Var treeId, HL.Var cmpId, HL.Var subId, HL.Var minId
             let recur child = HL.PlainClosureCall(HL.Var fns.Remove, [ key; child ])
             let minLoop =
@@ -1683,7 +1697,7 @@ let private avlFnsOf (keyShape: ValueShape) (valueShape: ValueShape) : AvlFns =
 
         // ToList (tree, tail): the elements, ascending, in front of `tail`.
         let () =
-            let treeId, tailId = freshIdent "tolist_tree", freshIdent "tolist_tail"
+            let treeId, tailId = tree "tolist_tree", tree "tolist_tail"
             let t, tail = HL.Var treeId, HL.Var tailId
             let body (element: HL.Expr) =
                 HL.Seq(
@@ -1929,7 +1943,7 @@ let private physicalHashFn () : Ident.Ident =
     match structural.PhysicalHashFn with
     | Some id -> id
     | None ->
-        let id = freshIdent "physical_hash"
+        let id = freshOfShape "physical_hash" int32Shape
         structural.PhysicalHashFn <- Some id
         id
 
@@ -1972,10 +1986,10 @@ and private hashFnOf (shape: ValueShape) : Ident.Ident =
     match structural.HashFns.TryGetValue shape with
     | true, id -> id
     | _ ->
-        let id = freshIdent "hash_fn"
+        let id = freshOfShape "hash_fn" int32Shape
         // Registered BEFORE the body is generated: a recursive type refers back to it.
         structural.HashFns[shape] <- id
-        let argId = freshIdent "hash_arg"
+        let argId = freshOfShape "hash_arg" shape
         let body = hashBodyOf shape (HL.Var argId)
         structural.Defs.Add(id, HL.Params.plain [ argId ], None, body)
         id
@@ -2195,9 +2209,10 @@ let private hashTableRehashFn () : Ident.Ident =
     match structural.TextFns.TryGetValue "hash_table_rehash" with
     | true, id -> id
     | _ ->
-        let id = freshIdent "hash_table_rehash"
+        let id = freshOfShape "hash_table_rehash" int32Shape
         structural.TextFns["hash_table_rehash"] <- id
-        let tableId, shiftId, bucketsId = freshIdent "rehash_table", freshIdent "rehash_shift", freshIdent "rehash_buckets"
+        let tableId, shiftId, bucketsId =
+            Ident.withKind ValueKind.Value (freshIdent "rehash_table"), freshOfShape "rehash_shift" int64Shape, freshIdent "rehash_buckets"
         let entriesId, lenId, iId = freshIdent "rehash_entries", freshIdent "rehash_len", freshIdent "rehash_i"
         let entryId, bucketId = freshIdent "rehash_entry", freshIdent "rehash_bucket"
         let table, shift, buckets = HL.Var tableId, HL.Var shiftId, HL.Var bucketsId
@@ -2258,12 +2273,17 @@ and private identityTableFns () : HashTableFns =
         fns
 
 and private hashTableFnsNew (weakKeys: bool) (keyShape: ValueShape) (valueShape: ValueShape) : HashTableFns =
+        // A table is a heap record and an entry one or 0: tagged values. Keys and values are
+        // values of their shapes, a hash a raw integer; adding, setting and removing return one.
+        let table prefix = Ident.withKind ValueKind.Value (freshIdent prefix)
+        let key prefix = freshOfShape prefix keyShape
+        let hash prefix = freshOfShape prefix int64Shape
         let fns =
-            { Find = freshIdent "hash_find"
-              FindHashed = freshIdent "hash_find_hashed"
-              AddNew = freshIdent "hash_add_new"
-              Set = freshIdent "hash_set"
-              Remove = freshIdent "hash_remove" }
+            { Find = table "hash_find"
+              FindHashed = table "hash_find_hashed"
+              AddNew = hash "hash_add_new"
+              Set = hash "hash_set"
+              Remove = hash "hash_remove" }
         let entryKey (entry: HL.Expr) = aggregateSlotLoadExprForShape keyShape (fsharpPackedFieldGetUnchecked entry 0L)
         let bucketHead (table: HL.Expr) (hash: HL.Expr) =
             arrayGetForShape hashBucketsShape (cellGet hashTableShapes 1 table) (hashBucketOf hash (cellGet hashTableShapes 4 table))
@@ -2271,7 +2291,7 @@ and private hashTableFnsNew (weakKeys: bool) (keyShape: ValueShape) (valueShape:
         // FindHashed (table, key, hash)
         let () =
             let tableId, keyId, hashId, curId, resultId =
-                freshIdent "find_table", freshIdent "find_key", freshIdent "find_hash", freshIdent "find_cur", freshIdent "find_result"
+                table "find_table", key "find_key", hash "find_hash", freshIdent "find_cur", freshIdent "find_result"
             let cur, result = HL.Var curId, HL.Var resultId
             let body =
                 HL.Let(
@@ -2295,7 +2315,7 @@ and private hashTableFnsNew (weakKeys: bool) (keyShape: ValueShape) (valueShape:
 
         // Find (table, key)
         let () =
-            let tableId, keyId = freshIdent "find_table", freshIdent "find_key"
+            let tableId, keyId = table "find_table", key "find_key"
             structural.Defs.Add(
                 fns.Find,
                 HL.Params.plain [ tableId; keyId ],
@@ -2304,7 +2324,7 @@ and private hashTableFnsNew (weakKeys: bool) (keyShape: ValueShape) (valueShape:
 
         // AddNew (table, key, value, hash)
         let () =
-            let tableId, keyId, valueId, hashId = freshIdent "add_table", freshIdent "add_key", freshIdent "add_value", freshIdent "add_hash"
+            let tableId, keyId, valueId, hashId = table "add_table", key "add_key", freshOfShape "add_value" valueShape, hash "add_hash"
             let shiftId, slotId, freeId, entryId, bucketId, deadId =
                 freshIdent "add_shift", freshIdent "add_slot", freshIdent "add_free", freshIdent "add_entry", freshIdent "add_bucket", freshIdent "add_dead"
             let table, slot, free, entry, bucket, dead =
@@ -2375,7 +2395,7 @@ and private hashTableFnsNew (weakKeys: bool) (keyShape: ValueShape) (valueShape:
         // Set (table, key, value)
         let () =
             let tableId, keyId, valueId, hashId, foundId =
-                freshIdent "set_table", freshIdent "set_key", freshIdent "set_value", freshIdent "set_hash", freshIdent "set_found"
+                table "set_table", key "set_key", freshOfShape "set_value" valueShape, freshIdent "set_hash", freshIdent "set_found"
             let args = [ HL.Var tableId; HL.Var keyId; HL.Var valueId; HL.Var hashId ]
             let body =
                 HL.Let(
@@ -2394,7 +2414,7 @@ and private hashTableFnsNew (weakKeys: bool) (keyShape: ValueShape) (valueShape:
 
         // Remove (table, key)
         let () =
-            let tableId, keyId, hashId, bucketId = freshIdent "remove_table", freshIdent "remove_key", freshIdent "remove_hash", freshIdent "remove_bucket"
+            let tableId, keyId, hashId, bucketId = table "remove_table", key "remove_key", freshIdent "remove_hash", freshIdent "remove_bucket"
             let prevId, curId, foundId, nextId = freshIdent "remove_prev", freshIdent "remove_cur", freshIdent "remove_found", freshIdent "remove_next"
             let indexId = freshIdent "remove_index"
             let table, prev, cur, found, next, bucket =
@@ -2474,7 +2494,7 @@ let private withHashOperands (table: HL.Expr) (key: HL.Expr) (body: HL.Expr -> H
     let tableId, keyId = freshIdent "hash_op_table", freshIdent "hash_op_key"
     HL.Let([ tableId ], table, HL.Let([ keyId ], key, body (HL.Var tableId) (HL.Var keyId)))
 
-let private concat (left: HL.Expr) (right: HL.Expr) = sharedAbiBuiltin "str_concat" [ left; right ]
+let private concat (left: HL.Expr) (right: HL.Expr) = strConcat left right
 
 let private keyText (key: LoweredExpr) =
     match tryFSharpStringOfValue key with
@@ -2762,25 +2782,25 @@ let private parsePrintfFormat (format: string) : PrintfPiece list option =
     flush ()
     if ok then Some(List.ofSeq pieces) else None
 
-let private strConcat (left: HL.Expr) (right: HL.Expr) = sharedAbiBuiltin "str_concat" [ left; right ]
 let private strOfInt (value: HL.Expr) = call "fsharp_int64_to_string" [ value ]
 let private strOfChar (code: HL.Expr) = call "fsharp_char_to_string" [ code ]
 let private strSub (s: HL.Expr) (start: HL.Expr) (stop: HL.Expr) =
     call "fsharp_string_substring" [ s; dwTaggedInt start; dwTaggedInt stop ]
 
-let private generatedFn (key: string) (prefix: string) (paramNames: string list) (body: HL.Expr list -> HL.Expr) : Ident.Ident =
+let private generatedFn (key: string) (prefix: string) (resultShape: ValueShape) (parameters: (string * ValueShape) list)
+                        (body: HL.Expr list -> HL.Expr) : Ident.Ident =
     match structural.TextFns.TryGetValue key with
     | true, id -> id
     | _ ->
-        let id = freshIdent prefix
+        let id = freshOfShape prefix resultShape
         structural.TextFns[key] <- id
-        let paramIds = paramNames |> List.map freshIdent
+        let paramIds = parameters |> List.map (fun (name, shape) -> freshOfShape name shape)
         structural.Defs.Add(id, HL.Params.plain paramIds, None, body (paramIds |> List.map HL.Var))
         id
 
 /// `repeat(code, count)`: the character `code`, `count` times.
 let private repeatCharFn () =
-    generatedFn "repeat" "text_repeat_fn" [ "code"; "count" ] (fun ps ->
+    generatedFn "repeat" "text_repeat_fn" StringValue [ "code", int64Shape; "count", int64Shape ] (fun ps ->
         let code, count = ps[0], ps[1]
         let resultId, iId = freshIdent "repeat_result", freshIdent "repeat_i"
         let result, i = HL.Var resultId, HL.Var iId
@@ -2800,7 +2820,7 @@ let private repeatCharFn () =
 /// `pad(text, width, mode)`: mode 0 pads on the left with spaces, 1 on the right with spaces,
 /// 2 on the left with zeros AFTER a leading minus sign.
 let private padFn () =
-    generatedFn "pad" "text_pad_fn" [ "text"; "width"; "mode" ] (fun ps ->
+    generatedFn "pad" "text_pad_fn" StringValue [ "text", StringValue; "width", int64Shape; "mode", int64Shape ] (fun ps ->
         let text, width, mode = ps[0], ps[1], ps[2]
         let lenId, fillId = freshIdent "pad_len", freshIdent "pad_fill"
         let len, fill = HL.Var lenId, HL.Var fillId
@@ -2829,7 +2849,7 @@ let private padFn () =
 
 /// `hex(bits, upper)`: the hexadecimal digits of an unsigned 64-bit pattern.
 let private hexFn () =
-    generatedFn "hex" "text_hex_fn" [ "bits"; "upper" ] (fun ps ->
+    generatedFn "hex" "text_hex_fn" StringValue [ "bits", int64Shape; "upper", int64Shape ] (fun ps ->
         let bits, upper = ps[0], ps[1]
         let curId, resultId, digitId = freshIdent "hex_cur", freshIdent "hex_result", freshIdent "hex_digit"
         let cur, result, digit = HL.Var curId, HL.Var resultId, HL.Var digitId
@@ -2864,7 +2884,7 @@ let private hexFn () =
 /// floor(mantissa * 10^decimals / 2^k) in 128-bit arithmetic with the remainder deciding the
 /// rounding (to nearest, a tie to even). Magnitudes of 2^63 and above are not formatted.
 let private fixedFn () =
-    generatedFn "fixed" "text_fixed_fn" [ "bits"; "decimals" ] (fun ps ->
+    generatedFn "fixed" "text_fixed_fn" StringValue [ "bits", int64Shape; "decimals", int64Shape ] (fun ps ->
         let bits, decimals = ps[0], ps[1]
         let v name = freshIdent ("fixed_" + name)
         let absId, intId, fracId, expId, mantId, kId = v "abs", v "int", v "frac", v "exp", v "mant", v "k"
@@ -2995,7 +3015,7 @@ let private fixedFn () =
 /// `general(bits)`: `%g` - six significant digits, trailing zeros dropped - for a magnitude that
 /// prints without an exponent (zero, or 1e-5 <= |v| < 1e6 after rounding). Others throw.
 let private generalFn () =
-    generatedFn "general" "text_general_fn" [ "bits" ] (fun ps ->
+    generatedFn "general" "text_general_fn" StringValue [ "bits", int64Shape ] (fun ps ->
         let bits = ps[0]
         let absId, decimalsId, textId, endId = freshIdent "general_abs", freshIdent "general_decimals", freshIdent "general_text", freshIdent "general_end"
         let abs', decimals, text, stop = HL.Var absId, HL.Var decimalsId, HL.Var textId, HL.Var endId
@@ -3177,8 +3197,8 @@ let private gaps = ResizeArray<string>()
 /// value looked right and passed every small test, but a 64-bit result came out with only its
 /// low 32 bits (`recursive-depth-score-pack` returned 3648266144 instead of 361500361501188000
 /// when the harness wrapped an entry in a bare HL.Try).
-let private tryValue (body: HL.Expr) (exnId: Ident.Ident) (handler: HL.Expr) : HL.Expr =
-    let resultId = freshIdent "try_result"
+let private tryValue (resultShape: ValueShape) (body: HL.Expr) (exnId: Ident.Ident) (handler: HL.Expr) : HL.Expr =
+    let resultId = freshOfShape "try_result" resultShape
     HL.Let(
         [ resultId ],
         HL.Lit(HL.LInt 0L),
@@ -3561,18 +3581,6 @@ let private intBinaryForShape (shape: ValueShape) (op: Ops.FSharpIntBinaryOp) (l
     | IntValue(width, sign) -> Ops.op(Ops.FSharpIntBinary(width, (sign = Unsigned), op), [ left; right ])
     | other -> failwithf "typed-lower: integer operation on a value of shape %A" other
 
-/// Tell the backend that typed F# references are roots even when a function only
-/// forwards them through locals or callbacks. Raw integers and float bits must
-/// never be put in this slot. This is the same rooting hint used by QuoteLang.
-let private markReferenceValues (values: (Ident.Ident * ValueShape) list) (body: HL.Expr) =
-    let slot =
-        HL.Op(IAdd W64,
-            [ HL.CtxPtr
-              intLit (Js.IR.RuntimeContextLayout.RuntimeContextHeapSlotsBase
-                      + Js.IR.RuntimeContextLayout.ReferenceParameterMarkSlot * 8L) ])
-    List.foldBack (fun (id, shape) rest ->
-        if shapeIsGcRoot shape then HL.Seq(HL.Store(W64, slot, HL.Var id), rest) else rest) values body
-
 // ---------------------------------------------------------------------------
 // Expression lowering
 //
@@ -3637,7 +3645,7 @@ let rec private lower (env: Env) (expr: FSharpExpr) : HL.Expr =
         let loweredBody = lower env body
         if env.LambdaUsedAsValue.Contains v then
             match peelLambdas env lambda with
-            | Some(paramIds, lambdaBody) -> materialiseClosure env id paramIds lambdaBody loweredBody
+            | Some(paramIds, lambdaBody, resultShape) -> materialiseClosure env id paramIds resultShape lambdaBody loweredBody
             | None -> unsupported "let-bound lambda" e
         else
             loweredBody
@@ -3650,8 +3658,8 @@ let rec private lower (env: Env) (expr: FSharpExpr) : HL.Expr =
     // need one is discovered while lowering (`materialiseClosure`); see `lowerWithCells`.
     | Let((v, bind, _), body) when env.Cells.Contains v ->
         let shape = shapeOfIn env v.FullType
-        let initId = freshIdent (v.CompiledName + "_init")
-        let cellId = freshIdent (v.CompiledName + "_cell")
+        let initId = freshOfShape (v.CompiledName + "_init") shape
+        let cellId = freshIdent (v.CompiledName + "_cell") |> Ident.withKind ValueKind.Ref
         let bound = lower env bind
         env.Vars[v] <- cellId
         HL.Let(
@@ -3660,9 +3668,8 @@ let rec private lower (env: Env) (expr: FSharpExpr) : HL.Expr =
             HL.Let([ cellId ], cellNew "__FSharpRef" [ shape ] [ HL.Var initId ], lower env body))
 
     | Let((v, bind, _), body) ->
-        let id = freshIdent v.CompiledName
         let bound = lower env bind
-        env.Vars[v] <- id
+        let id = bindSourceValue env v
         HL.Let([ id ], bound, lower env body)
 
     | Sequential(a, b) -> HL.Seq(lower env a, lower env b)
@@ -3677,9 +3684,9 @@ let rec private lower (env: Env) (expr: FSharpExpr) : HL.Expr =
         // the (fully applied) call sites. Partial application is not lowered in T3.
         match peelLambdas env e with
         | None -> unsupported "lambda" e
-        | Some(paramIds, body) ->
+        | Some(paramIds, body, resultShape) ->
             let fnId = freshIdent "lambda"
-            materialiseClosure env fnId paramIds body (HL.Var fnId)
+            materialiseClosure env fnId paramIds resultShape body (HL.Var fnId)
 
     | Application(f, _, args) ->
         // FCS models an instance PROPERTY access as a Call to the getter wrapped in an
@@ -3737,7 +3744,13 @@ let rec private lower (env: Env) (expr: FSharpExpr) : HL.Expr =
                     | None ->
                         match tryApplyUnknownFunctionValue env f args with
                         | Some lowered -> lowered
-                        | None -> HL.PlainClosureCall(lower env f, args |> List.map (lower env))
+                        | None ->
+                            let callee = lower env f
+                            let args = args |> List.map (lower env)
+                            // A local function defined by name is called directly; anything else
+                            // is a closure value.
+                            if Option.isSome (knownFunctionArity env f) then HL.PlainClosureCall(callee, args)
+                            else closureValueCall (shapeOf env e) callee args
 
     | ValueSet(v, value) when env.Cells.Contains v && env.Vars.ContainsKey v ->
         let valueId = freshIdent (v.CompiledName + "_new")
@@ -3867,7 +3880,7 @@ let rec private lower (env: Env) (expr: FSharpExpr) : HL.Expr =
             List.map2
                 (fun id (v: FSharpMemberOrFunctionOrValue, rhs, _) ->
                     match peelLambdas env (stripDebugPoints rhs) with
-                    | Some(paramIds, bodyExpr) -> id, paramIds, bodyExpr
+                    | Some(paramIds, bodyExpr, resultShape) -> returning resultShape id, paramIds, bodyExpr
                     | None ->
                         unsupported (sprintf "recursive binding '%s' is not a function" v.CompiledName) e
                         |> ignore
@@ -3882,8 +3895,7 @@ let rec private lower (env: Env) (expr: FSharpExpr) : HL.Expr =
     | FastIntegerForLoop(start, limit, consumer, isUp, _, _) ->
         match stripDebugPoints consumer with
         | Lambda(loopVar, loopBody) ->
-            let iId = freshIdent loopVar.CompiledName
-            env.Vars[loopVar] <- iId
+            let iId = bindSourceValue env loopVar
             let limId = freshIdent "for_limit"
             let i = HL.Var iId
             // `for i = a to b` evaluates the limit exactly once, and the bound is inclusive.
@@ -3931,10 +3943,7 @@ let rec private lower (env: Env) (expr: FSharpExpr) : HL.Expr =
             else
             let ids =
                 targetVars
-                |> List.map (fun v ->
-                    let id = freshIdent v.CompiledName
-                    env.Vars[v] <- id
-                    id)
+                |> List.map (bindSourceValue env)
             let body = lower env targetBody
             List.foldBack2 (fun id arg acc -> HL.Let([ id ], arg, acc)) ids loweredArgs body
 
@@ -3979,8 +3988,9 @@ let rec private lower (env: Env) (expr: FSharpExpr) : HL.Expr =
     // same patterns, for two-pass unwinding) decides nothing the handler does not decide again.
     // The RESULT travels in a variable that both arms assign (`tryValue`), as on the JS side.
     | TryWith(body, _, _, catchVar, handler, _, _) ->
-        let caughtId = freshIdent "caught"
-        let exnId = freshIdent "exn"
+        // What is thrown, and the exception value the handler sees, are tagged values.
+        let caughtId = freshOfShape "caught" UnknownValue
+        let exnId = freshOfShape "exn" UnknownValue
         env.Vars[catchVar] <- exnId
         let loweredBody = lower env body
         let saved = env.Handlers
@@ -3988,21 +3998,21 @@ let rec private lower (env: Env) (expr: FSharpExpr) : HL.Expr =
         let loweredHandler = lower env handler
         env.Handlers <- saved
         // The handler sees an EXCEPTION VALUE whatever was thrown (see `caughtAsException`).
-        tryValue loweredBody caughtId (HL.Let([ exnId ], caughtAsException (HL.Var caughtId), loweredHandler))
+        tryValue (shapeOf env e) loweredBody caughtId (HL.Let([ exnId ], caughtAsException (HL.Var caughtId), loweredHandler))
 
     // `try body finally fin` (and `use x = ..`, which is this plus a null-guarded Dispose).
     // There is no early exit in F# (no break / return), so a completion record is not needed:
     // the finaliser runs once on the normal path, after the body's value is bound, and once on
     // the exceptional path, before the exception is thrown again.
     | TryFinally(body, finalizer, _, _) ->
-        let exnId = freshIdent "finally_exn"
+        let exnId = freshOfShape "finally_exn" UnknownValue
         let resultId = freshIdent "finally_result"
         let loweredBody = lower env body
         let onThrow = lower env finalizer
         let onNormal = lower env finalizer
         HL.Let(
             [ resultId ],
-            tryValue loweredBody exnId (HL.Seq(onThrow, HL.Throw(0, [ HL.Var exnId ]))),
+            tryValue (shapeOf env e) loweredBody exnId (HL.Seq(onThrow, HL.Throw(0, [ HL.Var exnId ]))),
             HL.Seq(onNormal, HL.Var resultId))
 
     | _ -> unsupported (nodeKindName e) e
@@ -4219,8 +4229,7 @@ and private corpusCallArgs env (e: FSharpExpr) (mfv: FSharpMemberOrFunctionOrVal
 /// body reads through env.Vars), re-Let inside the loop exactly once per element.
 and private lowerForEachLoop env (e: FSharpExpr) (source: FSharpExpr) (loopVar: FSharpMemberOrFunctionOrValue) (body: FSharpExpr) : HL.Expr =
     let src = immediateSequenceValue env source
-    let itemId = freshIdent loopVar.CompiledName
-    env.Vars[loopVar] <- itemId
+    let itemId = bindSourceValue env loopVar
     // The body is lowered ONCE, after itemId is bound, so every `Value loopVar` in it resolves.
     let loweredBody () = lower env body
     // A map iterates as the list of its (key, value) entries, in key order.
@@ -4312,33 +4321,30 @@ and private hasFurtherLambda (e: FSharpExpr) =
 ///
 /// The `unit` parameter of `fun () -> ...` is KEPT: the call site passes a unit literal, so
 /// dropping it here would silently desynchronise the arity.
-and private peelLambdas (env: Env) (expr: FSharpExpr) : (Ident.Ident list * HL.Expr) option =
-    let rec peel (paramIds: Ident.Ident list) (paramShapes: (Ident.Ident * ValueShape) list)
-                 (lets: (Ident.Ident * HL.Expr) list) e =
+and private peelLambdas (env: Env) (expr: FSharpExpr) : (Ident.Ident list * HL.Expr * ValueShape) option =
+    let rec peel (paramIds: Ident.Ident list) (lets: (Ident.Ident * HL.Expr) list) e =
         match stripDebugPoints e with
         // A generic local function abstracts its type parameters in a TypeLambda before the value
         // lambdas; we monomorphise, so the type abstraction is erased and we peel straight through.
-        | TypeLambda(_, inner) -> peel paramIds paramShapes lets inner
+        | TypeLambda(_, inner) -> peel paramIds lets inner
         | Lambda(p, body) ->
-            let id = freshIdent p.CompiledName
-            env.Vars[p] <- id
-            peel (paramIds @ [ id ]) (paramShapes @ [ id, shapeOfIn env p.FullType ]) lets body
+            let id = bindSourceValue env p
+            peel (paramIds @ [ id ]) lets body
         | Let((v, bind, _), body) when hasFurtherLambda body ->
             let bound = lower env bind
-            let id = freshIdent v.CompiledName
-            env.Vars[v] <- id
-            peel paramIds paramShapes (lets @ [ (id, bound) ]) body
+            let id = bindSourceValue env v
+            peel paramIds (lets @ [ (id, bound) ]) body
         | body ->
             let loweredBody = lower env body
             let loweredBody = List.foldBack (fun (id, value) acc -> HL.Let([ id ], value, acc)) lets loweredBody
-            Some(paramIds, markReferenceValues paramShapes loweredBody)
+            Some(paramIds, loweredBody, shapeOf env body)
     match stripDebugPoints expr with
-    | Lambda _ -> peel [] [] [] expr
+    | Lambda _ -> peel [] [] expr
     // Generic local function: a TypeLambda wrapping the value lambdas. Peel only when it actually
     // wraps a function - a generic VALUE binding (TypeLambda over a non-lambda) is not peelable.
     | TypeLambda _ ->
         match stripWrappers expr with
-        | Lambda _ -> peel [] [] [] expr
+        | Lambda _ -> peel [] [] expr
         | _ -> None
     | _ -> None
 
@@ -4370,7 +4376,7 @@ and private tryPartialApplicationOfLocalLambda env (f: FSharpExpr) (args: FSharp
             // parameters are bound.
             let loweredArgs = args |> List.map (valueOf env)
             match peelLambdas env lambda with
-            | Some(paramIds, body) when paramIds.Length > loweredArgs.Length ->
+            | Some(paramIds, body, resultShape) when paramIds.Length > loweredArgs.Length ->
                 let appliedIds, restIds = List.splitAt loweredArgs.Length paramIds
                 let fnId = freshIdent "partial"
                 // A captured value crosses into the closure environment, so it travels in its
@@ -4395,7 +4401,7 @@ and private tryPartialApplicationOfLocalLambda env (f: FSharpExpr) (args: FSharp
                 // The rest-closure ALSO captures the lambda's natural free variables (e.g. an outer
                 // `maxWidth`); those cross the env boundary too, so box the raw-f64 ones. A bare
                 // eta-expansion (0 applied args) reaches here and is exactly this case.
-                materialiseClosure env fnId restIds restoreBody (HL.Var fnId)
+                materialiseClosure env fnId restIds resultShape restoreBody (HL.Var fnId)
                 |> List.foldBack (fun (captureId, _, stored) acc -> HL.Let([ captureId ], stored, acc)) captures
                 |> Some
             | _ -> None
@@ -4418,14 +4424,16 @@ and private tryPartialApplicationOfMaterialisedFunction env (f: FSharpExpr) (arg
                     let captureId = freshIdent "partial_capture"
                     env.CaptureShapes[captureId] <- arg.Shape
                     captureId, arg)
-            let restIds = List.init (arity - args.Length) (fun i -> freshIdent (sprintf "partial_arg%d" i))
+            let parameterShapes, resultShape = calledShapes arity (shapeOfIn env v.FullType)
+            let restIds =
+                parameterShapes |> List.skip args.Length |> List.mapi (fun i shape -> freshOfShape (sprintf "partial_arg%d" i) shape)
             let partialId = freshIdent "partial"
             // Captured values travel in their aggregate-slot representation (a raw float is BOXED);
             // the call restores each one to the representation the callee's parameter expects.
             let callArgs =
                 (captures |> List.map (fun (captureId, _) -> HL.Var captureId))
                 @ (restIds |> List.map HL.Var)
-            materialiseClosure env partialId restIds (HL.PlainClosureCall(HL.Var fnId, callArgs)) (HL.Var partialId)
+            materialiseClosure env partialId restIds resultShape (HL.PlainClosureCall(HL.Var fnId, callArgs)) (HL.Var partialId)
             |> List.foldBack
                 (fun (captureId, (arg: LoweredExpr)) acc ->
                     HL.Let([ captureId ], arg.Expr, acc))
@@ -4448,13 +4456,13 @@ and private knownFunctionArity env (f: FSharpExpr) =
 
 and private applyUnknownFunctionValue env (fn: LoweredExpr) (args: LoweredExpr list) : HL.Expr =
     let shapes, resultShape = flattenCurriedFunctionShape fn.Shape
-    let fnId = freshIdent "apply_function"
+    let fnId = freshOfShape "apply_function" fn.Shape
     env.CaptureShapes[fnId] <- fn.Shape
     // An FCS Application evaluates all its supplied arguments before entering its callee.
     // A separately written partial application is a separate Application and returns sooner.
     let boundArgs =
         args |> List.map (fun value ->
-            let id = freshIdent "apply_argument"
+            let id = freshOfShape "apply_argument" value.Shape
             env.CaptureShapes[id] <- value.Shape
             id, value)
     let argValues =
@@ -4465,6 +4473,7 @@ and private applyUnknownFunctionValue env (fn: LoweredExpr) (args: LoweredExpr l
     let suffixIds = Array.init args.Length (fun _ -> freshIdent "apply_suffix")
     let dispatch start (callee: Ident.Ident) (parameters: ValueShape list) (supplied: LoweredExpr list) =
         let count = List.length supplied
+        let calleeShape = FunctionValue(parameters, resultShape)
         let arityId = freshIdent "closure_arity"
         // Modern closures store a negative Smi: -(2*arity + hasEnv + 1).
         let meta =
@@ -4478,18 +4487,21 @@ and private applyUnknownFunctionValue env (fn: LoweredExpr) (args: LoweredExpr l
         let case physical =
             let takeCount = min count physical
             let prefixArgs, laterArgs = List.splitAt takeCount supplied
+            // A call of the closure value: it returns what a function of `parameters` returns
+            // after `physical` of them.
             let makeCall values =
                 let expected = parameters |> List.take physical
                 let adapted = List.map2 adaptCallArgumentForParamShape expected values
-                HL.PlainClosureCall(HL.Var callee, adapted)
+                statedShape (snd (calledShapes physical calleeShape)) (HL.PlainClosureCall(HL.Var callee, adapted))
             let body =
                 if physical > count then
                     let remaining =
                         parameters |> List.skip count |> List.take (physical - count)
-                        |> List.map (fun shape -> freshIdent "apply_remaining", shape)
+                        |> List.map (fun shape -> freshOfShape "apply_remaining" shape, shape)
                     let restValues = remaining |> List.map (fun (id, shape) -> { Expr = HL.Var id; Shape = shape })
                     let partialId = freshIdent "partial_value"
                     materialiseClosure env partialId (remaining |> List.map fst)
+                        (snd (calledShapes physical calleeShape))
                         (makeCall (prefixArgs @ restValues)) (HL.Var partialId)
                 else
                     let call = makeCall prefixArgs
@@ -4508,21 +4520,19 @@ and private applyUnknownFunctionValue env (fn: LoweredExpr) (args: LoweredExpr l
     let suffixes =
         [ for start in 1 .. args.Length - 1 do
             let parameters = List.skip start shapes
-            let callee = freshIdent "apply_suffix_function"
             let calleeShape = FunctionValue(parameters, resultShape)
+            let callee = freshOfShape "apply_suffix_function" calleeShape
             env.CaptureShapes[callee] <- calleeShape
             let suffixArgs =
                 argValues |> List.skip start |> List.map (fun value ->
-                    let id = freshIdent "apply_suffix_argument"
+                    let id = freshOfShape "apply_suffix_argument" value.Shape
                     env.CaptureShapes[id] <- value.Shape
                     id, value.Shape)
             let supplied = suffixArgs |> List.map (fun (id, shape) -> { Expr = HL.Var id; Shape = shape })
             let body = dispatch start callee parameters supplied
-            let body = markReferenceValues ((callee, calleeShape) :: suffixArgs) body
-            yield suffixIds.[start], HL.Params.plain (callee :: (suffixArgs |> List.map fst)), None, body ]
+            yield returning resultShape suffixIds.[start], HL.Params.plain (callee :: (suffixArgs |> List.map fst)), None, body ]
     let body = dispatch 0 fnId shapes argValues
     let body = if suffixes.IsEmpty then body else HL.LetRec(suffixes, body)
-    let body = markReferenceValues ((fnId, fn.Shape) :: (boundArgs |> List.map (fun (id, value) -> id, value.Shape))) body
     let body = List.foldBack (fun (id, value) rest -> HL.Let([ id ], value.Expr, rest)) boundArgs body
     HL.Let([ fnId ], fn.Expr, body)
 
@@ -4559,7 +4569,7 @@ and private tryApplyUnknownFunctionValue env (f: FSharpExpr) (args: FSharpExpr l
 /// raw-f64 note prescribes ("a value gets tagged when it crosses into a closure capture").
 /// Non-raw-float captures (ints, refs, already-tagged floats) are untouched: they cross the env
 /// boundary correctly on their own.
-and private materialiseClosure (env: Env) (fnId: Ident.Ident) (paramIds: Ident.Ident list)
+and private materialiseClosure (env: Env) (fnId: Ident.Ident) (paramIds: Ident.Ident list) (resultShape: ValueShape)
                                (body: HL.Expr) (cont: HL.Expr) : HL.Expr =
     // A closure that is the VALUE of an expression (`cont` is just the closure): every mutable
     // local it captures has to be a ref cell (see `closureCaptures`).
@@ -4568,7 +4578,7 @@ and private materialiseClosure (env: Env) (fnId: Ident.Ident) (paramIds: Ident.I
         | HL.Var id when id = fnId -> true
         | _ -> false
     let wrap, bodies = closureCaptures env [ fnId ] [ (paramIds, body) ] asValue
-    wrap (HL.LetRec([ (fnId, HL.Params.plain paramIds, None, List.head bodies) ], cont))
+    wrap (HL.LetRec([ (returning resultShape fnId, HL.Params.plain paramIds, None, List.head bodies) ], cont))
 
 /// What a group of local functions captures, made safe for the environment it crosses into
 /// (see CAPTURES). `fns` are (parameters, lowered body) of the functions `groupIds` name; the
@@ -4614,7 +4624,7 @@ and private closureCaptures (env: Env) (groupIds: Ident.Ident list) (fns: (Ident
         if scalars.IsEmpty then
             id, (fns |> List.map snd)
         else
-            let recordId = freshIdent "captures"
+            let recordId = freshIdent "captures" |> Ident.withKind ValueKind.Ref
             let shapes = scalars |> List.map snd
             let restore (freeHere: Set<Ident.Ident>) (body: HL.Expr) =
                 scalars
@@ -4687,7 +4697,7 @@ and private lowerDocumentWorldNative env (e: FSharpExpr) (name: string) (args: F
         dwUntagInt (javaScriptInteropBuiltin "method_str_indexOf" [ lower env source; lower env needle; dwTaggedInt (int64Of fromIndex) ])
     | "dwSubstring", [ source; startIndex; endIndex ] ->
         javaScriptInteropBuiltin "method_str_substring" [ lower env source; dwTaggedInt (int64Of startIndex); dwTaggedInt (int64Of endIndex) ]
-    | "dwStringEquals", [ left; right ] -> isTrueJs (sharedAbiBuiltin "str_eq" [ lower env left; lower env right ])
+    | "dwStringEquals", [ left; right ] -> isTrueJs (strEq (lower env left) (lower env right))
     | "dwObjectStringEquals", [ node; propertyName; expected ] ->
         let valueId = freshIdent "dw_object_property"
         let value = HL.Var valueId
@@ -4704,7 +4714,7 @@ and private lowerDocumentWorldNative env (e: FSharpExpr) (name: string) (args: F
                     HL.IfRawBool(
                         rawEq value (intLit (int64 Js.Value.Tagged.jsNull)),
                         intLit 0L,
-                        isTrueJs (sharedAbiBuiltin "str_eq" [ value; HL.Var expectedId ])))))
+                        isTrueJs (strEq value (HL.Var expectedId))))))
     | "dwCreateElement", [ tagName ] ->
         DomLowering.createNode DomSchema.Globals.elementPrototype 1L DomSchema.NodeKind.elementCase (lower env tagName) (stringLit "")
     | "dwCreateTextNode", [ text ] ->
@@ -5137,6 +5147,13 @@ and private lowerConst env (value: obj) (ty: FSharpType) (e: FSharpExpr) : HL.Ex
 /// off the Coerce would claim a resize-array where a cons list was emitted).
 and private shapeOfIn (env: Env) (ty: FSharpType) = shapeOfFSharpType (instantiate env ty)
 
+/// The identifier a source variable `v` (a parameter, a `let`, a pattern or loop variable) is bound
+/// to: fresh, stating the kind of a value of `v`'s type, and entered in `env.Vars`.
+and private bindSourceValue (env: Env) (v: FSharpMemberOrFunctionOrValue) : Ident.Ident =
+    let id = freshOfShape v.CompiledName (shapeOfIn env v.FullType)
+    env.Vars[v] <- id
+    id
+
 and private shapeOf (env: Env) (e: FSharpExpr) =
     let inner = stripWrappers e
     match e with
@@ -5233,13 +5250,11 @@ and private applierOf env (fnExpr: FSharpExpr) : Applier =
         let rec peel (steps: (Ident.Ident * HL.Expr) list) (remaining: LoweredExpr list) e =
             match stripWrappers e, remaining with
             | Lambda(p, body), (arg: LoweredExpr) :: rest ->
-                let id = freshIdent p.CompiledName
-                env.Vars[p] <- id
+                let id = bindSourceValue env p
                 peel (steps @ [ (id, arg.Expr) ]) rest body
             | Let((v, bind, _), body), (_ :: _) ->
                 let bound = lower env bind
-                let id = freshIdent v.CompiledName
-                env.Vars[v] <- id
+                let id = bindSourceValue env v
                 peel (steps @ [ (id, bound) ]) remaining body
             // Every argument is consumed. What is left is the VALUE of the application - which
             // may itself be a lambda (`List.map (fun k -> fun x -> x * k) ks`, a curried function
@@ -5267,7 +5282,10 @@ and private applierOf env (fnExpr: FSharpExpr) : Applier =
                             applyUnknownFunctionValue env fn args
                         else
                             let adapted = List.map2 adaptCallArgumentForParamShape (List.take args.Length parameters) args
-                            HL.PlainClosureCall(fn.Expr, adapted)
+                            // A local function defined by name is called directly; anything else
+                            // is a closure value.
+                            if Option.isSome (knownFunctionArity env fnExpr) then HL.PlainClosureCall(fn.Expr, adapted)
+                            else closureValueCall shape fn.Expr adapted
                     { Expr = call; Shape = shape }
                 else lowerApplyLoweredFunctionValue () fn args
             | _ -> lowerApplyLoweredFunctionValue () fn args
@@ -5375,7 +5393,7 @@ and private lowerJsInterop env (e: FSharpExpr) (mfv: FSharpMemberOrFunctionOrVal
         let ty = genericType ()
         let valueId, markerId = freshIdent "shared_checked_value", freshIdent "shared_type_marker"
         let candidate, marker = HL.Var valueId, HL.Var markerId
-        let sameType = jsTrue (sharedAbiBuiltin "str_eq" [ marker; stringLit (sharedRecordTypeKey ty) ])
+        let sameType = jsTrue (strEq marker (stringLit (sharedRecordTypeKey ty)))
         HL.Let([ valueId ], v value,
             HL.Let([ markerId ], hiddenSlotGet candidate sharedRecordTypeSlot,
                 HL.IfRawBool(rawEq marker (intLit (int64 Js.Value.Tagged.jsUndefined)), lowerOptionNone (),
@@ -5571,7 +5589,7 @@ and private lowerCall env (e: FSharpExpr) (objOpt: FSharpExpr option) (mfv: FSha
         // string case and ADDED THE TWO REFERENCES AS INTEGERS - a wild pointer, not a refusal.
         match args |> List.map (valueOf env) with
         | [ left; right ] when left.Shape = StringValue && right.Shape = StringValue ->
-            sharedAbiBuiltin "str_concat" [ left.Expr; right.Expr ]
+            strConcat left.Expr right.Expr
         | _ -> unsupported "string '+' with a non-string operand" e
     elif isCoreOperators && numericBinaryOps.ContainsKey name then
         // The numeric emitter treats every non-float shape as an integer, so anything that is
@@ -5733,13 +5751,14 @@ and private lowerIntrinsic env (e: FSharpExpr) (op: SymbolKeys.Intrinsic) (objOp
     // Materialise `fun x -> g (f x)`.
     | SymbolKeys.OpComposeRight, [ f; g ]
     | SymbolKeys.OpComposeLeft, [ g; f ] ->
-        let argId = freshIdent "compose_arg"
+        let argShapes, _ = calledShapes 1 resultShape
+        let argId = freshOfShape "compose_arg" (List.head argShapes)
         let arg = { Expr = HL.Var argId; Shape = UnknownValue }
         let applied = applierOf env g UnknownValue [ applierOf env f UnknownValue [ arg ] ]
         let fnId = freshIdent "compose_fn"
         // The composed closure captures f's / g's free variables; box the raw-f64 ones (same
         // immutable-capture hazard as widthAtConst) so they survive the env crossing.
-        { Expr = materialiseClosure env fnId [ argId ] applied.Expr (HL.Var fnId); Shape = resultShape }
+        { Expr = materialiseClosure env fnId [ argId ] applied.Shape applied.Expr (HL.Var fnId); Shape = resultShape }
 
     | SymbolKeys.OpIdentity, [ x ] -> valueOf env x
     | SymbolKeys.OpIgnore, [ x ] -> { Expr = HL.Seq((valueOf env x).Expr, unitLit); Shape = int32Shape }
@@ -5925,10 +5944,9 @@ and private lowerIntrinsic env (e: FSharpExpr) (op: SymbolKeys.Intrinsic) (objOp
     // "<message> (Parameter '<name>')".
     | SymbolKeys.OpInvalidArg, [ name; message ] ->
         let text =
-            sharedAbiBuiltin
-                "str_concat"
-                [ sharedAbiBuiltin "str_concat" [ (valueOf env message).Expr; stringLit " (Parameter '" ]
-                  sharedAbiBuiltin "str_concat" [ (valueOf env name).Expr; stringLit "')" ] ]
+            strConcat
+                (strConcat (valueOf env message).Expr (stringLit " (Parameter '"))
+                (strConcat (valueOf env name).Expr (stringLit "')"))
         let messageId = freshIdent "invalid_arg_message"
         { Expr = HL.Let([ messageId ], text, throwExn ArgumentExceptionChain (HL.Var messageId)); Shape = resultShape }
     | SymbolKeys.OpInvalidOp, [ message ] ->
@@ -6378,7 +6396,7 @@ and private lowerIntrinsic env (e: FSharpExpr) (op: SymbolKeys.Intrinsic) (objOp
                                     (HL.Seq(
                                         fsharpResizeArrayPush
                                             (HL.Var partsId)
-                                            (sharedAbiBuiltin "str_fromCharCode" [ dwTaggedInt (coerceIntExpr W64 mapped.Expr mapped.Shape) ]),
+                                            (strFromCharCode (dwTaggedInt (coerceIntExpr W64 mapped.Expr mapped.Shape))),
                                         HL.Set(iId, rawAdd i (intLit 1L)))),
                                 call "fsharp_string_builder_to_string" [ HL.Var partsId ])))))
           Shape = StringValue }
@@ -6555,7 +6573,8 @@ and private lowerLazyForce (cell: LoweredExpr) : LoweredExpr =
         | other -> failwithf "typed-lower: forcing a value of shape %A, not a lazy" other
     let shapes = lazyCellShapes valueShape
     let cellId = freshIdent "lazy_cell"
-    let valueId = freshIdent "lazy_value"
+    // What the thunk returns.
+    let valueId = freshOfShape "lazy_value" valueShape
     let c = HL.Var cellId
     { Expr =
         HL.Let(
@@ -6850,15 +6869,13 @@ and private tryPipeIntoIntrinsic env (e: FSharpExpr) (f: FSharpExpr) (pipedArgs:
             go body remainingPiped
         | Let((v, bind, _), body) ->
             let bound = lower env bind
-            let id = freshIdent v.CompiledName
-            env.Vars[v] <- id
+            let id = bindSourceValue env v
             match go body remainingPiped with
             | Some lowered -> Some { lowered with Expr = HL.Let([ id ], bound, lowered.Expr) }
             | None -> None
         | Lambda(p, lambdaBody) when not remainingPiped.IsEmpty ->
             let arg = valueOf env remainingPiped.Head
-            let id = freshIdent p.CompiledName
-            env.Vars[p] <- id
+            let id = bindSourceValue env p
             match go lambdaBody remainingPiped.Tail with
             | Some lowered -> Some { lowered with Expr = HL.Let([ id ], arg.Expr, lowered.Expr) }
             | None -> None
@@ -6965,7 +6982,7 @@ and private tryLowerTypedStaticMethod env (entity: string) (name: string) (args:
     | "System.Reflection.Assembly", "GetExecutingAssembly", [] -> Some { Expr = intLit 0L; Shape = AssemblyValue }
     // `Char.ConvertFromUtf32 codePoint`: the one-character string (same emitter as legacy).
     | "System.Char", "ConvertFromUtf32", [ codePoint ] ->
-        Some { Expr = sharedAbiBuiltin "str_fromCharCode" [ dwTaggedInt (coerceIntExpr W64 codePoint.Expr codePoint.Shape) ]; Shape = StringValue }
+        Some { Expr = strFromCharCode (dwTaggedInt (coerceIntExpr W64 codePoint.Expr codePoint.Shape)); Shape = StringValue }
     | "System.Net.WebUtility", "HtmlDecode", [ text ] -> Some(lowerHtmlDecodeValue { text with Shape = StringValue })
     // `Int32.Parse s` / `Convert.ToInt32(s, radix)`: a malformed number THROWS, as in .NET.
     // `Byte.Parse(s, NumberStyles.HexNumber)` & co: hexadecimal when AllowHexSpecifier (512) is set.
@@ -7068,7 +7085,7 @@ and private tryLowerTypedInstanceMethod env (receiver: LoweredExpr) (name: strin
     // Contains / IndexOf), exactly as the legacy front-end's local `charOrString`.
     let charOrString (v: LoweredExpr) =
         match v.Shape with
-        | CharValue -> sharedAbiBuiltin "str_fromCharCode" [ dwTaggedInt v.Expr ]
+        | CharValue -> strFromCharCode (dwTaggedInt v.Expr)
         | _ -> v.Expr
     // The `char[]`/`char` separator codes of a String.Split, read straight off the TYPED args.
     let tryCharSeparatorCodes (e: FSharpExpr) =
@@ -7677,7 +7694,8 @@ let private buildEntryMainCore (persistentModule: bool) (entryName: string) (arg
     // Entry-local shape metadata and generated functions are owned by buildEntryMain.
     let env = { Vars = Dictionary<_, _>(symbolIdentity)
                 TopValues = Dictionary<_, _>(HashIdentity.Structural)
-                Globals = freshIdent "module_values"
+                // The module record: a heap record (built here or kept in the world).
+                Globals = freshIdent "module_values" |> Ident.withKind ValueKind.Value
                 TopFunctions = Dictionary<_, _>(HashIdentity.Structural)
                 Specializations = Dictionary<_, _>(HashIdentity.Structural)
                 Pending = Queue<_>()
@@ -7939,15 +7957,12 @@ let private buildEntryMainCore (persistentModule: bool) (entryName: string) (arg
         let paramIds =
             spec.Params
             |> List.collect id
-            |> List.map (fun p ->
-                let id = freshIdent p.CompiledName
-                env.Vars[p] <- id
-                id)
+            |> List.map (bindSourceValue env)
         // A constructor body runs against the object `lowerNewObject` allocated, which it
         // receives as an extra leading parameter and sees as FCS's `ThisValue`.
         let paramIds =
             if spec.Mfv.IsConstructor then
-                let thisId = freshIdent "this"
+                let thisId = freshOfShape "this" (ClassValue("", []))
                 env.This <- Some thisId
                 thisId :: paramIds
             else
@@ -7957,17 +7972,9 @@ let private buildEntryMainCore (persistentModule: bool) (entryName: string) (arg
         let flatParams = spec.Params |> List.collect id
         for (i, t) in spec.KnownParams do env.KnownTypes[flatParams[i]] <- t
         let body = lowerWithCells spec.Body
-        let sourceIds = if spec.Mfv.IsConstructor then List.tail paramIds else paramIds
-        let parameterShapes =
-            List.map2 (fun (p: FSharpMemberOrFunctionOrValue) id -> id, shapeOfIn env p.FullType) flatParams sourceIds
-        let parameterShapes =
-            match env.This with
-            | Some thisId -> (thisId, ClassValue("", [])) :: parameterShapes
-            | None -> parameterShapes
-        let body = markReferenceValues parameterShapes body
         env.This <- None
         env.KnownTypes.Clear()
-        loweredFns.Add(spec, (spec.Ident, HL.Params.plain paramIds, None, body))
+        loweredFns.Add(spec, (returning (shapeOfIn env spec.Body.Type) spec.Ident, HL.Params.plain paramIds, None, body))
     env.TypeInst <- []
 
     if gaps.Count > 0 then
@@ -7990,7 +7997,7 @@ let private buildEntryMainCore (persistentModule: bool) (entryName: string) (arg
         | Some fnId ->
             let tableSlot = slotCount
             slotCount <- slotCount + 1
-            let objId, cellId = freshIdent "physical_hash_obj", freshIdent "physical_hash_cell"
+            let objId, cellId = freshOfShape "physical_hash_obj" UnknownValue, freshIdent "physical_hash_cell"
             let lookup = HL.Let([ cellId ], moduleSlotGet env tableSlot, physicalHashBody (HL.Var cellId) objId)
             structural.Defs.Add(fnId, HL.Params.plain [ objId ], None, lookup)
             fun (rest: HL.Expr) -> HL.Seq(moduleSlotSet env tableSlot (physicalHashCellNew ()), rest)
