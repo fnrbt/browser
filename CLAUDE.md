@@ -154,13 +154,15 @@ Work status, open branches and the queue of known bugs: `docs/STATUS.md`.
     pass it (`LowIR.resolvePendingKinds`, where the label is built). Above LowIR the kind is on the binder: an
     `Ident` (compiler/IR/Ident.fs) carries `Kind: ValueKind voption`, what the variable it binds holds or, on a
     function definition's name, what calls of the function return (equality, hashing and order ignore it; there
-    is no side table). Front-ends state it where they make the identifier (QuoteLang from F# types: in the
-    GC-managed mode, where a JS value is a `JsHeap.Value`, int64 / int32 are integers; in the raw-memory modes
-    they say nothing); LowerToLowIR reads a register's kind from its binder and a call's from its callee's
+    is no side table). Front-ends state it where they make the identifier (QuoteLang from F# types, in every
+    mode: a JS value is a `JsHeap.Value` (GC-managed mode) or a `Val` (compiler/QuoteLang/Val.fs, a struct over
+    int32 with explicit free conversions: `int32 v` / `int64 v` its bits, `Val bits`, tag tests `int32 v &&& 7`;
+    `Js.Runtime.Context.Val` is the same type), every int64 / int32 is an integer; `load32i` reads a JS value
+    slot, `load32int` a 32-bit integer; a builtin's parameters carry their kinds (`QLang.parameterIdent`));
+    LowerToLowIR reads a register's kind from its binder and a call's from its callee's
     definition (`FuncResultKinds`). Every pass that renames an identifier keeps it (`Ident.renamed`: HLUniquify,
     HLToCore, CoreUniquify, CoreToCFG, SSA); the closures and boxes ClosureConvert makes are stated Ref; the
-    runtime's declared reference parameters (`BuiltinMetadata.declareReferenceParameters`) are stated Value
-    parameters; an alias whose binder is stated a kind its source register does not have gets a
+    runtime's builtins state their parameters by type like everything else (no list of reference parameters); an alias whose binder is stated a kind its source register does not have gets a
     register of its own (LowerToLowIR). Layouts state field kinds: a field marked
     `[<Js.IR.StructLayout.TaggedValue>]` holds a tagged value, every other integer field an integer
     (`StructField.Kind`; RuntimeContext's marked fields are also `Builtins.contextRootSlotNames`), and a typed
@@ -172,7 +174,9 @@ Work status, open branches and the queue of known bugs: `docs/STATUS.md`.
     conversion keeps its operand's stated kind (`keepKind`). A STATED kind decides the root
     classification (codegen `RootKindTable`: Value / Ref roots, the others never); an ASSUMED one is left to the usage
     inference below (removed in stage 3). `JS_GC_ROOTS_BY_USE=1` classifies by use alone (comparison only).
-    `JS_GC_KIND_CHECK=1` (2: with definitions) compares kinds with the inference at every safepoint and prints the
+    `JS_GC_KIND_CHECK=1` (2: with definitions and source names) compares kinds with the inference at every safepoint
+    (allocations, builtin calls, and calls of functions / addresses that may collect; with `JS_GC_ROOTS_BY_USE=1
+    JS_SNAPSHOT_AUTO=0` against the pure use inference, which is the comparison that means something) and prints the
     stack-map root slots; with it or `JS_GC_VERIFY` every function's kinds are verified (`[gc-kind-verify]`).
   * Optimizing tier / runtime builtins (compiler/CodeGen/LowCodeGen.fs). By construction: raw heap addresses are re-derived
     across safepoints ("Raw heap addresses across safepoints" - the heap base and allocation pointer read through the context
@@ -194,8 +198,8 @@ Work status, open branches and the queue of known bugs: `docs/STATUS.md`.
     (`RuntimeContextLayout.ReferenceParameterMarkSlot`, never read), which is a JS-value use; a raw int64 / bool
     parameter stays a non-root. Constructor operands of a packed aggregate are roots only for the fields its root mask
     marks as traced (an F# `int` stored in an exception record must not become a root).
-    By declaration + lint: a reference parameter that a builtin only passes on is listed in
-    `referenceParameterDeclarations` (js/Runtime/Builtins.fs). `JS_GC_RAWPTR_LINT=1 JS_SNAPSHOT_AUTO=0` prints
+    By type + lint: a JS value that a builtin only passes on is a `Val` like any other (the list of declared
+    reference parameters is gone). `JS_GC_RAWPTR_LINT=1 JS_SNAPSHOT_AUTO=0` prints
     `[gc-rawptr-lint]` (addresses with no known base: 4 sites in js_object_get_own_property_descriptor) and
     `[gc-unrooted-lint]` (values of unknown kind live across a safepoint: the audit list for new builtins).
     `JS_GC_REMAT=0` / `JS_GC_RAWINT=0` / `JS_GC_KNOWNREFS=0` / `JS_GC_ARGS_AREA_FRAME=0` switch one rule off for comparison

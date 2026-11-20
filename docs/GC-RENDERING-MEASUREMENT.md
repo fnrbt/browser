@@ -577,24 +577,45 @@ IC caches prototype dynamic-map fields`; small-heap 16/16; test-cps 0 FAIL; FCS 
 `--dom-fixture-test` no fault, 8/13 as on master (the lifecycle reclaim count differs under forced collections there
 too); lang-name gate no worse than master.
 
+What typed-lowir-6 states:
+- `Val` is a type of its own (compiler/QuoteLang/Val.fs, namespace Js.QuoteLang; QuoteLang.Val and
+  Js.Runtime.Context.Val are aliases of it): a struct over int32, `int32 v` / `int64 v` / `uint32 v` its
+  bits, `Val bits` to state that bits are a JS value, no arithmetic or ordering (a tag test is
+  `int32 v &&& 7`). QuoteLang tracks it as a 32-bit value and states it a JS value; `Val bits` binds an
+  identifier stated Value. `load32i` returns a Val stated Value; `load32int` reads a 32-bit integer
+  (header words, slot indexes, flags, counts, capacities, shape ids, bytecode lengths); `store32i` takes the
+  raw int32 word; `mkSmi: int32 -> Val`, `decodeSmi: Val -> int32`; JsObject.propsRef and
+  JsForwarding.forwarded return Val.
+- int64 / int32 are integers in every QuoteLang mode. The raw runtime's JS values are Vals: the builtin
+  stubs of js/Runtime/Builtins.fs, the parameters the old `referenceParameterDeclarations` list declared
+  (deleted, with BuiltinMetadata.declareReferenceParameters), the coercion group, and every local the
+  checker found held across a collecting call. A builtin's parameters carry their kinds
+  (`QLang.parameterIdent`); the JsHeap value constructors are bound to identifiers stated Value.
+- The checker also counts registers live across calls of functions and addresses that may collect (it
+  missed loose_eq holding its first operand across a user valueOf). Run it against the pure use inference
+  (`JS_GC_ROOTS_BY_USE=1 JS_SNAPSHOT_AUTO=0 JS_GC_KIND_CHECK=2`; the normal run's inference already reads
+  stated kinds); `=2` names each register by its source identifier.
+
+Kind checker against the pure use inference, cold runtime (typed-lowir-6, 433574b4):
+
+| | kind Int, inference roots | kind Value, inference does not | assumed Value, not rooted | assumed Int, rooted |
+|---|---|---|---|---|
+| step 2 (raw runtime typed) | 27 | 149 | 26 | 0 |
+
+The 27 are integers the inference over-roots (shape ids, JSON positions, bytecode lengths, flags, an
+address, readOwnRawSlotValue's int64 sentinel holder, the date runtime's month); the 149 are JS values the
+inference left unrooted (results of obj_get_by_name / hidden_slot_get / prototype lookups, conversion
+temporaries). Normal run: root slots 45933 (master) -> 45948 (step 1) -> 46026 (step 2), verify errors 0.
+
 What is left before the inference can go:
-- 227 parameters of raw-memory builtins and local functions that hold references in an `int64` or in a `Val`
-  (QuoteLang's `Val` is an alias of `int32`, so its type says nothing): `obj_set_prop`, `proxy_create`, the
-  `closure_create*` family, the `objSetNamedObjectProp*` family and so on. They need a type of their own: make
-  `Val` a distinct struct (402 `Val` parameters, operators and conversions compiled as the integer ones), and give
-  the 1273 `int64` parameters of the raw runtime their real type; `referenceParameterDeclarations` goes with it.
-  What F# allows (checked with a script): a struct `Val` with `op_Explicit` to int32 / int64 and `op_Implicit`
-  from int32 keeps `int64 v`, `int32 v` and `f 5` / `let x: Val = 3` compiling (the last two with warning
-  FS3391); mixed operators (`v &&& 7`) do not exist for a non-primitive type, so every tag test on a `Val`
-  becomes `int32 v &&& 7`. In a quotation the conversions are ToInt32 / ToInt64 / `Val.op_Implicit` calls.
-  `load32i` returning a stated Value would root every raw 32-bit integer read that is not yet a layout read:
-  those have to move to layouts (or an integer load) first, which the checker lists as stated disagreements.
-  BuiltinRegistry's quotations see `Js.Runtime.Context.Val` (opened after QuoteLang), an int32 alias that
-  managed code also uses at run time.
-- About 45 results of raw-memory local functions that return integers in an `int64` (`lengthOf`,
-  `nativeScratchRootAddr`, `clampIndex`, `smiValueOrZero`, ...), assumed a tagged value; the same raw-mode typing.
-  (The typed-mode `lengthOf` calls were lost to name collisions in the global table; with the kind on the binder
-  they are stated.)
-- 18 `CallIndirect` results, about 20 join parameters whose incoming kinds are assumed, 19 results of
-  `obj_get_by_name` the inference leaves unrooted (JS values: rooting them is safe).
-- The array-header WRITE masks (`arrayIntField`), which exist only because a stored value is a root by use.
+- The 26 assumed results: CallIndirect results (callIndirectN returns int64 but its result register is
+  assumed a JS value) and calls of sibling functions of a builtin group or batch (`objectDescBase`,
+  `resolveOrdinaryObject`: the batch's function names carry no result kind). State the group / batch
+  names' result kinds from their F# result types and the callIndirect results from the marker's type
+  (fixing the JS-value uses the checker then lists).
+- The use fallback for assumed kinds (LowOp results, internal temporaries), computeKnownRefVRegs,
+  computeRawIntegerVRegs (which also still overrides stated roots in the stack maps), the QuoteLang
+  reference-parameter marks (`markReferenceParameters`, `writeBarrier`'s mark store, the coercion
+  group's `referenceMarkOffset` stores) and the array-header write masks (`arrayIntField`).
+- Layout fields that hold JS values are int32 with `[<TaggedValue>]`; typing them `Val` would let a
+  field read's F# type state what the layout states.
