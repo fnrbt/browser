@@ -59,10 +59,10 @@ let private withEnv name value f =
         System.Environment.SetEnvironmentVariable(name, old)
 
 let private setAllocEndToCurrent body =
-    LetAllocPtr(r 9000,
-        LetPrim(r 9001, LowBuiltin "CtxPtr", [],
-            LetPtrAdd(r 9002, Vreg (r 9001), Lit ContextOffsets.AllocEnd,
-                Store(W64, Vreg (r 9002), Vreg (r 9000), body))))
+    LetAllocPtr(ra 9000,
+        LetPrim(ra 9001, LowBuiltin "CtxPtr", [],
+            LetPtrAdd(ra 9002, Vreg (ra 9001), Lit ContextOffsets.AllocEnd,
+                Store(W64, Vreg (ra 9002), Vreg (ra 9000), body))))
 
 let private require condition message =
     if not condition then failwith message
@@ -184,56 +184,27 @@ let private testLiveRegisterRoot () =
 // narrowing it to a 32-bit slot, as in proxy_prepare_set_call.
 let private test32CastRootAcrossCollection name rightShift =
     let readAndCompare =
-        LetPrim(r 10, LowOp (ICmp(W64, Eq)), [Vreg (r 8); Vreg (r 0)],
-            CaseRawBool(Vreg (r 10),
+        LetPrim(ri 10, LowOp (ICmp(W64, Eq)), [Vreg (r 8); Vreg (r 0)],
+            CaseRawBool(Vreg (ri 10),
                 LetHeapLoad(r 9, W32, Vreg (r 8), 8L, Return(Vreg (r 9))),
                 Return(Lit (smi -1L))))
     let main =
         LetJsNewArray(r 0, [Lit (smi 41L)],
             LetJsNewArray(r 1, [Vreg (r 0)],
-                LetPrim(r 2, LowBuiltin "heap_abs_from_ref", [Vreg (r 1)],
-                    LetPtrAdd(r 3, Vreg (r 2), Lit 8L,
-                        LetLoad(r 4, W32, Vreg (r 3),
+                LetPrim(ra 2, LowBuiltin "heap_abs_from_ref", [Vreg (r 1)],
+                    LetPtrAdd(ra 3, Vreg (ra 2), Lit 8L,
+                        LetLoad(r 4, W32, Vreg (ra 3),
                             setAllocEndToCurrent
                                 (LetJsNewArray(r 5, [Lit 3L],
-                                    LetPrim(r 6, LowOp (IShl W64), [Vreg (r 4); Lit 32L],
-                                        LetPrim(r 7, LowOp (rightShift W64), [Vreg (r 6); Lit 32L],
+                                    LetPrim(ri 6, LowOp (IShl W64), [Vreg (r 4); Lit 32L],
+                                        LetPrim(r 7, LowOp (rightShift W64), [Vreg (ri 6); Lit 32L],
                                             HeapStore(W32, Vreg (r 5), 8L, Vreg (r 7),
                                                 LetHeapLoad(r 8, W32, Vreg (r 5), 8L,
                                                     readAndCompare)))))))))))
-    let raw = Js.IR.LowCodeGen.rawIntegerVRegsForTesting (ps 0) main |> ids
-    require (not (Set.contains 4 raw)) (sprintf "%s: loaded reference must not be raw" name)
-    require (Set.contains 6 raw) (sprintf "%s: shifted intermediate must remain raw" name)
     let run = runLow name main
     requireEq name (smi 41L) run.Result
     requireGc name run
     printOk name run
-
-let private testSigned32CastIntegerControls () =
-    let classify rightShift amount useResult =
-        let body =
-            LetLoad(r 0, W32, Lit 0L,
-                LetPrim(r 1, LowOp (IShl W64), [Vreg (r 0); Lit 32L],
-                    LetPrim(r 2, LowOp (rightShift W64), [Vreg (r 1); Lit amount],
-                        useResult)))
-        Js.IR.LowCodeGen.rawIntegerVRegsForTesting (ps 0) body |> ids
-    let integerOnly =
-        classify IShr 32L (LetPrim(r 3, LowOp (ICmp(W64, Lt)), [Vreg (r 2); Lit 100L], Return(Lit 0L)))
-    require (Set.contains 0 integerOnly && Set.contains 1 integerOnly && Set.contains 2 integerOnly)
-        "a signed cast used only as an integer must remain raw"
-    let ordinaryShift = classify IShrU 31L (Store(W32, Lit 0L, Vreg (r 2), Return(Lit 0L)))
-    require (Set.contains 0 ordinaryShift && Set.contains 1 ordinaryShift)
-        "an unrelated shift must not make its input or intermediate a root"
-    let rebound =
-        LetLoad(r 0, W32, Lit 0L,
-            LetPrim(r 1, LowOp (IShl W64), [Vreg (r 0); Lit 32L],
-                LetAtom(r 1, Lit 0L,
-                    LetPrim(r 2, LowOp (IShr W64), [Vreg (r 1); Lit 32L],
-                        Store(W32, Lit 0L, Vreg (r 2), Return(Lit 0L))))))
-    let reboundRaw = Js.IR.LowCodeGen.rawIntegerVRegsForTesting (ps 0) rebound |> ids
-    require (Set.contains 0 reboundRaw) "a rebound shift temporary must not connect unrelated values"
-    printfn "  [gc-bitmap] %-34s ok" "signed32-cast-integer-controls"
-
 
 let private testDeadValueNotRooted () =
     let name = "dead-value-not-rooted"
@@ -252,13 +223,33 @@ let private testDeadValueNotRooted () =
         (sprintf "%s: dead array should not be rooted; max roots=%d" name run.Diag.MaxRootSlots)
     printOk name run
 
+/// A register stated an integer is never in the stack map, whatever its value: 16 is a
+/// multiple of 8 and would read as a heap offset if it were a root. The array beside it,
+/// stated a JS value, is the one root.
+let private testIntegerLiveAcrossCollectionNotRooted () =
+    let name = "integer-live-across-gc-not-rooted"
+    let main =
+        LetJsNewArray(r 0, [Lit (smi 21L)],
+            LetAtom(ri 1, Lit 16L,
+                setAllocEndToCurrent
+                    (LetJsNewArray(r 2, [Lit (smi 5L)],
+                        LetHeapLoad(r 3, W32, Vreg (r 0), 8L,
+                            LetPrim(ri 4, LowOp (IAdd W64), [Vreg (r 3); Vreg (ri 1)],
+                                Return(Vreg (ri 4))))))))
+    let run = runLow name main
+    requireEq name (smi 21L + 16L) run.Result
+    requireGc name run
+    require (run.Diag.MaxRootSlots = 1)
+        (sprintf "%s: only the array is a root, max=%d" name run.Diag.MaxRootSlots)
+    printOk name run
+
 let private sumArrayElements (arrVRegs: VReg list) =
     let rec go i acc args =
         match args with
         | [] -> Return acc
         | arr :: rest ->
             let loadV = r (20000 + i * 2)
-            let sumV = r (20000 + i * 2 + 1)
+            let sumV = ri (20000 + i * 2 + 1)
             LetHeapLoad(loadV, W32, Vreg arr, 8L,
                 LetPrim(sumV, LowOp (IAdd W64), [acc; Vreg loadV],
                     go (i + 1) (Vreg sumV) rest))
@@ -413,7 +404,7 @@ let private testAllocPtrPrimitiveSafepointRoots () =
     let name = "alloc-ptr-primitive-safepoint-roots"
     let main =
         LetJsNewArray(r 0, [Lit (smi 111L)],
-            LetPrim(r 1, LowBuiltin "AllocPtr", [],
+            LetPrim(ra 1, LowBuiltin "AllocPtr", [],
                 LetHeapLoad(r 2, W32, Vreg (r 0), 8L,
                         Return(Vreg (r 2)))))
     requireAllocRootSets name [Set.empty; Set.singleton 0] main
@@ -441,7 +432,7 @@ let private testAllocPtrPrimitiveUsesBitmapFrame () =
     let main =
         LetJsNewArray(r 0, [Lit (smi 112L)],
             setAllocEndToCurrent
-                (LetPrim(r 1, LowBuiltin "AllocPtr", [],
+                (LetPrim(ra 1, LowBuiltin "AllocPtr", [],
                     LetHeapLoad(r 2, W32, Vreg (r 0), 8L,
                         Return(Vreg (r 2))))))
     let run = runLow name main
@@ -504,7 +495,7 @@ let private testDirectCallParamRootMask () =
     let name = "direct-call-param-root-mask"
     let callee =
         { Name = "callee_param_gc$1"
-          Params = ps 2
+          Params = [ r 0; ri 1 ]
           ThisParam = false
           EnvParam = false
           DirectCallAbi = true
@@ -512,8 +503,8 @@ let private testDirectCallParamRootMask () =
             setAllocEndToCurrent
                 (LetJsNewArray(r 10, [Lit (smi 5L)],
                     LetHeapLoad(r 2, W32, Vreg (r 0), 8L,
-                        LetPrim(r 3, LowOp (IAdd W64), [Vreg (r 2); Vreg (r 1)],
-                            Return(Vreg (r 3)))))) }
+                        LetPrim(ri 3, LowOp (IAdd W64), [Vreg (r 2); Vreg (ri 1)],
+                            Return(Vreg (ri 3)))))) }
     let main =
         LetJsNewArray(r 0, [Lit (smi 90L)],
             Call(r 1, "callee_param_gc$1", [Vreg (r 0); Lit 8L],
@@ -523,7 +514,7 @@ let private testDirectCallParamRootMask () =
     requireGc name run
     require (run.Diag.Frames >= 1) (sprintf "%s: expected callee bitmap frame" name)
     require (run.Diag.MaxRootSlots = 1)
-        (sprintf "%s: expected only the heap param to be rooted, max=%d" name run.Diag.MaxRootSlots)
+        (sprintf "%s: expected only the parameter stated a JS value to be rooted, max=%d" name run.Diag.MaxRootSlots)
     printOk name run
 
 let private testDirectCallRawLoadReturnNotRooted () =
@@ -538,14 +529,14 @@ let private testDirectCallRawLoadReturnNotRooted () =
               EnvParam = false
               DirectCallAbi = true
               Body =
-                LetLoad(r 0, W64, Lit (int64 rawSlot),
-                    Return(Vreg (r 0))) }
+                LetLoad(ri 0, W64, Lit (int64 rawSlot),
+                    Return(Vreg (ri 0))) }
         let main =
-            Call(r 1, "callee_raw_load$1", [],
+            Call(ri 1, "callee_raw_load$1", [],
                 setAllocEndToCurrent
                     (LetJsNewArray(r 2, [Lit (smi 5L)],
-                        LetPrim(r 3, LowOp (IAdd W64), [Vreg (r 1); Lit 1L],
-                            Return(Vreg (r 3))))))
+                        LetPrim(ri 3, LowOp (IAdd W64), [Vreg (ri 1); Lit 1L],
+                            Return(Vreg (ri 3))))))
         let run = runLowProgram name (programWithFunctions [callee] main)
         requireEq name 17L run.Result
         requireGc name run
@@ -583,10 +574,10 @@ let private testHeapRefFromAllocPtrRootedAcrossGc () =
     let name = "heap-ref-from-alloc-ptr-rooted"
     let arrayHeader = int64 (0x4204 ||| (1 <<< 16))
     let main =
-        LetAllocPtr(r 0,
-            LetPrim(r 1, LowBuiltin "heap_ref_from_abs_ptr", [Vreg (r 0)],
-                LetPtrAdd(r 2, Vreg (r 0), Lit 16L,
-                    SetAllocPtr(Vreg (r 2),
+        LetAllocPtr(ra 0,
+            LetPrim(r 1, LowBuiltin "heap_ref_from_abs_ptr", [Vreg (ra 0)],
+                LetPtrAdd(ra 2, Vreg (ra 0), Lit 16L,
+                    SetAllocPtr(Vreg (ra 2),
                         HeapStore(W32, Vreg (r 1), 0L, Lit arrayHeader,
                             HeapStore(W32, Vreg (r 1), 4L, Lit 0L,
                                 HeapStore(W32, Vreg (r 1), 8L, Lit (smi 44L),
@@ -603,57 +594,59 @@ let private testHeapRefFromAllocPtrRootedAcrossGc () =
 
 /// A JS value read out of a runtime-context heap slot into a local, held across a
 /// collection, then compared by identity with the slot (which the collector
-/// rewrites). This is what `JsHeap.runtimeContextGet` lowers to. The load width is
-/// the only thing that tells the backend whether the local is a GC root: W32 is a
-/// (compressed) heap ref and is rooted; W64 is raw bits and is not, so a W64 copy
-/// keeps the pre-collection address. `runtimeContextGet` used to emit the W64 form
-/// - the iteration protocol's done sentinel went stale that way - and must emit W32.
+/// rewrites). This is what `JsHeap.runtimeContextGet` lowers to. The local's stated
+/// kind, not the load width, makes it a GC root: stated a JS value it is rooted and
+/// follows the object with a W32 or a W64 load; stated an integer it is raw bits and
+/// keeps the pre-collection address (the iteration protocol's done sentinel went stale
+/// that way when the width decided).
 /// Returns local - slot: 0 when the local followed the object.
-let private contextSlotLocalAcrossGc (localWidth: Width) =
+let private contextSlotLocalAcrossGc (local: VReg) (localWidth: Width) =
     let slotOffset =
         Js.IR.RuntimeContextLayout.RuntimeContextHeapSlotsBase
         + Js.QuoteLang.CoroutineLayout.ContextSlot.protocolArg0 * 8L
     LetJsNewArray(r 0, [Lit (smi 5L)],
-        LetPrim(r 1, LowBuiltin "CtxPtr", [],
-            LetPtrAdd(r 2, Vreg (r 1), Lit slotOffset,
-                Store(W64, Vreg (r 2), Vreg (r 0),
-                    LetLoad(r 3, localWidth, Vreg (r 2),
+        LetPrim(ra 1, LowBuiltin "CtxPtr", [],
+            LetPtrAdd(ra 2, Vreg (ra 1), Lit slotOffset,
+                Store(W64, Vreg (ra 2), Vreg (r 0),
+                    LetLoad(local, localWidth, Vreg (ra 2),
                         setAllocEndToCurrent
                             (LetJsNewArray(r 4, [Lit (smi 6L)],
-                                LetPrim(r 5, LowBuiltin "CtxPtr", [],
-                                    LetPtrAdd(r 6, Vreg (r 5), Lit slotOffset,
-                                        LetLoad(r 7, W32, Vreg (r 6),
-                                            Store(W64, Vreg (r 6), Lit 0L,
-                                                LetPrim(r 8, LowOp (ISub W64), [Vreg (r 3); Vreg (r 7)],
-                                                    Return(Vreg (r 8))))))))))))))
+                                LetPrim(ra 5, LowBuiltin "CtxPtr", [],
+                                    LetPtrAdd(ra 6, Vreg (ra 5), Lit slotOffset,
+                                        LetLoad(r 7, W32, Vreg (ra 6),
+                                            Store(W64, Vreg (ra 6), Lit 0L,
+                                                LetPrim(ri 8, LowOp (ISub W64), [Vreg local; Vreg (r 7)],
+                                                    Return(Vreg (ri 8))))))))))))))
 
 let private testContextSlotValueLocalRootedAcrossGc () =
-    let name = "context-slot-local-w32-rooted"
-    let run = runLow name (contextSlotLocalAcrossGc W32)
-    requireGc name run
-    requireEq name 0L run.Result
-    require (run.Diag.MaxRootSlots = 1)
-        (sprintf "%s: the W32 local must be the one live root, max=%d" name run.Diag.MaxRootSlots)
-    printOk name run
+    let runOne name width =
+        let run = runLow name (contextSlotLocalAcrossGc (r 3) width)
+        requireGc name run
+        requireEq name 0L run.Result
+        require (run.Diag.MaxRootSlots = 1)
+            (sprintf "%s: the local stated a JS value must be the one live root, max=%d" name run.Diag.MaxRootSlots)
+        printOk name run
+    runOne "context-slot-local-w32-value-rooted" W32
+    runOne "context-slot-local-w64-value-rooted" W64
 
 let private testContextSlotValueRawLoadGoesStale () =
-    let name = "context-slot-local-w64-is-raw"
-    let run = runLow name (contextSlotLocalAcrossGc W64)
+    let name = "context-slot-local-int-is-raw"
+    let run = runLow name (contextSlotLocalAcrossGc (ri 3) W64)
     requireGc name run
     require (run.Result <> 0L)
-        (sprintf "%s: a W64 load is raw by the backend's rule and should not have been relocated" name)
+        (sprintf "%s: a local stated an integer is not a root and should not have been relocated" name)
     require (run.Diag.MaxRootSlots = 0)
-        (sprintf "%s: raw W64 load should not be rooted, max=%d" name run.Diag.MaxRootSlots)
+        (sprintf "%s: a local stated an integer should not be rooted, max=%d" name run.Diag.MaxRootSlots)
     printOk name run
 
 let private testFreshHeapRefStoreSkipsDestinationGuard () =
     let name = "fresh-heap-ref-store-shape"
     let arrayHeader = int64 (0x4204 ||| (1 <<< 16))
     let main =
-        LetAllocPtr(r 0,
-            LetPrim(r 1, LowBuiltin "heap_ref_from_abs_ptr", [Vreg (r 0)],
-                LetPtrAdd(r 2, Vreg (r 0), Lit 16L,
-                    SetAllocPtr(Vreg (r 2),
+        LetAllocPtr(ra 0,
+            LetPrim(r 1, LowBuiltin "heap_ref_from_abs_ptr", [Vreg (ra 0)],
+                LetPtrAdd(ra 2, Vreg (ra 0), Lit 16L,
+                    SetAllocPtr(Vreg (ra 2),
                         HeapStore(W32, Vreg (r 1), 0L, Lit arrayHeader,
                             HeapStore(W32, Vreg (r 1), 4L, Lit 0L,
                                 HeapStore(W32, Vreg (r 1), 8L, Lit (smi 44L),
@@ -752,13 +745,13 @@ let private testAllocBytesOldSpaceKeepsRegisterRoots () =
     let main =
         LetJsNewArray(r 0, [Lit (smi 41L)],
             LetJsNewArray(r 1, [Lit (smi 42L)],
-                LetPrim(r 2, LowBuiltin "AllocBytes", [Lit blockBytes],
-                    LetPrim(r 3, LowOp (ICmp(W64, Ne)), [Vreg (r 2); Lit 0L],
-                        CaseRawBool(Vreg (r 3),
+                LetPrim(ra 2, LowBuiltin "AllocBytes", [Lit blockBytes],
+                    LetPrim(ri 3, LowOp (ICmp(W64, Ne)), [Vreg (ra 2); Lit 0L],
+                        CaseRawBool(Vreg (ri 3),
                             LetHeapLoad(r 4, W32, Vreg (r 0), 8L,
                                 LetHeapLoad(r 5, W32, Vreg (r 1), 8L,
-                                    LetPrim(r 6, LowOp (IAdd W64), [Vreg (r 4); Vreg (r 5)],
-                                        Return(Vreg (r 6))))),
+                                    LetPrim(ri 6, LowOp (IAdd W64), [Vreg (r 4); Vreg (r 5)],
+                                        Return(Vreg (ri 6))))),
                             Return(Lit (smi -1L)))))))
     let run =
         withEnv "JS_CODEGEN_LIVE_CALLER_SAVES" "1" (fun () ->
@@ -827,7 +820,7 @@ let runAll () =
         testLiveRegisterRoot ()
         test32CastRootAcrossCollection "signed32-cast-root-across-gc" IShr
         test32CastRootAcrossCollection "unsigned32-cast-root-across-gc" IShrU
-        testSigned32CastIntegerControls ()
+        testIntegerLiveAcrossCollectionNotRooted ()
         testDeadValueNotRooted ()
         testMultiwordStackBitmap ()
         testMayGcBuiltinCall ()

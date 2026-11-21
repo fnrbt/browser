@@ -137,72 +137,65 @@ Work status, open branches and the queue of known bugs: `docs/STATUS.md`.
     tmp` after a store into a heap object, or marks the store `// gc-store: fresh` (an object it bump-allocated, no
     safepoint since), `native` (not the JS heap) or `smi`. `tools/gc-store-lint.sh` fails on any 32-bit store that does
     neither; the stress gate runs it.
-  * QuoteLang `writeBarrier target value` is kept as a rooting hint (it makes `value` a reference by use); the store that
-    follows carries the barrier.
   * Managed code writes only into objects it has just allocated; an allocation the nursery cannot take goes to old space
     (`Heap.AllocOld`) with its object maps. Code that tests "below the allocation pointer" to mean "an allocated object"
     is wrong now (old space lies above it): `gc_addr_to_ref`, `AllocPtrSet` (ignores an end in old space), the call
     adapters' callee checks and the in-place array growth were such places.
   `JS_GC_VERIFY=1`: after every collection the old space is walked through its object maps and every reference checked;
   promoted objects and roots that point into the nursery evacuated by the previous collection are reported too (FATAL
-  reasons 6 to 9, with object, slot and value). The stress gates set it.
+  reasons 6 to 9, with object, slot and value). It also checks every stack-map root: a tag-0 value in the nursery or
+  old space (outside the nursery the previous collection evacuated) must start an object (FATAL reason 10, with the
+  root frame, its frame pointer and return address, and the value's first words). An object this collection already
+  copied (its header is the forwarding marker 7: another root reached it first) counts as an object start when its
+  copy is one. The stress gates set it.
   What keeps code safe, and how each rule is enforced:
-  * Value kinds. A LowIR register is `VReg = { Id; Kind; Source }` (compiler/IR/LowIR.fs): Kind Value / Ref / Int /
-    RawAddr / Float, Source Stated / Assumed (/ Pending until its label is built). Equality is by Id; one kind per Id
-    per function. Every fresh-register site states a kind (`VReg.stated`, `VReg.assumed`, `VReg.like` for a renamed or
-    copied register, `LowIR.primResult` for a primitive's result); a label parameter takes the join of what its jumps
-    pass it (`LowIR.resolvePendingKinds`, where the label is built). Above LowIR the kind is on the binder: an
-    `Ident` (compiler/IR/Ident.fs) carries `Kind: ValueKind voption`, what the variable it binds holds or, on a
-    function definition's name, what calls of the function return (equality, hashing and order ignore it; there
-    is no side table). Front-ends state it where they make the identifier (QuoteLang from F# types, in every
-    mode: a JS value is a `JsHeap.Value` (GC-managed mode) or a `Val` (compiler/QuoteLang/Val.fs, a struct over
-    int32 with explicit free conversions: `int32 v` / `int64 v` its bits, `Val bits`, tag tests `int32 v &&& 7`;
-    `Js.Runtime.Context.Val` is the same type), every int64 / int32 is an integer; `load32i` reads a JS value
-    slot, `load32int` a 32-bit integer; a builtin's parameters carry their kinds (`QLang.parameterIdent`));
-    LowerToLowIR reads a register's kind from its binder and a call's from its callee's
-    definition (`FuncResultKinds`). Every pass that renames an identifier keeps it (`Ident.renamed`: HLUniquify,
-    HLToCore, CoreUniquify, CoreToCFG, SSA); the closures and boxes ClosureConvert makes are stated Ref; the
-    runtime's builtins state their parameters by type like everything else (no list of reference parameters); an alias whose binder is stated a kind its source register does not have gets a
-    register of its own (LowerToLowIR). Layouts state field kinds: a field marked
-    `[<Js.IR.StructLayout.TaggedValue>]` holds a tagged value, every other integer field an integer
-    (`StructField.Kind`; RuntimeContext's marked fields are also `Builtins.contextRootSlotNames`), and a typed
-    read (`deref` of a field pointer or a one-field struct, `FieldGet`, the JsObject / JsPropsArray / JsArray
-    accessors) states it; an 8- / 16-bit load states an integer; a header word is `headerWordLoad`. The raw
-    runtime reads shape PropCount / Flags, large-array length / capacity and regex capture positions
-    (`RegexCapture`) through layouts, unmasked; `heapRef abs` (QuoteLang) is `abs - heapBase` stated a
-    reference (also every heap reference the QuoteLang compiler makes: `heapRefOfAddress`); an integer width
-    conversion keeps its operand's stated kind (`keepKind`). A STATED kind decides the root
-    classification (codegen `RootKindTable`: Value / Ref roots, the others never); an ASSUMED one is left to the usage
-    inference below (removed in stage 3). `JS_GC_ROOTS_BY_USE=1` classifies by use alone (comparison only).
-    `JS_GC_KIND_CHECK=1` (2: with definitions and source names) compares kinds with the inference at every safepoint
-    (allocations, builtin calls, and calls of functions / addresses that may collect; with `JS_GC_ROOTS_BY_USE=1
-    JS_SNAPSHOT_AUTO=0` against the pure use inference, which is the comparison that means something) and prints the
-    stack-map root slots; with it or `JS_GC_VERIFY` every function's kinds are verified (`[gc-kind-verify]`).
-  * Optimizing tier / runtime builtins (compiler/CodeGen/LowCodeGen.fs). By construction: raw heap addresses are re-derived
-    across safepoints ("Raw heap addresses across safepoints" - the heap base and allocation pointer read through the context
-    count as such); a value is a root if it is a 32-bit load (also in its widened form `int64 (load32i ..)`), or is
-    dereferenced (`x + heapBase`), stored into an object or into a context root slot, loaded from a context root slot, or
-    passed where a root is required ("references by use"); a join (`if`/loop variable) is a root when a value that is
-    certainly a JS value flows into it; a value with integer-only uses is never a root (a 64-bit store into a context root
-    slot is a JS-value use). A `try` keeps its saved registers in a root frame and restores the root-frame chain in the
-    handler. The live roots of each safepoint are computed in a pre-pass and looked up by the node being compiled (the
-    vreg it binds and its body: `SafepointRootTable`), never by position. In JS code of this tier every LowJsOp slow path
-    (`+ - * / %`, relational, `==`/`!=`, negate) and the getter / proxy-trap call of an inline-cache read (mono- and
-    polymorphic) run in one frame (`enterJsOpSlowPath`, `icAccessorCall`): the function's root frame is published, the
-    operands are in a counted root frame and are re-read from it after every call; an inline-cache read is bracketed by
-    the function's root frame.
-    The object operand of a heap-load / heap-store node (`[R14 + ptr + offset]`: closure environments, captured cells)
-    is a reference by use (`JS_GC_HEAPNODE_REFS=0` switches that off). A QuoteLang LOCAL function is a direct-call
-    function whose parameters are not roots by convention, and the backend has no types: QuoteLang stores every
-    parameter whose F# type is a JS value into a context root slot at entry
-    (`RuntimeContextLayout.ReferenceParameterMarkSlot`, never read), which is a JS-value use; a raw int64 / bool
-    parameter stays a non-root. Constructor operands of a packed aggregate are roots only for the fields its root mask
-    marks as traced (an F# `int` stored in an exception record must not become a root).
-    By type + lint: a JS value that a builtin only passes on is a `Val` like any other (the list of declared
-    reference parameters is gone). `JS_GC_RAWPTR_LINT=1 JS_SNAPSHOT_AUTO=0` prints
-    `[gc-rawptr-lint]` (addresses with no known base: 4 sites in js_object_get_own_property_descriptor) and
-    `[gc-unrooted-lint]` (values of unknown kind live across a safepoint: the audit list for new builtins).
-    `JS_GC_REMAT=0` / `JS_GC_RAWINT=0` / `JS_GC_KNOWNREFS=0` / `JS_GC_ARGS_AREA_FRAME=0` switch one rule off for comparison
+  * Value kinds: roots are precise by construction. A LowIR register is `VReg = { Id; Kind; Source }`
+    (compiler/IR/LowIR.fs): Kind Value / Ref / Int / RawAddr / Float, Source Stated (Pending until its label is built).
+    Equality is by Id; one kind per Id per function. A register is a GC root exactly when its kind is Value or Ref
+    (`isRootReg` in compiler/CodeGen/LowCodeGen.fs) and it is live at the safepoint; nothing else decides, and there is
+    no usage inference. Every fresh-register site states a kind (`VReg.stated`, `VReg.like` for a renamed or copied
+    register, `LowIR.primResult` for a primitive's result: a sized integer op an integer, an intrinsic an integer or
+    float bits, a heap record a reference, a builtin its declared result kind); a label parameter takes the join of what
+    its jumps pass it (`LowIR.resolvePendingKinds`). Every load states its kind (`LoadKind`, no width default): a layout
+    field's (`[<Js.IR.StructLayout.TaggedValue>]` fields hold tagged values, every other integer field an integer), a
+    QuoteLang marker's F# result type, a context root slot's. Above LowIR the kind is on the binder: an `Ident`
+    (compiler/IR/Ident.fs) carries `Kind: ValueKind voption`, what the variable it binds holds or, on a function
+    definition's name, what calls of the function return (equality, hashing and order ignore it; there is no side
+    table). Front-ends state it where they make the identifier: QuoteLang from F# types (int64 / int32 / bool integers,
+    `Val` / `JsHeap.Value` JS values, float raw bits, `Ptr` / `Arr` / nativeint addresses, records and tuples heap
+    references; a call of a builtin or a closure is bound to an identifier stating what its F# type holds:
+    `stateCallResult`, `statedJsValue`, `indirectCallResult`; a Smi is a JS value); the HL tier (JsIRToHL) states every
+    identifier a JS value; the FCS front-end states binders, parameters and function names from their value shapes.
+    Every pass that renames an identifier keeps it (`Ident.renamed`); a temporary a pass introduces is a renaming of
+    the binder it stands for (Linearity's call results rename the continuation's parameter, CoreToCFG's temporaries
+    the assigned variable or the callee, the inline-dispatch return value the function's name) or states what it
+    computes (a closure call's temporary the kind its node carries: ClosureConvert, turning a call of a known local
+    function into a call of its closure, puts the function's result kind on `EInternalClosureCall` /
+    `EPlainClosureCall`, so a tail call stays one; a call of a function value no definition names states its result
+    at the call site: FCS `closureValueCall`, QuoteLang `stateCallResult`; HLToCore's thrown value Value, CoreToCFG's
+    discarded results Int: nothing reads them, LowerToLowIR's closure-table and coercion temporaries); ClosureConvert's
+    closures and boxes are Ref. A box's one 32-bit slot is traced as a JS value: boxing a variable stated Int /
+    RawAddr / Float that the pack does not tag (the F# pack tags raw floats) is a compile-time error. A register
+    no one states a kind for is a compile-time error (`LowerToLowIR.unstated`, `LowIR.primResult`). An alias whose
+    binder is stated a kind its source register does not have gets a register of its own (LowerToLowIR).
+    `JS_GC_KIND_CHECK=1` (2: with definitions) or `JS_GC_VERIFY` verifies every function's kinds (one kind per
+    register, none pending, consistent joins: `[gc-kind-verify]`) and the uses that need a reference: a register
+    stated Int / RawAddr / Float that is live across a safepoint and is the object operand of a heap load or store,
+    `x + heapBase`, an argument a builtin declares a heap reference (BuiltinMetadata.builtinRootArgMask) or an argument
+    of a root parameter of a function of the program is reported; the summary at exit gives the stack-map totals.
+    `JS_GC_VERIFY` also checks that every stack-map root that is a reference starts an object (reason 10).
+  * Optimizing tier / runtime builtins (compiler/CodeGen/LowCodeGen.fs). Raw heap addresses are re-derived across
+    safepoints ("Raw heap addresses across safepoints" - the heap base and allocation pointer read through the context
+    count as such); they are RawAddr, never roots. A `try` keeps its saved registers in a root frame (the bitmap from
+    the registers' kinds) and restores the root-frame chain in the handler. The live roots of each safepoint are
+    computed in a pre-pass and looked up by the node being compiled (the vreg it binds and its body:
+    `SafepointRootTable`), never by position. In JS code of this tier every LowJsOp slow path (`+ - * / %`, relational,
+    `==`/`!=`, negate) and the getter / proxy-trap call of an inline-cache read (mono- and polymorphic) run in one frame
+    (`enterJsOpSlowPath`, `icAccessorCall`): the function's root frame is published, the operands are in a counted root
+    frame and are re-read from it after every call; an inline-cache read is bracketed by the function's root frame.
+    Constructor operands of a packed aggregate are traced only for the fields its root mask marks (an F# `int` stored
+    in an exception record is no reference). `JS_GC_RAWPTR_LINT=1 JS_SNAPSHOT_AUTO=0` prints `[gc-rawptr-lint]`
+    (addresses with no known base). `JS_GC_REMAT=0` / `JS_GC_ARGS_AREA_FRAME=0` switch one rule off for comparison
     (with `JS_SNAPSHOT_AUTO=0`, or the snapshot's builtins are used as they are).
   * QuoteLang closures (compiler/QuoteLang/Compile.fs, "Raw captures"): a captured variable lives in a traced 32-bit
     environment slot, so an escaping closure that captures a variable whose F# type is not a JS value is a compile-time
@@ -217,8 +210,7 @@ Work status, open branches and the queue of known bugs: `docs/STATUS.md`.
     unchecked on purpose (their callers do not expect a collection): the lazy `.prototype` of a function
     (objGetFunctionPrototype, under ordinary reads; about 100 bytes) and the first dyn map of an object (objDynMapSet;
     about 300 bytes), so hundreds of them in a row with no checked allocation between them eat into the reserve. A builtin
-    that starts to collect needs its callers checked: integer results classified as JS values become roots (a multiple of
-    8 reads as a heap offset: compiler/IR/BuiltinMetadata.fs), and a reference held across it must be a root.
+    that starts to collect needs its callers checked: a reference held across it must be stated a JS value.
   * Baseline tier (js/Compile/BaselineV4.fs). Every inline bump allocation has a limit check and a collecting slow path;
     the eval stack, env, rooted locals and `this` are in the frame's root frame; at function entry the caller-pushed
     arguments are published in an argument-area root frame (kind -2). Builtin-call words root the frame unless the builtin

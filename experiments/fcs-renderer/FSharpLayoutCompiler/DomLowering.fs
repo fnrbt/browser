@@ -13,7 +13,7 @@ module HL = Js.IR.HighLang
 
 let dwSmiLit value = intLit (smi value)
 
-let dwHiddenSet obj slot value = sharedAbiBuiltin "hidden_slot_set" [ obj; intLit slot; value ]
+let dwHiddenSet obj slot value = sharedAbiValue "hidden_slot_set" [ obj; intLit slot; value ]
 
 let dwObjectSet obj (name: string) value = javaScriptInteropBuiltin "obj_set_by_val" [ obj; stringLit name; value ]
 
@@ -60,7 +60,7 @@ let createNode (prototypeGlobal: string) (nodeType: int64) (kindCase: string) (t
         @ numericDefaultEffects node
     HL.Let(
         [ globalId ],
-        javaScriptInteropBuiltin "load_global_this" [],
+        javaScriptValueBuiltin "load_global_this" [],
         HL.Let(
             [ protoId ],
             javaScriptInteropBuiltin "obj_get_by_val" [ HL.Var globalId; stringLit prototypeGlobal ],

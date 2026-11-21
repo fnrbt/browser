@@ -25,10 +25,26 @@ let smi (value: int64) = (value <<< 3) ||| Js.IR.Types.Tag.Smi
 let intLit value = HL.Lit(HL.LInt value)
 let stringLit value = HL.Lit(HL.LString value)
 
+let mutable private statedCounter = 0
+
+/// `value` bound to a fresh identifier stating `kind`: for a call whose result its node does not
+/// describe (a builtin that reads what its caller laid out, a closure or indirect call), the
+/// front-end states what it knows the result is.
+let statedAs (kind: ValueKind) (value: HL.Expr) : HL.Expr =
+    statedCounter <- statedCounter + 1
+    let id = Js.IR.Ident.src (sprintf "__stated_%d" statedCounter) |> Js.IR.Ident.withKind kind
+    HL.Let([ id ], value, HL.Var id)
+
 let call name args = HL.fsharpFrontendBuiltin name args
 let fsharpBuiltin name args = HL.fsharpBuiltin name args
 let javaScriptInteropBuiltin name args = HL.javaScriptFrontendBuiltin name args
+/// A JS builtin called through the interop, whose result is a JS value (the JS calling convention)
+/// that its metadata does not state: the front-end states it.
+let javaScriptValueBuiltin name args = statedAs ValueKind.Value (javaScriptInteropBuiltin name args)
 let sharedAbiBuiltin name args = HL.sharedAbiBuiltin name args
+/// A call of a shared-ABI builtin whose result is a tagged value (a write's result, a Smi), bound to
+/// an identifier stating so.
+let sharedAbiValue name args = statedAs ValueKind.Value (HL.sharedAbiBuiltin name args)
 let runtimeBuiltin name args = HL.runtimeBuiltin name args
 
 let fsharpFieldGet op receiver index = FieldOps.fieldGet op receiver (intLit index)
@@ -48,7 +64,7 @@ let hiddenSlotGet obj slot =
         sharedAbiBuiltin "hidden_slot_get" [ obj; intLit slot ]
 
 let hiddenSlotSet obj slot value =
-    sharedAbiBuiltin "hidden_slot_set" [ obj; intLit slot; value ]
+    sharedAbiValue "hidden_slot_set" [ obj; intLit slot; value ]
 
 // ---------------------------------------------------------------------------
 // EXACT INTEGERS (typed front-end only).
@@ -172,12 +188,13 @@ let scannedSlotIntStore shape (value: HL.Expr) : HL.Expr =
 /// The inverse of `scannedSlotIntStore`.
 let scannedSlotIntLoad shape (slotValue: HL.Expr) : HL.Expr =
     let smiValue word = HL.Op(IShr W64, [ signExtend32Expr word; intLit 3L ])
+    // The slot is scanned: its word is a tagged value (a Smi or a reference to the halves).
+    let wordId = exactIdent "int_word" |> Js.IR.Ident.withKind ValueKind.Value
+    let word = HL.Var wordId
     match shape with
     | CharValue
-    | IntValue((W8 | W16), _) -> narrowIntAfterRawLoad shape (smiValue slotValue)
+    | IntValue((W8 | W16), _) -> HL.Let([ wordId ], slotValue, narrowIntAfterRawLoad shape (smiValue word))
     | _ ->
-        let wordId = exactIdent "int_word"
-        let word = HL.Var wordId
         // The halves are raw bits: read them with the getter whose result is never a root.
         let half index = FieldOps.fieldGet FieldOps.FSharpPrivateImmutableFieldGetSmi word (intLit index)
         HL.Let(
@@ -246,6 +263,24 @@ let shapeIsGcRoot =
     | RegexMatchValue
     | RegexGroupValue -> true
 
+/// The kind of value (Js.IR.Types.ValueKind) a binder of this shape holds: a tagged value that may
+/// be a heap reference, raw integer bits, or raw f64 bits. A binder (a parameter, a let, a
+/// function definition's name for what it returns) states it where the front-end makes it.
+let shapeValueKind shape =
+    match shape with
+    | RawFloat64Value -> ValueKind.Float
+    | _ when shapeIsGcRoot shape -> ValueKind.Value
+    | _ -> ValueKind.Int
+
+/// `value` bound to a fresh identifier stating the kind of `shape` (`shapeValueKind`).
+let statedShape shape (value: HL.Expr) : HL.Expr = statedAs (shapeValueKind shape) value
+
+/// The shared-ABI string operations: a string, or for `str_eq` a tagged boolean - a JS value. The
+/// runtime's tables do not state their results, so the F# code that calls them does.
+let strConcat (left: HL.Expr) (right: HL.Expr) = statedAs ValueKind.Value (sharedAbiBuiltin "str_concat" [ left; right ])
+let strFromCharCode (taggedCode: HL.Expr) = statedAs ValueKind.Value (sharedAbiBuiltin "str_fromCharCode" [ taggedCode ])
+let strEq (left: HL.Expr) (right: HL.Expr) = statedAs ValueKind.Value (sharedAbiBuiltin "str_eq" [ left; right ])
+
 /// Root-ness of a value once it is STORED IN AN AGGREGATE SLOT.
 /// Note the RawFloat64Value case: raw float bits are not a root as a bare value, but they are
 /// BOXED on the way into an aggregate slot, so the slot does hold a traceable reference.
@@ -255,6 +290,13 @@ let aggregateSlotIsGcRoot shape =
     // An int64 does not fit the 32-bit slot: the slot holds a `scannedSlotInt`.
     | IntValue(W64, _) -> true
     | _ -> shapeIsGcRoot shape
+
+/// The kind of a binder that holds the BITS of an aggregate slot of this shape, copied from one
+/// aggregate into another without being read as a value (a tree node's key and value slots): a
+/// scanned slot holds a tagged value, a raw one raw integer bits. A binder of the value read from
+/// a slot states `shapeValueKind`.
+let aggregateSlotBitsKind shape =
+    if aggregateSlotIsGcRoot shape then ValueKind.Value else ValueKind.Int
 
 /// Pack per-field root flags into the mask: bit i is set iff slot i must be traced.
 ///
@@ -417,15 +459,22 @@ let private rawIntSlotRead (slotRead: HL.Expr) =
         FieldOps.fieldGet FieldOps.FSharpPrivateImmutableFieldGetSmi receiver slot
     | other -> other
 
+/// A slot the collector scans holds a tagged value. The shape-blind packed getter does not say
+/// so (it also reads raw slots), so its result is stated here, where the read meets its shape.
+let scannedSlotRead (slotRead: HL.Expr) =
+    match slotRead with
+    | FieldOps.FieldGet(FieldOps.FSharpPrivateImmutableFieldGetUnchecked, _, _) -> statedAs ValueKind.Value slotRead
+    | other -> other
+
 /// Aggregate slot -> value, for the same family.
 let aggregateSlotLoadExprForShape shape expr =
     match shape with
-    | RawFloat64Value -> unboxRawFloat64Bits expr
+    | RawFloat64Value -> unboxRawFloat64Bits (scannedSlotRead expr)
     | IntValue(W64, _) -> scannedSlotIntLoad shape expr
     | IntValue _
     | CharValue
     | EnumValue _ -> narrowIntAfterRawLoad shape (rawIntSlotRead expr)
-    | _ -> expr
+    | _ -> scannedSlotRead expr
 
 let tagIntForHiddenSlot width sign value =
     let raw = coerceIntExpr W64 value (IntValue(width, sign))
@@ -512,14 +561,20 @@ let listConsSlotBitsWithHeadShape headSlotBits tail headShape =
 /// `fsharp_private_immutable_field_get_unchecked` still chases forwarding on the CONS CELL
 /// itself; it only omits the value-side interpretation, which is what a raw slot requires.
 /// It is the same primitive record/tuple/union fields already use for their raw slots.
-let listHeadSlotForShape headShape listValue =
+let private listHeadSlotRead headShape listValue =
     if aggregateSlotIsGcRoot headShape then call "fsharp_list_head" [ listValue ]
     else fsharpPackedFieldGetUnchecked listValue 0L
 
-/// Head slot -> value, for a known element shape. Pairs `listHeadSlotForShape` (which picks the
-/// getter) with `aggregateSlotLoadExprForShape` (which undoes the store-side conversion).
+/// The head slot's bits, to copy into another cons cell as they are: what the slot holds is
+/// stated (`aggregateSlotBitsKind`), as the packed getter of a raw slot does not say.
+let listHeadSlotForShape headShape listValue =
+    if aggregateSlotIsGcRoot headShape then listHeadSlotRead headShape listValue
+    else statedAs (aggregateSlotBitsKind headShape) (listHeadSlotRead headShape listValue)
+
+/// Head slot -> value, for a known element shape. Pairs the head slot read (the getter picked as
+/// above) with `aggregateSlotLoadExprForShape` (which undoes the store-side conversion).
 let listHeadValueForShape headShape listValue =
-    aggregateSlotLoadExprForShape headShape (listHeadSlotForShape headShape listValue)
+    aggregateSlotLoadExprForShape headShape (listHeadSlotRead headShape listValue)
 
 /// Shape-unknown head read. `UnknownValue` is a GC root, so this is the checked getter --
 /// i.e. exactly `listHeadSlotForShape UnknownValue`.
@@ -711,13 +766,15 @@ let inlineFloat64StoreSlots (bitsExpr: HL.Expr) : HL.Expr list =
 let compactRecordInlineFloatGet (receiver: HL.Expr) (slot: int64) =
     let recvId = inlineF64Ident "get_recv"
     let recv = HL.Var recvId
+    // Each half is raw bits.
+    let half slot = statedAs ValueKind.Int (fsharpPackedFieldGetUnchecked recv slot)
     HL.Let(
         [ recvId ],
         receiver,
         HL.Op(
             IOr W64,
-            [ fsharpPackedFieldGetUnchecked recv slot
-              HL.Op(IShl W64, [ fsharpPackedFieldGetUnchecked recv (slot + 1L); intLit 32L ]) ]))
+            [ half slot
+              HL.Op(IShl W64, [ half (slot + 1L); intLit 32L ]) ]))
 
 // ---------------------------------------------------------------------------
 // TWO-SLOT FIELDS in exact mode: an int64 field, and a `mutable` inline f64 field.

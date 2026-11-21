@@ -536,14 +536,14 @@ typed-FAIL=8 WRONG=0; `--browse` lobste.rs, react.dev and a Wikipedia article wi
 after `global-object-dictionary-grows-past-the-reserve` went from 30,000 to 12,000 globals (its README says why: an
 old space of a 4 MB heap is 1.75 MB, a semispace was 2 MB).
 
-## Value kinds (branches typed-lowir-2 to typed-lowir-5)
+## Value kinds (branches typed-lowir-2 to typed-lowir-7)
 
-GC roots are moving from usage inference to kinds stated where values are made. A LowIR register is
-`VReg = { Id; Kind; Source }`: Kind Value / Ref / Int / RawAddr / Float, Source Stated or Assumed. A stated kind
-decides whether the register is a root (Value / Ref yes, the others never); an assumed one is still left to the
-usage inference of LowCodeGen (`computeKnownRefVRegs`, `computeRawIntegerVRegs`, "references by use").
-`JS_GC_KIND_CHECK=1` (2: with each register's definition) compares the two for every register live at a
-safepoint of the cold runtime and prints a summary at exit.
+GC roots moved from usage inference to kinds stated where values are made; since typed-lowir-7 the kinds
+decide alone (the last section). A LowIR register is `VReg = { Id; Kind; Source }`: Kind Value / Ref / Int /
+RawAddr / Float. Up to typed-lowir-6 Source was Stated or Assumed, a stated kind decided whether the register
+was a root and an assumed one was left to the usage inference of LowCodeGen (`computeKnownRefVRegs`,
+`computeRawIntegerVRegs`, "references by use"); `JS_GC_KIND_CHECK` compared the two. The sections below are
+that history.
 
 What states a kind (typed-lowir-5):
 - Layout fields. `StructField.Kind`: a field marked `[<Js.IR.StructLayout.TaggedValue>]` holds a tagged value,
@@ -622,3 +622,66 @@ What is left before the inference can go:
   group's `referenceMarkOffset` stores) and the array-header write masks (`arrayIntField`).
 - Layout fields that hold JS values are int32 with `[<TaggedValue>]`; typing them `Val` would let a
   field read's F# type state what the layout states.
+
+### typed-lowir-7: the kinds decide, the inference is gone
+
+Every register's kind is stated by its creator (`KindSource.Assumed` is deleted; Source is Stated, or Pending
+until a label is built) and a register is a root exactly when its kind is Value or Ref (`isRootReg`). A register
+no one states a kind for is a compile-time error (`LowerToLowIR.unstated`, `LowIR.primResult`). Deleted:
+RootKindTable and `JS_GC_ROOTS_BY_USE`, the parameter / return / label root inference
+(`inferFunctionRootInfo`, `externalBuiltinParamRoots`), `computeRawIntegerVRegs` (`JS_GC_RAWINT`),
+`computeKnownRefVRegs` and `AddrAnalysis.KnownRefs` (`JS_GC_KNOWNREFS`, `JS_GC_HEAPNODE_REFS`), the unrooted-value
+lint, the QuoteLang reference-parameter marks (`markReferenceParameters`, the `writeBarrier` marker, the coercion
+group's mark stores, `RuntimeContextLayout.ReferenceParameterMarkSlot`), the `arrayIntField` masks, and
+TypedLower's `markReferenceValues`.
+
+What states the kinds that were left to the inference:
+- A sized integer operation's result is an integer; every load states its kind (`LoadKind` has no width default:
+  QuoteLang markers their F# result type, internal tag / length / byte reads Int, function-pointer cells RawAddr).
+- QuoteLang: a call of a builtin or a closure is bound to an identifier stating what its F# type holds
+  (`stateCallResult`; calls of local functions keep their tail position and take the function name's kind);
+  builtin results the compiler uses internally are bound with `statedJsValue`; host builtins return tagged values;
+  Smis (`mkSmi`) and `Val` conversions are JS values; `Ptr` / `Arr` / nativeint are addresses; records and tuples
+  heap references; opaque host handles integers.
+- The HL tier (JsIRToHL) states every identifier a JS value and binds builtin results.
+- The FCS front-end states binders, parameters and function names from their value shapes.
+- Passes: ClosureConvert, which turns a call of a known local function into a call of its closure, puts the
+  function's result kind (its definition's name) on the closure-call node (`EInternalClosureCall` /
+  `EPlainClosureCall` carry `result: ValueKind voption`; `callResult`): the call stays where it is, a tail call
+  stays one, and no later pass has to recover the callee. CoreToCFG's call temporaries rename the called
+  function's name (a call by name) or state the node's result kind (a closure call); assignment temporaries
+  rename the assigned variable, discarded results are Int (nothing reads them), the inline-dispatch return value
+  renames the function. Linearity's call-result temporaries rename the continuation's parameter; CpsEmit's
+  escaping-continuation call result renames the function; HLToCore's thrown value is Value. A call of a function
+  VALUE whose target no definition names states its result at the call site (FCS `closureValueCall`, QuoteLang
+  `stateCallResult`). (The first version followed callees through closures, boxes, environment slots and lifted
+  bodies in CoreToCFG, `collectFunctionBindings`, and closure variables in LowerToLowIR, `ClosureFunctions`; it
+  missed calls through a box loaded from an environment slot, which ClosureConvert makes for captured sibling
+  closures: 15 FCS sweep rows and the engine snapshot were refused. Both are deleted.) The closure environment
+  (`Ident.closureEnv`) is stated a reference: a function lambda-lifted out of a closure-converted body receives it
+  as a capture parameter, which had no kind (two more render rows). The FCS front-end states what the engine
+  snapshot left unstated behind those errors: the call of the module's saved entry closure (the entry's result
+  kind) and the JS interop builtins whose metadata states no result (`javaScriptValueBuiltin`: js_not, js_in,
+  load_global_this, runtime_length, ...).
+- A box (ClosureConvert, for a variable an escaping closure assigns) has one 32-bit slot that the collector traces
+  as a JS value. A variable stated Int / RawAddr / Float that a pack does not tag (the F# pack tags raw floats) is
+  a compile-time error when it is boxed (`wrapBoxInit`): its bits would be truncated, and a multiple of 8 would be
+  traced as a reference. The one case in the runtime, the count in `chainToTextAndRelease`
+  (BrowserNetworkRuntime.fs, twice), is now a tagged value.
+
+Checks that replace the inference: `JS_GC_KIND_CHECK` / `JS_GC_VERIFY` report a register stated Int / RawAddr /
+Float that is live across a safepoint and used as a reference (heap load / store operand, `x + heapBase`, a
+builtin's reference argument, a copy into a register stated a JS value, a root parameter of a callee).
+`JS_GC_VERIFY` also makes the collector check every stack-map root: a tag-0 value in the nursery or old space
+(outside the nursery evacuated by the previous collection) must start an object (FATAL reason 10). An object this
+collection has already copied, reached first from another root (a deeper root frame holding the same reference),
+starts with the forwarding marker; the check follows it and tests the copy's header (`gcRootStartsObject`). Without
+that, the generator activation in `resume` (CoroutineRuntime.fs), copied through the resumed body's root frame,
+was reported as 0x3E98 (gc-root-3e98). The use check found two
+groups of mis-stated values in the runtime while the inference still rooted them (Smis built with integer
+operations and passed as JS values; `Val (int32 x)` whose binder the CPS passes dropped): both are stated now;
+cold runtime: 0 use errors.
+
+Stack maps (cold runtime): 7638 maps, root slots 46026 (master) -> 46314 (Smis and other tagged immediates now
+stated JS values are roots; an integer that the inference rooted is not).
+

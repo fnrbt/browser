@@ -51,7 +51,7 @@ let rec private walkExpr (exprs: ResizeArray<C.Expr>) (e: C.Expr) =
     | C.EJsPropGet(o, _) | C.EICGet(o, _, _) -> walkExpr exprs o
     | C.EJsPropGetDyn(o, k) -> walkExpr exprs o; walkExpr exprs k
     | C.ECall(f, a) | C.ERuntimeCall(f, a) | C.EJsCall(f, a) | C.EJsClosureCall(f, a)
-    | C.EInternalClosureCall(f, a) | C.EPlainClosureCall(f, a) ->
+    | C.EInternalClosureCall(f, a, _) | C.EPlainClosureCall(f, a, _) ->
         walkExpr exprs f; a |> List.iter (walkExpr exprs)
     | _ -> ()
 
