@@ -505,12 +505,12 @@ let private initDomRootIR () =
     let rootId = sourceIdent "__dom_root"
     let globalId = sourceIdent "__dom_global"
     let stores =
-        [ sharedAbiBuiltin "hidden_slot_set" [ HL.Var rootId; intLit DomSchema.NodeKind.fieldSlot; DomLowering.kindValue DomSchema.NodeKind.elementTag DomSchema.NodeKind.elementCase (stringLit "div") ]
-          sharedAbiBuiltin "hidden_slot_set" [ HL.Var rootId; intLit DomSchema.DomNode.widthSlot; intLit (smi 0L) ]
-          sharedAbiBuiltin "hidden_slot_set" [ HL.Var rootId; intLit DomSchema.DomNode.heightSlot; intLit (smi 0L) ] ]
+        [ sharedAbiValue "hidden_slot_set" [ HL.Var rootId; intLit DomSchema.NodeKind.fieldSlot; DomLowering.kindValue DomSchema.NodeKind.elementTag DomSchema.NodeKind.elementCase (stringLit "div") ]
+          sharedAbiValue "hidden_slot_set" [ HL.Var rootId; intLit DomSchema.DomNode.widthSlot; intLit (smi 0L) ]
+          sharedAbiValue "hidden_slot_set" [ HL.Var rootId; intLit DomSchema.DomNode.heightSlot; intLit (smi 0L) ] ]
     HL.Let(
         [globalId],
-        javaScriptInteropBuiltin "load_global_this" [],
+        javaScriptValueBuiltin "load_global_this" [],
         HL.Let(
             [rootId],
             javaScriptInteropBuiltin "obj_get_by_val" [HL.Var globalId; stringLit DomSchema.Globals.domRoot],
@@ -2468,7 +2468,8 @@ let private uncaughtExceptionCell = lazy (Marshal.AllocHGlobal 8)
 let private guardUncaughtException (hl: HL.Module) : HL.Module =
     let cell = uncaughtExceptionCell.Value
     Marshal.WriteInt64(cell, 0L)
-    let exnId = Js.IR.Ident.src "__uncaught_exception"
+    // What is thrown is a tagged value.
+    let exnId = Js.IR.Ident.src "__uncaught_exception" |> Js.IR.Ident.withKind Js.IR.Types.ValueKind.Value
     let resultId = Js.IR.Ident.src "__entry_result"
     // The result is carried by a variable, not by the Try node: a 64-bit value that comes out
     // of HL.Try used as an expression keeps only its low 32 bits.
@@ -2633,7 +2634,8 @@ let compileEntryForSnapshot (inputs: string[]) (entryName: string) : int64 =
     // The module's values live in the world, as in .NET for the process: initialised at the
     // world's first call, not at every call (TypedLower, PERSISTENT MODULE STATE).
     let hl = buildHighLangEntryWith true entryName [ intLit 1L ]
-    let exnId = Js.IR.Ident.src "__uncaught_exception"
+    // What is thrown is a tagged value.
+    let exnId = Js.IR.Ident.src "__uncaught_exception" |> Js.IR.Ident.withKind Js.IR.Types.ValueKind.Value
     let resultId = Js.IR.Ident.src "__entry_result"
     let guarded =
         HL.Let(
@@ -3083,7 +3085,7 @@ let private compileDomHiddenSlotSetterMethod jit builtinName slot =
     compileDomMethod1
         jit
         builtinName
-        (sharedAbiBuiltin "hidden_slot_set" [HL.Var thisIdent; intLit slot; HL.Var valueIdent])
+        (sharedAbiValue "hidden_slot_set" [HL.Var thisIdent; intLit slot; HL.Var valueIdent])
 
 let private generatedIdent name =
     Js.IR.Ident.gen name
@@ -3106,7 +3108,7 @@ let private readGlobalPropertyWithHighLang jit name =
         Main =
             HL.Let(
                 [globalId],
-                javaScriptInteropBuiltin "load_global_this" [],
+                javaScriptValueBuiltin "load_global_this" [],
                 HL.Return [javaScriptInteropBuiltin "obj_get_by_val" [HL.Var globalId; stringLit name]])
     }
     let addr = Js.Compile.Compile.compileIRToMachineCode backend jit m.Main
@@ -3142,7 +3144,7 @@ let private installDomApiMethods jit rootBits =
         DomSchema.DomNode.fetchDispatchCountSlot
 
 let private hiddenSet obj slot value =
-    sharedAbiBuiltin "hidden_slot_set" [obj; intLit slot; value]
+    sharedAbiValue "hidden_slot_set" [obj; intLit slot; value]
 
 let private hiddenGet obj slot =
     hiddenSlotGet obj slot
@@ -3553,7 +3555,7 @@ let private initDocumentBodyIR () =
             hiddenSet (HL.Var rootId) DomSchema.DomNode.pendingFetchSlot (intLit (smi 1L)) ]
     HL.Let(
         [globalId],
-        javaScriptInteropBuiltin "load_global_this" [],
+        javaScriptValueBuiltin "load_global_this" [],
         HL.Let(
             [rootId],
             javaScriptInteropBuiltin "obj_get_by_val" [HL.Var globalId; stringLit DomSchema.Globals.domRoot],
@@ -3573,7 +3575,7 @@ let private readDomRootHiddenSlotWithHighLang jit label slot =
         label
         (HL.Let(
             [globalId],
-            javaScriptInteropBuiltin "load_global_this" [],
+            javaScriptValueBuiltin "load_global_this" [],
             HL.Let(
                 [rootId],
                 javaScriptInteropBuiltin "obj_get_by_val" [HL.Var globalId; stringLit DomSchema.Globals.domRoot],
@@ -3590,7 +3592,7 @@ let private readCssTraceParsedScriptTextWithHighLang jit label =
         label
         (HL.Let(
             [globalId],
-            javaScriptInteropBuiltin "load_global_this" [],
+            javaScriptValueBuiltin "load_global_this" [],
             HL.Let(
                 [rootId],
                 javaScriptInteropBuiltin "obj_get_by_val" [HL.Var globalId; stringLit DomSchema.Globals.domRoot],
@@ -3611,7 +3613,7 @@ let private buildWholeFileDocumentWorld (input: string) =
         TypedLower.setSourcePaths (standaloneSourcePaths input)
         let entryName = if TypedLower.hasTopLevelFunction "documentTick" then "documentTick" else "layout"
         let root =
-            javaScriptInteropBuiltin "obj_get_by_val" [ javaScriptInteropBuiltin "load_global_this" []; stringLit DomSchema.Globals.domRoot ]
+            javaScriptInteropBuiltin "obj_get_by_val" [ javaScriptValueBuiltin "load_global_this" []; stringLit DomSchema.Globals.domRoot ]
         let module' = buildTypedWholeFile input entryName [ root ] true
         let displayBase, displayBytes = displayConstants ()
         module', displayBase, displayBytes)
@@ -4781,7 +4783,7 @@ var node = globalThis.%s;
                 Main =
                     HL.Let(
                         [globalId],
-                        javaScriptInteropBuiltin "load_global_this" [],
+                        javaScriptValueBuiltin "load_global_this" [],
                         HL.Let(
                             [rootId],
                             javaScriptInteropBuiltin "obj_get_by_val" [HL.Var globalId; stringLit DomSchema.Globals.domRoot],

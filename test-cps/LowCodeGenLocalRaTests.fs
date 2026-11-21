@@ -84,7 +84,7 @@ let private dependentAddChain count =
         if i = count then
             Return acc
         else
-            LetPrim(r i, LowOp(IAdd W64), [acc; Lit 1L], go (i + 1) (Vreg (r i)))
+            LetPrim(ri i, LowOp(IAdd W64), [acc; Lit 1L], go (i + 1) (Vreg (ri i)))
     go 0 (Lit 0L)
 
 let private testDependentChainShrinks () =
@@ -107,31 +107,31 @@ let private testDependentChainShrinks () =
 let private testSiblingBranchKeepsOuterValue () =
     let name = "sibling-branch-outer-live"
     let thenBranch =
-        LetPrim(r 1, LowOp(IAdd W64), [Vreg (r 0); Lit 0L],
-            LetPrim(r 2, LowOp(IAdd W64), [Lit 10L; Lit 20L],
-                Return(Vreg (r 1))))
+        LetPrim(ri 1, LowOp(IAdd W64), [Vreg (ri 0); Lit 0L],
+            LetPrim(ri 2, LowOp(IAdd W64), [Lit 10L; Lit 20L],
+                Return(Vreg (ri 1))))
     let main =
-        LetPrim(r 0, LowOp(IAdd W64), [Lit 40L; Lit 2L],
-            CaseTaggedBool(Lit Tag.False, thenBranch, Return(Vreg (r 0))))
+        LetPrim(ri 0, LowOp(IAdd W64), [Lit 40L; Lit 2L],
+            CaseTaggedBool(Lit Tag.False, thenBranch, Return(Vreg (ri 0))))
     let run = runLow name true main
     requireEq name 42L run.Result
     printfn "  [local-ra] %-34s ok result=%d code=%d" name run.Result run.CodeBytes
 
 let private cmpBranch unsignedCmp cmp left right =
     let op = if unsignedCmp then ICmpU(W64, cmp) else ICmp(W64, cmp)
-    LetPrim(r 0, LowOp op, [Lit left; Lit right],
-        CaseRawBool(Vreg (r 0), Return(Lit 111L), Return(Lit 222L)))
+    LetPrim(ri 0, LowOp op, [Lit left; Lit right],
+        CaseRawBool(Vreg (ri 0), Return(Lit 111L), Return(Lit 222L)))
 
 let private cmpBranchWidth width unsignedCmp cmp left right =
     let op = if unsignedCmp then ICmpU(width, cmp) else ICmp(width, cmp)
-    LetPrim(r 0, LowOp op, [Lit left; Lit right],
-        CaseRawBool(Vreg (r 0), Return(Lit 111L), Return(Lit 222L)))
+    LetPrim(ri 0, LowOp op, [Lit left; Lit right],
+        CaseRawBool(Vreg (ri 0), Return(Lit 111L), Return(Lit 222L)))
 
 let private cmpBranchLeftLit unsignedCmp cmp left right =
     let op = if unsignedCmp then ICmpU(W64, cmp) else ICmp(W64, cmp)
-    LetAtom(r 1, Lit right,
-        LetPrim(r 0, LowOp op, [Lit left; Vreg (r 1)],
-            CaseRawBool(Vreg (r 0), Return(Lit 111L), Return(Lit 222L))))
+    LetAtom(ri 1, Lit right,
+        LetPrim(ri 0, LowOp op, [Lit left; Vreg (ri 1)],
+            CaseRawBool(Vreg (ri 0), Return(Lit 111L), Return(Lit 222L))))
 
 let private testDirectCompareBranchOutcomes () =
     let cases =
@@ -175,9 +175,9 @@ let private testDirectCompareBranchW32Outcomes () =
 
 let private materializedCmp width unsignedCmp cmp left right =
     let op = if unsignedCmp then ICmpU(width, cmp) else ICmp(width, cmp)
-    LetAtom(r 1, Lit right,
-        LetPrim(r 0, LowOp op, [Lit left; Vreg (r 1)],
-            LetPrim(r 2, LowOp(IAdd W64), [Vreg (r 0); Lit 10L], Return(Vreg (r 2)))))
+    LetAtom(ri 1, Lit right,
+        LetPrim(ri 0, LowOp op, [Lit left; Vreg (ri 1)],
+            LetPrim(ri 2, LowOp(IAdd W64), [Vreg (ri 0); Lit 10L], Return(Vreg (ri 2)))))
 
 let private testMaterializedUnsignedCompareOutcomes () =
     let cases =
@@ -199,9 +199,9 @@ let private testDirectCompareBranchShrinks () =
     let name = "direct-cmp-branch-shrinks"
     let direct = cmpBranch false Eq 42L 42L
     let materialized =
-        LetPrim(r 0, LowOp(ICmp(W64, Eq)), [Lit 42L; Lit 42L],
-            CaseRawBool(Vreg (r 0),
-                LetPrim(r 1, LowOp(IAdd W64), [Vreg (r 0); Lit 110L], Return(Vreg (r 1))),
+        LetPrim(ri 0, LowOp(ICmp(W64, Eq)), [Lit 42L; Lit 42L],
+            CaseRawBool(Vreg (ri 0),
+                LetPrim(ri 1, LowOp(IAdd W64), [Vreg (ri 0); Lit 110L], Return(Vreg (ri 1))),
                 Return(Lit 222L)))
     let directRun =
         withEnv "JS_CODEGEN_DIRECT_COMPARE_BRANCH" "1" (fun () ->
@@ -257,19 +257,19 @@ let private testDirectPrimBranchShrinks () =
 let private shiftImmediateProgram () =
     { Functions = []
       Main =
-        LetPrim(r 0, LowOp(IShl W64), [Lit 7L; Lit 3L],
-            LetPrim(r 1, LowOp(IShr W64), [Vreg (r 0); Lit 1L],
-                LetPrim(r 2, LowOp(IShrU W64), [Vreg (r 1); Lit 1L],
-                    Return(Vreg (r 2))))) }
+        LetPrim(ri 0, LowOp(IShl W64), [Lit 7L; Lit 3L],
+            LetPrim(ri 1, LowOp(IShr W64), [Vreg (ri 0); Lit 1L],
+                LetPrim(ri 2, LowOp(IShrU W64), [Vreg (ri 1); Lit 1L],
+                    Return(Vreg (ri 2))))) }
 
 let private aluImmediateProgram () =
     { Functions = []
       Main =
-        LetPrim(r 0, LowOp(IAdd W64), [Lit 10L; Lit 5L],
-            LetPrim(r 1, LowOp(ISub W64), [Vreg (r 0); Lit 2L],
-                LetPrim(r 2, LowOp(IOr W64), [Vreg (r 1); Lit 1L],
-                    LetPrim(r 3, LowOp(IAnd W64), [Vreg (r 2); Lit 15L],
-                        Return(Vreg (r 3)))))) }
+        LetPrim(ri 0, LowOp(IAdd W64), [Lit 10L; Lit 5L],
+            LetPrim(ri 1, LowOp(ISub W64), [Vreg (ri 0); Lit 2L],
+                LetPrim(ri 2, LowOp(IOr W64), [Vreg (ri 1); Lit 1L],
+                    LetPrim(ri 3, LowOp(IAnd W64), [Vreg (ri 2); Lit 15L],
+                        Return(Vreg (ri 3)))))) }
 
 let private testLiteralShiftsUseImmediateEncoding () =
     let name = "literal-shifts-use-imm"
@@ -317,21 +317,21 @@ let private testLiteralAluUsesImmediateEncoding () =
         run.CodeBytes
 
 let private signExtend32Atom next atom cont =
-    LetPrim(r next, LowOp(IShl W64), [atom; Lit 32L],
-        LetPrim(r (next + 1), LowOp(IShr W64), [Vreg (r next); Lit 32L],
-            cont (Vreg (r (next + 1)))))
+    LetPrim(ri next, LowOp(IShl W64), [atom; Lit 32L],
+        LetPrim(ri (next + 1), LowOp(IShr W64), [Vreg (ri next); Lit 32L],
+            cont (Vreg (ri (next + 1)))))
 
 let private testInt32DivRemUsesSigned32BitSequence () =
     let name = "int32-div-rem-signed"
     let prog =
         program (
-            LetPrim(r 0, LowOp(IDiv W32), [Lit -7L; Lit 2L],
-                LetPrim(r 1, LowOp(IRem W32), [Lit -7L; Lit 2L],
-                    signExtend32Atom 2 (Vreg (r 0)) (fun divValue ->
-                        signExtend32Atom 4 (Vreg (r 1)) (fun remValue ->
-                            LetPrim(r 6, LowOp(IMul W64), [divValue; Lit 10L],
-                                LetPrim(r 7, LowOp(IAdd W64), [Vreg (r 6); remValue],
-                                    Return(Vreg (r 7)))))))))
+            LetPrim(ri 0, LowOp(IDiv W32), [Lit -7L; Lit 2L],
+                LetPrim(ri 1, LowOp(IRem W32), [Lit -7L; Lit 2L],
+                    signExtend32Atom 2 (Vreg (ri 0)) (fun divValue ->
+                        signExtend32Atom 4 (Vreg (ri 1)) (fun remValue ->
+                            LetPrim(ri 6, LowOp(IMul W64), [divValue; Lit 10L],
+                                LetPrim(ri 7, LowOp(IAdd W64), [Vreg (ri 6); remValue],
+                                    Return(Vreg (ri 7)))))))))
     let run = runLowProgram name prog
     requireEq name -31L run.Result
     printfn
@@ -343,16 +343,16 @@ let private testInt32DivRemUsesSigned32BitSequence () =
 let private testUnreferencedMultiLabelEntryInlines () =
     let name = "unreferenced-multilabel-entry-inlines"
     let main =
-        LetAtom(r 10, Lit 40L,
-            LetAtom(r 11, Lit 2L,
+        LetAtom(ri 10, Lit 40L,
+            LetAtom(ri 11, Lit 2L,
                 MultiLabel [
                     ("__body_entry", [],
-                        LetAtom(r 0, Vreg (r 10),
-                            LetAtom(r 1, Vreg (r 11),
+                        LetAtom(ri 0, Vreg (ri 10),
+                            LetAtom(ri 1, Vreg (ri 11),
                                 Goto "join_entry")))
                     ("join_entry", rs [0; 1],
-                        LetPrim(r 2, LowOp(IAdd W64), [Vreg (r 0); Vreg (r 1)],
-                            Return(Vreg (r 2))))
+                        LetPrim(ri 2, LowOp(IAdd W64), [Vreg (ri 0); Vreg (ri 1)],
+                            Return(Vreg (ri 2))))
                 ]))
     let inlined =
         withEnv "JS_CODEGEN_INLINE_MULTILABEL_ENTRY" "1" (fun () ->
@@ -383,12 +383,12 @@ let private testUnreferencedMultiLabelEntryInlines () =
 let private directHelperProgram () =
     { Functions =
         [{ Name = "addOne"
-           Params = ps 1
+           Params = List.init 1 ri
            ThisParam = false
            EnvParam = false
            DirectCallAbi = true
-           Body = LetPrim(r 1, LowOp(IAdd W64), [Vreg (r 0); Lit 1L], Return(Vreg (r 1))) }]
-      Main = Call(r 0, "addOne", [Lit 41L], Return(Vreg (r 0))) }
+           Body = LetPrim(ri 1, LowOp(IAdd W64), [Vreg (ri 0); Lit 1L], Return(Vreg (ri 1))) }]
+      Main = Call(ri 0, "addOne", [Lit 41L], Return(Vreg (ri 0))) }
 
 let private weightedSixParamBody () =
     let terms =
@@ -402,9 +402,9 @@ let private weightedSixParamBody () =
         match terms with
         | [] -> Return temp
         | (param, scale) :: rest ->
-            LetPrim(r next, LowOp(IMul W64), [Vreg (r param); Lit scale],
-                LetPrim(r (next + 1), LowOp(IAdd W64), [temp; Vreg (r next)],
-                    build (next + 2) (Vreg (r (next + 1))) rest))
+            LetPrim(ri next, LowOp(IMul W64), [Vreg (ri param); Lit scale],
+                LetPrim(ri (next + 1), LowOp(IAdd W64), [temp; Vreg (ri next)],
+                    build (next + 2) (Vreg (ri (next + 1))) rest))
     build 6 (Lit 0L) terms
 
 let private directSixArgProgram () =
@@ -416,12 +416,12 @@ let private directSixArgProgram () =
           4, 5L
           5, 6L ]
         |> List.foldBack
-            (fun (vr, value) body -> LetAtom(r vr, Lit value, body))
-            <| Call(r 20, "mixSix", [Vreg (r 3); Vreg (r 1); Vreg (r 2); Vreg (r 4); Vreg (r 5); Vreg (r 0)],
-                Return(Vreg (r 20)))
+            (fun (vr, value) body -> LetAtom(ri vr, Lit value, body))
+            <| Call(ri 20, "mixSix", [Vreg (ri 3); Vreg (ri 1); Vreg (ri 2); Vreg (ri 4); Vreg (ri 5); Vreg (ri 0)],
+                Return(Vreg (ri 20)))
     { Functions =
         [{ Name = "mixSix"
-           Params = ps 6
+           Params = List.init 6 ri
            ThisParam = false
            EnvParam = false
            DirectCallAbi = true
@@ -487,18 +487,18 @@ let private testDirectCallRegisterArgsMultiArgMove () =
 let private callerSaveProgram () =
     { Functions =
         [{ Name = "addOne"
-           Params = ps 1
+           Params = List.init 1 ri
            ThisParam = false
            EnvParam = false
            DirectCallAbi = true
-           Body = LetPrim(r 1, LowOp(IAdd W64), [Vreg (r 0); Lit 1L], Return(Vreg (r 1))) }]
+           Body = LetPrim(ri 1, LowOp(IAdd W64), [Vreg (ri 0); Lit 1L], Return(Vreg (ri 1))) }]
       Main =
-        LetPrim(r 10, LowOp(IAdd W64), [Lit 100L; Lit 1L],
-            LetPrim(r 11, LowOp(IAdd W64), [Lit 200L; Lit 2L],
-                LetPrim(r 12, LowOp(IAdd W64), [Lit 300L; Lit 3L],
-                    Call(r 0, "addOne", [Lit 41L],
-                        LetPrim(r 13, LowOp(IAdd W64), [Vreg (r 0); Vreg (r 10)],
-                            Return(Vreg (r 13))))))) }
+        LetPrim(ri 10, LowOp(IAdd W64), [Lit 100L; Lit 1L],
+            LetPrim(ri 11, LowOp(IAdd W64), [Lit 200L; Lit 2L],
+                LetPrim(ri 12, LowOp(IAdd W64), [Lit 300L; Lit 3L],
+                    Call(ri 0, "addOne", [Lit 41L],
+                        LetPrim(ri 13, LowOp(IAdd W64), [Vreg (ri 0); Vreg (ri 10)],
+                            Return(Vreg (ri 13))))))) }
 
 let private testLiveCallerSavesDefaultOn () =
     let name = "live-caller-saves-default-on"
@@ -547,10 +547,10 @@ let private asciiPredicateBranchProgram ch =
     { Functions = []
       Main =
         LetPrim(
-            r 0,
+            ri 0,
             LowBuiltin "fsharp_char_is_digit_ascii",
             [Lit(int64 (int ch))],
-            CaseRawBool(Vreg (r 0), Return(Lit 11L), Return(Lit 22L))) }
+            CaseRawBool(Vreg (ri 0), Return(Lit 11L), Return(Lit 22L))) }
 
 let private testAsciiPredicateBranchShrinks () =
     let name = "ascii-predicate-branch"
@@ -603,10 +603,10 @@ let private stringPredicateBranchProgram () =
     { Functions = []
       Main =
         LetPrim(
-            r 0,
+            ri 0,
             LowBuiltin "fsharp_string_starts_with_lit",
             literalArgs,
-            CaseRawBool(Vreg (r 0), Return(Lit 111L), Return(Lit 222L))) }
+            CaseRawBool(Vreg (ri 0), Return(Lit 111L), Return(Lit 222L))) }
 
 let private testStringPredicateRaxBoolBranchShrinks () =
     let name = "string-predicate-rax-bool"

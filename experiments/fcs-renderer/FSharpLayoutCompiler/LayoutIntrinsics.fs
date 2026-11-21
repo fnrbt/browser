@@ -46,6 +46,22 @@ let rec flattenCurriedFunctionShape =
     | shape ->
         [], shape
 
+/// A call of a function VALUE - a closure, not a function the program defines by name - whose
+/// result is a value of `resultShape`. The call's node does not say what the closure returns, so
+/// the result is bound to an identifier stating it. (A call of a function defined by name is a
+/// plain `HL.PlainClosureCall`: its definition's name states the result, and it stays a tail call.)
+let closureValueCall (resultShape: ValueShape) (fn: HL.Expr) (args: HL.Expr list) : HL.Expr =
+    statedShape resultShape (HL.PlainClosureCall(fn, args))
+
+/// A call of a function of `shape` with `count` arguments: the shapes of those parameters and of
+/// what the call returns (a function of the remaining parameters, when there are more).
+let calledShapes (count: int) (shape: ValueShape) : ValueShape list * ValueShape =
+    let parameters, finalReturn = flattenCurriedFunctionShape shape
+    if count > parameters.Length then
+        failwithf "calledShapes: %d arguments for a function of %d parameters" count parameters.Length
+    let taken, rest = List.splitAt count parameters
+    taken, (if rest.IsEmpty then finalReturn else FunctionValue(rest, finalReturn))
+
 type TraceHostChain = {
     Id: int
     Segments: byte[][]
@@ -550,7 +566,7 @@ type SourceCursor =
 
 /// `a = b` on strings.
 let mutable stringEqualHook : HL.Expr -> HL.Expr -> HL.Expr =
-    fun left right -> HL.Op(ICmp(W64, Eq), [sharedAbiBuiltin "str_eq" [left; right]; intLit 5L])
+    fun left right -> HL.Op(ICmp(W64, Eq), [strEq left right; intLit 5L])
 
 /// A Set or Map as the sorted cons list of its elements (SETS AND MAPS in TypedLower).
 let mutable treeToListHook : LoweredExpr -> LoweredExpr = fun _ -> failwith "a Set or Map outside the typed lowering"
@@ -942,10 +958,9 @@ let tryFSharpStringOfValue (value: LoweredExpr) =
                     HL.Let(
                         [quotientId],
                         HL.Op(IDivU W64, [v; intLit 10L]),
-                        sharedAbiBuiltin
-                            "str_concat"
-                            [ call "fsharp_int64_to_string" [q]
-                              call "fsharp_int64_to_string" [HL.Op(ISub W64, [v; HL.Op(IMul W64, [q; intLit 10L])])] ]))))
+                        strConcat
+                            (call "fsharp_int64_to_string" [q])
+                            (call "fsharp_int64_to_string" [HL.Op(ISub W64, [v; HL.Op(IMul W64, [q; intLit 10L])])])))))
     | IntValue(width, sign) -> Some(call "fsharp_int64_to_string" [coerceIntExpr W64 value.Expr (IntValue(width, sign))])
     // .NET's text of a double: the JavaScript text of the number, put in .NET's form (-0, and the
     // exponent form below 1e-4 and from 1e17) by fsharp_float_text_dotnet.
@@ -1207,7 +1222,7 @@ and tryLowerTypedFSharpPropertyGet (receiver: LoweredExpr) prop =
     | "Count" ->
         match receiver.Shape with
         | LazyValue innerShape when isFSharpLengthLikePropertyShape innerShape ->
-            Some { Expr = lowerLengthValue { Expr = lowerLazyForceValue receiver.Expr; Shape = innerShape }; Shape = int32Shape }
+            Some { Expr = lowerLengthValue { Expr = lowerLazyForceValue innerShape receiver.Expr; Shape = innerShape }; Shape = int32Shape }
         | _ -> None
     | "IsEmpty" when isFSharpLengthLikePropertyShape receiver.Shape ->
         Some { Expr = lowerIsEmptyValue receiver; Shape = int32Shape }
@@ -1223,7 +1238,7 @@ and tryLowerTypedFSharpPropertyGet (receiver: LoweredExpr) prop =
     | "Value" ->
         match receiver.Shape with
         | LazyValue valueShape ->
-            Some { Expr = lowerLazyForceValue receiver.Expr; Shape = valueShape }
+            Some { Expr = lowerLazyForceValue valueShape receiver.Expr; Shape = valueShape }
         | OptionValue valueShape
         | ValueOptionValue valueShape ->
             Some { Expr = aggregateSlotLoadExprForShape valueShape (lowerOptionGetValue receiver.Expr); Shape = valueShape }
@@ -1702,7 +1717,7 @@ and listHeadRawForShape headShape listValue =
 /// the raw slot bits -- with raw floats on, the slot holds a BOXED reference and the value is the
 /// unboxed bits.
 and listHeadRawValueForShape headShape listValue =
-    aggregateSlotLoadExprForShape headShape (listHeadRawForShape headShape listValue)
+    LayoutEmit.listHeadValueForShape headShape listValue
 
 and listTailRaw listValue =
     call "fsharp_list_tail" [listValue]
@@ -2583,7 +2598,7 @@ and lowerLengthValue (value: LoweredExpr) =
             value.Expr,
             HL.Let(
                 [taggedLenId],
-                javaScriptInteropBuiltin "runtime_length" [HL.Var sourceId],
+                javaScriptValueBuiltin "runtime_length" [HL.Var sourceId],
                 HL.IfRawBool(
                     HL.Op(ICmp(W64, Eq), [HL.Var taggedLenId; intLit (int64 Js.Value.Tagged.jsUndefined)]),
                     lowerListLengthValue (HL.Var sourceId),
@@ -3033,8 +3048,8 @@ and lowerStringSplitCharsValue (receiver: LoweredExpr) (separatorCodes: int64 li
 and lowerOptionGetValue optionValue =
     compactUnionField optionValue 0
 
-and lowerLazyForceValue lazyValue =
-    HL.PlainClosureCall(lazyValue, [])
+and lowerLazyForceValue valueShape lazyValue =
+    closureValueCall valueShape lazyValue []
 
 and lowerOptionDefaultValue (defaultValue: LoweredExpr) (optionValue: LoweredExpr) =
     let optionId = freshIdent "option_default"
@@ -3114,8 +3129,12 @@ and lowerApplyLoweredFunctionValue _env (fn: LoweredExpr) (args: LoweredExpr lis
             ||> List.map2 adaptCallArgumentForParamShape
         else
             args |> List.map aggregateSlotExpr
+    // The closure returns a function of the parameters left, when the arguments are fewer.
+    let calledResult =
+        if paramShapes.Length >= args.Length && not args.IsEmpty then snd (calledShapes args.Length fn.Shape)
+        else UnknownValue
     {
-        Expr = HL.PlainClosureCall(fn.Expr, adaptedArgs)
+        Expr = closureValueCall calledResult fn.Expr adaptedArgs
         Shape = returnShape
     }
 
