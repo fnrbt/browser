@@ -146,6 +146,10 @@ Work status, open branches and the queue of known bugs: `docs/STATUS.md`.
   `JS_GC_VERIFY=1`: after every collection the old space is walked through its object maps and every reference checked;
   promoted objects and roots that point into the nursery evacuated by the previous collection are reported too (FATAL
   reasons 6 to 9, with object, slot and value). The stress gates set it.
+  `JS_GC_VERIFY_ROOTS=1` makes the collector check every stack-map root: a tag-0 value in the nursery or old space
+  (outside the nursery the previous collection evacuated) must start an object (FATAL reason 10, with the root frame,
+  its frame pointer and return address, and the value's first words). An object this collection already copied (its
+  header is the forwarding marker 7: another root reached it first) counts as an object start when its copy is one.
   What keeps code safe, and how each rule is enforced:
   * Value kinds. A LowIR register is `VReg = { Id; Kind; Source }` (compiler/IR/LowIR.fs): Kind Value / Ref / Int /
     RawAddr / Float, Source Stated / Assumed (/ Pending until its label is built). Equality is by Id; one kind per Id
