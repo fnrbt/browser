@@ -2034,3 +2034,12 @@ cache hit from an executed layout pass.
 Repeat ReadyToRun measurements before changing packaging. Defer dirty-only
 shape roots until the shape scan itself is measured, and further paint changes
 until a profile identifies a dominant cost.
+
+The minimized Lobsters title-and-badges case reproduced excess vertical space
+at narrow width, not overlapping boxes. The breaker reserved descent from the
+first text baseline while placement centered the entire inline-block.
+`vertical-align: middle` now uses the same extents for line breaking and box
+placement; raw text runs keep their baseline placement. The geometry regression,
+336 simulator tests, 82 simulator oracle cases and seven recorded pages passed.
+Headed checks at 1000 px and 220 px show badges beside and below the title,
+respectively, without the extra narrow gap.

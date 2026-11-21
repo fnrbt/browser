@@ -4898,6 +4898,25 @@ let private testVerticalAlignTextTopBottom () =
         | _ -> false, "missing probe boxes"
     )
 
+let private testVerticalAlignMiddleTextInlineBlock () =
+    test "vertical-align:middle accounts for a tall text inline-block" (fun () ->
+        let html = """<html><head><style>
+            body { margin: 0; font-size: 20px; line-height: 1; }
+            #title { display: inline-block; vertical-align: middle; width: 100px; height: 80px; }
+            #after { height: 10px; }
+        </style></head><body><div><span id="title">first<br>second</span></div><div id="after"></div></body></html>"""
+        let root = layoutFor html 300.0
+        let rec findById id absY (box: Browser.IncrementalLayout.MLayoutBox) =
+            let y = absY + box.y
+            if box.attrs.TryFind "id" = Some id then Some (box, y)
+            else box.children |> List.tryPick (findById id y)
+        match findById "title" 0.0 root, findById "after" 0.0 root with
+        | Some (title, titleY), Some (_, afterY) ->
+            let gap = afterY - (titleY + title.height)
+            abs gap < 1.0, sprintf "title bottom=%.2f next top=%.2f gap=%.2f" (titleY + title.height) afterY gap
+        | _ -> false, "missing title or following block"
+    )
+
 let private testInlineWordSpacingAffectsLayout () =
     test "word-spacing affects inline formatting layout" (fun () ->
         let gapFor spacing =
@@ -8948,6 +8967,7 @@ let runAll () =
     testInlineJustifyExpandsFirstLineGaps()
     testBdoRtlOverridesTextOrder()
     testVerticalAlignTextTopBottom()
+    testVerticalAlignMiddleTextInlineBlock()
     testPreWrapPreservesBlankLines()
     testTabSizeAffectsPreservedWhitespace()
     testInlineBoxesUseDrawnWidths()

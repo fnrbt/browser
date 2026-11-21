@@ -1086,9 +1086,9 @@ let buildLineBoxesWithFloatsAndLast
                     let lineHeight = child.style.FontSize * (child.style.LineHeight |> Option.defaultValue 1.15)
                     let textBottomBelow = max 0.0 (lineHeight - textBaseline child.style)
                     (max 0.0 (childHeight - textBottomBelow), textBottomBelow)
-                | Some Browser.Style.Middle when isAtomic ->
-                    // Center the box at baseline + x-height/2 of the parent font
-                    // (font-size inherits onto replaced elements). x-height ≈ 0.5em.
+                | Some Browser.Style.Middle when child.tag <> "text" ->
+                    // Match the x-height approximation used to position the box,
+                    // including inline-blocks with text and multiple lines.
                     let xh = 0.5 * child.style.FontSize
                     (childHeight / 2.0 + xh / 2.0, max 0.0 (childHeight / 2.0 - xh / 2.0))
                 | Some (Browser.Style.VLength (v, u)) ->

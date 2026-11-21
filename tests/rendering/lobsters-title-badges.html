@@ -1,0 +1,37 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><title>Lobsters title and badges</title>
+<style>
+body { margin: 16px; font: 16px "Helvetica Neue", Arial, sans-serif; }
+.stories { list-style: none; padding: 0; margin: 0 0 24px; }
+.story_liner { overflow-wrap: break-word; }
+.details { padding-top: 0.1em; }
+.link { margin: 0; display: inline-block; font-size: 1rem; vertical-align: middle; }
+.link a { text-decoration: none; }
+.tags { margin: 0 0.25em 0 0; display: inline-block; vertical-align: middle; padding: 0; }
+.tags li { display: inline-block; }
+a.tag { background: #ddd; border: 1px solid #888; border-radius: 5px; color: #222;
+  font-size: 0.66rem; margin-left: 0.25em; padding: 0 0.4em 1px;
+  text-decoration: none; white-space: nowrap; vertical-align: middle; }
+.domain { color: #666; font-style: italic; vertical-align: middle; }
+.byline { color: #555; }
+.wide { width: 1000px; }
+.narrow { width: 220px; }
+</style></head><body>
+<!-- Geometry contract (CSS pixels; both widths on this one page):
+     At 1000px, title, tags and domain overlap vertically on one line; their
+     horizontal rectangles are ordered title, linux, reversing, security, domain
+     and do not overlap. At 220px the title spans multiple lines; the tag group
+     starts below the title and its three tags are horizontally ordered and
+     non-overlapping. At both widths the byline starts below the title, each tag,
+     and the domain. Compare element rectangles, not ink or exact font metrics. -->
+<ol class="stories wide"><li class="story"><div class="story_liner"><div class="details">
+<h2 class="link"><a href="#">Jailbreaking my car's navigation system just so I can change the time</a></h2>
+<ul class="tags" aria-label="Tags"><li><a class="tag" href="#">linux</a></li> <li><a class="tag" href="#">reversing</a></li> <li><a class="tag" href="#">security</a></li></ul>
+<a class="domain" href="#">blog.nns.ee</a><div class="byline">authored by xx</div>
+</div></div></li></ol>
+<ol class="stories narrow"><li class="story"><div class="story_liner"><div class="details">
+<h2 class="link"><a href="#">Jailbreaking my car's navigation system just so I can change the time</a></h2>
+<ul class="tags" aria-label="Tags"><li><a class="tag" href="#">linux</a></li> <li><a class="tag" href="#">reversing</a></li> <li><a class="tag" href="#">security</a></li></ul>
+<a class="domain" href="#">blog.nns.ee</a><div class="byline">authored by xx</div>
+</div></div></li></ol>
+</body></html>
