@@ -3421,6 +3421,7 @@ let private runMLayoutBoxGeometryRecordProbe () =
             height = 640.0
             children = []
             recomputed = true
+            textPaint = IncrementalLayout.NoText
         }
     scoreRootBoxGeometryComponents box
 
@@ -3438,6 +3439,7 @@ let private mLayoutBoxLeaf nodeId : IncrementalLayout.MLayoutBox =
         height = 5.0
         children = []
         recomputed = true
+        textPaint = IncrementalLayout.NoText
     }
 
 let private runMLayoutBoxPositionedChildrenRecordUpdateProbe () =

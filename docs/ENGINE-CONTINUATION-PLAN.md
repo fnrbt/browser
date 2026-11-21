@@ -1926,3 +1926,36 @@ overflow 0); `--engine-vm-replay-test`, `--engine-vm-lifecycle-test`, `--engine-
 cases 0 failing; `tools/gc-stress-gate.sh 16384` status 1 only from "strict v4 named read IC caches
 prototype dynamic-map fields"; `--browse https://lobste.rs` with and without `--engine=vm` without
 script errors; headed `--engine=vm https://lobste.rs` rendered (screenshot read back).
+
+#### Layout-owned paint lines (2026-11-21)
+
+Layout marks positioned text fragments and retains the measured lines of standalone
+text boxes. Paint consumes those two forms without segmenting, measuring words, or
+breaking either form again. Final-width changes to standalone boxes prepare their
+lines during layout; alignment-only changes rebase the existing word offsets.
+The untransformed box text remains available to selection and hit testing.
+
+A managed probe with inline wrapping, a multiline generated pseudo-element, and
+preformatted tabs and newlines emitted the same text before and after the change.
+Paint's calls to the width measurer dropped from 34 to 0 on each of two repaints.
+Ellipsis still measures candidates at paint time because the active clip width is
+only known there.
+
+The simulator's 335 cases pass, including display-list checks for positioned inline
+alignment and multiline block pseudo content.
+VM and .NET match on all 82 simulator and seven recorded-page oracle cases. Compared
+with the previous build, all 82 simulator lists and five of seven recorded-page lists
+are unchanged. GitHub and Wikipedia each add one space draw; GitHub also shifts
+three centered words horizontally to use the layout positions.
+
+Interactive panel paint time in ms (median of three per-run medians, baseline and
+updated builds alternated; all interactive checkpoints matched):
+
+| Operation | VM before | VM after | .NET before | .NET after |
+|---|---:|---:|---:|---:|
+| Relayout | 0.28 | 0.20 | 0.17 | 0.11 |
+| Input | 0.29 | 0.21 | 0.16 | 0.10 |
+| Timer turn | 0.34 | 0.20 | 0.16 | 0.11 |
+
+Paint is faster in both engines; VM paint remains slower than .NET. This change
+does not address frame serialization or nursery root scanning.

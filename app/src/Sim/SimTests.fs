@@ -7255,6 +7255,66 @@ let private emittedText (ops: Browser.DrawOp.DrawOp list) =
         | Browser.DrawOp.DrawGlyphs (_, _, _, _, _, _, text) -> Some text
         | _ -> None)
 
+let private testPaintUsesInlineAlignmentPositions () =
+    test "paint: positioned inline text retains layout alignment and justification" (fun () ->
+        let positions align =
+            let html = sprintf """<html><head><style>
+                body { margin: 0; }
+                .t { width: 130px; font-family: sans-serif; font-size: 20px; line-height: 1; text-align: %s; }
+            </style></head><body><div class="t">Alpha Beta Gamma</div></body></html>""" align
+            let ops, root, _ = paintOpsFor html 220.0
+            let rec findBeta x (box: Browser.IncrementalLayout.MLayoutBox) =
+                let x = x + box.x
+                if box.tag = "text" && box.text = Some "Beta" then Some x
+                else box.children |> List.tryPick (findBeta x)
+            let painted =
+                ops |> List.tryPick (function
+                    | Browser.DrawOp.FillText (text, x, _) when text = "Beta" -> Some x
+                    | Browser.DrawOp.DrawGlyphs (_, positions, _, _, _, _, text) when text = "Beta" && positions.Length > 0 ->
+                        Some (fst positions.[0])
+                    | _ -> None)
+            Option.map2 (fun layout paint -> layout, paint) (findBeta 0.0 root) painted
+        match positions "left", positions "center", positions "justify" with
+        | Some (leftLayout, leftPaint), Some (centerLayout, centerPaint), Some (justifyLayout, justifyPaint) ->
+            let centerShift = centerLayout - leftLayout
+            let justifyShift = justifyLayout - leftLayout
+            centerShift > 1.0 && justifyShift > 15.0
+            && abs ((centerPaint - leftPaint) - centerShift) < 1.0
+            && abs ((justifyPaint - leftPaint) - justifyShift) < 1.0,
+            sprintf "left=%A center=%A justify=%A" (leftLayout, leftPaint) (centerLayout, centerPaint) (justifyLayout, justifyPaint)
+        | left, center, justify -> false, sprintf "missing Beta: left=%A center=%A justify=%A" left center justify
+    )
+
+let private testPaintMultilinePseudoText () =
+    test "paint: block pseudo retains its multiline text" (fun () ->
+        let html = """<html><head><style>
+            body { margin: 0; }
+            .t { width: 65px; font-family: sans-serif; font-size: 20px; line-height: 1; }
+            .t::after { display: block; content: 'Alpha Beta Gamma'; }
+        </style></head><body><div class="t"></div></body></html>"""
+        let ops, root, _ = paintOpsFor html 220.0
+        let rec findRun (box: Browser.IncrementalLayout.MLayoutBox) =
+            if box.tag = "pseudo" && box.text = Some "Alpha Beta Gamma" then Some (box.width, box.height)
+            else box.children |> List.tryPick findRun
+        let lines =
+            ops |> List.choose (function
+                | Browser.DrawOp.FillText (text, _, y) -> Some (text, y)
+                | Browser.DrawOp.DrawGlyphs (_, positions, _, _, _, _, text) when positions.Length > 0 ->
+                    Some (text, snd positions.[0])
+                | _ -> None)
+        let words =
+            lines |> List.collect (fun (text, _) ->
+                text.Split([|' '; '\t'; '\n'; '\r'|], System.StringSplitOptions.RemoveEmptyEntries) |> List.ofArray)
+        let distinctLines =
+            match lines with
+            | (_, y) :: rest -> rest |> List.exists (fun (_, nextY) -> nextY > y + 10.0)
+            | _ -> false
+        let run = findRun root
+        let multilineRun = run |> Option.exists (fun (_, height) -> height > 30.0)
+        multilineRun && distinctLines && words = ["Alpha"; "Beta"; "Gamma"],
+        sprintf "run=%A lines=%A words=%A" run lines words
+    )
+
 // =============================================================================
 // Text in the engine (engine/Fonts.fs): caret positions, display order, variable faces, web font
 // load order, measurements independent of what was measured before
@@ -8445,7 +8505,7 @@ let private testDetectTransitions () =
             nodeId = 10; tag = "div"; text = None; attrs = Map.empty
             computed = Map.empty
             style = style2; x = 0.0; y = 0.0; width = 100.0; height = 50.0
-            children = []; recomputed = true }
+            children = []; recomputed = true; textPaint = Browser.IncrementalLayout.NoText }
         let prevStyles = Map.ofList [ (10, style1) ]
         let layoutBoxMap = Map.ofList [ (10, box1) ]
         let transitions = ResizeArray<Browser.Transition.ActiveTransition>()
@@ -8935,6 +8995,8 @@ let runAll () =
     testNestedFlexRowsAreNotExponential()
     testIncrementalLayoutMatchesFullLayout()
     testMissingFamilySkippedAheadOfWebFont()
+    testPaintUsesInlineAlignmentPositions()
+    testPaintMultilinePseudoText()
     testGlyphOffsetsArePens()
     testRtlTextDrawnInDisplayOrder()
     testVariableFaceDrawnAtRequestedWeight()

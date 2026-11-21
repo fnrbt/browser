@@ -59,8 +59,8 @@ let private elapsedTicks startTicks =
 let private ticksToMs ticks =
     int64 ((float ticks * 1000.0) / float Stopwatch.Frequency)
 
-/// Measure text and return (width, height)
-let measureText (style: Style.Style) (text: string) (availWidth: float) : float * float =
+/// Text lines are prepared by layout, including standalone text and pseudo boxes.
+let private textLines (style: Style.Style) (text: string) (availWidth: float) : TextLayout.TextLine list =
     let whiteSpace = parseWhiteSpace style.WhiteSpace
     let textAlign = parseTextAlignDir style.TextAlign (style.Direction = Some "rtl")
     let wordBreak = parseWordBreak style.WordBreak
@@ -73,10 +73,66 @@ let measureText (style: Style.Style) (text: string) (availWidth: float) : float 
     let segments = breakWordsWithBreak layoutText whiteSpace wordBreak
     let measuredSegments = segments |> List.map (measureSegment style)
     let defaultHeight = style.FontSize * (style.LineHeight |> Option.defaultValue 1.15)
-    let lines = layoutSegmentsWithBreak measuredSegments availWidth textAlign whiteSpace style.WordSpacing defaultHeight wordBreak overflowWrap (Some style)
-    let width = if lines.IsEmpty then 0.0 else lines |> List.map (fun l -> l.Width) |> List.max
-    let height = lines |> List.sumBy (fun l -> l.Height)
-    (width, height)
+    layoutSegmentsWithBreak measuredSegments availWidth textAlign whiteSpace style.WordSpacing defaultHeight wordBreak overflowWrap (Some style)
+
+let private textLineSize (lines: TextLayout.TextLine list) : float * float =
+    let mutable width = 0.0
+    let mutable height = 0.0
+    for line in lines do
+        width <- max width line.Width
+        height <- height + line.Height
+    width, height
+
+/// Rebase the positions produced by the single line breaker from its wrap
+/// constraint to the box's final inline size, without breaking or measuring
+/// words again. For justified lines the difference is distributed over the
+/// existing positive inter-word gaps; the last line uses text-align-last.
+let private rebaseTextLines (style: Style.Style) (sourceWidth: float) (targetWidth: float)
+                            (lines: TextLayout.TextLine list) =
+    let align = parseTextAlignDir style.TextAlign (style.Direction = Some "rtl")
+    let lastAlign = parseTextAlignLastDir style.TextAlignLast (style.Direction = Some "rtl")
+    if targetWidth = sourceWidth || (align = Left && (lastAlign.IsNone || lastAlign = Some Left)) then lines
+    else
+        let lastIndex = lines.Length - 1
+        lines |> List.mapi (fun i line ->
+            let effectiveAlign =
+                if i = lastIndex then lastAlign |> Option.defaultValue (if align = Justify then Left else align)
+                else align
+            match effectiveAlign with
+            | Center | Right ->
+                let shift = if effectiveAlign = Center then (targetWidth - sourceWidth) / 2.0 else targetWidth - sourceWidth
+                if shift = 0.0 then line
+                else { line with Words = line.Words |> List.map (fun (word, x) -> word, x + shift) }
+            | Justify ->
+                let mutable previousEnd = 0.0
+                let mutable seen = false
+                let mutable gaps = 0
+                for (word, x) in line.Words do
+                    if seen && x > previousEnd + 0.01 then gaps <- gaps + 1
+                    previousEnd <- x + word.Width
+                    seen <- true
+                if gaps = 0 then line
+                else
+                    let changePerGap = (targetWidth - sourceWidth) / float gaps
+                    previousEnd <- 0.0
+                    seen <- false
+                    let mutable shift = 0.0
+                    let words = line.Words |> List.map (fun (word, x) ->
+                        if seen && x > previousEnd + 0.01 then shift <- shift + changePerGap
+                        previousEnd <- x + word.Width
+                        seen <- true
+                        word, x + shift)
+                    { line with Words = words }
+            | Left -> line)
+
+let private preparedTextLines (style: Style.Style) (text: string) (availWidth: float) =
+    let lines = textLines style text availWidth
+    let width, height = textLineSize lines
+    rebaseTextLines style availWidth width lines, width, height
+
+/// Measure text and return (width, height)
+let measureText (style: Style.Style) (text: string) (availWidth: float) : float * float =
+    textLines style text availWidth |> textLineSize
 
 let private inlineSpaceAdvance (style: Style.Style) : float =
     let measured = Browser.TextMetrics.measureTextForStyle style " "
@@ -94,6 +150,19 @@ type ContainingBlock = {
 module ContainingBlock =
     let viewport w h = { X = 0.0; Y = 0.0; Width = w; Height = h }
 
+/// Paint provenance is explicit: a positioned fragment needs no second line break,
+/// while a standalone text box carries the lines measured by layout.
+type TextPaintLayout =
+    | PositionedText
+    | MeasuredText of lines: TextLayout.TextLine list * wrapWidth: float
+    | NoText
+
+/// For manually produced text boxes, prepare paint lines without asking Paint
+/// to run line layout. Their zero-width SVG fallback used to paint unwrapped.
+let paintLinesForText (style: Style.Style) (text: string) (width: float) : TextPaintLayout =
+    let measuredStyle = if width = 0.0 then { style with WhiteSpace = Some "nowrap" } else style
+    MeasuredText (textLines measuredStyle text width, width)
+
 /// Layout result for a mutable node
 type MLayoutBox = {
     nodeId: NodeId
@@ -107,8 +176,32 @@ type MLayoutBox = {
     width: float
     height: float
     children: MLayoutBox list
+    textPaint: TextPaintLayout
     recomputed: bool        // True if freshly computed this frame (not cache hit)
 }
+
+/// Width assignments to standalone text must reflow its prepared lines here,
+/// not leave stale paint geometry from its earlier containing width.
+let private withTextWidth (box: MLayoutBox) (width: float) : MLayoutBox =
+    match box.textPaint, box.text with
+    | MeasuredText (lines, wrapWidth), _ when wrapWidth = width && box.width <> width ->
+        // Intrinsic ink width differs from the wrapping constraint; only
+        // alignment offsets change, never line membership or measured words.
+        let lines = rebaseTextLines box.style box.width width lines
+        { box with width = width; textPaint = MeasuredText (lines, width) }
+    | MeasuredText (_, wrapWidth), Some text when wrapWidth <> width ->
+        let lines = textLines box.style text width
+        let _, height = textLineSize lines
+        { box with width = width; height = height; textPaint = MeasuredText (lines, width) }
+    | _ -> if box.width = width then box else { box with width = width }
+
+let private remeasureTextBox (box: MLayoutBox) (availWidth: float) : MLayoutBox =
+    let lines, width, height = preparedTextLines box.style (box.text |> Option.defaultValue "") availWidth
+    let paint =
+        match box.textPaint, lines with
+        | PositionedText, [_] -> PositionedText
+        | _ -> MeasuredText (lines, availWidth)
+    { box with width = width; height = height; textPaint = paint }
 
 /// Cache entry: result + the context it was computed under
 type CacheEntry = {
@@ -171,7 +264,7 @@ let private storeCacheEntry (nodeId: NodeId) (entry: CacheEntry) (cache: LayoutC
 
 /// Inline formatting context types
 type InlineBox =
-    | TextRun of text: string * style: Style.Style * width: float * height: float * baseline: float * sourceNodeId: NodeId
+    | TextRun of text: string * style: Style.Style * width: float * height: float * baseline: float * sourceNodeId: NodeId * paint: TextPaintLayout
     | InlineElement of box: MLayoutBox * baseline: float
     | LineBreak
 
@@ -485,7 +578,7 @@ let rec flattenInlineContent (children: MLayoutBox list) : MLayoutBox list =
     // Zero-width whitespace signal node — triggers pending space in line builder
     // without being placed itself (handled by buildLineBoxesWithFloats line 385)
     let spaceSignal (template: MLayoutBox) =
-        { template with text = Some " "; width = 0.0 }
+        { template with text = Some " "; width = 0.0; textPaint = PositionedText }
 
     children |> List.collect (fun child ->
         if child.tag = "comment" then
@@ -512,7 +605,14 @@ let rec flattenInlineContent (children: MLayoutBox list) : MLayoutBox list =
                     let (mw, mh) = measureText child.style collapsed 100000.0
                     let result = ResizeArray<MLayoutBox>()
                     if hasLeadingSpace then result.Add(spaceSignal child)
-                    result.Add({ child with text = Some collapsed; width = mw; height = mh })
+                    let paint =
+                        if TextLayout.parseTextAlignDir child.style.TextAlign (child.style.Direction = Some "rtl") = TextLayout.Justify then
+                            match child.textPaint with
+                            | MeasuredText ([line], _) when line.Text = TextLayout.applyTextTransform collapsed child.style.TextTransform ->
+                                child.textPaint
+                            | _ -> PositionedText
+                        else PositionedText
+                    result.Add({ child with text = Some collapsed; width = mw; height = mh; textPaint = paint })
                     if hasTrailingSpace then result.Add(spaceSignal child)
                     result |> List.ofSeq
             | TextLayout.Normal ->
@@ -531,7 +631,7 @@ let rec flattenInlineContent (children: MLayoutBox list) : MLayoutBox list =
                         if i > 0 then result.Add(spaceSignal child)
                         for part in segmentToken words.[i] do
                             let (mw, mh) = measureText child.style part 100000.0
-                            result.Add({ child with text = Some part; width = mw; height = mh })
+                            result.Add({ child with text = Some part; width = mw; height = mh; textPaint = PositionedText })
                     if hasTrailingSpace then result.Add(spaceSignal child)
                     result |> List.ofSeq
             | TextLayout.Pre ->
@@ -545,7 +645,7 @@ let rec flattenInlineContent (children: MLayoutBox list) : MLayoutBox list =
                         let part = parts.[i]
                         if part.Length > 0 then
                             let (mw, mh) = measureText child.style part 100000.0
-                            result.Add({ child with text = Some part; width = mw; height = mh })
+                            result.Add({ child with text = Some part; width = mw; height = mh; textPaint = PositionedText })
                         if i < parts.Length - 1 then
                             result.Add({ child with tag = "br"; text = None; width = 0.0; height = 0.0; children = []; style = { child.style with Display = Inline } })
                     result |> List.ofSeq
@@ -572,10 +672,10 @@ let rec flattenInlineContent (children: MLayoutBox list) : MLayoutBox list =
                         let w = if isSp then float tok.Length * spaceAdvance
                                 else fst (measureText child.style tok 100000.0)
                         if isSp then
-                            result.Add({ child with text = Some tok; width = w; height = lh })
+                            result.Add({ child with text = Some tok; width = w; height = lh; textPaint = PositionedText })
                         else
                             for part in segmentToken tok do
-                                result.Add({ child with text = Some part; width = fst (measureText child.style part 100000.0); height = lh })
+                                result.Add({ child with text = Some part; width = fst (measureText child.style part 100000.0); height = lh; textPaint = PositionedText })
                     if i < parts.Length - 1 then
                         result.Add({ child with tag = "br"; text = None; width = 0.0; height = 0.0; children = []; style = { child.style with Display = Inline } })
                 result |> List.ofSeq
@@ -592,7 +692,7 @@ let rec flattenInlineContent (children: MLayoutBox list) : MLayoutBox list =
                     let mutable k = 0
                     while k < line.Length do
                         if line.[k] = ' ' then
-                            result.Add({ child with text = Some " "; width = spaceAdvance; height = lh })
+                            result.Add({ child with text = Some " "; width = spaceAdvance; height = lh; textPaint = PositionedText })
                             k <- k + 1
                         else
                             let start = k
@@ -600,7 +700,7 @@ let rec flattenInlineContent (children: MLayoutBox list) : MLayoutBox list =
                             let tok = line.Substring(start, k - start)
                             for part in segmentToken tok do
                                 let (mw, _) = measureText child.style part 100000.0
-                                result.Add({ child with text = Some part; width = mw; height = lh })
+                                result.Add({ child with text = Some part; width = mw; height = lh; textPaint = PositionedText })
                     if i < parts.Length - 1 then
                         result.Add({ child with tag = "br"; text = None; width = 0.0; height = 0.0; children = []; style = { child.style with Display = Inline } })
                 result |> List.ofSeq
@@ -618,10 +718,10 @@ let rec flattenInlineContent (children: MLayoutBox list) : MLayoutBox list =
                 for i in 0 .. parts.Length - 1 do
                     let words = parts.[i].Split([|' '; '\t'; '\r'|], System.StringSplitOptions.RemoveEmptyEntries)
                     for j in 0 .. words.Length - 1 do
-                        if j > 0 then result.Add({ child with text = Some " "; width = spaceAdvance; height = lh })
+                        if j > 0 then result.Add({ child with text = Some " "; width = spaceAdvance; height = lh; textPaint = PositionedText })
                         for part in segmentToken words.[j] do
                             let (mw, mh) = measureText child.style part 100000.0
-                            result.Add({ child with text = Some part; width = mw; height = mh })
+                            result.Add({ child with text = Some part; width = mw; height = mh; textPaint = PositionedText })
                     if i < parts.Length - 1 then
                         result.Add({ child with tag = "br"; text = None; width = 0.0; height = 0.0; children = []; style = { child.style with Display = Inline } })
                 result |> List.ofSeq
@@ -645,7 +745,7 @@ let rec flattenInlineContent (children: MLayoutBox list) : MLayoutBox list =
                 let marginL = child.style.BoxModel.Margin.Left + child.style.BoxModel.Padding.Left + child.style.BoxModel.Border.Left.Width
                 let marginR = child.style.BoxModel.Margin.Right + child.style.BoxModel.Padding.Right + child.style.BoxModel.Border.Right.Width
                 let inner = flattenInlineContent child.children
-                let spacer w = { child with tag = "text"; text = Some ""; width = w; height = 0.0; children = [] }
+                let spacer w = { child with tag = "text"; text = Some ""; width = w; height = 0.0; children = []; textPaint = PositionedText }
                 (if marginL <> 0.0 then [spacer marginL] else [])
                 @ inner
                 @ (if marginR <> 0.0 then [spacer marginR] else [])
@@ -799,11 +899,9 @@ let createPseudoElementBox (pseudoStyle: Style.Style) (text: string) (availWidth
     if isEmpty && not (pseudoIsVisible pseudoStyle) then
         None
     else
-        let (textWidth, textHeight) =
-            if isEmpty then
-                (pseudoStyle.Width |> Option.defaultValue 0.0,
-                 pseudoStyle.Height |> Option.defaultValue 0.0)
-            else measureText pseudoStyle text availWidth
+        let lines, textWidth, textHeight =
+            if isEmpty then [], pseudoStyle.Width |> Option.defaultValue 0.0, pseudoStyle.Height |> Option.defaultValue 0.0
+            else preparedTextLines pseudoStyle text availWidth
         Some {
             nodeId = nodeId
             tag = "pseudo"
@@ -817,6 +915,7 @@ let createPseudoElementBox (pseudoStyle: Style.Style) (text: string) (availWidth
             height = textHeight
             children = []
             recomputed = true
+            textPaint = if isEmpty then NoText else MeasuredText (lines, availWidth)
         }
 
 /// Calculate baseline for a text box (distance from line-box top to baseline).
@@ -889,7 +988,7 @@ let private charBreakTextBox (box: MLayoutBox) (maxW: float) : MLayoutBox list =
     // identically in both line engines.
     match TextLayout.splitAtCharBoundaries measure text maxW with
     | [_] -> [box]
-    | chunks -> chunks |> List.map (fun s -> { box with text = Some s; width = measure s })
+    | chunks -> chunks |> List.map (fun s -> { box with text = Some s; width = measure s; textPaint = PositionedText })
 
 /// Split an over-wide text word at UAX #14 break opportunities — after a hyphen-minus or a
 /// solidus (`/`) and after allowed manual soft hyphens — so a long hyphenated word or URL wraps
@@ -900,7 +999,7 @@ let private breakAtOpportunities (box: MLayoutBox) : MLayoutBox list =
     // hyphen/solidus/soft-hyphen breaking matches in both line engines.
     match TextLayout.splitAtBreakOpportunities box.style.Hyphens text with
     | [piece] when not piece.DiscretionaryHyphenAfter ->
-        [{ box with text = Some piece.Text; width = Browser.TextMetrics.measureTextForStyle box.style piece.Text }]
+        [{ box with text = Some piece.Text; width = Browser.TextMetrics.measureTextForStyle box.style piece.Text; textPaint = PositionedText }]
     | pieces ->
         pieces
         |> List.map (fun piece ->
@@ -912,7 +1011,8 @@ let private breakAtOpportunities (box: MLayoutBox) : MLayoutBox list =
             { box with
                 text = Some piece.Text
                 attrs = attrs
-                width = Browser.TextMetrics.measureTextForStyle box.style piece.Text })
+                width = Browser.TextMetrics.measureTextForStyle box.style piece.Text
+                textPaint = PositionedText })
 
 let buildLineBoxesWithFloatsAndLast
     (children: MLayoutBox list)
@@ -1068,13 +1168,13 @@ let buildLineBoxesWithFloatsAndLast
             elif child.tag = "text" && childWidth = 0.0 && leadingSpace > 0.0 then
                 // Whitespace-only text node that collapsed to zero width: keep it as a
                 // zero-width signal node so it survives relayout, and record the space.
-                let signalBox = TextRun (" ", child.style, 0.0, 0.0, childBaseline, child.nodeId)
+                let signalBox = TextRun (" ", child.style, 0.0, 0.0, childBaseline, child.nodeId, PositionedText)
                 Some { TextLayout.breakItem 0.0 0.0 0.0 signalBox with IsSignal = true; LeadingSpace = leadingSpace }
             else
                 let textContent = child.text |> Option.defaultValue "" |> TextLayout.stripSoftHyphens
                 let inlineBox =
                     if child.tag = "text" then
-                        TextRun (textContent, child.style, childWidth, childHeight, childBaseline, child.nodeId)
+                        TextRun (textContent, child.style, childWidth, childHeight, childBaseline, child.nodeId, child.textPaint)
                     else
                         InlineElement (child, childBaseline)
                 // Every line box reserves the font "strut". A line whose only content
@@ -1089,7 +1189,7 @@ let buildLineBoxesWithFloatsAndLast
                 let breakSuffix =
                     if child.tag = "text" && child.attrs |> Map.containsKey "__browser-discretionary-hyphen-after" then
                         let hyphenWidth = Browser.TextMetrics.measureTextForStyle child.style "-"
-                        Some (TextRun ("-", child.style, hyphenWidth, childHeight, childBaseline, child.nodeId), hyphenWidth)
+                        Some (TextRun ("-", child.style, hyphenWidth, childHeight, childBaseline, child.nodeId, PositionedText), hyphenWidth)
                     else None
                 Some { Width = childWidth; MarginLeft = marginLeft; MarginRight = marginRight
                        Above = childAbove; Below = childBelow
@@ -1129,11 +1229,11 @@ let buildLineBoxesWithFloatsAndLast
             | TextLayout.Center -> (alignWidth - lineWidth) / 2.0
             | _ -> 0.0
         let inlineBoxWidth = function
-            | TextRun (_, _, width, _, _, _) -> width
+            | TextRun (_, _, width, _, _, _, _) -> width
             | InlineElement (box, _) -> box.width
             | LineBreak -> 0.0
         let hasInkOrAdvance = function
-            | TextRun (text, _, width, _, _, _) -> width > 0.0 && text <> ""
+            | TextRun (text, _, width, _, _, _, _) -> width > 0.0 && text <> ""
             | InlineElement (box, _) -> box.width > 0.0 || box.height > 0.0
             | LineBreak -> false
         let countJustifyGaps (items: (InlineBox * float) list) =
@@ -1206,7 +1306,7 @@ let layoutInlineFormattingContextWithFloatsAndLast
         // Position each box in the line with vertical alignment
         for (inlineBox, xOffset) in line.Boxes do
             match inlineBox with
-            | TextRun (text, style, width, height, baseline, sourceNodeId) ->
+            | TextRun (text, style, width, height, baseline, sourceNodeId, textPaint) ->
                 // Align to line baseline
                 let yOffset = line.Baseline - baseline
                 let box = {
@@ -1222,6 +1322,7 @@ let layoutInlineFormattingContextWithFloatsAndLast
                     height = height
                     children = []
                     recomputed = true
+                    textPaint = textPaint
                 }
                 positionedItems.Add(box)
             | InlineElement (child, baseline) ->
@@ -1390,7 +1491,12 @@ let rec positionAbsoluteElements (box: MLayoutBox) (containingBlock: ContainingB
                 let localY = desiredAbsY - absY
                 let w = newWidth |> Option.defaultValue child.width
                 let h = newHeight |> Option.defaultValue child.height
-                let positioned = { child with x = localX; y = localY; width = w; height = h }
+                let resized =
+                    match child.textPaint with
+                    | MeasuredText _ -> withTextWidth child w
+                    | _ -> child
+                let positioned = { resized with x = localX; y = localY; width = w
+                                                height = if newHeight.IsSome then h else resized.height }
                 // The positioned element's absolute position is now (desiredAbsX, desiredAbsY)
                 // Its children see it as their parent at (desiredAbsX, desiredAbsY)
                 // But since positioned.x/y are local, absX for children = absX + localX = desiredAbsX
@@ -1645,6 +1751,7 @@ let rec private layoutNodeInContext
                 computed = computedMap
                 style = style; x = 0.0; y = 0.0; width = 0.0; height = 0.0
                 children = []; recomputed = true
+                textPaint = NoText
             }
             (box, cache)
 
@@ -1665,23 +1772,18 @@ let rec private layoutNodeInContext
                 match bidiOverrideContext with
                 | Some (isRtl, unicodeBidi) -> TextLayout.toVisualOrder rawTextContent isRtl unicodeBidi
                 | None -> TextLayout.toVisualOrder rawTextContent (style.Direction = Some "rtl") unicodeBidi
-            // Measure text dimensions, respecting writing mode
-            let isVertical = isVerticalWritingMode style
-            let (textWidth, textHeight) =
-                if isVertical then
-                    // In vertical mode: measure text normally, then swap dimensions
-                    // Text flows vertically, so "width" becomes height and vice versa
-                    let (w, h) = measureText style textContent availWidth
-                    (h, w)  // Swap: height is now text width (inline), width is text height (block)
-                else
-                    measureText style textContent availWidth
-
-            // Text boxes use measured width (for inline flow) - text-align handled by parent
+            // Keep the measured line geometry with standalone text. Inline
+            // formatting replaces it with positioned fragments when it splits words.
+            let lines, measuredWidth, measuredHeight = preparedTextLines style textContent availWidth
+            let textWidth, textHeight =
+                if isVerticalWritingMode style then measuredHeight, measuredWidth
+                else measuredWidth, measuredHeight
             let box = {
                 nodeId = node.id; tag = "text"; text = Some textContent; attrs = Map.empty
                 computed = computedMap
                 style = style; x = 0.0; y = 0.0; width = textWidth; height = textHeight
                 children = []; recomputed = true
+                textPaint = MeasuredText (lines, availWidth)
             }
             // Cache stores with recomputed=false (for future cache hits)
             let entry = cacheEntry box computedMap parentComputed stylesheet availWidth blockifyAsFlexGridItem ctx
@@ -1695,6 +1797,7 @@ let rec private layoutNodeInContext
                     computed = computedMap
                     style = style; x = 0.0; y = 0.0; width = 0.0; height = 0.0
                     children = []; recomputed = true
+                    textPaint = NoText
                 }
                 (box, cache)
             else
@@ -2068,6 +2171,7 @@ let rec private layoutNodeInContext
                     computed = computedMap
                     style = style; x = 0.0; y = 0.0; width = 0.0; height = 0.0
                     children = allChildBoxes; recomputed = true
+                    textPaint = NoText
                 }
                 let entry = cacheEntry box computedMap parentComputed stylesheet availWidth blockifyAsFlexGridItem ctx
                 (box, storeCacheEntry node.id entry cache)
@@ -2438,19 +2542,27 @@ let rec private layoutNodeInContext
                                         else for i in unfrozen do (if flags.[i] = 1 then frozen.[i] <- true)
                                 arr |> Array.mapi (fun i (c,_,_,_,_,_) -> (c, target.[i])) |> Array.toList
 
-                        // Calculate line cross size (max outer cross size in line).
-                        // The cross size must include each item's cross-axis margins
-                        // (e.g. an h2 with margin-bottom inside an align-items:end row):
-                        // otherwise the container is too short and swallows the margin.
+                        // Direct text items have no child element to relayout. Reflow
+                        // their assigned width before computing the line cross size.
+                        let needsTextReflow =
+                            isRow && (clampedItems |> List.exists (fun (c, w) ->
+                                match c.textPaint with
+                                | MeasuredText (_, wrapWidth) -> wrapWidth <> w
+                                | _ -> false))
+                        let clampedItems, sizedItems =
+                            if needsTextReflow then
+                                let reflowed = clampedItems |> List.map (fun (c, w) -> withTextWidth c w, w)
+                                reflowed, reflowed |> List.map fst
+                            else clampedItems, lineItems
                         let lineCrossSize =
-                            if lineItems.IsEmpty then 0.0
+                            if sizedItems.IsEmpty then 0.0
                             else
                                 let outerCross =
-                                    lineItems |> List.map (fun c ->
+                                    sizedItems |> List.map (fun c ->
                                         let m = c.style.BoxModel.Margin
                                         let crossMargin = if isRow then m.Top + m.Bottom else m.Left + m.Right
                                         (if isRow then c.height else c.width) + crossMargin) |> List.max
-                                match baselineLineCrossSize lineItems with
+                                match baselineLineCrossSize sizedItems with
                                 | Some baselineCross -> max outerCross baselineCross
                                 | None -> outerCross
                         (clampedItems, lineCrossSize)
@@ -2679,13 +2791,24 @@ let rec private layoutNodeInContext
                                         match childBox.style.AlignSelf |> Option.defaultValue alignItems with
                                         | AlignStretch when childBox.style.Height.IsNone -> lineCrossSize - childCrossMargin
                                         | _ -> childBox.height
-                                    { childBox with x = mainPos + xOffset; y = crossPos + crossOffset + crossMarginStart + yOffset; width = mainSize; height = stretchedHeight }
+                                    let resized =
+                                        match childBox.textPaint with
+                                        | MeasuredText _ -> withTextWidth childBox mainSize
+                                        | _ -> childBox
+                                    { resized with x = mainPos + xOffset; y = crossPos + crossOffset + crossMarginStart + yOffset
+                                                   width = mainSize
+                                                   height = if stretchedHeight = childBox.height then resized.height else stretchedHeight }
                                 else
                                     let stretchedWidth =
                                         match childBox.style.AlignSelf |> Option.defaultValue alignItems with
                                         | AlignStretch when childBox.style.Width.IsNone -> lineCrossSize - childCrossMargin
                                         | _ -> childBox.width
-                                    { childBox with x = crossPos + crossOffset + crossMarginStart + xOffset; y = mainPos + yOffset; width = stretchedWidth; height = mainSize }
+                                    let resized =
+                                        match childBox.textPaint with
+                                        | MeasuredText _ -> withTextWidth childBox stretchedWidth
+                                        | _ -> childBox
+                                    { resized with x = crossPos + crossOffset + crossMarginStart + xOffset; y = mainPos + yOffset
+                                                   width = stretchedWidth; height = mainSize }
 
                             positionedItems.Add(finalBox)
                             mainPos <- mainPos + mainSize + mainMarginEnd + mainItemSpacing
@@ -3090,6 +3213,12 @@ let rec private layoutNodeInContext
                                     reLayouted
                                 | _ -> childBox
                             else childBox
+                        let childBox =
+                            match childBox.textPaint with
+                            | MeasuredText _ ->
+                                let targetWidth = if itemJustify = AlignStretch then spanWidth else min childBox.width spanWidth
+                                withTextWidth childBox targetWidth
+                            | _ -> childBox
 
                         // Ensure we have enough row heights
                         while rowHeights.Count <= rowIdx do
@@ -4242,7 +4371,9 @@ let rec private layoutNodeInContext
                         // Re-layout children at column width so text wraps correctly
                         let reLayoutedChildren =
                             childList |> List.mapi (fun idx child ->
-                                if child.tag = "text" then child  // text nodes don't re-layout
+                                if child.tag = "text" then
+                                    let remeasured = remeasureTextBox child colWidth
+                                    withTextWidth remeasured colWidth
                                 else
                                     match nodeChildren |> List.tryFind (fun c -> c.id = child.nodeId) with
                                     | Some childNode ->
@@ -4250,7 +4381,7 @@ let rec private layoutNodeInContext
                                             layoutIncrementalWithBidi childNode colWidth computedMap stylesheet childCtx cache stats siblingCtx indexed styleCache ancestors precedingSiblings [] ancestorSibCtxs false childBidiOverrideContext
                                         cache <- newCache'
                                         reChild
-                                    | None -> { child with width = min child.width colWidth })
+                                    | None -> withTextWidth child colWidth)
 
                         // Calculate total child height for balancing
                         let totalChildHeight =
@@ -4401,9 +4532,7 @@ let rec private layoutNodeInContext
                                 flatNonFloat |> List.map (fun child ->
                                     if child.tag = "text" then
                                         // Re-measure text with narrower available width
-                                        let text = child.text |> Option.defaultValue ""
-                                        let (newWidth, newHeight) = measureText child.style text minAvailWidth
-                                        { child with width = newWidth; height = newHeight }
+                                        remeasureTextBox child minAvailWidth
                                     else
                                         child)
 
@@ -4895,8 +5024,7 @@ let rec private layoutNodeInContext
                                         let remeasured =
                                             flatChildren |> List.map (fun c ->
                                                 if c.tag = "text" then
-                                                    let (w, h) = measureText c.style (c.text |> Option.defaultValue "") newContentWidth
-                                                    { c with width = w; height = h }
+                                                    remeasureTextBox c newContentWidth
                                                 else c)
                                         // No float exclusions: the whole BFC box lives in the band.
                                         let (_, newHeight, newItems) =
@@ -4931,9 +5059,7 @@ let rec private layoutNodeInContext
                                         let remeasuredChildren =
                                             flatChildren |> List.map (fun c ->
                                                 if c.tag = "text" then
-                                                    let text = c.text |> Option.defaultValue ""
-                                                    let (w, h) = measureText c.style text (max 0.0 minWidth)
-                                                    { c with width = w; height = h }
+                                                    remeasureTextBox c (max 0.0 minWidth)
                                                 else c)
 
                                         let (_, newHeight, newItems) =
@@ -5385,6 +5511,7 @@ let rec private layoutNodeInContext
                 computed = computedMap
                 style = outerStyle; x = 0.0; y = 0.0; width = width; height = height
                 children = positionedBoxes; recomputed = true
+                textPaint = NoText
             }
             // Cache stores with recomputed=false (for future cache hits)
             let entry = cacheEntry box computedMap parentComputed stylesheet availWidth blockifyAsFlexGridItem ctx

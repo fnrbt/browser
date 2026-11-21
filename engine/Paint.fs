@@ -120,6 +120,7 @@ let rec private domToLayoutBox (node: Browser.Dom.Node) : MLayoutBox option =
             x = 0.0; y = 0.0; width = 0.0; height = 0.0
             children = children |> List.choose domToLayoutBox
             recomputed = true
+            textPaint = NoText
         }
     | Browser.Dom.Text t ->
         Some {
@@ -128,6 +129,7 @@ let rec private domToLayoutBox (node: Browser.Dom.Node) : MLayoutBox option =
             style = Browser.Style.Style.defaults
             x = 0.0; y = 0.0; width = 0.0; height = 0.0
             children = []; recomputed = true
+            textPaint = Browser.IncrementalLayout.paintLinesForText Browser.Style.Style.defaults t 0.0
         }
     | _ -> None
 
@@ -1876,29 +1878,11 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
                         let last = glyphPositions.[glyphPositions.Length - 1]
                         last.XOffset + last.Advance + float charIdx * letterSpacing
                     else result
+            // The inline formatter already positioned its fragments; standalone
+            // boxes carry the lines made when layout measured them. Paint never
+            // runs a second breaker or measures the words a second time.
             let whiteSpace = TextLayout.parseWhiteSpace style.WhiteSpace
             let textAlign = TextLayout.parseTextAlignDir style.TextAlign (style.Direction = Some "rtl")
-            let wordBreak = TextLayout.parseWordBreak style.WordBreak
-            let overflowWrap = TextLayout.parseOverflowWrap style.OverflowWrap
-
-            // Break text into segments and layout into lines
-            let layoutText =
-                match whiteSpace with
-                | TextLayout.Pre | TextLayout.PreWrap | TextLayout.BreakSpaces -> TextLayout.expandTabs style.TabSize transformedText
-                | _ -> transformedText
-            let segments = TextLayout.breakWordsWithBreak layoutText whiteSpace wordBreak
-            let measuredSegments = segments |> List.map (TextLayout.measureSegment style)
-            let lineHeight = style.LineHeight |> Option.defaultValue 1.15
-            let defaultHeight = style.FontSize * lineHeight
-
-            // Line breaking is layout's decision. A box layout made one line is drawn as one line:
-            // re-wrapping it here measured word, space and word apart, and when those summed to a
-            // hair more than the run layout measured, the text broke inside its own box (Hacker
-            // News: "3 points" on two lines).
-            let paintWhiteSpace =
-                if whiteSpace = TextLayout.Normal && box.height < defaultHeight * 1.5 then TextLayout.Nowrap
-                else whiteSpace
-            let lines = TextLayout.layoutSegmentsWithBreak measuredSegments box.width textAlign paintWhiteSpace style.WordSpacing defaultHeight wordBreak overflowWrap (Some style)
 
             // Map each inline fragment back to its source node before applying
             // the selection. The legacy managed path keeps its original behavior.
@@ -1934,147 +1918,119 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
                             fontWeightToInt style.FontWeight,
                             fontStyleToItalic style.FontStyle))
 
-            // Apply text-indent for first line only
             let textIndent = style.TextIndent |> Option.defaultValue 0.0
-
-            // Render each line
-            let mutable lineY = y
             let textMetrics = Browser.TextMetrics.metricsForStyle style
-            let mutable charsSoFar = 0
-            for (lineIdx, line) in lines |> List.indexed do
-                // Leading is the gap between the line height and the font's actual
-                // ascent+descent box, split half above / half below. Using FontSize
-                // here (instead of the real font height) parks the baseline too low
-                // and rides text down within its line box — which shows up as icons
-                // sitting high next to text under flex `align-items: center`.
-                let fontHeight = textMetrics.Ascender + abs textMetrics.Descender
-                let halfLeading = (line.Height - fontHeight) / 2.0
-                let baselineY = lineY + halfLeading + textMetrics.Ascender
-
-                // Handle text-indent for first line
-                let indent = if lineIdx = 0 then textIndent else 0.0
-
-                // Count chars on this line (for multi-line selection tracking)
-                let lineText = line.Text
-                let lineCharCount = lineText.Length
-
-                // Draw selection highlight for this line if applicable
-                match selectionRange with
-                | Some (selStart, selEnd) ->
-                    let lineStart = charsSoFar
-                    let lineEnd = charsSoFar + lineCharCount
-                    let hlStart = max selStart lineStart
-                    let hlEnd = min selEnd lineEnd
-                    if hlStart < hlEnd then
-                        let lineBaseX =
-                            match style.TextAlign with
-                            | Some "center" -> x + (box.width - line.Width) / 2.0
-                            | Some "right" -> x + box.width - line.Width
-                            | _ -> x + indent
-                        let hlX = lineBaseX + (charXOffset hlStart - charXOffset lineStart)
-                        let hlW = charXOffset hlEnd - charXOffset hlStart
-                        ops.Add(SetFillColor (DrawOp.Color.rgba 51uy 144uy 255uy 102uy))
-                        ops.Add(FillRect(hlX, lineY, hlW, line.Height))
-                        // Restore text fill color
-                        ops.Add(SetFillColor style.Color)
+            let fw = fontWeightToInt style.FontWeight
+            let fi = fontStyleToItalic style.FontStyle
+            let paintShaped (content: string) px baselineY =
+                match style.TextShadow with
+                | Some shadows ->
+                    for shadow in shadows do
+                        emitShapedTextShadow ops content px baselineY style.FontFamily style.FontSize fw fi shadow.OffsetX shadow.OffsetY shadow.BlurRadius shadow.Color letterSpacing
                 | None -> ()
+                emitShapedText ops content px baselineY style.FontFamily style.FontSize fw fi letterSpacing
 
-                // Caret rendering for this line
-                match Browser.Selection.getCaretForNode box.nodeId transformedText.Length with
-                | Some caretOffset when Browser.Selection.caretVisible ->
-                    let lineStart = charsSoFar
-                    let lineEnd = charsSoFar + lineCharCount
-                    if caretOffset >= lineStart && caretOffset <= lineEnd then
-                        let lineBaseX =
-                            match style.TextAlign with
-                            | Some "center" -> x + (box.width - line.Width) / 2.0
-                            | Some "right" -> x + box.width - line.Width
-                            | _ -> x + indent
-                        let caretX = lineBaseX + (charXOffset caretOffset - charXOffset lineStart)
-                        ops.Add(SetFillColor Color.black)
-                        ops.Add(FillRect(caretX, lineY, 1.5, line.Height))
-                        ops.Add(SetFillColor style.Color)
-                | _ -> ()
-
-                // For justified text, render each word separately at its calculated position
-                // For other alignments, combine words into a single string
-                if textAlign = TextLayout.Justify && line.Words.Length > 1 then
-                    // Render each word at its layout-computed position
-                    let fw = fontWeightToInt style.FontWeight
-                    let fi = fontStyleToItalic style.FontStyle
-                    for (word, wordX) in line.Words do
-                        let actualX = x + indent + wordX
-                        // Text shadows
-                        match style.TextShadow with
-                        | Some shadows ->
-                            for shadow in shadows do
-                                emitShapedTextShadow ops word.Text actualX baselineY style.FontFamily style.FontSize fw fi shadow.OffsetX shadow.OffsetY shadow.BlurRadius shadow.Color letterSpacing
-                        | None -> ()
-                        emitShapedText ops word.Text actualX baselineY style.FontFamily style.FontSize fw fi letterSpacing
-
-                    // Text decorations for full line
-                    let lineStartX = x + indent
-                    let lineEndX = x + indent + (line.Words |> List.rev |> List.head |> fun (w, pos) -> pos + w.Width)
-                    renderTextDecoration ops style.TextDecoration style.Color style.FontSize baselineY lineStartX lineEndX
-                else
-                    let lineWidth = line.Width
-
-                    // Handle text-overflow: ellipsis for last visible line
-                    // Use clip width from parent overflow container if available,
-                    // since text nodes have intrinsic width (not clamped by parent)
-                    let effectiveWidth =
-                        if clipWidthStack.Count > 0 then min box.width (clipWidthStack.Peek())
-                        else box.width
-                    let canUseTextOverflow =
-                        clipWidthStack.Count > 0 &&
-                        whiteSpace = TextLayout.Nowrap
-                    let (displayText, displayWidth) =
-                        match style.TextOverflow with
-                        | Some Style.TextOverflowEllipsis when canUseTextOverflow && lineWidth > effectiveWidth ->
-                            let ellipsis = "…"  // … (CSS text-overflow uses U+2026, not "...")
-                            let ellipsisWidth = Browser.TextMetrics.measureTextForStyle style ellipsis
-                            let availWidth = effectiveWidth - ellipsisWidth
-                            if availWidth > 0.0 then
-                                // Binary search for how many chars fit
-                                let mutable charsToFit = 0
-                                for i = 1 to lineText.Length do
-                                    let w = Browser.TextMetrics.measureTextForStyle style (lineText.Substring(0, i))
-                                    if w + float (i - 1) * letterSpacing <= availWidth then
-                                        charsToFit <- i
-                                if charsToFit > 0 && charsToFit < lineText.Length then
-                                    let truncated = lineText.Substring(0, charsToFit) + ellipsis
-                                    let truncWidth = Browser.TextMetrics.measureTextForStyle style truncated + float (truncated.Length - 1) * letterSpacing
-                                    (truncated, truncWidth)
-                                else
-                                    (ellipsis, ellipsisWidth)
-                            else
-                                (ellipsis, ellipsisWidth)
-                        | _ -> (lineText, lineWidth)
-
-                    // Calculate X position based on text-align
-                    let textX =
-                        match style.TextAlign with
-                        | Some "center" -> x + (box.width - displayWidth) / 2.0
-                        | Some "right" -> x + box.width - displayWidth
-                        | _ -> x + indent
-
-                    let fw = fontWeightToInt style.FontWeight
-                    let fi = fontStyleToItalic style.FontStyle
-                    // Text shadows
-                    match style.TextShadow with
-                    | Some shadows ->
-                        for shadow in shadows do
-                            emitShapedTextShadow ops displayText textX baselineY style.FontFamily style.FontSize fw fi shadow.OffsetX shadow.OffsetY shadow.BlurRadius shadow.Color letterSpacing
+            // One line is either a complete positioned inline fragment or a line
+            // prepared by layout for a standalone text/pseudo box.
+            let renderLine (lineText: string) (lineWidth: float) (lineHeight: float)
+                           (lineY: float) (lineStart: int) (lineX: float)
+                           (words: (TextLayout.Word * float) list) (justify: bool) =
+                // Empty hard-break lines can still own the caret. A zero line
+                // height does not suppress glyph ink (CSS line-height: 0).
+                if lineHeight >= 0.0 then
+                    let fontHeight = textMetrics.Ascender + abs textMetrics.Descender
+                    let baselineY = lineY + (lineHeight - fontHeight) / 2.0 + textMetrics.Ascender
+                    let lineEnd = lineStart + lineText.Length
+                    match selectionRange with
+                    | Some (selStart, selEnd) ->
+                        let hlStart = max selStart lineStart
+                        let hlEnd = min selEnd lineEnd
+                        if hlStart < hlEnd then
+                            let hlX = lineX + charXOffset hlStart - charXOffset lineStart
+                            let hlW = charXOffset hlEnd - charXOffset hlStart
+                            ops.Add(SetFillColor (DrawOp.Color.rgba 51uy 144uy 255uy 102uy))
+                            ops.Add(FillRect(hlX, lineY, hlW, lineHeight))
+                            ops.Add(SetFillColor style.Color)
                     | None -> ()
+                    match Browser.Selection.getCaretForNode box.nodeId transformedText.Length with
+                    | Some caretOffset when Browser.Selection.caretVisible && caretOffset >= lineStart && caretOffset <= lineEnd ->
+                        let caretX = lineX + charXOffset caretOffset - charXOffset lineStart
+                        ops.Add(SetFillColor Color.black)
+                        ops.Add(FillRect(caretX, lineY, 1.5, lineHeight))
+                        ops.Add(SetFillColor style.Color)
+                    | _ -> ()
 
-                    emitShapedText ops displayText textX baselineY style.FontFamily style.FontSize fw fi letterSpacing
+                    if justify then
+                        let mutable lastEnd = lineX
+                        let firstOffset = match words with (_, offset) :: _ -> offset | [] -> 0.0
+                        for (word, wordX) in words do
+                            let wordX = lineX + wordX - firstOffset
+                            paintShaped word.Text wordX baselineY
+                            lastEnd <- wordX + word.Width
+                        renderTextDecoration ops style.TextDecoration style.Color style.FontSize baselineY lineX lastEnd
+                    else
+                        // Ellipsis is a clipping paint effect, not a new line break.
+                        let effectiveWidth =
+                            if clipWidthStack.Count > 0 then min box.width (clipWidthStack.Peek())
+                            else box.width
+                        let (displayText, displayWidth) =
+                            match style.TextOverflow with
+                            | Some Style.TextOverflowEllipsis
+                                when clipWidthStack.Count > 0 && whiteSpace = TextLayout.Nowrap && lineWidth > effectiveWidth ->
+                                let ellipsis = "…"
+                                let ellipsisWidth = Browser.TextMetrics.measureTextForStyle style ellipsis
+                                let available = effectiveWidth - ellipsisWidth
+                                if available <= 0.0 then ellipsis, ellipsisWidth
+                                else
+                                    let mutable charsToFit = 0
+                                    for i = 1 to lineText.Length do
+                                        let w = Browser.TextMetrics.measureTextForStyle style (lineText.Substring(0, i))
+                                        if w + float (i - 1) * letterSpacing <= available then charsToFit <- i
+                                    if charsToFit > 0 && charsToFit < lineText.Length then
+                                        let truncated = lineText.Substring(0, charsToFit) + ellipsis
+                                        let width = Browser.TextMetrics.measureTextForStyle style truncated + float (truncated.Length - 1) * letterSpacing
+                                        truncated, width
+                                    else ellipsis, ellipsisWidth
+                            | _ -> lineText, lineWidth
+                        let textX =
+                            if displayWidth = lineWidth then lineX
+                            else
+                                match style.TextAlign with
+                                | Some "center" -> lineX + (lineWidth - displayWidth) / 2.0
+                                | Some "right" -> lineX + lineWidth - displayWidth
+                                | _ -> lineX
+                        if lineText.Length > 0 then
+                            paintShaped displayText textX baselineY
+                            renderTextDecoration ops style.TextDecoration style.Color style.FontSize baselineY textX (textX + displayWidth)
 
-                    // Text decorations per line
-                    renderTextDecoration ops style.TextDecoration style.Color style.FontSize baselineY textX (textX + displayWidth)
-
-                // Track character position across lines (add 1 for space/newline between lines)
-                charsSoFar <- charsSoFar + lineCharCount + (if lineIdx < lines.Length - 1 then 1 else 0)
-                lineY <- lineY + line.Height
+            match box.textPaint with
+            | PositionedText ->
+                // Keep collapsed signal boxes and pre-wrap/pre-line space-only
+                // advances inkless; the inline formatter has already placed them.
+                if not (box.width = 0.0 && box.height = 0.0) &&
+                   (whiteSpace <> TextLayout.PreLine && whiteSpace <> TextLayout.PreWrap ||
+                    not (transformedText |> Seq.forall (fun c -> c = ' ' || c = '\t' || c = '\r'))) then
+                    let fragmentX =
+                        match style.TextAlign with
+                        | Some "center" | Some "right" -> x
+                        | _ -> x + textIndent
+                    // A retained inline run may have its container's aggregate
+                    // height; its single paint line uses the style's line height.
+                    let lineHeight = style.FontSize * (style.LineHeight |> Option.defaultValue 1.15)
+                    renderLine transformedText box.width lineHeight y 0 fragmentX [] false
+            | MeasuredText (lines, _) ->
+                let mutable charsSoFar = 0
+                let mutable lineIdx = 0
+                for line in lines do
+                    let lineX =
+                        match line.Words with
+                        | (_, offset) :: _ -> x + offset + (if lineIdx = 0 then textIndent else 0.0)
+                        | [] -> x + (if lineIdx = 0 then textIndent else 0.0)
+                    let justify = textAlign = TextLayout.Justify && line.Words.Length > 1
+                    renderLine line.Text line.Width line.Height (y + line.Y) charsSoFar lineX line.Words justify
+                    charsSoFar <- charsSoFar + line.Text.Length + 1
+                    lineIdx <- lineIdx + 1
+            | NoText -> ()
 
         | "img", _ ->
             // Content area: inside borders and padding
