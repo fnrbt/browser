@@ -143,7 +143,11 @@ Work status, open branches and the queue of known bugs: `docs/STATUS.md`.
     adapters' callee checks and the in-place array growth were such places.
   `JS_GC_VERIFY=1`: after every collection the old space is walked through its object maps and every reference checked;
   promoted objects and roots that point into the nursery evacuated by the previous collection are reported too (FATAL
-  reasons 6 to 9, with object, slot and value). The stress gates set it.
+  reasons 6 to 9, with object, slot and value). It also checks every stack-map root: a tag-0 value in the nursery or
+  old space (outside the nursery the previous collection evacuated) must start an object (FATAL reason 10, with the
+  root frame, its frame pointer and return address, and the value's first words). An object this collection already
+  copied (its header is the forwarding marker 7: another root reached it first) counts as an object start when its
+  copy is one. The stress gates set it.
   What keeps code safe, and how each rule is enforced:
   * Value kinds: roots are precise by construction. A LowIR register is `VReg = { Id; Kind; Source }`
     (compiler/IR/LowIR.fs): Kind Value / Ref / Int / RawAddr / Float, Source Stated (Pending until its label is built).
@@ -179,10 +183,7 @@ Work status, open branches and the queue of known bugs: `docs/STATUS.md`.
     stated Int / RawAddr / Float that is live across a safepoint and is the object operand of a heap load or store,
     `x + heapBase`, an argument a builtin declares a heap reference (BuiltinMetadata.builtinRootArgMask) or an argument
     of a root parameter of a function of the program is reported; the summary at exit gives the stack-map totals.
-    `JS_GC_VERIFY_ROOTS=1` makes the collector check every stack-map root: a tag-0 value in the nursery or old space
-    (outside the nursery the previous collection evacuated) must start an object (FATAL reason 10, with where the
-    stack map's function was). Not part of `JS_GC_VERIFY`: master already fails it (0x3E98 in a stack-map slot in the
-    first conformance case at a 16 KB interval; the collector skips such a value).
+    `JS_GC_VERIFY` also checks that every stack-map root that is a reference starts an object (reason 10).
   * Optimizing tier / runtime builtins (compiler/CodeGen/LowCodeGen.fs). Raw heap addresses are re-derived across
     safepoints ("Raw heap addresses across safepoints" - the heap base and allocation pointer read through the context
     count as such); they are RawAddr, never roots. A `try` keeps its saved registers in a root frame (the bitmap from

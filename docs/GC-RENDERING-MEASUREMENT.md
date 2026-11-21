@@ -667,11 +667,12 @@ What states the kinds that were left to the inference:
 Checks that replace the inference: `JS_GC_KIND_CHECK` / `JS_GC_VERIFY` report a register stated Int / RawAddr /
 Float that is live across a safepoint and used as a reference (heap load / store operand, `x + heapBase`, a
 builtin's reference argument, a copy into a register stated a JS value, a root parameter of a callee).
-`JS_GC_VERIFY_ROOTS=1` makes the collector check every stack-map root: a tag-0 value in the nursery or old space
-(outside the nursery evacuated by the previous collection) must start an object (FATAL reason 10). It is a knob of
-its own because master fails it too: with the check added to master (bcfa7b15), the 16 KB stress run stops at the
-first collection on a stack-map slot holding 0x3E98, which starts no object (the collector skips a value whose
-header is not one; the source of the slot is not found yet). The use check found two
+`JS_GC_VERIFY` also makes the collector check every stack-map root: a tag-0 value in the nursery or old space
+(outside the nursery evacuated by the previous collection) must start an object (FATAL reason 10). An object this
+collection has already copied, reached first from another root (a deeper root frame holding the same reference),
+starts with the forwarding marker; the check follows it and tests the copy's header (`gcRootStartsObject`). Without
+that, the generator activation in `resume` (CoroutineRuntime.fs), copied through the resumed body's root frame,
+was reported as 0x3E98 (gc-root-3e98). The use check found two
 groups of mis-stated values in the runtime while the inference still rooted them (Smis built with integer
 operations and passed as JS values; `Val (int32 x)` whose binder the CPS passes dropped): both are stated now;
 cold runtime: 0 use errors.
