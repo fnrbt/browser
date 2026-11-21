@@ -2043,3 +2043,12 @@ placement; raw text runs keep their baseline placement. The geometry regression,
 336 simulator tests, 82 simulator oracle cases and seven recorded pages passed.
 Headed checks at 1000 px and 220 px show badges beside and below the title,
 respectively, without the extra narrow gap.
+
+The delayed-image `error` was a fixture setup issue: it had not started the
+asynchronous image decoder. With the decoder initialized, the VM delivered a
+bitmap and fired `load`, but `complete` and natural dimensions still decoded
+the packed status as a Smi instead of a JS heap number. The thin DOM now reads
+the exact numeric value before unpacking. The compiled lifecycle test checks
+pending state, one GET, one image and window load, and 100×60 natural and layout
+dimensions inside the listener, with both frame/checkpoint orders. Pending
+resource relayout is unchanged.

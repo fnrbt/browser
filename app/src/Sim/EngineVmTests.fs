@@ -95,6 +95,144 @@ let private runInteractions () =
         printfn "PASS engine-vm interaction: hover, focus order, blur, link release, viewport/fixed hits, fragment scroll, world isolation"
     finally first.Dispose()
 
+/// The document remains unready while an HTTP image response is held, then its
+/// decoded dimensions, paint and load events arrive together on either drive order.
+let private runDelayedImage () =
+    let check name expected actual =
+        if expected <> actual then failwithf "%s: expected %A, got %A" name expected actual
+    let image =
+        System.IO.File.ReadAllBytes(
+            System.IO.Path.Combine(System.AppContext.BaseDirectory, "..", "..", "..", "..",
+                                  "tests", "rendering", "picture-srcset", "red-1x.png"))
+    match Platform.ImageDecode.decodeBytesToFramebuffer image with
+    | Ok bitmap -> check "delayed-image fixture dimensions" (100, 60) (bitmap.W, bitmap.H)
+    | Error reason -> failwithf "Delayed-image fixture cannot be decoded: %s" reason
+    // The headed browser starts these workers at startup. This standalone VM test
+    // must do the same before asking ImageLoader to queue an asynchronous decode.
+    Platform.ImageDecode.init ignore
+    let runOrdering pumpFirst =
+        use listener = new System.Net.Sockets.TcpListener(System.Net.IPAddress.Loopback, 0)
+        listener.Start()
+        let port = (listener.LocalEndpoint :?> System.Net.IPEndPoint).Port
+        let imagePath = sprintf "/image-%s.png" (System.Guid.NewGuid().ToString("N"))
+        use stop = new System.Threading.CancellationTokenSource()
+        let requested = System.Threading.Tasks.TaskCompletionSource<unit>(System.Threading.Tasks.TaskCreationOptions.RunContinuationsAsynchronously)
+        let release = System.Threading.Tasks.TaskCompletionSource<unit>(System.Threading.Tasks.TaskCreationOptions.RunContinuationsAsynchronously)
+        let handlers = ResizeArray<System.Threading.Tasks.Task>()
+        let requestCount = [| 0 |]
+        let serve (client: System.Net.Sockets.TcpClient) = task {
+            use client = client
+            use stream = client.GetStream()
+            use reader = new System.IO.StreamReader(stream, System.Text.Encoding.ASCII, false, 1024, true)
+            let! requestLine = reader.ReadLineAsync(stop.Token)
+            if requestLine <> sprintf "GET %s HTTP/1.1" imagePath then
+                failwithf "Unexpected image request: %A" requestLine
+            let mutable reading = true
+            while reading do
+                let! line = reader.ReadLineAsync(stop.Token)
+                if isNull line then failwith "Unexpected image request EOF"
+                reading <- line <> ""
+            System.Threading.Interlocked.Increment(&requestCount.[0]) |> ignore
+            let header = System.Text.Encoding.ASCII.GetBytes(
+                sprintf "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: %d\r\nCache-Control: public, max-age=60\r\nConnection: close\r\n\r\n" image.Length)
+            do! stream.WriteAsync(header.AsMemory(), stop.Token)
+            do! stream.FlushAsync(stop.Token)
+            requested.TrySetResult(()) |> ignore
+            do! release.Task.WaitAsync(stop.Token)
+            do! stream.WriteAsync(image.AsMemory(), stop.Token)
+            do! stream.FlushAsync(stop.Token)
+        }
+        let server = task {
+            while not stop.IsCancellationRequested do
+                let! client = listener.AcceptTcpClientAsync(stop.Token)
+                handlers.Add(serve client)
+        }
+        let url = sprintf "http://127.0.0.1:%d/page.html" port
+        let imageUrl = sprintf "http://127.0.0.1:%d%s" port imagePath
+        let html = sprintf """<!doctype html><html><head><title>0|0|0|0x0|0x0|false|false</title></head><body><script>
+            var loads=0, errors=0, windowLoads=0, natural='0x0', rect='0x0';
+            var pendingComplete=true, loadedComplete=false;
+            function report() {
+                document.title=loads+'|'+errors+'|'+windowLoads+'|'+natural+'|'+rect+'|'+pendingComplete+'|'+loadedComplete;
+            }
+            window.addEventListener('load', function() { windowLoads++; report(); });
+            var img=document.createElement('img');
+            img.addEventListener('load', function() {
+                loads++; natural=img.naturalWidth+'x'+img.naturalHeight;
+                var r=img.getBoundingClientRect(); rect=r.width+'x'+r.height;
+                loadedComplete=img.complete; report();
+            });
+            img.addEventListener('error', function() { errors++; report(); });
+            img.src='%s'; document.body.appendChild(img);
+            pendingComplete=img.complete; report();
+            </script></body></html>""" imagePath
+        let mutable document: App.EngineVm.Document option = None
+        try
+            let doc =
+                match App.EngineVm.tryOpenDocument(url, html) with
+                | Ok value -> value
+                | Error reason -> failwithf "Delayed-image document refused: %s" reason
+            document <- Some doc
+            let tick () = doc.Tick(400.0, 300.0, 1.0, 0.0, 0.0)
+            let drive () =
+                if pumpFirst then
+                    doc.Pump()
+                    tick ()
+                else
+                    let frame = tick ()
+                    doc.Pump()
+                    frame
+            let deadline = System.Diagnostics.Stopwatch.StartNew()
+            while not requested.Task.IsCompleted && deadline.ElapsedMilliseconds < 10000L do
+                drive () |> ignore
+                System.Threading.Thread.Sleep 1
+            if not requested.Task.IsCompleted then failwith "Delayed image request deadline"
+            requested.Task.GetAwaiter().GetResult()
+            for _ in 1 .. 4 do
+                let frame = drive ()
+                check "pending image keeps frame unready" false frame.Ready
+                check "pending image has no events and complete is false" "0|0|0|0x0|0x0|false|false" frame.Title
+                check "pending image is not painted" false
+                    (frame.Ops |> List.exists (function Browser.DrawOp.DrawImage _ | Browser.DrawOp.DrawImageNearest _ -> true | _ -> false))
+            release.TrySetResult(()) |> ignore
+            let mutable frame = drive ()
+            while (not frame.Ready || frame.Title <> "1|0|1|100x60|100x60|false|true") && deadline.ElapsedMilliseconds < 20000L do
+                System.Threading.Thread.Sleep 1
+                frame <- drive ()
+            match Platform.ImageDecode.tryGetResult imageUrl with
+            | Some (Ok bitmap) -> check "HTTP image decoder dimensions" (100, 60) (bitmap.W, bitmap.H)
+            | Some (Error reason) -> failwithf "HTTP image decoder failed: %s" reason
+            | None -> failwith "HTTP image decoder did not complete"
+            check "completed image frame ready" true frame.Ready
+            check "image/window loads, onload natural and rect dimensions, complete timing" "1|0|1|100x60|100x60|false|true" frame.Title
+            let painted (frame: App.EngineVm.Frame) =
+                frame.Ops |> List.exists (function
+                    | Browser.DrawOp.DrawImage(_, _, w, h, bitmap)
+                    | Browser.DrawOp.DrawImageNearest(_, _, w, h, bitmap) ->
+                        w = 100.0 && h = 60.0 && bitmap.W = 100 && bitmap.H = 60
+                    | _ -> false)
+            check "completed image painted at intrinsic size" true (painted frame)
+            for _ in 1 .. 4 do
+                let stable = drive ()
+                check "image remains ready" true stable.Ready
+                check "image events and dimensions remain exactly once" "1|0|1|100x60|100x60|false|true" stable.Title
+                check "image remains painted" true (painted stable)
+            check "successful image does not need a fallback HTTP request" 1
+                (System.Threading.Volatile.Read(&requestCount.[0]))
+        finally
+            document |> Option.iter (fun doc -> doc.Dispose())
+            stop.Cancel()
+            listener.Stop()
+            try server.WaitAsync(System.TimeSpan.FromSeconds 10.0).GetAwaiter().GetResult()
+            with
+            | :? System.OperationCanceledException -> ()
+            | :? System.ObjectDisposedException when stop.IsCancellationRequested -> ()
+            | :? System.Net.Sockets.SocketException when stop.IsCancellationRequested -> ()
+            try
+                System.Threading.Tasks.Task.WhenAll(handlers).WaitAsync(System.TimeSpan.FromSeconds 10.0).GetAwaiter().GetResult()
+            with :? System.OperationCanceledException -> ()
+    runOrdering false
+    runOrdering true
 let run () =
     let check name expected actual =
         if expected <> actual then failwithf "%s: expected %A, got %A" name expected actual
@@ -465,7 +603,8 @@ let run () =
         with :? System.InvalidOperationException -> rejected <- true
         check "disposed document rejects tick" true rejected
         runInteractions()
-        printfn "PASS engine-vm lifecycle: VM/.NET frames, resize, document switching, managed JS preservation, script classification, disposal"
+        runDelayedImage()
+        printfn "PASS engine-vm lifecycle: VM/.NET frames, resize, document switching, managed JS preservation, scripts, delayed image, disposal"
         true
     with ex ->
         eprintfn "FAIL engine-vm lifecycle: %s" ex.Message
