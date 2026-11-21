@@ -2005,3 +2005,11 @@ Reprofiled paint with symbols from the new engine image. Of 76 sampled
 instructions in the paint window, 60 mapped to JIT symbols. Glyph position and
 shaping functions recurred, but no individual symbol had more than four
 samples. This does not identify a target for another paint patch.
+
+Delayed-image probe: a loopback server held a cacheable 100×60 PNG body while
+the VM drove four frames. The held frames stayed unready, emitted no bitmap,
+and fired no load or error. After release, the document reported one image
+error and no image load despite the server accepting repeated GETs and serving
+the same PNG. Fix or isolate this correctness failure before skipping pending
+resource layouts. The existing VM frame marks cannot distinguish a layout
+cache hit from an executed layout pass.
