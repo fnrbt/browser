@@ -4738,7 +4738,7 @@ and private lowerDocumentWorldNative env (e: FSharpExpr) (name: string) (args: F
     // and write their output into one: the host's buffer primitives (shared ABI; small integers in
     // and out, tagged as JS Smis).
     | "hostBufferLength", [ chain ] ->
-        dwUntagInt (sharedAbiBuiltin "browser_buffer_length" [ dwTaggedInt (int64Of chain) ])
+        dwUntagInt (sharedAbiValue "browser_buffer_length" [ dwTaggedInt (int64Of chain) ])
     // `length` bytes of the chain from `offset`, as a fresh byte[] (the checked allocator), filled
     // by one host copy; past the chain's end the array stays zero.
     | "hostBufferBytes", [ chain; offset; length ] ->
@@ -4750,16 +4750,16 @@ and private lowerDocumentWorldNative env (e: FSharpExpr) (name: string) (args: F
                 HL.Let(
                     [ bytesId ], fsharpFixedArrayAlloc (IntValue(W8, Unsigned)) (int64Of length),
                     emitIgnored
-                        (sharedAbiBuiltin "browser_buffer_copy_bytes"
+                        (sharedAbiValue "browser_buffer_copy_bytes"
                             [ dwTaggedInt (HL.Var chainId); HL.Var bytesId; dwTaggedInt (HL.Var offsetId) ])
                         (HL.Var bytesId))))
-    | "hostBuilderBegin", ([] | [ _ ]) -> dwUntagInt (sharedAbiBuiltin "browser_buffer_builder_begin" [])
+    | "hostBuilderBegin", ([] | [ _ ]) -> dwUntagInt (sharedAbiValue "browser_buffer_builder_begin" [])
     | "hostBuilderCodeUnit", [ builder; codeUnit ] ->
-        dwUntagInt (sharedAbiBuiltin "browser_buffer_builder_code_unit" [ dwTaggedInt (int64Of builder); dwTaggedInt (int64Of codeUnit) ])
+        dwUntagInt (sharedAbiValue "browser_buffer_builder_code_unit" [ dwTaggedInt (int64Of builder); dwTaggedInt (int64Of codeUnit) ])
     | "hostBuilderCommit", [ builder ] ->
-        dwUntagInt (sharedAbiBuiltin "browser_buffer_builder_commit" [ dwTaggedInt (int64Of builder) ])
+        dwUntagInt (sharedAbiValue "browser_buffer_builder_commit" [ dwTaggedInt (int64Of builder) ])
     | "hostBuilderByte", [ builder; value ] ->
-        dwUntagInt (sharedAbiBuiltin "browser_buffer_builder_byte" [ dwTaggedInt (int64Of builder); dwTaggedInt (int64Of value) ])
+        dwUntagInt (sharedAbiValue "browser_buffer_builder_byte" [ dwTaggedInt (int64Of builder); dwTaggedInt (int64Of value) ])
     // The first `count` bytes of a byte[] appended with one host copy (the array is the
     // reference of a bytes block; the host reads it and neither allocates nor collects).
     | "hostBuilderBytes", [ builder; bytes; count ] ->
@@ -4769,14 +4769,14 @@ and private lowerDocumentWorldNative env (e: FSharpExpr) (name: string) (args: F
             HL.Let(
                 [ bytesId ], lower env bytes,
                 dwUntagInt
-                    (sharedAbiBuiltin "browser_buffer_builder_bytes"
+                    (sharedAbiValue "browser_buffer_builder_bytes"
                         [ dwTaggedInt (HL.Var builderId); HL.Var bytesId; dwTaggedInt (int64Of count) ])))
     | "hostBuilderAbort", [ builder ] ->
-        dwUntagInt (sharedAbiBuiltin "browser_buffer_builder_abort" [ dwTaggedInt (int64Of builder) ])
+        dwUntagInt (sharedAbiValue "browser_buffer_builder_abort" [ dwTaggedInt (int64Of builder) ])
     | "hostBufferRelease", [ chain ] ->
-        dwUntagInt (sharedAbiBuiltin "browser_buffer_release" [ dwTaggedInt (int64Of chain) ])
+        dwUntagInt (sharedAbiValue "browser_buffer_release" [ dwTaggedInt (int64Of chain) ])
     | "hostQuery", [ chain ] ->
-        dwUntagInt (sharedAbiBuiltin "browser_engine_query" [ dwTaggedInt (int64Of chain) ])
+        dwUntagInt (sharedAbiValue "browser_engine_query" [ dwTaggedInt (int64Of chain) ])
     | "loadDocumentState", ([] | [ _ ]) ->
         // The empty native slot is zero; F# None is a tagged immediate.
         let slot = HL.Op(IAdd W64, [ runtimeBuiltin "CtxPtr" []; intLit Js.IR.RuntimeContextLayout.EmbedderStateRoot ])
