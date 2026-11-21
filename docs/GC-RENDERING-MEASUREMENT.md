@@ -659,7 +659,10 @@ What states the kinds that were left to the inference:
   missed calls through a box loaded from an environment slot, which ClosureConvert makes for captured sibling
   closures: 15 FCS sweep rows and the engine snapshot were refused. Both are deleted.) The closure environment
   (`Ident.closureEnv`) is stated a reference: a function lambda-lifted out of a closure-converted body receives it
-  as a capture parameter, which had no kind (two more render rows).
+  as a capture parameter, which had no kind (two more render rows). The FCS front-end states what the engine
+  snapshot left unstated behind those errors: the call of the module's saved entry closure (the entry's result
+  kind) and the JS interop builtins whose metadata states no result (`javaScriptValueBuiltin`: js_not, js_in,
+  load_global_this, runtime_length, ...).
 - A box (ClosureConvert, for a variable an escaping closure assigns) has one 32-bit slot that the collector traces
   as a JS value. A variable stated Int / RawAddr / Float that a pack does not tag (the F# pack tags raw floats) is
   a compile-time error when it is boxed (`wrapBoxInit`): its bits would be truncated, and a multiple of 8 would be

@@ -4694,9 +4694,9 @@ and private lowerDocumentWorldNative env (e: FSharpExpr) (name: string) (args: F
     match name, args with
     | "store64", [ addr; value ] -> HL.Seq(HL.Store(W64, int64Of addr, int64Of value), intLit 0L)
     | "dwIndexOf", [ source; needle; fromIndex ] ->
-        dwUntagInt (javaScriptInteropBuiltin "method_str_indexOf" [ lower env source; lower env needle; dwTaggedInt (int64Of fromIndex) ])
+        dwUntagInt (javaScriptValueBuiltin "method_str_indexOf" [ lower env source; lower env needle; dwTaggedInt (int64Of fromIndex) ])
     | "dwSubstring", [ source; startIndex; endIndex ] ->
-        javaScriptInteropBuiltin "method_str_substring" [ lower env source; dwTaggedInt (int64Of startIndex); dwTaggedInt (int64Of endIndex) ]
+        javaScriptValueBuiltin "method_str_substring" [ lower env source; dwTaggedInt (int64Of startIndex); dwTaggedInt (int64Of endIndex) ]
     | "dwStringEquals", [ left; right ] -> isTrueJs (strEq (lower env left) (lower env right))
     | "dwObjectStringEquals", [ node; propertyName; expected ] ->
         let valueId = freshIdent "dw_object_property"
@@ -5361,6 +5361,7 @@ and private specializationIdentKnown env (e: FSharpExpr) (mfv: FSharpMemberOrFun
 /// the nominal F# reference shape keeps heap-valued words in the normal root sets.
 and private lowerJsInterop env (e: FSharpExpr) (mfv: FSharpMemberOrFunctionOrValue) (args: FSharpExpr list) =
     let js name values = javaScriptInteropBuiltin name values
+    let jsValue name values = javaScriptValueBuiltin name values
     let v x = lower env x
     let jsTrue x = rawEq x (intLit 5L)
     let intBits x =
@@ -5368,7 +5369,7 @@ and private lowerJsInterop env (e: FSharpExpr) (mfv: FSharpMemberOrFunctionOrVal
         coerceIntExpr W64 value.Expr value.Shape
     let numberOfInt x = js "num_from_f64_bits" [ Ops.op(Ops.FSharpIntToFloat64(W64, false), [ intBits x ]) ]
     let toInt value =
-        let number = js "js_bitor" [ value; intLit (smi 0L) ]
+        let number = jsValue "js_bitor" [ value; intLit (smi 0L) ]
         js "number_to_int_raw" [ number ]
     let genericType () =
         let tys =
@@ -5401,7 +5402,7 @@ and private lowerJsInterop env (e: FSharpExpr) (mfv: FSharpMemberOrFunctionOrVal
                     HL.IfRawBool(sameType, lowerOptionSome (shapeOfFSharpType ty) candidate, lowerOptionNone ()))))
     | "undefined", _ -> unitArg (intLit (int64 Js.Value.Tagged.jsUndefined))
     | "nullValue", _ -> unitArg dwJsNullLit
-    | "globalThis", _ -> unitArg (js "load_global_this" [])
+    | "globalThis", _ -> unitArg (jsValue "load_global_this" [])
     | "newObject", _ -> unitArg (js "obj_create_default" [ intLit (int64 Js.Value.Tagged.jsUndefined) ])
     | "isNullOrUndefined", [ value ] ->
         let id = freshIdent "js_nullish"
@@ -5409,7 +5410,7 @@ and private lowerJsInterop env (e: FSharpExpr) (mfv: FSharpMemberOrFunctionOrVal
     | "isCallable", [ value ] -> rawEq (js "js_value_kind" [ v value ]) (intLit 8L)
     | "strictEquals", [ left; right ] -> jsTrue (HL.JsOp(JsStrictEq, [ v left; v right ]))
     | "ofBoolean", [ value ] -> HL.IfRawBool(v value, intLit 5L, intLit 4L)
-    | "toBoolean", [ value ] -> rawEq (js "js_not" [ v value ]) (intLit 4L)
+    | "toBoolean", [ value ] -> rawEq (jsValue "js_not" [ v value ]) (intLit 4L)
     | "ofInt", [ value ] -> numberOfInt value
     | "toInt", [ value ] -> toInt (v value)
     | "ofNumber", [ value ] ->
@@ -5427,8 +5428,8 @@ and private lowerJsInterop env (e: FSharpExpr) (mfv: FSharpMemberOrFunctionOrVal
     | "has", [ target; name ] ->
         let targetId, nameId = freshIdent "js_has_target", freshIdent "js_has_name"
         HL.Let([ targetId ], v target, HL.Let([ nameId ], v name,
-            jsTrue (js "js_in" [ HL.Var nameId; HL.Var targetId ])))
-    | "delete", [ target; name ] -> jsTrue (js "reflect_delete_property" [ v target; v name ])
+            jsTrue (jsValue "js_in" [ HL.Var nameId; HL.Var targetId ])))
+    | "delete", [ target; name ] -> jsTrue (jsValue "reflect_delete_property" [ v target; v name ])
     | "newArray", [ length ] -> fsharpBuiltin "fsharp_js_new_array" [ intBits length ]
     | "arrayLength", [ array ] -> toInt (HL.JsPropGetDyn(v array, stringLit "length"))
     | "getIndex", [ array; index ] -> HL.JsPropGetDyn(v array, numberOfInt index)
@@ -5439,7 +5440,7 @@ and private lowerJsInterop env (e: FSharpExpr) (mfv: FSharpMemberOrFunctionOrVal
         let offset = Js.IR.RuntimeContextLayout.RuntimeContextHeapSlotsBase + Js.QuoteLang.CoroutineLayout.ContextSlot.typeErrorPrototype * 8L
         let prototype = HL.Load(W32, LoadKind.stated ValueKind.Value, HL.Op(IAdd W64, [ runtimeBuiltin "CtxPtr" []; intLit offset ]))
         HL.Let([ messageId ], v message, HL.Let([ errorId ], js "obj_create" [ prototype ],
-            emitIgnored (js "obj_define_own_data_by_name" [ HL.Var errorId; stringLit "message"; HL.Var messageId ])
+            emitIgnored (jsValue "obj_define_own_data_by_name" [ HL.Var errorId; stringLit "message"; HL.Var messageId ])
                 (HL.Throw(0, [ HL.Var errorId ]))))
     | "invoke", [ fn; receiver; arguments ] -> js "fn_apply" [ v fn; v receiver; v arguments ]
     | "export", [ name; arity; callback ] ->
@@ -5447,7 +5448,7 @@ and private lowerJsInterop env (e: FSharpExpr) (mfv: FSharpMemberOrFunctionOrVal
         let n = HL.Var arityId
         let invalid = HL.Op(IOr W64, [ rawLt n (intLit 0L); HL.Op(ICmp(W64, Gt), [ n; intLit 134217726L ]) ])
         HL.Let([ nameId ], v name, HL.Let([ arityId ], intBits arity, HL.Let([ callbackId ], v callback,
-            HL.IfRawBool(invalid, js "js_throw_range_error" [],
+            HL.IfRawBool(invalid, jsValue "js_throw_range_error" [],
                 fsharpBuiltin "fsharp_js_export" [ HL.Var nameId; dwTaggedInt n; HL.Var callbackId ]))))
     | _ -> unsupported (sprintf "JsInterop.%s with %d argument(s)" mfv.CompiledName args.Length) e
 
@@ -7990,6 +7991,11 @@ let private buildEntryMainCore (persistentModule: bool) (entryName: string) (arg
     let initialiseThen (rest: HL.Expr) =
         List.foldBack (fun statement acc -> HL.Seq(statement, acc)) initStatements rest
     let entryCall = HL.PlainClosureCall(HL.Var entryIdent, args)
+    // What the entry returns, as its definition's name states it.
+    let entryResultKind =
+        loweredFns
+        |> Seq.tryPick (fun (spec, (name, _, _, _)) -> if spec.Ident = entryIdent then Some (Ident.kind name) else None)
+        |> Option.defaultValue ValueNone
     // `PhysicalHash`: the identity table is one more slot of the module record, its lookup one
     // more function of the group.
     let tableInit =
@@ -8086,7 +8092,11 @@ let private buildEntryMainCore (persistentModule: bool) (entryName: string) (arg
                 HL.Let(
                     [ savedEntryId ],
                     FieldOps.fieldGet FieldOps.FSharpCompactFieldGet saved (intLit (int64 entrySlot)),
-                    HL.PlainClosureCall(HL.Var savedEntryId, args)))))
+                    // A call of the entry's closure as a value: its result is what the entry's
+                    // definition states it returns.
+                    match entryResultKind with
+                    | ValueSome kind -> statedAs kind (HL.PlainClosureCall(HL.Var savedEntryId, args))
+                    | ValueNone -> HL.PlainClosureCall(HL.Var savedEntryId, args)))))
 
 /// Entry point used by Program.fs `buildHighLangEntry`. Generated functions, FCS type
 /// metadata, and custom-method dispatch are only needed while building the returned HL tree.

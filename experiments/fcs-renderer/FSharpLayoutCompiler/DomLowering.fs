@@ -60,7 +60,7 @@ let createNode (prototypeGlobal: string) (nodeType: int64) (kindCase: string) (t
         @ numericDefaultEffects node
     HL.Let(
         [ globalId ],
-        javaScriptInteropBuiltin "load_global_this" [],
+        javaScriptValueBuiltin "load_global_this" [],
         HL.Let(
             [ protoId ],
             javaScriptInteropBuiltin "obj_get_by_val" [ HL.Var globalId; stringLit prototypeGlobal ],

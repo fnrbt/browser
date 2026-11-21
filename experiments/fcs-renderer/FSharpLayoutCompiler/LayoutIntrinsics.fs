@@ -2598,7 +2598,7 @@ and lowerLengthValue (value: LoweredExpr) =
             value.Expr,
             HL.Let(
                 [taggedLenId],
-                javaScriptInteropBuiltin "runtime_length" [HL.Var sourceId],
+                javaScriptValueBuiltin "runtime_length" [HL.Var sourceId],
                 HL.IfRawBool(
                     HL.Op(ICmp(W64, Eq), [HL.Var taggedLenId; intLit (int64 Js.Value.Tagged.jsUndefined)]),
                     lowerListLengthValue (HL.Var sourceId),

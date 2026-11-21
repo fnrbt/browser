@@ -510,7 +510,7 @@ let private initDomRootIR () =
           sharedAbiValue "hidden_slot_set" [ HL.Var rootId; intLit DomSchema.DomNode.heightSlot; intLit (smi 0L) ] ]
     HL.Let(
         [globalId],
-        javaScriptInteropBuiltin "load_global_this" [],
+        javaScriptValueBuiltin "load_global_this" [],
         HL.Let(
             [rootId],
             javaScriptInteropBuiltin "obj_get_by_val" [HL.Var globalId; stringLit DomSchema.Globals.domRoot],
@@ -3108,7 +3108,7 @@ let private readGlobalPropertyWithHighLang jit name =
         Main =
             HL.Let(
                 [globalId],
-                javaScriptInteropBuiltin "load_global_this" [],
+                javaScriptValueBuiltin "load_global_this" [],
                 HL.Return [javaScriptInteropBuiltin "obj_get_by_val" [HL.Var globalId; stringLit name]])
     }
     let addr = Js.Compile.Compile.compileIRToMachineCode backend jit m.Main
@@ -3555,7 +3555,7 @@ let private initDocumentBodyIR () =
             hiddenSet (HL.Var rootId) DomSchema.DomNode.pendingFetchSlot (intLit (smi 1L)) ]
     HL.Let(
         [globalId],
-        javaScriptInteropBuiltin "load_global_this" [],
+        javaScriptValueBuiltin "load_global_this" [],
         HL.Let(
             [rootId],
             javaScriptInteropBuiltin "obj_get_by_val" [HL.Var globalId; stringLit DomSchema.Globals.domRoot],
@@ -3575,7 +3575,7 @@ let private readDomRootHiddenSlotWithHighLang jit label slot =
         label
         (HL.Let(
             [globalId],
-            javaScriptInteropBuiltin "load_global_this" [],
+            javaScriptValueBuiltin "load_global_this" [],
             HL.Let(
                 [rootId],
                 javaScriptInteropBuiltin "obj_get_by_val" [HL.Var globalId; stringLit DomSchema.Globals.domRoot],
@@ -3592,7 +3592,7 @@ let private readCssTraceParsedScriptTextWithHighLang jit label =
         label
         (HL.Let(
             [globalId],
-            javaScriptInteropBuiltin "load_global_this" [],
+            javaScriptValueBuiltin "load_global_this" [],
             HL.Let(
                 [rootId],
                 javaScriptInteropBuiltin "obj_get_by_val" [HL.Var globalId; stringLit DomSchema.Globals.domRoot],
@@ -3613,7 +3613,7 @@ let private buildWholeFileDocumentWorld (input: string) =
         TypedLower.setSourcePaths (standaloneSourcePaths input)
         let entryName = if TypedLower.hasTopLevelFunction "documentTick" then "documentTick" else "layout"
         let root =
-            javaScriptInteropBuiltin "obj_get_by_val" [ javaScriptInteropBuiltin "load_global_this" []; stringLit DomSchema.Globals.domRoot ]
+            javaScriptInteropBuiltin "obj_get_by_val" [ javaScriptValueBuiltin "load_global_this" []; stringLit DomSchema.Globals.domRoot ]
         let module' = buildTypedWholeFile input entryName [ root ] true
         let displayBase, displayBytes = displayConstants ()
         module', displayBase, displayBytes)
@@ -4783,7 +4783,7 @@ var node = globalThis.%s;
                 Main =
                     HL.Let(
                         [globalId],
-                        javaScriptInteropBuiltin "load_global_this" [],
+                        javaScriptValueBuiltin "load_global_this" [],
                         HL.Let(
                             [rootId],
                             javaScriptInteropBuiltin "obj_get_by_val" [HL.Var globalId; stringLit DomSchema.Globals.domRoot],

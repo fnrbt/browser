@@ -38,6 +38,9 @@ let statedAs (kind: ValueKind) (value: HL.Expr) : HL.Expr =
 let call name args = HL.fsharpFrontendBuiltin name args
 let fsharpBuiltin name args = HL.fsharpBuiltin name args
 let javaScriptInteropBuiltin name args = HL.javaScriptFrontendBuiltin name args
+/// A JS builtin called through the interop, whose result is a JS value (the JS calling convention)
+/// that its metadata does not state: the front-end states it.
+let javaScriptValueBuiltin name args = statedAs ValueKind.Value (javaScriptInteropBuiltin name args)
 let sharedAbiBuiltin name args = HL.sharedAbiBuiltin name args
 /// A call of a shared-ABI builtin whose result is a tagged value (a write's result, a Smi), bound to
 /// an identifier stating so.
