@@ -657,7 +657,9 @@ What states the kinds that were left to the inference:
   `stateCallResult`). (The first version followed callees through closures, boxes, environment slots and lifted
   bodies in CoreToCFG, `collectFunctionBindings`, and closure variables in LowerToLowIR, `ClosureFunctions`; it
   missed calls through a box loaded from an environment slot, which ClosureConvert makes for captured sibling
-  closures: 15 FCS sweep rows and the engine snapshot were refused. Both are deleted.)
+  closures: 15 FCS sweep rows and the engine snapshot were refused. Both are deleted.) The closure environment
+  (`Ident.closureEnv`) is stated a reference: a function lambda-lifted out of a closure-converted body receives it
+  as a capture parameter, which had no kind (two more render rows).
 - A box (ClosureConvert, for a variable an escaping closure assigns) has one 32-bit slot that the collector traces
   as a JS value. A variable stated Int / RawAddr / Float that a pack does not tag (the F# pack tags raw floats) is
   a compile-time error when it is boxed (`wrapBoxInit`): its bits would be truncated, and a multiple of 8 would be
