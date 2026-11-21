@@ -355,7 +355,7 @@ wherever they differ. The collector measurement, FCS text throughput and the FCS
 3. Cleanup: the remaining items in docs/ENV-FLAGS.md Status. (`__forceMinorGC` is no longer matched by name: it is
    the global function `force_minor_gc` of the runtime bootstrap, js/Compile/Compile.fs `initializeGC`.)
 4. Correctness, found and not fixed:
-   - baseline: Proxy get traps ignored on named reads.
+   - baseline: DOM bridge fetch response-body unresolved binding.
    - HL: arithmetic on an object calls `toString` but never `valueOf`; `-"1.25"` gives `-1` (`js_mul_slow` parses
      integers only); a getter read in a top-level loop gives `undefined`;
      `keyword-named-methods-and-properties` (an accessor named `get`) is an HL xfail.
@@ -363,10 +363,10 @@ wherever they differ. The collector measurement, FCS text throughput and the FCS
      `number-wrapper-object-valueof-crashes.js` (hangs), `string-to-number-long-digit-strings.js`.
 5. Performance: primitive-receiver method calls about 12-20% slower than before the iterator work (cause not found);
    `concat` +18%, `'' + n` +7%; layout of react.dev (about 30 s).
-6. Rendering: lobste.rs story titles overlap their tag badges and inline words run together (also on master before
-   the package switch). react.dev's text (WOFF2 webfonts with the glyf transform,
-   `tests/repro/react-dev/truetype-woff2-webfont-no-outlines.html`) draws in its own fonts since Rbt.OpenType.Core
-   0.1.6 (branch text-core-packages).
+6. Rendering: a minimized Lobsters title/tag fixture exposed excess narrow-width spacing, now fixed by matching
+   middle-aligned inline-block extents to placement. The historical overlap/word-spacing report did not reproduce
+   in that fixture. react.dev text (WOFF2 glyf transform, `tests/repro/react-dev/truetype-woff2-webfont-no-outlines.html`)
+   draws in its own fonts since Rbt.OpenType.Core 0.1.6.
 7. Regex engine gaps (sticky flag, named groups, exec index/input); core-js still replaces 14 natives, mostly the
    RegExp family.
 8. Suspension S6 and top-level await.

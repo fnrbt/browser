@@ -305,6 +305,30 @@ let run () =
                     (clicked.Ops |> List.exists (function
                         | Browser.DrawOp.SetFillColor c -> c.R = 204uy && c.G = 51uy && c.B = 0uy
                         | _ -> false))
+                let wrappers = openDocument """<!doctype html><title>before</title>
+                    <div id="probe" style="width:123px"></div>
+                    <script>
+                    var el = document.getElementById('probe'), key = 'probeValue';
+                    var missing = !(key in el.dataset);
+                    el.dataset[key] = 'forwarded';
+                    var datasetOK = missing && key in el.dataset &&
+                        el.dataset.probeValue === 'forwarded' &&
+                        el.getAttribute('data-probe-value') === 'forwarded';
+                    el.style.setProperty('height', '17px');
+                    var inlineOK = parseInt(el.style.height, 10) === 17 &&
+                        parseInt(el.style.getPropertyValue('height'), 10) === 17;
+                    var computed = getComputedStyle(el), writeRejected = false, methodRejected = false;
+                    try { computed.width = '99px'; } catch (e) { writeRejected = e instanceof TypeError; }
+                    try { computed.setProperty('width', '99px'); } catch (e) { methodRejected = e instanceof TypeError; }
+                    var computedOK = parseInt(computed.width, 10) === 123 &&
+                        parseInt(computed.getPropertyValue('width'), 10) === 123 &&
+                        writeRejected && methodRejected;
+                    document.title = [datasetOK, inlineOK, computedOK].join(':');
+                    </script>"""
+                try
+                    check "VM dataset, inline style and read-only computed style" "true:true:true"
+                        (wrappers.Tick(400.0, 300.0, 1.0, 0.0, 0.0)).Title
+                finally wrappers.Dispose()
                 let timerDoc = openDocument """<html><head><title>before</title></head><body>
                     <script>setTimeout(function(){document.title='timer';}, 0);</script></body></html>"""
                 try

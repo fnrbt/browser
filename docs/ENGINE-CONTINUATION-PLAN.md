@@ -2062,3 +2062,14 @@ placeholder supplied, including calls, writes, enumeration and reflection.
 Node comparison probes match for warm sites, handler mutation, nested and symbol
 reads, callable targets and reflection, both normally and with forced collection.
 This is not complete coverage of every Proxy internal method or trap.
+
+The thin DOM's inline style, dataset and VM computed-style wrappers now use
+the same handler contract. Their handlers have no inherited page properties.
+Style methods resolve the wrapper's target before reading the owning node
+and computed-style flag; ordinary object hidden slots do not belong to the
+Proxy payload.
+The typed VM lifecycle verifies click-driven style paint invalidation,
+dataset property and membership forwarding, and read-only computed style.
+The managed created-elements surface probe reports identical output before
+and after the migration: dataset round-trips, but unrelated assertions in
+the same probe still fail.
