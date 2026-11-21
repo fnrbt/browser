@@ -18,10 +18,10 @@ let private program main : Program =
       Main = main }
 
 let private setAllocEndToCurrent body =
-    LetAllocPtr(r 9000,
-        LetPrim(r 9001, LowBuiltin "CtxPtr", [],
-            LetPtrAdd(r 9002, Vreg (r 9001), Lit ContextOffsets.AllocEnd,
-                Store(W64, Vreg (r 9002), Vreg (r 9000), body))))
+    LetAllocPtr(ra 9000,
+        LetPrim(ra 9001, LowBuiltin "CtxPtr", [],
+            LetPtrAdd(ra 9002, Vreg (ra 9001), Lit ContextOffsets.AllocEnd,
+                Store(W64, Vreg (ra 9002), Vreg (ra 9000), body))))
 
 let private requireEq name expected actual =
     if actual <> expected then
@@ -47,8 +47,8 @@ let private sumAtoms atoms =
         | [] -> Return(Lit 0L)
         | [last] -> Return last
         | a :: b :: rest ->
-            LetPrim(r nextV, LowOp(IAdd W64), [a; b],
-                go (nextV + 1) (Vreg (r nextV) :: rest))
+            LetPrim(ri nextV, LowOp(IAdd W64), [a; b],
+                go (nextV + 1) (Vreg (ri nextV) :: rest))
     go 10000 atoms
 
 let private printOk name run =
@@ -77,16 +77,16 @@ let private testSmallArrayLengthGetHoleAndBounds () =
 let private testArrayFastPathsPreserveLiveRegs () =
     let name = "preserve-live-regs"
     let main =
-        LetAtom(r 10, Lit 10L,
-            LetAtom(r 11, Lit 20L,
-                LetAtom(r 12, Lit 30L,
-                    LetAtom(r 13, Lit 40L,
-                        LetAtom(r 14, Lit 50L,
-                            LetAtom(r 15, Lit 60L,
-                                LetAtom(r 16, Lit 70L,
+        LetAtom(ri 10, Lit 10L,
+            LetAtom(ri 11, Lit 20L,
+                LetAtom(ri 12, Lit 30L,
+                    LetAtom(ri 13, Lit 40L,
+                        LetAtom(ri 14, Lit 50L,
+                            LetAtom(ri 15, Lit 60L,
+                                LetAtom(ri 16, Lit 70L,
                                     LetJsNewArray(r 0, [Lit (smi 5L)],
                                         LetPrim(r 1, LowBuiltin "arr_get_index", [Vreg (r 0); Lit 0L],
-                                            sumAtoms [Vreg (r 10); Vreg (r 11); Vreg (r 12); Vreg (r 13); Vreg (r 14); Vreg (r 15); Vreg (r 16); Vreg (r 1)])))))))))
+                                            sumAtoms [Vreg (ri 10); Vreg (ri 11); Vreg (ri 12); Vreg (ri 13); Vreg (ri 14); Vreg (ri 15); Vreg (ri 16); Vreg (r 1)])))))))))
     let run = runLow name main
     let expected = 10L + 20L + 30L + 40L + 50L + 60L + 70L + smi 5L
     requireEq name expected run.Result
@@ -193,8 +193,8 @@ let private testArrayPushOldToYoungAfterGc () =
                                 setAllocEndToCurrent
                                     (LetJsNewArray(r 3, [Lit (smi 8L)],
                                         LetPrim(r 4, LowBuiltin "arr_get_index", [Vreg (r 0); Lit 0L],
-                                            LetPrim(r 5, LowBuiltin "fsharp_string_length_value", [Vreg (r 4)],
-                                                Return(Vreg (r 5))))))))))))
+                                            LetPrim(ri 5, LowBuiltin "fsharp_string_length_value", [Vreg (r 4)],
+                                                Return(Vreg (ri 5))))))))))))
     let run = runLow name main
     requireEq name 8L run.Result
     if run.GcDelta < 2L then
@@ -211,8 +211,8 @@ let private testArrayPushOldGrowthToYoungAfterGc () =
     let afterSecondGc =
         LetJsNewArray(r 7, [Lit (smi 8L)],
             LetPrim(r 8, LowBuiltin "arr_get_index", [Vreg (r 0); Lit 4L],
-                LetPrim(r 9, LowBuiltin "fsharp_string_length_value", [Vreg (r 8)],
-                    Return(Vreg (r 9)))))
+                LetPrim(ri 9, LowBuiltin "fsharp_string_length_value", [Vreg (r 8)],
+                    Return(Vreg (ri 9)))))
     let afterGrowthPush =
         LetAtom(r 10, Lit 3L,
             setAllocEndToCurrent afterSecondGc)

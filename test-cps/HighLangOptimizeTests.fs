@@ -2367,10 +2367,10 @@ let private testKnownJsClosureVarCallStaysJsSpecific () =
 
 let private testInternalClosureCallUsesDirectAbiUnderJsConvention () =
     let helper = src "internalClosureTarget"
-    let env = src "env"
-    let arg = src "arg"
+    let env = Ident.withKind ValueKind.Ref (src "env")
+    let arg = Ident.withKind ValueKind.Value (src "arg")
     let closure = src "internalClosure"
-    let result = src "internalClosureResult"
+    let result = Ident.withKind ValueKind.Value (src "internalClosureResult")
     let linear : L.LProgram =
         { Functions =
             [{ Name = helper

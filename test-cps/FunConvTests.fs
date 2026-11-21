@@ -23,7 +23,9 @@ let private expect name condition =
         printfn "  FAIL: %s" name
         failures <- failures + 1
 
-let private gen = Ident.gen
+/// The identifiers of these programs, stated JS values (the functions model JS functions:
+/// their parameters and results are JS values). LowerToLowIR requires every binder to state a kind.
+let private gen name = Ident.genStated name ValueKind.Value
 let private intLit (n: int64) = HL.Lit(HL.LInt n)
 
 let private linearize (main: HL.Expr) : L.LProgram =
@@ -202,9 +204,13 @@ let private testNamedCallThroughCapturedClosureOfPlainFunction () =
 /// callee-dependent choice left to get wrong.
 let private testUnknownCalleeUsesThePlainClosureProtocol () =
     let apply, fn, x = gen "applyFn", gen "fn", gen "x"
+    // The callee is unknown, so nothing declares what the call returns: its result is
+    // bound to an identifier that states it.
+    let applied = gen "applied"
     let main =
         HL.LetRec(
-            [apply, HL.Params.plain [fn; x], None, HL.Return [HL.PlainClosureCall(HL.Var fn, [HL.Var x])]],
+            [apply, HL.Params.plain [fn; x], None,
+             HL.Return [HL.Let([applied], HL.PlainClosureCall(HL.Var fn, [HL.Var x]), HL.Var applied)]],
             HL.PlainClosureCall(HL.Var apply, [intLit 0L; intLit 1L]))
     let linear = linearize main
     let low = Js.IR.LowerToLowIR.lowerProgram linear true false
@@ -380,6 +386,7 @@ let private testNestedLateBoxCapture () =
     for updateAfterCapture, expected in [false, 73L; true, 83L] do
         let outer, inner = gen "lateBoxOuter", gen "lateBoxInner"
         let arg, value, callback = gen "lateBoxArg", gen "lateBoxValue", gen "lateBoxCallback"
+        let read = gen "lateBoxRead"
         let tagged n = intLit ((n <<< 3) ||| 1L)
         let finish =
             if updateAfterCapture then HL.Seq(HL.Set(value, tagged 83L), HL.Return [HL.Var inner])
@@ -393,7 +400,9 @@ let private testNestedLateBoxCapture () =
                                 [inner, HL.Params.plain [], None, HL.Return [HL.Var value]],
                                 finish)))],
                 HL.Let([callback], HL.PlainClosureCall(HL.Var outer, [tagged 73L]),
-                    HL.PlainClosureCall(HL.Var callback, [])))
+                    // callback is not a named function: the call's result is bound to an
+                    // identifier that states its kind.
+                    HL.Let([read], HL.PlainClosureCall(HL.Var callback, []), HL.Var read)))
         let jit = Js.Program.ensureJitInitialized ()
         let backend = Js.Asm.Backend.X64Backend() :> Js.Asm.BackendInterface.IBackend
         let code = Js.Compile.Compile.compileProgramToMachineCode backend jit { HL.Module.Main = main }
