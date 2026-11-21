@@ -1310,6 +1310,15 @@ let tryGetTestReport (id: int) : BrowserTestReport option =
     | true, report -> Some report
     | false, _ -> None
 
+/// A bytes block (1-byte elements) behind a native address, 0 meaning "no reference".
+let private isByteBlock (block: nativeint) : bool =
+    block <> 0n
+    && int64 (System.Runtime.InteropServices.Marshal.ReadByte block) = Js.QuoteLang.TypedPtr.Offsets.BytesBlockTag
+    && System.Runtime.InteropServices.Marshal.ReadByte(block, 1) = 1uy
+
+let private byteBlockLength (block: nativeint) : int =
+    System.Runtime.InteropServices.Marshal.ReadInt32(block, int Js.QuoteLang.TypedPtr.Offsets.BlockLength)
+
 let registerSharedBufferPrimitiveBuiltins (jit: Js.Asm.Jit.JitCompiler) : unit =
     Js.Compile.Compile.registerManagedPrimitiveI32ArgI32ResultBuiltin1 jit "browser_buffer_length"
         (Js.Compile.Compile.DomUnaryDelegate(fun chainId ->
@@ -1326,19 +1335,16 @@ let registerSharedBufferPrimitiveBuiltins (jit: Js.Asm.Jit.JitCompiler) : unit =
     // byte[] (a bytes block of 1-byte elements) the VM has just allocated, filled from `offset`
     // to its length. Raw bytes in a block the collector never scans: no barrier, and nothing
     // here allocates or collects. The result is returned as a Smi.
-    Js.Compile.Compile.registerManagedPrimitiveI64ArgI64ResultBuiltin3 jit "browser_buffer_copy_bytes"
-        (Js.Compile.Compile.DomTernaryDelegate(fun chainBits target offsetBits ->
-            let block = Js.Value.Tagged.heapBase + nativeint (target &&& 0xFFFFFFFFL)
-            let copied =
-                if target &&& 7L <> 0L || (target &&& 0xFFFFFFFFL) = 0L then 0
-                elif int64 (System.Runtime.InteropServices.Marshal.ReadByte block) <> Js.QuoteLang.TypedPtr.Offsets.BytesBlockTag
-                     || System.Runtime.InteropServices.Marshal.ReadByte(block, 1) <> 1uy then 0
-                else
-                    let length = System.Runtime.InteropServices.Marshal.ReadInt32(block, int Js.QuoteLang.TypedPtr.Offsets.BlockLength)
-                    Browser.SharedMemory.copyImmutableBufferChainTo
-                        (int (chainBits >>> 3)) (int (offsetBits >>> 3))
-                        (block + nativeint Js.QuoteLang.TypedPtr.Offsets.BlockData) length
-            (int64 copied <<< 3) ||| 1L))
+    Js.Compile.Compile.registerManagedHostBuiltin jit "browser_buffer_copy_bytes"
+        [ Js.Compile.Compile.HostArg.Smi; Js.Compile.Compile.HostArg.Ref; Js.Compile.Compile.HostArg.Smi ]
+        Js.Compile.Compile.HostResult.Smi
+        (Js.Compile.Compile.DomTernaryDelegate(fun chain block offset ->
+            let block = nativeint block
+            if not (isByteBlock block) then 0L
+            else
+                int64 (Browser.SharedMemory.copyImmutableBufferChainTo
+                        (int chain) (int offset)
+                        (block + nativeint Js.QuoteLang.TypedPtr.Offsets.BlockData) (byteBlockLength block))))
     Js.Compile.Compile.registerManagedPrimitiveI32ArgI32ResultBuiltin1 jit "browser_buffer_retain"
         (Js.Compile.Compile.DomUnaryDelegate(fun chainId ->
             if Browser.SharedMemory.addImmutableBufferChainRef (int chainId) then 1L else 0L))
@@ -1364,19 +1370,15 @@ let registerSharedBufferPrimitiveBuiltins (jit: Js.Asm.Jit.JitCompiler) : unit =
     // count) -> 1, or 0 when refused. The builder and count are Smis; the array is the reference
     // of an F# byte[] (a bytes block of 1-byte elements) holding at least `count` bytes. Nothing
     // here allocates in the VM heap or collects. The result is returned as a Smi.
-    Js.Compile.Compile.registerManagedPrimitiveI64ArgI64ResultBuiltin3 jit "browser_buffer_builder_bytes"
-        (Js.Compile.Compile.DomTernaryDelegate(fun builderBits source countBits ->
-            let block = Js.Value.Tagged.heapBase + nativeint (source &&& 0xFFFFFFFFL)
-            let count = int (countBits >>> 3)
-            let appended =
-                if source &&& 7L <> 0L || (source &&& 0xFFFFFFFFL) = 0L then 0
-                elif int64 (System.Runtime.InteropServices.Marshal.ReadByte block) <> Js.QuoteLang.TypedPtr.Offsets.BytesBlockTag
-                     || System.Runtime.InteropServices.Marshal.ReadByte(block, 1) <> 1uy then 0
-                elif count > System.Runtime.InteropServices.Marshal.ReadInt32(block, int Js.QuoteLang.TypedPtr.Offsets.BlockLength) then 0
-                else
-                    bufferBuilderAppendBytesFromPrimitives
-                        (int (builderBits >>> 3)) (block + nativeint Js.QuoteLang.TypedPtr.Offsets.BlockData) count
-            (int64 appended <<< 3) ||| 1L))
+    Js.Compile.Compile.registerManagedHostBuiltin jit "browser_buffer_builder_bytes"
+        [ Js.Compile.Compile.HostArg.Smi; Js.Compile.Compile.HostArg.Ref; Js.Compile.Compile.HostArg.Smi ]
+        Js.Compile.Compile.HostResult.Smi
+        (Js.Compile.Compile.DomTernaryDelegate(fun builder block count ->
+            let block = nativeint block
+            if not (isByteBlock block) || int count > byteBlockLength block then 0L
+            else
+                int64 (bufferBuilderAppendBytesFromPrimitives
+                        (int builder) (block + nativeint Js.QuoteLang.TypedPtr.Offsets.BlockData) (int count))))
     Js.Compile.Compile.registerManagedPrimitiveI32ArgI32ResultBuiltin1 jit "browser_buffer_builder_commit"
         (Js.Compile.Compile.DomUnaryDelegate(fun builderId ->
             int64 (bufferBuilderCommitFromPrimitives (int builderId))))
@@ -1748,10 +1750,7 @@ let private timerCallbackRegisterNameFromJit (timerId: int64) (nameChainId: int6
         releaseChainIfPresent (int nameChainId)
         0L
 
-let private timerCallbackRegisterValueFromJit (timerIdBits: int64) (callbackBits: int64) : int64 =
-    let timerId =
-        if (timerIdBits &&& 7L) = int64 Js.Value.Tagged.Tag.Smi then int (timerIdBits >>> 3)
-        else int timerIdBits
+let private timerCallbackRegisterValueFromJit (timerId: int) (callbackBits: int64) : unit =
     if timerId > 0 then
         timerCallbackRegisterCount <- timerCallbackRegisterCount + 1L
         let fingerprint = sprintf "fn@0x%X#%d" (uint64 callbackBits) timerCallbackRegisterCount
@@ -1762,14 +1761,11 @@ let private timerCallbackRegisterValueFromJit (timerIdBits: int64) (callbackBits
         timerCallbackNames.[timerId] <- label
         if timerCallbackTraceEnabled() then
             eprintfn
-                "[bridge-timer-callback] register-value id=%d timerBits=0x%X callback=0x%X label=%s"
+                "[bridge-timer-callback] register-value id=%d callback=0x%X label=%s"
                 timerId
-                (uint64 timerIdBits)
                 (uint64 callbackBits)
                 label
-        int64 Js.Value.Tagged.jsUndefined
-    else
-        int64 Js.Value.Tagged.jsUndefined
+
 
 let private importSocketEvent (id: int) (kind: App.DocumentSocketServices.Event) =
     let event =
@@ -2255,9 +2251,13 @@ let private registerEventLoopPrimitiveBuiltins (jit: Js.Asm.Jit.JitCompiler) : u
     Js.Compile.Compile.registerManagedPrimitiveI32ArgI32ResultBuiltin2 jit "browser_host_timer_callback_register_name"
         (Js.Compile.Compile.DomBinaryDelegate(fun timerId nameChainId ->
             timerCallbackRegisterNameFromJit timerId nameChainId))
-    Js.Compile.Compile.registerManagedPrimitiveI64ArgI64ResultBuiltin2 jit "browser_host_timer_callback_register_value"
-        (Js.Compile.Compile.DomBinaryDelegate(fun timerIdBits callbackBits ->
-            timerCallbackRegisterValueFromJit timerIdBits callbackBits))
+    // (timer id: Smi, callback: the JS value's bits, unchanged) -> undefined
+    Js.Compile.Compile.registerManagedHostBuiltin jit "browser_host_timer_callback_register_value"
+        [ Js.Compile.Compile.HostArg.Smi; Js.Compile.Compile.HostArg.Raw ]
+        Js.Compile.Compile.HostResult.Unit
+        (Js.Compile.Compile.DomBinaryDelegate(fun timerId callbackBits ->
+            timerCallbackRegisterValueFromJit (int timerId) callbackBits
+            0L))
     Js.Compile.Compile.registerManagedPrimitiveI32ArgI32ResultBuiltin2 jit "browser_host_timer_callback_enter"
         (Js.Compile.Compile.DomBinaryDelegate(fun timerId kind ->
             timerCallbackEnterFromJit timerId kind))
