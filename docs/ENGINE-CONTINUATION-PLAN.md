@@ -2013,3 +2013,24 @@ error and no image load despite the server accepting repeated GETs and serving
 the same PNG. Fix or isolate this correctness failure before skipping pending
 resource layouts. The existing VM frame marks cannot distinguish a layout
 cache hit from an executed layout pass.
+
+#### Next: browser correctness before more tuning
+
+1. **VM interaction — delayed image completion.** Start with the gated PNG
+   failure above. Compare the same HTTP fixture in both engines, tracing
+   response delivery, decode and the resource checkpoint. Require the image
+   to paint at 100×60 and fire one `load` and no `error`, whether frame or
+   script checkpoint consumes the completion first. Only then test skipping
+   pending-resource relayouts with an actual layout-pass count.
+2. **Production JavaScript — named Proxy reads.** In parallel, fix the
+   Node-confirmed skipped `get` trap. Check the receiver and trap count at
+   a warmed named-read site, then run the production baseline gates with
+   and without GC stress. Handle the DOM bridge's fetch-body error separately.
+3. **Shared rendering — Lobsters title/tag overlap.** Minimize the page to a
+   fixture with independent expected line and badge geometry. Check a width
+   where the tags fit and one where they must wrap, then inspect the headed
+   result. VM/.NET agreement alone cannot validate the shared layout.
+
+Repeat ReadyToRun measurements before changing packaging. Defer dirty-only
+shape roots until the shape scan itself is measured, and further paint changes
+until a profile identifies a dominant cost.
