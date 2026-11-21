@@ -5,7 +5,52 @@ module Browser.VmWire
 
 open Browser.DrawOp
 
-type Writer = { Byte: int -> unit }
+/// A bounded cursor over a reusable chunk. The sink consumes the first count bytes synchronously;
+/// it must not retain the chunk because the next write reuses it.
+type Writer =
+    { Buffer: byte[]
+      Cursor: int[]
+      Written: int[]
+      Limit: int
+      Sink: byte[] -> int -> unit }
+    member writer.Byte(value: int) =
+        if value < 0 || value > 255 then failwith "Invalid wire byte"
+        if writer.Written.[0] >= writer.Limit then failwith "Wire payload exceeds limit"
+        if writer.Cursor.[0] = writer.Buffer.Length then
+            writer.Sink writer.Buffer writer.Cursor.[0]
+            writer.Cursor.[0] <- 0
+        let cursor = writer.Cursor.[0]
+        writer.Buffer.[cursor] <- byte value
+        writer.Cursor.[0] <- cursor + 1
+        writer.Written.[0] <- writer.Written.[0] + 1
+
+let createWriter capacity limit sink =
+    if capacity <= 0 || limit < 0 then invalidArg "capacity" "Invalid wire writer capacity or limit"
+    { Buffer = Array.zeroCreate capacity; Cursor = [| 0 |]; Written = [| 0 |]
+      Limit = limit; Sink = sink }
+
+let flushWriter (writer: Writer) =
+    let count = writer.Cursor.[0]
+    if count > 0 then
+        writer.Sink writer.Buffer count
+        writer.Cursor.[0] <- 0
+
+let written (writer: Writer) = writer.Written.[0]
+
+/// Copy a field into the same chunk cursor as scalars, flushing only full chunks.
+let writeBytes (writer: Writer) (bytes: byte[]) offset count =
+    if offset < 0 || count < 0 || offset > bytes.Length - count then
+        invalidArg "count" "Invalid wire byte range"
+    if count > writer.Limit - writer.Written.[0] then failwith "Wire payload exceeds limit"
+    let mutable source = offset
+    let endOffset = offset + count
+    while source < endOffset do
+        if writer.Cursor.[0] = writer.Buffer.Length then flushWriter writer
+        let available = min (endOffset - source) (writer.Buffer.Length - writer.Cursor.[0])
+        Array.blit bytes source writer.Buffer writer.Cursor.[0] available
+        writer.Cursor.[0] <- writer.Cursor.[0] + available
+        writer.Written.[0] <- writer.Written.[0] + available
+        source <- source + available
 type Reader = { Byte: unit -> int; Remaining: unit -> int }
 
 let private byteFrom (reader: Reader) =
@@ -14,10 +59,20 @@ let private byteFrom (reader: Reader) =
     value
 
 let writeInt (writer: Writer) (value: int) =
-    writer.Byte (value &&& 255)
-    writer.Byte ((value >>> 8) &&& 255)
-    writer.Byte ((value >>> 16) &&& 255)
-    writer.Byte ((value >>> 24) &&& 255)
+    if 4 > writer.Limit - writer.Written.[0] then failwith "Wire payload exceeds limit"
+    let cursor = writer.Cursor.[0]
+    if writer.Buffer.Length - cursor >= 4 then
+        writer.Buffer.[cursor] <- byte (value &&& 255)
+        writer.Buffer.[cursor + 1] <- byte ((value >>> 8) &&& 255)
+        writer.Buffer.[cursor + 2] <- byte ((value >>> 16) &&& 255)
+        writer.Buffer.[cursor + 3] <- byte ((value >>> 24) &&& 255)
+        writer.Cursor.[0] <- cursor + 4
+        writer.Written.[0] <- writer.Written.[0] + 4
+    else
+        writer.Byte (value &&& 255)
+        writer.Byte ((value >>> 8) &&& 255)
+        writer.Byte ((value >>> 16) &&& 255)
+        writer.Byte ((value >>> 24) &&& 255)
 
 let readInt (reader: Reader) =
     let a = byteFrom reader
@@ -27,9 +82,17 @@ let readInt (reader: Reader) =
     a ||| (b <<< 8) ||| (c <<< 16) ||| (d <<< 24)
 
 let writeFloat (writer: Writer) (value: float) =
+    if 8 > writer.Limit - writer.Written.[0] then failwith "Wire payload exceeds limit"
     let bits = System.BitConverter.DoubleToInt64Bits value
-    for shift in 0 .. 7 do
-        writer.Byte (int ((bits >>> (shift * 8)) &&& 255L))
+    let cursor = writer.Cursor.[0]
+    if writer.Buffer.Length - cursor >= 8 then
+        for shift in 0 .. 7 do
+            writer.Buffer.[cursor + shift] <- byte ((bits >>> (shift * 8)) &&& 255L)
+        writer.Cursor.[0] <- cursor + 8
+        writer.Written.[0] <- writer.Written.[0] + 8
+    else
+        for shift in 0 .. 7 do
+            writer.Byte (int ((bits >>> (shift * 8)) &&& 255L))
 
 let readFloat (reader: Reader) =
     let mutable bits = 0L
@@ -38,11 +101,27 @@ let readFloat (reader: Reader) =
     System.BitConverter.Int64BitsToDouble bits
 
 let writeString (writer: Writer) (value: string) =
+    let remaining = writer.Limit - writer.Written.[0]
+    if remaining < 4 || value.Length > (remaining - 4) / 2 then failwith "Wire payload exceeds limit"
     writeInt writer value.Length
-    for c in value do
-        let codeUnit = int c
-        writer.Byte (codeUnit &&& 255)
-        writer.Byte (codeUnit >>> 8)
+    let mutable index = 0
+    while index < value.Length do
+        let cursor = writer.Cursor.[0]
+        let units = min (value.Length - index) ((writer.Buffer.Length - cursor) / 2)
+        if units = 0 then
+            // A code unit can straddle a chunk when the capacity is odd (including one).
+            let codeUnit = int value.[index]
+            writer.Byte (codeUnit &&& 255)
+            writer.Byte (codeUnit >>> 8)
+            index <- index + 1
+        else
+            for i in 0 .. units - 1 do
+                let codeUnit = int value.[index + i]
+                writer.Buffer.[cursor + i * 2] <- byte (codeUnit &&& 255)
+                writer.Buffer.[cursor + i * 2 + 1] <- byte (codeUnit >>> 8)
+            writer.Cursor.[0] <- cursor + units * 2
+            writer.Written.[0] <- writer.Written.[0] + units * 2
+            index <- index + units
 
 let private length (reader: Reader) minimumBytes =
     let count = readInt reader

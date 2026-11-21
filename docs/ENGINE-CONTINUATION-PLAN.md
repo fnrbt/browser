@@ -1959,3 +1959,49 @@ updated builds alternated; all interactive checkpoints matched):
 
 Paint is faster in both engines; VM paint remains slower than .NET. This change
 does not address frame serialization or nursery root scanning.
+
+#### Follow-up profiling and browser correctness
+
+- Long interactive run: the previous build completed 60 iterations without GC
+  verification; `38fd8fdaee` lost the VM worker. Verification aborts in both
+  snapshots at collection 2: the catch frame incorrectly traces saved R10, whose
+  raw value is the writer's 65,536-byte buffer capacity. Without verification
+  the new build reads unrelated bytes at heap offset `0x10000` as a RegExp header
+  and reports a false out-of-memory error. This is not heap exhaustion.
+- GC timing on three completed ten-iteration runs of `38fd8fdaee`: 96 minor
+  collections, root-phase p50/p95 214/691 µs, total pause p50/p95 425/5124 µs.
+  The root bucket includes more than the shape-table scan. This does not
+  justify changing root coverage before fixing the catch-frame bug.
+- Isolated startup experiment: Crossgen2 10.0.12 on `App.dll` only, using the
+  same engine snapshots in both arms with framework ReadyToRun enabled.
+  Three alternating pairs matched all interactive checkpoints. VM child
+  spawn-to-first-frame median went from 1550 to 1315 ms; .NET from 1318 to
+  1284 ms. Worker-open JIT count went from 565 to 226 methods; `App.dll` grew
+  from 5.4 to 9.8 MB. No packaging change.
+- Correctness: sim 335/335, chrome 58/58, DOM fixtures 9/13, storage 44/44,
+  baseline JS 440/443 (three IC counts), suspension 850 pass and 41 expected
+  failures. VM lifecycle, replay, and worker recovery passed. DOM bridge
+  surface and network both reproduced a fetch response-body unresolved
+  binding also present before `38fd8fdaee`. VM/.NET frame agreement does not
+  detect layout defects shared by both, or establish JS spec conformance.
+  A repeated named `Proxy` read returned `60:0` (sum:trap calls) here versus
+  `200:20` in Node: the production baseline skipped the getter trap. Prioritize
+  this and the response-body failure on the JS/DOM track; on the renderer track,
+  shrink the shared Lobsters title/tag overlap to a spec-derived geometry test.
+
+The catch frame now derives its saved-register bitmap from live-in values.
+A separate bitmap protects stack homes through the dynamic extent of the try;
+both descriptors are removed on exit. The typed image self-test and the CPS
+runner passed. The 60-iteration interactive run matched all checkpoints both
+normally and with `JS_GC_VERIFY=1 JS_GC_POISON=2`.
+
+The shared `VmWire` writer encodes fixed-width fields and UTF-16 spans directly
+into its buffer. It reuses the existing host bulk-copy primitive. In three
+interleaved pairs, the median VM serialization-window times went from 78 to
+51 µs (relayout), 77 to 61 µs (input), and 89 to 50 µs (timer), with all
+checkpoints matching. These are the VM writer bucket, not transport or paint.
+
+Reprofiled paint with symbols from the new engine image. Of 76 sampled
+instructions in the paint window, 60 mapped to JIT symbols. Glyph position and
+shaping functions recurred, but no individual symbol had more than four
+samples. This does not identify a target for another paint patch.

@@ -130,9 +130,10 @@ let executeQuery (owner: Session) (bytes: byte[]) : QueryResponse =
             offset <- offset + 1
             value
           Remaining = fun () -> bytes.Length - offset }
-    let response = ResizeArray<byte>()
+    use response = new System.IO.MemoryStream()
+    let sink buffer count = response.Write(buffer, 0, count)
+    let mutable writer = Wire.createWriter 1024 System.Int32.MaxValue sink
     let mutable body: ArraySegment<byte> list option = None
-    let writer : Wire.Writer = { Byte = fun value -> response.Add(byte value) }
     let text value = writer.Byte 1; Wire.writeString writer value
     let failure value = writer.Byte 2; Wire.writeString writer value
     let number value = writer.Byte 3; Wire.writeFloat writer value
@@ -368,9 +369,12 @@ let executeQuery (owner: Session) (bytes: byte[]) : QueryResponse =
         | tag -> failwithf "Unknown VM host query tag %d" tag
         if offset <> bytes.Length then failwith "Trailing VM query bytes"
     with ex ->
-        response.Clear()
+        response.SetLength(0L)
+        response.Position <- 0L
+        writer <- Wire.createWriter 1024 System.Int32.MaxValue sink
         body <- None
         failure ex.Message
+    Wire.flushWriter writer
     { Payload = response.ToArray(); Body = body }
 
 let private query (requestChain: int) : int =

@@ -337,10 +337,12 @@ type Document private (initialUrl: string, initialWidth: float, initialHeight: f
     static member private Call(owner: Document, writeRequest: Browser.VmWire.Writer -> unit) =
         let thunk = Document.EnsureEntry()
         Document.Activate owner
-        let bytes = ResizeArray<byte>()
-        let writer: Browser.VmWire.Writer = { Byte = fun value -> bytes.Add(byte value) }
+        use bytes = new System.IO.MemoryStream()
+        let writer = Browser.VmWire.createWriter 4096 System.Int32.MaxValue
+                         (fun buffer count -> bytes.Write(buffer, 0, count))
         writeRequest writer
-        App.EngineAttribution.Child.mark (App.EngineAttribution.Child.VmEntry + (if bytes.Count > 0 then int bytes.[0] else 0))
+        Browser.VmWire.flushWriter writer
+        App.EngineAttribution.Child.mark (App.EngineAttribution.Child.VmEntry + (if bytes.Length > 0L then int (bytes.GetBuffer().[0]) else 0))
         App.EngineVmHost.withSession owner.Session (fun () ->
             Browser.SharedMemory.setEngineInput (bytes.ToArray())
             let chain =

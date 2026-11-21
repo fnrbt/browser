@@ -1,6 +1,8 @@
 /// Requires the build-time engine snapshot; runs through the production buffer boundary.
 module App.Sim.EngineVmTests
 
+open System
+
 let private runInteractions () =
     let check name expected actual =
         if expected <> actual then failwithf "%s: expected %A, got %A" name expected actual
@@ -865,9 +867,11 @@ let runWireTests () =
     let check name expected actual =
         if expected <> actual then failwithf "%s: expected %A, got %A" name expected actual
     let encode write =
-        let bytes = ResizeArray<byte>()
-        let writer: Browser.VmWire.Writer = { Byte = fun value -> bytes.Add(byte value) }
+        use bytes = new System.IO.MemoryStream()
+        let writer = Browser.VmWire.createWriter 256 System.Int32.MaxValue
+                         (fun buffer count -> bytes.Write(buffer, 0, count))
         write writer
+        Browser.VmWire.flushWriter writer
         bytes.ToArray()
     let decode (bytes: byte[]) read =
         let mutable offset = 0
@@ -904,6 +908,102 @@ let runWireTests () =
                 Browser.VmWire.writeFloat w 3.0
                 Browser.VmWire.writeFloat w 4.0)
     try
+        let golden =
+            [| 0xfeuy; 0xffuy; 0xffuy; 0xffuy
+               0x42uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0xf8uy; 0x7fuy
+               0uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0uy; 0x80uy
+               4uy; 0uy; 0uy; 0uy; 0x41uy; 0uy; 0uy; 0xd8uy
+               0uy; 0xdcuy; 0xffuy; 0xdfuy; 1uy |]
+        let nanBits = 0x7ff8000000000042L
+        // Construct the lone surrogate at runtime: compiled string literals can replace it.
+        let goldenText = String [| 'A'; char 0xd800; char 0xdc00; char 0xdfff |]
+        let writeGolden (w: Browser.VmWire.Writer) =
+            Browser.VmWire.writeInt w -2
+            Browser.VmWire.writeFloat w (System.BitConverter.Int64BitsToDouble nanBits)
+            Browser.VmWire.writeFloat w -0.0
+            Browser.VmWire.writeString w goldenText
+            Browser.VmWire.writeBool w true
+        check "golden scalar bytes" golden (encode writeGolden)
+        for capacity in [ 1; 3; 8; 9; 32 ] do
+            let chunks = ResizeArray<byte[]>()
+            let w = Browser.VmWire.createWriter capacity golden.Length
+                        (fun buffer count -> chunks.Add(Array.sub buffer 0 count))
+            writeGolden w
+            Browser.VmWire.flushWriter w
+            Browser.VmWire.flushWriter w
+            check "chunk count" ((golden.Length + capacity - 1) / capacity) chunks.Count
+            check "chunk boundaries" golden (chunks |> Seq.collect id |> Seq.toArray)
+            for i = 0 to chunks.Count - 1 do
+                check "chunk size" (min capacity (golden.Length - i * capacity)) chunks.[i].Length
+        let longBlock = Array.init 77 (fun i -> byte (i * 3))
+        for capacity in [ 1; 3; 8; 9; 32 ] do
+            let chunks = ResizeArray<byte[]>()
+            let w = Browser.VmWire.createWriter capacity 79
+                        (fun buffer count -> chunks.Add(Array.sub buffer 0 count))
+            w.Byte 0xa5
+            Browser.VmWire.writeBytes w longBlock 0 longBlock.Length
+            w.Byte 0x5a
+            Browser.VmWire.flushWriter w
+            check "bulk across chunks" (Array.concat [| [| 0xa5uy |]; longBlock; [| 0x5auy |] |])
+                (chunks |> Seq.collect id |> Seq.toArray)
+            check "bulk chunk count" ((79 + capacity - 1) / capacity) chunks.Count
+        let bounded = Browser.VmWire.createWriter 3 8 (fun _ _ -> ())
+        bounded.Byte 0xa5
+        let rejectedString =
+            try Browser.VmWire.writeString bounded "AB"; false
+            with _ -> true
+        check "UTF-16 guard rejects whole field" true rejectedString
+        check "UTF-16 guard retains byte count" 1 (Browser.VmWire.written bounded)
+        check "UTF-16 guard retains buffered byte" 0xa5uy bounded.Buffer.[0]
+        let fixedChunks = ResizeArray<byte[]>()
+        let fixedWriter =
+            Browser.VmWire.createWriter 3 7 (fun buffer count -> fixedChunks.Add(Array.sub buffer 0 count))
+        Browser.VmWire.writeInt fixedWriter 0x12345678
+        let before = Browser.VmWire.written fixedWriter
+        let rejectedInt =
+            try Browser.VmWire.writeInt fixedWriter 42; false
+            with _ -> true
+        let rejectedFloat =
+            try Browser.VmWire.writeFloat fixedWriter 1.0; false
+            with _ -> true
+        check "fixed-width guards reject with three bytes free" (true, true) (rejectedInt, rejectedFloat)
+        check "fixed-width guards retain byte count" before (Browser.VmWire.written fixedWriter)
+        Browser.VmWire.flushWriter fixedWriter
+        check "fixed-width guards retain bytes" [| 0x78uy; 0x56uy; 0x34uy; 0x12uy |]
+            (fixedChunks |> Seq.collect id |> Seq.toArray)
+        let block = [| 2uy; 3uy; 4uy; 5uy; 6uy |]
+        let bulkChunks = ResizeArray<byte[]>()
+        let bulk = Browser.VmWire.createWriter 4 7 (fun buffer count -> bulkChunks.Add(Array.sub buffer 0 count))
+        bulk.Byte 1
+        Browser.VmWire.writeBytes bulk block 1 4
+        bulk.Byte 7
+        bulk.Byte 8
+        let overflow =
+            try bulk.Byte 9; false
+            with _ -> true
+        check "capacity guard rejects overflow" true overflow
+        check "capacity guard retains byte count" 7 (Browser.VmWire.written bulk)
+        let oversizedField =
+            try Browser.VmWire.writeInt bulk 42; false
+            with _ -> true
+        check "fixed-width guard rejects whole field" true oversizedField
+        let oversizedBlock =
+            try Browser.VmWire.writeBytes bulk block 0 block.Length; false
+            with _ -> true
+        check "bulk guard rejects whole field" true oversizedBlock
+        Browser.VmWire.flushWriter bulk
+        check "bulk chunk sizes" [ 4; 3 ] (bulkChunks |> Seq.map (fun chunk -> chunk.Length) |> Seq.toList)
+        check "bulk bytes" [| 1uy; 3uy; 4uy; 5uy; 6uy; 7uy; 8uy |]
+            (bulkChunks |> Seq.collect id |> Seq.toArray)
+        let decodedBits = decode golden (fun r ->
+            let n = Browser.VmWire.readInt r
+            let nan = Browser.VmWire.readFloat r |> System.BitConverter.DoubleToInt64Bits
+            let negZero = Browser.VmWire.readFloat r |> System.BitConverter.DoubleToInt64Bits
+            let text = Browser.VmWire.readString r
+            let bit = Browser.VmWire.readBool r
+            n, nan, negZero, text, bit)
+        check "golden floats and UTF-16 code units"
+            (-2, nanBits, System.Int64.MinValue, goldenText, true) decodedBits
         rejected "huge top-level list" (encode (fun w -> Browser.VmWire.writeInt w System.Int32.MaxValue))
             (fun r -> Browser.VmWire.readDrawOps r (fun _ -> null))
         rejected "huge glyph ID array" (encode (fun w ->
@@ -947,7 +1047,7 @@ let runWireTests () =
         let encoded = encode (fun w -> Browser.VmWire.writeDrawOps w (fun _ -> 0) original)
         let decoded = decode encoded (fun r -> Browser.VmWire.readDrawOps r (fun _ -> null))
         check "nested Unicode glyph round trip" original decoded
-        printfn "PASS engine-vm wire: bounded lengths and nesting, nested Unicode glyph round trip"
+        printfn "PASS engine-vm wire: golden bytes, chunk boundaries, capacity, bounded lengths and nesting, Unicode glyph round trip"
         true
     with ex ->
         eprintfn "FAIL engine-vm wire: %s" ex.Message

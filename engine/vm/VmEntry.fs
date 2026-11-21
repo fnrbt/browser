@@ -87,22 +87,13 @@ module private DocumentRuntime =
             b
           Reader.Remaining = fun () -> length - position }
 
-    /// A writer into a host buffer builder, and the flush that must run before the builder is
-    /// committed. The bytes collect in a VM array and cross in one host copy per `capacity`
-    /// bytes, not one managed call per byte (a frame's display list is tens of kilobytes).
+    /// Reuse one VM byte block; each flush crosses to the host exactly once.
     let writer builder capacity =
-        let buffer : byte[] = Array.zeroCreate capacity
-        // (closures cannot capture mutable locals)
-        let used : int[] = [| 0 |]
-        let flush () =
-            if used.[0] > 0 then
-                if Native.hostBuilderBytes builder buffer used.[0] = 0 then failwith "VM buffer builder failed"
-                used.[0] <- 0
-        { Writer.Byte = fun b ->
-            if used.[0] = buffer.Length then flush ()
-            buffer.[used.[0]] <- byte b
-            used.[0] <- used.[0] + 1 },
-        flush
+        let output = createWriter capacity System.Int32.MaxValue
+                         (fun buffer count ->
+                             if Native.hostBuilderBytes builder buffer count = 0 then
+                                 failwith "VM buffer builder failed")
+        output, (fun () -> flushWriter output)
 
     let query writeRequest readResponse =
         let builder = Native.hostBuilderBegin ()
@@ -794,7 +785,11 @@ let documentMain (iterations: int) : int64 =
         DocumentRuntime.mark 7
         let mutable builder = Native.hostBuilderBegin ()
         if builder <= 0 then failwith "VM output buffer unavailable"
-        let initialOutput, initialFlush = DocumentRuntime.writer builder 65536
+        let initialOutput, initialFlush =
+            try DocumentRuntime.writer builder 65536
+            with _ ->
+                Native.hostBuilderAbort builder |> ignore
+                reraise ()
         let mutable output = initialOutput
         let mutable flushOutput = initialFlush
         try
@@ -891,11 +886,19 @@ let documentMain (iterations: int) : int64 =
             Native.hostBuilderAbort builder |> ignore
             builder <- Native.hostBuilderBegin ()
             if builder <= 0 then failwith "VM error buffer unavailable"
-            let errorOutput, errorFlush = DocumentRuntime.writer builder 1024
-            output <- errorOutput
-            flushOutput <- errorFlush
-            output.Byte 2
-            Browser.VmWire.writeString output ex.Message
-        flushOutput ()
-        result <- Native.hostBuilderCommit builder
+            try
+                let errorOutput, errorFlush = DocumentRuntime.writer builder 1024
+                output <- errorOutput
+                flushOutput <- errorFlush
+                output.Byte 2
+                Browser.VmWire.writeString output ex.Message
+            with _ ->
+                Native.hostBuilderAbort builder |> ignore
+                reraise ()
+        try
+            flushOutput ()
+            result <- Native.hostBuilderCommit builder
+        with _ ->
+            Native.hostBuilderAbort builder |> ignore
+            reraise ()
     int64 result

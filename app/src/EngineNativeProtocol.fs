@@ -66,18 +66,15 @@ let finish (r: Wire.Reader) =
     if r.Remaining() <> 0 then failwith "Trailing native message bytes"
 
 let writer () =
-    let bytes = ResizeArray<byte>()
-    let w : Wire.Writer = {
-        Byte = fun value ->
-            if value < 0 || value > 255 || bytes.Count >= MaxPayload then failwith "Native payload exceeds 16 MiB"
-            bytes.Add(byte value)
-    }
-    w, (fun () -> bytes.ToArray())
+    let bytes = new System.IO.MemoryStream()
+    let w = Wire.createWriter 4096 MaxPayload
+                (fun buffer count -> bytes.Write(buffer, 0, count))
+    w, (fun () -> Wire.flushWriter w; bytes.ToArray())
 
 let writeBytes (w: Wire.Writer) (bytes: byte[]) =
     if isNull bytes || bytes.Length > MaxPayload - 4 then failwith "Native byte field exceeds 16 MiB"
     Wire.writeInt w bytes.Length
-    for b in bytes do w.Byte (int b)
+    Wire.writeBytes w bytes 0 bytes.Length
 
 let readBytes (r: Wire.Reader) =
     let length = Wire.readInt r
@@ -90,7 +87,7 @@ let writeSegments (w: Wire.Writer) (segments: ArraySegment<byte> list) =
     for segment in segments do
         if isNull segment.Array && segment.Count <> 0 then failwith "Invalid native segment"
         Wire.writeInt w segment.Count
-        for i = 0 to segment.Count - 1 do w.Byte (int segment.Array.[segment.Offset + i])
+        if segment.Count > 0 then Wire.writeBytes w segment.Array segment.Offset segment.Count
 
 let readSegments (r: Wire.Reader) =
     let count = Wire.readInt r

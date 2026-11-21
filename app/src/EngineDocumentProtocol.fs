@@ -4,23 +4,17 @@ open System
 open System.IO
 module W = Browser.VmWire
 
-// The byte-array fields (an operation's result, a frame inside it) are most of what a call
-// carries. A reader or writer made here is registered with its buffer, so readBytes and writeBytes
-// copy the block instead of going a byte at a time through the closure; a reader or writer from
-// elsewhere still works byte by byte.
+// A reader made here carries its byte cursor for bulk byte-array fields.
 type private Cursor(bytes: byte[]) =
     member val Position = 0 with get, set
     member _.Bytes = bytes
 let private readCursors = System.Runtime.CompilerServices.ConditionalWeakTable<W.Reader, Cursor>()
-let private writeBuffers = System.Runtime.CompilerServices.ConditionalWeakTable<W.Writer, ResizeArray<byte>>()
-
 let encode (f: W.Writer -> unit) =
-    let bytes = ResizeArray<byte>()
-    let w: W.Writer = { Byte = fun b ->
-        if bytes.Count >= App.EngineProcessTransport.MaxPayloadBytes then invalidOp "Document payload exceeds transport limit"
-        bytes.Add(byte b) }
-    writeBuffers.Add(w, bytes)
+    use bytes = new MemoryStream()
+    let w = W.createWriter 4096 App.EngineProcessTransport.MaxPayloadBytes
+                (fun buffer count -> bytes.Write(buffer, 0, count))
     f w
+    W.flushWriter w
     bytes.ToArray()
 
 let decode (bytes: byte[]) (f: W.Reader -> 'T) =
@@ -44,12 +38,7 @@ let readInt64 (r: W.Reader) =
     value
 let writeBytes (w: W.Writer) (bytes: byte[]) =
     W.writeInt w bytes.Length
-    match writeBuffers.TryGetValue w with
-    | true, buffer ->
-        if buffer.Count + bytes.Length > App.EngineProcessTransport.MaxPayloadBytes then
-            invalidOp "Document payload exceeds transport limit"
-        buffer.AddRange bytes
-    | _ -> for b in bytes do w.Byte (int b)
+    W.writeBytes w bytes 0 bytes.Length
 let readBytes (r: W.Reader) =
     let count = W.readInt r
     if count < 0 || count > r.Remaining() then raise (InvalidDataException("Invalid document byte length"))
