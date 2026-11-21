@@ -234,8 +234,8 @@ let private testWhileHelpersRequireExplicitConditionSemantics () =
             | C.ERuntimeCall(_, args)
             | C.EJsCall(_, args)
             | C.EJsClosureCall(_, args)
-            | C.EInternalClosureCall(_, args)
-            | C.EPlainClosureCall(_, args) ->
+            | C.EInternalClosureCall(_, args, _)
+            | C.EPlainClosureCall(_, args, _) ->
                 List.exists exprContains args
             | C.ESemanticBuiltin(_, args)
             | C.EJsNewArray args ->
@@ -499,7 +499,7 @@ let private testSemanticDomainClassifierKeepsLanguageBoundariesVisible () =
          && Js.IR.BuiltinMetadata.resultRootKind "heap_ref_from_abs_ptr" = Js.IR.BuiltinMetadata.ResultIsRoot
          && Js.IR.BuiltinMetadata.resultRootKind "arr_len_smi" = Js.IR.BuiltinMetadata.ResultIsNonRoot
          && Js.IR.BuiltinMetadata.resultRootKind "fsharp_resize_array_len_smi" = Js.IR.BuiltinMetadata.ResultIsNonRoot
-         && Js.IR.BuiltinMetadata.resultRootKind "fsharp_resize_array_get_index" = Js.IR.BuiltinMetadata.ResultRootUnknown
+         && Js.IR.BuiltinMetadata.resultRootKind "fsharp_resize_array_get_index" = Js.IR.BuiltinMetadata.ResultIsRoot
          && Js.IR.BuiltinMetadata.resultRootKind "dom_thin_query_selector" = Js.IR.BuiltinMetadata.ResultIsNonRoot
          && Js.IR.BuiltinMetadata.resultRootKind "dom_weak_get" = Js.IR.BuiltinMetadata.ResultIsRoot
          && Js.IR.BuiltinMetadata.resultRootKind "dom_node_id" = Js.IR.BuiltinMetadata.ResultRootUnknown
@@ -890,8 +890,8 @@ let rec private coreTermHasSemanticBuiltin domain name term =
         | C.ERuntimeCall(func, args)
         | C.EJsCall(func, args)
         | C.EJsClosureCall(func, args)
-        | C.EInternalClosureCall(func, args)
-        | C.EPlainClosureCall(func, args) ->
+        | C.EInternalClosureCall(func, args, _)
+        | C.EPlainClosureCall(func, args, _) ->
             exprHas func || List.exists exprHas args
         | C.ELoad(_, _, ptr)
         | C.EAllocBox ptr
@@ -942,8 +942,8 @@ let rec private coreTermHasIntrinsic intrinsic term =
         | C.ERuntimeCall(func, args)
         | C.EJsCall(func, args)
         | C.EJsClosureCall(func, args)
-        | C.EInternalClosureCall(func, args)
-        | C.EPlainClosureCall(func, args) ->
+        | C.EInternalClosureCall(func, args, _)
+        | C.EPlainClosureCall(func, args, _) ->
             exprHas func || List.exists exprHas args
         | C.ELoad(_, _, ptr)
         | C.EICGet(ptr, _, _)
@@ -998,8 +998,8 @@ let rec private coreTermHasPrim prim term =
         | C.ERuntimeCall(func, args)
         | C.EJsCall(func, args)
         | C.EJsClosureCall(func, args)
-        | C.EInternalClosureCall(func, args)
-        | C.EPlainClosureCall(func, args) ->
+        | C.EInternalClosureCall(func, args, _)
+        | C.EPlainClosureCall(func, args, _) ->
             exprHas func || List.exists exprHas args
         | C.ELoad(_, _, ptr)
         | C.EICGet(ptr, _, _)
@@ -1054,8 +1054,8 @@ let rec private coreTermHasLegacyBuiltin name term =
         | C.ERuntimeCall(func, args)
         | C.EJsCall(func, args)
         | C.EJsClosureCall(func, args)
-        | C.EInternalClosureCall(func, args)
-        | C.EPlainClosureCall(func, args) ->
+        | C.EInternalClosureCall(func, args, _)
+        | C.EPlainClosureCall(func, args, _) ->
             exprHas func || List.exists exprHas args
         | C.ELoad(_, _, ptr)
         | C.EAllocBox ptr
@@ -1300,8 +1300,8 @@ let rec private coreTermHasDirectJsCall func term =
         | C.ERuntimeCall(f, args)
         | C.EJsCall(f, args)
         | C.EJsClosureCall(f, args)
-        | C.EInternalClosureCall(f, args)
-        | C.EPlainClosureCall(f, args) ->
+        | C.EInternalClosureCall(f, args, _)
+        | C.EPlainClosureCall(f, args, _) ->
             exprHas f || List.exists exprHas args
         | C.ELoad(_, _, ptr)
         | C.EAllocBox ptr
@@ -1353,8 +1353,8 @@ let rec private coreTermHasDirectCoreCall func term =
         | C.ERuntimeCall(f, args)
         | C.EJsCall(f, args)
         | C.EJsClosureCall(f, args)
-        | C.EInternalClosureCall(f, args)
-        | C.EPlainClosureCall(f, args) ->
+        | C.EInternalClosureCall(f, args, _)
+        | C.EPlainClosureCall(f, args, _) ->
             exprHas f || List.exists exprHas args
         | C.ELoad(_, _, ptr)
         | C.EAllocBox ptr
@@ -1404,8 +1404,8 @@ let rec private coreTermHasAnyJsCall term =
         | C.ECall(f, args)
         | C.ERuntimeCall(f, args)
         | C.EJsClosureCall(f, args)
-        | C.EInternalClosureCall(f, args)
-        | C.EPlainClosureCall(f, args) ->
+        | C.EInternalClosureCall(f, args, _)
+        | C.EPlainClosureCall(f, args, _) ->
             exprHas f || List.exists exprHas args
         | C.ELoad(_, _, ptr)
         | C.EAllocBox ptr
@@ -1456,7 +1456,7 @@ let rec private coreTermHasClosureCall term =
         | C.ERuntimeCall(f, args)
         | C.EJsCall(f, args)
         | C.EJsClosureCall(f, args)
-        | C.EPlainClosureCall(f, args) ->
+        | C.EPlainClosureCall(f, args, _) ->
             exprHas f || List.exists exprHas args
         | C.ELoad(_, _, ptr)
         | C.EAllocBox ptr
@@ -1506,8 +1506,8 @@ let rec private coreTermHasRuntimeCall term =
         | C.ECall(f, args)
         | C.EJsCall(f, args)
         | C.EJsClosureCall(f, args)
-        | C.EInternalClosureCall(f, args)
-        | C.EPlainClosureCall(f, args) ->
+        | C.EInternalClosureCall(f, args, _)
+        | C.EPlainClosureCall(f, args, _) ->
             exprHas f || List.exists exprHas args
         | C.ELoad(_, _, ptr)
         | C.EAllocBox ptr
@@ -1557,8 +1557,8 @@ let rec private coreTermHasJsClosureCall term =
         | C.ECall(f, args)
         | C.ERuntimeCall(f, args)
         | C.EJsCall(f, args)
-        | C.EInternalClosureCall(f, args)
-        | C.EPlainClosureCall(f, args) ->
+        | C.EInternalClosureCall(f, args, _)
+        | C.EPlainClosureCall(f, args, _) ->
             exprHas f || List.exists exprHas args
         | C.ELoad(_, _, ptr)
         | C.EAllocBox ptr
@@ -1609,7 +1609,7 @@ let rec private coreTermHasFSharpClosureCall term =
         | C.ERuntimeCall(f, args)
         | C.EJsCall(f, args)
         | C.EJsClosureCall(f, args)
-        | C.EInternalClosureCall(f, args) ->
+        | C.EInternalClosureCall(f, args, _) ->
             exprHas f || List.exists exprHas args
         | C.ELoad(_, _, ptr)
         | C.EAllocBox ptr

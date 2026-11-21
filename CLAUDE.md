@@ -164,9 +164,14 @@ Work status, open branches and the queue of known bugs: `docs/STATUS.md`.
     identifier a JS value; the FCS front-end states binders, parameters and function names from their value shapes.
     Every pass that renames an identifier keeps it (`Ident.renamed`); a temporary a pass introduces is a renaming of
     the binder it stands for (Linearity's call results rename the continuation's parameter, CoreToCFG's temporaries
-    the assigned variable, the callee or the closure's function, the inline-dispatch return value the function's
-    name) or states what it computes (HLToCore's thrown value Value, CoreToCFG's discarded results Int: nothing reads
-    them, LowerToLowIR's closure-table and coercion temporaries); ClosureConvert's closures and boxes are Ref. A register
+    the assigned variable or the callee, the inline-dispatch return value the function's name) or states what it
+    computes (a closure call's temporary the kind its node carries: ClosureConvert, turning a call of a known local
+    function into a call of its closure, puts the function's result kind on `EInternalClosureCall` /
+    `EPlainClosureCall`, so a tail call stays one; a call of a function value no definition names states its result
+    at the call site: FCS `closureValueCall`, QuoteLang `stateCallResult`; HLToCore's thrown value Value, CoreToCFG's
+    discarded results Int: nothing reads them, LowerToLowIR's closure-table and coercion temporaries); ClosureConvert's
+    closures and boxes are Ref. A box's one 32-bit slot is traced as a JS value: boxing a variable stated Int /
+    RawAddr / Float that the pack does not tag (the F# pack tags raw floats) is a compile-time error. A register
     no one states a kind for is a compile-time error (`LowerToLowIR.unstated`, `LowIR.primResult`). An alias whose
     binder is stated a kind its source register does not have gets a register of its own (LowerToLowIR).
     `JS_GC_KIND_CHECK=1` (2: with definitions) or `JS_GC_VERIFY` verifies every function's kinds (one kind per

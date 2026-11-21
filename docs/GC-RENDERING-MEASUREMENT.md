@@ -645,12 +645,24 @@ What states the kinds that were left to the inference:
   heap references; opaque host handles integers.
 - The HL tier (JsIRToHL) states every identifier a JS value and binds builtin results.
 - The FCS front-end states binders, parameters and function names from their value shapes.
-- Passes: Linearity's call-result temporaries rename the continuation's parameter; CoreToCFG's call temporaries
-  rename the called function's name when the program says which function is called (by name, a closure of it,
-  a variable or box holding one, or an environment slot capturing one: `collectFunctionBindings`), assignment
-  temporaries the assigned variable, discarded results are Int (nothing reads them), the inline-dispatch return
-  value renames the function; CpsEmit's escaping-continuation call result renames the function; HLToCore's
-  thrown value is Value.
+- Passes: ClosureConvert, which turns a call of a known local function into a call of its closure, puts the
+  function's result kind (its definition's name) on the closure-call node (`EInternalClosureCall` /
+  `EPlainClosureCall` carry `result: ValueKind voption`; `callResult`): the call stays where it is, a tail call
+  stays one, and no later pass has to recover the callee. CoreToCFG's call temporaries rename the called
+  function's name (a call by name) or state the node's result kind (a closure call); assignment temporaries
+  rename the assigned variable, discarded results are Int (nothing reads them), the inline-dispatch return value
+  renames the function. Linearity's call-result temporaries rename the continuation's parameter; CpsEmit's
+  escaping-continuation call result renames the function; HLToCore's thrown value is Value. A call of a function
+  VALUE whose target no definition names states its result at the call site (FCS `closureValueCall`, QuoteLang
+  `stateCallResult`). (The first version followed callees through closures, boxes, environment slots and lifted
+  bodies in CoreToCFG, `collectFunctionBindings`, and closure variables in LowerToLowIR, `ClosureFunctions`; it
+  missed calls through a box loaded from an environment slot, which ClosureConvert makes for captured sibling
+  closures: 15 FCS sweep rows and the engine snapshot were refused. Both are deleted.)
+- A box (ClosureConvert, for a variable an escaping closure assigns) has one 32-bit slot that the collector traces
+  as a JS value. A variable stated Int / RawAddr / Float that a pack does not tag (the F# pack tags raw floats) is
+  a compile-time error when it is boxed (`wrapBoxInit`): its bits would be truncated, and a multiple of 8 would be
+  traced as a reference. The one case in the runtime, the count in `chainToTextAndRelease`
+  (BrowserNetworkRuntime.fs, twice), is now a tagged value.
 
 Checks that replace the inference: `JS_GC_KIND_CHECK` / `JS_GC_VERIFY` report a register stated Int / RawAddr /
 Float that is live across a safepoint and used as a reference (heap load / store operand, `x + heapBase`, a
