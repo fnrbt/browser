@@ -7997,6 +7997,66 @@ let private testFetchHostChainDecodeSurfaceOnly () =
         waitForTestReport tab 1260 500
     )
 
+let private testTextDecoderUtf8SurfaceOnly () =
+    test "DOM bridge TextDecoder handles UTF-8 byte views and streaming errors" (fun () ->
+        resetBrowserTestReports()
+        let html = """<html><body><script>
+        try {
+          function throwsNamed(fn, name) {
+            try { fn(); return false; } catch (e) { return e && e.name === name; }
+          }
+          var decoder = new TextDecoder('  UtF8  ');
+          var stream = new TextDecoder();
+          var bytes = new Uint8Array([88, 65, 66, 89]);
+          var view = new DataView(bytes.buffer, 1, 2);
+          view.byteOffset = 0;
+          view.byteLength = 4;
+          view.buffer = new Uint8Array([90]).buffer;
+          var bufferOk = decoder.decode(bytes.buffer) === 'XABY';
+          var rangeOk = decoder.decode(bytes.subarray(1, 3)) === 'AB' &&
+            decoder.decode(view) === 'AB';
+          var shapeOk = decoder.encoding === 'utf-8' && decoder.fatal === false &&
+            decoder.ignoreBOM === false && decoder.decode() === '' &&
+            new TextDecoder('unicode-1-1-utf-8', { ignoreBOM: true }).decode(new Uint8Array([239, 187, 191])).charCodeAt(0) === 65279 &&
+            new TextDecoder('unicode11utf8').encoding === 'utf-8' &&
+            new TextDecoder('unicode20utf8').encoding === 'utf-8' &&
+            new TextDecoder('x-unicode20utf8').encoding === 'utf-8' &&
+            new TextDecoder(undefined, null).decode(bytes.subarray(1, 3), null) === 'AB';
+          var split = [stream.decode(new Uint8Array([239]), { stream: true }),
+            stream.decode(new Uint8Array([187, 191, 240, 159]), { stream: true }),
+            stream.decode(new Uint8Array([146, 169]), { stream: true }),
+            stream.decode(new Uint8Array([226])),
+            stream.decode(new Uint8Array([239, 187, 191, 65]))];
+          var streamOk = split[0] === '' && split[1] === '' &&
+            split[2] === String.fromCharCode(55357, 56489) &&
+            split[3] === String.fromCharCode(65533) && split[4] === 'A';
+          var malformedOk =
+            decoder.decode(new Uint8Array([224, 128, 65])) === '\uFFFD\uFFFDA' &&
+            decoder.decode(new Uint8Array([237, 160, 128])) === '\uFFFD\uFFFD\uFFFD' &&
+            decoder.decode(new Uint8Array([226, 130, 65])) === '\uFFFDA';
+          var fatal = new TextDecoder('UTF-8', { fatal: true });
+          var errorsOk = fatal.fatal === true &&
+            throwsNamed(function() { fatal.decode(new Uint8Array([226])); }, 'TypeError') &&
+            throwsNamed(function() { fatal.decode(new Uint8Array([224, 128])); }, 'TypeError') &&
+            throwsNamed(function() { decoder.decode(null); }, 'TypeError') &&
+            throwsNamed(function() { decoder.decode({ buffer: bytes.buffer, byteOffset: 1, byteLength: 2 }); }, 'TypeError') &&
+            throwsNamed(function() { TextDecoder.prototype.decode.call({}, bytes); }, 'TypeError') &&
+            throwsNamed(function() { TextDecoder(); }, 'TypeError') &&
+            throwsNamed(function() { new TextDecoder('utf-8', 42); }, 'TypeError') &&
+            throwsNamed(function() { decoder.decode(bytes, 'stream'); }, 'TypeError') &&
+            throwsNamed(function() { new TextDecoder('latin-1'); }, 'RangeError');
+          __browserTestReport(1261, bufferOk && rangeOk && shapeOk && streamOk && malformedOk && errorsOk,
+            'buffer=' + bufferOk + ' range=' + rangeOk + ' shape=' + shapeOk +
+            ' stream=' + streamOk + ' malformed=' + malformedOk + ' errors=' + errorsOk);
+        } catch (e) {
+          __browserTestReport(1261, false, 'error=' + (e && e.name) + ':' + (e && e.message));
+        }
+        </script></body></html>"""
+        let state = TestHelpers.createTestBrowserWithUrl 400 300 "https://example.test/text-decoder" html
+        let tab = TestHelpers.getActiveTab state
+        waitForTestReport tab 1261 80
+    )
+
 let private testFetchHostBackedUint8ArraySurfaceOnly () =
     test "DOM bridge fetch stream chunks stay host-backed until indexed mutation" (fun () ->
         resetBrowserTestReports()
@@ -10540,6 +10600,7 @@ let runCallbackSurfaceOnly (name: string) =
         | "fetch-lazy-body" -> testFetchLazyBodySurfaceOnly()
         | "fetch-await-player" -> testFetchAwaitPlayerBodySurfaceOnly()
         | "fetch-host-chain-decode" -> testFetchHostChainDecodeSurfaceOnly()
+        | "text-decoder" -> testTextDecoderUtf8SurfaceOnly()
         | "fetch-host-backed-uint8array" -> testFetchHostBackedUint8ArraySurfaceOnly()
         | "fetch-host-backed-dataview-reads" -> testFetchHostBackedDataViewReadsSurfaceOnly()
         | "fetch-host-backed-copy-on-write" -> testFetchHostBackedCopyOnWriteSurfaceOnly()
@@ -10634,6 +10695,7 @@ let runNetworkRequestResponseSurfaceOnly () =
     testFetchRelativeUrlResolutionSurfaceOnly()
     testFetchRequestInternalSlotsSurface()
     testFetchHostChainDecodeSurfaceOnly()
+    testTextDecoderUtf8SurfaceOnly()
     testFetchCompletionMicrotasksBeforeTimersSurfaceOnly()
     testParserReadyFetchBeforeLifecycleSurfaceOnly()
     testTimerLoopYieldsToReadyFetchSurfaceOnly()

@@ -2073,3 +2073,39 @@ dataset property and membership forwarding, and read-only computed style.
 The managed created-elements surface probe reports identical output before
 and after the migration: dataset round-trips, but unrelated assertions in
 the same probe still fail.
+
+The fetch host-chain fixture's unresolved binding was `TextDecoder`, not a
+response-body failure: indexed reads, `Response.text()` and clone JSON already
+worked. The shared browser installer now provides UTF-8 `TextDecoder`, including
+sliced byte views, streaming, BOM handling and fatal decoding. Direct
+ArrayBuffer and DataView ranges don't use page-visible metadata; typed-array
+ranges still use the runtime's existing public metadata. Other encodings are
+not implemented. All 19 network cases passed normally and at GC stress 4096
+with verification and poisoning, including the existing host-chain test and
+the new decoder edge case.
+The rebuilt typed snapshot matched its .NET oracle and passed the VM lifecycle.
+
+A temporary typed-engine probe counted executed `VmDocument.layout` passes
+separately from root reuse. With the PNG body gated after headers, all four
+unchanged ticks ran layout and none of the four pumps did, in each order.
+On completion, a pump ran layout for `getBoundingClientRect()` inside the
+load listener, then the first ready frame ran layout again. After settling,
+all four unchanged ticks reused the root in each order. Thus a completion
+can matter before the next frame; skipping pending-resource invalidation must
+preserve the listener's geometry as well as the first ready frame.
+
+Live stylesheet GETs use synchronous native query 2: holding the response
+body held document open instead of producing pending frames. Replay serves
+that query immediately from its recording. To exercise the engine's separate
+`PendingStyles` branch, the probe returned `"loading"` from native query 2
+for the gated URL, then delivered CSS through the normal response path.
+In each order the four held ticks ran four layout passes; pumps ran none.
+The first tick after release ran layout and painted the expected rectangle.
+With pump first, the pump consumed CSS before the tick; with tick first,
+the tick painted immediately but readiness was published on the next pump.
+Four stable ticks then reused the root in each order.
+
+Next change: separate image readiness from layout invalidation. Keep the
+completion edge visible even if the script checkpoint consumes it, and
+preserve `load`-listener geometry. Measure CSS request blocking separately
+from the engine's synthetic pending-sheet branch.

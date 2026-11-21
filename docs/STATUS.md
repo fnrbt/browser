@@ -333,6 +333,10 @@ wherever they differ. The collector measurement, FCS text throughput and the FCS
 
 ## Queue (known bugs and next work, roughly by priority)
 
+   - Held PNG: four unchanged ticks ran four actual layout passes, in both Pump/Tick orders; settled ticks reused layout.
+     On completion, Pump ran layout inside the load listener before the first ready frame. Preserve that edge while
+     removing pending-only invalidation. A real stylesheet fetch blocks document open; only injected `"loading"`
+     tests the independent pending-CSS branch (four held ticks ran four passes in both orders).
 0. Finish the branches in the handoff table above. After stress-2048: the heap-layout audit and unification
    (docs/HEAP-LAYOUTS.md, one layout per purpose), which also lifts the 65,534-element array limit the VM engine hits on
    docs.python.org. Engine-in-VM continues per docs/ARCHITECTURE-BOUNDARY.md (agreed: script-free pages first; cutover
@@ -355,7 +359,6 @@ wherever they differ. The collector measurement, FCS text throughput and the FCS
 3. Cleanup: the remaining items in docs/ENV-FLAGS.md Status. (`__forceMinorGC` is no longer matched by name: it is
    the global function `force_minor_gc` of the runtime bootstrap, js/Compile/Compile.fs `initializeGC`.)
 4. Correctness, found and not fixed:
-   - baseline: DOM bridge fetch response-body unresolved binding.
    - HL: arithmetic on an object calls `toString` but never `valueOf`; `-"1.25"` gives `-1` (`js_mul_slow` parses
      integers only); a getter read in a top-level loop gives `undefined`;
      `keyword-named-methods-and-properties` (an accessor named `get`) is an HL xfail.
