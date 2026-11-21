@@ -2052,3 +2052,13 @@ the exact numeric value before unpacking. The compiled lifecycle test checks
 pending state, one GET, one image and window load, and 100×60 natural and layout
 dimensions inside the listener, with both frame/checkpoint orders. Pending
 resource relayout is unchanged.
+
+The production JavaScript `Proxy` constructor now creates a distinct wrapper
+instead of returning the target. Named and computed reads bypass ordinary
+inline-cache lookup for proxies and look up the current `get` trap on each
+read. A missing trap forwards to the target with the original receiver.
+Constructor-only dispatch and transparent defaults cover the behavior the old
+placeholder supplied, including calls, writes, enumeration and reflection.
+Node comparison probes match for warm sites, handler mutation, nested and symbol
+reads, callable targets and reflection, both normally and with forced collection.
+This is not complete coverage of every Proxy internal method or trap.

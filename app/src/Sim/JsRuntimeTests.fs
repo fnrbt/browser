@@ -2563,9 +2563,47 @@ let runAll () =
         "var proto = { inherited: 11 }; Object.defineProperty(proto, 'hidden', { value: 13, enumerable: false }); var child = Object.create(proto, { own: { value: 7, enumerable: true } }); var direct = forInKeysIter(child).join(','); var loop = ''; for (var k in child) { loop = loop + k + ':' + child[k] + ';'; } direct + '|' + loop"
         "own,inherited|own:7;inherited:11;"
 
-    testStrictBaselineV4 "strict v4 Proxy placeholder stays jit-owned"
-        "var target = { a: 1 }; var proxy = new Proxy(target, {}); (proxy === target) + ':' + proxy.a"
-        "true:1"
+    testStrictBaselineV4 "strict v4 Proxy get trap observes receiver at one warmed site"
+        "var calls = 0, good = true; var target = {x:3}; var handler = {get:function(o,k,r){calls++;good=good&&this===handler&&o===target&&k==='x'&&r===p;return o[k]+(r===p?7:40)}}; var p = new Proxy(target,handler); var plain={x:2}; var otherCalls=0; var other=new Proxy({x:5},{get:function(o,k,r){otherCalls++;return o[k]+1}}); function read(o){return o.x} var sum=read(plain); for(var i=0;i<20;i++)sum+=read(p); sum+=read(other); sum+=read(plain); [p!==target,sum,calls,otherCalls,good].join(':')"
+        "true:210:20:1:true"
+
+    testStrictBaselineV4 "strict v4 Proxy get is dynamic and target fallback preserves receiver"
+        "var target={x:3}, calls=0, handler={get:function(o,k,r){calls++;return this===handler&&r===p?o[k]+7:0}}, p=new Proxy(target,handler); function read(o){return o.x} var a=read(p); handler.get=function(o,k,r){calls++;return o[k]+9}; var b=read(p); delete handler.get; var c=read(p); var proto={}; Object.defineProperty(proto,'y',{get:function(){return this===q?17:-1}}); var child=Object.create(proto); var q=new Proxy(child,{}); [a,b,c,calls,q.y,Reflect.get(p,'x')].join(':')"
+        "10:12:3:2:17:3"
+
+    testStrictBaselineV4 "strict v4 Proxy method read retains this after collection"
+        "var calls=0, target={m:function(){return this===p?11:-1}}, p=new Proxy(target,{get:function(o,k,r){calls++;return o[k]}}); function invoke(o){return o.m()} var result=0; for(var i=0;i<8;i++){result+=invoke(p); __forceMinorGC()} [result,calls].join(':')"
+        "88:8"
+    testStrictBaselineV4 "strict v4 Proxy computed and Reflect gets repeat effects"
+        "var count=0, handler={get:function(o,k,r){count++;return this===handler&&r===p&&k==='x'?o[k]+7:-1}}, p=new Proxy({x:3},handler); function read(o,k){return o[k]} var sum=0; for(var i=0;i<5;i++)sum+=read(p,'x'); sum+=Reflect.get(p,'x'); [sum,count].join(':')"
+        "60:6"
+    testStrictBaselineV4 "strict v4 Proxy rejects non-callable get trap"
+        "var p=new Proxy({x:1},{get:42}); var threw=false; try{p.x}catch(e){threw=e instanceof TypeError} threw"
+        "true"
+    testStrictBaselineV4 "strict v4 Proxy get invariant and constructor object arguments"
+        "var t={}; Object.defineProperty(t,'x',{value:3,writable:false,configurable:false}); var good=new Proxy(t,{get:function(){return 3}}), bad=new Proxy(t,{get:function(){return 4}}), invariant=false, args=false; try{bad.x}catch(e){invariant=e instanceof TypeError} try{new Proxy(3,{})}catch(e){args=e instanceof TypeError} [good.x,invariant,args].join(':')"
+        "3:true:true"
+
+    testStrictBaselineV4 "strict v4 Proxy requires construction through generic dispatch"
+        "var direct=false, viaCall=false; try{Proxy({x:1},{})}catch(e){direct=e instanceof TypeError} try{Proxy.call(null,{x:2},{})}catch(e){viaCall=e instanceof TypeError} var p=new Proxy({x:3},{}), q=Reflect.construct(Proxy,[{x:4},{}]); [direct,viaCall,p.x,q.x].join(':')"
+        "true:true:3:4"
+
+    testStrictBaselineV4 "strict v4 nested Proxy transparent symbol read and write"
+        "var sym=Symbol('key'), target={x:3}; target[sym]=8; var p=new Proxy(target,{}), outer=new Proxy(p,{}); outer.x=12; [outer[sym],outer.x,target.x,outer!==p,p!==target].join(':')"
+        "8:12:12:true:true"
+
+    testStrictBaselineV4 "strict v4 Proxy reflection defaults operate on target"
+        "var target={x:1}, p=new Proxy(target,{}), outer=new Proxy(p,{}); var descriptor=Object.getOwnPropertyDescriptor(outer,'x'); var ret=Object.defineProperty(outer,'y',{value:4,configurable:true}); var before=Object.isExtensible(outer); var prevented=Reflect.preventExtensions(outer); [descriptor.value,Object.prototype.hasOwnProperty.call(outer,'x'),ret===outer,target.y,JSON.stringify(outer),before,prevented,Object.isExtensible(target)].join('|')"
+        "1|true|true|4|{\"x\":1}|true|true|false"
+
+    testStrictBaselineV4 "strict v4 Proxy enumeration reads through get trap"
+        "var p=new Proxy({x:1},{get:function(target,key){return key==='x'?9:target[key]}}); [JSON.stringify(p),Object.values(p)[0],Object.entries(p)[0][1]].join('|')"
+        "{\"x\":9}|9|9"
+
+    testStrictBaselineV4 "strict v4 Proxy ownKeys rejects missing frozen target keys"
+        "var target=Object.freeze({a:1}), p=new Proxy(target,{ownKeys:function(){return []}}); var threw=false; try{Reflect.ownKeys(p)}catch(e){threw=e instanceof TypeError} threw"
+        "true"
+
 
     testStrictBaselineV4 "strict v4 Object.defineProperties stays jit-owned"
         "var proto = { p: 3 }; var o = Object.create(proto); var target = {}; Object.setPrototypeOf(target, proto); var ret = Object.defineProperties(o, { x: { value: 7, enumerable: true }, y: { value: 9, enumerable: false } }); var dx = Object.getOwnPropertyDescriptor(o, 'x'); var dy = Object.getOwnPropertyDescriptor(o, 'y'); var r = []; r.push(ret === o); r.push(o.p); r.push(target.p); r.push(o.x); r.push(Object.keys(o).join(',')); r.push(dx.enumerable); r.push(dy.enumerable); r.join(':')"
