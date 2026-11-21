@@ -11,6 +11,9 @@ module HL = Js.IR.HighLang
 let private intLit n = HL.Lit(HL.LInt n)
 let private strLit s = HL.Lit(HL.LString s)
 let private ident name = Js.IR.Ident.src name
+/// A binder of a builtin result that is a JS value (a string): its kind is stated here, since
+/// the builtin metadata does not declare one for every runtime method.
+let private jsValueIdent name = Js.IR.Ident.withKind ValueKind.Value (Js.IR.Ident.src name)
 let private smi n = intLit ((n <<< 3) ||| 1L)
 let private builtin (name, args) =
     match HL.builtinSemanticDomain name with
@@ -18,6 +21,15 @@ let private builtin (name, args) =
         failwithf "string builtin test helper '%s' has no semantic-domain classification" name
     | domain ->
         HL.SemanticBuiltin(HL.semanticBuiltinRef domain name, args)
+
+/// A builtin whose result is a JS value and whose metadata declares no result kind
+/// (a runtime method, a string constructor): bound to a binder that states the kind,
+/// since a register no one states a kind for is an error.
+let private valueBuiltinCount = ref 0
+let private valueBuiltin (name, args) =
+    valueBuiltinCount.Value <- valueBuiltinCount.Value + 1
+    let v = jsValueIdent (sprintf "__value%d" valueBuiltinCount.Value)
+    HL.Let([v], builtin(name, args), HL.Var v)
 
 type private RunResult = {
     Result: int64
@@ -123,19 +135,19 @@ let private endsWithLowerLit text (literal: string) =
     builtin("fsharp_string_ends_with_lower_lit", args)
 
 let private splitRemoveEmpty text sep =
-    builtin("method_str_split_remove_empty", [strLit text; strLit sep])
+    valueBuiltin("method_str_split_remove_empty", [strLit text; strLit sep])
 
 let private stringIndexOf textExpr needleExpr start =
-    HL.Op(IShr W64, [builtin("method_str_indexOf", [textExpr; needleExpr; smi start]); intLit 3L])
+    HL.Op(IShr W64, [valueBuiltin("method_str_indexOf", [textExpr; needleExpr; smi start]); intLit 3L])
 
 let private arrLen arrayExpr =
     builtin("arr_len", [arrayExpr])
 
 let private arrGet arrayExpr index =
-    builtin("arr_get_index", [arrayExpr; intLit index])
+    valueBuiltin("arr_get_index", [arrayExpr; intLit index])
 
 let private stringValueEq left right =
-    HL.Op(ICmp(W64, Eq), [builtin("str_eq", [left; right]); intLit 5L])
+    HL.Op(ICmp(W64, Eq), [valueBuiltin("str_eq", [left; right]); intLit 5L])
 
 let private forwardedStringLength value =
     let abs = ident "forwarded_abs"
@@ -220,8 +232,8 @@ let private testUncheckedStringPreservesLiveRegs () =
 
 let private testCaseConversionAfterGc () =
     let input = ident "input"
-    let lower = ident "lower"
-    let upper = ident "upper"
+    let lower = jsValueIdent "lower"
+    let upper = jsValueIdent "upper"
     let lowerExpr =
         HL.Let([input], strLit "HeLLo-WORLD",
             forceNextGc
@@ -264,8 +276,8 @@ let private testDynamicNeedleSurvivesAllocatingStringBuiltin () =
     let start = int64 (input.IndexOf("<script>", System.StringComparison.Ordinal) + "<script>".Length)
     let expected = int64 (input.IndexOf("</script", int start, System.StringComparison.Ordinal))
     let source = ident "source"
-    let needle = ident "needle"
-    let lower = ident "lower"
+    let needle = jsValueIdent "needle"
+    let lower = jsValueIdent "lower"
     let idx = ident "idx"
     let expr =
         HL.Let([source], strLit input,
@@ -281,8 +293,8 @@ let private testDynamicNeedleSurvivesAllocatingStringBuiltin () =
 let private testDynamicNeedleForwardedStringCases () =
     let input = htmlYardstickFixture()
     let source = ident "source"
-    let needle = ident "needle"
-    let lower = ident "lower"
+    let needle = jsValueIdent "needle"
+    let lower = jsValueIdent "lower"
 
     let afterAlloc body =
         HL.Let([source], strLit input,
@@ -539,11 +551,11 @@ let private expectRawValue name expected expr =
     printfn "  [string-builtin] %-24s ok result=%d" name expected
 
 let private testFSharpScalarToStringCases () =
-    expectStringValue "fsharp-int-string-zero" "0" (builtin("fsharp_int64_to_string", [intLit 0L]))
-    expectStringValue "fsharp-int-string-pos" "123456789" (builtin("fsharp_int64_to_string", [intLit 123456789L]))
-    expectStringValue "fsharp-int-string-neg" "-42" (builtin("fsharp_int64_to_string", [intLit -42L]))
-    expectStringValue "fsharp-int-string-min" "-9223372036854775808" (builtin("fsharp_int64_to_string", [intLit System.Int64.MinValue]))
-    expectStringValue "fsharp-char-string" "A" (builtin("fsharp_char_to_string", [intLit 65L]))
+    expectStringValue "fsharp-int-string-zero" "0" (valueBuiltin("fsharp_int64_to_string", [intLit 0L]))
+    expectStringValue "fsharp-int-string-pos" "123456789" (valueBuiltin("fsharp_int64_to_string", [intLit 123456789L]))
+    expectStringValue "fsharp-int-string-neg" "-42" (valueBuiltin("fsharp_int64_to_string", [intLit -42L]))
+    expectStringValue "fsharp-int-string-min" "-9223372036854775808" (valueBuiltin("fsharp_int64_to_string", [intLit System.Int64.MinValue]))
+    expectStringValue "fsharp-char-string" "A" (valueBuiltin("fsharp_char_to_string", [intLit 65L]))
 
 let private testFSharpIntegerParseOkCases () =
     expectRawValue "fsharp-int-parse-max-ok" 1L (builtin("fsharp_int64_parse_ok_raw", [strLit "9223372036854775807"]))
@@ -570,7 +582,7 @@ let private testFSharpScalarToStringAfterGc () =
     let expr =
         HL.Let(
             [s],
-            forceNextGc (builtin("fsharp_int64_to_string", [intLit 987654321L])),
+            forceNextGc (valueBuiltin("fsharp_int64_to_string", [intLit 987654321L])),
             stringValueEq (HL.Var s) (strLit "987654321"))
     let run = runHighLangWithGc name expr
     requireEq name 1L run.Result
@@ -586,11 +598,11 @@ let private testFSharpStringBuilderToStringCases () =
     expectStringValue
         "fsharp-string-builder-mixed"
         "abcd"
-        (builtin("fsharp_string_builder_to_string", [builderExpr]))
+        (valueBuiltin("fsharp_string_builder_to_string", [builderExpr]))
     expectStringValue
         "fsharp-string-builder-empty"
         ""
-        (builtin("fsharp_string_builder_to_string", [HL.JsNewArray []]))
+        (valueBuiltin("fsharp_string_builder_to_string", [HL.JsNewArray []]))
 
 let private testFSharpStringBuilderToStringAfterGc () =
     let name = "fsharp-string-builder-after-gc"
@@ -606,7 +618,7 @@ let private testFSharpStringBuilderToStringAfterGc () =
             forceNextGc
                 (HL.Let(
                     [result],
-                    builtin("fsharp_string_builder_to_string", [HL.Var builder]),
+                    valueBuiltin("fsharp_string_builder_to_string", [HL.Var builder]),
                     stringValueEq (HL.Var result) (strLit "abcd"))))
     let run = runHighLangWithGc name expr
     requireEq name 1L run.Result
