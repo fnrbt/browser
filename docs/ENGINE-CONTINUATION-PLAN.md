@@ -2435,6 +2435,13 @@ instance-owned code and linear memory, checked effective addresses,
 and recoverable traps. Connect the page API to that path; do not
 reconnect the legacy raw-address host or bypass the shared compiler.
 
+The native execution gate now also consumes opaque validated
+modules: bounded straight-line i32 functions, locals, and acyclic
+direct calls. The validator rejects unhandled instructions and
+sections before HighLang lowering and bounds expanded call cost.
+An instance owns its executable mapping and call scratch space;
+neither an address nor an unchecked export index leaves that API.
+
 The pinned jSquash AVIF module declares 256 initial memory pages
 (16 MiB), a 648-entry function table, and 374 data segments. Use it
 as an end-to-end workload once the native path can execute it;
