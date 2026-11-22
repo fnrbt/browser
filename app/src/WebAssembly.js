@@ -92,6 +92,8 @@
             if (low === -2) throw new RuntimeError('Out of bounds WebAssembly memory access');
             if (low === -3) throw new RuntimeError('WebAssembly execution budget exhausted');
             if (low === -4) throw new RuntimeError('WebAssembly unreachable instruction');
+            if (low === -5) throw new RuntimeError('WebAssembly integer division by zero');
+            if (low === -6) throw new RuntimeError('WebAssembly integer overflow');
             if (low < 0) throw new RuntimeError('WebAssembly export failed');
             if (returnsI32) return (command(6, 0, 0) << 16) | low;
         };
@@ -102,6 +104,7 @@
         if (imports !== undefined && (imports === null || (typeof imports !== 'object' && typeof imports !== 'function')))
             throw new TypeError('Expected an imports object');
         var handle = command(2, id, 0);
+        if (handle === -2) throw new RuntimeError('WebAssembly data segment outside linear memory');
         if (handle <= 0) throw new LinkError('Could not create native WebAssembly instance');
         var exports = create(null), functions = create(null), entry = create(null);
         entry.enumerable = true;

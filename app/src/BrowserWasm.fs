@@ -145,6 +145,8 @@ let private command (op: int64) (a: int64) (b: int64) : int64 =
     | WasmTrap Trap.OutOfBounds -> -2L
     | WasmTrap Trap.FuelExhausted -> -3L
     | WasmTrap Trap.Unreachable -> -4L
+    | WasmTrap Trap.DivideByZero -> -5L
+    | WasmTrap Trap.IntegerOverflow -> -6L
     | _ -> -1L
 
 let private callback = DomTernaryDelegate(command)

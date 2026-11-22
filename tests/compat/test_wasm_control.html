@@ -25,6 +25,13 @@
         try { countdown(100010); }
         catch (error) { exhausted = error instanceof WebAssembly.RuntimeError; }
         if (!exhausted || countdown(5) !== 42) throw new Error('loop budget or recovery');
+        var divBytes = new Uint8Array([0,97,115,109,1,0,0,0,1,7,1,96,2,127,127,1,127,3,2,1,0,
+            7,5,1,1,102,0,0,10,9,1,7,0,32,0,32,1,109,11]);
+        var div = new WebAssembly.Instance(new WebAssembly.Module(divBytes)).exports.f;
+        var traps = 0;
+        try { div(2, 0); } catch (e) { if (e instanceof WebAssembly.RuntimeError) traps++; }
+        try { div(-2147483648, -1); } catch (e) { if (e instanceof WebAssembly.RuntimeError) traps++; }
+        if (traps !== 2 || div(-21, 3) !== -7) throw new Error('integer traps or recovery');
         report('WASM CONTROL PASS');
     } catch (error) { report('WASM CONTROL FAIL: ' + error); }
 })();
