@@ -31,7 +31,8 @@ type Realm(serial: int) =
     // only while Invoke is on the stack; nested entries restore the outer call.
     let mutable dispatchImport : int -> int32[] -> int64 = fun _ _ -> invalidOp "No active Wasm import call"
     let import index args = dispatchImport index args
-    let mutable byteBudget = 262144
+    let mutable sourceBudget = 2 * MaxModuleBytes
+    let mutable compilationInputBudget = 262144
     let mutable highResult = 0
     let mutable disposed = false
 
@@ -75,20 +76,22 @@ type Realm(serial: int) =
     member _.Validate(bytes: byte[]) = isValidBinary bytes
 
     member internal _.CanCompile(length: int) =
-        not disposed && modules.Count < moduleLimit && length <= byteBudget
+        not disposed && modules.Count < moduleLimit && length <= sourceBudget
 
     member this.Compile(bytes: byte[]) =
         if not (this.CanCompile bytes.Length) then -1
         else
             match validate bytes with
             | Error _ -> 0
+            | Ok wasm when wasm.CompilationInputBytes > compilationInputBudget -> -1
             | Ok wasm ->
                 let compiled = new CompiledModule(wasm)
                 try modules.Add compiled
                 with _ ->
                     (compiled :> IDisposable).Dispose()
                     reraise()
-                byteBudget <- byteBudget - bytes.Length
+                sourceBudget <- sourceBudget - bytes.Length
+                compilationInputBudget <- compilationInputBudget - wasm.CompilationInputBytes
                 modules.Count
 
     member _.ReserveInstanceMemory(id: int) =
@@ -501,7 +504,7 @@ let private sourceCommand (realm: Realm) compile source =
     | ValueSome(struct (storage, bufferLength)) ->
         let length = ValueOption.defaultValue bufferLength viewLength
         if offset < 0 || length < 0 || offset > bufferLength || length > bufferLength - offset then -2L
-        elif length > (if compile then MaxCompilationBytes else MaxValidationBytes) then 0L
+        elif length > MaxModuleBytes then 0L
         elif compile && not (realm.CanCompile length) then -1L
         else
             let bytes = Array.zeroCreate<byte> length
