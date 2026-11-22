@@ -1061,6 +1061,62 @@ let runReplay () =
             observe "undimensioned replay image settles at intrinsic geometry"
                 [ 100.0, 60.0, 100, 60, true ] images
         finally intrinsicDoc.Dispose()
+        // Hold the native image poll, rather than the replay resource request: images use
+        // the synchronous native query path and ReplayInputs cannot delay that response.
+        let delayedInputs = App.EngineVmInputs.ReplayInputs(0L, [ imageUrl, imageRecording "red-1x.png" ])
+        use delayedBroker = new App.EngineNativeBroker.Session(Some delayedInputs)
+        use delayedClient =
+            new App.EngineNativeClient.Session(fun bytes ->
+                delayedBroker.HandleAsync(bytes, System.Threading.CancellationToken.None).GetAwaiter().GetResult())
+        let mutable released = false
+        let mutable heldPolls = 0
+        let originalServices = delayedClient.Services
+        let delayedServices =
+            { originalServices with
+                Query = fun bytes ->
+                    let r = App.EngineNativeProtocol.reader bytes
+                    if r.Byte() = 7 && Browser.VmWire.readString r = imageUrl && not released then
+                        heldPolls <- heldPolls + 1
+                        [| 12uy |], None
+                    else originalServices.Query bytes }
+        let delayedHtml =
+            """<!doctype html><html><head><style>body{margin:0}</style></head><body>
+            <img src="red.png"><div id="host"></div><div id="hidden" style="display:none"><img src="red.png"></div>
+            <script>
+            var root=document.getElementById('host').attachShadow({mode:'open'});
+            var shadowImage=document.createElement('img');shadowImage.src='red.png';root.appendChild(shadowImage);
+            document.addEventListener('keydown',function(e){
+              if(e.key==='r') document.getElementById('hidden').style.display='block';
+            });
+            </script></body></html>"""
+        let delayedDoc =
+            match App.EngineVm.Document.TryCreate("https://replay.invalid/images/page.html", delayedHtml,
+                                                  400.0, 300.0, 1.0, inputs = delayedInputs,
+                                                  nativeServices = delayedServices) with
+            | Ok doc -> doc
+            | Error reason -> failwithf "Delayed replay document refused: %s" reason
+        let delayedFrame width =
+            App.EngineVm.decodeFrame (delayedDoc.TickBytes(width, 300.0, 1.0, 0.0, 0.0)) delayedBroker.ResolveImage
+        let imageGeometry (painted: App.EngineVm.Frame) =
+            [ for op in painted.Ops do
+                match op with
+                | Browser.DrawOp.DrawImage(_, _, width, height, bitmap)
+                | Browser.DrawOp.DrawImageNearest(_, _, width, height, bitmap) ->
+                    let fb = Browser.ImageHandles.framebufferOf bitmap
+                    let red: Rbt.Renderer.Types.Color = { R = 220uy; G = 40uy; B = 40uy; A = 255uy }
+                    yield width, height, App.Sim.ImageCompare.pixelMatches fb (fb.W / 2) (fb.H / 2) red 0
+                | _ -> () ]
+        try
+            observe "shared delayed image has no painted pixels before delivery" [] (delayedFrame 400.0 |> imageGeometry)
+            observe "shared delayed image was actually held" true (heldPolls > 0)
+            released <- true
+            observe "shared delayed image updates light and shadow intrinsic geometry"
+                [ 100.0, 60.0, true; 100.0, 60.0, true ] (delayedFrame 400.0 |> imageGeometry)
+            delayedDoc.Input(Browser.VmWire.KeyDown("r", false, false)) |> ignore
+            observe "reopened subtree uses delivered image intrinsic geometry"
+                [ 100.0, 60.0, true; 100.0, 60.0, true; 100.0, 60.0, true ]
+                (delayedFrame 200.0 |> imageGeometry)
+        finally delayedDoc.Dispose()
         let rebasedUrl = "https://replay.invalid/other/red.png"
         let rebaseInputs =
             App.EngineVmInputs.ReplayInputs(0L,

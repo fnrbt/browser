@@ -2351,3 +2351,41 @@ the image auto-height branch still used the natural ratio after
 decode (200 × 133.25 instead of 200 × 150). Fix and test separately:
 supporting the declared ratio does not establish that intrinsic
 width is avoidable inside the marquee's flex sizing.
+
+#### Typed VM selective image eviction
+
+During an owned document layout, an unresolved intrinsic-size read
+records the image node and its ancestor IDs under the authored image
+key. The recorded path includes shadow hosts, does not depend on
+the DOM query index, and keeps no node references. It lasts until
+terminal delivery or resource rebase. The VM drops the rendered
+root and removes the affected entries (all cached widths) before
+dispatching resource events or answering geometry reads.
+
+An intrinsic read outside that ownership scope, an iframe document
+completion, or a document that published `display:contents` callbacks
+or injected subgrid tracks still takes the full-clear path. Fonts
+and device scale keep full invalidation. Neither selective eviction
+nor the fallback changes paint-only image delivery.
+
+The typed snapshot self-test matches .NET. VM replay, lifecycle and
+managed simulator (336/336) pass. The replay regression holds a
+shared PNG across light and shadow DOM, then opens a hidden subtree at
+a narrower viewport. A separate full-clear comparison exercises a
+flex item's constrained width: the image changes from 120 × 150 to
+120 × 72, with matching geometry, draw list and decoded image bytes.
+A nested iframe and root image read the same PNG URL; releasing it
+takes the full-clear fallback and matches the reference's geometry
+and image output.
+
+Holding the eight React community WebPs until the next frame
+isolated the second style/layout pass. On release at the same
+viewport, selective eviction took 200 ms versus 3,592 ms with a
+full clear (one comparison). The VM image rectangles, frame extents,
+draw list and decoded image bytes matched.
+
+With normal delivery in three alternating offline pairs, React
+still ran two layouts, but total first-frame style/layout fell by a
+paired median 3.41 s and the first-frame call by 3.35 s. First and
+ready frames matched in extent, canonical draw list and decoded
+image bytes in all six runs.

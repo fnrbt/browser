@@ -51,6 +51,11 @@ type Store = {
     /// Pending image URLs whose intrinsic size an <img> layout actually needed.
     /// Backgrounds, borders and posters are read only by paint.
     PendingIntrinsicSizes: HashSet<string>
+    /// Pending intrinsic reads, including every ancestor cached under the read's owning root.
+    /// IDs only: retaining DOM nodes here would keep detached document trees alive.
+    IntrinsicPaths: Dictionary<string, HashSet<int>>
+    /// Reads outside the owning document's scoped layout cannot safely be evicted by ID.
+    IntrinsicUnknown: HashSet<string>
     CanvasFrames: Dictionary<int, DrawOp.ImageBitmap>
     VideoFrames: Dictionary<int, DrawOp.ImageBitmap>
     /// Set for a host with no resources (the oracle): every lookup fails with this reason.
@@ -62,17 +67,42 @@ type Store = {
 
 let create () : Store =
     { Images = Dictionary(); Documents = Dictionary(); CanvasFrames = Dictionary(); VideoFrames = Dictionary()
-      PendingIntrinsicSizes = HashSet(); Offline = None; Base = "" }
+      PendingIntrinsicSizes = HashSet(); IntrinsicPaths = Dictionary(); IntrinsicUnknown = HashSet()
+      Offline = None; Base = "" }
 
 /// A store in which every image and iframe fails with `reason`, and nothing is pending.
 let offline (reason: string) : Store =
     { Images = Dictionary(); Documents = Dictionary(); CanvasFrames = Dictionary(); VideoFrames = Dictionary()
-      PendingIntrinsicSizes = HashSet(); Offline = Some reason; Base = "" }
+      PendingIntrinsicSizes = HashSet(); IntrinsicPaths = Dictionary(); IntrinsicUnknown = HashSet()
+      Offline = Some reason; Base = "" }
 
 let mutable private current : Store = create ()
 
 /// Make `store` the one layout and paint read (a VM document installs its own at every entry).
 let install (store: Store) = current <- store
+
+/// The root belongs only to the synchronous layout call; never persist it in a Store.
+let mutable private layoutOwner: (Store * MutableDom.DomNode) option = None
+
+let withLayoutOwner (store: Store) (root: MutableDom.DomNode) (run: unit -> 'a) : 'a =
+    let previous = layoutOwner
+    layoutOwner <- Some (store, root)
+    try run ()
+    finally layoutOwner <- previous
+
+/// Only unscoped (managed/iframe) reads need the legacy DOM-node retry list. The VM's
+/// owned pending reads invalidate ID paths on delivery instead of retaining DOM references.
+let needsIntrinsicDirtyRetry (node: MutableDom.DomNode) =
+    match layoutOwner with
+    | Some (store, root) when obj.ReferenceEquals(store, current) ->
+        let mutable ancestor = Some node
+        let mutable owned = false
+        while ancestor.IsSome && not owned do
+            let item = ancestor.Value
+            owned <- obj.ReferenceEquals(item, root)
+            ancestor <- item.parent
+        not owned
+    | _ -> true
 let installed () : Store = current
 
 /// Forget every image and document (a new replay recording, a different base URL).
@@ -80,6 +110,8 @@ let clear (store: Store) =
     store.Images.Clear()
     store.Documents.Clear()
     store.PendingIntrinsicSizes.Clear()
+    store.IntrinsicPaths.Clear()
+    store.IntrinsicUnknown.Clear()
 
 /// Start over when the base URL the store's entries were resolved against changes.
 let rebase (store: Store) (baseUrl: string) =
@@ -205,14 +237,37 @@ let imageSize (url: string) : (int * int) option =
     | SvgReady (_, size) -> size
     | _ -> None
 
+/// Walking parents at the pending sizing read preserves old paths after reparenting.
+/// An unowned path is always a full-clear dependency, even if earlier owned paths exist.
+let private noteIntrinsicSizeRead (url: string) (node: MutableDom.DomNode) =
+    match layoutOwner with
+    | Some (store, root) when obj.ReferenceEquals(store, current) ->
+        let ids =
+            match store.IntrinsicPaths.TryGetValue url with
+            | true, existing -> existing
+            | _ ->
+                let created = HashSet<int>()
+                store.IntrinsicPaths.[url] <- created
+                created
+        let mutable ancestor = Some node
+        let mutable reachedRoot = false
+        while ancestor.IsSome && not reachedRoot do
+            let item = ancestor.Value
+            ids.Add item.id |> ignore
+            reachedRoot <- obj.ReferenceEquals(item, root)
+            ancestor <- item.parent
+        if not reachedRoot then store.IntrinsicUnknown.Add url |> ignore
+    | _ -> current.IntrinsicUnknown.Add url |> ignore
+
 /// The intrinsic size an <img> layout requested. Unlike paint and the previous-pass retry,
 /// this lookup records that a pending response may change the box's dimensions.
-let imageSizeForLayout (url: string) : (int * int) option =
+let imageSizeForLayout (url: string) (node: MutableDom.DomNode) : (int * int) option =
     match image url with
     | ImageReady bitmap -> Some (bitmap.W, bitmap.H)
     | SvgReady (_, size) -> size
     | ImagePending ->
         current.PendingIntrinsicSizes.Add url |> ignore
+        noteIntrinsicSizeRead url node
         None
     | ImageFailed _ -> None
 
@@ -220,6 +275,15 @@ let imageSizeForLayout (url: string) : (int * int) option =
 /// Delivery removes the dependency even when no VM document asks this question.
 let pendingIntrinsicSize (store: Store) (url: string) =
     store.PendingIntrinsicSizes.Contains url
+
+/// None means an unowned read (or missing attribution): preserve the old full clear.
+/// Read before deliverImage removes the set from the store. The caller can consume it after removal.
+let intrinsicEvictionPaths (store: Store) (url: string) : HashSet<int> option =
+    if store.IntrinsicUnknown.Contains url then None
+    else
+        match store.IntrinsicPaths.TryGetValue url with
+        | true, paths when paths.Count > 0 -> Some paths
+        | _ -> None
 
 /// The state of an iframe document. An unknown URL becomes pending: the host will load it.
 let document (url: string) : DocumentState =
@@ -255,6 +319,8 @@ let deliverImage (store: Store) (url: string) (completion: ImageCompletion) =
         | LoadFailed reason -> ImageFailed reason
     store.Images.[url] <- state
     store.PendingIntrinsicSizes.Remove url |> ignore
+    store.IntrinsicPaths.Remove url |> ignore
+    store.IntrinsicUnknown.Remove url |> ignore
 
 /// A completed iframe document load: the response text, which the engine parses.
 let deliverDocument (store: Store) (url: string) (response: Result<string, string>) =

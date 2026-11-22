@@ -373,14 +373,20 @@ module private DocumentRuntime =
     let settle (doc: VmDocument.Document) =
         let store = doc.Resources
         let mutable delivered = false
-        let mutable layoutResourceDelivered = false
+        let mutable fullLayoutClear = false
+        let mutable imagePaths: System.Collections.Generic.HashSet<int> option = None
         for url in ResourceStore.pendingImages store do
             match pollImage (resolve doc.BaseUrl url) with
             | Some completion ->
                 let neededIntrinsicSize = ResourceStore.pendingIntrinsicSize store url
+                if not fullLayoutClear && neededIntrinsicSize then
+                    match ResourceStore.intrinsicEvictionPaths store url with
+                    | Some paths ->
+                        match imagePaths with
+                        | Some ids -> for id in paths do ids.Add id |> ignore
+                        | None -> imagePaths <- Some paths
+                    | None -> fullLayoutClear <- true
                 ResourceStore.deliverImage store url completion
-                if neededIntrinsicSize then
-                    layoutResourceDelivered <- true
                 delivered <- true
             | None -> ()
         for url in store.Documents.Keys |> Seq.toList do
@@ -396,8 +402,14 @@ module private DocumentRuntime =
                 ResourceStore.deliverPreparedDocument store url frame
                 if wasPending then
                     delivered <- true
-                    layoutResourceDelivered <- true
-        if layoutResourceDelivered then VmDocument.invalidateResourceLayout doc
+                    fullLayoutClear <- true
+        if fullLayoutClear then
+            VmDocument.invalidateResourceLayout doc
+            mark 12
+        else
+            match imagePaths with
+            | Some ids -> mark (if VmDocument.invalidateIntrinsicImageLayout doc ids then 11 else 12)
+            | None -> ()
         settleFonts doc || delivered
 
     let rec extent (box: IncrementalLayout.MLayoutBox) =

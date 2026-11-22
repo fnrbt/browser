@@ -1526,6 +1526,9 @@ let rec positionAbsoluteElements (box: MLayoutBox) (containingBlock: ContainingB
 /// cell width (MDN's main.layout__content is display: contents around its grid's header and body).
 let private contentsChildRelayout =
     System.Collections.Generic.Dictionary<int, float -> LayoutCache -> MLayoutBox * LayoutCache>()
+/// Closures and ambient subgrid tracks are not safely keyed by a node's cache entry.
+let mutable private selectiveImageUnsafe = false
+let selectiveImageUnsafeThisLayout () = selectiveImageUnsafe
 
 let rec private layoutNodeInContext
     (node: DomNode)
@@ -2057,6 +2060,7 @@ let rec private layoutNodeInContext
                     layoutIncrementalWithBidi child width computedMap stylesheet childCtx c stats childSiblingCtx indexed styleCache childAncestors precedingHere followingSuffixes.[idx + 1] (siblingCtx :: ancestorSibCtxs) blockifyChildrenAsItems childBidiOverrideContext
                 if style.Display = Contents then
                     contentsChildRelayout.[childBox.nodeId] <- relayoutChildAt.[childBox.nodeId]
+                    selectiveImageUnsafe <- true
                 // Track preceding siblings for sibling combinators (~ and +)
                 let childElem = cascadeChildren.[idx]
                 prevSiblings <- childElem :: prevSiblings
@@ -3063,6 +3067,7 @@ let rec private layoutNodeInContext
                                         let endCol = min (colIdx + colSpan) columnWidths.Length
                                         let slicedTracks = columnWidths.[colIdx .. endCol - 1]
                                         parentGridColumns <- Some slicedTracks
+                                        selectiveImageUnsafe <- true
                                         (slicedTracks |> Array.sum) + gap * float (max 0 (slicedTracks.Length - 1))
                                     else
                                         childBox.width
@@ -3348,6 +3353,7 @@ let rec private layoutNodeInContext
                                     let prevParentRows = parentGridRows
                                     let prevParentGap = parentGridGap
                                     parentGridRows <- Some slicedRows
+                                    selectiveImageUnsafe <- true
                                     parentGridGap <- gap
                                     let childNode = nodeChildren |> List.find (fun c -> c.id = childBox.nodeId)
                                     let (reLayouted, newCache') =
@@ -5221,9 +5227,9 @@ let rec private layoutNodeInContext
                                                     | (true, d) when d > 0.0 -> d
                                                     | _ -> 1.0
                                                 | None -> 1.0
-                                            let size = ResourceStore.imageSizeForLayout url
+                                            let size = ResourceStore.imageSizeForLayout url node
                                             // Not arrived yet: lay the image out again when it does.
-                                            if size.IsNone then
+                                            if size.IsNone && ResourceStore.needsIntrinsicDirtyRetry node then
                                                 imagesAwaitingSize <- (node, url) :: imagesAwaitingSize
                                             size
                                             |> Option.map (fun (nw, nh) ->
@@ -5427,10 +5433,12 @@ let rec private layoutNodeInContext
                             | _ ->
                                 match attrs.TryFind "src" with
                                 | Some url ->
-                                    match ResourceStore.imageSizeForLayout url with
+                                    let intrinsic = ResourceStore.imageSizeForLayout url node
+                                    match intrinsic with
                                     | Some (imgW, imgH) when imgW > 0 && imgH > 0 -> Some (float imgW, float imgH)
                                     | _ ->
-                                        imagesAwaitingSize <- (node, url) :: imagesAwaitingSize
+                                        if ResourceStore.needsIntrinsicDirtyRetry node then
+                                            imagesAwaitingSize <- (node, url) :: imagesAwaitingSize
                                         None
                                 | _ -> None
                         let contentH =
@@ -5730,6 +5738,8 @@ let layoutRootOptimized
             lastMs <- now
             delta
         else 0L
+
+    selectiveImageUnsafe <- false
 
     // Index the stylesheet for faster matching (can be reused across frames). Origin-aware:
     // The leading documentUaRuleCount rules are user-agent; the following

@@ -65,6 +65,9 @@ type Document = {
     mutable LayoutPass: int
     mutable LastScale: float
     mutable Layout: IncrementalLayout.MLayoutBox option
+    /// Actual display:contents callbacks or injected subgrid tracks make selective image
+    /// eviction unsafe for this document, including later layouts that hit its cache.
+    mutable SelectiveImageUnsafe: bool
     mutable InvalidationVersion: int
     mutable ViewWidth: float
     mutable ViewHeight: float
@@ -526,7 +529,8 @@ let create (host: Host) url html : Result<Document, string> =
         IframeDescendants = Dictionary(); RegisteredFonts = HashSet()
         StyleKeys = []; LifecycleEvents = ResizeArray(); ResourceEvents = ResizeArray()
         ResumeParser = false; DomContentLoaded = false
-        PendingImages = []; PendingMedia = []; ResourcesDirty = true; PendingStyles = false; CopyBlocked = false }
+        PendingImages = []; PendingMedia = []; ResourcesDirty = true; PendingStyles = false; CopyBlocked = false
+        SelectiveImageUnsafe = false }
 
 let drainLifecycleEvents (doc: Document) =
     let events = List.ofSeq doc.LifecycleEvents
@@ -616,6 +620,19 @@ let scriptAttached (doc: Document) (executeInline: string -> bool) (node: DomNod
 let invalidateResourceLayout (doc: Document) =
     doc.Layout <- None
     doc.Cache <- Map.empty
+
+/// A decoded intrinsic size invalidates every width of each ancestor cached at the sizing
+/// read. An unowned read or an actual hoisted-content/subgrid dependency keeps the old
+/// full-clear behavior: those layout inputs are not safely keyed by a node's cache entry.
+let invalidateIntrinsicImageLayout (doc: Document) (ids: HashSet<int>) : bool =
+    if not doc.SelectiveImageUnsafe
+       && not (doc.Layout |> Option.exists (fun box -> box.style.Display = Style.Contents)) then
+        doc.Layout <- None
+        for id in ids do doc.Cache <- Map.remove id doc.Cache
+        true
+    else
+        invalidateResourceLayout doc
+        false
 
 let invalidate (doc: Document) (node: DomNode) =
     MutableDom.markDirty node
@@ -797,7 +814,11 @@ let layout (doc: Document) width height =
     IncrementalLayout.restoreLayoutPass doc.LayoutPass
     useUserAgentOrigin ()
     try
-        let box, cache, _, _ = IncrementalLayout.layoutRootOptimized doc.Root width height doc.Sheet ctx doc.Cache (IncrementalLayout.createStats ())
+        let box, cache, _, _ =
+            ResourceStore.withLayoutOwner doc.Resources doc.Root (fun () ->
+                IncrementalLayout.layoutRootOptimized doc.Root width height doc.Sheet ctx doc.Cache (IncrementalLayout.createStats ()))
+        doc.SelectiveImageUnsafe <-
+            doc.SelectiveImageUnsafe || IncrementalLayout.selectiveImageUnsafeThisLayout ()
         doc.Cache <- cache
         doc.LayoutPass <- IncrementalLayout.captureLayoutPass()
         doc.Layout <- Some box
