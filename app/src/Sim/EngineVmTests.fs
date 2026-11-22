@@ -1185,7 +1185,8 @@ let runReplay () =
             [ "test_wasm_page.html", "WASM PASS"; "test_wasm_memory.html", "WASM MEMORY PASS"
               "test_wasm_control.html", "WASM CONTROL PASS"; "test_wasm_state.html", "WASM STATE PASS"
               "test_wasm_table.html", "WASM TABLE PASS"; "test_wasm_i64.html", "WASM I64 PASS"
-              "test_wasm_float.html", "WASM FLOAT PASS" ] do
+              "test_wasm_float.html", "WASM FLOAT PASS"; "test_wasm_live_memory.html", "WASM LIVE MEMORY PASS"
+              "test_wasm_memory_grow.html", "WASM GROW PASS" ] do
             let html = System.IO.File.ReadAllText(System.IO.Path.Combine(AppContext.BaseDirectory, "test-pages", file))
             let doc = openReplay ("https://replay.invalid/" + file) html (App.EngineVmInputs.ReplayInputs(0L, []))
             try
@@ -1199,7 +1200,14 @@ let runReplay () =
         let fetched = openReplay "https://replay.invalid/loader.html"
                           """<!doctype html><title>waiting</title><script>
                           fetch('/add.wasm').then(function(r){return r.arrayBuffer();})
-                            .then(function(b){return WebAssembly.instantiate(b);})
+                            .then(function(b){
+                              var reader = new Uint8Array([0,97,115,109,1,0,0,0,1,5,1,96,0,1,127,3,2,1,0,
+                                5,4,1,1,1,1,7,9,2,1,109,2,0,1,102,0,0,10,9,1,7,0,65,0,40,2,0,11]);
+                              var e = new WebAssembly.Instance(new WebAssembly.Module(reader)).exports;
+                              new Uint8Array(e.m.buffer).set(new Uint8Array(b));
+                              if(e.f() !== 0x6d736100) throw new Error('network copy into live Wasm memory');
+                              return WebAssembly.instantiate(b);
+                            })
                             .then(function(m){document.title='sum:'+m.instance.exports.add(19,23);})
                             .catch(function(e){document.title=String(e);});
                           </script>""" fetchInputs

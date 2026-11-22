@@ -61,6 +61,10 @@ type Realm(serial: int) =
                 instances.Add instance
                 instances.Count
 
+    member internal _.BorrowedInstance(id: int) =
+        if disposed || id <= 0 || id > instances.Count then invalidArg (nameof id) "Unknown Wasm instance"
+        instances.[id - 1]
+
     member _.ExportCount(id: int) =
         if disposed || id <= 0 || id > modules.Count then -1
         else modules.[id - 1].ExportCount
@@ -155,22 +159,25 @@ let private hiddenSlots value =
                   Capacity = int (uint32 (Marshal.ReadInt32 propsAddress) >>> int Layout.PropsArrayCapShift) }
 
 // The shape table and dense property array used by the runtime's hidden_slot_get.
-let private hidden slots slotId =
+let private hiddenAddress slots slotId =
     let count = Ctx.readCtx64 (int Ctx.ContextOffsets.HiddenShapeCount)
     let table = Ctx.readCtx (int Ctx.ContextOffsets.HiddenShapeEntriesBase)
     let rec find shape =
         let index = shape >>> Shape.ShapeIdShift
         if index <= 0L || index >= count || index >= int64 Shape.EntryCapacity
-           || (shape &&& ((1L <<< Shape.ShapeIdShift) - 1L)) <> Shape.ShapeIdTag then jsUndefined
+           || (shape &&& ((1L <<< Shape.ShapeIdShift) - 1L)) <> Shape.ShapeIdTag then 0n
         else
             let entry = Marshal.PtrToStructure<Js.QuoteLang.TypedPtr.HiddenShapeEntry>(
                             table + nativeint (index * int64 Ctx.NativeHiddenShapeEntrySize))
             if entry.SlotId = slotId then
-                if entry.DenseIndex < 0L || entry.DenseIndex >= int64 slots.Capacity then jsUndefined
-                else Marshal.ReadInt32(Obj.propsSlotAddress slots.Props (int entry.DenseIndex))
+                if entry.DenseIndex < 0L || entry.DenseIndex >= int64 slots.Capacity then 0n
+                else Obj.propsSlotAddress slots.Props (int entry.DenseIndex)
             elif entry.ParentShapeId < shape then find entry.ParentShapeId
-            else jsUndefined
+            else 0n
     find slots.ShapeId
+
+let private readSlot addr = if addr = 0n then jsUndefined else Marshal.ReadInt32 addr
+let private hidden slots key = readSlot (hiddenAddress slots key)
 
 [<Struct>]
 type private ByteStorage =
@@ -204,7 +211,7 @@ let private backing slots =
         match heapWords false data with
         | ValueSome(struct (words, length)) -> ValueSome(struct (HeapWords words, length))
         | ValueNone -> ValueNone
-    else
+    elif data = jsUndefined then
         let id = smi (int64 (hidden slots Slot.arrayBufferHostChain))
         let offset = smi (int64 (hidden slots Slot.arrayBufferHostOffset))
         let length = smi (int64 (hidden slots Slot.arrayBufferHostLength))
@@ -214,25 +221,67 @@ let private backing slots =
             | Some total when offset <= total && length <= total - offset ->
                 ValueSome(struct (HostChain(id, offset), length))
             | _ -> ValueNone
+    else ValueNone // jsNull marks a detached buffer; it cannot fall back to a host chain.
 
-// Only the privileged facade can attach this private pair to a buffer. Before
-// instantiation its second element is zero; once published it is the unique
-// instance in this realm. Neither a forged public property nor another buffer
-// of exactly the right length can redirect a native invocation.
+// Private holder shared with WebAssembly.js. The native side never stores a JS
+// reference outside the JS heap: GC can move the holder and both its buffers.
+let private holderSlot (holder: nativeint) index =
+    holder + nativeint Layout.ArrayData + nativeint (index * sizeof<int32>)
+
+let private memoryHolder serial owner =
+    if not (isArray owner) then invalidArg "buffer" "Unbranded Wasm memory"
+    let addr = nativeint (heapAbsolute owner)
+    let header = uint32 (Marshal.ReadInt32 addr)
+    if header >>> 16 <> 5u || ((header >>> 8) &&& 255u) <> 0x42u
+       || Marshal.ReadInt32(holderSlot addr 0) <> mkSmi (serial <<< 4) then
+        invalidArg "buffer" "Incorrect Wasm memory holder"
+    let instanceId = smi (int64 (Marshal.ReadInt32(holderSlot addr 1)))
+    let current = smi (int64 (Marshal.ReadInt32(holderSlot addr 2)))
+    if instanceId < 0 || (current <> 3 && current <> 4) then invalidArg "buffer" "Invalid Wasm memory state"
+    struct (addr, instanceId, current)
+
+let private rawBacking data =
+    match heapWords true (liveValue data) with
+    | ValueSome backing -> backing
+    | ValueNone -> invalidArg "buffer" "Expected a raw ArrayBuffer backing"
+
 let private borrowedBacking serial instanceId bits =
     if int32 bits = jsUndefined then ValueNone
     else
-        let slots = hiddenSlots (int32 bits)
-        let owner = liveValue (hidden slots Slot.wasmMemoryOwner)
-        if not (isArray owner) then invalidArg "buffer" "Unbranded Wasm memory"
-        let addr = nativeint (heapAbsolute owner)
-        if uint32 (Marshal.ReadInt32 addr) >>> 16 <> 2u
-           || Marshal.ReadInt32(addr, int Layout.ArrayData) <> mkSmi (serial <<< 3)
-           || Marshal.ReadInt32(addr, int Layout.ArrayData + sizeof<int32>) <> mkSmi instanceId then
-            invalidArg "buffer" "Incorrect Wasm memory owner"
-        match heapWords true (liveValue (hidden slots Slot.arrayBufferData)) with
-        | ValueSome _ as backing -> backing
-        | ValueNone -> invalidArg "buffer" "Expected a raw ArrayBuffer backing"
+        let buffer = liveValue (int32 bits)
+        let slots = hiddenSlots buffer
+        let struct (holder, id, current) = memoryHolder serial (liveValue (hidden slots Slot.wasmMemoryOwner))
+        if id <> instanceId || liveValue (Marshal.ReadInt32(holderSlot holder current)) <> buffer then
+            invalidArg "buffer" "Incorrect or stale Wasm memory"
+        ValueSome(rawBacking (hidden slots Slot.arrayBufferData))
+
+// A single no-JS/JS-GC callback: verify both privately branded buffers and
+// the exact staged pair, resolve their payloads here, then copy and publish.
+// The replacement reference already passed through a normal barriered JS
+// store. All writes to the JS heap below clear references or store a Smi.
+let private replaceBacking (realm: Realm) oldBuffer newBuffer =
+    let oldBuffer, newBuffer = liveValue oldBuffer, liveValue newBuffer
+    let oldSlots, newSlots = hiddenSlots oldBuffer, hiddenSlots newBuffer
+    let ownerSlot = hiddenAddress oldSlots Slot.wasmMemoryOwner
+    let owner = liveValue (readSlot ownerSlot)
+    let struct (holder, id, current) = memoryHolder realm.Serial owner
+    let pending = 7 - current
+    let currentSlot = holderSlot holder current
+    if oldBuffer = newBuffer || liveValue (hidden newSlots Slot.wasmMemoryOwner) <> owner
+       || liveValue (Marshal.ReadInt32 currentSlot) <> oldBuffer
+       || liveValue (Marshal.ReadInt32(holderSlot holder pending)) <> newBuffer then -1
+    else
+        let instance = realm.BorrowedInstance id
+        let dataSlot = hiddenAddress oldSlots Slot.arrayBufferData
+        let struct (oldWords, oldLength) = rawBacking (readSlot dataSlot)
+        let struct (newWords, newLength) = rawBacking (hidden newSlots Slot.arrayBufferData)
+        let previousPages = instance.ReplaceBorrowedMemory(oldWords, oldLength, newWords, newLength)
+        if previousPages >= 0 then
+            Marshal.WriteInt32(dataSlot, jsNull)
+            Marshal.WriteInt32(ownerSlot, jsUndefined)
+            Marshal.WriteInt32(currentSlot, jsNull)
+            Marshal.WriteInt32(holderSlot holder 2, mkSmi pending)
+        previousPages
 
 let private copyBytes storage offset (bytes: byte[]) =
     match storage with
@@ -296,8 +345,8 @@ let private command (op: int64) (a: int64) (b: int64) : int64 =
     try
         let request = smi op
         match active with
-        | Some realm when request >= 0 && (request >>> 3) = realm.Serial ->
-            match request &&& 7 with
+        | Some realm when request >= 0 && (request >>> 4) = realm.Serial ->
+            match request &&& 15 with
             | 0 -> sourceCommand realm false (int32 a)
             | 1 -> sourceCommand realm true (int32 a)
             | 2 -> int64 (realm.Instantiate(smi a, borrowedBacking realm.Serial 0 b))
@@ -310,7 +359,10 @@ let private command (op: int64) (a: int64) (b: int64) : int64 =
                     int64 (realm.Invoke(id, text, borrowedBacking realm.Serial id a))
                 | _ -> -1L
             | 6 -> int64 realm.HighResult
-            | _ -> int64 (realm.ExportedMemoryBytes(smi a))
+            | 7 -> int64 (realm.ExportedMemoryBytes(smi a))
+            | 8 -> int64 ((realm.BorrowedInstance(smi a)).BorrowedGrowTarget(smi b))
+            | 9 -> int64 (replaceBacking realm (int32 a) (int32 b))
+            | _ -> -1L
         | _ -> -1L
     with
     | WasmTrap Trap.OutOfBounds -> -2L
@@ -338,7 +390,7 @@ let mutable private registeredJit: Js.Asm.Jit.JitCompiler option = None
 let install (jit: Js.Asm.Jit.JitCompiler) =
     disposeActive ()
     let serial = System.Threading.Interlocked.Increment(&nextSerial)
-    if serial >= (1 <<< 25) then invalidOp "Wasm realm limit exceeded"
+    if serial >= (1 <<< 24) then invalidOp "Wasm realm limit exceeded"
     let realm = new Realm(serial)
     active <- Some realm
     if not (registeredJit |> Option.exists (fun owner -> obj.ReferenceEquals(owner, jit))) then
@@ -349,7 +401,7 @@ let install (jit: Js.Asm.Jit.JitCompiler) =
         // representable verbatim by a JS Smi (no address or pointer involved).
         let key = int32 Slot.wasmMemoryOwner
         if not (isSmi key) then invalidOp "Wasm owner slot is not Smi-encodable"
-        let init = sprintf "(%d,%d);" (serial <<< 3) (smiValue key)
+        let init = sprintf "(%d,%d);" (serial <<< 4) (smiValue key)
         let entry = compileWithBuiltinAccess true jit (source.Value + init)
         runWithHeapNamed "browser-wasm-install" entry |> ignore
         Js.Compile.BridgeClass.syncAllocPtr()

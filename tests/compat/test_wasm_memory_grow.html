@@ -1,0 +1,66 @@
+<!doctype html>
+<meta charset="utf-8"><title>WASM GROW pending</title>
+<output id="result">WASM GROW pending</output>
+<script>
+(function () {
+    function check(ok, name) { if (!ok) throw new Error(name); }
+    function throws(type, body, name) {
+        try { body(); } catch (e) { if (e instanceof type) return; throw e; }
+        throw new Error('missing ' + name);
+    }
+    function section(id, payload) { return [id,payload.length].concat(payload); }
+    function make(min, max) {
+        var size = [0,63,0,11], exchange = [0,32,0,40,0,0,32,0,32,1,54,0,0,11];
+        var bytes = [0,97,115,109,1,0,0,0].concat(section(1,[2,96,0,1,127,96,2,127,127,1,127]),
+            section(3,[2,0,1]),section(5,[1,1,min,max]),section(7,[4,1,109,2,0,1,110,2,0,1,115,0,0,1,120,0,1]),
+            section(10,[2,size.length].concat(size,[exchange.length],exchange)));
+        return new WebAssembly.Instance(new WebAssembly.Module(new Uint8Array(bytes))).exports;
+    }
+    var result;
+    try {
+        var e=make(1,3), mem=e.m, saved=e.x, old=mem.buffer, stale=new Uint8Array(old,4,8);
+        var sub=stale.subarray(1,4), dv=new DataView(old,4,8);
+        stale[1]=123; var copy=stale.slice(0);
+        check(mem.grow(0)===1 && mem.buffer!==old && old.byteLength===0,'grow(0) detaches');
+        var key=String(0);
+        stale[key]=42;
+        check(!Object.prototype.hasOwnProperty.call(stale,key) && stale[key]===undefined,'detached string index is not an expando');
+        check(stale.buffer===old && stale.length===0 && stale.byteLength===0 && stale.byteOffset===0 && sub.length===0,'detached metadata');
+        stale[0]=7; check(stale[0]===undefined && stale['0']===undefined && copy[1]===123,'detached indexed access and independent copy');
+        check(dv.buffer===old && ArrayBuffer.isView(stale) && ArrayBuffer.isView(dv),'detached brands');
+        throws(TypeError,function(){return dv.byteLength;},'detached DataView length');
+        throws(TypeError,function(){return dv.byteOffset;},'detached DataView offset');
+        throws(TypeError,function(){return dv.getUint8(0);},'detached DataView read');
+        throws(TypeError,function(){dv.setInt32(0,1,true);},'detached DataView write');
+        throws(TypeError,function(){new Uint8Array(old);},'detached buffer constructor');
+        throws(TypeError,function(){new DataView(old);},'detached DataView constructor');
+        throws(TypeError,function(){old.slice(0);},'detached ArrayBuffer slice');
+        throws(TypeError,function(){stale.set([]);},'detached typed set');
+        throws(TypeError,function(){stale.subarray(0);},'detached subarray');
+        throws(TypeError,function(){stale.slice(0);},'detached typed slice');
+        var next=mem.buffer; check(new Uint8Array(next)[5]===123 && mem===e.n,'growth preserves data and aliases');
+        throws(RangeError,function(){mem.grow(3);},'maximum');
+        check(mem.buffer===next && e.s()===1 && next.byteLength===65536,'failed growth preserves buffer');
+        check(mem.grow(1.75)===1 && e.s()===2 && saved(131068,17)===0,'fractional growth and native bounds');
+        // Value conversion may grow memory. The function must borrow the new buffer after coercion.
+        var address={valueOf:function(){check(mem.grow(1)===2,'growth during conversion');return 196604;}};
+        var textBytes=new Uint8Array(mem.buffer,9,2);
+        textBytes[0]=111; textBytes[1]=107;
+        check(new TextDecoder().decode(textBytes)==='ok','decoder sees attached typed memory range');
+        check(saved(address,23)===0 && new DataView(mem.buffer).getInt32(196604,true)===23,'reentrant argument conversion');
+        check(saved(131068,4)===17 && e.s()===3,'replaced prefix preserved');
+        var empty=make(0,1), zero=empty.m.buffer;
+        check(empty.m.grow(0)===0 && empty.m.buffer!==zero,'attached empty versus detached empty');
+        throws(TypeError,function(){new Uint8Array(zero);},'detached empty buffer');
+        var nested=make(0,3).m;
+        var delta={valueOf:function(){check(nested.grow(1)===0,'nested growth');return 1;}};
+        check(nested.grow(delta)===1 && nested.buffer.byteLength===131072,'convert delta before reading current size');
+        var unchanged=nested.buffer;
+        throws(TypeError,function(){nested.grow(-0.5);},'negative fractional delta');
+        check(nested.buffer===unchanged,'bad delta does not detach');
+        check(empty.m.grow(1)===0 && empty.x(65532,29)===0,'grow from zero');
+        result='WASM GROW PASS';
+    } catch(e) { result='WASM GROW FAIL: '+e; }
+    document.title=result;document.getElementById('result').textContent=result;console.log(result);
+})();
+</script>

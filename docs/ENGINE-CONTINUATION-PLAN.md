@@ -2450,12 +2450,13 @@ The browser fixture checks view ranges, byte snapshots, signed i32
 results, direct calls, malformed inputs, and promise settlement.
 
 Validated modules can declare one linear memory of up to four pages.
-Fixed exported memories share a genuine JS ArrayBuffer. Native code checks the zero-extended wasm32
+Exported memories share a genuine JS ArrayBuffer. Native code checks the zero-extended wasm32
 address, unsigned offset and access width before loads and stores.
 An out-of-bounds access stops the whole Wasm call chain and the page
 receives `WebAssembly.RuntimeError`; the instance remains callable.
-Growing an exported memory, JS table access and JS imports remain
-unavailable. See [the Wasm roadmap](WASM-ROADMAP.md) for fixture-level
+JS `Memory.grow` replaces the exported buffer and detaches old views, including for `grow(0)`;
+the native `memory.grow` instruction is supported only for private memory. JS table access and
+JS imports remain unavailable. See [the Wasm roadmap](WASM-ROADMAP.md) for fixture-level
 evidence and the remaining compiler, runtime and integration gates.
 
 The pinned jSquash AVIF module declares 256 initial memory pages

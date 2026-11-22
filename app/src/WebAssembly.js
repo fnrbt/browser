@@ -6,6 +6,11 @@
     var fromCharCode = String.fromCharCode, ErrorObject = Error, setPrototype = Object.setPrototypeOf;
     var NativePromise = Promise;
     var NativeArrayBuffer = ArrayBuffer, bufferPrototype = ArrayBuffer.prototype;
+    var TypeErrorObject = TypeError, RangeErrorObject = RangeError;
+    var lengthEntry = create(null);
+    lengthEntry.get = Object.getOwnPropertyDescriptor(bufferPrototype, 'byteLength').get;
+    lengthEntry.configurable = false;
+    lengthEntry.enumerable = false;
 
     function command(op, a, b) { return $browser_wasm_command(realm + op, a, b); }
 
@@ -62,23 +67,56 @@
     };
     Module.imports = function (module) { moduleHandle(module); return []; };
 
-    // This slice creates only module-defined, explicitly fixed-size memories.
-    // There is no grow method (including grow(0), which would detach views).
+    // Each exported memory and all its functions share a private five-slot array:
+    // realm, instance id, current slot (3 or 4), and two buffer slots. JS stages
+    // a fresh buffer with a barriered store; native commit only switches a Smi.
     function Memory() { throw new TypeError('Standalone WebAssembly.Memory is not supported'); }
     var memoryPrototype = Memory.prototype;
+    function memoryState(memory) {
+        var state = apply(get, memories, [memory]);
+        if (state === undefined) throw new TypeErrorObject('Expected a WebAssembly.Memory');
+        return state;
+    }
+    function makeBuffer(byteLength, state) {
+        var buffer = new NativeArrayBuffer(byteLength);
+        setPrototype(buffer, bufferPrototype);
+        define(buffer, 'byteLength', lengthEntry);
+        $hidden_slot_set(buffer, memoryOwnerSlot, state);
+        return buffer;
+    }
     define(memoryPrototype, 'buffer', {get: function () {
-        if (!apply(has, memories, [this])) throw new TypeError('Expected a WebAssembly.Memory');
-        return apply(get, memories, [this]);
-    }, configurable: true});
+        var state = memoryState(this);
+        return state[state[2]];
+    }, configurable: true, enumerable: true});
+    define(memoryPrototype, 'grow', {value: function grow(delta) {
+        var state = memoryState(this);
+        // EnforceRange for Wasm page counts checks the number *before* truncation.
+        // ToNumber can run user code, even another grow: read the buffer afterward.
+        var count = +delta;
+        if (!(count >= 0 && count <= 4294967295)) throw new TypeErrorObject('Invalid WebAssembly page count');
+        // Only pass exact, positive-range Smis (or zero) through the native command.
+        var pages = count > 268435455 ? -1 : command(8, state[1], count | 0);
+        if (pages < 0) throw new RangeErrorObject('Maximum WebAssembly memory size exceeded');
+        var current = state[2], old = state[current], next = makeBuffer(pages * 65536, state);
+        if (state[state[2]] !== old) throw new RangeErrorObject('WebAssembly memory changed during growth');
+        var pending = 7 - current;
+        state[pending] = next;
+        var previousPages = command(9, old, next);
+        if (previousPages < 0) {
+            state[pending] = null;
+            throw new RangeErrorObject('Could not grow WebAssembly memory');
+        }
+        return previousPages;
+    }, writable: true, configurable: true, enumerable: true});
 
-    function makeExport(handle, index, arity, returnsI32, buffer) {
+    function makeExport(handle, index, arity, returnsI32, state) {
         return function () {
             var encoded = fromCharCode(handle, index);
             for (var i = 0; i < arity; i++) {
                 var value = (+arguments[i] % 4294967296) | 0;
                 encoded += fromCharCode(value & 65535, value >>> 16);
             }
-            var low = command(5, buffer, encoded);
+            var low = command(5, state === undefined ? undefined : state[state[2]], encoded);
             if (low === -2) throw new RuntimeError('Out of bounds WebAssembly memory access');
             if (low === -3) throw new RuntimeError('WebAssembly execution budget exhausted');
             if (low === -4) throw new RuntimeError('WebAssembly unreachable instruction');
@@ -98,34 +136,28 @@
         var id = moduleHandle(module);
         if (imports !== undefined && (imports === null || (typeof imports !== 'object' && typeof imports !== 'function')))
             throw new TypeError('Expected an imports object');
-        var size = command(7, id, 0), buffer, memory, owner;
+        var size = command(7, id, 0), buffer, memory, state;
         if (size < -1) throw new LinkError('Could not create native WebAssembly instance');
         if (size >= 0) {
-            buffer = new NativeArrayBuffer(size);
-            // The intrinsic constructor consults the global prototype in this
-            // engine. Keep the captured prototype and the real fixed byte length.
-            setPrototype(buffer, bufferPrototype);
-            var lengthEntry = create(null);
-            lengthEntry.value = size; lengthEntry.writable = false; lengthEntry.configurable = false;
-            define(buffer, 'byteLength', lengthEntry);
-            owner = [realm, 0];
-            $hidden_slot_set(buffer, memoryOwnerSlot, owner);
+            state = [realm, 0, 3, null, null];
+            buffer = makeBuffer(size, state);
+            state[3] = buffer;
         }
         var handle = command(2, id, buffer);
         if (handle === -2) throw new RuntimeError('WebAssembly data segment outside linear memory');
         if (handle === -7) throw new RuntimeError('WebAssembly element segment outside table');
         if (handle <= 0) throw new LinkError('Could not create native WebAssembly instance');
         if (size >= 0) {
-            owner[1] = handle;
+            state[1] = handle;
             memory = create(memoryPrototype);
-            apply(set, memories, [memory, buffer]);
+            apply(set, memories, [memory, state]);
         }
         var exports = create(null), functions = create(null), entry = create(null);
         entry.enumerable = true;
         exportEntries(id, function (name, index, arity, returnsI32) {
             if (index < 0) entry.value = memory;
             else {
-                if (functions[index] === undefined) functions[index] = makeExport(handle, index, arity, returnsI32, buffer);
+                if (functions[index] === undefined) functions[index] = makeExport(handle, index, arity, returnsI32, state);
                 entry.value = functions[index];
             }
             define(exports, name, entry);
