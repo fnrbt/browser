@@ -1525,6 +1525,20 @@ let private testConstantLabelParamSpecialized () =
          && countLetAtomBinding 10 optimized = 0
          && joinHasNoParamsAndFolded)
 
+let private testSeveralConstantLabelParams () =
+    let a, b = ri 10, ri 11
+    let body =
+        MultiLabel [
+            "entry", [], GotoArgs("join", [Lit 17L; Lit 23L])
+            "join", [a; b], Call(r 12, "sink", [Vreg b; Vreg a; Vreg b], Return(Vreg (r 12)))
+        ]
+    let optimized, stats = optimize body
+    expect "LowIR specializes every constant label parameter in operand order"
+        (stats.LabelConstParamsSpecialized = 2L
+         && match tryFindMultiLabelBlock "join" optimized with
+            | Some(_, [], Call(_, "sink", [Lit 23L; Lit 17L; Lit 23L], _)) -> true
+            | _ -> false)
+
 let private testGotoArgsLoweringPreservesParallelCopy () =
     let body =
         MultiLabel [
@@ -1840,6 +1854,55 @@ let private testCompareBranchSubstitutesDominatedConditionUses () =
          && simplifiedShape
          && countCaseOn 2 optimized = 1)
 
+let private testDeepCompareArms () =
+    let depth = 12000
+    let root = r 0
+    let shared = Return(Vreg root)
+    let mutable body =
+        Call(r (depth + 1), "sink", [Vreg (ri 1); Vreg (ri depth); Vreg root], shared)
+    for i = depth downto 1 do
+        let v = ri i
+        body <- LetPrim(v, LowOp(ICmp(W64, Eq)), [Vreg root; Lit(int64 i)],
+                        CaseRawBool(Vreg v, body, Return(Vreg v)))
+    let optimized, stats = withEnv "JS_LOWIR_OPT_EXPOSE_COMPARE_BRANCH" "1" (fun () -> exposeCompareBranches body)
+    let mutable current = optimized
+    let mutable i = 1
+    while i <= depth do
+        match current with
+        | LetPrim(v, _, _, CaseRawBool(Vreg c, next, Return(Lit 0L))) when v = ri i && c = v ->
+            current <- next
+            i <- i + 1
+        | _ -> i <- depth + 2
+    expect "LowIR propagates 12,000 nested compare facts without copying each suffix"
+        (i = depth + 1 && stats.CompareBranchesExposed = int64 depth
+         && match current with
+            | Call(result, _, [Lit 1L; Lit 1L; Vreg arg], cont) ->
+                result.Kind = ValueKind.Value && arg = root && arg.Kind = ValueKind.Value
+                && obj.ReferenceEquals(cont, shared)
+            | _ -> false)
+
+let private testCompareFactScopes () =
+    let v = ri 1
+    let read = Return(Vreg v)
+    let body =
+        LetPrim(v, LowOp(ICmp(W64, Eq)), [Vreg (r 0); Lit 7L],
+            CaseRawBool(Vreg v,
+                MultiLabel [
+                    "entry", [], Loop([v], [Vreg v], Lit 1L, read, read)
+                    "shadow", [v], read
+                    "assign", [], Call(v, "read", [Vreg v], read)
+                ], read))
+    let optimized, _ = withEnv "JS_LOWIR_OPT_EXPOSE_COMPARE_BRANCH" "1" (fun () -> exposeCompareBranches body)
+    expect "LowIR compare facts stop at rebindings without leaking between siblings"
+        (match optimized with
+         | LetPrim(_, _, _, CaseRawBool(_, MultiLabel [
+               ("entry", [], Loop(_, [Lit 1L], _, loopRead, Return(Lit 1L)));
+               ("shadow", [_], paramRead);
+               ("assign", [], Call(_, _, [Lit 1L], callRead))
+           ], Return(Lit 0L))) ->
+             [loopRead; paramRead; callRead] |> List.forall (fun e -> obj.ReferenceEquals(e, read))
+         | _ -> false)
+
 let private testCompareBranchSubstitutionOptOut () =
     let cmp = LowOp(ICmp(W64, Eq))
     let body =
@@ -2025,6 +2088,7 @@ let runAll () =
       testJumpOnlyMultiLabelCleanup
       testJumpOnlyCatchLabelIsPinned
       testConstantLabelParamSpecialized
+      testSeveralConstantLabelParams
       testGotoArgsLoweringPreservesParallelCopy
       testGotoArgsLoweringRejectsOutOfScopeNestedLabel
       testPrunedMultiLabelParamsDropGotoArgs
@@ -2038,6 +2102,8 @@ let runAll () =
       testCompareBranchExposedThroughEntryMultiLabel
       testReferencedEntryCompareBranchNotExposed
       testCompareBranchSubstitutesDominatedConditionUses
+      testDeepCompareArms
+      testCompareFactScopes
       testCompareBranchSubstitutionOptOut
       testDefaultOptimizerDoesNotUseEnvAsWholeProgramContract
       testSimpleDirectCallInlinesInOpenWorld
