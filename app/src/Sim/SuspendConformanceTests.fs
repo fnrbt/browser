@@ -410,8 +410,7 @@ let cases : Case list =
     // baseline: got '0|1|2|3|foo|bar,0|1|2|3|length|foo|bar,0,x;1,y;2,;3,z;foo,1;bar,2', expected '0|1|3|foo|bar,0|1|3|length|foo|bar,0,x;1,y;3,z;foo,1;bar,2'
     c "plain-keys" "keys-of-array-with-props" """var a=['x','y',,'z']; a.foo=1; a.bar=2; log(Object.keys(a).join('|')); log(Object.getOwnPropertyNames(a).join('|')); log(Object.entries(a).join(';'))""" "0|1|3|foo|bar,0|1|3|length|foo|bar,0,x;1,y;3,z;foo,1;bar,2"
     c "plain-keys" "for-in-array-with-props" """var a=['x','y']; a.foo=1; var s=[]; for(var k in a) s.push(k); log(s.join('|'))""" "0|1|foo"
-    // baseline: got 'undefined:5,0|1|3|4', expected '1:5,0|1|3|4|foo'
-    x "plain-keys" "array-expando-survives-growth" """var a=['x','y']; a.foo=1; a[3]='z'; a.push('w'); log(a.foo+':'+a.length); log(Object.keys(a).join('|'))""" "1:5,0|1|3|4|foo"
+    c "plain-keys" "array-expando-survives-growth" """var a=['x','y']; a.foo=1; a[3]='z'; a.push('w'); log(a.foo+':'+a.length); log(Object.keys(a).join('|'))""" "1:5,0|1|3|4|foo"
     // baseline: got '3,1|b|h,false', expected '4,1|b|h,true'
     c "plain-keys" "reflect-ownkeys-strings-then-symbols" """var s1=Symbol('s1'); var o={[s1]:1,b:2,1:1}; Object.defineProperty(o,'h',{value:1}); var k=Reflect.ownKeys(o); log(k.length); log(k.slice(0,3).join('|')); log(k[3]===s1)""" "4,1|b|h,true"
     c "plain-keys" "keys-of-string-and-function" """log(Object.keys('ab').join('|')); function f(){} f.b=1; f.a=2; log(Object.keys(f).join('|'))""" "0|1,b|a"

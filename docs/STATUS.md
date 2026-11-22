@@ -361,8 +361,8 @@ wherever they differ. The collector measurement, FCS text throughput and the FCS
    - HL: arithmetic on an object calls `toString` but never `valueOf`; `-"1.25"` gives `-1` (`js_mul_slow` parses
      integers only); a getter read in a top-level loop gives `undefined`;
      `keyword-named-methods-and-properties` (an accessor named `get`) is an HL xfail.
-   - repros still failing: `tests/repro/array-expando-lost-on-push-relocation.js`,
-     `number-wrapper-object-valueof-crashes.js` (hangs), `string-to-number-long-digit-strings.js`.
+   - repros still failing: `tests/repro/number-wrapper-object-valueof-crashes.js` (hangs),
+     `tests/repro/string-to-number-long-digit-strings.js`. The array-expando relocation repro now matches Node.
 5. Performance: primitive-receiver method calls about 12-20% slower than before the iterator work (cause not found);
    `concat` +18%, `'' + n` +7%; layout of react.dev (about 30 s).
 6. Rendering: a minimized Lobsters title/tag fixture exposed excess narrow-width spacing, now fixed by matching

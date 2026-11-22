@@ -1511,6 +1511,22 @@ let runAll () =
     test "push preserves adjacent objects"
         "var obj = {x:1,y:2,z:3}; var a = []; for (var i = 0; i < 50; i++) a.push(i); obj.x + obj.y + obj.z"
         "6"
+    test "array expando survives index and push relocation"
+        "var a=['x','y']; a.foo=1; a[3]='z'; a.push('w'); a.foo+':'+a.length+','+Object.keys(a).join('|')"
+        "1:5,0|1|3|4|foo"
+
+    test "array expando survives repeated growth, unshift and deletion"
+        "var a=['x']; a.foo={value:23}; for(var i=0;i<80;i++){ a.push({i:i}); } a.unshift('first'); var keys=Object.keys(a); var present=keys.indexOf('foo')>=0; var v=a.foo.value; delete a.foo; v+':'+present+':'+String(a.foo)+':'+a.length+':'+a[0]+':'+a[81].i"
+        "23:true:undefined:82:first:79"
+
+    test "array expando attributes survive relocation"
+        "var a=[0]; Object.defineProperty(a,'hidden',{value:7,writable:false,enumerable:false,configurable:true}); a.push({}); var d=Object.getOwnPropertyDescriptor(a,'hidden'); [a.hidden,d.value,d.writable,d.enumerable,d.configurable,Object.keys(a).indexOf('hidden')].join(':')"
+        "7:7:false:false:true:-1"
+
+    testStrictBaselineV4 "large promoted array keeps small-array expandos"
+        "var a=[]; a.foo='before'; for(var i=0;i<65540;i++) a.push(i); var key='bar'; a[key]='after'; var keys=Object.keys(a); var d=Object.getOwnPropertyDescriptor(a,key); a.foo+':'+a.bar+':'+d.value+':'+d.enumerable+':'+a.length+':'+a[65539]+':'+(keys.indexOf('foo')>=0)+':'+(keys.indexOf('bar')>=0)"
+        "before:after:after:true:65540:65539:true:true"
+
 
     printfn ""
     printfn "--- Class prototype integrity ---"
