@@ -1181,6 +1181,15 @@ let runReplay () =
         trace |> Seq.toList
     try
         App.EngineVm.configureVm()
+        for file, expected in
+            [ "test_wasm_page.html", "WASM PASS"; "test_wasm_memory.html", "WASM MEMORY PASS"
+              "test_wasm_control.html", "WASM CONTROL PASS"; "test_wasm_state.html", "WASM STATE PASS" ] do
+            let html = System.IO.File.ReadAllText(System.IO.Path.Combine(AppContext.BaseDirectory, "test-pages", file))
+            let doc = openReplay ("https://replay.invalid/" + file) html (App.EngineVmInputs.ReplayInputs(0L, []))
+            try
+                doc.Pump()
+                check file expected (frame doc).Title
+            finally doc.Dispose()
         let first = recordTrace()
         check "fresh-world replay is identical" first (recordTrace())
         printfn "PASS engine-vm replay: deterministic compiled driver"

@@ -66,6 +66,7 @@
     <Content Include="assets/NotoSans-Regular.ttf" Link="NotoSans-Regular.ttf" CopyToOutputDirectory="PreserveNewest" />
     <!-- Image fixtures of the <img> load / error tests (ChromeTests, SimTests). -->
     <Content Include="assets/test-images/*" Link="test-images/%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
+    <Content Include="../tests/compat/test_wasm_page.html;../tests/compat/test_wasm_memory.html;../tests/compat/test_wasm_control.html;../tests/compat/test_wasm_state.html" Link="test-pages/%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
     <EmbeddedResource Include="src/WebAssembly.js" LogicalName="Browser.WebAssembly.js" />
   </ItemGroup>
   <ItemGroup>
