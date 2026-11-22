@@ -629,6 +629,92 @@ let private testStringPredicateRaxBoolBranchShrinks () =
         disabled.CodeBytes
         (disabled.CodeBytes - enabled.CodeBytes)
 
+let private testColoredJoinSpills () =
+    let name = "colored-join-spills"
+    let width, count = 12, 96
+    let label i = sprintf "block_%d" i
+    let ps i = List.init width (fun j -> ri (i * width + j))
+    let last = ps (count - 1)
+    let turn = ri 2000
+    let fromReg = List.map Vreg
+    let rotate = function (x :: xs) -> xs @ [x] | [] -> []
+    let smi n = (n <<< 3) ||| 1L
+    let rootInReg, rootInStack = r 2001, r 2002
+    let yieldResult =
+        let mutable result = Return(Vreg (ri (3012 + width)))
+        for i = width - 1 downto 0 do
+            result <- LetPrim(ri (3100 + i), LowOp(IMul W64), [Vreg (ri (3012 + i)); Lit 3L],
+                        LetPrim(ri (3013 + i), LowOp(IAdd W64), [Vreg (ri (3100 + i)); Vreg last.[i]], result))
+        // Force a moving collection; both the rooted register's home and
+        // the spilled root itself must remain outside the overlaid slots.
+        LetAllocPtr(ra 3000,
+            LetPrim(ra 3001, LowBuiltin "CtxPtr", [],
+                LetPtrAdd(ra 3002, Vreg (ra 3001), Lit Js.Runtime.Context.ContextOffsets.AllocEnd,
+                    Store(W64, Vreg (ra 3002), Vreg (ra 3000),
+                        LetJsNewArray(r 3003, [Lit (smi 1L)],
+                            LetPrim(r 3004, LowBuiltin "arr_get_index", [Vreg rootInReg; Lit 0L],
+                                LetPrim(r 3005, LowBuiltin "arr_get_index", [Vreg rootInStack; Lit 0L],
+                                    LetPrim(ri 3011, LowOp(IAdd W64), [Vreg (r 3004); Vreg (r 3005)],
+                                        LetPrim(ri 3012, LowOp(IAdd W64), [Vreg (ri 3011); Vreg (ri 2003)], result)))))))))
+    let blocks =
+        [ yield ("start", [],
+                 LetJsNewArray(rootInStack, [Lit (smi 23L)],
+                     GotoArgs(label 0, List.init width (fun j -> Lit (int64 j + 1L)))))
+          // Emit the consumer before its predecessor: its safepoints and
+          // loads still need the exact home the producer will assign.
+          yield "consume", [], yieldResult
+          for i = 0 to count - 2 do
+              let args = rotate (fromReg (ps i))
+              yield label i, ps i, GotoArgs(label (i + 1), if i = count - 2 then args @ [Lit 1L] else args)
+          // Self edge: all sources are also destinations, so a sequential
+          // assignment without independent staging slots corrupts the cycle.
+          yield label (count - 1), last @ [turn],
+                CaseRawBool(Vreg turn,
+                    GotoArgs(label (count - 1), rotate (fromReg last) @ [Lit 0L]),
+                    Call(ri 2003, "mixSix", List.init 6 (fun _ -> Lit 1L), Goto "consume")) ]
+    let prog =
+        { (directSixArgProgram ()) with
+            Main = LetJsNewArray(rootInReg, [Lit (smi 21L)], MultiLabel blocks) }
+    // Exactly 96 rotations of 12 distinct values returns them to input order.
+    let expected = List.fold (fun acc j -> acc * 3L + j) (smi 21L + smi 23L + 111111L) [1L .. int64 width]
+    let jit = Js.Program.ensureJitInitialized()
+    let run, gcDelta =
+        let func, _ = Js.Compile.Compile.compileLowProgramForTesting jit prog
+        let before = Js.Runtime.Builtins.gcMinorCount()
+        let result = Js.Compile.Compile.runWithHeapNamed name func
+        result, Js.Runtime.Builtins.gcMinorCount() - before
+    requireEq name expected run
+    require (gcDelta > 0L) (sprintf "%s: expected a collection" name)
+    let mutable largest = 0
+    Js.IR.LowCodeGen.compileProgramToBytesWithLabelsAndFrameSizes
+        (X64Backend() :> IBackend) (Js.Compile.Compile.getBuiltinRegistry()) prog true
+        (ValueSome (fun size -> largest <- max largest size)) |> ignore
+    require (largest <= 512) (sprintf "%s: disjoint parameters reserved a %d-byte frame" name largest)
+    printfn "  [local-ra] %-34s ok frame=%d gc=%d" name largest gcDelta
+
+let private testColoredCatchSpills () =
+    let name = "colored-catch-spills"
+    // 72 simultaneous values exercise more than one 64-color window. Only
+    // the handler reads the outer value; the throw may not reuse its home.
+    let mutable body = ThrowWithUnwind(Lit 0L, Vreg (ri 999))
+    for batch = 3 downto 0 do
+        let first = 32 + batch * 160
+        for j = 71 downto 0 do
+            body <- LetPrim(ri 999, LowOp(IAdd W64), [Vreg (ri 999); Vreg (ri (first + j))], body)
+        for j = 71 downto 0 do
+            body <- LetPrim(ri (first + 80 + j), LowOp(IAdd W64), [Lit 0L; Lit 8L],
+                        LetAtom(ri (first + j), Vreg (ri (first + 80 + j)), body))
+    let handler =
+        LetPrim(r 1000, LowBuiltin "load_exn_value", [],
+            LetPrim(ri 1001, LowOp(IAdd W64), [Vreg (r 1000); Vreg (ri 7)], Return(Vreg (ri 1001))))
+    body <- PushCatch("caught", MultiLabel [
+        "entry", [], LetAtom(ri 999, Lit 1L, body)
+        "caught", [], handler ])
+    for i = 7 downto 0 do body <- LetAtom(ri i, Lit (int64 i), body)
+    let run = runLow name true body
+    requireEq name (1L + 4L * 72L * 8L + 7L) run.Result
+    printfn "  [local-ra] %-34s ok result=%d" name run.Result
+
 let runAll () =
     printfn ""
     printfn "=============================================="
@@ -637,6 +723,8 @@ let runAll () =
     try
         testDependentChainShrinks ()
         testSiblingBranchKeepsOuterValue ()
+        testColoredJoinSpills ()
+        testColoredCatchSpills ()
         testDirectCompareBranchOutcomes ()
         testDirectCompareBranchW32Outcomes ()
         testMaterializedUnsignedCompareOutcomes ()
