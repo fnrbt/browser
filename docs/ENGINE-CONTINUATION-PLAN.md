@@ -2389,3 +2389,39 @@ still ran two layouts, but total first-frame style/layout fell by a
 paired median 3.41 s and the first-frame call by 3.35 s. First and
 ready frames matched in extent, canonical draw list and decoded
 image bytes in all six runs.
+
+#### Standalone Wasm and the page boundary
+
+The Wasm project built, but a valid exported `i32.add` failed
+at LowIR lowering because the Wasm front end did not state the
+linear-memory base parameter's kind. This is separate from the
+browser page realm, where `WebAssembly` is not installed.
+
+The standalone path states Wasm operand and linear-memory pointer
+kinds in its own front end. `tools/heavy.sh -t 120 -m 3 dotnet run
+--project wasm/Wasm.fsproj` is the focused compile-and-execute gate.
+It runs trusted in-tree binaries only; it is not a validator or a
+sandbox. The old instruction-encoding dump remains under `--encode`.
+The gate passes integer arithmetic, direct-call argument order,
+if-without-else branches, 64-bit arithmetic, and linear-memory
+round trips including a load before a write to the same address.
+Wasm no longer changes the process-wide JS write barrier setting.
+
+Do not expose the old `WasmHost` to pages. It has unchecked native
+linear-memory access, stub imports, and does not retain ownership of
+compiled code. A page implementation needs validation, instance-owned
+code and memory, bounds-checked accesses, correct import/table dispatch
+and recoverable Wasm traps; its compiler must not disable the JS write
+barrier process-wide.
+
+The larger workload is a pinned jSquash AVIF decoder, not native
+`<img>` support. In Node, `@jsquash/avif` 2.1.1's 1,170,930-byte
+module has 31 function imports and 11 exports. On the repository's
+`app/assets/test-images/kimono.avif` it returned 722 × 1024 pixels,
+2,957,312 RGBA bytes, SHA-256
+`5e58eb117a175dea0945589e952abd9ccc807a5cc9993306d43acf51d36bb1d6`.
+Decoder module SHA-256:
+`5c35dde23dfd862088a49a6b8a9fe81f9f9a1a46aaa27de7efd7baa7611c4b47`.
+The local parser now reads its 898 defined functions after fixing
+the missing `end` consumption for an `if` without `else`; codec
+execution has not been verified outside Node.
