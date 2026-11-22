@@ -2299,3 +2299,55 @@ layout count did not improve. Next, identify which image reads force
 the second pass and whether delivery changes their used dimensions.
 If it does, measure reusing unaffected layout subtrees instead of
 skipping the pass.
+
+The first ready turn, separate from the initial frame, does benefit
+from the paint-only path. In the same three pairs it changes from one
+full style/layout pass to one layout reuse. The ready-turn call dropped
+by a paired median 3.73 s; its draw list and raster still match.
+
+#### Isolating the first-frame trigger
+
+In an offline replay of the compiled renderer, the host returned
+`pending` for selected image polls without changing the recording, CSS
+or font requests. Delivering just the eight `/images/home/community/`
+WebP files (each used twice) still caused two layouts. Holding just
+those files let the other deliveries repaint with one layout and one
+reuse. Releasing the eight on a subsequent tick, without advancing
+the replay clock or pumping events, caused a full layout: document
+extent changed from 2720 × 9265.84 to 6720 × 9850.84 CSS pixels.
+The settled draw list matched the unmodified replay.
+Each of the eight also forces a second layout when delivered alone;
+all eight solo runs regain the same ready-frame draw hash after the
+remaining images are released.
+
+The same read-only VM `getBoundingClientRect()` query before and after
+release shows all 16 photo boxes changing from 300 × 150 to 800 px
+wide and 513–735 px tall. Their positions also move. Skipping this
+layout would preserve incorrect geometry.
+
+A separate managed differential used the captured HTML, linked CSS
+and WebP dimensions, with offline fonts, no scripts and other images
+still pending. Removing the 77 cache entries on the changed nodes'
+paths to the root retained 2,340 of 2,417 entries. The second pass
+performed 178 layout computations instead of 5,440; the final
+recursive geometry and all 11,893 paint operations matched the
+full-cache-clear run. This is a managed work-count result, not a
+measured VM speedup or proof for arbitrary documents.
+
+For VM path eviction, track the owning layout tree as well as the
+resource dependency: the document's ordinary node index omits
+shadow descendants, and iframe paint has its own node-ID namespace.
+Evict every width variant on the affected paths; a dirty flag alone
+does not remove old entries in subtrees that layout skips. Keep
+full invalidation where ownership is unknown. Compare against full
+invalidation for shared URLs, responsive selection, hidden subtrees,
+geometry reads before a frame, and `display:contents` in flex/grid,
+where relayout callbacks also use node IDs.
+
+The capture also exposed a separate sizing defect. A managed oracle
+with a 200 px-wide image parsed compact `aspect-ratio:4/3` as an
+unrecognized length. Spaced `4 / 3` reached the computed style, but
+the image auto-height branch still used the natural ratio after
+decode (200 × 133.25 instead of 200 × 150). Fix and test separately:
+supporting the declared ratio does not establish that intrinsic
+width is avoidable inside the marquee's flex sizing.
