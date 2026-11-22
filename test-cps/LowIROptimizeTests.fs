@@ -1622,12 +1622,14 @@ let private testGotoArgsLoweringPreservesParallelCopy () =
         preservesSwap
 
 let private testGotoArgsLoweringRejectsOutOfScopeNestedLabel () =
+    let mutable bad = GotoArgs("inner", [Lit 7L])
+    for i = 2 to 30001 do bad <- LetAtom(r i, Lit 0L, bad)
     let body =
         MultiLabel [
             ("outer", [], MultiLabel [
                 ("inner", rs [1], Return(Vreg (r 1)))
             ])
-            ("bad", [], GotoArgs("inner", [Lit 7L]))
+            ("bad", [], bad)
         ]
 
     let rejectsOutOfScopeJump =
