@@ -951,6 +951,23 @@ let matchNthPattern (pattern: CssParser.NthPattern) (pos: int) : bool =
         elif a > 0 then (pos - b) >= 0 && (pos - b) % a = 0
         else (pos - b) <= 0 && (pos - b) % a = 0
 
+let private hasClassToken (classes: string) (token: string) =
+    let separator c = c = ' ' || c = '\n' || c = '\r' || c = '\t'
+    let mutable index = 0
+    let mutable found = false
+    while index < classes.Length && not found do
+        while index < classes.Length && separator classes.[index] do
+            index <- index + 1
+        let start = index
+        while index < classes.Length && not (separator classes.[index]) do
+            index <- index + 1
+        if index > start && index - start = token.Length then
+            let mutable offset = 0
+            while offset < token.Length && classes.[start + offset] = token.[offset] do
+                offset <- offset + 1
+            found <- offset = token.Length
+    found
+
 /// Check if a simple selector matches element (for :is()/:where()/:not() arguments).
 /// siblingCtx/matchCtx carry the subject element's structural position so structural
 /// pseudo-classes (:nth-child, :first-child, :empty, :root, …) work inside these
@@ -961,7 +978,7 @@ let matchesSimpleSelectorCtx (elem: Element) (interactiveState: MutableDom.Inter
     | CssParser.SElement tag -> matchesSimple elem tag
     | CssParser.SClass cls ->
         match htmlAttr "class" elem with
-        | Some classAttr -> classAttr.Split([|' '; '\n'; '\r'; '\t'|], System.StringSplitOptions.RemoveEmptyEntries) |> Array.contains cls
+        | Some classAttr -> hasClassToken classAttr cls
         | None -> false
     | CssParser.SId id ->
         match htmlAttr "id" elem with
@@ -1033,7 +1050,7 @@ let rec matches (elem: Element) (interactiveState: MutableDom.InteractiveState o
     | Element tag -> matchesSimple elem tag
     | Class cls ->
         match htmlAttr "class" elem with
-        | Some classAttr -> classAttr.Split([|' '; '\n'; '\r'; '\t'|], System.StringSplitOptions.RemoveEmptyEntries) |> Array.contains cls
+        | Some classAttr -> hasClassToken classAttr cls
         | None -> false
     | Id id ->
         match htmlAttr "id" elem with

@@ -2252,3 +2252,17 @@ because the post-paint settle returned a delivery. Delivery clears the entire
 subtree cache; classify the delivered resource and profile both passes before
 changing invalidation. Fonts and intrinsic image sizing can change geometry.
 Recordings and traces: `/tmp/browser-recorded-open.VkU3SR`.
+
+A follow-up CPU sample used the layout-only marker window (8 → 2) on the
+recorded React page after the array fix. Of 11,772 samples, 12.7% landed
+in `Cascade.matches` and another 6.4% in one of its inlined array-push
+fallbacks; shorthand expansion was also visible. This samples layout
+work through the ready frame, not just the first invocation. Both class
+selector paths split the full class attribute into a temporary array of
+strings for each comparison. Scanning the existing class tokens in place
+cut the first-frame style/layout bucket by a paired median 797 ms, first
+frame by 615 ms and first ready frame by 897 ms (three alternating pairs
+against the same post-array-fix build; both passes still ran). Initial
+and ready draw lists and initial raster pixels matched in all six runs.
+Managed simulator: 336/336; typed snapshot self-test matched the .NET
+oracle. The multiple-layout delivery edge is unchanged.
