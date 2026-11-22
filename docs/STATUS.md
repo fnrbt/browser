@@ -333,10 +333,9 @@ wherever they differ. The collector measurement, FCS text throughput and the FCS
 
 ## Queue (known bugs and next work, roughly by priority)
 
-   - Held PNG: four unchanged ticks ran four actual layout passes, in both Pump/Tick orders; settled ticks reused layout.
-     On completion, Pump ran layout inside the load listener before the first ready frame. Preserve that edge while
-     removing pending-only invalidation. A real stylesheet fetch blocks document open; only injected `"loading"`
-     tests the independent pending-CSS branch (four held ticks ran four passes in both orders).
+   - A real stylesheet fetch blocks document open; only injected `"loading"` exercises the independent pending-CSS
+     branch (four held ticks ran four passes in both orders). Image readiness and layout invalidation are now separate;
+     a held PNG does not force layout, but delivery invalidates the root and subtree cache.
 0. Finish the branches in the handoff table above. After stress-2048: the heap-layout audit and unification
    (docs/HEAP-LAYOUTS.md, one layout per purpose), which also lifts the 65,534-element array limit the VM engine hits on
    docs.python.org. Engine-in-VM continues per docs/ARCHITECTURE-BOUNDARY.md (agreed: script-free pages first; cutover

@@ -110,7 +110,7 @@ let private runDelayedImage () =
     // The headed browser starts these workers at startup. This standalone VM test
     // must do the same before asking ImageLoader to queue an asynchronous decode.
     Platform.ImageDecode.init ignore
-    let runOrdering pumpFirst =
+    let runOrdering pumpFirst pumpBeforeAnyFrame =
         use listener = new System.Net.Sockets.TcpListener(System.Net.IPAddress.Loopback, 0)
         listener.Start()
         let port = (listener.LocalEndpoint :?> System.Net.IPEndPoint).Port
@@ -173,7 +173,10 @@ let private runDelayedImage () =
                 | Ok value -> value
                 | Error reason -> failwithf "Delayed-image document refused: %s" reason
             document <- Some doc
-            let tick () = doc.Tick(400.0, 300.0, 1.0, 0.0, 0.0)
+            let mutable tickCount = 0
+            let tick () =
+                tickCount <- tickCount + 1
+                doc.Tick(400.0, 300.0, 1.0, 0.0, 0.0)
             let drive () =
                 if pumpFirst then
                     doc.Pump()
@@ -184,33 +187,74 @@ let private runDelayedImage () =
                     frame
             let deadline = System.Diagnostics.Stopwatch.StartNew()
             while not requested.Task.IsCompleted && deadline.ElapsedMilliseconds < 10000L do
-                drive () |> ignore
+                if pumpBeforeAnyFrame then doc.Pump() else drive () |> ignore
                 System.Threading.Thread.Sleep 1
             if not requested.Task.IsCompleted then failwith "Delayed image request deadline"
             requested.Task.GetAwaiter().GetResult()
-            for _ in 1 .. 4 do
-                let frame = drive ()
-                check "pending image keeps frame unready" false frame.Ready
-                check "pending image has no events and complete is false" "0|0|0|0x0|0x0|false|false" frame.Title
-                check "pending image is not painted" false
-                    (frame.Ops |> List.exists (function Browser.DrawOp.DrawImage _ | Browser.DrawOp.DrawImageNearest _ -> true | _ -> false))
-            release.TrySetResult(()) |> ignore
-            let mutable frame = drive ()
-            while (not frame.Ready || frame.Title <> "1|0|1|100x60|100x60|false|true") && deadline.ElapsedMilliseconds < 20000L do
-                System.Threading.Thread.Sleep 1
-                frame <- drive ()
-            match Platform.ImageDecode.tryGetResult imageUrl with
-            | Some (Ok bitmap) -> check "HTTP image decoder dimensions" (100, 60) (bitmap.W, bitmap.H)
-            | Some (Error reason) -> failwithf "HTTP image decoder failed: %s" reason
-            | None -> failwith "HTTP image decoder did not complete"
-            check "completed image frame ready" true frame.Ready
-            check "image/window loads, onload natural and rect dimensions, complete timing" "1|0|1|100x60|100x60|false|true" frame.Title
             let painted (frame: App.EngineVm.Frame) =
                 frame.Ops |> List.exists (function
                     | Browser.DrawOp.DrawImage(_, _, w, h, bitmap)
                     | Browser.DrawOp.DrawImageNearest(_, _, w, h, bitmap) ->
                         w = 100.0 && h = 60.0 && bitmap.W = 100 && bitmap.H = 60
                     | _ -> false)
+            if not pumpBeforeAnyFrame then
+                // The request can start during Pump after the last frame.
+                drive () |> ignore
+                let attributionWasEnabled = App.EngineAttribution.Child.enabled
+                App.EngineAttribution.Child.enabled <- true
+                App.EngineAttribution.Child.reset ()
+                try
+                    for _ in 1 .. 4 do
+                        let frame = drive ()
+                        check "pending image keeps frame unready" false frame.Ready
+                        check "pending image has no events and complete is false" "0|0|0|0x0|0x0|false|false" frame.Title
+                        check "pending image is not painted" false
+                            (frame.Ops |> List.exists (function Browser.DrawOp.DrawImage _ | Browser.DrawOp.DrawImageNearest _ -> true | _ -> false))
+                    let buckets = App.EngineAttribution.Child.take ()
+                    let count name =
+                        buckets |> Array.tryFind (fun bucket -> bucket.Name = name)
+                        |> Option.map (fun bucket -> bucket.Count) |> Option.defaultValue 0L
+                    check "held image reuses layout on four ticks" 4L (count "worker.vm.frame.layout-reuse")
+                    check "held image does not relayout" 0L (count "worker.vm.frame.style-layout")
+                    printfn "PASS held-image layout (%s): reuse=%d relayout=%d" (if pumpFirst then "pump-first" else "tick-first")
+                        (count "worker.vm.frame.layout-reuse") (count "worker.vm.frame.style-layout")
+                finally
+                    App.EngineAttribution.Child.reset ()
+                    App.EngineAttribution.Child.enabled <- attributionWasEnabled
+            else
+                check "pump-only image has not taken a frame" 0 tickCount
+            release.TrySetResult(()) |> ignore
+            let mutable decoded = Platform.ImageDecode.tryGetResult imageUrl
+            while decoded.IsNone && deadline.ElapsedMilliseconds < 20000L do
+                System.Threading.Thread.Sleep 1
+                decoded <- Platform.ImageDecode.tryGetResult imageUrl
+            match decoded with
+            | Some (Ok bitmap) -> check "HTTP image decoder dimensions" (100, 60) (bitmap.W, bitmap.H)
+            | Some (Error reason) -> failwithf "HTTP image decoder failed: %s" reason
+            | None -> failwith "HTTP image decoder did not complete"
+            let mutable frame =
+                if pumpFirst then
+                    doc.Pump()
+                    if pumpBeforeAnyFrame then
+                        check "pump-only completion precedes first frame" 0 tickCount
+                    tick ()
+                else
+                    let first = tick ()
+                    check "frame-first delivery paints decoded image at intrinsic size" true (painted first)
+                    if first.Ready then
+                        check "first ready frame has delivered load events and geometry"
+                            "1|0|1|100x60|100x60|false|true" first.Title
+                    doc.Pump()
+                    tick ()
+            if pumpBeforeAnyFrame then
+                check "pump-only first frame ready" true frame.Ready
+                check "pump-only first frame callback geometry" "1|0|1|100x60|100x60|false|true" frame.Title
+                check "pump-only first frame paints intrinsic bitmap" true (painted frame)
+            while not frame.Ready && deadline.ElapsedMilliseconds < 20000L do
+                System.Threading.Thread.Sleep 1
+                frame <- drive ()
+            check "completed image frame ready" true frame.Ready
+            check "image/window loads, onload natural and rect dimensions, complete timing" "1|0|1|100x60|100x60|false|true" frame.Title
             check "completed image painted at intrinsic size" true (painted frame)
             for _ in 1 .. 4 do
                 let stable = drive ()
@@ -231,8 +275,9 @@ let private runDelayedImage () =
             try
                 System.Threading.Tasks.Task.WhenAll(handlers).WaitAsync(System.TimeSpan.FromSeconds 10.0).GetAwaiter().GetResult()
             with :? System.OperationCanceledException -> ()
-    runOrdering false
-    runOrdering true
+    runOrdering false false
+    runOrdering true false
+    runOrdering true true
 let run () =
     let check name expected actual =
         if expected <> actual then failwithf "%s: expected %A, got %A" name expected actual
@@ -980,6 +1025,33 @@ let runReplay () =
             finally blueDoc.Dispose()
             observe "disposing another image world preserves the first" [ true ] (imagePixelsMatch red imageDoc)
         finally imageDoc.Dispose()
+        let rebasedUrl = "https://replay.invalid/other/red.png"
+        let rebaseInputs =
+            App.EngineVmInputs.ReplayInputs(0L,
+                [ imageUrl, imageRecording "red-1x.png"
+                  rebasedUrl, { imageRecording "blue-fallback.png" with EffectiveUrl = rebasedUrl } ])
+        let rebaseHtml =
+            """<!doctype html><html><head><title>scheduled</title></head><body><img id="old" src="red.png"><script>
+            setTimeout(function() {
+                try {
+                    document.title = 'timer';
+                    var oldWidth = document.getElementById('old').naturalWidth;
+                    history.replaceState(null, '', '/other/page.html');
+                    var fresh = document.createElement('img');
+                    fresh.src = 'red.png';
+                    document.title = oldWidth + '|' + fresh.complete + '|' + fresh.naturalWidth;
+                } catch (e) { document.title = 'error:' + e; }
+            }, 10);
+            </script></body></html>"""
+        let rebaseDoc = openReplay "https://replay.invalid/images/page.html" rebaseHtml rebaseInputs
+        try
+            rebaseDoc.Pump()
+            frame rebaseDoc |> ignore
+            rebaseInputs.AdvanceTo 10L
+            rebaseDoc.Pump()
+            observe "relative image lookup after history rebase does not reuse old bytes"
+                "100|false|0" (frame rebaseDoc).Title
+        finally rebaseDoc.Dispose()
         // SVG images are rendered by the engine itself (Paint.fs, through a function slot that a
         // module-level `do` fills): an SVG file and an SVG data URL must draw their shapes, not
         // only take their size.

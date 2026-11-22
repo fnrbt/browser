@@ -2105,7 +2105,27 @@ With pump first, the pump consumed CSS before the tick; with tick first,
 the tick painted immediately but readiness was published on the next pump.
 Four stable ticks then reused the root in each order.
 
-Next change: separate image readiness from layout invalidation. Keep the
-completion edge visible even if the script checkpoint consumes it, and
-preserve `load`-listener geometry. Measure CSS request blocking separately
-from the engine's synthetic pending-sheet branch.
+VM frame readiness now polls pending images without discarding layout.
+Image, iframe and font delivery invalidate both the document's root layout
+and its subtree cache before scripts can read geometry. Scale changes still
+invalidate layout, and the bounded post-paint settle loop is unchanged.
+JS image state, layout and paint use the same authored key in the document
+resource store. The store rebases when the document's base changes; settlement
+resolves the key for the host. `worker.vm.frame.layout-reuse` now counts
+reuse separately from `worker.vm.frame.style-layout`, with no additional
+native queries.
+
+The held-PNG lifecycle gate counted four reuses and zero frame layout calls
+in each Pump/Tick order, down from four layout calls. It gates on the host
+decode before deciding whether Tick or Pump sees the completion first. The
+first painted image and the load listener's synchronous rect are 100×60,
+including a completion pumped before the document's first frame.
+Replay also verifies that a fresh image read immediately after a same-origin
+history replacement does not reuse the previous base's decoded image.
+The typed snapshot self-test, deterministic replay and normal lifecycle passed.
+Lifecycle also passed with a 1 MiB GC stress interval, verification every 16
+collections and trap poisoning. The 16 KiB interval with verification after
+every collection timed out at the initial frame, before the image cases.
+
+The remaining stylesheet question is request blocking in the production
+transport, separate from the engine's synthetic pending-sheet branch.

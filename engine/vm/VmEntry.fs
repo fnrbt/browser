@@ -115,9 +115,9 @@ module private DocumentRuntime =
 
     let failure r = readString r
     /// A cost-attribution timestamp (app/src/EngineAttribution.fs). The host answers it locally
-    /// and it has no effect on the document; ids: 1 resources settled, 8 render
-    /// (layout) start, 2 laid out, 3 painted, 9 settle rounds done, 4 serialized; 5-6 input phases,
-    /// 7 entered.
+    /// and it has no effect on the document; ids: 1 resources settled, 8 layout start,
+    /// 10 cached layout reused, 2 laid out, 3 painted, 9 settle rounds done,
+    /// 4 serialized; 5-6 input phases, 7 entered.
     let mark (id: int) = query (fun w -> w.Byte 200; w.Byte id) (fun r -> r.Byte () |> ignore)
     let textQuery tag url =
         query (fun w -> w.Byte tag; writeString w url) (fun r ->
@@ -350,6 +350,7 @@ module private DocumentRuntime =
             | Some bytes -> Fonts.deliverFace fonts handle bytes
             | None -> Fonts.failFace fonts handle "font face unavailable"
             delivered <- true
+        if delivered then VmDocument.invalidateResourceLayout doc
         delivered
 
     /// Deliver the completions that have arrived into the document's store, at a defined point
@@ -359,7 +360,6 @@ module private DocumentRuntime =
     /// something arrived.
     let settle (doc: VmDocument.Document) =
         let store = doc.Resources
-        ResourceStore.rebase store doc.BaseUrl
         let mutable delivered = false
         for url in ResourceStore.pendingImages store do
             match pollImage (resolve doc.BaseUrl url) with
@@ -379,6 +379,7 @@ module private DocumentRuntime =
             | _ ->
                 ResourceStore.deliverPreparedDocument store url frame
                 if wasPending then delivered <- true
+        if delivered then VmDocument.invalidateResourceLayout doc
         settleFonts doc || delivered
 
     let rec extent (box: IncrementalLayout.MLayoutBox) =
@@ -392,12 +393,15 @@ module private DocumentRuntime =
         html, body
 
     /// Layout (unless the previous one stands) and paint, reading only the document's store.
-    let private render (doc: VmDocument.Document) invalidated width height scrollX scrollY =
-        mark 8
+    let private render (doc: VmDocument.Document) width height scrollX scrollY =
         let root =
             match doc.Layout with
-            | Some previous when not invalidated && width = doc.ViewWidth && height = doc.ViewHeight && not doc.Root.subtreeDirty -> previous
-            | _ -> VmDocument.layout doc width height
+            | Some previous when width = doc.ViewWidth && height = doc.ViewHeight && not doc.Root.subtreeDirty ->
+                mark 10
+                previous
+            | _ ->
+                mark 8
+                VmDocument.layout doc width height
         mark 2
         doc.Layout <- Some root
         doc.ViewWidth <- width; doc.ViewHeight <- height
@@ -463,20 +467,17 @@ module private DocumentRuntime =
     let frame (doc: VmDocument.Document) width height scale scrollX scrollY =
         VmDocument.refreshResources doc
         install doc.Resources doc.Fonts
-        let arrived = settle doc
+        settle doc |> ignore
         mark 1
-        let invalidated = doc.LastScale <> scale || doc.AwaitingResources || arrived
-        if invalidated then doc.Cache <- Map.empty
+        if doc.LastScale <> scale then VmDocument.invalidateResourceLayout doc
         doc.LastScale <- scale
         ImageSource.setDevicePixelRatio scale
-        let mutable result = render doc invalidated width height scrollX scrollY
+        let mutable result = render doc width height scrollX scrollY
         let mutable rounds = 0
         while rounds < maxSettleRounds && settle doc do
-            doc.Cache <- Map.empty
-            result <- render doc true width height scrollX scrollY
+            result <- render doc width height scrollX scrollY
             rounds <- rounds + 1
         pending <- ResourceStore.hasPending doc.Resources
-        doc.AwaitingResources <- pending
         mark 9
         result
 
@@ -544,8 +545,9 @@ module private DocumentJs =
 
     let private selectedImage doc node =
         prepareLayout doc
+        // Layout and paint request the selected URL as written in the document. Resolution
+        // belongs to settle, when the store's pending key is sent to the host.
         ImageSource.selectWithDensityForNode node
-        |> Option.map (fun (url, density) -> DocumentRuntime.resolve doc.BaseUrl url, density)
 
     /// complete / naturalWidth / naturalHeight of an <img>, from the document's resource store
     /// (a lookup requests the image; the next settle delivers it).
@@ -647,7 +649,7 @@ module private DocumentJs =
         doc.PendingImages <- []
         for node in pending do
             let source = selectedImage doc node
-            let url = source |> Option.map fst
+            let url = source |> Option.map (fun (url, _) -> DocumentRuntime.resolve doc.BaseUrl url)
             if node.imageSource <> url then
                 node.imageSource <- url
                 node.imageStatus <- if url.IsSome then 1 else 0
@@ -659,7 +661,6 @@ module private DocumentJs =
                 if status = 1 then rememberImage doc node
                 else
                     node.imageStatus <- status
-                    VmDocument.invalidate doc node
                     lifecycle doc (JsInterop.ofShared node) (if status = 2 then "load" else "error") false
 
     let private pollMedia (doc: VmDocument.Document) =

@@ -62,7 +62,6 @@ type Document = {
     mutable Cache: IncrementalLayout.LayoutCache
     mutable LayoutPass: int
     mutable LastScale: float
-    mutable AwaitingResources: bool
     mutable Layout: IncrementalLayout.MLayoutBox option
     mutable InvalidationVersion: int
     mutable ViewWidth: float
@@ -397,6 +396,8 @@ let private refreshResourcesCore (doc: Document) =
         doc.StyleKeys <- keys
         doc.Cache <- Map.empty
         doc.Layout <- None
+    // Layout and JS share authored resource keys; switch their base before either can read them.
+    ResourceStore.rebase doc.Resources baseUrl
     doc.BaseUrl <- baseUrl
     let mutable iframeMap = Map.empty
     let liveFrames = HashSet<string>()
@@ -475,7 +476,7 @@ let create (host: Host) url html : Result<Document, string> =
         Root = document; Sheet = userAgentSheet; Title = ""; QuirksMode = parser.Quirks
         Refresh = None; Iframes = Map.empty; Resources = ResourceStore.create (); Fonts = Fonts.create (); WebFontFaces = Dictionary(); Operations = None
         CurrentScript = None; ReadyState = "loading"
-        Cache = Map.empty; LayoutPass = 0; LastScale = 0.0; AwaitingResources = false
+        Cache = Map.empty; LayoutPass = 0; LastScale = 0.0
         Layout = None; InvalidationVersion = 0; ViewWidth = 0.0; ViewHeight = 0.0; ScrollX = 0.0; ScrollY = 0.0
         Hovered = None; Focused = None; Active = None; PressedLink = None; PressedTarget = None
         Selection = None; Selecting = false; Dragged = false; DownX = 0.0; DownY = 0.0
@@ -569,6 +570,13 @@ let scriptAttached (doc: Document) (executeInline: string -> bool) (node: DomNod
                     finally doc.CurrentScript <- enclosing
                 else doc.DynamicScripts.Add(makeJob doc false script)
         | _ -> ()
+
+/// A resource result may arrive at a checkpoint before any frame consumes it. Drop both the
+/// rendered layout and its subtree cache so script geometry reads and the next frame see it.
+/// Resource delivery itself does not change the DOM or require another resource refresh.
+let invalidateResourceLayout (doc: Document) =
+    doc.Layout <- None
+    doc.Cache <- Map.empty
 
 let invalidate (doc: Document) (node: DomNode) =
     MutableDom.markDirty node
