@@ -1,0 +1,32 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>WASM memory pending</title>
+<output id="result">WASM memory pending</output>
+<script>
+(function () {
+    function check(condition, message) { if (!condition) throw new Error(message); }
+    function report(text) {
+        document.title = text;
+        document.getElementById('result').textContent = text;
+        console.log(text);
+    }
+    try {
+        // exchange calls an internal load, then stores its second argument at address zero.
+        var bytes = new Uint8Array([0,97,115,109,1,0,0,0,1,12,2,96,1,127,1,127,96,2,127,127,1,127,3,3,2,0,1,5,3,1,0,1,7,12,1,8,101,120,99,104,97,110,103,101,0,1,10,23,2,7,0,32,0,40,2,0,11,13,0,32,0,16,0,65,0,32,1,54,2,0,11]);
+        var compiled = new WebAssembly.Module(bytes);
+        var a = new WebAssembly.Instance(compiled).exports.exchange;
+        var b = new WebAssembly.Instance(compiled).exports.exchange;
+        check(a(0, 29) === 0 && b(0, 7) === 0, 'zeroed independent memories');
+        for (var i = 0; i < 2; i++) {
+            var trapped = false;
+            try { a(i === 0 ? -1 : 65533, 99); }
+            catch (error) { trapped = error instanceof WebAssembly.RuntimeError; }
+            check(trapped, 'recoverable out-of-bounds access');
+        }
+        check(a(0, 42) === 29, 'a callee trap prevents the caller store');
+        check(b(0, 42) === 7, 'other instance retains its own memory');
+        check(a(65532, 0) === 0, 'last full word is readable');
+        report('WASM MEMORY PASS');
+    } catch (error) { report('WASM MEMORY FAIL: ' + error); }
+})();
+</script>

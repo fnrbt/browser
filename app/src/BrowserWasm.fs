@@ -14,7 +14,8 @@ type private ModuleRecord =
 /// Kept in the existing browser world checkpoint, never in JS or a process-wide handle table.
 type Realm(serial: int) =
     let modules = ResizeArray<ModuleRecord>()
-    let instances = ResizeArray<ValidatedInstance>()
+    let instanceLimit = 32
+    let instances = ResizeArray<ValidatedInstance>(instanceLimit)
     let mutable byteBudget = 262144
     let mutable highResult = 0
     let mutable disposed = false
@@ -49,7 +50,7 @@ type Realm(serial: int) =
                     modules.Count
 
     member _.Instantiate(id: int) =
-        if disposed || id <= 0 || id > modules.Count || instances.Count >= 32 then 0
+        if disposed || id <= 0 || id > modules.Count || instances.Count >= instanceLimit then 0
         else
             let instance = new ValidatedInstance(modules.[id - 1].Module)
             instances.Add instance
@@ -138,7 +139,9 @@ let private command (op: int64) (a: int64) (b: int64) : int64 =
             | 6 -> int64 realm.HighResult
             | _ -> -1L
         | _ -> -1L
-    with _ -> -1L
+    with
+    | WasmTrap _ -> -2L
+    | _ -> -1L
 
 let private callback = DomTernaryDelegate(command)
 

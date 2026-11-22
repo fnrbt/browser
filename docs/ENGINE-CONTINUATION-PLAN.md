@@ -2448,8 +2448,13 @@ different realm. Navigation and disposal release native instances.
 The browser fixture checks view ranges, byte snapshots, signed i32
 results, direct calls, malformed inputs, and promise settlement.
 
-Linear memory, recoverable native traps, general control flow, tables,
-and imports are not enabled for page-supplied modules.
+Validated modules can also declare one fixed, private linear memory
+of up to four pages. Native code checks the zero-extended wasm32
+address, unsigned offset and access width before loads and stores.
+An out-of-bounds access stops the whole Wasm call chain and the page
+receives `WebAssembly.RuntimeError`; the instance remains callable.
+Memory exports and growth, general control flow, tables and imports
+remain unavailable to page-supplied modules.
 
 The pinned jSquash AVIF module declares 256 initial memory pages
 (16 MiB), a 648-entry function table, and 374 data segments. Use it

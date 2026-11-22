@@ -89,6 +89,7 @@
                 encoded += fromCharCode(value & 65535, value >>> 16);
             }
             var low = command(5, handle, encoded);
+            if (low === -2) throw new RuntimeError('Out of bounds WebAssembly memory access');
             if (low < 0) throw new RuntimeError('WebAssembly export failed');
             if (returnsI32) return (command(6, 0, 0) << 16) | low;
         };
