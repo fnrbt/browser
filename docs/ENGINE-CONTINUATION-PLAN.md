@@ -2455,8 +2455,9 @@ address, unsigned offset and access width before loads and stores.
 An out-of-bounds access stops the whole Wasm call chain and the page
 receives `WebAssembly.RuntimeError`; the instance remains callable.
 JS `Memory.grow` replaces the exported buffer and detaches old views, including for `grow(0)`;
-the native `memory.grow` instruction is supported only for private memory. JS table access and
-JS imports remain unavailable. See [the Wasm roadmap](WASM-ROADMAP.md) for fixture-level
+the native `memory.grow` instruction is supported only for private memory. JS can read a fixed
+exported table and call its i32 functions. JS imports, reentry and table mutation remain
+unavailable. See [the Wasm roadmap](WASM-ROADMAP.md) for fixture-level
 evidence and the remaining compiler, runtime and integration gates.
 
 The pinned jSquash AVIF module declares 256 initial memory pages
