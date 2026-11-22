@@ -2429,11 +2429,9 @@ execution has not been verified outside Node.
 #### Browser Wasm uses the shared compiler
 
 Wasm is a front end to HighLang → CPS → LowIR → native code, not a
-second execution engine. Keep page `WebAssembly` unavailable until
-the native path can validate untrusted modules and run them with
-instance-owned code and linear memory, checked effective addresses,
-and recoverable traps. Connect the page API to that path; do not
-reconnect the legacy raw-address host or bypass the shared compiler.
+second execution engine. The page API uses the same native path for
+the validated subset. Do not reconnect the legacy raw-address host
+or bypass the shared compiler.
 
 The native execution gate now also consumes opaque validated
 modules: bounded straight-line i32 functions, locals, and acyclic
@@ -2441,6 +2439,17 @@ direct calls. The validator rejects unhandled instructions and
 sections before HighLang lowering and bounds expanded call cost.
 An instance owns its executable mapping and call scratch space;
 neither an address nor an unchecked export index leaves that API.
+
+Page `WebAssembly.Module`, `Instance`, `validate`, `compile`,
+and `instantiate` call that path through a small marshaling facade.
+Realm checkpoints retain managed module and instance handles, and a
+per-realm epoch prevents an old export from resolving a handle in a
+different realm. Navigation and disposal release native instances.
+The browser fixture checks view ranges, byte snapshots, signed i32
+results, direct calls, malformed inputs, and promise settlement.
+
+Linear memory, recoverable native traps, general control flow, tables,
+and imports are not enabled for page-supplied modules.
 
 The pinned jSquash AVIF module declares 256 initial memory pages
 (16 MiB), a 648-entry function table, and 374 data segments. Use it

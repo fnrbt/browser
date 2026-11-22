@@ -161,7 +161,7 @@ globalThis.__dualNode.layoutHeight;
 """
 
     let private compileAndRunJs jit label source =
-        let compiled = Js.Compile.Compile.compileWithBuiltinAccess jit source
+        let compiled = Js.Compile.Compile.compileWithBuiltinAccess false jit source
         Js.Compile.Compile.runWithHeapNamed label compiled
 
     let run () =

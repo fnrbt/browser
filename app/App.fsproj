@@ -34,6 +34,7 @@
     <Compile Include="src/DocumentSocketServices.fs" />
     <Compile Include="src/DocumentMediaServices.fs" />
     <Compile Include="src/EngineNativeProtocol.fs" />
+    <Compile Include="src/BrowserWasm.fs" />
     <!-- Browser DOM/JS bridge -->
     <Compile Include="src/BrowserDomBridge.fs" />
     <!-- VM host query and persistent document API precede browser shell consumers. -->
@@ -65,6 +66,7 @@
     <Content Include="assets/NotoSans-Regular.ttf" Link="NotoSans-Regular.ttf" CopyToOutputDirectory="PreserveNewest" />
     <!-- Image fixtures of the <img> load / error tests (ChromeTests, SimTests). -->
     <Content Include="assets/test-images/*" Link="test-images/%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
+    <EmbeddedResource Include="src/WebAssembly.js" LogicalName="Browser.WebAssembly.js" />
   </ItemGroup>
   <ItemGroup>
     <PackageReference Include="Rbt.Widgets" Version="0.2.5" />

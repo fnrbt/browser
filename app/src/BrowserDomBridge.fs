@@ -1956,6 +1956,7 @@ type BridgeTabState = {
     MediaSession: App.DocumentMediaServices.Session
     MediaEvents: System.Collections.Concurrent.ConcurrentQueue<MediaEventKind>
     VmWindow: VmWindowState option
+    WasmRealm: App.BrowserWasm.Realm option
     RtcSession: Platform.WebRtcManager.Session
     RtcEvents: System.Collections.Concurrent.ConcurrentQueue<int * Platform.WebRtcManager.RtcEventKind>
 }
@@ -1986,6 +1987,7 @@ let saveBridgeState () : BridgeTabState = {
     WsEvents = wsEvents
     NextWsId = nextWsId
     VmWindow = vmWindowState
+    WasmRealm = App.BrowserWasm.capture()
     MediaEvents = mediaEvents
     RtcSession = rtcSession
     RtcEvents = rtcEvents
@@ -2020,6 +2022,7 @@ let restoreBridgeState (s: BridgeTabState) =
     wsEvents <- s.WsEvents
     mediaSession <- s.MediaSession
     vmWindowState <- s.VmWindow
+    App.BrowserWasm.restore s.WasmRealm
     vmTimerDeferralOwned <- s.VmWindow.IsSome
     nextWsId <- s.NextWsId
     mediaEvents <- s.MediaEvents
@@ -2052,6 +2055,7 @@ let freshBridgeState () : BridgeTabState = {
     MediaSession = new App.DocumentMediaServices.Session()
     NextWsId = 1
     VmWindow = None
+    WasmRealm = None
     MediaEvents = System.Collections.Concurrent.ConcurrentQueue<MediaEventKind>()
     RtcSession = Platform.WebRtcManager.Session()
     RtcEvents = System.Collections.Concurrent.ConcurrentQueue<int * Platform.WebRtcManager.RtcEventKind>()
@@ -2073,6 +2077,7 @@ let private releasePendingFetchTasks
     recorded.Clear()
 
 let disposeBridgeState (s: BridgeTabState) : unit =
+    App.BrowserWasm.dispose s.WasmRealm
     releasePendingFetchTasks s.FetchTasks s.ReplayFetchTasks
     s.ReadyFetchIds.Clear()
     (s.WsConnections :> System.IDisposable).Dispose()
@@ -2089,6 +2094,7 @@ let disposeBridgeState (s: BridgeTabState) : unit =
     (s.MediaSession :> System.IDisposable).Dispose()
 
 let releaseCurrentManagedResponseBuffers () : unit =
+    App.BrowserWasm.disposeActive()
     for result in completedFetches do
         releaseFetchResultBuffer result
     completedFetches.Clear()
@@ -5039,6 +5045,7 @@ let installVmBrowserRuntime (region: Browser.SharedMemory.SharedRegion) =
     installFetchQuoteLangRuntimeGlobals jit
     installWebSocketQuoteLangRuntimeGlobals jit
     installWebRtcQuoteLangRuntimeGlobals jit
+    App.BrowserWasm.install jit
     Js.Compile.Compile.dynamicImportFetcher <- Some fetchDocumentString
     Js.Compile.BaselineV4.invalidateAllICSlots()
 
@@ -5057,6 +5064,7 @@ let installModernDomCore
     registerRingEventBuiltins jit
     installCoreQuoteLangRuntimeGlobals jit
     installThinDomSurfaceWithRegisteredBuiltins root handles.Factory
+    App.BrowserWasm.install jit
     Js.Compile.BaselineV4.invalidateAllICSlots()
 
 let installModernDomCoreForTest (root: Browser.MutableDom.DomNode) : PageJsBridge =
