@@ -5,15 +5,16 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { access, mkdtemp, readFile, rm } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { createInterface } from 'node:readline';
-import { join, resolve } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 
 const mode = process.argv[4], reference = mode === '--chrome-reference', typed = mode === '--typed-vm';
 if (process.argv.length !== (reference || typed ? 5 : 4)) throw Error('Expected App.dll and extracted package directory, optionally --typed-vm or --chrome-reference');
 const app = resolve(process.argv[2]), pkg = resolve(process.argv[3]);
+if (typed) await access(join(dirname(app),'js-runtime-blv4.fsharp+javascript.snap'));
 const meta = JSON.parse(await readFile(join(pkg,'package.json'),'utf8'));
 assert.deepEqual([meta.name,meta.version], ['@jsquash/avif','2.1.1']);
 const digest = bytes => createHash('sha256').update(bytes).digest('hex');
