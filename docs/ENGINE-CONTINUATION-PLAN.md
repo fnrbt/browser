@@ -2449,12 +2449,12 @@ different realm. Navigation and disposal release native instances.
 The browser fixture checks view ranges, byte snapshots, signed i32
 results, direct calls, malformed inputs, and promise settlement.
 
-Validated modules can also declare one fixed, private linear memory
-of up to four pages. Native code checks the zero-extended wasm32
+Validated modules can declare one linear memory of up to four pages.
+Fixed exported memories share a genuine JS ArrayBuffer. Native code checks the zero-extended wasm32
 address, unsigned offset and access width before loads and stores.
 An out-of-bounds access stops the whole Wasm call chain and the page
 receives `WebAssembly.RuntimeError`; the instance remains callable.
-Exported live memory and growth, JS table access and JS imports remain
+Growing an exported memory, JS table access and JS imports remain
 unavailable. See [the Wasm roadmap](WASM-ROADMAP.md) for fixture-level
 evidence and the remaining compiler, runtime and integration gates.
 
