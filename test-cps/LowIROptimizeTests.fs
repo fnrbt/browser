@@ -506,11 +506,25 @@ let private testLowIRRejectsSemanticBuiltinDomainMismatchBeforeNormalization () 
         (mismatchRejected && validNormalized)
 
 let private testSemanticDomainValidationDeepValidChain () =
-    let mutable expr = Return(Lit 0L)
+    let pending = VReg.pending 30001
+    let source = VReg.stated 0 ValueKind.Ref
+    let untouched = Return(Lit 0L)
+    let mutable expr = Return(Vreg pending)
     for i in 1 .. 30000 do
-        expr <- LetPrim(r i, LowSemanticBuiltin({ Domain = FSharpSemantics; Name = "fsharp_array_len_smi" }), [Vreg (r 0)], expr)
-    expect "semantic domain validation accepts a deep valid LetPrim chain"
-        (validateSemanticBuiltinDomains expr |> List.isEmpty)
+        expr <- LetPrim(r i, LowSemanticBuiltin({ Domain = FSharpSemantics; Name = "fsharp_array_len_smi" }), [Vreg pending], expr)
+    let normalized = normalizeSemanticBuiltins (CaseRawBool(Lit 1L, LetAtom(pending, Vreg source, expr), untouched))
+    let resolved = resolvePendingKinds normalized
+    let statedRef (v: VReg) = v.Id = pending.Id && v.Source = KindSource.Stated && v.Kind = ValueKind.Ref
+    let rec check i = function
+        | LetPrim(v, LowBuiltin "fsharp_array_len_smi", [Vreg operand], body) when v.Id = i && statedRef operand ->
+            check (i - 1) body
+        | Return(Vreg v) -> i = 0 && statedRef v
+        | _ -> false
+    expect "semantic normalization and pending-kind resolution rewrite a deep chain and share its unaffected sibling"
+        (obj.ReferenceEquals(normalized, normalizeSemanticBuiltins normalized)
+         && match resolved with
+            | CaseRawBool(_, LetAtom(v, _, body), other) -> statedRef v && obj.ReferenceEquals(other, untouched) && check 30000 body
+            | _ -> false)
 
 let private testSemanticDomainValidationDeepInvalidChain () =
     let name = "fsharp_array_len_smi"
