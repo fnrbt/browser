@@ -94,6 +94,9 @@
             if (low === -4) throw new RuntimeError('WebAssembly unreachable instruction');
             if (low === -5) throw new RuntimeError('WebAssembly integer division by zero');
             if (low === -6) throw new RuntimeError('WebAssembly integer overflow');
+            if (low === -7) throw new RuntimeError('WebAssembly table index out of bounds');
+            if (low === -8) throw new RuntimeError('WebAssembly indirect call to null');
+            if (low === -9) throw new RuntimeError('WebAssembly indirect call signature mismatch');
             if (low < 0) throw new RuntimeError('WebAssembly export failed');
             if (returnsI32) return (command(6, 0, 0) << 16) | low;
         };
@@ -105,6 +108,7 @@
             throw new TypeError('Expected an imports object');
         var handle = command(2, id, 0);
         if (handle === -2) throw new RuntimeError('WebAssembly data segment outside linear memory');
+        if (handle === -7) throw new RuntimeError('WebAssembly element segment outside table');
         if (handle <= 0) throw new LinkError('Could not create native WebAssembly instance');
         var exports = create(null), functions = create(null), entry = create(null);
         entry.enumerable = true;

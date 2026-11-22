@@ -1,0 +1,36 @@
+<!doctype html>
+<meta charset="utf-8"><title>WASM TABLE pending</title>
+<output id="result">WASM TABLE pending</output>
+<script>
+(function () {
+    function report(message) {
+        document.title = message;
+        document.getElementById('result').textContent = message;
+        console.log(message);
+    }
+    function section(id, payload) { return [id, payload.length].concat(payload); }
+    function bytes(lastOffset) {
+        // call(x,index) uses signature 2, structurally identical to the targets' signature 0.
+        return new Uint8Array([0,97,115,109,1,0,0,0].concat(
+            section(1,[4,96,1,127,1,127,96,2,127,127,1,127,96,1,127,1,127,96,0,1,127]),
+            section(3,[4,0,3,1,0]), section(4,[1,112,0,4]), section(7,[1,4,99,97,108,108,0,2]),
+            section(9,[3,0,65,0,11,2,3,1,0,65,0,11,1,0,2,0,65,lastOffset,11,0,1,3]),
+            section(10,[4,7,0,32,0,65,1,106,11,4,0,65,7,11,9,0,32,0,32,1,17,2,0,11,7,0,32,0,65,1,107,11])));
+    }
+    try {
+        var module = new WebAssembly.Module(bytes(3));
+        var call = new WebAssembly.Instance(module).exports.call;
+        if (call(41,0) !== 42 || call(41,3) !== 40) throw new Error('wrong indirect target');
+        var rejected = 0;
+        for (var i = 0; i < 4; i++) {
+            try { call(41,[1,2,4,-1][i]); }
+            catch (error) { if (error instanceof WebAssembly.RuntimeError) rejected++; }
+        }
+        var bad = new WebAssembly.Module(bytes(4));
+        try { new WebAssembly.Instance(bad); }
+        catch (error) { if (error instanceof WebAssembly.RuntimeError) rejected++; }
+        if (rejected !== 5 || call(9,0) !== 10) throw new Error('table traps or recovery');
+        report('WASM TABLE PASS');
+    } catch (error) { report('WASM TABLE FAIL: ' + error); }
+})();
+</script>
