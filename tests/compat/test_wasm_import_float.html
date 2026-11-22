@@ -1,0 +1,37 @@
+<!doctype html><meta charset="utf-8"><title>WASM IMPORT FLOAT pending</title>
+<output id="result">WASM IMPORT FLOAT pending</output><script>
+(function () {
+    function report(text) { document.title=text; document.getElementById('result').textContent=text; console.log(text); }
+    function check(ok,label) { if (!ok) throw new Error(label); }
+    function section(id,payload) { return [id,payload.length].concat(payload); }
+    try {
+        // h:(i32)->f64. The two Wasm exports reinterpret h's return and expose each i32 half.
+        var bytes=new Uint8Array([0,97,115,109,1,0,0,0].concat(
+            section(1,[2,96,1,127,1,124,96,1,127,1,127]),section(2,[1,1,113,1,104,0,0]),
+            section(3,[2,1,1]),section(7,[2,1,108,0,1,1,117,0,2]),section(10,[2,
+                8,0,32,0,16,0,189,167,11,11,0,32,0,16,0,189,66,32,136,167,11])));
+        var exp, conversions=0, thrown={};
+        var module=new WebAssembly.Module(bytes);
+        exp=new WebAssembly.Instance(module,{q:{h:function(x) {
+            if(x===0) return -0;
+            if(x===1) return -1.0000000000000002;
+            if(x===2) return Infinity;
+            if(x===3) return undefined;
+            return {valueOf:function(){
+                conversions++;
+                if(x===5) throw thrown;
+                check(exp.l(1)===1,'nested low word'); return 18.5;
+            }};
+        }}}).exports;
+        check(exp.u(0)===-2147483648 && exp.l(0)===0,'negative zero');
+        check(exp.u(1)===-1074790400 && exp.l(1)===1,'fractional high/low words');
+        check(exp.u(2)===2146435072 && exp.l(2)===0,'positive infinity');
+        var nanHi=exp.u(3), nanLo=exp.l(3);
+        check((nanHi&2146435072)===2146435072 && ((nanHi&1048575)!==0 || nanLo!==0),'undefined converts to NaN');
+        check(exp.u(4)===1077051392 && conversions===1,'nested result coercion');
+        var caught=false; try { exp.l(5); } catch(e) { caught=e===thrown; }
+        check(caught && conversions===2 && exp.l(1)===1,'coercion exception and recovery');
+        report('WASM IMPORT FLOAT PASS');
+    } catch(e) { report('WASM IMPORT FLOAT FAIL: '+e); }
+})();
+</script>

@@ -1186,7 +1186,8 @@ let runReplay () =
               "test_wasm_control.html", "WASM CONTROL PASS"; "test_wasm_state.html", "WASM STATE PASS"
               "test_wasm_table.html", "WASM TABLE PASS"; "test_wasm_i64.html", "WASM I64 PASS"
               "test_wasm_float.html", "WASM FLOAT PASS"; "test_wasm_live_memory.html", "WASM LIVE MEMORY PASS"
-              "test_wasm_memory_grow.html", "WASM GROW PASS"; "test_wasm_imports.html", "WASM IMPORT PASS" ] do
+              "test_wasm_memory_grow.html", "WASM GROW PASS"; "test_wasm_imports.html", "WASM IMPORT PASS"
+              "test_wasm_import_float.html", "WASM IMPORT FLOAT PASS" ] do
             let html = System.IO.File.ReadAllText(System.IO.Path.Combine(AppContext.BaseDirectory, "test-pages", file))
             let doc = openReplay ("https://replay.invalid/" + file) html (App.EngineVmInputs.ReplayInputs(0L, []))
             try

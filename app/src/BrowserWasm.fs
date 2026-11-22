@@ -19,7 +19,7 @@ exception private ImportThrew
 [<Struct>]
 type private Invocation =
     | Direct of backing: struct (nativeint * int) voption
-    | Importing of refresh: (unit -> struct (nativeint * int) voption) * dispatch: (int -> int32[] -> int32)
+    | Importing of refresh: (unit -> struct (nativeint * int) voption) * dispatch: (int -> int32[] -> int64)
 
 /// Kept in the existing browser world checkpoint, never in JS or a process-wide handle table.
 type Realm(serial: int) =
@@ -29,7 +29,7 @@ type Realm(serial: int) =
     let instances = ResizeArray<struct (ValidatedInstance * bool)>(instanceLimit)
     // The native instance keeps this relay, never a JS value. An export binds it
     // only while Invoke is on the stack; nested entries restore the outer call.
-    let mutable dispatchImport : int -> int32[] -> int32 = fun _ _ -> invalidOp "No active Wasm import call"
+    let mutable dispatchImport : int -> int32[] -> int64 = fun _ _ -> invalidOp "No active Wasm import call"
     let import index args = dispatchImport index args
     let mutable byteBudget = 262144
     let mutable highResult = 0
@@ -99,11 +99,18 @@ type Realm(serial: int) =
             let index, field = packed >>> 16, packed &&& 65535
             if index >= compiled.ImportCount then -1
             else
-                let struct (namespaceName, name, arity, hasResult) = compiled.ImportAt index
+                let struct (namespaceName, name, arity, resultType) = compiled.ImportAt index
                 match field with
                 | 0 -> namespaceName.Length
                 | 1 -> name.Length
-                | 2 -> arity * 2 + (if hasResult then 1 else 0)
+                | 2 ->
+                    let kind =
+                        match resultType with
+                        | ValueNone -> 0
+                        | ValueSome WasmEngine.Ast.I32 -> 1
+                        | ValueSome WasmEngine.Ast.F64 -> 2
+                        | _ -> invalidOp "Invalid Wasm import result type"
+                    arity * 4 + kind
                 | n when n - 3 < namespaceName.Length -> int namespaceName.[n - 3]
                 | n when n - 3 - namespaceName.Length < name.Length -> int name.[n - 3 - namespaceName.Length]
                 | _ -> -1
@@ -317,7 +324,7 @@ let private activationAddress (value: int64) =
     if not (isArray v) then invalidArg "activation" "Expected a Wasm import activation"
     let addr = nativeint (heapAbsolute v)
     let header = uint32 (Marshal.ReadInt32 addr)
-    if header >>> 16 <> 39u || ((header >>> 8) &&& 255u) <> 0x42u then
+    if header >>> 16 <> 41u || ((header >>> 8) &&& 255u) <> 0x42u then
         invalidArg "activation" "Invalid Wasm import activation"
     addr
 
@@ -348,8 +355,8 @@ let private invokeImported (realm: Realm) (entry: CompiledFuncWithHeap) id text 
             set 4 args.Length
             set 5 -2 // Only the dispatcher can publish a result or a pending JS exception.
             for i = 0 to args.Length - 1 do
-                set (7 + 2 * i) (args.[i] &&& 65535)
-                set (8 + 2 * i) (int (uint32 args.[i] >>> 16))
+                set (9 + 2 * i) (args.[i] &&& 65535)
+                set (10 + 2 * i) (int (uint32 args.[i] >>> 16))
             // Re-enter on this thread, with the outer JS spill chain still
             // linked. A top-level runWithHeap would reset it and run microtasks.
             Ctx.writeCtx64 scratch (int64 fn)
@@ -358,9 +365,14 @@ let private invokeImported (realm: Realm) (entry: CompiledFuncWithHeap) id text 
             let lowBits = Marshal.ReadInt32(holderSlot doneAddr 5)
             if lowBits = mkSmi -1 then raise ImportThrew
             if Ctx.readCtx64 exceptionValue <> 0L then invalidOp "Wasm import dispatcher failed"
-            let low, high = smi (int64 lowBits), smi (int64 (Marshal.ReadInt32(holderSlot doneAddr 6)))
-            if uint low > 65535u || uint high > 65535u then invalidOp "Wasm import returned no i32 result"
-            low ||| (high <<< 16)
+            let lane word =
+                let value = smi (int64 word)
+                if uint value > 65535u then invalidOp "Invalid Wasm import result lane"
+                int64 value
+            let mutable result = lane lowBits
+            for i = 1 to 3 do
+                result <- result ||| (lane (Marshal.ReadInt32(holderSlot doneAddr (5 + i))) <<< (16 * i))
+            result
         try realm.InvokeImported(id, text, refresh, dispatch)
         finally
             Ctx.writeCtx64 scratch (rooted 1)
@@ -480,7 +492,7 @@ let private command entry (op: int64) (a: int64) (b: int64) : int64 =
             | 11 -> int64 ((realm.BorrowedInstance(smi a)).TableFunction(smi b) + 1)
             | 12 ->
                 let struct (arity, result) = (realm.BorrowedInstance(smi a)).CallableSignature(smi b)
-                int64 (arity * 2 + (if result then 1 else 0))
+                int64 (arity * 4 + (if result then 1 else 0))
             | 13 -> int64 (realm.ImportCount(smi a))
             | 14 -> int64 (realm.ImportField(smi a, smi b))
             | _ -> -1L

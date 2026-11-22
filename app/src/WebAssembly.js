@@ -7,6 +7,8 @@
     var fromCharCode = String.fromCharCode, ErrorObject = Error, setPrototype = Object.setPrototypeOf;
     var NativePromise = Promise;
     var NativeArrayBuffer = ArrayBuffer, bufferPrototype = ArrayBuffer.prototype;
+    var NativeDataView = DataView;
+    var writeFloat64 = NativeDataView.prototype.setFloat64;
     var TypeErrorObject = TypeError, RangeErrorObject = RangeError;
     var lengthEntry = create(null);
     lengthEntry.get = Object.getOwnPropertyDescriptor(bufferPrototype, 'byteLength').get;
@@ -150,7 +152,7 @@
     // Native writes only Smis to this fixed dense packet; references stay traced.
     // Copy the arguments before calling user code: a nested dispatch reuses the packet.
     function linkImports(id, imports, count, exposed) {
-        var functions = create(null), returnsI32 = create(null);
+        var functions = create(null), resultKinds = create(null), needsFloat = false;
         importEntries(id, count, function (i, group, name, signature) {
             var namespace = imports[group];
             if (namespace === null || (typeof namespace !== 'object' && typeof namespace !== 'function'))
@@ -163,20 +165,36 @@
                 exposed[i] = fn;
             }
             functions[i] = fn;
-            returnsI32[i] = (signature & 1) !== 0;
+            resultKinds[i] = signature & 3;
+            if ((signature & 3) === 2) needsFloat = true;
         });
-        var packet = [undefined,undefined,undefined,0,0,0,0,
+        var scratch = needsFloat ? new NativeDataView(new NativeArrayBuffer(8)) : undefined;
+        // Holder, dispatch, exception, import index, argc; four little-endian
+        // 16-bit result lanes; then two lanes per i32 argument (at most 16).
+        var packet = [undefined,undefined,undefined,0,0,0,0,0,0,
                       0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
                       0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0];
         packet[1] = function () {
             try {
                 var target = packet[3], argc = packet[4], args = [0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0];
                 args.length = argc;
-                for (var i = 0; i < argc; i++) args[i] = packet[7+2*i] | (packet[8+2*i] << 16);
+                for (var i = 0; i < argc; i++) args[i] = packet[9+2*i] | (packet[10+2*i] << 16);
                 var result = apply(functions[target], undefined, args);
-                var value = returnsI32[target] ? (+result % 4294967296) | 0 : 0;
-                packet[5] = value & 65535;
-                packet[6] = value >>> 16;
+                var kind = resultKinds[target];
+                if (kind === 2) {
+                    // Coercion may dispatch again. Only touch the private view
+                    // after it finishes. Use the original writer, not a page override.
+                    var number = +result;
+                    apply(writeFloat64, scratch, [0, number, true]);
+                    for (var j = 0; j < 4; j++)
+                        packet[5+j] = $js_dataview_get_uint16(scratch, 2*j, true);
+                } else {
+                    var value = kind === 1 ? (+result % 4294967296) | 0 : 0;
+                    packet[5] = value & 65535;
+                    packet[6] = value >>> 16;
+                    packet[7] = 0;
+                    packet[8] = 0;
+                }
             } catch (error) {
                 packet[2] = error;
                 packet[5] = -1;
@@ -246,7 +264,7 @@
             if (fn === undefined) {
                 var signature = command(12, handle, index);
                 if (signature < 0) throw new RuntimeError('Could not read WebAssembly function signature');
-                fn = makeExport(handle, index, signature >>> 1, (signature & 1) !== 0, state, packet);
+                fn = makeExport(handle, index, signature >>> 2, (signature & 3) === 1, state, packet);
                 apply(set, functionTypes, [fn, signature]);
                 functions[index] = fn;
             }
