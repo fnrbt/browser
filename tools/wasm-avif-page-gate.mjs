@@ -27,20 +27,25 @@ for (const name of ['decode.js','utils.js','codec/dec/avif_dec.js','codec/dec/av
 }
 files.set('/',['text/html','<!doctype html><title>AVIF pending</title><script type="module" src="/entry.js"></script>']);
 files.set('/entry.js',['text/javascript',`import decode from './package/decode.js';
+let stage='fetch input';
 (async function () {
     const input=await (await fetch('/kimono.avif')).arrayBuffer();
+    stage='package decode';
     const image=await decode(input);
+    stage='verify geometry';
     if(image.width!==722||image.height!==1024||image.data.byteLength!==2957312) throw Error('Incorrect decoded image geometry');
+    stage='upload pixels';
     const response=await fetch('/rgba',{method:'POST',body:image.data});
     if(!response.ok) throw Error('Pixel digest mismatch');
     document.title='AVIF PASS';
 })().catch(async function(error){
     console.log('AVIF FAIL: '+error);
+    await fetch('/failure',{method:'POST',body:stage+': '+String(error)});
     const binary=await (await fetch('/package/codec/dec/avif_dec.wasm')).arrayBuffer();
     console.log('AVIF binary validation: '+WebAssembly.validate(binary));
 });`]);
 const expected='5e58eb117a175dea0945589e952abd9ccc807a5cc9993306d43acf51d36bb1d6';
-let matched=false;
+let matched=false, failure;
 const server=createServer(async(req,res)=>{
     try {
         const path=new URL(req.url,'http://localhost').pathname;
@@ -51,6 +56,12 @@ const server=createServer(async(req,res)=>{
             const got=hash.digest('hex'); matched=size===2957312&&got===expected;
             console.log('Browser RGBA bytes='+size+' sha256='+got);
             res.writeHead(matched?200:422).end();
+        } else if(req.method==='POST'&&path==='/failure') {
+            const chunks=[]; let size=0;
+            for await(const chunk of req){size+=chunk.length;if(size>4096)throw Error('Excess diagnostic data');chunks.push(chunk);}
+            failure=Buffer.concat(chunks).toString();
+            console.error('Browser page failed:',failure);
+            res.writeHead(204).end();
         } else if(req.method==='GET'&&files.has(path)) {
             const [type,body]=files.get(path);res.writeHead(200,{'Content-Type':type}).end(body);
         } else res.writeHead(404).end();
@@ -77,6 +88,6 @@ try {
         assert.ok(prepared,'Host did not prepare checked Wasm before document execution');
         assert.ok(supervised,'Typed document did not acknowledge the supervised Wasm budget');
     }
-    assert.ok(matched,'Browser did not return the matching RGBA pixels');
+    assert.ok(matched,failure || 'Browser did not return the matching RGBA pixels');
     console.log(reference ? 'PASS Chrome reference AVIF decode' : typed ? 'PASS typed VM browser AVIF decode' : 'PASS browser AVIF decode');
 } finally { server.closeAllConnections();server.close();await rm(out,{recursive:true,force:true}); }
