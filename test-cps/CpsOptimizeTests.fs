@@ -112,6 +112,18 @@ let private testCleanupRespectsBinderShadowing () =
         (optimized = CpsLetVal(x, CpsConst 7L, CpsHalt(CpsVar x))
          && stats.LetBindingsRemoved = 1L)
 
+let private testDeepSelfUseAfterShadowedBranch () =
+    let k, p, x = src "again", src "parameter", src "tmp"
+    // Shadowing in the first arm must not hide the recursive call in its sibling.
+    let mutable recur = CpsAppCont(k, [CpsVar p])
+    for _ in 1..2048 do recur <- CpsLetVal(x, CpsConst 1L, recur)
+    let enter = CpsLetVal(p, CpsConst 42L, CpsAppCont(k, [CpsVar p]))
+    let first = CpsLetVal(k, CpsConst 0L, CpsHalt(CpsVar k))
+    let expr = CpsLetCont(k, [p], OneShot, CpsIfRawBool(CpsVar p, first, recur), enter)
+    let result, _ = optimizeExpr expr
+    expect "Deep recursion remains bound after shadowing in another arm"
+        (match result with CpsLetCont(bound, _, _, _, _) -> bound = k | _ -> false)
+
 let runAll () =
     printfn ""
     printfn "=========================================="
@@ -120,5 +132,6 @@ let runAll () =
     [ testConstantIfFoldsOnlyJsBoolLiterals
       testConstantRawBoolIfFoldsOnlyCanonicalLiterals
       testCleanupCollapsesAliasChains
-      testCleanupRespectsBinderShadowing ]
+      testCleanupRespectsBinderShadowing
+      testDeepSelfUseAfterShadowedBranch ]
     |> List.sumBy (fun test -> test ())
