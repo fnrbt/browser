@@ -9,6 +9,13 @@
     var NativeArrayBuffer = ArrayBuffer, bufferPrototype = ArrayBuffer.prototype;
     var NativeDataView = DataView;
     var writeFloat64 = NativeDataView.prototype.setFloat64;
+    // Shared only between fully coerced numbers: no user code runs between
+    // writing the bits and reading the four lanes, even on a nested import.
+    var floatScratch;
+    function floatView() {
+        if (floatScratch === undefined) floatScratch = new NativeDataView(new NativeArrayBuffer(8));
+        return floatScratch;
+    }
     var TypeErrorObject = TypeError, RangeErrorObject = RangeError;
     var lengthEntry = create(null);
     lengthEntry.get = Object.getOwnPropertyDescriptor(bufferPrototype, 'byteLength').get;
@@ -172,7 +179,7 @@
             resultKinds[i] = signature & 3;
             if ((signature & 3) === 2) needsFloat = true;
         });
-        var scratch = needsFloat ? new NativeDataView(new NativeArrayBuffer(8)) : undefined;
+        var scratch = needsFloat ? floatView() : undefined;
         // Holder, dispatch, exception, import index, argc; four little-endian
         // 16-bit result lanes; then two lanes per i32 argument (at most 16).
         var packet = [undefined,undefined,undefined,0,0,0,0,0,0,
@@ -207,12 +214,23 @@
         return packet;
     }
 
-    function makeExport(handle, index, arity, returnsI32, state, packet) {
+    function makeExport(handle, index, signature, state, packet) {
+        var arity = (signature >>> 2) & 31, f64Mask = signature >>> 7;
+        var scratch = f64Mask ? floatView() : undefined;
         return function () {
             var encoded = fromCharCode(handle, index);
             for (var i = 0; i < arity; i++) {
-                var value = (+arguments[i] % 4294967296) | 0;
-                encoded += fromCharCode(value & 65535, value >>> 16);
+                var number = +arguments[i];
+                if ((f64Mask & (1 << i)) !== 0) {
+                    apply(writeFloat64, scratch, [0, number, true]);
+                    encoded += fromCharCode($js_dataview_get_uint16(scratch, 0, true),
+                                            $js_dataview_get_uint16(scratch, 2, true),
+                                            $js_dataview_get_uint16(scratch, 4, true),
+                                            $js_dataview_get_uint16(scratch, 6, true));
+                } else {
+                    var value = (number % 4294967296) | 0;
+                    encoded += fromCharCode(value & 65535, value >>> 16);
+                }
             }
             var low = command(5, packet !== undefined ? packet : state === undefined ? undefined : state[state[2]], encoded);
             if (low === -12) {
@@ -231,7 +249,7 @@
             if (low === -10) throw new RuntimeError('WebAssembly invalid conversion to integer');
             if (low === -11) throw new RuntimeError('WebAssembly call depth exceeded');
             if (low < 0) throw new RuntimeError('WebAssembly export failed');
-            if (returnsI32) return (command(6, 0, 0) << 16) | low;
+            if ((signature & 3) === 1) return (command(6, 0, 0) << 16) | low;
         };
     }
     function Instance(module, imports) {
@@ -272,7 +290,7 @@
             if (fn === undefined) {
                 var signature = command(12, handle, index);
                 if (signature < 0) throw new RuntimeError('Could not read WebAssembly function signature');
-                fn = makeExport(handle, index, signature >>> 2, (signature & 3) === 1, state, packet);
+                fn = makeExport(handle, index, signature, state, packet);
                 apply(set, functionTypes, [fn, signature]);
                 functions[index] = fn;
             }

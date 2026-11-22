@@ -1,0 +1,55 @@
+<!doctype html><meta charset="utf-8"><title>WASM EXPORT FLOAT pending</title>
+<output id="result">WASM EXPORT FLOAT pending</output><script>
+(function () {
+    function section(id, payload) { return [id,payload.length].concat(payload); }
+    function check(ok, label) { if (!ok) throw new Error(label); }
+    function moduleWithHook(hook) {
+        // m(f64, i32, f64) = low(first) ^ h(middle) ^ high(last); h is optional.
+        // t[0] aliases m, t[1] is the table-only (f64)->i32 high word function.
+        var m = hook ? 1 : 0;
+        var mixed = [0,32,0,189,167,32,1].concat(hook ? [16,0] : [], [115,32,2,189,66,32,136,167,115,11]);
+        var high = [0,32,0,189,66,32,136,167,11];
+        var bytes = [0,97,115,109,1,0,0,0].concat(
+            section(1,[3,96,1,127,1,127,96,3,124,127,124,1,127,96,1,124,1,127]),
+            hook ? section(2,[1,1,113,1,104,0,0]) : [], section(3,[2,1,2]),section(4,[1,112,0,2]),
+            section(7,[2,1,109,0,m,1,116,1,0]),section(9,[1,0,65,0,11,2,m,m+1]),
+            section(10,[2,mixed.length].concat(mixed,[high.length],high)));
+        return new WebAssembly.Module(new Uint8Array(bytes));
+    }
+    var message;
+    try {
+        var direct = new WebAssembly.Instance(moduleWithHook(false)).exports;
+        var hi = direct.t.get(1);
+        check(direct.t.get(0) === direct.m && direct.t.get(1) === hi, 'table wrapper identity');
+        check(hi(-0) === -2147483648 && hi(0) === 0 && hi(Infinity) === 2146435072, 'signed zero and infinity');
+        var missingHi = hi(), missingLo = direct.m(undefined,0,0);
+        check((missingHi & 2146435072) === 2146435072 && ((missingHi & 1048575) !== 0 || missingLo !== 0), 'missing f64 becomes NaN');
+        var bits = new DataView(new ArrayBuffer(8));
+        // A finite number whose low word includes a lone UTF-16 surrogate lane.
+        bits.setUint32(0,0xdeadbeef,true); bits.setUint32(4,0x3ff00000,true);
+        check(direct.m(bits.getFloat64(0,true),0,0) === (0xdeadbeef | 0), 'exact low bits');
+        var imported = moduleWithHook(true), linked, calls = 0;
+        linked = new WebAssembly.Instance(imported,{q:{h:function (x) {
+            calls++;
+            check(linked.t.get(1)(18.5) === 1077051392, 'import reentry into table target');
+            return x;
+        }}}).exports;
+        var order = '';
+        function argument(label, value) { return {valueOf:function () { order += label; return value; }}; }
+        var actual = linked.m(argument('a',-1.0000000000000002),argument('b',19),{valueOf:function () {
+            order += 'c'; check(linked.m(0,7,0) === 7, 'reentry during coercion'); return -0;
+        }});
+        check(actual === (1 ^ 19 ^ -2147483648) && order === 'abc' && calls === 2, 'mixed parameters survive reentry');
+        var thrown = {}, caught = false;
+        try { linked.m({valueOf:function () { throw thrown; }},argument('d',1),0); }
+        catch (e) { caught = e === thrown; }
+        check(caught && order === 'abc' && calls === 2 && linked.m(0,9,0) === 9, 'coercion exception and recovery');
+        caught = false;
+        try { new WebAssembly.Instance(imported,{q:{h:hi}}); }
+        catch (e) { caught = e instanceof WebAssembly.LinkError; }
+        check(caught, 'i32 import must reject same-arity f64 table function');
+        message = 'WASM EXPORT FLOAT PASS';
+    } catch (e) { message = 'WASM EXPORT FLOAT FAIL: ' + e; }
+    document.title = message; document.getElementById('result').textContent = message; console.log(message);
+})();
+</script>

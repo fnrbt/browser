@@ -189,7 +189,7 @@ type Realm(serial: int) =
                 // Nonnegative targets are function indices; each other export kind has a sentinel.
                 let struct (name, target) =
                     match compiled.ExportAt index with
-                    | ExportDescriptor.Function(name, fn, _, _) -> struct (name, fn)
+                    | ExportDescriptor.Function(name, fn, _) -> struct (name, fn)
                     | ExportDescriptor.Memory name -> struct (name, -1)
                     | ExportDescriptor.Table name -> struct (name, -2)
                 match field with
@@ -202,11 +202,22 @@ type Realm(serial: int) =
         if disposed || id <= 0 || id > instances.Count || arguments.Length < 2 || arguments.Length % 2 <> 0 then -1
         else
             let fn = int arguments.[1]
-            let argc = (arguments.Length - 2) / 2
-            let argv = Array.zeroCreate<int32> argc
-            for i in 0 .. argc - 1 do
-                argv.[i] <- int32 arguments.[2 + 2 * i] ||| (int32 arguments.[3 + 2 * i] <<< 16)
             let struct (instance, hasImports) = instances.[id - 1]
+            let signature = instance.CallableSignature fn
+            let mask = signature.F64ParameterMask
+            let wide = System.Numerics.BitOperations.PopCount(uint32 mask)
+            if arguments.Length <> 2 + 2 * (signature.Arity + wide) then
+                invalidArg (nameof arguments) "Incorrect Wasm invocation packet length"
+            let argv = if signature.Arity = 0 then Array.empty else Array.zeroCreate<int64> signature.Arity
+            let word p = int32 arguments.[p] ||| (int32 arguments.[p + 1] <<< 16)
+            let mutable p = 2
+            for i = 0 to argv.Length - 1 do
+                let low = word p
+                p <- p + 2
+                if mask &&& (1 <<< i) = 0 then argv.[i] <- int64 low
+                else
+                    argv.[i] <- int64 (uint32 low) ||| (int64 (word p) <<< 32)
+                    p <- p + 2
             let result =
                 match invocation with
                 | Importing(refresh, dispatch) when hasImports ->
@@ -536,7 +547,7 @@ let private command entry (op: int64) (a: int64) (b: int64) : int64 =
             | 3 -> int64 (realm.ExportCount(smi a))
             | 4 -> int64 (realm.ExportField(smi a, smi b))
             | 5 ->
-                match boundedString 130 b with
+                match boundedString (2 + 4 * 16) b with
                 | Some text when text.Length >= 2 ->
                     let id = int text.[0]
                     if realm.HasImports id then int64 (invokeImported realm entry id text a)
@@ -550,8 +561,9 @@ let private command entry (op: int64) (a: int64) (b: int64) : int64 =
             // Reserve zero for a null slot so a rejected command (-1) never looks like null.
             | 11 -> int64 ((realm.BorrowedInstance(smi a)).TableFunction(smi b) + 1)
             | 12 ->
-                let struct (arity, result) = (realm.BorrowedInstance(smi a)).CallableSignature(smi b)
-                int64 (arity * 4 + (if result then 1 else 0))
+                let signature = (realm.BorrowedInstance(smi a)).CallableSignature(smi b)
+                // Result kind in bits 0..1, arity in 2..6, f64 parameter mask in 7..22.
+                int64 ((signature.F64ParameterMask <<< 7) ||| (signature.Arity <<< 2) ||| (if signature.ReturnsI32 then 1 else 0))
             | 13 -> int64 (realm.ImportCount(smi a))
             | 14 -> int64 (realm.ImportField(smi a, smi b))
             | 15 -> realm.EndMemoryReservation(); 0L
