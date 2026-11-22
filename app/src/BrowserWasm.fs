@@ -12,13 +12,25 @@ module Layout = Js.QuoteLang.TypedPtr.Offsets
 module Shape = Js.QuoteLang.TypedPtr.HiddenShapeLayout
 module Obj = Js.Object.JsObject
 module Ctx = Js.Runtime.Context
+module JsHeap = Js.QuoteLang.JsHeap
+
+exception private ImportThrew
+
+[<Struct>]
+type private Invocation =
+    | Direct of backing: struct (nativeint * int) voption
+    | Importing of refresh: (unit -> struct (nativeint * int) voption) * dispatch: (int -> int32[] -> int32)
 
 /// Kept in the existing browser world checkpoint, never in JS or a process-wide handle table.
 type Realm(serial: int) =
     let moduleLimit = 64
     let modules = ResizeArray<CompiledModule>(moduleLimit)
     let instanceLimit = 32
-    let instances = ResizeArray<ValidatedInstance>(instanceLimit)
+    let instances = ResizeArray<struct (ValidatedInstance * bool)>(instanceLimit)
+    // The native instance keeps this relay, never a JS value. An export binds it
+    // only while Invoke is on the stack; nested entries restore the outer call.
+    let mutable dispatchImport : int -> int32[] -> int32 = fun _ _ -> invalidOp "No active Wasm import call"
+    let import index args = dispatchImport index args
     let mutable byteBudget = 262144
     let mutable highResult = 0
     let mutable disposed = false
@@ -54,16 +66,47 @@ type Realm(serial: int) =
             let compiled = modules.[id - 1]
             if compiled.ExportedMemoryBytes.IsSome <> backing.IsSome then 0
             else
+                let hasImports = compiled.ImportCount <> 0
                 let instance =
                     match backing with
+                    | ValueSome(struct (words, length)) when hasImports -> compiled.Instantiate(words, length, import)
                     | ValueSome(struct (words, length)) -> compiled.Instantiate(words, length)
+                    | ValueNone when hasImports -> compiled.Instantiate(import)
                     | ValueNone -> compiled.Instantiate()
-                instances.Add instance
+                instances.Add(struct (instance, hasImports))
                 instances.Count
 
-    member internal _.BorrowedInstance(id: int) =
+    member private _.Instance(id: int) =
         if disposed || id <= 0 || id > instances.Count then invalidArg (nameof id) "Unknown Wasm instance"
         instances.[id - 1]
+
+    member internal this.BorrowedInstance(id: int) =
+        let struct (instance, _) = this.Instance id
+        instance
+
+    member internal this.HasImports(id: int) =
+        let struct (_, hasImports) = this.Instance id
+        hasImports
+
+    member internal _.ImportCount(id: int) =
+        if disposed || id <= 0 || id > modules.Count then -1
+        else modules.[id - 1].ImportCount
+
+    member internal _.ImportField(id: int, packed: int) =
+        if disposed || id <= 0 || id > modules.Count || packed < 0 then -1
+        else
+            let compiled = modules.[id - 1]
+            let index, field = packed >>> 16, packed &&& 65535
+            if index >= compiled.ImportCount then -1
+            else
+                let struct (namespaceName, name, arity, hasResult) = compiled.ImportAt index
+                match field with
+                | 0 -> namespaceName.Length
+                | 1 -> name.Length
+                | 2 -> arity * 2 + (if hasResult then 1 else 0)
+                | n when n - 3 < namespaceName.Length -> int namespaceName.[n - 3]
+                | n when n - 3 - namespaceName.Length < name.Length -> int name.[n - 3 - namespaceName.Length]
+                | _ -> -1
 
     member _.ExportCount(id: int) =
         if disposed || id <= 0 || id > modules.Count then -1
@@ -88,7 +131,7 @@ type Realm(serial: int) =
                 | n when n - 2 < name.Length -> int name.[n - 2]
                 | _ -> -1
 
-    member _.Invoke(id: int, arguments: string, backing: struct (nativeint * int) voption) =
+    member private _.InvokeCore(id: int, arguments: string, invocation: Invocation) =
         if disposed || id <= 0 || id > instances.Count || arguments.Length < 2 || arguments.Length % 2 <> 0 then -1
         else
             let fn = int arguments.[1]
@@ -96,13 +139,25 @@ type Realm(serial: int) =
             let argv = Array.zeroCreate<int32> argc
             for i in 0 .. argc - 1 do
                 argv.[i] <- int32 arguments.[2 + 2 * i] ||| (int32 arguments.[3 + 2 * i] <<< 16)
-            let instance = instances.[id - 1]
+            let struct (instance, hasImports) = instances.[id - 1]
             let result =
-                match backing with
-                | ValueSome(struct (words, length)) -> instance.Invoke(fn, argv, words, length)
-                | ValueNone -> instance.Invoke(fn, argv)
+                match invocation with
+                | Importing(refresh, dispatch) when hasImports ->
+                    let outer = dispatchImport
+                    dispatchImport <- dispatch
+                    try instance.Invoke(fn, argv, refresh)
+                    finally dispatchImport <- outer
+                | Direct(ValueSome(struct (words, length))) when not hasImports -> instance.Invoke(fn, argv, words, length)
+                | Direct ValueNone when not hasImports -> instance.Invoke(fn, argv)
+                | _ -> invalidOp "Incorrect Wasm invocation state"
             highResult <- int (uint32 result >>> 16)
             int (result &&& 65535)
+
+    member this.Invoke(id: int, arguments: string, backing: struct (nativeint * int) voption) =
+        this.InvokeCore(id, arguments, Direct backing)
+
+    member internal this.InvokeImported(id, arguments, refresh, dispatch) =
+        this.InvokeCore(id, arguments, Importing(refresh, dispatch))
 
     member _.HighResult = highResult
 
@@ -110,7 +165,7 @@ type Realm(serial: int) =
         member _.Dispose() =
             if not disposed then
                 disposed <- true
-                for instance in instances do (instance :> IDisposable).Dispose()
+                for struct (instance, _) in instances do (instance :> IDisposable).Dispose()
                 instances.Clear()
                 for compiled in modules do (compiled :> IDisposable).Dispose()
                 modules.Clear()
@@ -254,6 +309,64 @@ let private borrowedBacking serial instanceId bits =
             invalidArg "buffer" "Incorrect or stale Wasm memory"
         ValueSome(rawBacking (hidden slots Slot.arrayBufferData))
 
+// Imported instances pass a fixed dense JS array. It owns the dispatcher, its
+// exception slot, and the memory holder (not a particular, detachable buffer).
+// Native writes only Smis; all reference stores are made by JS with its barrier.
+let private activationAddress (value: int64) =
+    let v = liveValue (int32 value)
+    if not (isArray v) then invalidArg "activation" "Expected a Wasm import activation"
+    let addr = nativeint (heapAbsolute v)
+    let header = uint32 (Marshal.ReadInt32 addr)
+    if header >>> 16 <> 39u || ((header >>> 8) &&& 255u) <> 0x42u then
+        invalidArg "activation" "Invalid Wasm import activation"
+    addr
+
+let private invokeImported (realm: Realm) (entry: CompiledFuncWithHeap) id text bits =
+    let scratch = int Ctx.ContextOffsets.RuntimeScratchRoot0
+    let exceptionValue = int Ctx.ContextOffsets.ExceptionValue
+    let entryRbp = int Ctx.ContextOffsets.EntryRBP
+    let outerEntry = Ctx.readCtx64 entryRbp
+    Js.Runtime.Roots.withRoots [| bits; Ctx.readCtx64 scratch; Ctx.readCtx64 exceptionValue |] (fun rooted ->
+        let activation () = activationAddress (rooted 0)
+        let refresh () =
+            let owner = liveValue (Marshal.ReadInt32(holderSlot (activation ()) 0))
+            if owner = jsUndefined then ValueNone
+            else
+                let struct (holder, ownerId, current) = memoryHolder realm.Serial owner
+                if ownerId <> id then invalidArg "activation" "Incorrect Wasm memory owner"
+                let buffer = liveValue (Marshal.ReadInt32(holderSlot holder current))
+                let slots = hiddenSlots buffer
+                if liveValue (hidden slots Slot.wasmMemoryOwner) <> owner then
+                    invalidArg "buffer" "Unbranded Wasm memory buffer"
+                ValueSome(rawBacking (hidden slots Slot.arrayBufferData))
+        let dispatch index (args: int32[]) =
+            let addr = activation ()
+            let fn = liveValue (Marshal.ReadInt32(holderSlot addr 1))
+            if not (isFunction fn) || args.Length > 16 then invalidOp "Invalid Wasm import dispatch"
+            let set index value = Marshal.WriteInt32(holderSlot addr index, mkSmi value)
+            set 3 index
+            set 4 args.Length
+            set 5 -2 // Only the dispatcher can publish a result or a pending JS exception.
+            for i = 0 to args.Length - 1 do
+                set (7 + 2 * i) (args.[i] &&& 65535)
+                set (8 + 2 * i) (int (uint32 args.[i] >>> 16))
+            // Re-enter on this thread, with the outer JS spill chain still
+            // linked. A top-level runWithHeap would reset it and run microtasks.
+            Ctx.writeCtx64 scratch (int64 fn)
+            entry.Invoke(Ctx.contextPtr) |> ignore
+            let doneAddr = activation ()
+            let lowBits = Marshal.ReadInt32(holderSlot doneAddr 5)
+            if lowBits = mkSmi -1 then raise ImportThrew
+            if Ctx.readCtx64 exceptionValue <> 0L then invalidOp "Wasm import dispatcher failed"
+            let low, high = smi (int64 lowBits), smi (int64 (Marshal.ReadInt32(holderSlot doneAddr 6)))
+            if uint low > 65535u || uint high > 65535u then invalidOp "Wasm import returned no i32 result"
+            low ||| (high <<< 16)
+        try realm.InvokeImported(id, text, refresh, dispatch)
+        finally
+            Ctx.writeCtx64 scratch (rooted 1)
+            Ctx.writeCtx64 exceptionValue (rooted 2)
+            Ctx.writeCtx64 entryRbp outerEntry)
+
 // A single no-JS/JS-GC callback: verify both privately branded buffers and
 // the exact staged pair, resolve their payloads here, then copy and publish.
 // The replacement reference already passed through a normal barriered JS
@@ -339,7 +452,7 @@ let private boundedString maxLength bits =
         if length > maxLength then None
         else Js.Runtime.Builtins.tryDecodeTaggedString bits
 
-let private command (op: int64) (a: int64) (b: int64) : int64 =
+let private command entry (op: int64) (a: int64) (b: int64) : int64 =
     // A managed exception must never unwind across the native JS callback frame.
     try
         let request = smi op
@@ -355,7 +468,8 @@ let private command (op: int64) (a: int64) (b: int64) : int64 =
                 match boundedString 130 b with
                 | Some text when text.Length >= 2 ->
                     let id = int text.[0]
-                    int64 (realm.Invoke(id, text, borrowedBacking realm.Serial id a))
+                    if realm.HasImports id then int64 (invokeImported realm entry id text a)
+                    else int64 (realm.Invoke(id, text, borrowedBacking realm.Serial id a))
                 | _ -> -1L
             | 6 -> int64 realm.HighResult
             | 7 -> int64 (realm.ExportedMemoryBytes(smi a))
@@ -367,6 +481,8 @@ let private command (op: int64) (a: int64) (b: int64) : int64 =
             | 12 ->
                 let struct (arity, result) = (realm.BorrowedInstance(smi a)).CallableSignature(smi b)
                 int64 (arity * 2 + (if result then 1 else 0))
+            | 13 -> int64 (realm.ImportCount(smi a))
+            | 14 -> int64 (realm.ImportField(smi a, smi b))
             | _ -> -1L
         | _ -> -1L
     with
@@ -380,9 +496,18 @@ let private command (op: int64) (a: int64) (b: int64) : int64 =
     | WasmTrap Trap.SignatureMismatch -> -9L
     | WasmTrap Trap.InvalidConversion -> -10L
     | WasmTrap Trap.CallDepth -> -11L
+    | ImportThrew -> -12L
     | _ -> -1L
 
-let private callback = DomTernaryDelegate(command)
+let private compileImportEntry jit =
+    // The facade catches the actual import and coercion exceptions; a protected
+    // call additionally prevents a dispatcher failure escaping the managed frame.
+    // fn_apply accepts undefined for a zero-length argument list.
+    let dispatch = <@ JsHeap.callProtected (JsHeap.runtimeScratchRoot0()) (JsHeap.undefined()) (JsHeap.undefined()) @>
+    let ir = Js.QuoteLang.Compile.compileGcQuotation dispatch.Raw
+    let backend = Js.Asm.Backend.X64Backend() :> Js.Asm.BackendInterface.IBackend
+    let address = compileIRToMachineCode backend jit ir
+    Marshal.GetDelegateForFunctionPointer<CompiledFuncWithHeap>(address)
 
 let private source = lazy (
     use stream = System.Reflection.Assembly.GetExecutingAssembly().GetManifestResourceStream("Browser.WebAssembly.js")
@@ -398,10 +523,11 @@ let install (jit: Js.Asm.Jit.JitCompiler) =
     if serial >= (1 <<< 24) then invalidOp "Wasm realm limit exceeded"
     let realm = new Realm(serial)
     active <- Some realm
-    if not (registeredJit |> Option.exists (fun owner -> obj.ReferenceEquals(owner, jit))) then
-        registerManagedHostBuiltin jit "browser_wasm_command" [ HostArg.Raw; HostArg.Raw; HostArg.Raw ] HostResult.Smi callback
-        registeredJit <- Some jit
     try
+        if not (registeredJit |> Option.exists (fun owner -> obj.ReferenceEquals(owner, jit))) then
+            let callback = DomTernaryDelegate(command (compileImportEntry jit))
+            registerManagedHostBuiltin jit "browser_wasm_command" [ HostArg.Raw; HostArg.Raw; HostArg.Raw ] HostResult.Smi callback
+            registeredJit <- Some jit
         // hidden_slot_set takes a raw integer key. The registered Wasm slot is
         // representable verbatim by a JS Smi (no address or pointer involved).
         let key = int32 Slot.wasmMemoryOwner

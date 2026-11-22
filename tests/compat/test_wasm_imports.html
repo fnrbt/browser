@@ -1,0 +1,65 @@
+<!doctype html><meta charset="utf-8"><title>WASM IMPORT pending</title>
+<output id="result">WASM IMPORT pending</output><script>
+(function () {
+    function report(text) { document.title = text; document.getElementById('result').textContent = text; console.log(text); }
+    function check(ok, label) { if (!ok) throw new Error(label); }
+    function section(id, bytes) { return [id,bytes.length].concat(bytes); }
+    function body(bytes) { return [bytes.length+2,0].concat(bytes,[11]); }
+    try {
+        // Imports e.h:(i32)->i32 and e.s:(i32)->(). f(x)=h(x)+x; g resumes with a load from page 1.
+        var bytes = new Uint8Array([0,97,115,109,1,0,0,0].concat(
+            section(1,[2,96,1,127,1,127,96,1,127,0]), section(2,[2,1,101,1,104,0,0,1,101,1,115,0,1]),
+            section(3,[4,0,0,1,0]), section(4,[1,112,1,1,1]), section(5,[1,1,1,2]),
+            section(7,[7,1,102,0,2,1,103,0,3,1,115,0,4,1,105,0,5,1,104,0,0,1,109,2,0,1,116,1,0]),
+            section(9,[1,0,65,0,11,1,0]), section(10,[4].concat(
+                body([32,0,16,0,32,0,106]),body([32,0,16,0,65,0x80,0x80,4,45,0,0,106]),
+                body([32,0,16,1]),body([32,0,65,0,17,0,0])))));
+        var module = new WebAssembly.Module(bytes), desc = WebAssembly.Module.imports(module);
+        check(desc.length===2 && desc[0].module==='e' && desc[0].name==='h' && desc[0].kind==='function' && desc[1].name==='s','import descriptors');
+        var link = false;
+        try { new WebAssembly.Instance(module,{e:{h:1,s:function(){}}}); } catch (e) { link=e instanceof WebAssembly.LinkError; }
+        check(link,'noncallable import');
+        var exp, other, mode='', thrown={}, side=0, order='';
+        function h(x) {
+            'use strict';
+            check(this===undefined && arguments.length===1,'import receiver or arity');
+            if (mode==='nested' && x===7) return exp.f(3) + other.f(5);
+            if (mode==='grow') {
+                mode=''; check(exp.f(2)===5,'nested result');
+                check(exp.m.grow(1)===1,'growth during callback'); new Uint8Array(exp.m.buffer)[65536]=37;
+                return 5;
+            }
+            if (mode==='throw') throw thrown;
+            if (mode==='undefined') throw undefined;
+            if (mode==='coerce') return {valueOf:function(){throw thrown;}};
+            if (mode==='catch' && x===7) {
+                mode='throw'; try { exp.i(2); } catch(e) { check(e===thrown,'nested exception identity'); }
+                mode=''; return 35;
+            }
+            return x+1;
+        }
+        var names = {get h(){order+='h';return h;}, get s(){order+='s';return function(x){side=x;return {valueOf:function(){throw thrown;}};};}};
+        exp=new WebAssembly.Instance(module,{get e(){order+='e';return names;}}).exports;
+        check(order==='ehes','resolve each import once in declaration order');
+        other=new WebAssembly.Instance(module,{e:{h:function(x){return x+10;},s:function(){}}}).exports;
+        check(exp.t.get(0)===exp.h && exp.h(41)===42 && exp.i(-2147483648)===-2147483647,'import export and indirect');
+        check(exp.s(17)===undefined && side===17,'void result not coerced');
+        mode='nested'; check(exp.f(7)===34,'same- and cross-instance reentry');
+        mode='grow'; var old=exp.m.buffer; check(exp.g(0)===42 && old.byteLength===0,'native load after callback growth');
+        mode='catch'; check(exp.f(7)===42,'caught nested throw');
+        for(var i=0;i<3;i++) {
+            mode=['throw','undefined','coerce'][i]; var caught=false;
+            try { exp.f(2); } catch(e) { caught=e===(i===1?undefined:thrown); }
+            check(caught,'exception identity: '+mode);
+        }
+        mode=''; check(exp.f(20)===41,'recovery after thrown JS value');
+        var linked = new WebAssembly.Instance(module,{e:{h:exp.f,s:exp.s}}).exports;
+        check(linked.h===exp.f && linked.t.get(0)===exp.f && linked.f(5)===16,'Wasm re-export identity');
+        link=false;
+        try { new WebAssembly.Instance(module,{e:{h:exp.s,s:exp.s}}); }
+        catch(e) { link=e instanceof WebAssembly.LinkError; }
+        check(link,'mismatched Wasm result type');
+        report('WASM IMPORT PASS');
+    } catch(e) { report('WASM IMPORT FAIL: '+e); }
+})();
+</script>

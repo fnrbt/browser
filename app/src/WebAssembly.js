@@ -1,6 +1,7 @@
 (function (realm, memoryOwnerSlot) {
     'use strict';
     var modules = new WeakMap(), instances = new WeakMap(), memories = new WeakMap(), tables = new WeakMap();
+    var functionTypes = new WeakMap();
     var apply = Reflect.apply, has = WeakMap.prototype.has, get = WeakMap.prototype.get, set = WeakMap.prototype.set;
     var create = Object.create, define = Object.defineProperty, preventExtensions = Object.preventExtensions;
     var fromCharCode = String.fromCharCode, ErrorObject = Error, setPrototype = Object.setPrototypeOf;
@@ -45,17 +46,20 @@
         if (!apply(has, modules, [module])) throw new TypeError('Expected a WebAssembly.Module');
         return apply(get, modules, [module]);
     }
+    function fieldString(op, id, first, size) {
+        var name = '', chunk = '';
+        for (var j = 0; j < size; j++) {
+            chunk += fromCharCode(command(op, id, first+j));
+            if ((j & 127) === 127) { name += chunk; chunk = ''; }
+        }
+        return name + chunk;
+    }
     function exportEntries(handle, add) {
         var count = command(3, handle, 0);
         for (var i = 0; i < count; i++) {
             var base = i * 65536;
-            var size = command(4, handle, base + 1), name = '';
-            for (var j = 0, chunk = ''; j < size; j++) {
-                chunk += fromCharCode(command(4, handle, base + 2 + j));
-                if ((j & 127) === 127) { name += chunk; chunk = ''; }
-            }
-            name += chunk;
-            add(name, command(4, handle, base));
+            var size = command(4, handle, base + 1);
+            add(fieldString(4, handle, base + 2, size), command(4, handle, base));
         }
     }
     Module.exports = function (module) {
@@ -65,7 +69,19 @@
         });
         return result;
     };
-    Module.imports = function (module) { moduleHandle(module); return []; };
+    function importEntries(id, count, add) {
+        for (var i = 0; i < count; i++) {
+            var base = i * 65536, m = command(14,id,base), n = command(14,id,base+1);
+            add(i, fieldString(14,id,base+3,m), fieldString(14,id,base+3+m,n), command(14,id,base+2));
+        }
+    }
+    Module.imports = function (module) {
+        var id = moduleHandle(module), result = [];
+        importEntries(id, command(13,id,0), function (i, group, name) {
+            result[i] = {module:group, name:name, kind:'function'};
+        });
+        return result;
+    };
 
     // Each exported memory and all its functions share a private five-slot array:
     // realm, instance id, current slot (3 or 4), and two buffer slots. JS stages
@@ -131,14 +147,57 @@
         return target === 0 ? null : state[1](target - 1);
     }, writable: true, configurable: true, enumerable: true});
 
-    function makeExport(handle, index, arity, returnsI32, state) {
+    // Native writes only Smis to this fixed dense packet; references stay traced.
+    // Copy the arguments before calling user code: a nested dispatch reuses the packet.
+    function linkImports(id, imports, count, exposed) {
+        var functions = create(null), returnsI32 = create(null);
+        importEntries(id, count, function (i, group, name, signature) {
+            var namespace = imports[group];
+            if (namespace === null || (typeof namespace !== 'object' && typeof namespace !== 'function'))
+                throw new TypeErrorObject('Expected a WebAssembly import namespace');
+            var fn = namespace[name];
+            if (typeof fn !== 'function') throw new LinkError('Expected a callable WebAssembly import');
+            var known = apply(get, functionTypes, [fn]);
+            if (known !== undefined) {
+                if (known !== signature) throw new LinkError('Incompatible WebAssembly function import');
+                exposed[i] = fn;
+            }
+            functions[i] = fn;
+            returnsI32[i] = (signature & 1) !== 0;
+        });
+        var packet = [undefined,undefined,undefined,0,0,0,0,
+                      0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+                      0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0];
+        packet[1] = function () {
+            try {
+                var target = packet[3], argc = packet[4], args = [0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0];
+                args.length = argc;
+                for (var i = 0; i < argc; i++) args[i] = packet[7+2*i] | (packet[8+2*i] << 16);
+                var result = apply(functions[target], undefined, args);
+                var value = returnsI32[target] ? (+result % 4294967296) | 0 : 0;
+                packet[5] = value & 65535;
+                packet[6] = value >>> 16;
+            } catch (error) {
+                packet[2] = error;
+                packet[5] = -1;
+            }
+        };
+        return packet;
+    }
+
+    function makeExport(handle, index, arity, returnsI32, state, packet) {
         return function () {
             var encoded = fromCharCode(handle, index);
             for (var i = 0; i < arity; i++) {
                 var value = (+arguments[i] % 4294967296) | 0;
                 encoded += fromCharCode(value & 65535, value >>> 16);
             }
-            var low = command(5, state === undefined ? undefined : state[state[2]], encoded);
+            var low = command(5, packet !== undefined ? packet : state === undefined ? undefined : state[state[2]], encoded);
+            if (low === -12) {
+                var thrown = packet[2];
+                packet[2] = undefined;
+                throw thrown;
+            }
             if (low === -2) throw new RuntimeError('Out of bounds WebAssembly memory access');
             if (low === -3) throw new RuntimeError('WebAssembly execution budget exhausted');
             if (low === -4) throw new RuntimeError('WebAssembly unreachable instruction');
@@ -158,12 +217,18 @@
         var id = moduleHandle(module);
         if (imports !== undefined && (imports === null || (typeof imports !== 'object' && typeof imports !== 'function')))
             throw new TypeError('Expected an imports object');
+        var count = command(13,id,0), packet, functions = create(null);
+        if (count > 0) {
+            if (imports === undefined) throw new TypeErrorObject('Expected a WebAssembly imports object');
+            packet = linkImports(id, imports, count, functions);
+        }
         var size = command(7, id, 0), buffer, memory, state;
         if (size < -1) throw new LinkError('Could not create native WebAssembly instance');
         if (size >= 0) {
             state = [realm, 0, 3, null, null];
             buffer = makeBuffer(size, state);
             state[3] = buffer;
+            if (packet !== undefined) packet[0] = state;
         }
         var handle = command(2, id, buffer);
         if (handle === -2) throw new RuntimeError('WebAssembly data segment outside linear memory');
@@ -174,14 +239,15 @@
             memory = create(memoryPrototype);
             apply(set, memories, [memory, state]);
         }
-        var exports = create(null), functions = create(null), entry = create(null), table;
+        var exports = create(null), entry = create(null), table;
         // Named exports and table slots resolve through the same per-instance cache.
         function resolveFunction(index) {
             var fn = functions[index];
             if (fn === undefined) {
                 var signature = command(12, handle, index);
                 if (signature < 0) throw new RuntimeError('Could not read WebAssembly function signature');
-                fn = makeExport(handle, index, signature >>> 1, (signature & 1) !== 0, state);
+                fn = makeExport(handle, index, signature >>> 1, (signature & 1) !== 0, state, packet);
+                apply(set, functionTypes, [fn, signature]);
                 functions[index] = fn;
             }
             return fn;
