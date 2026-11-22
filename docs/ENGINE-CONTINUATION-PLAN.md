@@ -2392,16 +2392,17 @@ image bytes in all six runs.
 
 #### Standalone Wasm and the page boundary
 
-The Wasm project built, but a valid exported `i32.add` failed
-at LowIR lowering because the Wasm front end did not state the
-linear-memory base parameter's kind. This is separate from the
-browser page realm, where `WebAssembly` is not installed.
+Before the native page integration, a valid exported `i32.add` failed at
+LowIR lowering because the Wasm front end did not state the linear-memory
+base parameter's kind. The page realm had no `WebAssembly` installation.
+For the current execution evidence and next milestones see the
+[native Wasm roadmap](WASM-ROADMAP.md).
 
 The standalone path states Wasm operand and linear-memory pointer
 kinds in its own front end. `tools/heavy.sh -t 120 -m 3 dotnet run
 --project wasm/Wasm.fsproj` is the focused compile-and-execute gate.
-It runs trusted in-tree binaries only; it is not a validator or a
-sandbox. The old instruction-encoding dump remains under `--encode`.
+It exercises both the bounded validator/native instance and a separate
+trusted-input path; the latter is not a sandbox. The old instruction-encoding dump remains under `--encode`.
 The gate passes integer arithmetic, direct-call argument order,
 if-without-else branches, 64-bit arithmetic, and linear-memory
 round trips including a load before a write to the same address.
