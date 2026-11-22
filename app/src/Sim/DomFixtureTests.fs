@@ -2226,6 +2226,51 @@ let private thinDomPolyfillDiagFixture =
       Pixels = []
       Reports = [] }
 
+let private thinDomImageDataFixture =
+    { Name = "thin dom ImageData RGBA8"
+      Html = "<html><body></body></html>"
+      Url = "https://example.test/image-data"
+      Width = 100
+      Height = 100
+      Mode = ThinDomSurface("""
+var retainedImage = (function () {
+    function check(ok, detail) { if (!ok) throw new Error(detail); }
+    function rejects(f, name) {
+        try { f(); } catch (e) { check(e.name === name, 'unexpected ' + e.name); return; }
+        throw new Error('expected ' + name);
+    }
+    var buffer = new ArrayBuffer(20);
+    var view = new Uint8ClampedArray(buffer, 4, 8);
+    var image = new ImageData(view, 1);
+    check(image instanceof ImageData && image.width === 1 && image.height === 2, 'inferred dimensions');
+    check(image.data === view && image.data.buffer === buffer && image.data.byteOffset === 4, 'view identity');
+    var explicit = new ImageData(view, 2, 1);
+    explicit.data[7] = 187;
+    check(image.data[7] === 187, 'shared pixels');
+    var blank = new ImageData(2, 3);
+    check(blank.data instanceof Uint8ClampedArray && blank.data.length === 24 && blank.data[23] === 0, 'blank pixels');
+    image.width = 9; image.height = 7; image.data = blank.data;
+    check(image.width === 1 && image.height === 2 && image.data === view, 'readonly attributes');
+    rejects(function () { ImageData(view, 1); }, 'TypeError');
+    rejects(function () { new ImageData(new Uint8Array(8), 1); }, 'TypeError');
+    rejects(function () { new ImageData(new Uint8ClampedArray(3), 1); }, 'InvalidStateError');
+    rejects(function () { new ImageData(view, 3); }, 'IndexSizeError');
+    rejects(function () { new ImageData(view, 2, 2); }, 'IndexSizeError');
+    rejects(function () { new ImageData(0, 1); }, 'IndexSizeError');
+    return image;
+})();
+""", fun _ _ ->
+            Js.Compile.Compile.forceMinorGcForTesting ()
+            Js.Program.runPageScriptForEffects """
+if (retainedImage.data[7] === 187 && retainedImage.data.byteOffset === 4)
+    document.body.setAttribute('data-pixels', 'retained');
+"""
+            Browser.DomCommandRing.flush () |> ignore)
+      PumpIterations = 0
+      Queries = [ query "body" |> withAttr "data-pixels" "retained" ]
+      Pixels = []
+      Reports = [] }
+
 let private fixtures =
     [ fullBrowserAsyncMutationFixture
       modernQuoteDomMutationFixture
@@ -2235,6 +2280,7 @@ let private fixtures =
       modernQuoteDomCanvasFixture
       thinDomProbeFixture
       thinDomSurfaceFixture
+      thinDomImageDataFixture
       thinDomLifecycleFixture
       thinDomEventsFixture
       thinDomCustomElementsFixture
