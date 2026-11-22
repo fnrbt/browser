@@ -1978,6 +1978,14 @@ does not address frame serialization or nursery root scanning.
   spawn-to-first-frame median went from 1550 to 1315 ms; .NET from 1318 to
   1284 ms. Worker-open JIT count went from 565 to 226 methods; `App.dll` grew
   from 5.4 to 9.8 MB. No packaging change.
+  Repeat on `b59c506b4e` (same typed image in both arms, Crossgen2 10.0.12,
+  framework ReadyToRun enabled, five alternating launch-spare pairs):
+  all ten interactive checkpoint comparisons passed. VM spawn-to-first-frame
+  median was 1215 → 1110 ms (paired median −111 ms, all five pairs improved),
+  and .NET was 1315 → 1269 ms (paired median −64 ms). Worker-open JIT count
+  was 569 → 230 methods. `App.dll` grew from 5,469,184 to 9,939,968 bytes
+  (+82%); retain the startup/size trade-off as evidence, not a packaging
+  change. Raw traces and phase reports: `/tmp/browser-r2r-repeat.X9OhgE`.
 - Correctness: sim 335/335, chrome 58/58, DOM fixtures 9/13, storage 44/44,
   baseline JS 440/443 (three IC counts), suspension 850 pass and 41 expected
   failures. VM lifecycle, replay, and worker recovery passed. DOM bridge
