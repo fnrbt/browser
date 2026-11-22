@@ -1,0 +1,58 @@
+<!doctype html>
+<meta charset="utf-8"><title>WASM CAPACITY pending</title>
+<output id="result">WASM CAPACITY pending</output>
+<script>
+(function () {
+    function check(ok, name) { if (!ok) throw new Error(name); }
+    function throws(type, body, name) {
+        try { body(); } catch (e) { if (e instanceof type) return; throw e; }
+        throw new Error('missing ' + name);
+    }
+    function u32(n) {
+        var bytes = [];
+        while (n >= 128) { bytes.push((n & 127) | 128); n >>>= 7; }
+        bytes.push(n); return bytes;
+    }
+    function bytes(min, max, exported, badSegment) {
+        var limits = [1, 1].concat(u32(min), u32(max));
+        var b = [0,97,115,109,1,0,0,0,5,limits.length].concat(limits);
+        if (exported) b = b.concat([7,5,1,1,109,2,0]);
+        // One byte at offset -1: structurally valid but instantiation traps.
+        if (badSegment) b = b.concat([11,7,1,0,65,127,11,1,42]);
+        return new Uint8Array(b);
+    }
+    function instance(min, max, badSegment) {
+        var module = new WebAssembly.Module(bytes(min, max, true, badSegment));
+        return new WebAssembly.Instance(module).exports.m;
+    }
+    var result;
+    try {
+        var page = 65536, max = 65536;
+        check(!WebAssembly.validate(bytes(1, max + 1, true)), 'wasm32 declared maximum');
+        check(WebAssembly.validate(bytes(385, max, true)), 'validation does not allocate');
+        throws(WebAssembly.CompileError, function () { instance(385, max); }, 'initial exported limit');
+        throws(WebAssembly.CompileError, function () { new WebAssembly.Module(bytes(5, max, false)); }, 'private limit');
+        var m = instance(256, max), tail = new Uint8Array(m.buffer, page * 256 - 1, 1);
+        tail[0] = 253;
+        check(m.grow(52) === 256 && tail.byteLength === 0, 'decoder first grow detaches');
+        var v = new Uint8Array(m.buffer);
+        check(v[256 * page - 1] === 253 && v[308 * page - 1] === 0, 'preserved prefix and zero suffix');
+        v[308 * page - 1] = 251;
+        check(m.grow(62) === 308 && m.buffer.byteLength === 370 * page, 'decoder second grow');
+        check(new DataView(m.buffer).getUint8(308 * page - 1) === 251, 'word backing survives growth');
+        check(m.grow(14) === 370 && m.buffer.byteLength === 384 * page, 'effective maximum');
+        var unchanged = m.buffer;
+        throws(RangeError, function () { m.grow(1); }, 'declared maximum is not the implementation ceiling');
+        throws(RangeError, function () { m.grow(4294967295); }, 'delta overflow');
+        check(m.buffer === unchanged, 'failed grow keeps backing');
+        var other = instance(320, max), original = other.buffer;
+        throws(RangeError, function () { other.grow(0); }, 'realm counts old and staged even for grow zero');
+        check(other.buffer === original && original.byteLength === 320 * page, 'staging failure leaves buffer live');
+        throws(WebAssembly.LinkError, function () { instance(65, max); }, 'realm counts both live instances');
+        throws(WebAssembly.RuntimeError, function () { instance(1, max, true); }, 'data failure');
+        check(instance(64, max).buffer.byteLength === 64 * page, 'failed operations release reservations');
+        result = 'WASM CAPACITY PASS';
+    } catch (e) { result = 'WASM CAPACITY FAIL: ' + e; }
+    document.title=result;document.getElementById('result').textContent=result;console.log(result);
+})();
+</script>

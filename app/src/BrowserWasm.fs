@@ -35,6 +35,41 @@ type Realm(serial: int) =
     let mutable highResult = 0
     let mutable disposed = false
 
+    // One int32 per Wasm byte in a JS raw array; a zero-length small array
+    // reserves four slots. Nonempty page multiples use the large-array header.
+    let backingCost length =
+        if length = 0 then Layout.ArrayData + 4L * int64 sizeof<int32>
+        else Layout.LargeArrayData + int64 length * int64 sizeof<int32>
+    // Include the complete staged replacement alongside the current backing.
+    // At default geometry this permits two 384-page backings (or the decoder's
+    // 308 + 370), not 32 instances each with an independent allowance.
+    let oldSpaceSize = Ctx.readCtx64 (int Js.IR.RuntimeContextLayout.GcOldSpaceSize)
+    let linearBudget = min (192L * 1024L * 1024L + 1024L) (oldSpaceSize / 4L)
+    let mutable chargedBytes = 0L
+    // Synchronous JS finally blocks unwind these in order, even if an
+    // ArrayBuffer constructor/prototype lookup reenters the Wasm facade.
+    let pending = ResizeArray<struct (int * int64)>()
+    let reserve key cost jsBacked =
+        let fitsHeap () =
+            let oldBase = Ctx.readCtx64 (int Js.IR.RuntimeContextLayout.GcOldCurBase)
+            let oldFree = oldSpaceSize - (Ctx.readCtx64 (int Ctx.ContextOffsets.OldAllocPtr) - oldBase)
+            cost <= oldFree - Ctx.readCtx64 (int Ctx.ContextOffsets.YoungSize)
+        if cost < 0L || cost > linearBudget - chargedBytes || pending.Count >= instanceLimit
+           || (jsBacked && not (fitsHeap ())) then false
+        else
+            pending.Add(struct (key, cost))
+            chargedBytes <- chargedBytes + cost
+            true
+    let isPending key cost =
+        pending.Count > 0 && pending.[pending.Count - 1] = struct (key, cost)
+    let commitReservation retired =
+        pending.[pending.Count - 1] <- struct (0, 0L)
+        chargedBytes <- chargedBytes - retired
+    let initialCost (compiled: CompiledModule) =
+        match compiled.ExportedMemoryBytes with
+        | ValueSome n -> backingCost n
+        | ValueNone -> int64 compiled.OwnedMemoryBytes
+
     member _.Serial = serial
 
     member _.Validate(bytes: byte[]) = isValidBinary bytes
@@ -56,15 +91,25 @@ type Realm(serial: int) =
                 byteBudget <- byteBudget - bytes.Length
                 modules.Count
 
-    member _.ExportedMemoryBytes(id: int) =
+    member _.ReserveInstanceMemory(id: int) =
         if disposed || id <= 0 || id > modules.Count || instances.Count >= instanceLimit then -2
-        else ValueOption.defaultValue -1 modules.[id - 1].ExportedMemoryBytes
+        else
+            let compiled = modules.[id - 1]
+            if reserve id (initialCost compiled) compiled.ExportedMemoryBytes.IsSome then
+                ValueOption.defaultValue -1 compiled.ExportedMemoryBytes
+            else -2
+
+    member _.EndMemoryReservation() =
+        let index = pending.Count - 1
+        let struct (_, cost) = pending.[index]
+        pending.RemoveAt index
+        chargedBytes <- chargedBytes - cost
 
     member _.Instantiate(id: int, backing: struct (nativeint * int) voption) =
         if disposed || id <= 0 || id > modules.Count || instances.Count >= instanceLimit then 0
         else
             let compiled = modules.[id - 1]
-            if compiled.ExportedMemoryBytes.IsSome <> backing.IsSome then 0
+            if not (isPending id (initialCost compiled)) || compiled.ExportedMemoryBytes.IsSome <> backing.IsSome then 0
             else
                 let hasImports = compiled.ImportCount <> 0
                 let instance =
@@ -74,6 +119,7 @@ type Realm(serial: int) =
                     | ValueNone when hasImports -> compiled.Instantiate(import)
                     | ValueNone -> compiled.Instantiate()
                 instances.Add(struct (instance, hasImports))
+                commitReservation 0L
                 instances.Count
 
     member private _.Instance(id: int) =
@@ -83,6 +129,17 @@ type Realm(serial: int) =
     member internal this.BorrowedInstance(id: int) =
         let struct (instance, _) = this.Instance id
         instance
+
+    member internal this.ReserveGrowth(id, deltaPages) =
+        let pages = (this.BorrowedInstance id).BorrowedGrowTarget(deltaPages)
+        if pages >= 0 && reserve (-id) (backingCost (pages * 65536)) true then pages else -1
+
+    member internal this.ReplaceMemory(id, oldWords, oldLength, newWords, newLength) =
+        if newLength < oldLength || oldLength < 0 || not (isPending (-id) (backingCost newLength)) then -1
+        else
+            let result = (this.BorrowedInstance id).ReplaceBorrowedMemory(oldWords, oldLength, newWords, newLength)
+            if result >= 0 then commitReservation (backingCost oldLength)
+            result
 
     member internal this.HasImports(id: int) =
         let struct (_, hasImports) = this.Instance id
@@ -395,11 +452,10 @@ let private replaceBacking (realm: Realm) oldBuffer newBuffer =
        || liveValue (Marshal.ReadInt32 currentSlot) <> oldBuffer
        || liveValue (Marshal.ReadInt32(holderSlot holder pending)) <> newBuffer then -1
     else
-        let instance = realm.BorrowedInstance id
         let dataSlot = hiddenAddress oldSlots Slot.arrayBufferData
         let struct (oldWords, oldLength) = rawBacking (readSlot dataSlot)
         let struct (newWords, newLength) = rawBacking (hidden newSlots Slot.arrayBufferData)
-        let previousPages = instance.ReplaceBorrowedMemory(oldWords, oldLength, newWords, newLength)
+        let previousPages = realm.ReplaceMemory(id, oldWords, oldLength, newWords, newLength)
         if previousPages >= 0 then
             Marshal.WriteInt32(dataSlot, jsNull)
             Marshal.WriteInt32(ownerSlot, jsUndefined)
@@ -484,8 +540,8 @@ let private command entry (op: int64) (a: int64) (b: int64) : int64 =
                     else int64 (realm.Invoke(id, text, borrowedBacking realm.Serial id a))
                 | _ -> -1L
             | 6 -> int64 realm.HighResult
-            | 7 -> int64 (realm.ExportedMemoryBytes(smi a))
-            | 8 -> int64 ((realm.BorrowedInstance(smi a)).BorrowedGrowTarget(smi b))
+            | 7 -> int64 (realm.ReserveInstanceMemory(smi a))
+            | 8 -> int64 (realm.ReserveGrowth(smi a, smi b))
             | 9 -> int64 (replaceBacking realm (int32 a) (int32 b))
             | 10 -> int64 ((realm.BorrowedInstance(smi a)).TableLength)
             // Reserve zero for a null slot so a rejected command (-1) never looks like null.
@@ -495,6 +551,7 @@ let private command entry (op: int64) (a: int64) (b: int64) : int64 =
                 int64 (arity * 4 + (if result then 1 else 0))
             | 13 -> int64 (realm.ImportCount(smi a))
             | 14 -> int64 (realm.ImportField(smi a, smi b))
+            | 15 -> realm.EndMemoryReservation(); 0L
             | _ -> -1L
         | _ -> -1L
     with

@@ -115,14 +115,18 @@
         // Only pass exact, positive-range Smis (or zero) through the native command.
         var pages = count > 268435455 ? -1 : command(8, state[1], count | 0);
         if (pages < 0) throw new RangeErrorObject('Maximum WebAssembly memory size exceeded');
-        var current = state[2], old = state[current], next = makeBuffer(pages * 65536, state);
-        if (state[state[2]] !== old) throw new RangeErrorObject('WebAssembly memory changed during growth');
-        var pending = 7 - current;
-        state[pending] = next;
-        var previousPages = command(9, old, next);
-        if (previousPages < 0) {
-            state[pending] = null;
-            throw new RangeErrorObject('Could not grow WebAssembly memory');
+        try {
+            var current = state[2], old = state[current], next = makeBuffer(pages * 65536, state);
+            if (state[state[2]] !== old) throw new RangeErrorObject('WebAssembly memory changed during growth');
+            var pending = 7 - current;
+            state[pending] = next;
+            var previousPages = command(9, old, next);
+            if (previousPages < 0) {
+                state[pending] = null;
+                throw new RangeErrorObject('Could not grow WebAssembly memory');
+            }
+        } finally {
+            command(15, 0, 0);
         }
         return previousPages;
     }, writable: true, configurable: true, enumerable: true});
@@ -242,13 +246,17 @@
         }
         var size = command(7, id, 0), buffer, memory, state;
         if (size < -1) throw new LinkError('Could not create native WebAssembly instance');
-        if (size >= 0) {
-            state = [realm, 0, 3, null, null];
-            buffer = makeBuffer(size, state);
-            state[3] = buffer;
-            if (packet !== undefined) packet[0] = state;
+        try {
+            if (size >= 0) {
+                state = [realm, 0, 3, null, null];
+                buffer = makeBuffer(size, state);
+                state[3] = buffer;
+                if (packet !== undefined) packet[0] = state;
+            }
+            var handle = command(2, id, buffer);
+        } finally {
+            command(15, 0, 0);
         }
-        var handle = command(2, id, buffer);
         if (handle === -2) throw new RuntimeError('WebAssembly data segment outside linear memory');
         if (handle === -7) throw new RuntimeError('WebAssembly element segment outside table');
         if (handle <= 0) throw new LinkError('Could not create native WebAssembly instance');
