@@ -124,6 +124,53 @@ let private testDeepSelfUseAfterShadowedBranch () =
     expect "Deep recursion remains bound after shadowing in another arm"
         (match result with CpsLetCont(bound, _, _, _, _) -> bound = k | _ -> false)
 
+let private deepGuard = CpsVar(src "guard")
+let private otherArm = intHalt -1L
+
+let private nestBranches leaf =
+    let mutable term = leaf
+    for _ in 1..24000 do term <- CpsIfRawBool(deepGuard, term, otherArm)
+    term
+
+let private hasDeepLeaf predicate expr =
+    let rec check n term =
+        match term with
+        | CpsIfRawBool(cond, thn, els) when n > 0 && cond = deepGuard && obj.ReferenceEquals(els, otherArm) ->
+            check (n - 1) thn
+        | _ -> n = 0 && predicate term
+    check 24000 expr
+
+let private allPasses =
+    { cleanupOnlyOptions with
+        AdminContinuations = true; ForwardContinuations = true
+        InlineSingleUseContinuations = true; InlineSmallMultiUseContinuations = true
+        PruneContinuationParams = true; RemoveUnusedContinuations = true; PurePrimitiveDce = true }
+
+let private testDeepUnchangedProgram () =
+    let program = { Functions = []; Main = nestBranches (intHalt 17L) }
+    let result, _ = optimizeProgramWithOptions allPasses program
+    expect "All CPS passes retain a deep program with no rewrite candidates"
+        (obj.ReferenceEquals(result, program))
+
+let private testDeepAdminCascade () =
+    let k, inner, p = src "outer", src "inner", src "p"
+    let entry = CpsLetVal(p, CpsConst 42L, CpsAppCont(inner, [CpsVar p]))
+    let expose = CpsLetCont(inner, [p], OneShot, CpsAppCont(k, [CpsVar p]), entry)
+    let cascade = CpsLetCont(k, [p], OneShot, CpsHalt(CpsVar p), expose)
+    let handler h = { Name = src "handler"; Conv = FunConv.plain; Params = []; Body = h }
+    let region h = CpsTry(intHalt 1L, [2, [], CpsLetRec([handler h], intHalt 3L)], Some(intHalt 4L))
+    let result, removed = optimizeExpr (nestBranches (region cascade))
+    expect "Deep administrative rewrites expose parents and retain handler and function order"
+        (removed = 2L && hasDeepLeaf ((=) (region (CpsLetVal(p, CpsConst 42L, CpsHalt(CpsVar p))))) result)
+
+let private testDeepInlineSite () =
+    let k, p = src "k", src "p"
+    let expr = CpsLetCont(k, [p], OneShot, CpsHalt(CpsVar p), nestBranches (CpsAppCont(k, [CpsConst 99L])))
+    let result, stats = optimizeProgramWithOptions allPasses { Functions = []; Main = expr }
+    expect "Single-use continuation beta-reduces at a deep call site"
+        (stats.ContinuationsInlined = 1L && stats.ContinuationBetaSubstitutions = 1L
+         && hasDeepLeaf ((=) (intHalt 99L)) result.Main)
+
 let runAll () =
     printfn ""
     printfn "=========================================="
@@ -133,5 +180,8 @@ let runAll () =
       testConstantRawBoolIfFoldsOnlyCanonicalLiterals
       testCleanupCollapsesAliasChains
       testCleanupRespectsBinderShadowing
-      testDeepSelfUseAfterShadowedBranch ]
+      testDeepSelfUseAfterShadowedBranch
+      testDeepUnchangedProgram
+      testDeepAdminCascade
+      testDeepInlineSite ]
     |> List.sumBy (fun test -> test ())
