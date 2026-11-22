@@ -37,7 +37,7 @@ type Realm(serial: int) =
 
     member _.Serial = serial
 
-    member _.Validate(bytes: byte[]) = Result.isOk (validate bytes)
+    member _.Validate(bytes: byte[]) = isValidBinary bytes
 
     member internal _.CanCompile(length: int) =
         not disposed && modules.Count < moduleLimit && length <= byteBudget
@@ -445,7 +445,7 @@ let private sourceCommand (realm: Realm) compile source =
     | ValueSome(struct (storage, bufferLength)) ->
         let length = ValueOption.defaultValue bufferLength viewLength
         if offset < 0 || length < 0 || offset > bufferLength || length > bufferLength - offset then -2L
-        elif length > 65536 then 0L
+        elif length > (if compile then MaxCompilationBytes else MaxValidationBytes) then 0L
         elif compile && not (realm.CanCompile length) then -1L
         else
             let bytes = Array.zeroCreate<byte> length

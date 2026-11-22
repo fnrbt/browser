@@ -9,6 +9,10 @@ open WasmEngine.Ast
 let bytes = File.ReadAllBytes(fsi.CommandLineArgs.[1])
 if Convert.ToHexStringLower(SHA256.HashData bytes) <> "5c35dde23dfd862088a49a6b8a9fe81f9f9a1a46aaa27de7efd7baa7611c4b47" then
     failwith "Expected the pinned @jsquash/avif@2.1.1 decoder"
+if not (WasmEngine.Validation.isValidBinary bytes) then failwith "Full decoder failed checked binary validation"
+match WasmEngine.Validation.validate bytes with
+| Error reason -> printfn "binary validation=pass; native admission=rejected (%s)" reason
+| Ok _ -> printfn "binary validation=pass; native admission=pass (not compiled or executed)"
 let m = WasmEngine.Parser.parse bytes
 let cases = FSharpType.GetUnionCases typeof<Instr>
 let tag = FSharpValue.PreComputeUnionTagReader typeof<Instr>

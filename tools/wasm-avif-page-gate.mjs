@@ -32,7 +32,11 @@ files.set('/entry.js',['text/javascript',`import decode from './package/decode.j
     const response=await fetch('/rgba',{method:'POST',body:image.data});
     if(!response.ok) throw Error('Pixel digest mismatch');
     document.title='AVIF PASS';
-})().catch(function(error){console.log('AVIF FAIL: '+error);});`]);
+})().catch(async function(error){
+    console.log('AVIF FAIL: '+error);
+    const binary=await (await fetch('/package/codec/dec/avif_dec.wasm')).arrayBuffer();
+    console.log('AVIF binary validation: '+WebAssembly.validate(binary));
+});`]);
 const expected='5e58eb117a175dea0945589e952abd9ccc807a5cc9993306d43acf51d36bb1d6';
 let matched=false;
 const server=createServer(async(req,res)=>{
