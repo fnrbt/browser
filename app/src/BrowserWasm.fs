@@ -7,13 +7,10 @@ open Js.Value.Tagged
 open WasmEngine.Compile
 open WasmEngine.Validation
 
-type private ModuleRecord =
-    { Module: ValidatedModule
-      Exports: (string * int * int * bool) array }
-
 /// Kept in the existing browser world checkpoint, never in JS or a process-wide handle table.
 type Realm(serial: int) =
-    let modules = ResizeArray<ModuleRecord>()
+    let moduleLimit = 64
+    let modules = ResizeArray<CompiledModule>(moduleLimit)
     let instanceLimit = 32
     let instances = ResizeArray<ValidatedInstance>(instanceLimit)
     let mutable byteBudget = 262144
@@ -37,7 +34,7 @@ type Realm(serial: int) =
         | None -> false
 
     member _.Compile(text: string) =
-        if disposed || modules.Count >= 64 || text.Length > byteBudget then -1
+        if disposed || modules.Count >= moduleLimit || text.Length > byteBudget then -1
         else
             match decodeByteString text with
             | None -> 0
@@ -45,29 +42,33 @@ type Realm(serial: int) =
                 match validate bytes with
                 | Error _ -> 0
                 | Ok wasm ->
-                    modules.Add { Module = wasm; Exports = exports wasm }
+                    let compiled = new CompiledModule(wasm)
+                    try modules.Add compiled
+                    with _ ->
+                        (compiled :> IDisposable).Dispose()
+                        reraise()
                     byteBudget <- byteBudget - bytes.Length
                     modules.Count
 
     member _.Instantiate(id: int) =
         if disposed || id <= 0 || id > modules.Count || instances.Count >= instanceLimit then 0
         else
-            let instance = new ValidatedInstance(modules.[id - 1].Module)
+            let instance = modules.[id - 1].Instantiate()
             instances.Add instance
             instances.Count
 
     member _.ExportCount(id: int) =
         if disposed || id <= 0 || id > modules.Count then -1
-        else modules.[id - 1].Exports.Length
+        else modules.[id - 1].ExportCount
 
     member _.ExportField(id: int, packed: int) =
         if disposed || id <= 0 || id > modules.Count || packed < 0 then -1
         else
-            let entries = modules.[id - 1].Exports
+            let compiled = modules.[id - 1]
             let index, field = packed >>> 16, packed &&& 65535
-            if index >= entries.Length then -1
+            if index >= compiled.ExportCount then -1
             else
-                let name, fn, arity, result = entries.[index]
+                let name, fn, arity, result = compiled.ExportAt index
                 match field with
                 | 0 -> fn
                 | 1 -> arity
@@ -96,6 +97,7 @@ type Realm(serial: int) =
                 disposed <- true
                 for instance in instances do (instance :> IDisposable).Dispose()
                 instances.Clear()
+                for compiled in modules do (compiled :> IDisposable).Dispose()
                 modules.Clear()
 
 let mutable private active: Realm option = None
