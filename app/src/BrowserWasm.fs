@@ -81,18 +81,21 @@ type Realm(serial: int) =
     member this.Compile(bytes: byte[]) =
         if not (this.CanCompile bytes.Length) then -1
         else
-            match validate bytes with
-            | Error _ -> 0
-            | Ok wasm when wasm.CompilationInputBytes > compilationInputBudget -> -1
-            | Ok wasm ->
-                let compiled = new CompiledModule(wasm)
+            let publish (compiled: CompiledModule) compileCharge =
                 try modules.Add compiled
                 with _ ->
                     (compiled :> IDisposable).Dispose()
                     reraise()
                 sourceBudget <- sourceBudget - bytes.Length
-                compilationInputBudget <- compilationInputBudget - wasm.CompilationInputBytes
+                compilationInputBudget <- compilationInputBudget - compileCharge
                 modules.Count
+            match WasmEngine.Compile.tryLoadSupervisedModule bytes with
+            | ValueSome compiled -> publish compiled 0
+            | ValueNone ->
+                match validate bytes with
+                | Error _ -> 0
+                | Ok wasm when wasm.CompilationInputBytes > compilationInputBudget -> -1
+                | Ok wasm -> publish (new CompiledModule(wasm)) wasm.CompilationInputBytes
 
     member _.ReserveInstanceMemory(id: int) =
         if disposed || id <= 0 || id > modules.Count || instances.Count >= instanceLimit then -2
