@@ -1,0 +1,44 @@
+<!doctype html>
+<meta charset="utf-8"><title>WASM FLOAT pending</title>
+<output id="result">WASM FLOAT pending</output>
+<script>
+(function () {
+    function section(id, payload) { return [id, payload.length].concat(payload); }
+    // One private (f32)->f32 function and one i32-only page entry. Lengths fit one byte.
+    function instance(body) {
+        var floor = [0,32,0,142,11];
+        var entry = [0].concat(body,[11]);
+        var code = [2,floor.length].concat(floor,[entry.length],entry);
+        var bytes = [0,97,115,109,1,0,0,0].concat(section(1,[2,96,1,125,1,125,96,1,127,1,127]),
+            section(3,[2,0,1]),section(7,[1,1,102,0,1]),section(10,code));
+        return new WebAssembly.Instance(new WebAssembly.Module(new Uint8Array(bytes))).exports.f;
+    }
+    function equal(label, expected, actual) {
+        if (expected !== actual) throw new Error(label + ': expected ' + expected + ', got ' + actual);
+    }
+    function traps(f, bits) {
+        try { f(bits); } catch (e) { if (e instanceof WebAssembly.RuntimeError) return; throw e; }
+        throw new Error('missing float conversion trap for bits ' + bits);
+    }
+    var message;
+    try {
+        var floorBits = instance([32,0,190,16,0,188]);
+        equal('floor(-1.5)', -1073741824, floorBits(-1077936128));
+        equal('floor(-0)', -2147483648, floorBits(-2147483648));
+        var less = instance([32,0,190,67,0,0,0,0,93]);
+        equal('NaN < 0', 0, less(2143289345));
+        equal('-1 < 0', 1, less(-1082130432));
+        var trunc = instance([32,0,190,169]);
+        traps(trunc, 2143289345); // NaN
+        traps(trunc, 1333788672); // 2^32
+        equal('unsigned trunc(-0.5)', 0, trunc(-1090519040));
+        equal('unsigned trunc(2^31)', -2147483648, trunc(1325400064));
+        var precision = instance([32,0,178,67,0,0,128,63,146,188]);
+        equal('2^24 + 1 rounds to even in f32', 1266679808, precision(16777216));
+        message = 'WASM FLOAT PASS';
+    } catch (error) { message = 'WASM FLOAT FAIL: ' + error; }
+    document.title = message;
+    document.getElementById('result').textContent = message;
+    console.log(message);
+})();
+</script>

@@ -23,6 +23,16 @@
         var view = new Uint8Array(padded.buffer, 3, raw.length);
         check('valid exact view', WebAssembly.validate(view));
         check('valid DataView', WebAssembly.validate(new DataView(padded.buffer, 3, raw.length)));
+        check('subarray carries exact range', WebAssembly.validate(padded.subarray(3, 3 + raw.length)));
+        check('typed slice has independent backing', WebAssembly.validate(padded.slice(3, 3 + raw.length)));
+        var headerWords = new Uint16Array(raw.buffer, 0, 4);
+        check('wide typed view uses byte length', WebAssembly.validate(headerWords));
+        check('entire ArrayBuffer', WebAssembly.validate(raw.buffer));
+        // BufferSource reads the view's actual span, not an own property shadow.
+        var shadowed = new Uint8Array(padded.buffer, 3, raw.length);
+        Object.defineProperty(shadowed, 'byteOffset', {value: 0});
+        Object.defineProperty(shadowed, 'byteLength', {value: 1});
+        check('shadowed view metadata ignored', WebAssembly.validate(shadowed));
         check('reject non-module', !WebAssembly.validate(padded));
         try { WebAssembly.validate({buffer: padded.buffer, byteOffset: 3, byteLength: raw.length}); check('fake view accepted', false); }
         catch (error) { check('reject fake BufferSource', error instanceof TypeError); }
@@ -37,7 +47,11 @@
         try { new WebAssembly.Module(padded); check('invalid module accepted', false); }
         catch (error) { check('invalid module error', error instanceof WebAssembly.CompileError); }
         label = 'async compile';
-        WebAssembly.compile(raw).then(function (compiled) { return WebAssembly.instantiate(compiled); })
+        var compileBytes = new Uint8Array(raw.length);
+        compileBytes.set(raw);
+        var compiling = WebAssembly.compile(compileBytes);
+        compileBytes[0] = 255;
+        compiling.then(function (compiled) { return WebAssembly.instantiate(compiled); })
             .then(function (second) {
                 check('async module', second.exports.sub(50, 8) === 42);
                 return WebAssembly.instantiate(raw);

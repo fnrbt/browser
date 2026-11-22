@@ -3,7 +3,6 @@
     var modules = new WeakMap(), instances = new WeakMap();
     var apply = Reflect.apply, has = WeakMap.prototype.has, get = WeakMap.prototype.get, set = WeakMap.prototype.set;
     var create = Object.create, define = Object.defineProperty, preventExtensions = Object.preventExtensions;
-    var ByteArray = Uint8Array, isView = ArrayBuffer.isView, slice = ArrayBuffer.prototype.slice;
     var fromCharCode = String.fromCharCode, ErrorObject = Error, setPrototype = Object.setPrototypeOf;
     var NativePromise = Promise;
 
@@ -24,36 +23,15 @@
     var LinkError = errorType('LinkError');
     var RuntimeError = errorType('RuntimeError');
 
-    function sourceString(source) {
-        var input = source, offset = 0, length;
-        if (source === null || source === undefined) throw new TypeError('Expected a BufferSource');
-        if (isView(source)) {
-            input = source.buffer;
-            offset = source.byteOffset;
-        }
-        length = source.byteLength;
-        if (typeof length !== 'number' || length < 0 || length % 1 !== 0 ||
-            typeof offset !== 'number' || offset < 0 || offset % 1 !== 0 || offset > 9007199254740991 - length)
-            throw new TypeError('Invalid BufferSource range');
-        if (length > 65536) {
-            if (apply(slice, input, [0, 0]) === undefined) throw new TypeError('Expected a BufferSource');
-            return null;
-        }
-        var snapshot = apply(slice, input, [offset, offset + length]);
-        if (snapshot === undefined || snapshot.byteLength !== length) throw new TypeError('Expected a BufferSource');
-        var bytes = new ByteArray(snapshot);
-        var result = '', chunk = '';
-        for (var i = 0; i < length; i++) {
-            chunk += fromCharCode(bytes[i]);
-            if ((i & 127) === 127) { result += chunk; chunk = ''; }
-        }
-        return result + chunk;
+    function sourceCommand(op, source) {
+        var result = command(op, source, 0);
+        if (result === -2) throw new TypeError('Expected a BufferSource');
+        return result;
     }
 
     function Module(source) {
         if (!(this instanceof Module)) throw new TypeError('WebAssembly.Module requires new');
-        var bytes = sourceString(source);
-        var handle = bytes === null ? 0 : command(1, bytes, 0);
+        var handle = sourceCommand(1, source);
         if (handle <= 0) throw new CompileError(handle < 0 ? 'WebAssembly module limit exceeded' : 'Invalid or unsupported WebAssembly module');
         apply(set, modules, [this, handle]);
     }
@@ -97,6 +75,7 @@
             if (low === -7) throw new RuntimeError('WebAssembly table index out of bounds');
             if (low === -8) throw new RuntimeError('WebAssembly indirect call to null');
             if (low === -9) throw new RuntimeError('WebAssembly indirect call signature mismatch');
+            if (low === -10) throw new RuntimeError('WebAssembly invalid conversion to integer');
             if (low < 0) throw new RuntimeError('WebAssembly export failed');
             if (returnsI32) return (command(6, 0, 0) << 16) | low;
         };
@@ -142,8 +121,7 @@
         });
     }
     function validate(source) {
-        var bytes = sourceString(source);
-        return bytes !== null && command(0, bytes, 0) === 1;
+        return sourceCommand(0, source) === 1;
     }
     globalThis.WebAssembly = {Module: Module, Instance: Instance, compile: compile, instantiate: instantiate,
         validate: validate, CompileError: CompileError, LinkError: LinkError, RuntimeError: RuntimeError};

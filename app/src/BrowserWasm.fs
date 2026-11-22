@@ -7,6 +7,12 @@ open Js.Value.Tagged
 open WasmEngine.Compile
 open WasmEngine.Validation
 
+module Slot = Js.QuoteLang.JsHeap.HiddenSlot
+module Layout = Js.QuoteLang.TypedPtr.Offsets
+module Shape = Js.QuoteLang.TypedPtr.HiddenShapeLayout
+module Obj = Js.Object.JsObject
+module Ctx = Js.Runtime.Context
+
 /// Kept in the existing browser world checkpoint, never in JS or a process-wide handle table.
 type Realm(serial: int) =
     let moduleLimit = 64
@@ -17,38 +23,26 @@ type Realm(serial: int) =
     let mutable highResult = 0
     let mutable disposed = false
 
-    let decodeByteString (text: string) =
-        let bytes = Array.zeroCreate<byte> text.Length
-        let mutable valid = true
-        for i in 0 .. text.Length - 1 do
-            let code = int text.[i]
-            if code > 255 then valid <- false
-            bytes.[i] <- byte code
-        if valid then Some bytes else None
-
     member _.Serial = serial
 
-    member _.Validate(text: string) =
-        match decodeByteString text with
-        | Some bytes -> Result.isOk (validate bytes)
-        | None -> false
+    member _.Validate(bytes: byte[]) = Result.isOk (validate bytes)
 
-    member _.Compile(text: string) =
-        if disposed || modules.Count >= moduleLimit || text.Length > byteBudget then -1
+    member internal _.CanCompile(length: int) =
+        not disposed && modules.Count < moduleLimit && length <= byteBudget
+
+    member this.Compile(bytes: byte[]) =
+        if not (this.CanCompile bytes.Length) then -1
         else
-            match decodeByteString text with
-            | None -> 0
-            | Some bytes ->
-                match validate bytes with
-                | Error _ -> 0
-                | Ok wasm ->
-                    let compiled = new CompiledModule(wasm)
-                    try modules.Add compiled
-                    with _ ->
-                        (compiled :> IDisposable).Dispose()
-                        reraise()
-                    byteBudget <- byteBudget - bytes.Length
-                    modules.Count
+            match validate bytes with
+            | Error _ -> 0
+            | Ok wasm ->
+                let compiled = new CompiledModule(wasm)
+                try modules.Add compiled
+                with _ ->
+                    (compiled :> IDisposable).Dispose()
+                    reraise()
+                byteBudget <- byteBudget - bytes.Length
+                modules.Count
 
     member _.Instantiate(id: int) =
         if disposed || id <= 0 || id > modules.Count || instances.Count >= instanceLimit then 0
@@ -114,8 +108,136 @@ let private smi bits =
     let value = int32 bits
     if value &&& 7 = 1 then value >>> 3 else -1
 
-// Inputs are ordinary JS strings, not pointers supplied by the page. Read their length
-// before copying; neither this read nor native execution allocates or collects in JS.
+// None of the following source reads may invoke JS or collect in the JS heap.
+// Only tagged references from the command and the runtime's own fields are
+// decompressed; a public property, numeric handle or JS-supplied address is never used.
+let private liveValue value =
+    let mutable v = value
+    while isHeap v && readHeapTagVal v = 7uy do
+        v <- Marshal.ReadInt32(nativeint (heapAbsolute v), sizeof<int32>)
+    v
+
+[<Struct>]
+type private HiddenSlots = { ShapeId: int64; Props: nativeint; Capacity: int }
+
+let private hiddenSlots value =
+    let v = liveValue value
+    if not (isObject v) then Unchecked.defaultof<HiddenSlots>
+    else
+        let storage = Marshal.ReadInt32(Obj.hiddenRefAddress (nativeint (heapAbsolute v))) |> liveValue
+        if not (isObject storage) then Unchecked.defaultof<HiddenSlots>
+        else
+            let address = nativeint (heapAbsolute storage)
+            let props = Marshal.ReadInt32(Obj.propsRefAddress address) |> liveValue
+            if not (isHeap props) || readHeapTagVal props <> byte Layout.PropsArrayTag then Unchecked.defaultof<HiddenSlots>
+            else
+                let propsAddress = nativeint (heapAbsolute props)
+                { ShapeId = int64 (Marshal.ReadInt32(Obj.shapeIdAddress address))
+                  Props = propsAddress
+                  Capacity = int (uint32 (Marshal.ReadInt32 propsAddress) >>> int Layout.PropsArrayCapShift) }
+
+// The shape table and dense property array used by the runtime's hidden_slot_get.
+let private hidden slots slotId =
+    let count = Ctx.readCtx64 (int Ctx.ContextOffsets.HiddenShapeCount)
+    let table = Ctx.readCtx (int Ctx.ContextOffsets.HiddenShapeEntriesBase)
+    let rec find shape =
+        let index = shape >>> Shape.ShapeIdShift
+        if index <= 0L || index >= count || index >= int64 Shape.EntryCapacity
+           || (shape &&& ((1L <<< Shape.ShapeIdShift) - 1L)) <> Shape.ShapeIdTag then jsUndefined
+        else
+            let entry = Marshal.PtrToStructure<Js.QuoteLang.TypedPtr.HiddenShapeEntry>(
+                            table + nativeint (index * int64 Ctx.NativeHiddenShapeEntrySize))
+            if entry.SlotId = slotId then
+                if entry.DenseIndex < 0L || entry.DenseIndex >= int64 slots.Capacity then jsUndefined
+                else Marshal.ReadInt32(Obj.propsSlotAddress slots.Props (int entry.DenseIndex))
+            elif entry.ParentShapeId < shape then find entry.ParentShapeId
+            else jsUndefined
+    find slots.ShapeId
+
+[<Struct>]
+type private ByteStorage =
+    | HeapWords of data: nativeint
+    | HostChain of chainId: int * chainOffset: int
+
+let private backing slots =
+    let data = liveValue (hidden slots Slot.arrayBufferData)
+    if isArray data then
+        let addr = nativeint (heapAbsolute data)
+        let header = uint32 (Marshal.ReadInt32 addr)
+        let magic = (header >>> 8) &&& 255u
+        // BrowserNetworkRuntime also creates genuine buffers backed by ordinary
+        // JS arrays (e.g. Response.arrayBuffer from text), not just Arr.createRaw.
+        if magic <> uint32 Layout.RawPayloadMagic && magic <> 0x42u then ValueNone
+        else
+            let shortLength = int (header >>> 16)
+            if shortLength = int Layout.LargeArrayLengthSentinel then
+                let length = Marshal.ReadInt32(addr, int Layout.LargeArrayLength)
+                let capacity = Marshal.ReadInt32(addr, int Layout.LargeArrayCapacity)
+                if length < 0 || length > capacity then ValueNone
+                else ValueSome(struct (HeapWords(addr + nativeint Layout.LargeArrayData), length))
+            else
+                // For a small array the inline length is itself the minimum
+                // allocated capacity (the companion may reserve extra slots).
+                ValueSome(struct (HeapWords(addr + nativeint Layout.ArrayData), shortLength))
+    else
+        let id = smi (int64 (hidden slots Slot.arrayBufferHostChain))
+        let offset = smi (int64 (hidden slots Slot.arrayBufferHostOffset))
+        let length = smi (int64 (hidden slots Slot.arrayBufferHostLength))
+        if id <= 0 || offset < 0 || length < 0 then ValueNone
+        else
+            match Browser.SharedMemory.immutableBufferChainLength id with
+            | Some total when offset <= total && length <= total - offset ->
+                ValueSome(struct (HostChain(id, offset), length))
+            | _ -> ValueNone
+
+let private copyBytes storage offset (bytes: byte[]) =
+    match storage with
+    | HeapWords data ->
+        let start = data + nativeint offset * nativeint sizeof<int32>
+        let mutable i = 0
+        let mutable valid = true
+        while valid && i < bytes.Length do
+            let word = Marshal.ReadInt32(start, i * sizeof<int32>)
+            // Unwritten elements (the array hole, or a zero word) read as zero
+            // in a typed-array view. Written bytes are tagged Smis.
+            if word = int Tag.Reserved2 || word = 0 then bytes.[i] <- 0uy
+            elif isSmi word && uint32 (smiValue word) <= 255u then bytes.[i] <- byte (smiValue word)
+            else valid <- false
+            i <- i + 1
+        valid
+    | HostChain(id, start) ->
+        if bytes.Length = 0 then true
+        else
+            let pin = GCHandle.Alloc(bytes, GCHandleType.Pinned)
+            try Browser.SharedMemory.copyImmutableBufferChainTo id (start + offset) (pin.AddrOfPinnedObject()) bytes.Length = bytes.Length
+            finally pin.Free()
+
+let private sourceCommand (realm: Realm) compile source =
+    let slots = hiddenSlots source
+    let view bufferSlot offsetSlot lengthSlot =
+        struct (hiddenSlots (hidden slots bufferSlot), smi (int64 (hidden slots offsetSlot)),
+                ValueSome(smi (int64 (hidden slots lengthSlot))))
+    let struct (buffer, offset, viewLength) =
+        if hidden slots Slot.dataViewBrand = mkSmi 1 then
+            view Slot.dataViewBuffer Slot.dataViewByteOffset Slot.dataViewByteLength
+        elif isSmi (hidden slots Slot.typedArrayBytesPerElement) then
+            view Slot.typedArrayBuffer Slot.typedArrayByteOffset Slot.typedArrayByteLength
+        else struct (slots, 0, ValueNone)
+    match backing buffer with
+    | ValueNone -> -2L
+    | ValueSome(struct (storage, bufferLength)) ->
+        let length = ValueOption.defaultValue bufferLength viewLength
+        if offset < 0 || length < 0 || offset > bufferLength || length > bufferLength - offset then -2L
+        elif length > 65536 then 0L
+        elif compile && not (realm.CanCompile length) then -1L
+        else
+            let bytes = Array.zeroCreate<byte> length
+            if not (copyBytes storage offset bytes) then -2L
+            elif compile then int64 (realm.Compile bytes)
+            elif realm.Validate bytes then 1L
+            else 0L
+
+// The small packed invocation arguments remain a bounded JS string.
 let private boundedString maxLength bits =
     let value = int32 bits
     if not (isHeap value) || readHeapTagVal value <> HeapTag.String then None
@@ -132,8 +254,8 @@ let private command (op: int64) (a: int64) (b: int64) : int64 =
         match active with
         | Some realm when request >= 0 && (request >>> 3) = realm.Serial ->
             match request &&& 7 with
-            | 0 -> match boundedString 65536 a with Some text when realm.Validate text -> 1L | _ -> 0L
-            | 1 -> match boundedString 65536 a with Some text -> int64 (realm.Compile text) | _ -> 0L
+            | 0 -> sourceCommand realm false (int32 a)
+            | 1 -> sourceCommand realm true (int32 a)
             | 2 -> int64 (realm.Instantiate(smi a))
             | 3 -> int64 (realm.ExportCount(smi a))
             | 4 -> int64 (realm.ExportField(smi a, smi b))
@@ -150,6 +272,7 @@ let private command (op: int64) (a: int64) (b: int64) : int64 =
     | WasmTrap Trap.TableBounds -> -7L
     | WasmTrap Trap.NullElement -> -8L
     | WasmTrap Trap.SignatureMismatch -> -9L
+    | WasmTrap Trap.InvalidConversion -> -10L
     | _ -> -1L
 
 let private callback = DomTernaryDelegate(command)
