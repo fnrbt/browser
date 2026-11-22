@@ -1593,6 +1593,85 @@ module private NativeServiceChecks =
 
 let runNativeServiceTests () = NativeServiceChecks.run()
 
+/// Same page and binaries, differing only in the embedding's Open request.
+let runWasmWorkerBudgetTests () =
+    let html = """<!doctype html><title>pending</title><script>
+    var header=[0,97,115,109,1,0,0,0,1,6,1,96,1,127,1,127];
+    function unary(body) {
+        var bytes=header.concat([3,2,1,0,7,5,1,1,102,0,0,10,body.length+2,1,body.length],body);
+        return new WebAssembly.Instance(new WebAssembly.Module(new Uint8Array(bytes))).exports.f;
+    }
+    var count=unary([0,3,127,32,0,65,1,107,34,0,13,0,65,42,11,11]);
+    // f(x) = h(x) + x, with the import entering a different Wasm instance.
+    var imported=new WebAssembly.Module(new Uint8Array(header.concat(
+        [2,7,1,1,101,1,104,0,0,3,2,1,0,7,5,1,1,102,0,1,10,11,1,9,0,32,0,16,0,32,0,106,11])));
+    var relay=new WebAssembly.Instance(imported,{e:{h:function(x){return count(x);}}}).exports.f;
+    var hang=new WebAssembly.Instance(imported,{e:{h:function(){while(true){}}}}).exports.f;
+    // A branching call tree: 2^24-1 entries at depth 24 fit long fuel and
+    // depth, but the extra 90 body instructions per entry exhaust work.
+    var body=[0]; for(var j=0;j<90;j++)body.push(1);
+    var tree=unary(body.concat([32,0,4,127,32,0,65,1,107,16,0,32,0,65,1,107,16,0,106,5,65,1,11,11]));
+    function result(fn,n) {
+        try {return fn(n);}
+        catch(e) {
+            if (e instanceof WebAssembly.RuntimeError) {
+                if(e.message==='WebAssembly execution budget exhausted')return 'budget';
+                if(e.message==='WebAssembly call depth exceeded')return 'depth';
+            }
+            return 'unexpected '+e;
+        }
+    }
+    document.title='ready';
+    </script>"""
+    let await (work: Threading.Tasks.Task<'T>) =
+        work.WaitAsync(TimeSpan.FromSeconds 40.0).GetAwaiter().GetResult()
+    let wait (work: Threading.Tasks.Task) =
+        work.WaitAsync(TimeSpan.FromSeconds 40.0).GetAwaiter().GetResult()
+    let start longWasmTest =
+        App.EngineDocumentSession.Session.StartAsync("https://example.invalid/budget", html, 320.0, 200.0, 1.0, longWasmTest = longWasmTest)
+        |> await
+    let checkTitle (worker: App.EngineDocumentSession.Session) expected =
+        let frame = worker.FrameAsync(320.0, 200.0, 1.0, 0.0, 0.0) |> await
+        if frame.Title <> expected then failwithf "Expected %s, got %s (%A)" expected frame.Title worker.ConsoleDiagnostics
+    let exercise (worker: App.EngineDocumentSession.Session) script expected =
+        worker.NavigateJavascriptAsync("javascript:document.title=" + script + ";void 0") |> wait
+        checkTitle worker expected
+    try
+        // Neither a managed browse nor a direct worker invocation may select
+        // the test policy via argv. Reject both before opening a URL/pipe.
+        for args in [ ["--vm-long-wasm-test"; "--browse"; "about:blank"]
+                      ["--engine-document-worker"; "no-parent"; Guid.NewGuid().ToString(); "--vm-long-wasm-test"] ] do
+            let info = Diagnostics.ProcessStartInfo("dotnet", UseShellExecute = false)
+            info.ArgumentList.Add(Reflection.Assembly.GetExecutingAssembly().Location)
+            for arg in args do info.ArgumentList.Add(arg)
+            use probe = Diagnostics.Process.Start(info)
+            if not (probe.WaitForExit(5000)) then
+                probe.Kill(true)
+                failwithf "Unsupervised launch did not refuse %A" args
+            if probe.ExitCode <> 2 then failwithf "Unsupervised launch returned %d for %A" probe.ExitCode args
+        use ordinary = start false
+        use controlled = start true
+        checkTitle ordinary "ready"
+        checkTitle controlled "ready"
+        exercise ordinary "[result(count,99999),result(count,100000),result(count,2)].join(',')" "42,budget,42"
+        exercise controlled "[result(count,37500000),result(relay,37500000),result(count,1)].join(',')" "42,budget,budget"
+        exercise controlled "[result(tree,16),result(tree,32),result(tree,23)].join(',')" "65536,depth,budget"
+        exercise controlled "String(result(count,100001))" "42"
+        // An import that never returns cannot reach any Wasm fuel check.
+        let hung = controlled.NavigateJavascriptAsync("javascript:hang(1)")
+        exercise ordinary "String(result(count,100001))" "budget"
+        try wait hung; failwith "Non-returning import escaped its operation deadline"
+        with :? OperationCanceledException -> ()
+        match await controlled.Completion with
+        | Ok () -> failwith "Expected deadline to terminate document process"
+        | Error _ -> ()
+        exercise ordinary "String(result(count,1))" "42"
+        printfn "PASS Wasm worker budgets: ordinary, supervised fuel/work/depth, reentry, fresh operation, watchdog isolation"
+        true
+    with ex ->
+        eprintfn "FAIL Wasm worker budgets: %O" ex
+        false
+
 let runWorkerTests () =
     let check name expected actual =
         if expected <> actual then failwithf "%s: expected %A, got %A" name expected actual

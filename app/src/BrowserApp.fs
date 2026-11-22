@@ -598,6 +598,7 @@ type BrowserState = {
     mutable Width: int
     mutable Height: int
     mutable VmContentHeightOverride: int option
+    mutable LongWasmTestOnNextDocument: bool
     mutable UILayout: LayoutNode option
     mutable LastUiHover: (bool -> unit) option
     mutable LastMouse: float * float
@@ -653,6 +654,7 @@ let private createBrowserState width height =
         Width = width
         Height = height
         VmContentHeightOverride = None
+        LongWasmTestOnNextDocument = false
         UILayout = None
         LastUiHover = None
         LastMouse = (0.0, 0.0)
@@ -1335,13 +1337,17 @@ let private loadDocumentContentWithFetch (state: BrowserState) (tab: TabState) (
         let height = float (vmViewportHeight state)
         let scale = state.ZoomLevel
         let inputs = measurementInputs
+        // A launch grant is consumed on the driver thread by the initial
+        // navigation. Script-created tabs and later navigations do not inherit it.
+        let longWasmTest = state.LongWasmTestOnNextDocument
+        state.LongWasmTestOnNextDocument <- false
         let ownerReady = System.Threading.Tasks.TaskCompletionSource<App.EngineDocumentCoordinator.Coordinator>(
                             System.Threading.Tasks.TaskCreationOptions.RunContinuationsAsynchronously)
         let start () = task {
             let! owner = ownerReady.Task
             match fetch with
             | None ->
-                return! App.EngineDocumentSession.Session.StartAsync(baseUrl, html, width, height, scale, ?inputs = inputs)
+                return! App.EngineDocumentSession.Session.StartAsync(baseUrl, html, width, height, scale, ?inputs = inputs, longWasmTest = longWasmTest)
             | Some fetch ->
                 let! bytes, contentType, effectiveUrl = fetch owner.CancellationToken
                 let mutable fetchedHtml = None
@@ -1349,7 +1355,7 @@ let private loadDocumentContentWithFetch (state: BrowserState) (tab: TabState) (
                     fetchedHtml <- vmFetchApplyRef state tab generation bytes contentType effectiveUrl)
                 match fetchedHtml with
                 | Some source ->
-                    return! App.EngineDocumentSession.Session.StartAsync(effectiveUrl, source, width, height, scale, ?inputs = inputs)
+                    return! App.EngineDocumentSession.Session.StartAsync(effectiveUrl, source, width, height, scale, ?inputs = inputs, longWasmTest = longWasmTest)
                 | None -> return raise (OperationCanceledException("Document navigation replaced by a shell document"))
         }
         let onLive session =
@@ -4169,7 +4175,7 @@ module TestHelpers =
 // =============================================================================
 
 
-let run (argv: string array) =
+let run (argv: string array) longWasmTest =
     let argv =
         argv
         |> Array.collect (fun a ->
@@ -4438,7 +4444,9 @@ let run (argv: string array) =
                 match sw with
                 | Some sw -> eprintfn "[browse-timing] browse.%s=%dms" stage sw.ElapsedMilliseconds
                 | None -> ()
-            performNavigate url
+            state.LongWasmTestOnNextDocument <- longWasmTest
+            try performNavigate url
+            finally state.LongWasmTestOnNextDocument <- false
             logStage "performNavigate"
 
             let tryParseIntArg flag =

@@ -417,6 +417,14 @@ let main argv =
         exit 2
     let vmRequested = engineFlags.Length = 1
     let argv = argv |> Array.filter (fun value -> value <> "--engine=vm")
+    let longWasmFlag = "--vm-long-wasm-test"
+    let longWasmTest = Array.contains longWasmFlag argv
+    if longWasmTest &&
+       (not vmRequested || argv.Length < 3 || argv.[0] <> longWasmFlag || argv.[1] <> "--browse" ||
+        Array.contains "--control" argv || (argv |> Array.filter ((=) longWasmFlag)).Length <> 1) then
+        eprintfn "Usage: browser --engine=vm --vm-long-wasm-test --browse URL"
+        exit 2
+    let argv = if longWasmTest then argv.[1..] else argv
     // A browser run keeps a document worker started ahead of navigation; tests and tools do not.
     // It starts first, before the shell's own start-up (the .NET engine's font store, the engine
     // image's validation, the window), which it then overlaps: starting a worker takes about two
@@ -459,6 +467,11 @@ let main argv =
         // kB from /proc/<pid>/smaps for N concurrent VM document workers, per N given.
         let counts = if argv.Length > 1 then argv.[1..] |> Array.map int |> Array.toList else [ 1; 2; 4 ]
         exit (runWorkerSharingMeasure counts)
+    if argv.Length > 0 && argv.[0] = "--engine-wasm-budget-test" then
+        if argv.Length <> 1 || vmRequested then
+            eprintfn "Usage: browser --engine-wasm-budget-test"
+            exit 2
+        exit (if App.Sim.EngineVmTests.runWasmWorkerBudgetTests() then 0 else 1)
     if argv.Length > 0 && argv.[0] = "--engine-document-worker-test" then
         if argv.Length <> 1 || vmRequested then
             eprintfn "Usage: browser --engine-document-worker-test"
@@ -647,4 +660,4 @@ let main argv =
         let jsRtPassed = App.Sim.JsRuntimeTests.runAll()
         if storagePassed && jsRtPassed then 0 else 1
     else
-        App.BrowserApp.run argv
+        App.BrowserApp.run argv longWasmTest

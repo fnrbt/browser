@@ -168,7 +168,8 @@ type Session private (worker: App.EngineProcessSupervisor.Worker, broker: App.En
     interface IDisposable with member _.Dispose() = release ()
 
     static member StartAsync(url: string, html: string, width: float, height: float, scale: float,
-                             ?inputs: App.EngineVmInputs.ReplayInputs) : Task<Session> = task {
+                             ?inputs: App.EngineVmInputs.ReplayInputs, ?longWasmTest: bool) : Task<Session> = task {
+        let longWasmTest = defaultArg longWasmTest false
         let available = Event<unit>()
         let broker = new App.EngineNativeBroker.Session(inputs, onReady = (fun () -> available.Trigger()))
         let mutable brokerOwned = true
@@ -210,7 +211,8 @@ type Session private (worker: App.EngineProcessSupervisor.Worker, broker: App.En
                     W.writeFloat w scale
                     match inputs with
                     | None -> W.writeBool w false
-                    | Some clock -> W.writeBool w true; P.writeInt64 w clock.NowMs)
+                    | Some clock -> W.writeBool w true; P.writeInt64 w clock.NowMs
+                    W.writeBool w longWasmTest)
                 let! response = worker.CallAsync(request, CancellationToken.None)
                 let call = worker.LastCall
                 let snapshot = P.decode response P.readSnapshot
@@ -218,6 +220,8 @@ type Session private (worker: App.EngineProcessSupervisor.Worker, broker: App.En
                 attribute call snapshot.Timing decoded decoded
                 if snapshot.Result.Length <> 0 then invalidOp "Unexpected document open result"
                 session.ApplyOpen(snapshot)
+                if longWasmTest then
+                    eprintfn "[engine-vm] supervised Wasm test budget active (worker %d)" worker.ProcessId
                 // The next spare starts a while after this document has opened, not while it opens.
                 App.EngineProcessSupervisor.Spare.replenishLater ()
                 return session

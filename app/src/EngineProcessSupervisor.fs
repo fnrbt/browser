@@ -106,8 +106,8 @@ type Worker private (process: Process, connection: Connection, nativeHandler: by
             try
                 lifetime.CancelAsync().ContinueWith(Action<Task>(fun t -> if t.IsFaulted then t.Exception |> ignore)) |> ignore
             with _ -> ()
-            try (connection :> IDisposable).Dispose() with _ -> ()
             terminate process
+            try (connection :> IDisposable).Dispose() with _ -> ()
             let cleanup = task {
                 do! reap process
                 try process.StandardOutput.BaseStream.Dispose() with _ -> ()
@@ -204,10 +204,11 @@ type Worker private (process: Process, connection: Connection, nativeHandler: by
                     id, promise)
             try
                 try
-                    // The deadline fails the promise; failing the worker closes the pipe, which
-                    // also ends a send blocked on a full pipe.
+                    // Kill from the deadline callback itself: Send can still be
+                    // blocked in the pipe, before the caller awaits the promise.
                     use _expiry = deadline.Token.Register(fun () ->
-                        promise.TrySetException(OperationCanceledException(deadline.Token)) |> ignore)
+                        if promise.TrySetException(OperationCanceledException(deadline.Token)) then
+                            terminate process)
                     let sendStart = App.EngineAttribution.now ()
                     connection.Send({ Kind = MessageKind.Request; RequestId = id; Payload = payload })
                     let sendEnd = App.EngineAttribution.now ()
