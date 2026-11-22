@@ -80,6 +80,26 @@ let private testLiveLoopCarriedPhi () =
     let header = block 1 ssa
     expect "live loop-carried mutable phi is kept" (hasPhiFor x header)
 
+let private testLargeJoinReadBeforeWrite () =
+    let x, y, cond = src "x", src "y", src "condition"
+    let leaves = 10001
+    let join = 2 * leaves
+    // Reachable, shallow tree: both values reach the join via many preds.
+    // Its write to x must not kill the incoming value used just before it.
+    let blocks =
+        [ for i in 1 .. join - 1 do
+              let defs =
+                  if i = 2 || i = 3 then [SSet(x, AInt(int64 i))]
+                  else []
+              yield coreBlock i defs (if i < leaves then TIfRawBool(AVar cond, 2*i, 2*i+1) else TGoto join)
+          yield coreBlock join [SLet([y], EAtom(AVar x)); SSet(x, AInt 0L)] (THalt(AVar y)) ]
+    let result = construct (src "large_live_join") [cond] 1 blocks |> block join
+    let incoming =
+        result.Phis |> List.find (fun p -> p.Var = x) |> _.Args
+    let values = incoming |> Seq.map (fun pair -> pair.Value) |> Set.ofSeq
+    expect "large live join retains both reaching definitions before overwrite"
+        (incoming.Count = leaves && values.Count = 2 && not (values.Contains AUndefined))
+
 let private testCfgAndSsaRejectLegacyBuiltins () =
     let result = src "result"
     let input = src "input"
@@ -120,5 +140,6 @@ let runAll () =
     printfn "=========================================="
     [ testDeadLoopLocalPhi
       testLiveLoopCarriedPhi
+      testLargeJoinReadBeforeWrite
       testCfgAndSsaRejectLegacyBuiltins ]
     |> List.sumBy (fun test -> test ())
