@@ -65,6 +65,8 @@
     <Content Include="assets/NotoSans-Regular.ttf" Link="NotoSans-Regular.ttf" CopyToOutputDirectory="PreserveNewest" />
     <!-- Image fixtures of the <img> load / error tests (ChromeTests, SimTests). -->
     <Content Include="assets/test-images/*" Link="test-images/%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
+    <EmbeddedResource Include="src/WebAssemblyCore.js" LogicalName="Browser.WebAssemblyCore.js" />
+    <EmbeddedResource Include="src/WebAssemblyRuntime.js" LogicalName="Browser.WebAssemblyRuntime.js" />
   </ItemGroup>
   <ItemGroup>
     <PackageReference Include="Rbt.Widgets" Version="0.2.5" />
