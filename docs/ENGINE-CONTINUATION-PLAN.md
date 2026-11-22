@@ -2129,3 +2129,45 @@ every collection timed out at the initial frame, before the image cases.
 
 The remaining stylesheet question is request blocking in the production
 transport, separate from the engine's synthetic pending-sheet branch.
+
+#### Stylesheet critical path in the document worker
+
+`EngineDocumentSession.StartAsync` waits for the worker's open response,
+including the initial parser drive. The VM's resource refresh walks discovered
+links in document order. Each link and each recursively discovered `@import`
+waits for its body on native query 2 before parsing its rules or visiting the
+next sibling sheet. This differs from script fetching, which can return pending
+on query 15. Making query 2's broker handler a task would not remove the wait:
+the worker still needs the query result before it can continue the walk.
+
+Measured at `9919d69cd9` using the production `EngineDocumentSession` and a
+fresh worker per open, with HTML supplied directly and no spare worker. A
+same-origin loopback server sent headers and one CSS byte before each 200 ms
+body hold. URLs were unique, responses `no-store`, and the server handled
+requests concurrently. Five alternating rounds, excluding one warmup:
+
+| Case | Start → open ack (ms) | Start → first styled frame (ms) | Native fetch time (ms) |
+|---|---:|---:|---:|
+| Inline CSS, no network | 435 | 720 | 0 |
+| One unheld external sheet | 434 | 698 | 1 |
+| One held sheet | 620 | 909 | 205 |
+| Two held sibling sheets | 825 | 1085 | 407 |
+
+These are medians. Within rounds, one hold added **195 ms** to open versus
+unheld CSS; two added **393 ms** to open and **383 ms** to first styled frame.
+The second request reached the server **4.9–10.0 ms after** the first body's
+release in every two-sheet run. Native fetch counts were 0/1/1/2 as expected.
+Both sheets' distinct rules were visible in the first frame, and the later
+sibling won their same-specificity conflict. This is a controlled body-delay
+measurement, not a field estimate or a test of reverse completion order.
+Raw samples: `/tmp/browser-css-worker-probe/worker-final.log`.
+
+The narrow scheduling candidate is to start already-discovered sibling link
+requests together, then apply their results in document order at the same
+barrier. Imports remain dependent on their parent body and resolve relative
+URLs against its effective URL after redirects. Preserve import media/layers,
+cycle checking, deduplication, failure handling and script-visible CSS.
+Do not change every query-2 consumer: static iframe stylesheet loading
+treats `"loading"` as failure, and deferred scripts do not have the classic
+parser-blocking script's pending-styles check. A general asynchronous change
+would need to address both before yielding an incomplete stylesheet.

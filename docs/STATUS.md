@@ -333,9 +333,10 @@ wherever they differ. The collector measurement, FCS text throughput and the FCS
 
 ## Queue (known bugs and next work, roughly by priority)
 
-   - A real stylesheet fetch blocks document open; only injected `"loading"` exercises the independent pending-CSS
-     branch (four held ticks ran four passes in both orders). Image readiness and layout invalidation are now separate;
-     a held PNG does not force layout, but delivery invalidates the root and subtree cache.
+   - Worker open: 200 ms body holds added 195 ms for one stylesheet and 393 ms for two versus an unheld sheet
+     (paired medians). The second sibling request always started after the first body was released. See
+     `ENGINE-CONTINUATION-PLAN.md`, "Stylesheet critical path in the document worker". Image readiness is already
+     separate from layout invalidation; only the injected `"loading"` path renders while a stylesheet is pending.
 0. Finish the branches in the handoff table above. After stress-2048: the heap-layout audit and unification
    (docs/HEAP-LAYOUTS.md, one layout per purpose), which also lifts the 65,534-element array limit the VM engine hits on
    docs.python.org. Engine-in-VM continues per docs/ARCHITECTURE-BOUNDARY.md (agreed: script-free pages first; cutover
