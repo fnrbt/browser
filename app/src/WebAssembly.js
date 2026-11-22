@@ -6,8 +6,7 @@
     var create = Object.create, define = Object.defineProperty, preventExtensions = Object.preventExtensions;
     var fromCharCode = String.fromCharCode, ErrorObject = Error, setPrototype = Object.setPrototypeOf;
     var NativePromise = Promise;
-    var toBig = BigInt, asUint = BigInt.asUintN, asInt = BigInt.asIntN, toNumber = Number;
-    var shift16 = toBig(16), laneMask = toBig(65535);
+    var asUint = BigInt.asUintN;
     var NativeArrayBuffer = ArrayBuffer, bufferPrototype = ArrayBuffer.prototype;
     var NativeDataView = DataView;
     var writeFloat64 = NativeDataView.prototype.setFloat64;
@@ -225,10 +224,8 @@
             for (var i = 0; i < arity; i++) {
                 if ((i64Mask & (1 << i)) !== 0) {
                     var bits = asUint(64, arguments[i]);
-                    for (var j = 0; j < 4; j++) {
-                        encoded += fromCharCode(toNumber(bits & laneMask));
-                        bits = bits >> shift16;
-                    }
+                    encoded += fromCharCode($js_bigint_lane(bits, 0), $js_bigint_lane(bits, 1),
+                                            $js_bigint_lane(bits, 2), $js_bigint_lane(bits, 3));
                     continue;
                 }
                 var number = +arguments[i];
@@ -261,12 +258,8 @@
             if (low === -11) throw new RuntimeError('WebAssembly call depth exceeded');
             if (low < 0) throw new RuntimeError('WebAssembly export failed');
             if ((signature & 3) === 1) return (command(6, 1, 0) << 16) | low;
-            if ((signature & 3) === 3) {
-                var result = toBig(command(6, 3, 0));
-                result = (result << shift16) | toBig(command(6, 2, 0));
-                result = (result << shift16) | toBig(command(6, 1, 0));
-                return asInt(64, (result << shift16) | toBig(low));
-            }
+            if ((signature & 3) === 3)
+                return $js_bigint_i64_from_lanes(low, command(6, 1, 0), command(6, 2, 0), command(6, 3, 0));
         };
     }
     function Instance(module, imports) {
