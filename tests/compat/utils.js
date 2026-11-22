@@ -2,6 +2,7 @@
 export function add(a, b) { return a + b; }
 export function multiply(a, b) { return a * b; }
 export const PI = 3.14159;
+export function metadata() { return import.meta; }
 
 export class Vector {
   constructor(x, y) { this.x = x; this.y = y; }

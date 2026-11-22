@@ -1,0 +1,12 @@
+<!doctype html><meta charset="utf-8"><title>MODULE META pending</title>
+<script type="module">
+import {metadata} from './utils.js';
+var child = metadata(), local = import.meta;
+local.probe = 42;
+var desc = Object.getOwnPropertyDescriptor(child,'url');
+var ok = local === import.meta && child === metadata() && child !== local && child.probe === undefined &&
+         Object.getPrototypeOf(child) === null && desc.writable && desc.configurable && desc.enumerable &&
+         child.url.endsWith('/utils.js') && local.url.endsWith('/test_esm_meta.html');
+document.title = ok ? 'MODULE META PASS' : 'MODULE META FAIL';
+console.log(document.title);
+</script>
