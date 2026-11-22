@@ -2217,3 +2217,38 @@ of a single-sheet speedup or regression. Measurements include cold worker
 startup and a blocking geometry read; compare paired deltas rather than the
 absolute timings in the earlier, script-free experiment. Raw samples:
 `/tmp/browser-css-integration.6wEajG/stylesheet-timing.log`.
+
+#### Recorded page worker opens
+
+The old engine corpus concatenates linked CSS and omits external JS. To
+measure the actual parser and stylesheet paths, capture fresh HTML and
+individual responses for linked stylesheets, discovered imports, scripts
+and their static assets. Replay identical URL/body/effective-URL mappings
+through production document workers, with IPv4/IPv6 socket creation blocked.
+This preserves resource bytes but deliberately removes network latency,
+and is not a correctness oracle for the original live sites. The page
+list is Lobsters, React and MDN's flexbox guide; Python's builtins page
+was excluded after the post-batching worker reset the connection during
+open. MDN had 17 linked stylesheets in the capture.
+
+Compared `819a21cdb7` and `0cbe10c96f`, three alternating fresh-worker pairs
+per page. In all 18 runs the first ready frame arrived on the first
+pump-and-frame after the initial frame. The initial draw list, raster image
+pixels and ready-frame draw list matched within each page in both arms.
+
+| Page | Open before → after (ms) | First ready before → after (ms) | After: worker startup / parser drive (ms) | After: stylesheet/import queries (ms) | After: first-frame style/layout / paint (ms) |
+|---|---:|---:|---:|---:|---:|
+| Lobsters | 782 → 751 | 2634 → 2530 | 346 / 274 | 3 (6) | 789 / 53 |
+| React | 4060 → 4190 | 17815 → 17905 | 355 / 3187 | 1 (1) | 7971 / 123 |
+| MDN | 1900 → 1941 | 6746 → 6787 | 340 / 1233 | 10 (25) | 3521 / 258 |
+
+Per-arm medians; the paired open deltas were −15, −4 and +52 ms respectively.
+Parser drive includes CSS parsing and script execution; the native fetch
+bucket includes both links and imports and is replay/marshalling time, not
+live HTTP. This run establishes neither a live-page speedup nor a repeatable
+offline open change. It points to first-frame style/layout, especially React,
+before more stylesheet scheduling. React's first frame ran layout twice
+because the post-paint settle returned a delivery. Delivery clears the entire
+subtree cache; classify the delivered resource and profile both passes before
+changing invalidation. Fonts and intrinsic image sizing can change geometry.
+Recordings and traces: `/tmp/browser-recorded-open.VkU3SR`.
