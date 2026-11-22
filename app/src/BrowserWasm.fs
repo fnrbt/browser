@@ -44,12 +44,22 @@ type Realm(serial: int) =
                 byteBudget <- byteBudget - bytes.Length
                 modules.Count
 
-    member _.Instantiate(id: int) =
+    member _.ExportedMemoryBytes(id: int) =
+        if disposed || id <= 0 || id > modules.Count || instances.Count >= instanceLimit then -2
+        else ValueOption.defaultValue -1 modules.[id - 1].ExportedMemoryBytes
+
+    member _.Instantiate(id: int, backing: struct (nativeint * int) voption) =
         if disposed || id <= 0 || id > modules.Count || instances.Count >= instanceLimit then 0
         else
-            let instance = modules.[id - 1].Instantiate()
-            instances.Add instance
-            instances.Count
+            let compiled = modules.[id - 1]
+            if compiled.ExportedMemoryBytes.IsSome <> backing.IsSome then 0
+            else
+                let instance =
+                    match backing with
+                    | ValueSome(struct (words, length)) -> compiled.Instantiate(words, length)
+                    | ValueNone -> compiled.Instantiate()
+                instances.Add instance
+                instances.Count
 
     member _.ExportCount(id: int) =
         if disposed || id <= 0 || id > modules.Count then -1
@@ -62,7 +72,11 @@ type Realm(serial: int) =
             let index, field = packed >>> 16, packed &&& 65535
             if index >= compiled.ExportCount then -1
             else
-                let name, fn, arity, result = compiled.ExportAt index
+                // A negative target distinguishes memory from every function index.
+                let struct (name, fn, arity, result) =
+                    match compiled.ExportAt index with
+                    | ExportDescriptor.Function(name, fn, arity, result) -> struct (name, fn, arity, result)
+                    | ExportDescriptor.Memory name -> struct (name, -1, 0, false)
                 match field with
                 | 0 -> fn
                 | 1 -> arity
@@ -71,15 +85,19 @@ type Realm(serial: int) =
                 | n when n - 4 < name.Length -> int name.[n - 4]
                 | _ -> -1
 
-    member _.Invoke(id: int, arguments: string) =
-        if disposed || id <= 0 || id > instances.Count || arguments.Length < 1 || arguments.Length % 2 <> 1 then -1
+    member _.Invoke(id: int, arguments: string, backing: struct (nativeint * int) voption) =
+        if disposed || id <= 0 || id > instances.Count || arguments.Length < 2 || arguments.Length % 2 <> 0 then -1
         else
-            let fn = int arguments.[0]
-            let argc = (arguments.Length - 1) / 2
+            let fn = int arguments.[1]
+            let argc = (arguments.Length - 2) / 2
             let argv = Array.zeroCreate<int32> argc
             for i in 0 .. argc - 1 do
-                argv.[i] <- int32 arguments.[1 + 2 * i] ||| (int32 arguments.[2 + 2 * i] <<< 16)
-            let result = instances.[id - 1].Invoke(fn, argv)
+                argv.[i] <- int32 arguments.[2 + 2 * i] ||| (int32 arguments.[3 + 2 * i] <<< 16)
+            let instance = instances.[id - 1]
+            let result =
+                match backing with
+                | ValueSome(struct (words, length)) -> instance.Invoke(fn, argv, words, length)
+                | ValueNone -> instance.Invoke(fn, argv)
             highResult <- int (uint32 result >>> 16)
             int (result &&& 65535)
 
@@ -159,26 +177,33 @@ type private ByteStorage =
     | HeapWords of data: nativeint
     | HostChain of chainId: int * chainOffset: int
 
-let private backing slots =
-    let data = liveValue (hidden slots Slot.arrayBufferData)
-    if isArray data then
+let private heapWords rawOnly data =
+    if not (isArray data) then ValueNone
+    else
         let addr = nativeint (heapAbsolute data)
         let header = uint32 (Marshal.ReadInt32 addr)
         let magic = (header >>> 8) &&& 255u
         // BrowserNetworkRuntime also creates genuine buffers backed by ordinary
         // JS arrays (e.g. Response.arrayBuffer from text), not just Arr.createRaw.
-        if magic <> uint32 Layout.RawPayloadMagic && magic <> 0x42u then ValueNone
+        if magic <> uint32 Layout.RawPayloadMagic && (rawOnly || magic <> 0x42u) then ValueNone
         else
             let shortLength = int (header >>> 16)
             if shortLength = int Layout.LargeArrayLengthSentinel then
                 let length = Marshal.ReadInt32(addr, int Layout.LargeArrayLength)
                 let capacity = Marshal.ReadInt32(addr, int Layout.LargeArrayCapacity)
                 if length < 0 || length > capacity then ValueNone
-                else ValueSome(struct (HeapWords(addr + nativeint Layout.LargeArrayData), length))
+                else ValueSome(struct (addr + nativeint Layout.LargeArrayData, length))
             else
                 // For a small array the inline length is itself the minimum
                 // allocated capacity (the companion may reserve extra slots).
-                ValueSome(struct (HeapWords(addr + nativeint Layout.ArrayData), shortLength))
+                ValueSome(struct (addr + nativeint Layout.ArrayData, shortLength))
+
+let private backing slots =
+    let data = liveValue (hidden slots Slot.arrayBufferData)
+    if isArray data then
+        match heapWords false data with
+        | ValueSome(struct (words, length)) -> ValueSome(struct (HeapWords words, length))
+        | ValueNone -> ValueNone
     else
         let id = smi (int64 (hidden slots Slot.arrayBufferHostChain))
         let offset = smi (int64 (hidden slots Slot.arrayBufferHostOffset))
@@ -189,6 +214,25 @@ let private backing slots =
             | Some total when offset <= total && length <= total - offset ->
                 ValueSome(struct (HostChain(id, offset), length))
             | _ -> ValueNone
+
+// Only the privileged facade can attach this private pair to a buffer. Before
+// instantiation its second element is zero; once published it is the unique
+// instance in this realm. Neither a forged public property nor another buffer
+// of exactly the right length can redirect a native invocation.
+let private borrowedBacking serial instanceId bits =
+    if int32 bits = jsUndefined then ValueNone
+    else
+        let slots = hiddenSlots (int32 bits)
+        let owner = liveValue (hidden slots Slot.wasmMemoryOwner)
+        if not (isArray owner) then invalidArg "buffer" "Unbranded Wasm memory"
+        let addr = nativeint (heapAbsolute owner)
+        if uint32 (Marshal.ReadInt32 addr) >>> 16 <> 2u
+           || Marshal.ReadInt32(addr, int Layout.ArrayData) <> mkSmi (serial <<< 3)
+           || Marshal.ReadInt32(addr, int Layout.ArrayData + sizeof<int32>) <> mkSmi instanceId then
+            invalidArg "buffer" "Incorrect Wasm memory owner"
+        match heapWords true (liveValue (hidden slots Slot.arrayBufferData)) with
+        | ValueSome _ as backing -> backing
+        | ValueNone -> invalidArg "buffer" "Expected a raw ArrayBuffer backing"
 
 let private copyBytes storage offset (bytes: byte[]) =
     match storage with
@@ -256,12 +300,17 @@ let private command (op: int64) (a: int64) (b: int64) : int64 =
             match request &&& 7 with
             | 0 -> sourceCommand realm false (int32 a)
             | 1 -> sourceCommand realm true (int32 a)
-            | 2 -> int64 (realm.Instantiate(smi a))
+            | 2 -> int64 (realm.Instantiate(smi a, borrowedBacking realm.Serial 0 b))
             | 3 -> int64 (realm.ExportCount(smi a))
             | 4 -> int64 (realm.ExportField(smi a, smi b))
-            | 5 -> match boundedString 129 b with Some text -> int64 (realm.Invoke(smi a, text)) | _ -> -1L
+            | 5 ->
+                match boundedString 130 b with
+                | Some text when text.Length >= 2 ->
+                    let id = int text.[0]
+                    int64 (realm.Invoke(id, text, borrowedBacking realm.Serial id a))
+                | _ -> -1L
             | 6 -> int64 realm.HighResult
-            | _ -> -1L
+            | _ -> int64 (realm.ExportedMemoryBytes(smi a))
         | _ -> -1L
     with
     | WasmTrap Trap.OutOfBounds -> -2L
@@ -296,7 +345,12 @@ let install (jit: Js.Asm.Jit.JitCompiler) =
         registerManagedHostBuiltin jit "browser_wasm_command" [ HostArg.Raw; HostArg.Raw; HostArg.Raw ] HostResult.Smi callback
         registeredJit <- Some jit
     try
-        let entry = compileWithBuiltinAccess true jit (source.Value + "(" + string (serial <<< 3) + ");")
+        // hidden_slot_set takes a raw integer key. The registered Wasm slot is
+        // representable verbatim by a JS Smi (no address or pointer involved).
+        let key = int32 Slot.wasmMemoryOwner
+        if not (isSmi key) then invalidOp "Wasm owner slot is not Smi-encodable"
+        let init = sprintf "(%d,%d);" (serial <<< 3) (smiValue key)
+        let entry = compileWithBuiltinAccess true jit (source.Value + init)
         runWithHeapNamed "browser-wasm-install" entry |> ignore
         Js.Compile.BridgeClass.syncAllocPtr()
     with _ ->

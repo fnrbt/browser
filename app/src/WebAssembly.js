@@ -1,10 +1,11 @@
-(function (realm) {
+(function (realm, memoryOwnerSlot) {
     'use strict';
-    var modules = new WeakMap(), instances = new WeakMap();
+    var modules = new WeakMap(), instances = new WeakMap(), memories = new WeakMap();
     var apply = Reflect.apply, has = WeakMap.prototype.has, get = WeakMap.prototype.get, set = WeakMap.prototype.set;
     var create = Object.create, define = Object.defineProperty, preventExtensions = Object.preventExtensions;
     var fromCharCode = String.fromCharCode, ErrorObject = Error, setPrototype = Object.setPrototypeOf;
     var NativePromise = Promise;
+    var NativeArrayBuffer = ArrayBuffer, bufferPrototype = ArrayBuffer.prototype;
 
     function command(op, a, b) { return $browser_wasm_command(realm + op, a, b); }
 
@@ -54,19 +55,30 @@
     }
     Module.exports = function (module) {
         var result = [];
-        exportEntries(moduleHandle(module), function (name) { result[result.length] = {name: name, kind: 'function'}; });
+        exportEntries(moduleHandle(module), function (name, index) {
+            result[result.length] = {name: name, kind: index < 0 ? 'memory' : 'function'};
+        });
         return result;
     };
     Module.imports = function (module) { moduleHandle(module); return []; };
 
-    function makeExport(handle, index, arity, returnsI32) {
+    // This slice creates only module-defined, explicitly fixed-size memories.
+    // There is no grow method (including grow(0), which would detach views).
+    function Memory() { throw new TypeError('Standalone WebAssembly.Memory is not supported'); }
+    var memoryPrototype = Memory.prototype;
+    define(memoryPrototype, 'buffer', {get: function () {
+        if (!apply(has, memories, [this])) throw new TypeError('Expected a WebAssembly.Memory');
+        return apply(get, memories, [this]);
+    }, configurable: true});
+
+    function makeExport(handle, index, arity, returnsI32, buffer) {
         return function () {
-            var encoded = fromCharCode(index);
+            var encoded = fromCharCode(handle, index);
             for (var i = 0; i < arity; i++) {
                 var value = (+arguments[i] % 4294967296) | 0;
                 encoded += fromCharCode(value & 65535, value >>> 16);
             }
-            var low = command(5, handle, encoded);
+            var low = command(5, buffer, encoded);
             if (low === -2) throw new RuntimeError('Out of bounds WebAssembly memory access');
             if (low === -3) throw new RuntimeError('WebAssembly execution budget exhausted');
             if (low === -4) throw new RuntimeError('WebAssembly unreachable instruction');
@@ -86,15 +98,36 @@
         var id = moduleHandle(module);
         if (imports !== undefined && (imports === null || (typeof imports !== 'object' && typeof imports !== 'function')))
             throw new TypeError('Expected an imports object');
-        var handle = command(2, id, 0);
+        var size = command(7, id, 0), buffer, memory, owner;
+        if (size < -1) throw new LinkError('Could not create native WebAssembly instance');
+        if (size >= 0) {
+            buffer = new NativeArrayBuffer(size);
+            // The intrinsic constructor consults the global prototype in this
+            // engine. Keep the captured prototype and the real fixed byte length.
+            setPrototype(buffer, bufferPrototype);
+            var lengthEntry = create(null);
+            lengthEntry.value = size; lengthEntry.writable = false; lengthEntry.configurable = false;
+            define(buffer, 'byteLength', lengthEntry);
+            owner = [realm, 0];
+            $hidden_slot_set(buffer, memoryOwnerSlot, owner);
+        }
+        var handle = command(2, id, buffer);
         if (handle === -2) throw new RuntimeError('WebAssembly data segment outside linear memory');
         if (handle === -7) throw new RuntimeError('WebAssembly element segment outside table');
         if (handle <= 0) throw new LinkError('Could not create native WebAssembly instance');
+        if (size >= 0) {
+            owner[1] = handle;
+            memory = create(memoryPrototype);
+            apply(set, memories, [memory, buffer]);
+        }
         var exports = create(null), functions = create(null), entry = create(null);
         entry.enumerable = true;
         exportEntries(id, function (name, index, arity, returnsI32) {
-            if (functions[index] === undefined) functions[index] = makeExport(handle, index, arity, returnsI32);
-            entry.value = functions[index];
+            if (index < 0) entry.value = memory;
+            else {
+                if (functions[index] === undefined) functions[index] = makeExport(handle, index, arity, returnsI32, buffer);
+                entry.value = functions[index];
+            }
             define(exports, name, entry);
         });
         preventExtensions(exports);
@@ -124,6 +157,6 @@
     function validate(source) {
         return sourceCommand(0, source) === 1;
     }
-    globalThis.WebAssembly = {Module: Module, Instance: Instance, compile: compile, instantiate: instantiate,
+    globalThis.WebAssembly = {Module: Module, Instance: Instance, Memory: Memory, compile: compile, instantiate: instantiate,
         validate: validate, CompileError: CompileError, LinkError: LinkError, RuntimeError: RuntimeError};
 })

@@ -1,0 +1,42 @@
+<!doctype html>
+<meta charset="utf-8"><title>WASM LIVE MEMORY pending</title>
+<output id="result">WASM LIVE MEMORY pending</output>
+<script>
+(function () {
+    function section(id, bytes) { return [id, bytes.length].concat(bytes); }
+    function check(ok, label) { if (!ok) throw new Error(label); }
+    var result;
+    try {
+        // Two aliases of memory 0; exchange(addr, value) returns the old unaligned i32.
+        var body = [0,32,0,40,0,0,32,0,32,1,54,0,0,11];
+        var bytes = [0,97,115,109,1,0,0,0].concat(section(1,[1,96,2,127,127,1,127]),
+            section(3,[1,0]),section(5,[1,1,1,1]),section(7,[3,1,109,2,0,1,120,0,0,1,110,2,0]),
+            section(10,[1,body.length].concat(body)),section(11,[1,0,65,1,11,4,1,2,3,128]));
+        var mod = new WebAssembly.Module(new Uint8Array(bytes));
+        var meta = WebAssembly.Module.exports(mod);
+        check(meta[0].kind === 'memory' && meta[1].kind === 'function' && meta[2].kind === 'memory','export kinds/order');
+        var a = new WebAssembly.Instance(mod).exports, b = new WebAssembly.Instance(mod).exports;
+        var mem = a.m, view = new Uint8Array(mem.buffer), words = new DataView(mem.buffer), x = a.x;
+        check(mem instanceof WebAssembly.Memory && mem === a.n && mem.buffer === mem.buffer && view.byteLength === 65536,'memory identity');
+        var getter = Object.getOwnPropertyDescriptor(WebAssembly.Memory.prototype,'buffer').get, branded = false;
+        try { getter.call({}); } catch (e) { branded = e instanceof TypeError; }
+        check(branded,'memory buffer getter rejects unbranded receiver');
+        check(b.m !== mem && b.m.buffer !== mem.buffer,'independent storage');
+        check(words.getInt32(1,true) === -2147286527,'active data visible before first call');
+        words.setInt32(1,-2023406815,true);
+        var before = words.getInt32(1,true), old = x(1,0x12345678);
+        check(before === -2023406815 && old === before && view[1] === 120 && view[4] === 18,'unaligned exchange: '+before+','+old+','+view[1]+','+view[4]);
+        view[65535] = 255;
+        check(x(65532,42) === -16777216 && words.getInt32(65532,true) === 42,'final word');
+        var trapped = false;
+        try { x(65533,0); } catch (e) { trapped = e instanceof WebAssembly.RuntimeError; }
+        check(trapped && words.getInt32(65532,true) === 42,'bounds trap preserves bytes');
+        a = null; mem = null; mod = null;
+        var garbage; for (var i = 0; i < 32; i++) garbage = new Uint8Array(128);
+        check(x(1,17) === 0x12345678 && words.getInt32(1,true) === 17,'retained export and views');
+        check(b.x(1,0) === -2147286527,'sibling state');
+        result = 'WASM LIVE MEMORY PASS';
+    } catch (e) { result = 'WASM LIVE MEMORY FAIL: ' + e; }
+    document.title = result; document.getElementById('result').textContent = result; console.log(result);
+})();
+</script>
