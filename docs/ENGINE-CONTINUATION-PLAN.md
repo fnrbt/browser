@@ -2266,3 +2266,36 @@ against the same post-array-fix build; both passes still ran). Initial
 and ready draw lists and initial raster pixels matched in all six runs.
 Managed simulator: 336/336; typed snapshot self-test matched the .NET
 oracle. The multiple-layout delivery edge is unchanged.
+
+#### React's post-paint resource delivery
+
+In the recorded React first frame, the pre-layout native waits account
+for the font catalog, 32 system-font matches and 13 face reads. The
+post-paint settle round took 76 native calls, matching the 38 URL
+resolutions and 38 image polls in both count and elapsed time. No
+pending image needed another native poll in the final settle check.
+The second layout was therefore caused by image delivery, not font
+delivery or a second stylesheet fetch. These counts do not establish
+whether any of those images supplied a size that layout had requested.
+
+Pending intrinsic-size reads now register the authored image key in the
+owning document's resource store. Delivery removes the key and triggers
+layout invalidation only if a sizing lookup depended on it. A paint-only
+delivery still schedules the existing settle repaint, but can reuse the
+root and its subtree cache. Font and iframe delivery still invalidate
+layout, and the managed incremental layout keeps its existing dirty-node
+handling.
+
+The typed replay exercises both sides of this split: a fixed-size image
+repaints using the existing layout, and an unsized image relayouts to
+its decoded dimensions. The delayed-image and interaction lifecycle
+gate passes, and the managed simulator passes 336/336.
+
+Recorded React still runs two layouts inside the first frame in all
+three alternating before/after pairs: at least one delivered image
+matches a pending intrinsic-size read. First and ready frame extents,
+draw lists and raster hashes match in all six runs. The first-frame
+layout count did not improve. Next, identify which image reads force
+the second pass and whether delivery changes their used dimensions.
+If it does, measure reusing unaffected layout subtrees instead of
+skipping the pass.

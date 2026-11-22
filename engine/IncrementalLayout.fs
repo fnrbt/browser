@@ -5221,9 +5221,10 @@ let rec private layoutNodeInContext
                                                     | (true, d) when d > 0.0 -> d
                                                     | _ -> 1.0
                                                 | None -> 1.0
-                                            let size = imageSizeOf url
+                                            let size = ResourceStore.imageSizeForLayout url
                                             // Not arrived yet: lay the image out again when it does.
-                                            if size.IsNone then imagesAwaitingSize <- (node, url) :: imagesAwaitingSize
+                                            if size.IsNone then
+                                                imagesAwaitingSize <- (node, url) :: imagesAwaitingSize
                                             size
                                             |> Option.map (fun (nw, nh) ->
                                                 if density = 1.0 then (nw, nh)
@@ -5426,7 +5427,7 @@ let rec private layoutNodeInContext
                             | _ ->
                                 match attrs.TryFind "src" with
                                 | Some url ->
-                                    match imageSizeOf url with
+                                    match ResourceStore.imageSizeForLayout url with
                                     | Some (imgW, imgH) when imgW > 0 && imgH > 0 -> Some (float imgW, float imgH)
                                     | _ ->
                                         imagesAwaitingSize <- (node, url) :: imagesAwaitingSize

@@ -988,6 +988,19 @@ let runReplay () =
                     System.IO.Path.Combine(System.AppContext.BaseDirectory, "..", "..", "..", "..",
                                           "tests", "rendering", "picture-srcset", file))
             { response imageUrl "" with Bytes = bytes; ContentType = Some "image/png" }
+        let attributedFrame doc =
+            let wasEnabled = App.EngineAttribution.Child.enabled
+            App.EngineAttribution.Child.enabled <- true
+            App.EngineAttribution.Child.reset ()
+            try
+                let painted = frame doc
+                painted, App.EngineAttribution.Child.take ()
+            finally
+                App.EngineAttribution.Child.reset ()
+                App.EngineAttribution.Child.enabled <- wasEnabled
+        let bucketCount name (buckets: App.EngineAttribution.Bucket array) =
+            buckets |> Array.tryFind (fun bucket -> bucket.Name = name)
+            |> Option.map (fun bucket -> bucket.Count) |> Option.defaultValue 0L
         let imageInputs = App.EngineVmInputs.ReplayInputs(0L, [ imageUrl, imageRecording "red-1x.png" ])
         let imageHtml =
             """<!doctype html><html><head><style>body{margin:0}</style></head><body>
@@ -1002,8 +1015,11 @@ let runReplay () =
                     yield App.Sim.ImageCompare.pixelMatches fb (fb.W / 2) (fb.H / 2) color 0
                 | _ -> () ]
         try
-            imageDoc.Pump()
-            let painted = frame imageDoc
+            let painted, buckets = attributedFrame imageDoc
+            observe "fixed-size replay image first frame performs one layout" 1L
+                (bucketCount "worker.vm.frame.style-layout" buckets)
+            observe "fixed-size replay image settle repaint reuses layout" 1L
+                (bucketCount "worker.vm.frame.layout-reuse" buckets)
             let images =
                 [ for op in painted.Ops do
                     match op with
@@ -1025,6 +1041,26 @@ let runReplay () =
             finally blueDoc.Dispose()
             observe "disposing another image world preserves the first" [ true ] (imagePixelsMatch red imageDoc)
         finally imageDoc.Dispose()
+        let intrinsicInputs = App.EngineVmInputs.ReplayInputs(0L, [ imageUrl, imageRecording "red-1x.png" ])
+        let intrinsicDoc =
+            openReplay "https://replay.invalid/images/page.html"
+                """<!doctype html><html><head><style>body{margin:0}</style></head><body><img src="red.png"></body></html>""" intrinsicInputs
+        try
+            let painted, buckets = attributedFrame intrinsicDoc
+            observe "undimensioned replay image relayouts after delivery" true
+                (bucketCount "worker.vm.frame.style-layout" buckets >= 2L)
+            let images =
+                [ for op in painted.Ops do
+                    match op with
+                    | Browser.DrawOp.DrawImage(_, _, width, height, bitmap) ->
+                        let fb = Browser.ImageHandles.framebufferOf bitmap
+                        let red: Rbt.Renderer.Types.Color = { R = 220uy; G = 40uy; B = 40uy; A = 255uy }
+                        yield (width, height, bitmap.W, bitmap.H,
+                               App.Sim.ImageCompare.pixelMatches fb (fb.W / 2) (fb.H / 2) red 0)
+                    | _ -> () ]
+            observe "undimensioned replay image settles at intrinsic geometry"
+                [ 100.0, 60.0, 100, 60, true ] images
+        finally intrinsicDoc.Dispose()
         let rebasedUrl = "https://replay.invalid/other/red.png"
         let rebaseInputs =
             App.EngineVmInputs.ReplayInputs(0L,

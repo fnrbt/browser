@@ -48,6 +48,9 @@ type DocumentState =
 type Store = {
     Images: Dictionary<string, ImageState>
     Documents: Dictionary<string, DocumentState>
+    /// Pending image URLs whose intrinsic size an <img> layout actually needed.
+    /// Backgrounds, borders and posters are read only by paint.
+    PendingIntrinsicSizes: HashSet<string>
     CanvasFrames: Dictionary<int, DrawOp.ImageBitmap>
     VideoFrames: Dictionary<int, DrawOp.ImageBitmap>
     /// Set for a host with no resources (the oracle): every lookup fails with this reason.
@@ -59,12 +62,12 @@ type Store = {
 
 let create () : Store =
     { Images = Dictionary(); Documents = Dictionary(); CanvasFrames = Dictionary(); VideoFrames = Dictionary()
-      Offline = None; Base = "" }
+      PendingIntrinsicSizes = HashSet(); Offline = None; Base = "" }
 
 /// A store in which every image and iframe fails with `reason`, and nothing is pending.
 let offline (reason: string) : Store =
     { Images = Dictionary(); Documents = Dictionary(); CanvasFrames = Dictionary(); VideoFrames = Dictionary()
-      Offline = Some reason; Base = "" }
+      PendingIntrinsicSizes = HashSet(); Offline = Some reason; Base = "" }
 
 let mutable private current : Store = create ()
 
@@ -76,6 +79,7 @@ let installed () : Store = current
 let clear (store: Store) =
     store.Images.Clear()
     store.Documents.Clear()
+    store.PendingIntrinsicSizes.Clear()
 
 /// Start over when the base URL the store's entries were resolved against changes.
 let rebase (store: Store) (baseUrl: string) =
@@ -201,6 +205,22 @@ let imageSize (url: string) : (int * int) option =
     | SvgReady (_, size) -> size
     | _ -> None
 
+/// The intrinsic size an <img> layout requested. Unlike paint and the previous-pass retry,
+/// this lookup records that a pending response may change the box's dimensions.
+let imageSizeForLayout (url: string) : (int * int) option =
+    match image url with
+    | ImageReady bitmap -> Some (bitmap.W, bitmap.H)
+    | SvgReady (_, size) -> size
+    | ImagePending ->
+        current.PendingIntrinsicSizes.Add url |> ignore
+        None
+    | ImageFailed _ -> None
+
+/// A pending image's completion must invalidate layout if sizing read its unknown dimensions.
+/// Delivery removes the dependency even when no VM document asks this question.
+let pendingIntrinsicSize (store: Store) (url: string) =
+    store.PendingIntrinsicSizes.Contains url
+
 /// The state of an iframe document. An unknown URL becomes pending: the host will load it.
 let document (url: string) : DocumentState =
     match current.Offline with
@@ -234,6 +254,7 @@ let deliverImage (store: Store) (url: string) (completion: ImageCompletion) =
             else ImageFailed "undecodable image"
         | LoadFailed reason -> ImageFailed reason
     store.Images.[url] <- state
+    store.PendingIntrinsicSizes.Remove url |> ignore
 
 /// A completed iframe document load: the response text, which the engine parses.
 let deliverDocument (store: Store) (url: string) (response: Result<string, string>) =

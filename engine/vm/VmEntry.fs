@@ -373,10 +373,14 @@ module private DocumentRuntime =
     let settle (doc: VmDocument.Document) =
         let store = doc.Resources
         let mutable delivered = false
+        let mutable layoutResourceDelivered = false
         for url in ResourceStore.pendingImages store do
             match pollImage (resolve doc.BaseUrl url) with
             | Some completion ->
+                let neededIntrinsicSize = ResourceStore.pendingIntrinsicSize store url
                 ResourceStore.deliverImage store url completion
+                if neededIntrinsicSize then
+                    layoutResourceDelivered <- true
                 delivered <- true
             | None -> ()
         for url in store.Documents.Keys |> Seq.toList do
@@ -390,8 +394,10 @@ module private DocumentRuntime =
             | Error "loading" -> store.Documents.[url] <- ResourceStore.DocumentPending
             | _ ->
                 ResourceStore.deliverPreparedDocument store url frame
-                if wasPending then delivered <- true
-        if delivered then VmDocument.invalidateResourceLayout doc
+                if wasPending then
+                    delivered <- true
+                    layoutResourceDelivered <- true
+        if layoutResourceDelivered then VmDocument.invalidateResourceLayout doc
         settleFonts doc || delivered
 
     let rec extent (box: IncrementalLayout.MLayoutBox) =
