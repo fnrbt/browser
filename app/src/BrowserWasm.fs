@@ -76,17 +76,16 @@ type Realm(serial: int) =
             let index, field = packed >>> 16, packed &&& 65535
             if index >= compiled.ExportCount then -1
             else
-                // A negative target distinguishes memory from every function index.
-                let struct (name, fn, arity, result) =
+                // Nonnegative targets are function indices; each other export kind has a sentinel.
+                let struct (name, target) =
                     match compiled.ExportAt index with
-                    | ExportDescriptor.Function(name, fn, arity, result) -> struct (name, fn, arity, result)
-                    | ExportDescriptor.Memory name -> struct (name, -1, 0, false)
+                    | ExportDescriptor.Function(name, fn, _, _) -> struct (name, fn)
+                    | ExportDescriptor.Memory name -> struct (name, -1)
+                    | ExportDescriptor.Table name -> struct (name, -2)
                 match field with
-                | 0 -> fn
-                | 1 -> arity
-                | 2 -> if result then 1 else 0
-                | 3 -> name.Length
-                | n when n - 4 < name.Length -> int name.[n - 4]
+                | 0 -> target
+                | 1 -> name.Length
+                | n when n - 2 < name.Length -> int name.[n - 2]
                 | _ -> -1
 
     member _.Invoke(id: int, arguments: string, backing: struct (nativeint * int) voption) =
@@ -362,6 +361,12 @@ let private command (op: int64) (a: int64) (b: int64) : int64 =
             | 7 -> int64 (realm.ExportedMemoryBytes(smi a))
             | 8 -> int64 ((realm.BorrowedInstance(smi a)).BorrowedGrowTarget(smi b))
             | 9 -> int64 (replaceBacking realm (int32 a) (int32 b))
+            | 10 -> int64 ((realm.BorrowedInstance(smi a)).TableLength)
+            // Reserve zero for a null slot so a rejected command (-1) never looks like null.
+            | 11 -> int64 ((realm.BorrowedInstance(smi a)).TableFunction(smi b) + 1)
+            | 12 ->
+                let struct (arity, result) = (realm.BorrowedInstance(smi a)).CallableSignature(smi b)
+                int64 (arity * 2 + (if result then 1 else 0))
             | _ -> -1L
         | _ -> -1L
     with

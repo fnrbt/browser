@@ -1,6 +1,6 @@
 (function (realm, memoryOwnerSlot) {
     'use strict';
-    var modules = new WeakMap(), instances = new WeakMap(), memories = new WeakMap();
+    var modules = new WeakMap(), instances = new WeakMap(), memories = new WeakMap(), tables = new WeakMap();
     var apply = Reflect.apply, has = WeakMap.prototype.has, get = WeakMap.prototype.get, set = WeakMap.prototype.set;
     var create = Object.create, define = Object.defineProperty, preventExtensions = Object.preventExtensions;
     var fromCharCode = String.fromCharCode, ErrorObject = Error, setPrototype = Object.setPrototypeOf;
@@ -49,19 +49,19 @@
         var count = command(3, handle, 0);
         for (var i = 0; i < count; i++) {
             var base = i * 65536;
-            var size = command(4, handle, base + 3), name = '';
+            var size = command(4, handle, base + 1), name = '';
             for (var j = 0, chunk = ''; j < size; j++) {
-                chunk += fromCharCode(command(4, handle, base + 4 + j));
+                chunk += fromCharCode(command(4, handle, base + 2 + j));
                 if ((j & 127) === 127) { name += chunk; chunk = ''; }
             }
             name += chunk;
-            add(name, command(4, handle, base), command(4, handle, base + 1), command(4, handle, base + 2) === 1);
+            add(name, command(4, handle, base));
         }
     }
     Module.exports = function (module) {
         var result = [];
         exportEntries(moduleHandle(module), function (name, index) {
-            result[result.length] = {name: name, kind: index < 0 ? 'memory' : 'function'};
+            result[result.length] = {name: name, kind: index === -2 ? 'table' : index === -1 ? 'memory' : 'function'};
         });
         return result;
     };
@@ -109,6 +109,28 @@
         return previousPages;
     }, writable: true, configurable: true, enumerable: true});
 
+    // Fixed funcref tables come only from instances. No JS mutation API is installed.
+    function Table() { throw new TypeErrorObject('Standalone WebAssembly.Table is not supported'); }
+    var tablePrototype = Table.prototype;
+    function tableState(table) {
+        var state = apply(get, tables, [table]);
+        if (state === undefined) throw new TypeErrorObject('Expected a WebAssembly.Table');
+        return state;
+    }
+    define(tablePrototype, 'length', {get: function () {
+        var length = command(10, tableState(this)[0], 0);
+        if (length < 0) throw new RuntimeError('Could not read WebAssembly table length');
+        return length;
+    }, configurable: true, enumerable: true});
+    define(tablePrototype, 'get', {value: function get(index) {
+        var state = tableState(this), offset = +index;
+        if (!(offset >= 0 && offset <= 4294967295)) throw new TypeErrorObject('Invalid WebAssembly table index');
+        var target = offset > 268435455 ? -7 : command(11, state[0], offset | 0);
+        if (target === -7) throw new RangeErrorObject('WebAssembly table index out of bounds');
+        if (target < 0) throw new RuntimeError('Could not read WebAssembly table');
+        return target === 0 ? null : state[1](target - 1);
+    }, writable: true, configurable: true, enumerable: true});
+
     function makeExport(handle, index, arity, returnsI32, state) {
         return function () {
             var encoded = fromCharCode(handle, index);
@@ -152,14 +174,28 @@
             memory = create(memoryPrototype);
             apply(set, memories, [memory, state]);
         }
-        var exports = create(null), functions = create(null), entry = create(null);
-        entry.enumerable = true;
-        exportEntries(id, function (name, index, arity, returnsI32) {
-            if (index < 0) entry.value = memory;
-            else {
-                if (functions[index] === undefined) functions[index] = makeExport(handle, index, arity, returnsI32, state);
-                entry.value = functions[index];
+        var exports = create(null), functions = create(null), entry = create(null), table;
+        // Named exports and table slots resolve through the same per-instance cache.
+        function resolveFunction(index) {
+            var fn = functions[index];
+            if (fn === undefined) {
+                var signature = command(12, handle, index);
+                if (signature < 0) throw new RuntimeError('Could not read WebAssembly function signature');
+                fn = makeExport(handle, index, signature >>> 1, (signature & 1) !== 0, state);
+                functions[index] = fn;
             }
+            return fn;
+        }
+        entry.enumerable = true;
+        exportEntries(id, function (name, index) {
+            if (index === -1) entry.value = memory;
+            else if (index === -2) {
+                if (table === undefined) {
+                    table = create(tablePrototype);
+                    apply(set, tables, [table, [handle, resolveFunction]]);
+                }
+                entry.value = table;
+            } else entry.value = resolveFunction(index);
             define(exports, name, entry);
         });
         preventExtensions(exports);
@@ -189,6 +225,6 @@
     function validate(source) {
         return sourceCommand(0, source) === 1;
     }
-    globalThis.WebAssembly = {Module: Module, Instance: Instance, Memory: Memory, compile: compile, instantiate: instantiate,
+    globalThis.WebAssembly = {Module: Module, Instance: Instance, Memory: Memory, Table: Table, compile: compile, instantiate: instantiate,
         validate: validate, CompileError: CompileError, LinkError: LinkError, RuntimeError: RuntimeError};
 })

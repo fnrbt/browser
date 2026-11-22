@@ -36,6 +36,25 @@ for imp in m.Imports do
     | other -> printfn "import %s.%s: %A" imp.Module imp.Name other
 for exp in m.Exports do printfn "export %s: %A" exp.Name exp.Desc
 
+// A JS-visible table makes even unnamed final targets part of the call boundary.
+let typeIds =
+    (m.Imports |> List.choose (fun imp -> match imp.Desc with ImportFunc i -> Some i | _ -> None))
+    @ m.Functions |> List.toArray
+let signatures = List.toArray m.Types
+let slots = Array.create m.Tables.Head.Limits.Min -1
+for elem in m.Elements do
+    match elem.TableIdx, elem.Offset with
+    | 0, [I32Const first] -> elem.FuncIdxs |> List.iteri (fun i fn -> slots.[int first + i] <- fn)
+    | _ -> failwith "Unexpected pinned decoder element segment"
+let initialized = slots |> Array.filter ((<>) -1)
+let wide fn =
+    let signature = signatures.[typeIds.[fn]]
+    List.exists ((<>) I32) signature.Params || List.exists ((<>) I32) signature.Results
+printfn "initialized table slots=%d/%d distinct-targets=%d slots-needing-non-i32-JS-boundary=%d"
+    initialized.Length slots.Length (Array.distinct initialized).Length (Array.filter wide initialized).Length
+for signature, group in initialized |> Array.filter wide |> Array.groupBy (fun fn -> signatures.[typeIds.[fn]]) do
+    printfn "wide table signature %A -> %A: %d slots" signature.Params signature.Results group.Length
+
 // Direct calls only: an edge here proves the static acyclic policy cannot
 // admit this code; the census does not assert a runtime recursion depth.
 let state = Array.zeroCreate<byte> calls.Length
