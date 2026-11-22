@@ -76,6 +76,7 @@
             if (low === -8) throw new RuntimeError('WebAssembly indirect call to null');
             if (low === -9) throw new RuntimeError('WebAssembly indirect call signature mismatch');
             if (low === -10) throw new RuntimeError('WebAssembly invalid conversion to integer');
+            if (low === -11) throw new RuntimeError('WebAssembly call depth exceeded');
             if (low < 0) throw new RuntimeError('WebAssembly export failed');
             if (returnsI32) return (command(6, 0, 0) << 16) | low;
         };

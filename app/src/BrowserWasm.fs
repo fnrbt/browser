@@ -273,6 +273,7 @@ let private command (op: int64) (a: int64) (b: int64) : int64 =
     | WasmTrap Trap.NullElement -> -8L
     | WasmTrap Trap.SignatureMismatch -> -9L
     | WasmTrap Trap.InvalidConversion -> -10L
+    | WasmTrap Trap.CallDepth -> -11L
     | _ -> -1L
 
 let private callback = DomTernaryDelegate(command)
