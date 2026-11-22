@@ -1518,6 +1518,55 @@ let private testJumpOnlyCatchLabelIsPinned () =
          && countMultiLabelBlock "handler" optimized = 1
          && countGoto "handler" optimized = 1)
 
+let private testDeepGenericLabelOptimization () =
+    let depth = 12000
+    let count, k, selector, dead, flag = ri 0, ri 1, ri 2, ri 3, ri 4
+    let mutable edge = GotoArgs("constant", [Lit 17L; Vreg count; Vreg count])
+    for _ in 1 .. depth do edge <- CaseRawBool(Vreg count, edge, Goto "via")
+    let body =
+        MultiLabel [
+            "entry", [], LetArgCount(count, edge)
+            "constant", [k; selector; dead],
+                Call(r 5, "sink", [Vreg k], LetAtom(flag, Vreg selector, Goto "boolean"))
+            "boolean", [flag], CaseRawBool(Vreg flag, Return(Lit 7L), Return(Lit 9L))
+            "via", [], Goto "exit"
+            "exit", [], Return(Lit 11L)
+        ]
+    // Exercise the generic pipeline as used by the wasm compiler, not the
+    // F#-only peepholes that this test executable installs for its other cases.
+    let before, after = packPassesBeforeCse, packPassesAfterCse
+    let optimized, stats =
+        try
+            packPassesBeforeCse <- []
+            packPassesAfterCse <- []
+            optimize body
+        finally
+            packPassesBeforeCse <- before
+            packPassesAfterCse <- after
+    let intact =
+        match optimized with
+        | MultiLabel [("entry", [], LetArgCount(_, branches));
+                      ("constant", [p], Call(_, "sink", [Lit 17L], CaseRawBool(Vreg c, Goto t, Goto f)));
+                      ("boolean$bool_true", [], Return(Lit 7L));
+                      ("boolean$bool_false", [], Return(Lit 9L)); ("exit", [], Return(Lit 11L))] ->
+            let mutable node = branches
+            let mutable n = 0
+            let mutable scanning = true
+            while scanning do
+                match node with
+                | CaseRawBool(Vreg v, next, Goto "exit") when v = count ->
+                    n <- n + 1
+                    node <- next
+                | _ -> scanning <- false
+            n = depth && p = selector && p.Kind = ValueKind.Int && c = p
+            && t = "boolean$bool_true" && f = "boolean$bool_false"
+            && (match node with GotoArgs("constant", [Vreg v]) -> v = count | _ -> false)
+        | _ -> false
+    expect "LowIR specializes, prunes and retargets edges under 12,000 nested branches"
+        (intact && stats.LabelConstParamsSpecialized = 1L && stats.LabelBoolParamsSpecialized = 1L
+         && stats.MultiLabelParamsRemoved = 1L && stats.JumpLabelsRemoved = 1L
+         && stats.GotosRetargeted = int64 depth)
+
 let private testConstantLabelParamSpecialized () =
     let body =
         MultiLabel [
@@ -2101,6 +2150,7 @@ let runAll () =
       testLinearCseUncheckedStringChar
       testJumpOnlyMultiLabelCleanup
       testJumpOnlyCatchLabelIsPinned
+      testDeepGenericLabelOptimization
       testConstantLabelParamSpecialized
       testSeveralConstantLabelParams
       testGotoArgsLoweringPreservesParallelCopy
