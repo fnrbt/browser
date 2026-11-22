@@ -13,14 +13,19 @@ let m = WasmEngine.Parser.parse bytes
 let cases = FSharpType.GetUnionCases typeof<Instr>
 let tag = FSharpValue.PreComputeUnionTagReader typeof<Instr>
 let counts = Array.zeroCreate<int> cases.Length
-let rec count op =
+let importedFunctions = m.Imports |> List.sumBy (fun imp -> match imp.Desc with ImportFunc _ -> 1 | _ -> 0)
+let calls = Array.init m.Code.Length (fun _ -> Collections.Generic.HashSet<int>())
+let rec count owner op =
     let index = tag op
     counts.[index] <- counts.[index] + 1
     match op with
-    | Block(_,body) | Loop(_,body) -> 1 + List.sumBy count body
-    | If(_,yes,no) -> 1 + List.sumBy count yes + List.sumBy count no
+    | Block(_,body) | Loop(_,body) -> 1 + List.sumBy (count owner) body
+    | If(_,yes,no) -> 1 + List.sumBy (count owner) yes + List.sumBy (count owner) no
+    | Call target when target >= importedFunctions ->
+        calls.[owner].Add(target - importedFunctions) |> ignore
+        1
     | _ -> 1
-let largestBody = m.Code |> List.map (fun fn -> List.sumBy count fn.Body) |> List.max
+let largestBody = m.Code |> List.mapi (fun i fn -> List.sumBy (count i) fn.Body) |> List.max
 printfn "bytes=%d types=%d imports=%d functions=%d tables=%A memory=%A globals=%d exports=%d elements=%d data=%d" bytes.Length m.Types.Length m.Imports.Length m.Code.Length m.Tables m.Memories m.Globals.Length m.Exports.Length m.Elements.Length m.Data.Length
 printfn "AST instructions (excluding end/else markers): total=%d max/body=%d" (Array.sum counts) largestBody
 for info in cases do
@@ -30,3 +35,33 @@ for imp in m.Imports do
     | ImportFunc index -> printfn "import %s.%s: %A" imp.Module imp.Name m.Types.[index]
     | other -> printfn "import %s.%s: %A" imp.Module imp.Name other
 for exp in m.Exports do printfn "export %s: %A" exp.Name exp.Desc
+
+// Direct calls only: an edge here proves the static acyclic policy cannot
+// admit this code; the census does not assert a runtime recursion depth.
+let state = Array.zeroCreate<byte> calls.Length
+let active = ResizeArray<int>()
+let mutable cycle : int[] option = None
+let rec visit f =
+    if state.[f] = 0uy then
+        state.[f] <- 1uy
+        active.Add f
+        for next in calls.[f] do
+            if state.[next] = 1uy && cycle.IsNone then
+                let start = active.IndexOf next
+                cycle <- Some [| for i in start .. active.Count - 1 -> active.[i] + importedFunctions
+                                 yield next + importedFunctions |]
+            elif state.[next] = 0uy then visit next
+        active.RemoveAt(active.Count - 1)
+        state.[f] <- 2uy
+for exp in m.Exports do
+    match exp.Desc with ExportFunc i when i >= importedFunctions -> visit (i - importedFunctions) | _ -> ()
+let report roots =
+    printfn "direct calls from %s: reachable=%d/%d first-cycle=%A (module function indices; excludes indirect edges and imports)"
+        roots (state |> Array.sumBy (fun b -> if b = 2uy then 1 else 0)) calls.Length cycle
+report "function exports"
+for element in m.Elements do
+    for f in element.FuncIdxs do
+        if f >= importedFunctions then visit (f - importedFunctions)
+report "function exports and element functions"
+for f = 0 to calls.Length - 1 do visit f
+report "all definitions"
