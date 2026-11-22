@@ -168,8 +168,10 @@ type Session private (worker: App.EngineProcessSupervisor.Worker, broker: App.En
     interface IDisposable with member _.Dispose() = release ()
 
     static member StartAsync(url: string, html: string, width: float, height: float, scale: float,
-                             ?inputs: App.EngineVmInputs.ReplayInputs, ?longWasmTest: bool) : Task<Session> = task {
+                             ?inputs: App.EngineVmInputs.ReplayInputs, ?longWasmTest: bool,
+                             ?coldWasm: (string * string)) : Task<Session> = task {
         let longWasmTest = defaultArg longWasmTest false
+        if coldWasm.IsSome && not longWasmTest then invalidOp "Cold Wasm requires a supervised document"
         let available = Event<unit>()
         let broker = new App.EngineNativeBroker.Session(inputs, onReady = (fun () -> available.Trigger()))
         let mutable brokerOwned = true
@@ -212,7 +214,12 @@ type Session private (worker: App.EngineProcessSupervisor.Worker, broker: App.En
                     match inputs with
                     | None -> W.writeBool w false
                     | Some clock -> W.writeBool w true; P.writeInt64 w clock.NowMs
-                    W.writeBool w longWasmTest)
+                    W.writeBool w longWasmTest
+                    if longWasmTest then
+                        W.writeBool w coldWasm.IsSome
+                        match coldWasm with
+                        | Some (path, digest) -> W.writeString w path; W.writeString w digest
+                        | None -> ())
                 let! response = worker.CallAsync(request, CancellationToken.None)
                 let call = worker.LastCall
                 let snapshot = P.decode response P.readSnapshot

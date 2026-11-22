@@ -411,6 +411,10 @@ let main argv =
     App.EngineAttribution.StartLog.mark startProcess "main"
     if App.EngineAttribution.StartLog.enabled then
         Js.Runtime.Snapshot.phaseProbe <- App.EngineAttribution.StartLog.mark startProcess
+    if argv.Length > 0 && argv.[0] = "--engine-compile-cold-wasm" then
+        if argv.Length <> 3 then exit 2
+        try App.EngineProcessSupervisor.ColdWasm.compile argv.[1] argv.[2]; exit 0
+        with ex -> eprintfn "[wasm-compiler] %O" ex; exit 1
     let engineFlags = argv |> Array.filter (fun value -> value.StartsWith("--engine=", System.StringComparison.Ordinal))
     if engineFlags.Length > 1 || (engineFlags.Length = 1 && engineFlags.[0] <> "--engine=vm") then
         eprintfn "Usage: browser [--engine=vm] [--browse URL | URL]"
@@ -419,12 +423,19 @@ let main argv =
     let argv = argv |> Array.filter (fun value -> value <> "--engine=vm")
     let longWasmFlag = "--vm-long-wasm-test"
     let longWasmTest = Array.contains longWasmFlag argv
-    if longWasmTest &&
-       (not vmRequested || argv.Length < 3 || argv.[0] <> longWasmFlag || argv.[1] <> "--browse" ||
-        Array.contains "--control" argv || (argv |> Array.filter ((=) longWasmFlag)).Length <> 1) then
-        eprintfn "Usage: browser --engine=vm --vm-long-wasm-test --browse URL"
+    let coldFlag = "--vm-cold-wasm"
+    let coldRequested = Array.contains coldFlag argv
+    let browseIndex = if coldRequested then 3 else 1
+    if (longWasmTest || coldRequested) &&
+       (not vmRequested || argv.Length < browseIndex + 2 || argv.[0] <> longWasmFlag ||
+        argv.[browseIndex] <> "--browse" || Array.contains "--control" argv ||
+        (argv |> Array.filter ((=) longWasmFlag)).Length <> 1 ||
+        (coldRequested && (argv.[1] <> coldFlag || (argv |> Array.filter ((=) coldFlag)).Length <> 1))) then
+        eprintfn "Usage: browser --engine=vm --vm-long-wasm-test [--vm-cold-wasm FILE] --browse URL"
         exit 2
-    let argv = if longWasmTest then argv.[1..] else argv
+    let prepared = if coldRequested then Some (App.EngineProcessSupervisor.ColdWasm.prepare argv.[2]) else None
+    use _releasePrepared = prepared |> Option.map (fun p -> p :> System.IDisposable) |> Option.toObj
+    let argv = if longWasmTest then argv.[browseIndex..] else argv
     // A browser run keeps a document worker started ahead of navigation; tests and tools do not.
     // It starts first, before the shell's own start-up (the .NET engine's font store, the engine
     // image's validation, the window), which it then overlaps: starting a worker takes about two
@@ -660,4 +671,4 @@ let main argv =
         let jsRtPassed = App.Sim.JsRuntimeTests.runAll()
         if storagePassed && jsRtPassed then 0 else 1
     else
-        App.BrowserApp.run argv longWasmTest
+        App.BrowserApp.run argv longWasmTest (prepared |> Option.map (fun p -> p.Descriptor))

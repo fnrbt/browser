@@ -12,7 +12,7 @@ module P = App.EngineDocumentProtocol
 module W = Browser.VmWire
 
 type private Operation =
-    | Open of string * string * float * float * float * int64 option * bool
+    | Open of string * string * float * float * float * int64 option * bool * (string * string) option
     | Frame of float * float * float * float * float
     | Close
     | Input of W.InputEvent
@@ -31,7 +31,9 @@ let private parse bytes =
             let url, html = W.readString r, W.readString r
             let width, height, scale = W.readFloat r, W.readFloat r, W.readFloat r
             let clock = if W.readBool r then Some (P.readInt64 r) else None
-            Open (url, html, width, height, scale, clock, W.readBool r)
+            let supervised = W.readBool r
+            let cold = if supervised && W.readBool r then Some(W.readString r, W.readString r) else None
+            Open (url, html, width, height, scale, clock, supervised, cold)
         | 2 -> Frame (W.readFloat r, W.readFloat r, W.readFloat r, W.readFloat r, W.readFloat r)
         | 3 -> Close
         | 4 -> Input (W.readInputEvent r)
@@ -132,6 +134,8 @@ let run (pipeName: string) (sessionText: string) : int =
         connection.Send({ Kind = MessageKind.Response; RequestId = 1L; Payload = [||] })
         let mutable document: App.EngineVm.Document option = None
         let mutable supervisedWasmTest = false
+        let mutable cold: IDisposable = null
+        use _releaseCold = { new IDisposable with member _.Dispose() = if not (isNull cold) then cold.Dispose() }
         let mutable replay: App.EngineVmInputs.ReplayInputs option = None
         let requireDocument () = document |> Option.defaultWith (fun () -> invalidOp "No open document")
         let bounded (s: string) = if s.Length > 1024 then s.Substring(0, 1024) else s
@@ -147,16 +151,19 @@ let run (pipeName: string) (sessionText: string) : int =
                 // The current-user supervisor pipe checks the launch session and
                 // request sequence. Only Open, before any page code, sets policy.
                 match operation with
-                | Open (_, _, _, _, _, _, longWasmTest) ->
+                | Open (_, _, _, _, _, _, longWasmTest, image) ->
                     if document.IsSome then invalidOp "Document already open"
                     supervisedWasmTest <- longWasmTest
+                    match image with
+                    | Some (path, digest) -> cold <- WasmEngine.Compile.installSupervisedColdModule path digest
+                    | None -> ()
                 | _ -> ()
                 use _budget =
                     if supervisedWasmTest then WasmEngine.Compile.beginSupervisedDocumentOperation ()
                     else null
                 let result =
                     match operation with
-                    | Open (url, html, width, height, scale, clock, _) ->
+                    | Open (url, html, width, height, scale, clock, _, _) ->
                         App.EngineAttribution.StartLog.mark "worker" "open-start"
                         replay <- clock |> Option.map (fun now -> App.EngineVmInputs.ReplayInputs(now, Seq.empty))
                         match App.EngineVm.Document.TryCreate(url, html, width, height, scale, ?inputs = replay, nativeServices = native.Services) with

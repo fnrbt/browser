@@ -1593,6 +1593,49 @@ module private NativeServiceChecks =
 
 let runNativeServiceTests () = NativeServiceChecks.run()
 
+module private ColdWasmCheck =
+    module A = WasmEngine.Ast
+
+    let run () =
+        // Above ordinary function admission. The export calls another defined
+        // function which calls the JS import: both adapter relocations execute.
+        let bytes =
+            { A.emptyModule with
+                Types = [{ Params = []; Results = [A.I32] }]
+                Imports = [{ Module = "e"; Name = "h"; Desc = A.ImportFunc 0 }]
+                Functions = List.replicate 65 0
+                Code = List.init 65 (fun i ->
+                    { TypeIdx = 0; Locals = []; Body = [if i = 0 then A.Call 0 elif i = 64 then A.Call 1 else A.I32Const i] })
+                Exports = [{ Name = "f"; Desc = A.ExportFunc 65 }] }
+            |> WasmEngine.Gen.generate
+        let source = IO.Path.GetTempFileName()
+        try
+            IO.File.WriteAllBytes(source, bytes)
+            use image = App.EngineProcessSupervisor.ColdWasm.prepare source
+            let path, _ = image.Descriptor
+            try
+                use _bad = WasmEngine.Compile.installSupervisedColdModule path (String('0',64))
+                failwith "Cold Wasm accepted a mismatched artifact digest"
+            with :? InvalidOperationException as ex when ex.Message = "Cold Wasm artifact digest mismatch" -> ()
+            let page = """<!doctype html><script>
+            var bytes=new Uint8Array([SOURCE]);
+            function run(){try{
+              var m=new WebAssembly.Module(bytes);
+              return new WebAssembly.Instance(m,{e:{h:function(){return 42}}}).exports.f();
+            } catch(e){return e instanceof WebAssembly.CompileError?'rejected':String(e)}}
+            var first=run(), second=run(); bytes[bytes.length-2]=0;
+            document.title=[first,second,run()].join(':');
+            </script>""".Replace("SOURCE", String.Join<byte>(",", bytes))
+            for supervised, expected in [false, "rejected:rejected:rejected"; true, "42:42:rejected"] do
+                use session =
+                    App.EngineDocumentSession.Session.StartAsync("https://example.invalid/checked", page, 320., 200., 1.,
+                        longWasmTest = supervised, ?coldWasm = (if supervised then Some image.Descriptor else None))
+                        .GetAwaiter().GetResult()
+                let frame = session.FrameAsync(320., 200., 1., 0., 0.).GetAwaiter().GetResult()
+                if frame.Title <> expected then failwithf "Cold Wasm expected %s, got %s (%A)" expected frame.Title session.ConsoleDiagnostics
+            printfn "PASS supervised cold Wasm: real import, repeated matches, ordinary and mismatched source/image rejection"
+        finally IO.File.Delete(source)
+
 /// Same page and binaries, differing only in the embedding's Open request.
 let runWasmWorkerBudgetTests () =
     let html = """<!doctype html><title>pending</title><script>
@@ -1637,6 +1680,7 @@ let runWasmWorkerBudgetTests () =
         worker.NavigateJavascriptAsync("javascript:document.title=" + script + ";void 0") |> wait
         checkTitle worker expected
     try
+        ColdWasmCheck.run ()
         // Neither a managed browse nor a direct worker invocation may select
         // the test policy via argv. Reject both before opening a URL/pipe.
         for args in [ ["--vm-long-wasm-test"; "--browse"; "about:blank"]

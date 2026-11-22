@@ -1,6 +1,6 @@
 // Run under tools/heavy.sh: node tools/wasm-avif-page-gate.mjs <App.dll> <extracted @jsquash/avif package>
 // Positive control: append --chrome-reference and pass an isolated headless Chrome executable instead of App.dll.
-// Typed document process: append --typed-vm and pass App.dll with a matching engine snapshot.
+// Typed document process: append --typed-vm and pass App.dll with a matching engine snapshot. Allow 12 min for the bounded cold compile.
 // The browser loads the unmodified package. The server only serves inputs and hashes posted pixels.
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
@@ -62,17 +62,21 @@ try {
     const url='http://127.0.0.1:'+server.address().port+'/';
     const child = reference
         ? spawn(app,['--headless','--disable-gpu','--no-first-run','--user-data-dir='+out,'--dump-dom','--virtual-time-budget=15000',url],{stdio:'inherit'})
-        : spawn('dotnet',[app,...(typed ? ['--engine=vm','--vm-long-wasm-test'] : []),'--browse',url,'--out',out,'--wait','5000'],{stdio:typed ? ['inherit','inherit','pipe'] : 'inherit'});
-    let supervised = false;
+        : spawn('dotnet',[app,...(typed ? ['--engine=vm','--vm-long-wasm-test','--vm-cold-wasm',join(pkg,'codec/dec/avif_dec.wasm')] : []),'--browse',url,'--out',out,'--wait',typed ? '35000' : '5000'],{stdio:typed ? ['inherit','inherit','pipe'] : 'inherit'});
+    let supervised = false, prepared = false;
     if (typed) {
         createInterface({input:child.stderr}).on('line', line => {
             console.error(line);
             if (line.startsWith('[engine-vm] supervised Wasm test budget active')) supervised = true;
+            if (line.startsWith('[engine-vm] prepared checked Wasm artifact')) prepared = true;
         });
     }
     const code=await new Promise((ok,fail)=>{child.once('error',fail);child.once('close',ok);});
     assert.equal(code,0,'Browser process failed');
-    if (typed) assert.ok(supervised,'Typed document did not acknowledge the supervised Wasm budget');
+    if (typed) {
+        assert.ok(prepared,'Host did not prepare checked Wasm before document execution');
+        assert.ok(supervised,'Typed document did not acknowledge the supervised Wasm budget');
+    }
     assert.ok(matched,'Browser did not return the matching RGBA pixels');
     console.log(reference ? 'PASS Chrome reference AVIF decode' : typed ? 'PASS typed VM browser AVIF decode' : 'PASS browser AVIF decode');
 } finally { server.closeAllConnections();server.close();await rm(out,{recursive:true,force:true}); }

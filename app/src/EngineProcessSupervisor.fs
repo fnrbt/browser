@@ -69,6 +69,56 @@ let private reap (process: Process) =
         with _ -> ()
     }
 
+/// Ephemeral host preparation. A page can supply neither a native-image path
+/// nor its digest. The compiler creates a new file in a private directory,
+/// and sends the hash of the stream it wrote over its own stdout pipe.
+module ColdWasm =
+    type Prepared(directory: DirectoryInfo, path: string, digest: string) =
+        member _.Descriptor = path, digest
+        interface IDisposable with member _.Dispose() = directory.Delete(true)
+
+    let compile (sourcePath: string) (outputPath: string) =
+        let reply = Console.Out
+        Console.SetOut(Console.Error)
+        use input = File.OpenRead(sourcePath)
+        if input.Length > int64 WasmEngine.Validation.MaxModuleBytes then invalidOp "Oversized Wasm source"
+        let source = Array.zeroCreate<byte> (int input.Length)
+        input.ReadExactly(source)
+        if input.ReadByte() <> -1 then invalidOp "Wasm input changed while reading"
+        use file = new FileStream(outputPath, FileMode.CreateNew, FileAccess.Write, FileShare.None)
+        use sha = Security.Cryptography.SHA256.Create()
+        use stream = new Security.Cryptography.CryptoStream(file, sha, Security.Cryptography.CryptoStreamMode.Write)
+        WasmEngine.Compile.writeColdModule source stream
+        stream.FlushFinalBlock()
+        reply.WriteLine(Convert.ToHexString(sha.Hash))
+
+    let prepare (sourcePath: string) =
+        // Same Linux user cgroup facility as tools/heavy.sh. RuntimeMaxSec
+        // and MemoryMax cover the entire compiler job even if this parent dies.
+        let dir = Directory.CreateTempSubdirectory("browser-checked-wasm-")
+        try
+            let path = Path.Combine(dir.FullName, "units")
+            let info = ProcessStartInfo("systemd-run", UseShellExecute = false, RedirectStandardOutput = true)
+            for arg in [ "--user"; "--scope"; "--quiet"; "--property=MemoryMax=4G"; "--property=MemorySwapMax=0"
+                         "--property=RuntimeMaxSec=720"; "--"; "dotnet"; Assembly.GetExecutingAssembly().Location
+                         "--engine-compile-cold-wasm"; Path.GetFullPath(sourcePath); path ] do
+                info.ArgumentList.Add(arg)
+            info.Environment.["DOTNET_gcServer"] <- "0"
+            eprintfn "[engine-vm] preparing checked Wasm in bounded compiler job"
+            use child = Process.Start(info)
+            try
+                if not (child.WaitForExit(735000)) then raise (TimeoutException("Cold Wasm compiler deadline exceeded"))
+                if child.ExitCode <> 0 then failwithf "Cold Wasm compiler failed: exit %d" child.ExitCode
+                let digest = child.StandardOutput.ReadLine()
+                if isNull digest || digest.Length <> 64 || not (Seq.forall Uri.IsHexDigit digest) ||
+                   child.StandardOutput.Read() <> -1 then invalidOp "Invalid cold Wasm compiler reply"
+                eprintfn "[engine-vm] prepared checked Wasm artifact (%d bytes)" (FileInfo(path).Length)
+                new Prepared(dir, path, digest)
+            finally terminate child
+        with _ ->
+            dir.Delete(true)
+            reraise()
+
 /// Parent-side timestamps of the last completed call (App.EngineAttribution); calls are serial.
 [<Struct>]
 type CallTiming =
