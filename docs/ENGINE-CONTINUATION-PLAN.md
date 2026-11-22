@@ -2426,36 +2426,16 @@ The local parser now reads its 898 defined functions after fixing
 the missing `end` consumption for an `if` without `else`; codec
 execution has not been verified outside Node.
 
-#### Page WebAssembly: bounded i32 execution
+#### Browser Wasm uses the shared compiler
 
-Both browser installers provide `WebAssembly.Module`, `Instance`,
-`validate`, `compile` and `instantiate`. This path validates and
-interprets page-supplied bytes inside their JS realm; it does not
-pass them to the standalone native compiler or to `WasmHost`.
-The supported subset is straight-line i32 functions, locals,
-acyclic direct calls, integer arithmetic, and function exports.
-Arithmetic traps are catchable `WebAssembly.RuntimeError`s.
+Wasm is a front end to HighLang → CPS → LowIR → native code, not a
+second execution engine. Keep page `WebAssembly` unavailable until
+the native path can validate untrusted modules and run them with
+instance-owned code and linear memory, checked effective addresses,
+and recoverable traps. Connect the page API to that path; do not
+reconnect the legacy raw-address host or bypass the shared compiler.
 
-The decoder bounds input, sections, names, function bodies and
-stack depth, and meters executed instructions and call frames.
-Per-realm quotas also bound module and instance records while
-the JS runtime's weak maps retain their entries. Unsupported types,
-instructions and sections are rejected during validation rather
-than stubbed. In particular linear memory, structured control flow,
-tables, globals and imports are outside the page subset.
-
-`tests/compat/test_wasm_page.html` checks the public API in a
-browser realm: exact view ranges, an input snapshot, real exports,
-signed overflow, malformed input, traps and promise settlement.
-It passed in the managed and typed-VM browser paths, under managed
-GC stress, and against Node's native WebAssembly. A separate signed
-and unsigned arithmetic differential against Node matched for 2,349
-cases across 29 opcodes.
-
-The pinned jSquash module is over this interpreter's 1 MiB input
-cap and needs imports; it remains a future workload, not an
-end-to-end codec pass.
-It declares 256 initial memory pages (16 MiB), a 648-entry
-function table, and 374 data segments. The next execution milestone
-is instance-owned linear memory with checked integer accesses and
-recoverable out-of-bounds traps, before adding tables and imports.
+The pinned jSquash AVIF module declares 256 initial memory pages
+(16 MiB), a 648-entry function table, and 374 data segments. Use it
+as an end-to-end workload once the native path can execute it;
+compare dimensions and RGBA bytes with the Node oracle above.

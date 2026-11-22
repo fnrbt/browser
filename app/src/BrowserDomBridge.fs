@@ -1560,17 +1560,6 @@ let private runQuoteLangInstaller
 let private installCoreQuoteLangRuntimeGlobals (jit: Js.Asm.Jit.JitCompiler) : unit =
     runQuoteLangInstaller jit "quotelang-core-install" (fun () -> Js.QuoteLang.BrowserCoreRuntime.coreGlobalsQuotation)
 
-let private webAssemblyRuntime =
-    lazy
-        let readScript name =
-            use stream = System.Reflection.Assembly.GetExecutingAssembly().GetManifestResourceStream(name)
-            use reader = new System.IO.StreamReader(stream)
-            reader.ReadToEnd()
-        "(" + readScript "Browser.WebAssemblyRuntime.js" + ")(" + readScript "Browser.WebAssemblyCore.js" + ");"
-
-let private installWebAssemblyRuntime () =
-    Js.Program.runPageScriptForEffects webAssemblyRuntime.Value
-
 let private installFetchQuoteLangRuntimeGlobals (jit: Js.Asm.Jit.JitCompiler) : unit =
     let compileAndRun name (quotation: unit -> Microsoft.FSharp.Quotations.Expr<Js.QuoteLang.JsHeap.Value>) =
         runQuoteLangInstaller jit name quotation
@@ -5050,7 +5039,6 @@ let installVmBrowserRuntime (region: Browser.SharedMemory.SharedRegion) =
     installFetchQuoteLangRuntimeGlobals jit
     installWebSocketQuoteLangRuntimeGlobals jit
     installWebRtcQuoteLangRuntimeGlobals jit
-    installWebAssemblyRuntime ()
     Js.Compile.Compile.dynamicImportFetcher <- Some fetchDocumentString
     Js.Compile.BaselineV4.invalidateAllICSlots()
 
@@ -5069,7 +5057,6 @@ let installModernDomCore
     registerRingEventBuiltins jit
     installCoreQuoteLangRuntimeGlobals jit
     installThinDomSurfaceWithRegisteredBuiltins root handles.Factory
-    installWebAssemblyRuntime ()
     Js.Compile.BaselineV4.invalidateAllICSlots()
 
 let installModernDomCoreForTest (root: Browser.MutableDom.DomNode) : PageJsBridge =
