@@ -1183,13 +1183,32 @@ let runReplay () =
         App.EngineVm.configureVm()
         for file, expected in
             [ "test_wasm_page.html", "WASM PASS"; "test_wasm_memory.html", "WASM MEMORY PASS"
-              "test_wasm_control.html", "WASM CONTROL PASS"; "test_wasm_state.html", "WASM STATE PASS" ] do
+              "test_wasm_control.html", "WASM CONTROL PASS"; "test_wasm_state.html", "WASM STATE PASS"
+              "test_wasm_table.html", "WASM TABLE PASS"; "test_wasm_i64.html", "WASM I64 PASS"
+              "test_wasm_float.html", "WASM FLOAT PASS" ] do
             let html = System.IO.File.ReadAllText(System.IO.Path.Combine(AppContext.BaseDirectory, "test-pages", file))
             let doc = openReplay ("https://replay.invalid/" + file) html (App.EngineVmInputs.ReplayInputs(0L, []))
             try
                 doc.Pump()
                 check file expected (frame doc).Title
             finally doc.Dispose()
+        let wasmUrl = "https://replay.invalid/add.wasm"
+        let wasmBytes = Convert.FromHexString("0061736d0100000001070160027f7f017f030201000707010361646400000a09010700200020016a0b")
+        let wasmResponse = { response wasmUrl "" with Bytes = wasmBytes; ContentType = Some "application/wasm" }
+        let fetchInputs = App.EngineVmInputs.ReplayInputs(0L, [])
+        let fetched = openReplay "https://replay.invalid/loader.html"
+                          """<!doctype html><title>waiting</title><script>
+                          fetch('/add.wasm').then(function(r){return r.arrayBuffer();})
+                            .then(function(b){return WebAssembly.instantiate(b);})
+                            .then(function(m){document.title='sum:'+m.instance.exports.add(19,23);})
+                            .catch(function(e){document.title=String(e);});
+                          </script>""" fetchInputs
+        try
+            let pending = pendingFetch fetchInputs wasmUrl
+            check "deliver recorded binary fetch" true (fetchInputs.TryComplete(pending.Id, Ok wasmResponse))
+            fetched.Pump()
+            check "Wasm consumes a recorded binary fetch" "sum:42" (frame fetched).Title
+        finally fetched.Dispose()
         let first = recordTrace()
         check "fresh-world replay is identical" first (recordTrace())
         printfn "PASS engine-vm replay: deterministic compiled driver"
