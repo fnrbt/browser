@@ -2434,12 +2434,12 @@ second execution engine. The page API uses the same native path for
 the validated subset. Do not reconnect the legacy raw-address host
 or bypass the shared compiler.
 
-The native execution gate now also consumes opaque validated
-modules: bounded straight-line i32 functions, locals, and acyclic
-direct calls. The validator rejects unhandled instructions and
-sections before HighLang lowering and bounds expanded call cost.
-An instance owns its executable mapping and call scratch space;
-neither an address nor an unchecked export index leaves that API.
+The checked path admits structured branches and loops, i32 arithmetic,
+private globals, active data and bounded direct and indirect calls.
+Validation precedes lowering and bounds expanded call cost; one fuel
+budget covers nested calls and loop iterations. The compiled module
+owns executable code shared across instances; each instance owns its
+mutable state. No native address or unchecked export index leaves the API.
 
 Page `WebAssembly.Module`, `Instance`, `validate`, `compile`,
 and `instantiate` call that path through a small marshaling facade.
@@ -2454,8 +2454,9 @@ of up to four pages. Native code checks the zero-extended wasm32
 address, unsigned offset and access width before loads and stores.
 An out-of-bounds access stops the whole Wasm call chain and the page
 receives `WebAssembly.RuntimeError`; the instance remains callable.
-Memory exports and growth, general control flow, tables and imports
-remain unavailable to page-supplied modules.
+Exported live memory and growth, JS table access and JS imports remain
+unavailable. See [the Wasm roadmap](WASM-ROADMAP.md) for fixture-level
+evidence and the remaining compiler, runtime and integration gates.
 
 The pinned jSquash AVIF module declares 256 initial memory pages
 (16 MiB), a 648-entry function table, and 374 data segments. Use it
