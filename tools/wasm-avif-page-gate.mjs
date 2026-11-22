@@ -60,7 +60,7 @@ try {
     const url='http://127.0.0.1:'+server.address().port+'/';
     const child = reference
         ? spawn(app,['--headless','--disable-gpu','--no-first-run','--user-data-dir='+out,'--dump-dom','--virtual-time-budget=15000',url],{stdio:'inherit'})
-        : spawn('dotnet',[app,'--browse',url,'--out',out,'--wait','5'],{stdio:'inherit'});
+        : spawn('dotnet',[app,'--browse',url,'--out',out,'--wait','5000'],{stdio:'inherit'});
     const code=await new Promise((ok,fail)=>{child.once('error',fail);child.once('close',ok);});
     assert.equal(code,0,'Browser process failed');
     assert.ok(matched,'Browser did not return the matching RGBA pixels');
