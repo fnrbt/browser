@@ -6,6 +6,8 @@
     var create = Object.create, define = Object.defineProperty, preventExtensions = Object.preventExtensions;
     var fromCharCode = String.fromCharCode, ErrorObject = Error, setPrototype = Object.setPrototypeOf;
     var NativePromise = Promise;
+    var toBig = BigInt, asUint = BigInt.asUintN, asInt = BigInt.asIntN, toNumber = Number;
+    var shift16 = toBig(16), laneMask = toBig(65535);
     var NativeArrayBuffer = ArrayBuffer, bufferPrototype = ArrayBuffer.prototype;
     var NativeDataView = DataView;
     var writeFloat64 = NativeDataView.prototype.setFloat64;
@@ -215,11 +217,20 @@
     }
 
     function makeExport(handle, index, signature, state, packet) {
-        var arity = (signature >>> 2) & 31, f64Mask = signature >>> 7;
+        var arity = (signature >>> 2) & 31, f64Mask = (signature >>> 7) & 65535;
+        var i64Mask = signature & (1 << 23) ? command(12, handle, ~index) : 0;
         var scratch = f64Mask ? floatView() : undefined;
         return function () {
             var encoded = fromCharCode(handle, index);
             for (var i = 0; i < arity; i++) {
+                if ((i64Mask & (1 << i)) !== 0) {
+                    var bits = asUint(64, arguments[i]);
+                    for (var j = 0; j < 4; j++) {
+                        encoded += fromCharCode(toNumber(bits & laneMask));
+                        bits = bits >> shift16;
+                    }
+                    continue;
+                }
                 var number = +arguments[i];
                 if ((f64Mask & (1 << i)) !== 0) {
                     apply(writeFloat64, scratch, [0, number, true]);
@@ -249,7 +260,13 @@
             if (low === -10) throw new RuntimeError('WebAssembly invalid conversion to integer');
             if (low === -11) throw new RuntimeError('WebAssembly call depth exceeded');
             if (low < 0) throw new RuntimeError('WebAssembly export failed');
-            if ((signature & 3) === 1) return (command(6, 0, 0) << 16) | low;
+            if ((signature & 3) === 1) return (command(6, 1, 0) << 16) | low;
+            if ((signature & 3) === 3) {
+                var result = toBig(command(6, 3, 0));
+                result = (result << shift16) | toBig(command(6, 2, 0));
+                result = (result << shift16) | toBig(command(6, 1, 0));
+                return asInt(64, (result << shift16) | toBig(low));
+            }
         };
     }
     function Instance(module, imports) {

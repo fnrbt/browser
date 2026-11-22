@@ -12,6 +12,24 @@
         var f = new WebAssembly.Instance(new WebAssembly.Module(bytes)).exports.f;
         var values = [f(0), f(7), f(-1), f(-2147483648)].join(',');
         if (values !== '0,7,-1,-2147483648') throw new Error(values);
+        // Named (i32,f64,i64)->i64 and table-only (i64)->i64.
+        var wideBytes = new Uint8Array([0,97,115,109,1,0,0,0,
+            1,13,2,96,3,127,124,126,1,126,96,1,126,1,126,
+            3,3,2,0,1,4,4,1,112,0,2,
+            7,9,2,1,102,0,0,1,116,1,0,
+            9,8,1,0,65,0,11,2,0,1,
+            10,11,2,4,0,32,2,11,4,0,32,0,11]);
+        var e = new WebAssembly.Instance(new WebAssembly.Module(wideBytes)).exports;
+        var tableFn = e.t.get(1);
+        if (e.t.get(0) !== e.f || tableFn !== e.t.get(1)) throw new Error('identity');
+        var exact = BigInt('81985529216486895');
+        var returned = e.f(7, 0.25, exact);
+        if (typeof returned !== 'bigint' || returned !== exact) throw new Error('named i64');
+        if (tableFn('9223372036854775808') !== BigInt('-9223372036854775808') ||
+            tableFn(BigInt('18446744073709551617')) !== BigInt(1)) throw new Error('signed/wrapped i64');
+        var rejected = false;
+        try { tableFn(1); } catch (err) { rejected = err instanceof TypeError; }
+        if (!rejected) throw new Error('accepted Number for i64');
         message = 'WASM I64 PASS';
     } catch (error) { message = 'WASM I64 FAIL: ' + error; }
     document.title = message;

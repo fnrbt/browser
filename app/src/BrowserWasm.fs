@@ -33,7 +33,7 @@ type Realm(serial: int) =
     let import index args = dispatchImport index args
     let mutable sourceBudget = 2 * MaxModuleBytes
     let mutable compilationInputBudget = 262144
-    let mutable highResult = 0
+    let mutable lastResult = 0L
     let mutable disposed = false
 
     // One int32 per Wasm byte in a JS raw array; a zero-length small array
@@ -204,7 +204,7 @@ type Realm(serial: int) =
             let fn = int arguments.[1]
             let struct (instance, hasImports) = instances.[id - 1]
             let signature = instance.CallableSignature fn
-            let mask = signature.F64ParameterMask
+            let mask = signature.F64ParameterMask ||| signature.I64ParameterMask
             let wide = System.Numerics.BitOperations.PopCount(uint32 mask)
             if arguments.Length <> 2 + 2 * (signature.Arity + wide) then
                 invalidArg (nameof arguments) "Incorrect Wasm invocation packet length"
@@ -228,8 +228,8 @@ type Realm(serial: int) =
                 | Direct(ValueSome(struct (words, length))) when not hasImports -> instance.Invoke(fn, argv, words, length)
                 | Direct ValueNone when not hasImports -> instance.Invoke(fn, argv)
                 | _ -> invalidOp "Incorrect Wasm invocation state"
-            highResult <- int (uint32 result >>> 16)
-            int (result &&& 65535)
+            lastResult <- result
+            int (result &&& 65535L)
 
     member this.Invoke(id: int, arguments: string, backing: struct (nativeint * int) voption) =
         this.InvokeCore(id, arguments, Direct backing)
@@ -237,7 +237,7 @@ type Realm(serial: int) =
     member internal this.InvokeImported(id, arguments, refresh, dispatch) =
         this.InvokeCore(id, arguments, Importing(refresh, dispatch))
 
-    member _.HighResult = highResult
+    member _.ResultLane lane = int ((lastResult >>> (16 * lane)) &&& 65535L)
 
     interface IDisposable with
         member _.Dispose() =
@@ -553,7 +553,7 @@ let private command entry (op: int64) (a: int64) (b: int64) : int64 =
                     if realm.HasImports id then int64 (invokeImported realm entry id text a)
                     else int64 (realm.Invoke(id, text, borrowedBacking realm.Serial id a))
                 | _ -> -1L
-            | 6 -> int64 realm.HighResult
+            | 6 -> int64 (realm.ResultLane(smi a))
             | 7 -> int64 (realm.ReserveInstanceMemory(smi a))
             | 8 -> int64 (realm.ReserveGrowth(smi a, smi b))
             | 9 -> int64 (replaceBacking realm (int32 a) (int32 b))
@@ -561,9 +561,14 @@ let private command entry (op: int64) (a: int64) (b: int64) : int64 =
             // Reserve zero for a null slot so a rejected command (-1) never looks like null.
             | 11 -> int64 ((realm.BorrowedInstance(smi a)).TableFunction(smi b) + 1)
             | 12 ->
-                let signature = (realm.BorrowedInstance(smi a)).CallableSignature(smi b)
-                // Result kind in bits 0..1, arity in 2..6, f64 parameter mask in 7..22.
-                int64 ((signature.F64ParameterMask <<< 7) ||| (signature.Arity <<< 2) ||| (if signature.ReturnsI32 then 1 else 0))
+                let index = smi b
+                let signature = (realm.BorrowedInstance(smi a)).CallableSignature(if index < 0 then ~~~index else index)
+                if index < 0 then int64 signature.I64ParameterMask
+                else
+                    let result = if signature.Result = ValueSome WasmEngine.Ast.I64 then 3 elif signature.ReturnsI32 then 1 else 0
+                    // Bit 23 distinguishes wide signatures from every supported import.
+                    let wide = if signature.I64ParameterMask <> 0 then 1 <<< 23 else 0
+                    int64 (wide ||| (signature.F64ParameterMask <<< 7) ||| (signature.Arity <<< 2) ||| result)
             | 13 -> int64 (realm.ImportCount(smi a))
             | 14 -> int64 (realm.ImportField(smi a, smi b))
             | 15 -> realm.EndMemoryReservation(); 0L
