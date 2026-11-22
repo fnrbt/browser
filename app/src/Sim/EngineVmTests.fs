@@ -1487,7 +1487,91 @@ let runWorkerTests () =
     let start html =
         App.EngineDocumentSession.Session.StartAsync("https://example.invalid/worker", html, 400.0, 300.0, 1.0)
         |> awaitResult
+    let stylesheetSiblings () =
+        use listener = new System.Net.Sockets.TcpListener(System.Net.IPAddress.Loopback, 0)
+        listener.Start()
+        let port = (listener.LocalEndpoint :?> System.Net.IPEndPoint).Port
+        use stop = new System.Threading.CancellationTokenSource()
+        let signal () = System.Threading.Tasks.TaskCompletionSource<unit>(System.Threading.Tasks.TaskCreationOptions.RunContinuationsAsynchronously)
+        let arrivedA, arrivedB, releaseA, releaseB, sentB = signal(), signal(), signal(), signal(), signal()
+        let serve (client: System.Net.Sockets.TcpClient) = task {
+            use client = client
+            use stream = client.GetStream()
+            use reader = new System.IO.StreamReader(stream, System.Text.Encoding.ASCII, false, 1024, true)
+            let! request = reader.ReadLineAsync(stop.Token)
+            let mutable line = "header"
+            while line <> "" do
+                let! next = reader.ReadLineAsync(stop.Token)
+                if isNull next then failwithf "Stylesheet request EOF: %A" request
+                line <- next
+            let arrived, release, css, sent =
+                match request with
+                | "GET /a.css HTTP/1.1" ->
+                    arrivedA, releaseA, "#a { width: 31px; height: 10px; background: #112233 } #winner { width: 41px; height: 10px; background: #445566 }", None
+                | "GET /b.css HTTP/1.1" ->
+                    arrivedB, releaseB, "#b { width: 32px; height: 10px; background: #778899 } #winner { width: 42px; height: 10px; background: #aabbcc }", Some sentB
+                | _ -> failwithf "Unexpected stylesheet request: %A" request
+            if not (arrived.TrySetResult(())) then failwithf "Duplicate stylesheet request: %s" request
+            let body = System.Text.Encoding.UTF8.GetBytes css
+            let headers = System.Text.Encoding.ASCII.GetBytes(
+                sprintf "HTTP/1.1 200 OK\r\nContent-Type: text/css\r\nContent-Length: %d\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n" body.Length)
+            do! stream.WriteAsync(headers.AsMemory(), stop.Token)
+            do! stream.FlushAsync(stop.Token)
+            do! release.Task.WaitAsync(stop.Token)
+            do! stream.WriteAsync(body.AsMemory(), stop.Token)
+            do! stream.FlushAsync(stop.Token)
+            sent |> Option.iter (fun s -> s.TrySetResult(()) |> ignore)
+        }
+        let server = task {
+            let! a = listener.AcceptTcpClientAsync(stop.Token)
+            let first = serve a
+            let! b = listener.AcceptTcpClientAsync(stop.Token)
+            let second = serve b
+            do! System.Threading.Tasks.Task.WhenAll([| first :> System.Threading.Tasks.Task; second :> System.Threading.Tasks.Task |])
+        }
+        let html = """<!doctype html><html><head><title>before</title><link rel="stylesheet" href="/a.css"><link rel="stylesheet" href="/a.css"><link rel="stylesheet" href="/b.css"></head>
+            <body><div id="a"></div><div id="b"></div><div id="winner"></div><script>
+            document.title = document.getElementById('a').getBoundingClientRect().width + '|' +
+                document.getElementById('b').getBoundingClientRect().width + '|' +
+                document.getElementById('winner').getBoundingClientRect().width;
+            </script></body></html>"""
+        let opening = App.EngineDocumentSession.Session.StartAsync(
+                          sprintf "http://127.0.0.1:%d/page" port, html, 400.0, 300.0, 1.0)
+        let mutable owned = false
+        let waitFor name (work: System.Threading.Tasks.Task) =
+            try awaitTask work
+            with ex ->
+                failwithf "%s: %s (A arrived=%b, B arrived=%b, B sent=%b, server=%A, opening=%A)"
+                    name ex.Message arrivedA.Task.IsCompleted arrivedB.Task.IsCompleted sentB.Task.IsCompleted server.Status opening.Status
+        try
+            waitFor "stylesheet A request deadline" arrivedA.Task
+            waitFor "stylesheet B request deadline while both bodies held" arrivedB.Task
+            releaseB.TrySetResult(()) |> ignore
+            waitFor "stylesheet B body deadline" sentB.Task
+            releaseA.TrySetResult(()) |> ignore
+            use session = awaitResult opening
+            owned <- true
+            let initial = frame session
+            check "blocking script sees both stylesheets and later cascade winner" "31|32|42" initial.Title
+            let hasColor r g b =
+                initial.Ops |> List.exists (function
+                    | Browser.DrawOp.SetFillColor c -> c.R = r && c.G = g && c.B = b
+                    | _ -> false)
+            check "first frame contains stylesheet A marker" true (hasColor 17uy 34uy 51uy)
+            check "first frame contains stylesheet B marker" true (hasColor 119uy 136uy 153uy)
+            check "first frame contains later cascade winner" true (hasColor 170uy 187uy 204uy)
+            waitFor "stylesheet server completion" server
+            session.CloseAsync() |> awaitTask
+        finally
+            stop.Cancel()
+            listener.Stop()
+            if not owned then
+                opening.ContinueWith(fun (work: System.Threading.Tasks.Task<App.EngineDocumentSession.Session>) ->
+                    if work.Status = System.Threading.Tasks.TaskStatus.RanToCompletion then
+                        (work.Result :> System.IDisposable).Dispose()) |> ignore
+            try awaitTask server with _ -> ()
     try
+        stylesheetSiblings ()
         use first =
             App.EngineDocumentSession.Session.StartAsync(
                 "https://example.invalid/worker", source, 400.0, 300.0, 1.0, inputs = clock)

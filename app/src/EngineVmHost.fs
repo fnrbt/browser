@@ -30,6 +30,10 @@ type Session(mediaServices: App.DocumentMediaServices.Session,
     let scriptFetches = Collections.Concurrent.ConcurrentDictionary<string, Threading.Tasks.Task<byte[] * string>>(StringComparer.Ordinal)
     let replayScriptFetches = Collections.Concurrent.ConcurrentDictionary<string, Threading.Tasks.Task<App.EngineVmInputs.ResourceResponse>>(StringComparer.Ordinal)
     let replayImages = Dictionary<string, Result<Framebuffer, string>>(StringComparer.Ordinal)
+    // Keep one small, fully runnable wave; retaining more completed bodies or queuing
+    // blocked tasks could deadlock when a fetched sheet imports a later sibling.
+    let stylesheetSlots =
+        Collections.Concurrent.ConcurrentDictionary<string, Threading.Tasks.Task<Result<ArraySegment<byte> list * string, string>>>(StringComparer.Ordinal)
     let media = Dictionary<int, MediaResource>()
     let mutable disposed = false
     let cancellationToken = defaultArg cancellationToken Threading.CancellationToken.None
@@ -54,6 +58,36 @@ type Session(mediaServices: App.DocumentMediaServices.Session,
     member _.MaxResourceFetches = maxResourceFetches
     member _.MediaServices = mediaServices
     member _.ReplayScriptFetches = replayScriptFetches
+    member _.PrefetchStylesheets(urls: string list) =
+        if urls.Length < 2 || urls.Length > min 8 maxResourceFetches then
+            failwith "Invalid stylesheet prefetch count"
+        let distinct = HashSet<string>(StringComparer.Ordinal)
+        for url in urls do
+            if not (distinct.Add url) then failwith "Duplicate stylesheet prefetch URL"
+        let newCount = urls |> List.sumBy (fun url -> if stylesheetSlots.ContainsKey url then 0 else 1)
+        if stylesheetSlots.Count + newCount > min 8 maxResourceFetches then
+            failwith "Native stylesheet resource registration limit exceeded"
+        for url in urls do
+            stylesheetSlots.GetOrAdd(url, Func<_, _>(fun url ->
+                Threading.Tasks.Task.Run<Result<ArraySegment<byte> list * string, string>>(fun () ->
+                    try
+                        let segments, effectiveUrl =
+                            match inputs with
+                            | Some replay ->
+                                let result = replay.ReadResource url
+                                [ ArraySegment<byte>(result.Bytes) ], result.EffectiveUrl
+                            | None ->
+                                let segments, _, effectiveUrl =
+                                    Browser.NetworkService.fetchByteSegmentsWithEffectiveUrl url cancellationToken
+                                segments, effectiveUrl
+                        let length = segments |> List.sumBy (fun segment -> int64 segment.Count)
+                        if length > maxResourceBytes then Error "Native resource exceeds 16 MiB"
+                        else Ok (segments, effectiveUrl)
+                    with ex -> Error ex.Message))) |> ignore
+    member _.TakePrefetchedStylesheet(url: string) =
+        let mutable pending = Unchecked.defaultof<Threading.Tasks.Task<Result<ArraySegment<byte> list * string, string>>>
+        if stylesheetSlots.TryRemove(url, &pending) then Some (pending.GetAwaiter().GetResult())
+        else None
     member _.ReplayImages = replayImages
     member _.Media = media
     member _.GetMedia(id: int) =
@@ -71,6 +105,7 @@ type Session(mediaServices: App.DocumentMediaServices.Session,
             imageUrls.Clear()
             scriptFetches.Clear()
             replayScriptFetches.Clear()
+            stylesheetSlots.Clear()
             replayImages.Clear()
             for resource in media.Values do mediaServices.ReleaseDecoder resource.DecoderSession
             media.Clear()
@@ -146,18 +181,30 @@ let executeQuery (owner: Session) (bytes: byte[]) : QueryResponse =
         | 2 ->
             let url = Wire.readString reader
             let segments, effectiveUrl =
-                match owner.Inputs with
-                | Some inputs ->
-                    let response = inputs.ReadResource url
-                    [ ArraySegment<byte>(response.Bytes) ], response.EffectiveUrl
+                match owner.TakePrefetchedStylesheet url with
+                | Some (Ok fetched) -> fetched
+                | Some (Error error) -> failwith error
                 | None ->
-                    let segments, _, effectiveUrl = Browser.NetworkService.fetchByteSegmentsWithEffectiveUrl url owner.CancellationToken
-                    segments, effectiveUrl
+                    match owner.Inputs with
+                    | Some inputs ->
+                        let response = inputs.ReadResource url
+                        [ ArraySegment<byte>(response.Bytes) ], response.EffectiveUrl
+                    | None ->
+                        let segments, _, effectiveUrl = Browser.NetworkService.fetchByteSegmentsWithEffectiveUrl url owner.CancellationToken
+                        segments, effectiveUrl
             owner.ValidateResourceBytes(segments |> List.sumBy (fun segment -> int64 segment.Count))
             body <- Some segments
             writer.Byte 10
             Wire.writeInt writer 0
             Wire.writeString writer effectiveUrl
+        | 22 ->
+            let count = Wire.readInt reader
+            if count < 2 || count > min 8 owner.MaxResourceFetches || count > reader.Remaining() / 4 then
+                failwith "Invalid stylesheet prefetch count"
+            let urls = [ for _ in 1 .. count -> Wire.readString reader ]
+            if offset <> bytes.Length then failwith "Trailing VM query bytes"
+            owner.PrefetchStylesheets urls
+            success ()
         | 19 ->
             // A system font lookup (fontconfig): the face it picks, by handle (0 = none), and the
             // families of what it picks. The engine selects, measures and shapes (Browser.Fonts).

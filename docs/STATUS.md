@@ -333,10 +333,9 @@ wherever they differ. The collector measurement, FCS text throughput and the FCS
 
 ## Queue (known bugs and next work, roughly by priority)
 
-   - Worker open: 200 ms body holds added 195 ms for one stylesheet and 393 ms for two versus an unheld sheet
-     (paired medians). The second sibling request always started after the first body was released. See
-     `ENGINE-CONTINUATION-PLAN.md`, "Stylesheet critical path in the document worker". Image readiness is already
-     separate from layout invalidation; only the injected `"loading"` path renders while a stylesheet is pending.
+   - Discovered sibling stylesheet fetches now overlap in bounded groups. The first frame and parser-blocking
+     scripts still see sheets in source order. Imports remain on the existing dependency path. See
+     `ENGINE-CONTINUATION-PLAN.md`, "Stylesheet critical path in the document worker".
 0. Finish the branches in the handoff table above. After stress-2048: the heap-layout audit and unification
    (docs/HEAP-LAYOUTS.md, one layout per purpose), which also lifts the 65,534-element array limit the VM engine hits on
    docs.python.org. Engine-in-VM continues per docs/ARCHITECTURE-BOUNDARY.md (agreed: script-free pages first; cutover

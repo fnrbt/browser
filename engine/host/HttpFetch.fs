@@ -533,22 +533,25 @@ let private createHttpClient () =
     c.DefaultRequestHeaders.TryAddWithoutValidation("Accept-Language", "en-US,en;q=0.9") |> ignore
     c
 
+let private clientGate = obj()
 let mutable private currentClient : HttpClient option = None
 
 let private getHttpClient () =
-    match currentClient with
-    | Some c -> c
-    | None ->
-        let c = createHttpClient()
-        currentClient <- Some c
-        c
+    lock clientGate (fun () ->
+        match currentClient with
+        | Some c -> c
+        | None ->
+            let c = createHttpClient()
+            currentClient <- Some c
+            c)
 
 /// Called when proxy settings change — recreates HttpClient
 let resetHttpClient () =
-    match currentClient with
-    | Some c -> c.Dispose()
-    | None -> ()
-    currentClient <- None
+    lock clientGate (fun () ->
+        match currentClient with
+        | Some c -> c.Dispose()
+        | None -> ()
+        currentClient <- None)
 
 // =============================================================================
 // Cookie jar integration
@@ -556,7 +559,9 @@ let resetHttpClient () =
 
 /// Mutable cookie jar reference — set by BrowserApp during init.
 /// When set, outgoing requests get Cookie: headers, and Set-Cookie responses are stored.
-let mutable cookieJar : Storage.WebStorage.CookieJar option = None
+let private cookieJarGate = obj()
+let mutable private cookieJar : Storage.WebStorage.CookieJar option = None
+let setCookieJar jar = lock cookieJarGate (fun () -> cookieJar <- Some jar)
 
 /// Add Cookie header to a request from the jar
 let private addCookieHeader (request: HttpRequestMessage) (url: string) =
@@ -565,7 +570,7 @@ let private addCookieHeader (request: HttpRequestMessage) (url: string) =
     | referer ->
         if not (request.Headers.Contains("Referer")) then
             request.Headers.TryAddWithoutValidation("Referer", referer) |> ignore
-    match cookieJar with
+    match lock cookieJarGate (fun () -> cookieJar) with
     | None -> ()
     | Some jar ->
         let secure = url.StartsWith("https://", StringComparison.OrdinalIgnoreCase)
@@ -576,27 +581,29 @@ let private addCookieHeader (request: HttpRequestMessage) (url: string) =
 
 /// Process Set-Cookie headers from a response
 let private processSetCookieHeaders (response: HttpResponseMessage) (url: string) =
-    match cookieJar with
+    let uri = try Some (Uri(url)) with _ -> None
+    match uri with
     | None -> ()
-    | Some jar ->
-        let uri = try Some (Uri(url)) with _ -> None
-        match uri with
-        | None -> ()
-        | Some uri ->
-            let domain = uri.Host
-            let path = uri.AbsolutePath
-            let mutable updatedJar = jar
-            let mutable found = false
-            for header in response.Headers do
-                if header.Key.Equals("Set-Cookie", StringComparison.OrdinalIgnoreCase) then
-                    for value in header.Value do
-                        match Storage.WebStorage.parseSetCookie value domain path with
-                        | Some cookie ->
-                            updatedJar <- Storage.WebStorage.setCookie updatedJar cookie
-                            found <- true
-                        | None -> ()
-            if found then
-                cookieJar <- Some updatedJar
+    | Some uri ->
+        let domain = uri.Host
+        let path = uri.AbsolutePath
+        // Each response applies to the latest immutable jar; concurrent sibling fetches
+        // must not overwrite each other's Set-Cookie updates.
+        lock cookieJarGate (fun () ->
+            match cookieJar with
+            | None -> ()
+            | Some jar ->
+                let mutable updatedJar = jar
+                let mutable found = false
+                for header in response.Headers do
+                    if header.Key.Equals("Set-Cookie", StringComparison.OrdinalIgnoreCase) then
+                        for value in header.Value do
+                            match Storage.WebStorage.parseSetCookie value domain path with
+                            | Some cookie ->
+                                updatedJar <- Storage.WebStorage.setCookie updatedJar cookie
+                                found <- true
+                            | None -> ()
+                if found then cookieJar <- Some updatedJar)
 
 // =============================================================================
 // Content-type tracking for recently fetched URLs

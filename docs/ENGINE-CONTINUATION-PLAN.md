@@ -2179,3 +2179,41 @@ Do not change every query-2 consumer: static iframe stylesheet loading
 treats `"loading"` as failure, and deferred scripts do not have the classic
 parser-blocking script's pending-styles check. A general asynchronous change
 would need to address both before yielding an incomplete stylesheet.
+
+The implementation batches only uncached link URLs already discovered in
+one refresh. Query 22 starts up to eight fetches in the native session and
+acknowledges registration; query 2 consumes each result with the same
+single-resource body limit, effective URL and failure handling as before.
+Each wave is fully runnable, so an import can look up a prefetched sibling
+without waiting for a slot held by a different result. Large registration
+messages fall back to the ordinary fetch path. The VM still assembles
+the cascade and waits at the existing parser barrier; no incomplete sheet
+is exposed to scripts or the first frame. URL deduplication applies to
+requests, not rule occurrences.
+
+The worker regression holds both bodies until both requests arrive, serves
+the later sheet first, and repeats the first link without a second request.
+A following blocking script's geometry and the first frame both see the
+later cascade winner and both sheets' independent rules. The typed snapshot
+matched its .NET oracle; worker, lifecycle, replay and the 19-case network
+suite passed.
+
+Five alternating before/after pairs for each scenario, fresh workers and a
+200 ms body hold per delayed sheet. All 50 trials checked script geometry
+and first-frame colors. Before the change only the first request had arrived
+when the first body was released; afterwards all two or four had arrived
+in every trial.
+
+| Scenario | Paired change to open ack (ms) | Paired change to first styled frame (ms) |
+|---|---:|---:|
+| Inline CSS | +5 | +2 |
+| One unheld external sheet | +9 | +10 |
+| One held sheet | −15 | −18 |
+| Two held siblings | −275 | −280 |
+| Four held siblings | −636 | −635 |
+
+The single-sheet controls bypass batching; their small shifts are not evidence
+of a single-sheet speedup or regression. Measurements include cold worker
+startup and a blocking geometry read; compare paired deltas rather than the
+absolute timings in the earlier, script-free experiment. Raw samples:
+`/tmp/browser-css-integration.6wEajG/stylesheet-timing.log`.

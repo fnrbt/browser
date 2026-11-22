@@ -214,6 +214,17 @@ module private DocumentRuntime =
                         Ok (utf8 chain, effective)
                     finally Native.hostBufferRelease chain |> ignore
             | _ -> failwith "Unexpected fetch response")
+    /// Register a bounded group of CSS links without transferring their bodies. Query 2
+    /// consumes each result on the existing stylesheet processing path.
+    let prefetchSheets urls =
+        query (fun w ->
+            w.Byte 22
+            writeInt w (List.length urls)
+            for url in urls do writeString w url) (fun r ->
+            match r.Byte () with
+            | 9 -> ()
+            | 2 -> failwith (failure r)
+            | _ -> failwith "Unexpected stylesheet prefetch response")
 
     let fetchScript url =
         query (fun w -> w.Byte 15; writeString w url) (fun r ->
@@ -274,7 +285,8 @@ module private DocumentRuntime =
             | _ -> failwith "Unexpected font response")
 
     let host : VmDocument.Host =
-        { Resolve = resolve; Fetch = fetch; FetchScript = fetchScript; FontFace = fontFace }
+        { Resolve = resolve; Fetch = fetch; FetchSheets = prefetchSheets
+          FetchScript = fetchScript; FontFace = fontFace }
 
     /// The font catalog: the host's default face (the font of last resort).
     let fontCatalog () : int option =

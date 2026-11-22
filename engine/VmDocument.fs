@@ -8,6 +8,8 @@ open System.Collections.Generic
 type Host = {
     Resolve: string -> string -> string
     Fetch: string -> Result<string * string, string>
+    /// Start independent stylesheet link requests together; Fetch consumes each result once.
+    FetchSheets: string list -> unit
     FetchScript: string -> Result<(string * string) option, string>
     /// A web font's bytes and the host's handle for them (the host keeps them for raster).
     FontFace: string -> (int * byte[]) option
@@ -383,10 +385,47 @@ let private refreshResourcesCore (doc: Document) =
                 doc.PendingStyles <- true
                 pending
             | result -> result
+        // Only already-discovered, uncached sibling links are independent. Keep imports on the
+        // ordered parsing path: their URLs depend on the parent's effective response URL.
+        let mutable linkCount = 0
+        for _, _, isLink, _ in keys do
+            if isLink then linkCount <- linkCount + 1
+        let candidates = ResizeArray<string>()
+        let resolvedLinks =
+            if linkCount < 2 then None
+            else
+                let resolved = Dictionary<int, string>()
+                let missing = HashSet<string>()
+                for id, source, isLink, _ in keys do
+                    if isLink then
+                        let url = doc.Host.Resolve baseUrl source
+                        resolved.[id] <- url
+                        if not (doc.StyleSources.ContainsKey url) && missing.Add url then candidates.Add url
+                Some resolved
+        // Keep each group small enough that every prefetched body can complete even when an
+        // earlier sheet imports a later sibling. A batch too large for the broker's wire
+        // falls back to ordinary individual fetches, not a new stylesheet failure.
+        let mutable nextBatch = 0
+        let prefetchBatch () =
+            let last = min candidates.Count (nextBatch + 8)
+            let batch =
+                [ for i in nextBatch .. last - 1 do
+                    let url = candidates.[i]
+                    if not (doc.StyleSources.ContainsKey url) then yield url ]
+            nextBatch <- last
+            let requestBytes =
+                batch |> List.fold (fun size url -> size + 4L + int64 url.Length * 2L) 5L
+            if List.length batch >= 2 && requestBytes < 16L * 1024L * 1024L - 4096L then
+                doc.Host.FetchSheets batch
+        if candidates.Count >= 2 then prefetchBatch ()
         let sheet =
-            keys |> List.collect (fun (_, source, isLink, media) ->
+            keys |> List.collect (fun (id, source, isLink, media) ->
                 if isLink then
-                    let url = doc.Host.Resolve baseUrl source
+                    let url =
+                        match resolvedLinks with
+                        | Some resolved -> resolved.[id]
+                        | None -> doc.Host.Resolve baseUrl source
+                    if nextBatch < candidates.Count && candidates.[nextBatch] = url then prefetchBatch ()
                     match fetchSheet url with
                     | Ok (css, effective) -> parseSheetWith fetchSheet doc.Host effective [url] css |> wrap media
                     | Error _ -> []
