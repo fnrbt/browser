@@ -212,6 +212,98 @@
         check('interleaved calls', first(100, 1) === 99 && second(1, 100) === -99 &&
             first(2, 3) === -1 && second(3, 2) === 1);
 
+        // ---- Defined direct calls: descriptor dispatch --------------------
+        // Compact module-wide proof for the page path: forward private call
+        // with swapped arguments and an operand live across it, a private
+        // zero-result callee, a private zero-argument callee, a zero-argument
+        // export, two instances and a mutual-recursion depth boundary. The
+        // wide (17-parameter) and suffix-skip cases stay in the standalone
+        // suite; the page keeps to one module per family to respect the
+        // realm's module/instance caps (64 modules, 32 instances).
+        function callModule(types, typeIndices, bodies, exports) {
+            var typePayload = [types.length];
+            for (var t = 0; t < types.length; t++)
+                typePayload = typePayload.concat([0x60, types[t].p.length], types[t].p,
+                    [types[t].r.length], types[t].r);
+            var funcPayload = uleb(typeIndices.length);
+            for (var fn = 0; fn < typeIndices.length; fn++)
+                funcPayload = funcPayload.concat(uleb(typeIndices[fn]));
+            var exportPayload = [exports.length];
+            for (var e = 0; e < exports.length; e++)
+                exportPayload = exportPayload.concat(nameBytes(exports[e].name), [0x00],
+                    uleb(exports[e].index));
+            var codePayload = [bodies.length];
+            for (var b = 0; b < bodies.length; b++) {
+                var body = cat([0x00], bodies[b], [0x0b]); // no declared locals
+                codePayload = codePayload.concat(uleb(body.length), body);
+            }
+            return new Uint8Array(cat(
+                [0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00],
+                section(1, typePayload),
+                section(3, funcPayload),
+                section(7, exportPayload),
+                section(10, codePayload)));
+        }
+        var call = function (index) { return [0x10, index]; };
+        var tII_I = {p: [I32, I32], r: [I32]}, tV_I = {p: [], r: [I32]}, tII_V = {p: [I32, I32], r: []};
+
+        var forward = callModule(
+            [tII_I, tII_I, tV_I, tII_V],
+            [0, 1, 2, 3, 2],
+            [cat(lg(0), lg(1), sub,             // a-b stays live across the call
+                 lg(1), lg(0), call(1),         // forward private g(b,a)
+                 add,
+                 lg(1), lg(0), call(3),         // private zero-result callee
+                 call(2),                       // private zero-argument callee
+                 add),
+             cat(lg(0), c(100), mul, lg(1), sub), // g(x,y) = 100x - y
+             c(7), [], c(7)],
+            [{name: 'f', index: 0}, {name: 'zero', index: 4}]);
+        var forwardModule = new WebAssembly.Module(forward);
+        var forwardFirst = new WebAssembly.Instance(forwardModule);
+        var forwardSecond = new WebAssembly.Instance(forwardModule);
+        var forwardF = forwardFirst.exports.f, forwardG = forwardSecond.exports.f;
+        // f(19,7)=(19-7)+(700-19)+7=700; f(7,19)=-12+1893+7=1888.
+        check('forward private call order', forwardF(19, 7) === 700);
+        check('forward private call swapped', forwardG(7, 19) === 1888);
+        check('interleaved instances', forwardF(7, 19) === 1888 && forwardG(19, 7) === 700 &&
+            forwardF(19, 7) === 700);
+        check('zero-argument export', forwardFirst.exports.zero() === 7);
+        check('private callees are not exports',
+            Object.keys(forwardFirst.exports).sort().join(',') === 'f,zero');
+
+        function mutualBody(target) {
+            return cat(lg(0), [0x45], ifEmpty, lg(1), [0x0f], end,
+                lg(0), c(1), sub, lg(1), c(1), add, call(target));
+        }
+        var mutual = callModule([tII_I], [0, 0], [mutualBody(1), mutualBody(0)],
+            [{name: 'A', index: 0}]);
+        var mutualA = new WebAssembly.Instance(new WebAssembly.Module(mutual)).exports.A;
+        // Root depth 32; each call passes depth-1, so A(31,0) runs 32 bodies
+        // (depths 32..1) and A(32,0) needs a 33rd, which receives 0 and traps.
+        check('mutual recursion within depth budget', mutualA(31, 0) === 31);
+        var depthError = refused(function () { mutualA(32, 0); });
+        check('mutual recursion depth trap',
+            depthError instanceof WebAssembly.RuntimeError &&
+            depthError.message.indexOf('call depth') >= 0);
+        check('mutual recursion recovers', mutualA(1, 0) === 1 && mutualA(31, 0) === 31);
+
+        // The callee traps; the caller suffix is an infinite loop that would
+        // overwrite the reason with a fuel trap if it ran.
+        var trapModule = callModule([tII_I, tII_V, tII_I], [0, 1, 0],
+            [cat(lg(0), lg(1), call(1), loop(EMPTY), br(0), end, c(5)),
+             [0x00], // unreachable
+             cat(lg(0), lg(1), sub)],
+            [{name: 'f', index: 0}, {name: 'r', index: 2}]);
+        var trapInstance = new WebAssembly.Instance(new WebAssembly.Module(trapModule));
+        var trapError = refused(function () { trapInstance.exports.f(1, 2); });
+        check('callee trap keeps its reason',
+            trapError instanceof WebAssembly.RuntimeError &&
+            trapError.message.indexOf('unreachable') >= 0);
+        check('skipped suffix and instance recovery', trapInstance.exports.r(9, 4) === 5);
+        var again = refused(function () { trapInstance.exports.f(0, 0); });
+        check('second callee trap', again instanceof WebAssembly.RuntimeError);
+
         if (tier === 'baseline') {
             // Fail closed: the probe was rejected above and no module exists.
             check('baseline has no probe module', probeModule === undefined);
