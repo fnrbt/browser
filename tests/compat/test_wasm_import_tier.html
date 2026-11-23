@@ -1,0 +1,188 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>WASM IMPORT TIER pending</title>
+<output id="result">WASM IMPORT TIER pending</output>
+<script>
+// Dedicated browser witness for linked function imports under both forced
+// Wasm tiers. tools/wasm-tier-page-gate.mjs serves this page under default,
+// baseline and cps and requires the reported tier to match the requested one.
+//
+// The module is deliberately separate from the near-quota tier page. Its
+// function index space starts with two imports (h: (i32,i32)->i32 and
+// s: (i32)->void), so every later index is shifted by the import count. It
+// covers a direct import call, call_indirect through a fixed table whose slots
+// ARE the imports, exported imports (re-export), indexed non-commutative
+// arguments, and a defined body after the imports with a reachable loop.
+// JS callbacks reenter the same and a sibling instance, grow exported memory
+// while the outer call is live, throw one object identity, and spend the
+// shared depth/work/fuel chain.
+(function () {
+    'use strict';
+    var label = 'initialize';
+    function check(name, condition) {
+        label = name;
+        if (!condition) throw new Error(name);
+    }
+    function report(text) {
+        document.title = text;
+        document.getElementById('result').textContent = text;
+        console.log(text);
+        try { fetch('/result', {method: 'POST', body: text}); } catch (_) {}
+    }
+    function failed(error) { report('WASM IMPORT TIER FAIL: ' + label + ' (' + error + ')'); }
+    function refused(action) {
+        try { action(); return null; }
+        catch (error) { return error; }
+    }
+    function bytes(hex) {
+        var out = new Uint8Array(hex.length / 2);
+        for (var i = 0; i < out.length; i++) out[i] = parseInt(hex.substr(i * 2, 2), 16);
+        return out;
+    }
+
+    // The same i32.div_s probe as test_wasm_tier.html: valid in both tiers but
+    // outside the baseline instruction set, so rejection identifies baseline.
+    var probeHex = '0061736d0100000001070160027f7f017f030201000707010364697600000a09010700200020016d0b';
+    // Built and run under Node before embedding. Sections: types 0-3
+    // ((i32,i32)->i32, (i32)->(), (i32)->i32, ()->i32), imports e.h/e.s,
+    // one exported 1..2 page memory, one mutable i32 global, a two-slot table
+    // initialized to the imports, and twelve definitions:
+    //   f = h(a,b)+1                 direct import call
+    //   g = table[0](a,b)+2          indirect call to the imported function
+    //   v = s(a); a+7                direct void import, caller suffix
+    //   w = table[1](a); a+9         indirect void import, caller suffix
+    //   loopAfter = h(a,1) + 3a      defined body after both imports, loop
+    //   t = h(a,0); global=99        caller suffix after an import
+    //   grown = h(a,0); load 65536   load after callback-driven growth
+    //   rec, spin, tree, drain       nested shared-budget witnesses
+    //   read = global
+    var moduleHex =
+        '0061736d0100000001140460027f7f017f60017f0060017f017f6000017f020d02016501680000016501730001030d0c0000' +
+        '02020202020202020203040501700102020504010101020606017f0141000b075e1001660002016700030176000401770005' +
+        '096c6f6f7041667465720006017400070472656164000d01680000017300010567726f776e0008037265630009047370696e' +
+        '000a0474726565000b05647261696e000c0374626c0100016d02000908010041000b0200010ae6010c0b0020002001100041' +
+        '016a0b0e0020002001410011000041026a0b0b0020001001200041076a0b0e0020004101110100200041096a0b2d01027f20' +
+        '0021012000410110002102024003402001450d01200241036a2102200141016b21010c000b0b20020b0d0020004100100041' +
+        'e30024000b10002000410010001a418080042802000b1400200045044041000f0b200041016b410010000b18000240034020' +
+        '00450d01200041016b21000c000b0b20000b1a00200045044041010f0b200041016b100b200041016b100b6a0b1300200041' +
+        '0010001a024003400c010b0b41070b040023000b';
+
+    try {
+        var tier;
+        var probeError = refused(function () { new WebAssembly.Module(bytes(probeHex)); });
+        if (probeError === null) tier = 'cps';
+        else {
+            check('probe fails closed as CompileError', probeError instanceof WebAssembly.CompileError);
+            tier = 'baseline';
+        }
+
+        var module = new WebAssembly.Module(bytes(moduleHex));
+        var exp, other, mode = '', side = 0, thrown = {};
+        var sharedFuel = false, sharedWork = false;
+        function h(a, b) {
+            if (mode === 'nested' && a === 7) return exp.f(3, 4) + other.f(5, 6);
+            if (mode === 'grow' && a === 7) {
+                var old = exp.m.buffer;
+                check('growth during callback returns the old count', exp.m.grow(1) === 1);
+                check('growth detaches the old view', old.byteLength === 0);
+                check('growth publishes two pages', exp.m.buffer.byteLength === 131072);
+                new Uint8Array(exp.m.buffer)[65536] = 37;
+                return 5;
+            }
+            if (mode === 'throw' && a === 123456) throw thrown;
+            if (mode === 'depth') return exp.rec(a);
+            if (mode === 'fuel') {
+                // A fresh root permits spin(99999). Inside this inherited chain
+                // it must trap; the near-empty remainder must trap spin(1000).
+                sharedFuel = refused(function () { other.spin(100000); }) !== null &&
+                    refused(function () { other.spin(1000); }) !== null;
+                return 5;
+            }
+            if (mode === 'work') {
+                // tree(13) needs more work than a root budget; after it drains
+                // the shared counter, tree(8) (511 units at a fresh root) traps.
+                sharedWork = refused(function () { other.tree(13); }) !== null &&
+                    refused(function () { other.tree(8); }) !== null;
+                return 5;
+            }
+            return a * 10 - b;
+        }
+        function s(a) { side = a; }
+        exp = new WebAssembly.Instance(module, {e: {h: h, s: s}}).exports;
+        other = new WebAssembly.Instance(module, {e: {h: function (a, b) { return a * 10 - b; }, s: function () { }}}).exports;
+
+        // Direct and indirect import calls: both argument orders are observable.
+        check('direct import order', exp.f(19, 7) === 184 && exp.f(7, 19) === 52);
+        check('table slots are the imports', exp.tbl.length === 2 &&
+            exp.tbl.get(0) === exp.h && exp.tbl.get(1) === exp.s);
+        check('indirect import order', exp.g(19, 7) === 185 && exp.g(7, 19) === 53);
+        check('table call sees the import', exp.tbl.get(0)(19, 7) === 183);
+        // Exported imports are callable through the same index space.
+        check('re-exported i32 import', exp.h(19, 7) === 183);
+        side = 0;
+        exp.s(17);
+        check('re-exported void import', side === 17);
+        exp.tbl.get(1)(23);
+        check('table void import', side === 23);
+        // Void imports followed by the caller's own suffix.
+        check('direct void suffix', exp.v(41) === 48 && side === 41);
+        check('indirect void suffix', exp.w(41) === 50 && side === 41);
+        // Defined body after both imports with a reachable loop.
+        check('loop after imports', exp.loopAfter(3) === 38 &&
+            exp.loopAfter(0) === -1 && exp.loopAfter(5) === 64);
+
+        // Same- and cross-instance reentry while the outer call is live.
+        mode = 'nested';
+        check('same and sibling reentry', exp.f(7, 8) === 73);
+        mode = '';
+        // Exported memory grows inside the callback; the outer native load
+        // must observe the newly allocated page after returning.
+        mode = 'grow';
+        check('outer reads the page allocated during its import', exp.grown(7) === 37);
+        mode = '';
+        // Thrown JS value identity; the caller's suffix is skipped; recovery.
+        check('global starts zero', exp.read() === 0);
+        mode = 'throw';
+        var caught = refused(function () { exp.t(123456); });
+        check('thrown JS object identity', caught === thrown);
+        check('caller suffix skipped after throw', exp.read() === 0);
+        mode = '';
+        check('recovery after thrown import', exp.t(4) === 40 && exp.read() === 99);
+
+        // Shared chain counters. Each callback spends a sibling instance's
+        // budget; a following cheap call in the same chain must therefore trap,
+        // and a fresh root call must succeed.
+        mode = 'depth';
+        var depthError = refused(function () { exp.rec(100); });
+        check('shared depth across instances', depthError instanceof WebAssembly.RuntimeError &&
+            String(depthError.message).toLowerCase().indexOf('depth') >= 0);
+        mode = 'depth';
+        check('fresh depth after the chain', exp.rec(10) === 0);
+        mode = '';
+        mode = 'fuel';
+        refused(function () { exp.drain(1); }); // the outer call may trap at its epilogue
+        mode = '';
+        check('shared fuel across instances', sharedFuel === true);
+        check('fresh fuel after the chain', exp.spin(1) === 0);
+        mode = 'work';
+        refused(function () { exp.drain(1); });
+        mode = '';
+        check('shared work across instances', sharedWork === true);
+        check('fresh work after the chain', exp.tree(8) === 256);
+
+        // Typed boundary failures remain LinkError on both tiers, independent
+        // of the emitter: non-callable, missing, and a Wasm signature mismatch.
+        check('non-callable import', refused(function () {
+            new WebAssembly.Instance(module, {e: {h: 1, s: s}});
+        }) instanceof WebAssembly.LinkError);
+        check('missing import', refused(function () {
+            new WebAssembly.Instance(module, {e: {h: h}});
+        }) instanceof WebAssembly.LinkError);
+        check('mismatched Wasm import signature', refused(function () {
+            new WebAssembly.Instance(module, {e: {h: exp.s, s: exp.s}});
+        }) instanceof WebAssembly.LinkError);
+
+        report('WASM IMPORT TIER PASS ' + tier);
+    } catch (error) { failed(error); }
+})();
+</script>

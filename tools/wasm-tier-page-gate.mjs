@@ -30,7 +30,16 @@ const tiers = [
     { name: 'baseline', env: { WASM_TIER: 'baseline' }, expected: 'baseline' },
     { name: 'cps', env: { WASM_TIER: 'cps' }, expected: 'cps' },
 ];
-const fixture = await readFile(join(here, '..', 'tests', 'compat', 'test_wasm_tier.html'));
+// Each fixture reports the tier it inferred; the gate compares that to the
+// tier it requested. The import fixture is separate so neither page grows past
+// the module/instance quotas of the near-limit tier page.
+const fixtures = [
+    { name: 'tier', file: 'test_wasm_tier.html', prefix: 'WASM TIER PASS ' },
+    { name: 'imports', file: 'test_wasm_import_tier.html', prefix: 'WASM IMPORT TIER PASS ' },
+];
+for (const fixture of fixtures) {
+    fixture.source = await readFile(join(here, '..', 'tests', 'compat', fixture.file));
+}
 const out = await mkdtemp(join(tmpdir(), 'wasm-tier-page-'));
 
 if (installers.includes('typed-vm')) {
@@ -43,12 +52,12 @@ if (installers.includes('typed-vm')) {
     }
 }
 
-function runPage(installer, tier) {
+function runPage(fixture, installer, tier) {
     return new Promise((ok, fail) => {
         let reported = null;
         const server = createServer((req, res) => {
             if (req.method === 'GET' && (req.url === '/' || req.url === '/index.html')) {
-                res.writeHead(200, { 'Content-Type': 'text/html' }).end(fixture);
+                res.writeHead(200, { 'Content-Type': 'text/html' }).end(fixture.source);
             } else if (req.method === 'POST' && req.url === '/result') {
                 const chunks = [];
                 let size = 0;
@@ -89,7 +98,7 @@ function runPage(installer, tier) {
             child.stderr.on('data', chunk => { stderr += chunk; if (stderr.length > 65536) stderr = stderr.slice(-65536); });
             child.once('error', error => finish(error));
             child.once('close', code => {
-                const expected = 'WASM TIER PASS ' + tier.expected;
+                const expected = fixture.prefix + tier.expected;
                 if (code !== 0) return finish(new Error(installer + '/' + tier.name + ' browser exited ' + code + '\n' + stderr));
                 if (reported !== expected) {
                     return finish(new Error(installer + '/' + tier.name + ' page reported ' + JSON.stringify(reported)
@@ -110,7 +119,7 @@ function runPage(installer, tier) {
                         }
                     }
                 }
-                console.log('PASS wasm tier page ' + installer + ' ' + tier.name);
+                console.log('PASS wasm tier page ' + fixture.name + ' ' + installer + ' ' + tier.name);
                 finish(null);
             });
         });
@@ -119,7 +128,9 @@ function runPage(installer, tier) {
 
 try {
     for (const installer of installers) {
-        for (const tier of tiers) await runPage(installer, tier);
+        for (const tier of tiers) {
+            for (const fixture of fixtures) await runPage(fixture, installer, tier);
+        }
     }
     console.log('PASS wasm tier page gate (' + installers.join(',') + ')');
 } finally {
