@@ -386,8 +386,8 @@
 
         // ---- Exported linear memory: JS views, widths, checked bounds ----
         var tVoid = {p: [I32, I32], r: []}, tI = {p: [I32], r: [I32]};
-        var memoryBytes = stateModule([tVoid, tI],
-            [0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1],
+        var memoryBytes = stateModule([tVoid, tI, tGet],
+            [0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 2],
             [cat(lg(0), lg(1), memOp(0x3a)),               // st8
              cat(lg(0), lg(1), memOp(0x3b)),               // st16
              cat(lg(0), lg(1), memOp(0x36)),               // st32
@@ -398,13 +398,15 @@
              cat(lg(0), memOp(0x28)),                      // ld32
              cat(lg(0), memOp(0x28, 0xFFFFFFFF)),          // far offset
              cat(lg(0), memOp(0x28)),                      // private callee
-             cat(lg(0), call(9), drop, c(0), c(99), memOp(0x36), c(0), memOp(0x28))],
+             cat(lg(0), call(9), drop, c(0), c(99), memOp(0x36), c(0), memOp(0x28)),
+             cat([0x3f, 0x00])],                           // memory.size
             {memory: {min: 1, max: 2},
              exports: [{name: 'm', index: 0, kind: 2}, {name: 'n', index: 0, kind: 2},
                  {name: 'st8', index: 0}, {name: 'st16', index: 1}, {name: 'st32', index: 2},
                  {name: 'ld8s', index: 3}, {name: 'ld8u', index: 4},
                  {name: 'ld16s', index: 5}, {name: 'ld16u', index: 6},
-                 {name: 'ld32', index: 7}, {name: 'far', index: 8}, {name: 'caller', index: 10}]});
+                 {name: 'ld32', index: 7}, {name: 'far', index: 8}, {name: 'caller', index: 10},
+                 {name: 'size', index: 11}]});
         var memoryModule = new WebAssembly.Module(memoryBytes);
         var mx = new WebAssembly.Instance(memoryModule).exports;
         var mem = mx.m, view = new Uint8Array(mem.buffer), data = new DataView(mem.buffer);
@@ -415,6 +417,7 @@
             memoryKinds[0].kind === 'memory' && memoryKinds[1].kind === 'memory' &&
             memoryKinds[2].kind === 'function' && memoryKinds[2].name === 'st8');
         check('memory: exported memory starts zeroed', mx.ld32(0) === 0 && mx.ld32(100) === 0);
+        check('memory: memory.size reports the initial exported page count', mx.size() === 1);
         mx.st32(0, 0x11223344);
         check('memory: native store is visible to JS',
             mx.ld32(0) === 0x11223344 && view[0] === 0x44 && view[3] === 0x11 &&
@@ -483,6 +486,7 @@
         var grownView = new Uint8Array(mem.buffer);
         check('memory: growth preserves bytes and exposes the new page',
             grownView.byteLength === 131072 && grownView[5] === 0x2a && mx.ld32(131068) === 0);
+        check('memory: memory.size tracks the JS-grown page count', mx.size() === 2);
         mx.st32(131068, 0x55aa55aa);
         check('memory: native access uses the grown bounds',
             mx.ld32(131068) === 0x55aa55aa && grownView[131068] === 0xaa);
@@ -495,20 +499,41 @@
             mem.buffer === kept && kept.byteLength === 131072);
         mx.st32(0, 5);
         check('memory: instance recovers after the failed growth', mx.ld32(0) === 5);
+        check('memory: memory.size unchanged after a refused JS grow', mx.size() === 2);
 
         // ---- Private memory: no JS view, independent instances ----
-        var privateBytes = stateModule([tI, tVoid, tGet], [0, 1, 2],
-            [cat(lg(0), memOp(0x28)),
-             cat(lg(0), lg(1), memOp(0x36)),
-             c(7)],
-            {memory: {min: 1, max: 1},
-             exports: [{name: 'ld32', index: 0}, {name: 'st32', index: 1},
-                 {name: 'seven', index: 2}]});
+        // The same instances also carry memory.size and memory.grow. This
+        // module declares no maximum, so the validator's private page policy
+        // (4 pages) must cap growth; the spec's 65536-page maximum is never
+        // reserved. Growth functions are 4..7 (`size` is 3).
+        var tII = {p: [I32, I32], r: [I32]};
+        var memSize = [0x3f, 0x00], memGrow = [0x40, 0x00];
+        function growthTail() { return cat(memSize, c(65536), mul, c(4), sub); }
+        var privateTypes = [tI, tVoid, tGet, tII];
+        var privateBodies = [
+            cat(lg(0), memOp(0x28)),                       // ld32
+            cat(lg(0), lg(1), memOp(0x36)),                // st32
+            c(7),                                          // seven
+            cat(memSize),                                  // size
+            cat(lg(0), memGrow),                           // grow
+            cat(lg(0), memGrow, drop, growthTail(), memOp(0x28)),      // growPeek
+            cat(lg(0), memGrow, drop, growthTail(), lg(1), memOp(0x36),
+                growthTail(), memOp(0x28)),                // growStore
+            cat(lg(0), memGrow, drop, memSize, c(65536), mul, memOp(0x28))]; // growOob
+        var privateExports = [
+            {name: 'ld32', index: 0}, {name: 'st32', index: 1},
+            {name: 'seven', index: 2}, {name: 'size', index: 3},
+            {name: 'grow', index: 4}, {name: 'growPeek', index: 5},
+            {name: 'growStore', index: 6}, {name: 'growOob', index: 7}];
+        var privateBytes = stateModule(privateTypes, [0, 1, 2, 2, 0, 0, 3, 0],
+            privateBodies,
+            {memory: {min: 1}, exports: privateExports});
         var privateModule = new WebAssembly.Module(privateBytes);
         var privateKinds = WebAssembly.Module.exports(privateModule);
         check('memory: private memory is not exported',
-            privateKinds.length === 3 && privateKinds[0].kind === 'function' &&
-            privateKinds[1].kind === 'function' && privateKinds[2].kind === 'function');
+            privateKinds.length === 8 && privateKinds.every(function (kind) {
+                return kind.kind === 'function';
+            }) && privateKinds[7].name === 'growOob');
         var p1 = new WebAssembly.Instance(privateModule).exports;
         var p2 = new WebAssembly.Instance(privateModule).exports;
         check('memory: private memory starts zeroed', p1.ld32(0) === 0 && p2.ld32(0) === 0);
@@ -524,6 +549,74 @@
             refused(function () { p1.st32(65536, 1); }) instanceof WebAssembly.RuntimeError);
         check('memory: private instance recovers',
             p1.seven() === 7 && p1.ld32(0) === 0x01020304);
+
+        // ---- Private memory.size / memory.grow: no declared maximum ------
+        // No-max means the private policy cap (4 pages), not 65536 pages.
+        check('memory: private memory.size starts at the minimum', p1.size() === 1);
+        p1.st32(4096, 0x1234abcd);
+        p1.st32(65532, 0x55aa55aa);
+        check('memory: grow(0) returns the prior page count', p1.grow(0) === 1);
+        check('memory: grow(0) leaves memory.size unchanged', p1.size() === 1);
+        check('memory: grow(0) preserves content', p1.ld32(4096) === 0x1234abcd);
+        check('memory: grow(2) returns the prior page count', p1.grow(2) === 1);
+        check('memory: grow(2) publishes the new size', p1.size() === 3);
+        check('memory: first new page is zeroed',
+            p1.ld32(65536) === 0 && p1.ld32(131068) === 0 && p1.ld32(196604) === 0);
+        check('memory: growth preserves the old pages',
+            p1.ld32(4096) === 0x1234abcd && p1.ld32(65532) === 0x55aa55aa);
+        check('memory: same-activation store/load on the new page',
+            p1.growStore(1, 0x55aa55aa) === 0x55aa55aa && p1.size() === 4 &&
+            p1.ld32(262140) === 0x55aa55aa);
+        check('memory: growth at the private policy cap returns -1',
+            p1.grow(1) === -1 && p1.size() === 4 && p1.ld32(4096) === 0x1234abcd);
+        check('memory: large unsigned grow(0xffffffff) returns -1',
+            p1.grow(0xffffffff) === -1 && p1.size() === 4 &&
+            p1.ld32(4096) === 0x1234abcd);
+        check('memory: large unsigned grow(0x7fffffff) returns -1',
+            p1.grow(0x7fffffff) === -1 && p1.size() === 4 &&
+            p1.ld32(4096) === 0x1234abcd);
+        check('memory: sibling page count is independent', p2.size() === 1);
+        check('memory: sibling bytes remain independent', p2.ld32(4) === 7);
+        check('memory: same-activation load sees the new page',
+            p2.growPeek(1) === 0 && p2.size() === 2);
+        check('memory: second growth publishes size 3', p2.grow(1) === 2 && p2.size() === 3);
+        var grownTrap = refused(function () { p2.growOob(1); });
+        check('memory: access just past a grown page traps',
+            grownTrap instanceof WebAssembly.RuntimeError);
+        check('memory: trap does not roll back the growth', p2.size() === 4);
+        check('memory: trap keeps earlier bytes', p2.ld32(4) === 7);
+        check('memory: page added by the trapping activation is zeroed',
+            p2.ld32(262140) === 0);
+
+        // A declared maximum of three pages is the exact private growth limit.
+        var declaredBytes = stateModule(privateTypes, [0, 1, 2, 2, 0, 0, 3, 0],
+            privateBodies, {memory: {min: 1, max: 3}, exports: privateExports});
+        var dg = new WebAssembly.Instance(new WebAssembly.Module(declaredBytes)).exports;
+        dg.st32(0, 0x0badf00d);
+        check('memory: grow to the exact declared max returns the prior count',
+            dg.grow(2) === 1 && dg.size() === 3 && dg.ld32(0) === 0x0badf00d);
+        check('memory: exact-max growth exposes a zeroed new page', dg.ld32(196604) === 0);
+        check('memory: one past the declared max returns -1',
+            dg.grow(1) === -1 && dg.size() === 3 && dg.ld32(0) === 0x0badf00d);
+
+        // The same well-typed instruction sequence with an exported memory:
+        // keeping the grow result makes the function type-correct, so the
+        // module is structurally valid and WebAssembly.validate (isValidBinary)
+        // accepts it. Module construction applies the native admission rule and
+        // must fail specifically for exported memory.grow, not for malformed
+        // code or a dropped result.
+        var exportedGrowBytes = stateModule([tGet, tI], [0, 1],
+            [cat(memSize), cat(lg(0), memGrow)],
+            {memory: {min: 1, max: 4},
+             exports: [{name: 'm', index: 0, kind: 2},
+                 {name: 'size', index: 0}, {name: 'grow', index: 1}]});
+        check('memory: exported-grow fixture is structurally valid',
+            WebAssembly.validate(exportedGrowBytes) === true);
+        var exportedGrowError = refused(function () {
+            new WebAssembly.Module(exportedGrowBytes);
+        });
+        check('memory: exported grow is a CompileError at admission',
+            exportedGrowError instanceof WebAssembly.CompileError);
 
         // ---- Zero-page memory: every access traps, the instance survives ----
         var zeroBytes = stateModule([tI, tVoid, tGet], [0, 1, 2],
