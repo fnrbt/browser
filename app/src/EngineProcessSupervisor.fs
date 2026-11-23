@@ -50,6 +50,64 @@ let private drain (stream: Stream) (tail: LogTail) =
         with _ -> ()
     } :> Task
 
+/// The document process's own stderr is normally kept in the bounded tail and
+/// shown only on failure. When `WASM_TIER_TRACE=1`, three prefixes are also
+/// forwarded to the parent's stderr: the supervised Wasm run has to prove to
+/// the launching harness that the prepared artifact was used and on which tier.
+/// The scanner is a fixed-size byte buffer: a line longer than the buffer is
+/// discarded up to its LF, and the ordinary path (trace off) keeps the plain
+/// bounded drain with no parsing.
+let private forwardedPrefixes : byte[][] =
+    [| Encoding.ASCII.GetBytes "[wasm-tier] "
+       Encoding.ASCII.GetBytes "[engine-vm] consuming prepared "
+       Encoding.ASCII.GetBytes "[wasm-cold] " |]
+
+[<Literal>]
+let private ForwardedLineLimit = 2048
+
+let private matchesForwardedPrefix (line: byte[]) (length: int) =
+    forwardedPrefixes
+    |> Array.exists (fun prefix ->
+        length >= prefix.Length
+        && (let mutable same = true
+            let mutable i = 0
+            while same && i < prefix.Length do
+                if line.[i] <> prefix.[i] then same <- false
+                i <- i + 1
+            same))
+
+let private drainForwarded (stream: Stream) (tail: LogTail) =
+    task {
+        let chunk = Array.zeroCreate<byte> 4096
+        let line = Array.zeroCreate<byte> ForwardedLineLimit
+        let mutable lineLength = 0
+        // A line that does not fit is dropped until its LF: no growing buffer.
+        let mutable overflow = false
+        let forward () =
+            let length = if lineLength > 0 && line.[lineLength - 1] = 13uy then lineLength - 1 else lineLength
+            if not overflow && length > 0 && matchesForwardedPrefix line length then
+                eprintfn "%s" (Encoding.UTF8.GetString(line, 0, length))
+            lineLength <- 0
+            overflow <- false
+        try
+            let mutable reading = true
+            while reading do
+                let! n = stream.ReadAsync(chunk, 0, chunk.Length)
+                if n = 0 then reading <- false
+                else
+                    tail.Append(chunk, n)
+                    for i = 0 to n - 1 do
+                        let value = chunk.[i]
+                        if value = 10uy then forward ()
+                        elif not overflow then
+                            if lineLength < line.Length then
+                                line.[lineLength] <- value
+                                lineLength <- lineLength + 1
+                            else overflow <- true
+            forward ()
+        with _ -> ()
+    } :> Task
+
 let private boundedMessage (ex: exn) =
     let text = ex.ToString()
     // UTF-8 can use up to four bytes per UTF-16 code unit. Keep diagnostics small.
@@ -112,7 +170,11 @@ module ColdWasm =
                 let digest = child.StandardOutput.ReadLine()
                 if isNull digest || digest.Length <> 64 || not (Seq.forall Uri.IsHexDigit digest) ||
                    child.StandardOutput.Read() <> -1 then invalidOp "Invalid cold Wasm compiler reply"
-                eprintfn "[engine-vm] prepared checked Wasm artifact (%d bytes)" (FileInfo(path).Length)
+                eprintfn "[engine-vm] prepared checked Wasm artifact tier=%s bytes=%d"
+                    (match Environment.GetEnvironmentVariable "WASM_TIER" with
+                     | "baseline" -> "baseline"
+                     | _ -> "cps")
+                    (FileInfo(path).Length)
                 new Prepared(dir, path, digest)
             finally terminate child
         with _ ->
@@ -356,7 +418,12 @@ type Worker private (process: Process, connection: Connection, nativeHandler: by
                 if not (process.Start()) then invalidOp "Could not start engine worker"
                 App.EngineAttribution.StartLog.mark "parent" "worker-spawned"
                 stdoutDrain <- drain process.StandardOutput.BaseStream tail
-                stderrDrain <- drain process.StandardError.BaseStream tail
+                // Trace mode parses lines for the three forwarded witnesses;
+                // every other run keeps the plain bounded byte drain.
+                stderrDrain <-
+                    if Environment.GetEnvironmentVariable "WASM_TIER_TRACE" = "1" then
+                        drainForwarded process.StandardError.BaseStream tail
+                    else drain process.StandardError.BaseStream tail
                 // Blocking accept and first read on a pool thread; past the deadline the pipe is
                 // closed, which ends them.
                 let accepted = Task.Run(fun () ->

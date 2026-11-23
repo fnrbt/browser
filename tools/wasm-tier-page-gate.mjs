@@ -6,10 +6,11 @@
 //
 // Each run serves tests/compat/test_wasm_tier.html on loopback, launches the
 // real browser (`--browse`, optionally `--engine=vm`), and requires the page to
-// report the tier this gate requested. The page infers the tier from a valid
-// `i32.div_s` module that the first-cut baseline emitter must reject. Therefore
-// a silent baseline->CPS fallback reports `WASM TIER PASS cps` under the
-// baseline run and fails here; identical results alone could not show that.
+// report the tier this gate requested (passed as ?tier=). The page itself can
+// no longer infer the tier by rejection: baseline now admits the decoder's
+// integer divisions and wide table signatures. The independent witness is the
+// compiler's own `[wasm-tier] selected=` trace on stderr, required in every
+// installer; a silent baseline->CPS fallback emits the other tier and fails.
 //
 // Success lines: PASS wasm tier page <managed|typed-vm> default|baseline|cps
 // Exit 0 only when every requested combination passed.
@@ -56,9 +57,10 @@ function runPage(fixture, installer, tier) {
     return new Promise((ok, fail) => {
         let reported = null;
         const server = createServer((req, res) => {
-            if (req.method === 'GET' && (req.url === '/' || req.url === '/index.html')) {
+            const path = req.url.split('?')[0];
+            if (req.method === 'GET' && (path === '/' || path === '/index.html')) {
                 res.writeHead(200, { 'Content-Type': 'text/html' }).end(fixture.source);
-            } else if (req.method === 'POST' && req.url === '/result') {
+            } else if (req.method === 'POST' && path === '/result') {
                 const chunks = [];
                 let size = 0;
                 req.on('data', chunk => {
@@ -75,7 +77,7 @@ function runPage(fixture, installer, tier) {
         });
         server.once('error', fail);
         server.listen(0, '127.0.0.1', () => {
-            const url = 'http://127.0.0.1:' + server.address().port + '/';
+            const url = 'http://127.0.0.1:' + server.address().port + '/?tier=' + tier.expected;
             const env = { ...process.env, ...tier.env, WASM_TIER_TRACE: '1' };
             if (tier.name === 'default') delete env.WASM_TIER;
             const args = ['--browse', url, '--out', out, '--wait', '6000'];
@@ -104,19 +106,19 @@ function runPage(fixture, installer, tier) {
                     return finish(new Error(installer + '/' + tier.name + ' page reported ' + JSON.stringify(reported)
                         + ', expected ' + JSON.stringify(expected) + '\n' + stderr));
                 }
-                // The managed browser compiles in-process, so the compiler's own
-                // selection line is a second, independent witness that the path
-                // that emitted was the forced one (and not CPS).
-                if (installer === 'managed') {
-                    if (!stderr.includes('[wasm-tier] selected=' + tier.expected)) {
-                        return finish(new Error(installer + '/' + tier.name + ' emitted no selected=' + tier.expected
-                            + ' trace line\n' + stderr));
-                    }
-                    for (const other of ['baseline', 'cps']) {
-                        if (other !== tier.expected && stderr.includes('[wasm-tier] selected=' + other)) {
-                            return finish(new Error(installer + '/' + tier.name + ' also emitted selected=' + other
-                                + ' (silent tier fallback)\n' + stderr));
-                        }
+                // The page reports only the tier the gate requested; the page
+                // cannot read the environment and there is no instruction left
+                // that baseline must reject, so the compiler's own selection
+                // line is the independent witness. It must be present and must
+                // never name the other tier (silent fallback).
+                if (!stderr.includes('[wasm-tier] selected=' + tier.expected)) {
+                    return finish(new Error(installer + '/' + tier.name + ' emitted no selected=' + tier.expected
+                        + ' trace line\n' + stderr));
+                }
+                for (const other of ['baseline', 'cps']) {
+                    if (other !== tier.expected && stderr.includes('[wasm-tier] selected=' + other)) {
+                        return finish(new Error(installer + '/' + tier.name + ' also emitted selected=' + other
+                            + ' (silent tier fallback)\n' + stderr));
                     }
                 }
                 console.log('PASS wasm tier page ' + fixture.name + ' ' + installer + ' ' + tier.name);

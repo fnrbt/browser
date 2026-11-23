@@ -4,14 +4,21 @@
 <output id="result">WASM TIER pending</output>
 <script>
 // Proof for WASM_TIER=baseline|cps through the ordinary page bridge.
-// The fixture cannot read the environment, so it infers the tier from a probe
-// module that the first-cut baseline emitter does not admit (i32.div_s) and must
-// reject. The surrounding gate knows which tier it requested and requires the
-// reported tier to match, so a silent baseline->CPS fallback fails the gate
-// instead of producing an identical-looking result.
+// The page cannot read the environment, so the gate passes the tier it forced
+// as `?tier=baseline|cps|default`; the page reports exactly that tier. A silent
+// baseline->CPS fallback is caught by the gate's independent witness, the
+// compiler's own `[wasm-tier] selected=...` trace on stderr, which must name the
+// requested tier and never the other one.
+//
+// i32.div_s was the first-cut baseline's rejection probe. The baseline emitter
+// now admits the decoder's integer families, so division is exercised as a
+// normal case under BOTH forced tiers (values, operand order, divide-by-zero
+// and signed-overflow traps, and recovery). A negative probe would now be a
+// fake rejection: there is no baseline-unsupported instruction left that CPS
+// admits in this fixture.
 //
 // The structured-control and state (globals, linear memory, JS views, grow)
-// cases are differential in the gate: the same page is served under default,
+// cases remain differential in the gate: the same page is served under default,
 // baseline and cps. Every case must run under both forced tiers, so equal
 // results across the runs (and the explicit trap kinds) are independent of the
 // path that emitted the code.
@@ -277,9 +284,9 @@
     try {
         // (i32,i32)->i32 "sub" -> local.get 0; local.get 1; i32.sub
         var subBytes = bytes('0061736d0100000001070160027f7f017f030201000707010373756200000a09010700200020016b0b');
-        // Same shape with i32.div_s: outside the first-cut baseline instruction
-        // set and explicitly fail-closed there; the CPS path runs it.
-        var probeBytes = bytes('0061736d0100000001070160027f7f017f030201000707010364697600000a09010700200020016d0b');
+        // Same shape with i32.div_s. Both forced tiers must now compile and run
+        // it; the trap cases below are the same under both.
+        var divBytes = bytes('0061736d0100000001070160027f7f017f030201000707010364697600000a09010700200020016d0b');
         // The "sub" module with a bad final opcode: valid lengths, invalid body.
         var malformedBytes = bytes('0061736d0100000001070160027f7f017f030201000707010373756200000a09010700200020016bff');
 
@@ -289,17 +296,16 @@
         var malformedError = refused(function () { new WebAssembly.Module(malformedBytes); });
         check('malformed rejected as CompileError', malformedError instanceof WebAssembly.CompileError);
 
-        // Tier witness: the probe must fail closed under baseline emission and
-        // compile under CPS. Anything other than a CompileError is a bridge bug.
-        // The probe is a valid binary in both tiers, so rejection is tier-only.
-        check('probe is a valid binary', WebAssembly.validate(probeBytes) === true);
-        var probeModule, probeError = refused(function () { probeModule = new WebAssembly.Module(probeBytes); });
-        var tier;
-        if (probeError === null) tier = 'cps';
-        else {
-            check('baseline probe error kind', probeError instanceof WebAssembly.CompileError);
-            tier = 'baseline';
-        }
+        // Requested tier: the gate forces one and cross-checks the compiler's
+        // own selection trace. The page only reports the request it was told.
+        var tier = (location.search.match(/[?&]tier=([^&]*)/) || [])[1] || 'default';
+        check('requested tier is known', tier === 'default' || tier === 'baseline' || tier === 'cps');
+
+        // Division is a positive witness under both tiers. The executable
+        // checks share the multi-export op module below so the page spends no
+        // extra realm instance; only the ValidatedModule admission is separate.
+        check('div is a valid binary', WebAssembly.validate(divBytes) === true);
+        check('div compiles', new WebAssembly.Module(divBytes) instanceof WebAssembly.Module);
 
         // One validated two-argument export, two independent instances.
         var module = new WebAssembly.Module(subBytes);
@@ -318,13 +324,15 @@
         // A retained export keeps working after the second instance was created.
         check('retained export', first(11, 12) === -1 && second(11, 12) === -1);
 
-        // Every first-cut baseline opcode, through one module and one
+        // Every admitted integer opcode, through one module and one
         // instance. Unequal results, operand order, wraparound and the shift
         // count mask cannot come from a constant or argument-insensitive stub.
         // One module per opcode would burn seven of the realm's 32 instance
         // slots for the same coverage.
         var opType = {p: [I32, I32], r: [I32]};
-        var opCodes = [['mul', 0x6c], ['shl', 0x74], ['shr_s', 0x75], ['shr_u', 0x76],
+        var opCodes = [['mul', 0x6c], ['div_s', 0x6d], ['div_u', 0x6e],
+            ['rem_s', 0x6f], ['rem_u', 0x70],
+            ['shl', 0x74], ['shr_s', 0x75], ['shr_u', 0x76],
             ['and', 0x71], ['or', 0x72], ['xor', 0x73]];
         var opsModule = new WebAssembly.Module(callModule([opType],
             opCodes.map(function () { return 0; }),
@@ -332,6 +340,18 @@
             opCodes.map(function (op, index) { return {name: op[0], index: index}; })));
         var ops = new WebAssembly.Instance(opsModule).exports;
         check('mul wrap', ops.mul(65536, 65536) === 0 && ops.mul(-3, 5) === -15);
+        check('div_s truncates', ops.div_s(19, 7) === 2 && ops.div_s(-19, 7) === -2);
+        check('div_s operand order', ops.div_s(7, 19) === 0 && ops.div_s(-7, 2) === -3);
+        check('div_u unsigned', ops.div_u(-1, 2) === 2147483647 && ops.div_u(7, 2) === 3);
+        check('rem_s sign', ops.rem_s(19, 7) === 5 && ops.rem_s(-19, 7) === -5);
+        check('rem_u unsigned', ops.rem_u(-1, 7) === 3 && ops.rem_u(19, 7) === 5);
+        var zero = refused(function () { ops.div_s(1, 0); });
+        check('divide by zero traps',
+            zero instanceof WebAssembly.RuntimeError && zero.message.indexOf('division by zero') >= 0);
+        var overflow = refused(function () { ops.div_s(-2147483648, -1); });
+        check('signed division overflow traps',
+            overflow instanceof WebAssembly.RuntimeError && overflow.message.indexOf('overflow') >= 0);
+        check('recovers after division trap', ops.div_s(20, 4) === 5);
         check('shl count mask', ops.shl(1, 31) === -2147483648 && ops.shl(3, 33) === 6);
         check('shr_s sign', ops.shr_s(-2147483648, 1) === -1073741824);
         check('shr_u zero fill', ops.shr_u(-2147483648, 1) === 1073741824);
@@ -724,23 +744,8 @@
         check('memory: zero-page still traps on a later call',
             refused(function () { zeroMem.ld(0); }) instanceof WebAssembly.RuntimeError);
 
-        if (tier === 'baseline') {
-            // Fail closed: the probe was rejected above and no module exists.
-            check('baseline has no probe module', probeModule === undefined);
-        } else {
-            // CPS executes the same probe through the same two-argument export.
-            var div = new WebAssembly.Instance(probeModule).exports.div;
-            check('cps division truncates', div(19, 7) === 2 && div(-19, 7) === -2);
-            check('cps division operand order', div(7, 19) === 0 && div(-7, 2) === -3);
-            var zero = refused(function () { div(1, 0); });
-            check('cps divide by zero traps',
-                zero instanceof WebAssembly.RuntimeError && zero.message.indexOf('division by zero') >= 0);
-            var overflow = refused(function () { div(-2147483648, -1); });
-            check('cps signed division overflow traps',
-                overflow instanceof WebAssembly.RuntimeError && overflow.message.indexOf('overflow') >= 0);
-            // The trapped call left the instance usable.
-            check('cps recovers after trap', div(20, 4) === 5);
-        }
+        // Division was covered above under both forced tiers; there is no
+        // baseline-rejection branch left to run here.
 
         // ---- Structured control: identical cases in both forced tiers -----
         // Nested loops: sum += 10*i + j for j < i < n, with two independent
@@ -1008,33 +1013,23 @@
             table: {min: 1}, elements: [], exports: [{name: 'f', index: 0}]});
         check('unused wide type admitted',
             new WebAssembly.Module(tblUnusedWide) instanceof WebAssembly.Module);
-        // A wide type named by a call_indirect site fails closed on baseline
-        // even when the site is statically unreachable (dead instructions are
-        // still admitted); the CPS tier compiles it and the call never runs.
+        // The decoder's pinned table declares wide signatures, so both forced
+        // tiers now admit a wide type named by a call_indirect site, including
+        // a statically unreachable site (dead instructions are still admitted).
+        // This used to be a baseline-only rejection; it is now a positive
+        // admission witness under both tiers.
         var tblDeadWide = tableModule({
             types: tblWideTypes, funcs: [{type: 0, body: cat([0x00], callIndirect(1))}],
             table: {min: 1}, elements: [], exports: [{name: 'f', index: 0}]});
-        if (tier === 'baseline') {
-            var tblDeadWideError = refused(function () { new WebAssembly.Module(tblDeadWide); });
-            check('unreachable wide indirect type fails closed on baseline',
-                tblDeadWideError instanceof WebAssembly.CompileError);
-        } else {
-            check('unreachable wide indirect type admitted on CPS',
-                new WebAssembly.Module(tblDeadWide) instanceof WebAssembly.Module);
-        }
+        check('unreachable wide indirect type admitted',
+            new WebAssembly.Module(tblDeadWide) instanceof WebAssembly.Module);
         // The reachable callsite names a wide-result signature but needs no
-        // wide operand, so the indirect site itself is the unsupported piece.
+        // wide operand; it must compile under both tiers and never run here.
         var tblReachableWide = tableModule({
             types: tblWideTypes, funcs: [{type: 0, body: cat(lg(0), c(0), callIndirect(2), drop, c(0))}],
             table: {min: 1}, elements: [], exports: [{name: 'f', index: 0}]});
-        if (tier === 'baseline') {
-            var tblWideError = refused(function () { new WebAssembly.Module(tblReachableWide); });
-            check('reachable wide indirect fails closed on baseline',
-                tblWideError instanceof WebAssembly.CompileError);
-        } else {
-            check('reachable wide indirect compiles on CPS',
-                new WebAssembly.Module(tblReachableWide) instanceof WebAssembly.Module);
-        }
+        check('reachable wide indirect compiles',
+            new WebAssembly.Module(tblReachableWide) instanceof WebAssembly.Module);
 
         report('WASM TIER PASS ' + tier);
     } catch (error) { failed(error); }

@@ -40,8 +40,9 @@
         return out;
     }
 
-    // The same i32.div_s probe as test_wasm_tier.html: valid in both tiers but
-    // outside the baseline instruction set, so rejection identifies baseline.
+    // The gate passes the forced tier as ?tier=. There is no rejection probe:
+    // baseline now admits i32.div_s and the import signatures this module uses.
+    // The gate's compiler-selection trace is the independent tier witness.
     var probeHex = '0061736d0100000001070160027f7f017f030201000707010364697600000a09010700200020016d0b';
     // Built and run under Node before embedding. Sections: types 0-3
     // ((i32,i32)->i32, (i32)->(), (i32)->i32, ()->i32), imports e.h/e.s,
@@ -68,13 +69,12 @@
         '0010001a024003400c010b0b41070b040023000b';
 
     try {
-        var tier;
-        var probeError = refused(function () { new WebAssembly.Module(bytes(probeHex)); });
-        if (probeError === null) tier = 'cps';
-        else {
-            check('probe fails closed as CompileError', probeError instanceof WebAssembly.CompileError);
-            tier = 'baseline';
-        }
+        // The gate forces the tier and cross-checks the compiler trace; the
+        // probe is a positive witness that division runs under both tiers.
+        var tier = (location.search.match(/[?&]tier=([^&]*)/) || [])[1] || 'default';
+        check('requested tier is known', tier === 'default' || tier === 'baseline' || tier === 'cps');
+        var div = new WebAssembly.Instance(new WebAssembly.Module(bytes(probeHex))).exports.div;
+        check('division witness', div(19, 7) === 2 && div(-19, 7) === -2);
 
         var module = new WebAssembly.Module(bytes(moduleHex));
         var exp, other, mode = '', side = 0, thrown = {};
