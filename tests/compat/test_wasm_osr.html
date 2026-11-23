@@ -1,0 +1,243 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>WASM OSR pending</title>
+<output id="result">WASM OSR pending</output>
+<script>
+// Browser witness for opt-in Wasm live-loop transfer (WASM-ROADMAP milestone 5,
+// backedge-only) under the managed and typed-VM installers.
+//
+// tools/wasm-tier-page-gate.mjs serves this page with ?mode=off|backedge and
+// sets WASM_HOT_BACKEDGE for the `backedge` run. The page calls the exported
+// function ONCE. The gate supplies the independent witness: a
+// `[wasm-tier] enter backedge FuncId=... site=...` trace line in the backedge
+// run and no promotion/enter line in the off run. A function-entry replay would
+// show up here as a second import call or a doubled entry counter.
+//
+// The body keeps typed state live across the loop: an i64 initialised above JS
+// integer precision, a signed-zero f64, an f64 accumulator, an i32 index, a
+// nested `if` around the i64 update and a `continue` edge. One import call
+// precedes the loop; stores inside the loop are observable in exported memory.
+(function () {
+    'use strict';
+    var label = 'initialize';
+    function check(name, condition) {
+        label = name;
+        if (!condition) throw new Error(name);
+    }
+    function report(text) {
+        document.title = text;
+        document.getElementById('result').textContent = text;
+        console.log(text);
+        try { fetch('/result', {method: 'POST', body: text}); } catch (_) {}
+    }
+    function failed(error) { report('WASM OSR FAIL: ' + label + ' (' + error + ')'); }
+
+    function uleb(value) {
+        var out = [];
+        do {
+            var b = value & 0x7f;
+            value >>>= 7;
+            if (value) b |= 0x80;
+            out.push(b);
+        } while (value);
+        return out;
+    }
+    function sleb(value) {
+        var out = [];
+        while (true) {
+            var b = value & 0x7f;
+            value >>= 7;
+            if ((value === 0 && (b & 0x40) === 0) || (value === -1 && (b & 0x40) !== 0)) {
+                out.push(b);
+                break;
+            }
+            out.push(b | 0x80);
+        }
+        return out;
+    }
+    function cat() {
+        var out = [];
+        for (var i = 0; i < arguments.length; i++) out = out.concat(arguments[i]);
+        return out;
+    }
+    function section(id, payload) { return [id].concat(uleb(payload.length), payload); }
+    function nameBytes(text) {
+        var out = [];
+        for (var i = 0; i < text.length; i++) out.push(text.charCodeAt(i) & 0xff);
+        return uleb(out.length).concat(out);
+    }
+    function vector(items) {
+        var out = uleb(items.length);
+        for (var i = 0; i < items.length; i++) out = out.concat(items[i]);
+        return out;
+    }
+    function buildModule(spec) {
+        var parts = [[0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]];
+        parts.push(section(1, vector(spec.types.map(function (t) {
+            return cat([0x60], uleb(t.p.length), t.p, uleb(t.r.length), t.r);
+        }))));
+        if (spec.imports.length) {
+            parts.push(section(2, vector(spec.imports.map(function (i) {
+                return cat(nameBytes(i.m), nameBytes(i.n), [0x00], uleb(i.type));
+            }))));
+        }
+        parts.push(section(3, vector(spec.funcs.map(uleb))));
+        if (spec.memory) {
+            var limits = spec.memory.max === undefined
+                ? cat([0x00], uleb(spec.memory.min))
+                : cat([0x01], uleb(spec.memory.min), uleb(spec.memory.max));
+            parts.push(section(5, vector([limits])));
+        }
+        if (spec.globals && spec.globals.length) {
+            parts.push(section(6, vector(spec.globals.map(function (g) {
+                return cat([g.type, g.mutable ? 1 : 0], g.init, [0x0b]);
+            }))));
+        }
+        parts.push(section(7, vector(spec.exports.map(function (e) {
+            return cat(nameBytes(e.name), [e.kind], uleb(e.index));
+        }))));
+        parts.push(section(10, vector(spec.code.map(function (code) {
+            var decls = code.locals || [];
+            var locals = cat(uleb(decls.length),
+                decls.reduce(function (acc, d) { return cat(acc, uleb(d.count), [d.type]); }, []));
+            var expression = cat(locals, code.body, [0x0b]);
+            return cat(uleb(expression.length), expression);
+        }))));
+        return new Uint8Array(cat.apply(null, parts));
+    }
+
+    var I32 = 0x7f, I64 = 0x7e, F64 = 0x7c, EMPTY = 0x40;
+    var c = function (value) { return [0x41].concat(sleb(value)); };
+    var lg = function (index) { return [0x20, index]; };
+    var ls = function (index) { return [0x21, index]; };
+    var gget = [0x23, 0x00], gset = [0x24, 0x00];
+    var call = function (index) { return [0x10, index]; };
+    var block = [0x02, EMPTY], loop = [0x03, EMPTY], end = [0x0b], elseOp = [0x05];
+    var ifEmpty = [0x04, EMPTY];
+    var br = function (depth) { return [0x0c, depth]; };
+    var brIf = function (depth) { return [0x0d, depth]; };
+    var add = [0x6a], andOp = [0x71], eqz = [0x45], eq = [0x46], geS = [0x4e];
+    var xorOp = [0x73], dropOp = [0x1a];
+    var i64Extend = [0xac], i64Add = [0x7c], i64Sub = [0x7d], wrap = [0xa7];
+    var f64Convert = [0xb7], f64Add = [0xa0], truncS = [0xaa];
+    // i64.const 9007199254740993 (2^53 + 1): signed LEB128.
+    var i64const = function (bytes) { return [0x42].concat(bytes); };
+    var f64const = function (bytes) { return [0x44].concat(bytes); };
+    var BIG = [0x81, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x10];
+    var NEG_ZERO = [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x80];
+    var ZERO = [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00];
+
+    // Function index space: import tick=0, defined f=1, big=2, negZero=3,
+    // finish=4, entry=5. The setup/finish helpers keep the loop body inside the
+    // engine's per-function instruction work limit.
+    var moduleBytes = buildModule({
+        types: [
+            {p: [I32], r: [I32]},              // 0: f, tick
+            {p: [], r: [I32]},                 // 1: entry
+            {p: [], r: [I64]},                 // 2: big
+            {p: [], r: [F64]},                 // 3: negZero
+            {p: [I64, F64, I32], r: [I32]}     // 4: finish
+        ],
+        imports: [{m: 'e', n: 'tick', type: 0}],
+        funcs: [0, 2, 3, 4, 1],
+        memory: {min: 1, max: 1},
+        globals: [{type: I32, mutable: true, init: c(0)}],
+        exports: [
+            {name: 'f', kind: 0x00, index: 1},
+            {name: 'entry', kind: 0x00, index: 5},
+            {name: 'm', kind: 0x02, index: 0}
+        ],
+        code: [
+            {locals: [{count: 1, type: I32}, {count: 1, type: I64},
+                      {count: 1, type: F64}], body: cat(
+                // entry counter and a single import call BEFORE the loop.
+                gget, c(1), add, gset,
+                c(0), call(0), dropOp,
+                // i = 0; acc = 2^53+1; z = -0.0
+                c(0), ls(1),
+                call(2), ls(2),
+                call(3), ls(3),
+                block, loop,
+                lg(1), lg(0), geS, brIf(1),
+                // Nested if around the i64 update: even adds i, odd subtracts i.
+                lg(1), c(1), andOp, eqz,
+                ifEmpty,
+                  lg(2), lg(1), i64Extend, i64Add, ls(2),
+                elseOp,
+                  lg(2), lg(1), i64Extend, i64Sub, ls(2),
+                end,
+                // (i & 3) == 2 -> continue without the marker store.
+                lg(1), c(3), andOp, c(2), eq,
+                ifEmpty,
+                  lg(1), c(1), add, ls(1), br(1),
+                end,
+                // store8 at 100 keeps one loop-side effect visible.
+                c(100), c(0xAA), [0x3a, 0x00, 0x00],
+                lg(1), c(1), add, ls(1),
+                br(0),
+                end, end,
+                lg(2), lg(3), lg(1), call(4))},
+            {locals: [], body: cat(i64const(BIG))},
+            {locals: [], body: cat(f64const(NEG_ZERO))},
+            {locals: [], body: cat(
+                c(0), lg(0), [0x37, 0x03, 0x00],
+                c(8), lg(1), [0x39, 0x03, 0x00],
+                lg(0), wrap, lg(2), xorOp)},
+            {locals: [], body: cat(gget)}
+        ]
+    });
+
+    try {
+        var mode = (location.search.match(/[?&]mode=([^&]*)/) || [])[1] || 'off';
+        check('requested mode is known', mode === 'off' || mode === 'backedge');
+
+        var tickCalls = 0;
+        var exp = new WebAssembly.Instance(new WebAssembly.Module(moduleBytes), {
+            e: {tick: function (x) { tickCalls++; return x + 1; }}
+        }).exports;
+
+        var n = 64;
+        // One and only one invocation. A replay from function entry would call
+        // the import again and double the entry counter.
+        var result = exp.f(n);
+        check('single invocation', tickCalls === 1);
+        check('single entry', exp.entry() === 1);
+
+        // Independent 64-bit reference without BigInt: 2^53 + 1 has low word 1
+        // and high word 2^21; the alternating sum moves only the low word.
+        var alternating = 0;
+        for (var i = 0; i < n; i++) alternating += (i % 2 === 0) ? i : -i;
+        var low = 1 + alternating;
+        var high = 2097152;
+        while (low < 0) { low += 4294967296; high -= 1; }
+        while (low >= 4294967296) { low -= 4294967296; high += 1; }
+        check('low word reference', low === 4294967265 && high === 2097151);
+        check('result', result === ((low ^ n) | 0));
+
+        var mem = new Uint8Array(exp.m.buffer);
+        var expected = new Uint8Array(104);
+        expected[0] = low & 0xff; expected[1] = (low >>> 8) & 0xff;
+        expected[2] = (low >>> 16) & 0xff; expected[3] = (low >>> 24) & 0xff;
+        expected[4] = high & 0xff; expected[5] = (high >>> 8) & 0xff;
+        expected[6] = (high >>> 16) & 0xff; expected[7] = (high >>> 24) & 0xff;
+        // Wasm stores binary64 in little-endian order: only the sign bit is set.
+        expected[15] = 0x80;
+        expected[100] = 0xAA;
+
+        var firstDiff = -1;
+        for (var k = 0; k < expected.length; k++) {
+            if (mem[k] !== expected[k]) { firstDiff = k; break; }
+        }
+        check('typed state in memory (byte ' + firstDiff + ': got ' + mem[firstDiff]
+            + ', expected ' + expected[firstDiff] + ')', firstDiff === -1);
+        var tail = 0;
+        for (var t = 104; t < 256; t++) tail += mem[t];
+        check('memory past the observed words untouched', tail === 0);
+
+        report('WASM OSR PASS ' + mode + ':' + result + ':' + exp.entry()
+            + ':' + tickCalls + ':' + mem[100] + ':' + low + ':' + high);
+    } catch (error) {
+        failed(error);
+    }
+})();
+</script>

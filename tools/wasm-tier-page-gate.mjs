@@ -53,7 +53,39 @@ if (installers.includes('typed-vm')) {
     }
 }
 
-function runPage(fixture, installer, tier) {
+const PROMOTION = /^\[wasm-tier\] (promote|enter) (call|backedge) FuncId=(\d+)(?: site=(\d+))?\b/gm;
+
+// Opt-in promotion cases (WASM-ROADMAP milestones 4 and 5). Each fixture is run
+// with promotion off and with exactly one hot trigger enabled, under both
+// installers, and must report the same behavioral digest in both runs. The
+// compiler's `[wasm-tier] enter ...` line is the independent witness that the
+// optimized body actually executed; a publication line alone does not pass.
+const promotionCases = [
+    { fixture: { name: 'promote', file: 'test_wasm_promote.html',
+                 source: await readFile(join(here, '..', 'tests', 'compat', 'test_wasm_promote.html')) },
+      mode: 'off', report: 'WASM PROMOTE PASS off:2364:53:53:11',
+      env: { WASM_TIER: 'baseline' }, trace: 'none' },
+    { fixture: { name: 'promote', file: 'test_wasm_promote.html',
+                 source: await readFile(join(here, '..', 'tests', 'compat', 'test_wasm_promote.html')) },
+      mode: 'call', report: 'WASM PROMOTE PASS call:2364:53:53:11',
+      env: { WASM_TIER: 'baseline', WASM_HOT_CALL: '12' },
+      trace: 'enter', kind: 'call', func: 1 },
+    { fixture: { name: 'osr', file: 'test_wasm_osr.html',
+                 source: await readFile(join(here, '..', 'tests', 'compat', 'test_wasm_osr.html')) },
+      mode: 'off', report: 'WASM OSR PASS off:-95:1:1:170:4294967265:2097151',
+      env: { WASM_TIER: 'baseline' }, trace: 'none' },
+    { fixture: { name: 'osr', file: 'test_wasm_osr.html',
+                 source: await readFile(join(here, '..', 'tests', 'compat', 'test_wasm_osr.html')) },
+      mode: 'backedge', report: 'WASM OSR PASS backedge:-95:1:1:170:4294967265:2097151',
+      env: { WASM_TIER: 'baseline', WASM_HOT_BACKEDGE: '8' },
+      trace: 'enter', kind: 'backedge', func: 1, site: 0 },
+];
+
+function runPage(job) {
+    // job: { fixture, installer, label, query, env, expectedReport, tier }
+    // `tier` is the expected WASM_TIER selection (always 'baseline' for
+    // promotion jobs); `expectedReport` is an exact page string.
+    const { fixture, installer, label, expectedReport } = job;
     return new Promise((ok, fail) => {
         let reported = null;
         const server = createServer((req, res) => {
@@ -77,9 +109,12 @@ function runPage(fixture, installer, tier) {
         });
         server.once('error', fail);
         server.listen(0, '127.0.0.1', () => {
-            const url = 'http://127.0.0.1:' + server.address().port + '/?tier=' + tier.expected;
-            const env = { ...process.env, ...tier.env, WASM_TIER_TRACE: '1' };
-            if (tier.name === 'default') delete env.WASM_TIER;
+            const url = 'http://127.0.0.1:' + server.address().port + '/' + job.query;
+            const env = { ...process.env, ...job.env, WASM_TIER_TRACE: '1' };
+            if (job.unsetTier) delete env.WASM_TIER;
+            for (const flag of ['WASM_HOT_CALL', 'WASM_HOT_BACKEDGE']) {
+                if (!(flag in job.env)) delete env[flag];
+            }
             const args = ['--browse', url, '--out', out, '--wait', '6000'];
             if (installer === 'typed-vm') args.unshift('--engine=vm');
             const child = spawn('dotnet', [app, ...args], { env });
@@ -95,33 +130,58 @@ function runPage(fixture, installer, tier) {
             };
             const timer = setTimeout(() => {
                 child.kill('SIGKILL');
-                finish(new Error(installer + '/' + tier.name + ' timed out'));
+                finish(new Error(installer + '/' + label + ' timed out'));
             }, 90000);
             child.stderr.on('data', chunk => { stderr += chunk; if (stderr.length > 65536) stderr = stderr.slice(-65536); });
             child.once('error', error => finish(error));
             child.once('close', code => {
-                const expected = fixture.prefix + tier.expected;
-                if (code !== 0) return finish(new Error(installer + '/' + tier.name + ' browser exited ' + code + '\n' + stderr));
-                if (reported !== expected) {
-                    return finish(new Error(installer + '/' + tier.name + ' page reported ' + JSON.stringify(reported)
-                        + ', expected ' + JSON.stringify(expected) + '\n' + stderr));
+                if (code !== 0) return finish(new Error(installer + '/' + label + ' browser exited ' + code + '\n' + stderr));
+                if (reported !== expectedReport) {
+                    return finish(new Error(installer + '/' + label + ' page reported ' + JSON.stringify(reported)
+                        + ', expected ' + JSON.stringify(expectedReport) + '\n' + stderr));
                 }
-                // The page reports only the tier the gate requested; the page
-                // cannot read the environment and there is no instruction left
-                // that baseline must reject, so the compiler's own selection
-                // line is the independent witness. It must be present and must
-                // never name the other tier (silent fallback).
-                if (!stderr.includes('[wasm-tier] selected=' + tier.expected)) {
-                    return finish(new Error(installer + '/' + tier.name + ' emitted no selected=' + tier.expected
+                // The compiler's own selection line proves which tier ran. It
+                // must be present and must never name the other tier.
+                if (!stderr.includes('[wasm-tier] selected=' + job.tier)) {
+                    return finish(new Error(installer + '/' + label + ' emitted no selected=' + job.tier
                         + ' trace line\n' + stderr));
                 }
                 for (const other of ['baseline', 'cps']) {
-                    if (other !== tier.expected && stderr.includes('[wasm-tier] selected=' + other)) {
-                        return finish(new Error(installer + '/' + tier.name + ' also emitted selected=' + other
+                    if (other !== job.tier && stderr.includes('[wasm-tier] selected=' + other)) {
+                        return finish(new Error(installer + '/' + label + ' also emitted selected=' + other
                             + ' (silent tier fallback)\n' + stderr));
                     }
                 }
-                console.log('PASS wasm tier page ' + fixture.name + ' ' + installer + ' ' + tier.name);
+                // Independent execution witness: publication is not enough.
+                const events = [...stderr.matchAll(PROMOTION)].map(m => ({
+                    verb: m[1], kind: m[2], func: Number(m[3]),
+                    site: m[4] === undefined ? null : Number(m[4]),
+                }));
+                const enters = events.filter(e => e.verb === 'enter');
+                const promotes = events.filter(e => e.verb === 'promote');
+                if (job.trace === undefined) {
+                    // Tier/import jobs make no promotion claim.
+                } else if (job.trace === 'none') {
+                    if (promotes.length || enters.length) {
+                        return finish(new Error(installer + '/' + label + ' promoted while disabled: '
+                            + JSON.stringify(events) + '\n' + stderr));
+                    }
+                } else {
+                    if (!enters.length) {
+                        return finish(new Error(installer + '/' + label + ' never entered optimized code (no [wasm-tier] enter line)\n' + stderr));
+                    }
+                    if (promotes.length === 0) {
+                        return finish(new Error(installer + '/' + label + ' entered optimized code but published nothing\n' + stderr));
+                    }
+                    for (const event of enters) {
+                        if (event.kind !== job.kind || event.func !== job.func
+                            || (job.site !== undefined && event.site !== job.site)) {
+                            return finish(new Error(installer + '/' + label + ' entered the wrong site: '
+                                + JSON.stringify(event) + '\n' + stderr));
+                        }
+                    }
+                }
+                console.log('PASS wasm tier page ' + fixture.name + ' ' + installer + ' ' + label);
                 finish(null);
             });
         });
@@ -131,7 +191,25 @@ function runPage(fixture, installer, tier) {
 try {
     for (const installer of installers) {
         for (const tier of tiers) {
-            for (const fixture of fixtures) await runPage(fixture, installer, tier);
+            for (const fixture of fixtures) {
+                await runPage({
+                    fixture, installer, label: tier.name,
+                    query: '?tier=' + tier.expected,
+                    env: tier.env, expectedReport: fixture.prefix + tier.expected,
+                    tier: tier.expected, unsetTier: tier.name === 'default',
+                });
+            }
+        }
+        // Promotion fixtures are a separate matrix: baseline tier only, one
+        // hot trigger at a time, off vs on.
+        for (const job of promotionCases) {
+            await runPage({
+                fixture: job.fixture, installer,
+                label: job.fixture.name + '-' + job.mode,
+                query: '?mode=' + job.mode,
+                env: job.env, expectedReport: job.report, tier: 'baseline',
+                trace: job.trace, kind: job.kind, func: job.func, site: job.site,
+            });
         }
     }
     console.log('PASS wasm tier page gate (' + installers.join(',') + ')');

@@ -1,0 +1,237 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>WASM PROMOTE pending</title>
+<output id="result">WASM PROMOTE pending</output>
+<script>
+// Browser witness for opt-in Wasm hot-call promotion (WASM-ROADMAP milestone 4)
+// under the managed and typed-VM installers.
+//
+// tools/wasm-tier-page-gate.mjs serves this page with ?mode=off|call and sets
+// WASM_HOT_CALL for the `call` run. The page cannot read the environment, so it
+// proves behavior only: the SAME assertions must hold when promotion is off
+// (baseline only) and on (baseline then optimized). The gate supplies the
+// independent execution witness: a `[wasm-tier] enter call FuncId=...` trace
+// line must appear in the call run and no promotion/enter line in the off run.
+// A publication-only implementation therefore fails the gate.
+//
+// The module has one imported JS callback `e.h`, one exported hot function
+// `g`, one exported driver `f` that reaches `g` through a defined direct call,
+// an exported `echo` used for JS->Wasm reentry, an exported entry counter and
+// exported memory. Only `g` is entered more than once per root call, so any
+// call promotion must name it.
+(function () {
+    'use strict';
+    var label = 'initialize';
+    function check(name, condition) {
+        label = name;
+        if (!condition) throw new Error(name);
+    }
+    function report(text) {
+        document.title = text;
+        document.getElementById('result').textContent = text;
+        console.log(text);
+        try { fetch('/result', {method: 'POST', body: text}); } catch (_) {}
+    }
+    function failed(error) { report('WASM PROMOTE FAIL: ' + label + ' (' + error + ')'); }
+
+    // ---- Minimal module encoder (no BigInt; i32/i64/f64 immediates) --------
+    function uleb(value) {
+        var out = [];
+        do {
+            var b = value & 0x7f;
+            value >>>= 7;
+            if (value) b |= 0x80;
+            out.push(b);
+        } while (value);
+        return out;
+    }
+    function sleb(value) {
+        var out = [];
+        while (true) {
+            var b = value & 0x7f;
+            value >>= 7;
+            if ((value === 0 && (b & 0x40) === 0) || (value === -1 && (b & 0x40) !== 0)) {
+                out.push(b);
+                break;
+            }
+            out.push(b | 0x80);
+        }
+        return out;
+    }
+    function cat() {
+        var out = [];
+        for (var i = 0; i < arguments.length; i++) out = out.concat(arguments[i]);
+        return out;
+    }
+    function section(id, payload) { return [id].concat(uleb(payload.length), payload); }
+    function nameBytes(text) {
+        var out = [];
+        for (var i = 0; i < text.length; i++) out.push(text.charCodeAt(i) & 0xff);
+        return uleb(out.length).concat(out);
+    }
+    function vector(items) {
+        var out = uleb(items.length);
+        for (var i = 0; i < items.length; i++) out = out.concat(items[i]);
+        return out;
+    }
+    // types: [{p:[typebyte], r:[typebyte]}]; imports: [{m,n,type}];
+    // funcs: [typeIndex]; memory: null | {min,max}; globals: [{type,mutable,init}];
+    // exports: [{name,kind,index}]; code: [{locals:[{count,type}], body:[bytes]}]
+    function buildModule(spec) {
+        var parts = [[0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]];
+        parts.push(section(1, vector(spec.types.map(function (t) {
+            return cat([0x60], uleb(t.p.length), t.p, uleb(t.r.length), t.r);
+        }))));
+        if (spec.imports.length) {
+            parts.push(section(2, vector(spec.imports.map(function (i) {
+                return cat(nameBytes(i.m), nameBytes(i.n), [0x00], uleb(i.type));
+            }))));
+        }
+        parts.push(section(3, vector(spec.funcs.map(uleb))));
+        if (spec.memory) {
+            var limits = spec.memory.max === undefined
+                ? cat([0x00], uleb(spec.memory.min))
+                : cat([0x01], uleb(spec.memory.min), uleb(spec.memory.max));
+            parts.push(section(5, vector([limits])));
+        }
+        if (spec.globals && spec.globals.length) {
+            parts.push(section(6, vector(spec.globals.map(function (g) {
+                return cat([g.type, g.mutable ? 1 : 0], g.init, [0x0b]);
+            }))));
+        }
+        parts.push(section(7, vector(spec.exports.map(function (e) {
+            return cat(nameBytes(e.name), [e.kind], uleb(e.index));
+        }))));
+        parts.push(section(10, vector(spec.code.map(function (code) {
+            var decls = code.locals || [];
+            var locals = cat(uleb(decls.length),
+                decls.reduce(function (acc, d) { return cat(acc, uleb(d.count), [d.type]); }, []));
+            var expression = cat(locals, code.body, [0x0b]);
+            return cat(uleb(expression.length), expression);
+        }))));
+        return new Uint8Array(cat.apply(null, parts));
+    }
+
+    var I32 = 0x7f;
+    var c = function (value) { return [0x41].concat(sleb(value)); };
+    var lg = function (index) { return [0x20, index]; };
+    var ls = function (index) { return [0x21, index]; };
+    var gget = [0x23, 0x00], gset = [0x24, 0x00];
+    var call = function (index) { return [0x10, index]; };
+    var block = [0x02, 0x40], loop = [0x03, 0x40], end = [0x0b];
+    var br = function (depth) { return [0x0c, depth]; };
+    var brIf = function (depth) { return [0x0d, depth]; };
+    var add = [0x6a], geS = [0x4e];
+
+    // Function index space: import h=0, defined g=1, f=2, counter=3, echo=4.
+    // g(x,y) = entry++; h(x) + y
+    // f(n)   = sum(g(i,3) for i in [0,n))   (defined direct call, reachable loop)
+    // counter() = entry
+    // echo(x) = x + 100                     (JS reentry target)
+    var moduleBytes = buildModule({
+        types: [
+            {p: [I32, I32], r: [I32]}, // 0: g
+            {p: [I32], r: [I32]},      // 1: h, f, echo
+            {p: [], r: [I32]}          // 2: counter
+        ],
+        imports: [{m: 'e', n: 'h', type: 1}],
+        funcs: [0, 1, 2, 1],
+        memory: {min: 1, max: 1},
+        globals: [{type: I32, mutable: true, init: c(0)}],
+        exports: [
+            {name: 'g', kind: 0x00, index: 1},
+            {name: 'f', kind: 0x00, index: 2},
+            {name: 'counter', kind: 0x00, index: 3},
+            {name: 'echo', kind: 0x00, index: 4},
+            {name: 'm', kind: 0x02, index: 0}
+        ],
+        code: [
+            // g: entry counter then h(x)+y
+            {locals: [], body: cat(gget, c(1), add, gset, lg(0), call(0), lg(1), add)},
+            // f: acc=0; i=0; block { loop { i>=n -> exit; acc += g(i,3); i++ } }; acc
+            {locals: [{count: 2, type: I32}], body: cat(
+                c(0), ls(1),
+                c(0), ls(2),
+                block, loop,
+                lg(2), lg(0), geS, brIf(1),
+                lg(1), lg(2), c(3), call(1), add, ls(1),
+                lg(2), c(1), add, ls(2),
+                br(0),
+                end, end,
+                lg(1))},
+            // counter
+            {locals: [], body: cat(gget)},
+            // echo
+            {locals: [], body: cat(lg(0), c(100), add)}
+        ]
+    });
+
+    try {
+        var mode = (location.search.match(/[?&]mode=([^&]*)/) || [])[1] || 'off';
+        check('requested mode is known', mode === 'off' || mode === 'call');
+
+        var hCalls = 0, echoCalls = 0, echoValues = [];
+        var exp = null;
+        function h(x) {
+            hCalls++;
+            if ((x % 5) === 2) {
+                // JS -> Wasm reentry while the outer Wasm call is live. This
+                // happens both before and after any promotion inside f.
+                echoCalls++;
+                echoValues.push(x);
+                return exp.echo(x) + 1;
+            }
+            return x * 2 + 1;
+        }
+        exp = new WebAssembly.Instance(new WebAssembly.Module(moduleBytes), {e: {h: h}}).exports;
+
+        // Retain the exported JS wrapper BEFORE any call can promote it.
+        var retainedG = exp.g;
+        check('export wrapper is a function', typeof retainedG === 'function');
+
+        // Independent JS reference for the module's arithmetic.
+        function gValue(x, y) { return ((x % 5) === 2 ? (x + 100) + 1 : x * 2 + 1) + y; }
+        function fValue(n) {
+            var total = 0;
+            for (var i = 0; i < n; i++) total = (total + gValue(i, 3)) | 0;
+            return total;
+        }
+
+        var n = 40;
+        var expectedF = fValue(n);
+        var actualF = exp.f(n);
+        check('driver result', actualF === expectedF);
+        check('driver entered g once per iteration', exp.counter() === n);
+        // Every fifth-ish call reentered JS through the import.
+        check('reentry happened during the driven loop', echoCalls === 8);
+        check('reentry values', echoValues.join(',') === '2,7,12,17,22,27,32,37');
+
+        // The retained wrapper still dispatches to the live body after any
+        // promotion that happened inside f(n).
+        check('retained wrapper result', retainedG(19, 7) === gValue(19, 7));
+        check('retained wrapper updated state', exp.counter() === n + 1);
+        // JS call contract: extra arguments are ignored and a missing second
+        // argument converts to 0, on the same function object.
+        check('retained wrapper ignores extra argument', retainedG(19, 7, 999) === gValue(19, 7));
+        check('retained wrapper pads missing argument', retainedG(19) === gValue(19, 0));
+        check('wrapper identity preserved', retainedG === exp.g);
+        check('counter after wrapper calls', exp.counter() === n + 3);
+
+        // Reentry through the import after promotion (x=7 hits the echo path).
+        var before = echoCalls;
+        check('post-promotion reentry result', retainedG(7, 0) === gValue(7, 0));
+        check('post-promotion reentry observed', echoCalls === before + 1);
+        check('post-promotion echo value', exp.echo(7) === 107);
+
+        // A second root call still agrees with the reference.
+        check('second driver result', exp.f(9) === fValue(9));
+        check('second driver entries', exp.counter() === n + 4 + 9);
+        check('import call count', hCalls === n + 3 + 1 + 9);
+
+        report('WASM PROMOTE PASS ' + mode + ':' + actualF + ':' + exp.counter()
+            + ':' + hCalls + ':' + echoCalls);
+    } catch (error) {
+        failed(error);
+    }
+})();
+</script>
