@@ -145,6 +145,31 @@ reference 41.99 s, changed 36.68 s. The two changed outputs matched byte for
 byte. Mean changed time was 37.54 s (10.6% below reference); the largest
 frame remained 1,568 bytes.
 
+## Packed tagged-byte stores
+
+The Wasm CPS x64 emitter tags up to eight bytes together in SSE2 word
+lanes, then widens to 32-bit backing slots. Stores are unaligned and exactly
+cover the checked range. One-byte stores use scalar code. No helper calls,
+optional CPU features, bounds-check changes or load changes.
+
+| Logical width | Decoder sites | Old inline bytes | New inline bytes |
+|---|---:|---:|---:|
+| 1 | 1,542 | 21 | 14 |
+| 2 | 11,682 | 46 | 38 |
+| 4 | 6,894 | 96 | 38 |
+| 8 | 10,380 | 196 | 52 |
+
+The counts exclude operand setup. The sum of the per-site savings equals
+the entire native-code reduction: 17,185,879 to 15,186,657 bytes in 929
+units. Serial fresh Release CPS compiles (changed, reference, changed):
+37.87, 37.62, 37.89 s; no measured compile-time improvement.
+
+Typed browser, one codec instance per build, three `codec.decode(input, 8)`
+calls after instantiation: reference 2,872 / 2,703 / 2,549 ms; packed stores
+3,349 / 2,680 / 2,500 ms. Each of the six pixel uploads matched the pinned
+2,957,312-byte RGBA digest. These runs establish correctness and a code-size
+win, not a consistent decode-time improvement.
+
 ## Reproduction
 
 Run through `tools/heavy.sh` in the background with time and memory limits. Build `compiler/Compiler.fsproj` before using FSI probes.
