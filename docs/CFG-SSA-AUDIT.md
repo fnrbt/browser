@@ -230,6 +230,22 @@ changed 26.14 s (mean changed 26.20 s, 4.8% below reference).
 `Pipeline.compile` took 13.83 s on average versus 15.46 s. The complete
 929-unit serialized payload was byte-identical after the build stamp.
 
+## Reducing Wasm work before SSA
+
+Within a straight-line segment, repeated `local.get` instructions reuse the
+already captured value. A `local.set` invalidates that local's capture without
+changing operands already on the stack; `local.tee` supplies its own captured
+value. Block arms, loop bodies and continuations start with independent caches.
+The cache grows with the number of locals touched, not the number declared.
+
+With this and fused tagged address/access emission, the Release AVIF cold
+writer emitted **10,612,859 bytes** (440,690 fewer than SSA forwarding alone,
+4.0%). Its maximum frame was 1,872 bytes, up from 1,552, below the unchanged
+8,192-byte limit. `tools/wasm-avif-page-gate.mjs` reports `combined_ms` after
+the pixel hash matches: cold writer time plus the page's first package decode,
+including decoder initialization and linking, excluding browser startup and
+the input-image fetch. A baseline-only result is not a full CPS result.
+
 ## Reproduction
 
 Run through `tools/heavy.sh` in the background with time and memory limits. Build `compiler/Compiler.fsproj` before using FSI probes.

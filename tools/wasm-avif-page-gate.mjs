@@ -4,8 +4,8 @@
 // Baseline-only proof: append --typed-vm --baseline-only. Both the cold producer and the document
 // worker are forced to WASM_TIER=baseline with WASM_TIER_TRACE=1; the gate requires the prepared
 // artifact to be tier-tagged baseline, requires the consumer to link those prepared units (not a
-// fresh in-process compile), and fails on any selected=cps line. Compile timing (cold producer)
-// and decode timing (page) are reported separately.
+// fresh in-process compile), and fails on any selected=cps line. Typed runs time cold compilation
+// plus the first package decode (including prepared linking, excluding browser startup and input fetch).
 // The browser loads the unmodified package. The server only serves inputs and hashes posted pixels.
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
@@ -134,7 +134,6 @@ try {
         assert.ok(supervised,'Typed document did not acknowledge the supervised Wasm budget');
     }
     if (baselineOnly) {
-        assert.ok(coldProducer, 'Cold producer emitted no [wasm-cold] witness');
         assert.match(coldProducer, /tier=baseline\b/, 'Cold producer did not compile on the baseline tier: ' + coldProducer);
         assert.match(coldProducer, /functions=929\b/, 'Cold producer did not compile all 929 entries: ' + coldProducer);
         assert.ok(preparedLine && /tier=baseline\b/.test(preparedLine), 'Prepared artifact is not tier-tagged baseline: ' + preparedLine);
@@ -145,14 +144,18 @@ try {
         assert.ok(preparedSource, 'Baseline selection line did not name source=prepared');
         assert.equal(selectedCps, 0, 'A CPS compilation occurred in a baseline-only run');
         assert.equal(unsupported, null, 'Baseline rejected decoder code: ' + unsupported);
-        assert.ok(timing && Number.isFinite(timing.decode_ms), 'Page did not report decode timing');
         console.log('Baseline witness: ' + coldProducer);
         console.log('Baseline witness: ' + preparedLine);
         console.log('Baseline witness: ' + consumerLine);
-        console.log('Timing: cold_compile ' + coldProducer + '; prepared_link ' + consumerLine
-            + '; page fetch ' + timing.fetch_ms + ' ms, package decode ' + timing.decode_ms + ' ms');
     }
     assert.ok(matched,failure || 'Browser did not return the matching RGBA pixels');
+    if (typed) {
+        const cold = /\belapsed_ms=(\d+(?:\.\d+)?)\b/.exec(coldProducer ?? '');
+        assert.ok(cold, 'Missing cold compiler timing: ' + coldProducer);
+        assert.ok(timing && Number.isFinite(timing.decode_ms), 'Page did not report first package decode timing');
+        const coldMs = Number(cold[1]);
+        console.log(`AVIF latency: cold_compile_ms=${coldMs} first_package_decode_ms=${timing.decode_ms} combined_ms=${(coldMs + timing.decode_ms).toFixed(1)}`);
+    }
     console.log(baselineOnly ? 'PASS baseline-only typed VM browser AVIF decode'
         : reference ? 'PASS Chrome reference AVIF decode' : typed ? 'PASS typed VM browser AVIF decode' : 'PASS browser AVIF decode');
 } finally { server.closeAllConnections();server.close();await rm(out,{recursive:true,force:true}); }
