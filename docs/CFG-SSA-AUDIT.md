@@ -65,12 +65,36 @@ The fixes do not give a linear bound for the whole compiler. In particular, an a
 
 Final EventPipe profile, separate from wall-clock timing: of 56,554 sampled stacks containing compiler frames, 11,921 included LowIR optimization, 9,462 CPS optimization (5,131 cleanup), 1,328 SSA rename, 1,034 phi placement, and 1,043 label live-in analysis. Inclusive counts overlap and are not elapsed times. SSA no longer explains most of the cold compile. The remaining optimizer work spans several whole-IR passes; these measurements do not establish that each pass is linear on every input.
 
+## Optimizer reuse, spill reloads and tagged stores after `8bcc9cad`
+
+The 1,170,930-byte decoder really emitted 39,167,891 native bytes. Counts below are over the 929 serialized instruction payloads, not the artifact header, relocations or managed allocations.
+
+| CPS x64 output | Reference | Changed |
+|---|---:|---:|
+| Adjacent same-register, same-slot frame reloads (excluding direct entry targets) | 1,002,389 | 17,036 |
+| Narrow card-mark sequences | 117,720 | 228 |
+| Wide card-mark sequences | 3,695 | 3,695 |
+| Native bytes | 39,167,891 | 25,623,471 |
+
+Spill stores are retained. Reload elision happens before encoding and only within a single CFG block; branch checks can begin in a different block even when their final machine instructions are adjacent. The barrier proof is independent: for a 32-bit store, the single definition of the stored word ORs in a nonzero tag bit. Function parameters, redefinitions and the upper half of a wide store have no such proof. The forced-collection regressions check that both a rebound young reference and a young reference in the upper word reach old space through the remembered set.
+
+No-op LowIR bodies no longer take a second optimization round. A 2,048-store unchanged body went from 4.22 MB to 2.11 MB allocated; the first round still constructs temporaries. The pass-reuse-only decoder artifact was byte-identical to the reference except for the build stamp. On decoder body 317, CPS cleanup visited 222,772 candidate nodes in round three (eight continuations had just been inlined), then zero in round four on the unchanged input.
+
+On 512-element fixtures, allocated bytes fell from 33.22 MB to 1.09 MB for nested label specialization, 62.94 MB to 0.94 MB for a shared jump tail, and 11.08 MB to 0.31 MB for straight-line range definitions. New or rewritten groups without an edge interval are still scanned exactly; no blanket linear bound for all inputs is claimed.
+
+The integrated artifact was byte-identical (apart from the assembly stamp) to one built with only the two codegen changes. The typed VM prepared and linked all 929 CPS units; its 722×1,024 pixel output matched all 2,957,312 reference bytes by SHA-256. Two individual page runs reported 9,078 ms before and 5,745 ms after for package decode, including link/instantiation; concurrent machine load differed, so these are not a controlled codec speedup.
+
+Sequential Release trials (`WASM_TIER=cps`, `WASM_COMPILE_PROFILE=1`, `DOTNET_gcServer=0`, fresh process each): reference 73.48 / 71.74 s; final 76.07 / 69.70 s. Mean 72.61 → 72.89 s: no demonstrated whole-module compile speedup and the 60-second target was not reached. Single isolated runs: reuse 72.86 s, reload elision 72.13 s, barrier elision 71.87 s. Stage means before/after: Pipeline 33.59/33.84 s, LowIR 19.08/19.24 s and codegen 17.27/17.20 s. Do not infer seconds saved from avoided native bytes or allocation on artificial fixtures.
+
+The default CPS suite passed, and all 891 HL case outcomes matched the reference including its existing failures. An additional snapshot-disabled HL world-reset experiment exited 139 on both the reference and the changed compiler; it is not counted as a pass. The final decoder profile still contained 10,506 LowIR body-optimization and 8,211 CPS iteration samples out of 51,436 sampled compiler stacks (inclusive counts). Code size alone does not explain compile time.
+
 ## Reproduction
 
 Run through `tools/heavy.sh` in the background with time and memory limits. Build `compiler/Compiler.fsproj` before using FSI probes.
 
 - `dotnet fsi -r:compiler/bin/Release/net10.0/Compiler.dll tests/repro/lowir_branch_facts.fsx` checks fork isolation and true rebindings at increasing sizes.
 - `dotnet fsi -r:compiler/bin/Release/net10.0/Compiler.dll tests/repro/lowir_cyclic_liveins.fsx` checks the complete live-in set on forward and reverse rings. Equal results can conceal very different convergence costs.
+- `dotnet fsi -r:compiler/bin/Release/net10.0/Compiler.dll tests/repro/lowir_optimizer_scaling.fsx` checks nested and shadowed targets, jump chains and cycles, and signed range inputs across branch arms.
 
 - `dotnet fsi tools/core-to-cfg-complexity.fsx capture-chain 256`: vary size and shape; `CFG_FINGERPRINT=1` compares CFG output on small cases.
 - `dotnet fsi tests/repro/dominators_complexity.fsx`: independent dominator/frontier oracle and adversarial graphs.

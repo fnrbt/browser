@@ -715,6 +715,44 @@ let private testColoredCatchSpills () =
     requireEq name (1L + 4L * 72L * 8L + 7L) run.Result
     printfn "  [local-ra] %-34s ok result=%d" name run.Result
 
+// A join can be entered with RAX holding the branch's unrelated computation;
+// the value in its frame home must still be reloaded at the join.
+let private testSpillReloadAtJoin () =
+    for localRa in [false; true] do
+        for (condition, expected) in [0L, 72L; 1L, 52L] do
+            let main =
+                MultiLabel [
+                    "entry", [],
+                        CaseRawBool(Lit condition, Goto "left", Goto "right")
+                    "left", [],
+                        LetAtom(ri 10, Lit 50L,
+                            LetPrim(ri 11, LowOp(IAdd W64), [Lit 900L; Lit 1L],
+                                GotoArgs("join", [Vreg (ri 10)])))
+                    "right", [],
+                        LetAtom(ri 12, Lit 70L,
+                            LetPrim(ri 13, LowOp(IAdd W64), [Lit 800L; Lit 1L],
+                                GotoArgs("join", [Vreg (ri 12)])))
+                    "join", [ri 20],
+                        LetPrim(ri 21, LowOp(IAdd W64), [Vreg (ri 20); Lit 2L],
+                            Return(Vreg (ri 21)))
+                ]
+            let result = runLow "spill-reload-join" localRa main
+            requireEq "spill-reload-join" expected result.Result
+
+// The callee overwrites the result register while the caller's spilled value
+// stays live across the call.
+let private testSpillReloadAfterCall () =
+    let main =
+        LetAtom(ri 10, Lit 40L,
+            Call(ri 11, "addOne", [Lit 100L],
+                LetPrim(ri 12, LowOp(IAdd W64), [Vreg (ri 10); Vreg (ri 11)],
+                    Return(Vreg (ri 12)))))
+    for localRa in [false; true] do
+        let result =
+            withEnv "JS_CODEGEN_LOCAL_RA" (if localRa then "1" else "0") (fun () ->
+                runLowProgram "spill-reload-call" { (directHelperProgram ()) with Main = main })
+        requireEq "spill-reload-call" 141L result.Result
+
 let runAll () =
     printfn ""
     printfn "=============================================="
@@ -725,6 +763,8 @@ let runAll () =
         testSiblingBranchKeepsOuterValue ()
         testColoredJoinSpills ()
         testColoredCatchSpills ()
+        testSpillReloadAtJoin ()
+        testSpillReloadAfterCall ()
         testDirectCompareBranchOutcomes ()
         testDirectCompareBranchW32Outcomes ()
         testMaterializedUnsignedCompareOutcomes ()

@@ -180,6 +180,40 @@ let private testLiveRegisterRoot () =
     require (run.Diag.MaxRootSlots = 1) (sprintf "%s: expected exactly one live root, max=%d" name run.Diag.MaxRootSlots)
     require (run.Diag.MaxBitmapWords = 1) (sprintf "%s: expected one bitmap word, max=%d" name run.Diag.MaxBitmapWords)
     printOk name run
+
+// The only reference to the second nursery object at the second collection
+// is an old array element. A tag proof must not survive a rebind or exempt
+// the upper word of a 64-bit store whose lower word is tagged.
+let private testTaggedWordStoreBarrier wide =
+    let name = if wide then "tagged-low-word-young-high-word" else "tagged-word-rebound-to-reference"
+    let slot = if wide then 12L else 8L
+    let collectAndCheck =
+        setAllocEndToCurrent
+            (LetJsNewArray(r 6, [Lit 1L],
+                LetHeapLoad(r 7, W32, Vreg (r 0), slot,
+                    Return(Vreg (r 7)))))
+    let store =
+        if wide then
+            LetJsNewArray(r 2, [Lit (smi 42L)],
+                LetPrim(ri 3, LowOp(IShl W64), [Vreg (r 2); Lit 32L],
+                    LetPrim(ri 4, LowOp(IOr W64), [Vreg (ri 3); Lit 1L],
+                        HeapStore(W64, Vreg (r 0), 8L, Vreg (ri 4), collectAndCheck))))
+        else
+            LetPrim(r 2, LowOp(IOr W32), [Lit 8L; Lit 1L],
+                HeapStore(W32, Vreg (r 0), slot, Vreg (r 2),
+                    LetJsNewArray(r 2, [Lit (smi 42L)],
+                        HeapStore(W32, Vreg (r 0), slot, Vreg (r 2), collectAndCheck))))
+    let main =
+        LetJsNewArray(r 0, [Lit 1L; Lit 1L],
+            setAllocEndToCurrent (LetJsNewArray(r 1, [Lit 1L], store)))
+    let run = runLow name main
+    let youngLimit = Js.Runtime.Context.readCtx64 (int ContextOffsets.YoungLimit)
+    require (run.GcDelta >= 2L && run.Result >= youngLimit && run.Result &&& 7L = 0L)
+        (sprintf "%s: expected a promoted child, got 0x%X after %d collections" name run.Result run.GcDelta)
+    let heapBase = Js.Runtime.Context.readCtx64 (int ContextOffsets.HeapBase)
+    requireEq name (smi 42L) (int64 (Marshal.ReadInt32(nativeint (heapBase + run.Result) + 8n)))
+    printOk name run
+
 // A value loaded from a proxy-like object is only used after collection by
 // narrowing it to a 32-bit slot, as in proxy_prepare_set_call.
 let private test32CastRootAcrossCollection name rightShift =
@@ -818,6 +852,8 @@ let runAll () =
     try
         testEmptyRootFrame ()
         testLiveRegisterRoot ()
+        testTaggedWordStoreBarrier false
+        testTaggedWordStoreBarrier true
         test32CastRootAcrossCollection "signed32-cast-root-across-gc" IShr
         test32CastRootAcrossCollection "unsigned32-cast-root-across-gc" IShrU
         testIntegerLiveAcrossCollectionNotRooted ()
