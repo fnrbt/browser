@@ -330,17 +330,18 @@ let private testExceptionJoinUseBeforeKill () =
             | _ -> false
         expect (sprintf "exception edge read-before-kill=%b" readFirst) correct)
 
-// Remaining fallback case: the inner candidate does not dominate the use
-// after an outer join. The exact backwards walk can revisit the shared tail
-// once per variable; keep this real nested-if shape as a measured size bound.
-let private testNestedJoinScaling () =
-    [128; 256; 512]
+// Each variable is read at a different point in the shared tail. Half are
+// read before their overwrite, the rest after it: their live-in footprints
+// differ, and only the former need either join's phi.
+let private testNestedJoinScaling sizes =
+    sizes
     |> List.sumBy (fun n ->
         let vars = Array.init n (fun i -> src (sprintf "nested_%d" i))
+        let reads = Array.init n (fun i -> src (sprintf "nested_read_%d" i))
         let cond = src "nested_condition"
         let definitions value =
             vars |> Array.map (fun v -> SSet(v, AInt value)) |> Array.toList
-        let last = n + 5
+        let last = n + 7
         let blocks =
             [ for i in 0 .. last do
                 let stmts, term =
@@ -352,7 +353,12 @@ let private testNestedJoinScaling () =
                     | 4 -> [], TGoto 6
                     | 5 -> [], TGoto 6
                     | _ when i = last ->
-                        [], TThrow(0, vars |> Array.map AVar |> Array.toList)
+                        [], TThrow(0, reads |> Array.map AVar |> Array.toList)
+                    | _ when i >= 7 ->
+                        let j = i - 7
+                        let read = SLet([reads.[j]], EAtom(AVar vars.[j]))
+                        let kill = SSet(vars.[j], AInt 99L)
+                        (if j % 2 = 0 then [read; kill] else [kill; read]), TGoto(i + 1)
                     | _ -> [], TGoto(i + 1)
                 yield coreBlock i stmts term ]
         let cfg = buildCFG (src "ssa_nested_join") [cond] Js.IR.Ident.FunConv.plain 0 blocks
@@ -368,29 +374,52 @@ let private testNestedJoinScaling () =
         let phiArgs = [inner; outer] |> List.sumBy (fun b -> b.Phis |> List.sumBy (fun p -> p.Args.Count))
         printfn "  SSA nested-join blocks=%d vars=%d phis=%d phi-edges=%d time=%.2fms allocated=%dB"
             ssa.Blocks.Count n (inner.Phis.Length + outer.Phis.Length) phiArgs timer.Elapsed.TotalMilliseconds allocated
+        let innerPhis = inner.Phis |> List.map (fun p -> p.Var, p) |> Map.ofList
+        let outerPhis = outer.Phis |> List.map (fun p -> p.Var, p) |> Map.ofList
+        let readResults =
+            [| for j in 0 .. n - 1 ->
+                match (block (j + 7) ssa).Stmts with
+                | [SLet([result], EAtom(AVar value)); SLet([_], EAtom(AInt 99L))] when j % 2 = 0 ->
+                    match Map.tryFind vars.[j] outerPhis with
+                    | Some phi when value = phi.Result -> Some (AVar result)
+                    | _ -> None
+                | [SLet([written], EAtom(AInt 99L)); SLet([result], EAtom(AVar value))] when j % 2 = 1 && value = written ->
+                    Some (AVar result)
+                | _ -> None |]
         let payload =
             match (block last ssa).Term with
-            | TThrow(0, values) -> Set.ofList values
-            | _ -> Set.empty
+            | TThrow(0, values) -> values
+            | _ -> []
         let correct =
-            inner.Phis.Length = n && outer.Phis.Length = n && phiArgs = 4*n
-            && (inner.Phis |> List.forall (fun p -> p.Args.Count = 2))
-            && (outer.Phis |> List.forall (fun p -> p.Args.Count = 2))
-            && payload = (outer.Phis |> List.map (fun p -> AVar p.Result) |> Set.ofList)
-        expect (sprintf "nested join n=%d keeps both edge families" n) correct)
+            inner.Phis.Length = (n + 1) / 2 && outer.Phis.Length = (n + 1) / 2
+            && phiArgs = 4 * ((n + 1) / 2)
+            && (vars |> Array.mapi (fun j v ->
+                match Map.tryFind v innerPhis, Map.tryFind v outerPhis with
+                | Some innerPhi, Some outerPhi when j % 2 = 0 ->
+                    innerPhi.Args.Count = 2 && outerPhi.Args.Count = 2
+                    && (innerPhi.Args |> Seq.map (fun kv -> kv.Value) |> Set.ofSeq).Count = 2
+                    && (outerPhi.Args |> Seq.exists (fun kv -> kv.Value = AVar innerPhi.Result))
+                | None, None when j % 2 = 1 -> true
+                | _ -> false) |> Array.forall id)
+            && (readResults |> Array.forall Option.isSome)
+            && payload = (readResults |> Array.choose id |> Array.toList)
+        expect (sprintf "nested join n=%d distinct reads and kills" n) correct)
 
 let runAll () =
     printfn ""
     printfn "=========================================="
     printfn "  SSA Dead Phi Tests"
     printfn "=========================================="
-    [ testDeadLoopLocalPhi
-      testLiveLoopCarriedPhi
-      testLargeJoinReadBeforeWrite
-      testCfgAndSsaRejectLegacyBuiltins
-      testNoJoinScaling
-      testFanInScaling
-      testSharedTailScaling
-      testExceptionJoinUseBeforeKill
-      testNestedJoinScaling ]
-    |> List.sumBy (fun test -> test ())
+    if System.Environment.GetEnvironmentVariable("SSA_NESTED_SCALING") = "1" then
+        testNestedJoinScaling [128; 256; 512; 1024]
+    else
+        [ testDeadLoopLocalPhi
+          testLiveLoopCarriedPhi
+          testLargeJoinReadBeforeWrite
+          testCfgAndSsaRejectLegacyBuiltins
+          testNoJoinScaling
+          testFanInScaling
+          testSharedTailScaling
+          testExceptionJoinUseBeforeKill
+          (fun () -> testNestedJoinScaling [32; 64]) ]
+        |> List.sumBy (fun test -> test ())
