@@ -123,6 +123,28 @@ after, one run each. Both produced the pinned SHA-256
 over all 2,957,312 RGBA bytes. This is pixel evidence, not a steady-state
 codec benchmark.
 
+## Sharing checked-memory trap exits
+
+On the same AVIF decoder, the frontend now emits a valueless break to one
+out-of-bounds handler per affected function. Core-to-CFG can use that target
+directly, without constructing a block for an empty branch arm. No access or
+bounds test is removed. The sum includes all 929 units and their host entries.
+
+| Whole decoder | `1427082374` | Shared exits |
+|---|---:|---:|
+| HighLang expression occurrences | 3,124,193 | 2,642,435 |
+| Core-to-CFG blocks before pruning | 374,274 | 153,588 |
+| Optimized LowIR out-of-bounds stores followed by return-zero | 61,436 | 695 |
+| Emitted native bytes | 19,411,002 | 17,185,879 |
+
+The 695 remaining stores belong to 695 units. CFG totals sum all 1,858
+`[cps-phase]` rows with `JS_CPS_PHASE_TRACE=1 JS_CPS_PHASE_TRACE_MS=0`;
+these are **not** reachable-block counts after CFG pruning. Separate fresh
+Release cold writers without phase tracing, run serially: changed 38.39 s,
+reference 41.99 s, changed 36.68 s. The two changed outputs matched byte for
+byte. Mean changed time was 37.54 s (10.6% below reference); the largest
+frame remained 1,568 bytes.
+
 ## Reproduction
 
 Run through `tools/heavy.sh` in the background with time and memory limits. Build `compiler/Compiler.fsproj` before using FSI probes.
