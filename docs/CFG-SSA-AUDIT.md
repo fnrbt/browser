@@ -246,6 +246,14 @@ the pixel hash matches: cold writer time plus the page's first package decode,
 including decoder initialization and linking, excluding browser startup and
 the input-image fetch. A baseline-only result is not a full CPS result.
 
+CPS checked-end reuse removes 26,293 of 61,436 AVIF bounds branches before
+CFG construction. It drops facts at control boundaries, calls and growth; it
+does not move a check to an earlier instruction. Together with exact-width
+packed tagged accesses this lowers CPS output to **9,259,595 bytes**. Baseline
+does not use these facts: sharing the tagged emitters, shortening its address
+check and using disp8 for nearby frame slots reduces its output from
+14,230,253 to **7,722,890 bytes** for the same 929 units.
+
 ## Reproduction
 
 Run through `tools/heavy.sh` in the background with time and memory limits. Build `compiler/Compiler.fsproj` before using FSI probes.
