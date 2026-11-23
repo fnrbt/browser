@@ -39,9 +39,38 @@ Core → CFG **regressed on this module** despite the synthetic deep/wide wins. 
 
 Verification: 225 CPS checks; 805 independent dominator/frontier comparisons; 24 CFG-vs-SSA executions. With a freshly built runtime snapshot, all 891 HL conformance case outcomes matched the reference (including its 5 failures and 1 unexpected pass), and all 1,002 captured HL main bodies were byte-identical to the pre-audit capture. With the diagnostic machine-code capture enabled and a stale snapshot, cold HL startup faulted on both versions before the first case; that path is not a passing test.
 
+## Whole-pipeline audit after `8b81b537`
+
+The earlier 165.6 s run used a traced Debug build. A Release cold writer compiled the same module in 97.6 s before these changes. Do not subtract the two to estimate an algorithmic improvement. The gap in the old `Pipeline.compile` timers includes `CpsOptimize`: the CFG timer stopped before running that optimizer.
+
+Final paired cold builds (Release, separate processes, same stock decoder, `DOTNET_gcServer=0`, `WASM_TIER=cps WASM_COMPILE_PROFILE=1`): **103.80 s → 78.88 s**. By stage (seconds): Wasm translation 2.64 → 1.30, Pipeline 44.83 → 36.83, linearization 1.19 → 1.18, LowIR lowering and optimization 28.68 → 20.51, native code generation 26.14 → 18.74. The 929 serialized units still match except for the 58-byte build stamp; emitted code is 39,167,891 bytes. These are compiler times, not decode latencies.
+
+| Profile finding | Change and scope |
+|---|---|
+| LowIR scanned unrelated facts on register redefinition and copied fact tables at forks. | Index dependencies by register. Roll back only branch-local changes; a scoped reset swaps dictionaries. At 4,096 rebindings the reference took 255 ms; a rollback-only implementation took 158 ms; the reverse index took 4.24 ms. |
+| The first reference index **worsened** branch allocation. | With 1,024 aliases and 1,024 independent conditional exits, the reference allocated 89.4 MB; the first patch allocated 269.5 MB rebuilding reference indexes. The final version allocated 1.81/3.72/7.66 MB at 256/512/1,024. All return values checked. |
+| Lowering rescanned nested continuation bodies to decide whether a continuation had one direct use. | Index use positions and owning bodies once, then query subtree intervals. Capture per-function compiler switches outside the node loop. |
+| Label liveness recomputed whole bodies; on cycles convergence cost depended on traversal order. | Summarize local uses and edge filters, collapse strongly connected components of unfiltered edges, then propagate only new facts. Implicit first-block entries see raw live-ins; explicit jumps before parameter lowering see parameter-filtered live-ins. At 256 labels, old forward/reverse rings allocated 2.02/769.50 MB; an intermediate version regressed to 100 MB/8.88 GB. Final: 0.70 MB in either direction, with all 65,536 memberships checked. |
+| Wide label groups used linked-list indexing; nested branches concatenated growing lists of safepoints. | Index the group once. Append safepoint chains without copying either subtree; retain callback and stack-map order. Cache register-allocation options per function and instruction sizes across jump-relaxation iterations. |
+| CPS optimizer rebuilt continuation facts and walked trees for passes with no eligible candidate. | Reuse facts only while the immutable input is unchanged. In the reference, of 2,156 iterations parameter pruning changed one; unused-continuation removal changed none. |
+| Core lowering revisited pure sequence prefixes; metadata scans ran with no eligible closures. | Cache control-flow queries, flatten statement sequences without repeated append, skip unnecessary capture scans. Propagate transitive boxing and nested closure escape over affected edges, rather than sweeping every function again. |
+| SSA sorted every defined name. | Discover exposed reads first. Decoder function 317 had 190,687 defined variables but just 10,511 with exposed reads. Variables read only after a same-block definition cannot need a phi. |
+| Two core-boundary checks traversed the identical HighLang tree; successful validation formatted child labels. | Retain the check at `HLToCore` entry. Build detailed paths only on a warning. Wasm-specific validation remains. Local operands now index an array (170,997 source accesses, eliminating 1,462,003 list hops on this decoder). |
+
+Other differential checks: 400 generated LowIR optimizer inputs produced identical optimized trees; 400 generated label graphs in both lowering modes produced the same 25,599 output rows. Release `test-cps` printed 224 `PASS:` lines; the Wasm tier contract passed. For left-nested pure sequences of 1,024 items, `HLToCore` allocation fell from 17.0 MB to 0.46 MB.
+
+The shared compiler also matched all 31 runtime and 186 FCS reference hashes. The 891 JS HL case outcomes were unchanged (433 pass, 447 expected failures, one unexpected pass, five failures, five skipped); all 1,002 captured HL main bodies were byte-identical.
+
+The fixes do not give a linear bound for the whole compiler. In particular, an actual register **redefinition** may invalidate many facts; label propagation still depends on the live data crossing edges; spill coloring and required phi outputs can grow with interference and fan-in. Instruction selection, safety checks and emitting 39 MB of code are real work, not evidence by themselves of a complexity bug.
+
+Final EventPipe profile, separate from wall-clock timing: of 56,554 sampled stacks containing compiler frames, 11,921 included LowIR optimization, 9,462 CPS optimization (5,131 cleanup), 1,328 SSA rename, 1,034 phi placement, and 1,043 label live-in analysis. Inclusive counts overlap and are not elapsed times. SSA no longer explains most of the cold compile. The remaining optimizer work spans several whole-IR passes; these measurements do not establish that each pass is linear on every input.
+
 ## Reproduction
 
 Run through `tools/heavy.sh` in the background with time and memory limits. Build `compiler/Compiler.fsproj` before using FSI probes.
+
+- `dotnet fsi -r:compiler/bin/Release/net10.0/Compiler.dll tests/repro/lowir_branch_facts.fsx` checks fork isolation and true rebindings at increasing sizes.
+- `dotnet fsi -r:compiler/bin/Release/net10.0/Compiler.dll tests/repro/lowir_cyclic_liveins.fsx` checks the complete live-in set on forward and reverse rings. Equal results can conceal very different convergence costs.
 
 - `dotnet fsi tools/core-to-cfg-complexity.fsx capture-chain 256`: vary size and shape; `CFG_FINGERPRINT=1` compares CFG output on small cases.
 - `dotnet fsi tests/repro/dominators_complexity.fsx`: independent dominator/frontier oracle and adversarial graphs.
