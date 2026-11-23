@@ -114,6 +114,13 @@
     };
     var drop = [0x1a], add = [0x6a], sub = [0x6b], mul = [0x6c];
     var geS = [0x4e], ltS = [0x48], leS = [0x4c];
+    var eqz = [0x45], andOp = [0x71];
+    var gg = function (index) { return [0x23, index]; };
+    var gs = function (index) { return [0x24, index]; };
+    var callIndirect = function (type, table) { return [0x11, type, table === undefined ? 0 : table]; };
+    var ifResult = function (bt, thenBytes, elseBytes) {
+        return cat([0x04, bt], thenBytes, [0x05], elseBytes, [0x0b]);
+    };
 
     // Compile and instantiate each fixture once, then reuse one export for all
     // arguments and a final repeat root call. Per-argument modules/instances
@@ -154,6 +161,11 @@
         for (var fn = 0; fn < typeIndices.length; fn++)
             funcPayload = funcPayload.concat(uleb(typeIndices[fn]));
         var sections = [[1, typePayload], [3, funcPayload]];
+        if (options.table) {
+            var table = [1, 0x70, options.table.max === undefined ? 0 : 1, options.table.min];
+            if (options.table.max !== undefined) table.push(options.table.max);
+            sections.push([4, table]);
+        }
         if (options.memory) {
             var built = [1, options.memory.max === undefined ? 0 : 1, options.memory.min];
             if (options.memory.max !== undefined) built.push(options.memory.max);
@@ -172,6 +184,17 @@
                 [options.exports[e].kind === undefined ? 0 : options.exports[e].kind],
                 uleb(options.exports[e].index));
         sections.push([7, exportPayload]);
+        if (options.elements) {
+            var elements = [options.elements.length];
+            for (var el = 0; el < options.elements.length; el++) {
+                var segment = options.elements[el];
+                elements = elements.concat([0x00, 0x41], sleb(segment.offset), [0x0b],
+                    uleb(segment.idxs.length));
+                for (var ei = 0; ei < segment.idxs.length; ei++)
+                    elements = elements.concat(uleb(segment.idxs[ei]));
+            }
+            sections.push([9, elements]);
+        }
         var codePayload = [bodies.length];
         for (var b = 0; b < bodies.length; b++) {
             var body = cat([0x00], bodies[b], [0x0b]);
@@ -183,6 +206,68 @@
             all = all.concat(section(sections[s][0], sections[s][1]));
         return new Uint8Array(all);
     }
+
+    // General module builder used by the fixed-table fixtures. The native
+    // suite (wasm/Program.fs, testTableDifferential) builds the same shapes
+    // through the AST generator, so the two witnesses are independent.
+    // spec: {types: [{p, r}], funcs: [{type, locals?, body}], globals,
+    // table: {min, max?}, elements: [{offset, idxs}], exports}.
+    function tableModule(spec) {
+        var types = spec.types, funcs = spec.funcs;
+        var typePayload = [types.length];
+        for (var t = 0; t < types.length; t++)
+            typePayload = typePayload.concat([0x60, types[t].p.length], types[t].p,
+                [types[t].r.length], types[t].r);
+        var funcPayload = uleb(funcs.length);
+        for (var fn = 0; fn < funcs.length; fn++)
+            funcPayload = funcPayload.concat(uleb(funcs[fn].type));
+        var sections = [[1, typePayload], [3, funcPayload]];
+        var table = [1, 0x70, spec.table.max === undefined ? 0 : 1, spec.table.min];
+        if (spec.table.max !== undefined) table.push(spec.table.max);
+        sections.push([4, table]);
+        if (spec.globals) {
+            var globals = [spec.globals.length];
+            for (var g = 0; g < spec.globals.length; g++)
+                globals = globals.concat([I32, spec.globals[g].mutable ? 1 : 0, 0x41],
+                    sleb(spec.globals[g].init), [0x0b]);
+            sections.push([6, globals]);
+        }
+        var exportPayload = [spec.exports.length];
+        for (var e = 0; e < spec.exports.length; e++)
+            exportPayload = exportPayload.concat(nameBytes(spec.exports[e].name),
+                [spec.exports[e].kind === undefined ? 0 : spec.exports[e].kind],
+                uleb(spec.exports[e].index));
+        sections.push([7, exportPayload]);
+        var elements = [spec.elements.length];
+        for (var el = 0; el < spec.elements.length; el++) {
+            var segment = spec.elements[el];
+            elements = elements.concat([0x00, 0x41], sleb(segment.offset), [0x0b],
+                uleb(segment.idxs.length));
+            for (var i = 0; i < segment.idxs.length; i++)
+                elements = elements.concat(uleb(segment.idxs[i]));
+        }
+        sections.push([9, elements]);
+        var codePayload = [funcs.length];
+        for (var b = 0; b < funcs.length; b++) {
+            var declarations = [], declared = funcs[b].locals || [];
+            for (var l = 0; l < declared.length; l++) {
+                var last = declarations[declarations.length - 1];
+                if (last && last[1] === declared[l]) last[0]++;
+                else declarations.push([1, declared[l]]);
+            }
+            var decls = [declarations.length];
+            for (var d = 0; d < declarations.length; d++)
+                decls.push(declarations[d][0], declarations[d][1]);
+            var expression = cat(decls, funcs[b].body, [0x0b]);
+            codePayload = codePayload.concat(uleb(expression.length), expression);
+        }
+        sections.push([10, codePayload]);
+        var all = [0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00];
+        for (var s = 0; s < sections.length; s++)
+            all = all.concat(section(sections[s][0], sections[s][1]));
+        return new Uint8Array(all);
+    }
+
     // Load/store opcode plus a memarg with alignment 0 (always legal) and the
     // full unsigned offset.
     function memOp(opcode, offset) {
@@ -619,13 +704,17 @@
             exportedGrowError instanceof WebAssembly.CompileError);
 
         // ---- Zero-page memory: every access traps, the instance survives ----
-        var zeroBytes = stateModule([tI, tVoid, tGet], [0, 1, 2],
+        // The zero-length funcref table rides on this existing zero-page
+        // instance so the realm's instance budget is not spent twice.
+        var zeroBytes = stateModule([tI, tVoid, tGet], [0, 1, 2, 0],
             [cat(lg(0), memOp(0x28)),
              cat(lg(0), lg(1), memOp(0x36)),
-             c(7)],
-            {memory: {min: 0, max: 0},
+             c(7),
+             cat(lg(0), lg(0), callIndirect(0))],
+            {memory: {min: 0, max: 0}, table: {min: 0},
              exports: [{name: 'ld', index: 0}, {name: 'st', index: 1},
-                 {name: 'seven', index: 2}]});
+                 {name: 'seven', index: 2}, {name: 'dispatch', index: 3},
+                 {name: 'zt', kind: 1, index: 0}]});
         var zeroMem = new WebAssembly.Instance(new WebAssembly.Module(zeroBytes)).exports;
         check('memory: zero-page load traps',
             refused(function () { zeroMem.ld(0); }) instanceof WebAssembly.RuntimeError);
@@ -786,6 +875,166 @@
         check('fuel 100001 traps', fuel100001 instanceof WebAssembly.RuntimeError);
         check('fuel 100001 trap kind', fuel100001.message.indexOf('budget') >= 0);
         check('fuel recovery on next root call', countdownF(1, 0) === 42);
+
+        // ---- Fixed tables and call_indirect ---------------------------------
+        // Mirrors wasm/Program.fs testTableDifferential through an independent
+        // encoder. One callsite selects two targets; the callsite names a
+        // duplicate of type 0 so canonical structural ids must match. A null
+        // slot, an out-of-range slot, the wrapped negative index and both
+        // same-arity/different-result directions trap distinctly, and a mutable
+        // counter proves neither the would-be target nor the caller suffix ran.
+        var tblInc = cat(gg(0), c(1), add, gs(0));
+        var tblTypes = [
+            {p: [I32, I32], r: [I32]}, {p: [I32, I32], r: []},
+            {p: [I32], r: [I32]}, {p: [I32, I32], r: [I32]},
+            {p: [I32, I32, I32], r: [I32]}, {p: [], r: [I32]},
+            {p: [I32, I32, I32], r: []}];
+        var tblBytes = tableModule({
+            types: tblTypes,
+            funcs: [
+                {type: 0, body: cat(lg(0), c(7), mul, lg(1), lg(0), lg(0), c(1), andOp,
+                    callIndirect(3), sub, gg(0), c(100), add, gs(0), gg(0), add)},
+                {type: 0, body: cat(tblInc, lg(0), lg(1), sub)},
+                {type: 3, body: cat(tblInc, lg(0), c(10), mul, lg(1), sub)},
+                {type: 1, body: tblInc},
+                {type: 4, body: cat(lg(1), lg(2), lg(0), callIndirect(0), gg(0), c(100), add, gs(0), gg(0), add)},
+                {type: 5, body: gg(0)},
+                {type: 5, body: cat(c(0), gs(0), gg(0))},
+                {type: 2, body: cat(lg(0), eqz,
+                    ifResult(I32, c(0), cat(lg(0), c(1), sub, c(5), callIndirect(2))))},
+                {type: 2, locals: [I32], body: cat(lg(0), eqz,
+                    ifResult(I32, c(1), cat(lg(0), c(1), sub, lt(1), c(6), callIndirect(2),
+                        lg(1), c(6), callIndirect(2), add)))},
+                {type: 0, body: cat(lg(0), lg(1), add)},
+                {type: 0, body: cat(loop(EMPTY), br(0), end, c(0))},
+                {type: 0, body: cat(lg(0), lg(1), add)},
+                {type: 6, body: cat(lg(1), lg(2), lg(0), callIndirect(1), gg(0), c(100), add, gs(0))}],
+            globals: [{init: 0, mutable: true}],
+            table: {min: 9},
+            elements: [{offset: 0, idxs: [1, 2]}, {offset: 3, idxs: [3, 10, 7, 8, 9]}],
+            exports: [{name: 'run', index: 0}, {name: 'sub', index: 1}, {name: 'callAt', index: 4},
+                {name: 'count', index: 5}, {name: 'reset', index: 6}, {name: 'rec', index: 7},
+                {name: 'tree', index: 8}, {name: 'callVoidAt', index: 12},
+                {name: 't', kind: 1, index: 0}]});
+        var tblModule = new WebAssembly.Module(tblBytes);
+        var tblInstance = new WebAssembly.Instance(tblModule);
+        var tbl = tblInstance.exports, exportedTable = tbl.t;
+        check('table length', exportedTable.length === 9);
+        check('table null holes', exportedTable.get(2) === null && exportedTable.get(8) === null);
+        check('table get past end', refused(function () { exportedTable.get(9); }) instanceof RangeError);
+        check('table get negative-u32', refused(function () { exportedTable.get(4294967295); }) instanceof RangeError);
+        check('table get negative index', refused(function () { exportedTable.get(-1); }) instanceof TypeError);
+        check('table named export identity', exportedTable.get(0) === tbl.sub);
+        check('table unexported target call', exportedTable.get(1)(7, 19) === 51);
+        check('table unexported table-visible call', exportedTable.get(7)(2, 3) === 5);
+        tbl.reset();
+        check('one callsite target B', tbl.run(19, 7) === 183);
+        check('target B counter and suffix', tbl.count() === 101);
+        tbl.reset();
+        check('one callsite target A', tbl.run(18, 7) === 238);
+        check('target A counter and suffix', tbl.count() === 101);
+        tbl.reset();
+        check('slot zero argument order', tbl.callAt(0, 7, 19) === 89);
+        tbl.reset();
+        check('slot one argument order', tbl.callAt(1, 7, 19) === 152);
+        check('direct slot counter', tbl.count() === 101);
+        var tableTrap = function (name, action, fragment) {
+            var error = refused(action);
+            check(name + ' traps', error instanceof WebAssembly.RuntimeError);
+            check(name + ' kind', error.message.indexOf(fragment) >= 0);
+            check(name + ' skipped target and suffix', tbl.count() === 0);
+        };
+        tbl.reset();
+        tableTrap('null slot', function () { tbl.callAt(2, 7, 19); }, 'null');
+        tbl.reset();
+        tableTrap('out-of-range slot', function () { tbl.callAt(9, 7, 19); }, 'out of bounds');
+        tbl.reset();
+        tableTrap('negative-u32 slot', function () { tbl.callAt(-1, 7, 19); }, 'out of bounds');
+        tbl.reset();
+        tableTrap('void target at i32 callsite', function () { tbl.callAt(3, 7, 19); }, 'signature mismatch');
+        tbl.reset();
+        tableTrap('i32 target at void callsite', function () { tbl.callVoidAt(0, 7, 19); }, 'signature mismatch');
+        check('recovery after dispatch traps', tbl.callAt(0, 7, 19) === 89);
+        check('recovery counter', tbl.count() === 101);
+        tbl.reset();
+        tbl.callVoidAt(3, 5, 6);
+        check('void target and suffix', tbl.count() === 101);
+        tbl.reset();
+        var tblFuel = refused(function () { tbl.callAt(4, 0, 0); });
+        check('indirect fuel trap', tblFuel instanceof WebAssembly.RuntimeError &&
+            tblFuel.message.indexOf('budget') >= 0);
+        check('indirect fuel skipped suffix', tbl.count() === 0);
+        check('indirect fuel recovery', tbl.callAt(0, 7, 19) === 89);
+        check('indirect depth 31', tbl.rec(31) === 0);
+        var tblDepth = refused(function () { tbl.rec(32); });
+        check('indirect depth 32', tblDepth instanceof WebAssembly.RuntimeError &&
+            tblDepth.message.indexOf('depth') >= 0);
+        check('indirect depth recovery', tbl.rec(1) === 0);
+        check('indirect work tree n=8', tbl.tree(8) === 256);
+        var tblWork = refused(function () { tbl.tree(14); });
+        check('indirect work exhausts', tblWork instanceof WebAssembly.RuntimeError &&
+            tblWork.message.indexOf('budget') >= 0);
+        check('indirect work recovery', tbl.tree(8) === 256);
+        var tblSibling = new WebAssembly.Instance(tblModule).exports;
+        check('sibling counter initializer', tblSibling.count() === 0);
+        check('sibling indirect call', tblSibling.run(19, 7) === 183);
+        check('sibling counter', tblSibling.count() === 101);
+        check('first instance counter isolated', tbl.count() === 101);
+        tblSibling.reset();
+        check('sibling reset isolated', tbl.count() === 101);
+        check('table callables are per instance', tblSibling.t.get(0) !== exportedTable.get(0));
+
+        // The zero-length table lives on the existing zero-page instance:
+        // index 0 and the wrapped negative index are both unsigned
+        // out-of-range reads, and that instance still executes another export.
+        check('zero-length table length', zeroMem.zt.length === 0);
+        check('zero-length table get', refused(function () { zeroMem.zt.get(0); }) instanceof RangeError);
+        var tblZero0 = refused(function () { zeroMem.dispatch(0); });
+        check('zero-length index zero', tblZero0 instanceof WebAssembly.RuntimeError &&
+            tblZero0.message.indexOf('out of bounds') >= 0);
+        var tblZeroNeg = refused(function () { zeroMem.dispatch(-1); });
+        check('zero-length negative index', tblZeroNeg instanceof WebAssembly.RuntimeError &&
+            tblZeroNeg.message.indexOf('out of bounds') >= 0);
+        check('zero-length instance still executes', zeroMem.seven() === 7);
+
+        // Native admission edge: a wide indirect-only type that no reachable
+        // instruction uses is admitted; the same type in reachable code fails
+        // closed on baseline and compiles on CPS. Admission is a compile
+        // property, so these checks spend no instances; the CPS runtime
+        // NullElement result is proved by the standalone differential.
+        var tblWideTypes = [{p: [I32], r: [I32]}, {p: [0x7e], r: [I32]}, {p: [I32], r: [0x7e]}];
+        var tblUnusedWide = tableModule({
+            types: tblWideTypes, funcs: [{type: 0, body: c(7)}],
+            table: {min: 1}, elements: [], exports: [{name: 'f', index: 0}]});
+        check('unused wide type admitted',
+            new WebAssembly.Module(tblUnusedWide) instanceof WebAssembly.Module);
+        // A wide type named by a call_indirect site fails closed on baseline
+        // even when the site is statically unreachable (dead instructions are
+        // still admitted); the CPS tier compiles it and the call never runs.
+        var tblDeadWide = tableModule({
+            types: tblWideTypes, funcs: [{type: 0, body: cat([0x00], callIndirect(1))}],
+            table: {min: 1}, elements: [], exports: [{name: 'f', index: 0}]});
+        if (tier === 'baseline') {
+            var tblDeadWideError = refused(function () { new WebAssembly.Module(tblDeadWide); });
+            check('unreachable wide indirect type fails closed on baseline',
+                tblDeadWideError instanceof WebAssembly.CompileError);
+        } else {
+            check('unreachable wide indirect type admitted on CPS',
+                new WebAssembly.Module(tblDeadWide) instanceof WebAssembly.Module);
+        }
+        // The reachable callsite names a wide-result signature but needs no
+        // wide operand, so the indirect site itself is the unsupported piece.
+        var tblReachableWide = tableModule({
+            types: tblWideTypes, funcs: [{type: 0, body: cat(lg(0), c(0), callIndirect(2), drop, c(0))}],
+            table: {min: 1}, elements: [], exports: [{name: 'f', index: 0}]});
+        if (tier === 'baseline') {
+            var tblWideError = refused(function () { new WebAssembly.Module(tblReachableWide); });
+            check('reachable wide indirect fails closed on baseline',
+                tblWideError instanceof WebAssembly.CompileError);
+        } else {
+            check('reachable wide indirect compiles on CPS',
+                new WebAssembly.Module(tblReachableWide) instanceof WebAssembly.Module);
+        }
 
         report('WASM TIER PASS ' + tier);
     } catch (error) { failed(error); }
