@@ -10,10 +10,11 @@
 // reported tier to match, so a silent baseline->CPS fallback fails the gate
 // instead of producing an identical-looking result.
 //
-// The structured-control cases are differential in the gate: the same page is
-// served under default, baseline and cps. Every case must run under both forced
-// tiers, so equal results across the runs (and the explicit trap kinds) are
-// independent of the path that emitted the code.
+// The structured-control and state (globals, linear memory, JS views, grow)
+// cases are differential in the gate: the same page is served under default,
+// baseline and cps. Every case must run under both forced tiers, so equal
+// results across the runs (and the explicit trap kinds) are independent of the
+// path that emitted the code.
 (function () {
     'use strict';
     var label = 'initialize';
@@ -139,6 +140,55 @@
         check(name + ' compiles', new WebAssembly.Module(module) instanceof WebAssembly.Module);
     }
 
+    // One module with optional i32 globals and one linear memory. The native
+    // suite (wasm/Program.fs, testStateDifferential) builds the same shapes
+    // through the AST generator, so the two witnesses are independent.
+    // types: [{p: [...], r: [...]}]; bodies: instruction arrays; options:
+    // {memory: {min, max?}, globals: [{init, mutable}], exports: [{name, index, kind?}]}.
+    function stateModule(types, typeIndices, bodies, options) {
+        var typePayload = [types.length];
+        for (var t = 0; t < types.length; t++)
+            typePayload = typePayload.concat([0x60, types[t].p.length], types[t].p,
+                [types[t].r.length], types[t].r);
+        var funcPayload = uleb(typeIndices.length);
+        for (var fn = 0; fn < typeIndices.length; fn++)
+            funcPayload = funcPayload.concat(uleb(typeIndices[fn]));
+        var sections = [[1, typePayload], [3, funcPayload]];
+        if (options.memory) {
+            var built = [1, options.memory.max === undefined ? 0 : 1, options.memory.min];
+            if (options.memory.max !== undefined) built.push(options.memory.max);
+            sections.push([5, built]);
+        }
+        if (options.globals) {
+            var globals = [options.globals.length];
+            for (var g = 0; g < options.globals.length; g++)
+                globals = globals.concat([I32, options.globals[g].mutable ? 1 : 0, 0x41],
+                    sleb(options.globals[g].init), [0x0b]);
+            sections.push([6, globals]);
+        }
+        var exportPayload = [options.exports.length];
+        for (var e = 0; e < options.exports.length; e++)
+            exportPayload = exportPayload.concat(nameBytes(options.exports[e].name),
+                [options.exports[e].kind === undefined ? 0 : options.exports[e].kind],
+                uleb(options.exports[e].index));
+        sections.push([7, exportPayload]);
+        var codePayload = [bodies.length];
+        for (var b = 0; b < bodies.length; b++) {
+            var body = cat([0x00], bodies[b], [0x0b]);
+            codePayload = codePayload.concat(uleb(body.length), body);
+        }
+        sections.push([10, codePayload]);
+        var all = [0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00];
+        for (var s = 0; s < sections.length; s++)
+            all = all.concat(section(sections[s][0], sections[s][1]));
+        return new Uint8Array(all);
+    }
+    // Load/store opcode plus a memarg with alignment 0 (always legal) and the
+    // full unsigned offset.
+    function memOp(opcode, offset) {
+        return cat([opcode], uleb(0), uleb(offset === undefined ? 0 : offset));
+    }
+
     try {
         // (i32,i32)->i32 "sub" -> local.get 0; local.get 1; i32.sub
         var subBytes = bytes('0061736d0100000001070160027f7f017f030201000707010373756200000a09010700200020016b0b');
@@ -183,31 +233,26 @@
         // A retained export keeps working after the second instance was created.
         check('retained export', first(11, 12) === -1 && second(11, 12) === -1);
 
-        // Every first-cut baseline opcode, through the same validated export in
-        // each tier. Unequal results, operand order, wraparound and the shift
+        // Every first-cut baseline opcode, through one module and one
+        // instance. Unequal results, operand order, wraparound and the shift
         // count mask cannot come from a constant or argument-insensitive stub.
-        function i32op(opcode) {
-            return bytes('0061736d0100000001070160027f7f017f03020100070501016600000a0901070020002001' + opcode + '0b');
-        }
-        function exportedOp(opcode) {
-            return new WebAssembly.Instance(new WebAssembly.Module(i32op(opcode))).exports.f;
-        }
-        // Export wrappers get an `Export` suffix so they cannot shadow the
-        // builder's opcode constants (`mul` below is 0x6c, not this function).
-        var mulExport = exportedOp('6c');
-        check('mul wrap', mulExport(65536, 65536) === 0 && mulExport(-3, 5) === -15);
-        var shlExport = exportedOp('74');
-        check('shl count mask', shlExport(1, 31) === -2147483648 && shlExport(3, 33) === 6);
-        var shrSExport = exportedOp('75');
-        check('shr_s sign', shrSExport(-2147483648, 1) === -1073741824);
-        var shrUExport = exportedOp('76');
-        check('shr_u zero fill', shrUExport(-2147483648, 1) === 1073741824);
-        var bandExport = exportedOp('71');
-        check('and', bandExport(-1, 240) === 240);
-        var borExport = exportedOp('72');
-        check('or', borExport(240, 15) === 255);
-        var bxorExport = exportedOp('73');
-        check('xor', bxorExport(255, 15) === 240);
+        // One module per opcode would burn seven of the realm's 32 instance
+        // slots for the same coverage.
+        var opType = {p: [I32, I32], r: [I32]};
+        var opCodes = [['mul', 0x6c], ['shl', 0x74], ['shr_s', 0x75], ['shr_u', 0x76],
+            ['and', 0x71], ['or', 0x72], ['xor', 0x73]];
+        var opsModule = new WebAssembly.Module(callModule([opType],
+            opCodes.map(function () { return 0; }),
+            opCodes.map(function (op) { return cat(lg(0), lg(1), [op[1]]); }),
+            opCodes.map(function (op, index) { return {name: op[0], index: index}; })));
+        var ops = new WebAssembly.Instance(opsModule).exports;
+        check('mul wrap', ops.mul(65536, 65536) === 0 && ops.mul(-3, 5) === -15);
+        check('shl count mask', ops.shl(1, 31) === -2147483648 && ops.shl(3, 33) === 6);
+        check('shr_s sign', ops.shr_s(-2147483648, 1) === -1073741824);
+        check('shr_u zero fill', ops.shr_u(-2147483648, 1) === 1073741824);
+        check('and', ops.and(-1, 240) === 240);
+        check('or', ops.or(240, 15) === 255);
+        check('xor', ops.xor(255, 15) === 240);
         // Per-call arguments, not a cached first result: interleave instances.
         check('interleaved calls', first(100, 1) === 99 && second(1, 100) === -99 &&
             first(2, 3) === -1 && second(3, 2) === 1);
@@ -303,6 +348,199 @@
         check('skipped suffix and instance recovery', trapInstance.exports.r(9, 4) === 5);
         var again = refused(function () { trapInstance.exports.f(0, 0); });
         check('second callee trap', again instanceof WebAssembly.RuntimeError);
+
+        // ---- i32 globals: mutable state, immutable constant, isolation ----
+        // Both emitters admit these families, so the same page runs under each
+        // forced tier and the gate compares the reported result across runs.
+        var tGet = {p: [], r: [I32]}, tSet = {p: [I32], r: [I32]};
+        var globalsBytes = stateModule([tGet, tSet], [0, 0, 1, 0],
+            [[0x23, 0],
+             [0x23, 1],
+             cat(lg(0), [0x24, 0], [0x23, 0]),
+             cat([0x23, 0], c(1), add, [0x24, 0], [0x23, 0])],
+            {globals: [{init: 5, mutable: true}, {init: 7, mutable: false}],
+             exports: [{name: 'read', index: 0}, {name: 'constant', index: 1},
+                 {name: 'write', index: 2}, {name: 'increment', index: 3}]});
+        var globalsModule = new WebAssembly.Module(globalsBytes);
+        var ga = new WebAssembly.Instance(globalsModule).exports;
+        var gb = new WebAssembly.Instance(globalsModule).exports;
+        check('globals: mutable initial value per instance', ga.read() === 5 && gb.read() === 5);
+        check('globals: immutable constant', ga.constant() === 7 && gb.constant() === 7);
+        check('globals: write reads back', ga.write(42) === 42);
+        check('globals: sibling keeps its own mutable state', gb.read() === 5);
+        check('globals: increment returns the new value', ga.increment() === 43);
+        check('globals: increment leaves the sibling untouched', gb.read() === 5);
+        check('globals: signed write roundtrip', ga.write(-7) === -7 && ga.read() === -7);
+        check('globals: write cannot change the immutable global', ga.constant() === 7);
+        check('globals: exports are functions only',
+            Object.keys(ga).sort().join(',') === 'constant,increment,read,write');
+        // global.set of an immutable global fails validation, so no tier can
+        // compile it. Two globals keep the index valid; only mutability fails.
+        var immutableWrite = stateModule([tGet], [0], [cat(c(1), [0x24, 1])],
+            {globals: [{init: 5, mutable: true}, {init: 7, mutable: false}],
+             exports: [{name: 'f', index: 0}]});
+        check('globals: immutable write is invalid', WebAssembly.validate(immutableWrite) === false);
+        var immutableError = refused(function () { new WebAssembly.Module(immutableWrite); });
+        check('globals: immutable write is a CompileError',
+            immutableError instanceof WebAssembly.CompileError);
+
+        // ---- Exported linear memory: JS views, widths, checked bounds ----
+        var tVoid = {p: [I32, I32], r: []}, tI = {p: [I32], r: [I32]};
+        var memoryBytes = stateModule([tVoid, tI],
+            [0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1],
+            [cat(lg(0), lg(1), memOp(0x3a)),               // st8
+             cat(lg(0), lg(1), memOp(0x3b)),               // st16
+             cat(lg(0), lg(1), memOp(0x36)),               // st32
+             cat(lg(0), memOp(0x2c)),                      // ld8s
+             cat(lg(0), memOp(0x2d)),                      // ld8u
+             cat(lg(0), memOp(0x2e)),                      // ld16s
+             cat(lg(0), memOp(0x2f)),                      // ld16u
+             cat(lg(0), memOp(0x28)),                      // ld32
+             cat(lg(0), memOp(0x28, 0xFFFFFFFF)),          // far offset
+             cat(lg(0), memOp(0x28)),                      // private callee
+             cat(lg(0), call(9), drop, c(0), c(99), memOp(0x36), c(0), memOp(0x28))],
+            {memory: {min: 1, max: 2},
+             exports: [{name: 'm', index: 0, kind: 2}, {name: 'n', index: 0, kind: 2},
+                 {name: 'st8', index: 0}, {name: 'st16', index: 1}, {name: 'st32', index: 2},
+                 {name: 'ld8s', index: 3}, {name: 'ld8u', index: 4},
+                 {name: 'ld16s', index: 5}, {name: 'ld16u', index: 6},
+                 {name: 'ld32', index: 7}, {name: 'far', index: 8}, {name: 'caller', index: 10}]});
+        var memoryModule = new WebAssembly.Module(memoryBytes);
+        var mx = new WebAssembly.Instance(memoryModule).exports;
+        var mem = mx.m, view = new Uint8Array(mem.buffer), data = new DataView(mem.buffer);
+        check('memory: exported memory is a Memory and aliases share it',
+            mem instanceof WebAssembly.Memory && mem === mx.n && mem.buffer.byteLength === 65536);
+        var memoryKinds = WebAssembly.Module.exports(memoryModule);
+        check('memory: export kinds name two memories and functions',
+            memoryKinds[0].kind === 'memory' && memoryKinds[1].kind === 'memory' &&
+            memoryKinds[2].kind === 'function' && memoryKinds[2].name === 'st8');
+        check('memory: exported memory starts zeroed', mx.ld32(0) === 0 && mx.ld32(100) === 0);
+        mx.st32(0, 0x11223344);
+        check('memory: native store is visible to JS',
+            mx.ld32(0) === 0x11223344 && view[0] === 0x44 && view[3] === 0x11 &&
+            data.getInt32(0, true) === 0x11223344);
+        mx.st8(0, 0x1ff);
+        check('memory: store8 truncates and leaves adjacent bytes',
+            mx.ld32(0) === 0x112233ff && mx.ld8s(0) === -1 && mx.ld8u(0) === 255 &&
+            view[1] === 0x33 && view[2] === 0x22);
+        mx.st16(2, 0x1abcd);
+        check('memory: store16 truncates and leaves byte 1',
+            mx.ld16u(2) === 0xabcd && mx.ld16s(2) === -21555 &&
+            mx.ld32(0) === -1412615169 && view[1] === 0x33 && view[3] === 0xab);
+        mx.st32(1, 0x0a0b0c0d);
+        check('memory: unaligned 32-bit access spans the intended bytes',
+            mx.ld32(1) === 0x0a0b0c0d && mx.ld32(0) === 0x0b0c0dff &&
+            view[0] === 0xff && view[4] === 0x0a);
+        view[20] = 0x9a;
+        check('memory: JS writes are visible to native loads', mx.ld8u(20) === 0x9a);
+        mx.st8(21, 0x7e);
+        check('memory: native stores are visible to JS', view[21] === 0x7e);
+        mx.st8(8, 0x80);
+        check('memory: ld8s/ld8u sign boundary', mx.ld8s(8) === -128 && mx.ld8u(8) === 128);
+        mx.st16(10, 0x8000);
+        check('memory: ld16s/ld16u sign boundary', mx.ld16s(10) === -32768 && mx.ld16u(10) === 32768);
+        // Unsigned address + unsigned offset, checked in 64 bits. Without it
+        // address 17 plus 0xffffffff would truncate to byte 16.
+        mx.st32(16, 0x55667788);
+        var farError = refused(function () { mx.far(17); });
+        check('memory: unsigned offset cannot wrap onto byte 16',
+            farError instanceof WebAssembly.RuntimeError && mx.ld32(16) === 0x55667788);
+        check('memory: maximal offset traps',
+            refused(function () { mx.far(0); }) instanceof WebAssembly.RuntimeError);
+        // Crossing-end stores must trap before the first byte reaches memory.
+        mx.st32(65532, 0x11223344);
+        var crossError = refused(function () { mx.st32(65534, 0xaabbccdd); });
+        check('memory: crossing-end store traps',
+            crossError instanceof WebAssembly.RuntimeError && crossError.message.indexOf('bounds') >= 0);
+        check('memory: crossing-end store wrote no first byte', view[65534] === 0x22);
+        check('memory: crossing-end store wrote no last byte', view[65535] === 0x11);
+        check('memory: crossing-end store left the whole word', mx.ld32(65532) === 0x11223344);
+        refused(function () { mx.st16(65535, 0xffff); });
+        check('memory: crossing-end store16 wrote no byte', view[65535] === 0x11);
+        check('memory: store8 at the page end traps',
+            refused(function () { mx.st8(65536, 1); }) instanceof WebAssembly.RuntimeError);
+        check('memory: crossing-end load traps',
+            refused(function () { mx.ld32(65534); }) instanceof WebAssembly.RuntimeError);
+        mx.st32(65532, 0x55aa55aa);
+        check('memory: last word is writable after the traps',
+            mx.ld32(65532) === 0x55aa55aa && view[65532] === 0xaa && view[65535] === 0x55);
+        // A trapping callee must skip the caller's store after the call site.
+        mx.st32(0, 0x01020304);
+        var callerError = refused(function () { mx.caller(65536); });
+        check('memory: callee trap propagates through the caller',
+            callerError instanceof WebAssembly.RuntimeError && callerError.message.indexOf('bounds') >= 0);
+        check('memory: callee trap skips the caller store',
+            view[0] === 0x04 && mx.ld32(0) === 0x01020304);
+        check('memory: caller suffix runs when the callee returns',
+            mx.caller(32) === 99 && view[0] === 99);
+        // JS Memory.prototype.grow: rebind the buffer, detach old views and
+        // expose the new page to the same export functions.
+        var oldBuffer = mem.buffer, stale = new Uint8Array(oldBuffer);
+        view[5] = 0x2a;
+        check('memory: grow returns the old size and rebinds',
+            mem.grow(1) === 1 && mem.buffer !== oldBuffer && mx.m.buffer === mem.buffer);
+        check('memory: old view is detached', stale.byteLength === 0);
+        var grownView = new Uint8Array(mem.buffer);
+        check('memory: growth preserves bytes and exposes the new page',
+            grownView.byteLength === 131072 && grownView[5] === 0x2a && mx.ld32(131068) === 0);
+        mx.st32(131068, 0x55aa55aa);
+        check('memory: native access uses the grown bounds',
+            mx.ld32(131068) === 0x55aa55aa && grownView[131068] === 0xaa);
+        check('memory: grown memory traps past its end',
+            refused(function () { mx.st32(131070, 1); }) instanceof WebAssembly.RuntimeError &&
+            grownView[131070] === 0xaa && grownView[131071] === 0x55);
+        var kept = mem.buffer;
+        check('memory: growth beyond the maximum is refused',
+            refused(function () { mem.grow(1); }) instanceof RangeError &&
+            mem.buffer === kept && kept.byteLength === 131072);
+        mx.st32(0, 5);
+        check('memory: instance recovers after the failed growth', mx.ld32(0) === 5);
+
+        // ---- Private memory: no JS view, independent instances ----
+        var privateBytes = stateModule([tI, tVoid, tGet], [0, 1, 2],
+            [cat(lg(0), memOp(0x28)),
+             cat(lg(0), lg(1), memOp(0x36)),
+             c(7)],
+            {memory: {min: 1, max: 1},
+             exports: [{name: 'ld32', index: 0}, {name: 'st32', index: 1},
+                 {name: 'seven', index: 2}]});
+        var privateModule = new WebAssembly.Module(privateBytes);
+        var privateKinds = WebAssembly.Module.exports(privateModule);
+        check('memory: private memory is not exported',
+            privateKinds.length === 3 && privateKinds[0].kind === 'function' &&
+            privateKinds[1].kind === 'function' && privateKinds[2].kind === 'function');
+        var p1 = new WebAssembly.Instance(privateModule).exports;
+        var p2 = new WebAssembly.Instance(privateModule).exports;
+        check('memory: private memory starts zeroed', p1.ld32(0) === 0 && p2.ld32(0) === 0);
+        p1.st32(0, 0x01020304);
+        check('memory: private store reads back', p1.ld32(0) === 0x01020304);
+        check('memory: sibling private memory is independent', p2.ld32(0) === 0);
+        p2.st32(4, 7);
+        check('memory: sibling stores do not leak',
+            p1.ld32(4) === 0 && p2.ld32(4) === 7);
+        check('memory: private load before the base traps',
+            refused(function () { p1.ld32(-1); }) instanceof WebAssembly.RuntimeError);
+        check('memory: private store at the page end traps',
+            refused(function () { p1.st32(65536, 1); }) instanceof WebAssembly.RuntimeError);
+        check('memory: private instance recovers',
+            p1.seven() === 7 && p1.ld32(0) === 0x01020304);
+
+        // ---- Zero-page memory: every access traps, the instance survives ----
+        var zeroBytes = stateModule([tI, tVoid, tGet], [0, 1, 2],
+            [cat(lg(0), memOp(0x28)),
+             cat(lg(0), lg(1), memOp(0x36)),
+             c(7)],
+            {memory: {min: 0, max: 0},
+             exports: [{name: 'ld', index: 0}, {name: 'st', index: 1},
+                 {name: 'seven', index: 2}]});
+        var zeroMem = new WebAssembly.Instance(new WebAssembly.Module(zeroBytes)).exports;
+        check('memory: zero-page load traps',
+            refused(function () { zeroMem.ld(0); }) instanceof WebAssembly.RuntimeError);
+        check('memory: zero-page store traps',
+            refused(function () { zeroMem.st(0, 1); }) instanceof WebAssembly.RuntimeError);
+        check('memory: zero-page instance still executes', zeroMem.seven() === 7);
+        check('memory: zero-page still traps on a later call',
+            refused(function () { zeroMem.ld(0); }) instanceof WebAssembly.RuntimeError);
 
         if (tier === 'baseline') {
             // Fail closed: the probe was rejected above and no module exists.
