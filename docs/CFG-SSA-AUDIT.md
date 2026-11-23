@@ -88,6 +88,41 @@ Sequential Release trials (`WASM_TIER=cps`, `WASM_COMPILE_PROFILE=1`, `DOTNET_gc
 
 The default CPS suite passed, and all 891 HL case outcomes matched the reference including its existing failures. An additional snapshot-disabled HL world-reset experiment exited 139 on both the reference and the changed compiler; it is not counted as a pass. The final decoder profile still contained 10,506 LowIR body-optimization and 8,211 CPS iteration samples out of 51,436 sampled compiler stacks (inclusive counts). Code size alone does not explain compile time.
 
+## Keeping tagged Wasm memory accesses compact
+
+Same decoder, same 929 CPS units. Counts are the sum of the per-unit
+`[cps-opt]` input and output counts, not Wasm instructions or peak live nodes.
+
+| Whole decoder | Previous lowering | Compact stores | Compact loads and stores |
+|---|---:|---:|---:|
+| CPS nodes before optimization | 2,918,132 | 2,196,494 | 1,839,884 |
+| CPS nodes after optimization | 2,454,376 | 1,727,019 | 1,382,568 |
+| Native bytes | 25,623,471 | 21,590,266 | 19,411,002 |
+| Largest native frame (bytes) | 1,136 | 1,584 | 1,568 |
+
+The semantic change is in the [Wasm pack](WASM-TIER-UP.md#checked-memory-in-cps),
+not a pattern for the shared optimizer to rediscover. The whole-module frame
+maximum grew but stays below the unchanged 8,192-byte checked limit. The baseline
+artifact from the final compiler matched the previous baseline payload byte for
+byte after its 58-byte header.
+
+Release cold writer (`WASM_TIER=cps WASM_COMPILE_PROFILE=1 DOTNET_gcServer=0`,
+fresh output and process, no node tracing): final **44.85 s**, reference
+**79.36 s**, final **46.28 s**, run serially in that order. The two final
+artifacts were identical. Mean final time was 45.57 s (43% below the interleaved
+reference); two earlier reference trials were 72.61 and 79.95 s. The gain was
+not confined to the assembler: `Pipeline.compile` fell from 36.90 to 22.57 s,
+LowIR lowering/optimization from 21.15 to 10.31 s, and code generation from
+18.49 to 10.86 s (final values are two-run means).
+
+In consecutive `wasm-avif-page-gate.mjs --typed-vm` runs both document workers
+consumed all 929 prepared CPS units. Package decode (including linking and
+instantiation, excluding cold compilation) was 5.155 s before and 4.135 s
+after, one run each. Both produced the pinned SHA-256
+`5e58eb117a175dea0945589e952abd9ccc807a5cc9993306d43acf51d36bb1d6`
+over all 2,957,312 RGBA bytes. This is pixel evidence, not a steady-state
+codec benchmark.
+
 ## Reproduction
 
 Run through `tools/heavy.sh` in the background with time and memory limits. Build `compiler/Compiler.fsproj` before using FSI probes.
