@@ -1,6 +1,7 @@
-// Run: tools/heavy.sh dotnet fsi tests/repro/ssa_value_oracle.fsx
+// Run from an isolated tree after its Release build:
+// tools/heavy.sh dotnet fsi tests/repro/ssa_value_oracle.fsx
 // Load the current sources rather than relying on the compiler DLL's SSA pass.
-#r "../../compiler/bin/Debug/net10.0/Compiler.dll"
+#r "../../compiler/bin/Release/net10.0/Compiler.dll"
 #load "../../compiler/IR/Dominators.fs"
 #load "../../compiler/IR/SSA.fs"
 
@@ -10,6 +11,7 @@ open Js.IR.CFG
 open Js.IR.Dominators
 open Js.IR.SSA
 open Js.IR.Ident
+open Js.IR.Types
 
 // This intentionally interprets only the generated integer/copy/store subset.
 // A store is an observable ordered (address, value) event, not a heap model.
@@ -81,6 +83,65 @@ let makeGraph seed =
         buildCFG (var "oracle") [input; loop] FunConv.plain 0 blocks
         |> computePreds
     blocks, cfg
+
+// Fixed expected observations complement the random differential graphs: these
+// snapshots must retain the value read at the copy, not a later local value.
+let check name parameters inputs blocks expected =
+    let cfg = buildCFG (gen name) parameters FunConv.plain 0 blocks |> computePreds
+    let dom = computeDominators cfg |> computeDomFrontiers cfg
+    let ssa = constructSSA cfg dom
+    let actual = run ssa.Entry ssa.Params inputs (fun id ->
+        let b = ssa.Blocks.[id]
+        (b.Phis |> List.map (fun p -> p.Result, p.Args)), b.Stmts, b.Term)
+    if actual <> expected then failwithf "%s: expected %A, got %A" name expected actual
+    ssa
+
+let store slot value = SStore(Width.W64, AInt slot, value)
+let local, snapshot, branch, other, tmp, again =
+    gen "local", gen "snapshot", gen "branch", gen "other", gen "tmp", gen "again"
+
+check "overwrite" [local] [11L] [
+    { Id = 0; Stmts = [SLet([snapshot], EAtom(AVar local)); SSet(local, AInt 22L);
+                       store 0L (AVar snapshot); store 1L (AVar local)]
+      Term = TReturn(AVar snapshot) }
+] (Returned(11L, [0L, 11L; 1L, 22L])) |> ignore
+
+let fork = [
+    { Id = 0; Stmts = [SSet(local, AInt 10L); SLet([snapshot], EAtom(AVar local))]
+      Term = TIfRawBool(AVar branch, 1, 2) }
+    { Id = 1; Stmts = [SSet(local, AInt 20L); SSet(other, AVar snapshot)]; Term = TGoto 3 }
+    { Id = 2; Stmts = [SSet(local, AInt 30L); SSet(other, AVar local)]; Term = TGoto 3 }
+    { Id = 3; Stmts = [store 0L (AVar snapshot); store 1L (AVar other); store 2L (AVar local)]
+      Term = TReturn(AVar other) } ]
+check "fork-left" [branch] [1L] fork (Returned(10L, [0L, 10L; 1L, 10L; 2L, 20L])) |> ignore
+check "fork-right" [branch] [0L] fork (Returned(30L, [0L, 10L; 1L, 30L; 2L, 30L])) |> ignore
+
+// The back edge swaps the two locals through a snapshot. Phi inputs have to
+// be read simultaneously, and the snapshot must precede the overwrite.
+let loopBlocks = [
+    { Id = 0; Stmts = [SSet(local, AInt 1L); SSet(other, AInt 2L)]; Term = TGoto 1 }
+    { Id = 1; Stmts = [store 0L (AVar local); store 1L (AVar other)]
+      Term = TIfRawBool(AVar again, 2, 3) }
+    { Id = 2; Stmts = [SSet(tmp, AVar local); SSet(local, AVar other);
+                       SSet(other, AVar tmp); SSet(again, AInt 0L)]
+      Term = TGoto 1 }
+    { Id = 3; Stmts = []; Term = TReturn(AVar other) } ]
+check "loop-no-backedge" [again] [0L] loopBlocks
+    (Returned(2L, [0L, 1L; 1L, 2L])) |> ignore
+check "loop-swap" [again] [1L] loopBlocks
+    (Returned(1L, [0L, 1L; 1L, 2L; 0L, 2L; 1L, 1L])) |> ignore
+
+// A copy whose destination states a different kind cannot simply be replaced
+// with its source: downstream GC/root classification uses the binder kind.
+let raw = genStated "raw" ValueKind.Int
+let tagged = genStated "tagged" ValueKind.Value
+let kindChange = [
+    { Id = 0; Stmts = [SLet([tagged], EAtom(AVar raw)); store 0L (AVar tagged)]
+      Term = TReturn(AVar tagged) } ]
+let typed = check "kind-changing-copy" [raw] [17L] kindChange (Returned(17L, [0L, 17L]))
+match typed.Blocks.[0].Term with
+| TReturn(AVar result) when result.Kind = ValueSome ValueKind.Value -> ()
+| term -> failwithf "kind-changing-copy lost destination kind: %A" term
 
 let mutable cases = 0
 for seed in [1; 7; 42; 12345; 72531; 99991] do

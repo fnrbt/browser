@@ -300,6 +300,22 @@ let private testSharedTailScaling () =
                     && payload = (joined.Phis |> List.map (fun p -> AVar p.Result) |> Set.ofList)
             expect (sprintf "shared tail n=%d overwrite=%b" n overwrite) correct))
 
+// Compare observable operands, not whether the renamer kept a copy.
+let private resolveCopies (ssa: SSACFG) =
+    let definitions = System.Collections.Generic.Dictionary<Var, Atom>()
+    for KeyValue(_, block) in ssa.Blocks do
+        for stmt in block.Stmts do
+            match stmt with
+            | SLet([v], EAtom a) -> definitions.Add(v, a)
+            | _ -> ()
+    let rec resolve = function
+        | AVar v as a ->
+            match definitions.TryGetValue v with
+            | true, source -> resolve source
+            | _ -> a
+        | a -> a
+    resolve
+
 let private testExceptionJoinUseBeforeKill () =
     let x, y = src "exception_x", src "exception_y"
     [true; false] |> List.sumBy (fun readFirst ->
@@ -319,14 +335,12 @@ let private testExceptionJoinUseBeforeKill () =
         let joined = block 3 ssa
         let phi = joined.Phis |> List.tryFind (fun p -> p.Var = x)
         let correct =
-            match readFirst, joined.Stmts, phi with
-            | true, SLet([result], EAtom(AVar value)) :: _, Some p ->
-                p.Args.Count = 2 && value = p.Result
-                && (match joined.Term with THalt(AVar v) -> v = result | _ -> false)
-            | false, SLet([written], EAtom(AInt 4L)) ::
-                     SLet([result], EAtom(AVar value)) :: _, None ->
-                value = written
-                && (match joined.Term with THalt(AVar v) -> v = result | _ -> false)
+            let resolve = resolveCopies ssa
+            match readFirst, joined.Term, phi with
+            | true, THalt a, Some p ->
+                resolve a = AVar p.Result
+                && Map.map (fun _ -> resolve) p.Args = Map.ofList [1, AInt 2L; 2, AInt 3L]
+            | false, THalt a, None -> resolve a = AInt 4L
             | _ -> false
         expect (sprintf "exception edge read-before-kill=%b" readFirst) correct)
 
@@ -376,16 +390,10 @@ let private testNestedJoinScaling sizes =
             ssa.Blocks.Count n (inner.Phis.Length + outer.Phis.Length) phiArgs timer.Elapsed.TotalMilliseconds allocated
         let innerPhis = inner.Phis |> List.map (fun p -> p.Var, p) |> Map.ofList
         let outerPhis = outer.Phis |> List.map (fun p -> p.Var, p) |> Map.ofList
-        let readResults =
-            [| for j in 0 .. n - 1 ->
-                match (block (j + 7) ssa).Stmts with
-                | [SLet([result], EAtom(AVar value)); SLet([_], EAtom(AInt 99L))] when j % 2 = 0 ->
-                    match Map.tryFind vars.[j] outerPhis with
-                    | Some phi when value = phi.Result -> Some (AVar result)
-                    | _ -> None
-                | [SLet([written], EAtom(AInt 99L)); SLet([result], EAtom(AVar value))] when j % 2 = 1 && value = written ->
-                    Some (AVar result)
-                | _ -> None |]
+        let resolve = resolveCopies ssa
+        let expected =
+            [ for j in 0 .. n - 1 ->
+                if j % 2 = 0 then AVar outerPhis.[vars.[j]].Result else AInt 99L ]
         let payload =
             match (block last ssa).Term with
             | TThrow(0, values) -> values
@@ -401,8 +409,7 @@ let private testNestedJoinScaling sizes =
                     && (outerPhi.Args |> Seq.exists (fun kv -> kv.Value = AVar innerPhi.Result))
                 | None, None when j % 2 = 1 -> true
                 | _ -> false) |> Array.forall id)
-            && (readResults |> Array.forall Option.isSome)
-            && payload = (readResults |> Array.choose id |> Array.toList)
+            && List.map resolve payload = expected
         expect (sprintf "nested join n=%d distinct reads and kills" n) correct)
 
 let runAll () =

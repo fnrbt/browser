@@ -209,6 +209,27 @@ snapshots, all resolving to variable aliases. This is **after SSA**: replacing
 a mutable-local read with a deferred read before SSA is not equivalent if a
 write intervenes before the operand is consumed.
 
+## Forwarding variable copies during SSA rename
+
+The renamer records the version visible **at the copy** instead of creating
+a fresh name and emitting a single-variable copy. Dominator-scope exit still
+restores the previous binding, and outgoing phi arguments use the saved
+version. Unbound sources and copies that would lose the target's stated
+value kind keep their explicit binding. This is a shared compiler rule; the
+Wasm frontend still snapshots `local.get` when the instruction executes.
+
+| Whole AVIF decoder | `1c8e74be02` | SSA forwarding |
+|---|---:|---:|
+| Input CPS nodes | 1,079,936 | 897,248 |
+| Let bindings removed in CPS cleanup | 212,169 | 29,481 |
+| Output CPS nodes | 753,755 | 753,755 |
+| Native bytes | 11,053,549 | 11,053,549 |
+
+Fresh serial Release cold writers: changed 26.27 s, reference 27.54 s,
+changed 26.14 s (mean changed 26.20 s, 4.8% below reference).
+`Pipeline.compile` took 13.83 s on average versus 15.46 s. The complete
+929-unit serialized payload was byte-identical after the build stamp.
+
 ## Reproduction
 
 Run through `tools/heavy.sh` in the background with time and memory limits. Build `compiler/Compiler.fsproj` before using FSI probes.
