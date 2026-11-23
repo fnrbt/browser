@@ -170,6 +170,25 @@ calls after instantiation: reference 2,872 / 2,703 / 2,549 ms; packed stores
 2,957,312-byte RGBA digest. These runs establish correctness and a code-size
 win, not a consistent decode-time improvement.
 
+## Compact checked addressing
+
+The 61,436 checked scalar accesses now use Wasm pack operations for the
+effective address, current-length comparison and success-only backing-address
+calculation. The shared control-flow graph still owns each branch and its
+out-of-bounds target. See [checked memory in CPS](WASM-TIER-UP.md#checked-memory-in-cps).
+
+| Whole AVIF decoder | `b9a436999c` | Compact addressing |
+|---|---:|---:|
+| CPS nodes before optimization | 1,509,988 | 1,079,936 |
+| CPS nodes after optimization | 1,195,613 | 753,755 |
+| Emitted native bytes | 15,186,657 | 11,544,194 |
+| Largest native frame (bytes) | 1,568 | 1,552 |
+
+Fresh Release cold writers ran serially: changed 28.06 s, reference 37.52 s,
+changed 27.53 s. Both changed artifacts matched byte for byte. Changed stage
+means versus reference: Pipeline 15.23 vs 18.22 s, LowIR 4.32 vs 8.18 s,
+codegen 6.90 vs 9.56 s. Separate node-traced runs counted all 929 units.
+
 ## Reproduction
 
 Run through `tools/heavy.sh` in the background with time and memory limits. Build `compiler/Compiler.fsproj` before using FSI probes.
