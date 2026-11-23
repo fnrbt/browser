@@ -133,6 +133,252 @@ let private testCfgAndSsaRejectLegacyBuiltins () =
          && blockHasSemanticBuiltin JavaScriptSemantics name entry
          && not (blockHasLegacyBuiltin name entry))
 
+// Repro: n independently live variables crossing an n-block no-join chain.
+// The output has n names and n uses, but no phis: a per-variable predecessor
+// walk would do n*n work without emitting anything. The sibling also checks
+// that a deep dominator-tree walk restores the entry environment.
+let private testNoJoinScaling () =
+    [256; 512; 1024; 2048]
+    |> List.sumBy (fun n ->
+        let vars = Array.init n (fun i -> src (sprintf "chain_%d" i))
+        let entryStmts =
+            vars |> Array.mapi (fun i v -> SLet([v], EAtom(AInt(int64 i)))) |> Array.toList
+        let mid = n / 2
+        let blocks =
+            [ for i in 0 .. n do
+                if i = 0 then
+                    yield coreBlock i entryStmts (TIfRawBool(ABool true, 1, n))
+                elif i = n then
+                    yield coreBlock i [] (THalt(AVar vars.[0]))
+                elif i = n - 1 then
+                    yield coreBlock i [] (TThrow(0, vars |> Array.map AVar |> Array.toList))
+                else
+                    let stmts = if i = mid then [SSet(vars.[0], AInt 999L)] else []
+                    yield coreBlock i stmts (TGoto(i + 1)) ]
+        let cfg = buildCFG (src "ssa_no_join") [] Js.IR.Ident.FunConv.plain 0 blocks |> computePreds
+        let dom =
+            { IDom = Map.ofList ([for i in 1 .. n - 1 -> i, i - 1] @ [n, 0])
+              DomFrontier = Map.empty
+              DomChildren =
+                  Map.ofList ([0, [1; n]] @ [for i in 1 .. n - 2 -> i, [i + 1]])
+              DomPreorder = [0 .. n]
+              DomIn = Map.empty
+              DomOut = Map.empty }
+        let startBytes = System.GC.GetAllocatedBytesForCurrentThread()
+        let timer = System.Diagnostics.Stopwatch.StartNew()
+        let ssa = constructSSA cfg dom
+        timer.Stop()
+        let allocated = System.GC.GetAllocatedBytesForCurrentThread() - startBytes
+        printfn "  SSA no-join blocks=%d vars=%d phi=0 edges=%d time=%.2fms allocated=%dB"
+            (n + 1) n n timer.Elapsed.TotalMilliseconds allocated
+        let entryNames =
+            (block 0 ssa).Stmts
+            |> List.map (function SLet([v], _) -> AVar v | _ -> failwith "entry definition lost")
+            |> List.toArray
+        let updated =
+            (block mid ssa).Stmts
+            |> List.head
+            |> function SLet([v], _) -> AVar v | _ -> failwith "mid-chain assignment lost"
+        let terminal =
+            match (block (n - 1) ssa).Term with
+            | TThrow(0, values) -> values |> List.toArray
+            | _ -> [||]
+        let right =
+            match (block n ssa).Term with
+            | THalt value -> value
+            | _ -> AUndefined
+        let correct =
+            ssa.Blocks.Count = n + 1
+            && (ssa.Blocks |> Seq.forall (fun kv -> kv.Value.Phis.IsEmpty))
+            && terminal.Length = n
+            && terminal.[0] = updated
+            && (Array.forall2 (=) terminal.[1..] entryNames.[1..])
+            && right = entryNames.[0]
+        expect (sprintf "no-join %d vars, deep rename and sibling restoration" n) correct)
+
+// Repro: n phis at an n-way join. n*n edge arguments are genuine output,
+// unlike the no-join case above; verify both incoming value families.
+let private testFanInScaling () =
+    [64; 128; 256]
+    |> List.sumBy (fun n ->
+        let vars = Array.init n (fun i -> src (sprintf "fan_%d" i))
+        let cond = src "fan_condition"
+        let join = 2 * n - 1
+        let definitions value =
+            vars |> Array.map (fun v -> SSet(v, AInt value)) |> Array.toList
+        let blocks =
+            [ yield coreBlock 0 [] (TIfRawBool(AVar cond, 1, 2))
+              for i in 1 .. join - 1 do
+                  let stmts =
+                      if i = 1 then definitions 1L
+                      elif i = 2 then definitions 2L
+                      else []
+                  let term =
+                      if i < n - 1 then TIfRawBool(AVar cond, 2*i+1, 2*i+2)
+                      else TGoto join
+                  yield coreBlock i stmts term
+              yield coreBlock join [] (TThrow(0, vars |> Array.map AVar |> Array.toList)) ]
+        let cfg = buildCFG (src "ssa_fan_in") [cond] Js.IR.Ident.FunConv.plain 0 blocks
+                  |> pruneUnreachable |> computePreds
+        let dom = computeDominators cfg |> computeDomFrontiers cfg
+        let startBytes = System.GC.GetAllocatedBytesForCurrentThread()
+        let timer = System.Diagnostics.Stopwatch.StartNew()
+        let ssa = constructSSA cfg dom
+        timer.Stop()
+        let allocated = System.GC.GetAllocatedBytesForCurrentThread() - startBytes
+        let joined = block join ssa
+        let phiArgs = joined.Phis |> List.sumBy (fun p -> p.Args.Count)
+        printfn "  SSA fan-in blocks=%d vars=%d phis=%d phi-edges=%d time=%.2fms allocated=%dB"
+            (join + 1) n joined.Phis.Length phiArgs timer.Elapsed.TotalMilliseconds allocated
+        let results = joined.Phis |> List.map (fun p -> AVar p.Result) |> Set.ofList
+        let payload =
+            match joined.Term with
+            | TThrow(0, values) -> Set.ofList values
+            | _ -> Set.empty
+        let correct =
+            joined.Phis.Length = n
+            && phiArgs = n * n
+            && (joined.Phis |> List.forall (fun p ->
+                p.Args.Count = n
+                && (p.Args |> Seq.map (fun kv -> kv.Value) |> Set.ofSeq).Count = 2))
+            && payload = results
+        expect (sprintf "fan-in %d phis and %d live edge values" n (n*n)) correct)
+
+// n phis have only two incoming edges apiece, but all n values are read after
+// a shared n-block tail. A per-variable backward walk is quadratic although
+// only O(n) CFG/SSA objects and edge arguments exist.
+let private testSharedTailScaling () =
+    [128; 256; 512]
+    |> List.sumBy (fun n ->
+        [false; true] |> List.sumBy (fun overwrite ->
+            let vars = Array.init n (fun i -> src (sprintf "tail_%d" i))
+            let cond = src "tail_condition"
+            let definitions value =
+                vars |> Array.map (fun v -> SSet(v, AInt value)) |> Array.toList
+            let last = n + 2
+            let kill = 3 + n / 2
+            let blocks =
+                [ for i in 0 .. last do
+                    if i = 0 then
+                        yield coreBlock i [] (TIfRawBool(AVar cond, 1, 2))
+                    elif i = 1 || i = 2 then
+                        yield coreBlock i (definitions (int64 i)) (TGoto 3)
+                    else
+                        let stmts = if overwrite && i = kill then definitions 99L else []
+                        let term =
+                            if i = last then TThrow(0, vars |> Array.map AVar |> Array.toList)
+                            else TGoto(i + 1)
+                        yield coreBlock i stmts term ]
+            let cfg = buildCFG (src "ssa_shared_tail") [cond] Js.IR.Ident.FunConv.plain 0 blocks
+                      |> computePreds
+            let dom = computeDominators cfg |> computeDomFrontiers cfg
+            let startBytes = System.GC.GetAllocatedBytesForCurrentThread()
+            let timer = System.Diagnostics.Stopwatch.StartNew()
+            let ssa = constructSSA cfg dom
+            timer.Stop()
+            let allocated = System.GC.GetAllocatedBytesForCurrentThread() - startBytes
+            let joined = block 3 ssa
+            let phiArgs = joined.Phis |> List.sumBy (fun p -> p.Args.Count)
+            printfn "  SSA shared-tail blocks=%d vars=%d overwrite=%b phis=%d phi-edges=%d time=%.2fms allocated=%dB"
+                ssa.Blocks.Count n overwrite joined.Phis.Length phiArgs timer.Elapsed.TotalMilliseconds allocated
+            let payload =
+                match (block last ssa).Term with
+                | TThrow(0, values) -> Set.ofList values
+                | _ -> Set.empty
+            let correct =
+                if overwrite then
+                    let killed =
+                        (block kill ssa).Stmts
+                        |> List.map (function SLet([v], _) -> AVar v | _ -> failwith "kill lost")
+                        |> Set.ofList
+                    joined.Phis.IsEmpty && payload = killed
+                else
+                    joined.Phis.Length = n
+                    && phiArgs = 2*n
+                    && (joined.Phis |> List.forall (fun p ->
+                        (p.Args |> Seq.map (fun kv -> kv.Value) |> Set.ofSeq).Count = 2))
+                    && payload = (joined.Phis |> List.map (fun p -> AVar p.Result) |> Set.ofList)
+            expect (sprintf "shared tail n=%d overwrite=%b" n overwrite) correct))
+
+let private testExceptionJoinUseBeforeKill () =
+    let x, y = src "exception_x", src "exception_y"
+    [true; false] |> List.sumBy (fun readFirst ->
+        let read = SLet([y], EAtom(AVar x))
+        let write = SSet(x, AInt 4L)
+        let stmts = if readFirst then [read; write] else [write; read]
+        let original =
+            buildCFG (src "ssa_exception_phi") [] Js.IR.Ident.FunConv.plain 0
+                [ coreBlock 0 [SLet([x], EAtom(AInt 1L))] (TGoto 1)
+                  coreBlock 1 [SSet(x, AInt 2L)] (TGoto 2)
+                  coreBlock 2 [SSet(x, AInt 3L)] (TGoto 3)
+                  coreBlock 3 stmts (THalt(AVar y)) ]
+        let exnBlock = { original.Blocks.[1] with ExnSucc = Some 3 }
+        let cfg = { original with Blocks = Map.add 1 exnBlock original.Blocks } |> computePreds
+        let dom = computeDominators cfg |> computeDomFrontiers cfg
+        let ssa = constructSSA cfg dom
+        let joined = block 3 ssa
+        let phi = joined.Phis |> List.tryFind (fun p -> p.Var = x)
+        let correct =
+            match readFirst, joined.Stmts, phi with
+            | true, SLet([result], EAtom(AVar value)) :: _, Some p ->
+                p.Args.Count = 2 && value = p.Result
+                && (match joined.Term with THalt(AVar v) -> v = result | _ -> false)
+            | false, SLet([written], EAtom(AInt 4L)) ::
+                     SLet([result], EAtom(AVar value)) :: _, None ->
+                value = written
+                && (match joined.Term with THalt(AVar v) -> v = result | _ -> false)
+            | _ -> false
+        expect (sprintf "exception edge read-before-kill=%b" readFirst) correct)
+
+// Remaining fallback case: the inner candidate does not dominate the use
+// after an outer join. The exact backwards walk can revisit the shared tail
+// once per variable; keep this real nested-if shape as a measured size bound.
+let private testNestedJoinScaling () =
+    [128; 256; 512]
+    |> List.sumBy (fun n ->
+        let vars = Array.init n (fun i -> src (sprintf "nested_%d" i))
+        let cond = src "nested_condition"
+        let definitions value =
+            vars |> Array.map (fun v -> SSet(v, AInt value)) |> Array.toList
+        let last = n + 5
+        let blocks =
+            [ for i in 0 .. last do
+                let stmts, term =
+                    match i with
+                    | 0 -> definitions 0L, TIfRawBool(AVar cond, 1, 4)
+                    | 1 -> [], TIfRawBool(AVar cond, 2, 3)
+                    | 2 -> definitions 1L, TGoto 5
+                    | 3 -> definitions 2L, TGoto 5
+                    | 4 -> [], TGoto 6
+                    | 5 -> [], TGoto 6
+                    | _ when i = last ->
+                        [], TThrow(0, vars |> Array.map AVar |> Array.toList)
+                    | _ -> [], TGoto(i + 1)
+                yield coreBlock i stmts term ]
+        let cfg = buildCFG (src "ssa_nested_join") [cond] Js.IR.Ident.FunConv.plain 0 blocks
+                  |> computePreds
+        let dom = computeDominators cfg |> computeDomFrontiers cfg
+        let startBytes = System.GC.GetAllocatedBytesForCurrentThread()
+        let timer = System.Diagnostics.Stopwatch.StartNew()
+        let ssa = constructSSA cfg dom
+        timer.Stop()
+        let allocated = System.GC.GetAllocatedBytesForCurrentThread() - startBytes
+        let inner = block 5 ssa
+        let outer = block 6 ssa
+        let phiArgs = [inner; outer] |> List.sumBy (fun b -> b.Phis |> List.sumBy (fun p -> p.Args.Count))
+        printfn "  SSA nested-join blocks=%d vars=%d phis=%d phi-edges=%d time=%.2fms allocated=%dB"
+            ssa.Blocks.Count n (inner.Phis.Length + outer.Phis.Length) phiArgs timer.Elapsed.TotalMilliseconds allocated
+        let payload =
+            match (block last ssa).Term with
+            | TThrow(0, values) -> Set.ofList values
+            | _ -> Set.empty
+        let correct =
+            inner.Phis.Length = n && outer.Phis.Length = n && phiArgs = 4*n
+            && (inner.Phis |> List.forall (fun p -> p.Args.Count = 2))
+            && (outer.Phis |> List.forall (fun p -> p.Args.Count = 2))
+            && payload = (outer.Phis |> List.map (fun p -> AVar p.Result) |> Set.ofList)
+        expect (sprintf "nested join n=%d keeps both edge families" n) correct)
+
 let runAll () =
     printfn ""
     printfn "=========================================="
@@ -141,5 +387,10 @@ let runAll () =
     [ testDeadLoopLocalPhi
       testLiveLoopCarriedPhi
       testLargeJoinReadBeforeWrite
-      testCfgAndSsaRejectLegacyBuiltins ]
+      testCfgAndSsaRejectLegacyBuiltins
+      testNoJoinScaling
+      testFanInScaling
+      testSharedTailScaling
+      testExceptionJoinUseBeforeKill
+      testNestedJoinScaling ]
     |> List.sumBy (fun test -> test ())
