@@ -1,0 +1,127 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>WASM TIER pending</title>
+<output id="result">WASM TIER pending</output>
+<script>
+// First-cut proof for WASM_TIER=baseline|cps through the ordinary page bridge.
+// The fixture cannot read the environment, so it infers the tier from a probe
+// module that the first-cut baseline emitter does not admit (i32.div_s) and must
+// reject. The surrounding gate knows which tier it requested and requires the
+// reported tier to match, so a silent baseline->CPS fallback fails the gate
+// instead of producing an identical-looking result.
+(function () {
+    'use strict';
+    var label = 'initialize';
+    function check(name, condition) {
+        label = name;
+        if (!condition) throw new Error(name);
+    }
+    function report(text) {
+        document.title = text;
+        document.getElementById('result').textContent = text;
+        console.log(text);
+        // The gate reads this; opening the file directly leaves only the title.
+        try { fetch('/result', {method: 'POST', body: text}); } catch (_) {}
+    }
+    function failed(error) { report('WASM TIER FAIL: ' + label + ' (' + error + ')'); }
+    function bytes(hex) {
+        var out = new Uint8Array(hex.length / 2);
+        for (var i = 0; i < out.length; i++) out[i] = parseInt(hex.substr(i * 2, 2), 16);
+        return out;
+    }
+    function refused(action) {
+        try { action(); return null; }
+        catch (error) { return error; }
+    }
+    try {
+        // (i32,i32)->i32 "sub" -> local.get 0; local.get 1; i32.sub
+        var subBytes = bytes('0061736d0100000001070160027f7f017f030201000707010373756200000a09010700200020016b0b');
+        // Same shape with i32.div_s: outside the first-cut baseline instruction
+        // set and explicitly fail-closed there; the CPS path runs it.
+        var probeBytes = bytes('0061736d0100000001070160027f7f017f030201000707010364697600000a09010700200020016d0b');
+        // The "sub" module with a bad final opcode: valid lengths, invalid body.
+        var malformedBytes = bytes('0061736d0100000001070160027f7f017f030201000707010373756200000a09010700200020016bff');
+
+        // Malformed input is rejected in both forced tiers, before any tier
+        // selection can matter.
+        check('validate malformed', WebAssembly.validate(malformedBytes) === false);
+        var malformedError = refused(function () { new WebAssembly.Module(malformedBytes); });
+        check('malformed rejected as CompileError', malformedError instanceof WebAssembly.CompileError);
+
+        // Tier witness: the probe must fail closed under baseline emission and
+        // compile under CPS. Anything other than a CompileError is a bridge bug.
+        // The probe is a valid binary in both tiers, so rejection is tier-only.
+        check('probe is a valid binary', WebAssembly.validate(probeBytes) === true);
+        var probeModule, probeError = refused(function () { probeModule = new WebAssembly.Module(probeBytes); });
+        var tier;
+        if (probeError === null) tier = 'cps';
+        else {
+            check('baseline probe error kind', probeError instanceof WebAssembly.CompileError);
+            tier = 'baseline';
+        }
+
+        // One validated two-argument export, two independent instances.
+        var module = new WebAssembly.Module(subBytes);
+        var first = new WebAssembly.Instance(module).exports.sub;
+        var second = new WebAssembly.Instance(module).exports.sub;
+        // Noncommutative: the two instances must both execute the real operand
+        // order, not a folded or swapped result.
+        check('first instance sub', first(19, 7) === 12);
+        check('second instance sub', second(7, 19) === -12);
+        check('instances agree', first(19, 7) === second(19, 7));
+        // Signed i32 arithmetic wraps; no trap, no saturation, no float.
+        check('wrap below INT32_MIN', first(-2147483648, 1) === 2147483647);
+        check('wrap above INT32_MAX', first(2147483647, -1) === -2147483648);
+        // The bridge's argument conversion is unchanged by the forced tier.
+        check('argument conversion', first('40', 3.9) === 37 && first() === 0);
+        // A retained export keeps working after the second instance was created.
+        check('retained export', first(11, 12) === -1 && second(11, 12) === -1);
+
+        // Every first-cut baseline opcode, through the same validated export in
+        // each tier. Unequal results, operand order, wraparound and the shift
+        // count mask cannot come from a constant or argument-insensitive stub.
+        function i32op(opcode) {
+            return bytes('0061736d0100000001070160027f7f017f03020100070501016600000a0901070020002001' + opcode + '0b');
+        }
+        function exportedOp(opcode) {
+            return new WebAssembly.Instance(new WebAssembly.Module(i32op(opcode))).exports.f;
+        }
+        var mul = exportedOp('6c');
+        check('mul wrap', mul(65536, 65536) === 0 && mul(-3, 5) === -15);
+        var shl = exportedOp('74');
+        check('shl count mask', shl(1, 31) === -2147483648 && shl(3, 33) === 6);
+        var shrS = exportedOp('75');
+        check('shr_s sign', shrS(-2147483648, 1) === -1073741824);
+        var shrU = exportedOp('76');
+        check('shr_u zero fill', shrU(-2147483648, 1) === 1073741824);
+        var band = exportedOp('71');
+        check('and', band(-1, 240) === 240);
+        var bor = exportedOp('72');
+        check('or', bor(240, 15) === 255);
+        var bxor = exportedOp('73');
+        check('xor', bxor(255, 15) === 240);
+        // Per-call arguments, not a cached first result: interleave instances.
+        check('interleaved calls', first(100, 1) === 99 && second(1, 100) === -99 &&
+            first(2, 3) === -1 && second(3, 2) === 1);
+
+        if (tier === 'baseline') {
+            // Fail closed: the probe was rejected above and no module exists.
+            check('baseline has no probe module', probeModule === undefined);
+        } else {
+            // CPS executes the same probe through the same two-argument export.
+            var div = new WebAssembly.Instance(probeModule).exports.div;
+            check('cps division truncates', div(19, 7) === 2 && div(-19, 7) === -2);
+            check('cps division operand order', div(7, 19) === 0 && div(-7, 2) === -3);
+            var zero = refused(function () { div(1, 0); });
+            check('cps divide by zero traps',
+                zero instanceof WebAssembly.RuntimeError && zero.message.indexOf('division by zero') >= 0);
+            var overflow = refused(function () { div(-2147483648, -1); });
+            check('cps signed division overflow traps',
+                overflow instanceof WebAssembly.RuntimeError && overflow.message.indexOf('overflow') >= 0);
+            // The trapped call left the instance usable.
+            check('cps recovers after trap', div(20, 4) === 5);
+        }
+        report('WASM TIER PASS ' + tier);
+    } catch (error) { failed(error); }
+})();
+</script>
