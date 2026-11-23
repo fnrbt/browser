@@ -189,6 +189,26 @@ changed 27.53 s. Both changed artifacts matched byte for byte. Changed stage
 means versus reference: Pipeline 15.23 vs 18.22 s, LowIR 4.32 vs 8.18 s,
 codegen 6.90 vs 9.56 s. Separate node-traced runs counted all 929 units.
 
+## Branch-only bounds checks and the origin of discarded bindings
+
+The Wasm pack supplies a flags-only form of the same unsigned memory-length
+comparison it uses for a raw 0/1 result. Both codegen paths use it when the
+fresh result feeds a raw branch and is dead in its successors. Neither the
+length read nor the check is removed.
+
+Counting instruction sequences within each of the 929 serialized unit bodies:
+60,789 compares now branch directly, replacing every immediate boolean retest;
+647 still produce a value. Native size fell from 11,544,194 to 11,053,549 bytes
+(4.25%). Fresh Release cold writers, changed / reference / changed: 27.59 /
+27.56 / 28.61 s. No demonstrated compile-time win.
+
+In a separate diagnostic build of `2d330f664c`, marking snapshot binders at
+Wasm `local.get` and recording actual let deletions in `CpsOptimize` accounted
+for all 212,169 reported events. Of those, 132,788 (62.6%) were marked
+snapshots, all resolving to variable aliases. This is **after SSA**: replacing
+a mutable-local read with a deferred read before SSA is not equivalent if a
+write intervenes before the operand is consumed.
+
 ## Reproduction
 
 Run through `tools/heavy.sh` in the background with time and memory limits. Build `compiler/Compiler.fsproj` before using FSI probes.
