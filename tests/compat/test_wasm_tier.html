@@ -3,12 +3,17 @@
 <title>WASM TIER pending</title>
 <output id="result">WASM TIER pending</output>
 <script>
-// First-cut proof for WASM_TIER=baseline|cps through the ordinary page bridge.
+// Proof for WASM_TIER=baseline|cps through the ordinary page bridge.
 // The fixture cannot read the environment, so it infers the tier from a probe
 // module that the first-cut baseline emitter does not admit (i32.div_s) and must
 // reject. The surrounding gate knows which tier it requested and requires the
 // reported tier to match, so a silent baseline->CPS fallback fails the gate
 // instead of producing an identical-looking result.
+//
+// The structured-control cases are differential in the gate: the same page is
+// served under default, baseline and cps. Every case must run under both forced
+// tiers, so equal results across the runs (and the explicit trap kinds) are
+// independent of the path that emitted the code.
 (function () {
     'use strict';
     var label = 'initialize';
@@ -33,6 +38,107 @@
         try { action(); return null; }
         catch (error) { return error; }
     }
+
+    // ---- Minimal module builder -------------------------------------------
+    // Every control fixture is one exported (i32,i32)->i32 function, the only
+    // shape both forced tiers admit. Sections are built here rather than copied
+    // from hex so the nested control cases stay readable and local indices are
+    // checked against the declared locals.
+    function uleb(value) {
+        var out = [];
+        do {
+            var b = value & 0x7f;
+            value >>>= 7;
+            if (value) b |= 0x80;
+            out.push(b);
+        } while (value);
+        return out;
+    }
+    function sleb(value) {
+        var out = [];
+        while (true) {
+            var b = value & 0x7f;
+            value >>= 7;
+            if ((value === 0 && (b & 0x40) === 0) || (value === -1 && (b & 0x40) !== 0)) {
+                out.push(b);
+                break;
+            }
+            out.push(b | 0x80);
+        }
+        return out;
+    }
+    function cat() {
+        var out = [];
+        for (var i = 0; i < arguments.length; i++) out = out.concat(arguments[i]);
+        return out;
+    }
+    function section(id, payload) { return [id].concat(uleb(payload.length), payload); }
+    function nameBytes(text) {
+        var out = [];
+        for (var i = 0; i < text.length; i++) out.push(text.charCodeAt(i) & 0xff);
+        return uleb(out.length).concat(out);
+    }
+    // locals: array of i32 type bytes (0x7f); body: instruction bytes.
+    function moduleBytes(locals, body) {
+        var declarations = [];
+        for (var i = 0; i < locals.length; i++) {
+            var last = declarations[declarations.length - 1];
+            if (last && last[1] === locals[i]) last[0]++;
+            else declarations.push([1, locals[i]]);
+        }
+        var decls = [declarations.length];
+        for (var d = 0; d < declarations.length; d++) decls.push(declarations[d][0], declarations[d][1]);
+        var expression = cat(decls, body, [0x0b]);
+        var codePayload = cat(uleb(1), uleb(expression.length), expression);
+        return new Uint8Array(cat(
+            [0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00],
+            section(1, [0x01, 0x60, 0x02, 0x7f, 0x7f, 0x01, 0x7f]),
+            section(3, [0x01, 0x00]),
+            section(7, cat([0x01], nameBytes('f'), [0x00, 0x00])),
+            section(10, codePayload)));
+    }
+    var I32 = 0x7f, EMPTY = 0x40;
+    var c = function (value) { return [0x41].concat(sleb(value)); };
+    var lg = function (index) { return [0x20, index]; };
+    var ls = function (index) { return [0x21, index]; };
+    var lt = function (index) { return [0x22, index]; };
+    var block = function (bt) { return [0x02, bt]; };
+    var loop = function (bt) { return [0x03, bt]; };
+    var ifEmpty = [0x04, EMPTY];
+    var end = [0x0b];
+    var br = function (depth) { return [0x0c, depth]; };
+    var brIf = function (depth) { return [0x0d, depth]; };
+    var brTable = function (targets, fallback) {
+        return cat([0x0e], uleb(targets.length), targets, [fallback]);
+    };
+    var drop = [0x1a], add = [0x6a], sub = [0x6b], mul = [0x6c];
+    var geS = [0x4e], ltS = [0x48], leS = [0x4c];
+
+    // Compile and instantiate each fixture once, then reuse one export for all
+    // arguments and a final repeat root call. Per-argument modules/instances
+    // would burn the realm's user-visible module and instance caps.
+    function runCases(name, bytes, cases) {
+        var f = new WebAssembly.Instance(new WebAssembly.Module(bytes)).exports.f;
+        for (var i = 0; i < cases.length; i++) {
+            var argument = cases[i][0], expected = cases[i][1];
+            check(name + ' (' + argument + ')', f(argument, 0) === expected);
+        }
+        var last = cases[cases.length - 1];
+        check(name + ' repeat', f(last[0], 0) === last[1]);
+    }
+    function trapOne(name, module, argument, fragment, recovery, recoveryExpected) {
+        var f = new WebAssembly.Instance(new WebAssembly.Module(module)).exports.f;
+        var error = refused(function () { f(argument, 0); });
+        check(name + ' traps', error instanceof WebAssembly.RuntimeError);
+        check(name + ' trap kind', error.message.indexOf(fragment) >= 0);
+        check(name + ' recovers', f(recovery, 0) === recoveryExpected);
+    }
+    // Compile-only: an unconditional continue makes the following loop dead,
+    // but the first loop never exits at runtime, so do not invoke it.
+    function compiles(name, module) {
+        check(name + ' compiles', new WebAssembly.Module(module) instanceof WebAssembly.Module);
+    }
+
     try {
         // (i32,i32)->i32 "sub" -> local.get 0; local.get 1; i32.sub
         var subBytes = bytes('0061736d0100000001070160027f7f017f030201000707010373756200000a09010700200020016b0b');
@@ -86,20 +192,22 @@
         function exportedOp(opcode) {
             return new WebAssembly.Instance(new WebAssembly.Module(i32op(opcode))).exports.f;
         }
-        var mul = exportedOp('6c');
-        check('mul wrap', mul(65536, 65536) === 0 && mul(-3, 5) === -15);
-        var shl = exportedOp('74');
-        check('shl count mask', shl(1, 31) === -2147483648 && shl(3, 33) === 6);
-        var shrS = exportedOp('75');
-        check('shr_s sign', shrS(-2147483648, 1) === -1073741824);
-        var shrU = exportedOp('76');
-        check('shr_u zero fill', shrU(-2147483648, 1) === 1073741824);
-        var band = exportedOp('71');
-        check('and', band(-1, 240) === 240);
-        var bor = exportedOp('72');
-        check('or', bor(240, 15) === 255);
-        var bxor = exportedOp('73');
-        check('xor', bxor(255, 15) === 240);
+        // Export wrappers get an `Export` suffix so they cannot shadow the
+        // builder's opcode constants (`mul` below is 0x6c, not this function).
+        var mulExport = exportedOp('6c');
+        check('mul wrap', mulExport(65536, 65536) === 0 && mulExport(-3, 5) === -15);
+        var shlExport = exportedOp('74');
+        check('shl count mask', shlExport(1, 31) === -2147483648 && shlExport(3, 33) === 6);
+        var shrSExport = exportedOp('75');
+        check('shr_s sign', shrSExport(-2147483648, 1) === -1073741824);
+        var shrUExport = exportedOp('76');
+        check('shr_u zero fill', shrUExport(-2147483648, 1) === 1073741824);
+        var bandExport = exportedOp('71');
+        check('and', bandExport(-1, 240) === 240);
+        var borExport = exportedOp('72');
+        check('or', borExport(240, 15) === 255);
+        var bxorExport = exportedOp('73');
+        check('xor', bxorExport(255, 15) === 240);
         // Per-call arguments, not a cached first result: interleave instances.
         check('interleaved calls', first(100, 1) === 99 && second(1, 100) === -99 &&
             first(2, 3) === -1 && second(3, 2) === 1);
@@ -121,6 +229,141 @@
             // The trapped call left the instance usable.
             check('cps recovers after trap', div(20, 4) === 5);
         }
+
+        // ---- Structured control: identical cases in both forced tiers -----
+        // Nested loops: sum += 10*i + j for j < i < n, with two independent
+        // headers and two backedges carrying the loop locals.
+        var nestedLocals = [I32, I32, I32];
+        var nestedBody = cat(
+            block(EMPTY), loop(EMPTY),
+            lg(2), lg(0), geS, brIf(1),
+            c(0), ls(3),
+            block(EMPTY), loop(EMPTY),
+            lg(3), lg(2), geS, brIf(1),
+            lg(4), lg(2), c(10), mul, lg(3), add, add, ls(4),
+            lg(3), c(1), add, ls(3),
+            br(0), end,
+            end,
+            lg(2), c(1), add, ls(2),
+            br(0), end,
+            end,
+            lg(4));
+        var nestedModule = moduleBytes(nestedLocals, nestedBody);
+        function nestedExpected(n) {
+            var total = 0;
+            for (var i = 0; i < n; i++) for (var j = 0; j < i; j++) total += 10 * i + j;
+            return total;
+        }
+        runCases('nested loops', nestedModule, [0, 1, 2, 3, 4, 5, 6].map(function (n) {
+            return [n, nestedExpected(n)];
+        }));
+
+        // br_if not taken preserves its carried i32 for the fallthrough add;
+        // taken, the same value exits the block. 42 vs 41 pins both paths.
+        var preserved = moduleBytes([], cat(
+            block(I32), c(41), lg(0), brIf(0), c(1), add, end));
+        runCases('br_if preserves carried value', preserved, [[0, 42], [1, 41], [-1, 41]]);
+
+        // br_if from an inner block to an outer block moves 77 across both
+        // frames; the untaken path computes 78 inside the inner block.
+        var nonlocal = moduleBytes([], cat(
+            block(I32), block(I32), c(77), lg(0), brIf(1), c(1), add, end, end));
+        runCases('nonlocal br_if moves value', nonlocal, [[0, 78], [1, 77], [7, 77]]);
+
+        // br_table: inner target, explicit outer entry, and default (a
+        // negative i32 is an unsigned index far past the table).
+        var table = moduleBytes([], cat(
+            block(I32), block(I32), c(40), lg(0), brTable([0, 1], 1), end, c(2), add, end));
+        runCases('br_table targets and default', table, [[0, 42], [1, 40], [7, 40], [-1, 40]]);
+
+        // Explicit return exits from the middle of the function; fallthrough is 9.
+        var ret = moduleBytes([], cat(lg(0), ifEmpty, c(7), [0x0f], end, c(9)));
+        runCases('explicit return', ret, [[0, 9], [1, 7], [-1, 7]]);
+
+        // The branch exits before the unreachable instruction; only the
+        // untaken path traps, and the next root call works.
+        var dead = moduleBytes([], cat(block(I32), c(5), lg(0), brIf(0), [0x00], end));
+        trapOne('unreachable after branch', dead, 0, 'unreachable', 1, 5);
+        runCases('unreachable after branch', dead, [[1, 5]]);
+
+        // Compile-time reachability joins: a loop after a block whose body
+        // returns is dead (never executed); a loop after a branch to that
+        // block's own end is reachable and runs. Both tiers must compile both.
+        var afterReturn = moduleBytes([], cat(
+            block(EMPTY), c(7), [0x0f], end,
+            loop(EMPTY), end,
+            c(42)));
+        runCases('loop after returning block', afterReturn, [[0, 7], [5, 7]]);
+        var afterBlockBranch = moduleBytes([], cat(
+            block(EMPTY), br(0), end,
+            loop(EMPTY), end,
+            c(42)));
+        runCases('loop after block exit branch', afterBlockBranch, [[0, 42], [5, 42]]);
+
+        // Exact reachability joins: both returning if arms leave the next loop
+        // dead; an if without else falls through; an unconditional continue
+        // leaves the next loop dead (compile-only: the first loop never exits).
+        var bothArmsReturn = moduleBytes([], cat(
+            lg(0), ifEmpty, c(7), [0x0f], [0x05], c(8), [0x0f], end,
+            loop(EMPTY), end, c(42)));
+        runCases('if both arms return', bothArmsReturn, [[1, 7], [0, 8]]);
+        var noElseReturn = moduleBytes([], cat(
+            lg(0), ifEmpty, c(7), [0x0f], end,
+            loop(EMPTY), end, c(42)));
+        runCases('if without else falls through', noElseReturn, [[1, 7], [0, 42]]);
+        var unconditionalContinue = moduleBytes([], cat(
+            loop(EMPTY), br(0), end,
+            loop(EMPTY), end,
+            c(42)));
+        compiles('unconditional continue then dead loop', unconditionalContinue);
+
+        // A loop label names its header: the backedge carries no value, the
+        // body's carried 9 is discarded, and the i32 result comes only from
+        // fallthrough. Two header entries prove the loop is re-entered.
+        var headerResult = moduleBytes([I32], cat(
+            loop(I32), c(9), lg(2), c(1), add, lt(2), c(2), ltS, brIf(0), drop, lg(2), end));
+        runCases('loop header result', headerResult, [[0, 2]]);
+
+        // An i32 branch from an if inside a loop to the outer block, with local
+        // state updated on each backedge.
+        var outer = moduleBytes([], cat(
+            block(I32), loop(EMPTY),
+            lg(0), c(0), leS, ifEmpty, c(55), br(2), end,
+            lg(0), c(1), sub, ls(0), br(0), end,
+            c(99), end));
+        runCases('branch out of nested frames', outer, [[0, 55], [1, 55], [5, 55]]);
+
+        // A branch to an outer LOOP header (not a block exit) from an inner
+        // block+loop discards the inner frames and continues the outer loop
+        // with no value transfer; header and backedge state survive.
+        var continueOuter = moduleBytes([], cat(
+            block(EMPTY), loop(EMPTY),
+            lg(0), c(0), leS, brIf(1),
+            lg(0), c(1), sub, ls(0),
+            block(EMPTY), loop(EMPTY),
+            lg(0), c(0), leS, brIf(2),
+            br(2), end, end,
+            br(0), end, end,
+            c(42)));
+        runCases('continue outer loop header', continueOuter, [[0, 42], [1, 42], [5, 42]]);
+
+        // Fuel boundary on fresh root calls: one charge at header entry plus
+        // one per backedge, so cost = iterations + 1. 99999 falls through;
+        // 100000 and 100001 both exhaust the 100000-unit budget. Losing only
+        // the first charge would make 100000 pass; charging only the first
+        // would make 100001 pass.
+        var countdown = moduleBytes([], cat(
+            loop(I32), lg(0), c(1), sub, lt(0), brIf(0), c(42), end));
+        var countdownF = new WebAssembly.Instance(new WebAssembly.Module(countdown)).exports.f;
+        check('fuel boundary 99999', countdownF(99999, 0) === 42);
+        var fuel100000 = refused(function () { countdownF(100000, 0); });
+        check('fuel 100000 traps', fuel100000 instanceof WebAssembly.RuntimeError);
+        check('fuel 100000 trap kind', fuel100000.message.indexOf('budget') >= 0);
+        var fuel100001 = refused(function () { countdownF(100001, 0); });
+        check('fuel 100001 traps', fuel100001 instanceof WebAssembly.RuntimeError);
+        check('fuel 100001 trap kind', fuel100001.message.indexOf('budget') >= 0);
+        check('fuel recovery on next root call', countdownF(1, 0) === 42);
+
         report('WASM TIER PASS ' + tier);
     } catch (error) { failed(error); }
 })();
