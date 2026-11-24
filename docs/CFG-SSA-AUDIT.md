@@ -401,6 +401,15 @@ from 11.34 to 10.84 GB overall and from 3.37 to 2.87 GB in codegen.
 Payloads after the build stamp and ordered root-map probes matched. Peak RSS
 did not improve, and a 128 MiB managed-heap cap still failed in function 317.
 
+### Integer keys in LowIR dead-binding elimination
+
+`LowIROptimize.optimizeExpr` tracks free register IDs; the LowIR operands
+retain their kinds and sources. On the stock AVIF decoder, timing just the
+2,787 production calls to this pass gave 1.124 → 0.709 s and 1,214 → 670 MB
+allocated on the compiler thread. Separate uninstrumented cold writes took
+16.64 / 17.99 s before and 16.66 / 16.86 s after: the ranges overlap.
+All 929 serialized unit payloads matched after the build stamp.
+
 ## Reproduction
 
 Run through `tools/heavy.sh` in the background with time and memory limits. Build `compiler/Compiler.fsproj` before using FSI probes.
