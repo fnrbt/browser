@@ -2,6 +2,8 @@
 
 Date: 2026-06-16
 
+**JS baseline compiler cost (`a14566b575`):** [paired source-to-native measurements and remaining gap](../../docs/COMPILER-STACK-SAFETY-PLAN.md#js-baseline-cost-after-removing-the-enlarged-compiler-stack). These timings exclude page execution and are not CPS or FCS speedups.
+
 This is the live optimization dashboard. Landed, default-on passes with tests are
 baseline; keep their details in code, tests, and git history. Stage placement,
 representation invariants, and pinned ABI rules live in

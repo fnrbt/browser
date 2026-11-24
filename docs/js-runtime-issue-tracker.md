@@ -2,6 +2,8 @@
 
 Updated: 2026-05-29
 
+**Compiler checkpoint (`a14566b575`):** runtime 458/461 with the same three failures as the reference; both tiers matched all 891 reference conformance outcomes. Track the remaining compile-time gap in the [stack-safety ledger](COMPILER-STACK-SAFETY-PLAN.md#js-baseline-cost-after-removing-the-enlarged-compiler-stack).
+
 ## Active goals
 
 - [ ] YouTube video frames from navigation at acceptable latency.

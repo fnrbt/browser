@@ -1,5 +1,7 @@
 # JS runtime issues tracker
 
+**Compiler cost:** the [stack-safety ledger](../docs/COMPILER-STACK-SAFETY-PLAN.md#js-baseline-cost-after-removing-the-enlarged-compiler-stack) tracks the remaining JS baseline allocation/CPU gap after `a14566b575`; the tiered real-fetch gate still passes.
+
 ## Active goal
 
 Get YouTube back to decoded/rendered video frames from navigation with acceptable latency. Current priority is robust async/await tier-up and OSR at unresolved awaits, because it gates startup progress while slow compilation runs behind network/media waits.

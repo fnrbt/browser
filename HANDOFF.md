@@ -1,5 +1,7 @@
 # Handoff for codex
 
+**Compiler handoff (`a14566b575`):** profile the remaining JS baseline allocation/CPU gap against `0fabfea2` without restoring large compiler stacks; [paired measurements and correctness gates](docs/COMPILER-STACK-SAFETY-PLAN.md#js-baseline-cost-after-removing-the-enlarged-compiler-stack).
+
 ## Goal
 **Minimize latency to YouTube video playback.** Not Richards/sunspider — those have not historically correlated with YT improvements. v4 is the work; v3 is the production fallback.
 

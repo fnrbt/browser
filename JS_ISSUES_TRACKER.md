@@ -2,6 +2,8 @@
 
 Objective: recover YouTube decoded/rendered video frames from navigation at acceptable latency.
 
+**Compiler cost (`a14566b575`):** stack-safe baseline compilation retained tiering and fetch behavior. Remaining issue: allocation and CPU overhead versus `0fabfea2`; [paired compile measurements](docs/COMPILER-STACK-SAFETY-PLAN.md#js-baseline-cost-after-removing-the-enlarged-compiler-stack). Page playback latency was not measured here.
+
 ## Active work
 
 - Unresolved await tier-up/OSR: replace case explosion with canonical JSIR safepoints and structural frame origins.

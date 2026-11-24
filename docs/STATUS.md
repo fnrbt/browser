@@ -372,3 +372,7 @@ wherever they differ. The collector measurement, FCS text throughput and the FCS
 7. Regex engine gaps (sticky flag, named groups, exec index/input); core-js still replaces 14 natives, mostly the
    RegExp family.
 8. Suspension S6 and top-level await.
+## Compiler handoff — `a14566b575`
+
+Stack-safe JS baseline compilation is within 6% of the pre-conversion median on deferred React DOM and jQuery; eager React is 14% slower. No conformance outcome changed. The open item is compiler allocation and CPU cost, not a larger stack. [Measurements and verification](COMPILER-STACK-SAFETY-PLAN.md#js-baseline-cost-after-removing-the-enlarged-compiler-stack).
+
