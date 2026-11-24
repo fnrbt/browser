@@ -423,6 +423,20 @@ and 0.905–0.906 GB after. Stage times were 2.20 / 2.51 s before and
 and 20.66 / 17.58 s after. Neither timing range separates. All unit payloads
 matched after the build stamp.
 
+### Direct integer-add and spill emission
+
+The stock decoder produced 1,551,763 `jitFlattenS` leaves. The ordinary
+primitive-result path alone flattened 555,052 `Instr` and 188,192 `SpillLoad`
+leaves inside sequences. Optimized LowIR contained 56,030 W32/W64 adds.
+Native CFG emission writes ordinary adds, operand loads and result stores
+directly; structured and direct adds share instruction selection. The direct
+primitive-branch option is read per compilation, not per primitive.
+
+Release cold writes in reference / flag / both / both / flag / reference
+order averaged 4.54 / 4.41 / 4.23 s in codegen and 16.87 / 16.37 / 16.00 s
+overall. Two runs per version; the earlier flag-only comparison had
+overlapping timings. All 929 unit payloads matched after the build stamp.
+
 ## Reproduction
 
 Run through `tools/heavy.sh` in the background with time and memory limits. Build `compiler/Compiler.fsproj` before using FSI probes.
