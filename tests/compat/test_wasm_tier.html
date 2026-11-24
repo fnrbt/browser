@@ -303,7 +303,7 @@
 
         // Division is a positive witness under both tiers. The executable
         // checks share the multi-export op module below so the page spends no
-        // extra realm instance; only the ValidatedModule admission is separate.
+        // extra realm instance; only the WasmIR.Module admission is separate.
         check('div is a valid binary', WebAssembly.validate(divBytes) === true);
         check('div compiles', new WebAssembly.Module(divBytes) instanceof WebAssembly.Module);
 
