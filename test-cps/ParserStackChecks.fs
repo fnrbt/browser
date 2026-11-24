@@ -108,6 +108,12 @@ let private groupingAndDiagnostic (_depth: int) =
     | ex when ex.Message.Contains("Unexpected token TRParen at line 1 col 14") -> ()
 
 let private argumentsScan depth =
+    // Token filtering is only a negative witness. An escaped reference in a
+    // default counts, while a reference inside an ordinary child function does not.
+    match P.parse "function outer(x){function child(y){return arguments[0]}return x} function defaults(x=\\u0061rguments[0]){return x}" with
+    | [A.SFunction("outer", ["x"], outer); A.SFunction("defaults", ["...arguments"], _)]
+        when List.exists (function A.SFunction("child", ["...arguments"], _) -> true | _ -> false) outer -> ()
+    | _ -> failwith "arguments detection crossed a function boundary or skipped a default parameter"
     let source =
         "function f(x){'use strict';return x"
         + System.String.Concat(Array.create depth "+x")
