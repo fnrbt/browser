@@ -130,6 +130,46 @@ let private siblingClosures depth =
             expect "sibling call lost environment or arguments" (arm els |> List.exists (function G.SCall(_, t, [G.AVar e; G.AInt 1L; G.AVar dest]) -> t = target && e = env && dest = ptr | _ -> false))
         | _ -> failwith "wrong branch in sibling"
 
+// Feed CoreToCFG directly: ClosureConvert normally supplies the missing env.
+// A real capture and a direct caller select lambda lifting. The unexpected
+// reads lie on opposite sides of a deep left spine, in non-numeric slot order.
+let private lambdaLiftedEnvDiagnostic depth =
+    let capture = genStated "outer" ValueKind.Int
+    let name = genStated "reader" ValueKind.Int
+    let read slot = C.TSeq([C.SDo(C.EEnvGet slot)], C.THalt C.EUndefined)
+    let mutable left = read 17
+    for _ = 1 to depth do left <- C.TSeqTerm(left, C.THalt C.EUndefined)
+    let fn : C.FunDef =
+        { Name = name; Params = []; Conv = FunConv.plain; Rest = None
+          Body = C.TSeqTerm(left, C.TSeqTerm(read 3, C.THalt(C.EVar capture))) }
+    let input = C.TSeq([C.SLet(capture, C.ELit 9L)], C.TLetRec([fn], C.THalt(C.ECall(C.EFuncAddr name, []))))
+    let buffer = Array.zeroCreate<char> 1024
+    let mutable count = 0
+    use sink =
+        { new IO.TextWriter() with
+            override _.Encoding = Text.Encoding.UTF8
+            override _.Write(ch: char) =
+                if count = buffer.Length then failwith "lambda-lift diagnostic exceeded capture bound"
+                buffer.[count] <- ch
+                count <- count + 1 }
+    let old = Console.Error
+    let cfg =
+        try
+            Console.SetError sink
+            CoreToCFG.convert { C.Main = input }
+        finally Console.SetError old
+    let lifted = List.exactlyOne cfg.Functions
+    expect "diagnostic fixture did not lambda-lift its free variable"
+        (lifted.Name = name && not lifted.Conv.HasEnv && lifted.Params = [capture] && lifted.CaptureCount = 1)
+    let lines = String(buffer, 0, count).Split([| Environment.NewLine |], StringSplitOptions.RemoveEmptyEntries)
+    let prefix = "[coretocfg-diag] lambdaLifted-core-envget "
+    match lines with
+    | [|header; first; second|] ->
+        expect "missing lambda-lift diagnostic header" (header.StartsWith("[coretocfg-diag] site=lambdaLifted ", StringComparison.Ordinal))
+        expect "lambda-lift diagnostic lost or reordered environment reads"
+            (first = prefix + "SDo(EEnvGet(17))" && second = prefix + "SDo(EEnvGet(3))")
+    | _ -> failwithf "expected one lambda-lift header and two slot diagnostics; got %d lines" lines.Length
+
 // A long sequence of *distinct groups* in continuation position. Each is
 // closed: unlike the mutable/escaping input this needs no closure allocation.
 let private coreGroups depth =
@@ -382,6 +422,7 @@ let private asmScopes depth =
 
 let cases : (string * (int -> unit)) list =
     [ "core-captured-box", coreBox; "cfg-consecutive-groups", coreGroups
+      "cfg-lambda-lifted-env-diagnostic", lambdaLiftedEnvDiagnostic
       "core-closed-singleton", closedUnit; "core-sibling-environments", siblingClosures
       "cps-call-returns", callReturns; "linear-escaping-slots", escapingSlots
       "low-inline-effect-order", smallInliner; "asm-forwarder-path-cycle", forwarders
