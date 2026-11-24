@@ -2110,6 +2110,55 @@ let private testClosureConvertClosedDirectUnit () =
          && not (obj.ReferenceEquals(escape, converted escape))
          && rejectsLegacy)
 
+let private testCoreToCfgPathSensitiveCaptures () =
+    let x, y = src "captureX", src "captureY"
+    let target, inner = src "captureTarget", src "captureInner"
+    let bind v = C.TSeq([C.SLet(v, C.ELit 1L)], C.THalt C.EUndefined)
+    let read v = C.TReturn [C.EVar v]
+    let branch both =
+        C.TSeqTerm(
+            C.TIfRawBool(C.ELit 1L, bind x, if both then bind x else C.THalt C.EUndefined),
+            read x)
+    let nested =
+        C.TLetRec(
+            [{ Name = inner; Params = []; Rest = None; Conv = FunConv.plain
+               Body = read x }],
+            C.TSeqTerm(bind x, read y))
+    let nestedOneArm =
+        C.TLetRec(
+            [{ Name = inner; Params = []; Rest = None; Conv = FunConv.plain
+               Body = read x }],
+            C.TIfRawBool(C.ELit 1L, bind x, C.THalt C.EUndefined))
+    let catchOnly = C.TTry(C.THalt C.EUndefined, x, read x)
+    let catchScope =
+        C.TSeqTerm(C.TTry(C.THalt C.EUndefined, x, read x), read x)
+    let readBeforeBind =
+        C.TSeq([C.SLet(y, C.EVar x); C.SLet(x, C.ELit 1L)], read y)
+    let check body expected =
+        let core =
+            { C.Module.Main =
+                C.TLetRec(
+                    [{ Name = target; Params = []; Rest = None; Conv = FunConv.plain
+                       Body = body }],
+                    C.THalt(C.ECall(C.EFuncAddr target, []))) }
+        let cfg = Js.IR.CoreToCFG.convert core
+        let emitted = cfg.Functions |> List.find (fun f -> f.Name = target)
+        let calls =
+            cfg.MainBlocks
+            |> List.collect (fun block -> block.Stmts)
+            |> List.choose (function Cfg.SCall(_, f, args) when f = target -> Some args | _ -> None)
+        emitted.Params = expected
+        && emitted.CaptureCount = expected.Length
+        && calls = [expected |> List.map Cfg.AVar]
+    expect "Core-to-CFG captures respect definite definitions, catch scope, nested letrec and read-before-bind"
+        (check (branch true) []
+         && check (branch false) [x]
+         && check catchScope [x]
+         && check nested [y]
+         && check nestedOneArm [x]
+         && check catchOnly []
+         && check readBeforeBind [x])
+
 let private testCoreToCfgRejectsLegacyBuiltinsAtBoundary () =
     let name = "method_str_slice"
     let legacy =
@@ -3062,6 +3111,7 @@ let runAll () =
       testCoreUniquifyCatchScope
       testClosureConvertRejectsLegacyCoreBuiltinsAtBoundary
       testClosureConvertClosedDirectUnit
+      testCoreToCfgPathSensitiveCaptures
       testCoreToCfgRejectsLegacyBuiltinsAtBoundary
       testCoreToCfgRejectsSemanticBuiltinDomainMismatch
       testCfgToCpsRejectsLegacyBuiltinsAtBoundary

@@ -14,6 +14,21 @@ Scope: `CoreToCFG.convert` through `CpsEmit.emitFunction` / `emitMain`, includin
 
 The local-function capture path was tested separately from top-level lowering. It previously still overflowed at 16,384 nested operand nodes after the first control-stack fix. Its expression collectors now use an iterative traversal and the 16,384-node case completes. This is not a claim that every compiler pass handles arbitrary nesting. A separate, unconfirmed correctness risk from inspection: `maxMakeClosureCapsTerm` returns zero rather than descending through some control forms (e.g. block/loop/try). No source-level miscompile was demonstrated for that observation.
 
+`CoreToCFG` now collects captures and outgoing definite bindings in the same
+iterative walk. A journal restores bindings at loops and joins. Only definitions
+introduced on both paths survive a join; catch parameters and local function
+names are not outgoing definitions. A nested function still sees bindings
+definitely established by its `letrec` continuation. No definition-only walk
+of the preceding subtree is needed.
+
+On a nested sequence/block prefix growing from depth 256 to 512, the former
+analysis allocated 48.7 → 213.6 MB; the new one allocated 148 → 304 kB.
+Across 929 AVIF units the entire Core-to-CFG pass fell from 1.280 to 0.816 s
+and from 1.292 GB to 382 MB. Definition 317 alone fell from 161 to 74 ms
+with the same 17,404 function blocks. The native unit payloads matched; cold
+compile averaged 16.73 → 16.54 s in two runs per version, a difference
+smaller than the spread of the reference runs.
+
 ## Per-variable liveness across two joins
 
 A nested-if CFG can have an inner join that does not dominate a read beyond an outer join. The former dominance shortcut declined, then walked the shared tail once per variable: quadratic work despite linear output. Phi placement needs an answer only at joins, never in the middle of a single-predecessor, single-successor path. Contract those paths once. Within each path a variable is live at the start if an exposed read occurs at or before its first definition, or if there is no definition and it is live on exit. Propagate over predecessor paths until no new starts are marked. This handles different variable footprints, loops and reads before an overwrite without visiting the whole tail per variable. It does **not** eliminate repeated visits to branches when many variables are live across them.
