@@ -63,8 +63,10 @@ let oracle (cfg: FunCFG) =
 let validate name cfg =
     let expectedDs, expectedIdoms, expectedDf = oracle cfg
     let actual = cfg |> computeDominators |> computeDomFrontiers cfg
-    if actual.IDom <> expectedIdoms then failwithf "%s idom: %A <> %A" name actual.IDom expectedIdoms
-    if actual.DomFrontier <> expectedDf then failwithf "%s frontier: %A <> %A" name actual.DomFrontier expectedDf
+    let actualIdoms = actual.IDom |> Seq.map (fun kv -> kv.Key, kv.Value) |> Map.ofSeq
+    let actualDf = actual.DomFrontier |> Seq.map (fun kv -> kv.Key, kv.Value) |> Map.ofSeq
+    if actualIdoms <> expectedIdoms then failwithf "%s idom: %A <> %A" name actualIdoms expectedIdoms
+    if actualDf <> expectedDf then failwithf "%s frontier: %A <> %A" name actualDf expectedDf
     let rpo = reversePostorder cfg
     if rpo.Head <> cfg.Entry || Set.ofList rpo <> (cfg.Blocks |> Map.toSeq |> Seq.map fst |> Set.ofSeq)
        || rpo.Length <> cfg.Blocks.Count then failwithf "%s RPO: %A" name rpo
@@ -133,13 +135,13 @@ let frontierVisits stopAtDuplicate (cfg: FunCFG) (dom: DomInfo) =
         if block.Preds.Length >= 2 then
             for pred in block.Preds do
                 let mutable runner = Some pred
-                while runner.IsSome && runner <> Map.tryFind bid dom.IDom do
+                while runner.IsSome && runner <> (match dom.IDom.TryGetValue bid with | true, d -> Some d | _ -> None) do
                     let b = runner.Value
                     visits <- visits + 1
                     if stopAtDuplicate && not (seen.Add(b, bid)) then runner <- None
                     else
                         seen.Add(b, bid) |> ignore
-                        runner <- Map.tryFind b dom.IDom
+                        runner <- (match dom.IDom.TryGetValue b with | true, d -> Some d | _ -> None)
     visits
 
 for n in [256; 512; 1024] do
