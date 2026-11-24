@@ -444,42 +444,37 @@ let private expandFSharpInputPaths paths =
         for pkg in pkgs do
             for source in pkg.Sources do
                 addSource source
-    let rec expandPath (path: string) =
-        if path.StartsWith("package:", StringComparison.Ordinal) then
-            addSourcePackages (ProjectResolve.sourcePackagesOf (path.Substring 8))
-        else
-        let fullPath = Path.GetFullPath path
-        if fullPath.EndsWith(".fsproj", StringComparison.OrdinalIgnoreCase) then
-            expandProject fullPath
-        else
-            addSource fullPath
-    and expandProject projectPath =
-        let fullProjectPath = Path.GetFullPath projectPath
-        if visitedProjects.Add fullProjectPath then
-            let projectDir =
-                Path.GetDirectoryName fullProjectPath
-                |> Option.ofObj
-                |> Option.defaultValue "."
-            if expandProjectReferences then
-                let doc = XDocument.Load fullProjectPath
-                let elements localName =
-                    doc.Descendants()
-                    |> Seq.filter (fun element -> element.Name.LocalName = localName)
-                for projectRef in elements "ProjectReference" do
-                    match attr "Include" projectRef with
-                    | Some includePath when not (String.IsNullOrWhiteSpace includePath) ->
-                        expandProject (Path.Combine(projectDir, msbuildPath includePath))
-                    | _ -> ()
-            // The compile list comes from MSBuild, not from scraping <Compile> descendants:
-            // conditional ItemGroups (net10.0-windows, FABLE_COMPILER) mean the XML lists files
-            // the real build does not compile. Resolving also captures the reference closure the
-            // typed front-end needs; see ProjectResolve.
-            let resolved = ProjectResolve.resolve fullProjectPath
+    // A project contributes its own files only after all referenced projects.
+    let work = System.Collections.Generic.Stack<Choice<string, string, string>>()
+    for path in List.rev paths do work.Push(Choice1Of3 path)
+    while work.Count <> 0 do
+        match work.Pop() with
+        | Choice3Of3 path ->
+            let resolved = ProjectResolve.resolve path
             ProjectResolve.recordInputProject resolved
             addSourcePackages resolved.SourcePackages
-            for source in resolved.Sources do
-                addSource source
-    paths |> List.iter expandPath
+            for source in resolved.Sources do addSource source
+        | Choice1Of3 path when path.StartsWith("package:", StringComparison.Ordinal) ->
+            addSourcePackages (ProjectResolve.sourcePackagesOf (path.Substring 8))
+        | Choice1Of3 path ->
+            let fullPath = Path.GetFullPath path
+            if fullPath.EndsWith(".fsproj", StringComparison.OrdinalIgnoreCase) then work.Push(Choice2Of3 fullPath)
+            else addSource fullPath
+        | Choice2Of3 projectPath ->
+            let fullPath = Path.GetFullPath projectPath
+            if visitedProjects.Add fullPath then
+                work.Push(Choice3Of3 fullPath)
+                if expandProjectReferences then
+                    let projectDir = Path.GetDirectoryName fullPath |> Option.ofObj |> Option.defaultValue "."
+                    let doc = XDocument.Load fullPath
+                    let references =
+                        doc.Descendants()
+                        |> Seq.filter (fun element -> element.Name.LocalName = "ProjectReference")
+                        |> Seq.choose (attr "Include")
+                        |> Seq.filter (String.IsNullOrWhiteSpace >> not)
+                        |> Seq.toArray
+                    for i = references.Length - 1 downto 0 do
+                        work.Push(Choice2Of3(Path.Combine(projectDir, msbuildPath references[i])))
     expanded |> Seq.toList
 
 /// Records the corpus (source files, or projects expanded to their sources) that the typed
@@ -1008,24 +1003,6 @@ let private withFSharpWholeProgramGate f =
     finally
         Environment.SetEnvironmentVariable(name, oldValue)
 
-let private runOnFSharpDiagnosticStack name (work: unit -> 'T) : 'T =
-    let mutable result = Unchecked.defaultof<'T>
-    let mutable error: System.Runtime.ExceptionServices.ExceptionDispatchInfo = null
-    let thread =
-        System.Threading.Thread(
-            System.Threading.ThreadStart(fun () ->
-                try
-                    result <- work()
-                with ex ->
-                    error <- System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture ex),
-            1024 * 1024 * 1024)
-    thread.IsBackground <- true
-    thread.Name <- sprintf "fsharp-diagnostic-%s" name
-    thread.Start()
-    thread.Join()
-    if not (isNull error) then
-        error.Throw()
-    result
 
 let private withLowIROptimizationDisabled (work: unit -> 'T) : 'T =
     let name = "JS_LOWIR_OPTIMIZE"
@@ -2741,24 +2718,25 @@ let private diagnoseFSharpParserEntrySources inputs entryName fixtureName iterat
     printFunctionBuiltinDetails "low-function-builtin-detail" 10 8 5 lowDetailRows
     0
 
+let private compileLayoutDiagnosticStages hl =
+    withFSharpWholeProgramGate (fun wholeProgram ->
+        let optimizationContract = fsharpOptimizationContract wholeProgram
+        let cfg = Pipeline.compileToCfg hl
+        let cps = Pipeline.compileCfg cfg
+        let cpsMetrics = CpsOptimize.measureProgram cps
+        let linear = Linearity.linearizeProgramWithOptimizationContract optimizationContract cps
+        let low =
+            withLowIROptimizationDisabled (fun () ->
+                LowerToLowIR.lowerProgramWithOptimizationContract optimizationContract linear true false)
+        (cfg, cps, cpsMetrics, linear, low), wholeProgram, Environment.CurrentManagedThreadId)
+
 let private diagnoseFSharpLayoutEntrySources inputs entryName iterations =
     setFSharpSources inputs
     let hl =
         buildHighLangEntry
             entryName
             [ intLit (int64 iterations) ]
-    let (cfg, cps, cpsMetrics, linear, low), wholeProgram =
-        runOnFSharpDiagnosticStack "layout" (fun () ->
-            withFSharpWholeProgramGate (fun wholeProgram ->
-                let optimizationContract = fsharpOptimizationContract wholeProgram
-                let cfg = Pipeline.compileToCfg hl
-                let cps = Pipeline.compileCfg cfg
-                let cpsMetrics = CpsOptimize.measureProgram cps
-                let linear = Linearity.linearizeProgramWithOptimizationContract optimizationContract cps
-                let low =
-                    withLowIROptimizationDisabled (fun () ->
-                        LowerToLowIR.lowerProgramWithOptimizationContract optimizationContract linear true false)
-                (cfg, cps, cpsMetrics, linear, low), wholeProgram))
+    let (cfg, cps, cpsMetrics, linear, low), wholeProgram, _ = compileLayoutDiagnosticStages hl
     let linearBuiltins, linearCalls = countLinearBuiltinsAndCalls linear
     let lowBuiltins, lowCalls = countLowBuiltinsAndCalls low
     printfn
@@ -2794,6 +2772,10 @@ let private diagnoseFSharpLayoutEntrySources inputs entryName iterations =
     printFunctionBuiltinDetails "low-function-builtin-detail" 10 8 5 lowDetailRows
     0
 
+let private printLinearBody body =
+    Js.IR.Linearity.writePrettyExpr System.Console.Out "" body
+    System.Console.Out.WriteLine()
+
 let private dumpLinearFSharpParserEntrySources inputs entryName fixtureName iterations filter =
     let fixture = parserFixtureByName fixtureName
     setFSharpSources inputs
@@ -2826,10 +2808,10 @@ let private dumpLinearFSharpParserEntrySources inputs entryName fixtureName iter
         let label = Js.IR.Ident.toLabel f.Name
         if labelContains label then
             printfn "linear-function %s params=%s" label (f.Params |> List.map Js.IR.Ident.toLabel |> String.concat ",")
-            printfn "%s" (Js.IR.Linearity.prettyExpr "" f.Body)
+            printLinearBody f.Body
     if labelContains "main" then
         printfn "linear-main"
-        printfn "%s" (Js.IR.Linearity.prettyExpr "" linear.Main)
+        printLinearBody linear.Main
     0
 
 let private dumpLinearFSharpLayoutEntrySources inputs entryName iterations filter =
@@ -2860,10 +2842,10 @@ let private dumpLinearFSharpLayoutEntrySources inputs entryName iterations filte
         let label = Js.IR.Ident.toLabel f.Name
         if labelContains label then
             printfn "linear-function %s params=%s" label (f.Params |> List.map Js.IR.Ident.toLabel |> String.concat ",")
-            printfn "%s" (Js.IR.Linearity.prettyExpr "" f.Body)
+            printLinearBody f.Body
     if labelContains "main" then
         printfn "linear-main"
-        printfn "%s" (Js.IR.Linearity.prettyExpr "" linear.Main)
+        printLinearBody linear.Main
     0
 
 let private listLinearFSharpLayoutEntrySources inputs entryName iterations =
@@ -4957,60 +4939,354 @@ let private requireFSharpEquality condition message =
     if not condition then
         failwithf "F# equality check failed: %s" message
 
-let rec private exprContains predicate expr =
-    predicate expr
-    ||
-    match expr with
-    | HL.Lit _
-    | HL.Var _ ->
-        false
-    | HL.Let(_, value, body)
-    | HL.Seq(value, body) ->
-        exprContains predicate value || exprContains predicate body
-    | HL.Set(_, value)
-    | HL.Load(_, _, value)
-    | HL.Block value
-    | HL.Loop value ->
-        exprContains predicate value
-    | HL.LetRec(bindings, body) ->
-        bindings |> List.exists (fun (_, _, _, bindingBody) -> exprContains predicate bindingBody)
-        || exprContains predicate body
-    | HL.Lambda(_, _, body) ->
-        exprContains predicate body
-    | HL.IfTaggedBool(cond, thn, els)
-    | HL.IfRawBool(cond, thn, els) ->
-        exprContains predicate cond || exprContains predicate thn || exprContains predicate els
-    | HL.Store(_, ptr, value)
-    | HL.JsPropSet(ptr, _, value) ->
-        exprContains predicate ptr || exprContains predicate value
-    | HL.JsPropSetDyn(obj, key, value) ->
-        exprContains predicate obj || exprContains predicate key || exprContains predicate value
-    | HL.Op(_, args)
-    | Ops.FSharpOp(_, args)
-    | HL.JsOp(_, args)
-        | HL.SemanticBuiltin(_, args)
-    | HL.Intrinsic(_, args)
-    | HL.Throw(_, args)
-    | HL.Break(_, args)
-    | HL.Return args
-    | HL.JsNewArray args ->
-        args |> List.exists (exprContains predicate)
-    | HL.RuntimeCall(func, args)
-    | HL.JsCall(func, args)
-    | HL.PlainClosureCall(func, args)
-    | HL.WasmCall(func, args) ->
-        exprContains predicate func || (args |> List.exists (exprContains predicate))
-    | HL.JsPropGet(obj, _)
-    | HL.ICGet(obj, _, _) ->
-        exprContains predicate obj
-    | HL.JsPropGetDyn(obj, key) ->
-        exprContains predicate obj || exprContains predicate key
-    | HL.Try(body, catches, catchAll) ->
-        exprContains predicate body
-        || (catches |> List.exists (fun (_, _, catchBody) -> exprContains predicate catchBody))
-        || (catchAll |> Option.exists (exprContains predicate))
-    | HL.Continue _ ->
-        false
+/// Keep path components backwards; build text only for an emitted diagnostic.
+let private displayPath path = String.concat "/" ("<main>" :: List.rev path)
+
+let private inspectHighLang onFunction onLet predicate root =
+    let work = System.Collections.Generic.Stack<_>()
+    let visit path expr = work.Push(Choice1Of2(path, expr))
+    visit [] root
+    let mutable found = false
+    while not found && work.Count <> 0 do
+        match work.Pop() with
+        | Choice2Of2(path, (name, parameters, rest, body)) ->
+            onFunction path name parameters rest body
+            visit (Js.IR.Ident.name name :: path) body
+        | Choice1Of2(path, expr) ->
+            found <- predicate expr
+            if not found then
+                let push child = visit path child
+                let many children = for child in List.rev children do push child
+                match expr with
+                | HL.LetRec(bindings, body) ->
+                    push body
+                    for binding in List.rev bindings do work.Push(Choice2Of2(path, binding))
+                | HL.Let(names, value, body) ->
+                    onLet path names value
+                    push body
+                    visit ("let" :: path) value
+                | HL.Seq(a, b) | HL.Store(_, a, b) | HL.JsPropGetDyn(a, b) | HL.JsPropSet(a, _, b) ->
+                    push b; push a
+                | HL.IfRawBool(a, b, c) | HL.IfTaggedBool(a, b, c) | HL.JsPropSetDyn(a, b, c) ->
+                    push c; push b; push a
+                | HL.Lambda(_, _, body) | HL.Block body | HL.Loop body | HL.Set(_, body)
+                | HL.Load(_, _, body) | HL.JsPropGet(body, _) | HL.ICGet(body, _, _) -> push body
+                | HL.Return xs | HL.Break(_, xs) | HL.Op(_, xs) | HL.JsOp(_, xs)
+                | HL.SemanticBuiltin(_, xs) | HL.Intrinsic(_, xs) | HL.JsNewArray xs | HL.Throw(_, xs) -> many xs
+                | HL.RuntimeCall(fn, xs) | HL.JsCall(fn, xs) | HL.PlainClosureCall(fn, xs) | HL.WasmCall(fn, xs) ->
+                    many xs; push fn
+                | HL.Try(body, catches, catchAll) ->
+                    catchAll |> Option.iter push
+                    for _, _, handler in List.rev catches do push handler
+                    push body
+                | HL.Lit _ | HL.Var _ | HL.Continue _ -> ()
+    found
+
+let private exprContains predicate expr =
+    inspectHighLang (fun _ _ _ _ _ -> ()) (fun _ _ _ -> ()) predicate expr
+
+/// Each case is a separate process: a checker or compiler stack overflow cannot
+/// terminate the gate, and the boundary file survives a fatal child exit.
+let private stackTestChild phase depth directory =
+    let caller = Environment.CurrentManagedThreadId
+    let sameThread () =
+        if Environment.CurrentManagedThreadId <> caller then
+            failwithf "%s changed compiler threads (%d -> %d)" phase caller Environment.CurrentManagedThreadId
+    let boundary (step: string) =
+        File.WriteAllText(Path.Combine(directory, "boundary"), step)
+        printfn "compiler-stack case=%s depth=%d boundary=%s" phase depth step
+    let require predicate message = if not predicate then failwith message
+    boundary "fixture"
+    match phase with
+    | "appliers" ->
+        let path = Path.Combine(directory, "StackAppliers.fs")
+        File.WriteAllText(path, "module StackAppliers\nlet first (xs: int list) = List.map (fun (x: int) -> x + 711001) xs\nlet second (xs: int list) = List.map (fun (x: int) -> 711002 - x) xs\nlet composed (xs: int list) = List.map ((fun (x: int) -> x + 711001) >> (fun x -> 711002 - x)) xs\n")
+        setFSharpSources [path]
+        TypedFrontend.withCachedProjects (fun () ->
+            boundary "upstream-closed-appliers"
+            let checkedProject = TypedFrontend.parseAndCheckFSharpMany [path]
+            let lambdas = System.Collections.Generic.Dictionary<string, FSharp.Compiler.Symbols.FSharpExpr>()
+            for file in checkedProject.AssemblyContents.ImplementationFiles do
+                TypedFrontend.iterLeafDeclarations (function
+                    | FSharp.Compiler.Symbols.FSharpImplementationFileDeclaration.MemberOrFunctionOrValue(m, _, body) when m.CompiledName = "first" || m.CompiledName = "second" ->
+                        let work = System.Collections.Generic.Stack<FSharp.Compiler.Symbols.FSharpExpr>()
+                        work.Push body
+                        while not (lambdas.ContainsKey m.CompiledName) && work.Count <> 0 do
+                            let node = TypedFrontend.stripDebugPoints (work.Pop())
+                            match node with
+                            | FSharp.Compiler.Symbols.FSharpExprPatterns.Lambda _ -> lambdas[m.CompiledName] <- node
+                            | _ -> for child in node.ImmediateSubExpressions do work.Push child
+                    | _ -> ()) file.Declarations
+            let check expected body =
+                let mutable count = 0
+                inspectHighLang (fun _ _ _ _ _ -> sameThread ()) (fun _ _ _ -> ()) (fun node ->
+                    match node with
+                    | HL.Lit(HL.LInt ((711001L | 711002L) as value)) ->
+                        require (value = (if count % 2 = 0 then 711001L else 711002L)) "composed appliers ran out of order"
+                        count <- count + 1
+                    | _ -> ()
+                    false) body |> ignore
+                require (count = expected) (sprintf "expected %d applications, found %d" expected count)
+            boundary "typed-composition-recognition"
+            TypedLower.buildEntryMain "composed" [intLit 0L] |> check 2
+            boundary "typed-composed-applier-driver"
+            TypedLower.checkComposedApplier depth lambdas["first"] lambdas["second"] |> check depth)
+    | "structural" ->
+        boundary "structural-helper-DFS"
+        TypedLower.checkStructuralStack depth
+    | "packages" ->
+        boundary "package-dependency-closure"
+        ProjectResolve.checkPackageStack depth directory
+    | "shapes" ->
+        let nested leaf =
+            let mutable value = leaf
+            for i = 1 to depth do
+                value <- if i % 2 = 0 then ArrayValue value else OptionValue value
+            value
+        let expected = nested unsignedInt32Shape
+        let unknown = nested UnknownValue
+        let table = System.Collections.Generic.Dictionary<_, _>(shapeComparer)
+        boundary "shape-merge"
+        table[expected] <- 1
+        for merge in [mergeValueShape; mergeBranchValueShape] do
+            let actual = merge unknown (nested unsignedInt32Shape)
+            require (equalValueShapes actual expected && table.ContainsKey actual) "shape merge/hash lost a layer or signedness"
+        require (not (table.ContainsKey(nested signedInt32Shape))) "shape key conflated signed and unsigned leaves"
+        // Linear-size DAGs with 2^depth paths, sharing within each side but
+        // not between sides. A pair cache must still distinguish the last leaf.
+        let shared leaf =
+            let mutable s = leaf
+            for _ = 1 to depth do s <- TupleValue [s; s]
+            s
+        boundary "independent-shape-DAGs"
+        let leftDag = shared unsignedInt32Shape
+        require (equalValueShapes leftDag (shared unsignedInt32Shape)) "independent shape DAGs differ"
+        require (not (equalValueShapes leftDag (shared signedInt32Shape))) "different DAG leaves compare equal"
+        let merged = mergeValueShape (shared UnknownValue) (shared unsignedInt32Shape)
+        require (equalValueShapes merged leftDag) "merging equal subshapes changed the DAG"
+        match merged with
+        | TupleValue [a; b] -> require (obj.ReferenceEquals(a, b)) "merge duplicated a shared child"
+        | _ -> failwith "missing DAG root"
+        table[leftDag] <- 2
+        require (table[shared unsignedInt32Shape] = 2) "shape DAG key could not be retrieved"
+        let mutable arrow = StringValue
+        for i = depth downto 1 do arrow <- FunctionValue([IntValue(W32, if i % 2 = 0 then Signed else Unsigned)], arrow)
+        let ps, result = flattenCurriedFunctionShape arrow
+        require (result = StringValue && ps.Length = depth) "curried result or arity changed"
+        ps |> List.iteri (fun i s -> require (s = (if i % 2 = 0 then unsignedInt32Shape else signedInt32Shape)) "curried parameter order changed")
+    | "types" ->
+        // Build closed checker types using a checked template, not deeply nested
+        // source syntax: this separates FCS parsing from our type/shape walk.
+        let path = Path.Combine(directory, "ShapeTypes.fs")
+        File.WriteAllText(path, "module ShapeTypes\nlet template (item: 'a option) (seed: uint32) = seed\nlet other () = 0\n")
+        boundary "upstream-type-template"
+        let project = TypedFrontend.parseAndCheckFSharpMany [path]
+        let mutable template = None
+        let mutable other = None
+        for file in project.AssemblyContents.ImplementationFiles do
+            TypedFrontend.iterLeafDeclarations (fun d ->
+                match d with
+                | FSharp.Compiler.Symbols.FSharpImplementationFileDeclaration.MemberOrFunctionOrValue(m, [[item]; [seed]], _) when m.CompiledName = "template" ->
+                    template <- Some(d, m.DeclaringEntity.Value, item.FullType.StripAbbreviations(), seed.FullType)
+                | FSharp.Compiler.Symbols.FSharpImplementationFileDeclaration.MemberOrFunctionOrValue(m, _, _) when m.CompiledName = "other" -> other <- Some d
+                | _ -> ()) file.Declarations
+        let decl, owner, wrapper, scalar = Option.get template
+        let leaf = Option.get other
+        let formal = wrapper.GenericArguments[0].GenericParameter
+        boundary "upstream-type-instantiation"
+        let mutable ty = scalar
+        for _ = 1 to depth do ty <- wrapper.Instantiate [formal, ty]
+        boundary "checker-shape"
+        let mutable shape = TypedLower.shapeOfFSharpType ty
+        for _ = 1 to depth do
+            match shape with
+            | OptionValue inner -> shape <- inner
+            | _ -> failwith "missing option layer"
+        require (shape = unsignedInt32Shape) "checker shape lost unsigned leaf"
+        boundary "nested-declarations"
+        let mutable declarations = [leaf]
+        for _ = 1 to depth do declarations <- [FSharp.Compiler.Symbols.FSharpImplementationFileDeclaration.Entity(owner, decl :: declarations)]
+        let mutable count = 0
+        TypedFrontend.iterLeafDeclarations (function
+            | FSharp.Compiler.Symbols.FSharpImplementationFileDeclaration.MemberOrFunctionOrValue(m, _, _) ->
+                require (m.CompiledName = (if count < depth then "template" else "other")) "declaration DFS order changed"
+                count <- count + 1
+            | _ -> failwith "unexpected declaration") declarations
+        require (count = depth + 1) "declaration omitted"
+    | "fields" ->
+        let shape = TupleValue(List.init depth (fun i -> if i % 2 = 0 then unsignedInt32Shape else signedInt32Shape))
+        let a, b = { Expr = HL.Var(sourceIdent "tupleA"); Shape = shape }, { Expr = HL.Var(sourceIdent "tupleB"); Shape = shape }
+        boundary "fallback-equality"
+        let mutable equality = eqExprShapeDriven a b
+        for i = 0 to depth - 1 do
+            match equality with
+            | HL.IfRawBool(test, tail, HL.Lit(HL.LInt 0L)) ->
+                requireFSharpIntCompare W32 (i % 2 = 0) Eq test "tuple field sequence"
+                equality <- tail
+            | _ -> failwithf "missing tuple equality field %d" i
+        require (match equality with HL.Lit(HL.LInt 1L) -> true | _ -> false) "bad tuple equality suffix"
+        boundary "fallback-comparison"
+        let mutable cmp = (numericCompare3Way [a; b]).Expr
+        for i = 0 to depth - 1 do
+            match cmp with
+            | HL.Let([id], HL.IfRawBool(lt, _, _), HL.IfRawBool(HL.Op(ICmp(W64, Ne), [HL.Var tested; _]), HL.Var selected, tail)) ->
+                require (tested = id && selected = id) "comparison selected a different field"
+                requireFSharpIntCompare W32 (i % 2 = 0) Lt lt "tuple comparison field sequence"
+                cmp <- tail
+            | _ -> failwithf "missing tuple comparison field %d" i
+        require (match cmp with HL.Lit(HL.LInt 0L) -> true | _ -> false) "bad tuple comparison suffix"
+    | "diagnostic" ->
+        let sentinel = 3678721111L
+        let mutable root = intLit sentinel
+        for i = depth downto 1 do
+            let id = Js.IR.Ident.src (sprintf "stack_%d" i) |> Js.IR.Ident.withKind ValueKind.Int
+            root <- HL.Let([id], intLit (int64 i), root)
+        boundary "diagnostic-scheduler"
+        let (_, _, _, _, low), _, compilerThread = compileLayoutDiagnosticStages { HL.Main = root }
+        require (compilerThread = caller) "diagnostic stages moved to a worker thread"
+        boundary "diagnostic-LowIR"
+        let work = System.Collections.Generic.Stack<LowIR.Expr>()
+        let constants = System.Collections.Generic.Dictionary<LowIR.VReg, int64>()
+        let constant = function
+            | LowIR.Lit n -> Some n
+            | LowIR.Vreg id -> match constants.TryGetValue id with true, n -> Some n | _ -> None
+        let mutable returned = false
+        work.Push low.Main
+        while work.Count <> 0 do
+            let node = work.Pop()
+            match node with
+            | LowIR.LetAtom(id, atom, _) -> constant atom |> Option.iter (fun n -> constants[id] <- n)
+            | LowIR.Return atom when constant atom = Some sentinel -> returned <- true
+            | _ -> ()
+            let _, children = LowIR.exprStep node
+            for child in List.rev children do work.Push child
+        require returned "diagnostic LowIR lost the terminal value"
+    | "bindings" | "cons" | "source-appliers" | "dependencies" | "targets" ->
+        // Marker literals appear nowhere in compiler templates. Check the emitted
+        // evaluation sequence, not just that a long program reached HighLang.
+        let marker = 1000000
+        let path = Path.Combine(directory, "StackFixture.fs")
+        let source = System.Text.StringBuilder("module StackFixture\n")
+        let line (s: string) = source.AppendLine(s) |> ignore
+        match phase with
+        | "bindings" ->
+            line "let entry (initial: int) ="
+            line "    let mutable value = initial"
+            for i = 0 to depth - 1 do
+                line (sprintf "    let value%d = value + %d" i (marker + i))
+                line (sprintf "    value <- value%d" i)
+            line "    value"
+        | "dependencies" ->
+            line (sprintf "let f0 (value: int) = value + %d" marker)
+            for i = 1 to depth - 1 do
+                line (sprintf "let f%d (value: int) = f%d value + %d" i (i - 1) (marker + i))
+            line (sprintf "let entry value = f%d value" (depth - 1))
+        | "cons" ->
+            line "let entry (tail: int list) ="
+            source.Append("    ") |> ignore
+            for i = 0 to depth - 1 do source.Append(marker + i).Append(" :: ") |> ignore
+            line "tail"
+        | "source-appliers" ->
+            line "let entry (xs: int list) ="
+            // Give the checker a closed function type at each composition
+            // edge; a single inferred generic chain hits FCS's FS0465
+            // inference-iteration limit before typed lowering sees it.
+            source.Append("    List.map (").Append('(', depth - 1) |> ignore
+            for i = 0 to depth - 1 do
+                if i <> 0 then source.Append(" >> ") |> ignore
+                source.AppendFormat("(fun (x: int) -> x + {0})", marker + i) |> ignore
+                if i <> 0 then source.Append(" : int -> int)") |> ignore
+            line ") xs"
+        | _ ->
+            line "type Pick = Left of int | Right of int | Empty"
+            line "let entry p ="
+            line "    match p with"
+            line "    | Left x | Right x ->"
+            line "        let mutable value = x"
+            for i = 0 to depth - 1 do line (sprintf "        value <- value + %d" (marker + i))
+            line "        value"
+            line "    | Empty -> -1"
+        File.WriteAllText(path, source.ToString())
+        setFSharpSources [path]
+        TypedFrontend.withCachedProjects (fun () ->
+            boundary "upstream-FCS"
+            let checkedProject = TypedFrontend.parseAndCheckFSharpMany [path]
+            // Also force FCS's lazy conversion of the entry body. If it fails,
+            // the last checkpoint says so rather than blaming the typed lowerer.
+            let mutable targetVisits = 0
+            let mutable sawEntry = false
+            for file in checkedProject.AssemblyContents.ImplementationFiles do
+                TypedFrontend.iterLeafDeclarations (function
+                    | FSharp.Compiler.Symbols.FSharpImplementationFileDeclaration.MemberOrFunctionOrValue(m, _, body) when m.CompiledName = "entry" ->
+                        sawEntry <- true
+                        let work = System.Collections.Generic.Stack<FSharp.Compiler.Symbols.FSharpExpr>()
+                        work.Push body
+                        while work.Count <> 0 do
+                            let expr = work.Pop()
+                            match expr with
+                            | FSharp.Compiler.Symbols.FSharpExprPatterns.DecisionTree(decision, targets) when phase = "targets" ->
+                                let uses = Array.zeroCreate<int> targets.Length
+                                let decisionWork = System.Collections.Generic.Stack<FSharp.Compiler.Symbols.FSharpExpr>()
+                                decisionWork.Push decision
+                                while decisionWork.Count <> 0 do
+                                    let d = decisionWork.Pop()
+                                    match d with
+                                    | FSharp.Compiler.Symbols.FSharpExprPatterns.DecisionTreeSuccess(index, _) -> uses[index] <- uses[index] + 1
+                                    | FSharp.Compiler.Symbols.FSharpExprPatterns.DecisionTree _ -> () // its own target namespace
+                                    | _ -> for child in d.ImmediateSubExpressions do decisionWork.Push child
+                                targets |> List.iteri (fun i (parameters, _) ->
+                                    if not parameters.IsEmpty && uses[i] > 1 then targetVisits <- targetVisits + uses[i])
+                            | _ -> ()
+                            for child in expr.ImmediateSubExpressions do work.Push child
+                    | _ -> ()) file.Declarations
+            require sawEntry "FCS did not publish entry"
+            if phase = "targets" then require (targetVisits >= 2) "fixture did not exercise a reused decision target"
+            if phase = "bindings" then
+                boundary "typed-census"
+                TypedFrontend.runNodeCensus [path]
+                TypedFrontend.dumpTypedTree "entry" [path]
+            boundary "typed-lowering"
+            let body = TypedLower.buildEntryMain "entry" [intLit 0L]
+            boundary "ordered-HL-scan"
+            let mutable count = 0
+            inspectHighLang (fun _ _ _ _ _ -> sameThread ()) (fun _ _ _ -> ()) (fun expr ->
+                match expr with
+                | HL.Lit(HL.LInt n) when n >= int64 marker && n < int64 marker + int64 depth ->
+                    // The specialization queue publishes entry then its callees:
+                    // the dependency fixture was declared in the opposite order.
+                    let index = if phase = "dependencies" then depth - count - 1 else count % depth
+                    if n <> int64 marker + int64 index then failwithf "marker %d out of order at %d" n count
+                    count <- count + 1
+                | _ -> ()
+                false) body |> ignore
+            let copies = if phase = "targets" then targetVisits else 1
+            require (int64 count = int64 depth * int64 copies) (sprintf "got %d markers, expected %d x %d" count depth copies))
+    | _ -> invalidArg "phase" phase
+    boundary "complete"
+    0
+
+let private stackTest depth phases =
+    if depth <= 0 then invalidArg "depth" "expected a positive depth"
+    let directory = Directory.CreateTempSubdirectory("fcs-stack-").FullName
+    try
+        let mutable passed = true
+        for phase in phases do
+            let checkpoint = Path.Combine(directory, "boundary")
+            File.WriteAllText(checkpoint, "launch")
+            let start = Diagnostics.ProcessStartInfo(Environment.ProcessPath, UseShellExecute = false)
+            if Path.GetFileNameWithoutExtension(Environment.ProcessPath) = "dotnet" then
+                start.ArgumentList.Add(Reflection.Assembly.GetExecutingAssembly().Location)
+            for arg in ["--compiler-stack-child"; phase; string depth; directory] do start.ArgumentList.Add arg
+            use child = Diagnostics.Process.Start start
+            let timedOut = not (child.WaitForExit 180000)
+            if timedOut then
+                if not child.HasExited then child.Kill(true)
+                child.WaitForExit()
+            printfn "compiler-stack result=fcs-%s depth=%d exit=%d timeout=%b last=%s" phase depth child.ExitCode timedOut (File.ReadAllText checkpoint)
+            passed <- passed && not timedOut && child.ExitCode = 0
+        if passed then 0 else 1
+    finally
+        Directory.Delete(directory, true)
 
 let private checkFSharpConditionSemantics () =
     let source = """
@@ -5301,89 +5577,28 @@ let private findHighLangFreeVar entryName targetName paths =
     let targetMatches expr =
         HL.freeVars expr
         |> Set.exists (fun id -> Js.IR.Ident.name id = targetName)
-    let rec scan path expr =
-        match expr with
-        | HL.LetRec(bindings, body) ->
-            for name, parameters, rest, fnBody in bindings do
-                if targetMatches fnBody then
-                    let paramSummary =
-                        HL.Params.all parameters
-                        |> List.map Js.IR.Ident.name
-                        |> String.concat ","
-                    let restSummary = rest |> Option.map Js.IR.Ident.name |> Option.defaultValue ""
-                    printfn
-                        "freevar target=%s function=%s params=[%s] rest=%s path=%s"
-                        targetName
-                        (Js.IR.Ident.name name)
-                        paramSummary
-                        restSummary
-                        path
-                scan (sprintf "%s/%s" path (Js.IR.Ident.name name)) fnBody
-            scan path body
-        | HL.Let(names, value, body) ->
-            if targetMatches value then
-                printfn
-                    "freevar target=%s let=[%s] path=%s"
-                    targetName
-                    (names |> List.map Js.IR.Ident.name |> String.concat ",")
-                    path
-            scan (sprintf "%s/let" path) value
-            scan path body
-        | HL.Seq(left, right) ->
-            scan path left
-            scan path right
-        | HL.IfTaggedBool(cond, thn, els)
-        | HL.IfRawBool(cond, thn, els) ->
-            scan path cond
-            scan path thn
-            scan path els
-        | HL.Block body
-        | HL.Loop body ->
-            scan path body
-        | HL.Return values
-        | HL.Break(_, values)
-        | HL.Op(_, values)
-        | Ops.FSharpOp(_, values)
-        | HL.JsOp(_, values)
-        | HL.SemanticBuiltin(_, values)
-        | HL.Intrinsic(_, values)
-        | HL.JsNewArray values
-        | HL.Throw(_, values) ->
-            values |> List.iter (scan path)
-        | HL.RuntimeCall(func, values)
-        | HL.JsCall(func, values)
-        | HL.PlainClosureCall(func, values)
-        | HL.WasmCall(func, values) ->
-            scan path func
-            values |> List.iter (scan path)
-        | HL.Lambda(_, _, body) ->
-            scan path body
-        | HL.Set(_, value)
-        | HL.Load(_, _, value) ->
-            scan path value
-        | HL.Store(_, address, value) ->
-            scan path address
-            scan path value
-        | HL.JsPropGet(obj, _)
-        | HL.ICGet(obj, _, _) ->
-            scan path obj
-        | HL.JsPropSet(obj, _, value)
-        | HL.JsPropGetDyn(obj, value) ->
-            scan path obj
-            scan path value
-        | HL.JsPropSetDyn(obj, key, value) ->
-            scan path obj
-            scan path key
-            scan path value
-        | HL.Try(body, catches, catchAll) ->
-            scan path body
-            catches |> List.iter (fun (_, _, handler) -> scan path handler)
-            catchAll |> Option.iter (scan path)
-        | HL.Lit _
-        | HL.Var _
-        | HL.Continue _ ->
-            ()
-    scan "<main>" hl.Main
+    let onFunction path name parameters rest fnBody =
+        if targetMatches fnBody then
+            let paramSummary =
+                HL.Params.all parameters
+                |> List.map Js.IR.Ident.name
+                |> String.concat ","
+            let restSummary = rest |> Option.map Js.IR.Ident.name |> Option.defaultValue ""
+            printfn
+                "freevar target=%s function=%s params=[%s] rest=%s path=%s"
+                targetName
+                (Js.IR.Ident.name name)
+                paramSummary
+                restSummary
+                (displayPath path)
+    let onLet path names value =
+        if targetMatches value then
+            printfn
+                "freevar target=%s let=[%s] path=%s"
+                targetName
+                (names |> List.map Js.IR.Ident.name |> String.concat ",")
+                (displayPath path)
+    inspectHighLang onFunction onLet (fun _ -> false) hl.Main |> ignore
 
 let private listHighLangFunctions entryName filter paths =
     let containsFilter (name: string) =
@@ -5391,83 +5606,21 @@ let private listHighLangFunctions entryName filter paths =
         || name.IndexOf(filter, StringComparison.OrdinalIgnoreCase) >= 0
     setFSharpSources paths
     let hl = buildHighLangEntry entryName []
-    let rec scan path expr =
-        match expr with
-        | HL.LetRec(bindings, body) ->
-            for name, parameters, rest, fnBody in bindings do
-                let nameText = Js.IR.Ident.name name
-                let freeVars =
-                    HL.freeVars fnBody
-                    |> Set.toList
-                    |> List.map Js.IR.Ident.name
-                if containsFilter nameText || freeVars |> List.exists containsFilter then
-                    printfn
-                        "hl-function %s params=%d rest=%b freevars=[%s] path=%s"
-                        nameText
-                        (HL.Params.all parameters).Length
-                        (Option.isSome rest)
-                        (freeVars |> String.concat ",")
-                        path
-                scan (sprintf "%s/%s" path nameText) fnBody
-            scan path body
-        | HL.Let(_, value, body) ->
-            scan (sprintf "%s/let" path) value
-            scan path body
-        | HL.Seq(left, right) ->
-            scan path left
-            scan path right
-        | HL.IfTaggedBool(cond, thn, els)
-        | HL.IfRawBool(cond, thn, els) ->
-            scan path cond
-            scan path thn
-            scan path els
-        | HL.Block body
-        | HL.Loop body ->
-            scan path body
-        | HL.Return values
-        | HL.Break(_, values)
-        | HL.Op(_, values)
-        | Ops.FSharpOp(_, values)
-        | HL.JsOp(_, values)
-        | HL.SemanticBuiltin(_, values)
-        | HL.Intrinsic(_, values)
-        | HL.JsNewArray values
-        | HL.Throw(_, values) ->
-            values |> List.iter (scan path)
-        | HL.RuntimeCall(func, values)
-        | HL.JsCall(func, values)
-        | HL.PlainClosureCall(func, values)
-        | HL.WasmCall(func, values) ->
-            scan path func
-            values |> List.iter (scan path)
-        | HL.Lambda(_, _, body) ->
-            scan path body
-        | HL.Set(_, value)
-        | HL.Load(_, _, value) ->
-            scan path value
-        | HL.Store(_, address, value) ->
-            scan path address
-            scan path value
-        | HL.JsPropGet(obj, _)
-        | HL.ICGet(obj, _, _) ->
-            scan path obj
-        | HL.JsPropSet(obj, _, value)
-        | HL.JsPropGetDyn(obj, value) ->
-            scan path obj
-            scan path value
-        | HL.JsPropSetDyn(obj, key, value) ->
-            scan path obj
-            scan path key
-            scan path value
-        | HL.Try(body, catches, catchAll) ->
-            scan path body
-            catches |> List.iter (fun (_, _, handler) -> scan path handler)
-            catchAll |> Option.iter (scan path)
-        | HL.Lit _
-        | HL.Var _
-        | HL.Continue _ ->
-            ()
-    scan "<main>" hl.Main
+    let onFunction path name parameters rest fnBody =
+        let nameText = Js.IR.Ident.name name
+        let freeVars =
+            HL.freeVars fnBody
+            |> Set.toList
+            |> List.map Js.IR.Ident.name
+        if containsFilter nameText || freeVars |> List.exists containsFilter then
+            printfn
+                "hl-function %s params=%d rest=%b freevars=[%s] path=%s"
+                nameText
+                (HL.Params.all parameters).Length
+                (Option.isSome rest)
+                (freeVars |> String.concat ",")
+                (displayPath path)
+    inspectHighLang onFunction (fun _ _ _ -> ()) (fun _ -> false) hl.Main |> ignore
 
 let private checkFSharpLoweredSourceSemanticBoundary () =
     let source = """
@@ -5563,6 +5716,7 @@ let render () =
         try File.Delete(path) with _ -> ()
 
 let private usage () =
+    eprintfn "  FSharpLayoutCompiler --compiler-stack-test [case] <depth>"
     eprintfn "usage:"
     eprintfn "  FSharpLayoutCompiler <input.fs> <output.mc>"
     eprintfn "  FSharpLayoutCompiler --find-hl-freevar-entry-many <entry> <freevar> <input1.fs> [input2.fs ...]"
@@ -5608,6 +5762,9 @@ let main argv =
     Js.Runtime.FSharpRuntimeBuiltins.install ()
     try
         match argv with
+        | [| "--compiler-stack-child"; phase; depth; directory |] -> stackTestChild phase (int depth) directory
+        | [| "--compiler-stack-test"; depth |] -> stackTest (int depth) ["shapes"; "structural"; "types"; "packages"; "dependencies"; "fields"; "bindings"; "cons"; "appliers"; "targets"; "diagnostic"]
+        | [| "--compiler-stack-test"; phase; depth |] -> stackTest (int depth) [phase]
         | [| "--build-runtime-snapshot" |] ->
             // The build step of this project (FSharpLayoutCompiler.fsproj, target RuntimeSnapshot):
             // the runtime under the F# pack, compiled once into the snapshot next to the binaries,

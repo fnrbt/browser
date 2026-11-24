@@ -38,13 +38,13 @@ module StringOps = Js.FSharpBackend.StringOps
 // IntSign and ValueShape now live in LayoutShapes.fs (moved verbatim) so that the
 // typed front-end, which is compiled before this file, can produce the same shapes.
 
-let rec flattenCurriedFunctionShape =
-    function
-    | FunctionValue(paramShapes, returnShape) ->
-        let tailParamShapes, finalReturnShape = flattenCurriedFunctionShape returnShape
-        paramShapes @ tailParamShapes, finalReturnShape
-    | shape ->
-        [], shape
+let flattenCurriedFunctionShape shape =
+    let rec collect groups node =
+        match node with
+        | FunctionValue(ps, (FunctionValue _ as nested)) -> collect (ps :: groups) nested
+        | FunctionValue(ps, result) -> List.fold (fun suffix prefix -> prefix @ suffix) ps groups, result
+        | result -> [], result
+    collect [] shape
 
 /// A call of a function VALUE - a closure, not a function the program defines by name - whose
 /// result is a value of `resultShape`. The call's node does not say what the closure returns, so
@@ -735,189 +735,119 @@ let tryMergeRecordShapeName (leftName: string) (rightName: string) =
     else
         None
 
-let rec mergeValueShape left right =
-    match left, right with
-    | CharValue, CharValue -> CharValue
-    | EnumValue leftName, EnumValue rightName when leftName = rightName -> EnumValue leftName
-    | IntValue(leftWidth, leftSign), IntValue(rightWidth, rightSign) ->
-        widenIntShape leftWidth leftSign rightWidth rightSign
-    | CharValue, IntValue(width, _)
-    | IntValue(width, _), CharValue -> IntValue(width, Unsigned)
-    | RawFloat64Value, IntValue _
-    | IntValue _, RawFloat64Value -> RawFloat64Value
-    | RawFloat64Value, FloatValue
-    | FloatValue, RawFloat64Value -> RawFloat64Value
-    | FloatValue, IntValue _
-    | IntValue _, FloatValue -> FloatValue
-    | RecordValue leftName, RecordValue rightName ->
-        tryMergeRecordShapeName leftName rightName
-        |> Option.map RecordValue
-        |> Option.defaultValue UnknownValue
-    | GenericRecordValue(leftName, leftArgs), GenericRecordValue(rightName, rightArgs) when leftArgs = rightArgs ->
-        tryMergeRecordShapeName leftName rightName
-        |> Option.map (fun name -> GenericRecordValue(name, leftArgs))
-        |> Option.defaultValue UnknownValue
-    | RecordValue leftName, GenericRecordValue(rightName, rightArgs)
-    | GenericRecordValue(rightName, rightArgs), RecordValue leftName ->
-        tryMergeRecordShapeName leftName rightName
-        |> Option.map (fun name -> GenericRecordValue(name, rightArgs))
-        |> Option.defaultValue UnknownValue
-    | UnknownValue, shape
-    | shape, UnknownValue -> shape
-    | TupleValue leftElems, TupleValue rightElems when leftElems.Length = rightElems.Length ->
-        let merged = List.map2 mergeValueShape leftElems rightElems
-        TupleValue merged
-    | AnonRecordValue leftFields, AnonRecordValue rightFields when (leftFields |> List.map fst) = (rightFields |> List.map fst) ->
-        let merged =
-            (leftFields, rightFields)
-            ||> List.map2 (fun (leftName, leftShape) (_, rightShape) -> leftName, mergeValueShape leftShape rightShape)
-        if merged |> List.exists (snd >> ((=) UnknownValue)) then UnknownValue else AnonRecordValue merged
-    | OptionValue leftElem, OptionValue rightElem ->
-        OptionValue(mergeValueShape leftElem rightElem)
-    | ValueOptionValue leftElem, ValueOptionValue rightElem ->
-        ValueOptionValue(mergeValueShape leftElem rightElem)
-    | ResultValue(leftOk, leftErr), ResultValue(rightOk, rightErr) ->
-        ResultValue(mergeValueShape leftOk rightOk, mergeValueShape leftErr rightErr)
-    | ChoiceValue leftElems, ChoiceValue rightElems when leftElems.Length = rightElems.Length ->
-        ChoiceValue(List.map2 mergeValueShape leftElems rightElems)
-    | LazyValue leftElem, LazyValue rightElem ->
-        LazyValue(mergeValueShape leftElem rightElem)
-    | ArrayValue leftElem, ArrayValue rightElem ->
-        ArrayValue(mergeValueShape leftElem rightElem)
-    | Array2DValue leftElem, Array2DValue rightElem ->
-        Array2DValue(mergeValueShape leftElem rightElem)
-    | JsArrayValue leftElem, JsArrayValue rightElem ->
-        JsArrayValue(mergeValueShape leftElem rightElem)
-    | ResizeArrayValue leftElem, ResizeArrayValue rightElem ->
-        ResizeArrayValue(mergeValueShape leftElem rightElem)
-    | DictionaryValue(leftKey, leftValue), DictionaryValue(rightKey, rightValue) ->
-        DictionaryValue(mergeValueShape leftKey rightKey, mergeValueShape leftValue rightValue)
-    | HashSetValue leftElem, HashSetValue rightElem ->
-        HashSetValue(mergeValueShape leftElem rightElem)
-    | StackValue leftElem, StackValue rightElem ->
-        StackValue(mergeValueShape leftElem rightElem)
-    | StringBuilderValue, StringBuilderValue ->
-        StringBuilderValue
-    | ClassValue(leftName, leftFields), ClassValue(rightName, rightFields) when leftName = rightName && leftFields.Length = rightFields.Length ->
-        ClassValue(leftName, List.map2 mergeValueShape leftFields rightFields)
-    | ArrayBackedListValue leftElem, ArrayBackedListValue rightElem ->
-        ArrayBackedListValue(mergeValueShape leftElem rightElem)
-    | ListValue leftElem, ListValue rightElem ->
-        ListValue(mergeValueShape leftElem rightElem)
-    | TypedSetValue leftElem, TypedSetValue rightElem -> TypedSetValue(mergeValueShape leftElem rightElem)
-    | TypedMapValue(leftKey, leftValue), TypedMapValue(rightKey, rightValue) ->
-        TypedMapValue(mergeValueShape leftKey rightKey, mergeValueShape leftValue rightValue)
-    | StaticStringMapValue(leftHelper, leftValue), StaticStringMapValue(rightHelper, rightValue) when leftHelper = rightHelper ->
-        StaticStringMapValue(leftHelper, mergeValueShape leftValue rightValue)
-    | StaticStringMapValue(_, leftValue), StaticStringMapValue(_, rightValue) ->
-        TypedMapValue(StringValue, mergeValueShape leftValue rightValue)
-    | StaticStringMapValue(_, staticValue), TypedMapValue(keyShape, valueShape)
-    | TypedMapValue(keyShape, valueShape), StaticStringMapValue(_, staticValue) ->
-        TypedMapValue(mergeValueShape StringValue keyShape, mergeValueShape staticValue valueShape)
-    | StaticStringMapValue(_, staticValue), MapValue
-    | MapValue, StaticStringMapValue(_, staticValue) ->
-        TypedMapValue(StringValue, staticValue)
-    | MapValue, TypedMapValue _
-    | TypedMapValue _, MapValue ->
-        if left = MapValue then right else left
-    | FunctionValue(leftParams, leftReturn), FunctionValue(rightParams, rightReturn) when leftParams.Length = rightParams.Length ->
-        FunctionValue(List.map2 mergeValueShape leftParams rightParams, mergeValueShape leftReturn rightReturn)
-    | _ when left = right -> left
-    | _ -> UnknownValue
+type private ShapeMerge =
+    | Merged of ValueShape
+    | MergeOne of ValueShape * ValueShape * (ValueShape -> ValueShape)
+    | MergeTwo of (ValueShape * ValueShape) * (ValueShape * ValueShape) * (ValueShape * ValueShape -> ValueShape)
+    | MergeFields of ValueShape list * ValueShape list * (ValueShape list -> ValueShape)
 
-let rec mergeBranchValueShape left right =
+let private planMerge branch left right =
     match left, right with
-    | UnknownValue, shape
-    | shape, UnknownValue -> shape
-    | EnumValue leftName, EnumValue rightName when leftName = rightName -> EnumValue leftName
+    | CharValue, CharValue -> Merged CharValue
+    | EnumValue leftName, EnumValue rightName when leftName = rightName -> Merged(EnumValue leftName)
     | IntValue(leftWidth, leftSign), IntValue(rightWidth, rightSign) ->
-        widenIntShape leftWidth leftSign rightWidth rightSign
+        Merged(widenIntShape leftWidth leftSign rightWidth rightSign)
+    | CharValue, IntValue(width, _)
+    | IntValue(width, _), CharValue when not branch -> Merged(IntValue(width, Unsigned))
     | RawFloat64Value, IntValue _
-    | IntValue _, RawFloat64Value -> RawFloat64Value
+    | IntValue _, RawFloat64Value -> Merged RawFloat64Value
     | RawFloat64Value, FloatValue
-    | FloatValue, RawFloat64Value -> RawFloat64Value
+    | FloatValue, RawFloat64Value -> Merged RawFloat64Value
     | FloatValue, IntValue _
-    | IntValue _, FloatValue -> FloatValue
+    | IntValue _, FloatValue -> Merged FloatValue
     | RecordValue leftName, RecordValue rightName ->
         tryMergeRecordShapeName leftName rightName
         |> Option.map RecordValue
-        |> Option.defaultValue UnknownValue
-    | GenericRecordValue(leftName, leftArgs), GenericRecordValue(rightName, rightArgs) when leftArgs = rightArgs ->
+        |> Option.defaultValue UnknownValue |> Merged
+    | GenericRecordValue(leftName, leftArgs), GenericRecordValue(rightName, rightArgs) when leftArgs.Length = rightArgs.Length && List.forall2 (=) leftArgs rightArgs ->
         tryMergeRecordShapeName leftName rightName
         |> Option.map (fun name -> GenericRecordValue(name, leftArgs))
-        |> Option.defaultValue UnknownValue
+        |> Option.defaultValue UnknownValue |> Merged
     | RecordValue leftName, GenericRecordValue(rightName, rightArgs)
     | GenericRecordValue(rightName, rightArgs), RecordValue leftName ->
         tryMergeRecordShapeName leftName rightName
         |> Option.map (fun name -> GenericRecordValue(name, rightArgs))
-        |> Option.defaultValue UnknownValue
-    | TupleValue leftElems, TupleValue rightElems when leftElems.Length = rightElems.Length ->
-        let merged = List.map2 mergeBranchValueShape leftElems rightElems
-        TupleValue merged
-    | AnonRecordValue leftFields, AnonRecordValue rightFields when (leftFields |> List.map fst) = (rightFields |> List.map fst) ->
-        let merged =
-            (leftFields, rightFields)
-            ||> List.map2 (fun (leftName, leftShape) (_, rightShape) -> leftName, mergeBranchValueShape leftShape rightShape)
-        if merged |> List.exists (snd >> ((=) UnknownValue)) then UnknownValue else AnonRecordValue merged
-    | OptionValue UnknownValue, OptionValue elem
-    | OptionValue elem, OptionValue UnknownValue ->
-        OptionValue elem
-    | OptionValue leftElem, OptionValue rightElem ->
-        OptionValue(mergeBranchValueShape leftElem rightElem)
-    | ValueOptionValue UnknownValue, ValueOptionValue elem
-    | ValueOptionValue elem, ValueOptionValue UnknownValue ->
-        ValueOptionValue elem
-    | ValueOptionValue leftElem, ValueOptionValue rightElem ->
-        ValueOptionValue(mergeBranchValueShape leftElem rightElem)
-    | ResultValue(leftOk, leftErr), ResultValue(rightOk, rightErr) ->
-        ResultValue(mergeBranchValueShape leftOk rightOk, mergeBranchValueShape leftErr rightErr)
-    | ChoiceValue leftElems, ChoiceValue rightElems when leftElems.Length = rightElems.Length ->
-        ChoiceValue(List.map2 mergeBranchValueShape leftElems rightElems)
-    | LazyValue leftElem, LazyValue rightElem ->
-        LazyValue(mergeBranchValueShape leftElem rightElem)
-    | ArrayValue leftElem, ArrayValue rightElem ->
-        ArrayValue(mergeBranchValueShape leftElem rightElem)
-    | Array2DValue leftElem, Array2DValue rightElem ->
-        Array2DValue(mergeBranchValueShape leftElem rightElem)
-    | JsArrayValue leftElem, JsArrayValue rightElem ->
-        JsArrayValue(mergeBranchValueShape leftElem rightElem)
-    | ResizeArrayValue leftElem, ResizeArrayValue rightElem ->
-        ResizeArrayValue(mergeBranchValueShape leftElem rightElem)
-    | ArrayBackedListValue leftElem, ListValue rightElem
-    | ListValue leftElem, ArrayBackedListValue rightElem ->
-        ListValue(mergeBranchValueShape leftElem rightElem)
-    | ArrayBackedListValue leftElem, ArrayBackedListValue rightElem ->
-        ArrayBackedListValue(mergeBranchValueShape leftElem rightElem)
-    | DictionaryValue(leftKey, leftValue), DictionaryValue(rightKey, rightValue) ->
-        DictionaryValue(mergeBranchValueShape leftKey rightKey, mergeBranchValueShape leftValue rightValue)
-    | HashSetValue leftElem, HashSetValue rightElem ->
-        HashSetValue(mergeBranchValueShape leftElem rightElem)
-    | StackValue leftElem, StackValue rightElem ->
-        StackValue(mergeBranchValueShape leftElem rightElem)
-    | ClassValue(leftName, leftFields), ClassValue(rightName, rightFields) when leftName = rightName && leftFields.Length = rightFields.Length ->
-        ClassValue(leftName, List.map2 mergeBranchValueShape leftFields rightFields)
-    | ListValue leftElem, ListValue rightElem ->
-        ListValue(mergeBranchValueShape leftElem rightElem)
-    | TypedSetValue leftElem, TypedSetValue rightElem -> TypedSetValue(mergeBranchValueShape leftElem rightElem)
-    | TypedMapValue(leftKey, leftValue), TypedMapValue(rightKey, rightValue) ->
-        TypedMapValue(mergeBranchValueShape leftKey rightKey, mergeBranchValueShape leftValue rightValue)
-    | StaticStringMapValue(leftHelper, leftValue), StaticStringMapValue(rightHelper, rightValue) when leftHelper = rightHelper ->
-        StaticStringMapValue(leftHelper, mergeBranchValueShape leftValue rightValue)
-    | StaticStringMapValue(_, leftValue), StaticStringMapValue(_, rightValue) ->
-        TypedMapValue(StringValue, mergeBranchValueShape leftValue rightValue)
-    | StaticStringMapValue(_, staticValue), TypedMapValue(keyShape, valueShape)
-    | TypedMapValue(keyShape, valueShape), StaticStringMapValue(_, staticValue) ->
-        TypedMapValue(mergeBranchValueShape StringValue keyShape, mergeBranchValueShape staticValue valueShape)
-    | StaticStringMapValue(_, staticValue), MapValue
-    | MapValue, StaticStringMapValue(_, staticValue) ->
-        TypedMapValue(StringValue, staticValue)
-    | MapValue, TypedMapValue _
-    | TypedMapValue _, MapValue ->
-        if left = MapValue then right else left
-    | FunctionValue(leftParams, leftReturn), FunctionValue(rightParams, rightReturn) when leftParams.Length = rightParams.Length ->
-        FunctionValue(List.map2 mergeBranchValueShape leftParams rightParams, mergeBranchValueShape leftReturn rightReturn)
-    | _ when left = right -> left
-    | _ -> UnknownValue
+        |> Option.defaultValue UnknownValue |> Merged
+    | UnknownValue, shape
+    | shape, UnknownValue -> Merged shape
+    | TupleValue xs, TupleValue ys when xs.Length = ys.Length -> MergeFields(xs, ys, TupleValue)
+    | AnonRecordValue xs, AnonRecordValue ys when xs.Length = ys.Length && List.forall2 (fun (x, _) (y, _) -> x = y) xs ys ->
+        MergeFields(List.map snd xs, List.map snd ys, fun fields ->
+            if List.contains UnknownValue fields then UnknownValue else AnonRecordValue(List.map2 (fun (n, _) s -> n, s) xs fields))
+    | OptionValue a, OptionValue b -> MergeOne(a, b, OptionValue)
+    | ValueOptionValue a, ValueOptionValue b -> MergeOne(a, b, ValueOptionValue)
+    | LazyValue a, LazyValue b -> MergeOne(a, b, LazyValue)
+    | ArrayValue a, ArrayValue b -> MergeOne(a, b, ArrayValue)
+    | Array2DValue a, Array2DValue b -> MergeOne(a, b, Array2DValue)
+    | JsArrayValue a, JsArrayValue b -> MergeOne(a, b, JsArrayValue)
+    | ResizeArrayValue a, ResizeArrayValue b -> MergeOne(a, b, ResizeArrayValue)
+    | HashSetValue a, HashSetValue b -> MergeOne(a, b, HashSetValue)
+    | StackValue a, StackValue b -> MergeOne(a, b, StackValue)
+    | ArrayBackedListValue a, ArrayBackedListValue b -> MergeOne(a, b, ArrayBackedListValue)
+    | ListValue a, ListValue b -> MergeOne(a, b, ListValue)
+    | TypedSetValue a, TypedSetValue b -> MergeOne(a, b, TypedSetValue)
+    | ArrayBackedListValue a, ListValue b
+    | ListValue a, ArrayBackedListValue b when branch -> MergeOne(a, b, ListValue)
+    | ResultValue(a, b), ResultValue(c, d) -> MergeTwo((a, c), (b, d), ResultValue)
+    | DictionaryValue(a, b), DictionaryValue(c, d) -> MergeTwo((a, c), (b, d), DictionaryValue)
+    | TypedMapValue(a, b), TypedMapValue(c, d) -> MergeTwo((a, c), (b, d), TypedMapValue)
+    | ChoiceValue xs, ChoiceValue ys when xs.Length = ys.Length -> MergeFields(xs, ys, ChoiceValue)
+    | ClassValue(n, xs), ClassValue(m, ys) when n = m && xs.Length = ys.Length ->
+        MergeFields(xs, ys, fun fields -> ClassValue(n, fields))
+    | StaticStringMapValue(n, a), StaticStringMapValue(m, b) ->
+        MergeOne(a, b, fun s -> if n = m then StaticStringMapValue(n, s) else TypedMapValue(StringValue, s))
+    | StaticStringMapValue(_, a), TypedMapValue(k, b)
+    | TypedMapValue(k, b), StaticStringMapValue(_, a) -> MergeTwo((StringValue, k), (a, b), TypedMapValue)
+    | StaticStringMapValue(_, s), MapValue | MapValue, StaticStringMapValue(_, s) -> Merged(TypedMapValue(StringValue, s))
+    | MapValue, TypedMapValue _ -> Merged right
+    | TypedMapValue _, MapValue -> Merged left
+    | FunctionValue(xs, r), FunctionValue(ys, s) when xs.Length = ys.Length ->
+        MergeFields(xs @ [r], ys @ [s], fun fields ->
+            match List.rev fields with
+            | ret :: ps -> FunctionValue(List.rev ps, ret)
+            | [] -> invalidOp "missing function result shape")
+    | _ -> Merged(if equalValueShapes left right then left else UnknownValue)
+
+let private mergeShapes branch left right =
+    match planMerge branch left right with
+    | Merged shape -> shape
+    | root ->
+        let work = System.Collections.Generic.Stack<Choice<ValueShape * ValueShape, unit -> unit>>()
+        let values = System.Collections.Generic.Stack<ValueShape>()
+        let visit pair = work.Push(Choice1Of2 pair)
+        let finish f = work.Push(Choice2Of2 f)
+        let mutable merged: System.Collections.Generic.Dictionary<struct (ValueShape * ValueShape), ValueShape> = null
+        let schedule a b plan =
+            if isNull merged then
+                match plan with
+                | MergeTwo _ | MergeFields(_ :: _ :: _, _, _) ->
+                    merged <- System.Collections.Generic.Dictionary<_, _>(shapePairIdentity)
+                | _ -> ()
+            if not (isNull merged) then finish (fun () -> merged[struct (a, b)] <- values.Peek())
+            match plan with
+            | Merged s -> values.Push s
+            | MergeOne(a, b, wrap) -> finish (fun () -> values.Push(wrap (values.Pop()))); visit (a, b)
+            | MergeTwo(ab, cd, wrap) ->
+                finish (fun () -> let right = values.Pop() in values.Push(wrap(values.Pop(), right)))
+                visit cd; visit ab
+            | MergeFields(xs, ys, wrap) ->
+                finish (fun () ->
+                    let mutable fields = []
+                    for _ in xs do fields <- values.Pop() :: fields
+                    values.Push(wrap fields))
+                List.iter2 (fun a b -> visit (a, b)) (List.rev xs) (List.rev ys)
+        schedule left right root
+        while work.Count <> 0 do
+            match work.Pop() with
+            | Choice1Of2(a, b) ->
+                let mutable cached = Unchecked.defaultof<ValueShape>
+                if not (isNull merged) && merged.TryGetValue(struct (a, b), &cached) then values.Push cached
+                else schedule a b (planMerge branch a b)
+            | Choice2Of2 f -> f ()
+        values.Pop()
+
+let mergeValueShape left right = mergeShapes false left right
+let mergeBranchValueShape left right = mergeShapes true left right
 
 let emitIgnored value body =
     HL.Let([freshIdent "ignore"], value, body)
@@ -1608,13 +1538,62 @@ and eqExpr (left: LoweredExpr) (right: LoweredExpr) =
 /// Equality decided from the two ValueShapes alone (see the hook above for what that misses).
 and eqExprShapeDriven (left: LoweredExpr) (right: LoweredExpr) =
     match left.Shape, right.Shape with
-    | OptionValue leftElem, OptionValue rightElem ->
-        let leftValue = { Expr = aggregateSlotLoadExprForShape leftElem (lowerOptionGetValue left.Expr); Shape = leftElem }
-        let rightValue = { Expr = aggregateSlotLoadExprForShape rightElem (lowerOptionGetValue right.Expr); Shape = rightElem }
-        HL.IfRawBool(
-            privateOptionSomeTest left.Expr,
-            HL.IfRawBool(privateOptionSomeTest right.Expr, eqExpr leftValue rightValue, intLit 0L),
-            HL.IfRawBool(privateOptionSomeTest right.Expr, intLit 0L, intLit 1L))
+    | TupleValue xs, TupleValue ys when xs.Length = ys.Length -> emitShapeComparison false left right
+    | OptionValue _, OptionValue _ -> emitShapeComparison false left right
+    | _ -> eqLeaf left right
+
+/// Construct fallback tuple comparisons depth-first. Generate a field (including
+/// its helper IDs) only after all earlier fields have been completely lowered.
+and private emitShapeComparison threeWay (left: LoweredExpr) (right: LoweredExpr) =
+    let work = System.Collections.Generic.Stack<unit -> unit>()
+    let mutable result = intLit 0L
+    let rec descend useHook (a: LoweredExpr) (b: LoweredExpr) =
+        let hooked =
+            if not useHook then None
+            elif threeWay then
+                // numericCompare3Way probes first and builds the expression on the second call.
+                if (structuralCompareHook a b).IsSome then Some((structuralCompareHook a b).Value) else None
+            else structuralEqualityHook a b
+        match hooked, a.Shape, b.Shape with
+        | Some expr, _, _ -> result <- expr
+        | None, TupleValue xs, TupleValue ys when xs.Length = ys.Length ->
+            let mutable steps = []
+            work.Push(fun () ->
+                result <- intLit (if threeWay then 0L else 1L)
+                for cmpId, field in steps do
+                    match cmpId with
+                    | None -> result <- HL.IfRawBool(field, result, intLit 0L)
+                    | Some id ->
+                        result <- HL.Let([id], field, HL.IfRawBool(HL.Op(ICmp(W64, Ne), [HL.Var id; intLit 0L]), HL.Var id, result)))
+            let mutable i = xs.Length
+            List.iter2 (fun x y ->
+                i <- i - 1
+                let index = int64 i
+                work.Push(fun () ->
+                    let field shape value =
+                        { Expr = aggregateSlotLoadExprForShape shape (fsharpPackedFieldGet value index); Shape = shape }
+                    let ax = field x a.Expr
+                    let by = field y b.Expr
+                    work.Push(fun () -> steps <- ((if threeWay then Some(freshIdent "tuple_cmp") else None), result) :: steps)
+                    descend true ax by)) (List.rev xs) (List.rev ys)
+        | None, OptionValue x, OptionValue y when not threeWay ->
+            let field shape value =
+                { Expr = aggregateSlotLoadExprForShape shape (lowerOptionGetValue value); Shape = shape }
+            let ax = field x a.Expr
+            let by = field y b.Expr
+            let testA, testB = privateOptionSomeTest a.Expr, privateOptionSomeTest b.Expr
+            work.Push(fun () ->
+                result <- HL.IfRawBool(testA, HL.IfRawBool(testB, result, intLit 0L),
+                                       HL.IfRawBool(privateOptionSomeTest b.Expr, intLit 0L, intLit 1L)))
+            work.Push(fun () -> descend true ax by)
+        | None, _, _ when threeWay -> result <- (compareScalar3Way a b).Expr
+        | _ -> result <- eqLeaf a b
+    descend false left right
+    while work.Count <> 0 do work.Pop()()
+    result
+
+and private eqLeaf (left: LoweredExpr) (right: LoweredExpr) =
+    match left.Shape, right.Shape with
     | StringValue, StringValue ->
         // A null string literal (`Unchecked.defaultof<string>`, `null`) is compared by
         // reference: `s = null` is `isNull s`. The F# compiler emits exactly that for a pattern
@@ -1648,19 +1627,6 @@ and eqExprShapeDriven (left: LoweredExpr) (right: LoweredExpr) =
     | StringValue, _
     | _, StringValue ->
         stringEqualHook left.Expr right.Expr
-    | TupleValue leftElems, TupleValue rightElems when leftElems.Length = rightElems.Length ->
-        let rec compareFields index =
-            if index >= leftElems.Length then
-                intLit 1L
-            else
-                let leftField =
-                    { Expr = aggregateSlotLoadExprForShape leftElems.[index] (fsharpPackedFieldGet left.Expr (int64 index))
-                      Shape = leftElems.[index] }
-                let rightField =
-                    { Expr = aggregateSlotLoadExprForShape rightElems.[index] (fsharpPackedFieldGet right.Expr (int64 index))
-                      Shape = rightElems.[index] }
-                HL.IfRawBool(eqExpr leftField rightField, compareFields (index + 1), intLit 0L)
-        compareFields 0
     | _ when anyFloatShape [left; right] ->
         let leftId = freshIdent "raw_float_eq_left"
         let rightId = freshIdent "raw_float_eq_right"
@@ -2991,11 +2957,10 @@ and lowerStringSplitCharsValue (receiver: LoweredExpr) (separatorCodes: int64 li
     let result = HL.Var resultId
     let charAt pos =
         fsharpStringCharCodeAtValue source pos
-    let rec orMany values =
-        match values with
+    let orMany values =
+        match List.rev values with
         | [] -> intLit 0L
-        | [value] -> value
-        | value :: rest -> HL.Op(IOr W64, [value; orMany rest])
+        | last :: rest -> List.fold (fun suffix value -> HL.Op(IOr W64, [value; suffix])) last rest
     let isSeparator pos =
         separatorCodes
         |> List.map (fun code -> HL.Op(ICmp(W64, Eq), [charAt pos; intLit code]))
@@ -3788,26 +3753,7 @@ and compare3WayPredicate compareKind compareExpr =
 and tryTupleCompare3Way (left: LoweredExpr) (right: LoweredExpr) : LoweredExpr option =
     match left.Shape, right.Shape with
     | TupleValue leftElems, TupleValue rightElems when leftElems.Length = rightElems.Length ->
-        let rec compareFields index =
-            if index >= leftElems.Length then
-                intLit 0L
-            else
-                let leftField =
-                    { Expr = aggregateSlotLoadExprForShape leftElems.[index] (fsharpPackedFieldGet left.Expr (int64 index))
-                      Shape = leftElems.[index] }
-                let rightField =
-                    { Expr = aggregateSlotLoadExprForShape rightElems.[index] (fsharpPackedFieldGet right.Expr (int64 index))
-                      Shape = rightElems.[index] }
-                let cmp = numericCompare3Way [leftField; rightField]
-                let cmpId = freshIdent "tuple_cmp"
-                HL.Let(
-                    [cmpId],
-                    cmp.Expr,
-                    HL.IfRawBool(
-                        HL.Op(ICmp(W64, Ne), [HL.Var cmpId; intLit 0L]),
-                        HL.Var cmpId,
-                        compareFields (index + 1)))
-        Some { Expr = compareFields 0; Shape = int32Shape }
+        Some { Expr = emitShapeComparison true left right; Shape = int32Shape }
     | _ ->
         None
 
@@ -3861,18 +3807,13 @@ and numericCompare3Way (values: LoweredExpr list) : LoweredExpr =
     | [a; b] ->
         match tryTupleCompare3Way a b with
         | Some cmp -> cmp
-        | None ->
-            let lt = numericCompare (ICmp(W64, Lt)) 0L [a; b]
-            let gt = numericCompare (ICmp(W64, Gt)) 2L [a; b]
-            {
-                Expr =
-                    HL.IfRawBool(
-                        lt.Expr,
-                        intLit -1L,
-                        HL.IfRawBool(gt.Expr, intLit 1L, intLit 0L))
-                Shape = int32Shape
-            }
+        | None -> compareScalar3Way a b
     | _ -> failwithf "compare expected two arguments, got %d" values.Length
+
+and private compareScalar3Way a b =
+    let lt = numericCompare (ICmp(W64, Lt)) 0L [a; b]
+    let gt = numericCompare (ICmp(W64, Gt)) 2L [a; b]
+    { Expr = HL.IfRawBool(lt.Expr, intLit -1L, HL.IfRawBool(gt.Expr, intLit 1L, intLit 0L)); Shape = int32Shape }
 
 and numericMinMax intCmp floatCmp (values: LoweredExpr list) : LoweredExpr =
     checkNumericComparePair "numericMinMax" intCmp floatCmp
