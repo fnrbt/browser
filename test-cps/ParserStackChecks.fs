@@ -56,6 +56,10 @@ let private groupingAndDiagnostic (_depth: int) =
     | [A.SExpr(A.EBinary(A.Add, A.ENumber 1., A.ENumber 2.));
        A.SExpr(A.ECall(A.EArrowFunction(["x"], _), [A.ENumber 1.]))] -> ()
     | _ -> failwith "nested grouping or arrow syntax changed"
+    match P.parse "(a=(b), c={x:(d)}, e=[(f)])=>a; (a=(b));" with
+    | [A.SExpr(A.EArrowFunction(["a"; "c"; "e"], _));
+       A.SExpr(A.EAssign(A.EVar "a", A.EVar "b"))] -> ()
+    | _ -> failwith "arrow defaults or nested delimiters confused with grouping"
     match P.parse "a+b*c==d||e??f;" with
     | [A.SExpr(
         A.EBinary(A.NullCoalesce,
@@ -216,6 +220,37 @@ let private superMethod depth =
         | _ -> failwith "super lookup was not rewritten to the inherited prototype"
     | _ -> failwith "expected one class method"
 
+let private nestedCalls depth =
+    let source = System.String.Concat(Array.create depth "f(") + "x" + System.String(')', depth) + ";"
+    match P.parse source with
+    | [A.SExpr expression] ->
+        let mutable term = expression
+        for i = 1 to depth do
+            match term with
+            | A.ECall(A.EVar "f", [arg]) -> term <- arg
+            | _ -> fail "nested-call argument" i
+        match term with A.EVar "x" -> () | _ -> failwith "nested-call base changed"
+    | _ -> failwith "expected one nested-call expression"
+
+let private nestedTernary depth =
+    let source = System.String.Concat(Array.create depth "x?") + "last"
+                 + System.String.Concat(Array.create depth ":y") + ";"
+    match P.parse source with
+    | [A.SExpr expression] ->
+        let mutable term = expression
+        for i = 1 to depth do
+            match term with
+            | A.ETernary(A.EVar "x", thenExpr, A.EVar "y") -> term <- thenExpr
+            | _ -> fail "nested-ternary branch" i
+        match term with A.EVar "last" -> () | _ -> failwith "nested-ternary base changed"
+    | _ -> failwith "expected one nested-ternary expression"
+
+let private nestedGrouping depth =
+    let source = System.String('(', depth) + "x" + System.String(')', depth) + ";"
+    match P.parse source with
+    | [A.SExpr(A.EVar "x")] -> ()
+    | _ -> failwith "grouped nesting changed expression"
+
 let cases : (string * (int -> unit)) list =
     [ "parser-directive-prefix", directivePrefix
       "parser-arguments-scan", argumentsScan
@@ -226,4 +261,7 @@ let cases : (string * (int -> unit)) list =
       "parser-label-chain", labels
       "parser-nested-destructuring", destructuring
       "parser-optional-await-tail", optionalAwaitTail
+      "parser-nested-calls", nestedCalls
+      "parser-nested-ternary", nestedTernary
+      "parser-nested-grouping", nestedGrouping
       "parser-super-method", superMethod ]
