@@ -268,6 +268,41 @@ plus first package decode at 3.37–3.53 s baseline and 22.74–22.94 s CPS
 (interleaved reference: 4.70 s and 26.13 s). These are page-gate intervals,
 not bare decoder CPU times or whole-process startup times.
 
+### Where the decoder's blocks go
+
+At `37728f2e06`, definition 317 (module index 348, after 31 imports) had
+37,251 Wasm instructions, 17,404 raw CFG blocks, and 12,355 reachable blocks.
+CPS optimization reduced its 12,355 continuations to 3,847. The median unit
+by native size, definition 839, went from 35 to 14. Across all 929 units CPS
+went from 92,862 continuations to 38,813. Native CFG blocks count a different
+thing: of 350,460, 199,849 had no instruction before the terminator. Such a
+block may still perform a jump; this is not a count of dead machine code.
+
+One cost of nested labels was independent of final code size: applying the
+register-kind resolver at each join meant 9,799,643 subtree node visits over
+513,453 pre-optimization LowIR nodes. The lowerer now skips resolution until
+a parameter can actually have a pending kind. With just this change, lowering
+the decoder allocated 3.03 GB instead of 3.81 GB (decimal, current managed
+thread); the serialized payload after the build stamp was identical.
+
+CPS read-off now splices a dominator leaf directly into its sole ordinary
+incoming edge if it is neither a handler nor a phi block. This avoids building
+27,696 continuations (55,392 CPS nodes) on this decoder; shared targets retain
+one named body. On x64, reusing the current block for the first branch test and
+not allocating discarded label continuations cut native CFG blocks from
+350,460 to 276,890. The two changes together emitted 9,164,521 bytes. Counting
+the final x64 instructions, rather than CFG edges, shows *the same* 73,817
+conditional jumps and 47,715 unconditional jumps. Most of the size saving was
+16,835 fewer `mov` instructions (95,051 bytes), not deleted jumps.
+
+Two serial cold-writer runs per build (reference, changed, changed, reference)
+averaged 25.71 → 24.67 s of process CPU (user + system, including startup).
+The typed-browser timings did not establish an end-to-end win: cold compile
+plus first decode was 25.04/28.46 s before and 25.39/30.94 s after. All four
+pixel hashes matched. In the new payload 309,507 frame-relative `mov` reads
+and 284,953 writes account for 3,423,442 bytes. That is a size target, not a
+count of safely removable spills.
+
 ## Reproduction
 
 Run through `tools/heavy.sh` in the background with time and memory limits. Build `compiler/Compiler.fsproj` before using FSI probes.

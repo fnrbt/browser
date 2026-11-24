@@ -1,5 +1,6 @@
 module TestCps.CpsEmitTests
 
+open Js.IR.Types
 open Js.IR.CfgIR
 open Js.IR.CFG
 open Js.IR.Dominators
@@ -111,6 +112,8 @@ let private countContinuations expr =
         | CpsIfRawBool(_, yes, no) ->
             stack.Push yes
             stack.Push no
+        | CpsStore(_, _, _, body) | CpsPushCatch(_, body) | CpsPopCatch body ->
+            stack.Push body
         | CpsHalt _ | CpsAppCont _ -> ()
         | _ -> failwith "unexpected comb CPS shape"
     count
@@ -119,11 +122,66 @@ let private testDeepComb () =
     let depth = 1024
     let ssa, dom = comb depth
     let emitted = emitMain ssa dom
-    expect "deep comb emits each continuation exactly once" (countContinuations emitted = 2*depth)
+    // The depth side leaves and the final leaf are each entered on one edge.
+    expect "deep comb inlines single-edge leaves without duplicating joins"
+        (countContinuations emitted = depth - 1)
+
+let private countStores expr =
+    let work = System.Collections.Generic.Stack<CpsExpr>()
+    work.Push expr
+    let mutable count = 0
+    while work.Count > 0 do
+        match work.Pop() with
+        | CpsStore(_, _, _, body) -> count <- count + 1; work.Push body
+        | CpsLetCont(_, _, _, body, tail) -> work.Push body; work.Push tail
+        | CpsIfRawBool(_, yes, no) -> work.Push yes; work.Push no
+        | CpsHalt _ | CpsAppCont _ -> ()
+        | _ -> failwith "unexpected store graph CPS shape"
+    count
+
+let private testLeafEdgeMultiplicity () =
+    let effect = [SStore(W32, AInt 1L, AInt 2L)]
+    let unique, uniqueDom =
+        graph [coreBlock 0 [] (TIfRawBool(ABool true, 1, 2))
+               coreBlock 1 effect (THalt(AInt 1L))
+               coreBlock 2 [] (THalt(AInt 0L))] None
+    let repeated, repeatedDom =
+        graph [coreBlock 0 [] (TIfRawBool(ABool true, 1, 1))
+               coreBlock 1 effect (THalt(AInt 1L))] None
+    let uniqueBody = emitMain unique uniqueDom
+    let repeatedBody = emitMain repeated repeatedDom
+    let inChosenArm =
+        match uniqueBody with
+        | CpsIfRawBool(_, CpsStore(_, _, _, CpsHalt _), CpsHalt _) -> true
+        | _ -> false
+    let one = expect "single-edge side effect remains inside its chosen arm"
+                  (countContinuations uniqueBody = 0 && countStores uniqueBody = 1 && inChosenArm)
+    let repeated = expect "two edges to one leaf retain one shared effectful body"
+                       (countContinuations repeatedBody = 1 && countStores repeatedBody = 1)
+    one + repeated
+
+let private testLoopJoinAndCatchEntry () =
+    let loop, loopDom =
+        graph [coreBlock 0 [] (TGoto 1)
+               coreBlock 1 [] (TIfRawBool(ABool true, 2, 3))
+               coreBlock 2 [] (TGoto 4)
+               coreBlock 3 [] (TGoto 4)
+               coreBlock 4 [] (TIfRawBool(ABool true, 1, 5))
+               coreBlock 5 [] (THalt(AInt 0L))] None
+    let handler, handlerDom =
+        graph [coreBlock 0 [SPushCatch 2] (TGoto 1)
+               coreBlock 1 [SPopCatch] (THalt(AInt 0L))
+               coreBlock 2 [] (THalt(AInt 1L))] (Some(0, 2))
+    let joined = expect "loop header and join remain named across backedges"
+                     (countContinuations (emitMain loop loopDom) = 2)
+    let caught = expect "sole-predecessor exception handler remains a continuation"
+                     (countContinuations (emitMain handler handlerDom) = 1)
+    joined + caught
 
 let runAll () =
     printfn "\n  CPS Emission Graph Tests"
     testNormalAndCatchScopes () + testCycleFallback () + testDeepComb ()
+    + testLeafEdgeMultiplicity () + testLoopJoinAndCatchEntry ()
 
 let bench () =
     printfn "CPS emit comb (branch nodes, CFG blocks, milliseconds)"
