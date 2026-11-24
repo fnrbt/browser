@@ -410,6 +410,19 @@ allocated on the compiler thread. Separate uninstrumented cold writes took
 16.64 / 17.99 s before and 16.66 / 16.86 s after: the ranges overlap.
 All 929 serialized unit payloads matched after the build stamp.
 
+### Scoped HighLang renames
+
+`HLToCore.FreshGen` stores the current renamed binder in a typed dictionary.
+Popping a scope undoes its writes in reverse order, restoring the previous
+binder including its kind. The declared-variable and known-function sets
+still use their original persistent snapshots.
+
+Across the 929 AVIF units, `HLToCore.convert` allocated 1.605 GB before
+and 0.905–0.906 GB after. Stage times were 2.20 / 2.51 s before and
+1.99 / 2.45 s after; separate cold builds were 19.93 / 18.75 s before
+and 20.66 / 17.58 s after. Neither timing range separates. All unit payloads
+matched after the build stamp.
+
 ## Reproduction
 
 Run through `tools/heavy.sh` in the background with time and memory limits. Build `compiler/Compiler.fsproj` before using FSI probes.
