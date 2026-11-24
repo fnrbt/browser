@@ -26,7 +26,13 @@ let private runTests () =
 
 [<EntryPoint>]
 let main args =
-    if args |> Array.contains "--cfg-assembly-bench" then
+    if args.Length = 3 && args.[0] = "--compiler-stack-case" then
+        TestCps.CompilerStackTests.runCase args.[1] (int args.[2])
+        0
+    elif args.Length = 2 && args.[0] = "--compiler-stack-test" then
+        TestCps.CompilerStackTests.runIsolated (int args.[1])
+        0
+    elif args |> Array.contains "--cfg-assembly-bench" then
         TestCps.CfgAssemblyTests.bench ()
         0
     elif args |> Array.contains "--cps-emit-bench" then

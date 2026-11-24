@@ -25,6 +25,7 @@
     <Compile Include="CpsEmitTests.fs" />
     <Compile Include="ClosureConvertRawFloatTests.fs" />
     <Compile Include="FunConvTests.fs" />
+    <Compile Include="CompilerStackTests.fs" />
     <Compile Include="Program.fs" />
   </ItemGroup>
 
