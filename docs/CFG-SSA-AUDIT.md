@@ -254,11 +254,20 @@ does not use these facts: sharing the tagged emitters, shortening its address
 check and using disp8 for nearby frame slots reduces its output from
 14,230,253 to **7,722,890 bytes** for the same 929 units.
 
-On the same AVIF decoder, 906 of 929 Core units now pass a bounded proof that
-their singleton function is closed and called directly. They bypass general
-closure conversion; the others still use it. The serialized CPS payload after
+In the initial implementation, 906 of 929 Core units passed a bounded proof that
+their singleton function was closed and called directly. They bypassed general
+closure conversion; the others took the general path. The serialized CPS payload after
 the build stamp was byte-identical. In two Release typed-VM runs bracketing
 a reference run, cold CPS compile took 20.14–20.45 s versus 22.04 s.
+
+The proof now visits function-body terms on an explicit work stack. A pending
+sibling records a scope mark so bindings from the preceding subtree cannot
+hide captures; straight-line descent needs no return frame. Expression and entry
+checks retain their previous limits. All 929 decoder units now pass, including
+definitions 303, 317 and 800. In a matched Release pass census, closure conversion
+took 1.717 → 0.259 s and allocated 1.223 → 0.141 GB. Two cold writes per version
+(reference, changed, changed, reference) averaged 18.56 → 16.56 s; the serialized
+payloads remained identical after the build stamp.
 
 Decode time is separate: constructing a `Uint8Array` or `Uint8ClampedArray`
 from a compatible unsigned byte view bulk-copies its backing slots into a new

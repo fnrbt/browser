@@ -2082,9 +2082,14 @@ let private testClosureConvertClosedDirectUnit () =
             (C.TSeq([C.SLet(result, C.ECall(C.EFuncAddr f, [C.EVar outer]))],
                     C.TReturn [C.EVar result]))
     let deepBody =
-        [1..300] |> List.fold (fun body _ -> C.TBlock body) (C.TReturn [C.EVar p])
+        (C.TReturn [C.EVar p], [1..8192]) ||> List.fold (fun body _ -> C.TBlock body)
     let deep = makeUnit deepBody direct
     let capture = makeUnit (C.TReturn [C.EVar outer]) direct
+    // The left arm's binding must not hide the right arm's capture.
+    let branchCapture =
+        makeUnit (C.TIfRawBool(C.EVar p,
+                      C.TSeq([C.SLet(outer, C.ELit 1L)], C.TReturn [C.EVar outer]),
+                      C.TReturn [C.EVar outer])) direct
     let opaque = makeUnit (C.TReturn [C.ECall(C.EVar p, [])]) direct
     let escape =
         makeUnit (C.TReturn [C.EVar p])
@@ -2098,7 +2103,8 @@ let private testClosureConvertClosedDirectUnit () =
         "closure conversion fast path accepts only a closed directly invoked unit"
         (obj.ReferenceEquals(closed, converted closed)
          && obj.ReferenceEquals(letCall, converted letCall)
-         && not (obj.ReferenceEquals(deep, converted deep))
+         && obj.ReferenceEquals(deep, converted deep)
+         && not (obj.ReferenceEquals(branchCapture, converted branchCapture))
          && not (obj.ReferenceEquals(capture, converted capture))
          && not (obj.ReferenceEquals(opaque, converted opaque))
          && not (obj.ReferenceEquals(escape, converted escape))
