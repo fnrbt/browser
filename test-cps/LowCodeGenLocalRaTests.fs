@@ -316,6 +316,35 @@ let private testLiteralAluUsesImmediateEncoding () =
         run.Result
         run.CodeBytes
 
+let private testW32LiteralArithmetic () =
+    let cases =
+        [ "add-wrap", IAdd W32, 0xFFFFFFFFL, 1L, false, 0L
+          "add-negative-left", IAdd W32, 3L, -128L, true, 0xFFFFFF83L
+          "add-high-literal", IAdd W32, 2L, 0x1000000FFL, false, 257L
+          "sub-negative", ISub W32, 1L, -129L, false, 130L
+          "sub-left", ISub W32, 3L, 10L, true, 7L
+          "mul-wrap", IMul W32, 0x80000001L, 3L, true, 0x80000003L
+          "mul-negative", IMul W32, 3L, -129L, false, 0xFFFFFE7DL
+          "and-255", IAnd W32, 0x12345678L, 255L, true, 0x78L
+          "or-negative", IOr W32, 0x100L, -128L, false, 0xFFFFFF80L
+          "xor-128", IXor W32, 0xFFFFFFFFL, 128L, true, 0xFFFFFF7FL
+          "zero-clears-upper", IOr W32, -1L, 0L, false, 0xFFFFFFFFL ]
+    for name, op, input, literal, literalFirst, expected in cases do
+        let args =
+            if literalFirst then [Lit literal; Vreg (ri 0)]
+            else [Vreg (ri 0); Lit literal]
+        let main = LetAtom(ri 0, Lit input, LetPrim(ri 1, LowOp op, args, Return(Vreg (ri 1))))
+        for localRa in [false; true] do
+            requireEq name expected (runLow name localRa main).Result
+    let codeFor op literal =
+        program (LetAtom(ri 0, Lit 42L,
+                    LetPrim(ri 1, LowOp op, [Vreg (ri 0); Lit literal], Return(Vreg (ri 1)))))
+        |> compileLowProgramBytes
+    require (containsBytes [| 0x83uy; 0xC0uy; 0x80uy |] (codeFor (IAdd W32) -128L)) "add32: expected sign-extended imm8"
+    require (containsBytes [| 0x25uy; 0xFFuy; 0uy; 0uy; 0uy |] (codeFor (IAnd W32) 255L)) "and32: expected accumulator imm32 for 255"
+    require (containsBytes [| 0x6Buy; 0xC0uy; 0xFDuy |] (codeFor (IMul W32) -3L)) "imul32: expected sign-extended imm8"
+    printfn "  [local-ra] %-34s ok cases=%d" "w32-literal-arithmetic" cases.Length
+
 let private signExtend32Atom next atom cont =
     LetPrim(ri next, LowOp(IShl W64), [atom; Lit 32L],
         LetPrim(ri (next + 1), LowOp(IShr W64), [Vreg (ri next); Lit 32L],
@@ -848,6 +877,7 @@ let runAll () =
         testDirectPrimBranchShrinks ()
         testLiteralShiftsUseImmediateEncoding ()
         testLiteralAluUsesImmediateEncoding ()
+        testW32LiteralArithmetic ()
         testInt32DivRemUsesSigned32BitSequence ()
         testUnreferencedMultiLabelEntryInlines ()
         testExnChainSlotPrunedForNoCatchHelpers ()

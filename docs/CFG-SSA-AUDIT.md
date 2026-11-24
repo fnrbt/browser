@@ -330,6 +330,31 @@ In the typed browser the same comparison (reference, changed, changed,
 reference) averaged 22.00 → 22.22 s for cold compile plus first package
 decode; all four RGBA hashes matched. No end-to-end speedup was measured.
 
+### Core name lookup and 32-bit immediates
+
+`CoreUniquify` uses one dictionary of visible binders and restores previous
+entries when leaving their lexical scope. This keeps the binding's value kind,
+including for generated identifiers. In isolated Release runs over the decoder,
+this pass took 0.217 s versus 0.770 s; all 929 serialized unit payloads after
+the build stamp were byte-identical.
+
+The x64 backend uses sign-extended imm8 or full imm32 operands for 32-bit
+integer arithmetic and bitwise operations with a literal, without a second
+register load. A zero immediate still executes a 32-bit instruction to clear
+the upper bits. In isolation this removed 61,468 bytes from the decoder.
+
+For checked Wasm memory accesses with zero static offset the guard and access
+consume the same unsigned i32 base directly. A computed operand is still
+evaluated once, and the backing pointer is read only on the successful arm.
+Nonzero offsets still use a wide sum so the bounds check cannot wrap.
+
+On the 929-function decoder, CPS optimizer input fell from 648,955 to 632,852
+nodes and output from 566,762 to 549,941. Together these changes reduced
+native code from 8,812,119 to 8,623,459 bytes. Four typed-browser runs
+(reference, changed, changed, reference) averaged 19.11 → 18.30 s for cold
+compilation and 21.49 → 20.71 s including first package decode. Decode alone
+varied from 2.21 to 2.54 s; no decode speedup was established.
+
 ## Reproduction
 
 Run through `tools/heavy.sh` in the background with time and memory limits. Build `compiler/Compiler.fsproj` before using FSI probes.

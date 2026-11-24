@@ -2020,6 +2020,21 @@ let private testCoreUniquifyRejectsLegacyBuiltinsAtBoundary () =
          && coreTermHasSemanticBuiltin JavaScriptSemantics name uniquified.Main
          && not (coreTermHasLegacyBuiltin name uniquified.Main))
 
+let private testCoreUniquifyCatchScope () =
+    let x = src "x"
+    let read = C.THalt(C.EVar x)
+    let input =
+        { C.Module.Main = C.TSeq([C.SLet(x, C.ELit 17L)],
+                              C.TSeqTerm(C.TTry(read, x, read), read)) }
+    let correct =
+        match (Js.IR.CoreUniquify.convert input).Main with
+        | C.TSeq([C.SLet(outer, _)], C.TSeqTerm(
+                    C.TTry(C.THalt(C.EVar protectedUse), caught, C.THalt(C.EVar handlerUse)),
+                    C.THalt(C.EVar afterUse))) ->
+            outer <> caught && protectedUse = outer && handlerUse = caught && afterUse = outer
+        | _ -> false
+    expect "catch binding shadows only inside its handler" correct
+
 let private testClosureConvertRejectsLegacyCoreBuiltinsAtBoundary () =
     let name = "method_str_slice"
     let input = src "input"
@@ -3038,6 +3053,7 @@ let runAll () =
       testHighLangDoesNotInferFSharpListWrapperSemantics
       testHighLangToCoreRejectsUnknownSemanticBuiltinAtBoundary
       testCoreUniquifyRejectsLegacyBuiltinsAtBoundary
+      testCoreUniquifyCatchScope
       testClosureConvertRejectsLegacyCoreBuiltinsAtBoundary
       testClosureConvertClosedDirectUnit
       testCoreToCfgRejectsLegacyBuiltinsAtBoundary
