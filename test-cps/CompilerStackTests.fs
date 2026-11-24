@@ -85,6 +85,15 @@ let private cases =
     ["high-lets", highLets; "high-left-seq", highSequence true false
      "high-right-seq", highSequence false false; "high-control-seq", highSequence false true
      "asm-seq", asmSequence]
+    @ CompilerPassDepthCases.cases
+    @ LinearStackChecks.cases
+    @ HighLowerStackChecks.cases @ OptimizerStackChecks.cases
+    @ JsSyntaxStackChecks.cases
+    @ FSharpHighStackChecks.cases
+    @ NativeStackChecks.cases
+    @ JsTierStackChecks.cases @ ParserStackChecks.cases
+    @ QuoteStackChecks.cases
+    @ ParserNestedStackChecks.cases
 
 let runCase name depth =
     if depth <= 0 then invalidArg "depth" "expected a positive depth"
@@ -93,6 +102,8 @@ let runCase name depth =
     | Some (_, run) -> run depth; printfn "PASS compiler stack: %s depth=%d" name depth
 
 let runIsolated depth =
+    if depth <= 0 then invalidArg "depth" "expected a positive depth"
+    let failures = ResizeArray<string>()
     for name, _ in cases do
         let start = ProcessStartInfo(Environment.ProcessPath, UseShellExecute = false)
         // Framework-dependent `dotnet Test.dll` and the apphost both work.
@@ -102,5 +113,11 @@ let runIsolated depth =
         use child = Process.Start start
         if not (child.WaitForExit(120000)) then
             child.Kill(true)
-            failwithf "stack case timed out: %s at %d" name depth
-        if child.ExitCode <> 0 then failwithf "stack case failed: %s at %d (exit %d)" name depth child.ExitCode
+            child.WaitForExit()
+            eprintfn "TIMEOUT compiler stack: %s depth=%d" name depth
+            failures.Add name
+        elif child.ExitCode <> 0 then
+            eprintfn "FAIL compiler stack: %s depth=%d exit=%d" name depth child.ExitCode
+            failures.Add name
+    if failures.Count <> 0 then
+        failwithf "%d compiler stack cases failed at depth %d: %s" failures.Count depth (String.concat ", " failures)
