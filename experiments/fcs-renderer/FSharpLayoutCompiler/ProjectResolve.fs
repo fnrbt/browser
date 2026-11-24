@@ -88,21 +88,20 @@ type private RestoredPackage = { Directory: string; Dependencies: string list }
 /// that is not referenced").
 let private assemblyPinnedPackages (packages: IDictionary<string, RestoredPackage>) (roots: string list) : HashSet<string> =
     let reachable = HashSet<string>(StringComparer.OrdinalIgnoreCase)
-    let rec reach (id: string) =
-        if reachable.Add id then
-            match packages.TryGetValue id with
-            | true, pkg -> for dep in pkg.Dependencies do reach dep
-            | _ -> ()
-    for root in roots do reach root
+    let work = Stack<string>()
+    let addClosure (seen: HashSet<string>) ids =
+        for id in List.rev ids do work.Push id
+        while work.Count <> 0 do
+            let id = work.Pop()
+            if seen.Add id then
+                match packages.TryGetValue id with
+                | true, pkg -> for dep in List.rev pkg.Dependencies do work.Push dep
+                | _ -> ()
+    addClosure reachable roots
     let pinned = HashSet<string>(StringComparer.OrdinalIgnoreCase)
-    let rec pin (id: string) =
-        if pinned.Add id then
-            match packages.TryGetValue id with
-            | true, pkg -> for dep in pkg.Dependencies do pin dep
-            | _ -> ()
     for id in reachable do
         match packages.TryGetValue id with
-        | true, pkg when not (isVmSourcePackage id pkg.Directory) -> for dep in pkg.Dependencies do pin dep
+        | true, pkg when not (isVmSourcePackage id pkg.Directory) -> addClosure pinned pkg.Dependencies
         | _ -> ()
     pinned
 
@@ -111,18 +110,44 @@ let private sourcePackageClosure (packages: IDictionary<string, RestoredPackage>
     let visited = HashSet<string>(StringComparer.OrdinalIgnoreCase)
     let pinned = assemblyPinnedPackages packages roots
     let result = ResizeArray<SourcePackage>()
-    let rec visit (id: string) =
-        match packages.TryGetValue id with
-        | true, pkg when isVmSourcePackage id pkg.Directory && pinned.Contains id && visited.Add id ->
-            // A safety net, not a configuration: the VM corpus should not reference a package that
-            // only ships an assembly and depends on the text stack (engine/Engine.fsproj does not).
-            eprintfn "[project-resolve] warning: %s ships sources but is referenced as its assembly: a package of this compilation that ships no sources depends on it (its types would differ from the source build's)" id
-        | true, pkg when isVmSourcePackage id pkg.Directory && visited.Add id ->
-            for dep in pkg.Dependencies do visit dep
+    let work = Stack<string * RestoredPackage option>()
+    for root in List.rev roots do work.Push(root, None)
+    while work.Count <> 0 do
+        match work.Pop() with
+        | id, Some pkg ->
             result.Add { Id = id; Directory = pkg.Directory; Sources = packageCompileItems pkg.Directory }
-        | _ -> ()
-    for root in roots do visit root
+        | id, None ->
+            match packages.TryGetValue id with
+            | true, pkg when isVmSourcePackage id pkg.Directory && visited.Add id ->
+                if pinned.Contains id then
+                    eprintfn "[project-resolve] warning: %s ships sources but is referenced as its assembly: a package of this compilation that ships no sources depends on it (its types would differ from the source build's)" id
+                else
+                    work.Push(id, Some pkg)
+                    for dep in List.rev pkg.Dependencies do work.Push(dep, None)
+            | _ -> ()
     List.ofSeq result
+
+/// Isolated gate for dependency-before-owner publication, cycles, repeated
+/// roots and transitive pinning. All nodes share one real package manifest.
+let internal checkPackageStack depth directory =
+    let folder = packageSourcesFolder directory
+    Directory.CreateDirectory folder |> ignore
+    File.WriteAllText(Path.Combine(folder, "Package.fsproj"), "<Project><ItemGroup><Compile Include='Component.fs'/></ItemGroup></Project>")
+    File.WriteAllText(Path.Combine(folder, "Component.fs"), "module StackPackage.Component\n")
+    let ids = Array.init depth (sprintf "Rbt.Stack.%d")
+    let graph = Dictionary<string, RestoredPackage>(StringComparer.OrdinalIgnoreCase)
+    for i = 0 to depth - 1 do
+        let next = ids[(i + 1) % depth]
+        graph[ids[i]] <- { Directory = directory; Dependencies = [next; next] }
+    let fromSource = sourcePackageClosure graph [ids[0]; ids[0]]
+    if fromSource.Length <> depth then failwith "duplicate or omitted source package"
+    fromSource |> List.iteri (fun i pkg ->
+        if pkg.Id <> ids[depth - i - 1] || pkg.Sources <> [Path.Combine(folder, "Component.fs")] then
+            failwithf "wrong dependency publication at %d" i)
+    graph["AssemblyOnly"] <- { Directory = directory; Dependencies = [ids[0]] }
+    let pinned = assemblyPinnedPackages graph ["AssemblyOnly"]
+    if pinned.Count <> depth || ids |> Array.exists (pinned.Contains >> not) then failwith "incomplete transitive pin set"
+    if not (sourcePackageClosure graph [ids[0]; "AssemblyOnly"]).IsEmpty then failwith "pinned package compiled from source"
 
 let private packageRoot () =
     match Environment.GetEnvironmentVariable "NUGET_PACKAGES" with

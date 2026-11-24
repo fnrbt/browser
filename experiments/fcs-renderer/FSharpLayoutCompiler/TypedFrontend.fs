@@ -223,28 +223,37 @@ let nodeKind (e: FSharpExpr) =
     | Quote _ -> "Quote"
     | _ -> "OTHER/UNMATCHED"
 
-let rec private walkExpr (visit: FSharpExpr -> unit) (e: FSharpExpr) =
-    visit e
-    for child in childrenOf e do
-        walkExpr visit child
+let private walkExpr (visit: FSharpExpr -> unit) (e: FSharpExpr) =
+    let pending = Stack<FSharpExpr>()
+    pending.Push e
+    while pending.Count <> 0 do
+        let node = pending.Pop()
+        visit node
+        for child in List.rev (childrenOf node) do pending.Push child
+
+/// Visit declarations in file order, descending through every nested entity.
+let internal iterLeafDeclarations visit declarations =
+    let pending = Stack<FSharpImplementationFileDeclaration>(List.rev declarations)
+    while pending.Count <> 0 do
+        match pending.Pop() with
+        | FSharpImplementationFileDeclaration.Entity(_, children) ->
+            for child in List.rev children do pending.Push child
+        | declaration -> visit declaration
 
 /// The enclosing member of an expression. The typed tree contains members that do
 /// not exist in the untyped AST at all - notably the auto-generated structural
 /// Equals / GetHashCode / CompareTo of every record & union - so the census must
 /// attribute nodes to their owner to avoid inflating the migration risk.
-let rec private walkDeclOwned (visit: FSharpMemberOrFunctionOrValue option -> FSharpExpr -> unit) d =
+let private walkDeclOwned (visit: FSharpMemberOrFunctionOrValue option -> FSharpExpr -> unit) d =
     match d with
-    | FSharpImplementationFileDeclaration.Entity(_, subDecls) ->
-        for sub in subDecls do
-            walkDeclOwned visit sub
+    | FSharpImplementationFileDeclaration.Entity _ -> ()
     | FSharpImplementationFileDeclaration.MemberOrFunctionOrValue(mfv, _, body) ->
         walkExpr (visit (Some mfv)) body
     | FSharpImplementationFileDeclaration.InitAction e -> walkExpr (visit None) e
 
 let private walkResultsOwned visit (results: FSharpCheckProjectResults) =
     for file in results.AssemblyContents.ImplementationFiles do
-        for decl in file.Declarations do
-            walkDeclOwned visit decl
+        iterLeafDeclarations (walkDeclOwned visit) file.Declarations
 
 /// True when the enclosing member is compiler-generated (structural equality,
 /// comparison, hashing, ...). Such members have no source AST counterpart, so the
@@ -364,9 +373,9 @@ let dumpTypedTree (entry: string) (paths: string list) =
             for c in childrenOf e do
                 dump (depth + 1) c
 
-    let rec find (d: FSharpImplementationFileDeclaration) =
+    let find (d: FSharpImplementationFileDeclaration) =
         match d with
-        | FSharpImplementationFileDeclaration.Entity(_, subs) -> for s in subs do find s
+        | FSharpImplementationFileDeclaration.Entity _ -> ()
         | FSharpImplementationFileDeclaration.MemberOrFunctionOrValue(mfv, ps, body) ->
             if mfv.CompiledName = entry || mfv.DisplayName = entry then
                 found <- true
@@ -391,8 +400,7 @@ let dumpTypedTree (entry: string) (paths: string list) =
         | FSharpImplementationFileDeclaration.InitAction _ -> ()
 
     for file in results.AssemblyContents.ImplementationFiles do
-        for decl in file.Declarations do
-            find decl
+        iterLeafDeclarations find file.Declarations
 
     if not found then
         failwithf "typed-frontend: no top-level binding named '%s' in corpus" entry
