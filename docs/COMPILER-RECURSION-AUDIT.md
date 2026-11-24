@@ -1,6 +1,6 @@
 # Compiler recursion and stack-depth audit
 
-Source revision: `0fabfea26f`. Scope: the in-repository JS, FCS, QuoteLang and Wasm compiler frontends, packs, shared IR passes, both x64 emitters and assembler. Guest runtime algorithms, third-party compiler/parser implementations, engine parsers, and test fixture generators are not compiler passes. Locations refer to the audited revision.
+Source revision: `0fabfea26f`. Scope: the in-repository JS, FCS, QuoteLang and Wasm compiler frontends, packs, shared IR passes, both x64 emitters and assembler. Guest runtime algorithms, third-party compiler/parser implementations, engine parsers, and test fixture generators are not compiler passes. This is the **pre-change inventory**; locations refer to the audited revision. For implementation status, tests and remaining limits, see [verified checkpoints](COMPILER-STACK-SAFETY-PLAN.md#verified-implementation-checkpoints).
 
 **Policy:** Input length must not determine native stack usage. Ordinary tail loops are fine. `P1` means input-sized stack on a statement/binding/call/list spine (including wide argument lists and linked chains); `P2` means nesting or graph shape matters. Reachability is separate: a debug-only P1 is not a default compilation failure. A cache, a visited set, a worker thread or a worklist in an outer pass does not make a recursive helper safe. Conversely, a recursive union declaration, a one-level child mapper, or building a deep result in a loop is not itself a stack-growth finding.
 
