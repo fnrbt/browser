@@ -2049,6 +2049,46 @@ let private testClosureConvertRejectsLegacyCoreBuiltinsAtBoundary () =
          && coreTermHasSemanticBuiltin JavaScriptSemantics name converted.Main
          && not (coreTermHasLegacyBuiltin name converted.Main))
 
+let private testClosureConvertClosedDirectUnit () =
+    let outer, p, local, f = src "outer", src "p", src "local", src "f"
+    let functionDef body : C.FunDef =
+        { Name = f; Params = [p]; Rest = None
+          Conv = FunConv.plain; Body = body }
+    let makeUnit body continuation =
+        { C.Module.Main =
+            C.TSeq([C.SLet(outer, C.ELit 7L)],
+                C.TLetRec([functionDef body], continuation)) }
+    let direct = C.TReturn [C.ECall(C.EFuncAddr f, [C.EVar outer])]
+    let closed =
+        makeUnit (C.TSeq([C.SLet(local, C.EVar p)], C.TReturn [C.EVar local])) direct
+    let result = src "result"
+    let letCall =
+        makeUnit (C.TReturn [C.EVar p])
+            (C.TSeq([C.SLet(result, C.ECall(C.EFuncAddr f, [C.EVar outer]))],
+                    C.TReturn [C.EVar result]))
+    let deepBody =
+        [1..300] |> List.fold (fun body _ -> C.TBlock body) (C.TReturn [C.EVar p])
+    let deep = makeUnit deepBody direct
+    let capture = makeUnit (C.TReturn [C.EVar outer]) direct
+    let opaque = makeUnit (C.TReturn [C.ECall(C.EVar p, [])]) direct
+    let escape =
+        makeUnit (C.TReturn [C.EVar p])
+            (C.TSeq([C.SDo(C.EFuncAddr f)], direct))
+    let legacy = makeUnit (C.TReturn [C.EBuiltin("legacy", [])]) direct
+    let converted m = Js.IR.ClosureConvert.convert m
+    let rejectsLegacy =
+        try converted legacy |> ignore; false
+        with _ -> true
+    expect
+        "closure conversion fast path accepts only a closed directly invoked unit"
+        (obj.ReferenceEquals(closed, converted closed)
+         && obj.ReferenceEquals(letCall, converted letCall)
+         && not (obj.ReferenceEquals(deep, converted deep))
+         && not (obj.ReferenceEquals(capture, converted capture))
+         && not (obj.ReferenceEquals(opaque, converted opaque))
+         && not (obj.ReferenceEquals(escape, converted escape))
+         && rejectsLegacy)
+
 let private testCoreToCfgRejectsLegacyBuiltinsAtBoundary () =
     let name = "method_str_slice"
     let legacy =
@@ -2999,6 +3039,7 @@ let runAll () =
       testHighLangToCoreRejectsUnknownSemanticBuiltinAtBoundary
       testCoreUniquifyRejectsLegacyBuiltinsAtBoundary
       testClosureConvertRejectsLegacyCoreBuiltinsAtBoundary
+      testClosureConvertClosedDirectUnit
       testCoreToCfgRejectsLegacyBuiltinsAtBoundary
       testCoreToCfgRejectsSemanticBuiltinDomainMismatch
       testCfgToCpsRejectsLegacyBuiltinsAtBoundary

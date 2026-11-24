@@ -2982,6 +2982,22 @@ let runAll () =
         "var a = new Uint16Array([1, 258, 65535]); a.length + ':' + a.byteLength + ':' + a[0] + ':' + a[1] + ':' + a[2]"
         "3:6:1:258:65535"
 
+    testStrictBaselineV4 "strict v4 Uint8Array constructor copies offset raw bytes independently"
+        "var b = new ArrayBuffer(66010); var a = new Uint8Array(b, 4, 66000); a[0] = 17; a[32768] = 239; a[65999] = 128; var c = new Uint8Array(a); a[0] = 9; c[32768] = 11; [c.length, c.byteOffset, c[0], c[1], c[32768], c[65999], a[0], a[32768], c.buffer === b].join(':')"
+        "66000:0:17:0:11:128:9:239:false"
+
+    testStrictBaselineV4 "strict v4 Uint8ClampedArray constructor copies offset bytes independently"
+        "var b = new ArrayBuffer(9); var a = new Uint8ClampedArray(b, 2, 4); a[0] = 255; a[2] = 171; var c = new Uint8ClampedArray(a); a[0] = 0; c[2] = 4; [c.length, c.byteOffset, c[0], c[1], c[2], c[3], a[0], a[2], c.buffer === b].join(':')"
+        "4:0:255:0:4:0:0:171:false"
+
+    testStrictBaselineV4 "strict v4 unsigned and clamped byte views copy both directions"
+        "var b = new ArrayBuffer(8); var u = new Uint8Array(b, 2, 4); u[0] = 255; u[2] = 128; var c = new Uint8ClampedArray(u); var back = new Uint8Array(c); u[0] = 2; c[2] = 3; [c[0], c[1], c[2], back[0], back[1], back[2], u[0], u[2], c.buffer === b, back.buffer === c.buffer].join(':')"
+        "255:0:3:255:0:128:2:128:false:false"
+
+    testStrictBaselineV4 "strict v4 byte constructor retains array-like and width conversion fallback"
+        "var input = { length: 2, 0: 7, 1: 8 }; var c = new Uint8ClampedArray(input); var wide = new Uint16Array([300, 257]); var bytes = new Uint8Array(wide); [c[0], c[1], bytes[0], bytes[1]].join(':')"
+        "7:8:44:1"
+
     testStrictBaselineV4 "strict v4 typed array subarray shares backing"
         "var b = new ArrayBuffer(8); var a = new Uint8Array(b); for (var i = 0; i < a.length; i++) a[i] = i + 1; var s = a.subarray(2, 5); s[0] = 99; [s.length, s.byteOffset, s.byteLength, s[0], a[2], s.buffer === b, ArrayBuffer.isView(s)].join(':')"
         "3:2:3:99:99:true:true"

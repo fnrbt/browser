@@ -254,6 +254,20 @@ does not use these facts: sharing the tagged emitters, shortening its address
 check and using disp8 for nearby frame slots reduces its output from
 14,230,253 to **7,722,890 bytes** for the same 929 units.
 
+On the same AVIF decoder, 906 of 929 Core units now pass a bounded proof that
+their singleton function is closed and called directly. They bypass general
+closure conversion; the others still use it. The serialized CPS payload after
+the build stamp was byte-identical. In two Release typed-VM runs bracketing
+a reference run, cold CPS compile took 20.14–20.45 s versus 22.04 s.
+
+Decode time is separate: constructing a `Uint8Array` or `Uint8ClampedArray`
+from a compatible unsigned byte view bulk-copies its backing slots into a new
+buffer. Signed, wider, and array-like sources keep element conversion. With
+both changes, `tools/wasm-avif-page-gate.mjs --typed-vm` measured cold compile
+plus first package decode at 3.37–3.53 s baseline and 22.74–22.94 s CPS
+(interleaved reference: 4.70 s and 26.13 s). These are page-gate intervals,
+not bare decoder CPU times or whole-process startup times.
+
 ## Reproduction
 
 Run through `tools/heavy.sh` in the background with time and memory limits. Build `compiler/Compiler.fsproj` before using FSI probes.
