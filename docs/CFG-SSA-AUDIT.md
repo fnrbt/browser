@@ -394,6 +394,13 @@ EventPipe allocation/GC runs, sampled allocations fell from 15.32 to 13.33 GB
 and boxed `VReg` from 2.41 to 0.63 GB. GC pauses totaled 4.69 → 4.57 s in
 that single traced pair; the time gain is not explained by pause reduction alone.
 
+Spill planning now visits each binding's live IDs with `Set.iter` and a
+callback shared across bindings, rather than allocating a tree enumerator
+per binding. On the 929-unit AVIF cold compile, sampled allocation fell
+from 11.34 to 10.84 GB overall and from 3.37 to 2.87 GB in codegen.
+Payloads after the build stamp and ordered root-map probes matched. Peak RSS
+did not improve, and a 128 MiB managed-heap cap still failed in function 317.
+
 ## Reproduction
 
 Run through `tools/heavy.sh` in the background with time and memory limits. Build `compiler/Compiler.fsproj` before using FSI probes.
