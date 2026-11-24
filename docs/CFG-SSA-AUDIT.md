@@ -355,6 +355,21 @@ native code from 8,812,119 to 8,623,459 bytes. Four typed-browser runs
 compilation and 21.49 → 20.71 s including first package decode. Decode alone
 varied from 2.21 to 2.54 s; no decode speedup was established.
 
+### Integer keys in codegen liveness
+
+`LowCodeGen` keeps label, free-register and safepoint liveness as immutable
+sets of register IDs. Register equality and ordering were already by ID;
+the change avoids boxing a `VReg` on comparisons. The existing label-discovery
+walk records each ID's original register for consumers that need its kind or
+source. GC root eligibility is unchanged; typed live arrays retain ID order.
+
+Four Release cold writes of the AVIF decoder (reference, changed, changed,
+reference) averaged 5.24 → 4.36 s in codegen and 19.19 → 18.08 s overall.
+All 929 serialized units matched after the 58-byte build stamp. In separate
+EventPipe allocation/GC runs, sampled allocations fell from 15.32 to 13.33 GB
+and boxed `VReg` from 2.41 to 0.63 GB. GC pauses totaled 4.69 → 4.57 s in
+that single traced pair; the time gain is not explained by pause reduction alone.
+
 ## Reproduction
 
 Run through `tools/heavy.sh` in the background with time and memory limits. Build `compiler/Compiler.fsproj` before using FSI probes.
