@@ -753,6 +753,80 @@ let private testSpillReloadAfterCall () =
                 runLowProgram "spill-reload-call" { (directHelperProgram ()) with Main = main })
         requireEq "spill-reload-call" 141L result.Result
 
+// Keep all seven allocatable registers occupied when the third input dies.
+// Its result is consumed immediately, while the other inputs remain live.
+let private pressureSpillProgram repeated acrossCall =
+    let remaining =
+        if repeated then [0; 1; 2; 3; 4; 5; 6]
+        else [0; 1; 3; 4; 5; 6]
+    let rec sum next acc inputs =
+        match inputs with
+        | [] -> Return acc
+        | input :: rest ->
+            LetPrim(ri next, LowOp(IAdd W64), [acc; Vreg (ri input)],
+                sum (next + 1) (Vreg (ri next)) rest)
+    let afterResult =
+        if acrossCall then Call(ri 40, "addOne", [Lit 100L], sum 20 (Vreg (ri 7)) (40 :: remaining))
+        else sum 20 (Vreg (ri 7)) remaining
+    let body =
+        LetPrim(ri 7, LowOp(IAdd W64), [Vreg (ri 2); Lit 30L], afterResult)
+    let main =
+        [0 .. 6]
+        |> List.foldBack (fun i rest -> LetAtom(ri i, Lit (int64 (10 + i)), rest)) <| body
+    { (directHelperProgram ()) with Main = main }
+
+let private testLocalSpillAvoidPressure () =
+    for repeated, acrossCall, expected in
+        [false, false, 121L; true, false, 133L; false, true, 222L; true, true, 234L] do
+        let name = sprintf "spill-pressure-repeat-%b-call-%b" repeated acrossCall
+        let prog = pressureSpillProgram repeated acrossCall
+        let run enabled =
+            withEnv "JS_CODEGEN_LOCAL_RA" (if enabled then "1" else "0") (fun () ->
+                runLowProgram name prog)
+        let enabled, disabled = run true, run false
+        requireEq (name + "-on") expected enabled.Result
+        requireEq (name + "-off") expected disabled.Result
+
+// Force the produced temporary to spill without the direct-consumer shortcut.
+// The seven inputs stay live until after the operation under test.
+let private testDirectTemporaryConsumers () =
+    let rec finish next acc inputs =
+        match inputs with
+        | [] -> Return acc
+        | input :: rest ->
+            LetPrim(ri next, LowOp(IAdd W64), [acc; Vreg (ri input)],
+                finish (next + 1) (Vreg (ri next)) rest)
+    let finishWith atom = finish 20 atom [0 .. 6]
+    let subtract left right =
+        LetPrim(ri 8, LowOp(ISub W64), [left; right], finishWith (Vreg (ri 8)))
+    let cases =
+        [ "first", subtract (Vreg (ri 7)) (Lit 100L), 14L
+          "second", subtract (Lit 100L) (Vreg (ri 7)), 168L
+          "second-reg", subtract (Vreg (ri 0)) (Vreg (ri 7)), 78L
+          "duplicate", subtract (Vreg (ri 7)) (Vreg (ri 7)), 91L
+          "late",
+            LetPrim(ri 8, LowOp(IAdd W64), [Vreg (ri 7); Lit 1L],
+                LetPrim(ri 9, LowOp(IAdd W64), [Vreg (ri 8); Vreg (ri 7)],
+                    finishWith (Vreg (ri 9)))), 138L
+          "chain",
+            LetPrim(ri 8, LowOp(ISub W64), [Lit 100L; Vreg (ri 7)],
+                LetPrim(ri 9, LowOp(IMul W64), [Vreg (ri 8); Lit 2L],
+                    finishWith (Vreg (ri 9)))), 245L
+          "branch-true",
+            CaseRawBool(Lit 1L, subtract (Lit 100L) (Vreg (ri 7)),
+                                subtract (Lit 200L) (Vreg (ri 7))), 168L
+          "branch-false",
+            CaseRawBool(Lit 0L, subtract (Lit 100L) (Vreg (ri 7)),
+                                subtract (Lit 200L) (Vreg (ri 7))), 268L ]
+    for name, consumer, expected in cases do
+        let body = LetPrim(ri 7, LowOp(IAdd W64), [Lit 20L; Lit 3L], consumer)
+        let main =
+            [0 .. 6]
+            |> List.foldBack (fun i rest -> LetAtom(ri i, Lit (int64 (10 + i)), rest)) <| body
+        for localRa in [false; true] do
+            let result = runLow ("direct-temp-" + name) localRa main
+            requireEq ("direct-temp-" + name) expected result.Result
+
 let runAll () =
     printfn ""
     printfn "=============================================="
@@ -765,6 +839,8 @@ let runAll () =
         testColoredCatchSpills ()
         testSpillReloadAtJoin ()
         testSpillReloadAfterCall ()
+        testLocalSpillAvoidPressure ()
+        testDirectTemporaryConsumers ()
         testDirectCompareBranchOutcomes ()
         testDirectCompareBranchW32Outcomes ()
         testMaterializedUnsignedCompareOutcomes ()

@@ -303,6 +303,33 @@ pixel hashes matched. In the new payload 309,507 frame-relative `mov` reads
 and 284,953 writes account for 3,423,442 bytes. That is a size target, not a
 count of safely removable spills.
 
+### Forwarding local results
+
+Recycling a dead R10/R11 input for a new result was tried and rejected. With
+adjacent reload forwarding enabled, recycling saved only 2,498 native bytes,
+increased frame stores by 331, and allocated another 54 MB during codegen.
+Fewer spills at one producer did not imply fewer spills later.
+
+Adjacent spill store/load forwarding alone retains the store but passes its
+value directly to the requested register rather than reading the slot again.
+This is valid only within the same native block with nothing intervening.
+Sized integer operations also skip the caller-save analysis they never use.
+
+The retained optimization avoids the store itself. An integer operation, raw
+load, or pointer addition can leave a single-definition, non-root result in
+RAX for the first operand of the next integer operation or the address of
+the next load. The consumer must not need the value again. The rule does not
+extend across branches, joins, calls, or safepoints.
+
+On the full AVIF decoder, x64 frame-relative `mov` reads fell from 309,507 to
+303,083 and writes from 284,953 to 233,502; emitted code fell from 9,164,521
+to 8,812,119 bytes. Cumulative managed allocations on the codegen thread fell
+from 5.93 GB to 5.54 GB. Two interleaved cold writes per version averaged
+5.43 → 5.19 s in x64 codegen, but 19.51 → 19.62 s in the complete compiler.
+In the typed browser the same comparison (reference, changed, changed,
+reference) averaged 22.00 → 22.22 s for cold compile plus first package
+decode; all four RGBA hashes matched. No end-to-end speedup was measured.
+
 ## Reproduction
 
 Run through `tools/heavy.sh` in the background with time and memory limits. Build `compiler/Compiler.fsproj` before using FSI probes.
