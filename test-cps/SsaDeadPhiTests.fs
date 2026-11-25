@@ -156,14 +156,18 @@ let private testNoJoinScaling () =
                     let stmts = if i = mid then [SSet(vars.[0], AInt 999L)] else []
                     yield coreBlock i stmts (TGoto(i + 1)) ]
         let cfg = buildCFG (src "ssa_no_join") [] Js.IR.Ident.FunConv.plain 0 blocks |> computePreds
+        let table (entries: ('k * 'v) list) =
+            let d = System.Collections.Generic.Dictionary<'k, 'v>()
+            for k, v in entries do d.[k] <- v
+            d
         let dom =
-            { IDom = Map.ofList ([for i in 1 .. n - 1 -> i, i - 1] @ [n, 0])
-              DomFrontier = Map.empty
+            { IDom = table ([for i in 1 .. n - 1 -> i, i - 1] @ [n, 0])
+              DomFrontier = table []
               DomChildren =
-                  Map.ofList ([0, [1; n]] @ [for i in 1 .. n - 2 -> i, [i + 1]])
+                  table ([0, [1; n]] @ [for i in 1 .. n - 2 -> i, [i + 1]])
               DomPreorder = [0 .. n]
-              DomIn = Map.empty
-              DomOut = Map.empty }
+              DomIn = table []
+              DomOut = table [] }
         let startBytes = System.GC.GetAllocatedBytesForCurrentThread()
         let timer = System.Diagnostics.Stopwatch.StartNew()
         let ssa = constructSSA cfg dom
