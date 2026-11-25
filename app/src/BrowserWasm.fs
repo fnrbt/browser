@@ -21,6 +21,71 @@ type private Invocation =
     | Direct of backing: struct (nativeint * int) voption
     | Importing of refresh: (unit -> struct (nativeint * int) voption) * dispatch: (int -> int32[] -> int64)
 
+/// One asynchronous compilation (WebAssembly.compile, instantiate and their
+/// streaming forms): the bytes are copied on the page's thread when it starts,
+/// validated and compiled on the compile thread, and published into the realm
+/// by the page's thread when a task of the page polls it (WebAssembly.js).
+[<Sealed; AllowNullLiteral>]
+type private CompileJob(bytes: byte[]) =
+    let finished = new Threading.ManualResetEventSlim(false)
+    let gate = obj()
+    let mutable compiled: CompiledModule option = None
+    let mutable error: string = null
+    let mutable abandoned = false
+
+    member _.Run() =
+        let started = Diagnostics.Stopwatch.GetTimestamp()
+        let result, message =
+            try
+                match WasmEngine.Validation.validate bytes with
+                | Error message -> None, message
+                | Ok wasm -> Some(new CompiledModule(wasm, EntryPolicy.Page)), null
+            with ex -> None, ex.Message
+        if Environment.GetEnvironmentVariable "WASM_PAGE_TRACE" = "1" then
+            eprintfn "[wasm-page] async compile bytes=%d tier=%s ms=%.1f%s" bytes.Length
+                (match result with Some m -> m.CompilationTier | None -> "-")
+                (Diagnostics.Stopwatch.GetElapsedTime(started).TotalMilliseconds)
+                (if String.IsNullOrEmpty message then "" else " error=" + message)
+        lock gate (fun () ->
+            if abandoned then result |> Option.iter (fun m -> (m :> IDisposable).Dispose())
+            else
+                compiled <- result
+                error <- message)
+        finished.Set()
+
+    /// Published with no wait: the supervised harness links its prepared units on the page's thread.
+    member _.Complete(module': CompiledModule) =
+        compiled <- Some module'
+        finished.Set()
+
+    member _.Wait(milliseconds: int) = finished.Wait(milliseconds)
+
+    member _.Take() =
+        lock gate (fun () ->
+            let result = struct (compiled, error)
+            compiled <- None
+            result)
+
+    /// The realm went away first: a compile still running disposes its own result.
+    member _.Abandon() =
+        lock gate (fun () ->
+            abandoned <- true
+            compiled |> Option.iter (fun m -> (m :> IDisposable).Dispose())
+            compiled <- None)
+
+/// One compile thread per process takes the jobs in order; each compiles its
+/// units on the worker pool (wasm/Compile.fs parallelUnits).
+let private compileQueue = lazy (
+    let queue = new Collections.Concurrent.BlockingCollection<CompileJob>()
+    let thread =
+        Threading.Thread((fun () ->
+            for job in queue.GetConsumingEnumerable() do
+                try job.Run() with _ -> ()), 16 * 1024 * 1024)
+    thread.IsBackground <- true
+    thread.Name <- "wasm-page-compile"
+    thread.Start()
+    queue)
+
 /// Kept in the existing browser world checkpoint, never in JS or a process-wide handle table.
 type Realm(serial: int) =
     // Engines set no such counts. This realm keeps every module and instance
@@ -36,6 +101,23 @@ type Realm(serial: int) =
     let import index args = dispatchImport index args
     let mutable lastResult = 0L
     let mutable disposed = false
+    let jobs = Collections.Generic.Dictionary<int, CompileJob>()
+    let mutable nextJob = 0
+    // The message of the last failed compilation, read by WebAssembly.js.
+    let mutable lastError = ""
+    // The import or export entry whose fields the page reads next.
+    let mutable selectedEntry = 0
+    let publish (compiled: CompiledModule) =
+        if modules.Count >= moduleLimit then
+            (compiled :> IDisposable).Dispose()
+            lastError <- sprintf "This page already holds %d WebAssembly modules" moduleLimit
+            -1
+        else
+            try modules.Add compiled
+            with _ ->
+                (compiled :> IDisposable).Dispose()
+                reraise()
+            modules.Count
 
     // One int32 per Wasm byte in a JS raw array; a zero-length small array
     // reserves four slots. Nonempty page multiples use the large-array header.
@@ -84,21 +166,78 @@ type Realm(serial: int) =
     member internal _.CanCompile(length: int) =
         not disposed && modules.Count < moduleLimit && length <= MaxModuleBytes
 
+    /// Synchronous (new WebAssembly.Module): a module handle, 0 for a
+    /// CompileError (LastError says why) or -1 past the realm's module count.
     member this.Compile(bytes: byte[]) =
-        if not (this.CanCompile bytes.Length) then -1
+        if not (this.CanCompile bytes.Length) then
+            lastError <- sprintf "This page already holds %d WebAssembly modules" moduleLimit
+            -1
         else
-            let publish (compiled: CompiledModule) =
-                try modules.Add compiled
-                with _ ->
-                    (compiled :> IDisposable).Dispose()
-                    reraise()
-                modules.Count
             match WasmEngine.Compile.tryLoadSupervisedModule bytes with
             | ValueSome compiled -> publish compiled
             | ValueNone ->
-                match validate bytes with
-                | Error _ -> 0
-                | Ok wasm -> publish (new CompiledModule(wasm, EntryPolicy.Page))
+                let started = Diagnostics.Stopwatch.GetTimestamp()
+                let result =
+                    match WasmEngine.Validation.validate bytes with
+                    | Error message ->
+                        lastError <- message
+                        0
+                    | Ok wasm ->
+                        // A module that validates but that this engine cannot
+                        // compile (a frame or code limit) is a CompileError too.
+                        match (try Ok(new CompiledModule(wasm, EntryPolicy.Page)) with ex -> Error ex.Message) with
+                        | Ok compiled -> publish compiled
+                        | Error message ->
+                            lastError <- message
+                            0
+                if Environment.GetEnvironmentVariable "WASM_PAGE_TRACE" = "1" then
+                    eprintfn "[wasm-page] sync compile bytes=%d ms=%.1f result=%d" bytes.Length
+                        (Diagnostics.Stopwatch.GetElapsedTime(started).TotalMilliseconds) result
+                result
+
+    /// Asynchronous: a ticket for PollCompile, or -1 past the module count.
+    member this.StartCompile(bytes: byte[]) =
+        if not (this.CanCompile bytes.Length) then
+            lastError <- sprintf "This page already holds %d WebAssembly modules" moduleLimit
+            -1
+        else
+            nextJob <- nextJob + 1
+            let job = CompileJob(bytes)
+            jobs.[nextJob] <- job
+            match WasmEngine.Compile.tryLoadSupervisedModule bytes with
+            | ValueSome compiled -> job.Complete compiled
+            | ValueNone -> compileQueue.Value.Add job
+            nextJob
+
+    /// Wait at most `milliseconds` for a ticket: 0 while it compiles, then
+    /// the module handle, -3 for a CompileError (LastError) or -1 past the
+    /// module count. A finished ticket is gone.
+    member _.PollCompile(ticket: int, milliseconds: int) =
+        match jobs.TryGetValue ticket with
+        | false, _ -> -1
+        | true, job ->
+            if disposed then -1
+            elif not (job.Wait(max 0 (min milliseconds 50))) then 0
+            else
+                jobs.Remove ticket |> ignore
+                match job.Take() with
+                | struct (Some compiled, _) ->
+                    let handle = publish compiled
+                    if Environment.GetEnvironmentVariable "WASM_PAGE_TRACE" = "1" then
+                        eprintfn "[wasm-page] published ticket=%d handle=%d" ticket handle
+                    handle
+                | struct (None, message) ->
+                    lastError <- (if String.IsNullOrEmpty message then "WebAssembly compilation failed" else message)
+                    -3
+
+    member _.LastErrorField(index: int) =
+        if index < 0 then lastError.Length
+        elif index < lastError.Length then int lastError.[index]
+        else -1
+
+    member _.SelectEntry(index: int) =
+        selectedEntry <- index
+        0
 
     member _.ReserveInstanceMemory(id: int) =
         if disposed || id <= 0 || id > modules.Count || instances.Count >= instanceLimit then -2
@@ -124,15 +263,22 @@ type Realm(serial: int) =
             else
                 let hasImports = compiled.ImportCount <> 0
                 let instance =
-                    match backing with
-                    | ValueSome(struct (words, length)) when hasImports -> compiled.Instantiate(words, length, import)
-                    | ValueSome(struct (words, length)) -> compiled.Instantiate(words, length)
-                    | ValueNone when hasImports -> compiled.Instantiate(import)
-                    | ValueNone -> compiled.Instantiate()
-                instances.Add(struct (instance, hasImports))
-                if backing.IsNone then reservedAddressSpace <- reservedAddressSpace + compiled.OwnedMemoryBytes
-                commitReservation 0L
-                instances.Count
+                    try
+                        Some(
+                            match backing with
+                            | ValueSome(struct (words, length)) when hasImports -> compiled.Instantiate(words, length, import)
+                            | ValueSome(struct (words, length)) -> compiled.Instantiate(words, length)
+                            | ValueNone when hasImports -> compiled.Instantiate(import)
+                            | ValueNone -> compiled.Instantiate())
+                    with :? OutOfMemoryException -> None
+                // -3: the system refused the memory reservation (a RangeError in JS).
+                match instance with
+                | None -> -3
+                | Some instance ->
+                    instances.Add(struct (instance, hasImports))
+                    if backing.IsNone then reservedAddressSpace <- reservedAddressSpace + compiled.OwnedMemoryBytes
+                    commitReservation 0L
+                    instances.Count
 
     member private _.Instance(id: int) =
         if disposed || id <= 0 || id > instances.Count then invalidArg (nameof id) "Unknown Wasm instance"
@@ -161,11 +307,11 @@ type Realm(serial: int) =
         if disposed || id <= 0 || id > modules.Count then -1
         else modules.[id - 1].ImportCount
 
-    member internal _.ImportField(id: int, packed: int) =
-        if disposed || id <= 0 || id > modules.Count || packed < 0 then -1
+    member internal _.ImportField(id: int, field: int) =
+        if disposed || id <= 0 || id > modules.Count || field < 0 then -1
         else
             let compiled = modules.[id - 1]
-            let index, field = packed >>> 16, packed &&& 65535
+            let index = selectedEntry
             if index >= compiled.ImportCount then -1
             else
                 let struct (namespaceName, name, arity, resultType) = compiled.ImportAt index
@@ -188,11 +334,11 @@ type Realm(serial: int) =
         if disposed || id <= 0 || id > modules.Count then -1
         else modules.[id - 1].ExportCount
 
-    member _.ExportField(id: int, packed: int) =
-        if disposed || id <= 0 || id > modules.Count || packed < 0 then -1
+    member _.ExportField(id: int, field: int) =
+        if disposed || id <= 0 || id > modules.Count || field < 0 then -1
         else
             let compiled = modules.[id - 1]
-            let index, field = packed >>> 16, packed &&& 65535
+            let index = selectedEntry
             if index >= compiled.ExportCount then -1
             else
                 // Nonnegative targets are function indices; each other export kind has a sentinel.
@@ -208,18 +354,19 @@ type Realm(serial: int) =
                 | _ -> -1
 
     member private _.InvokeCore(id: int, arguments: string, invocation: Invocation) =
-        if disposed || id <= 0 || id > instances.Count || arguments.Length < 2 || arguments.Length % 2 <> 0 then -1
+        // Header: instance id, then the function index in two 16-bit halves.
+        if disposed || id <= 0 || id > instances.Count || arguments.Length < 3 || arguments.Length % 2 <> 1 then -1
         else
-            let fn = int arguments.[1]
+            let fn = int arguments.[1] ||| (int arguments.[2] <<< 16)
             let struct (instance, hasImports) = instances.[id - 1]
             let signature = instance.CallableSignature fn
             let mask = signature.F64ParameterMask ||| signature.I64ParameterMask
             let wide = System.Numerics.BitOperations.PopCount(uint32 mask)
-            if arguments.Length <> 2 + 2 * (signature.Arity + wide) then
+            if arguments.Length <> 3 + 2 * (signature.Arity + wide) then
                 invalidArg (nameof arguments) "Incorrect Wasm invocation packet length"
             let argv = if signature.Arity = 0 then Array.empty else Array.zeroCreate<int64> signature.Arity
             let word p = int32 arguments.[p] ||| (int32 arguments.[p + 1] <<< 16)
-            let mutable p = 2
+            let mutable p = 3
             for i = 0 to argv.Length - 1 do
                 let low = word p
                 p <- p + 2
@@ -252,6 +399,8 @@ type Realm(serial: int) =
         member _.Dispose() =
             if not disposed then
                 disposed <- true
+                for job in jobs.Values do job.Abandon()
+                jobs.Clear()
                 for struct (instance, _) in instances do (instance :> IDisposable).Dispose()
                 instances.Clear()
                 for compiled in modules do (compiled :> IDisposable).Dispose()
@@ -374,7 +523,7 @@ let private memoryHolder serial owner =
     let addr = nativeint (heapAbsolute owner)
     let header = uint32 (Marshal.ReadInt32 addr)
     if header >>> 16 <> 5u || ((header >>> 8) &&& 255u) <> 0x42u
-       || Marshal.ReadInt32(holderSlot addr 0) <> mkSmi (serial <<< 4) then
+       || Marshal.ReadInt32(holderSlot addr 0) <> mkSmi (serial <<< 5) then
         invalidArg "buffer" "Incorrect Wasm memory holder"
     let instanceId = smi (int64 (Marshal.ReadInt32(holderSlot addr 1)))
     let current = smi (int64 (Marshal.ReadInt32(holderSlot addr 2)))
@@ -508,7 +657,9 @@ let private copyBytes storage offset (bytes: byte[]) =
             try Browser.SharedMemory.copyImmutableBufferChainTo id (start + offset) (pin.AddrOfPinnedObject()) bytes.Length = bytes.Length
             finally pin.Free()
 
-let private sourceCommand (realm: Realm) compile source =
+/// mode 0: validate, 1: compile now, 2: start an asynchronous compile.
+let private sourceCommand (realm: Realm) (mode: int) source =
+    let compile = mode <> 0
     let slots = hiddenSlots source
     let view bufferSlot offsetSlot lengthSlot =
         struct (hiddenSlots (hidden slots bufferSlot), smi (int64 (hidden slots offsetSlot)),
@@ -529,6 +680,7 @@ let private sourceCommand (realm: Realm) compile source =
         else
             let bytes = Array.zeroCreate<byte> length
             if not (copyBytes storage offset bytes) then -2L
+            elif mode = 2 then int64 (realm.StartCompile bytes)
             elif compile then int64 (realm.Compile bytes)
             elif realm.Validate bytes then 1L
             else 0L
@@ -543,21 +695,32 @@ let private boundedString maxLength bits =
         if length > maxLength then None
         else Js.Runtime.Builtins.tryDecodeTaggedString bits
 
-let private command entry (op: int64) (a: int64) (b: int64) : int64 =
+// WASM_PAGE_TRACE=2: every facade command with its result.
+let private commandTrace = Environment.GetEnvironmentVariable "WASM_PAGE_TRACE" = "2"
+
+let rec private command entry (op: int64) (a: int64) (b: int64) : int64 =
+    if commandTrace then
+        let result = commandCore entry op a b
+        eprintfn "[wasm-page] command op=%d a=%d b=%d -> %d" ((smi op) &&& 31) (smi a) (smi b) result
+        result
+    else commandCore entry op a b
+
+and private commandCore entry (op: int64) (a: int64) (b: int64) : int64 =
     // A managed exception must never unwind across the native JS callback frame.
     try
         let request = smi op
         match active with
-        | Some realm when request >= 0 && (request >>> 4) = realm.Serial ->
-            match request &&& 15 with
-            | 0 -> sourceCommand realm false (int32 a)
-            | 1 -> sourceCommand realm true (int32 a)
+        // A request is the realm serial above a 5-bit command.
+        | Some realm when request >= 0 && (request >>> 5) = realm.Serial ->
+            match request &&& 31 with
+            | 0 -> sourceCommand realm 0 (int32 a)
+            | 1 -> sourceCommand realm 1 (int32 a)
             | 2 -> int64 (realm.Instantiate(smi a, borrowedBacking realm.Serial 0 b))
             | 3 -> int64 (realm.ExportCount(smi a))
             | 4 -> int64 (realm.ExportField(smi a, smi b))
             | 5 ->
-                match boundedString (2 + 4 * 16) b with
-                | Some text when text.Length >= 2 ->
+                match boundedString (3 + 4 * 16) b with
+                | Some text when text.Length >= 3 ->
                     let id = int text.[0]
                     if realm.HasImports id then int64 (invokeImported realm entry id text a)
                     else int64 (realm.Invoke(id, text, borrowedBacking realm.Serial id a))
@@ -581,6 +744,10 @@ let private command entry (op: int64) (a: int64) (b: int64) : int64 =
             | 13 -> int64 (realm.ImportCount(smi a))
             | 14 -> int64 (realm.ImportField(smi a, smi b))
             | 15 -> realm.EndMemoryReservation(); 0L
+            | 16 -> sourceCommand realm 2 (int32 a)
+            | 17 -> int64 (realm.PollCompile(smi a, smi b))
+            | 18 -> int64 (realm.LastErrorField(smi a))
+            | 19 -> int64 (realm.SelectEntry(smi a))
             | _ -> -1L
         | _ -> -1L
     with
@@ -618,7 +785,7 @@ let mutable private registeredJit: Js.Asm.Jit.JitCompiler option = None
 let install (jit: Js.Asm.Jit.JitCompiler) =
     disposeActive ()
     let serial = System.Threading.Interlocked.Increment(&nextSerial)
-    if serial >= (1 <<< 24) then invalidOp "Wasm realm limit exceeded"
+    if serial >= (1 <<< 23) then invalidOp "Wasm realm limit exceeded"
     let realm = new Realm(serial)
     active <- Some realm
     try
@@ -630,7 +797,7 @@ let install (jit: Js.Asm.Jit.JitCompiler) =
         // representable verbatim by a JS Smi (no address or pointer involved).
         let key = int32 Slot.wasmMemoryOwner
         if not (isSmi key) then invalidOp "Wasm owner slot is not Smi-encodable"
-        let init = sprintf "(%d,%d);" (serial <<< 4) (smiValue key)
+        let init = sprintf "(%d,%d);" (serial <<< 5) (smiValue key)
         let entry = compileWithBuiltinAccess true jit (source.Value + init)
         runWithHeapNamed "browser-wasm-install" entry |> ignore
         Js.Compile.BridgeClass.syncAllocPtr()

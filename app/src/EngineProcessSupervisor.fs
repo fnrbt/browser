@@ -59,13 +59,19 @@ let private drain (stream: Stream) (tail: LogTail) =
 /// bounded drain with no parsing.
 let private forwardedPrefixes : byte[][] =
     [| Encoding.ASCII.GetBytes "[wasm-tier] "
+       Encoding.ASCII.GetBytes "[wasm-page] "
+       Encoding.ASCII.GetBytes "[wasm-compile] "
        Encoding.ASCII.GetBytes "[engine-vm] consuming prepared "
        Encoding.ASCII.GetBytes "[wasm-cold] " |]
 
 [<Literal>]
 let private ForwardedLineLimit = 2048
 
+// WASM_PAGE_TRACE=3 forwards every line of the worker (diagnosing a worker crash).
+let private forwardAll = Environment.GetEnvironmentVariable "WASM_PAGE_TRACE" = "3"
+
 let private matchesForwardedPrefix (line: byte[]) (length: int) =
+    forwardAll ||
     forwardedPrefixes
     |> Array.exists (fun prefix ->
         length >= prefix.Length
@@ -465,10 +471,11 @@ type Worker private (process: Process, connection: Connection, nativeHandler: by
                 if not (process.Start()) then invalidOp "Could not start engine worker"
                 App.EngineAttribution.StartLog.mark "parent" "worker-spawned"
                 stdoutDrain <- drain process.StandardOutput.BaseStream tail
-                // Trace mode parses lines for the three forwarded witnesses;
+                // Trace mode parses lines for the forwarded witnesses;
                 // every other run keeps the plain bounded byte drain.
                 stderrDrain <-
-                    if Environment.GetEnvironmentVariable "WASM_TIER_TRACE" = "1" then
+                    if Environment.GetEnvironmentVariable "WASM_TIER_TRACE" = "1"
+                       || not (String.IsNullOrEmpty(Environment.GetEnvironmentVariable "WASM_PAGE_TRACE")) then
                         drainForwarded process.StandardError.BaseStream tail
                     else drain process.StandardError.BaseStream tail
                 // Blocking accept and first read on a pool thread; past the deadline the pipe is

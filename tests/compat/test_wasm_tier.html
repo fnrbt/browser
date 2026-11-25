@@ -369,7 +369,7 @@
         // export, two instances and a mutual-recursion depth boundary. The
         // wide (17-parameter) and suffix-skip cases stay in the standalone
         // suite; the page keeps to one module per family to respect the
-        // realm's module/instance caps (64 modules, 32 instances).
+        // realm's module/instance caps.
         function callModule(types, typeIndices, bodies, exports) {
             var typePayload = [types.length];
             for (var t = 0; t < types.length; t++)
@@ -429,13 +429,13 @@
         var mutual = callModule([tII_I], [0, 0], [mutualBody(1), mutualBody(0)],
             [{name: 'A', index: 0}]);
         var mutualA = new WebAssembly.Instance(new WebAssembly.Module(mutual)).exports.A;
-        // Root depth 32; each call passes depth-1, so A(31,0) runs 32 bodies
-        // (depths 32..1) and A(32,0) needs a 33rd, which receives 0 and traps.
-        check('mutual recursion within depth budget', mutualA(31, 0) === 31);
-        var depthError = refused(function () { mutualA(32, 0); });
-        check('mutual recursion depth trap',
-            depthError instanceof WebAssembly.RuntimeError &&
-            depthError.message.indexOf('call depth') >= 0);
+        // The call depth of a page entry is what the thread's stack holds:
+        // deep recursion runs, unbounded recursion is a RangeError.
+        check('mutual recursion within the stack', mutualA(31, 0) === 31 && mutualA(10000, 0) === 10000);
+        var depthError = refused(function () { mutualA(100000000, 0); });
+        check('mutual recursion stack overflow',
+            depthError instanceof RangeError &&
+            depthError.message.indexOf('call stack') >= 0);
         check('mutual recursion recovers', mutualA(1, 0) === 1 && mutualA(31, 0) === 31);
 
         // The callee traps; the caller suffix is an infinite loop that would
@@ -656,7 +656,7 @@
             p1.seven() === 7 && p1.ld32(0) === 0x01020304);
 
         // ---- Private memory.size / memory.grow: no declared maximum ------
-        // No-max means the private policy cap (4 pages), not 65536 pages.
+        // No maximum means the wasm32 limit, 65536 pages (reserved, committed on use).
         check('memory: private memory.size starts at the minimum', p1.size() === 1);
         p1.st32(4096, 0x1234abcd);
         p1.st32(65532, 0x55aa55aa);
@@ -672,8 +672,8 @@
         check('memory: same-activation store/load on the new page',
             p1.growStore(1, 0x55aa55aa) === 0x55aa55aa && p1.size() === 4 &&
             p1.ld32(262140) === 0x55aa55aa);
-        check('memory: growth at the private policy cap returns -1',
-            p1.grow(1) === -1 && p1.size() === 4 && p1.ld32(4096) === 0x1234abcd);
+        check('memory: growth past 65536 pages returns -1',
+            p1.grow(65533) === -1 && p1.size() === 4 && p1.ld32(4096) === 0x1234abcd);
         check('memory: large unsigned grow(0xffffffff) returns -1',
             p1.grow(0xffffffff) === -1 && p1.size() === 4 &&
             p1.ld32(4096) === 0x1234abcd);
@@ -864,22 +864,16 @@
             c(42)));
         runCases('continue outer loop header', continueOuter, [[0, 42], [1, 42], [5, 42]]);
 
-        // Fuel boundary on fresh root calls: one charge at header entry plus
-        // one per backedge, so cost = iterations + 1. 99999 falls through;
-        // 100000 and 100001 both exhaust the 100000-unit budget. Losing only
-        // the first charge would make 100000 pass; charging only the first
-        // would make 100001 pass.
+        // A page entry has no execution budget: the loop runs to completion
+        // across the old 100,000-unit boundary and far past it (the bounded
+        // policy's exact boundary is tested in wasm/Program.fs).
         var countdown = moduleBytes([], cat(
             loop(I32), lg(0), c(1), sub, lt(0), brIf(0), c(42), end));
         var countdownF = new WebAssembly.Instance(new WebAssembly.Module(countdown)).exports.f;
-        check('fuel boundary 99999', countdownF(99999, 0) === 42);
-        var fuel100000 = refused(function () { countdownF(100000, 0); });
-        check('fuel 100000 traps', fuel100000 instanceof WebAssembly.RuntimeError);
-        check('fuel 100000 trap kind', fuel100000.message.indexOf('budget') >= 0);
-        var fuel100001 = refused(function () { countdownF(100001, 0); });
-        check('fuel 100001 traps', fuel100001 instanceof WebAssembly.RuntimeError);
-        check('fuel 100001 trap kind', fuel100001.message.indexOf('budget') >= 0);
-        check('fuel recovery on next root call', countdownF(1, 0) === 42);
+        check('loop of 99999', countdownF(99999, 0) === 42);
+        check('loop of 100000', countdownF(100000, 0) === 42);
+        check('loop of 10000000', countdownF(10000000, 0) === 42);
+        check('loop of 1', countdownF(1, 0) === 42);
 
         // ---- Fixed tables and call_indirect ---------------------------------
         // Mirrors wasm/Program.fs testTableDifferential through an independent
@@ -964,22 +958,19 @@
         tbl.reset();
         tbl.callVoidAt(3, 5, 6);
         check('void target and suffix', tbl.count() === 101);
+        // Slot 4 is an endless loop: on a page it would run until the
+        // document's deadline, as in other browsers, so it is not called here.
         tbl.reset();
-        var tblFuel = refused(function () { tbl.callAt(4, 0, 0); });
-        check('indirect fuel trap', tblFuel instanceof WebAssembly.RuntimeError &&
-            tblFuel.message.indexOf('budget') >= 0);
-        check('indirect fuel skipped suffix', tbl.count() === 0);
-        check('indirect fuel recovery', tbl.callAt(0, 7, 19) === 89);
-        check('indirect depth 31', tbl.rec(31) === 0);
-        var tblDepth = refused(function () { tbl.rec(32); });
-        check('indirect depth 32', tblDepth instanceof WebAssembly.RuntimeError &&
-            tblDepth.message.indexOf('depth') >= 0);
-        check('indirect depth recovery', tbl.rec(1) === 0);
-        check('indirect work tree n=8', tbl.tree(8) === 256);
-        var tblWork = refused(function () { tbl.tree(14); });
-        check('indirect work exhausts', tblWork instanceof WebAssembly.RuntimeError &&
-            tblWork.message.indexOf('budget') >= 0);
-        check('indirect work recovery', tbl.tree(8) === 256);
+        check('indirect recursion 31', tbl.rec(31) === 0);
+        check('indirect recursion 10000', tbl.rec(10000) === 0);
+        var tblDepth = refused(function () { tbl.rec(100000000); });
+        check('indirect stack overflow', tblDepth instanceof RangeError &&
+            tblDepth.message.indexOf('call stack') >= 0);
+        check('indirect recursion recovery', tbl.rec(1) === 0);
+        check('indirect call tree n=8', tbl.tree(8) === 256);
+        check('indirect call tree n=14', tbl.tree(14) === 16384);
+        check('indirect call tree recovery', tbl.tree(8) === 256);
+        check('indirect call after the trees', tbl.callAt(0, 7, 19) === 89 && tbl.count() === 101);
         var tblSibling = new WebAssembly.Instance(tblModule).exports;
         check('sibling counter initializer', tblSibling.count() === 0);
         check('sibling indirect call', tblSibling.run(19, 7) === 183);

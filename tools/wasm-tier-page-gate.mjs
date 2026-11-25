@@ -37,7 +37,13 @@ const tiers = [
 const fixtures = [
     { name: 'tier', file: 'test_wasm_tier.html', prefix: 'WASM TIER PASS ' },
     { name: 'imports', file: 'test_wasm_import_tier.html', prefix: 'WASM IMPORT TIER PASS ' },
+    // Asynchronous compilation settles in later timer tasks: a headless managed
+    // browse runs page timers only with an event-loop budget.
+    { name: 'async', file: 'test_wasm_async.html', prefix: 'WASM ASYNC PASS ',
+      env: { BROWSER_WAIT_EVENT_LOOP_BUDGET_MS: '50' } },
 ];
+// test_wasm_async.html fetches this for compileStreaming / instantiateStreaming.
+const addWasm = Buffer.from('0061736d0100000001070160027f7f017f030201000707010361646400000a09010700200020016a0b', 'hex');
 for (const fixture of fixtures) {
     fixture.source = await readFile(join(here, '..', 'tests', 'compat', fixture.file));
 }
@@ -92,6 +98,8 @@ function runPage(job) {
             const path = req.url.split('?')[0];
             if (req.method === 'GET' && (path === '/' || path === '/index.html')) {
                 res.writeHead(200, { 'Content-Type': 'text/html' }).end(fixture.source);
+            } else if (req.method === 'GET' && path === '/add.wasm') {
+                res.writeHead(200, { 'Content-Type': 'application/wasm' }).end(addWasm);
             } else if (req.method === 'POST' && path === '/result') {
                 const chunks = [];
                 let size = 0;
@@ -110,7 +118,7 @@ function runPage(job) {
         server.once('error', fail);
         server.listen(0, '127.0.0.1', () => {
             const url = 'http://127.0.0.1:' + server.address().port + '/' + job.query;
-            const env = { ...process.env, ...job.env, WASM_TIER_TRACE: '1' };
+            const env = { ...process.env, ...(job.fixture.env || {}), ...job.env, WASM_TIER_TRACE: '1' };
             if (job.unsetTier) delete env.WASM_TIER;
             for (const flag of ['WASM_HOT_CALL', 'WASM_HOT_BACKEDGE']) {
                 if (!(flag in job.env)) delete env[flag];

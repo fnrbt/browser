@@ -14,8 +14,10 @@
 // ARE the imports, exported imports (re-export), indexed non-commutative
 // arguments, and a defined body after the imports with a reachable loop.
 // JS callbacks reenter the same and a sibling instance, grow exported memory
-// while the outer call is live, throw one object identity, and spend the
-// shared depth/work/fuel chain.
+// while the outer call is live, throw one object identity, and run deep and
+// long chains through the imports (a page entry has no execution budget and
+// as many nested calls as the stack holds; the bounded harness budgets are
+// covered by wasm/Program.fs).
 (function () {
     'use strict';
     var label = 'initialize';
@@ -92,17 +94,12 @@
             if (mode === 'throw' && a === 123456) throw thrown;
             if (mode === 'depth') return exp.rec(a);
             if (mode === 'fuel') {
-                // A fresh root permits spin(99999). Inside this inherited chain
-                // it must trap; the near-empty remainder must trap spin(1000).
-                sharedFuel = refused(function () { other.spin(100000); }) !== null &&
-                    refused(function () { other.spin(1000); }) !== null;
+                // Long loops inside the import chain run to completion.
+                sharedFuel = other.spin(1000000) === 0 && other.spin(1000) === 0;
                 return 5;
             }
             if (mode === 'work') {
-                // tree(13) needs more work than a root budget; after it drains
-                // the shared counter, tree(8) (511 units at a fresh root) traps.
-                sharedWork = refused(function () { other.tree(13); }) !== null &&
-                    refused(function () { other.tree(8); }) !== null;
+                sharedWork = other.tree(13) === 8192 && other.tree(8) === 256;
                 return 5;
             }
             return a * 10 - b;
@@ -149,25 +146,22 @@
         mode = '';
         check('recovery after thrown import', exp.t(4) === 40 && exp.read() === 99);
 
-        // Shared chain counters. Each callback spends a sibling instance's
-        // budget; a following cheap call in the same chain must therefore trap,
-        // and a fresh root call must succeed.
+        // Chains through the imports: 100 JS/Wasm reentries, long loops and a
+        // large call tree inside a callback all complete.
         mode = 'depth';
-        var depthError = refused(function () { exp.rec(100); });
-        check('shared depth across instances', depthError instanceof WebAssembly.RuntimeError &&
-            String(depthError.message).toLowerCase().indexOf('depth') >= 0);
+        check('deep reentry through the import', exp.rec(100) === 0);
         mode = 'depth';
         check('fresh depth after the chain', exp.rec(10) === 0);
         mode = '';
         mode = 'fuel';
-        refused(function () { exp.drain(1); }); // the outer call may trap at its epilogue
+        check('long loops inside the chain', exp.drain(1) === 7);
         mode = '';
-        check('shared fuel across instances', sharedFuel === true);
+        check('long loops inside the chain ran', sharedFuel === true);
         check('fresh fuel after the chain', exp.spin(1) === 0);
         mode = 'work';
-        refused(function () { exp.drain(1); });
+        check('call tree inside the chain', exp.drain(1) === 7);
         mode = '';
-        check('shared work across instances', sharedWork === true);
+        check('call tree inside the chain ran', sharedWork === true);
         check('fresh work after the chain', exp.tree(8) === 256);
 
         // Typed boundary failures remain LinkError on both tiers, independent

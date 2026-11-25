@@ -1597,8 +1597,9 @@ module private ColdWasmCheck =
     module A = WasmEngine.Ast
 
     let run () =
-        // Above ordinary function admission. The export calls another defined
-        // function which calls the JS import: both adapter relocations execute.
+        // 65 functions (once past the page admission limit, now an ordinary
+        // page module). The export calls another defined function which calls
+        // the JS import: both adapter relocations execute.
         let bytes =
             { A.emptyModule with
                 Types = [{ Params = []; Results = [A.I32] }]
@@ -1617,7 +1618,7 @@ module private ColdWasmCheck =
                 use _bad = WasmEngine.Compile.installSupervisedColdModule path (String('0',64))
                 failwith "Cold Wasm accepted a mismatched artifact digest"
             with :? InvalidOperationException as ex when ex.Message = "Cold Wasm artifact digest mismatch" -> ()
-            let page = """<!doctype html><script>
+            let page = """<!doctype html><title>pending</title><script>
             var bytes=new Uint8Array([SOURCE]);
             function run(){try{
               var m=new WebAssembly.Module(bytes);
@@ -1626,7 +1627,9 @@ module private ColdWasmCheck =
             var first=run(), second=run(); bytes[bytes.length-2]=0;
             document.title=[first,second,run()].join(':');
             </script>""".Replace("SOURCE", String.Join<byte>(",", bytes))
-            for supervised, expected in [false, "rejected:rejected:rejected"; true, "42:42:rejected"] do
+            // The third run's byte change (call 1 -> call 0) still validates: a
+            // mismatched source falls back to an ordinary compile, as a page's does.
+            for supervised, expected in [false, "42:42:42"; true, "42:42:42"] do
                 use session =
                     App.EngineDocumentSession.Session.StartAsync("https://example.invalid/checked", page, 320., 200., 1.,
                         longWasmTest = supervised, ?coldWasm = (if supervised then Some image.Descriptor else None))
@@ -1657,10 +1660,8 @@ let runWasmWorkerBudgetTests () =
     function result(fn,n) {
         try {return fn(n);}
         catch(e) {
-            if (e instanceof WebAssembly.RuntimeError) {
-                if(e.message==='WebAssembly execution budget exhausted')return 'budget';
-                if(e.message==='WebAssembly call depth exceeded')return 'depth';
-            }
+            if (e instanceof WebAssembly.RuntimeError && e.message==='WebAssembly execution budget exhausted')return 'budget';
+            if (e instanceof RangeError && e.message==='Maximum call stack size exceeded')return 'depth';
             return 'unexpected '+e;
         }
     }
@@ -1697,20 +1698,21 @@ let runWasmWorkerBudgetTests () =
         use controlled = start true
         checkTitle ordinary "ready"
         checkTitle controlled "ready"
-        exercise ordinary "[result(count,99999),result(count,100000),result(count,2)].join(',')" "42,budget,42"
+        // A page entry has no execution budget; the supervised one keeps it.
+        exercise ordinary "[result(count,99999),result(count,100000),result(count,2)].join(',')" "42,42,42"
         exercise controlled "[result(count,37500000),result(relay,37500000),result(count,1)].join(',')" "42,budget,budget"
         exercise controlled "[result(tree,16),result(tree,32),result(tree,23)].join(',')" "65536,depth,budget"
         exercise controlled "String(result(count,100001))" "42"
         // An import that never returns cannot reach any Wasm fuel check.
         let hung = controlled.NavigateJavascriptAsync("javascript:hang(1)")
-        exercise ordinary "String(result(count,100001))" "budget"
+        exercise ordinary "String(result(count,10000001))" "42"
         try wait hung; failwith "Non-returning import escaped its operation deadline"
         with :? OperationCanceledException -> ()
         match await controlled.Completion with
         | Ok () -> failwith "Expected deadline to terminate document process"
         | Error _ -> ()
         exercise ordinary "String(result(count,1))" "42"
-        printfn "PASS Wasm worker budgets: ordinary, supervised fuel/work/depth, reentry, fresh operation, watchdog isolation"
+        printfn "PASS Wasm worker budgets: ordinary (unbounded), supervised fuel/work/depth, reentry, fresh operation, watchdog isolation"
         true
     with ex ->
         eprintfn "FAIL Wasm worker budgets: %O" ex
