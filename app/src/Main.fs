@@ -423,6 +423,9 @@ let main argv =
     let argv = argv |> Array.filter (fun value -> value <> "--engine=vm")
     let longWasmFlag = "--vm-long-wasm-test"
     let longWasmTest = Array.contains longWasmFlag argv
+    // --vm-inproc-wasm: the same preparation, compiled in this process (a development measurement).
+    let inProcessCold = Array.contains "--vm-inproc-wasm" argv
+    let argv = argv |> Array.map (fun value -> if value = "--vm-inproc-wasm" then "--vm-cold-wasm" else value)
     let coldFlag = "--vm-cold-wasm"
     let coldRequested = Array.contains coldFlag argv
     let browseIndex = if coldRequested then 3 else 1
@@ -431,9 +434,12 @@ let main argv =
         argv.[browseIndex] <> "--browse" || Array.contains "--control" argv ||
         (argv |> Array.filter ((=) longWasmFlag)).Length <> 1 ||
         (coldRequested && (argv.[1] <> coldFlag || (argv |> Array.filter ((=) coldFlag)).Length <> 1))) then
-        eprintfn "Usage: browser --engine=vm --vm-long-wasm-test [--vm-cold-wasm FILE] --browse URL"
+        eprintfn "Usage: browser --engine=vm --vm-long-wasm-test [--vm-cold-wasm FILE | --vm-inproc-wasm FILE] --browse URL"
         exit 2
-    let prepared = if coldRequested then Some (App.EngineProcessSupervisor.ColdWasm.prepare argv.[2]) else None
+    let prepared =
+        if not coldRequested then None
+        elif inProcessCold then Some (App.EngineProcessSupervisor.ColdWasm.prepareInProcess argv.[2])
+        else Some (App.EngineProcessSupervisor.ColdWasm.prepare argv.[2])
     use _releasePrepared = prepared |> Option.map (fun p -> p :> System.IDisposable) |> Option.toObj
     let argv = if longWasmTest then argv.[browseIndex..] else argv
     // A browser run keeps a document worker started ahead of navigation; tests and tools do not.

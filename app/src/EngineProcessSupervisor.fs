@@ -135,9 +135,8 @@ module ColdWasm =
         member _.Descriptor = path, digest
         interface IDisposable with member _.Dispose() = directory.Delete(true)
 
-    let compile (sourcePath: string) (outputPath: string) =
-        let reply = Console.Out
-        Console.SetOut(Console.Error)
+    /// Compile the module at `sourcePath` into a new file; returns the hex SHA-256 of what was written.
+    let private writeUnits (sourcePath: string) (outputPath: string) =
         use input = File.OpenRead(sourcePath)
         if input.Length > int64 WasmEngine.Validation.MaxModuleBytes then invalidOp "Oversized Wasm source"
         let source = Array.zeroCreate<byte> (int input.Length)
@@ -148,7 +147,50 @@ module ColdWasm =
         use stream = new Security.Cryptography.CryptoStream(file, sha, Security.Cryptography.CryptoStreamMode.Write)
         WasmEngine.Compile.writeColdModule source stream
         stream.FlushFinalBlock()
-        reply.WriteLine(Convert.ToHexString(sha.Hash))
+        Convert.ToHexString(sha.Hash)
+
+    let compile (sourcePath: string) (outputPath: string) =
+        let reply = Console.Out
+        Console.SetOut(Console.Error)
+        reply.WriteLine(writeUnits sourcePath outputPath)
+
+    let private preparedLine path =
+        eprintfn "[engine-vm] prepared checked Wasm artifact tier=%s bytes=%d"
+            (match Environment.GetEnvironmentVariable "WASM_TIER" with
+             | "baseline" -> "baseline"
+             | _ -> "cps")
+            (FileInfo(path).Length)
+
+    /// Development measurement (`--vm-inproc-wasm`): the compile `prepare` runs in
+    /// its bounded job, here in this process with this process's own runtime settings
+    /// (the browser's runtimeconfig, no environment from a parent), as a browser
+    /// that compiled the module itself would. WASM_INPROC_REPEAT=n compiles it n
+    /// times in a row (a warm compile after the first).
+    let prepareInProcess (sourcePath: string) =
+        let dir = Directory.CreateTempSubdirectory("browser-checked-wasm-")
+        try
+            let path = Path.Combine(dir.FullName, "units")
+            let repeat =
+                match Int32.TryParse(Environment.GetEnvironmentVariable "WASM_INPROC_REPEAT") with
+                | true, n when n >= 1 -> n
+                | _ -> 1
+            eprintfn "[engine-vm] preparing checked Wasm in this process (server_gc=%b repeat=%d)" Runtime.GCSettings.IsServerGC repeat
+            let mutable digest = null
+            for i = 1 to repeat do
+                if File.Exists path then File.Delete path
+                let mutable failure = null
+                // A compile thread has the stack of a JIT execution thread, as the compile workers do.
+                let thread = Thread((fun () ->
+                    try digest <- writeUnits sourcePath path
+                    with ex -> failure <- Runtime.ExceptionServices.ExceptionDispatchInfo.Capture ex), 256 * 1024 * 1024)
+                thread.Start()
+                thread.Join()
+                if not (isNull failure) then failure.Throw()
+            preparedLine path
+            new Prepared(dir, path, digest)
+        with _ ->
+            dir.Delete(true)
+            reraise()
 
     let prepare (sourcePath: string) =
         // Same Linux user cgroup facility as tools/heavy.sh. RuntimeMaxSec
@@ -179,11 +221,7 @@ module ColdWasm =
                 let digest = child.StandardOutput.ReadLine()
                 if isNull digest || digest.Length <> 64 || not (Seq.forall Uri.IsHexDigit digest) ||
                    child.StandardOutput.Read() <> -1 then invalidOp "Invalid cold Wasm compiler reply"
-                eprintfn "[engine-vm] prepared checked Wasm artifact tier=%s bytes=%d"
-                    (match Environment.GetEnvironmentVariable "WASM_TIER" with
-                     | "baseline" -> "baseline"
-                     | _ -> "cps")
-                    (FileInfo(path).Length)
+                preparedLine path
                 new Prepared(dir, path, digest)
             finally terminate child
         with _ ->

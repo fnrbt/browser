@@ -6,11 +6,16 @@
 // artifact to be tier-tagged baseline, requires the consumer to link those prepared units (not a
 // fresh in-process compile), and fails on any selected=cps line. Typed runs time cold compilation
 // plus the first package decode (including prepared linking, excluding browser startup and input fetch).
+// In-process compile: append --typed-vm --in-process. The browser process compiles the module itself
+// (--vm-inproc-wasm) with its own runtime settings instead of the bounded child; set WASM_COMPILE_PROFILE=1
+// for the compile's CPU/GC pause/memory lines and WASM_INPROC_REPEAT=2 for a warm second compile. The gate
+// samples the browser process's RSS (peak, and 5 s after the page passed).
 // The browser loads the unmodified package. The server only serves inputs and hashes posted pixels.
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { access, mkdtemp, readFile, rm } from 'node:fs/promises';
+import { readFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { createInterface } from 'node:readline';
@@ -18,7 +23,7 @@ import { dirname, join, resolve } from 'node:path';
 
 const flags = process.argv.slice(4);
 for (const flag of flags) {
-    if (!['--typed-vm', '--baseline-only', '--chrome-reference'].includes(flag))
+    if (!['--typed-vm', '--baseline-only', '--chrome-reference', '--in-process'].includes(flag))
         throw Error('Unknown option ' + flag);
 }
 if (new Set(flags).size !== flags.length) throw Error('Duplicate option');
@@ -27,6 +32,8 @@ const baselineOnly = flags.includes('--baseline-only');
 const typed = flags.includes('--typed-vm') || baselineOnly;
 if (reference && typed) throw Error('--chrome-reference cannot be combined with a typed mode');
 if (baselineOnly && !flags.includes('--typed-vm')) throw Error('--baseline-only requires --typed-vm');
+const inProcess = flags.includes('--in-process');
+if (inProcess && !flags.includes('--typed-vm')) throw Error('--in-process requires --typed-vm');
 if (process.argv.length !== 4 + flags.length) throw Error('Unexpected trailing arguments');
 const app = resolve(process.argv[2]), pkg = resolve(process.argv[3]);
 if (typed) await access(join(dirname(app),'js-runtime-blv4.fsharp+javascript.snap'));
@@ -109,15 +116,24 @@ try {
     const env = baselineOnly ? { ...process.env, WASM_TIER: 'baseline', WASM_TIER_TRACE: '1' } : process.env;
     const child = reference
         ? spawn(app,['--headless','--disable-gpu','--no-first-run','--user-data-dir='+out,'--dump-dom','--virtual-time-budget=15000',url],{stdio:'inherit'})
-        : spawn('dotnet',[app,...(typed ? ['--engine=vm','--vm-long-wasm-test','--vm-cold-wasm',join(pkg,'codec/dec/avif_dec.wasm')] : []),'--browse',url,'--out',out,'--wait',typed ? '35000' : '5000'],{stdio:typed ? ['inherit','inherit','pipe'] : 'inherit',env});
+        : spawn('dotnet',[app,...(typed ? ['--engine=vm','--vm-long-wasm-test',inProcess ? '--vm-inproc-wasm' : '--vm-cold-wasm',join(pkg,'codec/dec/avif_dec.wasm')] : []),'--browse',url,'--out',out,'--wait',typed ? '35000' : '5000'],{stdio:typed ? ['inherit','inherit','pipe'] : 'inherit',env});
+    const coldLines = [];
     let supervised = false, prepared = false, coldProducer = null, preparedLine = null, consumerLine = null;
     let selectedBaseline = 0, selectedCps = 0, preparedConsumer = false, preparedSource = false, unsupported = null;
+    let peakRss = 0, settledRss = 0, passedAt = 0;
+    const rssMb = () => { try { return Number(readFileSync('/proc/'+child.pid+'/statm','utf8').split(' ')[1]) * 4 / 1024; } catch { return 0; } };
+    const sampler = inProcess ? setInterval(() => {
+        const rss = rssMb();
+        peakRss = Math.max(peakRss, rss);
+        if (!passedAt && matched) passedAt = Date.now();
+        if (passedAt && !settledRss && Date.now() - passedAt >= 5000) settledRss = rss;
+    }, 50) : null;
     if (typed) {
         createInterface({input:child.stderr}).on('line', line => {
             console.error(line);
             if (line.startsWith('[engine-vm] supervised Wasm test budget active')) supervised = true;
             if (line.startsWith('[engine-vm] prepared checked Wasm artifact')) { prepared = true; preparedLine = line; }
-            if (line.startsWith('[wasm-cold] ')) coldProducer = line;
+            if (line.startsWith('[wasm-cold] ')) { coldLines.push(line); coldProducer ??= line; }
             if (line.startsWith('[engine-vm] consuming prepared Wasm artifact')) { consumerLine = line; preparedConsumer = true; }
             if (line.startsWith('[wasm-tier] selected=baseline')) {
                 selectedBaseline++;
@@ -128,6 +144,7 @@ try {
         });
     }
     const code=await new Promise((ok,fail)=>{child.once('error',fail);child.once('close',ok);});
+    if (sampler) clearInterval(sampler);
     assert.equal(code,0,'Browser process failed');
     if (typed) {
         assert.ok(prepared,'Host did not prepare checked Wasm before document execution');
@@ -155,7 +172,10 @@ try {
         assert.ok(timing && Number.isFinite(timing.decode_ms), 'Page did not report first package decode timing');
         const coldMs = Number(cold[1]);
         console.log(`AVIF latency: cold_compile_ms=${coldMs} first_package_decode_ms=${timing.decode_ms} combined_ms=${(coldMs + timing.decode_ms).toFixed(1)}`);
+        if (inProcess && coldLines.length > 1)
+            console.log('AVIF in-process repeat compiles: ' + coldLines.slice(1).map(l => /elapsed_ms=([\d.]+)/.exec(l)[1]).join(' '));
+        if (inProcess) console.log(`AVIF in-process memory: browser_peak_rss_mb=${peakRss.toFixed(0)} browser_rss_5s_after_pass_mb=${settledRss.toFixed(0)}`);
     }
     console.log(baselineOnly ? 'PASS baseline-only typed VM browser AVIF decode'
-        : reference ? 'PASS Chrome reference AVIF decode' : typed ? 'PASS typed VM browser AVIF decode' : 'PASS browser AVIF decode');
+        : reference ? 'PASS Chrome reference AVIF decode' : inProcess ? 'PASS typed VM browser AVIF decode (in-process compile)' : typed ? 'PASS typed VM browser AVIF decode' : 'PASS browser AVIF decode');
 } finally { server.closeAllConnections();server.close();await rm(out,{recursive:true,force:true}); }
