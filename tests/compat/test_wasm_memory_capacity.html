@@ -30,8 +30,12 @@
         var page = 65536, max = 65536;
         check(!WebAssembly.validate(bytes(1, max + 1, true)), 'wasm32 declared maximum');
         check(WebAssembly.validate(bytes(385, max, true)), 'validation does not allocate');
-        throws(WebAssembly.CompileError, function () { instance(385, max); }, 'initial exported limit');
-        throws(WebAssembly.CompileError, function () { new WebAssembly.Module(bytes(5, max, false)); }, 'private limit');
+        // Memory size is not a compile-time limit: an exported memory is a JS
+        // ArrayBuffer of the realm's heap budget (two 384-page backings), and
+        // over that budget instantiation is a RangeError that reserves nothing.
+        check(new WebAssembly.Module(bytes(385, max, true)) instanceof WebAssembly.Module, 'large initial exported memory compiles');
+        check(new WebAssembly.Module(bytes(5, max, false)) instanceof WebAssembly.Module, 'private memory compiles');
+        throws(RangeError, function () { instance(800, max); }, 'exported memory over the heap budget');
         var m = instance(256, max), tail = new Uint8Array(m.buffer, page * 256 - 1, 1);
         tail[0] = 253;
         check(m.grow(52) === 256 && tail.byteLength === 0, 'decoder first grow detaches');
@@ -48,7 +52,7 @@
         var other = instance(320, max), original = other.buffer;
         throws(RangeError, function () { other.grow(0); }, 'realm counts old and staged even for grow zero');
         check(other.buffer === original && original.byteLength === 320 * page, 'staging failure leaves buffer live');
-        throws(WebAssembly.LinkError, function () { instance(65, max); }, 'realm counts both live instances');
+        throws(RangeError, function () { instance(65, max); }, 'realm counts both live instances');
         throws(WebAssembly.RuntimeError, function () { instance(1, max, true); }, 'data failure');
         check(instance(64, max).buffer.byteLength === 64 * page, 'failed operations release reservations');
         result = 'WASM CAPACITY PASS';

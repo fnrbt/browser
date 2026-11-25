@@ -18,6 +18,17 @@
         return floatScratch;
     }
     var TypeErrorObject = TypeError, RangeErrorObject = RangeError;
+    // Asynchronous compilation resolves on a task of this page: a timer task
+    // polls the compile thread, waiting a few milliseconds each time, so other
+    // tasks run in between.
+    // The timer global is looked up when used: the browser installs its
+    // timers after this facade in some documents.
+    var schedule = function (task) {
+        if (typeof setTimeout === 'function') setTimeout(task, 0);
+        else NativePromise.resolve().then(task);
+    };
+    var PromiseResolve = function (value) { return NativePromise.resolve(value); };
+    var then = NativePromise.prototype.then;
     var lengthEntry = create(null);
     lengthEntry.get = Object.getOwnPropertyDescriptor(bufferPrototype, 'byteLength').get;
     lengthEntry.configurable = false;
@@ -46,10 +57,18 @@
         return result;
     }
 
+    function lastError() {
+        var size = command(18, -1, 0), text = '';
+        for (var i = 0; i < size; i++) text += fromCharCode(command(18, i, 0));
+        return text;
+    }
+    // Synchronous, as the spec says. Chrome refuses more than 4 KB on its main
+    // thread; Firefox and Safari do not, and neither does this engine.
     function Module(source) {
         if (!(this instanceof Module)) throw new TypeError('WebAssembly.Module requires new');
         var handle = sourceCommand(1, source);
-        if (handle <= 0) throw new CompileError(handle < 0 ? 'WebAssembly module limit exceeded' : 'Invalid or unsupported WebAssembly module');
+        if (handle < 0) throw new RangeErrorObject(lastError());
+        if (handle === 0) throw new CompileError(lastError());
         apply(set, modules, [this, handle]);
     }
     function moduleHandle(module) {
@@ -64,12 +83,15 @@
         }
         return name + chunk;
     }
+    // Fields of entry i are read after selecting it (command 19).
     function exportEntries(handle, add) {
         var count = command(3, handle, 0);
         for (var i = 0; i < count; i++) {
-            var base = i * 65536;
-            var size = command(4, handle, base + 1);
-            add(fieldString(4, handle, base + 2, size), command(4, handle, base));
+            command(19, i, 0);
+            var size = command(4, handle, 1);
+            var name = fieldString(4, handle, 2, size);
+            command(19, i, 0);
+            add(name, command(4, handle, 0));
         }
     }
     Module.exports = function (module) {
@@ -81,8 +103,10 @@
     };
     function importEntries(id, count, add) {
         for (var i = 0; i < count; i++) {
-            var base = i * 65536, m = command(14,id,base), n = command(14,id,base+1);
-            add(i, fieldString(14,id,base+3,m), fieldString(14,id,base+3+m,n), command(14,id,base+2));
+            command(19, i, 0);
+            var m = command(14,id,0), n = command(14,id,1);
+            var group = fieldString(14,id,3,m), name = fieldString(14,id,3+m,n), signature = command(14,id,2);
+            add(i, group, name, signature);
         }
     }
     Module.imports = function (module) {
@@ -220,7 +244,7 @@
         var i64Mask = signature & (1 << 23) ? command(12, handle, ~index) : 0;
         var scratch = f64Mask ? floatView() : undefined;
         return function () {
-            var encoded = fromCharCode(handle, index);
+            var encoded = fromCharCode(handle, index & 65535, index >>> 16);
             for (var i = 0; i < arity; i++) {
                 if ((i64Mask & (1 << i)) !== 0) {
                     var bits = asUint(64, arguments[i]);
@@ -255,7 +279,8 @@
             if (low === -8) throw new RuntimeError('WebAssembly indirect call to null');
             if (low === -9) throw new RuntimeError('WebAssembly indirect call signature mismatch');
             if (low === -10) throw new RuntimeError('WebAssembly invalid conversion to integer');
-            if (low === -11) throw new RuntimeError('WebAssembly call depth exceeded');
+            // Engines report a Wasm stack overflow as a RangeError.
+            if (low === -11) throw new RangeErrorObject('Maximum call stack size exceeded');
             if (low < 0) throw new RuntimeError('WebAssembly export failed');
             if ((signature & 3) === 1) return (command(6, 1, 0) << 16) | low;
             if ((signature & 3) === 3)
@@ -273,7 +298,7 @@
             packet = linkImports(id, imports, count, functions);
         }
         var size = command(7, id, 0), buffer, memory, state;
-        if (size < -1) throw new LinkError('Could not create native WebAssembly instance');
+        if (size < -1) throw new RangeErrorObject('WebAssembly.Instance(): Out of memory: Cannot allocate Wasm memory for new instance');
         try {
             if (size >= 0) {
                 state = [realm, 0, 3, null, null];
@@ -287,6 +312,7 @@
         }
         if (handle === -2) throw new RuntimeError('WebAssembly data segment outside linear memory');
         if (handle === -7) throw new RuntimeError('WebAssembly element segment outside table');
+        if (handle === -3) throw new RangeErrorObject('WebAssembly.Instance(): Out of memory: Cannot allocate Wasm memory for new instance');
         if (handle <= 0) throw new LinkError('Could not create native WebAssembly instance');
         if (size >= 0) {
             state[1] = handle;
@@ -326,25 +352,76 @@
         return apply(get, instances, [this]);
     }, configurable: true});
 
+    // The bytes are copied now; validation and compilation run on the compile
+    // thread, and the promise settles in a later task of this page.
     function compile(source) {
         return new NativePromise(function (resolve, reject) {
-            try { resolve(new Module(source)); } catch (error) { reject(error); }
+            var ticket;
+            try { ticket = sourceCommand(16, source); } catch (error) { reject(error); return; }
+            if (ticket < 0) { reject(new RangeErrorObject(lastError())); return; }
+            function poll() {
+                var handle;
+                try { handle = command(17, ticket, 4); } catch (error) { reject(error); return; }
+                if (handle === 0) { schedule(poll, 0); return; }
+                if (handle > 0) {
+                    var module = create(Module.prototype);
+                    apply(set, modules, [module, handle]);
+                    resolve(module);
+                } else if (handle === -3) reject(new CompileError(lastError()));
+                else reject(new RangeErrorObject(lastError()));
+            }
+            schedule(poll, 0);
         });
     }
+    function checkImports(imports) {
+        if (imports !== undefined && (imports === null || (typeof imports !== 'object' && typeof imports !== 'function')))
+            throw new TypeErrorObject('Expected an imports object');
+    }
     function instantiate(source, imports) {
-        return new NativePromise(function (resolve, reject) {
-            try {
-                if (apply(has, modules, [source])) resolve(new Instance(source, imports));
-                else {
-                    var module = new Module(source);
-                    resolve({module: module, instance: new Instance(module, imports)});
-                }
-            } catch (error) { reject(error); }
-        });
+        if (apply(has, modules, [source])) {
+            return new NativePromise(function (resolve, reject) {
+                try { checkImports(imports); } catch (error) { reject(error); return; }
+                // Instantiation runs in a task of its own, after this one.
+                schedule(function () {
+                    try { resolve(new Instance(source, imports)); } catch (error) { reject(error); }
+                }, 0);
+            });
+        }
+        try { checkImports(imports); } catch (error) { return NativePromise.reject(error); }
+        return apply(then, compile(source), [function (module) {
+            return {module: module, instance: new Instance(module, imports)};
+        }]);
+    }
+    // compileStreaming and instantiateStreaming take a Response or a promise
+    // of one: it must be ok and served as application/wasm. The body is read
+    // whole, then compiled as compile does.
+    function responseBytes(source) {
+        return apply(then, PromiseResolve(source), [function (response) {
+            // The runtime's Response objects need not share one constructor
+            // with the global: accept what has a Response's surface.
+            if (response === null || typeof response !== 'object' || typeof response.arrayBuffer !== 'function' ||
+                response.headers === null || typeof response.headers !== 'object' || typeof response.headers.get !== 'function')
+                throw new TypeErrorObject('WebAssembly: Argument 0 must be a Response or a Promise<Response>');
+            var type = response.headers.get('Content-Type');
+            var essence = type === null ? '' : ('' + type).split(';')[0].trim().toLowerCase();
+            if (essence !== 'application/wasm')
+                throw new TypeErrorObject("WebAssembly: Response has unsupported MIME type '" + type + "' expected 'application/wasm'");
+            if (!response.ok) throw new TypeErrorObject('WebAssembly: HTTP status of ' + response.status + ' is not ok');
+            return response.arrayBuffer();
+        }]);
+    }
+    function compileStreaming(source) {
+        return apply(then, responseBytes(source), [compile]);
+    }
+    function instantiateStreaming(source, imports) {
+        try { checkImports(imports); } catch (error) { return NativePromise.reject(error); }
+        return apply(then, compileStreaming(source), [function (module) {
+            return {module: module, instance: new Instance(module, imports)};
+        }]);
     }
     function validate(source) {
         return sourceCommand(0, source) === 1;
     }
     globalThis.WebAssembly = {Module: Module, Instance: Instance, Memory: Memory, Table: Table, compile: compile, instantiate: instantiate,
-        validate: validate, CompileError: CompileError, LinkError: LinkError, RuntimeError: RuntimeError};
+        compileStreaming: compileStreaming, instantiateStreaming: instantiateStreaming, validate: validate, CompileError: CompileError, LinkError: LinkError, RuntimeError: RuntimeError};
 })

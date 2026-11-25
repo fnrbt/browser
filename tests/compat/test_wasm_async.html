@@ -1,0 +1,138 @@
+<!doctype html>
+<meta charset="utf-8"><title>WASM ASYNC pending</title>
+<output id="result">WASM ASYNC pending</output>
+<script>
+// Asynchronous WebAssembly compilation: compile, instantiate, compileStreaming
+// and instantiateStreaming settle in later tasks, timers keep running while a
+// large module compiles off the page's thread, and failures reject with the
+// error kinds of the JS API (CompileError naming the limit, TypeError for a
+// wrong source or MIME type). Expected in Chrome, Firefox and Safari as well.
+(function () {
+    // tools/wasm-tier-page-gate.mjs serves this page with ?tier= and reads the POST.
+    var tier = (location.search.match(/[?&]tier=([^&]*)/) || [])[1] || 'default';
+    function report(message) {
+        document.title = message;
+        document.getElementById('result').textContent = message;
+        console.log(message);
+        try { fetch('/result', {method: 'POST', body: message}); } catch (_) {}
+    }
+    function leb(n) {
+        var out = [];
+        do {
+            var b = n & 127;
+            n = Math.floor(n / 128);
+            out.push(n > 0 ? b | 128 : b);
+        } while (n > 0);
+        return out;
+    }
+    function section(id, payload) { return [id].concat(leb(payload.length), payload); }
+    function moduleBytes(types, functions, exports, bodies) {
+        var code = leb(bodies.length);
+        for (var i = 0; i < bodies.length; i++) code = code.concat(leb(bodies[i].length), bodies[i]);
+        var exportPayload = leb(exports.length);
+        for (var e = 0; e < exports.length; e++)
+            exportPayload = exportPayload.concat(leb(exports[e].name.length),
+                Array.from(exports[e].name, function (ch) { return ch.charCodeAt(0); }), [0], leb(exports[e].index));
+        return new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0].concat(
+            section(1, types), section(3, leb(functions.length).concat(functions)),
+            section(7, exportPayload), section(10, code)));
+    }
+    // add(a, b) = a + b
+    var add = moduleBytes([1, 0x60, 2, 0x7f, 0x7f, 1, 0x7f], [0], [{name: 'add', index: 0}],
+        [[0, 0x20, 0, 0x20, 1, 0x6a, 0x0b]]);
+    // A large module: 3,000 functions, each f_i(x) = f_{i+1}(x + 1), the last returns x.
+    var count = 3000, functions = [], bodies = [];
+    for (var i = 0; i < count; i++) {
+        functions.push(0);
+        bodies.push(i === count - 1 ? [0, 0x20, 0, 0x0b]
+            : [0, 0x20, 0, 0x41, 1, 0x6a, 0x10].concat(leb(i + 1), [0x0b]));
+    }
+    var large = moduleBytes([1, 0x60, 1, 0x7f, 1, 0x7f], functions, [{name: 'run', index: 0}], bodies);
+    // A type with two results: this engine has no multi-value.
+    var twoResults = new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0, 1, 6, 1, 0x60, 0, 2, 0x7f, 0x7f]);
+
+    try {
+    var failures = [];
+    function check(name, ok) { if (!ok) failures.push(name); }
+    var ticks = 0;
+    function tick() { ticks++; if (ticks < 100000 && !done) setTimeout(tick, 0); }
+    var done = false;
+
+    var steps = [];
+    var settled = false;
+    var compiling = WebAssembly.compile(add);
+    compiling.then(function () { settled = true; });
+    check('compile returns a promise', compiling instanceof Promise);
+    check('compile does not settle synchronously', !settled);
+    steps.push(compiling.then(function (module) {
+        check('compile resolves a Module', module instanceof WebAssembly.Module);
+        check('a compiled module has its exports', WebAssembly.Module.exports(module)[0].name === 'add');
+        var instance = new WebAssembly.Instance(module);
+        check('compiled module runs', instance.exports.add(19, 23) === 42);
+        return WebAssembly.instantiate(module).then(function (instance) {
+            check('instantiate(module) resolves an Instance', instance instanceof WebAssembly.Instance &&
+                instance.exports.add(2, 3) === 5);
+        });
+    }));
+    steps.push(WebAssembly.instantiate(add.buffer).then(function (result) {
+        check('instantiate(bytes) resolves {module, instance}', result.module instanceof WebAssembly.Module &&
+            result.instance.exports.add(40, 2) === 42);
+    }));
+    steps.push(WebAssembly.compile(twoResults).then(function () {
+        check('a multi-value module is refused', false);
+    }, function (error) {
+        check('compile of an unsupported module rejects with CompileError',
+            error instanceof WebAssembly.CompileError && error.message.indexOf('multi-value') >= 0);
+    }));
+    steps.push(WebAssembly.compile(new Uint8Array([0, 97, 115, 109, 2, 0, 0, 0])).then(function () {
+        check('a malformed module is refused', false);
+    }, function (error) {
+        check('compile of a malformed module rejects with CompileError', error instanceof WebAssembly.CompileError);
+    }));
+    steps.push(WebAssembly.compile(42).then(function () {
+        check('a number is not a BufferSource', false);
+    }, function (error) {
+        check('compile of a non-BufferSource rejects with TypeError', error instanceof TypeError);
+    }));
+    steps.push(WebAssembly.instantiate(add, 7).then(function () {
+        check('imports must be an object', false);
+    }, function (error) {
+        check('instantiate with a non-object imports rejects with TypeError', error instanceof TypeError);
+    }));
+    // The large module compiles off this thread: timers run meanwhile.
+    var ticksAtStart = ticks;
+    setTimeout(tick, 0);
+    steps.push(WebAssembly.compile(large).then(function (module) {
+        var instance = new WebAssembly.Instance(module);
+        check('the 3,000-function module runs', instance.exports.run(5) === 5 + count - 1);
+        check('timers ran while the large module compiled (' + (ticks - ticksAtStart) + ')', ticks - ticksAtStart > 0);
+    }));
+    // The streaming forms read a fetched response: the page's own copy of add.wasm.
+    var served = function () { return fetch('/add.wasm'); };
+    if (typeof Response === 'function') {
+        var wasmResponse = function (bytes, type) {
+            return new Response(bytes, {headers: {'Content-Type': type}});
+        };
+        steps.push(WebAssembly.compileStreaming(served()).then(function (module) {
+            check('compileStreaming resolves a Module', new WebAssembly.Instance(module).exports.add(1, 2) === 3);
+        }));
+        steps.push(WebAssembly.instantiateStreaming(served()).then(function (result) {
+            check('instantiateStreaming resolves {module, instance}', result.instance.exports.add(20, 22) === 42);
+        }));
+        // A text body: the MIME type is checked before the body is read.
+        steps.push(WebAssembly.compileStreaming(wasmResponse('not wasm', 'text/plain')).then(function () {
+            check('a text/plain response is refused', false);
+        }, function (error) {
+            check('compileStreaming of a non-wasm MIME type rejects with TypeError', error instanceof TypeError);
+        }));
+    } else check('Response is available', false);
+    Promise.all(steps).then(function () {
+        done = true;
+        report(failures.length === 0 ? 'WASM ASYNC PASS ' + tier : 'WASM ASYNC FAIL: ' + failures.join('; '));
+    }, function (error) {
+        done = true;
+        report('WASM ASYNC FAIL: ' + error);
+    });
+    } catch (error) { report('WASM ASYNC FAIL: ' + error); }
+})();
+</script>

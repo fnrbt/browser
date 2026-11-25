@@ -1,7 +1,17 @@
 // Run under tools/heavy.sh: node tools/wasm-avif-page-gate.mjs <App.dll> <extracted @jsquash/avif package>
 // Positive control: append --chrome-reference and pass an isolated headless Chrome executable instead of App.dll.
-// Typed document process: append --typed-vm and pass App.dll with a matching engine snapshot. Allow 12 min for the bounded cold compile.
-// Baseline-only proof: append --typed-vm --baseline-only. Both the cold producer and the document
+// Ordinary page (the product path): append --typed-vm and pass App.dll with a matching engine snapshot. The
+// browser loads the page like any other: the package's glue fetches the decoder and the document process compiles
+// it in-process, off the page's thread (WebAssembly.instantiateStreaming), on the tier the browser chooses.
+// --tier=baseline|cps|tierup forces one (tierup: baseline first, hot functions and loops to CPS; WASM_HOT_CALL
+// and WASM_HOT_BACKEDGE from the environment, default 2000 and 20000). --runs=N repeats the browser N times
+// and prints medians. Reported: compile_ms (the document's [wasm-page] compile line), first_decode_ms (the
+// page's first decode() call: fetch of the binary, compile, instantiate and decode), second_decode_ms (a warm
+// decode of the same image) and combined_ms = first_decode_ms (time to the first decoded image).
+// Test harness only (append --harness to --typed-vm): the host prepares the module before the page runs, in a
+// bounded child process (or, with --in-process, in the browser process), and the page links those units.
+// Allow 12 min for the bounded cold compile.
+// Baseline-only proof: append --typed-vm --harness --baseline-only. Both the cold producer and the document
 // worker are forced to WASM_TIER=baseline with WASM_TIER_TRACE=1; the gate requires the prepared
 // artifact to be tier-tagged baseline, requires the consumer to link those prepared units (not a
 // fresh in-process compile), and fails on any selected=cps line. Typed runs time cold compilation
@@ -23,17 +33,27 @@ import { dirname, join, resolve } from 'node:path';
 
 const flags = process.argv.slice(4);
 for (const flag of flags) {
-    if (!['--typed-vm', '--baseline-only', '--chrome-reference', '--in-process'].includes(flag))
+    if (!['--typed-vm', '--baseline-only', '--chrome-reference', '--in-process', '--harness'].includes(flag)
+        && !/^--tier=(baseline|cps|tierup)$/.test(flag) && !/^--runs=\d+$/.test(flag))
         throw Error('Unknown option ' + flag);
 }
 if (new Set(flags).size !== flags.length) throw Error('Duplicate option');
 const reference = flags.includes('--chrome-reference');
 const baselineOnly = flags.includes('--baseline-only');
 const typed = flags.includes('--typed-vm') || baselineOnly;
+const harness = flags.includes('--harness');
 if (reference && typed) throw Error('--chrome-reference cannot be combined with a typed mode');
-if (baselineOnly && !flags.includes('--typed-vm')) throw Error('--baseline-only requires --typed-vm');
+if (baselineOnly && !harness) throw Error('--baseline-only requires --typed-vm --harness');
 const inProcess = flags.includes('--in-process');
-if (inProcess && !flags.includes('--typed-vm')) throw Error('--in-process requires --typed-vm');
+if (inProcess && !harness) throw Error('--in-process requires --typed-vm --harness');
+if (harness && !flags.includes('--typed-vm')) throw Error('--harness requires --typed-vm');
+const page = typed && !harness;
+const tierFlag = flags.find(f => f.startsWith('--tier='));
+const tier = tierFlag ? tierFlag.slice(7) : null;
+if (tier && !page) throw Error('--tier applies to the ordinary page (--typed-vm without --harness)');
+const runsFlag = flags.find(f => f.startsWith('--runs='));
+const runs = runsFlag ? Number(runsFlag.slice(7)) : 1;
+if (!(runs >= 1)) throw Error('--runs must be at least 1');
 if (process.argv.length !== 4 + flags.length) throw Error('Unexpected trailing arguments');
 const app = resolve(process.argv[2]), pkg = resolve(process.argv[3]);
 if (typed) await access(join(dirname(app),'js-runtime-blv4.fsharp+javascript.snap'));
@@ -67,6 +87,13 @@ const timing={};
     const image=await decode(input);
     timing.decode_ms=Date.now()-started;
     timing.width=image.width; timing.height=image.height; timing.rgba_bytes=image.data.byteLength;
+    // A warm decode, except in the harness: its supervised budget covers one.
+    if(${!harness}) {
+        started=Date.now();
+        const again=await decode(input);
+        timing.second_decode_ms=Date.now()-started;
+        if(again.data.byteLength!==image.data.byteLength) throw Error('Second decode differs');
+    }
     stage='verify geometry';
     if(image.width!==722||image.height!==1024||image.data.byteLength!==2957312) throw Error('Incorrect decoded image geometry');
     await fetch('/timing',{method:'POST',body:JSON.stringify(timing)});
@@ -109,17 +136,31 @@ const server=createServer(async(req,res)=>{
         } else res.writeHead(404).end();
     } catch(error) { console.error(error.message);res.writeHead(400).end(); }
 });
-const out=await mkdtemp(join(tmpdir(),'wasm-avif-page-'));
-try {
-    await new Promise((ok,fail)=>{server.once('error',fail);server.listen(0,'127.0.0.1',ok);});
-    const url='http://127.0.0.1:'+server.address().port+'/';
-    const env = baselineOnly ? { ...process.env, WASM_TIER: 'baseline', WASM_TIER_TRACE: '1' } : process.env;
+const median = values => { const s = [...values].sort((a, b) => a - b); const m = s.length >> 1; return s.length % 2 ? s[m] : (s[m - 1] + s[m]) / 2; };
+const pageEnv = () => {
+    const env = { ...process.env, WASM_PAGE_TRACE: process.env.WASM_PAGE_TRACE || '1' };
+    if (tier === 'baseline' || tier === 'tierup') env.WASM_TIER = 'baseline';
+    if (tier === 'cps') env.WASM_TIER = 'cps';
+    if (tier === 'tierup') {
+        env.WASM_HOT_CALL = process.env.WASM_HOT_CALL || '2000';
+        env.WASM_HOT_BACKEDGE = process.env.WASM_HOT_BACKEDGE || '20000';
+        env.WASM_TIER_TRACE = '1';
+    }
+    if (tier === 'baseline' || tier === 'cps') { delete env.WASM_HOT_CALL; delete env.WASM_HOT_BACKEDGE; }
+    if (!tier) { delete env.WASM_TIER; delete env.WASM_HOT_CALL; delete env.WASM_HOT_BACKEDGE; }
+    return env;
+};
+async function runOnce(out, url) {
+    matched = false; failure = undefined; timing = undefined;
+    const env = baselineOnly ? { ...process.env, WASM_TIER: 'baseline', WASM_TIER_TRACE: '1' } : page ? pageEnv() : process.env;
+    const harnessArgs = harness ? ['--vm-long-wasm-test', inProcess ? '--vm-inproc-wasm' : '--vm-cold-wasm', join(pkg,'codec/dec/avif_dec.wasm')] : [];
     const child = reference
         ? spawn(app,['--headless','--disable-gpu','--no-first-run','--user-data-dir='+out,'--dump-dom','--virtual-time-budget=15000',url],{stdio:'inherit'})
-        : spawn('dotnet',[app,...(typed ? ['--engine=vm','--vm-long-wasm-test',inProcess ? '--vm-inproc-wasm' : '--vm-cold-wasm',join(pkg,'codec/dec/avif_dec.wasm')] : []),'--browse',url,'--out',out,'--wait',typed ? '35000' : '5000'],{stdio:typed ? ['inherit','inherit','pipe'] : 'inherit',env});
-    const coldLines = [];
+        : spawn('dotnet',[app,...(typed ? ['--engine=vm', ...harnessArgs] : []),'--browse',url,'--out',out,'--wait',typed ? '35000' : '5000'],{stdio:typed ? ['inherit','inherit','pipe'] : 'inherit',env});
+    const coldLines = [], pageCompiles = [];
     let supervised = false, prepared = false, coldProducer = null, preparedLine = null, consumerLine = null;
     let selectedBaseline = 0, selectedCps = 0, preparedConsumer = false, preparedSource = false, unsupported = null;
+    let promotions = 0;
     let peakRss = 0, settledRss = 0, passedAt = 0;
     const rssMb = () => { try { return Number(readFileSync('/proc/'+child.pid+'/statm','utf8').split(' ')[1]) * 4 / 1024; } catch { return 0; } };
     const sampler = inProcess ? setInterval(() => {
@@ -130,11 +171,13 @@ try {
     }, 50) : null;
     if (typed) {
         createInterface({input:child.stderr}).on('line', line => {
-            console.error(line);
+            if (!line.startsWith('[wasm-tier] promote') && !line.startsWith('[wasm-tier] enter')) console.error(line);
             if (line.startsWith('[engine-vm] supervised Wasm test budget active')) supervised = true;
             if (line.startsWith('[engine-vm] prepared checked Wasm artifact')) { prepared = true; preparedLine = line; }
             if (line.startsWith('[wasm-cold] ')) { coldLines.push(line); coldProducer ??= line; }
             if (line.startsWith('[engine-vm] consuming prepared Wasm artifact')) { consumerLine = line; preparedConsumer = true; }
+            if (line.startsWith('[wasm-page] ') && / compile /.test(line)) pageCompiles.push(line);
+            if (line.startsWith('[wasm-tier] promote')) promotions++;
             if (line.startsWith('[wasm-tier] selected=baseline')) {
                 selectedBaseline++;
                 if (/\bsource=prepared\b/.test(line)) preparedSource = true;
@@ -146,9 +189,12 @@ try {
     const code=await new Promise((ok,fail)=>{child.once('error',fail);child.once('close',ok);});
     if (sampler) clearInterval(sampler);
     assert.equal(code,0,'Browser process failed');
-    if (typed) {
+    if (harness) {
         assert.ok(prepared,'Host did not prepare checked Wasm before document execution');
         assert.ok(supervised,'Typed document did not acknowledge the supervised Wasm budget');
+    }
+    if (page) {
+        assert.ok(!prepared && !supervised && !preparedConsumer, 'An ordinary page used the prepared-artifact harness');
     }
     if (baselineOnly) {
         assert.match(coldProducer, /tier=baseline\b/, 'Cold producer did not compile on the baseline tier: ' + coldProducer);
@@ -166,16 +212,41 @@ try {
         console.log('Baseline witness: ' + consumerLine);
     }
     assert.ok(matched,failure || 'Browser did not return the matching RGBA pixels');
-    if (typed) {
-        const cold = /\belapsed_ms=(\d+(?:\.\d+)?)\b/.exec(coldProducer ?? '');
-        assert.ok(cold, 'Missing cold compiler timing: ' + coldProducer);
-        assert.ok(timing && Number.isFinite(timing.decode_ms), 'Page did not report first package decode timing');
-        const coldMs = Number(cold[1]);
-        console.log(`AVIF latency: cold_compile_ms=${coldMs} first_package_decode_ms=${timing.decode_ms} combined_ms=${(coldMs + timing.decode_ms).toFixed(1)}`);
-        if (inProcess && coldLines.length > 1)
-            console.log('AVIF in-process repeat compiles: ' + coldLines.slice(1).map(l => /elapsed_ms=([\d.]+)/.exec(l)[1]).join(' '));
-        if (inProcess) console.log(`AVIF in-process memory: browser_peak_rss_mb=${peakRss.toFixed(0)} browser_rss_5s_after_pass_mb=${settledRss.toFixed(0)}`);
+    if (!typed) return null;
+    assert.ok(timing && Number.isFinite(timing.decode_ms), 'Page did not report first package decode timing');
+    if (page) {
+        const decoder = pageCompiles.find(l => /bytes=1170930\b/.test(l));
+        assert.ok(decoder, 'The document did not report compiling the decoder: ' + pageCompiles.join(' | '));
+        assert.ok(/async compile/.test(decoder), 'The decoder was not compiled asynchronously: ' + decoder);
+        if (tier) assert.match(decoder, new RegExp('tier=' + (tier === 'tierup' ? 'baseline' : tier) + '\\b'), 'Compiled on another tier: ' + decoder);
+        const compileMs = Number(/\bms=([\d.]+)/.exec(decoder)[1]);
+        const result = { compile_ms: compileMs, first_decode_ms: timing.decode_ms, second_decode_ms: timing.second_decode_ms,
+                         combined_ms: timing.decode_ms, promotions };
+        console.log(`AVIF page run: tier=${/tier=(\w+)/.exec(decoder)[1]}${tier === 'tierup' ? '+tierup' : ''} compile_ms=${compileMs} ` +
+            `first_decode_ms=${timing.decode_ms} second_decode_ms=${timing.second_decode_ms} promotions=${promotions}`);
+        return result;
+    }
+    const cold = /\belapsed_ms=(\d+(?:\.\d+)?)\b/.exec(coldProducer ?? '');
+    assert.ok(cold, 'Missing cold compiler timing: ' + coldProducer);
+    const coldMs = Number(cold[1]);
+    console.log(`AVIF latency: cold_compile_ms=${coldMs} first_package_decode_ms=${timing.decode_ms} combined_ms=${(coldMs + timing.decode_ms).toFixed(1)}`);
+    if (inProcess && coldLines.length > 1)
+        console.log('AVIF in-process repeat compiles: ' + coldLines.slice(1).map(l => /elapsed_ms=([\d.]+)/.exec(l)[1]).join(' '));
+    if (inProcess) console.log(`AVIF in-process memory: browser_peak_rss_mb=${peakRss.toFixed(0)} browser_rss_5s_after_pass_mb=${settledRss.toFixed(0)}`);
+    return { compile_ms: coldMs, first_decode_ms: timing.decode_ms, second_decode_ms: timing.second_decode_ms, combined_ms: coldMs + timing.decode_ms };
+}
+const out=await mkdtemp(join(tmpdir(),'wasm-avif-page-'));
+try {
+    await new Promise((ok,fail)=>{server.once('error',fail);server.listen(0,'127.0.0.1',ok);});
+    const url='http://127.0.0.1:'+server.address().port+'/';
+    const results = [];
+    for (let i = 0; i < runs; i++) results.push(await runOnce(out, url));
+    if (typed && runs > 1) {
+        const m = key => median(results.map(r => r[key])).toFixed(1);
+        console.log(`AVIF medians of ${runs}: compile_ms=${m('compile_ms')} first_decode_ms=${m('first_decode_ms')} ` +
+            `second_decode_ms=${m('second_decode_ms')} combined_ms=${m('combined_ms')}`);
     }
     console.log(baselineOnly ? 'PASS baseline-only typed VM browser AVIF decode'
-        : reference ? 'PASS Chrome reference AVIF decode' : inProcess ? 'PASS typed VM browser AVIF decode (in-process compile)' : typed ? 'PASS typed VM browser AVIF decode' : 'PASS browser AVIF decode');
+        : reference ? 'PASS Chrome reference AVIF decode' : page ? 'PASS typed VM browser AVIF decode (ordinary page)'
+        : inProcess ? 'PASS typed VM browser AVIF decode (harness, in-process compile)' : typed ? 'PASS typed VM browser AVIF decode (harness)' : 'PASS browser AVIF decode');
 } finally { server.closeAllConnections();server.close();await rm(out,{recursive:true,force:true}); }

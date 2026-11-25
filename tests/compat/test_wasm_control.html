@@ -17,14 +17,12 @@
         var f = new WebAssembly.Instance(new WebAssembly.Module(bytes)).exports.f;
         var values = [f(0), f(1), f(0)].join(',');
         if (values !== '9,40,40') throw new Error(values);
-        // A finite countdown short enough to complete in Node, but above this browser's native execution budget.
+        // A long countdown completes, as in other engines: page Wasm has no execution budget.
         var loop = new Uint8Array([0,97,115,109,1,0,0,0,1,6,1,96,1,127,1,127,3,2,1,0,7,5,1,1,102,0,0,
             10,18,1,16,0,3,127,32,0,65,1,107,34,0,13,0,65,42,11,11]);
         var countdown = new WebAssembly.Instance(new WebAssembly.Module(loop)).exports.f;
-        var exhausted = false;
-        try { countdown(100010); }
-        catch (error) { exhausted = error instanceof WebAssembly.RuntimeError; }
-        if (!exhausted || countdown(5) !== 42) throw new Error('loop budget or recovery');
+        if (countdown(100010) !== 42 || countdown(10000000) !== 42 || countdown(5) !== 42)
+            throw new Error('long loop');
         var divBytes = new Uint8Array([0,97,115,109,1,0,0,0,1,7,1,96,2,127,127,1,127,3,2,1,0,
             7,5,1,1,102,0,0,10,9,1,7,0,32,0,32,1,109,11]);
         var div = new WebAssembly.Instance(new WebAssembly.Module(divBytes)).exports.f;
@@ -36,9 +34,11 @@
         var recBytes = new Uint8Array([0,97,115,109,1,0,0,0,1,6,1,96,1,127,1,127,3,2,1,0,7,5,1,1,102,0,0,
             10,recBody.length + 2,1,recBody.length].concat(recBody));
         var rec = new WebAssembly.Instance(new WebAssembly.Module(recBytes)).exports.f;
+        // Recursion is bounded by the stack, and overflowing it is a RangeError.
+        if (rec(32) !== 32 || rec(10000) !== 10000) throw new Error('deep recursion');
         var depthTrap = false;
-        try { rec(32); } catch (e) { depthTrap = e instanceof WebAssembly.RuntimeError; }
-        if (!depthTrap || rec(31) !== 31) throw new Error('recursive frame limit or recovery');
+        try { rec(100000000); } catch (e) { depthTrap = e instanceof RangeError; }
+        if (!depthTrap || rec(31) !== 31) throw new Error('stack overflow or recovery');
         report('WASM CONTROL PASS');
     } catch (error) { report('WASM CONTROL FAIL: ' + error); }
 })();
