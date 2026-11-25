@@ -482,8 +482,7 @@ let cases : Case list =
     c "plain-coercion" "object-tostring-in-string-contexts" """var o={toString(){ return 'TS' }}; log(o+''); log(`${o}`); log(String(o)); log('x'.concat(o)); log([o,o].join('-')); log(o+1); log(o=='TS'); log('ab'.indexOf({toString(){ return 'b' }})); log(Number({toString(){ return '42' }}))""" "TS,TS,TS,xTS,TS-TS,TS1,true,1,42"
     c "plain-coercion" "valueof-preferred-over-tostring-for-number" """var o={valueOf(){ return 3 }, toString(){ return 'str' }}; log(o+1); log(o+''); log(`${o}`); log(String(o)); log(o*1); log(Number(o)); log(o<4); log([o]+'')""" "4,3,str,str,3,3,true,str"
     c "plain-coercion" "symbol-toprimitive-hints" """var seen=[]; var o={[Symbol.toPrimitive](h){ seen.push(h); return h==='number'?5:h==='string'?'S':'D' }}; log(o+1); log(o*2); log(`${o}`); log(String(o)); log(o+''); log(o==5); log(o<6); log(Number(o)); log(seen.join('|'))""" "D1,10,S,S,D,false,true,5,default|number|string|string|default|default|number|number"
-    // baseline: got '18,91,no,no', expected '18,91,true,true'
-    x "plain-coercion" "valueof-returning-object-falls-back" """var o={valueOf(){ return {} }, toString(){ return '9' }}; log(o*2); log(o+1); var p={valueOf(){ return {} }, toString(){ return {} }}; try{ p+1; log('no') }catch(e){ log(e instanceof TypeError) } try{ String(p); log('no') }catch(e){ log(e instanceof TypeError) }""" "18,91,true,true"
+    c "plain-coercion" "valueof-returning-object-falls-back" """var o={valueOf(){ return {} }, toString(){ return '9' }}; log(o*2); log(o+1); var p={valueOf(){ return {} }, toString(){ return {} }}; try{ p+1; log('no') }catch(e){ log(e instanceof TypeError) } try{ String(p); log('no') }catch(e){ log(e instanceof TypeError) }""" "18,91,true,true"
     // Was an expected failure (`Math.min()` / `Math.max()` gave 0): the Math closures captured
     // the raw int64 bits of the infinities, and an environment slot holds a 32-bit JS value.
     // The QuoteLang raw-capture rule rejected those captures; the constants are functions now.
@@ -1395,8 +1394,7 @@ module HlTierExpectations =
                  "keys-undefined-valued"
                  "property-is-enumerable" ]
                |> List.map (fun name -> name, HlXfail "not investigated on the HL tier; observed error: Uncaught JavaScript exception in builtin-access len=..: 0x.. detail=value=TypeError: Cannot read properties of undefined name=TypeError m...")
-        yield! [ "array-expando-survives-growth"
-                 "boolean-contexts-do-not-call-valueof"
+        yield! [ "boolean-contexts-do-not-call-valueof"
                  "computed-read-and-call-on-nullish-throw"
                  "computed-write-on-nullish-evaluation-order"
                  "computed-write-on-undefined-throws"
