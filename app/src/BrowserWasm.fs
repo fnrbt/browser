@@ -89,13 +89,16 @@ type Realm(serial: int) =
                 sourceBudget <- sourceBudget - bytes.Length
                 compilationInputBudget <- compilationInputBudget - compileCharge
                 modules.Count
-            match WasmEngine.Compile.tryLoadSupervisedModule bytes with
-            | ValueSome compiled -> publish compiled 0
-            | ValueNone ->
-                match validate bytes with
-                | Error _ -> 0
-                | Ok wasm when wasm.CompilationInputBytes > compilationInputBudget -> -1
-                | Ok wasm -> publish (new CompiledModule(wasm)) wasm.CompilationInputBytes
+            // Synchronous host work: it runs outside the calling script's
+            // execution budget (Js.Program.withoutExecutionBudget).
+            Js.Program.withoutExecutionBudget (fun () ->
+                match WasmEngine.Compile.tryLoadSupervisedModule bytes with
+                | ValueSome compiled -> publish compiled 0
+                | ValueNone ->
+                    match validate bytes with
+                    | Error _ -> 0
+                    | Ok wasm when wasm.CompilationInputBytes > compilationInputBudget -> -1
+                    | Ok wasm -> publish (new CompiledModule(wasm)) wasm.CompilationInputBytes)
 
     member _.ReserveInstanceMemory(id: int) =
         if disposed || id <= 0 || id > modules.Count || instances.Count >= instanceLimit then -2
