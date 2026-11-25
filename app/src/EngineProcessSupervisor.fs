@@ -161,7 +161,16 @@ module ColdWasm =
                          "--property=RuntimeMaxSec=720"; "--"; "dotnet"; Assembly.GetExecutingAssembly().Location
                          "--engine-compile-cold-wasm"; Path.GetFullPath(sourcePath); path ] do
                 info.ArgumentList.Add(arg)
-            info.Environment.["DOTNET_gcServer"] <- "0"
+            // Server GC, one heap per compile worker: the compiler allocates about
+            // 10 GB per AVIF decoder module, and workstation collections (one GC
+            // thread, every worker stopped) took 9 to 12 s of a 20 to 28 s compile;
+            // server GC about 2 s. The heap count is hexadecimal.
+            info.Environment.["DOTNET_gcServer"] <- "1"
+            info.Environment.["DOTNET_GCHeapCount"] <- sprintf "%x" (WasmEngine.Compile.compileWorkerCount true)
+            // The job is one short compile: everything it runs is hot at once, and
+            // tiered compilation spent about a third of its CPU time in unoptimized
+            // and instrumented code (33 s of CPU against 21 s fully optimized).
+            info.Environment.["DOTNET_TieredCompilation"] <- "0"
             eprintfn "[engine-vm] preparing checked Wasm in bounded compiler job"
             use child = Process.Start(info)
             try
