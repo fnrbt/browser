@@ -27,7 +27,8 @@ const flags = new Set(process.argv.slice(3));
 const installers = flags.has('--typed-only') ? ['typed-vm']
     : flags.has('--managed-only') ? ['managed'] : ['managed', 'typed-vm'];
 const tiers = [
-    { name: 'default', env: {}, expected: 'cps' },
+    // A page module starts on the baseline tier unless WASM_TIER says otherwise.
+    { name: 'default', env: {}, expected: 'baseline' },
     { name: 'baseline', env: { WASM_TIER: 'baseline' }, expected: 'baseline' },
     { name: 'cps', env: { WASM_TIER: 'cps' }, expected: 'cps' },
 ];
