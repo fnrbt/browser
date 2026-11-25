@@ -3,7 +3,6 @@
     <OutputType>Exe</OutputType>
     <TargetFramework>net10.0</TargetFramework>
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
-    <ServerGarbageCollection>true</ServerGarbageCollection>
   </PropertyGroup>
   <ItemGroup>
     <!-- UI framework (ported from widgets) -->
@@ -80,6 +79,69 @@
     <ProjectReference Include="../js/FSharpRuntime/Js.FSharpRuntime.fsproj" />
     <PackageReference Include="Sfu.Signaling" Version="0.1.1" />
   </ItemGroup>
+  <!-- Runtime settings of the browser process and its document workers (both run this
+       runtimeconfig). Measured on the AVIF decoder compiled in this process
+       (tools/wasm-avif-page-gate.mjs in its typed in-process mode):
+       * Server GC with 8 fixed heaps instead of DATAS (dynamic heap count): DATAS kept one or
+         two heaps through a 4 s burst of 8 compile workers, 2.5 s of GC pause against 0.9 s.
+         8 is the compile's worker count (wasm/Compile.fs compileWorkerCount); the runtime caps
+         it at the processor count.
+       * Gen0MaxBudget 64 MiB per heap: fixed heaps grow a gen0 budget each, 1.8 GB peak RSS
+         during the compile against 0.8 GB with the cap. The compile trims the heap after it
+         (wasm/Compile.fs trimAfterAllocatedBytes).
+       * No quick JIT (methods without ReadyToRun code compile optimized at once) and no
+         tiered PGO: tier-0 and instrumented code took about 16 of 33 s of the compile's CPU
+         time. With the assemblies ReadyToRun (below) neither costs start-up. -->
+  <PropertyGroup>
+    <ServerGarbageCollection>true</ServerGarbageCollection>
+    <GarbageCollectionAdaptationMode>0</GarbageCollectionAdaptationMode>
+    <TieredPGO>false</TieredPGO>
+    <TieredCompilationQuickJit>false</TieredCompilationQuickJit>
+  </PropertyGroup>
+  <ItemGroup>
+    <RuntimeHostConfigurationOption Include="System.GC.HeapCount" Value="8" />
+    <RuntimeHostConfigurationOption Include="System.GC.Gen0MaxBudget" Value="67108864" />
+  </ItemGroup>
+  <!-- ReadyToRun: every assembly of the output (the app's own and what it copies) is compiled
+       ahead of time by crossgen2 after the build, in place in the output directory. A headless
+       browse of a simple page starts in 0.5 s instead of 1.45 s (VM engine 1.0 s instead of 2.05 s).
+       The input is the IL the build would copy (the app's own copy and the copy of its
+       dependencies are left to this step), so the step is incremental per assembly. Linux x64
+       only; the property AppReadyToRun=false copies IL as before. -->
+  <PropertyGroup>
+    <AppReadyToRun Condition="'$(AppReadyToRun)' == '' And $([MSBuild]::IsOSPlatform('Linux')) And '$([System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture)' == 'X64'">true</AppReadyToRun>
+    <AppCrossgen2>$(NuGetPackageRoot)microsoft.netcore.app.crossgen2.linux-x64/$(BundledNETCoreAppPackageVersion)/tools/crossgen2</AppCrossgen2>
+    <CopyBuildOutputToOutputDirectory Condition="'$(AppReadyToRun)' == 'true'">false</CopyBuildOutputToOutputDirectory>
+  </PropertyGroup>
+  <ItemGroup Condition="'$(AppReadyToRun)' == 'true'">
+    <PackageDownload Include="Microsoft.NETCore.App.Crossgen2.linux-x64" Version="[$(BundledNETCoreAppPackageVersion)]" />
+  </ItemGroup>
+  <Target Name="AppReadyToRunInputs" BeforeTargets="_CopyFilesMarkedCopyLocal" Condition="'$(AppReadyToRun)' == 'true'">
+    <ItemGroup>
+      <AppReadyToRunInput Include="@(ReferenceCopyLocalPaths)"
+                          Condition="'%(Extension)' == '.dll' And '%(ReferenceCopyLocalPaths.DestinationSubDirectory)' == ''" />
+      <ReferenceCopyLocalPaths Remove="@(AppReadyToRunInput)" />
+      <AppReadyToRunInput Include="@(IntermediateAssembly->'%(FullPath)')" />
+      <AppReadyToRunReference Include="@(AppReadyToRunInput)" />
+      <AppReadyToRunReference Include="$(NetCoreRoot)shared/Microsoft.NETCore.App/$(BundledNETCoreAppPackageVersion)/*.dll" />
+      <AppReadyToRunReference Include="$(NetCoreRoot)shared/Microsoft.AspNetCore.App/$(BundledNETCoreAppPackageVersion)/*.dll" />
+      <FileWrites Include="@(AppReadyToRunInput->'$(OutDir)%(Filename)%(Extension)')" />
+      <FileWrites Include="@(AppReadyToRunInput->'$(IntermediateOutputPath)readytorun/%(Filename)%(Extension)')" />
+    </ItemGroup>
+  </Target>
+  <!-- crossgen2 writes into the intermediate directory, so a copy left in the output directory
+       (an IL one from a build without this step) never counts as up to date. -->
+  <Target Name="AppReadyToRunCompile" Condition="'$(AppReadyToRun)' == 'true'"
+          Inputs="@(AppReadyToRunInput)" Outputs="@(AppReadyToRunInput->'$(IntermediateOutputPath)readytorun/%(Filename)%(Extension)')">
+    <Error Condition="!Exists('$(AppCrossgen2)')" Text="crossgen2 not found at $(AppCrossgen2) (restore downloads it; -p:AppReadyToRun=false builds without it)" />
+    <MakeDir Directories="$(IntermediateOutputPath)readytorun" />
+    <WriteLinesToFile File="$(IntermediateOutputPath)readytorun.rsp" Lines="@(AppReadyToRunReference->'-r:%(FullPath)')" Overwrite="true" WriteOnlyWhenDifferent="true" />
+    <Exec Command="&quot;$(AppCrossgen2)&quot; &quot;%(AppReadyToRunInput.FullPath)&quot; -o &quot;$(IntermediateOutputPath)readytorun/%(AppReadyToRunInput.Filename)%(AppReadyToRunInput.Extension)&quot; --targetos:linux --targetarch:x64 -O @&quot;$(IntermediateOutputPath)readytorun.rsp&quot;"
+          StandardOutputImportance="low" />
+  </Target>
+  <Target Name="AppReadyToRun" AfterTargets="CopyFilesToOutputDirectory" DependsOnTargets="AppReadyToRunCompile" Condition="'$(AppReadyToRun)' == 'true'">
+    <Copy SourceFiles="@(AppReadyToRunInput->'$(IntermediateOutputPath)readytorun/%(Filename)%(Extension)')" DestinationFolder="$(OutDir)" SkipUnchangedFiles="true" />
+  </Target>
   <!-- The runtime snapshot ships next to the binaries: the JS runtime and the browser's
        QuoteLang installers, compiled here so a first launch compiles nothing
        (docs/ARCHITECTURE-BOUNDARY.md). It is keyed on the build's assemblies
