@@ -23,24 +23,25 @@ type private Invocation =
 
 /// Kept in the existing browser world checkpoint, never in JS or a process-wide handle table.
 type Realm(serial: int) =
-    let moduleLimit = 64
-    let modules = ResizeArray<CompiledModule>(moduleLimit)
-    let instanceLimit = 32
-    let instances = ResizeArray<struct (ValidatedInstance * bool)>(instanceLimit)
+    // Engines set no such counts. This realm keeps every module and instance
+    // until the page goes away (nothing tells it that the JS heap dropped a
+    // WebAssembly.Module or Instance), so it bounds how many a page creates.
+    let moduleLimit = 1024
+    let modules = ResizeArray<CompiledModule>()
+    let instanceLimit = 1024
+    let instances = ResizeArray<struct (ValidatedInstance * bool)>()
     // The native instance keeps this relay, never a JS value. An export binds it
     // only while Invoke is on the stack; nested entries restore the outer call.
     let mutable dispatchImport : int -> int32[] -> int64 = fun _ _ -> invalidOp "No active Wasm import call"
     let import index args = dispatchImport index args
-    let mutable sourceBudget = 2 * MaxModuleBytes
-    let mutable compilationInputBudget = 262144
     let mutable lastResult = 0L
     let mutable disposed = false
 
     // One int32 per Wasm byte in a JS raw array; a zero-length small array
     // reserves four slots. Nonempty page multiples use the large-array header.
-    let backingCost length =
-        if length = 0 then Layout.ArrayData + 4L * int64 sizeof<int32>
-        else Layout.LargeArrayData + int64 length * int64 sizeof<int32>
+    let backingCost (length: int64) =
+        if length = 0L then Layout.ArrayData + 4L * int64 sizeof<int32>
+        else Layout.LargeArrayData + length * int64 sizeof<int32>
     // Include the complete staged replacement alongside the current backing.
     // At default geometry this permits two 384-page backings (or the decoder's
     // 308 + 370), not 32 instances each with an independent allowance.
@@ -66,43 +67,47 @@ type Realm(serial: int) =
     let commitReservation retired =
         pending.[pending.Count - 1] <- struct (0, 0L)
         chargedBytes <- chargedBytes - retired
+    // A memory the module keeps to itself is a reservation (wasm/Compile.fs
+    // LinearMemory) that costs address space, not JS heap: its whole capacity,
+    // up to 4 GiB, is charged against the realm's address space instead.
     let initialCost (compiled: CompiledModule) =
         match compiled.ExportedMemoryBytes with
         | ValueSome n -> backingCost n
-        | ValueNone -> int64 compiled.OwnedMemoryBytes
+        | ValueNone -> 0L
+    let addressSpaceBudget = 1L <<< 40 // 1 TiB, as V8 bounds its Wasm memory reservations
+    let mutable reservedAddressSpace = 0L
 
     member _.Serial = serial
 
     member _.Validate(bytes: byte[]) = isValidBinary bytes
 
     member internal _.CanCompile(length: int) =
-        not disposed && modules.Count < moduleLimit && length <= sourceBudget
+        not disposed && modules.Count < moduleLimit && length <= MaxModuleBytes
 
     member this.Compile(bytes: byte[]) =
         if not (this.CanCompile bytes.Length) then -1
         else
-            let publish (compiled: CompiledModule) compileCharge =
+            let publish (compiled: CompiledModule) =
                 try modules.Add compiled
                 with _ ->
                     (compiled :> IDisposable).Dispose()
                     reraise()
-                sourceBudget <- sourceBudget - bytes.Length
-                compilationInputBudget <- compilationInputBudget - compileCharge
                 modules.Count
             match WasmEngine.Compile.tryLoadSupervisedModule bytes with
-            | ValueSome compiled -> publish compiled 0
+            | ValueSome compiled -> publish compiled
             | ValueNone ->
                 match validate bytes with
                 | Error _ -> 0
-                | Ok wasm when wasm.CompilationInputBytes > compilationInputBudget -> -1
-                | Ok wasm -> publish (new CompiledModule(wasm)) wasm.CompilationInputBytes
+                | Ok wasm -> publish (new CompiledModule(wasm, EntryPolicy.Page))
 
     member _.ReserveInstanceMemory(id: int) =
         if disposed || id <= 0 || id > modules.Count || instances.Count >= instanceLimit then -2
         else
             let compiled = modules.[id - 1]
-            if reserve id (initialCost compiled) compiled.ExportedMemoryBytes.IsSome then
-                ValueOption.defaultValue -1 compiled.ExportedMemoryBytes
+            if compiled.ExportedMemoryBytes |> ValueOption.exists (fun n -> n > int64 Int32.MaxValue) then -2
+            elif compiled.ExportedMemoryBytes.IsNone && compiled.OwnedMemoryBytes > addressSpaceBudget - reservedAddressSpace then -2
+            elif reserve id (initialCost compiled) compiled.ExportedMemoryBytes.IsSome then
+                compiled.ExportedMemoryBytes |> ValueOption.map int |> ValueOption.defaultValue -1
             else -2
 
     member _.EndMemoryReservation() =
@@ -125,6 +130,7 @@ type Realm(serial: int) =
                     | ValueNone when hasImports -> compiled.Instantiate(import)
                     | ValueNone -> compiled.Instantiate()
                 instances.Add(struct (instance, hasImports))
+                if backing.IsNone then reservedAddressSpace <- reservedAddressSpace + compiled.OwnedMemoryBytes
                 commitReservation 0L
                 instances.Count
 
@@ -138,13 +144,13 @@ type Realm(serial: int) =
 
     member internal this.ReserveGrowth(id, deltaPages) =
         let pages = (this.BorrowedInstance id).BorrowedGrowTarget(deltaPages)
-        if pages >= 0 && reserve (-id) (backingCost (pages * 65536)) true then pages else -1
+        if pages >= 0 && reserve (-id) (backingCost (int64 pages * 65536L)) true then pages else -1
 
     member internal this.ReplaceMemory(id, oldWords, oldLength, newWords, newLength) =
-        if newLength < oldLength || oldLength < 0 || not (isPending (-id) (backingCost newLength)) then -1
+        if newLength < oldLength || oldLength < 0 || not (isPending (-id) (backingCost (int64 newLength))) then -1
         else
             let result = (this.BorrowedInstance id).ReplaceBorrowedMemory(oldWords, oldLength, newWords, newLength)
-            if result >= 0 then commitReservation (backingCost oldLength)
+            if result >= 0 then commitReservation (backingCost (int64 oldLength))
             result
 
     member internal this.HasImports(id: int) =
