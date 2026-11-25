@@ -234,6 +234,15 @@ type Session private (worker: App.EngineProcessSupervisor.Worker, broker: App.En
                 return session
             with ex ->
                 (session :> IDisposable).Dispose()
+                // A document process that ended takes its reason with it (a script
+                // over its execution budget exits 124, a fault dies by a signal):
+                // show the end of its output (drained once the worker is closed).
+                let _ =
+                    try
+                        worker.Completion.Wait(TimeSpan.FromSeconds 3.0) |> ignore
+                        eprintfn "[engine-vm] document open failed (process %d): %s; the end of its output:\n%s"
+                            worker.ProcessId ex.Message worker.Diagnostics
+                    with _ -> ()
                 App.EngineProcessSupervisor.Spare.replenishLater ()
                 return raise ex
         with ex ->
