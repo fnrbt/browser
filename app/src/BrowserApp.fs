@@ -116,6 +116,35 @@ let private traceCmdStats (label: string) (cmds: Cmd list) =
 // Display server detection
 // =============================================================================
 
+// The X11 backend creates its native window in Run, before its first render.
+// Preserve existing pixels across resize instead of clearing them to black.
+let private createX11Window title width height : IWindow =
+    let window = X11Window.X11Window.Create(title, width, height)
+    let x11 = window :?> X11Window.X11Window
+    let mutable configured = false
+    { new IWindow with
+        member _.Run(onInput, onRender) =
+            window.Run(onInput, fun w h ->
+                if not configured then
+                    let client = x11.Client
+                    let buffer = client.SendBuf
+                    let pos = client.SendPos
+                    // ChangeWindowAttributes: CWBackPixmap=None, CWBitGravity=NorthWestGravity.
+                    buffer.[pos] <- 2uy
+                    buffer.[pos + 1] <- 0uy
+                    X11Client.X11.writeU16 buffer (pos + 2) 5us
+                    X11Client.X11.writeU32 buffer (pos + 4) x11.WindowId
+                    X11Client.X11.writeU32 buffer (pos + 8) 17u
+                    X11Client.X11.writeU32 buffer (pos + 12) 0u
+                    X11Client.X11.writeU32 buffer (pos + 16) 1u
+                    client.Send(20)
+                    configured <- true
+                onRender w h)
+        member _.RequestRedraw() = window.RequestRedraw()
+        member _.SetTimeout(delay, callback) = window.SetTimeout(delay, callback)
+        member _.ClearTimeout(id) = window.ClearTimeout(id)
+        member _.Close() = window.Close() }
+
 let private createWindow (title: string) (width: int) (height: int) : IWindow =
     // Try Wayland first
     let waylandDisplay = Environment.GetEnvironmentVariable("WAYLAND_DISPLAY")
@@ -126,10 +155,10 @@ let private createWindow (title: string) (width: int) (height: int) : IWindow =
             w
         with ex ->
             eprintfn "[backend] Wayland failed (%s), falling back to X11" ex.Message
-            X11Window.X11Window.Create(title, width, height)
+            createX11Window title width height
     else
         eprintfn "[backend] X11 (no WAYLAND_DISPLAY)"
-        X11Window.X11Window.Create(title, width, height)
+        createX11Window title width height
 
 // =============================================================================
 // Navigation history
