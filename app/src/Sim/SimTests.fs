@@ -965,6 +965,30 @@ let private withDeliveredImages (sizes: (string * int * int) list) (f: unit -> '
     try f () finally Browser.ResourceStore.install saved
 
 let private testResponsiveLayout () =
+    test "layout: declared image aspect ratio survives intrinsic size delivery" (fun () ->
+        let measure sizes css =
+            withDeliveredImages sizes (fun () ->
+                let dom = Browser.HtmlParser.parse "<html><body><img src='photo.png'></body></html>"
+                let root = Browser.MutableDom.fromDomNode (Browser.MutableDom.createFactory()) dom
+                let rules = Browser.CssParser.parse ("img {display:block;width:200px;" + css + "}")
+                let box, _ = Browser.IncrementalLayout.layoutRoot root 800.0 600.0 rules Browser.Units.Context.defaults Map.empty (Browser.IncrementalLayout.createStats())
+                let rec find (b: Browser.IncrementalLayout.MLayoutBox) =
+                    if b.tag = "img" then Some (b.width, b.height) else b.children |> List.tryPick find
+                find box)
+        let delivered = [ "photo.png", 800, 533 ]
+        let cases =
+            [ "aspect-ratio:4/3", 150.0, 150.0
+              "aspect-ratio:4 / 3", 150.0, 150.0
+              "aspect-ratio:2/1", 100.0, 100.0
+              "aspect-ratio:auto", 150.0, 133.25
+              "aspect-ratio:4/3;height:70px", 70.0, 70.0
+              "aspect-ratio:4/3;box-sizing:border-box;padding:10px", 150.0, 150.0 ]
+        let failures =
+            cases |> List.choose (fun (css, pending, decoded) ->
+                let before, after = measure [] css, measure delivered css
+                if before = Some (200.0, pending) && after = Some (200.0, decoded) then None
+                else Some (css, before, after))
+        List.isEmpty failures, sprintf "%A" failures)
     test "layout: x-descriptor image has intrinsic size natural / density" (fun () ->
         withDeliveredImages [ "b.png", 200, 100 ] (fun () ->
             try

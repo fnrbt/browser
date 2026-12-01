@@ -6844,12 +6844,14 @@ let valueToStyle (ctx: Units.Context) (computed: Map<string, Value>) : Style.Sty
         AspectRatio =
             match get "aspect-ratio" with
             | Some (Keyword "auto") -> None
-            | Some (Length (ratio, "")) -> Some (ratio, 1.0)  // Single number like "1.5"
+            | Some (Length (ratio, "")) when ratio > 0.0 && ratio < System.Double.PositiveInfinity ->
+                Some (ratio, 1.0)  // Single number like "1.5"
             | Some (Keyword s) when s.Contains("/") ->
                 let parts = s.Split('/')
                 if parts.Length = 2 then
-                    match System.Double.TryParse(parts.[0].Trim()), System.Double.TryParse(parts.[1].Trim()) with
-                    | (true, w), (true, h) when h > 0.0 -> Some (w, h)
+                    match System.Double.TryParse(parts.[0].Trim(), System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture),
+                          System.Double.TryParse(parts.[1].Trim(), System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture) with
+                    | (true, w), (true, h) when w > 0.0 && h > 0.0 && w < System.Double.PositiveInfinity && h < System.Double.PositiveInfinity -> Some (w, h)
                     | _ -> None
                 else None
             | _ -> None

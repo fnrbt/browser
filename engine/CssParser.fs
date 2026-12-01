@@ -3175,9 +3175,9 @@ let rec parseValue (s: string) : Value =
             i <- i + 1
         let numStr = if i > 0 then s.Substring(0, i) else s
         let unit = (if i < s.Length then s.Substring(i) else "").TrimStart()
-        // If unit contains space, this is a compound value (like "5px solid black")
-        // Treat it as a Keyword so expandShorthand can parse it properly
-        if unit.Contains(" ") then
+        // Compound values, including a number followed by a slash, must remain
+        // whole for property-specific parsing rather than becoming a length.
+        if unit.Contains(" ") || unit.StartsWith("/") then
             Keyword s
         else
             match System.Double.TryParse(numStr, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture) with

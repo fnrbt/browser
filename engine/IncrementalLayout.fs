@@ -5412,12 +5412,20 @@ let rec private layoutNodeInContext
                         attrHeight + padding.Top + padding.Bottom + borderV
                 elif tag = "img" then
                     // HTML5 spec: replaced element with intrinsic size from attributes
-                    match style.Height with
-                    | Some h ->
+                    match style.Height, style.AspectRatio with
+                    | Some h, _ ->
                         match style.BoxModel.BoxSizing with
                         | ContentBox -> h + padding.Top + padding.Bottom + borderV
                         | BorderBox -> h
-                    | None ->
+                    | None, Some (rw, rh) when rw > 0.0 && rh > 0.0 ->
+                        // A declared ratio uses the box selected by box-sizing;
+                        // the natural ratio below always sizes the content box.
+                        match style.BoxModel.BoxSizing with
+                        | BorderBox -> max (padding.Top + padding.Bottom + borderV) (width * rh / rw)
+                        | ContentBox ->
+                            let contentW = width - padding.Left - padding.Right - borderH
+                            contentW * rh / rw + padding.Top + padding.Bottom + borderV
+                    | None, _ ->
                         // height:auto — derive the height from the aspect ratio applied
                         // to the *used* width, NOT from the raw height attribute. The
                         // width/height attributes only establish the intrinsic ratio;
