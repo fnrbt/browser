@@ -160,7 +160,6 @@ let startSpareWorker () =
 /// the JS runtime and compile a missing engine). A document worker does not: loading the image
 /// checks its key and runtime extension (JS_SNAPSHOT_REQUIRED), and the entry its bindings.
 let private configure (validate: bool) =
-    isRequested <- true
     if keepSpareWorker then App.EngineProcessSupervisor.Spare.enable ()
     let configuredPath =
         match Environment.GetEnvironmentVariable("JS_SNAPSHOT_LOAD") with
@@ -194,6 +193,7 @@ let private configure (validate: bool) =
                 // replace this engine image with a newer runtime-only snapshot.
                 Environment.SetEnvironmentVariable("JS_SNAPSHOT_AUTO", "0")
                 Some (sprintf "engine image unusable: %s (%s)" configuredPath ex.Message)
+    isRequested <- reason.IsNone
     unavailable <- reason
     App.EngineAttribution.StartLog.mark "vm" "validated"
     if reason.IsSome then App.EngineProcessSupervisor.Spare.disable ()
