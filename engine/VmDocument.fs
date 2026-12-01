@@ -335,6 +335,9 @@ let private refreshResourcesCore (doc: Document) =
         | ElementNode ("template", _, _, _) -> ()
         | ElementNode (tag, attrs, _, _) ->
             if tag = "base" && baseHref.IsNone then baseHref <- Map.tryFind "href" attrs
+            if tag = "img" && not (Map.containsKey node.id doc.Nodes)
+               && not (doc.PendingImages |> List.exists (fun n -> n.id = node.id)) then
+                doc.PendingImages <- node :: doc.PendingImages
             if tag = "title" && title.IsNone then title <- Some (MutableDom.getTextContent node)
             if tag = "style" then styles.Add(node.id, MutableDom.getTextContent node, false, Map.tryFind "media" attrs)
             if tag = "link" then
@@ -439,6 +442,14 @@ let private refreshResourcesCore (doc: Document) =
         doc.Cache <- Map.empty
         doc.Layout <- None
     // Layout and JS share authored resource keys; switch their base before either can read them.
+    if baseUrl <> doc.BaseUrl then
+        for KeyValue(_, node) in nodes do
+            match node.kind with
+            | ElementNode ("img", _, _, _) ->
+                node.imageRequestKey <- None
+                if not (doc.PendingImages |> List.exists (fun n -> n.id = node.id)) then
+                    doc.PendingImages <- node :: doc.PendingImages
+            | _ -> ()
     ResourceStore.rebase doc.Resources baseUrl
     doc.BaseUrl <- baseUrl
     let mutable iframeMap = Map.empty

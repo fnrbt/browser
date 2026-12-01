@@ -47,6 +47,8 @@ type DocumentState =
 
 type Store = {
     Images: Dictionary<string, ImageState>
+    /// Absolute URL used when each image request was sent to the host.
+    ImageUrls: Dictionary<string, string>
     Documents: Dictionary<string, DocumentState>
     /// Pending image URLs whose intrinsic size an <img> layout actually needed.
     /// Backgrounds, borders and posters are read only by paint.
@@ -66,13 +68,13 @@ type Store = {
 }
 
 let create () : Store =
-    { Images = Dictionary(); Documents = Dictionary(); CanvasFrames = Dictionary(); VideoFrames = Dictionary()
+    { Images = Dictionary(); ImageUrls = Dictionary(); Documents = Dictionary(); CanvasFrames = Dictionary(); VideoFrames = Dictionary()
       PendingIntrinsicSizes = HashSet(); IntrinsicPaths = Dictionary(); IntrinsicUnknown = HashSet()
       Offline = None; Base = "" }
 
 /// A store in which every image and iframe fails with `reason`, and nothing is pending.
 let offline (reason: string) : Store =
-    { Images = Dictionary(); Documents = Dictionary(); CanvasFrames = Dictionary(); VideoFrames = Dictionary()
+    { Images = Dictionary(); ImageUrls = Dictionary(); Documents = Dictionary(); CanvasFrames = Dictionary(); VideoFrames = Dictionary()
       PendingIntrinsicSizes = HashSet(); IntrinsicPaths = Dictionary(); IntrinsicUnknown = HashSet()
       Offline = Some reason; Base = "" }
 
@@ -108,6 +110,7 @@ let installed () : Store = current
 /// Forget every image and document (a new replay recording, a different base URL).
 let clear (store: Store) =
     store.Images.Clear()
+    store.ImageUrls.Clear()
     store.Documents.Clear()
     store.PendingIntrinsicSizes.Clear()
     store.IntrinsicPaths.Clear()

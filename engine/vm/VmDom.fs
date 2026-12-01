@@ -457,6 +457,8 @@ let createOperations (ctx: Context) : JsValue =
     add "matchMedia" 1 (fun args -> JsInterop.ofBoolean (ctx.MatchMedia (str args 0)))
     add "resolveUrl" 1 (fun args -> JsInterop.ofString (ctx.ResolveUrl (str args 0)))
     add "imageState" 1 (fun args -> JsInterop.ofNumber (float (ctx.ImageState (element ctx args 0))))
+    add "imageCurrentSrc" 1 (fun args ->
+        JsInterop.ofString ((element ctx args 0).imageSource |> Option.defaultValue ""))
     add "scriptReadyState" 1 (fun args -> JsInterop.ofString (ctx.ScriptReadyState (element ctx args 0)))
     add "mediaLoadSrc" 2 (fun args -> ctx.MediaLoadSrc (element ctx args 0) (str args 1); doneValue ())
     add "mediaPlay" 1 (fun args -> ctx.MediaPlay (element ctx args 0); doneValue ())

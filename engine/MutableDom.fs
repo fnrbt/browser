@@ -47,6 +47,9 @@ and [<Browser.SharedJsObject>] DomNode = {
     mutable templateContent: DomNode option
     mutable mediaResource: int
     mutable imageSource: string option
+    mutable imageRequestKey: string option
+    mutable imageCurrentKey: string option
+    mutable imageCurrentDensity: float
     mutable imageStatus: int
     mutable inertScript: bool
     hooks: MutationHooks
@@ -149,6 +152,9 @@ let createText (f: NodeFactory) (text: string) : DomNode =
       templateContent = None
       mediaResource = 0
       imageSource = None
+      imageRequestKey = None
+      imageCurrentKey = None
+      imageCurrentDensity = 1.0
       imageStatus = 0
       inertScript = false
       hooks = f.hooks }
@@ -177,6 +183,9 @@ let rec createElementWithNamespace (f: NodeFactory) (tag: string) (ns: Dom.Names
           templateContent = None
           mediaResource = 0
           imageSource = None
+          imageRequestKey = None
+          imageCurrentKey = None
+          imageCurrentDensity = 1.0
           imageStatus = 0
           inertScript = false
           hooks = f.hooks }
@@ -220,6 +229,9 @@ let createComment (f: NodeFactory) (text: string) : DomNode =
       templateContent = None
       mediaResource = 0
       imageSource = None
+      imageRequestKey = None
+      imageCurrentKey = None
+      imageCurrentDensity = 1.0
       imageStatus = 0
       inertScript = false
       hooks = f.hooks }
@@ -241,6 +253,9 @@ let createShadowRoot (f: NodeFactory) (host: DomNode) (mode: string) : DomNode =
                templateContent = None
                mediaResource = 0
                imageSource = None
+               imageRequestKey = None
+               imageCurrentKey = None
+               imageCurrentDensity = 1.0
                imageStatus = 0
                inertScript = false
                hooks = f.hooks }

@@ -376,7 +376,14 @@ module private DocumentRuntime =
         let mutable fullLayoutClear = false
         let mutable imagePaths: System.Collections.Generic.HashSet<int> option = None
         for url in ResourceStore.pendingImages store do
-            match pollImage (resolve doc.BaseUrl url) with
+            let absolute =
+                match store.ImageUrls.TryGetValue url with
+                | true, value -> value
+                | _ ->
+                    let value = resolve doc.BaseUrl url
+                    store.ImageUrls.[url] <- value
+                    value
+            match pollImage absolute with
             | Some completion ->
                 let neededIntrinsicSize = ResourceStore.pendingIntrinsicSize store url
                 if not fullLayoutClear && neededIntrinsicSize then
@@ -494,7 +501,7 @@ module private DocumentRuntime =
     /// A frame: completions that arrived since the last one are delivered before layout; after
     /// paint the frame is rendered again while loads complete at once. Anything still loading
     /// leaves the frame not ready, and the shell asks for another.
-    let frame (doc: VmDocument.Document) width height scale scrollX scrollY =
+    let frame (doc: VmDocument.Document) width height scale scrollX scrollY settleFirstPaint =
         VmDocument.refreshResources doc
         install doc.Resources doc.Fonts
         settle doc |> ignore
@@ -504,9 +511,11 @@ module private DocumentRuntime =
         ImageSource.setDevicePixelRatio scale
         let mutable result = render doc width height scrollX scrollY
         let mutable rounds = 0
-        while rounds < maxSettleRounds && settle doc do
+        let mutable repaint = settleFirstPaint ()
+        while rounds < maxSettleRounds && repaint do
             result <- render doc width height scrollX scrollY
             rounds <- rounds + 1
+            repaint <- rounds < maxSettleRounds && settle doc
         pending <- ResourceStore.hasPending doc.Resources
         mark 9
         result
@@ -557,6 +566,10 @@ module private DocumentJs =
     let private invalidate (doc: VmDocument.Document) node =
         VmDocument.invalidate doc node
         rememberImage doc node
+        match node.kind with
+        | MutableDom.ElementNode ("picture", _, _, _) ->
+            for child in node.children do rememberImage doc child
+        | _ -> ()
         match node.parent with
         | Some parent ->
             match parent.kind with
@@ -674,24 +687,60 @@ module private DocumentJs =
                 lifecycle doc target event.EventType event.Bubbles
         finally doc.CurrentScript <- currentScript
 
-    let private pollImages (doc: VmDocument.Document) =
+    let prepareImageRequests (doc: VmDocument.Document) =
+        VmDocument.refreshResources doc
         let pending = doc.PendingImages
         doc.PendingImages <- []
-        for node in pending do
-            let source = selectedImage doc node
-            let url = source |> Option.map (fun (url, _) -> DocumentRuntime.resolve doc.BaseUrl url)
-            if node.imageSource <> url then
-                node.imageSource <- url
-                node.imageStatus <- if url.IsSome then 1 else 0
+        if not pending.IsEmpty then prepareLayout doc
+        pending |> List.map (fun node ->
+                let source = ImageSource.selectWithDensityForNode node
+                let key = source |> Option.map fst
+                if node.imageRequestKey <> key then
+                    let currentReady =
+                        match node.imageCurrentKey with
+                        | Some current ->
+                            match doc.Resources.Images.TryGetValue current with
+                            | true, ResourceStore.ImageReady _ | true, ResourceStore.SvgReady _ -> true
+                            | _ -> false
+                        | None -> false
+                    if not currentReady then
+                        node.imageSource <- None
+                        node.imageCurrentKey <- None
+                    node.imageRequestKey <- key
+                    node.imageStatus <- if key.IsSome then 1 else 0
+                    if key.IsNone then
+                        node.imageSource <- None
+                        node.imageCurrentKey <- None
+                node, source, key)
+
+    let settleImageRequests (doc: VmDocument.Document) (requests: (MutableDom.DomNode * (string * float) option * string option) list) dispatchEvents =
+        for node, source, _ in requests do
+            if node.imageStatus = 1 then imageStateFor doc source |> ignore
+        let delivered = DocumentRuntime.settle doc
+        let mutable switched = false
+        for node, source, key in requests do
             if node.imageStatus = 1 then
-                let status =
-                    match int (imageStateFor doc source >>> 40) with
-                    | 1 when DocumentRuntime.settle doc -> int (imageStateFor doc source >>> 40)
-                    | status -> status
+                let status = int (imageStateFor doc source >>> 40)
+                match key with
+                | Some url ->
+                    match doc.Resources.ImageUrls.TryGetValue url with
+                    | true, absolute when node.imageSource.IsNone || status <> 1 ->
+                        if node.imageCurrentKey.IsSome && node.imageCurrentKey <> key then
+                            switched <- true
+                            MutableDom.markDirty node
+                            doc.Layout <- None
+                        node.imageSource <- Some absolute
+                        node.imageCurrentKey <- key
+                        node.imageCurrentDensity <- source |> Option.map snd |> Option.defaultValue 1.0
+                    | _ -> ()
+                | None -> ()
                 if status = 1 then rememberImage doc node
                 else
                     node.imageStatus <- status
-                    lifecycle doc (JsInterop.ofShared node) (if status = 2 then "load" else "error") false
+                    let eventType = if status = 2 then "load" else "error"
+                    if dispatchEvents then lifecycle doc (JsInterop.ofShared node) eventType false
+                    else doc.ResourceEvents.Add({ Target = Some node; EventType = eventType; Bubbles = false })
+        delivered || switched
 
     let private pollMedia (doc: VmDocument.Document) =
         let pending = doc.PendingMedia
@@ -736,7 +785,8 @@ module private DocumentJs =
         lifecycleEvents doc
 
     let checkpoint doc =
-        pollImages doc
+        let requests = prepareImageRequests doc
+        if not requests.IsEmpty then settleImageRequests doc requests true |> ignore
         pollMedia doc
         for event in VmDocument.drainResourceEvents doc do
             let target =
@@ -860,14 +910,34 @@ let documentMain (iterations: int) : int64 =
                 match Native.loadDocumentState<Browser.VmDocument.Document> () with
                 | None -> failwith "No VM document"
                 | Some doc ->
-                    let w, h, color, ops = DocumentRuntime.frame doc width height scale scrollX scrollY
+                    if width <> doc.ViewWidth || height <> doc.ViewHeight || scale <> doc.LastScale then
+                        VmDocument.refreshResources doc
+                        for KeyValue(_, node) in doc.Nodes do
+                            match node.kind with
+                            | MutableDom.ElementNode ("img", _, _, _) ->
+                                if not (doc.PendingImages |> List.exists (fun n -> n.id = node.id)) then
+                                    doc.PendingImages <- node :: doc.PendingImages
+                            | _ -> ()
+                    let oldWidth, oldHeight, oldScale = doc.ViewWidth, doc.ViewHeight, doc.LastScale
+                    doc.ViewWidth <- width
+                    doc.ViewHeight <- height
+                    doc.LastScale <- scale
+                    let requests =
+                        try DocumentJs.prepareImageRequests doc
+                        finally
+                            doc.ViewWidth <- oldWidth
+                            doc.ViewHeight <- oldHeight
+                            doc.LastScale <- oldScale
+                    let w, h, color, ops =
+                        DocumentRuntime.frame doc width height scale scrollX scrollY
+                            (fun () -> DocumentJs.settleImageRequests doc requests false)
                     output.Byte 0
                     Browser.VmWire.writeFloat output w
                     Browser.VmWire.writeFloat output h
                     Browser.VmWire.writeString output doc.Title
                     output.Byte (int color.R); output.Byte (int color.G); output.Byte (int color.B); output.Byte (int color.A)
                     Browser.VmWire.writeBool output
-                        (not DocumentRuntime.pending && doc.ReadyState = "complete" && doc.PendingImages.IsEmpty)
+                        (not DocumentRuntime.pending && doc.ReadyState = "complete" && doc.PendingImages.IsEmpty && doc.ResourceEvents.Count = 0)
                     Browser.VmWire.writeDrawOps output (fun pixels -> unbox<int> pixels) ops
                     flushOutput ()
                     DocumentRuntime.mark 4

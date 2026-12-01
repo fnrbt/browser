@@ -1831,7 +1831,11 @@ let rec private layoutNodeInContext
                 elif tag = "img" then
                     // Responsive images: the layout, the paint and the loader all read "src", so
                     // the box carries the source chosen from srcset / sizes / <picture>.
-                    match ImageSource.selectWithDensityForNode node with
+                    let selected =
+                        match node.imageStatus, node.imageCurrentKey with
+                        | 1, Some url -> Some (url, node.imageCurrentDensity)
+                        | _ -> ImageSource.selectWithDensityForNode node
+                    match selected with
                     | Some (url, density) ->
                         let withSrc = if Map.tryFind "src" attrs <> Some url then Map.add "src" url attrs else attrs
                         if density <> 1.0 then Map.add ImageSource.densityAttr (string density) withSrc else withSrc

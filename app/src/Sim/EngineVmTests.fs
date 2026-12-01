@@ -1007,13 +1007,16 @@ let runReplay () =
             <img src="red.png" style="position:absolute;left:11px;top:17px;width:100px;height:60px">
             </body></html>"""
         let imageDoc = openReplay "https://replay.invalid/images/page.html" imageHtml imageInputs
-        let imagePixelsMatch color doc =
-            [ for op in (frame doc).Ops do
+        let imagePixelsMatch color (painted: App.EngineVm.Frame) =
+            [ for op in painted.Ops do
                 match op with
-                | Browser.DrawOp.DrawImage(_, _, _, _, bitmap) ->
+                | Browser.DrawOp.DrawImage(_, _, _, _, bitmap)
+                | Browser.DrawOp.DrawImageNearest(_, _, _, _, bitmap) ->
                     let fb = Browser.ImageHandles.framebufferOf bitmap
                     yield App.Sim.ImageCompare.pixelMatches fb (fb.W / 2) (fb.H / 2) color 0
                 | _ -> () ]
+        let red: Rbt.Renderer.Types.Color = { R = 220uy; G = 40uy; B = 40uy; A = 255uy }
+        let blue: Rbt.Renderer.Types.Color = { R = 40uy; G = 60uy; B = 220uy; A = 255uy }
         try
             let painted, buckets = attributedFrame imageDoc
             observe "fixed-size replay image first frame performs one layout" 1L
@@ -1029,18 +1032,52 @@ let runReplay () =
             observe "recorded PNG is decoded natively and painted at authored geometry"
                 [ 11.0, 17.0, 100.0, 60.0, 100, 60 ] images
             observe "image case uses no async resource requests" [] (requests imageInputs)
-            let red: Rbt.Renderer.Types.Color = { R = 220uy; G = 40uy; B = 40uy; A = 255uy }
-            let blue: Rbt.Renderer.Types.Color = { R = 40uy; G = 60uy; B = 220uy; A = 255uy }
-            observe "recorded red PNG pixels reach the display list" [ true ] (imagePixelsMatch red imageDoc)
+            observe "recorded red PNG pixels reach the display list" [ true ] (imagePixelsMatch red (frame imageDoc))
             let blueInputs = App.EngineVmInputs.ReplayInputs(0L, [ imageUrl, imageRecording "blue-fallback.png" ])
             let blueDoc = openReplay "https://replay.invalid/images/page.html" imageHtml blueInputs
             try
                 blueDoc.Pump()
-                observe "same URL uses the second world's recorded blue bytes" [ true ] (imagePixelsMatch blue blueDoc)
-                observe "reactivating the first world preserves its red bytes" [ true ] (imagePixelsMatch red imageDoc)
+                observe "same URL uses the second world's recorded blue bytes" [ true ] (imagePixelsMatch blue (frame blueDoc))
+                observe "reactivating the first world preserves its red bytes" [ true ] (imagePixelsMatch red (frame imageDoc))
             finally blueDoc.Dispose()
-            observe "disposing another image world preserves the first" [ true ] (imagePixelsMatch red imageDoc)
+            observe "disposing another image world preserves the first" [ true ] (imagePixelsMatch red (frame imageDoc))
         finally imageDoc.Dispose()
+        let fallbackUrl = "https://replay.invalid/images/blue.png"
+        let pictureInputs =
+            App.EngineVmInputs.ReplayInputs(0L,
+                [ imageUrl, imageRecording "red-1x.png"
+                  fallbackUrl, { imageRecording "blue-fallback.png" with EffectiveUrl = fallbackUrl } ])
+        let pictureDoc =
+            openReplay "https://replay.invalid/images/page.html"
+                """<!doctype html><html><head><title>starting</title></head><body>
+                <picture><source id="small" media="(max-width:500px)"><img id="photo"></picture>
+                <script>
+                var photo=document.getElementById('photo');
+                var blank=photo.currentSrc;
+                photo.src='blue.png';
+                document.getElementById('small').setAttribute('srcset','red.png');
+                // The attributes are set, but the queued selection has not run in this task.
+                document.title='before:['+blank+']['+photo.currentSrc+']['+photo.currentSrc+']';
+                document.addEventListener('keydown',function(){
+                    document.title=photo.src+'|'+photo.currentSrc+'|'+photo.currentSrc;
+                });
+                </script></body></html>""" pictureInputs
+        try
+            let tick width = pictureDoc.Tick(width, 300.0, 1.0, 0.0, 0.0)
+            let small = tick 400.0
+            observe "currentSrc reads do not start a request before image selection" "before:[][][]" small.Title
+            let checkPicture label width url color painted =
+                observe (label + " paints the selected recorded bitmap before JS reads currentSrc")
+                    [ true ] (imagePixelsMatch color painted)
+                pictureDoc.Input(Browser.VmWire.KeyDown("i", false, false)) |> ignore
+                let after = tick width
+                observe (label + " reflects the absolute fallback src and stable currentSrc")
+                    (fallbackUrl + "|" + url + "|" + url) after.Title
+                observe (label + " keeps the selected bitmap after repeated currentSrc reads")
+                    [ true ] (imagePixelsMatch color after)
+            checkPicture "narrow picture" 400.0 imageUrl red small
+            checkPicture "resized picture" 640.0 fallbackUrl blue (tick 640.0)
+        finally pictureDoc.Dispose()
         let intrinsicInputs = App.EngineVmInputs.ReplayInputs(0L, [ imageUrl, imageRecording "red-1x.png" ])
         let intrinsicDoc =
             openReplay "https://replay.invalid/images/page.html"
