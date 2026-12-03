@@ -20,11 +20,14 @@ with open(sys.argv[1], 'rb') as src, mmap.mmap(src.fileno(), 0, access=mmap.ACCE
     if end > len(image):
         sys.exit('incomplete segment')
     print('snapshot', hashlib.sha256(image).hexdigest(), 'code bytes', size)
+    leaves = {}
     for name, hexbytes in signatures.items():
         pattern = bytes.fromhex(hexbytes)
         prev, run, count = -1000, 0, 0
         runs = collections.Counter()
         for m in re.compile(re.escape(pattern)).finditer(image, start, end):
+            if name.endswith('barrier') and m.end() < end and image[m.end()] == 0xc3:
+                leaves[m.start()] = name
             if m.start() - prev > 48 and run:
                 runs[run] += 1
                 run = 0
@@ -35,3 +38,12 @@ with open(sys.argv[1], 'rb') as src, mmap.mmap(src.fileno(), 0, access=mmap.ACCE
         print(name, 'sites', count, 'bytes', count * len(pattern))
         if name == 'W32 barrier':
             print('sites in runs of >=16 (<=48 intervening bytes)', sum(k*n for k, n in runs.items() if k >= 16))
+    if leaves:
+        calls = collections.Counter()
+        for m in re.compile(b'\xe8').finditer(image, start, end - 4):
+            target = m.end() + 4 + struct.unpack_from('<i', image, m.end())[0]
+            if target in leaves:
+                calls[leaves[target]] += 1
+        # Exact rel32 destination + entire leaf signature; this is not a disassembler.
+        print('barrier+ret signatures', dict(collections.Counter(leaves.values())))
+        print('rel32 call signatures targeting leaves', dict(calls))

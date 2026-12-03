@@ -214,6 +214,58 @@ let private testTaggedWordStoreBarrier wide =
     requireEq name (smi 42L) (int64 (Marshal.ReadInt32(nativeint (heapBase + run.Result) + 8n)))
     printOk name run
 
+module L = Js.IR.Linearity
+
+// Exercise the actual closure lowering on both sides of the small-allocation
+// limit. The final capture is a live object, not a header or literal.
+let private testClosureCaptureLayout count =
+    let name = sprintf "closure-last-capture-%d" count
+    let refId text = Js.IR.Ident.withKind ValueKind.Ref (Js.IR.Ident.src text)
+    let child, closure, target, env, result =
+        refId "child", refId "closure", refId "target", refId "env", refId "result"
+    let linear : L.LProgram =
+        { Functions = [{ Name = target; Params = [env]; Conv = { HasThis = false; HasEnv = true }; Body = L.LHalt(L.LVar env) }]
+          Main =
+            L.LLetJsNewArray(child, [L.LConst (smi 42L)],
+                L.LLetMakeClosure(closure, target, List.replicate count (L.LVar child),
+                    L.LLetEnvGet(result, closure, count - 1, L.LHalt(L.LVar result)))) }
+    let run = runLowProgram name (Js.IR.LowerToLowIR.lowerProgram linear true false)
+    let heap = Js.Runtime.Context.readCtx64 (int ContextOffsets.HeapBase)
+    require (run.Result <> 0L && run.Result &&& 7L = 0L) (sprintf "%s: expected a child reference" name)
+    requireEq name (smi 42L) (int64 (Marshal.ReadInt32(nativeint (heap + run.Result) + 8n)))
+    printOk name run
+
+// The same bump-allocated owner needs no barrier while young but does need
+// one after promotion, even when the destination vreg has not changed.
+let private testNurseryInitThenOldMutation () =
+    let name = "nursery-init-then-old-mutation"
+    let owner, first, next = r 1, r 2, r 3
+    let readBoth =
+        LetHeapLoad(r 4, W32, Vreg owner, 8L,
+            LetHeapLoad(r 5, W32, Vreg (r 4), 8L,
+                LetHeapLoad(r 6, W32, Vreg owner, 12L,
+                    LetHeapLoad(r 7, W32, Vreg (r 6), 8L,
+                        LetPrim(ri 8, LowOp(IAdd W64), [Vreg (r 5); Vreg (r 7)], Return(Vreg (ri 8)))))))
+    let mutateOld =
+        setAllocEndToCurrent
+            (LetJsNewArray(next, [Lit (smi 42L)],
+                HeapStore(W32, Vreg owner, 12L, Vreg next,
+                    setAllocEndToCurrent (LetJsNewArray(r 9, [Lit 1L], readBoth)))))
+    let init =
+        HeapStore(W32, Vreg owner, 0L, Lit (int64 (0x4204 ||| (2 <<< 16))),
+            HeapStore(W32, Vreg owner, 4L, Lit 0L,
+                HeapStore(W32, Vreg owner, 8L, Vreg first,
+                    HeapStore(W32, Vreg owner, 12L, Vreg first, mutateOld))))
+    let main =
+        LetJsNewArray(first, [Lit (smi 11L)],
+            LetAllocPtr(ra 10,
+                LetPrim(owner, LowBuiltin "heap_ref_from_abs_ptr", [Vreg (ra 10)],
+                    LetPtrAdd(ra 11, Vreg (ra 10), Lit 16L, SetAllocPtr(Vreg (ra 11), init)))))
+    let run = runLow name main
+    require (run.GcDelta >= 2L) (sprintf "%s: expected two collections" name)
+    requireEq name (smi 11L + smi 42L) run.Result
+    printOk name run
+
 // A value loaded from a proxy-like object is only used after collection by
 // narrowing it to a 32-bit slot, as in proxy_prepare_set_call.
 let private test32CastRootAcrossCollection name rightShift =
@@ -854,6 +906,9 @@ let runAll () =
         testLiveRegisterRoot ()
         testTaggedWordStoreBarrier false
         testTaggedWordStoreBarrier true
+        testNurseryInitThenOldMutation ()
+        testClosureCaptureLayout 1019
+        testClosureCaptureLayout 1020
         test32CastRootAcrossCollection "signed32-cast-root-across-gc" IShr
         test32CastRootAcrossCollection "unsigned32-cast-root-across-gc" IShrU
         testIntegerLiveAcrossCollectionNotRooted ()
