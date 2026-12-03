@@ -1,0 +1,29 @@
+Decision: do not promote the whole-value fingerprint. Keep the declaration-count cache key in production. The candidate reduces comparisons on frozen React, but the cost of producing the fingerprint scales with declaration payload on every matched element. The shared-value control regressed.
+
+A = 71f7138d (count), B = 35d73f97 (experiment/cascade-content-fingerprint). B's universal base stores XOR of contributions (397 * hash(property) + hash(value)) for its winning declarations. Merging local winners XORs out replaced base contributions and XORs in the new contributions. The resulting map/fingerprint pair travels together in the pass-local cascade memo; the input key uses the fingerprint instead of the map count. Equality still compares actual declarations and the same other inputs. No React identifiers or benchmark switches.
+
+Each snapshot was built in a private checkout with JS_PERFMAP=1, the same FCS compiler and copies of the same application DLLs. Both snapshot self-tests matched the independent .NET oracle. Snapshot SHA256 A cbc1dfb306b0730b0225edc1d820de38c5aac30caedb72377758fb2552bbf0e7, B afff1cb83261bc99521b4534d85aee8a19793d4273b992e1de79bba8cb018357. Same original 124-body Quick Start cache as react-offline-abba.txt, private HOME per process, original origin, offline HTTP, closed proxy, DOTNET_PROCESSOR_COUNT=3. Heavy guard, serial runs, no builds during timing. Frame = first decoded SSR frame, not presentation or network load.
+
+Untraced runs (tools/react-replay.fsx); order, frame_ms, router/theme ready_ms:
+A 4659.52 5986.19
+B 4621.66 5866.45
+B 5419.06 7272.92
+A 6016.10 7647.40
+B 4667.56 5990.89
+A 4813.53 6208.72
+A 4708.42 6002.01
+B 4574.28 5935.40
+B 4457.45 5732.90
+A 4739.06 6087.72
+A 5152.84 6758.46
+B 5412.61 7131.64
+Medians A/B: first frame 4776.30/4644.61 ms; interactive 6148.22/5963.15 ms. All twelve returned 2,894 glyph ops and verified interaction on frame 1. Five of six adjacent pairs favored B for the first frame; the confirmation block's mean difference was only 11 ms. A single site and noisy wall times are not a general speedup.
+
+Independent frame check: encode all decoded frame-0 ops with VmWire.writeDrawOps. All 13,272 ops, 1,634,834 bytes, no host image handles: both SHA256 82dfcd76c5dd02da68a393697ebbbb22cd3b9f2469af4816ac92e7ae8d508cec. Candidate VM vs unmodified .NET also matched 56/56 ops for repeated equal maps, different same-size maps, overriding a universal winner, !important, RTL logical and inline declarations.
+
+Traced first width (1024): identical 11,341 input hits, 1,015 misses, 237 bypasses, 905 conversions. Actual key comparisons 25,108 -> 11,341; pairs of distinct map objects 19,196 -> 5,429. At 1009: key comparisons 10,391 -> 4,500; distinct-map pairs 8,053 -> 2,162; same 4,500 hits, 270 misses, 10 bypasses, 251 conversions. Separate profiles from first-width-stack.c / first-width-profile.py, sampling every 2 ms of process CPU and using each snapshot's own build map. First width A/B/B/A: key helper ancestry (TracedStyleKey or ComputedStyleKey GetHashCode/Equals/InputHash/SameScope/HashWithCount) 48/874, 36/880, 32/779, 41/898. Pooled shares 5.0% -> 4.1%. This is sampled inclusive work, not exact CPU time. Fingerprint creation could be inlined; no separate self-time claim. One isolated frame's worker peak RSS A/B 397712/395360 KiB, managed allocated 336482768/336483304 bytes; 91/89 minor and 3/3 full collections. No basis for a memory win.
+
+Shared-value control: 384 empty sibling divs alternating class='row odd' and 'row even'; CSS .row{--payload:"<N letters a>";height:1px;display:block}.odd{background-color:#abc}.even{background-color:#789}. Each fresh process ran --engine-diff <html> 320 200 --summary, in A/B/B/A order. VM render ms below; all eight matched .NET on 768/768 ops.
+N=8:     55.8  63.6  59.1  51.8
+N=16384: 69.0 105.5  99.1  60.7
+At 16 KiB the means were 64.85 ms (A) and 102.30 ms (B), +58%; only the property payload changed between fixture sizes. This is a compute-path guardrail, not a claim that typical sites have such payloads. B rehashes a shared winner's value for each element that matches it. Next candidate: precompute a contribution on reusable stylesheet declarations, or use a bounded-cost discriminator, then test both sites/fixtures before promotion. Preserve structural equality.

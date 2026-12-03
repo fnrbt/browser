@@ -20,7 +20,7 @@ Saved [source evidence](evidence/react-svg-admission/): the two original React t
 
 The [first-frame accounting](evidence/react-svg-admission/react-first-frame-accounting.txt) puts style/layout at 2.01–2.10 s in two frozen traces. A separate [per-width trace](evidence/react-svg-admission/react-layout-widths.txt) measured 1.73 s for the initial 1024 px pass and 0.53 s for the 1009 px scrollbar pass. Profile the first pass before changing scheduling.
 
-In the [matched first-width profile](evidence/react-svg-admission/react-first-width-profile.txt), cascade/style accounted for 54–56% of worker samples. [Per-width cache counts](evidence/react-svg-admission/react-style-cache-work.txt) show 91.8% input-cache hits on the wide pass, but 19,196 comparisons of distinct cascaded-map objects. Test whether a cached content discriminator reduces equality work enough to pay for itself. Do not drop value equality or change invalidation to improve the hit rate.
+In the [matched first-width profile](evidence/react-svg-admission/react-first-width-profile.txt), cascade/style accounted for 54–56% of worker samples. The [whole-value fingerprint experiment](evidence/react-svg-admission/style-fingerprint-ab.txt) cut first-pass key comparisons from 25,108 to 11,341 and preserved every draw op. It stays off production: a shared 16 KiB CSS value made the candidate render 58% slower than the count-based key on a 384-element page. Next test computing a reusable stylesheet declaration's contribution once rather than for every matching element; keep structural equality.
 
 **Original findings and remaining leads:**
 
