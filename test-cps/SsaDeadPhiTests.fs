@@ -80,6 +80,25 @@ let private testLiveLoopCarriedPhi () =
     let header = block 1 ssa
     expect "live loop-carried mutable phi is kept" (hasPhiFor x header)
 
+let private testEnvLoadsThroughPhi () =
+    let x, unused, cond = src "chosen", src "unused", src "cond"
+    let cfg =
+        buildCFG (src "choose_capture") [closureEnv; cond] { FunConv.plain with HasEnv = true } 0
+            [ coreBlock 0 [SLet([unused], EEnvGet 2)] (TIfRawBool(AVar cond, 1, 2))
+              coreBlock 1 [SLet([x], EEnvGet 0)] (TGoto 3)
+              coreBlock 2 [SLet([x], EEnvGet 1)] (TGoto 3)
+              coreBlock 3 [] (TReturn(AVar x)) ]
+        |> computePreds
+    let ssa = constructSSA cfg (computeDominators cfg |> computeDomFrontiers cfg)
+    let join = block 3 ssa
+    let incoming slot bid =
+        match (block bid ssa).Stmts, join.Phis with
+        | [SLet([v], EEnvGet n)], [phi] ->
+            n = slot && Map.find bid phi.Args = AVar v && join.Term = TReturn(AVar phi.Result)
+        | _ -> false
+    expect "only closure slots feeding the returned phi survive"
+        ((block 0 ssa).Stmts.IsEmpty && incoming 0 1 && incoming 1 2)
+
 let private testLargeJoinReadBeforeWrite () =
     let x, y, cond = src "x", src "y", src "condition"
     let leaves = 10001
@@ -426,6 +445,7 @@ let runAll () =
     else
         [ testDeadLoopLocalPhi
           testLiveLoopCarriedPhi
+          testEnvLoadsThroughPhi
           testLargeJoinReadBeforeWrite
           testCfgAndSsaRejectLegacyBuiltins
           testNoJoinScaling
