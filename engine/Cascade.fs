@@ -2334,11 +2334,9 @@ let private parseBackgroundPositionValues (posStr: string) : Style.BackgroundPos
         | _ -> None
     splitSupportsTopLevelCommas posStr |> Seq.choose parseOne |> List.ofSeq
 
-/// Parse a (possibly multi-layer, comma-separated) background-position into per-layer
-/// (x%, y%) pairs. Only values without pixel offsets are representable here.
-let private parseBackgroundPositions (posStr: string) : (float * float) list =
-    parseBackgroundPositionValues posStr
-    |> List.choose (fun p ->
+/// The legacy projection can represent only layers without pixel offsets.
+let private percentPositions (values: Style.BackgroundPositionValue list) =
+    values |> List.choose (fun p ->
         if p.X.Offset = 0.0 && p.Y.Offset = 0.0 then Some (p.X.Percent, p.Y.Percent)
         else None)
 
@@ -5548,32 +5546,24 @@ let valueToStyle (ctx: Units.Context) (computed: Map<string, Value>) : Style.Sty
             | other -> other
         else display
 
-    // Parse per-side padding (prefer specific, fall back to shorthand)
-    let padding : BoxModel.Sides<float> = {
-        Top = get "padding-top" |> Option.bind parseLength |> Option.orElse (get "padding" |> Option.bind parseLength) |> Option.defaultValue 0.0
-        Right = get "padding-right" |> Option.bind parseLength |> Option.orElse (get "padding" |> Option.bind parseLength) |> Option.defaultValue 0.0
-        Bottom = get "padding-bottom" |> Option.bind parseLength |> Option.orElse (get "padding" |> Option.bind parseLength) |> Option.defaultValue 0.0
-        Left = get "padding-left" |> Option.bind parseLength |> Option.orElse (get "padding" |> Option.bind parseLength) |> Option.defaultValue 0.0
-    }
-
-    // Parse per-side margin (check for "auto" keyword)
-    // After shorthand expansion, margin-left/margin-right should have individual values
-    let isAutoMargin prop =
-        match get prop with
-        | Some (Keyword "auto") -> true
-        | _ -> false
-
-    let marginLeftAuto = isAutoMargin "margin-left"
-    let marginRightAuto = isAutoMargin "margin-right"
-    let marginTopAuto = isAutoMargin "margin-top"
-    let marginBottomAuto = isAutoMargin "margin-bottom"
-
-    let margin : BoxModel.Sides<float> = {
-        Top = get "margin-top" |> Option.bind parseLength |> Option.orElse (get "margin" |> Option.bind parseLength) |> Option.defaultValue 0.0
-        Right = get "margin-right" |> Option.bind parseLength |> Option.orElse (get "margin" |> Option.bind parseLength) |> Option.defaultValue 0.0
-        Bottom = get "margin-bottom" |> Option.bind parseLength |> Option.orElse (get "margin" |> Option.bind parseLength) |> Option.defaultValue 0.0
-        Left = get "margin-left" |> Option.bind parseLength |> Option.orElse (get "margin" |> Option.bind parseLength) |> Option.defaultValue 0.0
-    }
+    let sideLengths shorthand top right bottom left : BoxModel.Sides<float> =
+        let t = top |> Option.bind parseLength
+        let r = right |> Option.bind parseLength
+        let b = bottom |> Option.bind parseLength
+        let l = left |> Option.bind parseLength
+        let fallback =
+            if t.IsSome && r.IsSome && b.IsSome && l.IsSome then 0.
+            else get shorthand |> Option.bind parseLength |> Option.defaultValue 0.
+        { Top = Option.defaultValue fallback t; Right = Option.defaultValue fallback r
+          Bottom = Option.defaultValue fallback b; Left = Option.defaultValue fallback l }
+    let padding = sideLengths "padding" (get "padding-top") (get "padding-right") (get "padding-bottom") (get "padding-left")
+    let mt, mr, mb, ml = get "margin-top", get "margin-right", get "margin-bottom", get "margin-left"
+    let isAutoMargin = function Some (Keyword "auto") -> true | _ -> false
+    let marginLeftAuto = isAutoMargin ml
+    let marginRightAuto = isAutoMargin mr
+    let marginTopAuto = isAutoMargin mt
+    let marginBottomAuto = isAutoMargin mb
+    let margin = sideLengths "margin" mt mr mb ml
 
     // Parse per-side borders
     let parseBorderStyle value =
@@ -5696,18 +5686,29 @@ let valueToStyle (ctx: Units.Context) (computed: Map<string, Value>) : Style.Sty
         | "content-box" -> Some Style.ClipContentBox
         | _ -> None
 
+    let width, height = get "width", get "height"
+    let image = get "background-image"
+    let backgroundValue = match image with Some _ -> image | None -> get "background"
+    let urls = match image with Some (Keyword s) when s.Contains("url(") -> extractAllUrls s | _ -> []
+    let borderImage, borderSource = get "border-image", get "border-image-source"
+    let bgSize, bgRepeat = get "background-size", get "background-repeat"
+    let positionValues =
+        match get "background-position" with
+        | Some (Keyword s) -> parseBackgroundPositionValues s
+        | _ -> []
+    let positions = percentPositions positionValues
     {
         Display = display
-        Width = get "width" |> Option.bind parseLength
+        Width = width |> Option.bind parseLength
         WidthKeyword =
-            match get "width" with
+            match width with
             | Some (Keyword "min-content") -> Some Style.MinContent
             | Some (Keyword "max-content") -> Some Style.MaxContent
             | Some (Keyword "fit-content") -> Some Style.FitContent
             | _ -> None
-        Height = get "height" |> Option.bind parseHeightLength
+        Height = height |> Option.bind parseHeightLength
         HeightKeyword =
-            match get "height" with
+            match height with
             | Some (Keyword "min-content") -> Some Style.MinContent
             | Some (Keyword "max-content") -> Some Style.MaxContent
             | Some (Keyword "fit-content") -> Some Style.FitContent
@@ -5715,10 +5716,7 @@ let valueToStyle (ctx: Units.Context) (computed: Map<string, Value>) : Style.Sty
         BoxModel = boxModel
         Color = textColor
         BackgroundColor = get "background-color" |> Option.bind parseColor
-        BackgroundImages =
-            match get "background-image" with
-            | Some (Keyword s) when s.Contains("url(") -> extractAllUrls s
-            | _ -> []
+        BackgroundImages = urls
         BackgroundLayers =
             let convertStop (s: GradientStop) : Style.GradientColorStop =
                 let (r, g, b, a) = s.Color
@@ -5737,10 +5735,6 @@ let valueToStyle (ctx: Units.Context) (computed: Map<string, Value>) : Style.Sty
                     Style.RadialGradient (shape, sizeOfKeyword sizeKw, Some (atX, atY), radiusPx, stops |> List.map convertStop, repeating)
                 | ConicGradientValue (fromAngle, atX, atY, stops, repeating) ->
                     Style.ConicGradient (fromAngle, atX, atY, stops |> List.map convertStop, repeating)
-            let backgroundValue =
-                match get "background-image" with
-                | Some value -> Some value
-                | None -> get "background"
             match backgroundValue with
             | Some (Gradient g) -> [Style.BackgroundGradient (convertGradientLayer g)]
             | Some (Gradients gs) -> gs |> List.map (convertGradientLayer >> Style.BackgroundGradient)
@@ -5754,15 +5748,11 @@ let valueToStyle (ctx: Units.Context) (computed: Map<string, Value>) : Style.Sty
                     else
                         CssParser.parseGradientLayer text |> Option.map (convertGradientLayer >> Style.BackgroundGradient))
             | _ -> []
-        BackgroundImage =
-            // First (top) raster layer, for back-compat (box-decoration checks etc.).
-            match get "background-image" with
-            | Some (Keyword s) when s.Contains("url(") -> extractAllUrls s |> List.tryHead
-            | _ -> None
+        BackgroundImage = List.tryHead urls
         BorderImageSource =
             // `border-image-source` longhand, else the url in the `border-image` shorthand.
             let urlOf v = match v with Some (Keyword s) when s.Contains("url(") -> extractAllUrls s |> List.tryHead | _ -> None
-            match urlOf (get "border-image-source") with Some u -> Some u | None -> urlOf (get "border-image")
+            match urlOf borderSource with Some u -> Some u | None -> urlOf borderImage
         BorderImageGradient =
             let convertStop (s: GradientStop) : Style.GradientColorStop =
                 let (r, g, b, a) = s.Color
@@ -5818,9 +5808,9 @@ let valueToStyle (ctx: Units.Context) (computed: Map<string, Value>) : Style.Sty
                     |> Option.bind CssParser.parseGradientLayer
                     |> Option.map convertGradientLayer
                 | _ -> None
-            match gradientOf (get "border-image-source") with
+            match gradientOf borderSource with
             | Some g -> Some g
-            | None -> gradientOf (get "border-image")
+            | None -> gradientOf borderImage
         BorderImageSlice =
             // The slice run = number/% tokens (+ optional `fill`) before any `/`.
             let asStr v = match v with Some (Keyword s) -> Some s | Some (Length (n, u)) -> Some (sprintf "%g%s" n u) | _ -> None
@@ -5836,7 +5826,7 @@ let valueToStyle (ctx: Units.Context) (computed: Map<string, Value>) : Style.Sty
                 if parts.IsEmpty then None else Some (String.concat " " parts)
             match asStr (get "border-image-slice") with
             | Some s -> Some s
-            | None -> match get "border-image" with Some (Keyword s) -> fromShorthand s | _ -> None
+            | None -> match borderImage with Some (Keyword s) -> fromShorthand s | _ -> None
         BorderImageWidth =
             let asStr v = match v with Some (Keyword s) -> Some s | Some (Length (n, u)) -> Some (sprintf "%g%s" n u) | _ -> None
             let fromShorthand (s: string) =
@@ -5852,7 +5842,7 @@ let valueToStyle (ctx: Units.Context) (computed: Map<string, Value>) : Style.Sty
                 else None
             match asStr (get "border-image-width") with
             | Some s -> Some s
-            | None -> match get "border-image" with Some (Keyword s) -> fromShorthand s | _ -> None
+            | None -> match borderImage with Some (Keyword s) -> fromShorthand s | _ -> None
         BorderImageOutset =
             let asStr v = match v with Some (Keyword s) -> Some s | Some (Length (n, u)) -> Some (sprintf "%g%s" n u) | _ -> None
             let fromShorthand (s: string) =
@@ -5868,7 +5858,7 @@ let valueToStyle (ctx: Units.Context) (computed: Map<string, Value>) : Style.Sty
                 else None
             match asStr (get "border-image-outset") with
             | Some s -> Some s
-            | None -> match get "border-image" with Some (Keyword s) -> fromShorthand s | _ -> None
+            | None -> match borderImage with Some (Keyword s) -> fromShorthand s | _ -> None
         BorderImageRepeat =
             let repeatOf (s: string) =
                 let noUrl = CssScan.stripUrlFunctions s
@@ -5879,7 +5869,7 @@ let valueToStyle (ctx: Units.Context) (computed: Map<string, Value>) : Style.Sty
                 if modes.Length = 0 then None else Some (String.concat " " modes)
             match get "border-image-repeat" with
             | Some (Keyword s) -> Some s
-            | _ -> match get "border-image" with Some (Keyword s) -> repeatOf s | _ -> None
+            | _ -> match borderImage with Some (Keyword s) -> repeatOf s | _ -> None
         BackgroundGradients =
             // Convert a CssParser gradient layer to a Style gradient.
             let convertStop (s: GradientStop) : Style.GradientColorStop =
@@ -5899,16 +5889,12 @@ let valueToStyle (ctx: Units.Context) (computed: Map<string, Value>) : Style.Sty
                     Style.RadialGradient (shape, sizeOfKeyword sizeKw, Some (atX, atY), radiusPx, stops |> List.map convertStop, repeating)
                 | ConicGradientValue (fromAngle, atX, atY, stops, repeating) ->
                     Style.ConicGradient (fromAngle, atX, atY, stops |> List.map convertStop, repeating)
-            let backgroundValue =
-                match get "background-image" with
-                | Some value -> Some value
-                | None -> get "background"
             match backgroundValue with
             | Some (Gradients gs) -> gs |> List.map convertLayer
             | Some (Gradient g) -> [convertLayer g]
             | _ -> []
         BackgroundSize =
-            match get "background-size" with
+            match bgSize with
             | Some (Keyword "cover") -> Some Style.Cover
             | Some (Keyword "contain") -> Some Style.Contain
             | Some (Keyword "auto") -> Some Style.AutoSize
@@ -5944,17 +5930,17 @@ let valueToStyle (ctx: Units.Context) (computed: Map<string, Value>) : Style.Sty
                     if toks.Length >= 2 then Some (Style.ExplicitSize(parseLength (Keyword toks.[0]), parseLength (Keyword toks.[1])))
                     elif toks.Length = 1 then (match parseLength (Keyword toks.[0]) with Some _ as w -> Some (Style.ExplicitSize(w, None)) | None -> None)
                     else None
-            match get "background-size" with
+            match bgSize with
             | Some (Keyword s) -> s.Split(',') |> Array.choose parseOneSize |> Array.toList
             | _ -> []
         BackgroundSizeValues =
-            match get "background-size" with
+            match bgSize with
             | Some (Keyword s) -> s.Split(',') |> Array.choose parseBackgroundSizeValue |> Array.toList
             | Some (Length (n, u)) ->
                 parseBackgroundSizeValue (sprintf "%g%s" n u) |> Option.toList
             | _ -> []
         BackgroundSizeValue =
-            match get "background-size" with
+            match bgSize with
             | Some (Keyword s) -> s.Split(',') |> Array.tryHead |> Option.bind parseBackgroundSizeValue
             | Some (Length (n, u)) -> parseBackgroundSizeValue (sprintf "%g%s" n u)
             | _ -> None
@@ -5968,28 +5954,15 @@ let valueToStyle (ctx: Units.Context) (computed: Map<string, Value>) : Style.Sty
                 | "space" -> Some Style.RepeatSpace
                 | "round" -> Some Style.RepeatRound
                 | _ -> None
-            match get "background-repeat" with
+            match bgRepeat with
             | Some (Keyword s) -> s.Split(',') |> Array.choose parseOneRepeat |> Array.toList
             | _ -> []
-        BackgroundPositions =
-            match get "background-position" with
-            | Some (Keyword posStr) -> parseBackgroundPositions posStr
-            | _ -> []
-        BackgroundPosition =
-            // First layer's position (back-compat). Percentage/keyword only; lengths -> None.
-            match get "background-position" with
-            | Some (Keyword posStr) -> parseBackgroundPositions posStr |> List.tryHead
-            | _ -> None
-        BackgroundPositionValues =
-            match get "background-position" with
-            | Some (Keyword posStr) -> parseBackgroundPositionValues posStr
-            | _ -> []
-        BackgroundPositionValue =
-            match get "background-position" with
-            | Some (Keyword posStr) -> parseBackgroundPositionValues posStr |> List.tryHead
-            | _ -> None
+        BackgroundPositions = positions
+        BackgroundPosition = List.tryHead positions
+        BackgroundPositionValues = positionValues
+        BackgroundPositionValue = List.tryHead positionValues
         BackgroundRepeat =
-            match get "background-repeat" with
+            match bgRepeat with
             | Some (Keyword "repeat") -> Some Style.Repeat
             | Some (Keyword "repeat-x") -> Some Style.RepeatX
             | Some (Keyword "repeat-y") -> Some Style.RepeatY
