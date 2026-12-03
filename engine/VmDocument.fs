@@ -1402,7 +1402,15 @@ let private styleForRead (doc: Document) (indexed: Cascade.IndexedStylesheet) la
             let next = if obj.ReferenceEquals(node, doc.Root) then { next with RootFontSize = style.FontSize; RootLineHeight = lh } else next
             compute computed next (elem :: lineage) (sibling :: ancestorPositions) rest
     let ctx = { Units.Context.defaults with ViewportWidth = doc.ViewWidth; ViewportHeight = doc.ViewHeight; QuirksMode = doc.QuirksMode }
-    compute Map.empty ctx [] [] (List.rev (target :: ancestors target))
+    let path = List.rev (target :: ancestors target)
+    match doc.TraceLayout with
+    | Some trace ->
+        let cascades =
+            if layoutCurrent then path |> List.sumBy (fun n -> if Map.containsKey n.id doc.Cache then 0 else 1)
+            else path.Length
+        trace ("style-read-path node=" + traceNode target + " cascades=" + string cascades)
+    | None -> ()
+    compute Map.empty ctx [] [] path
 
 let private paddingSide = function
     | "padding-top" | "padding-right" | "padding-bottom" | "padding-left" -> true
